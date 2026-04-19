@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
     SinkFullAttentionSpec,
     SlidingWindowSpec,
 )
+from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
 from vllm.v1.request import Request
 
 
@@ -431,10 +432,11 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         pcp_world_size: int = 1,
     ) -> tuple[list[KVCacheBlock], ...]:
         assert isinstance(
-            kv_cache_spec, FullAttentionSpec | ChunkedLocalAttentionSpec
+            kv_cache_spec,
+            FullAttentionSpec | ChunkedLocalAttentionSpec | LServeKVCacheSpec,
         ), (
-            "FullAttentionManager can only be used for full attention "
-            "and chunked local attention groups"
+            "FullAttentionManager can only be used for full attention, "
+            "chunked local attention, and LServe groups"
         )
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [] for _ in range(len(kv_cache_group_ids))
@@ -1109,6 +1111,7 @@ class SinkFullAttentionManager(FullAttentionManager):
 spec_manager_map: dict[type[KVCacheSpec], type[SingleTypeKVCacheManager]] = {
     FullAttentionSpec: FullAttentionManager,
     MLAAttentionSpec: FullAttentionManager,
+    LServeKVCacheSpec: FullAttentionManager,
     SlidingWindowSpec: SlidingWindowManager,
     ChunkedLocalAttentionSpec: ChunkedLocalAttentionManager,
     MambaSpec: MambaManager,

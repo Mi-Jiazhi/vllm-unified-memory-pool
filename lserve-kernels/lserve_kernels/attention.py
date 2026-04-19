@@ -1,0 +1,447 @@
+"""Typed Python wrappers for LServe fused decode attention CUDA kernels.
+
+Wraps the six decode attention variants (pure_dense, fine_grained_dense,
+fine_grained_sparse, per_tensor_dense, per_tensor_sparse) and the
+KV page selector extension.
+"""
+
+from typing import Optional
+
+import torch
+
+try:
+    import omniserve_backend.fused_attention_pure_dense as _pure_dense
+except ImportError as exc:
+    raise ImportError(
+        "Could not import 'fused_attention_pure_dense'. "
+        "Compile lserve-kernels first."
+    ) from exc
+
+try:
+    import omniserve_backend.fused_attention_fine_grained_dense as _fg_dense
+except ImportError as exc:
+    raise ImportError(
+        "Could not import 'fused_attention_fine_grained_dense'. "
+        "Compile lserve-kernels first."
+    ) from exc
+
+try:
+    import omniserve_backend.fused_attention_fine_grained_sparse as _fg_sparse
+except ImportError as exc:
+    raise ImportError(
+        "Could not import 'fused_attention_fine_grained_sparse'. "
+        "Compile lserve-kernels first."
+    ) from exc
+
+try:
+    import omniserve_backend.fused_attention_per_tensor_dense as _pt_dense
+except ImportError as exc:
+    raise ImportError(
+        "Could not import 'fused_attention_per_tensor_dense'. "
+        "Compile lserve-kernels first."
+    ) from exc
+
+try:
+    import omniserve_backend.fused_attention_per_tensor_sparse as _pt_sparse
+except ImportError as exc:
+    raise ImportError(
+        "Could not import 'fused_attention_per_tensor_sparse'. "
+        "Compile lserve-kernels first."
+    ) from exc
+
+try:
+    import omniserve_backend.fused_attention_selector as _selector
+except ImportError as exc:
+    raise ImportError(
+        "Could not import 'fused_attention_selector'. "
+        "Compile lserve-kernels first."
+    ) from exc
+
+
+def pure_dense_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    kv_pointers: torch.Tensor,
+    lengths_per_sample: torch.Tensor,
+    alibi_slopes: Optional[torch.Tensor],
+    memory_max_len: int,
+    tokens_per_block: int,
+    size_per_token: int,
+    timestep: int,
+    rotary_embedding_dim: int,
+    rotary_base: float,
+    neox_rotary_style: bool,
+    int4_kv: bool,
+    kv_cache_with_zeros: bool,
+) -> torch.Tensor:
+    """Pure dense single-query decode attention (no head sparsity).
+
+    All heads attend to all KV pages.  Simplest variant — single block table,
+    no retrieval/streaming split.
+
+    Returns:
+        Attention output tensor ``[batch, num_heads, head_dim]``.
+    """
+    return _pure_dense.single_query_attention(
+        q, k, v,
+        kv_pointers,
+        lengths_per_sample,
+        alibi_slopes,
+        memory_max_len,
+        tokens_per_block,
+        size_per_token,
+        timestep,
+        rotary_embedding_dim,
+        rotary_base,
+        neox_rotary_style,
+        int4_kv,
+        kv_cache_with_zeros,
+    )
+
+
+def fine_grained_dense_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    retrieval_block_tables: torch.Tensor,
+    streaming_block_tables: torch.Tensor,
+    retrieval_head_flags: torch.Tensor,
+    head_rank_table: torch.Tensor,
+    lengths_per_sample: torch.Tensor,
+    alibi_slopes: Optional[torch.Tensor],
+    memory_max_len: int,
+    tokens_per_block: int,
+    size_per_retrieval_token: int,
+    size_per_streaming_token: int,
+    sink_size: int,
+    local_size: int,
+    sink_blocks: int,
+    local_blocks: int,
+    num_retrieval_kv_heads: int,
+    num_streaming_kv_heads: int,
+    timestep: int,
+    rotary_embedding_dim: int,
+    rotary_base: float,
+    rope_scaling_factor: float,
+    neox_rotary_style: bool,
+    int4_kv: bool,
+    kv_cache_with_zeros: bool,
+    multiblock_switch: int = 2048,
+) -> torch.Tensor:
+    """Fine-grained dense decode attention with dual retrieval/streaming block tables.
+
+    Retrieval heads attend to all retrieval KV pages; streaming heads attend
+    only to sink + local pages.  Fine-grained INT4/INT8 KV quantization with
+    per-block min/max statistics.
+
+    Returns:
+        Attention output tensor ``[batch, num_heads, head_dim]``.
+    """
+    return _fg_dense.single_query_attention(
+        q, k, v,
+        retrieval_block_tables,
+        streaming_block_tables,
+        retrieval_head_flags,
+        head_rank_table,
+        lengths_per_sample,
+        alibi_slopes,
+        memory_max_len,
+        tokens_per_block,
+        size_per_retrieval_token,
+        size_per_streaming_token,
+        sink_size, local_size,
+        sink_blocks, local_blocks,
+        num_retrieval_kv_heads,
+        num_streaming_kv_heads,
+        timestep,
+        rotary_embedding_dim,
+        rotary_base,
+        rope_scaling_factor,
+        neox_rotary_style,
+        int4_kv,
+        kv_cache_with_zeros,
+        multiblock_switch,
+    )
+
+
+def fine_grained_sparse_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    retrieval_block_tables: torch.Tensor,
+    streaming_block_tables: torch.Tensor,
+    retrieval_head_flags: torch.Tensor,
+    head_rank_table: torch.Tensor,
+    dynamic_sparse_page_idxes: torch.Tensor,
+    lengths_per_sample: torch.Tensor,
+    alibi_slopes: Optional[torch.Tensor],
+    memory_max_len: int,
+    tokens_per_block: int,
+    size_per_retrieval_token: int,
+    size_per_streaming_token: int,
+    sink_size: int,
+    local_size: int,
+    sink_blocks: int,
+    local_blocks: int,
+    num_retrieval_kv_heads: int,
+    num_streaming_kv_heads: int,
+    timestep: int,
+    rotary_embedding_dim: int,
+    rotary_base: float,
+    rope_scaling_factor: float,
+    neox_rotary_style: bool,
+    int4_kv: bool,
+    kv_cache_with_zeros: bool,
+    sub_chunk_size: int,
+    hidden_dim_per_retrieval_token: int,
+    multiblock_switch: int,
+) -> torch.Tensor:
+    """Fine-grained sparse decode attention with dynamic top-k page selection.
+
+    Same as fine_grained_dense but retrieval heads attend only to
+    dynamically selected top-k KV pages (plus sink + local).
+
+    Returns:
+        Attention output tensor ``[batch, num_heads, head_dim]``.
+    """
+    return _fg_sparse.single_query_attention(
+        q, k, v,
+        retrieval_block_tables,
+        streaming_block_tables,
+        retrieval_head_flags,
+        head_rank_table,
+        dynamic_sparse_page_idxes,
+        lengths_per_sample,
+        alibi_slopes,
+        memory_max_len,
+        tokens_per_block,
+        size_per_retrieval_token,
+        size_per_streaming_token,
+        sink_size, local_size,
+        sink_blocks, local_blocks,
+        num_retrieval_kv_heads,
+        num_streaming_kv_heads,
+        timestep,
+        rotary_embedding_dim,
+        rotary_base,
+        rope_scaling_factor,
+        neox_rotary_style,
+        int4_kv,
+        kv_cache_with_zeros,
+        sub_chunk_size,
+        hidden_dim_per_retrieval_token,
+        multiblock_switch,
+    )
+
+
+def per_tensor_dense_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    kv_scale_quant_orig: torch.Tensor,
+    kv_scale_orig_quant: torch.Tensor,
+    retrieval_block_tables: torch.Tensor,
+    streaming_block_tables: torch.Tensor,
+    retrieval_head_flags: torch.Tensor,
+    head_rank_table: torch.Tensor,
+    lengths_per_sample: torch.Tensor,
+    alibi_slopes: Optional[torch.Tensor],
+    memory_max_len: int,
+    tokens_per_block: int,
+    size_per_retrieval_token: int,
+    size_per_streaming_token: int,
+    sink_size: int,
+    local_size: int,
+    sink_blocks: int,
+    local_blocks: int,
+    num_retrieval_kv_heads: int,
+    num_streaming_kv_heads: int,
+    timestep: int,
+    rotary_embedding_dim: int,
+    rotary_base: float,
+    rope_scaling_factor: float,
+    neox_rotary_style: bool,
+    int4_kv: bool,
+    kv_cache_with_zeros: bool,
+    multiblock_switch: int = 2048,
+) -> torch.Tensor:
+    """Per-tensor dense decode attention with dual block tables and KV dequant scales.
+
+    Uses per-tensor KV quantization scales (single scale for entire KV cache)
+    instead of fine-grained per-block statistics.
+
+    Returns:
+        Attention output tensor ``[batch, num_heads, head_dim]``.
+    """
+    return _pt_dense.single_query_attention(
+        q, k, v,
+        kv_scale_quant_orig,
+        kv_scale_orig_quant,
+        retrieval_block_tables,
+        streaming_block_tables,
+        retrieval_head_flags,
+        head_rank_table,
+        lengths_per_sample,
+        alibi_slopes,
+        memory_max_len,
+        tokens_per_block,
+        size_per_retrieval_token,
+        size_per_streaming_token,
+        sink_size, local_size,
+        sink_blocks, local_blocks,
+        num_retrieval_kv_heads,
+        num_streaming_kv_heads,
+        timestep,
+        rotary_embedding_dim,
+        rotary_base,
+        rope_scaling_factor,
+        neox_rotary_style,
+        int4_kv,
+        kv_cache_with_zeros,
+        multiblock_switch,
+    )
+
+
+def per_tensor_sparse_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    kv_scale_quant_orig: torch.Tensor,
+    kv_scale_orig_quant: torch.Tensor,
+    retrieval_block_tables: torch.Tensor,
+    streaming_block_tables: torch.Tensor,
+    retrieval_head_flags: torch.Tensor,
+    head_rank_table: torch.Tensor,
+    dynamic_sparse_page_idxes: torch.Tensor,
+    lengths_per_sample: torch.Tensor,
+    alibi_slopes: Optional[torch.Tensor],
+    memory_max_len: int,
+    tokens_per_block: int,
+    size_per_retrieval_token: int,
+    size_per_streaming_token: int,
+    sink_size: int,
+    local_size: int,
+    sink_blocks: int,
+    local_blocks: int,
+    num_retrieval_kv_heads: int,
+    num_streaming_kv_heads: int,
+    timestep: int,
+    rotary_embedding_dim: int,
+    rotary_base: float,
+    rope_scaling_factor: float,
+    neox_rotary_style: bool,
+    int4_kv: bool,
+    kv_cache_with_zeros: bool,
+    sub_chunk_size: int,
+    hidden_dim_per_retrieval_token: int,
+    multiblock_switch: int,
+) -> torch.Tensor:
+    """Per-tensor sparse decode attention with dynamic top-k page selection.
+
+    Combines per-tensor KV quantization scales with dynamic sparsity —
+    retrieval heads attend only to selected top-k KV pages.
+
+    Returns:
+        Attention output tensor ``[batch, num_heads, head_dim]``.
+    """
+    return _pt_sparse.single_query_attention(
+        q, k, v,
+        kv_scale_quant_orig,
+        kv_scale_orig_quant,
+        retrieval_block_tables,
+        streaming_block_tables,
+        retrieval_head_flags,
+        head_rank_table,
+        dynamic_sparse_page_idxes,
+        lengths_per_sample,
+        alibi_slopes,
+        memory_max_len,
+        tokens_per_block,
+        size_per_retrieval_token,
+        size_per_streaming_token,
+        sink_size, local_size,
+        sink_blocks, local_blocks,
+        num_retrieval_kv_heads,
+        num_streaming_kv_heads,
+        timestep,
+        rotary_embedding_dim,
+        rotary_base,
+        rope_scaling_factor,
+        neox_rotary_style,
+        int4_kv,
+        kv_cache_with_zeros,
+        sub_chunk_size,
+        hidden_dim_per_retrieval_token,
+        multiblock_switch,
+    )
+
+
+def page_selector(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    retrieval_block_tables: torch.Tensor,
+    streaming_block_tables: torch.Tensor,
+    retrieval_head_flags: torch.Tensor,
+    head_rank_table: torch.Tensor,
+    selected_page_idx: Optional[torch.Tensor],
+    lengths_per_sample: torch.Tensor,
+    alibi_slopes: Optional[torch.Tensor],
+    memory_max_len: int,
+    tokens_per_block: int,
+    size_per_retrieval_token: int,
+    size_per_streaming_token: int,
+    sink_size: int,
+    local_size: int,
+    sink_blocks: int,
+    local_blocks: int,
+    num_retrieval_kv_heads: int,
+    num_streaming_kv_heads: int,
+    timestep: int,
+    rotary_embedding_dim: int,
+    rotary_base: float,
+    rope_scaling_factor: float,
+    neox_rotary_style: bool,
+    int4_kv: bool,
+    kv_cache_with_zeros: bool,
+    sub_chunk_size: int,
+    hidden_dim_per_retrieval_token: int,
+    multiblock_switch: int,
+) -> torch.Tensor:
+    """KV page selector — computes per-sub-chunk attention statistics for top-k page selection.
+
+    Returns per-page statistics that are used to select the most important KV
+    pages for sparse retrieval-head attention.
+
+    Returns:
+        Page statistics tensor ``[batch, num_heads, padded_num_sub_chunks]``.
+    """
+    return _selector.single_query_page_selector(
+        q, k, v,
+        retrieval_block_tables,
+        streaming_block_tables,
+        retrieval_head_flags,
+        head_rank_table,
+        selected_page_idx,
+        lengths_per_sample,
+        alibi_slopes,
+        memory_max_len,
+        tokens_per_block,
+        size_per_retrieval_token,
+        size_per_streaming_token,
+        sink_size, local_size,
+        sink_blocks, local_blocks,
+        num_retrieval_kv_heads,
+        num_streaming_kv_heads,
+        timestep,
+        rotary_embedding_dim,
+        rotary_base,
+        rope_scaling_factor,
+        neox_rotary_style,
+        int4_kv,
+        kv_cache_with_zeros,
+        sub_chunk_size,
+        hidden_dim_per_retrieval_token,
+        multiblock_switch,
+    )

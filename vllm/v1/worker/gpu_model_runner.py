@@ -56,6 +56,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
 )
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.model_executor.layers.rotary_embedding import (
     MRotaryEmbedding,
     XDRotaryEmbedding,
@@ -142,6 +143,11 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+)
+from vllm.v1.lserve_kv_cache import (
+    LServeKVCacheSpec,
+    build_streaming_cyclic_block_table,
+    translate_block_ids_to_kv_ptrs,
 )
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
@@ -2155,6 +2161,238 @@ class GPUModelRunner(
             blk_table_tensor[num_reqs:num_reqs_padded].fill_(NULL_BLOCK_ID)
             return blk_table_tensor
 
+        def _compute_padding_offsets(
+            cu_seqlens: torch.Tensor,
+            max_seqlen: int,
+        ) -> torch.Tensor:
+            """Reproduce OmniServe's 1D padding-offset layout."""
+            total_tokens = int(cu_seqlens[-1].item()) if cu_seqlens.numel() else 0
+            padding_offsets = torch.empty(
+                total_tokens, dtype=torch.int32, device=self.device
+            )
+            for batch_idx in range(cu_seqlens.numel() - 1):
+                seq_begin = int(cu_seqlens[batch_idx].item())
+                seq_end = int(cu_seqlens[batch_idx + 1].item())
+                padding_offsets[seq_begin:seq_end] = batch_idx * max_seqlen - seq_begin
+            return padding_offsets
+
+        def _pad_lserve_pointer_rows(
+            pointer_rows: list[tuple[list[int], list[int]]],
+            min_cols: int = 1,
+        ) -> torch.Tensor:
+            """Pad per-request pointer rows into a uniform block table tensor.
+
+            ``min_cols`` enforces a minimum number of columns.  For streaming
+            block tables this MUST be ``sink_block_count + local_block_count``
+            because the CUDA kernel's ``KVBlockArray::getBlockPtr`` can index
+            up to ``sinkBlockNum + localBlockNum - 1`` before the
+            ``valid_kv_cache_pos`` guard.  Providing fewer columns causes an
+            out-of-bounds memory access.
+            """
+            max_len = max((len(k_ptrs) for k_ptrs, _ in pointer_rows), default=0)
+            # Kernel unconditionally dereferences block table pointers before
+            # checking valid_kv_cache_pos; ensure enough columns so the
+            # dereference reads valid (zero) int64 values instead of OOB memory.
+            max_len = max(max_len, min_cols)
+            table = torch.zeros(
+                (len(pointer_rows), 2, max_len),
+                dtype=torch.int64,
+                device=self.device,
+            )
+            for row_idx, (k_ptrs, v_ptrs) in enumerate(pointer_rows):
+                if k_ptrs:
+                    table[row_idx, 0, : len(k_ptrs)] = torch.tensor(
+                        k_ptrs, dtype=torch.int64, device=self.device
+                    )
+                    table[row_idx, 1, : len(v_ptrs)] = torch.tensor(
+                        v_ptrs, dtype=torch.int64, device=self.device
+                    )
+            return table
+
+        def _get_lserve_window_tokens() -> tuple[int, int]:
+            """Read streaming window sizes from DecAttnConfig."""
+            sp_attn_config = getattr(self.vllm_config, "lserve_sp_attn_config", None)
+            if sp_attn_config is None:
+                return 0, 0
+            dec_attn_config = getattr(sp_attn_config, "dec_attn_config", None)
+            if dec_attn_config is None:
+                return 0, 0
+            sink_size = getattr(dec_attn_config, "dec_sink_token", 0)
+            local_size = getattr(dec_attn_config, "dec_local_token", 0)
+            return int(sink_size or 0), int(local_size or 0)
+
+        def _populate_lserve_common_metadata(
+            kv_cache_gid: int,
+            common_attn_metadata: CommonAttentionMetadata,
+        ) -> None:
+            lserve_group_pairs = self.kv_cache_config.lserve_group_pairs or {}
+            if kv_cache_gid not in lserve_group_pairs:
+                return
+
+            sp_attn_config = getattr(self.vllm_config, "lserve_sp_attn_config", None)
+            if sp_attn_config is None:
+                return
+
+            streaming_gid = lserve_group_pairs[kv_cache_gid]
+            retrieval_group = kv_cache_groups[kv_cache_gid]
+            streaming_group = kv_cache_groups[streaming_gid]
+            retrieval_specs = cast(
+                UniformTypeKVCacheSpecs, retrieval_group.kv_cache_spec
+            ).kv_cache_specs
+            streaming_specs = cast(
+                UniformTypeKVCacheSpecs, streaming_group.kv_cache_spec
+            ).kv_cache_specs
+            sink_size, local_size = _get_lserve_window_tokens()
+            retrieval_context_lens = self.seq_lens[:num_reqs_padded].to(
+                dtype=torch.int32
+            )
+            streaming_window = sink_size + local_size
+            has_streaming_heads = not bool(torch.all(sp_attn_config.full_attention_heads != 0))
+            if not has_streaming_heads:
+                # When every KV head is marked as retrieval, the fine-grained
+                # LServe kernels should observe an empty streaming path. Keep
+                # streaming lengths at zero so the fused RoPE/KV-update kernel
+                # does not see non-zero streaming metadata alongside zero
+                # streaming heads.
+                streaming_context_lens = torch.zeros_like(retrieval_context_lens)
+            elif streaming_window > 0:
+                streaming_context_lens = torch.minimum(
+                    retrieval_context_lens,
+                    torch.full_like(retrieval_context_lens, streaming_window),
+                )
+            else:
+                streaming_context_lens = retrieval_context_lens.clone()
+
+            query_lens = (
+                self.query_start_loc.gpu[1 : num_reqs_padded + 1]
+                - self.query_start_loc.gpu[:num_reqs_padded]
+            ).to(dtype=torch.int32)
+            cu_seqlens = torch.empty(
+                num_reqs_padded + 1, dtype=torch.int32, device=self.device
+            )
+            cu_seqlens[0] = 0
+            cu_seqlens[1:] = torch.cumsum(query_lens, dim=0)
+
+            padding_offsets = None
+            if bool(common_attn_metadata.max_query_len > 1) or bool(
+                torch.all(is_prefilling).item()
+            ):
+                padding_offsets = _compute_padding_offsets(
+                    cu_seqlens,
+                    common_attn_metadata.max_query_len,
+                )
+                # The LServe CUDA kernel loops over qkv.size(0) which equals
+                # num_tokens_padded (CUDAGraph-padded), but padding_offsets
+                # only covers num_actual_tokens.  Pad with zeros so that
+                # extra kernel iterations read valid (zero) offsets instead
+                # of accessing out-of-bounds memory.
+                if padding_offsets.numel() < num_tokens_padded:
+                    pad_size = num_tokens_padded - padding_offsets.numel()
+                    padding_offsets = torch.cat([
+                        padding_offsets,
+                        torch.zeros(pad_size, dtype=padding_offsets.dtype,
+                                    device=padding_offsets.device),
+                    ])
+
+            retrieval_block_table = self.input_batch.block_table[kv_cache_gid]
+            streaming_block_table = self.input_batch.block_table[streaming_gid]
+            tokens_per_block = retrieval_group.kv_cache_spec.block_size
+            sink_block_count = cdiv(sink_size, tokens_per_block) if sink_size else 0
+            local_block_count = cdiv(local_size, tokens_per_block) if local_size else 0
+            streaming_key_by_layer = {
+                layer_name: cache_key
+                for layer_name, cache_key in zip(
+                    streaming_group.layer_names,
+                    streaming_group.cache_keys,
+                    strict=True,
+                )
+            }
+
+            retrieval_tables: list[torch.Tensor] = []
+            streaming_tables: list[torch.Tensor] = []
+            for layer_name in retrieval_group.layer_names:
+                layer_idx = extract_layer_index(layer_name)
+                retrieval_spec = cast(LServeKVCacheSpec, retrieval_specs[layer_name])
+                streaming_spec = cast(LServeKVCacheSpec, streaming_specs[layer_name])
+                retrieval_raw = self.kv_cache_raw_tensors[layer_name]
+                streaming_raw = self.kv_cache_raw_tensors[
+                    streaming_key_by_layer[layer_name]
+                ]
+                retrieval_rows: list[tuple[list[int], list[int]]] = []
+                streaming_rows: list[tuple[list[int], list[int]]] = []
+                retrieval_table_np = retrieval_block_table.get_numpy_array()
+                streaming_table_np = streaming_block_table.get_numpy_array()
+
+                for req_idx in range(num_reqs_padded):
+                    seq_len = int(self.optimistic_seq_lens_cpu[req_idx].item())
+                    num_logical_blocks = cdiv(seq_len, tokens_per_block)
+                    retrieval_ids = retrieval_table_np[
+                        req_idx, :num_logical_blocks
+                    ].tolist()
+                    streaming_ids = streaming_table_np[
+                        req_idx, :num_logical_blocks
+                    ].tolist()
+                    per_layer_retrieval_ids = (
+                        retrieval_ids
+                        if sp_attn_config.get_retrieval_head_count(layer_idx) > 0
+                        else []
+                    )
+                    per_layer_streaming_ids = (
+                        build_streaming_cyclic_block_table(
+                            streaming_ids,
+                            sink_block_count=sink_block_count,
+                            local_block_count=local_block_count,
+                            num_logical_blocks=cdiv(
+                                int(streaming_context_lens[req_idx].item()),
+                                tokens_per_block,
+                            ),
+                        )
+                        if sp_attn_config.get_streaming_head_count(layer_idx) > 0
+                        else []
+                    )
+                    # Fix 12: Place min-max stats between K and V data so
+                    # C++ kernels (page_selector, paged_min_max_pool) can
+                    # access stats at k_ptr + mBytesPerSeq + quant_offset.
+                    # Page layout: [K tensor | stats | V tensor].
+                    retrieval_k_ptrs, retrieval_v_ptrs = translate_block_ids_to_kv_ptrs(
+                        per_layer_retrieval_ids,
+                        base_k_ptr=retrieval_raw.data_ptr(),
+                        base_v_ptr=retrieval_raw.data_ptr()
+                        + retrieval_spec.kv_tensor_block_bytes
+                        + retrieval_spec.minmax_stats_bytes,
+                        bytes_per_block_k=retrieval_spec.page_size_bytes,
+                        bytes_per_block_v=retrieval_spec.page_size_bytes,
+                    )
+                    streaming_k_ptrs, streaming_v_ptrs = translate_block_ids_to_kv_ptrs(
+                        per_layer_streaming_ids,
+                        base_k_ptr=streaming_raw.data_ptr(),
+                        base_v_ptr=streaming_raw.data_ptr()
+                        + streaming_spec.kv_tensor_block_bytes
+                        + streaming_spec.minmax_stats_bytes,
+                        bytes_per_block_k=streaming_spec.page_size_bytes,
+                        bytes_per_block_v=streaming_spec.page_size_bytes,
+                    )
+                    retrieval_rows.append((retrieval_k_ptrs, retrieval_v_ptrs))
+                    streaming_rows.append((streaming_k_ptrs, streaming_v_ptrs))
+
+                retrieval_tables.append(_pad_lserve_pointer_rows(retrieval_rows))
+                streaming_tables.append(_pad_lserve_pointer_rows(
+                    streaming_rows,
+                    min_cols=sink_block_count + local_block_count,
+                ))
+
+            common_attn_metadata.lserve_retrieval_block_tables = retrieval_tables
+            common_attn_metadata.lserve_streaming_block_tables = streaming_tables
+            common_attn_metadata.lserve_head_mask_type = (
+                sp_attn_config.full_attention_heads.to(
+                    device=self.device, dtype=torch.int32
+                )
+            )
+            common_attn_metadata.lserve_retrieval_context_lens = retrieval_context_lens
+            common_attn_metadata.lserve_streaming_context_lens = streaming_context_lens
+            common_attn_metadata.lserve_cu_seqlens = cu_seqlens
+            common_attn_metadata.lserve_padding_offsets = padding_offsets
+
         assert slot_mappings is not None
         block_table_gid_0 = _get_block_table(0)
         slot_mapping_gid_0 = slot_mappings[0]
@@ -2307,6 +2545,8 @@ class GPUModelRunner(
             if kv_cache_gid > 0:
                 cm.block_table_tensor = _get_block_table(kv_cache_gid)
                 cm.slot_mapping = slot_mappings[kv_cache_gid]
+
+            _populate_lserve_common_metadata(kv_cache_gid, cm)
 
             if self.speculative_config and spec_decode_common_attn_metadata is None:
                 if isinstance(self.drafter, (EagleProposer, DFlashProposer)):
@@ -6226,6 +6466,10 @@ class GPUModelRunner(
         attention_backend_maps = []
         attention_backend_list = []
         for kv_cache_group_spec in kv_cache_config.kv_cache_groups:
+            if kv_cache_group_spec.allocate_only:
+                attention_backend_maps.append({})
+                attention_backend_list.append(set())
+                continue
             attn_backends = get_attn_backends_for_group(kv_cache_group_spec)
             attention_backend_maps.append(attn_backends[0])
             attention_backend_list.append(attn_backends[1])
@@ -6570,15 +6814,17 @@ class GPUModelRunner(
             tensor = torch.zeros(
                 kv_cache_tensor.size, dtype=torch.int8, device=self.device
             )
-            for layer_name in kv_cache_tensor.shared_by:
-                kv_cache_raw_tensors[layer_name] = tensor
+            for cache_key in kv_cache_tensor.tensor_keys:
+                kv_cache_raw_tensors[cache_key] = tensor
 
         layer_names = set()
         for group in kv_cache_config.kv_cache_groups:
-            for layer_name in group.layer_names:
+            for layer_name, cache_key in zip(
+                group.layer_names, group.cache_keys, strict=True
+            ):
                 if layer_name in self.runner_only_attn_layers:
                     continue
-                layer_names.add(layer_name)
+                layer_names.add(cache_key)
         assert layer_names == set(kv_cache_raw_tensors.keys()), (
             "Some layers are not correctly initialized"
         )
@@ -6626,7 +6872,9 @@ class GPUModelRunner(
                 raw_tensor = kv_cache_raw_tensors[layer_name]
                 assert raw_tensor.numel() % kv_cache_spec.page_size_bytes == 0
                 num_blocks = raw_tensor.numel() // kv_cache_spec.page_size_bytes
-                if isinstance(kv_cache_spec, AttentionSpec):
+                if isinstance(kv_cache_spec, LServeKVCacheSpec):
+                    kv_caches[layer_name] = raw_tensor
+                elif isinstance(kv_cache_spec, AttentionSpec):
                     has_attn = True
                     num_blocks_per_kv_block = (
                         kv_cache_spec.block_size // kernel_block_size
@@ -6748,6 +6996,7 @@ class GPUModelRunner(
 
         # Try creating KV caches optimized for kv-connector transfers
         cache_dtype = self.cache_config.cache_dtype
+        self.kv_cache_raw_tensors = {}
         if self.use_uniform_kv_cache(self.attn_groups, cache_dtype):
             kv_caches, cross_layers_kv_cache, attn_backend = (
                 self.allocate_uniform_kv_caches(
@@ -6764,6 +7013,7 @@ class GPUModelRunner(
             # Fallback to the general case
             # Initialize the memory buffer for KV cache
             kv_cache_raw_tensors = self._allocate_kv_cache_tensors(kv_cache_config)
+            self.kv_cache_raw_tensors = kv_cache_raw_tensors
 
             # Change the memory buffer to the desired shape
             kv_caches = self._reshape_kv_cache_tensors(
@@ -6873,7 +7123,12 @@ class GPUModelRunner(
     def _get_attention_kv_cache_gid(self) -> int:
         """Find the KV cache group index for attention layers."""
         for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
-            if isinstance(group.kv_cache_spec, AttentionSpec):
+            if group.allocate_only:
+                continue
+            group_spec = group.kv_cache_spec
+            if isinstance(group_spec, UniformTypeKVCacheSpecs):
+                group_spec = next(iter(group_spec.kv_cache_specs.values()))
+            if isinstance(group_spec, (AttentionSpec, LServeKVCacheSpec)):
                 return gid
         return 0
 

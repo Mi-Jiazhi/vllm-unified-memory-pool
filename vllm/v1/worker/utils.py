@@ -23,6 +23,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     MultipleOf,
 )
+from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     EncoderOnlyAttentionSpec,
@@ -352,6 +353,15 @@ def prepare_kernel_block_sizes(
             kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
         if isinstance(kv_cache_spec, EncoderOnlyAttentionSpec):
             continue
+        if isinstance(kv_cache_spec, LServeKVCacheSpec):
+            group_backends = [g.backend for g in attn_groups[kv_cache_gid]]
+            if group_backends:
+                kernel_block_sizes.append(
+                    select_common_block_size(kv_cache_spec.block_size, group_backends)
+                )
+            else:
+                kernel_block_sizes.append(kv_cache_spec.block_size)
+            continue
         if isinstance(kv_cache_spec, AttentionSpec):
             # This is an attention backend that supports virtual block splitting.
             kv_manager_block_size = kv_cache_group.kv_cache_spec.block_size
@@ -510,6 +520,8 @@ def bind_kv_cache(
 
     # Bind kv_caches to forward context
     for layer_name, kv_cache in kv_caches.items():
+        if layer_name not in forward_context:
+            continue
         forward_context[layer_name].kv_cache = kv_cache
 
 

@@ -8,7 +8,7 @@
 > - `lserve-kernels` standalone pip package (13 CUDA extension modules)
 > - `vllm/model_executor/layers/quantization/qserve.py` — QServe W4A8 quantization method
 > - `vllm/v1/attention/backends/lserve.py` — LServe sparse attention backend
-> - `vllm/v1/core/lserve_kv_cache.py` — LServe KV cache spec (INT4/INT8 + dual block tables)
+> - `vllm/v1/lserve_kv_cache.py` — LServe KV cache spec (INT4/INT8 + dual block tables)
 > - `vllm/model_executor/models/llama_lserve.py` — LLaMA model variant with QServe + sparse attention
 > - `vllm/model_executor/models/mixtral_lserve.py` — Mixtral model variant with QServe + sparse attention
 > - LServe engine configuration extensions (EngineArgs, SpAttnConfig)
@@ -62,7 +62,7 @@ Port LServe's efficient serving optimizations (QServe quantization, sparse atten
 1. `lserve-kernels/` — Standalone pip package with 13 CUDA extension modules
 2. `vllm/model_executor/layers/quantization/qserve.py` — QServe W4A8 quantization config + linear method
 3. `vllm/v1/attention/backends/lserve.py` — Sparse attention backend (6 decode variants + sparse prefill)
-4. `vllm/v1/core/lserve_kv_cache.py` — INT4/INT8 KV cache spec + dual block table management via multi-group KV cache
+4. `vllm/v1/lserve_kv_cache.py` — INT4/INT8 KV cache spec + dual block table management via multi-group KV cache
 5. `vllm/model_executor/models/llama_lserve.py` — LLaMA-LServe model definition
 6. `vllm/model_executor/models/mixtral_lserve.py` — Mixtral-LServe model definition
 7. LServe engine args and SpAttnConfig integration
@@ -859,7 +859,7 @@ Max Concurrent: 6 (Wave 2)
 - [ ] 9. LServe KVCacheSpec (INT4/INT8 Layout)
 
   **What to do**:
-  - Create `vllm/v1/core/lserve_kv_cache.py` with:
+- Create `vllm/v1/lserve_kv_cache.py` with:
     - `LServeKVCacheSpec(KVCacheSpec)` subclass:
       - Support INT4 and INT8 KV cache dtypes
       - Override `page_size_bytes` calculation:
@@ -937,13 +937,13 @@ Max Concurrent: 6 (Wave 2)
 
   **Commit**: YES
   - Message: `[lserve] phase3: add LServe KVCacheSpec for INT4/INT8`
-  - Files: `vllm/v1/core/lserve_kv_cache.py`
-  - Pre-commit: `pre-commit run --files vllm/v1/core/lserve_kv_cache.py`
+- Files: `vllm/v1/lserve_kv_cache.py`
+- Pre-commit: `pre-commit run --files vllm/v1/lserve_kv_cache.py`
 
 - [ ] 10. LServe Dual Block Table via Multi-Group KV Cache
 
   **What to do**:
-  - Extend `vllm/v1/core/lserve_kv_cache.py` with dual block table management:
+- Extend `vllm/v1/lserve_kv_cache.py` with dual block table management:
     - Leverage vLLM V1's `KVCacheCoordinator` + `KVCacheGroupSpec` to create TWO KV cache groups:
       - Group 0: **Retrieval heads** — standard block allocation, keeps all blocks, stores K-cache statistics for page selection
       - Group 1: **Streaming heads** — cyclic block reuse beyond sink+local window
@@ -1018,8 +1018,8 @@ Max Concurrent: 6 (Wave 2)
 
   **Commit**: YES (groups with Task 9)
   - Message: `[lserve] phase3: add dual block table via multi-group KV cache`
-  - Files: `vllm/v1/core/lserve_kv_cache.py`
-  - Pre-commit: `pre-commit run --files vllm/v1/core/lserve_kv_cache.py`
+- Files: `vllm/v1/lserve_kv_cache.py`
+- Pre-commit: `pre-commit run --files vllm/v1/lserve_kv_cache.py`
 
 - [ ] 11. LServe Attention Metadata Builder
 
@@ -2024,7 +2024,7 @@ Max Concurrent: 6 (Wave 2)
   **References**:
 
   **Pattern References**:
-  - `vllm/v1/core/lserve_kv_cache.py` — Module under test (from Tasks 9, 10)
+- `vllm/v1/lserve_kv_cache.py` — Module under test (from Tasks 9, 10)
   - `Lserve/omniserve/omniserve/worker/cache_engine.py` — Reference implementation for byte calculation verification
 
   **Acceptance Criteria**:
@@ -2207,7 +2207,7 @@ Max Concurrent: 6 (Wave 2)
     Tool: Bash
     Preconditions: All tasks complete
     Steps:
-      1. pre-commit run --files vllm/lserve/*.py vllm/model_executor/layers/quantization/qserve.py vllm/v1/attention/backends/lserve.py vllm/v1/core/lserve_kv_cache.py vllm/model_executor/models/llama_lserve.py vllm/model_executor/models/mixtral_lserve.py
+1. pre-commit run --files vllm/lserve/*.py vllm/model_executor/layers/quantization/qserve.py vllm/v1/attention/backends/lserve.py vllm/v1/lserve_kv_cache.py vllm/model_executor/models/llama_lserve.py vllm/model_executor/models/mixtral_lserve.py
     Expected Result: All hooks pass
     Failure Indicators: Any hook failure
     Evidence: .sisyphus/evidence/task-26-lint.txt
@@ -2249,7 +2249,7 @@ Max Concurrent: 6 (Wave 2)
       1. git diff HEAD -- vllm/v1/core/kv_cache_manager.py vllm/v1/core/block_pool.py | wc -l — expect 0 (no changes to core KV cache files)
       2. git diff HEAD -- vllm/v1/attention/backends/flash_attn.py | wc -l — expect 0 (no changes to existing attention backends)
       3. grep -r "multimodal\|vision\|image" vllm/lserve/ vllm/model_executor/models/llama_lserve.py vllm/model_executor/models/mixtral_lserve.py — expect 0 matches
-      4. grep -r "prefix_cach" vllm/v1/core/lserve_kv_cache.py — expect 0 matches
+4. grep -r "prefix_cach" vllm/v1/lserve_kv_cache.py — expect 0 matches
       5. git diff HEAD -- vllm/v1/core/scheduler.py | wc -l — expect 0 (no changes to scheduler)
     Expected Result: No forbidden modifications, no multimodal code, no prefix caching
     Evidence: .sisyphus/evidence/f1-must-not-have.txt
@@ -2264,7 +2264,7 @@ Max Concurrent: 6 (Wave 2)
   Scenario: Lint and type check pass
     Tool: Bash
     Steps:
-      1. LSERVE_FILES="vllm/lserve/__init__.py vllm/lserve/attn_config.py vllm/lserve/engine_args.py vllm/model_executor/layers/quantization/qserve.py vllm/v1/attention/backends/lserve.py vllm/v1/core/lserve_kv_cache.py vllm/model_executor/models/llama_lserve.py vllm/model_executor/models/mixtral_lserve.py"
+1. LSERVE_FILES="vllm/lserve/__init__.py vllm/lserve/attn_config.py vllm/lserve/engine_args.py vllm/model_executor/layers/quantization/qserve.py vllm/v1/attention/backends/lserve.py vllm/v1/lserve_kv_cache.py vllm/model_executor/models/llama_lserve.py vllm/model_executor/models/mixtral_lserve.py"
       2. pre-commit run ruff-check --files $LSERVE_FILES
       3. pre-commit run ruff-format --files $LSERVE_FILES
       4. grep -rn "# type: ignore$" $LSERVE_FILES — expect 0 (bare type: ignore without reason)
@@ -2344,7 +2344,7 @@ Max Concurrent: 6 (Wave 2)
   Scenario: No unaccounted new files
     Tool: Bash
     Steps:
-      1. EXPECTED_NEW_DIRS="lserve-kernels/ vllm/lserve/ vllm/v1/attention/backends/lserve.py vllm/v1/core/lserve_kv_cache.py vllm/model_executor/layers/quantization/qserve.py vllm/model_executor/models/llama_lserve.py vllm/model_executor/models/mixtral_lserve.py .sisyphus/test/ .sisyphus/test/slurm/"
+1. EXPECTED_NEW_DIRS="lserve-kernels/ vllm/lserve/ vllm/v1/attention/backends/lserve.py vllm/v1/lserve_kv_cache.py vllm/model_executor/layers/quantization/qserve.py vllm/model_executor/models/llama_lserve.py vllm/model_executor/models/mixtral_lserve.py .sisyphus/test/ .sisyphus/test/slurm/"
       2. git diff HEAD --name-only --diff-filter=A — list all new (untracked-now-added) files
       3. For each new file: verify it matches one of the expected new paths/directories
       4. Cross-reference with plan's file lists in commit strategy
@@ -2364,8 +2364,8 @@ Max Concurrent: 6 (Wave 2)
 | 1c | `[lserve] phase1: add Python wrapper modules for kernels` | `lserve-kernels/lserve_kernels/*.py` | `pre-commit run` |
 | 2a | `[lserve] phase2: add SpAttnConfig and head classification` | `vllm/lserve/attn_config.py` | `pre-commit run` |
 | 2b | `[lserve] phase2: add QServe quantization config and registration` | `vllm/model_executor/layers/quantization/qserve.py` | `pre-commit run` |
-| 3a | `[lserve] phase3: add LServe KVCacheSpec for INT4/INT8` | `vllm/v1/core/lserve_kv_cache.py` | `pre-commit run` |
-| 3b | `[lserve] phase3: add dual block table via multi-group KV cache` | `vllm/v1/core/lserve_kv_cache.py` | `pre-commit run` |
+| 3a | `[lserve] phase3: add LServe KVCacheSpec for INT4/INT8` | `vllm/v1/lserve_kv_cache.py` | `pre-commit run` |
+| 3b | `[lserve] phase3: add dual block table via multi-group KV cache` | `vllm/v1/lserve_kv_cache.py` | `pre-commit run` |
 | 4a | `[lserve] phase4: add LServe attention metadata builder` | `vllm/v1/attention/backends/lserve.py` | `pre-commit run` |
 | 4b | `[lserve] phase4: add decode attention dispatch (6 variants)` | `vllm/v1/attention/backends/lserve.py` | `pre-commit run` |
 | 4c | `[lserve] phase4: add prefill attention (dense + sparse)` | `vllm/v1/attention/backends/lserve.py` | `pre-commit run` |

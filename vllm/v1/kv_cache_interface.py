@@ -456,6 +456,11 @@ class KVCacheTensor:
 
     size: int  # size of the KV cache tensor in bytes
     shared_by: list[str]  # layer names that share the same KV cache tensor
+    cache_keys: list[str] | None = None
+
+    @property
+    def tensor_keys(self) -> list[str]:
+        return self.cache_keys or self.shared_by
 
 
 @dataclass
@@ -469,6 +474,14 @@ class KVCacheGroupSpec:
     layer_names: list[str]
     # The KV cache spec of this manager layer
     kv_cache_spec: KVCacheSpec
+    # Optional physical cache identities distinct from model layer names.
+    physical_layer_names: list[str] | None = None
+    # True when this group only allocates runtime storage.
+    allocate_only: bool = False
+
+    @property
+    def cache_keys(self) -> list[str]:
+        return self.physical_layer_names or self.layer_names
 
 
 @dataclass
@@ -489,6 +502,7 @@ class KVCacheConfig:
     For models with multiple types of attention, there will be multiple groups,
     see `_get_kv_cache_config_uniform_page_size` for more details.
     """
+    lserve_group_pairs: dict[int, int] | None = None
 
     @property
     def has_mamba_layers(self) -> bool:

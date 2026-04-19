@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -59,6 +60,10 @@ class AttentionBackend(ABC):
 
     # Does attention's forward() include kv cache update?
     forward_includes_kv_cache_update: bool = True
+
+    # Does attention's forward() include RoPE application?
+    # If True, the model layer should skip applying RoPE.
+    forward_includes_rope: bool = False
 
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
@@ -385,6 +390,19 @@ class CommonAttentionMetadata:
     (num_computed_tokens < num_prompt_tokens). Used by some backends to
     distinguish actual decodes from short extends."""
 
+    lserve_retrieval_block_tables: (
+        Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None
+    ) = None
+    lserve_streaming_block_tables: (
+        Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None
+    ) = None
+    lserve_retrieval_context_lens: torch.Tensor | None = None
+    lserve_streaming_context_lens: torch.Tensor | None = None
+    lserve_head_mask_type: torch.Tensor | None = None
+    lserve_kv_page_indices: torch.Tensor | None = None
+    lserve_cu_seqlens: torch.Tensor | None = None
+    lserve_padding_offsets: torch.Tensor | None = None
+
     # WARNING: Deprecated fields. Will be removed in a future release (v0.15.0)
     _seq_lens_cpu: torch.Tensor | None = None
     _num_computed_tokens_cpu: torch.Tensor | None = None
@@ -443,6 +461,38 @@ class CommonAttentionMetadata:
         self, num_actual_tokens: int, num_actual_reqs: int
     ) -> "CommonAttentionMetadata":
         maybe_slice_reqs = lambda x: x[:num_actual_reqs] if x is not None else None
+
+        def maybe_slice_lserve_tensor(x: torch.Tensor | None) -> torch.Tensor | None:
+            if x is None or x.ndim == 0:
+                return x
+            if x.shape[0] == self.num_reqs + 1:
+                return x[: num_actual_reqs + 1]
+            if x.shape[0] == self.num_reqs:
+                return x[:num_actual_reqs]
+            if x.shape[0] == self.num_actual_tokens:
+                return x[:num_actual_tokens]
+            return x
+
+        def maybe_slice_lserve_block_tables(
+            x: Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None,
+        ) -> Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None:
+            if x is None:
+                return None
+            if isinstance(x, torch.Tensor):
+                if x.ndim == 3:
+                    return x[:, :num_actual_reqs]
+                if x.ndim == 2:
+                    return x[:num_actual_reqs]
+                return x
+
+            sliced_layers: list[torch.Tensor | Sequence[Sequence[int]]] = []
+            for layer_tables in x:
+                if isinstance(layer_tables, torch.Tensor):
+                    sliced_layers.append(layer_tables[:num_actual_reqs])
+                else:
+                    sliced_layers.append(layer_tables[:num_actual_reqs])
+            return tuple(sliced_layers)
+
         return CommonAttentionMetadata(
             query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
@@ -467,6 +517,26 @@ class CommonAttentionMetadata:
             dcp_local_seq_lens=maybe_slice_reqs(self.dcp_local_seq_lens),
             dcp_local_seq_lens_cpu=maybe_slice_reqs(self.dcp_local_seq_lens_cpu),
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
+            lserve_retrieval_block_tables=maybe_slice_lserve_block_tables(
+                self.lserve_retrieval_block_tables
+            ),
+            lserve_streaming_block_tables=maybe_slice_lserve_block_tables(
+                self.lserve_streaming_block_tables
+            ),
+            lserve_retrieval_context_lens=maybe_slice_lserve_tensor(
+                self.lserve_retrieval_context_lens
+            ),
+            lserve_streaming_context_lens=maybe_slice_lserve_tensor(
+                self.lserve_streaming_context_lens
+            ),
+            lserve_head_mask_type=self.lserve_head_mask_type,
+            lserve_kv_page_indices=maybe_slice_lserve_tensor(
+                self.lserve_kv_page_indices
+            ),
+            lserve_cu_seqlens=maybe_slice_lserve_tensor(self.lserve_cu_seqlens),
+            lserve_padding_offsets=maybe_slice_lserve_tensor(
+                self.lserve_padding_offsets
+            ),
         )
 
 

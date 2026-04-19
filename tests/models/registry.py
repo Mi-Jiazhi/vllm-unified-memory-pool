@@ -372,6 +372,11 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "tiny": "hmellor/tiny-random-LlamaForCausalLM",
         },
     ),
+    "LlamaLServeForCausalLM": _HfExamplesInfo(
+        "llama_lserve",
+        is_available_online=False,
+        hf_overrides={"architectures": ["LlamaLServeForCausalLM"]},
+    ),
     "LLaMAForCausalLM": _HfExamplesInfo(
         "decapoda-research/llama-7b-hf", is_available_online=False
     ),

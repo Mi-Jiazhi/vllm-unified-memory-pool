@@ -125,6 +125,11 @@ else:
 
 logger = init_logger(__name__)
 
+_LSERVE_ARCHITECTURE_OVERRIDES = {
+    "LlamaForCausalLM": "LlamaLServeForCausalLM",
+    "MixtralForCausalLM": "MixtralLServeForCausalLM",
+}
+
 # object is used to allow for special typing forms
 T = TypeVar("T")
 TypeHint: TypeAlias = type[Any] | object
@@ -641,6 +646,18 @@ class EngineArgs:
 
     fail_on_environ_validation: bool = False
     gdn_prefill_backend: Literal["flashinfer", "triton"] | None = None
+
+    # LServe sparse-attention configuration fields.
+    # Set full_attention_heads_file to a TSV produced by DuoAttention to enable
+    # streaming/retrieval head classification and dynamic KV page selection.
+    full_attention_heads_file: str | None = None
+    sparse_context_mode: str = "dense"
+    sparse_decode_mode: str = "sparse"
+    kv_quant_granularity: str = "fine_grained"
+    lserve_kv_cache_dtype: str = "int4"
+    static_sparsity: float = 0.0
+    dynamic_sparse_token_budget: int = 4096
+    lserve_block_size: int = 64
 
     def __post_init__(self):
         # support `EngineArgs(compilation_config={...})`
@@ -1385,6 +1402,58 @@ class EngineArgs:
             default=None,
             help="Select GDN prefill backend.",
         )
+        parser.add_argument(
+            "--full-attention-heads-file",
+            type=str,
+            default=None,
+            help="Path to the TSV file containing LServe retrieval-head labels.",
+        )
+        parser.add_argument(
+            "--sparse-context-mode",
+            type=str,
+            choices=["dense", "token_sparse", "block_sparse"],
+            default="dense",
+            help="Select the LServe sparse prefill mode.",
+        )
+        parser.add_argument(
+            "--sparse-decode-mode",
+            type=str,
+            choices=["dense", "sparse", "pure_dense"],
+            default="sparse",
+            help="Select the LServe sparse decode mode.",
+        )
+        parser.add_argument(
+            "--kv-quant-granularity",
+            type=str,
+            choices=["fine_grained", "per_tensor"],
+            default="fine_grained",
+            help="Select the LServe KV quantization granularity.",
+        )
+        parser.add_argument(
+            "--lserve-kv-cache-dtype",
+            type=str,
+            choices=["int4", "int8"],
+            default="int4",
+            help="Select the LServe KV cache data type.",
+        )
+        parser.add_argument(
+            "--static-sparsity",
+            type=float,
+            default=0.0,
+            help="Set the LServe static sparsity ratio.",
+        )
+        parser.add_argument(
+            "--dynamic-sparse-token-budget",
+            type=int,
+            default=0,
+            help="Set the LServe dynamic sparse token budget.",
+        )
+        parser.add_argument(
+            "--lserve-block-size",
+            type=int,
+            default=64,
+            help="Set the LServe sparse-attention block size.",
+        )
         return parser
 
     @classmethod
@@ -1396,6 +1465,42 @@ class EngineArgs:
             **{attr: getattr(args, attr) for attr in attrs if hasattr(args, attr)}
         )
         return engine_args
+
+    def _get_model_config_hf_overrides(self) -> HfOverrides:
+        if self.attention_backend != AttentionBackendEnum.LSERVE:
+            return self.hf_overrides
+
+        user_hf_overrides = self.hf_overrides
+
+        def apply_lserve_hf_overrides(hf_config: Any) -> Any:
+            original_architectures = list(getattr(hf_config, "architectures", None) or [])
+
+            if callable(user_hf_overrides):
+                hf_config = user_hf_overrides(hf_config)
+            elif isinstance(user_hf_overrides, dict) and user_hf_overrides:
+                hf_config.update(user_hf_overrides)
+
+            overridden_architectures = list(
+                getattr(hf_config, "architectures", None) or []
+            )
+            if isinstance(user_hf_overrides, dict) and "architectures" in user_hf_overrides:
+                return hf_config
+            if (
+                callable(user_hf_overrides)
+                and overridden_architectures != original_architectures
+            ):
+                return hf_config
+
+            if overridden_architectures:
+                mapped_architecture = _LSERVE_ARCHITECTURE_OVERRIDES.get(
+                    overridden_architectures[0]
+                )
+                if mapped_architecture is not None:
+                    hf_config.update({"architectures": [mapped_architecture]})
+
+            return hf_config
+
+        return apply_lserve_hf_overrides
 
     def create_model_config(self) -> ModelConfig:
         # gguf file needs a specific model loader
@@ -1427,7 +1532,7 @@ class EngineArgs:
             revision=self.revision,
             code_revision=self.code_revision,
             hf_token=self.hf_token,
-            hf_overrides=self.hf_overrides,
+            hf_overrides=self._get_model_config_hf_overrides(),
             tokenizer_revision=self.tokenizer_revision,
             max_model_len=self.max_model_len,
             quantization=self.quantization,
@@ -1467,6 +1572,11 @@ class EngineArgs:
             io_processor_plugin=self.io_processor_plugin,
             renderer_num_workers=self.renderer_num_workers,
         )
+
+    def _validate_lserve_args(self, model_config: ModelConfig) -> Any | None:
+        from vllm.lserve.engine_args import create_spattn_config_from_engine_args
+
+        return create_spattn_config_from_engine_args(self, model_config)
 
     def validate_tensorizer_args(self):
         from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
@@ -1563,6 +1673,7 @@ class EngineArgs:
             )
 
         model_config = self.create_model_config()
+        lserve_sp_attn_config = self._validate_lserve_args(model_config)
         self.model = model_config.model
         self.model_weights = model_config.model_weights
         self.tokenizer = model_config.tokenizer
@@ -2024,6 +2135,9 @@ class EngineArgs:
             weight_transfer_config=self.weight_transfer_config,
             shutdown_timeout=self.shutdown_timeout,
         )
+
+        if lserve_sp_attn_config is not None:
+            setattr(config, "lserve_sp_attn_config", lserve_sp_attn_config)
 
         return config
 

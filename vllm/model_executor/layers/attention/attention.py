@@ -39,6 +39,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     SlidingWindowSpec,
 )
+from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention import MLAAttention
@@ -539,6 +540,18 @@ class Attention(nn.Module, AttentionLayerBase):
         block_size = vllm_config.cache_config.block_size
         # Should not be called for enc-dec or encoder-only attention.
         assert self.attn_type == AttentionType.DECODER
+        sp_attn_config = getattr(vllm_config, "lserve_sp_attn_config", None)
+        if self.backend == AttentionBackendEnum.LSERVE and sp_attn_config is not None:
+            dec_attn_config = sp_attn_config.dec_attn_config
+            return LServeKVCacheSpec(
+                block_size=block_size,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_size,
+                kv_dtype=dec_attn_config.kv_dtype,
+                kv_quant_granularity=dec_attn_config.kv_quant_granularity,
+                sparse_decode_mode=dec_attn_config.sparse_decode_mode,
+                sub_chunk_per_block=dec_attn_config.sub_chunk_size,
+            )
         if self.sliding_window is not None:
             assert not vllm_config.model_config.use_mla, (
                 "MLA is not supported for slidingwindow"

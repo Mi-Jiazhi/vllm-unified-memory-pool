@@ -14,9 +14,14 @@ from typing import Any, NewType, TypeAlias, overload
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.hashing import sha256_cbor, xxhash_cbor
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import format_gib
+from vllm.v1.lserve_kv_cache import (
+    LServeKVCacheSpec,
+    build_lserve_kv_cache_group_spec,
+)
 from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
     FullAttentionSpec,
@@ -897,6 +902,38 @@ def _get_kv_cache_groups_uniform_type(
     return [KVCacheGroupSpec(list(spec.kv_cache_specs.keys()), spec)]
 
 
+def _is_lserve_kv_cache_spec(kv_cache_spec: dict[str, KVCacheSpec]) -> bool:
+    return bool(kv_cache_spec) and all(
+        isinstance(spec, LServeKVCacheSpec) for spec in kv_cache_spec.values()
+    )
+
+
+def _get_lserve_kv_cache_groups(
+    vllm_config: VllmConfig,
+    kv_cache_spec: dict[str, KVCacheSpec],
+) -> list[KVCacheGroupSpec]:
+    """Expand logical LServe layers into paired retrieval/streaming groups."""
+    sp_attn_config = getattr(vllm_config, "lserve_sp_attn_config", None)
+    if sp_attn_config is None:
+        raise ValueError("LServe KV cache specs require lserve_sp_attn_config.")
+
+    layer_names = sorted(kv_cache_spec, key=extract_layer_index)
+    sample_spec = kv_cache_spec[layer_names[0]]
+    assert isinstance(sample_spec, LServeKVCacheSpec)
+    dual_group_spec = build_lserve_kv_cache_group_spec(
+        layer_names=layer_names,
+        sp_attn_config=sp_attn_config,
+        block_size=sample_spec.block_size,
+        head_dim=sample_spec.head_dim,
+        kv_dtype=sample_spec.kv_dtype,
+        kv_quant_granularity=sample_spec.kv_quant_granularity,
+        sparse_decode_mode=sample_spec.sparse_decode_mode,
+        sub_chunk_per_block=sample_spec.sub_chunk_per_block,
+        page_size_padded=sample_spec.page_size_padded,
+    )
+    return [dual_group_spec.retrieval_group, dual_group_spec.streaming_group]
+
+
 def is_kv_cache_page_size_uniform(kv_cache_spec: dict[str, KVCacheSpec]) -> bool:
     """
     Whether all layers in the given KVCacheSpec have the same page size.
@@ -1103,6 +1140,51 @@ def get_kv_cache_config_from_groups(
             kv_cache_groups=kv_cache_groups,
         )
 
+    if any(
+        group.allocate_only or group.physical_layer_names is not None
+        for group in kv_cache_groups
+    ):
+        physical_regions: list[tuple[str, str, KVCacheSpec]] = []
+        total_page_size = 0
+        for group in kv_cache_groups:
+            group_spec = group.kv_cache_spec
+            if isinstance(group_spec, UniformTypeKVCacheSpecs):
+                for layer_name, cache_key in zip(
+                    group.layer_names, group.cache_keys, strict=True
+                ):
+                    layer_spec = group_spec.kv_cache_specs[layer_name]
+                    physical_regions.append((cache_key, layer_name, layer_spec))
+                    total_page_size += layer_spec.page_size_bytes
+            else:
+                for layer_name, cache_key in zip(
+                    group.layer_names, group.cache_keys, strict=True
+                ):
+                    physical_regions.append((cache_key, layer_name, group_spec))
+                    total_page_size += group_spec.page_size_bytes
+
+        assert total_page_size > 0, "LServe KV cache regions must allocate memory"
+        num_blocks = available_memory // total_page_size
+        num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+        kv_cache_tensors = [
+            KVCacheTensor(
+                size=layer_spec.page_size_bytes * num_blocks,
+                shared_by=[logical_layer_name],
+                cache_keys=[cache_key],
+            )
+            for cache_key, logical_layer_name, layer_spec in physical_regions
+        ]
+        lserve_group_pairs = {
+            gid: gid + 1
+            for gid, group in enumerate(kv_cache_groups[:-1])
+            if not group.allocate_only and kv_cache_groups[gid + 1].allocate_only
+        }
+        return KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=kv_cache_tensors,
+            kv_cache_groups=kv_cache_groups,
+            lserve_group_pairs=lserve_group_pairs or None,
+        )
+
     # Determine how model runners should initialize the KV cache tensors.
     if len(kv_cache_groups) == 1 and isinstance(
         kv_cache_groups[0].kv_cache_spec, UniformTypeKVCacheSpecs
@@ -1154,6 +1236,7 @@ def get_kv_cache_config_from_groups(
         num_blocks=num_blocks,
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=kv_cache_groups,
+        lserve_group_pairs=None,
     )
 
 
@@ -1239,6 +1322,9 @@ def get_kv_cache_groups(
         # This returns an empty list to allow for the KVCacheManager to handle
         # attention free models.
         return []
+
+    if _is_lserve_kv_cache_spec(kv_cache_spec):
+        return _get_lserve_kv_cache_groups(vllm_config, kv_cache_spec)
 
     if is_kv_cache_spec_uniform(kv_cache_spec):
         # KV cache of all layers are the same, which is true for
@@ -1342,6 +1428,25 @@ def _max_memory_usage_bytes_from_groups(
     """
     if not kv_cache_groups:
         return 0
+
+    # LServe dual-group case: groups use allocate_only / physical_layer_names
+    # to indicate per-layer physical allocation (retrieval + streaming groups
+    # with different page sizes). Sum per-layer memory across all groups.
+    if any(
+        group.allocate_only or group.physical_layer_names is not None
+        for group in kv_cache_groups
+    ):
+        total = 0
+        for group in kv_cache_groups:
+            group_spec = group.kv_cache_spec
+            if isinstance(group_spec, UniformTypeKVCacheSpecs):
+                total += sum(
+                    spec.max_memory_usage_bytes(vllm_config)
+                    for spec in group_spec.kv_cache_specs.values()
+                )
+            else:
+                total += group_spec.max_memory_usage_bytes(vllm_config)
+        return total
 
     # UniformTypeKVCacheSpecs special case (single group, per-layer specs)
     if len(kv_cache_groups) == 1 and isinstance(
@@ -1492,6 +1597,13 @@ def _project_kv_cache_groups_to_worker(
         worker_layer_names = [
             layer_name for layer_name in group.layer_names if layer_name in worker_spec
         ]
+        worker_cache_keys = [
+            cache_key
+            for layer_name, cache_key in zip(
+                group.layer_names, group.cache_keys, strict=True
+            )
+            if layer_name in worker_spec
+        ]
         group_spec = group.kv_cache_spec
         if worker_layer_names and isinstance(group_spec, UniformTypeKVCacheSpecs):
             group_spec = UniformTypeKVCacheSpecs(
@@ -1501,7 +1613,14 @@ def _project_kv_cache_groups_to_worker(
                     for layer_name in worker_layer_names
                 },
             )
-        projected_groups.append(KVCacheGroupSpec(worker_layer_names, group_spec))
+        projected_groups.append(
+            KVCacheGroupSpec(
+                worker_layer_names,
+                group_spec,
+                physical_layer_names=worker_cache_keys,
+                allocate_only=group.allocate_only,
+            )
+        )
     return projected_groups
 
 
@@ -1587,9 +1706,25 @@ def get_kv_cache_configs(
     for projected_groups, kv_cache_spec_one_worker, available_memory_one_worker in zip(
         projected_groups_per_worker, kv_cache_specs, available_memory
     ):
-        assert sum(len(group.layer_names) for group in projected_groups) == len(
-            kv_cache_spec_one_worker
-        ), "Some layers are not assigned to any group."
+        is_lserve = any(
+            group.allocate_only or group.physical_layer_names is not None
+            for group in projected_groups
+        )
+        if is_lserve:
+            covered = {
+                name
+                for group in projected_groups
+                for name in group.layer_names
+            }
+            assert covered == set(kv_cache_spec_one_worker), (
+                "Some layers are not assigned to any LServe group."
+            )
+        else:
+            assert sum(
+                len(group.layer_names) for group in projected_groups
+            ) == len(kv_cache_spec_one_worker), (
+                "Some layers are not assigned to any group."
+            )
         kv_cache_configs.append(
             get_kv_cache_config_from_groups(
                 vllm_config, projected_groups, available_memory_one_worker
@@ -1611,7 +1746,10 @@ def get_kv_cache_configs(
             assert tensor.size % num_blocks_old == 0
             tensor.size = tensor.size // num_blocks_old * min_num_blocks
 
-        if len(kv_cache_config.kv_cache_groups) > 0:
+        if (
+            len(kv_cache_config.kv_cache_groups) > 0
+            and kv_cache_config.lserve_group_pairs is None
+        ):
             _report_kv_cache_config(vllm_config, kv_cache_config)
 
     return kv_cache_configs
