@@ -312,6 +312,12 @@ class P2pNcclEngine:
     ) -> torch.Tensor:
         if self.send_type == "PUT" or self.send_type == "PUT_ASYNC":
             start_time = time.time()
+            logger.debug(
+                "P2P recv wait start tensor_id=%s remote_address=%s rank=%d",
+                tensor_id,
+                remote_address,
+                self.rank,
+            )
             with self.recv_store_cv:
                 while tensor_id not in self.recv_store:
                     self.recv_store_cv.wait()
@@ -323,6 +329,15 @@ class P2pNcclEngine:
                     tensor = self.pool.load_tensor(addr, dtype, shape, self.device)
                 else:
                     self.buffer_size -= tensor.element_size() * tensor.numel()
+                logger.debug(
+                    "P2P recv wait done tensor_id=%s remote_address=%s rank=%d "
+                    "elapsed=%.3fs shape=%s",
+                    tensor_id,
+                    remote_address,
+                    self.rank,
+                    time.time() - start_time,
+                    tuple(tensor.shape),
+                )
             else:
                 duration = time.time() - start_time
                 logger.warning(
@@ -513,6 +528,13 @@ class P2pNcclEngine:
             "shape": tensor.shape,
             "dtype": str(tensor.dtype).replace("torch.", ""),
         }
+        logger.debug(
+            "P2P send start tensor_id=%s remote_address=%s rank=%d shape=%s",
+            item.tensor_id,
+            item.remote_address,
+            rank,
+            tuple(tensor.shape),
+        )
         sock.send(msgpack.dumps(data))
 
         response = sock.recv()
@@ -531,6 +553,13 @@ class P2pNcclEngine:
             return False
 
         self.send(comm, tensor.to(self.device), rank ^ 1, self.send_stream)
+        logger.debug(
+            "P2P send done tensor_id=%s remote_address=%s rank=%d shape=%s",
+            item.tensor_id,
+            item.remote_address,
+            rank,
+            tuple(tensor.shape),
+        )
 
         if self.send_type == "PUT_ASYNC":
             self.have_sent_tensor_id(item.tensor_id)

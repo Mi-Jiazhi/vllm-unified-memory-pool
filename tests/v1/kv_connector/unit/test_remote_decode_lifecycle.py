@@ -55,12 +55,15 @@ def test_basic_lifecycle():
         scheduler_output, model_runner_output
     )
 
-    # Ensure the request is finished after 1 token.
+    # Ensure the producer-side request finishes after prompt KV materialization
+    # without keeping a local decode token.
     assert request.is_finished()
     assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
     output = engine_core_outputs[0].outputs[0]
     assert output.finish_reason == FinishReason.LENGTH
+    assert output.new_token_ids == []
     assert output.kv_transfer_params is not None
+    assert request.num_output_tokens == 0
 
     # Request freed in Scheduler and in Persistent Batch ...
     assert request_id in scheduler.finished_req_ids
@@ -147,8 +150,11 @@ def test_short_prompt_lifecycle():
     # (1c): update_from_output()
     # Even though tokens < block_size, there will be kv xfer for partial block.
     eco = scheduler.update_from_output(scheduler_output, model_runner_output)
-    kv_transfer_params = eco[0].outputs[0].kv_transfer_params
+    output = eco[0].outputs[0]
+    kv_transfer_params = output.kv_transfer_params
 
+    assert output.new_token_ids == []
+    assert request.num_output_tokens == 0
     assert len(kv_transfer_params["remote_block_ids"]) == 1
 
     # Confirm we do not have any memory leaks after req lifecycle.
@@ -204,11 +210,14 @@ def test_prefix_cache_lifecycle():
     scheduler_output = scheduler.schedule()
     model_runner_output = create_model_runner_output(reqs=[request_remote])
     eco = scheduler.update_from_output(scheduler_output, model_runner_output)
-    kv_transfer_params = eco[0].outputs[0].kv_transfer_params
+    output = eco[0].outputs[0]
+    kv_transfer_params = output.kv_transfer_params
 
     # Ensure we send all block ids, including the partial blocks,
     # even if there is a cache hit.
     # remote_block_ids is BlockIds (tuple of lists); sum block counts across groups.
+    assert output.new_token_ids == []
+    assert request_remote.num_output_tokens == 0
     num_remote_blocks = sum(len(g) for g in kv_transfer_params["remote_block_ids"])
     assert num_remote_blocks == (NUM_EXTERNAL_FULL_BLOCKS + 1)
 

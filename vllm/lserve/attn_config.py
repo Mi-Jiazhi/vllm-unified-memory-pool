@@ -73,22 +73,34 @@ def _sparsify_attention_heads(
     scores: torch.Tensor,
     static_sparsity: float,
 ) -> torch.Tensor:
-    """Binarize continuous [0,1] importance scores via quantile thresholding.
+    """Binarize continuous [0,1] importance scores with deterministic tie-breaks.
 
-    Mirrors the original OmniServe sparsification: adds tiny noise to break
-    ties, then marks heads below the ``static_sparsity`` quantile as
-    streaming (0) and the rest as retrieval (1).
+    We prune the globally lowest-scoring heads according to
+    ``static_sparsity``. When multiple heads have identical scores, we break
+    ties by their flattened index so prefill/decode produce identical splits.
     """
-    noisy_scores = scores.float() + torch.rand_like(scores.float()) * 1e-6
+    scores = scores.float().contiguous()
+    flat_scores = scores.flatten()
+    total_heads = flat_scores.numel()
 
     if static_sparsity >= 1.0:
-        threshold = 2.0  # all heads pruned (streaming)
+        prune_count = total_heads
     elif static_sparsity <= 0.0:
-        threshold = -1.0  # no heads pruned (all retrieval)
+        prune_count = 0
     else:
-        threshold = float(noisy_scores.quantile(static_sparsity).item())
+        prune_count = int(static_sparsity * total_heads)
 
-    binary = (noisy_scores >= threshold).to(torch.int32)
+    binary = torch.ones_like(flat_scores, dtype=torch.int32)
+    if prune_count > 0:
+        # Sort by (score, flattened_index) so equal-score heads are split in a
+        # deterministic order across different processes.
+        sorted_pairs = sorted(
+            enumerate(flat_scores.tolist()),
+            key=lambda item: (item[1], item[0]),
+        )
+        prune_indices = [flat_index for flat_index, _ in sorted_pairs[:prune_count]]
+        binary[prune_indices] = 0
+    binary = binary.view_as(scores)
     actual_sparsity = 1.0 - binary.float().mean().item()
     logger.info("LServe head sparsification: requested=%.4f, actual=%.4f",
                 static_sparsity, actual_sparsity)

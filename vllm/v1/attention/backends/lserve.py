@@ -1190,7 +1190,7 @@ class LServeDecodeAttention:
         # kernel launches with an invalid budget and triggers an illegal
         # memory access.
         if self.dynamic_sparse_token_budget <= 0:
-            last_page = timestep // self.tokens_per_block
+            last_page = max(timestep - 1, 0) // self.tokens_per_block
             idx = torch.full(
                 (q.shape[0], q.shape[1], 1),
                 last_page,
@@ -1202,7 +1202,7 @@ class LServeDecodeAttention:
         if timestep <= self.dynamic_sparse_token_budget:
             all_pages = torch.arange(
                 0,
-                timestep // self.tokens_per_block + 1,
+                max(timestep - 1, 0) // self.tokens_per_block + 1,
                 device=q.device,
                 dtype=torch.int32,
             )
@@ -1213,6 +1213,50 @@ class LServeDecodeAttention:
                 .unsqueeze(0)
                 .expand(q.shape[0], q.shape[1], -1)
                 .contiguous()
+            )
+
+        expected_batch_size = q.shape[0]
+        shape_issues: list[str] = []
+        if lengths_per_sample.ndim != 1:
+            shape_issues.append(
+                "lengths_per_sample must be 1D, "
+                f"got ndim={lengths_per_sample.ndim}"
+            )
+        if lengths_per_sample.shape[0] != expected_batch_size:
+            shape_issues.append(
+                "lengths_per_sample batch dimension mismatch: "
+                f"expected {expected_batch_size}, got {lengths_per_sample.shape[0]}"
+            )
+        if retrieval_block_tables.shape[0] != expected_batch_size:
+            shape_issues.append(
+                "retrieval_block_tables batch dimension mismatch: "
+                f"expected {expected_batch_size}, got "
+                f"{retrieval_block_tables.shape[0]}"
+            )
+        if streaming_block_tables.shape[0] != expected_batch_size:
+            shape_issues.append(
+                "streaming_block_tables batch dimension mismatch: "
+                f"expected {expected_batch_size}, got "
+                f"{streaming_block_tables.shape[0]}"
+            )
+
+        if shape_issues:
+            logger.error(
+                (
+                    "[LSERVE_PAGE_SELECTOR_INPUT_ERROR] layer=%s timestep=%d "
+                    "issues=%s q=%s retrieval_bt=%s streaming_bt=%s "
+                    "lengths_per_sample=%s"
+                ),
+                self.layer_idx,
+                timestep,
+                " | ".join(shape_issues),
+                _summarize_tensor(q),
+                _summarize_tensor(retrieval_block_tables),
+                _summarize_tensor(streaming_block_tables),
+                _summarize_tensor(lengths_per_sample),
+            )
+            raise RuntimeError(
+                "Invalid page_selector inputs: " + " | ".join(shape_issues)
             )
 
         hidden_dim_per_retrieval_token = num_retrieval_kv_heads * self.head_dim
@@ -1248,8 +1292,6 @@ class LServeDecodeAttention:
             hidden_dim_per_retrieval_token,
             1_000_000,
         )
-        # DEBUG: sync after page_selector to localize CUDA errors
-        torch.cuda.synchronize()
         sub_chunks_per_block = self.tokens_per_block // self.sub_chunk_size
         if sub_chunks_per_block <= 0:
             raise ValueError(
@@ -1851,6 +1893,17 @@ class LServeRoPEKVUpdate(torch.nn.Module):
             attn_metadata.num_streaming_kv_heads[layer_position],
         )
 
+    def _get_query_lens(
+        self,
+        attn_metadata: LServeAttentionMetadata,
+    ) -> torch.Tensor:
+        """Build packed prefill query lengths from cumulative query offsets."""
+        query_start_loc = attn_metadata.query_start_loc
+        return (
+            query_start_loc[1: attn_metadata.num_reqs + 1]
+            - query_start_loc[: attn_metadata.num_reqs]
+        ).to(dtype=torch.int32, device=query_start_loc.device).contiguous()
+
     def forward_per_tensor(
         self,
         qkv_proj_act_buffer: torch.Tensor,
@@ -1871,11 +1924,12 @@ class LServeRoPEKVUpdate(torch.nn.Module):
             num_retrieval_kv_heads,
             num_streaming_kv_heads,
         ) = self._get_layer_inputs(attn_metadata)
+        query_lens = self._get_query_lens(attn_metadata)
         self._get_kernels().apply_bias_rope_update_kv_cache_per_tensor(
             qkv_proj_act_buffer,
             kv_scale_orig_quant,
+            query_lens,
             attn_metadata.retrieval_context_lens,
-            attn_metadata.streaming_context_lens,
             padding_offsets,
             retrieval_block_tables,
             streaming_block_tables,
@@ -1928,16 +1982,13 @@ class LServeRoPEKVUpdate(torch.nn.Module):
             num_retrieval_kv_heads,
             num_streaming_kv_heads,
         ) = self._get_layer_inputs(attn_metadata)
+        query_lens = self._get_query_lens(attn_metadata)
 
-        streaming_context_lens = attn_metadata.streaming_context_lens
         if num_streaming_kv_heads == 0:
             # The fine-grained prefill kernel receives a dual-path parameter set,
             # but the all-retrieval edge case has no valid streaming KV path.
-            # Collapse the streaming-side metadata here so the fused RoPE + KV
-            # update only sees retrieval semantics for this layer.
-            streaming_context_lens = torch.zeros_like(
-                attn_metadata.streaming_context_lens
-            )
+            # Collapse the streaming-side block table here so the fused RoPE +
+            # KV update only sees retrieval semantics for this layer.
             streaming_block_tables = streaming_block_tables[..., :0].contiguous()
 
         retrieval_token_bytes = _kv_token_bytes(
@@ -1953,8 +2004,8 @@ class LServeRoPEKVUpdate(torch.nn.Module):
 
         self._get_kernels().apply_bias_rope_update_kv_cache_fine_grained(
             qkv_proj_act_buffer,
+            query_lens,
             attn_metadata.retrieval_context_lens,
-            streaming_context_lens,
             padding_offsets,
             retrieval_block_tables,
             streaming_block_tables,
@@ -2951,6 +3002,41 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
             )
         return self._paged_min_max_pool
 
+    def _slice_decode_tensors_to_actual_tokens(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: LServeAttentionMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Drop CUDAGraph padding rows before dispatching decode kernels."""
+        num_actual = int(attn_metadata.num_actual_tokens)
+        if num_actual <= 0 or num_actual > query.shape[0]:
+            raise RuntimeError(
+                "Invalid LServe decode num_actual_tokens: "
+                f"num_actual={num_actual}, query_rows={query.shape[0]}"
+            )
+        return (
+            query[:num_actual].contiguous(),
+            key[:num_actual].contiguous(),
+            value[:num_actual].contiguous(),
+            num_actual,
+        )
+
+    def _restore_decode_output_shape(
+        self,
+        result: torch.Tensor,
+        *,
+        original_num_rows: int,
+        num_actual: int,
+    ) -> torch.Tensor:
+        """Pad decode output back to the graph-captured row count if required."""
+        if num_actual == original_num_rows:
+            return result
+        padded_result = result.new_zeros((original_num_rows, *result.shape[1:]))
+        padded_result[:num_actual].copy_(result)
+        return padded_result
+
     @override
     def forward(
         self,
@@ -3066,8 +3152,6 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                         attn_metadata,
                         pooling_heads_idx,
                     )
-                    # DEBUG: sync after paged_min_max_pool to localize CUDA errors
-                    torch.cuda.synchronize()
 
             # Restore the original dtype after all LServe FP16-only kernels
             # (RoPE/KV-update and paged min-max pooling) have finished.
@@ -3104,12 +3188,24 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                 attn_metadata=attn_metadata,
             )
 
+            original_num_rows = query.shape[0]
+            query, key, value, num_actual = self._slice_decode_tensors_to_actual_tokens(
+                query,
+                key,
+                value,
+                attn_metadata,
+            )
             result, extra = self._get_decode_attn(layer_idx).forward(
                 query,
                 key,
                 value,
                 attn_metadata=attn_metadata,
                 kv_scale_quant_orig=kv_scale_quant_orig,
+            )
+            result = self._restore_decode_output_shape(
+                result,
+                original_num_rows=original_num_rows,
+                num_actual=num_actual,
             )
 
             if orig_dtype != torch.float16:

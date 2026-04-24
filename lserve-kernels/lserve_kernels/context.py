@@ -39,8 +39,8 @@ except ImportError as exc:
 def apply_bias_rope_update_kv_cache_per_tensor(
     qkv_proj_act_buffer: torch.Tensor,
     kv_scale_orig_quant: Optional[torch.Tensor],
-    retrieval_context_lens: torch.Tensor,
-    streaming_context_lens: torch.Tensor,
+    query_lens: torch.Tensor,
+    kv_seq_lens: torch.Tensor,
     padding_offsets: torch.Tensor,
     retrieval_block_tables: torch.Tensor,
     streaming_block_tables: torch.Tensor,
@@ -76,8 +76,8 @@ def apply_bias_rope_update_kv_cache_per_tensor(
         qkv_proj_act_buffer: Fused QKV projection activations.
         kv_scale_orig_quant: Per-tensor scale for KV quantization (float),
             or ``None`` when quantisation is disabled.
-        retrieval_context_lens: Per-sequence retrieval context lengths ``[batch]``.
-        streaming_context_lens: Per-sequence streaming context lengths ``[batch]``.
+        query_lens: Per-sequence query lengths for the packed prefill batch.
+        kv_seq_lens: Final per-sequence KV lengths after this prefill step.
         padding_offsets: Padding offsets ``[batch, max_seq_len]``.
         retrieval_block_tables: Retrieval block table for this layer.
         streaming_block_tables: Streaming block table for this layer.
@@ -110,8 +110,8 @@ def apply_bias_rope_update_kv_cache_per_tensor(
     _pt_dense.apply_bias_rope_update_kv_cache(
         qkv_proj_act_buffer,
         kv_scale_orig_quant,
-        retrieval_context_lens,
-        streaming_context_lens,
+        query_lens,
+        kv_seq_lens,
         padding_offsets,
         retrieval_block_tables,
         streaming_block_tables,
@@ -139,8 +139,8 @@ def apply_bias_rope_update_kv_cache_per_tensor(
 
 def apply_bias_rope_update_kv_cache_fine_grained(
     qkv_proj_act_buffer: torch.Tensor,
-    retrieval_context_lens: torch.Tensor,
-    streaming_context_lens: torch.Tensor,
+    query_lens: torch.Tensor,
+    kv_seq_lens: torch.Tensor,
     padding_offsets: torch.Tensor,
     retrieval_block_tables: torch.Tensor,
     streaming_block_tables: torch.Tensor,
@@ -173,8 +173,8 @@ def apply_bias_rope_update_kv_cache_fine_grained(
 
     Args:
         qkv_proj_act_buffer: Fused QKV projection activations.
-        retrieval_context_lens: Per-sequence retrieval context lengths ``[batch]``.
-        streaming_context_lens: Per-sequence streaming context lengths ``[batch]``.
+        query_lens: Per-sequence query lengths for the packed prefill batch.
+        kv_seq_lens: Final per-sequence KV lengths after this prefill step.
         padding_offsets: Padding offsets ``[batch, max_seq_len]``.
         retrieval_block_tables: Retrieval block table for this layer.
         streaming_block_tables: Streaming block table for this layer.
@@ -202,8 +202,8 @@ def apply_bias_rope_update_kv_cache_fine_grained(
     """
     _fg_dense.apply_bias_rope_update_kv_cache(
         qkv_proj_act_buffer,
-        retrieval_context_lens,
-        streaming_context_lens,
+        query_lens,
+        kv_seq_lens,
         padding_offsets,
         retrieval_block_tables,
         streaming_block_tables,

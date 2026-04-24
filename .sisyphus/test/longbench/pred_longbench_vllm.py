@@ -179,7 +179,7 @@ def run_inference(llm, prompts, eos_token_ids, max_gen_length):
     )
 
     results = []
-    outputs = llm.generate(prompts[:1], sampling_params)
+    outputs = llm.generate(prompts[:2], sampling_params)
     for i, output in enumerate(outputs):
         raw_text = output.outputs[0].text
         # ── DEBUG: 打印前 3 条 raw output ──

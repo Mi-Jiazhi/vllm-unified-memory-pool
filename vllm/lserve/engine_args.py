@@ -20,7 +20,9 @@ _LSERVE_ENGINE_ARG_DEFAULTS = {
     "kv_quant_granularity": "fine_grained",
     "lserve_kv_cache_dtype": "int4",
     "static_sparsity": 0.0,
-    "dynamic_sparse_token_budget": 4096,
+    # Keep this aligned with EngineArgs.add_cli_args() so non-LServe runs
+    # are not misclassified as having LServe features enabled.
+    "dynamic_sparse_token_budget": 0,
     "lserve_block_size": 64,
 }
 
@@ -122,7 +124,7 @@ def create_spattn_config_from_engine_args(
         tokens_per_block=block_size,
         sub_chunk_size=sub_chunk,
         dynamic_sparse_token_budget=int(
-            getattr(engine_args, "dynamic_sparse_token_budget", 4096)
+            getattr(engine_args, "dynamic_sparse_token_budget", 0)
         ),
     )
 

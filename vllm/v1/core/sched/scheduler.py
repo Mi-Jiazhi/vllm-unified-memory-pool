@@ -1397,7 +1397,14 @@ class Scheduler(SchedulerInterface):
             status_before_stop = request.status
 
             # Check for stop and update request status.
-            if new_token_ids:
+            if self._should_finish_remote_decode_prefill(request):
+                # Remote-decode producer requests are prefill-only on the
+                # producer side. Drop the sampled continuation token and end
+                # the request as soon as prompt KV materialization completes.
+                new_token_ids = []
+                request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+                stopped = True
+            elif new_token_ids:
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids
                 )
@@ -1641,6 +1648,23 @@ class Scheduler(SchedulerInterface):
                 del new_token_ids[num_new:]  # Trim new tokens if needed.
                 break
         return new_token_ids, stopped
+
+    def _should_finish_remote_decode_prefill(self, request: Request) -> bool:
+        """Return whether a remote-decode producer request should stop now.
+
+        The P-side of P/D disaggregation only needs prompt KV materialization.
+        Once the full prompt has been computed locally, we should terminate the
+        request and hand the KV metadata to the decoder without keeping a local
+        decode stream alive. This avoids the producer accumulating 1-token
+        decode work that would later mix with new prefills.
+        """
+        params = request.kv_transfer_params
+        if not params or not params.get("do_remote_decode"):
+            return False
+        return (
+            request.num_computed_tokens >= request.num_prompt_tokens
+            and request.num_output_tokens == 0
+        )
 
     def _free_encoder_inputs(self, request: Request) -> None:
         cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(

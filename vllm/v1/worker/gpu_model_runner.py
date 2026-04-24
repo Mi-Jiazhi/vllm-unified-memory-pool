@@ -2277,9 +2277,17 @@ class GPUModelRunner(
             if bool(common_attn_metadata.max_query_len > 1) or bool(
                 torch.all(is_prefilling).item()
             ):
+                # LServe's fused RoPE/KV-update kernel reconstructs
+                # ``batch_beam_idx`` from ``global_token_idx / seq_len`` where
+                # ``seq_len`` is wired to ``common_attn_metadata.max_seq_len``.
+                # Therefore padding_offsets must be built against the same
+                # virtual row width. Using max_query_len works only for pure
+                # fresh-prefill batches where query_len == full seq_len, but it
+                # breaks mixed/chunked prefill because cached requests have
+                # query_len << full seq_len.
                 padding_offsets = _compute_padding_offsets(
                     cu_seqlens,
-                    common_attn_metadata.max_query_len,
+                    common_attn_metadata.max_seq_len,
                 )
                 # The LServe CUDA kernel loops over qkv.size(0) which equals
                 # num_tokens_padded (CUDAGraph-padded), but padding_offsets
@@ -7034,6 +7042,10 @@ class GPUModelRunner(
             self.kv_caches,
             num_attn_module,
         )
+        if has_kv_transfer_group():
+            kv_connector = get_kv_transfer_group()
+            if hasattr(kv_connector, "bind_kv_cache_raw_tensors"):
+                kv_connector.bind_kv_cache_raw_tensors(self.kv_cache_raw_tensors)
         return kv_caches
 
     def maybe_add_kv_sharing_layers_to_kv_cache_groups(
