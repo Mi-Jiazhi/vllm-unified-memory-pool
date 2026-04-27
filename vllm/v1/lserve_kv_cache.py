@@ -138,8 +138,13 @@ class LServeKVCacheSpec(KVCacheSpec):
     sparse_decode_mode: LServeSparseDecodeMode | int | bool = "sparse"
     sub_chunk_per_block: int = 4
     page_size_padded: int | None = None
+    streaming_window_blocks: int | None = None
 
     def __post_init__(self) -> None:
+        if self.streaming_window_blocks is not None and self.streaming_window_blocks < 0:
+            raise ValueError(
+                f"streaming_window_blocks must be non-negative, but got {self.streaming_window_blocks}."
+            )
         _ = compute_kv_block_bytes(
             block_size=self.block_size,
             num_heads=self.num_kv_heads,
@@ -194,6 +199,9 @@ class LServeKVCacheSpec(KVCacheSpec):
 
     @override
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        if self.cache_mode == "streaming" and self.streaming_window_blocks:
+            return self.streaming_window_blocks * self.page_size_bytes
+
         max_model_len = vllm_config.model_config.max_model_len
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
         pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
@@ -256,6 +264,10 @@ def build_lserve_dual_group_specs(
             sparse_decode_mode=sparse_decode_mode,
             sub_chunk_per_block=sub_chunk_per_block,
             page_size_padded=page_size_padded,
+            streaming_window_blocks=(
+                cdiv(sp_attn_config.dec_attn_config.dec_sink_token, block_size)
+                + cdiv(sp_attn_config.dec_attn_config.dec_local_token, block_size)
+            ),
         )
 
     retrieval_group_spec = UniformTypeKVCacheSpecs(

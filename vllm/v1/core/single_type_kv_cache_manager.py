@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Sequence
@@ -24,6 +25,29 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
 from vllm.v1.request import Request
+
+
+def _env_flag_enabled(name: str) -> bool:
+    """Return whether a boolean-like environment variable is enabled."""
+    return os.getenv(name, "0").lower() in ("1", "true", "yes", "on")
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    """Read a positive integer environment variable with a safe default."""
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return max(1, value)
+
+
+def _env_nonnegative_int(name: str, default: int) -> int:
+    """Read a non-negative integer environment variable with a safe default."""
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return max(0, value)
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -477,6 +501,292 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             else:
                 break
         return num_common_blocks
+
+
+class LServeMockRetrievalManager(FullAttentionManager):
+    """Capacity-only mock manager for LServe retrieval KV pages.
+
+    When enabled, only a fraction of logical retrieval pages consume real
+    blocks from the shared vLLM block pool. Non-resident logical pages are
+    represented by the request's fallback page in the block table so kernels
+    still receive valid block IDs.
+    """
+
+    def __init__(
+        self,
+        kv_cache_spec: LServeKVCacheSpec,
+        block_pool: BlockPool,
+        enable_caching: bool,
+        kv_cache_group_id: int,
+        dcp_world_size: int = 1,
+        pcp_world_size: int = 1,
+    ):
+        super().__init__(
+            kv_cache_spec,
+            block_pool,
+            enable_caching,
+            kv_cache_group_id,
+            dcp_world_size,
+            pcp_world_size,
+        )
+        self.mock_unified_kv_enabled = (
+            kv_cache_spec.cache_mode == "retrieval"
+            and _env_flag_enabled("LSERVE_SIM_UNIFIED_KV")
+        )
+        self.mock_local_kv_fraction = _env_positive_int(
+            "LSERVE_SIM_LOCAL_KV_FRACTION", 3
+        )
+        self.mock_fallback_logical_block = _env_nonnegative_int(
+            "LSERVE_SIM_MISS_FALLBACK_PAGE", 0
+        )
+        self.streaming_window_blocks = kv_cache_spec.streaming_window_blocks
+        self.streaming_window_enabled = (
+            kv_cache_spec.cache_mode == "streaming"
+            and self.streaming_window_blocks is not None
+            and self.streaming_window_blocks > 0
+        )
+
+    def _target_streaming_blocks(self, num_tokens: int) -> int:
+        """Return the physical streaming block count for a sequence length."""
+        if not self.streaming_window_enabled:
+            return cdiv(num_tokens, self.block_size)
+        assert self.streaming_window_blocks is not None
+        return min(cdiv(num_tokens, self.block_size), self.streaming_window_blocks)
+
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        kv_cache_spec: KVCacheSpec,
+        use_eagle: bool,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        pcp_world_size: int = 1,
+    ) -> tuple[list[KVCacheBlock], ...]:
+        """Disable prefix-cache hits when the LServe mock mode is enabled."""
+        if (
+            isinstance(kv_cache_spec, LServeKVCacheSpec)
+            and kv_cache_spec.cache_mode == "retrieval"
+            and _env_flag_enabled("LSERVE_SIM_UNIFIED_KV")
+        ):
+            return tuple([] for _ in range(len(kv_cache_group_ids)))
+        return super().find_longest_cache_hit(
+            block_hashes,
+            max_length,
+            kv_cache_group_ids,
+            block_pool,
+            kv_cache_spec,
+            use_eagle,
+            alignment_tokens,
+            dcp_world_size,
+            pcp_world_size,
+        )
+
+    def _is_mock_resident_logical_block(self, logical_idx: int) -> bool:
+        """Return whether a logical page owns real local GPU storage."""
+        if not self.mock_unified_kv_enabled:
+            return True
+        if logical_idx == self.mock_fallback_logical_block:
+            return True
+        return logical_idx % self.mock_local_kv_fraction == 0
+
+    def _count_mock_real_blocks(
+        self, start_logical_idx: int, end_logical_idx: int
+    ) -> int:
+        """Count new real blocks needed for a logical page range."""
+        if not self.mock_unified_kv_enabled:
+            return max(0, end_logical_idx - start_logical_idx)
+        return sum(
+            1
+            for logical_idx in range(start_logical_idx, end_logical_idx)
+            if self._is_mock_resident_logical_block(logical_idx)
+        )
+
+    def _get_mock_fallback_block(
+        self, req_blocks: list[KVCacheBlock]
+    ) -> KVCacheBlock:
+        """Return the request-local block used for missing mock pages."""
+        if not req_blocks:
+            raise ValueError("LServe mock fallback requires a resident page.")
+        fallback_idx = min(self.mock_fallback_logical_block, len(req_blocks) - 1)
+        return req_blocks[fallback_idx]
+
+    def _append_mock_blocks_to_logical_count(
+        self, request_id: str, target_num_blocks: int
+    ) -> list[KVCacheBlock]:
+        """Append logical pages while only allocating resident pages."""
+        req_blocks = self.req_to_blocks[request_id]
+        appended_blocks: list[KVCacheBlock] = []
+        for logical_idx in range(len(req_blocks), target_num_blocks):
+            if self._is_mock_resident_logical_block(logical_idx):
+                block = self.block_pool.get_new_blocks(1)[0]
+                self.new_block_ids.append(block.block_id)
+            else:
+                block = self._get_mock_fallback_block(req_blocks)
+                block.ref_cnt += 1
+            req_blocks.append(block)
+            appended_blocks.append(block)
+        return appended_blocks
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_tokens_main_model: int,
+    ) -> int:
+        """Return real block demand after applying mock page residency."""
+        if self.streaming_window_enabled:
+            target_blocks = self._target_streaming_blocks(num_tokens)
+            num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+            if request_id not in self.num_cached_block:
+                num_req_blocks += len(new_computed_blocks)
+            return max(target_blocks - num_req_blocks, 0)
+
+        if not self.mock_unified_kv_enabled:
+            return super().get_num_blocks_to_allocate(
+                request_id,
+                num_tokens,
+                new_computed_blocks,
+                total_computed_tokens,
+                num_tokens_main_model,
+            )
+
+        num_required_blocks = cdiv(num_tokens, self.block_size)
+        num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+        if request_id in self.num_cached_block:
+            assert len(new_computed_blocks) == 0
+            return self._count_mock_real_blocks(
+                num_req_blocks, num_required_blocks
+            )
+
+        num_local_computed_blocks = len(new_computed_blocks) + num_req_blocks
+        start_logical_idx = max(num_req_blocks, num_local_computed_blocks)
+        return self._count_mock_real_blocks(
+            start_logical_idx, num_required_blocks
+        )
+
+    def allocate_new_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        """Add computed pages while preserving mock page accounting."""
+        if self.streaming_window_enabled:
+            if request_id in self.num_cached_block:
+                assert len(new_computed_blocks) == 0
+                return
+
+            req_blocks = self.req_to_blocks[request_id]
+            assert len(req_blocks) == 0
+            blocks_to_touch = list(
+                new_computed_blocks[: self._target_streaming_blocks(
+                    num_local_computed_tokens + num_external_computed_tokens
+                )]
+            )
+            if blocks_to_touch:
+                self.block_pool.touch(blocks_to_touch)
+                req_blocks.extend(blocks_to_touch)
+            self.num_cached_block[request_id] = len(req_blocks)
+
+            target_blocks = self._target_streaming_blocks(
+                num_local_computed_tokens + num_external_computed_tokens
+            )
+            num_new_blocks = target_blocks - len(req_blocks)
+            if num_new_blocks > 0:
+                allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+                req_blocks.extend(allocated_blocks)
+            return
+
+        if not self.mock_unified_kv_enabled:
+            super().allocate_new_computed_blocks(
+                request_id,
+                new_computed_blocks,
+                num_local_computed_tokens,
+                num_external_computed_tokens,
+            )
+            return
+
+        if request_id in self.num_cached_block:
+            assert len(new_computed_blocks) == 0
+            return
+
+        req_blocks = self.req_to_blocks[request_id]
+        assert len(req_blocks) == 0
+        if new_computed_blocks:
+            self.block_pool.touch(new_computed_blocks)
+            req_blocks.extend(new_computed_blocks)
+        self.num_cached_block[request_id] = len(req_blocks)
+
+        num_total_computed_tokens = (
+            num_local_computed_tokens + num_external_computed_tokens
+        )
+        target_num_blocks = cdiv(num_total_computed_tokens, self.block_size)
+        self._append_mock_blocks_to_logical_count(request_id, target_num_blocks)
+
+    def allocate_new_blocks(
+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    ) -> list[KVCacheBlock]:
+        """Allocate logical pages, reusing fallback for non-resident pages."""
+        if self.streaming_window_enabled:
+            req_blocks = self.req_to_blocks[request_id]
+            target_blocks = self._target_streaming_blocks(num_tokens)
+            num_new_blocks = target_blocks - len(req_blocks)
+            if num_new_blocks <= 0:
+                return []
+            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            req_blocks.extend(new_blocks)
+            return new_blocks
+
+        if not self.mock_unified_kv_enabled:
+            return super().allocate_new_blocks(
+                request_id, num_tokens, num_tokens_main_model
+            )
+        num_required_blocks = cdiv(num_tokens, self.block_size)
+        return self._append_mock_blocks_to_logical_count(
+            request_id, num_required_blocks
+        )
+
+    def cache_blocks(self, request: Request, num_tokens: int) -> None:
+        """Skip prefix-cache insertion because mock tables reuse block IDs."""
+        if self.mock_unified_kv_enabled or self.streaming_window_enabled:
+            return
+        super().cache_blocks(request, num_tokens)
+
+    def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
+        """Disable common-prefix cascade accounting for mock block tables."""
+        if self.mock_unified_kv_enabled or self.streaming_window_enabled:
+            return 0
+        return super().get_num_common_prefix_blocks(running_request_id)
+
+    def free(self, request_id: str) -> None:
+        """Free mock block tables without duplicating free-queue entries."""
+        if not self.mock_unified_kv_enabled:
+            super().free(request_id)
+            return
+
+        req_blocks = self.req_to_blocks.pop(request_id, [])
+        block_counts: dict[int, tuple[KVCacheBlock, int]] = {}
+        for block in req_blocks:
+            if block.block_id in block_counts:
+                _, count = block_counts[block.block_id]
+                block_counts[block.block_id] = (block, count + 1)
+            else:
+                block_counts[block.block_id] = (block, 1)
+        for block, count in block_counts.values():
+            block.ref_cnt -= count
+        self.block_pool.free_block_queue.append_n([
+            block
+            for block, _ in block_counts.values()
+            if block.ref_cnt == 0 and not block.is_null
+        ])
+        self.num_cached_block.pop(request_id, None)
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
@@ -1111,7 +1421,7 @@ class SinkFullAttentionManager(FullAttentionManager):
 spec_manager_map: dict[type[KVCacheSpec], type[SingleTypeKVCacheManager]] = {
     FullAttentionSpec: FullAttentionManager,
     MLAAttentionSpec: FullAttentionManager,
-    LServeKVCacheSpec: FullAttentionManager,
+    LServeKVCacheSpec: LServeMockRetrievalManager,
     SlidingWindowSpec: SlidingWindowManager,
     ChunkedLocalAttentionSpec: ChunkedLocalAttentionManager,
     MambaSpec: MambaManager,

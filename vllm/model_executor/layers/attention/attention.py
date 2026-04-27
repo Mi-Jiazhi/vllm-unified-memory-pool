@@ -24,6 +24,7 @@ from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     direct_register_custom_op,
     kv_cache_dtype_str_to_dtype,
@@ -551,6 +552,10 @@ class Attention(nn.Module, AttentionLayerBase):
                 kv_quant_granularity=dec_attn_config.kv_quant_granularity,
                 sparse_decode_mode=dec_attn_config.sparse_decode_mode,
                 sub_chunk_per_block=dec_attn_config.sub_chunk_size,
+                streaming_window_blocks=(
+                    cdiv(dec_attn_config.dec_sink_token, block_size)
+                    + cdiv(dec_attn_config.dec_local_token, block_size)
+                ),
             )
         if self.sliding_window is not None:
             assert not vllm_config.model_config.use_mla, (
