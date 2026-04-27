@@ -439,18 +439,11 @@ def _select_layer_entry(
 
 def _build_head_rank_table(head_mask_type: torch.Tensor) -> torch.Tensor:
     """Rank retrieval and streaming heads independently in encounter order."""
-    rank_table = torch.empty_like(head_mask_type, dtype=torch.int32)
-    retrieval_rank = 0
-    streaming_rank = 0
-    for head_idx in range(head_mask_type.numel()):
-        head_type = int(head_mask_type[head_idx].item())
-        if head_type:
-            rank_table[head_idx] = retrieval_rank
-            retrieval_rank += 1
-        else:
-            rank_table[head_idx] = streaming_rank
-            streaming_rank += 1
-    return rank_table
+    head_mask = head_mask_type.to(dtype=torch.int32)
+    retrieval_ranks = torch.cumsum(head_mask, dim=0, dtype=torch.int32) - 1
+    streaming_mask = 1 - head_mask
+    streaming_ranks = torch.cumsum(streaming_mask, dim=0, dtype=torch.int32) - 1
+    return torch.where(head_mask.bool(), retrieval_ranks, streaming_ranks)
 
 
 def _ceil_div(value: int, divisor: int) -> int:
@@ -597,6 +590,36 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
         self.layer_indices: tuple[int, ...] = tuple(
             extract_layer_index(name) for name in layer_names
         )
+        self._cached_head_masks: tuple[torch.Tensor, ...] | None = None
+        self._cached_head_rank_tables: tuple[torch.Tensor, ...] | None = None
+        self._cached_num_retrieval_kv_heads: tuple[int, ...] | None = None
+        self._cached_num_streaming_kv_heads: tuple[int, ...] | None = None
+
+        sp_attn_config = getattr(vllm_config, "lserve_sp_attn_config", None)
+        if sp_attn_config is not None:
+            full_attention_heads = torch.as_tensor(
+                sp_attn_config.full_attention_heads,
+                dtype=torch.int32,
+            )
+            head_masks: list[torch.Tensor] = []
+            head_rank_tables: list[torch.Tensor] = []
+            num_retrieval_kv_heads: list[int] = []
+            num_streaming_kv_heads: list[int] = []
+            for layer_index in self.layer_indices:
+                head_mask_cpu = full_attention_heads[layer_index].reshape(-1)
+                retrieval_count = int(head_mask_cpu.sum().item())
+                head_mask = head_mask_cpu.to(device=self.device)
+                head_masks.append(head_mask)
+                head_rank_tables.append(_build_head_rank_table(head_mask))
+                num_retrieval_kv_heads.append(retrieval_count)
+                num_streaming_kv_heads.append(
+                    int(head_mask_cpu.numel() - retrieval_count)
+                )
+
+            self._cached_head_masks = tuple(head_masks)
+            self._cached_head_rank_tables = tuple(head_rank_tables)
+            self._cached_num_retrieval_kv_heads = tuple(num_retrieval_kv_heads)
+            self._cached_num_streaming_kv_heads = tuple(num_streaming_kv_heads)
 
     def _require_lserve_metadata(
         self,
@@ -700,12 +723,20 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
                 num_reqs=cm.num_reqs,
                 device=self.device,
             )
-            head_mask = torch.as_tensor(
-                head_mask_entry, dtype=torch.int32, device=self.device
-            ).reshape(-1)
-            head_rank_table = _build_head_rank_table(head_mask)
-            retrieval_count = int(head_mask.sum().item())
-            streaming_count = int(head_mask.numel() - retrieval_count)
+            if self._cached_head_masks is not None:
+                head_mask = self._cached_head_masks[layer_position]
+                head_rank_table = self._cached_head_rank_tables[layer_position]
+                retrieval_count = self._cached_num_retrieval_kv_heads[layer_position]
+                streaming_count = self._cached_num_streaming_kv_heads[layer_position]
+            else:
+                head_mask_entry_tensor = torch.as_tensor(
+                    head_mask_entry,
+                    dtype=torch.int32,
+                ).reshape(-1)
+                retrieval_count = int(head_mask_entry_tensor.sum().item())
+                streaming_count = int(head_mask_entry_tensor.numel() - retrieval_count)
+                head_mask = head_mask_entry_tensor.to(device=self.device)
+                head_rank_table = _build_head_rank_table(head_mask)
 
             retrieval_block_tables.append(retrieval_table)
             streaming_block_tables.append(streaming_table)

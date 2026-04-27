@@ -144,11 +144,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm.v1.lserve_kv_cache import (
-    LServeKVCacheSpec,
-    build_streaming_cyclic_block_table,
-    translate_block_ids_to_kv_ptrs,
-)
+from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -2194,20 +2190,18 @@ class GPUModelRunner(
             # checking valid_kv_cache_pos; ensure enough columns so the
             # dereference reads valid (zero) int64 values instead of OOB memory.
             max_len = max(max_len, min_cols)
-            table = torch.zeros(
+            table_np = np.zeros(
                 (len(pointer_rows), 2, max_len),
-                dtype=torch.int64,
-                device=self.device,
+                dtype=np.int64,
             )
             for row_idx, (k_ptrs, v_ptrs) in enumerate(pointer_rows):
                 if k_ptrs:
-                    table[row_idx, 0, : len(k_ptrs)] = torch.tensor(
-                        k_ptrs, dtype=torch.int64, device=self.device
-                    )
-                    table[row_idx, 1, : len(v_ptrs)] = torch.tensor(
-                        v_ptrs, dtype=torch.int64, device=self.device
-                    )
-            return table
+                    table_np[row_idx, 0, : len(k_ptrs)] = k_ptrs
+                    table_np[row_idx, 1, : len(v_ptrs)] = v_ptrs
+            return torch.from_numpy(table_np).to(
+                device=self.device,
+                non_blocking=True,
+            )
 
         def _get_lserve_window_tokens() -> tuple[int, int]:
             """Read streaming window sizes from DecAttnConfig."""
@@ -2220,6 +2214,47 @@ class GPUModelRunner(
             sink_size = getattr(dec_attn_config, "dec_sink_token", 0)
             local_size = getattr(dec_attn_config, "dec_local_token", 0)
             return int(sink_size or 0), int(local_size or 0)
+
+        def _build_streaming_cyclic_block_table_unchecked(
+            block_ids: list[int],
+            *,
+            sink_block_count: int,
+            local_block_count: int,
+            num_logical_blocks: int,
+        ) -> list[int]:
+            """Hot-path variant for trusted block table rows."""
+            capacity = sink_block_count + local_block_count
+            if capacity == 0 or num_logical_blocks == 0:
+                return []
+            if num_logical_blocks <= capacity:
+                return block_ids[:num_logical_blocks]
+
+            table = block_ids[:capacity]
+            for logical_idx in range(capacity, num_logical_blocks):
+                alias_idx = sink_block_count + (
+                    (logical_idx - sink_block_count) % local_block_count
+                )
+                table.append(table[alias_idx])
+            return table
+
+        def _translate_block_ids_to_kv_ptrs_unchecked(
+            block_ids: list[int],
+            *,
+            base_k_ptr: int,
+            base_v_ptr: int,
+            bytes_per_block_k: int,
+            bytes_per_block_v: int,
+        ) -> tuple[list[int], list[int]]:
+            """Hot-path variant for internally generated non-negative block ids."""
+            if not block_ids:
+                return [], []
+            k_ptrs = [
+                base_k_ptr + block_id * bytes_per_block_k for block_id in block_ids
+            ]
+            v_ptrs = [
+                base_v_ptr + block_id * bytes_per_block_v for block_id in block_ids
+            ]
+            return k_ptrs, v_ptrs
 
         def _populate_lserve_common_metadata(
             kv_cache_gid: int,
@@ -2246,8 +2281,11 @@ class GPUModelRunner(
             retrieval_context_lens = self.seq_lens[:num_reqs_padded].to(
                 dtype=torch.int32
             )
+            seq_lens_cpu_np = self.optimistic_seq_lens_cpu.numpy()[:num_reqs_padded]
             streaming_window = sink_size + local_size
-            has_streaming_heads = not bool(torch.all(sp_attn_config.full_attention_heads != 0))
+            has_streaming_heads = not bool(
+                torch.all(sp_attn_config.full_attention_heads != 0)
+            )
             if not has_streaming_heads:
                 # When every KV head is marked as retrieval, the fine-grained
                 # LServe kernels should observe an empty streaming path. Keep
@@ -2255,13 +2293,19 @@ class GPUModelRunner(
                 # does not see non-zero streaming metadata alongside zero
                 # streaming heads.
                 streaming_context_lens = torch.zeros_like(retrieval_context_lens)
+                streaming_context_lens_cpu_np = np.zeros_like(seq_lens_cpu_np)
             elif streaming_window > 0:
                 streaming_context_lens = torch.minimum(
                     retrieval_context_lens,
                     torch.full_like(retrieval_context_lens, streaming_window),
                 )
+                streaming_context_lens_cpu_np = np.minimum(
+                    seq_lens_cpu_np,
+                    streaming_window,
+                )
             else:
                 streaming_context_lens = retrieval_context_lens.clone()
+                streaming_context_lens_cpu_np = seq_lens_cpu_np
 
             query_lens = (
                 self.query_start_loc.gpu[1 : num_reqs_padded + 1]
@@ -2330,55 +2374,63 @@ class GPUModelRunner(
                 streaming_rows: list[tuple[list[int], list[int]]] = []
                 retrieval_table_np = retrieval_block_table.get_numpy_array()
                 streaming_table_np = streaming_block_table.get_numpy_array()
+                layer_has_retrieval_heads = (
+                    sp_attn_config.get_retrieval_head_count(layer_idx) > 0
+                )
+                layer_has_streaming_heads = (
+                    sp_attn_config.get_streaming_head_count(layer_idx) > 0
+                )
 
                 for req_idx in range(num_reqs_padded):
-                    seq_len = int(self.optimistic_seq_lens_cpu[req_idx].item())
+                    seq_len = int(seq_lens_cpu_np[req_idx])
                     num_logical_blocks = cdiv(seq_len, tokens_per_block)
-                    retrieval_ids = retrieval_table_np[
-                        req_idx, :num_logical_blocks
-                    ].tolist()
-                    streaming_ids = streaming_table_np[
-                        req_idx, :num_logical_blocks
-                    ].tolist()
-                    per_layer_retrieval_ids = (
-                        retrieval_ids
-                        if sp_attn_config.get_retrieval_head_count(layer_idx) > 0
-                        else []
-                    )
-                    per_layer_streaming_ids = (
-                        build_streaming_cyclic_block_table(
-                            streaming_ids,
-                            sink_block_count=sink_block_count,
-                            local_block_count=local_block_count,
-                            num_logical_blocks=cdiv(
-                                int(streaming_context_lens[req_idx].item()),
-                                tokens_per_block,
-                            ),
+                    per_layer_retrieval_ids = []
+                    if layer_has_retrieval_heads:
+                        per_layer_retrieval_ids = retrieval_table_np[
+                            req_idx, :num_logical_blocks
+                        ].tolist()
+
+                    per_layer_streaming_ids = []
+                    if layer_has_streaming_heads:
+                        streaming_ids = streaming_table_np[
+                            req_idx, :num_logical_blocks
+                        ].tolist()
+                        per_layer_streaming_ids = (
+                            _build_streaming_cyclic_block_table_unchecked(
+                                streaming_ids,
+                                sink_block_count=sink_block_count,
+                                local_block_count=local_block_count,
+                                num_logical_blocks=cdiv(
+                                    int(streaming_context_lens_cpu_np[req_idx]),
+                                    tokens_per_block,
+                                ),
+                            )
                         )
-                        if sp_attn_config.get_streaming_head_count(layer_idx) > 0
-                        else []
-                    )
                     # Fix 12: Place min-max stats between K and V data so
                     # C++ kernels (page_selector, paged_min_max_pool) can
                     # access stats at k_ptr + mBytesPerSeq + quant_offset.
                     # Page layout: [K tensor | stats | V tensor].
-                    retrieval_k_ptrs, retrieval_v_ptrs = translate_block_ids_to_kv_ptrs(
-                        per_layer_retrieval_ids,
-                        base_k_ptr=retrieval_raw.data_ptr(),
-                        base_v_ptr=retrieval_raw.data_ptr()
-                        + retrieval_spec.kv_tensor_block_bytes
-                        + retrieval_spec.minmax_stats_bytes,
-                        bytes_per_block_k=retrieval_spec.page_size_bytes,
-                        bytes_per_block_v=retrieval_spec.page_size_bytes,
+                    retrieval_k_ptrs, retrieval_v_ptrs = (
+                        _translate_block_ids_to_kv_ptrs_unchecked(
+                            per_layer_retrieval_ids,
+                            base_k_ptr=retrieval_raw.data_ptr(),
+                            base_v_ptr=retrieval_raw.data_ptr()
+                            + retrieval_spec.kv_tensor_block_bytes
+                            + retrieval_spec.minmax_stats_bytes,
+                            bytes_per_block_k=retrieval_spec.page_size_bytes,
+                            bytes_per_block_v=retrieval_spec.page_size_bytes,
+                        )
                     )
-                    streaming_k_ptrs, streaming_v_ptrs = translate_block_ids_to_kv_ptrs(
-                        per_layer_streaming_ids,
-                        base_k_ptr=streaming_raw.data_ptr(),
-                        base_v_ptr=streaming_raw.data_ptr()
-                        + streaming_spec.kv_tensor_block_bytes
-                        + streaming_spec.minmax_stats_bytes,
-                        bytes_per_block_k=streaming_spec.page_size_bytes,
-                        bytes_per_block_v=streaming_spec.page_size_bytes,
+                    streaming_k_ptrs, streaming_v_ptrs = (
+                        _translate_block_ids_to_kv_ptrs_unchecked(
+                            per_layer_streaming_ids,
+                            base_k_ptr=streaming_raw.data_ptr(),
+                            base_v_ptr=streaming_raw.data_ptr()
+                            + streaming_spec.kv_tensor_block_bytes
+                            + streaming_spec.minmax_stats_bytes,
+                            bytes_per_block_k=streaming_spec.page_size_bytes,
+                            bytes_per_block_v=streaming_spec.page_size_bytes,
+                        )
                     )
                     retrieval_rows.append((retrieval_k_ptrs, retrieval_v_ptrs))
                     streaming_rows.append((streaming_k_ptrs, streaming_v_ptrs))
