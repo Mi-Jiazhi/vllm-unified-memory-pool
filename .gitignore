@@ -241,3 +241,56 @@ vllm/grpc/vllm_engine_pb2.pyi
 
 # Ignore generated cpu headers 
 csrc/cpu/cpu_attn_dispatch_generated.h
+
+# --- Lserve/ (vendored duo-attention + omniserve): binaries & local artifacts ---
+# Build / compile outputs
+Lserve/**/build/
+Lserve/**/*.egg-info/
+Lserve/**/.eggs/
+Lserve/**/dist/
+
+# duo-attention: generated attention head maps, checkpoints, runs
+Lserve/duo-attention/full_attention_heads_step=*
+Lserve/duo-attention/full_attention_heads_*
+Lserve/duo-attention/profiling/
+Lserve/duo-attention/outputs/
+Lserve/duo-attention/slurm_scripts/
+Lserve/duo-attention/cache/
+Lserve/duo-attention/datasets/
+Lserve/duo-attention/models/
+Lserve/duo-attention/slurm_log/
+Lserve/duo-attention/wandb/
+Lserve/duo-attention/checkpoints/
+Lserve/duo-attention/my_snapshot*
+Lserve/duo-attention/*.pdf
+Lserve/duo-attention/*.pt
+Lserve/duo-attention/*.png
+
+# Common ML & other binary blobs (under Lserve only)
+Lserve/**/*.safetensors
+Lserve/**/*.pth
+Lserve/**/*.pt
+Lserve/**/*.bin
+Lserve/**/*.onnx
+Lserve/**/*.ckpt
+Lserve/**/*.gguf
+Lserve/**/*.npy
+Lserve/**/*.npz
+Lserve/**/*.h5
+Lserve/**/*.msgpack
+Lserve/**/*.joblib
+Lserve/**/*.mar
+Lserve/**/*.tensorinfo
+Lserve/**/*.engine
+Lserve/**/*.plan
+Lserve/**/*.ort
+Lserve/**/*.tflite
+Lserve/**/*.pb
+Lserve/**/*.parquet
+
+# Logs / cluster output
+Lserve/**/slurm.out
+Lserve/**/*.log
+
+# Hugging Face & pip caches inside vendored trees
+Lserve/**/.cache/
