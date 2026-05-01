@@ -69,6 +69,7 @@ class SendQueueItem:
     tensor_id: str
     remote_address: str
     tensor: torch.Tensor
+    ready_event: torch.cuda.Event | None = None
 
 
 class P2pNcclEngine:
@@ -155,6 +156,7 @@ class P2pNcclEngine:
             # PUT or PUT_ASYNC
             # tensor_id: torch.Tensor
             self.send_queue: deque[SendQueueItem] = deque()
+            self.inflight_sends = 0
             if self.send_type == "PUT_ASYNC":
                 self._send_thread = threading.Thread(
                     target=self.send_async, daemon=True
@@ -237,6 +239,7 @@ class P2pNcclEngine:
         tensor_id: str,
         tensor: torch.Tensor,
         remote_address: str | None = None,
+        ready_event: torch.cuda.Event | None = None,
     ) -> bool:
         if remote_address is None:
             with self.recv_store_cv:
@@ -244,8 +247,15 @@ class P2pNcclEngine:
                 self.recv_store_cv.notify()
             return True
 
+        if ready_event is None and tensor.is_cuda:
+            ready_event = torch.cuda.Event()
+            ready_event.record(torch.cuda.current_stream(tensor.device))
+
         item = SendQueueItem(
-            tensor_id=tensor_id, remote_address=remote_address, tensor=tensor
+            tensor_id=tensor_id,
+            remote_address=remote_address,
+            tensor=tensor,
+            ready_event=ready_event,
         )
 
         if self.send_type == "PUT":
@@ -305,11 +315,34 @@ class P2pNcclEngine:
             )
         return True
 
+    def send_tensor_sync_now(
+        self,
+        tensor_id: str,
+        tensor: torch.Tensor,
+        remote_address: str,
+        ready_event: torch.cuda.Event | None = None,
+    ) -> bool:
+        """Send one tensor synchronously after existing async sends complete."""
+        if self.send_type == "PUT_ASYNC":
+            self.wait_for_sent()
+        if ready_event is None and tensor.is_cuda:
+            ready_event = torch.cuda.Event()
+            ready_event.record(torch.cuda.current_stream(tensor.device))
+        item = SendQueueItem(
+            tensor_id=tensor_id,
+            remote_address=remote_address,
+            tensor=tensor,
+            ready_event=ready_event,
+        )
+        return self.send_sync(item)
+
     def recv_tensor(
         self,
         tensor_id: str,
         remote_address: str | None = None,
-    ) -> torch.Tensor:
+        timeout_s: float | None = None,
+    ) -> torch.Tensor | None:
+        """Receive one tensor, optionally timing out local PUT waits."""
         if self.send_type == "PUT" or self.send_type == "PUT_ASYNC":
             start_time = time.time()
             logger.debug(
@@ -320,7 +353,21 @@ class P2pNcclEngine:
             )
             with self.recv_store_cv:
                 while tensor_id not in self.recv_store:
-                    self.recv_store_cv.wait()
+                    if timeout_s is None:
+                        self.recv_store_cv.wait()
+                        continue
+                    remaining = timeout_s - (time.time() - start_time)
+                    if remaining <= 0:
+                        logger.error(
+                            "P2P recv wait timeout tensor_id=%s "
+                            "remote_address=%s rank=%d elapsed=%.3fs",
+                            tensor_id,
+                            remote_address,
+                            self.rank,
+                            time.time() - start_time,
+                        )
+                        return None
+                    self.recv_store_cv.wait(timeout=remaining)
                 tensor = self.recv_store[tensor_id]
 
             if tensor is not None:
@@ -489,20 +536,27 @@ class P2pNcclEngine:
         self.recv_request_id_to_tensor_ids[request_id].add(tensor_id)
 
     def send_async(self):
+        """Drain the async send queue and track sends currently in progress."""
         while True:
             with self.send_queue_cv:
                 while not self.send_queue:
                     self.send_queue_cv.wait()
                 item = self.send_queue.popleft()
-                if not self.send_queue:
-                    self.send_queue_cv.notify()
-            self.send_sync(item)
+                self.inflight_sends += 1
+            try:
+                self.send_sync(item)
+            finally:
+                with self.send_queue_cv:
+                    self.inflight_sends -= 1
+                    if not self.send_queue and self.inflight_sends == 0:
+                        self.send_queue_cv.notify_all()
 
     def wait_for_sent(self):
+        """Wait until all queued and in-flight async PUT sends are complete."""
         if self.send_type == "PUT_ASYNC":
             start_time = time.time()
             with self.send_queue_cv:
-                while self.send_queue:
+                while self.send_queue or self.inflight_sends > 0:
                     self.send_queue_cv.wait()
             duration = time.time() - start_time
             logger.debug(
@@ -519,6 +573,8 @@ class P2pNcclEngine:
             self.create_connect(item.remote_address)
 
         tensor = item.tensor
+        if item.ready_event is not None:
+            self.send_stream.wait_event(item.ready_event)
 
         sock = self.socks[item.remote_address]
         comm, rank = self.comms[item.remote_address]
@@ -582,16 +638,24 @@ class P2pNcclEngine:
 
         # Clear the buffer upon request completion.
         for request_id in finished_req_ids:
-            for layer_name in no_compile_layers:
-                tensor_id = request_id + "#" + layer_name
+            tensor_ids = set(self.recv_request_id_to_tensor_ids.get(request_id, ()))
+            tensor_ids.update(
+                request_id + "#" + layer_name for layer_name in no_compile_layers
+            )
+            for tensor_id in tensor_ids:
                 if tensor_id in self.recv_store:
                     with self.recv_store_cv:
                         tensor = self.recv_store.pop(tensor_id, None)
-                        self.send_request_id_to_tensor_ids.pop(request_id, None)
-                        self.recv_request_id_to_tensor_ids.pop(request_id, None)
                     if isinstance(tensor, tuple):
                         addr, _, _ = tensor
                         self.pool.free(addr)
+                if hasattr(self, "send_store") and tensor_id in self.send_store:
+                    with self.send_store_cv:
+                        tensor = self.send_store.pop(tensor_id, None)
+                        if tensor is not None:
+                            self.buffer_size -= tensor.element_size() * tensor.numel()
+            self.send_request_id_to_tensor_ids.pop(request_id, None)
+            self.recv_request_id_to_tensor_ids.pop(request_id, None)
 
         # TODO:Retrieve requests that have already sent the KV cache.
         finished_sending: set[str] = set()

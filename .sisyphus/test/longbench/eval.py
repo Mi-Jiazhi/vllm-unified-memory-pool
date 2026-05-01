@@ -41,14 +41,22 @@ dataset2metric = {
 
 
 def parse_args(args=None):
+    """Parse evaluation options, including optional prediction-file filtering."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=str, default=None)
     parser.add_argument("--e", action="store_true", help="Evaluate on LongBench-E")
     parser.add_argument("--results_path", type=str, default=None)
+    parser.add_argument(
+        "--file-suffix",
+        type=str,
+        default=None,
+        help="Only evaluate JSONL files ending with this suffix before .jsonl.",
+    )
     return parser.parse_args(args)
 
 
 def scorer_e(dataset, predictions, answers, lengths, all_classes):
+    """Score LongBench-E predictions by context-length bucket."""
     scores = {"0-4k": [], "4-8k": [], "8k+": []}
     for prediction, ground_truths, length in zip(predictions, answers, lengths):
         score = 0.0
@@ -73,6 +81,7 @@ def scorer_e(dataset, predictions, answers, lengths, all_classes):
 
 
 def scorer(dataset, predictions, answers, all_classes):
+    """Score standard LongBench predictions for one dataset."""
     total_score = 0.0
     for prediction, ground_truths in zip(predictions, answers):
         score = 0.0
@@ -120,6 +129,10 @@ if __name__ == "__main__":
     print("Evaluating on:", all_files)
     for filename in all_files:
         if not filename.endswith("jsonl"):
+            continue
+        if args.file_suffix is not None and not filename.endswith(
+            f"{args.file_suffix}.jsonl"
+        ):
             continue
         predictions, answers, lengths = [], [], []
         dataset = filename.split("-")[0]

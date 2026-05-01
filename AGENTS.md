@@ -86,3 +86,7 @@ change and explain why**.
 - **Editing these instructions**:
   [`docs/contributing/editing-agent-instructions.md`](docs/contributing/editing-agent-instructions.md)
   — Rules for modifying AGENTS.md or any domain-specific guide it references.
+- **LServe integration**:
+  [`docs/contributing/lserve-vllm-integration.md`](docs/contributing/lserve-vllm-integration.md)
+  — Notes for the local LServe-in-vLLM integration, including attention, KV
+  layout, P/D transfer, first-token handling, and validation scripts.

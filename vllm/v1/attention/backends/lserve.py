@@ -8,7 +8,7 @@ import ctypes
 import ctypes.util
 import numpy as np
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Callable, ClassVar, Literal, Protocol, TypeAlias, TypeVar, cast
 from typing_extensions import override
 
@@ -16,6 +16,7 @@ import torch
 import torch.nn.functional as F
 
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.logger import init_logger
 from vllm.lserve.attn_config import CtxAttnConfig, CtxSparseMode
 from vllm.model_executor.models.utils import extract_layer_index
@@ -72,6 +73,14 @@ def _lserve_debug_layer_filter() -> int | None:
         return None
 
 
+def _lserve_pd_skip_prompt_extend_attention() -> bool:
+    """Return whether P/D prompt-extend should skip synthetic D recomputation."""
+    if not has_kv_transfer_group():
+        return False
+    kv_connector = get_kv_transfer_group()
+    return not bool(getattr(kv_connector, "is_producer", False))
+
+
 def _summarize_tensor(
     tensor: torch.Tensor | None,
     *,
@@ -86,6 +95,29 @@ def _summarize_tensor(
     return (
         f"shape={tuple(tensor.shape)}, dtype={tensor.dtype}, "
         f"device={tensor.device}, values={prefix}{suffix}"
+    )
+
+
+def _summarize_block_table(
+    table: torch.Tensor | None,
+    *,
+    limit: int = 8,
+) -> str:
+    """Return a compact summary of a LServe block or pointer table."""
+    if table is None:
+        return "None"
+    if table.ndim == 3:
+        k_prefix = table[0, 0, : min(limit, table.shape[-1])].detach().cpu().tolist()
+        v_prefix = table[0, 1, : min(limit, table.shape[-1])].detach().cpu().tolist()
+        return (
+            f"shape={tuple(table.shape)}, dtype={table.dtype}, device={table.device}, "
+            f"k_ptrs={k_prefix}, v_ptrs={v_prefix}"
+        )
+    prefix = table.reshape(-1)[:limit].detach().cpu().tolist()
+    suffix = "..." if table.numel() > limit else ""
+    return (
+        f"shape={tuple(table.shape)}, dtype={table.dtype}, device={table.device}, "
+        f"values={prefix}{suffix}"
     )
 
 
@@ -119,6 +151,12 @@ def _lserve_kv_debug_block() -> int | None:
 def _lserve_selector_debug_enabled() -> bool:
     """Return whether selector-side pointer/stat snapshots are enabled."""
     value = os.environ.get("LSERVE_RUNTIME_DEBUG_SELECTOR", "")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _lserve_recompute_debug_enabled() -> bool:
+    """Return whether decode-side one-token prefill KV update debug is enabled."""
+    value = os.environ.get("LSERVE_RUNTIME_DEBUG_RECOMPUTE", "")
     return value.lower() in {"1", "true", "yes", "on"}
 
 
@@ -1141,6 +1179,88 @@ class LServeDecodeAttention:
             streaming_heads,
         )
 
+    def _should_split_heterogeneous_decode_batch(
+        self,
+        q: torch.Tensor,
+        attn_metadata: LServeAttentionMetadata,
+    ) -> bool:
+        """Return whether decode rows should be dispatched per request.
+
+        Some LServe decode kernels receive a single batch-level timestep through
+        ``attn_metadata.max_seq_len``.  Concurrent serving can batch requests
+        with different context lengths, which is unsafe for kernels that still
+        use that timestep for page addressing.  Split only that heterogeneous
+        case so uniform decode keeps the faster batched path.
+        """
+        num_reqs = int(attn_metadata.num_reqs)
+        if num_reqs <= 1 or int(q.shape[0]) != num_reqs:
+            return False
+        lengths = attn_metadata.retrieval_context_lens[:num_reqs]
+        if lengths.numel() <= 1:
+            return False
+        return bool(torch.any(lengths != lengths[0]).item())
+
+    def _slice_decode_metadata_for_request(
+        self,
+        attn_metadata: LServeAttentionMetadata,
+        req_idx: int,
+    ) -> LServeAttentionMetadata:
+        """Build single-request metadata for one heterogeneous decode row."""
+
+        def slice_request_tensor(value: torch.Tensor | None) -> torch.Tensor | None:
+            """Slice a request-major tensor when it contains per-request rows."""
+            if value is None:
+                return None
+            if value.ndim > 0 and value.shape[0] >= req_idx + 1:
+                return value[req_idx : req_idx + 1].contiguous()
+            return value
+
+        def slice_block_tables(
+            tables: tuple[torch.Tensor, ...],
+        ) -> tuple[torch.Tensor, ...]:
+            """Slice request-major LServe block tables for one request."""
+            sliced: list[torch.Tensor] = []
+            for table in tables:
+                if table.ndim > 0 and table.shape[0] >= req_idx + 1:
+                    sliced.append(table[req_idx : req_idx + 1].contiguous())
+                else:
+                    sliced.append(table)
+            return tuple(sliced)
+
+        query_start_loc = torch.tensor(
+            [0, 1],
+            dtype=attn_metadata.query_start_loc.dtype,
+            device=attn_metadata.query_start_loc.device,
+        )
+        seq_len = int(attn_metadata.seq_lens[req_idx].item())
+        retrieval_len = int(attn_metadata.retrieval_context_lens[req_idx].item())
+        per_request_max_seq_len = max(seq_len, retrieval_len, 1)
+
+        return replace(
+            attn_metadata,
+            num_reqs=1,
+            num_actual_tokens=1,
+            seq_lens=attn_metadata.seq_lens[req_idx : req_idx + 1].contiguous(),
+            max_seq_len=per_request_max_seq_len,
+            query_start_loc=query_start_loc,
+            retrieval_block_tables=slice_block_tables(
+                attn_metadata.retrieval_block_tables
+            ),
+            streaming_block_tables=slice_block_tables(
+                attn_metadata.streaming_block_tables
+            ),
+            retrieval_context_lens=attn_metadata.retrieval_context_lens[
+                req_idx : req_idx + 1
+            ].contiguous(),
+            streaming_context_lens=attn_metadata.streaming_context_lens[
+                req_idx : req_idx + 1
+            ].contiguous(),
+            kv_page_indices=slice_request_tensor(attn_metadata.kv_page_indices),
+            cu_seqlens=query_start_loc,
+            padding_offsets=slice_request_tensor(attn_metadata.padding_offsets),
+            is_prefilling=slice_request_tensor(attn_metadata.is_prefilling),
+        )
+
     def _get_decode_cu_seqlens(
         self,
         attn_metadata: LServeAttentionMetadata,
@@ -1796,47 +1916,111 @@ class LServeDecodeAttention:
             attn_metadata,
             cached_dynamic_sparse_page_idx,
         )
-        if self.sparse_decode_mode == "sparse":
+
+        def run_dispatch(
+            q_arg: torch.Tensor,
+            k_arg: torch.Tensor,
+            v_arg: torch.Tensor,
+            metadata_arg: LServeAttentionMetadata,
+            retrieval_tables_arg: torch.Tensor,
+            streaming_tables_arg: torch.Tensor,
+            cached_page_idx_arg: torch.Tensor | None,
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            """Invoke the selected LServe decode kernel variant."""
+            if self.sparse_decode_mode == "sparse":
+                return dispatch(
+                    q_arg,
+                    k_arg,
+                    v_arg,
+                    metadata_arg,
+                    retrieval_tables_arg,
+                    streaming_tables_arg,
+                    retrieval_head_flags,
+                    head_rank_table,
+                    num_retrieval_kv_heads=num_retrieval_kv_heads,
+                    num_streaming_kv_heads=num_streaming_kv_heads,
+                    kv_scale_quant_orig=kv_scale_quant_orig,
+                    cached_dynamic_sparse_page_idx=cached_page_idx_arg,
+                )
+            if self.sparse_decode_mode == "pure_dense":
+                return dispatch(
+                    q_arg,
+                    k_arg,
+                    v_arg,
+                    metadata_arg,
+                    retrieval_tables_arg,
+                    streaming_tables_arg,
+                    retrieval_head_flags,
+                    head_rank_table,
+                    num_retrieval_kv_heads=num_retrieval_kv_heads,
+                    num_streaming_kv_heads=num_streaming_kv_heads,
+                    kv_scale_quant_orig=kv_scale_quant_orig,
+                )
             return dispatch(
-                q,
-                k,
-                v,
-                attn_metadata,
-                retrieval_block_tables,
-                streaming_block_tables,
+                q_arg,
+                k_arg,
+                v_arg,
+                metadata_arg,
+                retrieval_tables_arg,
+                streaming_tables_arg,
                 retrieval_head_flags,
                 head_rank_table,
                 num_retrieval_kv_heads=num_retrieval_kv_heads,
                 num_streaming_kv_heads=num_streaming_kv_heads,
                 kv_scale_quant_orig=kv_scale_quant_orig,
-                cached_dynamic_sparse_page_idx=cached_page_idx,
             )
-        if self.sparse_decode_mode == "pure_dense":
-            return dispatch(
-                q,
-                k,
-                v,
-                attn_metadata,
-                retrieval_block_tables,
-                streaming_block_tables,
-                retrieval_head_flags,
-                head_rank_table,
-                num_retrieval_kv_heads=num_retrieval_kv_heads,
-                num_streaming_kv_heads=num_streaming_kv_heads,
-                kv_scale_quant_orig=kv_scale_quant_orig,
-            )
-        return dispatch(
+
+        if (
+            self.sparse_decode_mode != "pure_dense"
+            and self._should_split_heterogeneous_decode_batch(q, attn_metadata)
+        ):
+            # Non-pure-dense LServe decode kernels still have batch-max timestep
+            # assumptions in their launch/template paths. Split heterogeneous
+            # batches there until those CUDA kernels are fully row-length aware.
+            outputs: list[torch.Tensor] = []
+            extras: list[torch.Tensor] = []
+            for req_idx in range(int(attn_metadata.num_reqs)):
+                sliced_metadata = self._slice_decode_metadata_for_request(
+                    attn_metadata,
+                    req_idx,
+                )
+                (
+                    sliced_retrieval_tables,
+                    sliced_streaming_tables,
+                    _,
+                    _,
+                    _,
+                    _,
+                ) = self._get_layer_decode_inputs(sliced_metadata)
+                sliced_cached_page_idx = (
+                    None
+                    if cached_page_idx is None
+                    else cached_page_idx[req_idx : req_idx + 1].contiguous()
+                )
+                output_row, extra_row = run_dispatch(
+                    q[req_idx : req_idx + 1].contiguous(),
+                    k[req_idx : req_idx + 1].contiguous(),
+                    v[req_idx : req_idx + 1].contiguous(),
+                    sliced_metadata,
+                    sliced_retrieval_tables,
+                    sliced_streaming_tables,
+                    sliced_cached_page_idx,
+                )
+                outputs.append(output_row)
+                if extra_row is not None:
+                    extras.append(extra_row)
+            combined_output = torch.cat(outputs, dim=0)
+            combined_extra = torch.cat(extras, dim=0) if extras else None
+            return combined_output, combined_extra
+
+        return run_dispatch(
             q,
             k,
             v,
             attn_metadata,
             retrieval_block_tables,
             streaming_block_tables,
-            retrieval_head_flags,
-            head_rank_table,
-            num_retrieval_kv_heads=num_retrieval_kv_heads,
-            num_streaming_kv_heads=num_streaming_kv_heads,
-            kv_scale_quant_orig=kv_scale_quant_orig,
+            cached_page_idx,
         )
 
 
@@ -2450,7 +2634,11 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                 "%s layer=%d is_prompt=%s num_reqs=%d num_actual_tokens=%d "
                 "max_seq_len=%d seq_lens=%s retrieval_context_lens=%s "
                 "streaming_context_lens=%s retrieval_heads=%d streaming_heads=%d "
-                "head_mask=%s retrieval_head_flags=%s kv_scale=%s"
+                "head_mask=%s retrieval_head_flags=%s kv_scale=%s "
+                "query_start_loc=%s cu_seqlens=%s kv_page_indices=%s "
+                "padding_offsets=%s "
+                "retrieval_block_table=%s streaming_block_table=%s "
+                "max_retrieval_blocks=%d max_streaming_blocks=%d"
             ),
             phase,
             layer_idx,
@@ -2466,6 +2654,18 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
             _summarize_tensor(attn_metadata.head_mask_type[layer_position]),
             _summarize_tensor(attn_metadata.retrieval_head_flags[layer_position]),
             _summarize_tensor(kv_scale_quant_orig),
+            _summarize_tensor(attn_metadata.query_start_loc),
+            _summarize_tensor(attn_metadata.cu_seqlens),
+            _summarize_tensor(attn_metadata.kv_page_indices),
+            _summarize_tensor(attn_metadata.padding_offsets),
+            _summarize_block_table(
+                attn_metadata.retrieval_block_tables[layer_position]
+            ),
+            _summarize_block_table(
+                attn_metadata.streaming_block_tables[layer_position]
+            ),
+            attn_metadata.max_retrieval_block_table_len,
+            attn_metadata.max_streaming_block_table_len,
         )
 
     def _debug_log_rope_comparison(
@@ -2563,9 +2763,22 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
         if seq_len <= 0:
             self._debug_log("kv_cache_compare layer=%d skipped: seq_len=%d", layer_idx, seq_len)
             return
+        if prompt_key.shape[0] < seq_len or prompt_value.shape[0] < seq_len:
+            self._debug_log(
+                (
+                    "kv_cache_compare layer=%d skipped: activation rows do not "
+                    "cover full retrieval context. key_rows=%d value_rows=%d "
+                    "seq_len=%d is_prompt=%s num_actual_tokens=%d"
+                ),
+                layer_idx,
+                prompt_key.shape[0],
+                prompt_value.shape[0],
+                seq_len,
+                attn_metadata.is_prompt,
+                attn_metadata.num_actual_tokens,
+            )
+            return
         token_idx = seq_len - 1
-        block_idx = token_idx // self.tokens_per_block
-        local_idx = token_idx % self.tokens_per_block
         head_idx = int(retrieval_heads[0].item())
         head_rank = int(attn_metadata.head_rank_table[layer_position][head_idx].item())
         retrieval_block_tables = attn_metadata.retrieval_block_tables[layer_position]
@@ -2796,6 +3009,413 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                 requant_ref_prefix,
             )
 
+    def _debug_collect_recompute_kv_snapshot(
+        self,
+        *,
+        layer_idx: int,
+        attn_metadata: LServeAttentionMetadata,
+    ) -> dict[int, tuple[int, int, bytes, bytes, bytes, bytes, bytes, bytes]] | None:
+        """Read small KV-cache byte snapshots around one-token prefill updates.
+
+        Decode-side P/D transfer normally loads the whole prompt KV cache, then
+        the scheduler runs a one-token prompt pass to produce logits.  This
+        helper samples token 0 and the final prompt token before/after the
+        fused RoPE+KV update, so logs can prove whether that update writes the
+        intended cache slot or accidentally mutates an unrelated token.
+        """
+        if not _lserve_recompute_debug_enabled():
+            return None
+        if not self._should_debug_layer(layer_idx):
+            return None
+        if self.kv_quant_granularity != "fine_grained":
+            self._debug_log(
+                "recompute_kv_snapshot layer=%d skipped: kv_quant_granularity=%s",
+                layer_idx,
+                self.kv_quant_granularity,
+            )
+            return None
+        if attn_metadata.num_reqs <= 0 or attn_metadata.num_actual_tokens != 1:
+            return None
+
+        layer_position = self._get_layer_position(layer_idx, attn_metadata)
+        retrieval_flags = attn_metadata.retrieval_head_flags[layer_position]
+        retrieval_heads = torch.where(retrieval_flags != 0)[0]
+        if retrieval_heads.numel() == 0:
+            self._debug_log(
+                "recompute_kv_snapshot layer=%d skipped: no retrieval heads",
+                layer_idx,
+            )
+            return None
+
+        req_idx = 0
+        seq_len = int(attn_metadata.retrieval_context_lens[req_idx].item())
+        if seq_len <= 1:
+            return None
+
+        retrieval_block_tables = attn_metadata.retrieval_block_tables[layer_position]
+        if retrieval_block_tables.ndim != 3 or retrieval_block_tables.shape[1] != 2:
+            self._debug_log(
+                "recompute_kv_snapshot layer=%d skipped: unexpected block table shape=%s",
+                layer_idx,
+                tuple(retrieval_block_tables.shape),
+            )
+            return None
+
+        head_idx = int(retrieval_heads[0].item())
+        head_rank = int(attn_metadata.head_rank_table[layer_position][head_idx].item())
+        num_retrieval_heads = int(attn_metadata.num_retrieval_kv_heads[layer_position])
+        data_bytes_per_token = (
+            self.head_size if self.kv_dtype == "int8" else _ceil_div(self.head_size, 2)
+        )
+        size_per_token = _kv_token_bytes(
+            num_kv_heads=num_retrieval_heads,
+            head_dim=self.head_size,
+            kv_dtype=self.kv_dtype,
+        )
+        scale_region_offset = self.tokens_per_block * size_per_token
+        sample_data_bytes = min(16, data_bytes_per_token)
+        sample_scale_bytes = 2
+        snapshots: dict[
+            int,
+            tuple[int, int, bytes, bytes, bytes, bytes, bytes, bytes],
+        ] = {}
+
+        for token_pos in sorted({0, seq_len - 1}):
+            block_idx = token_pos // self.tokens_per_block
+            local_idx = token_pos % self.tokens_per_block
+            if block_idx >= retrieval_block_tables.shape[-1]:
+                self._debug_log(
+                    "recompute_kv_snapshot layer=%d skipped token=%d: "
+                    "block=%d outside table_shape=%s",
+                    layer_idx,
+                    token_pos,
+                    block_idx,
+                    tuple(retrieval_block_tables.shape),
+                )
+                continue
+
+            k_block_ptr = int(retrieval_block_tables[req_idx, 0, block_idx].item())
+            v_block_ptr = int(retrieval_block_tables[req_idx, 1, block_idx].item())
+            if k_block_ptr == 0 or v_block_ptr == 0:
+                self._debug_log(
+                    "recompute_kv_snapshot layer=%d skipped token=%d: "
+                    "k_ptr=%d v_ptr=%d",
+                    layer_idx,
+                    token_pos,
+                    k_block_ptr,
+                    v_block_ptr,
+                )
+                continue
+
+            data_offset = (
+                head_rank * self.tokens_per_block * data_bytes_per_token
+                + local_idx * data_bytes_per_token
+            )
+            scale_offset = scale_region_offset + 2 * (
+                head_rank * self.tokens_per_block + local_idx
+            )
+            if self.kv_cache_with_zeros:
+                zero_offset = scale_region_offset + 2 * (
+                    num_retrieval_heads * self.tokens_per_block
+                    + head_rank * self.tokens_per_block
+                    + local_idx
+                )
+            else:
+                zero_offset = scale_offset
+
+            try:
+                snapshots[token_pos] = (
+                    k_block_ptr,
+                    v_block_ptr,
+                    _cuda_copy_device_bytes(k_block_ptr + data_offset, sample_data_bytes),
+                    _cuda_copy_device_bytes(v_block_ptr + data_offset, sample_data_bytes),
+                    _cuda_copy_device_bytes(k_block_ptr + scale_offset, sample_scale_bytes),
+                    _cuda_copy_device_bytes(v_block_ptr + scale_offset, sample_scale_bytes),
+                    _cuda_copy_device_bytes(k_block_ptr + zero_offset, sample_scale_bytes),
+                    _cuda_copy_device_bytes(v_block_ptr + zero_offset, sample_scale_bytes),
+                )
+            except Exception as exc:
+                self._debug_log(
+                    "recompute_kv_snapshot layer=%d failed token=%d: %s",
+                    layer_idx,
+                    token_pos,
+                    exc,
+                )
+                return None
+
+        return snapshots
+
+    def _debug_log_recompute_kv_update_effect(
+        self,
+        *,
+        layer_idx: int,
+        attn_metadata: LServeAttentionMetadata,
+        before: dict[
+            int,
+            tuple[int, int, bytes, bytes, bytes, bytes, bytes, bytes],
+        ] | None,
+        after: dict[
+            int,
+            tuple[int, int, bytes, bytes, bytes, bytes, bytes, bytes],
+        ] | None,
+    ) -> None:
+        """Log which sampled KV-cache tokens changed across one recompute update."""
+        if before is None or after is None:
+            return
+        if not before and not after:
+            return
+
+        query_lens = (
+            attn_metadata.query_start_loc[1: attn_metadata.num_reqs + 1]
+            - attn_metadata.query_start_loc[: attn_metadata.num_reqs]
+        )
+        padding_prefix = (
+            None
+            if attn_metadata.padding_offsets is None
+            else attn_metadata.padding_offsets[: min(8, attn_metadata.padding_offsets.numel())]
+            .detach()
+            .cpu()
+            .tolist()
+        )
+        seq_len = int(attn_metadata.retrieval_context_lens[0].item())
+        token_reports: list[str] = []
+        for token_pos in sorted(set(before) | set(after)):
+            before_value = before.get(token_pos)
+            after_value = after.get(token_pos)
+            changed = before_value != after_value
+            if after_value is None:
+                token_reports.append(f"token={token_pos}:missing_after")
+                continue
+            k_ptr, v_ptr, k_data, v_data, k_scale, v_scale, k_zero, v_zero = after_value
+            before_k = [] if before_value is None else list(before_value[2])
+            before_v = [] if before_value is None else list(before_value[3])
+            before_k_scale = [] if before_value is None else list(before_value[4])
+            before_v_scale = [] if before_value is None else list(before_value[5])
+            before_k_zero = [] if before_value is None else list(before_value[6])
+            before_v_zero = [] if before_value is None else list(before_value[7])
+            k_data_changed = before_value is not None and before_value[2] != k_data
+            v_data_changed = before_value is not None and before_value[3] != v_data
+            k_scale_changed = before_value is not None and before_value[4] != k_scale
+            v_scale_changed = before_value is not None and before_value[5] != v_scale
+            k_zero_changed = before_value is not None and before_value[6] != k_zero
+            v_zero_changed = before_value is not None and before_value[7] != v_zero
+            token_reports.append(
+                "token=%d changed=%s k_ptr=%d v_ptr=%d "
+                "k_data_changed=%s v_data_changed=%s "
+                "k_scale_changed=%s v_scale_changed=%s "
+                "k_zero_changed=%s v_zero_changed=%s "
+                "k_data_before=%s k_data_after=%s "
+                "v_data_before=%s v_data_after=%s "
+                "k_scale_before=%s k_scale_after=%s "
+                "v_scale_before=%s v_scale_after=%s "
+                "k_zero_before=%s k_zero_after=%s "
+                "v_zero_before=%s v_zero_after=%s"
+                % (
+                    token_pos,
+                    changed,
+                    k_ptr,
+                    v_ptr,
+                    k_data_changed,
+                    v_data_changed,
+                    k_scale_changed,
+                    v_scale_changed,
+                    k_zero_changed,
+                    v_zero_changed,
+                    before_k,
+                    list(k_data),
+                    before_v,
+                    list(v_data),
+                    before_k_scale,
+                    list(k_scale),
+                    before_v_scale,
+                    list(v_scale),
+                    before_k_zero,
+                    list(k_zero),
+                    before_v_zero,
+                    list(v_zero),
+                )
+            )
+
+        self._debug_log(
+            (
+                "recompute_kv_update_effect layer=%d seq_len=%d "
+                "num_actual_tokens=%d max_seq_len=%d query_lens=%s "
+                "query_start_loc=%s padding_offsets_prefix=%s reports=%s"
+            ),
+            layer_idx,
+            seq_len,
+            attn_metadata.num_actual_tokens,
+            attn_metadata.max_seq_len,
+            query_lens.detach().cpu().tolist(),
+            attn_metadata.query_start_loc.detach().cpu().tolist(),
+            padding_prefix,
+            " | ".join(token_reports),
+        )
+
+    def _debug_log_recompute_kv_activation_match(
+        self,
+        *,
+        layer_idx: int,
+        attn_metadata: LServeAttentionMetadata,
+        prompt_key: torch.Tensor,
+        prompt_value: torch.Tensor,
+    ) -> None:
+        """Compare recomputed one-token K/V activations with the last cache slot."""
+        if not _lserve_recompute_debug_enabled():
+            return
+        if not self._should_debug_layer(layer_idx):
+            return
+        if self.kv_quant_granularity != "fine_grained" or self.kv_dtype != "int8":
+            self._debug_log(
+                "recompute_kv_activation_match layer=%d skipped: "
+                "granularity=%s kv_dtype=%s",
+                layer_idx,
+                self.kv_quant_granularity,
+                self.kv_dtype,
+            )
+            return
+        if attn_metadata.num_reqs <= 0 or attn_metadata.num_actual_tokens != 1:
+            return
+        if prompt_key.shape[0] == 0 or prompt_value.shape[0] == 0:
+            return
+
+        layer_position = self._get_layer_position(layer_idx, attn_metadata)
+        retrieval_flags = attn_metadata.retrieval_head_flags[layer_position]
+        retrieval_heads = torch.where(retrieval_flags != 0)[0]
+        if retrieval_heads.numel() == 0:
+            return
+
+        req_idx = 0
+        seq_len = int(attn_metadata.retrieval_context_lens[req_idx].item())
+        if seq_len <= 0:
+            return
+        token_pos = seq_len - 1
+        block_idx = token_pos // self.tokens_per_block
+        local_idx = token_pos % self.tokens_per_block
+        retrieval_block_tables = attn_metadata.retrieval_block_tables[layer_position]
+        if block_idx >= retrieval_block_tables.shape[-1]:
+            self._debug_log(
+                "recompute_kv_activation_match layer=%d skipped: "
+                "last_block=%d table_shape=%s",
+                layer_idx,
+                block_idx,
+                tuple(retrieval_block_tables.shape),
+            )
+            return
+
+        head_idx = int(retrieval_heads[0].item())
+        head_rank = int(attn_metadata.head_rank_table[layer_position][head_idx].item())
+        num_retrieval_heads = int(attn_metadata.num_retrieval_kv_heads[layer_position])
+        size_per_token = _kv_token_bytes(
+            num_kv_heads=num_retrieval_heads,
+            head_dim=self.head_size,
+            kv_dtype=self.kv_dtype,
+        )
+        scale_region_offset = self.tokens_per_block * size_per_token
+        data_offset = (
+            head_rank * self.tokens_per_block * self.head_size
+            + local_idx * self.head_size
+        )
+        scale_offset = scale_region_offset + 2 * (
+            head_rank * self.tokens_per_block + local_idx
+        )
+        zero_offset = scale_region_offset + 2 * (
+            num_retrieval_heads * self.tokens_per_block
+            + head_rank * self.tokens_per_block
+            + local_idx
+        )
+
+        try:
+            k_block_ptr = int(retrieval_block_tables[req_idx, 0, block_idx].item())
+            v_block_ptr = int(retrieval_block_tables[req_idx, 1, block_idx].item())
+            k_quant = np.frombuffer(
+                _cuda_copy_device_bytes(k_block_ptr + data_offset, self.head_size),
+                dtype=np.uint8,
+            ).astype(np.float32)
+            v_quant = np.frombuffer(
+                _cuda_copy_device_bytes(v_block_ptr + data_offset, self.head_size),
+                dtype=np.uint8,
+            ).astype(np.float32)
+            k_scale = float(
+                np.frombuffer(
+                    _cuda_copy_device_bytes(k_block_ptr + scale_offset, 2),
+                    dtype=np.float16,
+                )[0]
+            )
+            v_scale = float(
+                np.frombuffer(
+                    _cuda_copy_device_bytes(v_block_ptr + scale_offset, 2),
+                    dtype=np.float16,
+                )[0]
+            )
+            k_zero = float(
+                np.frombuffer(
+                    _cuda_copy_device_bytes(k_block_ptr + zero_offset, 2),
+                    dtype=np.float16,
+                )[0]
+            )
+            v_zero = float(
+                np.frombuffer(
+                    _cuda_copy_device_bytes(v_block_ptr + zero_offset, 2),
+                    dtype=np.float16,
+                )[0]
+            )
+        except Exception as exc:
+            self._debug_log(
+                "recompute_kv_activation_match layer=%d failed: %s",
+                layer_idx,
+                exc,
+            )
+            return
+
+        cache_k = (k_quant - k_zero) * k_scale
+        cache_v = (v_quant - v_zero) * v_scale
+        activation_k = prompt_key[0, head_idx].detach().float().cpu().numpy()
+        activation_v = prompt_value[0, head_idx].detach().float().cpu().numpy()
+        k_abs = np.abs(cache_k - activation_k)
+        v_abs = np.abs(cache_v - activation_v)
+        k_cosine = float(
+            np.dot(cache_k, activation_k)
+            / (np.linalg.norm(cache_k) * np.linalg.norm(activation_k) + 1e-12)
+        )
+        v_cosine = float(
+            np.dot(cache_v, activation_v)
+            / (np.linalg.norm(cache_v) * np.linalg.norm(activation_v) + 1e-12)
+        )
+        self._debug_log(
+            (
+                "recompute_kv_activation_match layer=%d seq_len=%d token=%d "
+                "head=%d head_rank=%d "
+                "K(scale=%.6e zero=%.6e max_abs=%.6e mean_abs=%.6e "
+                "cosine=%.6f) "
+                "V(scale=%.6e zero=%.6e max_abs=%.6e mean_abs=%.6e "
+                "cosine=%.6f) "
+                "k_quant=%s cache_k=%s activation_k=%s "
+                "v_quant=%s cache_v=%s activation_v=%s"
+            ),
+            layer_idx,
+            seq_len,
+            token_pos,
+            head_idx,
+            head_rank,
+            k_scale,
+            k_zero,
+            float(k_abs.max()),
+            float(k_abs.mean()),
+            k_cosine,
+            v_scale,
+            v_zero,
+            float(v_abs.max()),
+            float(v_abs.mean()),
+            v_cosine,
+            k_quant[:8].astype(np.int32).tolist(),
+            cache_k[:8].tolist(),
+            activation_k[:8].tolist(),
+            v_quant[:8].astype(np.int32).tolist(),
+            cache_v[:8].tolist(),
+            activation_v[:8].tolist(),
+        )
+
     def _debug_log_selector_snapshot(
         self,
         *,
@@ -2855,7 +3475,9 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
         stats_stride_bytes = num_retrieval_heads * self.head_size * half_bytes
         first_block = 0
         last_block = (seq_len - 1) // self.tokens_per_block
+        valid_tokens_in_last_block = ((seq_len - 1) % self.tokens_per_block) + 1
         block_indices = sorted({first_block, last_block})
+        stats_present = self.sparse_decode_mode == "sparse"
 
         table_prefix = retrieval_block_tables[
             req_idx, 0, : min(6, retrieval_block_tables.shape[-1])
@@ -2871,7 +3493,16 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                 summaries.append(f"block={block_idx}:k_ptr=0")
                 continue
 
+            if not stats_present:
+                summaries.append(
+                    f"block={block_idx} k_ptr={k_block_ptr} stats_present=False"
+                )
+                continue
+
             block_logs: list[str] = []
+            stats_nan_count = 0
+            stats_inf_count = 0
+            stats_finite_count = 0
             for sub_chunk_idx in range(min(2, sub_chunks_per_block)):
                 stats_base = (
                     k_block_ptr
@@ -2882,27 +3513,43 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                 head_offset = head_rank * self.head_size * half_bytes
                 stats_region_bytes = sub_chunks_per_block * stats_stride_bytes
                 max_ptr = stats_base + sub_chunk_offset + head_offset
-                min_ptr = stats_base + stats_region_bytes + sub_chunk_offset + head_offset
+                min_ptr = (
+                    stats_base
+                    + stats_region_bytes
+                    + sub_chunk_offset
+                    + head_offset
+                )
+                stats_sample_bytes = min(8, self.head_size) * half_bytes
                 max_vals = np.frombuffer(
-                    _cuda_copy_device_bytes(max_ptr, min(8, self.head_size) * half_bytes),
+                    _cuda_copy_device_bytes(max_ptr, stats_sample_bytes),
                     dtype=np.float16,
                 ).astype(np.float32)
                 min_vals = np.frombuffer(
-                    _cuda_copy_device_bytes(min_ptr, min(8, self.head_size) * half_bytes),
+                    _cuda_copy_device_bytes(min_ptr, stats_sample_bytes),
                     dtype=np.float16,
                 ).astype(np.float32)
+                stats_nan_count += int(np.isnan(max_vals).sum())
+                stats_nan_count += int(np.isnan(min_vals).sum())
+                stats_inf_count += int(np.isinf(max_vals).sum())
+                stats_inf_count += int(np.isinf(min_vals).sum())
+                stats_finite_count += int(np.isfinite(max_vals).sum())
+                stats_finite_count += int(np.isfinite(min_vals).sum())
                 block_logs.append(
-                    f"sub={sub_chunk_idx} max={max_vals.tolist()} min={min_vals.tolist()}"
+                    f"sub={sub_chunk_idx} max={max_vals.tolist()} "
+                    f"min={min_vals.tolist()}"
                 )
             summaries.append(
-                f"block={block_idx} k_ptr={k_block_ptr} {' ; '.join(block_logs)}"
+                f"block={block_idx} k_ptr={k_block_ptr} stats_present=True "
+                f"nan={stats_nan_count} inf={stats_inf_count} "
+                f"finite={stats_finite_count} {' ; '.join(block_logs)}"
             )
 
         self._debug_log(
             (
                 "selector_snapshot layer=%d req=%d seq_len=%d head_idx=%d "
                 "head_rank=%d retrieval_heads=%d table_shape=%s "
-                "k_ptr_prefix=%s %s"
+                "last_block=%d valid_tokens_in_last_block=%d "
+                "stats_present=%s k_ptr_prefix=%s %s"
             ),
             layer_idx,
             req_idx,
@@ -2911,6 +3558,9 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
             head_rank,
             num_retrieval_heads,
             tuple(retrieval_block_tables.shape),
+            last_block,
+            valid_tokens_in_last_block,
+            stats_present,
             table_prefix_list,
             " | ".join(summaries),
         )
@@ -3068,6 +3718,23 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
         padded_result[:num_actual].copy_(result)
         return padded_result
 
+    def _is_single_token_prompt_extend(
+        self,
+        attn_metadata: LServeAttentionMetadata,
+    ) -> bool:
+        """Return whether a prompt batch is a one-token cached-prefix extend."""
+        if not attn_metadata.is_prompt or attn_metadata.max_seq_len <= 1:
+            return False
+        query_lens = (
+            attn_metadata.query_start_loc[1 : attn_metadata.num_reqs + 1]
+            - attn_metadata.query_start_loc[: attn_metadata.num_reqs]
+        )
+        seq_lens = attn_metadata.seq_lens[: attn_metadata.num_reqs]
+        return bool(
+            torch.all(query_lens == 1).item()
+            and torch.any(seq_lens > 1).item()
+        )
+
     @override
     def forward(
         self,
@@ -3092,6 +3759,32 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
             return output.fill_(0)
 
         layer_idx = self._resolve_layer_idx(layer)
+        if (
+            attn_metadata.is_prompt
+            and self._is_single_token_prompt_extend(attn_metadata)
+            and _lserve_pd_skip_prompt_extend_attention()
+        ):
+            # In P/D serving the final prompt token D is already included in
+            # prefill-side KV, and the exact hidden state for D is transferred
+            # separately for first-token sampling. This prompt-extend step exists
+            # only to let vLLM's scheduler advance the decode worker request from
+            # "prompt" to "decode"; it must not recompute attention for D or write
+            # D into KV again. Returning zero preserves tensor shape while the
+            # model runner later replaces the sampled hidden row with prefill's
+            # transferred hidden state.
+            self._debug_log(
+                "prompt_extend_skip_attention layer=%d num_actual_tokens=%d "
+                "max_seq_len=%d seq_lens=%s",
+                layer_idx,
+                attn_metadata.num_actual_tokens,
+                attn_metadata.max_seq_len,
+                _summarize_tensor(attn_metadata.seq_lens),
+            )
+            result = torch.zeros_like(query)
+            if output is not None:
+                _ = output.copy_(result)
+                return output
+            return result
 
         if attn_metadata.is_prompt:
             q_size = self.num_heads * self.head_size
@@ -3140,11 +3833,25 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
             # processes valid tokens.
             num_actual = attn_metadata.num_actual_tokens
             qkv_for_kernel = qkv_proj_act_buffer[:num_actual]
+            recompute_kv_before = self._debug_collect_recompute_kv_snapshot(
+                layer_idx=layer_idx,
+                attn_metadata=attn_metadata,
+            )
 
             self._get_rope_kv_update(layer_idx).forward(
                 qkv_for_kernel,
                 attn_metadata=attn_metadata,
                 kv_scale_orig_quant=kv_scale_orig_quant,
+            )
+            recompute_kv_after = self._debug_collect_recompute_kv_snapshot(
+                layer_idx=layer_idx,
+                attn_metadata=attn_metadata,
+            )
+            self._debug_log_recompute_kv_update_effect(
+                layer_idx=layer_idx,
+                attn_metadata=attn_metadata,
+                before=recompute_kv_before,
+                after=recompute_kv_after,
             )
 
             # Copy the RoPE-transformed values back into the full padded buffer
@@ -3165,6 +3872,12 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                     key_after_rope=prompt_key,
                 )
             self._debug_log_kv_cache_comparison(
+                layer_idx=layer_idx,
+                attn_metadata=attn_metadata,
+                prompt_key=prompt_key,
+                prompt_value=prompt_value,
+            )
+            self._debug_log_recompute_kv_activation_match(
                 layer_idx=layer_idx,
                 attn_metadata=attn_metadata,
                 prompt_key=prompt_key,
@@ -3191,12 +3904,54 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                 prompt_key = prompt_key.to(orig_dtype)
                 prompt_value = prompt_value.to(orig_dtype)
 
-            result = self._get_prefill_attn(layer_idx).forward(
-                prompt_query,
-                prompt_key,
-                prompt_value,
-                attn_metadata,
-            )
+            if self._is_single_token_prompt_extend(attn_metadata):
+                self._debug_log(
+                    "prompt_extend_decode layer=%d num_actual_tokens=%d "
+                    "max_seq_len=%d seq_lens=%s",
+                    layer_idx,
+                    attn_metadata.num_actual_tokens,
+                    attn_metadata.max_seq_len,
+                    _summarize_tensor(attn_metadata.seq_lens),
+                )
+                self._debug_log_selector_snapshot(
+                    layer_idx=layer_idx,
+                    attn_metadata=attn_metadata,
+                )
+                original_num_rows = query.shape[0]
+                decode_query, decode_key, decode_value, num_actual = (
+                    self._slice_decode_tensors_to_actual_tokens(
+                        query,
+                        key,
+                        value,
+                        attn_metadata,
+                    )
+                )
+                if decode_query.dtype != torch.float16:
+                    decode_query = decode_query.to(torch.float16)
+                    decode_key = decode_key.to(torch.float16)
+                    decode_value = decode_value.to(torch.float16)
+                result, extra = self._get_decode_attn(layer_idx).forward(
+                    decode_query,
+                    decode_key,
+                    decode_value,
+                    attn_metadata=attn_metadata,
+                    kv_scale_quant_orig=kv_scale_quant_orig,
+                )
+                del extra
+                result = self._restore_decode_output_shape(
+                    result,
+                    original_num_rows=original_num_rows,
+                    num_actual=num_actual,
+                )
+                if result.dtype != orig_dtype:
+                    result = result.to(orig_dtype)
+            else:
+                result = self._get_prefill_attn(layer_idx).forward(
+                    prompt_query,
+                    prompt_key,
+                    prompt_value,
+                    attn_metadata,
+                )
         else:
             orig_dtype = query.dtype
             if orig_dtype != torch.float16:

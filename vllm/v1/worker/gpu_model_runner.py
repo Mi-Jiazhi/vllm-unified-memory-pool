@@ -4,6 +4,7 @@
 import functools
 import gc
 import itertools
+import os
 import threading
 import time
 from collections import defaultdict
@@ -216,6 +217,94 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.mm.encoder_cudagraph import EncoderCudaGraphManager
 
 logger = init_logger(__name__)
+
+
+def _lserve_logit_debug_enabled() -> bool:
+    """Return whether first-token logit comparison logs are enabled."""
+    value = os.environ.get("LSERVE_LOGIT_DEBUG", "")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _lserve_logit_debug_topk() -> int:
+    """Return how many top logits to include in debug logs."""
+    value = os.environ.get("LSERVE_LOGIT_DEBUG_TOPK", "20")
+    try:
+        return max(1, min(int(value), 100))
+    except ValueError:
+        return 20
+
+
+def _lserve_logit_debug_max_events() -> int:
+    """Return the maximum number of first-token logit debug events to emit."""
+    value = os.environ.get("LSERVE_LOGIT_DEBUG_MAX_EVENTS", "32")
+    try:
+        return max(0, int(value))
+    except ValueError:
+        return 32
+
+
+def _lserve_decode_logit_debug_enabled() -> bool:
+    """Return whether per-generation-step logit logs are enabled."""
+    value = os.environ.get("LSERVE_DECODE_LOGIT_DEBUG", "")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _lserve_decode_logit_debug_max_steps() -> int:
+    """Return the largest generated-token index to include in debug logs."""
+    value = os.environ.get("LSERVE_DECODE_LOGIT_DEBUG_MAX_STEPS", "16")
+    try:
+        return max(0, int(value))
+    except ValueError:
+        return 16
+
+
+def _lserve_decode_logit_debug_max_events() -> int:
+    """Return the maximum number of per-step logit debug events to emit."""
+    value = os.environ.get("LSERVE_DECODE_LOGIT_DEBUG_MAX_EVENTS", "128")
+    try:
+        return max(0, int(value))
+    except ValueError:
+        return 128
+
+
+def _lserve_decode_logit_debug_prompt_checksum() -> int | None:
+    """Return an optional prompt checksum filter for per-step logit logs."""
+    value = os.environ.get("LSERVE_DECODE_LOGIT_DEBUG_PROMPT_CHECKSUM", "")
+    if not value.strip():
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _lserve_hidden_debug_enabled() -> bool:
+    """Return whether LServe PD hidden-state exchange logs are enabled."""
+    value = os.environ.get("LSERVE_HIDDEN_DEBUG", "")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _lserve_hidden_debug_max_events() -> int:
+    """Return the maximum number of hidden-state debug events to emit."""
+    value = os.environ.get("LSERVE_HIDDEN_DEBUG_MAX_EVENTS", "64")
+    try:
+        return max(0, int(value))
+    except ValueError:
+        return 64
+
+
+def _lserve_pd_prefill_hidden_required(kv_cache_config: Any) -> bool:
+    """Return whether this runner must exchange LServe P/D prefill hidden."""
+    return getattr(kv_cache_config, "lserve_group_pairs", None) is not None
+
+
+def _token_checksum(token_ids: np.ndarray) -> int:
+    """Compute a stable compact checksum for prompt-token alignment."""
+    checksum = 0
+    modulus = 2**63 - 1
+    for idx, token_id in enumerate(token_ids.tolist()):
+        checksum = (checksum + (idx + 1) * int(token_id)) % modulus
+    return checksum
 
 AttnMetadataDict: TypeAlias = dict[str, AttentionMetadata]
 # list when ubatching is enabled
@@ -4316,8 +4405,16 @@ class GPUModelRunner(
         # Run the model.
         # Use persistent buffers for CUDA graphs.
         # When spec decode is enabled, defer connector finalization
-        # (wait_for_save + clear metadata) until after draft model runs.
-        defer_kv_connector_finalize = self.speculative_config is not None
+        # (wait_for_save + clear metadata) until after draft model runs. LServe
+        # P/D hidden transfer also needs deferral because the final prompt
+        # hidden row is only available during postprocess, after model_forward.
+        defer_kv_connector_finalize = (
+            self.speculative_config is not None
+            or (
+                _lserve_pd_prefill_hidden_required(self.kv_cache_config)
+                and has_kv_transfer_group()
+            )
+        )
         with (
             set_forward_context(
                 attn_metadata,
@@ -4372,6 +4469,12 @@ class GPUModelRunner(
                     )
 
                 sample_hidden_states = hidden_states[logits_indices]
+                sample_hidden_states = (
+                    self._exchange_lserve_prefill_hidden_states(
+                        sample_hidden_states,
+                        num_scheduled_tokens_np,
+                    )
+                )
                 logits = self.model.compute_logits(sample_hidden_states)
             else:
                 # Rare case.
@@ -4391,6 +4494,12 @@ class GPUModelRunner(
                     )
                     logits = None
                 else:
+                    sample_hidden_states = (
+                        self._exchange_lserve_prefill_hidden_states(
+                            sample_hidden_states,
+                            num_scheduled_tokens_np,
+                        )
+                    )
                     logits = self.model.compute_logits(sample_hidden_states)
 
                 model_output_broadcast_data: dict[str, Any] = {}
@@ -4402,6 +4511,17 @@ class GPUModelRunner(
                 )
                 assert broadcasted is not None
                 logits = broadcasted["logits"]
+
+            self._debug_log_first_token_logits(
+                logits,
+                logits_indices,
+                num_scheduled_tokens_np,
+            )
+            self._debug_log_decode_step_logits(
+                logits,
+                logits_indices,
+                num_scheduled_tokens_np,
+            )
 
         self.execute_model_state = ExecuteModelState(
             scheduler_output,
@@ -4423,6 +4543,285 @@ class GPUModelRunner(
             deferred_state_corrections_fn()
 
         return None
+
+    def _exchange_lserve_prefill_hidden_states(
+        self,
+        sample_hidden_states: torch.Tensor,
+        num_scheduled_tokens_np: np.ndarray,
+    ) -> torch.Tensor:
+        """Send or receive prefill-side prompt hidden states for LServe PD.
+
+        In P/D serving, the decode worker normally recomputes the final prompt
+        token as a single-token prompt-extend. For LServe this can differ from
+        standalone full-prefill numerics, so the prefill worker sends the exact
+        hidden row used for first-token logits and the decode worker substitutes
+        it before `compute_logits`.
+        """
+        if not _lserve_pd_prefill_hidden_required(self.kv_cache_config):
+            return sample_hidden_states
+        if not has_kv_transfer_group():
+            return sample_hidden_states
+
+        kv_connector = get_kv_transfer_group()
+        is_kv_producer = bool(getattr(kv_connector, "is_producer", False))
+        num_reqs = self.input_batch.num_reqs
+        num_sample_rows = min(num_reqs, sample_hidden_states.shape[0])
+        if num_sample_rows <= 0:
+            return sample_hidden_states
+
+        producer_hidden_states: dict[str, torch.Tensor] = {}
+        consumer_req_ids: list[str] = []
+        consumer_req_indices: list[int] = []
+        for req_idx, req_id in enumerate(self.input_batch.req_ids[:num_sample_rows]):
+            num_computed = int(self.input_batch.num_computed_tokens_cpu[req_idx])
+            num_scheduled = int(num_scheduled_tokens_np[req_idx])
+            prompt_len = int(self.input_batch.num_prompt_tokens[req_idx])
+            if not (num_computed < prompt_len <= num_computed + num_scheduled):
+                continue
+
+            if is_kv_producer:
+                producer_hidden_states[req_id] = sample_hidden_states[
+                    req_idx : req_idx + 1
+                ].detach()
+            elif num_scheduled == 1:
+                consumer_req_ids.append(req_id)
+                consumer_req_indices.append(req_idx)
+
+        if producer_hidden_states and hasattr(
+            kv_connector, "send_lserve_prefill_hidden_states"
+        ):
+            kv_connector.send_lserve_prefill_hidden_states(producer_hidden_states)
+
+        if not consumer_req_ids or not hasattr(
+            kv_connector, "recv_lserve_prefill_hidden_states"
+        ):
+            return sample_hidden_states
+
+        hidden_by_req_id = kv_connector.recv_lserve_prefill_hidden_states(
+            consumer_req_ids
+        )
+        if not hidden_by_req_id:
+            return sample_hidden_states
+
+        updated_sample_hidden_states = sample_hidden_states.clone()
+        for req_id, req_idx in zip(
+            consumer_req_ids,
+            consumer_req_indices,
+            strict=True,
+        ):
+            remote_hidden = hidden_by_req_id.get(req_id)
+            if remote_hidden is None:
+                continue
+            if remote_hidden.numel() != updated_sample_hidden_states[req_idx].numel():
+                logger.warning(
+                    "LServe PD prefill hidden shape mismatch req_id=%s "
+                    "remote_shape=%s local_shape=%s",
+                    req_id,
+                    tuple(remote_hidden.shape),
+                    tuple(updated_sample_hidden_states[req_idx].shape),
+                )
+                continue
+            self._debug_log_lserve_hidden_state(
+                req_id=req_id,
+                req_idx=req_idx,
+                remote_hidden=remote_hidden,
+            )
+            updated_sample_hidden_states[req_idx].copy_(
+                remote_hidden.reshape(-1).to(
+                    device=updated_sample_hidden_states.device,
+                    dtype=updated_sample_hidden_states.dtype,
+                )
+            )
+        return updated_sample_hidden_states
+
+    def _debug_log_lserve_hidden_state(
+        self,
+        *,
+        req_id: str,
+        req_idx: int,
+        remote_hidden: torch.Tensor,
+    ) -> None:
+        """Log compact stats for remote prefill hidden received by decode."""
+        if not _lserve_hidden_debug_enabled():
+            return
+        max_events = _lserve_hidden_debug_max_events()
+        emitted = getattr(self, "_lserve_hidden_debug_emitted", 0)
+        if max_events == 0 or emitted >= max_events:
+            return
+
+        prompt_len = int(self.input_batch.num_prompt_tokens[req_idx])
+        prompt_tokens = self.input_batch.token_ids_cpu[req_idx, :prompt_len]
+        row = remote_hidden.detach().float().reshape(-1)
+        logger.warning(
+            "[LSERVE_HIDDEN_DEBUG] req_id=%s prompt_len=%d "
+            "prompt_checksum=%d shape=%s dtype=%s finite=%s max=%.6f "
+            "min=%.6f mean=%.6f norm=%.6f",
+            req_id,
+            prompt_len,
+            _token_checksum(prompt_tokens),
+            tuple(remote_hidden.shape),
+            remote_hidden.dtype,
+            bool(torch.isfinite(row).all().item()),
+            float(row.max().item()),
+            float(row.min().item()),
+            float(row.mean().item()),
+            float(torch.linalg.vector_norm(row).item()),
+        )
+        self._lserve_hidden_debug_emitted = emitted + 1
+
+    def _debug_log_first_token_logits(
+        self,
+        logits: torch.Tensor | None,
+        logits_indices: torch.Tensor,
+        num_scheduled_tokens_np: np.ndarray,
+    ) -> None:
+        """Log first-output-token logits for prefill and prompt-extend cases."""
+        if not _lserve_logit_debug_enabled() or logits is None:
+            return
+        max_events = _lserve_logit_debug_max_events()
+        emitted = getattr(self, "_lserve_logit_debug_emitted", 0)
+        if max_events == 0 or emitted >= max_events:
+            return
+
+        num_reqs = self.input_batch.num_reqs
+        if logits.shape[0] < num_reqs or logits_indices.shape[0] < num_reqs:
+            return
+
+        topk = min(_lserve_logit_debug_topk(), logits.shape[-1])
+        for req_idx, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+            if emitted >= max_events:
+                break
+
+            num_computed = int(self.input_batch.num_computed_tokens_cpu[req_idx])
+            num_scheduled = int(num_scheduled_tokens_np[req_idx])
+            prompt_len = int(self.input_batch.num_prompt_tokens[req_idx])
+            if prompt_len <= 0 or num_computed + num_scheduled != prompt_len:
+                continue
+
+            if num_computed == 0 and num_scheduled == prompt_len:
+                phase = "full_prefill_last_prompt"
+            elif num_scheduled == 1 and num_computed == prompt_len - 1:
+                phase = "single_token_prompt_extend"
+            else:
+                phase = "chunked_prefill_last_prompt"
+
+            prompt_tokens = self.input_batch.token_ids_cpu[req_idx, :prompt_len]
+            prompt_prefix = prompt_tokens[: min(8, prompt_len)].tolist()
+            prompt_suffix = prompt_tokens[max(0, prompt_len - 8) :].tolist()
+            row = logits[req_idx].detach().float()
+            values, token_ids = torch.topk(row, k=topk)
+            values_cpu = values.cpu().tolist()
+            token_ids_cpu = token_ids.cpu().tolist()
+            finite = bool(torch.isfinite(row).all().item())
+
+            logger.warning(
+                "[LSERVE_LOGIT_DEBUG] phase=%s req_id=%s prompt_len=%d "
+                "prompt_checksum=%d prompt_prefix=%s prompt_suffix=%s "
+                "num_computed=%d num_scheduled=%d logits_index=%d "
+                "finite=%s row_max=%.6f row_min=%.6f top_token_ids=%s "
+                "top_logits=%s",
+                phase,
+                req_id,
+                prompt_len,
+                _token_checksum(prompt_tokens),
+                prompt_prefix,
+                prompt_suffix,
+                num_computed,
+                num_scheduled,
+                int(logits_indices[req_idx].item()),
+                finite,
+                float(row.max().item()),
+                float(row.min().item()),
+                token_ids_cpu,
+                values_cpu,
+            )
+            emitted += 1
+
+        self._lserve_logit_debug_emitted = emitted
+
+    def _debug_log_decode_step_logits(
+        self,
+        logits: torch.Tensor | None,
+        logits_indices: torch.Tensor,
+        num_scheduled_tokens_np: np.ndarray,
+    ) -> None:
+        """Log logits for early generated-token steps of selected prompts."""
+        if not _lserve_decode_logit_debug_enabled() or logits is None:
+            return
+        max_events = _lserve_decode_logit_debug_max_events()
+        emitted = getattr(self, "_lserve_decode_logit_debug_emitted", 0)
+        if max_events == 0 or emitted >= max_events:
+            return
+
+        num_reqs = self.input_batch.num_reqs
+        if logits.shape[0] < num_reqs or logits_indices.shape[0] < num_reqs:
+            return
+
+        max_steps = _lserve_decode_logit_debug_max_steps()
+        checksum_filter = _lserve_decode_logit_debug_prompt_checksum()
+        topk = min(_lserve_logit_debug_topk(), logits.shape[-1])
+        for req_idx, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+            if emitted >= max_events:
+                break
+
+            num_computed = int(self.input_batch.num_computed_tokens_cpu[req_idx])
+            num_scheduled = int(num_scheduled_tokens_np[req_idx])
+            prompt_len = int(self.input_batch.num_prompt_tokens[req_idx])
+            if prompt_len <= 0 or num_scheduled <= 0:
+                continue
+
+            if num_computed + num_scheduled == prompt_len:
+                output_token_index = 0
+                phase = (
+                    "full_prefill_last_prompt"
+                    if num_computed == 0
+                    else "prompt_extend_last_prompt"
+                )
+            elif num_scheduled == 1 and num_computed >= prompt_len:
+                output_token_index = num_computed - prompt_len + 1
+                phase = "decode"
+            else:
+                continue
+
+            if output_token_index > max_steps:
+                continue
+
+            prompt_tokens = self.input_batch.token_ids_cpu[req_idx, :prompt_len]
+            prompt_checksum = _token_checksum(prompt_tokens)
+            if checksum_filter is not None and prompt_checksum != checksum_filter:
+                continue
+
+            prompt_prefix = prompt_tokens[: min(8, prompt_len)].tolist()
+            prompt_suffix = prompt_tokens[max(0, prompt_len - 8) :].tolist()
+            row = logits[req_idx].detach().float()
+            values, token_ids = torch.topk(row, k=topk)
+            finite = bool(torch.isfinite(row).all().item())
+
+            logger.warning(
+                "[LSERVE_DECODE_LOGIT_DEBUG] phase=%s req_id=%s "
+                "prompt_len=%d prompt_checksum=%d output_token_index=%d "
+                "prompt_prefix=%s prompt_suffix=%s num_computed=%d "
+                "num_scheduled=%d logits_index=%d finite=%s row_max=%.6f "
+                "row_min=%.6f top_token_ids=%s top_logits=%s",
+                phase,
+                req_id,
+                prompt_len,
+                prompt_checksum,
+                output_token_index,
+                prompt_prefix,
+                prompt_suffix,
+                num_computed,
+                num_scheduled,
+                int(logits_indices[req_idx].item()),
+                finite,
+                float(row.max().item()),
+                float(row.min().item()),
+                token_ids.cpu().tolist(),
+                values.cpu().tolist(),
+            )
+            emitted += 1
+
+        self._lserve_decode_logit_debug_emitted = emitted
 
     @torch.inference_mode
     def sample_tokens(
@@ -4602,9 +5001,15 @@ class GPUModelRunner(
             propose_draft_token_ids(valid_sampled_token_ids)
 
         # Finalize KV connector (wait_for_save + clear metadata) after
-        # draft model runs. Deferred from target model forward to allow
-        # draft model to also save its KV cache.
-        if spec_config is not None:
+        # draft model runs or after LServe P/D prefill hidden has been queued.
+        finalize_deferred_kv_connector = (
+            spec_config is not None
+            or (
+                _lserve_pd_prefill_hidden_required(self.kv_cache_config)
+                and has_kv_transfer_group()
+            )
+        )
+        if finalize_deferred_kv_connector:
             self.finalize_kv_connector()
 
         with record_function_or_nullcontext("gpu_model_runner: eplb"):
