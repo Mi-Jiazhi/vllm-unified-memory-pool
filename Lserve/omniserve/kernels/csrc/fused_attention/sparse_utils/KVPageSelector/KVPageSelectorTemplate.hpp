@@ -1129,7 +1129,8 @@ namespace mmha
         const int context_length = tlength; // const int context_length = HAS_BEAMS ? input_length : tlength;
 
         const int n_sub_chunks = (context_length + kvCacheBuffer.tokensPerSubChunk - 1) / kvCacheBuffer.tokensPerSubChunk;
-        const int padded_n_sub_chunks = (n_sub_chunks + kvCacheBuffer.SubChunkGroupSize - 1) / kvCacheBuffer.SubChunkGroupSize * kvCacheBuffer.SubChunkGroupSize;
+        const int output_n_sub_chunks = (params.timestep + kvCacheBuffer.tokensPerSubChunk - 1) / kvCacheBuffer.tokensPerSubChunk;
+        const int padded_n_sub_chunks = (output_n_sub_chunks + kvCacheBuffer.SubChunkGroupSize - 1) / kvCacheBuffer.SubChunkGroupSize * kvCacheBuffer.SubChunkGroupSize;
         
         half *out_stats_ptr = (half*)(params.out) + ((bi * params.num_heads) + hi) * padded_n_sub_chunks; // NOTE (Shang): hoisting +logic_sub_chunk_now * params.num_heads;
             

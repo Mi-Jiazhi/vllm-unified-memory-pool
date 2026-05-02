@@ -72,7 +72,9 @@ void set_params(Masked_multihead_attention_params<T> &params,
                 const float rotary_embedding_scale,
                 const RotaryScalingType rotary_embedding_scale_type,
                 const bool neox_rotary_style,
-                const int qkv_batch_stride,
+                const int q_batch_stride,
+                const int k_batch_stride,
+                const int v_batch_stride,
                 const int tokens_per_block,
                 T *q_ptr,
                 T *k_ptr,
@@ -119,8 +121,11 @@ void set_params(Masked_multihead_attention_params<T> &params,
     params.out = out_ptr;
     params.cache_indir = nullptr;
     // Haotian: be very careful about qkv_batch_stride.
-    // k and v are not contiguous!!
-    params.stride = qkv_batch_stride;
+    // K/V can have a different batch stride from Q in GQA/MQA models.
+    params.stride = q_batch_stride;
+    params.q_stride = q_batch_stride;
+    params.k_stride = k_batch_stride;
+    params.v_stride = v_batch_stride;
     params.batch_size = batch_size;
     params.beam_width = 1;
     params.memory_max_len = memory_max_seqlen;
@@ -349,7 +354,8 @@ torch::Tensor single_query_attention(const torch::Tensor q,
         params.int8_kv_cache = true; 
         set_params(params, batch_size, nheads, nheads_kv, memory_max_seqlen, headdim, 
                    timestep, rotary_embedding_dim, rotary_base, rotary_embedding_scale, rotary_embedding_scale_type,
-                   neox_rotary_style, q.stride(0), tokens_per_block,
+                   neox_rotary_style, q.stride(0), k.stride(0), v.stride(0),
+                   tokens_per_block,
                    reinterpret_cast<DataType*>(q.data_ptr()),
                    reinterpret_cast<DataType*>(k.data_ptr()),
                    reinterpret_cast<DataType*>(v.data_ptr()),

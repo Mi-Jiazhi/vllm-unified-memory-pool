@@ -1655,7 +1655,7 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
                     // Base pointer to k cache block fo r beam's batch
                     Tcache *k_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getKBlockPtr(seqIdx, valid_time_now));
                     half *k_scale_quant_orig_local_ptr = reinterpret_cast<half *>(k_cache_batch + kvCacheBuffer.mBytesPerSeq);
-                    int k_scale_quant_orig_local_index = kvCacheBuffer.getLocalIdx(valid_time_now) * num_heads_kv + hi_kv;
+                    int k_scale_quant_orig_local_index = hi_kv * kvCacheBuffer.mTokensPerBlock + kvCacheBuffer.getLocalIdx(valid_time_now);
                     // k_scale_quant_orig_local[k_loop] = __half2float(params.k_scale_quant_orig[(seqIdx * max_seq_len + valid_time_now) * num_heads_kv + hi_kv]);
                     k_scale_quant_orig_local[k_loop] = __half2float(k_scale_quant_orig_local_ptr[k_scale_quant_orig_local_index]);
 #pragma unroll
@@ -2006,7 +2006,7 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
                         Tcache *v_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getVBlockPtr(rowIdx, time_idx));
 
                         half *v_scale_quant_orig_local_ptr = reinterpret_cast<half *>(v_cache_batch + kvCacheBuffer.mBytesPerSeq);
-                        int v_scale_quant_orig_local_index = kvCacheBuffer.getLocalIdx(time_idx) * num_heads_kv + hi_kv;
+                        int v_scale_quant_orig_local_index = hi_kv * kvCacheBuffer.mTokensPerBlock + kvCacheBuffer.getLocalIdx(time_idx);
 
                         v_vec_cache[v_loop] = *reinterpret_cast<const V_vec_m *>(&v_cache_batch[inBlockIdx]);
                         // v_scale_quant_orig_local[v_loop] = __half2float(params.v_scale_quant_orig[(rowIdx * max_seq_len + time_idx) * num_heads_kv + hi_kv]);

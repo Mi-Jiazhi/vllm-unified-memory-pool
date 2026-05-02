@@ -1200,6 +1200,15 @@ class LServeDecodeAttention:
             return False
         return bool(torch.any(lengths != lengths[0]).item())
 
+    def _can_batch_heterogeneous_decode(self) -> bool:
+        """Return whether the selected decode kernel is row-length aware."""
+        if self.sparse_decode_mode == "pure_dense":
+            return True
+        return (
+            self.kv_quant_granularity == "fine_grained"
+            and self.sparse_decode_mode == "sparse"
+        )
+
     def _slice_decode_metadata_for_request(
         self,
         attn_metadata: LServeAttentionMetadata,
@@ -1971,12 +1980,12 @@ class LServeDecodeAttention:
             )
 
         if (
-            self.sparse_decode_mode != "pure_dense"
+            not self._can_batch_heterogeneous_decode()
             and self._should_split_heterogeneous_decode_batch(q, attn_metadata)
         ):
-            # Non-pure-dense LServe decode kernels still have batch-max timestep
-            # assumptions in their launch/template paths. Split heterogeneous
-            # batches there until those CUDA kernels are fully row-length aware.
+            # Kernels that are not yet row-length aware still have batch-max
+            # timestep assumptions in their launch/template paths. Split only
+            # those heterogeneous batches until their CUDA paths are fixed.
             outputs: list[torch.Tensor] = []
             extras: list[torch.Tensor] = []
             for req_idx in range(int(attn_metadata.num_reqs)):

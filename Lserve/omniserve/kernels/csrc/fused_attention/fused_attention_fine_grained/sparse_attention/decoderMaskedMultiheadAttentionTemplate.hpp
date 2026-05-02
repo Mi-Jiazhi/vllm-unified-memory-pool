@@ -811,9 +811,28 @@ namespace mmha
         // Note that the maximum sequence length supported by the model might be greater than this.
         const auto max_seq_len = static_cast<unsigned>(params.memory_max_len);
         assert(max_seq_len > 0);
-        // The current timestep (including paddings).
-        // It is only used to calculate the smem stride.
-        const auto timestep = static_cast<unsigned>(DO_MULTI_BLOCK ? params.timesteps_per_block : IS_RETRIEVAL_HEAD ? params.timestep : kvCacheBuffer.sinkTokenLen + kvCacheBuffer.localTokenLen);
+
+        // The batch/beam idx.
+        const auto bi = blockIdx.y;
+
+        // params.timestep is the batch maximum used by the host launch code to
+        // size dynamic shared memory. In vLLM serving, a decode batch can contain
+        // requests with different context lengths. Retrieval-head blocks must use
+        // the row's own timestep for their shared-memory layout; otherwise
+        // qk_smem/logits_smem partitioning differs from the per-request launch
+        // and can overlap for shorter rows. Streaming heads keep their fixed
+        // sink+local physical window.
+        //
+        // length_per_sample includes the current token. tlength below excludes it
+        // and denotes the KV-cache history length / current-token slot index.
+        const int row_timestep = params.length_per_sample
+                                     ? max(params.length_per_sample[bi], 1)
+                                     : params.timestep;
+        const auto timestep = static_cast<unsigned>(
+            DO_MULTI_BLOCK ? params.timesteps_per_block
+                           : (IS_RETRIEVAL_HEAD
+                                  ? row_timestep
+                                  : kvCacheBuffer.sinkTokenLen + kvCacheBuffer.localTokenLen));
 
 #ifdef ENABLE_MULTI_BLOCK_OPTION
         constexpr bool MULTI_BLOCK_FLAG = DO_MULTI_BLOCK;
@@ -906,8 +925,6 @@ namespace mmha
         constexpr unsigned QK_VECS_PER_Dh_MAX{Dh_MAX / QK_VEC_SIZE};
         static_assert(THREADS_PER_BLOCK >= QK_VECS_PER_Dh_MAX);
 
-        // The batch/beam idx
-        const auto bi = blockIdx.y;
         // half *k_scale_quant_orig_ptr = params.k_scale_quant_orig[bi];
         // half *v_scale_quant_orig_ptr = params.v_scale_quant_orig[bi];
         if (params.finished != nullptr && params.finished[bi])
@@ -961,9 +978,9 @@ namespace mmha
         // const int tlength = DO_CROSS_ATTENTION
         //                         ? params.memory_length_per_sample[bi] - 1
         //                         : (params.length_per_sample ? (params.length_per_sample[bi] - 1) : static_cast<int>(timestep));
-        const int tlength = (params.length_per_sample ? (params.length_per_sample[bi] - 1) : static_cast<int>(params.timestep));
+        const int tlength = row_timestep - 1;
         // The context length for beam searching optimization (all points to beam 0).
-        const int input_length = params.input_lengths[bi];
+        const int input_length = params.input_lengths ? params.input_lengths[bi] : tlength;
 
         // The offset in the Q and K buffer also accounts for the batch.
         const auto qk_vec_idx = tidx * QK_VEC_SIZE;
@@ -1048,8 +1065,8 @@ namespace mmha
                                        params.rotary_embedding_scale_type, params.rotary_embedding_dim, params.rotary_embedding_max_positions,
                                        tlength);
             // Query
-            // The stride between tokens. We may be able to always use params.stride.
-            uint32_t q_stride = params.stride ? static_cast<uint32_t>(params.stride) : (num_heads * Dh);
+            // The stride between tokens. Q/K/V can differ in GQA/MQA batched decode.
+            uint32_t q_stride = params.q_stride ? static_cast<uint32_t>(params.q_stride) : (num_heads * Dh);
             // The offset.
             const auto q_offset = flat_index_strided3(bi, hi, qk_vec_idx, q_stride, Dh);
 
@@ -1061,8 +1078,8 @@ namespace mmha
             {
                 // Removed DO_CROSS_ATTENTION branch
                 // Key
-                // The stride between tokens. We may be able to always use params.stride.
-                uint32_t k_stride = params.stride ? static_cast<uint32_t>(params.stride) : (num_heads_kv * Dh);
+                // The stride between tokens. Q/K/V can differ in GQA/MQA batched decode.
+                uint32_t k_stride = params.k_stride ? static_cast<uint32_t>(params.k_stride) : (num_heads_kv * Dh);
                 // The offset.
                 const auto k_offset = flat_index_strided3(bi, hi_kv, qk_vec_idx, k_stride, Dh);
                 {
@@ -1089,7 +1106,7 @@ namespace mmha
         // The hidden dimensions computed by this particular thread.
         const auto vi = v_idx.y;
 
-        uint32_t v_stride = params.stride ? static_cast<uint32_t>(params.stride) : (num_heads_kv * Dh);
+        uint32_t v_stride = params.v_stride ? static_cast<uint32_t>(params.v_stride) : (num_heads_kv * Dh);
         const auto v_offset = flat_index_strided3(bi, hi_kv, vi, v_stride, Dh);
 
         V_vec_k v; // , v_bias;
@@ -1791,7 +1808,7 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
                     // Base pointer to k cache block fo r beam's batch
                     Tcache *k_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getKBlockPtr(seqIdx, logic_time_now));
                     half *k_scale_quant_orig_local_ptr = reinterpret_cast<half *>(k_cache_batch + kvCacheBuffer.mBytesPerSeq);
-                    int k_scale_quant_orig_local_index = local_idx * num_head_kv_buffer + head_rank;
+                    int k_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + local_idx;
                     // k_scale_quant_orig_local[k_loop] = __half2float(params.k_scale_quant_orig[(seqIdx * max_seq_len + valid_time_now) * num_heads_kv + hi_kv]);
                     k_scale_quant_orig_local[k_loop] = __half2float(k_scale_quant_orig_local_ptr[k_scale_quant_orig_local_index]);
 #pragma unroll
@@ -2242,7 +2259,7 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
                         Tcache *v_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getVBlockPtr(rowIdx, logic_time_now));
 
                         half *v_scale_quant_orig_local_ptr = reinterpret_cast<half *>(v_cache_batch + kvCacheBuffer.mBytesPerSeq);
-                        int v_scale_quant_orig_local_index = kvCacheBuffer.getLocalIdx(logic_time_now) * num_head_kv_buffer + head_rank;
+                        int v_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + kvCacheBuffer.getLocalIdx(logic_time_now);
 
                         v_vec_cache[v_loop] = *reinterpret_cast<const V_vec_m *>(&v_cache_batch[inBlockIdx]);
                         // v_scale_quant_orig_local[v_loop] = __half2float(params.v_scale_quant_orig[(rowIdx * max_seq_len + time_idx) * num_heads_kv + hi_kv]);
@@ -2311,8 +2328,8 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
             {
                 // Removed DO_CROSS_ATTENTION branch
                 // Trigger the loads from the V buffer.
-                // The stride between tokens. We may be able to always use params.stride.
-                uint32_t v_stride = params.stride ? static_cast<uint32_t>(params.stride) : (num_heads_kv * Dh);
+                // The stride between tokens. Q/K/V can differ in GQA/MQA batched decode.
+                uint32_t v_stride = params.v_stride ? static_cast<uint32_t>(params.v_stride) : (num_heads_kv * Dh);
                 // The offset.
                 const auto v_offset = flat_index_strided3(bi, hi_kv, vi, v_stride, Dh);
                 {

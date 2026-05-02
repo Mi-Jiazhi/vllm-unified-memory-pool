@@ -108,6 +108,11 @@ struct Multihead_attention_params_base
 
     // Stride to handle the case when KQV is a single buffer
     int stride = 0;
+    // Per tensor batch strides. GQA/MQA uses fewer KV heads than query heads,
+    // so a single query stride is not valid for K/V in batched decode.
+    int q_stride = 0;
+    int k_stride = 0;
+    int v_stride = 0;
 
     // The batch size.
     int batch_size = 0;
