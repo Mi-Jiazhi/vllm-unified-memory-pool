@@ -270,7 +270,7 @@ __global__ void applyBiasRopeUpdateKVCache(T *QKV, T *Q, KVCacheBuffer kvCacheBu
 
         const int channelIdx{tidx};
         const int tokenIdxLowerBound = max(actual_seq_len - cyclic_kv_cache_len + sink_token_len, sink_token_len);
-        const bool valid_kv_cache_pos = kvCacheBuffer.data != nullptr // In KV-cache-less mode. No need to store KV values
+        const bool valid_kv_cache_pos = kvCacheBuffer.hasData() // In KV-cache-less mode. No need to store KV values
                                         && (token_idx_in_seq >= tokenIdxLowerBound || token_idx_in_seq < sink_token_len);
         const int token_kv_idx = token_idx_in_seq; // kvCacheBuffer.getKVTokenIdx(token_idx_in_seq);
 

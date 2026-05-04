@@ -74,6 +74,10 @@ def pure_dense_attention(
     neox_rotary_style: bool,
     int4_kv: bool,
     kv_cache_with_zeros: bool,
+    base_k_ptr: int = 0,
+    base_v_ptr: int = 0,
+    bytes_per_block_k: int = 0,
+    bytes_per_block_v: int = 0,
 ) -> torch.Tensor:
     """Pure dense single-query decode attention (no head sparsity).
 
@@ -97,6 +101,10 @@ def pure_dense_attention(
         neox_rotary_style,
         int4_kv,
         kv_cache_with_zeros,
+        base_k_ptr,
+        base_v_ptr,
+        bytes_per_block_k,
+        bytes_per_block_v,
     )
 
 
@@ -128,6 +136,14 @@ def fine_grained_dense_attention(
     int4_kv: bool,
     kv_cache_with_zeros: bool,
     multiblock_switch: int = 2048,
+    retrieval_base_k_ptr: int = 0,
+    retrieval_base_v_ptr: int = 0,
+    retrieval_bytes_per_block_k: int = 0,
+    retrieval_bytes_per_block_v: int = 0,
+    streaming_base_k_ptr: int = 0,
+    streaming_base_v_ptr: int = 0,
+    streaming_bytes_per_block_k: int = 0,
+    streaming_bytes_per_block_v: int = 0,
 ) -> torch.Tensor:
     """Fine-grained dense decode attention with dual retrieval/streaming block tables.
 
@@ -162,6 +178,14 @@ def fine_grained_dense_attention(
         int4_kv,
         kv_cache_with_zeros,
         multiblock_switch,
+        retrieval_base_k_ptr,
+        retrieval_base_v_ptr,
+        retrieval_bytes_per_block_k,
+        retrieval_bytes_per_block_v,
+        streaming_base_k_ptr,
+        streaming_base_v_ptr,
+        streaming_bytes_per_block_k,
+        streaming_bytes_per_block_v,
     )
 
 
@@ -196,6 +220,14 @@ def fine_grained_sparse_attention(
     sub_chunk_size: int,
     hidden_dim_per_retrieval_token: int,
     multiblock_switch: int,
+    retrieval_base_k_ptr: int = 0,
+    retrieval_base_v_ptr: int = 0,
+    retrieval_bytes_per_block_k: int = 0,
+    retrieval_bytes_per_block_v: int = 0,
+    streaming_base_k_ptr: int = 0,
+    streaming_base_v_ptr: int = 0,
+    streaming_bytes_per_block_k: int = 0,
+    streaming_bytes_per_block_v: int = 0,
 ) -> torch.Tensor:
     """Fine-grained sparse decode attention with dynamic top-k page selection.
 
@@ -232,6 +264,14 @@ def fine_grained_sparse_attention(
         sub_chunk_size,
         hidden_dim_per_retrieval_token,
         multiblock_switch,
+        retrieval_base_k_ptr,
+        retrieval_base_v_ptr,
+        retrieval_bytes_per_block_k,
+        retrieval_bytes_per_block_v,
+        streaming_base_k_ptr,
+        streaming_base_v_ptr,
+        streaming_bytes_per_block_k,
+        streaming_bytes_per_block_v,
     )
 
 
@@ -265,6 +305,14 @@ def per_tensor_dense_attention(
     int4_kv: bool,
     kv_cache_with_zeros: bool,
     multiblock_switch: int = 2048,
+    retrieval_base_k_ptr: int = 0,
+    retrieval_base_v_ptr: int = 0,
+    retrieval_bytes_per_block_k: int = 0,
+    retrieval_bytes_per_block_v: int = 0,
+    streaming_base_k_ptr: int = 0,
+    streaming_base_v_ptr: int = 0,
+    streaming_bytes_per_block_k: int = 0,
+    streaming_bytes_per_block_v: int = 0,
 ) -> torch.Tensor:
     """Per-tensor dense decode attention with dual block tables and KV dequant scales.
 
@@ -300,6 +348,14 @@ def per_tensor_dense_attention(
         int4_kv,
         kv_cache_with_zeros,
         multiblock_switch,
+        retrieval_base_k_ptr,
+        retrieval_base_v_ptr,
+        retrieval_bytes_per_block_k,
+        retrieval_bytes_per_block_v,
+        streaming_base_k_ptr,
+        streaming_base_v_ptr,
+        streaming_bytes_per_block_k,
+        streaming_bytes_per_block_v,
     )
 
 
@@ -336,6 +392,14 @@ def per_tensor_sparse_attention(
     sub_chunk_size: int,
     hidden_dim_per_retrieval_token: int,
     multiblock_switch: int,
+    retrieval_base_k_ptr: int = 0,
+    retrieval_base_v_ptr: int = 0,
+    retrieval_bytes_per_block_k: int = 0,
+    retrieval_bytes_per_block_v: int = 0,
+    streaming_base_k_ptr: int = 0,
+    streaming_base_v_ptr: int = 0,
+    streaming_bytes_per_block_k: int = 0,
+    streaming_bytes_per_block_v: int = 0,
 ) -> torch.Tensor:
     """Per-tensor sparse decode attention with dynamic top-k page selection.
 
@@ -374,6 +438,14 @@ def per_tensor_sparse_attention(
         sub_chunk_size,
         hidden_dim_per_retrieval_token,
         multiblock_switch,
+        retrieval_base_k_ptr,
+        retrieval_base_v_ptr,
+        retrieval_bytes_per_block_k,
+        retrieval_bytes_per_block_v,
+        streaming_base_k_ptr,
+        streaming_base_v_ptr,
+        streaming_bytes_per_block_k,
+        streaming_bytes_per_block_v,
     )
 
 
@@ -408,6 +480,14 @@ def page_selector(
     sub_chunk_size: int,
     hidden_dim_per_retrieval_token: int,
     multiblock_switch: int,
+    retrieval_base_k_ptr: int = 0,
+    retrieval_base_v_ptr: int = 0,
+    retrieval_bytes_per_block_k: int = 0,
+    retrieval_bytes_per_block_v: int = 0,
+    streaming_base_k_ptr: int = 0,
+    streaming_base_v_ptr: int = 0,
+    streaming_bytes_per_block_k: int = 0,
+    streaming_bytes_per_block_v: int = 0,
 ) -> torch.Tensor:
     """KV page selector — computes per-sub-chunk attention statistics for top-k page selection.
 
@@ -444,4 +524,12 @@ def page_selector(
         sub_chunk_size,
         hidden_dim_per_retrieval_token,
         multiblock_switch,
+        retrieval_base_k_ptr,
+        retrieval_base_v_ptr,
+        retrieval_bytes_per_block_k,
+        retrieval_bytes_per_block_v,
+        streaming_base_k_ptr,
+        streaming_base_v_ptr,
+        streaming_bytes_per_block_k,
+        streaming_bytes_per_block_v,
     )

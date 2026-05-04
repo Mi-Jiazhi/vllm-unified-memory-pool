@@ -303,7 +303,7 @@ inline __device__ void applyBiasRopeUpdateKVCacheCompute(T *QKV, T *Q, KVCacheBu
         const int channelIdx{tidx};
         // added by JXGuo: tokenIdxLowerBound indicates the minimum value of the token that can be processed
         
-        bool valid_kv_cache_pos = kvCacheBuffer.data != nullptr; // In KV-cache-less mode. No need to store KV values
+        bool valid_kv_cache_pos = kvCacheBuffer.hasData(); // In KV-cache-less mode. No need to store KV values
         if (is_retrieval_head){
             const int tokenIdxLowerBound = max(final_kv_seq_len - cyclic_kv_cache_len + sink_token_len, sink_token_len);
             valid_kv_cache_pos = valid_kv_cache_pos && (token_idx_in_seq >= tokenIdxLowerBound || token_idx_in_seq < sink_token_len);

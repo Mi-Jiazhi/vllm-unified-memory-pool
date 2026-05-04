@@ -169,7 +169,11 @@ torch::Tensor single_query_attention(const torch::Tensor q,
                                      // neox_rotary_style = not interleaved
                                      const bool neox_rotary_style,
                                      const bool int4_kv_cache,
-                                     const bool kv_cache_with_zeros) {
+                                     const bool kv_cache_with_zeros,
+                                     const int64_t base_k_ptr = 0,
+                                     const int64_t base_v_ptr = 0,
+                                     const int bytes_per_block_k = 0,
+                                     const int bytes_per_block_v = 0) {
     CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v); CHECK_DEVICE(kv_pointers);
     int batch_size = kv_pointers.size(0);
     int nheads = q.size(1);
@@ -185,6 +189,8 @@ torch::Tensor single_query_attention(const torch::Tensor q,
     TORCH_CHECK(v.stride(2) == 1 && v.stride(1) == headdim);
     // TORCH_CHECK(q.stride(0) == k.stride(0) && q.stride(0) == v.stride(0));
     CHECK_CONTIGUOUS(kv_pointers);
+    TORCH_CHECK(kv_pointers.dim() == 2 || kv_pointers.dim() == 3,
+                "kv_pointers must be a [B, M] block-id table or [B, 2, M] pointer table");
     // CHECK_CONTIGUOUS(k);
 
     if (length_per_sample_.has_value()) {
@@ -214,7 +220,19 @@ torch::Tensor single_query_attention(const torch::Tensor q,
         Masked_multihead_attention_params<DataType> params;
         // KVLinearBuffer kv_buffer{batch_size, 1, memory_max_seqlen, nheads_kv * headdim * sizeof(kv_cache.scalar_type())};
         KVBlockArray kv_buffer(batch_size, kv_pointers.size(-1), tokens_per_block, size_per_token);
-        kv_buffer.data = reinterpret_cast<int64_t*>(kv_pointers.data_ptr());
+        if (kv_pointers.dim() == 2) {
+            TORCH_CHECK(kv_pointers.dtype() == torch::kInt32,
+                        "2D KV block table must have dtype int32");
+            kv_buffer.block_ids = kv_pointers.data_ptr<int32_t>();
+            kv_buffer.base_k_ptr = base_k_ptr;
+            kv_buffer.base_v_ptr = base_v_ptr;
+            kv_buffer.bytes_per_block_k = bytes_per_block_k;
+            kv_buffer.bytes_per_block_v = bytes_per_block_v;
+        } else {
+            TORCH_CHECK(kv_pointers.dtype() == torch::kInt64,
+                        "3D KV pointer table must have dtype int64");
+            kv_buffer.data = reinterpret_cast<int64_t*>(kv_pointers.data_ptr());
+        }
         params.int8_kv_cache = true; 
         set_params(params, batch_size, nheads, nheads_kv, memory_max_seqlen, headdim, 
                    timestep, rotary_embedding_dim, rotary_base, neox_rotary_style,

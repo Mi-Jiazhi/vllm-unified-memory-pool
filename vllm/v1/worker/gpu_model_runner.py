@@ -2261,37 +2261,6 @@ class GPUModelRunner(
                 padding_offsets[seq_begin:seq_end] = batch_idx * max_seqlen - seq_begin
             return padding_offsets
 
-        def _pad_lserve_pointer_rows(
-            pointer_rows: list[tuple[list[int], list[int]]],
-            min_cols: int = 1,
-        ) -> torch.Tensor:
-            """Pad per-request pointer rows into a uniform block table tensor.
-
-            ``min_cols`` enforces a minimum number of columns.  For streaming
-            block tables this MUST be ``sink_block_count + local_block_count``
-            because the CUDA kernel's ``KVBlockArray::getBlockPtr`` can index
-            up to ``sinkBlockNum + localBlockNum - 1`` before the
-            ``valid_kv_cache_pos`` guard.  Providing fewer columns causes an
-            out-of-bounds memory access.
-            """
-            max_len = max((len(k_ptrs) for k_ptrs, _ in pointer_rows), default=0)
-            # Kernel unconditionally dereferences block table pointers before
-            # checking valid_kv_cache_pos; ensure enough columns so the
-            # dereference reads valid (zero) int64 values instead of OOB memory.
-            max_len = max(max_len, min_cols)
-            table_np = np.zeros(
-                (len(pointer_rows), 2, max_len),
-                dtype=np.int64,
-            )
-            for row_idx, (k_ptrs, v_ptrs) in enumerate(pointer_rows):
-                if k_ptrs:
-                    table_np[row_idx, 0, : len(k_ptrs)] = k_ptrs
-                    table_np[row_idx, 1, : len(v_ptrs)] = v_ptrs
-            return torch.from_numpy(table_np).to(
-                device=self.device,
-                non_blocking=True,
-            )
-
         def _get_lserve_window_tokens() -> tuple[int, int]:
             """Read streaming window sizes from DecAttnConfig."""
             sp_attn_config = getattr(self.vllm_config, "lserve_sp_attn_config", None)
@@ -2304,6 +2273,163 @@ class GPUModelRunner(
             local_size = getattr(dec_attn_config, "dec_local_token", 0)
             return int(sink_size or 0), int(local_size or 0)
 
+        def _empty_lserve_block_id_table(min_cols: int) -> torch.Tensor:
+            """Return an all-null LServe block-id table."""
+            return torch.full(
+                (num_reqs_padded, min_cols),
+                -1,
+                dtype=torch.int32,
+                device=self.device,
+            )
+
+        def _build_lserve_block_id_table_from_cpu(
+            block_id_rows: list[list[int]],
+            min_cols: int = 1,
+        ) -> torch.Tensor:
+            """Build an int32 LServe block-id table with legacy row padding.
+
+            The previous LServe path constructed a per-request K/V pointer table
+            from the CPU block table and zero-padded columns past each row's
+            logical length. Keep that row/column contract while passing compact
+            block IDs instead of full K/V pointers to CUDA.
+            """
+            max_cols = max((len(row) for row in block_id_rows), default=0)
+            max_cols = max(max_cols, min_cols)
+            if max_cols == 0:
+                return _empty_lserve_block_id_table(0)
+            table_np = np.full(
+                (len(block_id_rows), max_cols),
+                -1,
+                dtype=np.int32,
+            )
+            for row_idx, block_ids in enumerate(block_id_rows):
+                if block_ids:
+                    table_np[row_idx, :len(block_ids)] = block_ids
+            return torch.from_numpy(table_np).to(
+                device=self.device,
+                non_blocking=True,
+            )
+
+        def _translate_lserve_block_ids_to_kv_ptrs(
+            block_ids: list[int],
+            *,
+            base_k_ptr: int,
+            base_v_ptr: int,
+            bytes_per_block_k: int,
+            bytes_per_block_v: int,
+        ) -> tuple[list[int], list[int]]:
+            """Translate one legacy LServe block-id row into K/V pointers."""
+            k_ptrs = [
+                base_k_ptr + block_id * bytes_per_block_k
+                for block_id in block_ids
+            ]
+            v_ptrs = [
+                base_v_ptr + block_id * bytes_per_block_v
+                for block_id in block_ids
+            ]
+            return k_ptrs, v_ptrs
+
+        def _pad_lserve_pointer_rows(
+            pointer_rows: list[tuple[list[int], list[int]]],
+            min_cols: int = 1,
+        ) -> tuple[torch.Tensor, np.ndarray]:
+            """Build the legacy 3D K/V pointer table and its CPU copy."""
+            max_cols = max((len(k_ptrs) for k_ptrs, _ in pointer_rows), default=0)
+            max_cols = max(max_cols, min_cols)
+            pointer_np = np.zeros(
+                (len(pointer_rows), 2, max_cols),
+                dtype=np.int64,
+            )
+            for row_idx, (k_ptrs, v_ptrs) in enumerate(pointer_rows):
+                if k_ptrs:
+                    pointer_np[row_idx, 0, :len(k_ptrs)] = k_ptrs
+                    pointer_np[row_idx, 1, :len(v_ptrs)] = v_ptrs
+            pointer_tensor = torch.from_numpy(pointer_np).to(
+                device=self.device,
+                non_blocking=True,
+            )
+            return pointer_tensor, pointer_np
+
+        def _empty_lserve_pointer_table(
+            min_cols: int,
+        ) -> tuple[torch.Tensor, np.ndarray]:
+            """Return a batch-major all-null legacy K/V pointer table."""
+            return _pad_lserve_pointer_rows(
+                [([], []) for _ in range(num_reqs_padded)],
+                min_cols=min_cols,
+            )
+
+        def _resolve_lserve_block_id_rows_to_pointer_np(
+            block_id_rows: list[list[int]],
+            *,
+            base_k_ptr: int,
+            base_v_ptr: int,
+            bytes_per_block_k: int,
+            bytes_per_block_v: int,
+            min_cols: int = 1,
+        ) -> np.ndarray:
+            """Resolve compact block IDs exactly as the CUDA path should."""
+            max_cols = max((len(row) for row in block_id_rows), default=0)
+            max_cols = max(max_cols, min_cols)
+            pointer_np = np.zeros(
+                (len(block_id_rows), 2, max_cols),
+                dtype=np.int64,
+            )
+            for row_idx, block_ids in enumerate(block_id_rows):
+                for col_idx, block_id in enumerate(block_ids):
+                    if block_id < 0:
+                        continue
+                    pointer_np[row_idx, 0, col_idx] = (
+                        base_k_ptr + block_id * bytes_per_block_k
+                    )
+                    pointer_np[row_idx, 1, col_idx] = (
+                        base_v_ptr + block_id * bytes_per_block_v
+                    )
+            return pointer_np
+
+        def _compare_lserve_pointer_tables(
+            label: str,
+            layer_name: str,
+            legacy_pointer_np: np.ndarray,
+            resolved_pointer_np: np.ndarray,
+        ) -> None:
+            """Log the first mismatches between old pointers and new IDs."""
+            if legacy_pointer_np.shape != resolved_pointer_np.shape:
+                logger.error(
+                    "[LSERVE_POINTER_COMPARE] %s layer=%s shape mismatch "
+                    "legacy=%s resolved=%s",
+                    label,
+                    layer_name,
+                    legacy_pointer_np.shape,
+                    resolved_pointer_np.shape,
+                )
+                return
+            mismatch = legacy_pointer_np != resolved_pointer_np
+            if not np.any(mismatch):
+                return
+            max_events = int(os.environ.get(
+                "LSERVE_POINTER_COMPARE_MAX_EVENTS", "16"))
+            event_count = int(getattr(self, "_lserve_pointer_compare_events", 0))
+            if event_count >= max_events:
+                return
+            mismatch_idx = np.argwhere(mismatch)
+            first = mismatch_idx[:8].tolist()
+            details = []
+            for row_idx, kv_idx, col_idx in first:
+                details.append(
+                    f"row={row_idx} kv={kv_idx} col={col_idx} "
+                    f"legacy={int(legacy_pointer_np[row_idx, kv_idx, col_idx])} "
+                    f"resolved={int(resolved_pointer_np[row_idx, kv_idx, col_idx])}"
+                )
+            logger.error(
+                "[LSERVE_POINTER_COMPARE] %s layer=%s mismatches=%d first=%s",
+                label,
+                layer_name,
+                int(mismatch.sum()),
+                " | ".join(details),
+            )
+            setattr(self, "_lserve_pointer_compare_events", event_count + 1)
+
         def _build_streaming_cyclic_block_table_unchecked(
             block_ids: list[int],
             *,
@@ -2311,7 +2437,7 @@ class GPUModelRunner(
             local_block_count: int,
             num_logical_blocks: int,
         ) -> list[int]:
-            """Hot-path variant for trusted block table rows."""
+            """Build the legacy LServe sink/local cyclic streaming row."""
             capacity = sink_block_count + local_block_count
             if capacity == 0 or num_logical_blocks == 0:
                 return []
@@ -2325,25 +2451,6 @@ class GPUModelRunner(
                 )
                 table.append(table[alias_idx])
             return table
-
-        def _translate_block_ids_to_kv_ptrs_unchecked(
-            block_ids: list[int],
-            *,
-            base_k_ptr: int,
-            base_v_ptr: int,
-            bytes_per_block_k: int,
-            bytes_per_block_v: int,
-        ) -> tuple[list[int], list[int]]:
-            """Hot-path variant for internally generated non-negative block ids."""
-            if not block_ids:
-                return [], []
-            k_ptrs = [
-                base_k_ptr + block_id * bytes_per_block_k for block_id in block_ids
-            ]
-            v_ptrs = [
-                base_v_ptr + block_id * bytes_per_block_v for block_id in block_ids
-            ]
-            return k_ptrs, v_ptrs
 
         def _populate_lserve_common_metadata(
             kv_cache_gid: int,
@@ -2372,8 +2479,13 @@ class GPUModelRunner(
             )
             seq_lens_cpu_np = self.optimistic_seq_lens_cpu.numpy()[:num_reqs_padded]
             streaming_window = sink_size + local_size
-            has_streaming_heads = not bool(
-                torch.all(sp_attn_config.full_attention_heads != 0)
+            retrieval_head_counts = (
+                sp_attn_config.full_attention_heads.sum(dim=1).tolist()
+            )
+            num_kv_heads = sp_attn_config.num_kv_heads
+            has_streaming_heads = any(
+                retrieval_head_count < num_kv_heads
+                for retrieval_head_count in retrieval_head_counts
             )
             if not has_streaming_heads:
                 # When every KV head is marked as retrieval, the fine-grained
@@ -2440,6 +2552,21 @@ class GPUModelRunner(
             tokens_per_block = retrieval_group.kv_cache_spec.block_size
             sink_block_count = cdiv(sink_size, tokens_per_block) if sink_size else 0
             local_block_count = cdiv(local_size, tokens_per_block) if local_size else 0
+            streaming_capacity = sink_block_count + local_block_count
+
+            retrieval_block_counts_cpu_np = (
+                seq_lens_cpu_np + tokens_per_block - 1
+            ) // tokens_per_block
+            streaming_block_counts_cpu_np = (
+                streaming_context_lens_cpu_np + tokens_per_block - 1
+            ) // tokens_per_block
+            if streaming_capacity == 0:
+                streaming_block_counts_cpu_np = np.zeros_like(
+                    streaming_block_counts_cpu_np
+                )
+            retrieval_table_np = retrieval_block_table.get_numpy_array()
+            streaming_table_np = streaming_block_table.get_numpy_array()
+
             streaming_key_by_layer = {
                 layer_name: cache_key
                 for layer_name, cache_key in zip(
@@ -2451,6 +2578,37 @@ class GPUModelRunner(
 
             retrieval_tables: list[torch.Tensor] = []
             streaming_tables: list[torch.Tensor] = []
+            legacy_retrieval_tables: list[torch.Tensor] = []
+            legacy_streaming_tables: list[torch.Tensor] = []
+            retrieval_layouts: list[tuple[int, int, int, int]] = []
+            streaming_layouts: list[tuple[int, int, int, int]] = []
+            use_legacy_pointer_table = (
+                os.environ.get("LSERVE_USE_LEGACY_POINTER_TABLE", "0") == "1"
+            )
+            legacy_pointer_components = os.environ.get(
+                "LSERVE_LEGACY_POINTER_COMPONENTS", ""
+            )
+            compare_pointer_tables = (
+                os.environ.get("LSERVE_COMPARE_POINTER_TABLES", "0") == "1"
+                or use_legacy_pointer_table
+                or bool(legacy_pointer_components)
+            )
+            build_legacy_pointer_tables = (
+                compare_pointer_tables
+                or use_legacy_pointer_table
+                or bool(legacy_pointer_components)
+            )
+            if compare_pointer_tables and not getattr(
+                self, "_lserve_pointer_compare_enabled_logged", False
+            ):
+                logger.warning(
+                    "[LSERVE_POINTER_COMPARE] enabled use_legacy=%s "
+                    "num_reqs=%d num_reqs_padded=%d",
+                    use_legacy_pointer_table,
+                    num_reqs,
+                    num_reqs_padded,
+                )
+                setattr(self, "_lserve_pointer_compare_enabled_logged", True)
             for layer_name in retrieval_group.layer_names:
                 layer_idx = extract_layer_index(layer_name)
                 retrieval_spec = cast(LServeKVCacheSpec, retrieval_specs[layer_name])
@@ -2459,79 +2617,179 @@ class GPUModelRunner(
                 streaming_raw = self.kv_cache_raw_tensors[
                     streaming_key_by_layer[layer_name]
                 ]
-                retrieval_rows: list[tuple[list[int], list[int]]] = []
-                streaming_rows: list[tuple[list[int], list[int]]] = []
-                retrieval_table_np = retrieval_block_table.get_numpy_array()
-                streaming_table_np = streaming_block_table.get_numpy_array()
-                layer_has_retrieval_heads = (
-                    sp_attn_config.get_retrieval_head_count(layer_idx) > 0
-                )
-                layer_has_streaming_heads = (
-                    sp_attn_config.get_streaming_head_count(layer_idx) > 0
-                )
+                retrieval_head_count = int(retrieval_head_counts[layer_idx])
+                layer_has_retrieval_heads = retrieval_head_count > 0
+                layer_has_streaming_heads = retrieval_head_count < num_kv_heads
 
-                for req_idx in range(num_reqs_padded):
-                    seq_len = int(seq_lens_cpu_np[req_idx])
-                    num_logical_blocks = cdiv(seq_len, tokens_per_block)
-                    per_layer_retrieval_ids = []
-                    if layer_has_retrieval_heads:
-                        per_layer_retrieval_ids = retrieval_table_np[
-                            req_idx, :num_logical_blocks
+                # Fix 12: Place min-max stats between K and V data so C++
+                # kernels can access stats at k_ptr + mBytesPerSeq +
+                # quant_offset. Page layout: [K tensor | stats | V tensor].
+                retrieval_v_ptr = (
+                    retrieval_raw.data_ptr()
+                    + retrieval_spec.kv_tensor_block_bytes
+                    + retrieval_spec.minmax_stats_bytes
+                )
+                if layer_has_retrieval_heads:
+                    retrieval_rows = [
+                        retrieval_table_np[
+                            req_idx, :int(retrieval_block_counts_cpu_np[req_idx])
                         ].tolist()
+                        for req_idx in range(num_reqs_padded)
+                    ]
+                    retrieval_block_id_table = (
+                        _build_lserve_block_id_table_from_cpu(retrieval_rows)
+                    )
+                    if build_legacy_pointer_tables:
+                        retrieval_pointer_rows = [
+                            _translate_lserve_block_ids_to_kv_ptrs(
+                                block_ids,
+                                base_k_ptr=retrieval_raw.data_ptr(),
+                                base_v_ptr=retrieval_v_ptr,
+                                bytes_per_block_k=retrieval_spec.page_size_bytes,
+                                bytes_per_block_v=retrieval_spec.page_size_bytes,
+                            )
+                            for block_ids in retrieval_rows
+                        ]
+                        retrieval_pointer_table, retrieval_pointer_np = (
+                            _pad_lserve_pointer_rows(retrieval_pointer_rows)
+                        )
+                        legacy_retrieval_tables.append(retrieval_pointer_table)
+                        if compare_pointer_tables:
+                            resolved_pointer_np = (
+                                _resolve_lserve_block_id_rows_to_pointer_np(
+                                    retrieval_rows,
+                                    base_k_ptr=retrieval_raw.data_ptr(),
+                                    base_v_ptr=retrieval_v_ptr,
+                                    bytes_per_block_k=(
+                                        retrieval_spec.page_size_bytes
+                                    ),
+                                    bytes_per_block_v=(
+                                        retrieval_spec.page_size_bytes
+                                    ),
+                                )
+                            )
+                            _compare_lserve_pointer_tables(
+                                "retrieval",
+                                layer_name,
+                                retrieval_pointer_np,
+                                resolved_pointer_np,
+                            )
+                    retrieval_tables.append(
+                        retrieval_pointer_table
+                        if use_legacy_pointer_table
+                        else retrieval_block_id_table
+                    )
+                else:
+                    retrieval_tables.append(_empty_lserve_block_id_table(1))
+                    if build_legacy_pointer_tables:
+                        legacy_retrieval_table, _ = _empty_lserve_pointer_table(1)
+                        legacy_retrieval_tables.append(legacy_retrieval_table)
+                retrieval_layouts.append((
+                    retrieval_raw.data_ptr(),
+                    retrieval_v_ptr,
+                    retrieval_spec.page_size_bytes,
+                    retrieval_spec.page_size_bytes,
+                ))
 
-                    per_layer_streaming_ids = []
-                    if layer_has_streaming_heads:
+                streaming_v_ptr = (
+                    streaming_raw.data_ptr()
+                    + streaming_spec.kv_tensor_block_bytes
+                    + streaming_spec.minmax_stats_bytes
+                )
+                if layer_has_streaming_heads:
+                    streaming_rows = []
+                    for req_idx in range(num_reqs_padded):
+                        seq_len = int(seq_lens_cpu_np[req_idx])
+                        full_logical_blocks = cdiv(seq_len, tokens_per_block)
                         streaming_ids = streaming_table_np[
-                            req_idx, :num_logical_blocks
+                            req_idx, :full_logical_blocks
                         ].tolist()
-                        per_layer_streaming_ids = (
+                        streaming_rows.append(
                             _build_streaming_cyclic_block_table_unchecked(
                                 streaming_ids,
                                 sink_block_count=sink_block_count,
                                 local_block_count=local_block_count,
-                                num_logical_blocks=cdiv(
-                                    int(streaming_context_lens_cpu_np[req_idx]),
-                                    tokens_per_block,
+                                num_logical_blocks=int(
+                                    streaming_block_counts_cpu_np[req_idx]
                                 ),
                             )
                         )
-                    # Fix 12: Place min-max stats between K and V data so
-                    # C++ kernels (page_selector, paged_min_max_pool) can
-                    # access stats at k_ptr + mBytesPerSeq + quant_offset.
-                    # Page layout: [K tensor | stats | V tensor].
-                    retrieval_k_ptrs, retrieval_v_ptrs = (
-                        _translate_block_ids_to_kv_ptrs_unchecked(
-                            per_layer_retrieval_ids,
-                            base_k_ptr=retrieval_raw.data_ptr(),
-                            base_v_ptr=retrieval_raw.data_ptr()
-                            + retrieval_spec.kv_tensor_block_bytes
-                            + retrieval_spec.minmax_stats_bytes,
-                            bytes_per_block_k=retrieval_spec.page_size_bytes,
-                            bytes_per_block_v=retrieval_spec.page_size_bytes,
+                    streaming_block_id_table = (
+                        _build_lserve_block_id_table_from_cpu(
+                            streaming_rows, min_cols=streaming_capacity
                         )
                     )
-                    streaming_k_ptrs, streaming_v_ptrs = (
-                        _translate_block_ids_to_kv_ptrs_unchecked(
-                            per_layer_streaming_ids,
-                            base_k_ptr=streaming_raw.data_ptr(),
-                            base_v_ptr=streaming_raw.data_ptr()
-                            + streaming_spec.kv_tensor_block_bytes
-                            + streaming_spec.minmax_stats_bytes,
-                            bytes_per_block_k=streaming_spec.page_size_bytes,
-                            bytes_per_block_v=streaming_spec.page_size_bytes,
+                    if build_legacy_pointer_tables:
+                        streaming_pointer_rows = [
+                            _translate_lserve_block_ids_to_kv_ptrs(
+                                block_ids,
+                                base_k_ptr=streaming_raw.data_ptr(),
+                                base_v_ptr=streaming_v_ptr,
+                                bytes_per_block_k=streaming_spec.page_size_bytes,
+                                bytes_per_block_v=streaming_spec.page_size_bytes,
+                            )
+                            for block_ids in streaming_rows
+                        ]
+                        streaming_pointer_table, streaming_pointer_np = (
+                            _pad_lserve_pointer_rows(
+                                streaming_pointer_rows,
+                                min_cols=streaming_capacity,
+                            )
                         )
+                        legacy_streaming_tables.append(streaming_pointer_table)
+                        if compare_pointer_tables:
+                            resolved_pointer_np = (
+                                _resolve_lserve_block_id_rows_to_pointer_np(
+                                    streaming_rows,
+                                    base_k_ptr=streaming_raw.data_ptr(),
+                                    base_v_ptr=streaming_v_ptr,
+                                    bytes_per_block_k=(
+                                        streaming_spec.page_size_bytes
+                                    ),
+                                    bytes_per_block_v=(
+                                        streaming_spec.page_size_bytes
+                                    ),
+                                    min_cols=streaming_capacity,
+                                )
+                            )
+                            _compare_lserve_pointer_tables(
+                                "streaming",
+                                layer_name,
+                                streaming_pointer_np,
+                                resolved_pointer_np,
+                            )
+                    streaming_tables.append(
+                        streaming_pointer_table
+                        if use_legacy_pointer_table
+                        else streaming_block_id_table
                     )
-                    retrieval_rows.append((retrieval_k_ptrs, retrieval_v_ptrs))
-                    streaming_rows.append((streaming_k_ptrs, streaming_v_ptrs))
-
-                retrieval_tables.append(_pad_lserve_pointer_rows(retrieval_rows))
-                streaming_tables.append(_pad_lserve_pointer_rows(
-                    streaming_rows,
-                    min_cols=sink_block_count + local_block_count,
+                else:
+                    streaming_tables.append(
+                        _empty_lserve_block_id_table(streaming_capacity)
+                    )
+                    if build_legacy_pointer_tables:
+                        legacy_streaming_table, _ = _empty_lserve_pointer_table(
+                            streaming_capacity
+                        )
+                        legacy_streaming_tables.append(legacy_streaming_table)
+                streaming_layouts.append((
+                    streaming_raw.data_ptr(),
+                    streaming_v_ptr,
+                    streaming_spec.page_size_bytes,
+                    streaming_spec.page_size_bytes,
                 ))
 
             common_attn_metadata.lserve_retrieval_block_tables = retrieval_tables
             common_attn_metadata.lserve_streaming_block_tables = streaming_tables
+            if build_legacy_pointer_tables:
+                common_attn_metadata.lserve_legacy_retrieval_block_tables = (
+                    legacy_retrieval_tables
+                )
+                common_attn_metadata.lserve_legacy_streaming_block_tables = (
+                    legacy_streaming_tables
+                )
+            common_attn_metadata.lserve_retrieval_kv_layouts = retrieval_layouts
+            common_attn_metadata.lserve_streaming_kv_layouts = streaming_layouts
             common_attn_metadata.lserve_head_mask_type = (
                 sp_attn_config.full_attention_heads.to(
                     device=self.device, dtype=torch.int32

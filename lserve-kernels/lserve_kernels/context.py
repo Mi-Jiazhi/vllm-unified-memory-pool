@@ -65,6 +65,14 @@ def apply_bias_rope_update_kv_cache_per_tensor(
     neox_rotary_style: bool,
     int4_kv: bool,
     kv_cache_with_zeros: bool,
+    retrieval_base_k_ptr: int = 0,
+    retrieval_base_v_ptr: int = 0,
+    retrieval_bytes_per_block_k: int = 0,
+    retrieval_bytes_per_block_v: int = 0,
+    streaming_base_k_ptr: int = 0,
+    streaming_base_v_ptr: int = 0,
+    streaming_bytes_per_block_k: int = 0,
+    streaming_bytes_per_block_v: int = 0,
 ) -> None:
     """Apply bias + RoPE and write quantized KV into paged cache (per-tensor variant).
 
@@ -134,6 +142,14 @@ def apply_bias_rope_update_kv_cache_per_tensor(
         neox_rotary_style,
         int4_kv,
         kv_cache_with_zeros,
+        retrieval_base_k_ptr,
+        retrieval_base_v_ptr,
+        retrieval_bytes_per_block_k,
+        retrieval_bytes_per_block_v,
+        streaming_base_k_ptr,
+        streaming_base_v_ptr,
+        streaming_bytes_per_block_k,
+        streaming_bytes_per_block_v,
     )
 
 
@@ -165,6 +181,14 @@ def apply_bias_rope_update_kv_cache_fine_grained(
     neox_rotary_style: bool,
     int4_kv: bool,
     kv_cache_with_zeros: bool,
+    retrieval_base_k_ptr: int = 0,
+    retrieval_base_v_ptr: int = 0,
+    retrieval_bytes_per_block_k: int = 0,
+    retrieval_bytes_per_block_v: int = 0,
+    streaming_base_k_ptr: int = 0,
+    streaming_base_v_ptr: int = 0,
+    streaming_bytes_per_block_k: int = 0,
+    streaming_bytes_per_block_v: int = 0,
 ) -> None:
     """Apply bias + RoPE and write quantized KV into paged cache (fine-grained variant).
 
@@ -226,6 +250,14 @@ def apply_bias_rope_update_kv_cache_fine_grained(
         neox_rotary_style,
         int4_kv,
         kv_cache_with_zeros,
+        retrieval_base_k_ptr,
+        retrieval_base_v_ptr,
+        retrieval_bytes_per_block_k,
+        retrieval_bytes_per_block_v,
+        streaming_base_k_ptr,
+        streaming_base_v_ptr,
+        streaming_bytes_per_block_k,
+        streaming_bytes_per_block_v,
     )
 
 
@@ -239,6 +271,10 @@ def paged_min_max_pool(
     page_size: int,
     size_per_retrieval_token: int,
     kv_cache_with_zeros: bool,
+    retrieval_base_k_ptr: int = 0,
+    retrieval_base_v_ptr: int = 0,
+    retrieval_bytes_per_block_k: int = 0,
+    retrieval_bytes_per_block_v: int = 0,
 ) -> None:
     """Paged min-max pooling over KV cache for hierarchical page selection.
 
@@ -267,4 +303,8 @@ def paged_min_max_pool(
         page_size,
         size_per_retrieval_token,
         kv_cache_with_zeros,
+        retrieval_base_k_ptr,
+        retrieval_base_v_ptr,
+        retrieval_bytes_per_block_k,
+        retrieval_bytes_per_block_v,
     )
