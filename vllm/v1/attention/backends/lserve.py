@@ -22,6 +22,7 @@ from vllm.lserve.attn_config import CtxAttnConfig, CtxSparseMode
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.attention.backend import (
     AttentionBackend,
+    AttentionCGSupport,
     AttentionImpl,
     AttentionLayer,
     AttentionMetadata,
@@ -47,6 +48,19 @@ def _lserve_debug_enabled() -> bool:
     """Return whether LServe runtime debug logging is enabled."""
     value = os.environ.get("LSERVE_RUNTIME_DEBUG", "")
     return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _lserve_legacy_pointer_component_enabled(component: str) -> bool:
+    """Return whether one LServe component should use legacy pointer tables."""
+    if os.environ.get("LSERVE_USE_LEGACY_POINTER_TABLE", "0") == "1":
+        return True
+    value = os.environ.get("LSERVE_LEGACY_POINTER_COMPONENTS", "")
+    components = {
+        item.strip().lower()
+        for item in value.replace("+", ",").split(",")
+        if item.strip()
+    }
+    return "all" in components or component.lower() in components
 
 
 def _lserve_debug_max_events() -> int:
@@ -79,6 +93,22 @@ def _lserve_pd_skip_prompt_extend_attention() -> bool:
         return False
     kv_connector = get_kv_transfer_group()
     return not bool(getattr(kv_connector, "is_producer", False))
+
+
+def _lserve_cudagraph_unsafe_env_enabled() -> bool:
+    """Return whether debug or legacy LServe paths make CUDA graphs unsafe."""
+    unsafe_env_names = (
+        "LSERVE_RUNTIME_DEBUG",
+        "LSERVE_LOGIT_DEBUG",
+        "LSERVE_DECODE_LOGIT_DEBUG",
+        "LSERVE_HIDDEN_DEBUG",
+        "LSERVE_COMPARE_POINTER_TABLES",
+        "LSERVE_USE_LEGACY_POINTER_TABLE",
+    )
+    for env_name in unsafe_env_names:
+        if os.environ.get(env_name, "").lower() in {"1", "true", "yes", "on"}:
+            return True
+    return bool(os.environ.get("LSERVE_LEGACY_POINTER_COMPONENTS", ""))
 
 
 def _summarize_tensor(
@@ -353,8 +383,12 @@ class LServeAttentionMetadata(AttentionMetadata):
 
     retrieval_block_tables: tuple[torch.Tensor, ...]
     streaming_block_tables: tuple[torch.Tensor, ...]
+    legacy_retrieval_block_tables: tuple[torch.Tensor, ...] | None
+    legacy_streaming_block_tables: tuple[torch.Tensor, ...] | None
     retrieval_context_lens: torch.Tensor
     streaming_context_lens: torch.Tensor
+    retrieval_kv_layouts: tuple[tuple[int, int, int, int], ...]
+    streaming_kv_layouts: tuple[tuple[int, int, int, int], ...]
     head_mask_type: tuple[torch.Tensor, ...]
     retrieval_head_flags: tuple[torch.Tensor, ...]
     head_rank_table: tuple[torch.Tensor, ...]
@@ -617,6 +651,8 @@ def _load_lserve_context_kernels() -> _LServeContextKernels:
 class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMetadata]):
     """Build Task 11 LServe metadata from ``CommonAttentionMetadata``."""
 
+    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.NEVER
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -628,12 +664,13 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
         self.layer_indices: tuple[int, ...] = tuple(
             extract_layer_index(name) for name in layer_names
         )
+        self.compilation_config = vllm_config.compilation_config
+        sp_attn_config = getattr(vllm_config, "lserve_sp_attn_config", None)
         self._cached_head_masks: tuple[torch.Tensor, ...] | None = None
         self._cached_head_rank_tables: tuple[torch.Tensor, ...] | None = None
         self._cached_num_retrieval_kv_heads: tuple[int, ...] | None = None
         self._cached_num_streaming_kv_heads: tuple[int, ...] | None = None
 
-        sp_attn_config = getattr(vllm_config, "lserve_sp_attn_config", None)
         if sp_attn_config is not None:
             full_attention_heads = torch.as_tensor(
                 sp_attn_config.full_attention_heads,
@@ -658,6 +695,22 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
             self._cached_head_rank_tables = tuple(head_rank_tables)
             self._cached_num_retrieval_kv_heads = tuple(num_retrieval_kv_heads)
             self._cached_num_streaming_kv_heads = tuple(num_streaming_kv_heads)
+
+    @classmethod
+    @override
+    def get_cudagraph_support(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: AttentionSpec,
+    ) -> AttentionCGSupport:
+        """Disable full CUDA graphs for LServe attention.
+
+        LServe sparse/page-selector decode has dynamic timestep-dependent
+        launch semantics. vLLM can still use piecewise CUDA graphs around the
+        unified attention split, leaving LServe attention itself eager.
+        """
+        del vllm_config, kv_cache_spec
+        return cls._cudagraph_support
 
     def _require_lserve_metadata(
         self,
@@ -701,6 +754,14 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
         return value.to(device=self.device, dtype=torch.int32)
 
     @override
+    def build_for_cudagraph_capture(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+    ) -> LServeAttentionMetadata:
+        """Build metadata for piecewise captures that leave LServe eager."""
+        return self.build(0, common_attn_metadata)
+
+    @override
     def build(
         self,
         common_prefix_len: int,
@@ -713,9 +774,13 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
         retrieval_sources, streaming_sources, head_mask_source = (
             self._require_lserve_metadata(cm)
         )
+        legacy_retrieval_sources = cm.lserve_legacy_retrieval_block_tables
+        legacy_streaming_sources = cm.lserve_legacy_streaming_block_tables
 
         retrieval_block_tables: list[torch.Tensor] = []
         streaming_block_tables: list[torch.Tensor] = []
+        legacy_retrieval_block_tables: list[torch.Tensor] = []
+        legacy_streaming_block_tables: list[torch.Tensor] = []
         head_mask_types: list[torch.Tensor] = []
         retrieval_head_flags: list[torch.Tensor] = []
         head_rank_tables: list[torch.Tensor] = []
@@ -761,6 +826,40 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
                 num_reqs=cm.num_reqs,
                 device=self.device,
             )
+            if legacy_retrieval_sources is not None:
+                legacy_retrieval_entry = cast(
+                    LServeBlockTable,
+                    _select_layer_entry(
+                        legacy_retrieval_sources,
+                        layer_index=layer_index,
+                        layer_position=layer_position,
+                        field_name="lserve_legacy_retrieval_block_tables",
+                    ),
+                )
+                legacy_retrieval_block_tables.append(
+                    _normalize_block_table(
+                        legacy_retrieval_entry,
+                        num_reqs=cm.num_reqs,
+                        device=self.device,
+                    )
+                )
+            if legacy_streaming_sources is not None:
+                legacy_streaming_entry = cast(
+                    LServeBlockTable,
+                    _select_layer_entry(
+                        legacy_streaming_sources,
+                        layer_index=layer_index,
+                        layer_position=layer_position,
+                        field_name="lserve_legacy_streaming_block_tables",
+                    ),
+                )
+                legacy_streaming_block_tables.append(
+                    _normalize_block_table(
+                        legacy_streaming_entry,
+                        num_reqs=cm.num_reqs,
+                        device=self.device,
+                    )
+                )
             if self._cached_head_masks is not None:
                 head_mask = self._cached_head_masks[layer_position]
                 head_rank_table = self._cached_head_rank_tables[layer_position]
@@ -806,11 +905,79 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
             device=self.device,
             dtype=torch.int32,
         )
+        retrieval_layout_sources = tuple(cm.lserve_retrieval_kv_layouts or ())
+        streaming_layout_sources = tuple(cm.lserve_streaming_kv_layouts or ())
+        if retrieval_layout_sources:
+            retrieval_kv_layouts = tuple(
+                cast(
+                    tuple[int, int, int, int],
+                    _select_layer_entry(
+                        retrieval_layout_sources,
+                        layer_index=layer_index,
+                        layer_position=layer_position,
+                        field_name="lserve_retrieval_kv_layouts",
+                    ),
+                )
+                for layer_position, layer_index in enumerate(self.layer_indices)
+            )
+        else:
+            retrieval_kv_layouts = tuple((0, 0, 0, 0) for _ in retrieval_block_tables)
+        if streaming_layout_sources:
+            streaming_kv_layouts = tuple(
+                cast(
+                    tuple[int, int, int, int],
+                    _select_layer_entry(
+                        streaming_layout_sources,
+                        layer_index=layer_index,
+                        layer_position=layer_position,
+                        field_name="lserve_streaming_kv_layouts",
+                    ),
+                )
+                for layer_position, layer_index in enumerate(self.layer_indices)
+            )
+        else:
+            streaming_kv_layouts = tuple((0, 0, 0, 0) for _ in streaming_block_tables)
+        if len(retrieval_kv_layouts) != len(retrieval_block_tables):
+            raise ValueError(
+                "LServe retrieval KV layout count must match retrieval block "
+                f"tables, got {len(retrieval_kv_layouts)} layouts for "
+                f"{len(retrieval_block_tables)} tables."
+            )
+        if len(streaming_kv_layouts) != len(streaming_block_tables):
+            raise ValueError(
+                "LServe streaming KV layout count must match streaming block "
+                f"tables, got {len(streaming_kv_layouts)} layouts for "
+                f"{len(streaming_block_tables)} tables."
+            )
+        for table, layout, head_count in zip(
+            retrieval_block_tables, retrieval_kv_layouts,
+            num_retrieval_kv_heads, strict=True
+        ):
+            if head_count > 0 and table.ndim == 2 and table.shape[-1] > 0 and (
+                layout[0] == 0 or layout[1] == 0 or
+                layout[2] <= 0 or layout[3] <= 0
+            ):
+                raise ValueError(
+                    "2D LServe retrieval block-id tables require non-zero "
+                    "base K/V pointers and positive K/V block strides."
+                )
+        for table, layout, head_count in zip(
+            streaming_block_tables, streaming_kv_layouts,
+            num_streaming_kv_heads, strict=True
+        ):
+            if head_count > 0 and table.ndim == 2 and table.shape[-1] > 0 and (
+                layout[0] == 0 or layout[1] == 0 or
+                layout[2] <= 0 or layout[3] <= 0
+            ):
+                raise ValueError(
+                    "2D LServe streaming block-id tables require non-zero "
+                    "base K/V pointers and positive K/V block strides."
+                )
         is_prompt = bool(cm.max_query_len > 1)
         if cm.is_prefilling is not None:
             is_prompt = bool(torch.all(cm.is_prefilling).item())
 
-        return LServeAttentionMetadata(
+        metadata = LServeAttentionMetadata(
             num_reqs=cm.num_reqs,
             num_actual_tokens=cm.num_actual_tokens,
             seq_lens=cm.seq_lens,
@@ -819,8 +986,18 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
             is_prompt=is_prompt,
             retrieval_block_tables=tuple(retrieval_block_tables),
             streaming_block_tables=tuple(streaming_block_tables),
+            legacy_retrieval_block_tables=(
+                tuple(legacy_retrieval_block_tables)
+                if legacy_retrieval_sources is not None else None
+            ),
+            legacy_streaming_block_tables=(
+                tuple(legacy_streaming_block_tables)
+                if legacy_streaming_sources is not None else None
+            ),
             retrieval_context_lens=retrieval_context_lens,
             streaming_context_lens=streaming_context_lens,
+            retrieval_kv_layouts=retrieval_kv_layouts,
+            streaming_kv_layouts=streaming_kv_layouts,
             head_mask_type=tuple(head_mask_types),
             retrieval_head_flags=tuple(retrieval_head_flags),
             head_rank_table=tuple(head_rank_tables),
@@ -838,6 +1015,7 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
             padding_offsets=padding_offsets,
             is_prefilling=cm.is_prefilling,
         )
+        return metadata
 
 
 class LServePrefillAttention:
@@ -1068,7 +1246,9 @@ class LServeDecodeAttention:
     dynamic_sparse_token_budget: int
     multiblock_switch: int
     selector_update_interval: int
+    selector_postprocess_cudagraph: bool
     _kernels: _LServeAttentionKernels | None
+    _selector_postprocess_graphs: dict[tuple[object, ...], dict[str, object]]
     _dispatch_table: dict[
         tuple[LServeKVQuantGranularity, LServeSparseDecodeMode],
         Callable[..., tuple[torch.Tensor, torch.Tensor | None]],
@@ -1096,6 +1276,7 @@ class LServeDecodeAttention:
         dynamic_sparse_token_budget: int = 0,
         multiblock_switch: int = 2048,
         selector_update_interval: int = 1,
+        selector_postprocess_cudagraph: bool = True,
         kernels: _LServeAttentionKernels | None = None,
     ) -> None:
         """Store the decode-dispatch configuration for one attention layer."""
@@ -1118,7 +1299,9 @@ class LServeDecodeAttention:
         self.dynamic_sparse_token_budget = dynamic_sparse_token_budget
         self.multiblock_switch = multiblock_switch
         self.selector_update_interval = max(selector_update_interval, 1)
+        self.selector_postprocess_cudagraph = selector_postprocess_cudagraph
         self._kernels = kernels
+        self._selector_postprocess_graphs = {}
         self._dispatch_table = {
             ("fine_grained", "dense"): self._forward_fine_grained_dense,
             ("fine_grained", "sparse"): self._forward_fine_grained_sparse,
@@ -1178,6 +1361,37 @@ class LServeDecodeAttention:
             retrieval_heads,
             streaming_heads,
         )
+
+    def _get_component_block_tables(
+        self,
+        attn_metadata: LServeAttentionMetadata,
+        component: str,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return primary or legacy block tables for one decode component."""
+        layer_position = self._resolve_layer_position(attn_metadata)
+        use_legacy = _lserve_legacy_pointer_component_enabled(component)
+        if (
+            use_legacy
+            and attn_metadata.legacy_retrieval_block_tables is not None
+            and attn_metadata.legacy_streaming_block_tables is not None
+        ):
+            return (
+                attn_metadata.legacy_retrieval_block_tables[layer_position],
+                attn_metadata.legacy_streaming_block_tables[layer_position],
+            )
+        return (
+            attn_metadata.retrieval_block_tables[layer_position],
+            attn_metadata.streaming_block_tables[layer_position],
+        )
+
+    def _get_layer_kv_layout_args(
+        self,
+        attn_metadata: LServeAttentionMetadata,
+    ) -> tuple[int, int, int, int, int, int, int, int]:
+        layer_position = self._resolve_layer_position(attn_metadata)
+        retrieval_layout = attn_metadata.retrieval_kv_layouts[layer_position]
+        streaming_layout = attn_metadata.streaming_kv_layouts[layer_position]
+        return (*retrieval_layout, *streaming_layout)
 
     def _should_split_heterogeneous_decode_batch(
         self,
@@ -1257,6 +1471,16 @@ class LServeDecodeAttention:
             ),
             streaming_block_tables=slice_block_tables(
                 attn_metadata.streaming_block_tables
+            ),
+            legacy_retrieval_block_tables=(
+                slice_block_tables(attn_metadata.legacy_retrieval_block_tables)
+                if attn_metadata.legacy_retrieval_block_tables is not None
+                else None
+            ),
+            legacy_streaming_block_tables=(
+                slice_block_tables(attn_metadata.legacy_streaming_block_tables)
+                if attn_metadata.legacy_streaming_block_tables is not None
+                else None
             ),
             retrieval_context_lens=attn_metadata.retrieval_context_lens[
                 req_idx : req_idx + 1
@@ -1341,6 +1565,7 @@ class LServeDecodeAttention:
         timestep: int,
         size_per_retrieval_token: int,
         size_per_streaming_token: int,
+        kv_layout_args: tuple[int, int, int, int, int, int, int, int],
     ) -> torch.Tensor:
         """Run the LServe page selector and convert stats into top-k page ids."""
         # Fix 13: When the sparse token budget is zero (or negative), no
@@ -1451,6 +1676,7 @@ class LServeDecodeAttention:
             self.sub_chunk_size,
             hidden_dim_per_retrieval_token,
             1_000_000,
+            *kv_layout_args,
         )
         sub_chunks_per_block = self.tokens_per_block // self.sub_chunk_size
         if sub_chunks_per_block <= 0:
@@ -1461,25 +1687,34 @@ class LServeDecodeAttention:
             raise ValueError(
                 "KV page selector returned a stats tensor incompatible with sub_chunk_size."
             )
+        return self._selector_postprocess_topk_pages(
+            selected_page_stats,
+            batch_size=q.shape[0],
+            num_heads=q.shape[1],
+            sub_chunks_per_block=sub_chunks_per_block,
+            timestep=timestep,
+            device=q.device,
+        )
+
+    def _selector_postprocess_topk_pages_eager(
+        self,
+        selected_page_stats: torch.Tensor,
+        *,
+        batch_size: int,
+        num_heads: int,
+        sub_chunks_per_block: int,
+        topk_pages: int,
+        total_page_num: int,
+    ) -> torch.Tensor:
+        """Convert page-selector stats into top-k page IDs using GPU ops."""
 
         selected_page_stats = selected_page_stats.view(
-            q.shape[0],
-            q.shape[1],
+            batch_size,
+            num_heads,
             -1,
             sub_chunks_per_block,
         )
         selected_page_stats = torch.max(selected_page_stats, dim=-1).values
-        total_page_num = selected_page_stats.size(-1)
-        if total_page_num == 0:
-            return torch.empty((*q.shape[:2], 0), dtype=torch.int32, device=q.device)
-        if total_page_num == 1:
-            return torch.zeros((*q.shape[:2], 1), dtype=torch.int32, device=q.device)
-
-        dynamic_sparse_token_budget = min(self.dynamic_sparse_token_budget, timestep)
-        topk_pages = min(
-            max(3, dynamic_sparse_token_budget // self.tokens_per_block),
-            total_page_num,
-        )
         _, selected_page_idx = selected_page_stats[:, :, :-1].topk(
             k=topk_pages - 1,
             dim=-1,
@@ -1488,6 +1723,125 @@ class LServeDecodeAttention:
         return torch.cat([selected_page_idx, latest_page], dim=-1).to(
             torch.int32
         ).contiguous()
+
+    def _selector_postprocess_topk_pages(
+        self,
+        selected_page_stats: torch.Tensor,
+        *,
+        batch_size: int,
+        num_heads: int,
+        sub_chunks_per_block: int,
+        timestep: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Run graph-captured GPU postprocessing for page-selector stats."""
+        total_page_num = selected_page_stats.shape[-1] // sub_chunks_per_block
+        if total_page_num == 0:
+            return torch.empty((batch_size, num_heads, 0),
+                               dtype=torch.int32, device=device)
+        if total_page_num == 1:
+            return torch.zeros((batch_size, num_heads, 1),
+                               dtype=torch.int32, device=device)
+
+        dynamic_sparse_token_budget = min(self.dynamic_sparse_token_budget, timestep)
+        topk_pages = min(
+            max(3, dynamic_sparse_token_budget // self.tokens_per_block),
+            total_page_num,
+        )
+        if (
+            device.type != "cuda"
+            or not self.selector_postprocess_cudagraph
+        ):
+            return self._selector_postprocess_topk_pages_eager(
+                selected_page_stats,
+                batch_size=batch_size,
+                num_heads=num_heads,
+                sub_chunks_per_block=sub_chunks_per_block,
+                topk_pages=topk_pages,
+                total_page_num=total_page_num,
+            )
+
+        is_capturing = getattr(
+            torch.cuda, "is_current_stream_capturing", lambda: False
+        )
+        if is_capturing():
+            return self._selector_postprocess_topk_pages_eager(
+                selected_page_stats,
+                batch_size=batch_size,
+                num_heads=num_heads,
+                sub_chunks_per_block=sub_chunks_per_block,
+                topk_pages=topk_pages,
+                total_page_num=total_page_num,
+            )
+
+        key = (
+            tuple(selected_page_stats.shape),
+            selected_page_stats.dtype,
+            selected_page_stats.device.index,
+            sub_chunks_per_block,
+            topk_pages,
+            total_page_num,
+        )
+        entry = self._selector_postprocess_graphs.get(key)
+        if entry is not None and entry.get("disabled", False):
+            return self._selector_postprocess_topk_pages_eager(
+                selected_page_stats,
+                batch_size=batch_size,
+                num_heads=num_heads,
+                sub_chunks_per_block=sub_chunks_per_block,
+                topk_pages=topk_pages,
+                total_page_num=total_page_num,
+            )
+        if entry is None:
+            static_input = torch.empty_like(selected_page_stats)
+            static_input.copy_(selected_page_stats, non_blocking=True)
+            graph = torch.cuda.CUDAGraph()
+            torch.cuda.synchronize(device)
+            # Keep this local graph capture from invalidating unrelated CUDA
+            # work in P/D listener threads, such as NCCL recv stream syncs.
+            try:
+                with torch.cuda.graph(graph, capture_error_mode="relaxed"):
+                    output = self._selector_postprocess_topk_pages_eager(
+                        static_input,
+                        batch_size=batch_size,
+                        num_heads=num_heads,
+                        sub_chunks_per_block=sub_chunks_per_block,
+                        topk_pages=topk_pages,
+                        total_page_num=total_page_num,
+                    )
+            except Exception:
+                logger.exception(
+                    "Failed to capture LServe selector postprocess graph; "
+                    "falling back to eager for this shape."
+                )
+                self._selector_postprocess_graphs[key] = {"disabled": True}
+                return self._selector_postprocess_topk_pages_eager(
+                    selected_page_stats,
+                    batch_size=batch_size,
+                    num_heads=num_heads,
+                    sub_chunks_per_block=sub_chunks_per_block,
+                    topk_pages=topk_pages,
+                    total_page_num=total_page_num,
+                )
+            entry = {
+                "graph": graph,
+                "input": static_input,
+                "output": output,
+            }
+            self._selector_postprocess_graphs[key] = entry
+            return self._selector_postprocess_topk_pages_eager(
+                selected_page_stats,
+                batch_size=batch_size,
+                num_heads=num_heads,
+                sub_chunks_per_block=sub_chunks_per_block,
+                topk_pages=topk_pages,
+                total_page_num=total_page_num,
+            )
+
+        static_input = cast(torch.Tensor, entry["input"])
+        static_input.copy_(selected_page_stats, non_blocking=True)
+        cast(torch.cuda.CUDAGraph, entry["graph"]).replay()
+        return cast(torch.Tensor, entry["output"])
 
     def _forward_pure_dense(
         self,
@@ -1540,6 +1894,7 @@ class LServeDecodeAttention:
             self.neox_rotary_style,
             self.int4_kv,
             self.kv_cache_with_zeros,
+            *self._get_layer_kv_layout_args(attn_metadata)[:4],
         )
         return output, None
 
@@ -1605,6 +1960,7 @@ class LServeDecodeAttention:
             self.int4_kv,
             self.kv_cache_with_zeros,
             self.multiblock_switch,
+            *self._get_layer_kv_layout_args(attn_metadata),
         )
         return output, None
 
@@ -1672,6 +2028,22 @@ class LServeDecodeAttention:
             kv_dtype=self.kv_dtype,
         )
         timestep = attn_metadata.max_seq_len
+        selector_retrieval_block_tables = retrieval_block_tables
+        selector_streaming_block_tables = streaming_block_tables
+        if _lserve_legacy_pointer_component_enabled("selector"):
+            (
+                selector_retrieval_block_tables,
+                selector_streaming_block_tables,
+            ) = self._get_component_block_tables(attn_metadata, "selector")
+            selector_retrieval_block_tables, selector_streaming_block_tables, _ = (
+                self._maybe_expand_decode_inputs(
+                    q,
+                    attn_metadata,
+                    selector_retrieval_block_tables,
+                    selector_streaming_block_tables,
+                    attn_metadata.retrieval_context_lens,
+                )
+            )
         if timestep % self.selector_update_interval != 0 and cached_dynamic_sparse_page_idx is not None:
             dynamic_sparse_page_idx = cached_dynamic_sparse_page_idx
         else:
@@ -1679,8 +2051,8 @@ class LServeDecodeAttention:
                 q,
                 k,
                 v,
-                retrieval_block_tables,
-                streaming_block_tables,
+                selector_retrieval_block_tables,
+                selector_streaming_block_tables,
                 retrieval_head_flags,
                 head_rank_table,
                 retrieval_context_lens,
@@ -1689,14 +2061,31 @@ class LServeDecodeAttention:
                 timestep=timestep,
                 size_per_retrieval_token=size_per_retrieval_token,
                 size_per_streaming_token=size_per_streaming_token,
+                kv_layout_args=self._get_layer_kv_layout_args(attn_metadata),
             )
 
+        decode_retrieval_block_tables = retrieval_block_tables
+        decode_streaming_block_tables = streaming_block_tables
+        if _lserve_legacy_pointer_component_enabled("decode"):
+            (
+                decode_retrieval_block_tables,
+                decode_streaming_block_tables,
+            ) = self._get_component_block_tables(attn_metadata, "decode")
+            decode_retrieval_block_tables, decode_streaming_block_tables, _ = (
+                self._maybe_expand_decode_inputs(
+                    q,
+                    attn_metadata,
+                    decode_retrieval_block_tables,
+                    decode_streaming_block_tables,
+                    attn_metadata.retrieval_context_lens,
+                )
+            )
         output = self._get_kernels().fine_grained_sparse_attention(
             q,
             k,
             v,
-            retrieval_block_tables,
-            streaming_block_tables,
+            decode_retrieval_block_tables,
+            decode_streaming_block_tables,
             retrieval_head_flags,
             head_rank_table,
             dynamic_sparse_page_idx.contiguous(),
@@ -1722,6 +2111,7 @@ class LServeDecodeAttention:
             self.sub_chunk_size,
             num_retrieval_kv_heads * self.head_dim,
             self.multiblock_switch,
+            *self._get_layer_kv_layout_args(attn_metadata),
         )
         return output, dynamic_sparse_page_idx
 
@@ -1793,6 +2183,7 @@ class LServeDecodeAttention:
             self.int4_kv,
             self.kv_cache_with_zeros,
             self.multiblock_switch,
+            *self._get_layer_kv_layout_args(attn_metadata),
         )
         return output, None
 
@@ -1854,6 +2245,7 @@ class LServeDecodeAttention:
                 timestep=timestep,
                 size_per_retrieval_token=size_per_retrieval_token,
                 size_per_streaming_token=size_per_streaming_token,
+                kv_layout_args=self._get_layer_kv_layout_args(attn_metadata),
             )
         kv_scale_quant_orig = kv_scale_quant_orig.float()
         output = self._get_kernels().per_tensor_sparse_attention(
@@ -1889,6 +2281,7 @@ class LServeDecodeAttention:
             self.sub_chunk_size,
             num_retrieval_kv_heads * self.head_dim,
             self.multiblock_switch,
+            *self._get_layer_kv_layout_args(attn_metadata),
         )
         return output, dynamic_sparse_page_idx
 
@@ -2117,6 +2510,35 @@ class LServeRoPEKVUpdate(torch.nn.Module):
             attn_metadata.num_streaming_kv_heads[layer_position],
         )
 
+    def _get_update_block_tables(
+        self,
+        attn_metadata: LServeAttentionMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return primary or legacy block tables for KV update."""
+        layer_position = self._resolve_layer_position(attn_metadata)
+        if (
+            _lserve_legacy_pointer_component_enabled("update")
+            and attn_metadata.legacy_retrieval_block_tables is not None
+            and attn_metadata.legacy_streaming_block_tables is not None
+        ):
+            return (
+                attn_metadata.legacy_retrieval_block_tables[layer_position],
+                attn_metadata.legacy_streaming_block_tables[layer_position],
+            )
+        return (
+            attn_metadata.retrieval_block_tables[layer_position],
+            attn_metadata.streaming_block_tables[layer_position],
+        )
+
+    def _get_layer_kv_layout_args(
+        self,
+        attn_metadata: LServeAttentionMetadata,
+    ) -> tuple[int, int, int, int, int, int, int, int]:
+        layer_position = self._resolve_layer_position(attn_metadata)
+        retrieval_layout = attn_metadata.retrieval_kv_layouts[layer_position]
+        streaming_layout = attn_metadata.streaming_kv_layouts[layer_position]
+        return (*retrieval_layout, *streaming_layout)
+
     def _get_query_lens(
         self,
         attn_metadata: LServeAttentionMetadata,
@@ -2148,6 +2570,9 @@ class LServeRoPEKVUpdate(torch.nn.Module):
             num_retrieval_kv_heads,
             num_streaming_kv_heads,
         ) = self._get_layer_inputs(attn_metadata)
+        retrieval_block_tables, streaming_block_tables = (
+            self._get_update_block_tables(attn_metadata)
+        )
         query_lens = self._get_query_lens(attn_metadata)
         self._get_kernels().apply_bias_rope_update_kv_cache_per_tensor(
             qkv_proj_act_buffer,
@@ -2186,6 +2611,7 @@ class LServeRoPEKVUpdate(torch.nn.Module):
             self.neox_rotary_style,
             self.int4_kv,
             self.kv_cache_with_zeros,
+            *self._get_layer_kv_layout_args(attn_metadata),
         )
 
     def forward_fine_grained(
@@ -2206,6 +2632,9 @@ class LServeRoPEKVUpdate(torch.nn.Module):
             num_retrieval_kv_heads,
             num_streaming_kv_heads,
         ) = self._get_layer_inputs(attn_metadata)
+        retrieval_block_tables, streaming_block_tables = (
+            self._get_update_block_tables(attn_metadata)
+        )
         query_lens = self._get_query_lens(attn_metadata)
 
         if num_streaming_kv_heads == 0:
@@ -2254,6 +2683,7 @@ class LServeRoPEKVUpdate(torch.nn.Module):
             self.neox_rotary_style,
             self.int4_kv,
             self.kv_cache_with_zeros,
+            *self._get_layer_kv_layout_args(attn_metadata),
         )
 
     @override
@@ -2342,9 +2772,17 @@ class LServePagedMinMaxPool(torch.nn.Module):
             )
         layer_position = self._resolve_layer_position(attn_metadata)
         num_retrieval_kv_heads = attn_metadata.num_retrieval_kv_heads[layer_position]
+        retrieval_block_tables = attn_metadata.retrieval_block_tables[layer_position]
+        if (
+            _lserve_legacy_pointer_component_enabled("context_pool")
+            and attn_metadata.legacy_retrieval_block_tables is not None
+        ):
+            retrieval_block_tables = (
+                attn_metadata.legacy_retrieval_block_tables[layer_position]
+            )
         self._get_kernels().paged_min_max_pool(
             keys,
-            attn_metadata.retrieval_block_tables[layer_position],
+            retrieval_block_tables,
             attn_metadata.cu_seqlens,
             pooling_heads_idx,
             attn_metadata.max_seq_len,
@@ -2356,6 +2794,7 @@ class LServePagedMinMaxPool(torch.nn.Module):
                 kv_dtype=self.kv_dtype,
             ),
             self.kv_cache_with_zeros,
+            *attn_metadata.retrieval_kv_layouts[layer_position],
         )
 
 
@@ -2444,6 +2883,7 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
     dynamic_sparse_token_budget: int
     multiblock_switch: int
     selector_update_interval: int
+    selector_postprocess_cudagraph: bool
     _decode_attn: LServeDecodeAttention | None
     _prefill_attn: LServePrefillAttention | None
     _rope_kv_update: LServeRoPEKVUpdate | None
@@ -2577,6 +3017,7 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
         )
         self.multiblock_switch = multiblock_switch
         self.selector_update_interval = selector_update_interval
+        self.selector_postprocess_cudagraph = not bool(model_config.enforce_eager)
 
         self._decode_attn = None
         self._prefill_attn = None
@@ -3648,6 +4089,9 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                 dynamic_sparse_token_budget=self.dynamic_sparse_token_budget,
                 multiblock_switch=self.multiblock_switch,
                 selector_update_interval=self.selector_update_interval,
+                selector_postprocess_cudagraph=(
+                    self.selector_postprocess_cudagraph
+                ),
             )
         return self._decode_attn
 

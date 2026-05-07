@@ -1119,7 +1119,7 @@ namespace mmha
         constexpr unsigned UNROLLED_K_PER_ITER = K_PER_ITER * K_LOOP_UNROLL;
 
         // Base pointer for the row of pointers to k cache blocks
-        void **k_cache_base_row_ptr = reinterpret_cast<void **>(kvCacheBuffer.getRowPtr(KVIdxType::K_IDX, bi));
+        auto k_cache_base_row_ptr = kvCacheBuffer.getRowPtr(KVIdxType::K_IDX, bi);
 
         const auto timesteps_per_block = static_cast<unsigned>(params.timesteps_per_block);
 

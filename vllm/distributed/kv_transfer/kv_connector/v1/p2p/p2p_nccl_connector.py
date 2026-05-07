@@ -71,6 +71,18 @@ def _lserve_prefill_hidden_recv_timeout_s() -> float | None:
     return timeout_s
 
 
+def _lserve_kv_recv_timeout_s() -> float | None:
+    """Return the LServe KV page receive timeout, or None for infinite wait."""
+    value = os.environ.get("LSERVE_PD_KV_RECV_TIMEOUT_SEC", "120")
+    try:
+        timeout_s = float(value)
+    except ValueError:
+        return 120.0
+    if timeout_s <= 0:
+        return None
+    return timeout_s
+
+
 def _lserve_hidden_debug_enabled() -> bool:
     """Return whether hidden-state P2P debug logs are enabled."""
     value = os.environ.get("LSERVE_HIDDEN_DEBUG", "")
@@ -919,15 +931,22 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                 )
                 if len(block_ids) == 0 or page_size_bytes == 0:
                     continue
+                tensor_id = request.request_id + "#" + tensor_key
+                timeout_s = _lserve_kv_recv_timeout_s()
                 page_tensor = self.p2p_nccl_engine.recv_tensor(
-                    request.request_id + "#" + tensor_key, remote_address
+                    tensor_id,
+                    remote_address,
+                    timeout_s=timeout_s,
                 )
                 if page_tensor is None:
                     logger.warning(
                         "P2P consumer received empty LServe pages request_id=%s "
-                        "tensor_key=%s",
+                        "tensor_id=%s tensor_key=%s remote=%s timeout_s=%s",
                         request.request_id,
+                        tensor_id,
                         tensor_key,
+                        remote_address,
+                        timeout_s,
                     )
                     continue
                 self._scatter_lserve_pages(
@@ -987,12 +1006,23 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
 
                 layer = kv_cache
 
+                tensor_id = request.request_id + "#" + layer_name
+                timeout_s = _lserve_kv_recv_timeout_s()
                 kv_cache = self.p2p_nccl_engine.recv_tensor(
-                    request.request_id + "#" + layer_name, remote_address
+                    tensor_id,
+                    remote_address,
+                    timeout_s=timeout_s,
                 )
 
                 if kv_cache is None:
-                    logger.warning("🚧kv_cache is None, %s", request.request_id)
+                    logger.warning(
+                        "🚧kv_cache is None, request_id=%s tensor_id=%s "
+                        "remote=%s timeout_s=%s",
+                        request.request_id,
+                        tensor_id,
+                        remote_address,
+                        timeout_s,
+                    )
                     continue
 
                 inject_kv_into_layer(

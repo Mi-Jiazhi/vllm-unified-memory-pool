@@ -223,7 +223,15 @@ torch::Tensor single_query_attention(const torch::Tensor q,
                                      const int tokens_per_sub_chunk,
                                      const int hidden_dim_per_retrieval_token,
                                     //  const int dynamic_sparse_n_indicator_per_sub_chunk,
-                                     const int multiblock_switch) {  
+                                     const int multiblock_switch,
+                                     const int64_t retrieval_base_k_ptr = 0,
+                                     const int64_t retrieval_base_v_ptr = 0,
+                                     const int retrieval_bytes_per_block_k = 0,
+                                     const int retrieval_bytes_per_block_v = 0,
+                                     const int64_t streaming_base_k_ptr = 0,
+                                     const int64_t streaming_base_v_ptr = 0,
+                                     const int streaming_bytes_per_block_k = 0,
+                                     const int streaming_bytes_per_block_v = 0) {
     CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v); //CHECK_DEVICE(kv_pointers);
     int batch_size = q.size(0);
     int nheads = q.size(1);
@@ -296,8 +304,34 @@ torch::Tensor single_query_attention(const torch::Tensor q,
 
     KVBlockArray<false> retrieval_kv_buffer(batch_size, retrieval_max_blocks_per_seq, tokens_per_block, size_per_retrieval_token, 0, 0, 0, 0, tokens_per_sub_chunk, hidden_dim_per_retrieval_token);
     KVBlockArray<true> streaming_kv_buffer(batch_size, streaming_max_blocks_per_seq, tokens_per_block, size_per_streaming_token, sink_token_num, local_token_num, sink_block_num, local_block_num, 0, 0);
-    retrieval_kv_buffer.data = _retrieval_kv_pointers.has_value() ? _retrieval_kv_pointers.value().data_ptr<int64_t>() : nullptr;
-    streaming_kv_buffer.data = _streaming_kv_pointers.has_value() ? _streaming_kv_pointers.value().data_ptr<int64_t>() : nullptr;
+    if (_retrieval_kv_pointers.has_value()) {
+      auto table = _retrieval_kv_pointers.value();
+      if (table.dim() == 2) {
+        TORCH_CHECK(table.dtype() == torch::kInt32, "2D retrieval block table must have dtype int32");
+        retrieval_kv_buffer.block_ids = table.data_ptr<int32_t>();
+        retrieval_kv_buffer.base_k_ptr = retrieval_base_k_ptr;
+        retrieval_kv_buffer.base_v_ptr = retrieval_base_v_ptr;
+        retrieval_kv_buffer.bytes_per_block_k = retrieval_bytes_per_block_k;
+        retrieval_kv_buffer.bytes_per_block_v = retrieval_bytes_per_block_v;
+      } else {
+        TORCH_CHECK(table.dtype() == torch::kInt64, "3D retrieval pointer table must have dtype int64");
+        retrieval_kv_buffer.data = table.data_ptr<int64_t>();
+      }
+    }
+    if (_streaming_kv_pointers.has_value()) {
+      auto table = _streaming_kv_pointers.value();
+      if (table.dim() == 2) {
+        TORCH_CHECK(table.dtype() == torch::kInt32, "2D streaming block table must have dtype int32");
+        streaming_kv_buffer.block_ids = table.data_ptr<int32_t>();
+        streaming_kv_buffer.base_k_ptr = streaming_base_k_ptr;
+        streaming_kv_buffer.base_v_ptr = streaming_base_v_ptr;
+        streaming_kv_buffer.bytes_per_block_k = streaming_bytes_per_block_k;
+        streaming_kv_buffer.bytes_per_block_v = streaming_bytes_per_block_v;
+      } else {
+        TORCH_CHECK(table.dtype() == torch::kInt64, "3D streaming pointer table must have dtype int64");
+        streaming_kv_buffer.data = table.data_ptr<int64_t>();
+      }
+    }
      
     // Otherwise the kernel will be launched from cuda:0 device
     // Cast to char to avoid compiler warning about narrowing

@@ -76,4 +76,12 @@ torch::Tensor single_query_page_selector(const torch::Tensor q,
                                         const int tokens_per_sub_chunk,
                                         const int hidden_dim_per_retrieval_token,
                                         //  const int dynamic_sparse_n_indicator_per_sub_chunk,
-                                        const int multiblock_switch);
+                                        const int multiblock_switch,
+                                        const int64_t retrieval_base_k_ptr,
+                                        const int64_t retrieval_base_v_ptr,
+                                        const int retrieval_bytes_per_block_k,
+                                        const int retrieval_bytes_per_block_v,
+                                        const int64_t streaming_base_k_ptr,
+                                        const int64_t streaming_base_v_ptr,
+                                        const int streaming_bytes_per_block_k,
+                                        const int streaming_bytes_per_block_v);

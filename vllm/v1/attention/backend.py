@@ -396,8 +396,16 @@ class CommonAttentionMetadata:
     lserve_streaming_block_tables: (
         Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None
     ) = None
+    lserve_legacy_retrieval_block_tables: (
+        Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None
+    ) = None
+    lserve_legacy_streaming_block_tables: (
+        Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None
+    ) = None
     lserve_retrieval_context_lens: torch.Tensor | None = None
     lserve_streaming_context_lens: torch.Tensor | None = None
+    lserve_retrieval_kv_layouts: Sequence[tuple[int, int, int, int]] | None = None
+    lserve_streaming_kv_layouts: Sequence[tuple[int, int, int, int]] | None = None
     lserve_head_mask_type: torch.Tensor | None = None
     lserve_kv_page_indices: torch.Tensor | None = None
     lserve_cu_seqlens: torch.Tensor | None = None
@@ -523,12 +531,20 @@ class CommonAttentionMetadata:
             lserve_streaming_block_tables=maybe_slice_lserve_block_tables(
                 self.lserve_streaming_block_tables
             ),
+            lserve_legacy_retrieval_block_tables=maybe_slice_lserve_block_tables(
+                self.lserve_legacy_retrieval_block_tables
+            ),
+            lserve_legacy_streaming_block_tables=maybe_slice_lserve_block_tables(
+                self.lserve_legacy_streaming_block_tables
+            ),
             lserve_retrieval_context_lens=maybe_slice_lserve_tensor(
                 self.lserve_retrieval_context_lens
             ),
             lserve_streaming_context_lens=maybe_slice_lserve_tensor(
                 self.lserve_streaming_context_lens
             ),
+            lserve_retrieval_kv_layouts=self.lserve_retrieval_kv_layouts,
+            lserve_streaming_kv_layouts=self.lserve_streaming_kv_layouts,
             lserve_head_mask_type=self.lserve_head_mask_type,
             lserve_kv_page_indices=maybe_slice_lserve_tensor(
                 self.lserve_kv_page_indices

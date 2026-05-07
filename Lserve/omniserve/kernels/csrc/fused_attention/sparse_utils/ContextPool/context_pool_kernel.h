@@ -18,5 +18,9 @@ void context_paged_min_max_pool(
     const int pooling_size,
     const int page_size,
     const int size_per_retrieval_token,   // default = hidden_size * sizeof(dtype)
-    const bool kv_cache_with_zeros
+    const bool kv_cache_with_zeros,
+    const int64_t retrieval_base_k_ptr,
+    const int64_t retrieval_base_v_ptr,
+    const int retrieval_bytes_per_block_k,
+    const int retrieval_bytes_per_block_v
 );

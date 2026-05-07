@@ -52,7 +52,15 @@ void apply_bias_rope_update_kv_cache(const torch::Tensor qkv,
                                      // neox_rotary_style = not interleaved
                                      const bool neox_rotary_style,
                                      const bool int4_kv_cache,
-                                     const bool kv_cache_with_zeros
+                                     const bool kv_cache_with_zeros,
+                                     const int64_t retrieval_base_k_ptr = 0,
+                                     const int64_t retrieval_base_v_ptr = 0,
+                                     const int retrieval_bytes_per_block_k = 0,
+                                     const int retrieval_bytes_per_block_v = 0,
+                                     const int64_t streaming_base_k_ptr = 0,
+                                     const int64_t streaming_base_v_ptr = 0,
+                                     const int streaming_bytes_per_block_k = 0,
+                                     const int streaming_bytes_per_block_v = 0
                                      )
 {
     half *q_ptr = nullptr;
@@ -69,8 +77,34 @@ void apply_bias_rope_update_kv_cache(const torch::Tensor qkv,
     KVBlockArray<false> retrievalkvTable(batch_size, retrieval_max_blocks_per_seq, tokens_per_block, size_per_retrieval_token, 0, 0, 0, 0, 0, 0);       // NOTE (Shang): The last two args are for hierarchical paging. Not sure if the current impl is correct. 
     KVBlockArray<true> streamingkvTable(batch_size, streaming_max_blocks_per_seq, tokens_per_block, size_per_streaming_token, sink_token_num, local_token_num, sink_block_num, local_block_num, 0, 0);
     
-    retrievalkvTable.data = retrieval_kv_pointers.has_value() ? retrieval_kv_pointers.value().data_ptr<int64_t>() : nullptr;
-    streamingkvTable.data = streaming_kv_pointers.has_value() ? streaming_kv_pointers.value().data_ptr<int64_t>() : nullptr;
+    if (retrieval_kv_pointers.has_value()) {
+        auto table = retrieval_kv_pointers.value();
+        if (table.dim() == 2) {
+            TORCH_CHECK(table.dtype() == torch::kInt32, "2D retrieval block table must have dtype int32");
+            retrievalkvTable.block_ids = table.data_ptr<int32_t>();
+            retrievalkvTable.base_k_ptr = retrieval_base_k_ptr;
+            retrievalkvTable.base_v_ptr = retrieval_base_v_ptr;
+            retrievalkvTable.bytes_per_block_k = retrieval_bytes_per_block_k;
+            retrievalkvTable.bytes_per_block_v = retrieval_bytes_per_block_v;
+        } else {
+            TORCH_CHECK(table.dtype() == torch::kInt64, "3D retrieval pointer table must have dtype int64");
+            retrievalkvTable.data = table.data_ptr<int64_t>();
+        }
+    }
+    if (streaming_kv_pointers.has_value()) {
+        auto table = streaming_kv_pointers.value();
+        if (table.dim() == 2) {
+            TORCH_CHECK(table.dtype() == torch::kInt32, "2D streaming block table must have dtype int32");
+            streamingkvTable.block_ids = table.data_ptr<int32_t>();
+            streamingkvTable.base_k_ptr = streaming_base_k_ptr;
+            streamingkvTable.base_v_ptr = streaming_base_v_ptr;
+            streamingkvTable.bytes_per_block_k = streaming_bytes_per_block_k;
+            streamingkvTable.bytes_per_block_v = streaming_bytes_per_block_v;
+        } else {
+            TORCH_CHECK(table.dtype() == torch::kInt64, "3D streaming pointer table must have dtype int64");
+            streamingkvTable.data = table.data_ptr<int64_t>();
+        }
+    }
 
     int *retrieval_head_flags_ptr = retrieval_head_flags.data_ptr<int>();
     int *head_rank_table_ptr = head_rank_table.data_ptr<int>();

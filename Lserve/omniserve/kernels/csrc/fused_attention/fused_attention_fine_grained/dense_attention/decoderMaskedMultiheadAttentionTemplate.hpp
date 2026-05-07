@@ -1461,7 +1461,7 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
         constexpr unsigned UNROLLED_K_PER_ITER = K_PER_ITER * K_LOOP_UNROLL;
 
         // Base pointer for the row of pointers to k cache blocks
-        void **k_cache_base_row_ptr = reinterpret_cast<void **>(kvCacheBuffer.getRowPtr(KVIdxType::K_IDX, bi));
+        auto k_cache_base_row_ptr = kvCacheBuffer.getRowPtr(KVIdxType::K_IDX, bi);
 
         const auto timesteps_per_block = static_cast<unsigned>(params.timesteps_per_block);
 
@@ -1844,10 +1844,10 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
         // Put Values part below so we leverage __syncthreads
         // from the previous step
         // Base pointer for the row of pointers to v cache blocks
-        void **v_cache_base_row_ptr = reinterpret_cast<void **>(kvCacheBuffer.getRowPtr(KVIdxType::V_IDX, bi));
+        auto v_cache_base_row_ptr = kvCacheBuffer.getRowPtr(KVIdxType::V_IDX, bi);
         // Base pointer for the row of pointers to v cache blocks for beam's batch, before offsetting with indirection
         // buffer
-        void **v_cache_batch_row_ptr = reinterpret_cast<void **>(kvCacheBuffer.getRowPtr(KVIdxType::V_IDX, bi));// / beam_width * beam_width));
+        auto v_cache_batch_row_ptr = kvCacheBuffer.getRowPtr(KVIdxType::V_IDX, bi);// / beam_width * beam_width));
 
         // The number of values processed per iteration of the loop.
         constexpr unsigned V_PER_ITER{THREADS_PER_BLOCK / THREADS_PER_VALUE};

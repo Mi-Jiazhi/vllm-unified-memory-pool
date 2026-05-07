@@ -68,13 +68,14 @@ struct KVBlockArray
     int32_t mTokensPerBlockLog2;
     // Bytes per sequence (H*D*M_S*sizeof(DataType))
     int32_t mBytesPerSeq;
-    // Table maps logical block idx to the data pointer of k/v cache block pool
-    // Shape [B, W, 2, M], where 2 is table for K and V,
-    // B is current number of sequences
-    // W is beam width
-    // M is Max number of blocks per sequence
-    // int64_t reinterpred to void* pointing to the KV cache data
+    // Legacy pointer table, shape [B, 2, M].  When block_ids is set, kernels
+    // derive K/V pointers from block ids plus base pointers instead.
     int64_t *data;
+    int32_t *block_ids;
+    int64_t base_k_ptr;
+    int64_t base_v_ptr;
+    int32_t bytes_per_block_k;
+    int32_t bytes_per_block_v;
 
     int32_t sinkTokenLen, localTokenLen;
     int32_t sinkBlockNum, localBlockNum;
@@ -88,7 +89,7 @@ struct KVBlockArray
     KVBlockArray() {}
 
     KVBlockArray(int32_t batchSize, int32_t maxBlocksPerSeq, int32_t tokensPerBlock, int32_t sizePerToken, int32_t sinkTokenNum, int32_t localTokenNum, int32_t sinkBlockNum, int32_t localBlockNum, int32_t tokensPerSubChunk, int32_t mElesPerIndicator)
-        : mMaxSeqs(batchSize), mMaxBlocksPerSeq(maxBlocksPerSeq), mTokensPerBlock(tokensPerBlock), mBytesPerSeq(tokensPerBlock * sizePerToken), sinkTokenLen(sinkTokenNum), localTokenLen(localTokenNum), sinkBlockNum(sinkBlockNum), localBlockNum(localBlockNum), tokensPerSubChunk(tokensPerSubChunk), mElesPerIndicator(mElesPerIndicator)
+        : mMaxSeqs(batchSize), mMaxBlocksPerSeq(maxBlocksPerSeq), mTokensPerBlock(tokensPerBlock), mBytesPerSeq(tokensPerBlock * sizePerToken), data(nullptr), block_ids(nullptr), base_k_ptr(0), base_v_ptr(0), bytes_per_block_k(0), bytes_per_block_v(0), sinkTokenLen(sinkTokenNum), localTokenLen(localTokenNum), sinkBlockNum(sinkBlockNum), localBlockNum(localBlockNum), tokensPerSubChunk(tokensPerSubChunk), mElesPerIndicator(mElesPerIndicator)
     {
         // printf("TmpKVArray, is_streaming = %d", is_streaming);
         const float tokensPerBlockSeqLog2 = log2(mTokensPerBlock);
@@ -106,30 +107,51 @@ struct KVBlockArray
         }
     }
 
-    __host__ __device__ inline void **getRowPtr(KVIdxType kvIdx, int32_t seqIdx)
+    struct RowPtr
     {
-        // Returns pointer to array of pointers to K or V cache for one specific sequence seqIdx.
-        // seqIdx is in range [0; B]
-        return reinterpret_cast<void **>(
-            data + seqIdx * mMaxBlocksPerSeq * 2 + static_cast<int32_t>(kvIdx) * mMaxBlocksPerSeq);
+        void **pointers;
+        int32_t *block_ids;
+        KVIdxType kvIdx;
+    };
+
+    __host__ __device__ inline RowPtr getRowPtr(KVIdxType kvIdx, int32_t seqIdx)
+    {
+        if (block_ids != nullptr)
+        {
+            return RowPtr{nullptr, block_ids + seqIdx * mMaxBlocksPerSeq, kvIdx};
+        }
+        return RowPtr{
+            reinterpret_cast<void **>(
+                data + seqIdx * mMaxBlocksPerSeq * 2 + static_cast<int32_t>(kvIdx) * mMaxBlocksPerSeq),
+            nullptr,
+            kvIdx};
     }
 
-    __host__ __device__ inline void *getBlockPtr(void **pointer, int32_t tokenIdx)
+    __host__ __device__ inline int32_t getTableIdx(int32_t tokenIdx)
     {   
+        int32_t tableIdx = tokenIdx >> mTokensPerBlockLog2;
         if constexpr (is_streaming)
         {
-            // Returns pointer to the block of K or V cache for one specific tokenIdx.
-            // tokenIdx is in range [0; M]
-            int32_t tableIdx = tokenIdx >> mTokensPerBlockLog2;
             tableIdx = tableIdx < sinkBlockNum ? tableIdx : sinkBlockNum + (tableIdx - sinkBlockNum) % localBlockNum;
-            return pointer[tableIdx];
         }
-        else
+        return tableIdx;
+    }
+
+    __host__ __device__ inline void *getBlockPtr(RowPtr row, int32_t tokenIdx)
+    {
+        const int32_t tableIdx = getTableIdx(tokenIdx);
+        if (row.block_ids != nullptr)
         {
-            // Returns pointer to the block of K or V cache for one specific tokenIdx.
-            // tokenIdx is in range [0; M]
-            return pointer[tokenIdx >> mTokensPerBlockLog2];
+            const int32_t block_id = row.block_ids[tableIdx];
+            if (block_id < 0)
+            {
+                return nullptr;
+            }
+            const int64_t base_ptr = row.kvIdx == KVIdxType::K_IDX ? base_k_ptr : base_v_ptr;
+            const int32_t bytes_per_block = row.kvIdx == KVIdxType::K_IDX ? bytes_per_block_k : bytes_per_block_v;
+            return reinterpret_cast<void *>(base_ptr + static_cast<int64_t>(block_id) * bytes_per_block);
         }
+        return row.pointers[tableIdx];
     }
 
     __host__ __device__ inline void *getBlockPtr(int32_t seqIdx, int32_t tokenIdx, KVIdxType kvIdx)
@@ -145,6 +167,12 @@ struct KVBlockArray
     __host__ __device__ inline void *getVBlockPtr(int32_t seqIdx, int32_t tokenIdx)
     {
         return getBlockPtr(seqIdx, tokenIdx, KVIdxType::V_IDX);
+    }
+
+    // Return whether this buffer can resolve K/V storage.
+    __host__ __device__ inline bool hasData()
+    {
+        return data != nullptr || block_ids != nullptr;
     }
 
     __host__ __device__ inline int32_t getLocalIdx(int32_t globalIdx)
@@ -213,6 +241,12 @@ struct KVLinearBuffer
     __host__ __device__ inline void *getVBlockPtr(int32_t seqIdx, int32_t /*tokenIdx*/)
     {
         return reinterpret_cast<void *>(getRowPtr(KVIdxType::V_IDX, seqIdx));
+    }
+
+    // Return whether this buffer can resolve K/V storage.
+    __host__ __device__ inline bool hasData()
+    {
+        return data != nullptr;
     }
 
     __host__ __device__ inline int32_t getKVLocalIdx(

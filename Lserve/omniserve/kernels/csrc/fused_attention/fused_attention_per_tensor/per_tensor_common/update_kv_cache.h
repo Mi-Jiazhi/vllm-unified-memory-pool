@@ -40,5 +40,13 @@ void apply_bias_rope_update_kv_cache(const torch::Tensor qkv,
                                               // neox_rotary_style = not interleaved
                                               const bool neox_rotary_style,
                                               const bool int4_kv_cache,
-                                              const bool kv_cache_with_zeros
+                                              const bool kv_cache_with_zeros,
+                                              const int64_t retrieval_base_k_ptr,
+                                              const int64_t retrieval_base_v_ptr,
+                                              const int retrieval_bytes_per_block_k,
+                                              const int retrieval_bytes_per_block_v,
+                                              const int64_t streaming_base_k_ptr,
+                                              const int64_t streaming_base_v_ptr,
+                                              const int streaming_bytes_per_block_k,
+                                              const int streaming_bytes_per_block_v
                                               );

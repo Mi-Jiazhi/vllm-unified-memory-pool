@@ -33,7 +33,11 @@ void apply_bias_rope_update_kv_cache(const torch::Tensor qkv,
                                      // neox_rotary_style = not interleaved
                                      const bool neox_rotary_style,
                                      const bool int4_kv_cache,
-                                     const bool kv_cache_with_zeros)
+                                     const bool kv_cache_with_zeros,
+                                     const int64_t base_k_ptr = 0,
+                                     const int64_t base_v_ptr = 0,
+                                     const int bytes_per_block_k = 0,
+                                     const int bytes_per_block_v = 0)
 {
     half *q_ptr = nullptr;
     half *qkv_ptr = reinterpret_cast<half *>(qkv.data_ptr<at::Half>());
@@ -45,7 +49,22 @@ void apply_bias_rope_update_kv_cache(const torch::Tensor qkv,
     int batch_size = seq_lens.size(0);
     int max_blocks_per_seq = kv_pointers.has_value() ? kv_pointers.value().size(-1) : 0;
     KVBlockArray kvTable(batch_size, max_blocks_per_seq, tokens_per_block, size_per_token);
-    kvTable.data = kv_pointers.has_value() ? kv_pointers.value().data_ptr<int64_t>() : nullptr;
+    if (kv_pointers.has_value()) {
+        auto table = kv_pointers.value();
+        if (table.dim() == 2) {
+            TORCH_CHECK(table.dtype() == torch::kInt32,
+                        "2D KV block table must have dtype int32");
+            kvTable.block_ids = table.data_ptr<int32_t>();
+            kvTable.base_k_ptr = base_k_ptr;
+            kvTable.base_v_ptr = base_v_ptr;
+            kvTable.bytes_per_block_k = bytes_per_block_k;
+            kvTable.bytes_per_block_v = bytes_per_block_v;
+        } else {
+            TORCH_CHECK(table.dtype() == torch::kInt64,
+                        "3D KV pointer table must have dtype int64");
+            kvTable.data = table.data_ptr<int64_t>();
+        }
+    }
     // NOTE: cyclic_kv_cache_len should not be 0.
     int cyclic_kv_cache_len = rotary_embedding_max_positions;
     int sink_token_len = 0;

@@ -151,7 +151,11 @@ void context_paged_min_max_pool(
     const int pooling_size,
     const int page_size,
     const int size_per_retrieval_token,   // default = hidden_size * sizeof(dtype)
-    const bool kv_cache_with_zeros
+    const bool kv_cache_with_zeros,
+    const int64_t retrieval_base_k_ptr = 0,
+    const int64_t retrieval_base_v_ptr = 0,
+    const int retrieval_bytes_per_block_k = 0,
+    const int retrieval_bytes_per_block_v = 0
 ){
     TORCH_CHECK(input.dtype() == torch::kFloat16, "context pooling only support fp16 for input");
     // TORCH_CHECK(output_ptrs.dtype() == torch::kInt64, "context pooling only support int32 for output_ptrs");
@@ -183,7 +187,20 @@ void context_paged_min_max_pool(
     }
 
     KVBlockArray<false> retrieval_kv_buffer(batch_size, retrieval_max_blocks_per_seq, page_size, size_per_retrieval_token, 0, 0, 0, 0, pooling_size, num_pooling_heads * head_size);
-    retrieval_kv_buffer.data = _retrieval_kv_pointers.has_value() ? _retrieval_kv_pointers.value().data_ptr<int64_t>() : nullptr;
+    if (_retrieval_kv_pointers.has_value()) {
+        auto table = _retrieval_kv_pointers.value();
+        if (table.dim() == 2) {
+            TORCH_CHECK(table.dtype() == torch::kInt32, "2D retrieval block table must have dtype int32");
+            retrieval_kv_buffer.block_ids = table.data_ptr<int32_t>();
+            retrieval_kv_buffer.base_k_ptr = retrieval_base_k_ptr;
+            retrieval_kv_buffer.base_v_ptr = retrieval_base_v_ptr;
+            retrieval_kv_buffer.bytes_per_block_k = retrieval_bytes_per_block_k;
+            retrieval_kv_buffer.bytes_per_block_v = retrieval_bytes_per_block_v;
+        } else {
+            TORCH_CHECK(table.dtype() == torch::kInt64, "3D retrieval pointer table must have dtype int64");
+            retrieval_kv_buffer.data = table.data_ptr<int64_t>();
+        }
+    }
 
 
     Context_pool_params params;

@@ -2479,9 +2479,16 @@ class GPUModelRunner(
             )
             seq_lens_cpu_np = self.optimistic_seq_lens_cpu.numpy()[:num_reqs_padded]
             streaming_window = sink_size + local_size
-            retrieval_head_counts = (
-                sp_attn_config.full_attention_heads.sum(dim=1).tolist()
+            retrieval_head_counts = getattr(
+                self, "_lserve_retrieval_head_counts", None
             )
+            if retrieval_head_counts is None:
+                retrieval_head_counts = (
+                    sp_attn_config.full_attention_heads.sum(dim=1).tolist()
+                )
+                setattr(
+                    self, "_lserve_retrieval_head_counts", retrieval_head_counts
+                )
             num_kv_heads = sp_attn_config.num_kv_heads
             has_streaming_heads = any(
                 retrieval_head_count < num_kv_heads
@@ -2609,6 +2616,107 @@ class GPUModelRunner(
                     num_reqs_padded,
                 )
                 setattr(self, "_lserve_pointer_compare_enabled_logged", True)
+
+            retrieval_layer_head_counts = [
+                int(retrieval_head_counts[extract_layer_index(layer_name)])
+                for layer_name in retrieval_group.layer_names
+            ]
+            has_retrieval_layer = any(
+                retrieval_head_count > 0
+                for retrieval_head_count in retrieval_layer_head_counts
+            )
+            has_streaming_layer = any(
+                retrieval_head_count < num_kv_heads
+                for retrieval_head_count in retrieval_layer_head_counts
+            )
+            req_id_key = tuple(self.input_batch.req_ids[:num_reqs])
+            retrieval_block_count_key = tuple(
+                int(count) for count in retrieval_block_counts_cpu_np.tolist()
+            )
+            streaming_block_count_key = tuple(
+                int(count) for count in streaming_block_counts_cpu_np.tolist()
+            )
+            lserve_table_cache_key = (
+                for_cudagraph_capture,
+                req_id_key,
+                num_reqs_padded,
+                retrieval_block_count_key,
+                streaming_block_count_key,
+                streaming_capacity,
+                use_legacy_pointer_table,
+            )
+            lserve_table_cache = getattr(
+                self, "_lserve_block_id_table_cache", {}
+            )
+            cached_lserve_tables = lserve_table_cache.get(kv_cache_gid)
+            if (
+                cached_lserve_tables is not None
+                and cached_lserve_tables[0] == lserve_table_cache_key
+            ):
+                (
+                    _,
+                    retrieval_rows,
+                    retrieval_block_id_table,
+                    streaming_rows,
+                    streaming_block_id_table,
+                ) = cached_lserve_tables
+            else:
+                retrieval_rows: list[list[int]] = []
+                retrieval_block_id_table = _empty_lserve_block_id_table(1)
+                if has_retrieval_layer:
+                    retrieval_rows = [
+                        retrieval_table_np[
+                            req_idx, :int(retrieval_block_counts_cpu_np[req_idx])
+                        ].tolist()
+                        for req_idx in range(num_reqs_padded)
+                    ]
+                    if not use_legacy_pointer_table:
+                        retrieval_block_id_table = (
+                            _build_lserve_block_id_table_from_cpu(retrieval_rows)
+                        )
+
+                streaming_rows: list[list[int]] = []
+                streaming_block_id_table = (
+                    _empty_lserve_block_id_table(streaming_capacity)
+                )
+                if has_streaming_layer:
+                    for req_idx in range(num_reqs_padded):
+                        seq_len = int(seq_lens_cpu_np[req_idx])
+                        full_logical_blocks = cdiv(seq_len, tokens_per_block)
+                        streaming_ids = streaming_table_np[
+                            req_idx, :full_logical_blocks
+                        ].tolist()
+                        streaming_rows.append(
+                            _build_streaming_cyclic_block_table_unchecked(
+                                streaming_ids,
+                                sink_block_count=sink_block_count,
+                                local_block_count=local_block_count,
+                                num_logical_blocks=int(
+                                    streaming_block_counts_cpu_np[req_idx]
+                                ),
+                            )
+                        )
+                    if not use_legacy_pointer_table:
+                        streaming_block_id_table = (
+                            _build_lserve_block_id_table_from_cpu(
+                                streaming_rows, min_cols=streaming_capacity
+                            )
+                        )
+                lserve_table_cache[kv_cache_gid] = (
+                    lserve_table_cache_key,
+                    retrieval_rows,
+                    retrieval_block_id_table,
+                    streaming_rows,
+                    streaming_block_id_table,
+                )
+                setattr(
+                    self, "_lserve_block_id_table_cache", lserve_table_cache
+                )
+
+            empty_retrieval_block_id_table = _empty_lserve_block_id_table(1)
+            empty_streaming_block_id_table = _empty_lserve_block_id_table(
+                streaming_capacity
+            )
             for layer_name in retrieval_group.layer_names:
                 layer_idx = extract_layer_index(layer_name)
                 retrieval_spec = cast(LServeKVCacheSpec, retrieval_specs[layer_name])
@@ -2630,15 +2738,6 @@ class GPUModelRunner(
                     + retrieval_spec.minmax_stats_bytes
                 )
                 if layer_has_retrieval_heads:
-                    retrieval_rows = [
-                        retrieval_table_np[
-                            req_idx, :int(retrieval_block_counts_cpu_np[req_idx])
-                        ].tolist()
-                        for req_idx in range(num_reqs_padded)
-                    ]
-                    retrieval_block_id_table = (
-                        _build_lserve_block_id_table_from_cpu(retrieval_rows)
-                    )
                     if build_legacy_pointer_tables:
                         retrieval_pointer_rows = [
                             _translate_lserve_block_ids_to_kv_ptrs(
@@ -2680,7 +2779,7 @@ class GPUModelRunner(
                         else retrieval_block_id_table
                     )
                 else:
-                    retrieval_tables.append(_empty_lserve_block_id_table(1))
+                    retrieval_tables.append(empty_retrieval_block_id_table)
                     if build_legacy_pointer_tables:
                         legacy_retrieval_table, _ = _empty_lserve_pointer_table(1)
                         legacy_retrieval_tables.append(legacy_retrieval_table)
@@ -2697,28 +2796,6 @@ class GPUModelRunner(
                     + streaming_spec.minmax_stats_bytes
                 )
                 if layer_has_streaming_heads:
-                    streaming_rows = []
-                    for req_idx in range(num_reqs_padded):
-                        seq_len = int(seq_lens_cpu_np[req_idx])
-                        full_logical_blocks = cdiv(seq_len, tokens_per_block)
-                        streaming_ids = streaming_table_np[
-                            req_idx, :full_logical_blocks
-                        ].tolist()
-                        streaming_rows.append(
-                            _build_streaming_cyclic_block_table_unchecked(
-                                streaming_ids,
-                                sink_block_count=sink_block_count,
-                                local_block_count=local_block_count,
-                                num_logical_blocks=int(
-                                    streaming_block_counts_cpu_np[req_idx]
-                                ),
-                            )
-                        )
-                    streaming_block_id_table = (
-                        _build_lserve_block_id_table_from_cpu(
-                            streaming_rows, min_cols=streaming_capacity
-                        )
-                    )
                     if build_legacy_pointer_tables:
                         streaming_pointer_rows = [
                             _translate_lserve_block_ids_to_kv_ptrs(
@@ -2764,9 +2841,7 @@ class GPUModelRunner(
                         else streaming_block_id_table
                     )
                 else:
-                    streaming_tables.append(
-                        _empty_lserve_block_id_table(streaming_capacity)
-                    )
+                    streaming_tables.append(empty_streaming_block_id_table)
                     if build_legacy_pointer_tables:
                         legacy_streaming_table, _ = _empty_lserve_pointer_table(
                             streaming_capacity
@@ -2790,10 +2865,18 @@ class GPUModelRunner(
                 )
             common_attn_metadata.lserve_retrieval_kv_layouts = retrieval_layouts
             common_attn_metadata.lserve_streaming_kv_layouts = streaming_layouts
-            common_attn_metadata.lserve_head_mask_type = (
-                sp_attn_config.full_attention_heads.to(
+            lserve_head_mask_type = getattr(
+                self, "_lserve_head_mask_type_gpu", None
+            )
+            if lserve_head_mask_type is None:
+                lserve_head_mask_type = sp_attn_config.full_attention_heads.to(
                     device=self.device, dtype=torch.int32
                 )
+                setattr(
+                    self, "_lserve_head_mask_type_gpu", lserve_head_mask_type
+                )
+            common_attn_metadata.lserve_head_mask_type = (
+                lserve_head_mask_type
             )
             common_attn_metadata.lserve_retrieval_context_lens = retrieval_context_lens
             common_attn_metadata.lserve_streaming_context_lens = streaming_context_lens
@@ -4506,6 +4589,15 @@ class GPUModelRunner(
             num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
             max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
             num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
+            has_lserve_metadata = bool(
+                self.kv_cache_config.lserve_group_pairs
+            )
+            has_prefilling_requests = bool(
+                np.any(
+                    self.input_batch.num_computed_tokens_cpu[:num_reqs]
+                    < self.input_batch.num_prompt_tokens[:num_reqs]
+                )
+            )
 
             logits_indices, spec_decode_metadata = self._prepare_inputs(
                 scheduler_output,
@@ -4534,6 +4626,7 @@ class GPUModelRunner(
                 num_scheduled_tokens_np=num_scheduled_tokens_np,
                 max_num_scheduled_tokens=max_num_scheduled_tokens,
                 use_cascade_attn=cascade_attn_prefix_lens is not None,
+                force_eager=has_lserve_metadata and has_prefilling_requests,
                 num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
             )
 
