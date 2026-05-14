@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -62,6 +63,12 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+def _lserve_scheduler_profile_enabled() -> bool:
+    """Return whether LServe scheduler admission diagnostics are enabled."""
+    value = os.environ.get("LSERVE_SCHEDULER_PROFILE", "")
+    return value.lower() in {"1", "true", "yes", "on"}
 
 
 class Scheduler(SchedulerInterface):
@@ -739,6 +746,25 @@ class Scheduler(SchedulerInterface):
                         num_encoder_tokens=num_encoder_tokens,
                     )
                 ):
+                    if _lserve_scheduler_profile_enabled():
+                        logger.warning(
+                            "[LSERVE_SCHEDULER_PROFILE] full_isl_not_fit "
+                            "request_id=%s prompt_tokens=%d num_tokens=%d "
+                            "num_computed=%d num_local_cached=%d "
+                            "num_external=%d token_budget=%d max_model_len=%d "
+                            "free_blocks=%d total_blocks=%d block_size=%d",
+                            request_id,
+                            request.num_prompt_tokens,
+                            request.num_tokens,
+                            num_computed_tokens,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                            token_budget,
+                            self.max_model_len,
+                            self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                            self.kv_cache_manager.block_pool.num_gpu_blocks,
+                            self.block_size,
+                        )
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
                     break
@@ -756,6 +782,27 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
+                    if _lserve_scheduler_profile_enabled():
+                        logger.warning(
+                            "[LSERVE_SCHEDULER_PROFILE] allocate_slots_failed "
+                            "request_id=%s prompt_tokens=%d num_tokens=%d "
+                            "num_new_tokens=%d num_computed=%d "
+                            "num_local_cached=%d num_external=%d "
+                            "token_budget=%d max_model_len=%d free_blocks=%d "
+                            "total_blocks=%d block_size=%d",
+                            request_id,
+                            request.num_prompt_tokens,
+                            request.num_tokens,
+                            num_new_tokens,
+                            num_computed_tokens,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                            token_budget,
+                            self.max_model_len,
+                            self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                            self.kv_cache_manager.block_pool.num_gpu_blocks,
+                            self.block_size,
+                        )
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager

@@ -219,6 +219,24 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _lserve_prefill_profile_enabled() -> bool:
+    """Return whether lightweight LServe prefill stage profiling is enabled."""
+    value = os.environ.get("LSERVE_PREFILL_PROFILE", "")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _lserve_prefill_profile_sync_enabled() -> bool:
+    """Return whether profiling should synchronize CUDA between stage timers."""
+    value = os.environ.get("LSERVE_PREFILL_PROFILE_SYNC", "1")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _lserve_profile_sync_cuda(enabled: bool) -> None:
+    """Synchronize the current CUDA device when profiling needs GPU timing."""
+    if enabled and torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
 def _lserve_logit_debug_enabled() -> bool:
     """Return whether first-token logit comparison logs are enabled."""
     value = os.environ.get("LSERVE_LOGIT_DEBUG", "")
@@ -2589,6 +2607,7 @@ class GPUModelRunner(
             legacy_streaming_tables: list[torch.Tensor] = []
             retrieval_layouts: list[tuple[int, int, int, int]] = []
             streaming_layouts: list[tuple[int, int, int, int]] = []
+            retrieval_stats_layouts: list[tuple[int, int]] = []
             use_legacy_pointer_table = (
                 os.environ.get("LSERVE_USE_LEGACY_POINTER_TABLE", "0") == "1"
             )
@@ -2789,6 +2808,10 @@ class GPUModelRunner(
                     retrieval_spec.page_size_bytes,
                     retrieval_spec.page_size_bytes,
                 ))
+                retrieval_stats_layouts.append((
+                    retrieval_spec.kv_tensor_block_bytes,
+                    retrieval_spec.minmax_stats_bytes,
+                ))
 
                 streaming_v_ptr = (
                     streaming_raw.data_ptr()
@@ -2856,6 +2879,10 @@ class GPUModelRunner(
 
             common_attn_metadata.lserve_retrieval_block_tables = retrieval_tables
             common_attn_metadata.lserve_streaming_block_tables = streaming_tables
+            common_attn_metadata.lserve_req_ids = tuple(
+                str(req_id) for req_id in self.input_batch.req_ids[:num_reqs]
+            )
+            common_attn_metadata.lserve_retrieval_group_idx = kv_cache_gid
             if build_legacy_pointer_tables:
                 common_attn_metadata.lserve_legacy_retrieval_block_tables = (
                     legacy_retrieval_tables
@@ -2865,6 +2892,9 @@ class GPUModelRunner(
                 )
             common_attn_metadata.lserve_retrieval_kv_layouts = retrieval_layouts
             common_attn_metadata.lserve_streaming_kv_layouts = streaming_layouts
+            common_attn_metadata.lserve_retrieval_stats_layouts = (
+                retrieval_stats_layouts
+            )
             lserve_head_mask_type = getattr(
                 self, "_lserve_head_mask_type_gpu", None
             )
@@ -4542,7 +4572,20 @@ class GPUModelRunner(
             assert kv_connector_metadata is not None
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
+        profile_enabled = _lserve_prefill_profile_enabled()
+        profile_sync = profile_enabled and _lserve_prefill_profile_sync_enabled()
+        profile_total_start = time.perf_counter()
+        profile_preprocess_start = profile_total_start
+        profile_preprocess_end = profile_total_start
+        profile_forward_start = profile_total_start
+        profile_forward_end = profile_total_start
+        profile_postprocess_start = profile_total_start
+        profile_postprocess_end = profile_total_start
+
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        if profile_enabled:
+            _lserve_profile_sync_cuda(profile_sync)
+            profile_preprocess_start = time.perf_counter()
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
             self.synchronize_input_prep(),
@@ -4738,6 +4781,10 @@ class GPUModelRunner(
                 scheduler_output, num_tokens_padded, intermediate_tensors
             )
 
+        if profile_enabled:
+            _lserve_profile_sync_cuda(profile_sync)
+            profile_preprocess_end = time.perf_counter()
+
         # Set cudagraph mode to none if calc_kv_scales is true.
         # KV scales calculation involves dynamic operations that are incompatible
         # with CUDA graph capture.
@@ -4766,6 +4813,9 @@ class GPUModelRunner(
                 and has_kv_transfer_group()
             )
         )
+        if profile_enabled:
+            _lserve_profile_sync_cuda(profile_sync)
+            profile_forward_start = time.perf_counter()
         with (
             set_forward_context(
                 attn_metadata,
@@ -4791,6 +4841,11 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
+
+        if profile_enabled:
+            _lserve_profile_sync_cuda(profile_sync)
+            profile_forward_end = time.perf_counter()
+            profile_postprocess_start = profile_forward_end
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:
@@ -4874,6 +4929,10 @@ class GPUModelRunner(
                 num_scheduled_tokens_np,
             )
 
+        if profile_enabled:
+            _lserve_profile_sync_cuda(profile_sync)
+            profile_postprocess_end = time.perf_counter()
+
         self.execute_model_state = ExecuteModelState(
             scheduler_output,
             logits,
@@ -4892,6 +4951,33 @@ class GPUModelRunner(
         # previous model forward without breaking async scheduling.
         if deferred_state_corrections_fn:
             deferred_state_corrections_fn()
+
+        if profile_enabled:
+            kv_role = "none"
+            if has_kv_transfer_group():
+                kv_role = (
+                    "producer"
+                    if bool(getattr(get_kv_transfer_group(), "is_producer", False))
+                    else "consumer"
+                )
+            logger.warning(
+                "[LSERVE_PREFILL_PROFILE] role=%s req_ids=%s num_reqs=%d "
+                "total_tokens=%d max_scheduled_tokens=%d has_prefilling=%s "
+                "cudagraph_mode=%s preprocess=%.6fs forward=%.6fs "
+                "postprocess=%.6fs total=%.6fs sync=%s",
+                kv_role,
+                list(req_ids[:num_reqs]),
+                num_reqs,
+                num_scheduled_tokens,
+                max_num_scheduled_tokens,
+                has_prefilling_requests,
+                cudagraph_mode,
+                profile_preprocess_end - profile_preprocess_start,
+                profile_forward_end - profile_forward_start,
+                profile_postprocess_end - profile_postprocess_start,
+                profile_postprocess_end - profile_total_start,
+                profile_sync,
+            )
 
         return None
 

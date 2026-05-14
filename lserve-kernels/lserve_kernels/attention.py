@@ -454,6 +454,7 @@ def page_selector(
     k: torch.Tensor,
     v: torch.Tensor,
     retrieval_block_tables: torch.Tensor,
+    retrieval_stats_pointers: Optional[torch.Tensor],
     streaming_block_tables: torch.Tensor,
     retrieval_head_flags: torch.Tensor,
     head_rank_table: torch.Tensor,
@@ -500,6 +501,7 @@ def page_selector(
     return _selector.single_query_page_selector(
         q, k, v,
         retrieval_block_tables,
+        retrieval_stats_pointers,
         streaming_block_tables,
         retrieval_head_flags,
         head_rank_table,

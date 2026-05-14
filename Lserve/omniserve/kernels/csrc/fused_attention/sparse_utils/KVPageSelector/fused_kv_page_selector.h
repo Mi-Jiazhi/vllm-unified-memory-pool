@@ -51,6 +51,7 @@ torch::Tensor single_query_page_selector(const torch::Tensor q,
                                         const torch::Tensor k,
                                         const torch::Tensor v,
                                         c10::optional<torch::Tensor> retrieval_kv_pointers, // B x 2 x M
+                                        c10::optional<torch::Tensor> retrieval_stats_pointers, // B x M
                                         c10::optional<torch::Tensor> streaming_kv_pointers, // B x 2 x M
                                         torch::Tensor retrieval_head_flags, // H
                                         torch::Tensor head_rank_table, // H

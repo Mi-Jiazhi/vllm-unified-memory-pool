@@ -1207,10 +1207,23 @@ namespace mmha
                 // const int seqIdx = bi / beam_width * beam_width;
                 const int seqIdx = bi;
                 
-                // Base pointer to k cache block fo r beam's batch
-                Tcache *k_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getKBlockPtr(seqIdx, logic_time_now));
-
-                half *k_cache_stats_max_ptr = reinterpret_cast<half *>(k_cache_batch + kvCacheBuffer.mBytesPerSeq) + kvCacheBuffer.mTokensPerBlock * num_head_kv_buffer * (ENABLE_ZEROS? 2 : 1);
+                const int table_idx = kvCacheBuffer.getTableIdx(logic_time_now);
+                half *k_cache_stats_max_ptr = nullptr;
+                if (params.retrieval_stats_ptrs != nullptr)
+                {
+                    const int64_t stats_ptr =
+                        params.retrieval_stats_ptrs[seqIdx * kvCacheBuffer.mMaxBlocksPerSeq + table_idx];
+                    if (stats_ptr != 0)
+                    {
+                        k_cache_stats_max_ptr = reinterpret_cast<half *>(stats_ptr);
+                    }
+                }
+                if (k_cache_stats_max_ptr == nullptr)
+                {
+                    // Base pointer to k cache block for beam's batch.
+                    Tcache *k_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getKBlockPtr(seqIdx, logic_time_now));
+                    k_cache_stats_max_ptr = reinterpret_cast<half *>(k_cache_batch + kvCacheBuffer.mBytesPerSeq) + kvCacheBuffer.mTokensPerBlock * num_head_kv_buffer * (ENABLE_ZEROS? 2 : 1);
+                }
                 half *k_cache_stats_min_ptr = k_cache_stats_max_ptr + kvCacheBuffer.SubChunkGroupSize * kvCacheBuffer.mElesPerIndicator;
 
                 // int sub_chunk_idx = (tlength % kvCacheBuffer.mTokensPerBlock) / kvCacheBuffer.tokensPerSubChunk;

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import threading
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -26,6 +28,11 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
+from vllm.v1.lserve_unified_kv import (
+    LSERVE_REMOTE_BLOCK_ID,
+    is_lserve_unified_kv_enabled,
+    select_lserve_unified_kv_warm_pages,
+)
 
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
@@ -36,12 +43,71 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 LServeLayerInfo = tuple[int, int, str, LServeKVCacheSpec, LServeKVCacheSpec]
 LSERVE_PREFILL_HIDDEN_TENSOR_KEY = "__lserve_prefill_hidden__"
+LSERVE_UNIFIED_KV_FETCH_REQ_KEY = "__lserve_unified_kv_fetch_req__"
+LSERVE_UNIFIED_KV_FETCH_RESP_KEY = "__lserve_unified_kv_fetch_resp__"
+LSERVE_UNIFIED_KV_STATS_TENSOR_KEY = "__lserve_unified_kv_stats__"
+LSERVE_UNIFIED_KV_FETCH_KIND_PAGE = 0
 
 
 def _p2p_lserve_debug_enabled() -> bool:
     """Return whether LServe P2P transfer debug logging is enabled."""
     value = os.environ.get("LSERVE_PD_DEBUG", "")
     return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _p2p_lserve_profile_enabled() -> bool:
+    """Return whether LServe P2P transfer timing logs are enabled."""
+    value = os.environ.get("LSERVE_PD_PROFILE", "")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _p2p_lserve_profile_sync_enabled() -> bool:
+    """Return whether P2P profile timers should synchronize CUDA work."""
+    value = os.environ.get("LSERVE_PD_PROFILE_SYNC", "1")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _p2p_profile_sync_cuda(enabled: bool) -> None:
+    """Synchronize the current CUDA device when profile timing needs it."""
+    if enabled and torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+def _lserve_unified_kv_debug_enabled() -> bool:
+    """Return whether Unified KV planning debug logging is enabled."""
+    value = os.environ.get("LSERVE_UNIFIED_KV_DEBUG", "")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _lserve_unified_kv_host_fetch_enabled() -> bool:
+    """Return whether Phase 3 host-orchestrated remote fetch is enabled."""
+    return (
+        is_lserve_unified_kv_enabled()
+        and os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host").lower()
+        == "host"
+    )
+
+
+def _lserve_unified_kv_service_poll_s() -> float:
+    """Return the host service polling interval for Unified KV requests."""
+    value = os.environ.get("LSERVE_UNIFIED_KV_SERVICE_POLL_MS", "1")
+    try:
+        poll_ms = max(0.1, float(value))
+    except ValueError:
+        poll_ms = 1.0
+    return poll_ms / 1000.0
+
+
+def _lserve_unified_kv_fetch_recv_timeout_s() -> float | None:
+    """Return the decode-side timeout for Unified KV fetch responses."""
+    value = os.environ.get("LSERVE_UNIFIED_KV_FETCH_RECV_TIMEOUT_SEC", "120")
+    try:
+        timeout_s = float(value)
+    except ValueError:
+        return 120.0
+    if timeout_s <= 0:
+        return None
+    return timeout_s
 
 
 def _p2p_lserve_debug_checksum_enabled() -> bool:
@@ -141,6 +207,8 @@ class ReqMeta:
     num_tokens: int
     # Number of tokens requested from external KV on the decode side.
     num_external_tokens: int | None = None
+    # Selected retrieval logical pages per KV cache group for Unified KV.
+    lserve_retrieval_logical_page_ids: dict[int, torch.Tensor] | None = None
 
     @property
     def total_num_blocks(self) -> int:
@@ -153,6 +221,48 @@ class ReqMeta:
             return torch.empty(0, dtype=torch.long)
         return self.block_ids[group_idx]
 
+    def get_lserve_retrieval_logical_page_ids(
+        self,
+        group_idx: int,
+    ) -> torch.Tensor | None:
+        """Return selected retrieval logical page IDs for one group."""
+        if not self.lserve_retrieval_logical_page_ids:
+            return None
+        return self.lserve_retrieval_logical_page_ids.get(group_idx)
+
+    def get_lserve_transfer_block_ids(
+        self,
+        group_idx: int,
+        kv_cache_spec: LServeKVCacheSpec,
+    ) -> torch.Tensor:
+        """Return physical block IDs that should be transferred for a group."""
+        block_ids = self.get_group_block_ids(group_idx)
+        if (
+            kv_cache_spec.cache_mode != "retrieval"
+            or not is_lserve_unified_kv_enabled()
+        ):
+            return block_ids
+
+        logical_page_ids = self.get_lserve_retrieval_logical_page_ids(group_idx)
+        if logical_page_ids is None:
+            return block_ids[block_ids != LSERVE_REMOTE_BLOCK_ID]
+        if len(logical_page_ids) == 0 or len(block_ids) == 0:
+            return torch.empty(0, dtype=torch.long)
+
+        valid_logical_page_ids = [
+            int(logical_page_id)
+            for logical_page_id in logical_page_ids.tolist()
+            if (
+                0 <= int(logical_page_id) < len(block_ids)
+                and int(block_ids[int(logical_page_id)].item())
+                != LSERVE_REMOTE_BLOCK_ID
+            )
+        ]
+        if not valid_logical_page_ids:
+            return torch.empty(0, dtype=torch.long)
+        index = torch.tensor(valid_logical_page_ids, dtype=torch.long)
+        return block_ids.index_select(0, index)
+
     @staticmethod
     def make_meta(
         request_id: str,
@@ -160,17 +270,27 @@ class ReqMeta:
         block_ids: tuple[list[int], ...],
         block_size: int,
         num_external_tokens: int | None = None,
+        lserve_retrieval_logical_page_ids: dict[int, list[int]] | None = None,
     ) -> "ReqMeta":
         del block_size
         block_ids_tensor = tuple(
             torch.tensor(group_block_ids, dtype=torch.long)
             for group_block_ids in block_ids
         )
+        logical_page_tensors = None
+        if lserve_retrieval_logical_page_ids is not None:
+            logical_page_tensors = {
+                group_idx: torch.tensor(logical_page_ids, dtype=torch.long)
+                for group_idx, logical_page_ids in (
+                    lserve_retrieval_logical_page_ids.items()
+                )
+            }
         return ReqMeta(
             request_id=request_id,
             block_ids=block_ids_tensor,
             num_tokens=len(token_ids),
             num_external_tokens=num_external_tokens,
+            lserve_retrieval_logical_page_ids=logical_page_tensors,
         )
 
 
@@ -188,6 +308,7 @@ class P2pNcclConnectorMetadata(KVConnectorMetadata):
         block_ids: tuple[list[int], ...],
         block_size: int,
         num_external_tokens: int | None = None,
+        lserve_retrieval_logical_page_ids: dict[int, list[int]] | None = None,
     ) -> None:
         self.requests.append(
             ReqMeta.make_meta(
@@ -196,6 +317,9 @@ class P2pNcclConnectorMetadata(KVConnectorMetadata):
                 block_ids,
                 block_size,
                 num_external_tokens=num_external_tokens,
+                lserve_retrieval_logical_page_ids=(
+                    lserve_retrieval_logical_page_ids
+                ),
             )
         )
 
@@ -223,6 +347,16 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         self._debug_events_emitted = 0
         self._request_remote_addresses: dict[str, str] = {}
         self._lserve_prefill_hidden_states: dict[str, torch.Tensor] = {}
+        self._lserve_fetch_requests: dict[str, ReqMeta] = {}
+        self._lserve_fetch_next_recv_seq: dict[str, int] = {}
+        self._lserve_fetch_next_send_seq: dict[str, int] = {}
+        self._lserve_fetch_layer_names: tuple[str, ...] = tuple(
+            self._lserve_layer_info.keys()
+        )
+        self._lserve_decode_stats_sidecar: dict[
+            tuple[str, str, int], torch.Tensor
+        ] = {}
+        self._lserve_fetch_service_thread: threading.Thread | None = None
 
         self._rank = get_world_group().rank if role == KVConnectorRole.WORKER else 0
         self._local_rank = (
@@ -250,6 +384,18 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             None if kv_cache_config is None else kv_cache_config.lserve_group_pairs,
         )
 
+        if (
+            role == KVConnectorRole.WORKER
+            and self.is_producer
+            and _lserve_unified_kv_host_fetch_enabled()
+            and self.p2p_nccl_engine is not None
+        ):
+            self._lserve_fetch_service_thread = threading.Thread(
+                target=self._run_lserve_unified_kv_fetch_service,
+                daemon=True,
+            )
+            self._lserve_fetch_service_thread.start()
+
     def bind_connector_metadata(
         self,
         connector_metadata: KVConnectorMetadata,
@@ -260,6 +406,11 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             return
         if not isinstance(connector_metadata, P2pNcclConnectorMetadata):
             return
+
+        if self.is_producer and _lserve_unified_kv_host_fetch_enabled():
+            for request in connector_metadata.requests:
+                self._lserve_fetch_requests[request.request_id] = request
+                self._lserve_fetch_next_recv_seq.setdefault(request.request_id, 0)
 
         for request in connector_metadata.requests:
             try:
@@ -278,6 +429,19 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             return
         self._debug_events_emitted += 1
         prefixed_message = "[LSERVE_PD_DEBUG] " + message
+        logger.warning(prefixed_message, *args)
+
+    def _unified_kv_debug_log(self, message: str, *args: object) -> None:
+        """Emit one bounded Unified KV phase/debug log message."""
+        if not (
+            _lserve_unified_kv_debug_enabled()
+            or _p2p_lserve_debug_enabled()
+        ):
+            return
+        if self._debug_events_emitted >= _p2p_lserve_debug_max_events():
+            return
+        self._debug_events_emitted += 1
+        prefixed_message = "[LSERVE_UNIFIED_KV_DEBUG] " + message
         logger.warning(prefixed_message, *args)
 
     def _build_lserve_layer_info(
@@ -333,6 +497,659 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                 list(layer_info.keys())[:4],
             )
         return layer_info
+
+    def _get_lserve_retrieval_group_ids(self) -> set[int]:
+        """Return KV cache group IDs that hold LServe retrieval pages."""
+        return {info[0] for info in self._lserve_layer_info.values()}
+
+    def _get_lserve_group_transfer_info(
+        self,
+    ) -> tuple[dict[int, int], dict[int, LServeKVCacheSpec], set[int], set[int]]:
+        """Return per-group byte and spec metadata for LServe transfer logs."""
+        page_bytes_by_group: dict[int, int] = {}
+        spec_by_group: dict[int, LServeKVCacheSpec] = {}
+        retrieval_groups: set[int] = set()
+        streaming_groups: set[int] = set()
+        for (
+            retrieval_gid,
+            streaming_gid,
+            _,
+            retrieval_spec,
+            streaming_spec,
+        ) in self._lserve_layer_info.values():
+            retrieval_groups.add(retrieval_gid)
+            streaming_groups.add(streaming_gid)
+            spec_by_group.setdefault(retrieval_gid, retrieval_spec)
+            spec_by_group.setdefault(streaming_gid, streaming_spec)
+            page_bytes_by_group[retrieval_gid] = (
+                page_bytes_by_group.get(retrieval_gid, 0)
+                + retrieval_spec.page_size_bytes
+            )
+            page_bytes_by_group[streaming_gid] = (
+                page_bytes_by_group.get(streaming_gid, 0)
+                + streaming_spec.page_size_bytes
+            )
+        return page_bytes_by_group, spec_by_group, retrieval_groups, streaming_groups
+
+    def _build_lserve_retrieval_logical_page_ids(
+        self,
+        block_ids: tuple[list[int], ...],
+    ) -> dict[int, list[int]] | None:
+        """Build selected retrieval logical pages for Unified KV transfer."""
+        if not is_lserve_unified_kv_enabled() or not self._lserve_layer_info:
+            return None
+
+        selections: dict[int, list[int]] = {}
+        for group_idx in self._get_lserve_retrieval_group_ids():
+            if group_idx >= len(block_ids):
+                continue
+            num_logical_pages = len(block_ids[group_idx])
+            selections[group_idx] = select_lserve_unified_kv_warm_pages(
+                num_logical_pages
+            )
+        return selections or None
+
+    def _summarize_lserve_selected_logical_pages(
+        self,
+        request: ReqMeta,
+        retrieval_groups: set[int],
+    ) -> dict[int, list[int]]:
+        """Return compact selected retrieval logical-page summaries."""
+        summaries: dict[int, list[int]] = {}
+        for group_idx in sorted(retrieval_groups):
+            logical_page_ids = request.get_lserve_retrieval_logical_page_ids(
+                group_idx
+            )
+            if logical_page_ids is None:
+                continue
+            summaries[group_idx] = [
+                int(page_id)
+                for page_id in logical_page_ids[:8].detach().cpu().tolist()
+            ]
+        return summaries
+
+    def _log_lserve_phase0_request_plan(self, request: ReqMeta) -> None:
+        """Log per-request LServe KV residency and transfer byte estimates."""
+        if not self._lserve_layer_info:
+            return
+        if not (
+            _lserve_unified_kv_debug_enabled()
+            or _p2p_lserve_debug_enabled()
+        ):
+            return
+
+        (
+            page_bytes_by_group,
+            spec_by_group,
+            retrieval_groups,
+            streaming_groups,
+        ) = self._get_lserve_group_transfer_info()
+        retrieval_logical_pages = 0
+        retrieval_local_pages = 0
+        retrieval_transfer_pages = 0
+        retrieval_full_bytes = 0
+        retrieval_transfer_bytes = 0
+        for group_idx in retrieval_groups:
+            block_ids = request.get_group_block_ids(group_idx)
+            logical_pages = len(block_ids)
+            local_pages = int((block_ids != LSERVE_REMOTE_BLOCK_ID).sum().item())
+            spec = spec_by_group[group_idx]
+            transfer_pages = len(
+                request.get_lserve_transfer_block_ids(group_idx, spec)
+            )
+            group_page_bytes = page_bytes_by_group[group_idx]
+            retrieval_logical_pages += logical_pages
+            retrieval_local_pages += local_pages
+            retrieval_transfer_pages += transfer_pages
+            retrieval_full_bytes += logical_pages * group_page_bytes
+            retrieval_transfer_bytes += transfer_pages * group_page_bytes
+
+        streaming_physical_pages = 0
+        streaming_transfer_pages = 0
+        streaming_transfer_bytes = 0
+        for group_idx in streaming_groups:
+            block_ids = request.get_group_block_ids(group_idx)
+            physical_pages = len(block_ids)
+            group_page_bytes = page_bytes_by_group[group_idx]
+            streaming_physical_pages += physical_pages
+            streaming_transfer_pages += physical_pages
+            streaming_transfer_bytes += physical_pages * group_page_bytes
+
+        retrieval_remote_pages = max(
+            0,
+            retrieval_logical_pages - retrieval_local_pages,
+        )
+        selected_summary = self._summarize_lserve_selected_logical_pages(
+            request,
+            retrieval_groups,
+        )
+        self._unified_kv_debug_log(
+            "phase0 request_plan role=%s producer=%s request_id=%s "
+            "prompt_tokens=%d external_tokens=%s retrieval_logical_pages=%d "
+            "retrieval_local_pages=%d retrieval_remote_pages=%d "
+            "retrieval_transfer_pages=%d retrieval_full_bytes=%d "
+            "retrieval_transfer_bytes=%d streaming_physical_pages=%d "
+            "streaming_transfer_pages=%d streaming_transfer_bytes=%d "
+            "selected_retrieval_pages=%s",
+            self.role,
+            self.is_producer,
+            request.request_id,
+            request.num_tokens,
+            request.num_external_tokens,
+            retrieval_logical_pages,
+            retrieval_local_pages,
+            retrieval_remote_pages,
+            retrieval_transfer_pages,
+            retrieval_full_bytes,
+            retrieval_transfer_bytes,
+            streaming_physical_pages,
+            streaming_transfer_pages,
+            streaming_transfer_bytes,
+            selected_summary,
+        )
+
+    def _log_lserve_phase0_metadata(self, metadata: P2pNcclConnectorMetadata) -> None:
+        """Log Phase 0 request-plan summaries for connector metadata."""
+        if not (
+            _lserve_unified_kv_debug_enabled()
+            or _p2p_lserve_debug_enabled()
+        ):
+            return
+        for request in metadata.requests:
+            self._log_lserve_phase0_request_plan(request)
+
+    def _make_lserve_fetch_request_tensor_id(
+        self,
+        request_id: str,
+        fetch_seq: int,
+    ) -> str:
+        """Return the tensor id used for one Unified KV fetch request."""
+        return f"{request_id}#{LSERVE_UNIFIED_KV_FETCH_REQ_KEY}#{fetch_seq}"
+
+    def _make_lserve_fetch_response_tensor_id(
+        self,
+        request_id: str,
+        fetch_seq: int,
+    ) -> str:
+        """Return the tensor id used for one Unified KV fetch response."""
+        return f"{request_id}#{LSERVE_UNIFIED_KV_FETCH_RESP_KEY}#{fetch_seq}"
+
+    def _make_lserve_stats_tensor_id(
+        self,
+        request_id: str,
+        layer_name: str,
+        group_idx: int,
+    ) -> str:
+        """Return the tensor id used for initial compact retrieval stats."""
+        return (
+            f"{request_id}#{layer_name}#{LSERVE_UNIFIED_KV_STATS_TENSOR_KEY}"
+            f"#{group_idx}"
+        )
+
+    def _should_transfer_lserve_page_stats(
+        self,
+        request: ReqMeta,
+        group_idx: int,
+        kv_cache_spec: LServeKVCacheSpec,
+    ) -> bool:
+        """Return whether initial transfer should include compact stats."""
+        return (
+            _lserve_unified_kv_host_fetch_enabled()
+            and kv_cache_spec.cache_mode == "retrieval"
+            and kv_cache_spec.minmax_stats_bytes > 0
+            and len(request.get_group_block_ids(group_idx)) > 0
+        )
+
+    def _get_lserve_fetch_layer_ordinal(self, layer_name: str) -> int:
+        """Return the stable service-protocol ordinal for a LServe layer."""
+        try:
+            return self._lserve_fetch_layer_names.index(layer_name)
+        except ValueError as exc:
+            raise ValueError(
+                f"Unknown LServe layer for Unified KV fetch: {layer_name}"
+            ) from exc
+
+    def _decode_lserve_fetch_request(
+        self,
+        request_tensor: torch.Tensor,
+    ) -> tuple[int, int, str, int, list[int]]:
+        """Decode one host-orchestrated Unified KV fetch request tensor."""
+        values = request_tensor.detach().to(device="cpu", dtype=torch.int64).tolist()
+        if len(values) < 4:
+            raise ValueError(f"Unified KV fetch request is too short: {values}")
+        fetch_seq = int(values[0])
+        if len(values) >= 5 and int(values[1]) == LSERVE_UNIFIED_KV_FETCH_KIND_PAGE:
+            fetch_kind = int(values[1])
+            layer_ordinal = int(values[2])
+            group_idx = int(values[3])
+            num_pages = int(values[4])
+            page_start = 5
+        elif len(values) >= 5 and int(values[1]) != LSERVE_UNIFIED_KV_FETCH_KIND_PAGE:
+            raise ValueError(
+                "Unified KV stats fetch requests are no longer supported; "
+                f"got fetch_kind={int(values[1])}."
+            )
+        else:
+            fetch_kind = LSERVE_UNIFIED_KV_FETCH_KIND_PAGE
+            layer_ordinal = int(values[1])
+            group_idx = int(values[2])
+            num_pages = int(values[3])
+            page_start = 4
+        if layer_ordinal < 0 or layer_ordinal >= len(self._lserve_fetch_layer_names):
+            raise ValueError(
+                f"Unified KV fetch layer ordinal out of range: {layer_ordinal}"
+            )
+        if num_pages < 0 or len(values) < page_start + num_pages:
+            raise ValueError(
+                f"Unified KV fetch page count mismatch: num_pages={num_pages}, "
+                f"values={values}"
+            )
+        layer_name = self._lserve_fetch_layer_names[layer_ordinal]
+        logical_page_ids = [
+            int(page_id)
+            for page_id in values[page_start : page_start + num_pages]
+        ]
+        return fetch_seq, fetch_kind, layer_name, group_idx, logical_page_ids
+
+    def _gather_lserve_page_slices(
+        self,
+        raw_tensor: torch.Tensor,
+        page_size_bytes: int,
+        block_ids: torch.Tensor,
+        *,
+        slice_start: int,
+        slice_bytes: int,
+    ) -> torch.Tensor | None:
+        """Gather a byte slice from each selected LServe raw page."""
+        if (
+            page_size_bytes == 0
+            or len(block_ids) == 0
+            or slice_bytes <= 0
+            or slice_start < 0
+            or slice_start + slice_bytes > page_size_bytes
+        ):
+            return None
+        pages = raw_tensor.view(-1, page_size_bytes)
+        gathered = pages.index_select(
+            0, block_ids.to(device=pages.device, dtype=torch.long)
+        )
+        return gathered[:, slice_start : slice_start + slice_bytes].contiguous()
+
+    def _handle_lserve_unified_kv_fetch_request(
+        self,
+        request_id: str,
+        request_tensor: torch.Tensor,
+    ) -> None:
+        """Gather requested prefill KV pages and send them back to decode."""
+        if self.p2p_nccl_engine is None:
+            return
+        request = self._lserve_fetch_requests.get(request_id)
+        if request is None:
+            self._unified_kv_debug_log(
+                "phase3 fetch service missing request metadata request_id=%s",
+                request_id,
+            )
+            return
+
+        try:
+            fetch_seq, fetch_kind, layer_name, group_idx, logical_page_ids = (
+                self._decode_lserve_fetch_request(request_tensor)
+            )
+        except ValueError as exc:
+            logger.warning(
+                "Invalid LServe Unified KV fetch request request_id=%s error=%s",
+                request_id,
+                exc,
+            )
+            return
+
+        layer_info = self._lserve_layer_info.get(layer_name)
+        if layer_info is None:
+            logger.warning(
+                "Unified KV fetch requested non-LServe layer request_id=%s "
+                "layer=%s",
+                request_id,
+                layer_name,
+            )
+            return
+        retrieval_gid, _, _, retrieval_spec, _ = layer_info
+        if group_idx != retrieval_gid:
+            logger.warning(
+                "Unified KV fetch group mismatch request_id=%s layer=%s "
+                "requested_group=%d retrieval_group=%d",
+                request_id,
+                layer_name,
+                group_idx,
+                retrieval_gid,
+            )
+            return
+
+        raw_tensor = self._kv_cache_raw_tensors.get(layer_name)
+        if raw_tensor is None:
+            logger.warning(
+                "Unified KV fetch missing prefill raw tensor request_id=%s "
+                "layer=%s",
+                request_id,
+                layer_name,
+            )
+            return
+
+        remote_address = self._get_cached_remote_address(request_id)
+        if remote_address is None:
+            logger.warning(
+                "Unified KV fetch missing decode remote address request_id=%s",
+                request_id,
+            )
+            return
+
+        source_block_ids = request.get_group_block_ids(group_idx)
+        valid_logical_pages = [
+            logical_page_id
+            for logical_page_id in logical_page_ids
+            if 0 <= logical_page_id < len(source_block_ids)
+        ]
+        if not valid_logical_pages:
+            page_tensor = torch.empty(
+                (0, 0),
+                dtype=raw_tensor.dtype,
+                device=raw_tensor.device,
+            )
+        else:
+            index = torch.tensor(valid_logical_pages, dtype=torch.long)
+            block_ids = source_block_ids.index_select(0, index)
+            page_size_bytes = self._get_lserve_page_size_bytes(
+                raw_tensor,
+                layer_name,
+                retrieval_spec,
+            )
+            page_tensor = self._gather_lserve_pages(
+                raw_tensor,
+                page_size_bytes,
+                block_ids,
+            )
+            if page_tensor is None:
+                page_tensor = torch.empty(
+                    (0, page_size_bytes),
+                    dtype=raw_tensor.dtype,
+                    device=raw_tensor.device,
+                )
+
+        response_tensor_id = self._make_lserve_fetch_response_tensor_id(
+            request_id,
+            fetch_seq,
+        )
+        self._unified_kv_debug_log(
+            "phase3 fetch response request_id=%s fetch_seq=%d layer=%s "
+            "kind=%d group=%d logical_pages=%s response_shape=%s remote=%s",
+            request_id,
+            fetch_seq,
+            layer_name,
+            fetch_kind,
+            group_idx,
+            valid_logical_pages[:8],
+            tuple(page_tensor.shape),
+            remote_address,
+        )
+        sent = self.p2p_nccl_engine.send_tensor_sync_now(
+            response_tensor_id,
+            page_tensor,
+            remote_address,
+        )
+        if not sent:
+            logger.warning(
+                "Unified KV fetch failed to send response request_id=%s "
+                "fetch_seq=%d layer=%s",
+                request_id,
+                fetch_seq,
+                layer_name,
+            )
+
+    def _run_lserve_unified_kv_fetch_service(self) -> None:
+        """Poll decode fetch requests and serve missing retrieval KV pages."""
+        assert self.p2p_nccl_engine is not None
+        poll_s = _lserve_unified_kv_service_poll_s()
+        self._unified_kv_debug_log(
+            "phase3 fetch service start poll_s=%.6f",
+            poll_s,
+        )
+        while True:
+            served = False
+            for request_id in list(self._lserve_fetch_requests):
+                fetch_seq = self._lserve_fetch_next_recv_seq.get(request_id, 0)
+                tensor_id = self._make_lserve_fetch_request_tensor_id(
+                    request_id,
+                    fetch_seq,
+                )
+                request_tensor = self.p2p_nccl_engine.pop_recv_tensor(tensor_id)
+                if request_tensor is None:
+                    continue
+                served = True
+                self._lserve_fetch_next_recv_seq[request_id] = fetch_seq + 1
+                self._handle_lserve_unified_kv_fetch_request(
+                    request_id,
+                    request_tensor,
+                )
+            if not served:
+                time.sleep(poll_s)
+
+    def fetch_lserve_remote_pages(
+        self,
+        *,
+        request_id: str,
+        layer_name: str,
+        group_idx: int,
+        logical_page_ids: list[int],
+        target_block_ids: torch.Tensor,
+        raw_tensor: torch.Tensor,
+        kv_cache_spec: LServeKVCacheSpec,
+    ) -> bool:
+        """Fetch remote retrieval pages from prefill and scatter into decode.
+
+        The caller owns decode-side block allocation and passes the physical
+        target block ids for the fetched pages. This method only transports and
+        scatters page bytes.
+        """
+        if len(target_block_ids) != len(logical_page_ids):
+            raise ValueError(
+                "target_block_ids must match logical_page_ids length for "
+                "Unified KV fetch."
+            )
+        page_tensor = self.request_lserve_remote_pages(
+            request_id=request_id,
+            layer_name=layer_name,
+            group_idx=group_idx,
+            logical_page_ids=logical_page_ids,
+        )
+        if page_tensor is None:
+            return False
+        page_size_bytes = self._get_lserve_page_size_bytes(
+            raw_tensor,
+            layer_name,
+            kv_cache_spec,
+        )
+        self._scatter_lserve_pages(
+            raw_tensor,
+            page_size_bytes,
+            target_block_ids,
+            page_tensor,
+            request_id=request_id,
+            tensor_key=layer_name,
+        )
+        return True
+
+    def request_lserve_remote_pages(
+        self,
+        *,
+        request_id: str,
+        layer_name: str,
+        group_idx: int,
+        logical_page_ids: list[int],
+    ) -> torch.Tensor | None:
+        """Fetch remote retrieval page bytes without assigning decode blocks."""
+        return self._request_lserve_remote_payload(
+            request_id=request_id,
+            layer_name=layer_name,
+            group_idx=group_idx,
+            logical_page_ids=logical_page_ids,
+            fetch_kind=LSERVE_UNIFIED_KV_FETCH_KIND_PAGE,
+        )
+
+    def get_lserve_decode_page_stats(
+        self,
+        *,
+        request_id: str,
+        layer_name: str,
+        group_idx: int,
+        logical_page_ids: list[int],
+    ) -> torch.Tensor | None:
+        """Return compact decode-resident stats for selected logical pages."""
+        stats = self._lserve_decode_stats_sidecar.get(
+            (request_id, layer_name, group_idx)
+        )
+        if stats is None:
+            return None
+        if not logical_page_ids:
+            return torch.empty(
+                (0, int(stats.shape[1]) if stats.ndim == 2 else 0),
+                dtype=stats.dtype,
+                device=stats.device,
+            )
+        if stats.ndim != 2:
+            logger.warning(
+                "Invalid LServe stats sidecar rank request_id=%s layer=%s "
+                "group=%d shape=%s",
+                request_id,
+                layer_name,
+                group_idx,
+                tuple(stats.shape),
+            )
+            return None
+        if any(page_id < 0 or page_id >= int(stats.shape[0])
+               for page_id in logical_page_ids):
+            logger.warning(
+                "LServe stats sidecar page index out of range request_id=%s "
+                "layer=%s group=%d pages=%s stats_shape=%s",
+                request_id,
+                layer_name,
+                group_idx,
+                logical_page_ids[:8],
+                tuple(stats.shape),
+            )
+            return None
+        index = torch.tensor(
+            logical_page_ids,
+            dtype=torch.long,
+            device=stats.device,
+        )
+        return stats.index_select(0, index).contiguous()
+
+    def get_lserve_decode_all_page_stats(
+        self,
+        *,
+        request_id: str,
+        layer_name: str,
+        group_idx: int,
+    ) -> torch.Tensor | None:
+        """Return the compact decode-resident stats tensor for all pages."""
+        return self._lserve_decode_stats_sidecar.get(
+            (request_id, layer_name, group_idx)
+        )
+
+    def _request_lserve_remote_payload(
+        self,
+        *,
+        request_id: str,
+        layer_name: str,
+        group_idx: int,
+        logical_page_ids: list[int],
+        fetch_kind: int,
+    ) -> torch.Tensor | None:
+        """Fetch one Unified KV payload kind from the prefill worker."""
+        if (
+            self.is_producer
+            or self.p2p_nccl_engine is None
+            or not _lserve_unified_kv_host_fetch_enabled()
+        ):
+            return None
+        if not logical_page_ids:
+            return torch.empty(
+                (0, 0),
+                dtype=torch.uint8,
+                device=self.p2p_nccl_engine.device,
+            )
+
+        remote_address = self._get_cached_remote_address(request_id)
+        if remote_address is None:
+            logger.warning(
+                "Unified KV decode fetch missing prefill address request_id=%s",
+                request_id,
+            )
+            return None
+
+        fetch_seq = self._lserve_fetch_next_send_seq.get(request_id, 0)
+        self._lserve_fetch_next_send_seq[request_id] = fetch_seq + 1
+        layer_ordinal = self._get_lserve_fetch_layer_ordinal(layer_name)
+        request_values = [
+            fetch_seq,
+            fetch_kind,
+            layer_ordinal,
+            group_idx,
+            len(logical_page_ids),
+            *logical_page_ids,
+        ]
+        request_tensor = torch.tensor(
+            request_values,
+            dtype=torch.int64,
+            device=self.p2p_nccl_engine.device,
+        )
+        request_tensor_id = self._make_lserve_fetch_request_tensor_id(
+            request_id,
+            fetch_seq,
+        )
+        response_tensor_id = self._make_lserve_fetch_response_tensor_id(
+            request_id,
+            fetch_seq,
+        )
+        self._unified_kv_debug_log(
+            "phase3 fetch request request_id=%s fetch_seq=%d layer=%s "
+            "kind=%d group=%d logical_pages=%s remote=%s",
+            request_id,
+            fetch_seq,
+            layer_name,
+            fetch_kind,
+            group_idx,
+            logical_page_ids[:8],
+            remote_address,
+        )
+        sent = self.p2p_nccl_engine.send_host_tensor(
+            request_tensor_id,
+            request_tensor,
+            remote_address,
+        )
+        if not sent:
+            logger.warning(
+                "Unified KV decode fetch failed to send request request_id=%s "
+                "fetch_seq=%d layer=%s",
+                request_id,
+                fetch_seq,
+                layer_name,
+            )
+            return None
+        page_tensor = self.p2p_nccl_engine.recv_tensor(
+            response_tensor_id,
+            remote_address,
+            timeout_s=_lserve_unified_kv_fetch_recv_timeout_s(),
+        )
+        if page_tensor is None:
+            logger.warning(
+                "Unified KV decode fetch response timeout request_id=%s "
+                "fetch_seq=%d layer=%s",
+                request_id,
+                fetch_seq,
+                layer_name,
+            )
+            return None
+        return page_tensor
 
     def bind_kv_cache_raw_tensors(
         self,
@@ -909,14 +1726,21 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                         tensor_key,
                     )
                     continue
-                block_ids = request.get_group_block_ids(group_idx)
+                block_ids = request.get_lserve_transfer_block_ids(
+                    group_idx,
+                    kv_cache_spec,
+                )
+                logical_page_ids = (
+                    request.get_lserve_retrieval_logical_page_ids(group_idx)
+                )
                 page_size_bytes = self._get_lserve_page_size_bytes(
                     raw_tensor, tensor_key, kv_cache_spec
                 )
                 self._debug_log(
                     "consumer recv request_id=%s remote=%s layer=%s "
                     "tensor_key=%s group=%d cache_mode=%s heads=%d "
-                    "page_size=%d block_ids=%s raw_shape=%s raw_dtype=%s",
+                    "page_size=%d block_ids=%s logical_pages=%s "
+                    "raw_shape=%s raw_dtype=%s",
                     request.request_id,
                     remote_address,
                     layer_name,
@@ -926,13 +1750,47 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     kv_cache_spec.num_kv_heads,
                     page_size_bytes,
                     _summarize_block_ids(block_ids),
+                    None
+                    if logical_page_ids is None
+                    else _summarize_block_ids(logical_page_ids),
                     tuple(raw_tensor.shape),
                     raw_tensor.dtype,
                 )
+                timeout_s = _lserve_kv_recv_timeout_s()
                 if len(block_ids) == 0 or page_size_bytes == 0:
+                    if self._should_transfer_lserve_page_stats(
+                        request,
+                        group_idx,
+                        kv_cache_spec,
+                    ):
+                        stats_tensor_id = self._make_lserve_stats_tensor_id(
+                            request.request_id,
+                            layer_name,
+                            group_idx,
+                        )
+                        stats_tensor = self.p2p_nccl_engine.recv_tensor(
+                            stats_tensor_id,
+                            remote_address,
+                            timeout_s=timeout_s,
+                        )
+                        if stats_tensor is None:
+                            logger.warning(
+                                "P2P consumer missing LServe compact stats "
+                                "request_id=%s tensor_id=%s layer=%s group=%d "
+                                "remote=%s timeout_s=%s",
+                                request.request_id,
+                                stats_tensor_id,
+                                layer_name,
+                                group_idx,
+                                remote_address,
+                                timeout_s,
+                            )
+                            continue
+                        self._lserve_decode_stats_sidecar[
+                            (request.request_id, layer_name, group_idx)
+                        ] = stats_tensor.contiguous()
                     continue
                 tensor_id = request.request_id + "#" + tensor_key
-                timeout_s = _lserve_kv_recv_timeout_s()
                 page_tensor = self.p2p_nccl_engine.recv_tensor(
                     tensor_id,
                     remote_address,
@@ -964,6 +1822,47 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     block_ids=block_ids,
                     page_tensor=page_tensor,
                 )
+                if self._should_transfer_lserve_page_stats(
+                    request,
+                    group_idx,
+                    kv_cache_spec,
+                ):
+                    stats_tensor_id = self._make_lserve_stats_tensor_id(
+                        request.request_id,
+                        layer_name,
+                        group_idx,
+                    )
+                    stats_tensor = self.p2p_nccl_engine.recv_tensor(
+                        stats_tensor_id,
+                        remote_address,
+                        timeout_s=timeout_s,
+                    )
+                    if stats_tensor is None:
+                        logger.warning(
+                            "P2P consumer missing LServe compact stats "
+                            "request_id=%s tensor_id=%s layer=%s group=%d "
+                            "remote=%s timeout_s=%s",
+                            request.request_id,
+                            stats_tensor_id,
+                            layer_name,
+                            group_idx,
+                            remote_address,
+                            timeout_s,
+                        )
+                        continue
+                    self._lserve_decode_stats_sidecar[
+                        (request.request_id, layer_name, group_idx)
+                    ] = stats_tensor.contiguous()
+                    self._debug_log(
+                        "consumer registered LServe compact stats request_id=%s "
+                        "layer=%s group=%d tensor_id=%s shape=%s dtype=%s",
+                        request.request_id,
+                        layer_name,
+                        group_idx,
+                        stats_tensor_id,
+                        tuple(stats_tensor.shape),
+                        stats_tensor.dtype,
+                    )
 
         # Get the metadata
         metadata: KVConnectorMetadata = self._get_connector_metadata()
@@ -1107,6 +2006,8 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
 
         connector_metadata = self._get_connector_metadata()
         assert isinstance(connector_metadata, P2pNcclConnectorMetadata)
+        profile_enabled = _p2p_lserve_profile_enabled()
+        profile_sync = profile_enabled and _p2p_lserve_profile_sync_enabled()
         for request in connector_metadata.requests:
             request_id = request.request_id
             ip, port = self.parse_request_id(request_id, True)
@@ -1133,14 +2034,21 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                             tensor_key,
                         )
                         continue
-                    block_ids = request.get_group_block_ids(group_idx)
+                    block_ids = request.get_lserve_transfer_block_ids(
+                        group_idx,
+                        kv_cache_spec,
+                    )
+                    logical_page_ids = (
+                        request.get_lserve_retrieval_logical_page_ids(group_idx)
+                    )
                     page_size_bytes = self._get_lserve_page_size_bytes(
                         raw_tensor, tensor_key, kv_cache_spec
                     )
                     self._debug_log(
                         "producer send request_id=%s remote=%s layer=%s "
                         "tensor_key=%s group=%d cache_mode=%s heads=%d "
-                        "page_size=%d block_ids=%s raw_shape=%s raw_dtype=%s",
+                        "page_size=%d block_ids=%s logical_pages=%s "
+                        "raw_shape=%s raw_dtype=%s",
                         request_id,
                         remote_address,
                         layer_name,
@@ -1150,22 +2058,142 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                         kv_cache_spec.num_kv_heads,
                         page_size_bytes,
                         _summarize_block_ids(block_ids),
+                        None
+                        if logical_page_ids is None
+                        else _summarize_block_ids(logical_page_ids),
                         tuple(raw_tensor.shape),
                         raw_tensor.dtype,
                     )
+                    if len(block_ids) == 0 or page_size_bytes == 0:
+                        if self._should_transfer_lserve_page_stats(
+                            request,
+                            group_idx,
+                            kv_cache_spec,
+                        ):
+                            stats_block_ids = request.get_group_block_ids(group_idx)
+                            stats_tensor = self._gather_lserve_page_slices(
+                                raw_tensor,
+                                page_size_bytes,
+                                stats_block_ids,
+                                slice_start=kv_cache_spec.kv_tensor_block_bytes,
+                                slice_bytes=kv_cache_spec.minmax_stats_bytes,
+                            )
+                            if stats_tensor is None:
+                                logger.warning(
+                                    "P2P producer failed to gather LServe compact "
+                                    "stats request_id=%s layer=%s group=%d "
+                                    "stats_pages=%d page_size=%d stats_bytes=%d",
+                                    request_id,
+                                    layer_name,
+                                    group_idx,
+                                    len(stats_block_ids),
+                                    page_size_bytes,
+                                    kv_cache_spec.minmax_stats_bytes,
+                                )
+                                continue
+                            self.p2p_nccl_engine.send_tensor(
+                                self._make_lserve_stats_tensor_id(
+                                    request_id,
+                                    layer_name,
+                                    group_idx,
+                                ),
+                                stats_tensor,
+                                remote_address,
+                            )
+                        continue
+                    if profile_enabled:
+                        _p2p_profile_sync_cuda(profile_sync)
+                        gather_start = time.perf_counter()
                     page_tensor = self._gather_lserve_pages(
                         raw_tensor,
                         page_size_bytes,
                         block_ids,
                     )
+                    if profile_enabled:
+                        _p2p_profile_sync_cuda(profile_sync)
+                        gather_end = time.perf_counter()
                     if page_tensor is None:
                         continue
+                    if profile_enabled:
+                        send_start = time.perf_counter()
                     self.p2p_nccl_engine.send_tensor(
                         request_id + "#" + tensor_key, page_tensor, remote_address
                     )
+                    if profile_enabled:
+                        logger.warning(
+                            "[LSERVE_PD_PROFILE] producer_save_layer "
+                            "request_id=%s layer=%s tensor_key=%s group=%d "
+                            "cache_mode=%s pages=%d bytes=%d gather=%.6fs "
+                            "send_enqueue=%.6fs sync=%s",
+                            request_id,
+                            layer_name,
+                            tensor_key,
+                            group_idx,
+                            kv_cache_spec.cache_mode,
+                            len(block_ids),
+                            page_tensor.numel() * page_tensor.element_size(),
+                            gather_end - gather_start,
+                            time.perf_counter() - send_start,
+                            profile_sync,
+                        )
+                    if self._should_transfer_lserve_page_stats(
+                        request,
+                        group_idx,
+                        kv_cache_spec,
+                    ):
+                        stats_block_ids = request.get_group_block_ids(group_idx)
+                        stats_tensor = self._gather_lserve_page_slices(
+                            raw_tensor,
+                            page_size_bytes,
+                            stats_block_ids,
+                            slice_start=kv_cache_spec.kv_tensor_block_bytes,
+                            slice_bytes=kv_cache_spec.minmax_stats_bytes,
+                        )
+                        if stats_tensor is None:
+                            logger.warning(
+                                "P2P producer failed to gather LServe compact "
+                                "stats request_id=%s layer=%s group=%d "
+                                "stats_pages=%d page_size=%d stats_bytes=%d",
+                                request_id,
+                                layer_name,
+                                group_idx,
+                                len(stats_block_ids),
+                                page_size_bytes,
+                                kv_cache_spec.minmax_stats_bytes,
+                            )
+                            continue
+                        stats_tensor_id = self._make_lserve_stats_tensor_id(
+                            request_id,
+                            layer_name,
+                            group_idx,
+                        )
+                        self._debug_log(
+                            "producer send LServe compact stats request_id=%s "
+                            "remote=%s layer=%s group=%d tensor_id=%s "
+                            "logical_pages=%d shape=%s dtype=%s",
+                            request_id,
+                            remote_address,
+                            layer_name,
+                            group_idx,
+                            stats_tensor_id,
+                            len(stats_block_ids),
+                            tuple(stats_tensor.shape),
+                            stats_tensor.dtype,
+                        )
+                        self.p2p_nccl_engine.send_tensor(
+                            stats_tensor_id,
+                            stats_tensor,
+                            remote_address,
+                        )
                 continue
 
+            if profile_enabled:
+                _p2p_profile_sync_cuda(profile_sync)
+                gather_start = time.perf_counter()
             kv_cache = extract_kv_from_layer(kv_layer, request.get_group_block_ids(0))
+            if profile_enabled:
+                _p2p_profile_sync_cuda(profile_sync)
+                gather_end = time.perf_counter()
             if kv_cache is None:
                 logger.warning(
                     "P2P producer extracted empty kv_cache request_id=%s "
@@ -1176,14 +2204,37 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     len(request.get_group_block_ids(0)),
                 )
                 continue
+            if profile_enabled:
+                send_start = time.perf_counter()
             self.p2p_nccl_engine.send_tensor(
                 request_id + "#" + layer_name, kv_cache, remote_address
             )
+            if profile_enabled:
+                logger.warning(
+                    "[LSERVE_PD_PROFILE] producer_save_layer request_id=%s "
+                    "layer=%s pages=%d bytes=%d gather=%.6fs "
+                    "send_enqueue=%.6fs sync=%s",
+                    request_id,
+                    layer_name,
+                    len(request.get_group_block_ids(0)),
+                    kv_cache.numel() * kv_cache.element_size(),
+                    gather_end - gather_start,
+                    time.perf_counter() - send_start,
+                    profile_sync,
+                )
 
     def wait_for_save(self):
         if self.is_producer:
             assert self.p2p_nccl_engine is not None
+            profile_enabled = _p2p_lserve_profile_enabled()
+            if profile_enabled:
+                start = time.perf_counter()
             self.p2p_nccl_engine.wait_for_sent()
+            if profile_enabled:
+                logger.warning(
+                    "[LSERVE_PD_PROFILE] producer_wait_for_save elapsed=%.6fs",
+                    time.perf_counter() - start,
+                )
 
     def get_finished(
         self, finished_req_ids: set[str], **kwargs: Any
@@ -1203,7 +2254,14 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
 
         no_compile_layers = self._vllm_config.compilation_config.static_forward_context
         for request_id in finished_req_ids:
-            self._request_remote_addresses.pop(request_id, None)
+            if not (self.is_producer and _lserve_unified_kv_host_fetch_enabled()):
+                self._request_remote_addresses.pop(request_id, None)
+                self._lserve_fetch_requests.pop(request_id, None)
+                self._lserve_fetch_next_recv_seq.pop(request_id, None)
+                self._lserve_fetch_next_send_seq.pop(request_id, None)
+            for stats_key in list(self._lserve_decode_stats_sidecar):
+                if stats_key[0] == request_id:
+                    self._lserve_decode_stats_sidecar.pop(stats_key, None)
         return self.p2p_nccl_engine.get_finished(finished_req_ids, no_compile_layers)
 
     # ==============================
@@ -1325,6 +2383,11 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     token_ids=new_req.prompt_token_ids or [],
                     block_ids=new_req.block_ids,
                     block_size=self._block_size,
+                    lserve_retrieval_logical_page_ids=(
+                        self._build_lserve_retrieval_logical_page_ids(
+                            new_req.block_ids
+                        )
+                    ),
                 )
                 continue
             if new_req.req_id in self._requests_need_load:
@@ -1346,6 +2409,11 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     block_ids=new_req.block_ids,
                     block_size=self._block_size,
                     num_external_tokens=num_external_tokens,
+                    lserve_retrieval_logical_page_ids=(
+                        self._build_lserve_retrieval_logical_page_ids(
+                            new_req.block_ids
+                        )
+                    ),
                 )
 
         cached_reqs = scheduler_output.scheduled_cached_reqs
@@ -1398,6 +2466,9 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     token_ids=prompt_token_ids,
                     block_ids=block_ids,
                     block_size=self._block_size,
+                    lserve_retrieval_logical_page_ids=(
+                        self._build_lserve_retrieval_logical_page_ids(block_ids)
+                    ),
                 )
                 self.chunked_prefill.pop(req_id, None)
                 continue
@@ -1433,9 +2504,13 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     block_ids=block_ids,
                     block_size=self._block_size,
                     num_external_tokens=num_external_tokens,
+                    lserve_retrieval_logical_page_ids=(
+                        self._build_lserve_retrieval_logical_page_ids(block_ids)
+                    ),
                 )
 
         self._requests_need_load.clear()
+        self._log_lserve_phase0_metadata(meta)
         return meta
 
     def request_finished(
@@ -1455,7 +2530,14 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         """
 
         self.chunked_prefill.pop(request.request_id, None)
-        self._request_remote_addresses.pop(request.request_id, None)
+        if not (self.is_producer and _lserve_unified_kv_host_fetch_enabled()):
+            self._request_remote_addresses.pop(request.request_id, None)
+            self._lserve_fetch_requests.pop(request.request_id, None)
+            self._lserve_fetch_next_recv_seq.pop(request.request_id, None)
+            self._lserve_fetch_next_send_seq.pop(request.request_id, None)
+        for stats_key in list(self._lserve_decode_stats_sidecar):
+            if stats_key[0] == request.request_id:
+                self._lserve_decode_stats_sidecar.pop(stats_key, None)
 
         return False, None
 

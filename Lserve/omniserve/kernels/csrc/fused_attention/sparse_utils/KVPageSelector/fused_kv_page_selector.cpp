@@ -82,6 +82,7 @@ void set_params(Masked_multihead_attention_page_selector_params<T> &params,
                 const int* retrieval_head_flags_ptr,
                 const int* head_rank_table_ptr,
                 const int* dynamic_sparse_page_idxes_ptr,
+                const int64_t* retrieval_stats_ptrs,
                 const int num_retrieval_kv_heads,
                 const int num_streaming_kv_heads,
                 const int streaming_sink_token_num,
@@ -151,6 +152,7 @@ void set_params(Masked_multihead_attention_page_selector_params<T> &params,
     params.retrieval_head_flags_ptr = retrieval_head_flags_ptr;
     params.head_rank_table_ptr = head_rank_table_ptr;
     params.dynamic_sparse_page_idxes_ptr = dynamic_sparse_page_idxes_ptr;
+    params.retrieval_stats_ptrs = retrieval_stats_ptrs;
     params.num_retrieval_kv_heads = num_retrieval_kv_heads;
     params.num_streaming_kv_heads = num_streaming_kv_heads;
     params.streaming_sink_token_num = streaming_sink_token_num;
@@ -174,6 +176,7 @@ torch::Tensor single_query_page_selector(const torch::Tensor q,
                                         const torch::Tensor k,
                                         const torch::Tensor v,
                                         c10::optional<torch::Tensor> _retrieval_kv_pointers, // B x 2 x M
+                                        c10::optional<torch::Tensor> _retrieval_stats_pointers, // B x M
                                         c10::optional<torch::Tensor> _streaming_kv_pointers, // B x 2 x M
                                         torch::Tensor retrieval_head_flags, // H
                                         torch::Tensor head_rank_table, // H
@@ -260,6 +263,13 @@ torch::Tensor single_query_page_selector(const torch::Tensor q,
       retrieval_max_blocks_per_seq = retrieval_kv_pointers.size(-1);
       CHECK_DEVICE(retrieval_kv_pointers);
       CHECK_CONTIGUOUS(retrieval_kv_pointers);
+    }
+    if (_retrieval_stats_pointers.has_value()) {
+      auto retrieval_stats_pointers = _retrieval_stats_pointers.value();
+      CHECK_DEVICE(retrieval_stats_pointers);
+      CHECK_SHAPE(retrieval_stats_pointers, batch_size, retrieval_max_blocks_per_seq);
+      CHECK_CONTIGUOUS(retrieval_stats_pointers);
+      TORCH_CHECK(retrieval_stats_pointers.dtype() == torch::kInt64);
     }
 
     if (_streaming_kv_pointers.has_value()) {
@@ -350,6 +360,8 @@ torch::Tensor single_query_page_selector(const torch::Tensor q,
                    head_rank_table.data_ptr<int>(),
                    dynamic_sparse_page_idxes_.has_value()
                        ? dynamic_sparse_page_idxes_.value().data_ptr<int>() : nullptr,
+                   _retrieval_stats_pointers.has_value()
+                       ? _retrieval_stats_pointers.value().data_ptr<int64_t>() : nullptr,
                    num_retrieval_kv_heads, num_streaming_kv_heads,
                    sink_token_num, local_token_num,
                    num_dynamic_sparse_pages, do_dynamic_sparse,

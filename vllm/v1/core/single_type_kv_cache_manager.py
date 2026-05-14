@@ -24,6 +24,13 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
+from vllm.v1.lserve_unified_kv import (
+    LSERVE_REMOTE_BLOCK_ID,
+    LServeRetrievalPageEntry,
+    build_lserve_retrieval_residency,
+    is_lserve_unified_kv_decode_residency_enabled,
+    select_lserve_unified_kv_warm_pages,
+)
 from vllm.v1.request import Request
 
 
@@ -533,6 +540,10 @@ class LServeMockRetrievalManager(FullAttentionManager):
             kv_cache_spec.cache_mode == "retrieval"
             and _env_flag_enabled("LSERVE_SIM_UNIFIED_KV")
         )
+        self.unified_kv_enabled = (
+            kv_cache_spec.cache_mode == "retrieval"
+            and is_lserve_unified_kv_decode_residency_enabled()
+        )
         self.mock_local_kv_fraction = _env_positive_int(
             "LSERVE_SIM_LOCAL_KV_FRACTION", 3
         )
@@ -545,6 +556,15 @@ class LServeMockRetrievalManager(FullAttentionManager):
             and self.streaming_window_blocks is not None
             and self.streaming_window_blocks > 0
         )
+        self._remote_block = KVCacheBlock(LSERVE_REMOTE_BLOCK_ID, is_null=True)
+        self.unified_retrieval_pages: dict[
+            str, list[LServeRetrievalPageEntry]
+        ] = {}
+        # LServe P/D transfers retrieval KV for the full prompt even though the
+        # scheduler may still run a synthetic final-token prompt-extend step.
+        # Keep the full logical prompt block count from admission accounting so
+        # warm-page selection is aligned with producer block_ids.
+        self._unified_pending_required_blocks: dict[str, int] = {}
 
     def _target_streaming_blocks(self, num_tokens: int) -> int:
         """Return the physical streaming block count for a sequence length."""
@@ -570,7 +590,10 @@ class LServeMockRetrievalManager(FullAttentionManager):
         if (
             isinstance(kv_cache_spec, LServeKVCacheSpec)
             and kv_cache_spec.cache_mode == "retrieval"
-            and _env_flag_enabled("LSERVE_SIM_UNIFIED_KV")
+            and (
+                _env_flag_enabled("LSERVE_SIM_UNIFIED_KV")
+                or is_lserve_unified_kv_decode_residency_enabled()
+            )
         ):
             return tuple([] for _ in range(len(kv_cache_group_ids)))
         return super().find_longest_cache_hit(
@@ -604,6 +627,76 @@ class LServeMockRetrievalManager(FullAttentionManager):
             for logical_idx in range(start_logical_idx, end_logical_idx)
             if self._is_mock_resident_logical_block(logical_idx)
         )
+
+    def _select_unified_resident_pages(
+        self, num_warm_selection_blocks: int
+    ) -> set[int]:
+        """Return retrieval pages that should be local on decode."""
+        return set(
+            select_lserve_unified_kv_warm_pages(num_warm_selection_blocks)
+        )
+
+    def _count_unified_real_blocks(
+        self,
+        *,
+        num_warm_selection_blocks: int,
+        num_required_blocks: int,
+        existing_blocks: int,
+    ) -> int:
+        """Count physical blocks required by Unified KV allocation."""
+        if num_warm_selection_blocks <= 0:
+            return max(0, num_required_blocks - existing_blocks)
+
+        resident_pages = self._select_unified_resident_pages(
+            num_warm_selection_blocks
+        )
+        count = 0
+        for logical_idx in range(existing_blocks, num_required_blocks):
+            if (
+                logical_idx >= num_warm_selection_blocks
+                or logical_idx in resident_pages
+            ):
+                count += 1
+        return count
+
+    def _append_unified_blocks_to_logical_count(
+        self,
+        request_id: str,
+        target_num_blocks: int,
+        *,
+        num_warm_selection_blocks: int,
+    ) -> list[KVCacheBlock]:
+        """Append Unified KV logical pages and allocate local resident pages."""
+        req_blocks = self.req_to_blocks[request_id]
+        appended_blocks: list[KVCacheBlock] = []
+        resident_pages = self._select_unified_resident_pages(
+            num_warm_selection_blocks
+        )
+        local_block_ids: dict[int, int] = {
+            logical_idx: block.block_id
+            for logical_idx, block in enumerate(req_blocks)
+            if block.block_id != LSERVE_REMOTE_BLOCK_ID and not block.is_null
+        }
+        for logical_idx in range(len(req_blocks), target_num_blocks):
+            if (
+                logical_idx >= num_warm_selection_blocks
+                or logical_idx in resident_pages
+            ):
+                block = self.block_pool.get_new_blocks(1)[0]
+                self.new_block_ids.append(block.block_id)
+                local_block_ids[logical_idx] = block.block_id
+            else:
+                block = self._remote_block
+            req_blocks.append(block)
+            appended_blocks.append(block)
+
+        self.unified_retrieval_pages[request_id] = (
+            build_lserve_retrieval_residency(
+                len(req_blocks),
+                local_block_ids,
+            )
+        )
+        return appended_blocks
 
     def _get_mock_fallback_block(
         self, req_blocks: list[KVCacheBlock]
@@ -648,6 +741,36 @@ class LServeMockRetrievalManager(FullAttentionManager):
             return max(target_blocks - num_req_blocks, 0)
 
         if not self.mock_unified_kv_enabled:
+            if self.unified_kv_enabled:
+                if (
+                    request_id not in self.num_cached_block
+                    and total_computed_tokens <= 0
+                    and len(new_computed_blocks) == 0
+                ):
+                    return super().get_num_blocks_to_allocate(
+                        request_id,
+                        num_tokens,
+                        new_computed_blocks,
+                        total_computed_tokens,
+                        num_tokens_main_model,
+                    )
+                num_required_blocks = cdiv(num_tokens, self.block_size)
+                num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+                if request_id in self.num_cached_block:
+                    assert len(new_computed_blocks) == 0
+                    return self._count_unified_real_blocks(
+                        num_warm_selection_blocks=num_req_blocks,
+                        num_required_blocks=num_required_blocks,
+                        existing_blocks=num_req_blocks,
+                    )
+                self._unified_pending_required_blocks[request_id] = (
+                    num_required_blocks
+                )
+                return self._count_unified_real_blocks(
+                    num_warm_selection_blocks=num_required_blocks,
+                    num_required_blocks=num_required_blocks,
+                    existing_blocks=num_req_blocks + len(new_computed_blocks),
+                )
             return super().get_num_blocks_to_allocate(
                 request_id,
                 num_tokens,
@@ -705,6 +828,35 @@ class LServeMockRetrievalManager(FullAttentionManager):
             return
 
         if not self.mock_unified_kv_enabled:
+            if self.unified_kv_enabled and num_external_computed_tokens > 0:
+                if request_id in self.num_cached_block:
+                    assert len(new_computed_blocks) == 0
+                    return
+
+                req_blocks = self.req_to_blocks[request_id]
+                assert len(req_blocks) == 0
+                if new_computed_blocks:
+                    self.block_pool.touch(new_computed_blocks)
+                    req_blocks.extend(new_computed_blocks)
+
+                num_total_computed_tokens = (
+                    num_local_computed_tokens + num_external_computed_tokens
+                )
+                target_num_blocks = cdiv(num_total_computed_tokens, self.block_size)
+                num_warm_selection_blocks = (
+                    self._unified_pending_required_blocks.pop(
+                        request_id,
+                        target_num_blocks,
+                    )
+                )
+                self._append_unified_blocks_to_logical_count(
+                    request_id,
+                    target_num_blocks,
+                    num_warm_selection_blocks=num_warm_selection_blocks,
+                )
+                self.num_cached_block[request_id] = len(req_blocks)
+                return
+
             super().allocate_new_computed_blocks(
                 request_id,
                 new_computed_blocks,
@@ -745,6 +897,13 @@ class LServeMockRetrievalManager(FullAttentionManager):
             return new_blocks
 
         if not self.mock_unified_kv_enabled:
+            if self.unified_kv_enabled:
+                num_required_blocks = cdiv(num_tokens, self.block_size)
+                return self._append_unified_blocks_to_logical_count(
+                    request_id,
+                    num_required_blocks,
+                    num_warm_selection_blocks=0,
+                )
             return super().allocate_new_blocks(
                 request_id, num_tokens, num_tokens_main_model
             )
@@ -757,16 +916,35 @@ class LServeMockRetrievalManager(FullAttentionManager):
         """Skip prefix-cache insertion because mock tables reuse block IDs."""
         if self.mock_unified_kv_enabled or self.streaming_window_enabled:
             return
+        if self.unified_kv_enabled:
+            return
         super().cache_blocks(request, num_tokens)
 
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
         """Disable common-prefix cascade accounting for mock block tables."""
-        if self.mock_unified_kv_enabled or self.streaming_window_enabled:
+        if (
+            self.mock_unified_kv_enabled
+            or self.unified_kv_enabled
+            or self.streaming_window_enabled
+        ):
             return 0
         return super().get_num_common_prefix_blocks(running_request_id)
 
     def free(self, request_id: str) -> None:
         """Free mock block tables without duplicating free-queue entries."""
+        if self.unified_kv_enabled:
+            req_blocks = self.req_to_blocks.pop(request_id, [])
+            local_blocks = [
+                block
+                for block in reversed(req_blocks)
+                if block.block_id != LSERVE_REMOTE_BLOCK_ID and not block.is_null
+            ]
+            self.block_pool.free_blocks(local_blocks)
+            self.num_cached_block.pop(request_id, None)
+            self.unified_retrieval_pages.pop(request_id, None)
+            self._unified_pending_required_blocks.pop(request_id, None)
+            return
+
         if not self.mock_unified_kv_enabled:
             super().free(request_id)
             return

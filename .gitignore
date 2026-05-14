@@ -294,3 +294,6 @@ Lserve/**/*.log
 
 # Hugging Face & pip caches inside vendored trees
 Lserve/**/.cache/
+.sisyphus/
+benchmarks/**/*.png
+benchmarks/**/*.pdf

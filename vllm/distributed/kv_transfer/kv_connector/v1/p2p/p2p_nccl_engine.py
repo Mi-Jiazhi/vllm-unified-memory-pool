@@ -133,6 +133,11 @@ class P2pNcclEngine:
         self.send_store_cv = threading.Condition()
         self.send_queue_cv = threading.Condition()
         self.recv_store_cv = threading.Condition()
+        # ZMQ DEALER sockets are not thread-safe. Each remote address owns one
+        # socket and one NCCL communicator, so serialize outgoing PUTs per peer
+        # while still allowing independent peers to make progress in parallel.
+        self._outgoing_put_locks_guard = threading.Lock()
+        self._outgoing_put_locks: dict[str, threading.RLock] = {}
 
         self.send_stream = torch.cuda.Stream()
         self.recv_stream = torch.cuda.Stream()
@@ -202,7 +207,22 @@ class P2pNcclEngine:
         )
 
     def create_connect(self, remote_address: str | None = None):
+        """Create or return the ZMQ/NCCL connection for one remote peer."""
         assert remote_address is not None
+        with self._get_outgoing_put_lock(remote_address):
+            return self._create_connect_locked(remote_address)
+
+    def _get_outgoing_put_lock(self, remote_address: str) -> threading.RLock:
+        """Return the per-peer lock that protects a PUT socket/communicator."""
+        with self._outgoing_put_locks_guard:
+            lock = self._outgoing_put_locks.get(remote_address)
+            if lock is None:
+                lock = threading.RLock()
+                self._outgoing_put_locks[remote_address] = lock
+            return lock
+
+    def _create_connect_locked(self, remote_address: str):
+        """Create or return a peer connection while the PUT lock is held."""
         if remote_address not in self.socks:
             sock = self.context.socket(zmq.DEALER)
             sock.setsockopt_string(zmq.IDENTITY, self.zmq_address)
@@ -314,6 +334,56 @@ class P2pNcclEngine:
                 self.buffer_size / self.buffer_size_threshold * 100,
             )
         return True
+
+    def send_host_tensor(
+        self,
+        tensor_id: str,
+        tensor: torch.Tensor,
+        remote_address: str,
+    ) -> bool:
+        """Send a small tensor through the ZMQ control plane only.
+
+        This is intended for tiny request/control tensors. It avoids launching
+        a NCCL send/recv pair for metadata messages that would otherwise block
+        the caller while the remote service is waiting for the same metadata.
+        """
+        host_tensor = tensor.detach().to(device="cpu").contiguous()
+        data = {
+            "cmd": "PUT_HOST",
+            "tensor_id": tensor_id,
+            "shape": tuple(host_tensor.shape),
+            "dtype": str(host_tensor.dtype).replace("torch.", ""),
+            "values": host_tensor.reshape(-1).tolist(),
+        }
+        sock = self.context.socket(zmq.DEALER)
+        host_identity = f"{self.zmq_address}#host#{threading.get_ident()}"
+        sock.setsockopt_string(zmq.IDENTITY, host_identity)
+        sock.setsockopt(zmq.LINGER, 0)
+        sock.setsockopt(zmq.RCVTIMEO, 10_000)
+        try:
+            sock.connect(f"tcp://{remote_address}")
+            sock.send(msgpack.dumps(data))
+            response = sock.recv()
+            if response != b"0":
+                logger.error(
+                    "🔴Send Host Tensor failed, %s 👉 %s, data:%s, response:%s",
+                    host_identity,
+                    remote_address,
+                    {k: v for k, v in data.items() if k != "values"},
+                    response.decode(),
+                )
+                return False
+            return True
+        except zmq.Again:
+            logger.error(
+                "🔴Send Host Tensor timeout, %s 👉 %s, data:%s",
+                host_identity,
+                remote_address,
+                {k: v for k, v in data.items() if k != "values"},
+            )
+            return False
+        finally:
+            sock.close()
 
     def send_tensor_sync_now(
         self,
@@ -429,6 +499,27 @@ class P2pNcclEngine:
 
         return tensor
 
+    def pop_recv_tensor(self, tensor_id: str) -> torch.Tensor | None:
+        """Pop one locally received PUT tensor without blocking.
+
+        This is used by request-service loops that do not know whether a
+        tensor has arrived yet and therefore should not call the blocking
+        ``recv_tensor`` path with a short timeout.
+        """
+        with self.recv_store_cv:
+            tensor = self.recv_store.pop(tensor_id, None)
+        if tensor is None:
+            return None
+
+        if isinstance(tensor, tuple):
+            addr, dtype, shape = tensor
+            loaded = self.pool.load_tensor(addr, dtype, shape, self.device)
+            self.pool.free(addr)
+            return loaded
+
+        self.buffer_size -= tensor.element_size() * tensor.numel()
+        return tensor
+
     def listen_for_requests(self):
         while True:
             socks = dict(self.poller.poll())
@@ -494,6 +585,28 @@ class P2pNcclEngine:
                     self.recv_store[tensor_id] = tensor
                     self.have_received_tensor_id(tensor_id)
                     self.recv_store_cv.notify()
+
+            elif data["cmd"] == "PUT_HOST":
+                tensor_id = data["tensor_id"]
+                try:
+                    dtype = getattr(torch, data["dtype"])
+                    tensor = torch.tensor(data["values"], dtype=dtype).reshape(
+                        data["shape"]
+                    )
+                    with self.recv_store_cv:
+                        self.buffer_size += tensor.element_size() * tensor.numel()
+                        self.recv_store[tensor_id] = tensor
+                        self.have_received_tensor_id(tensor_id)
+                        self.recv_store_cv.notify()
+                    self.router_socket.send_multipart([remote_address, b"0"])
+                except Exception:
+                    logger.exception(
+                        "🔴[PUT_HOST]Recv Host Tensor failed, %s👈%s, data:%s",
+                        self.zmq_address,
+                        remote_address.decode(),
+                        {k: v for k, v in data.items() if k != "values"},
+                    )
+                    self.router_socket.send_multipart([remote_address, b"1"])
 
             elif data["cmd"] == "GET":
                 tensor_id = data["tensor_id"]
@@ -567,55 +680,57 @@ class P2pNcclEngine:
             )
 
     def send_sync(self, item: SendQueueItem) -> bool:
+        """Synchronously send one tensor over the PUT data plane."""
         if item.remote_address is None:
             return False
-        if item.remote_address not in self.socks:
-            self.create_connect(item.remote_address)
+        with self._get_outgoing_put_lock(item.remote_address):
+            if item.remote_address not in self.socks:
+                self._create_connect_locked(item.remote_address)
 
-        tensor = item.tensor
-        if item.ready_event is not None:
-            self.send_stream.wait_event(item.ready_event)
+            tensor = item.tensor
+            if item.ready_event is not None:
+                self.send_stream.wait_event(item.ready_event)
 
-        sock = self.socks[item.remote_address]
-        comm, rank = self.comms[item.remote_address]
-        data = {
-            "cmd": "PUT",
-            "tensor_id": item.tensor_id,
-            "shape": tensor.shape,
-            "dtype": str(tensor.dtype).replace("torch.", ""),
-        }
-        logger.debug(
-            "P2P send start tensor_id=%s remote_address=%s rank=%d shape=%s",
-            item.tensor_id,
-            item.remote_address,
-            rank,
-            tuple(tensor.shape),
-        )
-        sock.send(msgpack.dumps(data))
-
-        response = sock.recv()
-        if response != b"0":
-            logger.error(
-                "🔴Send Tensor, Peer Out Of Memory/Threshold, %s 👉 %s, "
-                "MyRank:%s, data:%s, tensor:%s, size:%fGB, response:%s",
-                self.zmq_address,
+            sock = self.socks[item.remote_address]
+            comm, rank = self.comms[item.remote_address]
+            data = {
+                "cmd": "PUT",
+                "tensor_id": item.tensor_id,
+                "shape": tensor.shape,
+                "dtype": str(tensor.dtype).replace("torch.", ""),
+            }
+            logger.debug(
+                "P2P send start tensor_id=%s remote_address=%s rank=%d shape=%s",
+                item.tensor_id,
                 item.remote_address,
                 rank,
-                data,
-                tensor.shape,
-                tensor.element_size() * tensor.numel() / 1024**3,
-                response.decode(),
+                tuple(tensor.shape),
             )
-            return False
+            sock.send(msgpack.dumps(data))
 
-        self.send(comm, tensor.to(self.device), rank ^ 1, self.send_stream)
-        logger.debug(
-            "P2P send done tensor_id=%s remote_address=%s rank=%d shape=%s",
-            item.tensor_id,
-            item.remote_address,
-            rank,
-            tuple(tensor.shape),
-        )
+            response = sock.recv()
+            if response != b"0":
+                logger.error(
+                    "🔴Send Tensor, Peer Out Of Memory/Threshold, %s 👉 %s, "
+                    "MyRank:%s, data:%s, tensor:%s, size:%fGB, response:%s",
+                    self.zmq_address,
+                    item.remote_address,
+                    rank,
+                    data,
+                    tensor.shape,
+                    tensor.element_size() * tensor.numel() / 1024**3,
+                    response.decode(),
+                )
+                return False
+
+            self.send(comm, tensor.to(self.device), rank ^ 1, self.send_stream)
+            logger.debug(
+                "P2P send done tensor_id=%s remote_address=%s rank=%d shape=%s",
+                item.tensor_id,
+                item.remote_address,
+                rank,
+                tuple(tensor.shape),
+            )
 
         if self.send_type == "PUT_ASYNC":
             self.have_sent_tensor_id(item.tensor_id)

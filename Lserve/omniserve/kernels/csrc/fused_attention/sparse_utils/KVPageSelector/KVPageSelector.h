@@ -202,6 +202,11 @@ struct Multihead_attention_page_selector_params : public Multihead_attention_pag
 
     bool do_dynamic_sparse = false;
 
+    // Optional compact retrieval stats pointer table, shape B x M.  Each entry
+    // points to one logical page's min/max stats row.  A null entry falls back
+    // to reading stats from the corresponding KV page.
+    const int64_t *retrieval_stats_ptrs = nullptr;
+
 };
 template <class T>
 using Masked_multihead_attention_page_selector_params = Multihead_attention_page_selector_params<T>;

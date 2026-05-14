@@ -406,6 +406,9 @@ class CommonAttentionMetadata:
     lserve_streaming_context_lens: torch.Tensor | None = None
     lserve_retrieval_kv_layouts: Sequence[tuple[int, int, int, int]] | None = None
     lserve_streaming_kv_layouts: Sequence[tuple[int, int, int, int]] | None = None
+    lserve_retrieval_stats_layouts: Sequence[tuple[int, int]] | None = None
+    lserve_req_ids: Sequence[str] | None = None
+    lserve_retrieval_group_idx: int | None = None
     lserve_head_mask_type: torch.Tensor | None = None
     lserve_kv_page_indices: torch.Tensor | None = None
     lserve_cu_seqlens: torch.Tensor | None = None
@@ -545,6 +548,9 @@ class CommonAttentionMetadata:
             ),
             lserve_retrieval_kv_layouts=self.lserve_retrieval_kv_layouts,
             lserve_streaming_kv_layouts=self.lserve_streaming_kv_layouts,
+            lserve_retrieval_stats_layouts=self.lserve_retrieval_stats_layouts,
+            lserve_req_ids=maybe_slice_reqs(self.lserve_req_ids),
+            lserve_retrieval_group_idx=self.lserve_retrieval_group_idx,
             lserve_head_mask_type=self.lserve_head_mask_type,
             lserve_kv_page_indices=maybe_slice_lserve_tensor(
                 self.lserve_kv_page_indices
