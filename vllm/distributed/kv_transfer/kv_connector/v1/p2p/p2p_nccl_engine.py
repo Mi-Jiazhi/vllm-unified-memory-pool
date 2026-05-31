@@ -438,12 +438,15 @@ class P2pNcclEngine:
                         )
                         return None
                     self.recv_store_cv.wait(timeout=remaining)
-                tensor = self.recv_store[tensor_id]
+                tensor = self.recv_store.pop(tensor_id)
 
             if tensor is not None:
                 if isinstance(tensor, tuple):
                     addr, dtype, shape = tensor
-                    tensor = self.pool.load_tensor(addr, dtype, shape, self.device)
+                    try:
+                        tensor = self.pool.load_tensor(addr, dtype, shape, self.device)
+                    finally:
+                        self.pool.free(addr)
                 else:
                     self.buffer_size -= tensor.element_size() * tensor.numel()
                 logger.debug(

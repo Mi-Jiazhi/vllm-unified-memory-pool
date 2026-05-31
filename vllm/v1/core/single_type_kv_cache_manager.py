@@ -28,7 +28,9 @@ from vllm.v1.lserve_unified_kv import (
     LSERVE_REMOTE_BLOCK_ID,
     LServeRetrievalPageEntry,
     build_lserve_retrieval_residency,
+    get_unified_kv_warm_policy,
     is_lserve_unified_kv_decode_residency_enabled,
+    read_lserve_score_topk_reserve_pages,
     select_lserve_unified_kv_warm_pages,
 )
 from vllm.v1.request import Request
@@ -629,9 +631,19 @@ class LServeMockRetrievalManager(FullAttentionManager):
         )
 
     def _select_unified_resident_pages(
-        self, num_warm_selection_blocks: int
+        self,
+        request_id: str,
+        num_warm_selection_blocks: int,
     ) -> set[int]:
         """Return retrieval pages that should be local on decode."""
+        if get_unified_kv_warm_policy() == "score_topk":
+            reserve_pages = read_lserve_score_topk_reserve_pages(
+                request_id,
+                self.kv_cache_group_id,
+                num_warm_selection_blocks,
+            )
+            if reserve_pages is not None:
+                return set(reserve_pages)
         return set(
             select_lserve_unified_kv_warm_pages(num_warm_selection_blocks)
         )
@@ -639,6 +651,7 @@ class LServeMockRetrievalManager(FullAttentionManager):
     def _count_unified_real_blocks(
         self,
         *,
+        request_id: str,
         num_warm_selection_blocks: int,
         num_required_blocks: int,
         existing_blocks: int,
@@ -648,7 +661,8 @@ class LServeMockRetrievalManager(FullAttentionManager):
             return max(0, num_required_blocks - existing_blocks)
 
         resident_pages = self._select_unified_resident_pages(
-            num_warm_selection_blocks
+            request_id,
+            num_warm_selection_blocks,
         )
         count = 0
         for logical_idx in range(existing_blocks, num_required_blocks):
@@ -670,7 +684,8 @@ class LServeMockRetrievalManager(FullAttentionManager):
         req_blocks = self.req_to_blocks[request_id]
         appended_blocks: list[KVCacheBlock] = []
         resident_pages = self._select_unified_resident_pages(
-            num_warm_selection_blocks
+            request_id,
+            num_warm_selection_blocks,
         )
         local_block_ids: dict[int, int] = {
             logical_idx: block.block_id
@@ -759,6 +774,7 @@ class LServeMockRetrievalManager(FullAttentionManager):
                 if request_id in self.num_cached_block:
                     assert len(new_computed_blocks) == 0
                     return self._count_unified_real_blocks(
+                        request_id=request_id,
                         num_warm_selection_blocks=num_req_blocks,
                         num_required_blocks=num_required_blocks,
                         existing_blocks=num_req_blocks,
@@ -767,6 +783,7 @@ class LServeMockRetrievalManager(FullAttentionManager):
                     num_required_blocks
                 )
                 return self._count_unified_real_blocks(
+                    request_id=request_id,
                     num_warm_selection_blocks=num_required_blocks,
                     num_required_blocks=num_required_blocks,
                     existing_blocks=num_req_blocks + len(new_computed_blocks),

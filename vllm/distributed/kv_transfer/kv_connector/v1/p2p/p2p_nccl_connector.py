@@ -30,7 +30,12 @@ from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
 from vllm.v1.lserve_unified_kv import (
     LSERVE_REMOTE_BLOCK_ID,
+    append_lserve_score_topk_warm_pages,
+    get_unified_kv_warm_policy,
     is_lserve_unified_kv_enabled,
+    read_lserve_layer_score_topk_warm_pages,
+    read_lserve_score_topk_reserve_pages,
+    read_lserve_score_topk_warm_pages,
     select_lserve_unified_kv_warm_pages,
 )
 
@@ -47,6 +52,29 @@ LSERVE_UNIFIED_KV_FETCH_REQ_KEY = "__lserve_unified_kv_fetch_req__"
 LSERVE_UNIFIED_KV_FETCH_RESP_KEY = "__lserve_unified_kv_fetch_resp__"
 LSERVE_UNIFIED_KV_STATS_TENSOR_KEY = "__lserve_unified_kv_stats__"
 LSERVE_UNIFIED_KV_FETCH_KIND_PAGE = 0
+
+
+def _lserve_tma_fetch_peer_store_mode() -> str:
+    """Return and normalize the TMA fetch peer-store mode.
+
+    The Unified KV TMA path should use TMA peer stores by default. An explicit
+    environment override is still honored for experiments.
+    """
+    value = os.environ.get("LSERVE_TMA_FETCH_PEER_STORE_MODE", "tma_page")
+    mode = value.strip().lower()
+    if mode in {"thread", "thread_store", "thread-store"}:
+        canonical = "thread"
+    elif mode in {"tma", "tma_store", "tma-store"}:
+        canonical = "tma"
+    elif mode in {"tma_page", "tma-page", "page_tma", "page-tma", "naive"}:
+        canonical = "tma_page"
+    else:
+        raise ValueError(
+            "Invalid LSERVE_TMA_FETCH_PEER_STORE_MODE="
+            f"{value!r}. Expected one of: thread, tma, tma_page."
+        )
+    os.environ["LSERVE_TMA_FETCH_PEER_STORE_MODE"] = canonical
+    return canonical
 
 
 def _p2p_lserve_debug_enabled() -> bool:
@@ -80,11 +108,17 @@ def _lserve_unified_kv_debug_enabled() -> bool:
 
 
 def _lserve_unified_kv_host_fetch_enabled() -> bool:
-    """Return whether Phase 3 host-orchestrated remote fetch is enabled."""
+    """Return whether host-orchestrated remote fetch service is available.
+
+    Returns True for both 'host' and 'tma' modes:
+    - 'host': the primary fetch mechanism
+    - 'tma': Phase 4 uses host fetch to retrieve remote pages before
+      the TMA persistent kernel path is fully operational
+    """
     return (
         is_lserve_unified_kv_enabled()
         and os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host").lower()
-        == "host"
+        in ("host", "tma")
     )
 
 
@@ -343,6 +377,29 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             str, tuple[tuple[list[int], ...], list[int] | None]
         ] = {}
         self._kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
+        self._ipc_kv_cache_handles: dict[str, bytes] = {}  # layer_name → 64-byte IPC handle
+        self._ipc_mapped_kv_ptrs: dict[str, int] = {}  # layer_name → mapped device pointer (decode side)
+
+        # --- Persistent kernel shared buffers (for TMA fetch) ---
+        # Prefill side owns: signal_in, request_buffer (raw device pointers)
+        # Decode side owns: staging_buffer, completion_signal (raw device pointers)
+        self._pk_signal_in: int = 0  # prefill's local signal buffer ptr
+        self._pk_request_buffer: int = 0  # prefill's local request buffer ptr
+        self._pk_staging_buffer: int = 0  # decode's local staging buffer ptr
+        self._pk_completion_signal: int = 0  # decode's local completion signal ptr
+        # IPC-mapped pointers to the other side's buffers
+        self._pk_remote_staging_ptr: int = 0  # prefill maps decode's staging
+        self._pk_remote_completion_ptr: int = 0  # prefill maps decode's completion
+        self._pk_remote_signal_in_ptr: int = 0  # decode maps prefill's signal_in
+        self._pk_remote_request_buffer_ptr: int = 0  # decode maps prefill's request_buf
+        # IPC handle exchange state
+        self._pk_handles_to_send: bytes = b""
+        self._pk_handles_sent: bool = False
+        self._pk_handles_received: bool = False
+        # Deferred kernel launch (after engine init completes)
+        self._pk_kernel_launched: bool = False
+        self._pk_decode_payload: dict | None = None  # prefill stores decode's payload
+        self._pk_decode_worker_ready_to_init: bool = False
         self._lserve_layer_info = self._build_lserve_layer_info()
         self._debug_events_emitted = 0
         self._request_remote_addresses: dict[str, str] = {}
@@ -356,6 +413,13 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         self._lserve_decode_stats_sidecar: dict[
             tuple[str, str, int], torch.Tensor
         ] = {}
+        self._lserve_score_topk_pages_by_request: dict[
+            str, dict[int, set[int]]
+        ] = {}
+        self._lserve_layer_score_topk_pages_by_request: dict[
+            str, dict[str, dict[int, list[int]]]
+        ] = {}
+        self._lserve_score_topk_deferred_sent: set[tuple[str, str, str]] = set()
         self._lserve_fetch_service_thread: threading.Thread | None = None
 
         self._rank = get_world_group().rank if role == KVConnectorRole.WORKER else 0
@@ -408,9 +472,24 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             return
 
         if self.is_producer and _lserve_unified_kv_host_fetch_enabled():
+            logger.info(
+                "LServe Unified KV host fetch service ENABLED on producer "
+                "(FETCH_MODE=%s, is_producer=%s, num_requests=%d)",
+                os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host"),
+                self.is_producer,
+                len(connector_metadata.requests),
+            )
             for request in connector_metadata.requests:
                 self._lserve_fetch_requests[request.request_id] = request
                 self._lserve_fetch_next_recv_seq.setdefault(request.request_id, 0)
+        elif self.is_producer:
+            logger.warning(
+                "LServe Unified KV host fetch service NOT enabled on producer "
+                "(FETCH_MODE=%s, unified_kv_enabled=%s, host_fetch_enabled=%s)",
+                os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host"),
+                is_lserve_unified_kv_enabled(),
+                _lserve_unified_kv_host_fetch_enabled(),
+            )
 
         for request in connector_metadata.requests:
             try:
@@ -420,6 +499,91 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             self._request_remote_addresses[request.request_id] = (
                 ip + ":" + str(port + self._rank)
             )
+
+        # Send IPC handles from prefill to decode (once, on first request)
+        if (
+            self.is_producer
+            and self._ipc_kv_cache_handles
+            and self.p2p_nccl_engine is not None
+            and connector_metadata.requests
+        ):
+            self._send_ipc_handles_to_decode(connector_metadata.requests[0])
+
+
+    def _pk_blocking_receive_handles(self) -> None:
+        """Block until we receive the other side's PK IPC handles.
+
+        Called on the prefill side. The persistent kernel MUST be running
+        before decode sends any fetch requests, so we block here until
+        decode's staging/completion handles arrive.
+        """
+        import time
+
+        timeout_s = 120.0
+        poll_interval_s = 0.1
+        start = time.time()
+
+        logger.info(
+            "LServe PK: prefill waiting for decode's IPC handles "
+            "(blocking, timeout=%.0fs)...",
+            timeout_s,
+        )
+
+        while not self._pk_handles_received:
+            self._pk_try_receive_handles()
+            if self._pk_handles_received:
+                break
+            elapsed = time.time() - start
+            if elapsed > timeout_s:
+                raise RuntimeError(
+                    f"LServe PK: prefill timed out waiting for decode's IPC "
+                    f"handles after {elapsed:.1f}s. Decode may not have started "
+                    f"or IPC handle send failed. Check decode logs."
+                )
+            time.sleep(poll_interval_s)
+
+        logger.info(
+            "LServe PK: prefill received decode's IPC handles after %.2fs",
+            time.time() - start,
+        )
+
+    def _send_ipc_handles_to_decode(self, request: "ReqMeta") -> None:
+        """Send KV cache IPC handles to decode via the existing tensor channel."""
+        import pickle
+
+        request_id = request.request_id
+        remote_address = self._request_remote_addresses.get(request_id)
+        if remote_address is None:
+            return
+
+        handle_payload = pickle.dumps({
+            "handles": self._ipc_kv_cache_handles,
+            "tensor_shapes": {
+                name: tuple(t.shape)
+                for name, t in self._kv_cache_raw_tensors.items()
+            },
+            "tensor_dtypes": {
+                name: str(t.dtype)
+                for name, t in self._kv_cache_raw_tensors.items()
+            },
+        })
+        handle_tensor = torch.frombuffer(
+            bytearray(handle_payload), dtype=torch.uint8
+        ).clone()
+
+        tensor_id = "__lserve_kv_ipc_handles__"
+        self.p2p_nccl_engine.send_host_tensor(
+            tensor_id=tensor_id,
+            tensor=handle_tensor,
+            remote_address=remote_address,
+        )
+        logger.info(
+            "LServe TMA: sent %d IPC handles to decode (%d bytes payload)",
+            len(self._ipc_kv_cache_handles),
+            len(handle_payload),
+        )
+        # Clear handles so we don't re-send on subsequent requests
+        self._ipc_kv_cache_handles = {}
 
     def _debug_log(self, message: str, *args: object) -> None:
         """Emit one bounded P2P LServe debug log message."""
@@ -534,6 +698,8 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
     def _build_lserve_retrieval_logical_page_ids(
         self,
         block_ids: tuple[list[int], ...],
+        *,
+        request_id: str | None = None,
     ) -> dict[int, list[int]] | None:
         """Build selected retrieval logical pages for Unified KV transfer."""
         if not is_lserve_unified_kv_enabled() or not self._lserve_layer_info:
@@ -544,10 +710,64 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             if group_idx >= len(block_ids):
                 continue
             num_logical_pages = len(block_ids[group_idx])
-            selections[group_idx] = select_lserve_unified_kv_warm_pages(
-                num_logical_pages
+            score_pages = None
+            if request_id and get_unified_kv_warm_policy() == "score_topk":
+                score_pages = read_lserve_score_topk_reserve_pages(
+                    request_id,
+                    group_idx,
+                    num_logical_pages,
+                )
+            selections[group_idx] = (
+                score_pages
+                if score_pages is not None
+                else select_lserve_unified_kv_warm_pages(num_logical_pages)
             )
         return selections or None
+
+    def record_lserve_score_topk_pages(
+        self,
+        *,
+        request_id: str,
+        group_idx: int,
+        logical_page_ids: list[int],
+        layer_name: str | None = None,
+    ) -> None:
+        """Record score-topk selected pages and persist per-layer pages."""
+        if not logical_page_ids:
+            return
+        groups = self._lserve_score_topk_pages_by_request.setdefault(request_id, {})
+        pages = groups.setdefault(group_idx, set())
+        pages.update(int(page_id) for page_id in logical_page_ids if page_id >= 0)
+        serializable_groups = {
+            gid: sorted(group_pages)
+            for gid, group_pages in groups.items()
+        }
+        layers: dict[str, dict[int, list[int]]] | None = None
+        if layer_name is not None:
+            layer_groups_by_request = (
+                self._lserve_layer_score_topk_pages_by_request.setdefault(
+                    request_id,
+                    {},
+                )
+            )
+            layer_groups = layer_groups_by_request.setdefault(layer_name, {})
+            layer_groups[group_idx] = sorted({
+                int(page_id) for page_id in logical_page_ids if page_id >= 0
+            })
+            layers = layer_groups_by_request
+        append_lserve_score_topk_warm_pages(
+            request_id,
+            serializable_groups,
+            layers=layers,
+        )
+        self._unified_kv_debug_log(
+            "score_topk pages request_id=%s layer=%s group=%d pages=%s union=%s",
+            request_id,
+            layer_name,
+            group_idx,
+            logical_page_ids[:16],
+            sorted(pages)[:16],
+        )
 
     def _summarize_lserve_selected_logical_pages(
         self,
@@ -692,9 +912,16 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         group_idx: int,
         kv_cache_spec: LServeKVCacheSpec,
     ) -> bool:
-        """Return whether initial transfer should include compact stats."""
+        """Return whether initial transfer should include compact stats.
+
+        Stats sidecar is needed by decode selector regardless of fetch mode
+        (host or tma). The selector always reads stats from the sidecar for
+        remote pages.
+        """
         return (
-            _lserve_unified_kv_host_fetch_enabled()
+            is_lserve_unified_kv_enabled()
+            and os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host").lower()
+            in ("host", "tma")
             and kv_cache_spec.cache_mode == "retrieval"
             and kv_cache_spec.minmax_stats_bytes > 0
             and len(request.get_group_block_ids(group_idx)) > 0
@@ -1070,6 +1297,14 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             or self.p2p_nccl_engine is None
             or not _lserve_unified_kv_host_fetch_enabled()
         ):
+            logger.warning(
+                "LServe fetch rejected: is_producer=%s, engine=%s, "
+                "host_fetch_enabled=%s, FETCH_MODE=%s",
+                self.is_producer,
+                self.p2p_nccl_engine is not None,
+                _lserve_unified_kv_host_fetch_enabled(),
+                os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host"),
+            )
             return None
         if not logical_page_ids:
             return torch.empty(
@@ -1165,6 +1400,763 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                 for key, tensor in list(kv_cache_raw_tensors.items())[:4]
             },
         )
+        # Export IPC handles on producer (prefill) side for TMA fetch
+        if (
+            self.is_producer
+            and is_lserve_unified_kv_enabled()
+            and os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host").lower()
+            == "tma"
+        ):
+            self._export_kv_cache_ipc_handles()
+
+        # Persistent kernel: allocate buffers + exchange IPC handles + launch
+        # Both sides do this simultaneously during engine init (no request needed).
+        if (
+            is_lserve_unified_kv_enabled()
+            and os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host").lower()
+            == "tma"
+            and self.p2p_nccl_engine is not None
+        ):
+            self._pk_allocate_buffers()
+            self._pk_exchange_and_launch()
+
+    def _export_kv_cache_ipc_handles(self) -> None:
+        """Export CUDA IPC handles for all KV cache raw tensors.
+
+        Stores handles in self._ipc_kv_cache_handles for later transmission
+        to the decode worker. Only called on producer (prefill) side.
+
+        NOTE: This may fail for PyTorch caching-allocator managed tensors
+        (cudaIpcGetMemHandle requires a base allocation pointer). If it fails,
+        we skip gracefully — the persistent kernel path does not need this
+        (prefill reads its own pool locally).
+        """
+        import ctypes
+        from vllm.distributed.device_communicators.cuda_wrapper import (
+            CudaRTLibrary,
+        )
+
+        lib = CudaRTLibrary()
+        handles: dict[str, bytes] = {}
+        skipped = 0
+        for layer_name, tensor in self._kv_cache_raw_tensors.items():
+            if not tensor.is_cuda:
+                continue
+            ptr = ctypes.c_void_p(tensor.data_ptr())
+            try:
+                handle = lib.cudaIpcGetMemHandle(ptr)
+                handles[layer_name] = bytes(handle)
+            except RuntimeError:
+                skipped += 1
+                # PyTorch caching allocator sub-allocations can't export IPC
+                # This is expected — persistent kernel path doesn't need this
+                continue
+
+        self._ipc_kv_cache_handles = handles
+        if skipped > 0:
+            logger.info(
+                "LServe TMA: exported %d CUDA IPC handles, skipped %d "
+                "(PyTorch caching allocator — not IPC-exportable). "
+                "Persistent kernel path will be used instead.",
+                len(handles), skipped,
+            )
+        else:
+            logger.info(
+                "LServe TMA: exported %d CUDA IPC handles for KV cache tensors",
+                len(handles),
+            )
+
+    # ------------------------------------------------------------------
+    # Persistent Kernel: buffer allocation + bidirectional IPC exchange
+    # ------------------------------------------------------------------
+
+    PK_MAX_MISS_PAGES = 4096
+    PK_REQUEST_BUFFER_SLOTS = PK_MAX_MISS_PAGES + 16  # page IDs + metadata
+    PK_SIGNAL_SLOTS = 8  # tag, layer_idx, batch_size, etc.
+    PK_IPC_TENSOR_ID_PREFILL = "__lserve_pk_ipc_prefill__"
+    PK_IPC_TENSOR_ID_DECODE = "__lserve_pk_ipc_decode__"
+
+    def _pk_allocate_buffers(self) -> None:
+        """Allocate persistent kernel shared buffers via cudaMalloc.
+
+        Uses cudaMalloc (not PyTorch caching allocator) so each allocation
+        gets a distinct IPC handle. Each side allocates ONE contiguous buffer
+        and communicates sub-buffer offsets to the other side.
+
+        Called from bind_kv_cache_raw_tensors when FETCH_MODE=tma.
+        - Prefill allocates: [signal_in | request_buffer] in one allocation
+        - Decode allocates: [staging_buffer | completion_signal] in one allocation
+        """
+        import ctypes
+        import pickle
+        from vllm.distributed.device_communicators.cuda_wrapper import (
+            CudaRTLibrary,
+        )
+
+        lib = CudaRTLibrary()
+        lib.cudaSetDevice(self._local_rank)
+
+        # Alignment for sub-buffer offsets (256 bytes)
+        ALIGN = 256
+
+        if self.is_producer:
+            # Prefill: signal_in (int32[SIGNAL_SLOTS]) + request_buffer (int32[REQ_SLOTS])
+            signal_in_bytes = self.PK_SIGNAL_SLOTS * 4
+            request_buffer_bytes = self.PK_REQUEST_BUFFER_SLOTS * 4
+            signal_in_offset = 0
+            request_buffer_offset = ((signal_in_bytes + ALIGN - 1) // ALIGN) * ALIGN
+            alloc_size = request_buffer_offset + request_buffer_bytes
+
+            alloc_ptr = lib.cudaMalloc(alloc_size)
+            base_ptr = alloc_ptr.value
+            lib.cudaMemset(ctypes.c_void_p(base_ptr), 0, alloc_size)
+
+            # Store raw pointers for local access
+            self._pk_signal_in = base_ptr + signal_in_offset
+            self._pk_request_buffer = base_ptr + request_buffer_offset
+
+            # Export single IPC handle for the whole allocation
+            handle = lib.cudaIpcGetMemHandle(ctypes.c_void_p(base_ptr))
+            payload = pickle.dumps({
+                "handle": bytes(handle),
+                "signal_in_offset": signal_in_offset,
+                "request_buffer_offset": request_buffer_offset,
+                "signal_in_bytes": signal_in_bytes,
+                "request_buffer_bytes": request_buffer_bytes,
+                "alloc_size": alloc_size,
+            })
+            self._pk_handles_to_send = payload
+            logger.info(
+                "LServe PK: prefill cudaMalloc %d bytes on cuda:%d "
+                "(signal_in@%d, request_buffer@%d), IPC handle exported",
+                alloc_size,
+                self._local_rank,
+                signal_in_offset,
+                request_buffer_offset,
+            )
+        else:
+            # Decode: staging_buffer (int8[MAX_MISS * page_size]) + completion_signal (int32[SIGNAL_SLOTS])
+            page_size_bytes = self._pk_infer_page_size()
+            if page_size_bytes <= 0:
+                logger.warning(
+                    "LServe PK: cannot determine page size, "
+                    "skipping staging buffer allocation"
+                )
+                return
+
+            staging_bytes = self.PK_MAX_MISS_PAGES * page_size_bytes
+            completion_bytes = self.PK_SIGNAL_SLOTS * 4
+            staging_offset = 0
+            completion_offset = ((staging_bytes + ALIGN - 1) // ALIGN) * ALIGN
+            alloc_size = completion_offset + completion_bytes
+
+            alloc_ptr = lib.cudaMalloc(alloc_size)
+            base_ptr = alloc_ptr.value
+            lib.cudaMemset(ctypes.c_void_p(base_ptr), 0, alloc_size)
+
+            # Store raw pointers for local access
+            self._pk_staging_buffer = base_ptr + staging_offset
+            self._pk_completion_signal = base_ptr + completion_offset
+
+            # Export single IPC handle
+            handle = lib.cudaIpcGetMemHandle(ctypes.c_void_p(base_ptr))
+            payload = pickle.dumps({
+                "handle": bytes(handle),
+                "staging_offset": staging_offset,
+                "completion_signal_offset": completion_offset,
+                "staging_bytes": staging_bytes,
+                "completion_signal_bytes": completion_bytes,
+                "page_size_bytes": page_size_bytes,
+                "max_miss_pages": self.PK_MAX_MISS_PAGES,
+                "alloc_size": alloc_size,
+            })
+            self._pk_handles_to_send = payload
+            logger.info(
+                "LServe PK: decode cudaMalloc %d bytes (%.1f MB) on cuda:%d "
+                "(staging@%d [%d pages × %d B], completion@%d), "
+                "IPC handle exported",
+                alloc_size,
+                alloc_size / (1024 * 1024),
+                self._local_rank,
+                staging_offset,
+                self.PK_MAX_MISS_PAGES,
+                page_size_bytes,
+                completion_offset,
+            )
+
+    def _pk_get_peer_address(self) -> str:
+        """Compute the peer's ZMQ address from KV transfer config.
+
+        In a 2-node P/D setup:
+        - Prefill (kv_rank=0) → peer is decode at kv_port+1
+        - Decode  (kv_rank=1) → peer is prefill at kv_port-1
+        Uses http_ip from extra_config (same node for IPC).
+        """
+        cfg = self._kv_transfer_config
+        my_port = int(cfg.kv_port)
+        peer_port = my_port + 1 if self.is_producer else my_port - 1
+        # Use the same IP as our own ZMQ engine (both on same node for IPC)
+        ip = cfg.get_from_extra_config("http_ip", "")
+        if not ip:
+            from vllm.distributed.kv_transfer.kv_connector.v1.p2p.p2p_nccl_engine import get_ip
+            ip = get_ip()
+        return f"{ip}:{peer_port}"
+
+    def _pk_exchange_and_launch(self) -> None:
+        """Exchange PK IPC handles with peer and launch persistent kernel.
+
+        Called during engine init (bind_kv_cache_raw_tensors). Both sides
+        execute this simultaneously:
+          1. Send our handles to peer's known ZMQ address
+          2. Block-wait for peer's handles
+          3. Launch kernel (prefill) or init worker (decode)
+
+        After kernel launch, patches torch.cuda.synchronize to use stream-level
+        sync (persistent kernel runs forever on its own stream — device-level
+        sync would hang).
+        """
+        peer_address = self._pk_get_peer_address()
+        peer_store_mode = _lserve_tma_fetch_peer_store_mode()
+        logger.info(
+            "LServe PK: starting IPC exchange with peer at %s "
+            "(is_producer=%s, peer_store_mode=%s)",
+            peer_address,
+            self.is_producer,
+            peer_store_mode,
+        )
+
+        # Step 1: Send our handles to the peer
+        self._pk_send_handles(peer_address)
+
+        # Step 2: Block-wait for peer's handles
+        self._pk_blocking_receive_handles()
+
+        # Step 3: Launch kernel / init worker
+        if self.is_producer and self._pk_decode_payload is not None:
+            self._pk_launch_prefill_kernel(self._pk_decode_payload)
+            self._pk_kernel_launched = True
+        elif not self.is_producer and self._pk_decode_worker_ready_to_init:
+            self._pk_init_decode_worker()
+            self._pk_kernel_launched = True
+
+        # No need to patch torch.cuda.synchronize — PK runs in its own
+        # CUDA context, so cudaDeviceSynchronize in main context won't hang.
+
+        logger.info(
+            "LServe PK: IPC exchange complete — persistent kernel ready "
+            "(is_producer=%s)",
+            self.is_producer,
+        )
+
+    def _pk_infer_page_size(self) -> int:
+        """Infer page size in bytes from KV cache raw tensors."""
+        num_blocks = (
+            self._kv_cache_config.num_blocks if self._kv_cache_config else 0
+        )
+        if num_blocks <= 0:
+            return 0
+        # Use the first raw tensor to infer page size
+        for tensor in self._kv_cache_raw_tensors.values():
+            if tensor.is_cuda and tensor.numel() > 0:
+                # page_size in elements, convert to bytes
+                page_elems = tensor.numel() // num_blocks
+                page_bytes = page_elems * tensor.element_size()
+                return page_bytes
+        return 0
+
+    def _pk_send_handles(self, remote_address: str) -> None:
+        """Send our persistent kernel IPC handles to the other side."""
+        if self._pk_handles_sent or not self._pk_handles_to_send:
+            return
+        if self.p2p_nccl_engine is None:
+            return
+
+        tensor_id = (
+            self.PK_IPC_TENSOR_ID_PREFILL
+            if self.is_producer
+            else self.PK_IPC_TENSOR_ID_DECODE
+        )
+        handle_tensor = torch.frombuffer(
+            bytearray(self._pk_handles_to_send), dtype=torch.uint8
+        ).clone()
+
+        self.p2p_nccl_engine.send_host_tensor(
+            tensor_id=tensor_id,
+            tensor=handle_tensor,
+            remote_address=remote_address,
+        )
+        self._pk_handles_sent = True
+        logger.info(
+            "LServe PK: sent %s IPC handles to %s (%d bytes, tensor_id=%s)",
+            "prefill" if self.is_producer else "decode",
+            "decode" if self.is_producer else "prefill",
+            len(self._pk_handles_to_send),
+            tensor_id,
+        )
+
+    def _pk_try_receive_handles(self) -> None:
+        """Try to receive persistent kernel IPC handles from the other side.
+
+        Payload format: single IPC handle (for cudaMalloc allocation) + offsets.
+        """
+        if self._pk_handles_received:
+            return
+        if self.p2p_nccl_engine is None:
+            return
+
+        import pickle
+        from vllm.distributed.device_communicators.cuda_wrapper import (
+            CudaRTLibrary,
+            cudaIpcMemHandle_t,
+        )
+
+        # We receive the opposite side's tensor_id
+        tensor_id = (
+            self.PK_IPC_TENSOR_ID_DECODE
+            if self.is_producer
+            else self.PK_IPC_TENSOR_ID_PREFILL
+        )
+        handle_tensor = self.p2p_nccl_engine.pop_recv_tensor(tensor_id)
+        if handle_tensor is None:
+            return
+
+        try:
+            payload_bytes = bytes(handle_tensor.cpu().numpy().tobytes())
+            payload = pickle.loads(payload_bytes)
+            lib = CudaRTLibrary()
+
+            # Open the single IPC handle → get base pointer
+            handle = cudaIpcMemHandle_t.from_buffer_copy(payload["handle"])
+            base_ptr_c = lib.cudaIpcOpenMemHandle(handle)
+            base_ptr = base_ptr_c.value
+
+            if self.is_producer:
+                # Prefill receives decode's [staging | completion] allocation
+                staging_offset = payload["staging_offset"]
+                completion_offset = payload["completion_signal_offset"]
+                self._pk_remote_staging_ptr = base_ptr + staging_offset
+                self._pk_remote_completion_ptr = base_ptr + completion_offset
+                self._pk_handles_received = True
+
+                logger.info(
+                    "LServe PK: prefill opened decode's IPC handle — "
+                    "base=0x%x, staging_ptr=0x%x (offset=%d), "
+                    "completion_ptr=0x%x (offset=%d), "
+                    "staging=%d bytes, page_size=%d, max_miss=%d",
+                    base_ptr,
+                    self._pk_remote_staging_ptr,
+                    staging_offset,
+                    self._pk_remote_completion_ptr,
+                    completion_offset,
+                    payload.get("staging_bytes", 0),
+                    payload.get("page_size_bytes", 0),
+                    payload.get("max_miss_pages", 0),
+                )
+
+                # Validate: write a pattern to decode's staging via IPC
+                self._pk_validate_ipc_write(
+                    ptr=self._pk_remote_staging_ptr,
+                    name="staging_buffer",
+                    pattern_value=0xAB,
+                    num_bytes=64,
+                )
+                # Store payload for deferred kernel launch
+                # (cannot launch here — would hang cudaDeviceSynchronize)
+                self._pk_decode_payload = payload
+            else:
+                # Decode receives prefill's [signal_in | request_buffer] allocation
+                signal_in_offset = payload["signal_in_offset"]
+                request_buffer_offset = payload["request_buffer_offset"]
+                self._pk_remote_signal_in_ptr = base_ptr + signal_in_offset
+                self._pk_remote_request_buffer_ptr = (
+                    base_ptr + request_buffer_offset
+                )
+                self._pk_handles_received = True
+
+                logger.info(
+                    "LServe PK: decode opened prefill's IPC handle — "
+                    "base=0x%x, signal_in_ptr=0x%x (offset=%d), "
+                    "request_buffer_ptr=0x%x (offset=%d), "
+                    "signal_bytes=%d, request_bytes=%d",
+                    base_ptr,
+                    self._pk_remote_signal_in_ptr,
+                    signal_in_offset,
+                    self._pk_remote_request_buffer_ptr,
+                    request_buffer_offset,
+                    payload.get("signal_in_bytes", 0),
+                    payload.get("request_buffer_bytes", 0),
+                )
+
+                # Validate: write a pattern to prefill's signal_in via IPC
+                self._pk_validate_ipc_write(
+                    ptr=self._pk_remote_signal_in_ptr,
+                    name="signal_in",
+                    pattern_value=0xCD,
+                    num_bytes=min(32, payload.get("signal_in_bytes", 32)),
+                )
+                # Defer decode worker init (same as prefill — avoid cudaDeviceSynchronize hang)
+                self._pk_decode_worker_ready_to_init = True
+
+        except Exception:
+            logger.warning(
+                "LServe PK: failed to open received IPC handles",
+                exc_info=True,
+            )
+
+    def _pk_validate_ipc_write(
+        self,
+        ptr: int,
+        name: str,
+        pattern_value: int,
+        num_bytes: int,
+    ) -> None:
+        """Validate IPC mapping by writing a pattern and reading it back.
+
+        Writes pattern_value bytes to the IPC-mapped pointer, then reads
+        back and verifies. This proves cross-process GPU memory access works.
+        """
+        import ctypes
+
+        if ptr == 0:
+            logger.warning("LServe PK: validate %s skipped (ptr=0)", name)
+            return
+
+        try:
+            # Allocate a small source buffer with the pattern
+            device = f"cuda:{self._local_rank}"
+            src = torch.full(
+                (num_bytes,), pattern_value, dtype=torch.uint8, device=device
+            )
+            # Write pattern to IPC-mapped pointer via cudaMemcpy
+            cuda_rt = ctypes.CDLL("libcudart.so")
+            cuda_memcpy = cuda_rt.cudaMemcpy
+            cuda_memcpy.restype = ctypes.c_int
+            cuda_memcpy.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int,
+            ]
+            # cudaMemcpyDeviceToDevice = 3
+            ret = cuda_memcpy(
+                ctypes.c_void_p(ptr),
+                ctypes.c_void_p(src.data_ptr()),
+                ctypes.c_size_t(num_bytes),
+                ctypes.c_int(3),
+            )
+            if ret != 0:
+                logger.error(
+                    "LServe PK: IPC write to %s FAILED (cudaMemcpy ret=%d)",
+                    name, ret,
+                )
+                return
+
+            # Read back from the same IPC-mapped pointer to verify
+            dst = torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+            ret = cuda_memcpy(
+                ctypes.c_void_p(dst.data_ptr()),
+                ctypes.c_void_p(ptr),
+                ctypes.c_size_t(num_bytes),
+                ctypes.c_int(3),
+            )
+            if ret != 0:
+                logger.error(
+                    "LServe PK: IPC readback from %s FAILED (cudaMemcpy ret=%d)",
+                    name, ret,
+                )
+                return
+
+            torch.cuda.synchronize()
+            # Verify pattern
+            expected = torch.full(
+                (num_bytes,), pattern_value, dtype=torch.uint8, device=device
+            )
+            if torch.equal(dst, expected):
+                logger.info(
+                    "LServe PK: IPC validation PASSED for %s — "
+                    "wrote 0x%02X × %d bytes, readback matches ✓",
+                    name, pattern_value, num_bytes,
+                )
+            else:
+                mismatch = (dst != expected).sum().item()
+                logger.error(
+                    "LServe PK: IPC validation FAILED for %s — "
+                    "%d/%d bytes mismatch!",
+                    name, mismatch, num_bytes,
+                )
+        except Exception:
+            logger.warning(
+                "LServe PK: IPC validation exception for %s",
+                name,
+                exc_info=True,
+            )
+
+    def _pk_validate_local_buffer(self) -> None:
+        """Check if the other side wrote to our local buffer (optional).
+
+        Called after IPC handles have been exchanged and validated.
+        The other side writes a pattern to our buffer via IPC;
+        we read it locally to confirm cross-process visibility.
+        """
+        import ctypes
+
+        device = f"cuda:{self._local_rank}"
+        cuda_rt = ctypes.CDLL("libcudart.so")
+        cuda_memcpy = cuda_rt.cudaMemcpy
+        cuda_memcpy.restype = ctypes.c_int
+        cuda_memcpy.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+        ]
+
+        if self.is_producer and self._pk_signal_in:
+            # Read signal_in (raw ptr) into a temp tensor
+            torch.cuda.synchronize()
+            tmp = torch.zeros(self.PK_SIGNAL_SLOTS, dtype=torch.int32, device=device)
+            cuda_memcpy(
+                ctypes.c_void_p(tmp.data_ptr()),
+                ctypes.c_void_p(self._pk_signal_in),
+                ctypes.c_size_t(self.PK_SIGNAL_SLOTS * 4),
+                ctypes.c_int(3),
+            )
+            torch.cuda.synchronize()
+            val = tmp.cpu().tolist()
+            if any(v != 0 for v in val):
+                logger.info(
+                    "LServe PK: prefill local signal_in modified by decode: %s ✓",
+                    val[:4],
+                )
+            else:
+                logger.info(
+                    "LServe PK: prefill local signal_in not yet modified "
+                    "(decode may not have written yet)"
+                )
+        elif not self.is_producer and self._pk_staging_buffer:
+            # Read staging (raw ptr) into a temp tensor
+            torch.cuda.synchronize()
+            tmp = torch.zeros(64, dtype=torch.uint8, device=device)
+            cuda_memcpy(
+                ctypes.c_void_p(tmp.data_ptr()),
+                ctypes.c_void_p(self._pk_staging_buffer),
+                ctypes.c_size_t(64),
+                ctypes.c_int(3),
+            )
+            torch.cuda.synchronize()
+            first_bytes = tmp.cpu().tolist()
+            if any(v != 0 for v in first_bytes):
+                logger.info(
+                    "LServe PK: decode local staging_buffer modified by "
+                    "prefill: first 8 bytes = %s ✓",
+                    first_bytes[:8],
+                )
+            else:
+                logger.info(
+                    "LServe PK: decode local staging_buffer not yet modified "
+                    "(prefill may not have written yet)"
+                )
+
+    def _pk_launch_prefill_kernel(self, decode_payload: dict) -> None:
+        """Launch persistent kernel on prefill after receiving decode's IPC handles."""
+        try:
+            peer_store_mode = _lserve_tma_fetch_peer_store_mode()
+            from vllm.v1.attention.backends.lserve_tma_fetch import _load_extension
+            ext = _load_extension()
+
+            # Need KV pool and block table
+            if not self._kv_cache_raw_tensors:
+                logger.warning("LServe PK: no KV cache tensors, skipping kernel launch")
+                return
+
+            # Use the first KV cache tensor as the pool
+            kv_pool = next(iter(self._kv_cache_raw_tensors.values()))
+            if not kv_pool.is_cuda:
+                logger.warning(
+                    "LServe PK: KV pool not on CUDA, skipping kernel launch"
+                )
+                return
+
+            # Reshape to [num_blocks, page_size_bytes] — raw bytes view
+            num_blocks = (
+                self._kv_cache_config.num_blocks if self._kv_cache_config else 0
+            )
+            if num_blocks <= 0:
+                logger.warning("LServe PK: num_blocks unknown, skipping kernel launch")
+                return
+
+            page_bytes = kv_pool.numel() * kv_pool.element_size() // num_blocks
+            # Pass raw tensor to kernel (TMA uses uint8, no dtype conversion needed)
+            kv_pool_flat = kv_pool.contiguous()
+
+            # Build a simple flat block table (identity: block i = physical block i)
+            # For single-request mode, the persistent kernel indexes directly
+            max_pages = min(num_blocks, 8192)
+            block_table = torch.arange(
+                max_pages, dtype=torch.int32, device=kv_pool.device
+            ).unsqueeze(0)  # [1, max_pages]
+
+            page_size_bytes = decode_payload.get("page_size_bytes", page_bytes)
+            max_miss_pages = decode_payload.get("max_miss_pages", self.PK_MAX_MISS_PAGES)
+
+            ext.init_prefill_worker_ipc(
+                kv_pool_flat,
+                block_table,
+                self._pk_remote_staging_ptr,
+                self._pk_remote_completion_ptr,
+                self._pk_signal_in,
+                self._pk_request_buffer,
+                page_size_bytes,
+                max_miss_pages,
+                4,   # num_sms
+                128, # block_threads
+            )
+            logger.info(
+                "LServe PK: persistent kernel LAUNCHED on prefill GPU "
+                "(pool_shape=%s, pool_dtype=%s, page_bytes=%d, max_pages=%d, "
+                "peer_store_mode=%s)",
+                kv_pool_flat.shape,
+                kv_pool_flat.dtype,
+                page_bytes,
+                max_pages,
+                peer_store_mode,
+            )
+        except Exception:
+            logger.warning(
+                "LServe PK: failed to launch persistent kernel on prefill",
+                exc_info=True,
+            )
+
+    def _pk_init_decode_worker(self) -> None:
+        """Initialize decode-side kernel worker after receiving prefill's IPC handles."""
+        try:
+            peer_store_mode = _lserve_tma_fetch_peer_store_mode()
+            from vllm.v1.attention.backends.lserve_tma_fetch import _load_extension
+            ext = _load_extension()
+
+            ext.init_decode_worker_ipc(
+                self._pk_remote_signal_in_ptr,
+                self._pk_remote_request_buffer_ptr,
+                self._pk_staging_buffer,
+                self._pk_completion_signal,
+                self._local_rank,
+            )
+            logger.info(
+                "LServe PK: decode worker INITIALIZED "
+                "(signal=0x%x, request=0x%x, staging=0x%x, completion=0x%x, "
+                "peer_store_mode=%s)",
+                self._pk_remote_signal_in_ptr,
+                self._pk_remote_request_buffer_ptr,
+                self._pk_staging_buffer,
+                self._pk_completion_signal,
+                peer_store_mode,
+            )
+        except Exception:
+            logger.warning(
+                "LServe PK: failed to initialize decode worker",
+                exc_info=True,
+            )
+
+    def is_pk_ready(self) -> bool:
+        """Return True if the persistent kernel worker is ready on this side."""
+        return self._pk_kernel_launched
+
+    def get_pk_staging_ptr(self) -> int:
+        """Return decode's local staging buffer pointer (for pointer table)."""
+        return self._pk_staging_buffer
+
+    def get_pk_page_size_bytes(self) -> int:
+        """Return the page size used by the persistent kernel staging buffer."""
+        return self._pk_infer_page_size()
+
+
+    def get_ipc_kv_cache_handles(self) -> dict[str, bytes]:
+        """Return exported IPC handles (for transmission to decode)."""
+        return self._ipc_kv_cache_handles
+
+    def open_ipc_kv_cache_handles(
+        self, handles: dict[str, bytes]
+    ) -> dict[str, int]:
+        """Open received IPC handles and return mapped device pointers.
+
+        Called on decode (consumer) side after receiving handles from prefill.
+
+        Returns dict[layer_name → mapped device pointer as int].
+        """
+        import ctypes
+        from vllm.distributed.device_communicators.cuda_wrapper import (
+            CudaRTLibrary,
+            cudaIpcMemHandle_t,
+        )
+
+        lib = CudaRTLibrary()
+        mapped_ptrs: dict[str, int] = {}
+        for layer_name, handle_bytes in handles.items():
+            handle = cudaIpcMemHandle_t.from_buffer_copy(handle_bytes)
+            ptr = lib.cudaIpcOpenMemHandle(handle)
+            mapped_ptrs[layer_name] = ptr.value
+
+        self._ipc_mapped_kv_ptrs = mapped_ptrs
+        logger.info(
+            "LServe TMA: opened %d CUDA IPC handles, mapped pointers ready",
+            len(mapped_ptrs),
+        )
+        return mapped_ptrs
+
+    def get_ipc_mapped_kv_ptrs(self) -> dict[str, int]:
+        """Return opened IPC-mapped device pointers (decode side).
+
+        Returns dict[layer_name → device pointer as int].
+        Empty if IPC handles have not been received/opened yet.
+        """
+        return self._ipc_mapped_kv_ptrs
+
+    def get_prefill_block_ids_for_request(
+        self, request_id: str, group_idx: int
+    ) -> torch.Tensor | None:
+        """Return prefill's physical block IDs for a request and group.
+
+        On the decode side, this gives the physical block indices in prefill's
+        KV pool for a given request. Combined with the IPC-mapped pointer, decode
+        can directly read any page from prefill's pool.
+
+        Returns None if the request is not tracked.
+        """
+        req_meta = self._lserve_fetch_requests.get(request_id)
+        if req_meta is None:
+            return None
+        return req_meta.get_group_block_ids(group_idx)
+
+    def _try_receive_ipc_handles(self, request_id: str) -> None:
+        """Try to receive and open IPC handles from prefill (non-blocking)."""
+        import pickle
+
+        if self.p2p_nccl_engine is None:
+            return
+
+        tensor_id = "__lserve_kv_ipc_handles__"
+        handle_tensor = self.p2p_nccl_engine.pop_recv_tensor(tensor_id)
+        if handle_tensor is None:
+            # Not arrived yet — will try on next request
+            logger.debug("LServe TMA: IPC handles not yet received for %s", request_id)
+            return
+
+        try:
+            handle_bytes = bytes(handle_tensor.cpu().numpy().tobytes())
+            payload = pickle.loads(handle_bytes)
+            handles = payload["handles"]
+            tensor_shapes = payload.get("tensor_shapes", {})
+            tensor_dtypes = payload.get("tensor_dtypes", {})
+
+            mapped_ptrs = self.open_ipc_kv_cache_handles(handles)
+            logger.info(
+                "LServe TMA: successfully received and opened %d IPC handles. "
+                "Shapes: %s",
+                len(mapped_ptrs),
+                {k: tensor_shapes.get(k) for k in list(mapped_ptrs.keys())[:3]},
+            )
+        except Exception:
+            logger.warning(
+                "LServe TMA: failed to open IPC handles",
+                exc_info=True,
+            )
 
     def _gather_lserve_pages(
         self,
@@ -1726,13 +2718,25 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                         tensor_key,
                     )
                     continue
-                block_ids = request.get_lserve_transfer_block_ids(
-                    group_idx,
-                    kv_cache_spec,
-                )
-                logical_page_ids = (
-                    request.get_lserve_retrieval_logical_page_ids(group_idx)
-                )
+                if (
+                    is_lserve_unified_kv_enabled()
+                    and get_unified_kv_warm_policy() == "score_topk"
+                    and kv_cache_spec.cache_mode == "retrieval"
+                ):
+                    block_ids = self._get_lserve_score_topk_target_block_ids(
+                        request,
+                        layer_name,
+                        group_idx,
+                    )
+                    logical_page_ids = None
+                else:
+                    block_ids = request.get_lserve_transfer_block_ids(
+                        group_idx,
+                        kv_cache_spec,
+                    )
+                    logical_page_ids = (
+                        request.get_lserve_retrieval_logical_page_ids(group_idx)
+                    )
                 page_size_bytes = self._get_lserve_page_size_bytes(
                     raw_tensor, tensor_key, kv_cache_spec
                 )
@@ -1938,6 +2942,15 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             if request.num_external_tokens and request.num_external_tokens > 0:
                 self._prefetch_lserve_prefill_hidden_state(request_id, remote_address)
 
+            # Receive IPC handles from prefill (one-time, first request only)
+            if (
+                not self._ipc_mapped_kv_ptrs
+                and is_lserve_unified_kv_enabled()
+                and os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host").lower()
+                == "tma"
+            ):
+                self._try_receive_ipc_handles(request_id)
+
     def wait_for_layer_load(self, layer_name: str) -> None:
         """Blocking until the KV for a specific layer is loaded into vLLM's
         paged buffer.
@@ -2034,13 +3047,25 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                             tensor_key,
                         )
                         continue
-                    block_ids = request.get_lserve_transfer_block_ids(
-                        group_idx,
-                        kv_cache_spec,
-                    )
-                    logical_page_ids = (
-                        request.get_lserve_retrieval_logical_page_ids(group_idx)
-                    )
+                    if (
+                        is_lserve_unified_kv_enabled()
+                        and get_unified_kv_warm_policy() == "score_topk"
+                        and kv_cache_spec.cache_mode == "retrieval"
+                    ):
+                        block_ids = self._get_lserve_score_topk_transfer_block_ids(
+                            request,
+                            layer_name,
+                            group_idx,
+                        )
+                        logical_page_ids = None
+                    else:
+                        block_ids = request.get_lserve_transfer_block_ids(
+                            group_idx,
+                            kv_cache_spec,
+                        )
+                        logical_page_ids = (
+                            request.get_lserve_retrieval_logical_page_ids(group_idx)
+                        )
                     page_size_bytes = self._get_lserve_page_size_bytes(
                         raw_tensor, tensor_key, kv_cache_spec
                     )
@@ -2223,6 +3248,168 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     profile_sync,
                 )
 
+    def _get_lserve_score_topk_target_block_ids(
+        self,
+        request: ReqMeta,
+        layer_name: str,
+        group_idx: int,
+    ) -> torch.Tensor:
+        """Return decode target block ids for layer score-topk pages."""
+        group_block_ids = request.get_group_block_ids(group_idx)
+        selected_pages = read_lserve_layer_score_topk_warm_pages(
+            request.request_id,
+            layer_name,
+            group_idx,
+            len(group_block_ids),
+        )
+        if selected_pages is None:
+            selected_pages = read_lserve_score_topk_warm_pages(
+                request.request_id,
+                group_idx,
+                len(group_block_ids),
+            )
+        if selected_pages is None:
+            logical_page_ids = request.get_lserve_retrieval_logical_page_ids(group_idx)
+            selected_count = len(logical_page_ids) if logical_page_ids is not None else 0
+        else:
+            selected_count = len(selected_pages)
+        if selected_count <= 0:
+            return torch.empty(0, dtype=torch.long)
+        local_block_ids = [
+            int(block_id)
+            for block_id in group_block_ids.tolist()
+            if int(block_id) != LSERVE_REMOTE_BLOCK_ID
+        ]
+        return torch.tensor(local_block_ids[:selected_count], dtype=torch.long)
+
+    def _get_lserve_score_topk_transfer_block_ids(
+        self,
+        request: ReqMeta,
+        layer_name: str,
+        group_idx: int,
+    ) -> torch.Tensor:
+        """Return producer physical block ids for layer score-topk pages."""
+        source_block_ids = request.get_group_block_ids(group_idx)
+        selected_pages = read_lserve_layer_score_topk_warm_pages(
+            request.request_id,
+            layer_name,
+            group_idx,
+            len(source_block_ids),
+        )
+        if selected_pages is None:
+            selected_pages = read_lserve_score_topk_warm_pages(
+                request.request_id,
+                group_idx,
+                len(source_block_ids),
+            )
+        if selected_pages is None:
+            logical_page_ids = request.get_lserve_retrieval_logical_page_ids(group_idx)
+            if logical_page_ids is not None:
+                selected_pages = [int(page_id) for page_id in logical_page_ids.tolist()]
+            else:
+                selected_pages = select_lserve_unified_kv_warm_pages(
+                    len(source_block_ids)
+                )
+        valid_pages = [
+            page_id for page_id in selected_pages
+            if 0 <= page_id < len(source_block_ids)
+        ]
+        if not valid_pages:
+            return torch.empty(0, dtype=torch.long)
+        index = torch.tensor(valid_pages, dtype=torch.long)
+        return source_block_ids.index_select(0, index)
+
+    def _send_deferred_lserve_score_topk_pages(self) -> None:
+        """Send retrieval pages after score-topk has produced group unions."""
+        if (
+            not self.is_producer
+            or not is_lserve_unified_kv_enabled()
+            or get_unified_kv_warm_policy() != "score_topk"
+            or not self._lserve_layer_info
+        ):
+            return
+        connector_metadata = self._get_connector_metadata()
+        if not isinstance(connector_metadata, P2pNcclConnectorMetadata):
+            return
+        no_compile_layers = self._vllm_config.compilation_config.static_forward_context
+        for request in connector_metadata.requests:
+            try:
+                ip, port = self.parse_request_id(request.request_id, True)
+            except ValueError:
+                continue
+            remote_address = ip + ":" + str(port + self._rank)
+            for layer_name in self._lserve_fetch_layer_names:
+                sent_key = (request.request_id, layer_name, "retrieval")
+                if sent_key in self._lserve_score_topk_deferred_sent:
+                    continue
+                layer_module = no_compile_layers.get(layer_name)
+                if layer_module is None:
+                    continue
+                kv_cache = getattr(layer_module, "kv_cache", None)
+                transfer_tensors = self._get_lserve_transfer_tensors(layer_name, kv_cache)
+                if transfer_tensors is None:
+                    continue
+                for raw_tensor, group_idx, kv_cache_spec, tensor_key in transfer_tensors:
+                    if kv_cache_spec.cache_mode != "retrieval" or raw_tensor is None:
+                        continue
+                    page_size_bytes = self._get_lserve_page_size_bytes(
+                        raw_tensor,
+                        tensor_key,
+                        kv_cache_spec,
+                    )
+                    block_ids = self._get_lserve_score_topk_transfer_block_ids(
+                        request,
+                        layer_name,
+                        group_idx,
+                    )
+                    self._debug_log(
+                        "producer deferred score_topk send request_id=%s remote=%s "
+                        "layer=%s tensor_key=%s group=%d pages=%d block_ids=%s",
+                        request.request_id,
+                        remote_address,
+                        layer_name,
+                        tensor_key,
+                        group_idx,
+                        len(block_ids),
+                        _summarize_block_ids(block_ids),
+                    )
+                    if len(block_ids) > 0 and page_size_bytes > 0:
+                        page_tensor = self._gather_lserve_pages(
+                            raw_tensor,
+                            page_size_bytes,
+                            block_ids,
+                        )
+                        if page_tensor is not None:
+                            self.p2p_nccl_engine.send_tensor(
+                                request.request_id + "#" + tensor_key,
+                                page_tensor,
+                                remote_address,
+                            )
+                    if self._should_transfer_lserve_page_stats(
+                        request,
+                        group_idx,
+                        kv_cache_spec,
+                    ):
+                        stats_block_ids = request.get_group_block_ids(group_idx)
+                        stats_tensor = self._gather_lserve_page_slices(
+                            raw_tensor,
+                            page_size_bytes,
+                            stats_block_ids,
+                            slice_start=kv_cache_spec.kv_tensor_block_bytes,
+                            slice_bytes=kv_cache_spec.minmax_stats_bytes,
+                        )
+                        if stats_tensor is not None:
+                            self.p2p_nccl_engine.send_tensor(
+                                self._make_lserve_stats_tensor_id(
+                                    request.request_id,
+                                    layer_name,
+                                    group_idx,
+                                ),
+                                stats_tensor,
+                                remote_address,
+                            )
+                    self._lserve_score_topk_deferred_sent.add(sent_key)
+
     def wait_for_save(self):
         if self.is_producer:
             assert self.p2p_nccl_engine is not None
@@ -2259,6 +3446,12 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                 self._lserve_fetch_requests.pop(request_id, None)
                 self._lserve_fetch_next_recv_seq.pop(request_id, None)
                 self._lserve_fetch_next_send_seq.pop(request_id, None)
+            self._lserve_score_topk_pages_by_request.pop(request_id, None)
+            self._lserve_layer_score_topk_pages_by_request.pop(request_id, None)
+            self._lserve_score_topk_deferred_sent = {
+                sent_key for sent_key in self._lserve_score_topk_deferred_sent
+                if sent_key[0] != request_id
+            }
             for stats_key in list(self._lserve_decode_stats_sidecar):
                 if stats_key[0] == request_id:
                     self._lserve_decode_stats_sidecar.pop(stats_key, None)
@@ -2385,7 +3578,8 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     block_size=self._block_size,
                     lserve_retrieval_logical_page_ids=(
                         self._build_lserve_retrieval_logical_page_ids(
-                            new_req.block_ids
+                            new_req.block_ids,
+                            request_id=new_req.req_id,
                         )
                     ),
                 )
@@ -2411,7 +3605,8 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     num_external_tokens=num_external_tokens,
                     lserve_retrieval_logical_page_ids=(
                         self._build_lserve_retrieval_logical_page_ids(
-                            new_req.block_ids
+                            new_req.block_ids,
+                            request_id=new_req.req_id,
                         )
                     ),
                 )
@@ -2467,7 +3662,10 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     block_ids=block_ids,
                     block_size=self._block_size,
                     lserve_retrieval_logical_page_ids=(
-                        self._build_lserve_retrieval_logical_page_ids(block_ids)
+                        self._build_lserve_retrieval_logical_page_ids(
+                            block_ids,
+                            request_id=req_id,
+                        )
                     ),
                 )
                 self.chunked_prefill.pop(req_id, None)
@@ -2505,7 +3703,10 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     block_size=self._block_size,
                     num_external_tokens=num_external_tokens,
                     lserve_retrieval_logical_page_ids=(
-                        self._build_lserve_retrieval_logical_page_ids(block_ids)
+                        self._build_lserve_retrieval_logical_page_ids(
+                            block_ids,
+                            request_id=req_id,
+                        )
                     ),
                 )
 
@@ -2535,6 +3736,12 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             self._lserve_fetch_requests.pop(request.request_id, None)
             self._lserve_fetch_next_recv_seq.pop(request.request_id, None)
             self._lserve_fetch_next_send_seq.pop(request.request_id, None)
+        self._lserve_score_topk_pages_by_request.pop(request.request_id, None)
+        self._lserve_layer_score_topk_pages_by_request.pop(request.request_id, None)
+        self._lserve_score_topk_deferred_sent = {
+            sent_key for sent_key in self._lserve_score_topk_deferred_sent
+            if sent_key[0] != request.request_id
+        }
         for stats_key in list(self._lserve_decode_stats_sidecar):
             if stats_key[0] == request.request_id:
                 self._lserve_decode_stats_sidecar.pop(stats_key, None)

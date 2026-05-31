@@ -7,7 +7,9 @@ from .qgemm import (
 )
 from .attention import (
     fine_grained_dense_attention,
+    fine_grained_remote_attention,
     fine_grained_sparse_attention,
+    fine_grained_sparse_attention_with_lse,
     page_selector,
     per_tensor_dense_attention,
     per_tensor_sparse_attention,
@@ -44,7 +46,9 @@ __all__ = [
     "w8a8_gemm",
     "pure_dense_attention",
     "fine_grained_dense_attention",
+    "fine_grained_remote_attention",
     "fine_grained_sparse_attention",
+    "fine_grained_sparse_attention_with_lse",
     "per_tensor_dense_attention",
     "per_tensor_sparse_attention",
     "page_selector",

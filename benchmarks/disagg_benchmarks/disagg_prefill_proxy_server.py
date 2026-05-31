@@ -252,6 +252,96 @@ def main():
                 content_type="application/json",
             )
 
+    @app.route("/v1/chat/completions", methods=["POST"])
+    async def handle_chat_request():
+        """Handle chat completions API requests"""
+        try:
+            return await process_request()
+        except asyncio.CancelledError:
+            logger.warning("Request cancelled")
+            return Response(
+                response=b'{"error": "Request cancelled"}',
+                status=503,
+                content_type="application/json",
+            )
+
+    async def _warmup_pk_exchange():
+        """Send warmup requests to establish persistent kernel IPC handles.
+
+        Sends two requests through the full P/D pipeline so that:
+        1. Request 1: Prefill sends PK handles to decode, decode sends back
+        2. Request 2: Prefill receives decode's handles, launches kernel
+
+        Always runs at startup (cheap: 2 short requests with prompt="Hello").
+        """
+
+        logger.info("[warmup] Starting PK IPC exchange warmup...")
+
+        # Discover model name from prefill
+        model_name = "default"
+        try:
+            async with aiohttp.ClientSession(timeout=AIOHTTP_TIMEOUT) as session:
+                async with session.get(f"{PREFILL_BASE}/v1/models") as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        models = data.get("data", [])
+                        if models:
+                            model_name = models[0].get("id", "default")
+        except Exception:
+            pass
+        logger.info("[warmup] Using model: %s", model_name)
+
+        warmup_payload = {
+            "model": model_name,
+            "prompt": "Hello",
+            "max_tokens": 1,
+            "temperature": 0,
+        }
+        request_id = (
+            f"___prefill_addr_{PREFILL_KV_ADDR}___decode_addr_"
+            f"{DECODE_KV_ADDR}___warmup_{uuid.uuid4().hex}"
+        )
+        headers = _build_headers(request_id)
+
+        try:
+            # Request 1: establish connection + exchange handles
+            await _run_prefill("/v1/completions", warmup_payload, headers, request_id)
+            # Consume decode response (don't need the output)
+            async with aiohttp.ClientSession(timeout=AIOHTTP_TIMEOUT) as session:
+                url = f"{DECODE_BASE}/v1/completions"
+                async with session.post(url=url, json=warmup_payload, headers=headers) as resp:
+                    await resp.read()
+            logger.info("[warmup] Request 1 done — IPC handles exchanged.")
+
+            # Wait for ZMQ messages to propagate between processes
+            await asyncio.sleep(2.0)
+
+            # Request 2: prefill receives decode's handles → launches kernel
+            request_id_2 = (
+                f"___prefill_addr_{PREFILL_KV_ADDR}___decode_addr_"
+                f"{DECODE_KV_ADDR}___warmup2_{uuid.uuid4().hex}"
+            )
+            headers_2 = _build_headers(request_id_2)
+            await _run_prefill("/v1/completions", warmup_payload, headers_2, request_id_2)
+            async with aiohttp.ClientSession(timeout=AIOHTTP_TIMEOUT) as session:
+                url = f"{DECODE_BASE}/v1/completions"
+                async with session.post(url=url, json=warmup_payload, headers=headers_2) as resp:
+                    await resp.read()
+            logger.info("[warmup] Request 2 done — persistent kernel should be launched.")
+            logger.info("[warmup] PK IPC warmup complete ✓")
+
+        except Exception:
+            logger.warning(
+                "[warmup] PK warmup failed (non-fatal, first real request "
+                "will use host path):",
+                exc_info=True,
+            )
+
+    @app.before_serving
+    async def startup():
+        """Run warmup after server starts accepting connections."""
+        await _warmup_pk_exchange()
+
     # Start the Quart server with host can be set to 0.0.0.0
     app.run(port=PORT)
 

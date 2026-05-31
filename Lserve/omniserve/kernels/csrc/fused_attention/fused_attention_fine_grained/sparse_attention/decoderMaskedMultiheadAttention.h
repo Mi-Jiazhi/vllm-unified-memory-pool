@@ -190,6 +190,10 @@ struct Multihead_attention_params_base
     // threadblock counter to identify the complete of partial attention computations
     int *block_counter = nullptr;
 
+    // Optional output LSE buffer with shape [num_heads, batch]. Used by Phase 4
+    // split attention to merge local and remote partial softmax states.
+    float *output_lse = nullptr;
+
     const int *memory_length_per_sample = nullptr;
 
     int smem_preload_switch = 2048;
@@ -235,6 +239,10 @@ struct Multihead_attention_params : public Multihead_attention_params_base<T>
     int num_dynamic_sparse_pages = 0;
 
     bool do_dynamic_sparse = false;
+
+    bool include_current_token = true;
+
+    bool disable_streaming_heads = false;
 
 };
 template <class T>

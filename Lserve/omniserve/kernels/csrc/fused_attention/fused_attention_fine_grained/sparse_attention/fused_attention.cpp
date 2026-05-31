@@ -15,6 +15,8 @@
 #include <torch/extension.h>
 #include "ATen/cuda/CUDAContext.h"
 #include <c10/cuda/CUDAGuard.h>
+#include <limits>
+#include <vector>
 
 #include "../../common/input_metadata_helper.h"
 #include "../../common/kvCacheUtils.h"
@@ -42,6 +44,21 @@
 // template<typename T>
 // void cross_multihead_attention(const tensorrt_llm::kernels::Masked_multihead_attention_params<T>& params, const tensorrt_llm::kernels::KVLinearBuffer& kv_cache_buffer,
 //                                const cudaStream_t& stream);
+
+void launch_lserve_remote_attention(torch::Tensor q,
+                                    torch::Tensor remote_pages,
+                                    torch::Tensor row_head_offsets,
+                                    torch::Tensor row_head_lengths,
+                                    torch::Tensor retrieval_head_flags,
+                                    torch::Tensor head_rank_table,
+                                    torch::Tensor out,
+                                    torch::Tensor lse,
+                                    torch::Tensor scores,
+                                    int num_kv_heads,
+                                    int tokens_per_block,
+                                    int kv_tensor_block_bytes,
+                                    int minmax_stats_bytes,
+                                    bool kv_cache_with_zeros);
 
 
 template<typename T>
@@ -105,7 +122,10 @@ void set_params(Masked_multihead_attention_params<T> &params,
                 T *partial_out,
                 float *partial_sum,
                 float *partial_max,
-                int *block_counter
+                int *block_counter,
+                float *output_lse,
+                bool include_current_token,
+                bool disable_streaming_heads
                 ) {
     // Reset the parameters
     // memset(&params, 0, sizeof(params));
@@ -177,6 +197,9 @@ void set_params(Masked_multihead_attention_params<T> &params,
     params.partial_sum = partial_sum;
     params.partial_max = partial_max;
     params.block_counter = block_counter;
+    params.output_lse = output_lse;
+    params.include_current_token = include_current_token;
+    params.disable_streaming_heads = disable_streaming_heads;
 }
 
 
@@ -232,14 +255,17 @@ torch::Tensor single_query_attention(const torch::Tensor q,
                                      const int hidden_dim_per_retrieval_token,
                                     //  const int dynamic_sparse_n_indicator_per_sub_chunk,
                                      const int multiblock_switch,
-                                     const int64_t retrieval_base_k_ptr = 0,
-                                     const int64_t retrieval_base_v_ptr = 0,
-                                     const int retrieval_bytes_per_block_k = 0,
-                                     const int retrieval_bytes_per_block_v = 0,
-                                     const int64_t streaming_base_k_ptr = 0,
-                                     const int64_t streaming_base_v_ptr = 0,
-                                     const int streaming_bytes_per_block_k = 0,
-                                     const int streaming_bytes_per_block_v = 0) {
+                                     const int64_t retrieval_base_k_ptr,
+                                     const int64_t retrieval_base_v_ptr,
+                                     const int retrieval_bytes_per_block_k,
+                                     const int retrieval_bytes_per_block_v,
+                                     const int64_t streaming_base_k_ptr,
+                                     const int64_t streaming_base_v_ptr,
+                                     const int streaming_bytes_per_block_k,
+                                     const int streaming_bytes_per_block_v,
+                                     c10::optional<torch::Tensor> output_lse_,
+                                     const bool include_current_token,
+                                     const bool disable_streaming_heads) {
     CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v); //CHECK_DEVICE(kv_pointers);
     int batch_size = q.size(0);
     int nheads = q.size(1);
@@ -270,6 +296,13 @@ torch::Tensor single_query_attention(const torch::Tensor q,
       CHECK_SHAPE(alibi_slopes, nheads);
       CHECK_CONTIGUOUS(alibi_slopes); 
       TORCH_CHECK(alibi_slopes.dtype() == torch::kFloat32);
+    }
+    if (output_lse_.has_value()) {
+      auto output_lse = output_lse_.value();
+      CHECK_DEVICE(output_lse);
+      CHECK_SHAPE(output_lse, nheads, batch_size);
+      CHECK_CONTIGUOUS(output_lse);
+      TORCH_CHECK(output_lse.dtype() == torch::kFloat32);
     }
     
     auto num_dynamic_sparse_pages = dynamic_sparse_page_idxes_.has_value() ? dynamic_sparse_page_idxes_.value().size(-1) : 0;
@@ -333,7 +366,7 @@ torch::Tensor single_query_attention(const torch::Tensor q,
     // Cast to char to avoid compiler warning about narrowing
     at::cuda::CUDAGuard device_guard{(char)q.get_device()};
 
-    torch::Tensor out = torch::empty_like(q); 
+    torch::Tensor out = disable_streaming_heads ? torch::zeros_like(q) : torch::empty_like(q);
 
     // Fix 14: When do_dynamic_sparse=true, disable SMEM_PRELOAD to satisfy the
     // alignment constraint: tokens_per_block % (K_LOOP_UNROLL * K_PER_ITER) == 0.
@@ -414,7 +447,11 @@ torch::Tensor single_query_attention(const torch::Tensor q,
                    partial_out,
                    partial_sum,
                    partial_max,
-                   block_counter
+                   block_counter,
+                   output_lse_.has_value()
+                       ? output_lse_.value().data_ptr<float>() : nullptr,
+                   include_current_token,
+                   disable_streaming_heads
                    );
         auto stream = at::cuda::getCurrentCUDAStream();
         masked_multihead_attention(params, retrieval_kv_buffer, streaming_kv_buffer, stream);
@@ -423,12 +460,113 @@ torch::Tensor single_query_attention(const torch::Tensor q,
     return out;
 }
 
+std::vector<torch::Tensor> remote_single_query_attention(
+    const torch::Tensor q,
+    const torch::Tensor remote_pages,
+    const torch::Tensor row_head_offsets,
+    const torch::Tensor row_head_lengths,
+    const torch::Tensor retrieval_head_flags,
+    const torch::Tensor head_rank_table,
+    const int num_kv_heads,
+    const int tokens_per_block,
+    const int kv_tensor_block_bytes,
+    const int minmax_stats_bytes,
+    const bool int4_kv_cache,
+    const bool kv_cache_with_zeros) {
+    CHECK_DEVICE(q);
+    CHECK_DEVICE(remote_pages);
+    CHECK_DEVICE(row_head_offsets);
+    CHECK_DEVICE(row_head_lengths);
+    CHECK_DEVICE(retrieval_head_flags);
+    CHECK_DEVICE(head_rank_table);
+    CHECK_CONTIGUOUS(q);
+    CHECK_CONTIGUOUS(remote_pages);
+    CHECK_CONTIGUOUS(row_head_offsets);
+    CHECK_CONTIGUOUS(row_head_lengths);
+    CHECK_CONTIGUOUS(retrieval_head_flags);
+    CHECK_CONTIGUOUS(head_rank_table);
+    TORCH_CHECK(q.dim() == 3, "q must have shape [batch, num_heads, head_dim]");
+    TORCH_CHECK(remote_pages.dim() == 2,
+                "remote_pages must have shape [num_pages, page_bytes]");
+    TORCH_CHECK(row_head_offsets.dim() == 1,
+                "row_head_offsets must have shape [batch * num_heads + 1]");
+    TORCH_CHECK(row_head_lengths.dim() == 1,
+                "row_head_lengths must have shape [batch * num_heads]");
+    TORCH_CHECK(retrieval_head_flags.dim() == 1,
+                "retrieval_head_flags must have shape [num_heads]");
+    TORCH_CHECK(head_rank_table.dim() == 1,
+                "head_rank_table must have shape [num_heads]");
+    TORCH_CHECK(row_head_offsets.dtype() == torch::kInt32,
+                "row_head_offsets must have dtype int32");
+    TORCH_CHECK(row_head_lengths.dtype() == torch::kInt32,
+                "row_head_lengths must have dtype int32");
+    TORCH_CHECK(retrieval_head_flags.dtype() == torch::kInt32,
+                "retrieval_head_flags must have dtype int32");
+    TORCH_CHECK(head_rank_table.dtype() == torch::kInt32,
+                "head_rank_table must have dtype int32");
+    TORCH_CHECK(remote_pages.dtype() == torch::kInt8 ||
+                    remote_pages.dtype() == torch::kByte,
+                "remote_pages must have dtype int8 or uint8");
+    TORCH_CHECK(!int4_kv_cache,
+                "remote_single_query_attention currently supports INT8 KV only");
+    const int batch_size = q.size(0);
+    const int num_heads = q.size(1);
+    TORCH_CHECK(row_head_offsets.size(0) == batch_size * num_heads + 1,
+                "row_head_offsets length must equal batch * num_heads + 1");
+    TORCH_CHECK(row_head_lengths.size(0) == batch_size * num_heads,
+                "row_head_lengths length must equal batch * num_heads");
+    TORCH_CHECK(retrieval_head_flags.size(0) == num_heads,
+                "retrieval_head_flags length must equal num_heads");
+    TORCH_CHECK(head_rank_table.size(0) == num_heads,
+                "head_rank_table length must equal num_heads");
+    TORCH_CHECK(num_kv_heads > 0,
+                "num_kv_heads must be positive");
+    TORCH_CHECK(tokens_per_block > 0,
+                "tokens_per_block must be positive");
+    TORCH_CHECK(kv_tensor_block_bytes > 0,
+                "kv_tensor_block_bytes must be positive");
+
+    at::cuda::CUDAGuard device_guard{q.device()};
+    torch::Tensor out = torch::zeros_like(q);
+    auto lse_options = torch::TensorOptions().dtype(torch::kFloat32).device(q.device());
+    torch::Tensor lse = torch::empty({num_heads, batch_size}, lse_options);
+    lse.fill_(-std::numeric_limits<float>::infinity());
+    const int max_remote_tokens = row_head_lengths.numel() == 0
+        ? 0
+        : row_head_lengths.max().item<int>();
+    if (max_remote_tokens <= 0) {
+        return {out, lse};
+    }
+    torch::Tensor scores = torch::empty(
+        {batch_size, num_heads, max_remote_tokens}, lse_options);
+    launch_lserve_remote_attention(
+        q,
+        remote_pages,
+        row_head_offsets,
+        row_head_lengths,
+        retrieval_head_flags,
+        head_rank_table,
+        out,
+        lse,
+        scores,
+        num_kv_heads,
+        tokens_per_block,
+        kv_tensor_block_bytes,
+        minmax_stats_bytes,
+        kv_cache_with_zeros);
+    return {out, lse};
+}
+
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def(
     "single_query_attention",
     &single_query_attention,
     "single query attention kernel from trtllm");
+  m.def(
+    "remote_single_query_attention",
+    &remote_single_query_attention,
+    "remote-only LServe attention over staged KV pages returning output and LSE");
   m.def(
     "apply_bias_rope_update_kv_cache",
     &apply_bias_rope_update_kv_cache,

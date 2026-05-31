@@ -4,7 +4,89 @@
 #include <cuda_runtime.h>
 #include <float.h>
 #include <type_traits>
+#include <torch/extension.h>
+#include "ATen/cuda/CUDAContext.h"
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 #include "KVPageSelectorTemplate.hpp"
+
+namespace {
+
+__global__ void build_selector_stats_pointer_table_kernel(
+    const int64_t* __restrict__ max_logical_pages,
+    const int64_t* __restrict__ stats_base_ptrs,
+    const int64_t* __restrict__ stats_pages,
+    const bool* __restrict__ valid_req_rows,
+    int64_t stats_bytes,
+    int64_t num_rows,
+    int64_t num_table_pages,
+    int64_t* __restrict__ output) {
+  int64_t linear_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = num_rows * num_table_pages;
+  if (linear_idx >= total) {
+    return;
+  }
+
+  const int64_t row = linear_idx / num_table_pages;
+  const int64_t page = linear_idx - row * num_table_pages;
+  const int64_t base_ptr = stats_base_ptrs[row];
+  const bool valid = valid_req_rows[row]
+      && base_ptr != 0
+      && page < max_logical_pages[row]
+      && page < stats_pages[row];
+  output[linear_idx] = valid ? base_ptr + page * stats_bytes : 0;
+}
+
+}  // namespace
+
+torch::Tensor build_selector_stats_pointer_table(
+    const torch::Tensor max_logical_pages,
+    const torch::Tensor stats_base_ptrs,
+    const torch::Tensor stats_pages,
+    const torch::Tensor valid_req_rows,
+    const int64_t stats_bytes,
+    const int64_t num_table_pages) {
+  TORCH_CHECK(max_logical_pages.is_cuda(), "max_logical_pages must be on CUDA");
+  TORCH_CHECK(stats_base_ptrs.is_cuda(), "stats_base_ptrs must be on CUDA");
+  TORCH_CHECK(stats_pages.is_cuda(), "stats_pages must be on CUDA");
+  TORCH_CHECK(valid_req_rows.is_cuda(), "valid_req_rows must be on CUDA");
+  TORCH_CHECK(max_logical_pages.is_contiguous(), "max_logical_pages must be contiguous");
+  TORCH_CHECK(stats_base_ptrs.is_contiguous(), "stats_base_ptrs must be contiguous");
+  TORCH_CHECK(stats_pages.is_contiguous(), "stats_pages must be contiguous");
+  TORCH_CHECK(valid_req_rows.is_contiguous(), "valid_req_rows must be contiguous");
+  TORCH_CHECK(max_logical_pages.dtype() == torch::kInt64, "max_logical_pages must be int64");
+  TORCH_CHECK(stats_base_ptrs.dtype() == torch::kInt64, "stats_base_ptrs must be int64");
+  TORCH_CHECK(stats_pages.dtype() == torch::kInt64, "stats_pages must be int64");
+  TORCH_CHECK(valid_req_rows.dtype() == torch::kBool, "valid_req_rows must be bool");
+  TORCH_CHECK(max_logical_pages.dim() == 1, "max_logical_pages must be 1D");
+  const int64_t num_rows = max_logical_pages.size(0);
+  TORCH_CHECK(stats_base_ptrs.sizes() == max_logical_pages.sizes(), "stats_base_ptrs shape mismatch");
+  TORCH_CHECK(stats_pages.sizes() == max_logical_pages.sizes(), "stats_pages shape mismatch");
+  TORCH_CHECK(valid_req_rows.sizes() == max_logical_pages.sizes(), "valid_req_rows shape mismatch");
+  TORCH_CHECK(stats_bytes > 0, "stats_bytes must be positive");
+  TORCH_CHECK(num_table_pages >= 0, "num_table_pages must be non-negative");
+
+  c10::cuda::CUDAGuard device_guard(max_logical_pages.device());
+  auto output = torch::empty({num_rows, num_table_pages}, max_logical_pages.options());
+  const int64_t total = num_rows * num_table_pages;
+  if (total == 0) {
+    return output;
+  }
+
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>((total + threads - 1) / threads);
+  build_selector_stats_pointer_table_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+      max_logical_pages.data_ptr<int64_t>(),
+      stats_base_ptrs.data_ptr<int64_t>(),
+      stats_pages.data_ptr<int64_t>(),
+      valid_req_rows.data_ptr<bool>(),
+      stats_bytes,
+      num_rows,
+      num_table_pages,
+      output.data_ptr<int64_t>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return output;
+}
           
 namespace mmha
 {

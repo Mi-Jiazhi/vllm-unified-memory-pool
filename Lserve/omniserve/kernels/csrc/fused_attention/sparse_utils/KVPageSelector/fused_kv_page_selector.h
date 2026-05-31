@@ -47,6 +47,15 @@
 
 
 
+torch::Tensor build_selector_stats_pointer_table(
+                                        const torch::Tensor max_logical_pages,
+                                        const torch::Tensor stats_base_ptrs,
+                                        const torch::Tensor stats_pages,
+                                        const torch::Tensor valid_req_rows,
+                                        const int64_t stats_bytes,
+                                        const int64_t num_table_pages);
+
+
 torch::Tensor single_query_page_selector(const torch::Tensor q,
                                         const torch::Tensor k,
                                         const torch::Tensor v,

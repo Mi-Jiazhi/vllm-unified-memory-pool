@@ -36,7 +36,9 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends import fa_utils
+from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.lserve_kv_cache import compute_kv_block_bytes
 from vllm.v1.lserve_unified_kv import (
     LSERVE_REMOTE_BLOCK_ID,
     get_unified_kv_warm_page_budget,
@@ -55,6 +57,201 @@ LServeBlockTable: TypeAlias = torch.Tensor | Sequence[Sequence[int]] | Sequence[
 _T = TypeVar("_T")
 logger = init_logger(__name__)
 _LSERVE_UNIFIED_KV_METRIC_LOG_LOCK = threading.Lock()
+_LSERVE_PK_FIRE_AND_WAIT_LOG_LOCK = threading.Lock()
+_LSERVE_PAGE_SIZE_LOG_LOCK = threading.Lock()
+_LSERVE_PAGE_SIZE_LOGGED = False
+
+
+def _lserve_pk_fire_and_wait_metrics_enabled() -> bool:
+    """Return whether PK fire_and_wait timing metrics should be written."""
+    value = os.environ.get("LSERVE_PK_FIRE_AND_WAIT_RECORD_METRICS", "")
+    if value.lower() in {"1", "true", "yes", "on"}:
+        return True
+    return bool(
+        os.environ.get("LSERVE_PK_FIRE_AND_WAIT_METRICS_FILE")
+        or os.environ.get("LSERVE_PK_FIRE_AND_WAIT_TIMINGS_FILE")
+    )
+
+
+def _lserve_pk_fire_and_wait_metrics_file() -> str:
+    """Return the JSONL file for PK fire_and_wait timing records."""
+    return (
+        os.environ.get("LSERVE_PK_FIRE_AND_WAIT_METRICS_FILE")
+        or os.environ.get("LSERVE_PK_FIRE_AND_WAIT_TIMINGS_FILE")
+        or "lserve_pk_fire_and_wait_metrics.jsonl"
+    )
+
+
+def _lserve_pk_selected_page_count_for_metrics(
+    selected_rows: torch.Tensor,
+    context_lens: torch.Tensor,
+    row_to_request: torch.Tensor,
+    *,
+    tokens_per_block: int,
+    max_table_len: int,
+) -> int:
+    """Return count of unique valid selected (request, page) pairs."""
+    selected_int64 = selected_rows.to(dtype=torch.int64)
+    context_lens_int64 = context_lens.to(
+        device=selected_rows.device,
+        dtype=torch.int64,
+    )
+    row_to_request_int64 = row_to_request.to(
+        device=selected_rows.device,
+        dtype=torch.int64,
+    )
+    max_logical_pages = torch.div(
+        context_lens_int64 + (tokens_per_block - 1),
+        tokens_per_block,
+        rounding_mode="floor",
+    )
+    valid_mask = (
+        (selected_int64 >= 0)
+        & (selected_int64 < max_table_len)
+        & (selected_int64 < max_logical_pages.unsqueeze(1))
+        & (row_to_request_int64.unsqueeze(1) >= 0)
+    )
+    if not valid_mask.any():
+        return 0
+    pair_ids = row_to_request_int64.unsqueeze(1) * max_table_len + selected_int64
+    return int(torch.unique(pair_ids[valid_mask]).numel())
+
+
+def _record_lserve_pk_fire_and_wait_timing(
+    *,
+    elapsed_ms: float,
+    miss_page_num: int,
+    selected_page_num: int | None = None,
+) -> None:
+    if not _lserve_pk_fire_and_wait_metrics_enabled():
+        return
+    record: dict[str, object] = {
+        "elapsed_ms": float(elapsed_ms),
+        "miss_page_num": int(miss_page_num),
+    }
+    if selected_page_num is not None:
+        record["selected_page_num"] = int(selected_page_num)
+        record["miss_rate"] = (
+            float(miss_page_num) / float(selected_page_num)
+            if selected_page_num > 0
+            else 0.0
+        )
+    path = _lserve_pk_fire_and_wait_metrics_file()
+    try:
+        expanded_path = os.path.abspath(os.path.expanduser(path))
+        os.makedirs(os.path.dirname(expanded_path), exist_ok=True)
+        line = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        with _LSERVE_PK_FIRE_AND_WAIT_LOG_LOCK:
+            with open(expanded_path, "a", encoding="utf-8") as metric_file:
+                metric_file.write(line + "\n")
+    except OSError:
+        logger.warning(
+            "Failed to append LServe PK fire_and_wait timing metrics path=%s",
+            path,
+            exc_info=True,
+        )
+
+
+def _launch_lserve_pk_fire_and_wait_and_record(
+    ext: object,
+    request_tag: int,
+    timeout_iters: int = 10000000,
+    selected_page_count: int | None = None,
+) -> tuple[int, int, int]:
+    if _lserve_pk_fire_and_wait_metrics_enabled():
+        fire_wait_start = torch.cuda.Event(enable_timing=True)
+        fire_wait_end = torch.cuda.Event(enable_timing=True)
+        fire_wait_start.record()
+        ext.launch_fire_and_wait(request_tag, timeout_iters)
+        fire_wait_end.record()
+        torch.cuda.synchronize()
+        error_code, last_tag = ext.get_fetch_status()
+        miss_count = int(ext.get_total_miss_count())
+        _record_lserve_pk_fire_and_wait_timing(
+            elapsed_ms=fire_wait_start.elapsed_time(fire_wait_end),
+            miss_page_num=miss_count,
+            selected_page_num=selected_page_count,
+        )
+        return int(error_code), int(last_tag), miss_count
+
+    ext.launch_fire_and_wait(request_tag, timeout_iters)
+    error_code, last_tag = ext.get_fetch_status()
+    miss_count = int(ext.get_total_miss_count())
+    return int(error_code), int(last_tag), miss_count
+
+
+def _report_lserve_page_size_once(
+    *,
+    tokens_per_block: int,
+    num_kv_heads: int,
+    head_dim: int,
+    kv_dtype: Literal["int4", "int8"],
+    kv_quant_granularity: LServeKVQuantGranularity,
+    sparse_decode_mode: LServeSparseDecodeMode,
+    sub_chunk_size: int,
+) -> None:
+    """
+    在模型初始化期间仅记录一次本地 worker 的 LServe 页面大小。
+    
+    通过全局标志确保跨多次调用只打印一次日志。分别计算 retrieval 和 streaming
+    两种缓存模式的页大小，并输出其字节数、KiB 换算值及相关配置参数。
+    
+    Args:
+        tokens_per_block (int): 每个 KV 页的 token 数（页大小）。
+        num_kv_heads (int): KV 头数。
+        head_dim (int): 每个头的维度。
+        kv_dtype (Literal["int4", "int8"]): KV 缓存的量化数据类型。
+        kv_quant_granularity (LServeKVQuantGranularity): KV 量化的粒度。
+        sparse_decode_mode (LServeSparseDecodeMode): 稀疏解码模式。
+        sub_chunk_size (int): 每个 block 的子 chunk 数。
+    
+    Returns:
+        None
+    """
+    """Log the local-worker LServe page size once during model init."""
+    global _LSERVE_PAGE_SIZE_LOGGED
+    with _LSERVE_PAGE_SIZE_LOG_LOCK:
+        if _LSERVE_PAGE_SIZE_LOGGED:
+            return
+        _LSERVE_PAGE_SIZE_LOGGED = True
+
+    retrieval_page_bytes = compute_kv_block_bytes(
+        block_size=tokens_per_block,
+        num_heads=num_kv_heads,
+        head_dim=head_dim,
+        kv_dtype=kv_dtype,
+        kv_quant_granularity=kv_quant_granularity,
+        cache_mode="retrieval",
+        sparse_decode_mode=sparse_decode_mode,
+        sub_chunk_per_block=sub_chunk_size,
+    )
+    streaming_page_bytes = compute_kv_block_bytes(
+        block_size=tokens_per_block,
+        num_heads=num_kv_heads,
+        head_dim=head_dim,
+        kv_dtype=kv_dtype,
+        kv_quant_granularity=kv_quant_granularity,
+        cache_mode="streaming",
+        sparse_decode_mode=sparse_decode_mode,
+        sub_chunk_per_block=sub_chunk_size,
+    )
+    logger.info(
+        "LServe page size: tokens_per_page=%d retrieval_page_bytes=%d "
+        "(%.2f KiB) streaming_page_bytes=%d (%.2f KiB) "
+        "num_kv_heads=%d head_dim=%d kv_dtype=%s kv_quant_granularity=%s "
+        "sparse_decode_mode=%s sub_chunk_size=%d",
+        tokens_per_block,
+        retrieval_page_bytes,
+        retrieval_page_bytes / 1024.0,
+        streaming_page_bytes,
+        streaming_page_bytes / 1024.0,
+        num_kv_heads,
+        head_dim,
+        kv_dtype,
+        kv_quant_granularity,
+        sparse_decode_mode,
+        sub_chunk_size,
+    )
 
 
 def _lserve_debug_enabled() -> bool:
@@ -76,11 +273,16 @@ def _lserve_legacy_pointer_component_enabled(component: str) -> bool:
     return "all" in components or component.lower() in components
 
 
-def _lserve_unified_kv_attention_fetch_enabled() -> bool:
-    """Return whether attention may fetch remote Unified KV pages synchronously."""
+def _lserve_unified_kv_fetch_mode() -> str:
+    """Return the active Unified KV fetch mode: 'disabled', 'host', or 'tma'."""
     if not is_lserve_unified_kv_enabled():
-        return False
-    return os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host").lower() == "host"
+        return "disabled"
+    return os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host").lower()
+
+
+def _lserve_unified_kv_attention_fetch_enabled() -> bool:
+    """Return whether attention may fetch remote Unified KV pages."""
+    return _lserve_unified_kv_fetch_mode() in ("host", "tma")
 
 
 def _lserve_unified_kv_metrics_enabled() -> bool:
@@ -199,6 +401,7 @@ def _lserve_cudagraph_unsafe_env_enabled() -> bool:
         "LSERVE_UNIFIED_KV_MISS_RATE_LOG_PATH",
         "LSERVE_UNIFIED_KV_FETCH_LATENCY_FILE",
         "LSERVE_UNIFIED_KV_FETCH_LATENCY_LOG_PATH",
+        "LSERVE_PK_FIRE_AND_WAIT_RECORD_METRICS",
     )
     for env_name in unsafe_env_names:
         if os.environ.get(env_name, "").lower() in {"1", "true", "yes", "on"}:
@@ -209,6 +412,8 @@ def _lserve_cudagraph_unsafe_env_enabled() -> bool:
         or os.environ.get("LSERVE_UNIFIED_KV_MISS_RATE_LOG_PATH")
         or os.environ.get("LSERVE_UNIFIED_KV_FETCH_LATENCY_FILE")
         or os.environ.get("LSERVE_UNIFIED_KV_FETCH_LATENCY_LOG_PATH")
+        or os.environ.get("LSERVE_PK_FIRE_AND_WAIT_METRICS_FILE")
+        or os.environ.get("LSERVE_PK_FIRE_AND_WAIT_TIMINGS_FILE")
     )
 
 
@@ -465,6 +670,8 @@ class _LServeAttentionKernels(Protocol):
     def per_tensor_sparse_attention(self, *args: object) -> torch.Tensor: ...
 
     def page_selector(self, *args: object) -> torch.Tensor: ...
+
+    def build_selector_stats_pointer_table(self, *args: object) -> torch.Tensor: ...
 
 
 class _LServeContextKernels(Protocol):
@@ -1451,6 +1658,30 @@ class LServeDecodeAttention:
             ("fine_grained", "pure_dense"): self._forward_pure_dense,
             ("per_tensor", "pure_dense"): self._forward_per_tensor_dense,
         }
+        # GPU-native TMA fetch state (lazily resolved from global singleton)
+        self._tma_fetch_enabled = (
+            _lserve_unified_kv_fetch_mode() == "tma"
+        )
+        self._tma_fetch_worker: "TmaFetchWorker | None" = None
+        self._pk_request_tag = int(time.time() * 1000) % (2**30)
+
+    def _next_pk_request_tag(self) -> int:
+        self._pk_request_tag = (self._pk_request_tag + 1) % (2**30)
+        if self._pk_request_tag == 0:
+            self._pk_request_tag = 1
+        return self._pk_request_tag
+
+    @property
+    def _tma_worker(self) -> "TmaFetchWorker | None":
+        """Lazily resolve TMA fetch worker from global singleton."""
+        if self._tma_fetch_worker is None and self._tma_fetch_enabled:
+            from vllm.v1.attention.backends.lserve_tma_fetch import (
+                has_tma_fetch_worker,
+                get_tma_fetch_worker,
+            )
+            if has_tma_fetch_worker():
+                self._tma_fetch_worker = get_tma_fetch_worker()
+        return self._tma_fetch_worker
 
     @property
     def int4_kv(self) -> bool:
@@ -1654,6 +1885,20 @@ class LServeDecodeAttention:
             dtype=torch.int32,
         )
 
+    def _get_metadata_row_cache(
+        self,
+        attn_metadata: LServeAttentionMetadata,
+    ) -> dict[tuple[object, ...], object]:
+        """Return per-metadata scratch cache shared across LServe decode helpers."""
+        cache = getattr(attn_metadata, "_lserve_decode_row_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            try:
+                setattr(attn_metadata, "_lserve_decode_row_cache", cache)
+            except AttributeError:
+                return {}
+        return cache
+
     def _maybe_expand_decode_inputs(
         self,
         q: torch.Tensor,
@@ -1704,18 +1949,31 @@ class LServeDecodeAttention:
         """Map expanded decode rows back to request rows for remote-page fetches."""
         if attn_metadata.req_ids is None:
             return None
+
+        cache = self._get_metadata_row_cache(attn_metadata)
+        cache_key = ("row_request_indices", num_rows)
+        if cache_key in cache:
+            return cast(list[int] | None, cache[cache_key])
+
         num_req_ids = len(attn_metadata.req_ids)
         if num_rows <= num_req_ids:
-            return list(range(num_rows))
+            row_req_indices: list[int] | None = list(range(num_rows))
+            cache[cache_key] = row_req_indices
+            return row_req_indices
 
         cu_seqlens = self._get_decode_cu_seqlens(attn_metadata)
         query_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).detach().to("cpu")
         if int(query_lens.sum().item()) != num_rows:
+            cache[cache_key] = None
             return None
-        row_req_indices: list[int] = []
+        expanded_indices: list[int] = []
         for req_idx, query_len in enumerate(query_lens.tolist()):
-            row_req_indices.extend([req_idx] * int(query_len))
-        return row_req_indices if len(row_req_indices) == num_rows else None
+            expanded_indices.extend([req_idx] * int(query_len))
+        row_req_indices = (
+            expanded_indices if len(expanded_indices) == num_rows else None
+        )
+        cache[cache_key] = row_req_indices
+        return row_req_indices
 
     def _collect_unified_kv_selected_and_miss_pages_for_row(
         self,
@@ -1887,7 +2145,7 @@ class LServeDecodeAttention:
                     )
         return torch.from_numpy(pointer_np).to(
             device=retrieval_block_tables.device,
-            non_blocking=True,
+            non_blocking=False,
         )
 
     def _maybe_fetch_unified_kv_selector_stats(
@@ -1925,7 +2183,6 @@ class LServeDecodeAttention:
 
         table_device = retrieval_block_tables.device
         num_table_pages = int(retrieval_block_tables.shape[1])
-        page_ids = torch.arange(num_table_pages, device=table_device, dtype=torch.int64)
         selector_context_lens = retrieval_context_lens[:num_rows].detach().to(
             device=table_device,
             dtype=torch.int64,
@@ -1937,16 +2194,18 @@ class LServeDecodeAttention:
             rounding_mode="floor",
         )
         max_logical_pages = torch.clamp(max_logical_pages, min=0, max=num_table_pages)
-        valid_page_mask = page_ids.unsqueeze(0) < max_logical_pages.unsqueeze(1)
         valid_req_rows = torch.tensor(
             [req_idx < len(attn_metadata.req_ids) for req_idx in row_request_indices],
             device=table_device,
             dtype=torch.bool,
         )
 
+        row_has_selector_pages = (max_logical_pages > 0).to(
+            "cpu",
+            dtype=torch.bool,
+        ).tolist()
         active_req_indices: list[int] = []
         seen_req_indices: set[int] = set()
-        row_has_selector_pages = valid_page_mask.any(dim=1).to("cpu").tolist()
         for row_idx, has_selector_pages in enumerate(row_has_selector_pages):
             if not has_selector_pages:
                 continue
@@ -2013,15 +2272,14 @@ class LServeDecodeAttention:
             device=table_device,
             dtype=torch.int64,
         )
-        sidecar_page_mask = page_ids.unsqueeze(0) < stats_pages.unsqueeze(1)
-        pointer_values = (
-            stats_base_ptrs.unsqueeze(1) + page_ids.unsqueeze(0) * stats_bytes
+        stats_pointer_table = self._get_kernels().build_selector_stats_pointer_table(
+            max_logical_pages.contiguous(),
+            stats_base_ptrs,
+            stats_pages,
+            valid_req_rows,
+            stats_bytes,
+            num_table_pages,
         )
-        stats_pointer_table = torch.where(
-            valid_page_mask & sidecar_page_mask & valid_req_rows.unsqueeze(1),
-            pointer_values,
-            torch.zeros((), device=table_device, dtype=torch.int64),
-        ).contiguous()
         return retrieval_block_tables, stats_pointer_table, sidecar_tensors
 
     def _maybe_fetch_unified_kv_remote_pages(
@@ -2060,24 +2318,75 @@ class LServeDecodeAttention:
         selected_pages_by_req: dict[int, int] = {}
         miss_pages_by_req: dict[int, int] = {}
         active_req_indices: set[int] = set()
-        row_page_results = self._collect_unified_kv_selected_and_miss_pages_for_rows(
-            retrieval_block_tables=retrieval_block_tables[:num_rows],
-            selected_pages=dynamic_sparse_page_idx[:num_rows],
-            retrieval_context_lens=retrieval_context_lens[:num_rows],
+
+        # GPU-side miss detection: replaces _collect_unified_kv_selected_and_miss_pages_for_rows
+        # No large GPU→CPU sync needed — only the small miss page IDs are read back.
+        row_tables = retrieval_block_tables[:num_rows]
+        selected_rows = dynamic_sparse_page_idx[:num_rows].reshape(num_rows, -1)
+        max_table_len = int(row_tables.shape[1])
+        budget = int(selected_rows.shape[1])
+        table_device = row_tables.device
+
+        context_lens_gpu = retrieval_context_lens[:num_rows].to(
+            device=table_device, dtype=torch.int64
         )
-        for row_idx, (selected_page_count, miss_pages) in enumerate(row_page_results):
+        max_logical_pages = torch.div(
+            context_lens_gpu + (self.tokens_per_block - 1),
+            self.tokens_per_block,
+            rounding_mode="floor",
+        )
+
+        # Gather block_ids for all selected pages (GPU-side)
+        selected_int64 = selected_rows.to(device=table_device, dtype=torch.int64)
+        valid_mask = (
+            (selected_int64 >= 0)
+            & (selected_int64 < max_table_len)
+            & (selected_int64 < max_logical_pages.unsqueeze(1))
+        )
+        safe_ids = selected_int64.clamp(0, max_table_len - 1)
+        selected_block_ids = row_tables.gather(1, safe_ids)
+
+        # Identify remote pages on GPU
+        is_remote = valid_mask & (selected_block_ids == LSERVE_REMOTE_BLOCK_ID)
+
+        # Count selected and miss pages per row (GPU → small CPU readback)
+        valid_counts = valid_mask.sum(dim=1)  # [num_rows]
+        miss_counts = is_remote.sum(dim=1)    # [num_rows]
+
+        # Get unique remote page IDs per request (small readback)
+        # Only transfer the remote page indices to CPU (not the full block table)
+        if is_remote.any():
+            # For each row, extract the page_ids where is_remote=True
+            # Use a compact representation: get all (row, page_id) pairs
+            remote_row_indices, remote_col_indices = torch.where(is_remote)
+            remote_page_ids_gpu = selected_int64[remote_row_indices, remote_col_indices]
+
+            # Small GPU→CPU transfer (just the remote page IDs + row indices)
+            remote_rows_cpu = remote_row_indices.cpu().tolist()
+            remote_pages_cpu = remote_page_ids_gpu.cpu().tolist()
+
+            # Group by request (CPU, but on the small list only)
+            for row_idx, page_id in zip(remote_rows_cpu, remote_pages_cpu):
+                req_idx = row_request_indices[row_idx]
+                if req_idx >= len(attn_metadata.req_ids):
+                    continue
+                request_pages_by_req.setdefault(req_idx, set()).add(page_id)
+
+        # Build per-request metrics from the GPU counts (small transfer)
+        valid_counts_cpu = valid_counts.cpu().tolist()
+        miss_counts_cpu = miss_counts.cpu().tolist()
+        for row_idx in range(num_rows):
             req_idx = row_request_indices[row_idx]
             if req_idx >= len(attn_metadata.req_ids):
                 continue
             active_req_indices.add(req_idx)
             selected_pages_by_req[req_idx] = (
-                selected_pages_by_req.get(req_idx, 0) + selected_page_count
+                selected_pages_by_req.get(req_idx, 0) + valid_counts_cpu[row_idx]
             )
-            if miss_pages:
+            if miss_counts_cpu[row_idx] > 0:
                 miss_pages_by_req[req_idx] = (
-                    miss_pages_by_req.get(req_idx, 0) + len(miss_pages)
+                    miss_pages_by_req.get(req_idx, 0) + miss_counts_cpu[row_idx]
                 )
-                request_pages_by_req.setdefault(req_idx, set()).update(miss_pages)
 
         total_selected_pages = sum(selected_pages_by_req.values())
         total_miss_pages = sum(miss_pages_by_req.values())
@@ -2195,6 +2504,1305 @@ class LServeDecodeAttention:
             retrieval_layout=retrieval_layout,
         )
         return pointer_table, staged_page_tensors
+
+    def _pk_fetch_remote_pages(
+        self,
+        *,
+        attn_metadata: LServeAttentionMetadata,
+        retrieval_block_tables: torch.Tensor,
+        retrieval_context_lens: torch.Tensor,
+        dynamic_sparse_page_idx: torch.Tensor,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Fetch remote pages via persistent kernel (GPU-native, ~0.3ms).
+
+        Uses the pre-launched persistent kernel on prefill to gather pages.
+        Decode fires detect_misses + fire_and_wait; prefill's kernel does the
+        actual NVLink transfer.
+
+        Raises RuntimeError on any failure — no fallback to host path.
+        PK must be initialized during engine init (bind_kv_cache_raw_tensors).
+        """
+        from vllm.distributed.kv_transfer import get_kv_transfer_group
+
+        # --- Strict readiness checks ---
+        connector = get_kv_transfer_group()
+        is_ready = getattr(connector, "is_pk_ready", None)
+        if is_ready is None or not is_ready():
+            raise RuntimeError(
+                "LServe PK fetch: persistent kernel not ready. "
+                "This should never happen — PK is initialized during engine init. "
+                f"is_pk_ready={is_ready() if is_ready else 'N/A'}, "
+                f"connector={type(connector).__name__}."
+            )
+
+        from vllm.v1.attention.backends.lserve_tma_fetch import _load_extension
+        ext = _load_extension()
+        if not ext.is_initialized():
+            raise RuntimeError(
+                "LServe PK fetch: CUDA extension not initialized. "
+                "init_decode_worker_ipc() should have been called during engine init."
+            )
+
+        # Preconditions (these are expected "no remote pages" cases, not errors)
+        if (
+            retrieval_block_tables.ndim != 2
+            or dynamic_sparse_page_idx.numel() == 0
+            or attn_metadata.req_ids is None
+            or attn_metadata.retrieval_group_idx is None
+        ):
+            return retrieval_block_tables, []
+
+        num_rows = int(retrieval_block_tables.shape[0])
+        row_request_indices = self._get_unified_kv_row_request_indices(
+            attn_metadata, num_rows,
+        )
+        if row_request_indices is None:
+            return retrieval_block_tables, []
+
+        layer_position = self._resolve_layer_position(attn_metadata)
+        retrieval_layout = attn_metadata.retrieval_kv_layouts[layer_position]
+
+        # Prepare inputs for detect_misses
+        selected_rows = dynamic_sparse_page_idx[:num_rows].reshape(
+            num_rows, -1
+        ).contiguous().to(torch.int32)
+        context_lens_i32 = retrieval_context_lens[:num_rows].contiguous().to(
+            torch.int32
+        )
+        block_tables_i32 = retrieval_block_tables[:num_rows].contiguous().to(
+            torch.int32
+        )
+        row_to_request = self._get_unified_kv_row_to_request_tensor(
+            attn_metadata, num_rows, device=retrieval_block_tables.device,
+        )
+        selected_page_count = (
+            _lserve_pk_selected_page_count_for_metrics(
+                selected_rows,
+                context_lens_i32,
+                row_to_request,
+                tokens_per_block=self.tokens_per_block,
+                max_table_len=int(block_tables_i32.shape[1]),
+            )
+            if _lserve_pk_fire_and_wait_metrics_enabled()
+            else None
+        )
+
+        # Step 1: detect_misses (writes to IPC request buffer)
+        request_tag = self._next_pk_request_tag()
+        ext.launch_detect_misses(
+            block_tables_i32,
+            selected_rows,
+            context_lens_i32,
+            row_to_request,
+            self.tokens_per_block,
+            request_tag,
+            layer_position,
+        )
+
+        # Step 2: fire_and_wait (signal prefill, poll completion)
+        error_code, last_tag, miss_count = _launch_lserve_pk_fire_and_wait_and_record(
+            ext,
+            request_tag,
+            selected_page_count=selected_page_count,
+        )
+
+        # Check status
+        if error_code != 0:
+            error_names = {0: "OK", 1: "TIMEOUT", 2: "OVERFLOW"}
+            raise RuntimeError(
+                f"LServe PK fetch FAILED: error_code={error_code} "
+                f"({error_names.get(error_code, 'UNKNOWN')}), "
+                f"request_tag={request_tag}, last_completed_tag={last_tag}, "
+                f"miss_count={miss_count}, "
+                f"layer={layer_position}, num_rows={num_rows}, "
+                f"budget={selected_rows.shape[1]}, "
+                f"tokens_per_block={self.tokens_per_block}. "
+                f"{'Prefill persistent kernel not running or IPC broken.' if error_code == 1 else ''}"
+                f"{'Too many miss pages (>{4096}). Reduce sparse budget.' if error_code == 2 else ''}"
+            )
+
+        if miss_count == 0:
+            return retrieval_block_tables, []
+
+        # Step 3: Build pointer table
+        staging_ptr = connector.get_pk_staging_ptr()
+        if staging_ptr == 0:
+            raise RuntimeError(
+                "LServe PK fetch: staging_ptr is 0. "
+                "Decode staging buffer was not allocated. "
+                "Check _pk_allocate_buffers() in connector init."
+            )
+        page_stride = retrieval_layout[2]  # bytes per block
+        v_offset = retrieval_layout[1] - retrieval_layout[0]
+
+        # Build the remote page table (staging indices per row)
+        remote_page_table, remote_page_counts = (
+            ext.launch_build_remote_page_table(
+                block_tables_i32,
+                selected_rows,
+                context_lens_i32,
+                row_to_request,
+                self.tokens_per_block,
+            )
+        )
+        torch.cuda.synchronize()
+
+        # Build fetched_ptrs_by_request for _build_unified_kv_pointer_table
+        fetched_ptrs_by_request: dict[int, dict[int, tuple[int, int]]] = {}
+
+        for row_idx in range(num_rows):
+            req_idx = row_request_indices[row_idx]
+            if req_idx >= len(attn_metadata.req_ids):
+                continue
+            if req_idx not in fetched_ptrs_by_request:
+                fetched_ptrs_by_request[req_idx] = {}
+
+            row_count = int(remote_page_counts[row_idx].item())
+            if row_count == 0:
+                continue
+
+            # Map selected pages that are remote to their staging slot
+            for col_idx in range(int(selected_rows.shape[1])):
+                page_id = int(selected_rows[row_idx, col_idx].item())
+                if page_id < 0 or page_id >= block_tables_i32.shape[1]:
+                    continue
+                block_id = int(block_tables_i32[row_idx, page_id].item())
+                if block_id != -1:
+                    continue
+                # Remote page — assign staging slot (sequential, matches detect_misses)
+                if page_id not in fetched_ptrs_by_request[req_idx]:
+                    slot = len(fetched_ptrs_by_request[req_idx])
+                    page_base_ptr = staging_ptr + slot * page_stride
+                    fetched_ptrs_by_request[req_idx][page_id] = (
+                        page_base_ptr,
+                        page_base_ptr + v_offset,
+                    )
+
+        # Build unified pointer table
+        pointer_table = self._build_unified_kv_pointer_table(
+            retrieval_block_tables=retrieval_block_tables,
+            row_request_indices=row_request_indices,
+            fetched_ptrs_by_request=fetched_ptrs_by_request,
+            retrieval_layout=retrieval_layout,
+        )
+
+        logger.debug(
+            "LServe PK fetch: %d pages via persistent kernel "
+            "(tag=%d, layer=%d)",
+            miss_count, request_tag, layer_position,
+        )
+        return pointer_table, []
+
+    def _ipc_direct_fetch_remote_pages(
+        self,
+        *,
+        attn_metadata: LServeAttentionMetadata,
+        retrieval_block_tables: torch.Tensor,
+        retrieval_context_lens: torch.Tensor,
+        dynamic_sparse_page_idx: torch.Tensor,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Fetch remote pages directly via CUDA IPC (no CPU round-trip).
+
+        Uses decode's IPC-mapped pointer to prefill's KV pool to gather remote
+        pages with GPU-side device-to-device copies. This eliminates the ZMQ
+        request/response round-trip and NCCL transfer overhead of the host path.
+
+        Raises RuntimeError on any failure — no fallback to host path.
+
+        Returns:
+            (pointer_table, staged_page_tensors) — same contract as host path.
+        """
+        from vllm.distributed.kv_transfer import get_kv_transfer_group
+
+        def fallback_to_host() -> tuple[torch.Tensor, list[torch.Tensor]]:
+            raise RuntimeError(
+                "IPC direct fetch: FAILED. No fallback allowed. "
+                "Check IPC handle exchange and prefill/decode logs."
+            )
+
+        connector = get_kv_transfer_group()
+
+        # Check if IPC pointers are available.
+        ipc_ptrs = getattr(connector, "get_ipc_mapped_kv_ptrs", None)
+        if ipc_ptrs is None:
+            return fallback_to_host()
+        try:
+            ipc_mapped_ptrs = ipc_ptrs()
+        except Exception as exc:
+            logger.warning(
+                "IPC direct fetch: failed to get mapped pointers (%s), "
+                "falling back to host path",
+                exc,
+            )
+            return fallback_to_host()
+        if not ipc_mapped_ptrs:
+            return fallback_to_host()
+
+        # Preconditions check.
+        if (
+            retrieval_block_tables.ndim != 2
+            or dynamic_sparse_page_idx.ndim < 2
+            or dynamic_sparse_page_idx.numel() == 0
+            or attn_metadata.req_ids is None
+            or attn_metadata.retrieval_group_idx is None
+        ):
+            return retrieval_block_tables, []
+
+        num_rows = int(retrieval_block_tables.shape[0])
+        if num_rows == 0:
+            return retrieval_block_tables, []
+        if (
+            int(dynamic_sparse_page_idx.shape[0]) < num_rows
+            or int(retrieval_context_lens.numel()) < num_rows
+        ):
+            logger.warning(
+                "IPC direct fetch: malformed selector metadata, "
+                "falling back to host path",
+            )
+            return fallback_to_host()
+
+        row_request_indices = self._get_unified_kv_row_request_indices(
+            attn_metadata, num_rows,
+        )
+        if row_request_indices is None:
+            return retrieval_block_tables, []
+
+        layer_position = self._resolve_layer_position(attn_metadata)
+        layer_name = attn_metadata.layer_names[layer_position]
+
+        # Get IPC-mapped pointer for this layer.
+        raw_ipc_base_ptr = ipc_mapped_ptrs.get(layer_name)
+        if raw_ipc_base_ptr is None:
+            return fallback_to_host()
+        try:
+            ipc_base_ptr = int(raw_ipc_base_ptr)
+        except (TypeError, ValueError):
+            logger.warning(
+                "IPC direct fetch: invalid IPC pointer for layer %s, "
+                "falling back to host path",
+                layer_name,
+            )
+            return fallback_to_host()
+        if ipc_base_ptr <= 0:
+            return fallback_to_host()
+
+        retrieval_layout = attn_metadata.retrieval_kv_layouts[layer_position]
+        try:
+            page_stride = int(retrieval_layout[2])  # bytes per block (stride)
+            v_offset = int(retrieval_layout[1]) - int(retrieval_layout[0])
+        except (TypeError, ValueError, IndexError):
+            logger.warning(
+                "IPC direct fetch: invalid retrieval layout for layer %s, "
+                "falling back to host path",
+                layer_name,
+            )
+            return fallback_to_host()
+        if page_stride <= 0 or v_offset < 0 or v_offset >= page_stride:
+            logger.warning(
+                "IPC direct fetch: invalid page layout for layer %s "
+                "(page_stride=%d, v_offset=%d), falling back to host path",
+                layer_name, page_stride, v_offset,
+            )
+            return fallback_to_host()
+
+        # GPU-side miss detection (same as host path).
+        table_device = retrieval_block_tables.device
+        if table_device.type != "cuda":
+            return fallback_to_host()
+        row_tables = retrieval_block_tables[:num_rows]
+        selected_rows = dynamic_sparse_page_idx[:num_rows].reshape(num_rows, -1)
+        max_table_len = int(row_tables.shape[1])
+        if max_table_len <= 0 or selected_rows.shape[1] == 0:
+            return retrieval_block_tables, []
+
+        context_lens_gpu = retrieval_context_lens[:num_rows].to(
+            device=table_device, dtype=torch.int64,
+        )
+        max_logical_pages = torch.div(
+            context_lens_gpu + (self.tokens_per_block - 1),
+            self.tokens_per_block,
+            rounding_mode="floor",
+        )
+
+        selected_int64 = selected_rows.to(device=table_device, dtype=torch.int64)
+        valid_mask = (
+            (selected_int64 >= 0)
+            & (selected_int64 < max_table_len)
+            & (selected_int64 < max_logical_pages.unsqueeze(1))
+        )
+        safe_ids = selected_int64.clamp(0, max_table_len - 1)
+        selected_block_ids = row_tables.gather(1, safe_ids)
+
+        is_remote = valid_mask & (selected_block_ids == LSERVE_REMOTE_BLOCK_ID)
+
+        if not bool(is_remote.any().item()):
+            # No remote pages — no fetch needed.
+            return retrieval_block_tables, []
+
+        # Extract remote (row, page_id) pairs (small GPU→CPU transfer).
+        remote_row_indices, remote_col_indices = torch.where(is_remote)
+        remote_page_ids_gpu = selected_int64[remote_row_indices, remote_col_indices]
+        remote_rows_cpu = remote_row_indices.cpu().tolist()
+        remote_pages_cpu = remote_page_ids_gpu.cpu().tolist()
+
+        # Group by request and deduplicate.
+        request_pages_by_req: dict[int, set[int]] = {}
+        for row_idx, page_id in zip(remote_rows_cpu, remote_pages_cpu):
+            req_idx = int(row_request_indices[row_idx])
+            if req_idx < 0 or req_idx >= len(attn_metadata.req_ids):
+                continue
+            request_pages_by_req.setdefault(req_idx, set()).add(int(page_id))
+
+        if not request_pages_by_req:
+            return retrieval_block_tables, []
+
+        # Get prefill's block IDs for each request via connector.
+        get_prefill_blocks = getattr(
+            connector, "get_prefill_block_ids_for_request", None
+        )
+        if get_prefill_blocks is None:
+            return fallback_to_host()
+
+        # ipc_base_ptr points to the same physical memory as prefill's raw KV
+        # tensor start. Block B is at: ipc_base_ptr + B * page_stride.
+        src_block_ids: list[int] = []
+        page_entries: list[tuple[int, int]] = []
+
+        for req_idx, miss_pages_set in request_pages_by_req.items():
+            miss_pages = sorted(miss_pages_set)
+            request_id = attn_metadata.req_ids[req_idx]
+            prefill_blocks = get_prefill_blocks(
+                request_id, attn_metadata.retrieval_group_idx
+            )
+            if prefill_blocks is None:
+                logger.warning(
+                    "IPC direct fetch: no prefill blocks for request %s, "
+                    "falling back to host path",
+                    request_id,
+                )
+                return fallback_to_host()
+
+            num_prefill_blocks = len(prefill_blocks)
+            for page_id in miss_pages:
+                if page_id < 0 or page_id >= num_prefill_blocks:
+                    logger.warning(
+                        "IPC direct fetch: page %d out of range for request %s "
+                        "(%d blocks), falling back to host path",
+                        page_id, request_id, num_prefill_blocks,
+                    )
+                    return fallback_to_host()
+                prefill_block = prefill_blocks[page_id]
+                if hasattr(prefill_block, "item"):
+                    prefill_block = prefill_block.item()
+                prefill_block_id = int(prefill_block)
+                if prefill_block_id < 0:
+                    logger.warning(
+                        "IPC direct fetch: invalid prefill block %d for "
+                        "request %s, falling back to host path",
+                        prefill_block_id, request_id,
+                    )
+                    return fallback_to_host()
+                src_block_ids.append(prefill_block_id)
+                page_entries.append((req_idx, page_id))
+
+        if not src_block_ids:
+            return retrieval_block_tables, []
+
+        staging_tensor = torch.empty(
+            (len(src_block_ids), page_stride),
+            dtype=torch.int8,
+            device=table_device,
+        )
+        fetched_ptrs_by_request: dict[int, dict[int, tuple[int, int]]] = {}
+        for staging_row, (req_idx, page_id) in enumerate(page_entries):
+            page_base_ptr = staging_tensor.data_ptr() + staging_row * page_stride
+            fetched_ptrs_by_request.setdefault(req_idx, {})[page_id] = (
+                page_base_ptr,
+                page_base_ptr + v_offset,
+            )
+
+        import ctypes
+
+        cuda_memcpy_async = getattr(self, "_lserve_ipc_cuda_memcpy_async", None)
+        if cuda_memcpy_async is None:
+            try:
+                cuda_rt = ctypes.CDLL("libcudart.so")
+                cuda_memcpy_async = cuda_rt.cudaMemcpyAsync
+                cuda_memcpy_async.restype = ctypes.c_int
+                cuda_memcpy_async.argtypes = [
+                    ctypes.c_void_p,  # dst
+                    ctypes.c_void_p,  # src
+                    ctypes.c_size_t,  # count
+                    ctypes.c_int,     # kind
+                    ctypes.c_void_p,  # stream
+                ]
+            except (OSError, AttributeError) as exc:
+                logger.warning(
+                    "IPC direct fetch: failed to load cudaMemcpyAsync (%s), "
+                    "falling back to host path",
+                    exc,
+                )
+                return fallback_to_host()
+            self._lserve_ipc_cuda_rt = cuda_rt
+            self._lserve_ipc_cuda_memcpy_async = cuda_memcpy_async
+
+        stream = torch.cuda.current_stream(table_device)
+        stream_ptr = stream.cuda_stream  # raw stream pointer
+
+        # Copy each requested page from the IPC-mapped pool to staging.
+        for i, block_id in enumerate(src_block_ids):
+            src_addr = ipc_base_ptr + block_id * page_stride
+            dst_addr = staging_tensor.data_ptr() + i * page_stride
+            if src_addr <= 0 or dst_addr <= 0:
+                logger.warning(
+                    "IPC direct fetch: invalid memcpy address "
+                    "(src=0x%x, dst=0x%x), falling back to host path",
+                    src_addr, dst_addr,
+                )
+                return fallback_to_host()
+            ret = cuda_memcpy_async(
+                ctypes.c_void_p(dst_addr),
+                ctypes.c_void_p(src_addr),
+                ctypes.c_size_t(page_stride),
+                ctypes.c_int(1),  # cudaMemcpyDeviceToDevice
+                ctypes.c_void_p(stream_ptr),
+            )
+            if ret != 0:
+                logger.warning(
+                    "IPC direct fetch: cudaMemcpyAsync failed with error %d "
+                    "for block %d (src=0x%x, dst=0x%x)",
+                    ret, block_id, src_addr, dst_addr,
+                )
+                return fallback_to_host()
+
+        # Synchronize to ensure copies complete before attention reads.
+        stream.synchronize()
+
+        # Record stream to keep staging alive.
+        staging_tensor.record_stream(stream)
+
+        # Build pointer table using the same method as host path.
+        pointer_table = self._build_unified_kv_pointer_table(
+            retrieval_block_tables=retrieval_block_tables,
+            row_request_indices=row_request_indices,
+            fetched_ptrs_by_request=fetched_ptrs_by_request,
+            retrieval_layout=retrieval_layout,
+        )
+
+        logger.debug(
+            "IPC direct fetch: copied %d pages for %d requests via CUDA IPC "
+            "(layer=%s, page_stride=%d)",
+            len(src_block_ids),
+            len(request_pages_by_req),
+            layer_name,
+            page_stride,
+        )
+
+        return pointer_table, [staging_tensor]
+
+    def _gpu_native_fetch_remote_pages(
+        self,
+        *,
+        attn_metadata: LServeAttentionMetadata,
+        retrieval_block_tables: torch.Tensor,
+        retrieval_context_lens: torch.Tensor,
+        dynamic_sparse_page_idx: torch.Tensor,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """GPU-native TMA fetch: detect_misses -> fire_and_wait -> staging.
+
+        Replaces the CPU-orchestrated host path with a fully GPU-resident
+        pipeline.  On failure, automatically disables itself and falls back to
+        the host path for the remainder of the session.
+        """
+        try:
+            worker = self._tma_worker
+            assert worker is not None
+            tag = worker.next_tag()
+            layer_position = self._resolve_layer_position(attn_metadata)
+
+            # Kernel 1: detect misses (writes directly to peer request buffer)
+            worker.detect_misses(
+                block_tables=retrieval_block_tables,
+                selected_pages=dynamic_sparse_page_idx,
+                context_lens=retrieval_context_lens,
+                request_tag=tag,
+                layer_idx=layer_position,
+            )
+
+            # Kernel 2: signal prefill persistent kernel + poll completion
+            worker.fire_and_wait(request_tag=tag)
+
+            # Build pointer table from staging buffer addresses
+            retrieval_layout = attn_metadata.retrieval_kv_layouts[layer_position]
+            num_rows = int(retrieval_block_tables.shape[0])
+            row_request_indices = self._get_unified_kv_row_request_indices(
+                attn_metadata, num_rows,
+            )
+            pointer_table = worker.build_pointer_table(
+                block_tables=retrieval_block_tables,
+                retrieval_layout=retrieval_layout,
+            )
+            return pointer_table, [worker.staging_buffer]
+        except Exception:
+            logger.warning(
+                "LServe TMA fetch failed, falling back to host path for "
+                "remainder of session.",
+                exc_info=True,
+            )
+            self._tma_fetch_enabled = False
+            return self._maybe_fetch_unified_kv_remote_pages(
+                attn_metadata=attn_metadata,
+                retrieval_block_tables=retrieval_block_tables,
+                retrieval_context_lens=retrieval_context_lens,
+                dynamic_sparse_page_idx=dynamic_sparse_page_idx,
+            )
+
+    def _split_selected_pages_by_residency(
+        self,
+        block_tables: torch.Tensor,
+        selected_pages: torch.Tensor,
+        retrieval_context_lens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Split selected pages into local-only and remote-only tensors.
+
+        Excluded entries are replaced by -1.  The sparse decode kernel maps
+        negative selected pages to invalid time positions, so they do not
+        contribute to the softmax state.
+        """
+        if block_tables.ndim != 2 or selected_pages.ndim not in (2, 3):
+            return selected_pages, selected_pages
+        if block_tables.shape[1] == 0 or selected_pages.numel() == 0:
+            return selected_pages, selected_pages
+
+        if (block_tables.is_cuda and selected_pages.is_cuda
+                and block_tables.dtype == torch.int32
+                and selected_pages.dtype == torch.int32):
+            ext = None
+            try:
+                from vllm.v1.attention.backends.lserve_tma_fetch import (
+                    _load_extension,
+                )
+                ext = _load_extension()
+            except RuntimeError:
+                ext = None
+            split_fn = getattr(
+                ext, "launch_split_selected_pages_by_residency", None,
+            )
+            if split_fn is not None:
+                return split_fn(block_tables.contiguous(), selected_pages.contiguous())
+
+        squeezed_head_dim = selected_pages.ndim == 2
+        pages = selected_pages.unsqueeze(1) if squeezed_head_dim else selected_pages
+        num_rows = int(pages.shape[0])
+        num_heads = int(pages.shape[1])
+        max_table_len = int(block_tables.shape[1])
+        table_rows = min(num_rows, int(block_tables.shape[0]))
+        if table_rows == 0:
+            return selected_pages, selected_pages
+
+        pages = pages[:table_rows]
+        page_ids = pages.to(dtype=torch.int64)
+        valid = (page_ids >= 0) & (page_ids < max_table_len)
+        safe_ids = page_ids.clamp(0, max_table_len - 1)
+        expanded_tables = block_tables[:table_rows].unsqueeze(1).expand(
+            table_rows, num_heads, max_table_len,
+        )
+        block_ids = expanded_tables.gather(2, safe_ids)
+
+        masked_out_pages = torch.full_like(page_ids, -1)
+        local_pages = torch.where(
+            valid & (block_ids >= 0), page_ids, masked_out_pages,
+        ).to(selected_pages.dtype)
+        remote_pages = torch.where(
+            valid & (block_ids == LSERVE_REMOTE_BLOCK_ID), page_ids, masked_out_pages,
+        ).to(selected_pages.dtype)
+
+        if table_rows != num_rows:
+            tail = pages.new_full(
+                (num_rows - table_rows, num_heads, pages.shape[2]),
+                0,
+            )
+            local_pages = torch.cat((local_pages, tail), dim=0)
+            remote_pages = torch.cat((remote_pages, tail), dim=0)
+        if squeezed_head_dim:
+            return (
+                local_pages[:, 0, :].contiguous(),
+                remote_pages[:, 0, :].contiguous(),
+            )
+        return local_pages.contiguous(), remote_pages.contiguous()
+
+    def _filter_local_pages(
+        self,
+        block_tables: torch.Tensor,
+        selected_pages: torch.Tensor,
+        retrieval_context_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        """Filter selected pages to keep only locally-resident ones.
+
+        For each (row, slot) in selected_pages, looks up block_tables[row, page_id].
+        If block_id >= 0 (local): keeps the page_id.
+        If block_id == -1 (remote): replaces with the LAST valid page of that
+        row (safe padding — kernel re-reads same page, no impact on correctness
+        since the merge step properly weights via LSE).
+
+        Returns a tensor of same shape as selected_pages.
+        """
+        orig_shape = selected_pages.shape
+        device = selected_pages.device
+        max_table_len = block_tables.shape[1]
+        num_bt_rows = block_tables.shape[0]
+
+        # Flatten selected_pages to 2D [num_rows, budget] for gather
+        if selected_pages.ndim == 3:
+            flat_pages = selected_pages.reshape(-1, orig_shape[-1])
+        elif selected_pages.ndim == 2:
+            flat_pages = selected_pages
+        else:
+            return selected_pages
+
+        num_rows = flat_pages.shape[0]
+        budget = flat_pages.shape[1]
+
+        # Clamp page_ids into valid table range for safe gather
+        page_ids = flat_pages.to(dtype=torch.int64)
+        valid_mask = (page_ids >= 0) & (page_ids < max_table_len)
+        safe_ids = page_ids.clamp(0, max_table_len - 1)
+
+        # block_tables may have fewer rows than flat num_rows (multi-head expansion)
+        # Map each row to the correct block_table row
+        if num_rows > num_bt_rows:
+            # Multi-head case: rows repeat the same block table row
+            # Use modulo to map back
+            bt_row_idx = torch.arange(num_rows, device=device) % num_bt_rows
+            expanded_bt = block_tables[bt_row_idx]  # [num_rows, max_table_len]
+        else:
+            expanded_bt = block_tables[:num_rows]
+
+        # Gather block_ids for all selected pages
+        block_ids = expanded_bt.gather(1, safe_ids)  # [num_rows, budget]
+
+        # Mask: keep page_id if block_id >= 0 and page_id was valid
+        is_local = valid_mask & (block_ids >= 0)
+
+        # For remote entries, use the last valid page of that row as padding.
+        # This is safe: the kernel will read that page's KV data (already counted
+        # in local attention), and the merge step uses LSE to properly weight.
+        # Compute last valid page per row: (context_len - 1) / tokens_per_block
+        # Expand retrieval_context_lens to match flat_pages rows
+        if retrieval_context_lens.shape[0] < num_rows:
+            # Multi-head expansion: repeat context_lens
+            ctx_expanded = retrieval_context_lens.repeat(
+                (num_rows + retrieval_context_lens.shape[0] - 1)
+                // retrieval_context_lens.shape[0]
+            )[:num_rows]
+        else:
+            ctx_expanded = retrieval_context_lens[:num_rows]
+        last_page = (
+            (ctx_expanded.to(torch.int64) - 1) // self.tokens_per_block
+        ).clamp(min=0)
+        # Broadcast to [num_rows, budget]
+        pad_values = last_page.unsqueeze(1).expand_as(flat_pages)
+
+        # Build output: keep original page_ids where local, use last_page where remote
+        local_pages = torch.where(
+            is_local,
+            flat_pages,
+            pad_values,
+        )
+        # Reshape back to original shape
+        return local_pages.reshape(orig_shape).to(selected_pages.dtype)
+
+    def _filter_remote_pages(
+        self,
+        block_tables: torch.Tensor,
+        selected_pages: torch.Tensor,
+        retrieval_context_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        """Filter selected pages to keep only remote ones (complement of local).
+
+        Keeps page_ids where block_id == REMOTE_BLOCK_ID (-1).
+        Replaces local/invalid entries with last_valid_page (safe padding).
+        """
+        from vllm.v1.lserve_unified_kv import LSERVE_REMOTE_BLOCK_ID
+
+        orig_shape = selected_pages.shape
+        device = selected_pages.device
+        max_table_len = block_tables.shape[1]
+        num_bt_rows = block_tables.shape[0]
+
+        if selected_pages.ndim == 3:
+            flat_pages = selected_pages.reshape(-1, orig_shape[-1])
+        elif selected_pages.ndim == 2:
+            flat_pages = selected_pages
+        else:
+            return selected_pages
+
+        num_rows = flat_pages.shape[0]
+
+        page_ids = flat_pages.to(dtype=torch.int64)
+        valid_mask = (page_ids >= 0) & (page_ids < max_table_len)
+        safe_ids = page_ids.clamp(0, max_table_len - 1)
+
+        if num_rows > num_bt_rows:
+            bt_row_idx = torch.arange(num_rows, device=device) % num_bt_rows
+            expanded_bt = block_tables[bt_row_idx]
+        else:
+            expanded_bt = block_tables[:num_rows]
+
+        block_ids = expanded_bt.gather(1, safe_ids)
+
+        # Keep only remote pages
+        is_remote = valid_mask & (block_ids == LSERVE_REMOTE_BLOCK_ID)
+
+        # Pad non-remote entries with last valid page (safe for kernel access)
+        if retrieval_context_lens.shape[0] < num_rows:
+            ctx_expanded = retrieval_context_lens.repeat(
+                (num_rows + retrieval_context_lens.shape[0] - 1)
+                // retrieval_context_lens.shape[0]
+            )[:num_rows]
+        else:
+            ctx_expanded = retrieval_context_lens[:num_rows]
+        last_page = (
+            (ctx_expanded.to(torch.int64) - 1) // self.tokens_per_block
+        ).clamp(min=0)
+        pad_values = last_page.unsqueeze(1).expand_as(flat_pages)
+
+        remote_pages = torch.where(
+            is_remote,
+            flat_pages,
+            pad_values,
+        )
+        return remote_pages.reshape(orig_shape).to(selected_pages.dtype)
+
+    def _build_remote_attention_inputs(
+        self,
+        q: torch.Tensor,
+        staging_buffer: torch.Tensor,
+        remote_page_table: torch.Tensor,
+        remote_page_counts: torch.Tensor,
+        retrieval_head_flags: torch.Tensor,
+        head_rank_table: torch.Tensor,
+        num_retrieval_kv_heads: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Convert remote_page_table into CSR format for fine_grained_remote_attention.
+
+        Parameters
+        ----------
+        q : Tensor
+            Query tensor [batch, num_heads, head_dim].
+        staging_buffer : Tensor
+            Staging buffer [max_pages, page_elems] bf16 (raw page bytes).
+        remote_page_table : Tensor[int32]
+            [num_rows, budget] — staging indices per row, compact, -1 for unused.
+        remote_page_counts : Tensor[int32]
+            [num_rows] — number of remote pages per row.
+
+        Returns
+        -------
+        remote_pages : Tensor
+            [total_remote_pages, page_size_bytes] int8 — gathered remote pages.
+        row_head_offsets : Tensor[int32]
+            [num_rows + 1] — CSR offsets (cumulative page counts).
+        row_head_lengths : Tensor[int32]
+            [num_rows] — token counts per row (pages * tokens_per_block).
+        """
+        device = q.device
+        num_rows = remote_page_counts.shape[0]
+
+        # Build CSR offsets from remote_page_counts
+        row_head_offsets = torch.zeros(
+            num_rows + 1, dtype=torch.int32, device=device
+        )
+        row_head_offsets[1:] = remote_page_counts.cumsum(0).to(torch.int32)
+        total_remote_pages = int(row_head_offsets[-1].item())
+
+        # Token lengths per row
+        row_head_lengths = (
+            remote_page_counts * self.tokens_per_block
+        ).to(torch.int32)
+
+        if total_remote_pages == 0:
+            # No remote pages: return empty tensors
+            page_bytes = staging_buffer.shape[1] * 2  # bf16 → bytes
+            remote_pages = torch.empty(
+                (0, page_bytes), dtype=torch.int8, device=device
+            )
+            return remote_pages, row_head_offsets, row_head_lengths
+
+        # Gather staging indices for all rows (compact)
+        # Collect all valid indices from remote_page_table
+        all_staging_indices = torch.empty(
+            total_remote_pages, dtype=torch.int64, device=device
+        )
+        # Build the flat index list from per-row compact table
+        offsets_cpu = row_head_offsets.cpu()
+        counts_cpu = remote_page_counts.cpu()
+        # Use a vectorized approach: flatten the valid entries
+        # remote_page_table[row, :count] for each row
+        idx_list = []
+        for row in range(num_rows):
+            cnt = int(counts_cpu[row].item())
+            if cnt > 0:
+                idx_list.append(remote_page_table[row, :cnt])
+        if idx_list:
+            all_staging_indices = torch.cat(idx_list).to(torch.int64)
+        else:
+            all_staging_indices = torch.empty(0, dtype=torch.int64, device=device)
+
+        # Gather pages from staging buffer
+        # staging_buffer is [max_pages, page_elems] bf16
+        # Reinterpret as int8 for the kernel: [max_pages, page_bytes]
+        page_elems = staging_buffer.shape[1]
+        staging_int8 = staging_buffer.view(torch.int8).reshape(-1, page_elems * 2)
+        remote_pages = staging_int8.index_select(0, all_staging_indices).contiguous()
+
+        return remote_pages, row_head_offsets, row_head_lengths
+
+    def _expand_kv_head_metadata_to_query_heads(
+        self,
+        retrieval_head_flags: torch.Tensor,
+        head_rank_table: torch.Tensor,
+        *,
+        num_query_heads: int,
+        num_retrieval_kv_heads: int,
+        num_streaming_kv_heads: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Expand KV-head metadata to query-head metadata for remote attention."""
+        if int(retrieval_head_flags.numel()) == num_query_heads:
+            return retrieval_head_flags, head_rank_table
+        num_kv_heads = num_retrieval_kv_heads + num_streaming_kv_heads
+        if num_kv_heads <= 0 or num_query_heads % num_kv_heads != 0:
+            raise RuntimeError(
+                "Cannot expand LServe head metadata: "
+                f"num_query_heads={num_query_heads}, num_kv_heads={num_kv_heads}, "
+                f"flags={int(retrieval_head_flags.numel())}."
+            )
+        repeat = num_query_heads // num_kv_heads
+        if int(retrieval_head_flags.numel()) != num_kv_heads:
+            raise RuntimeError(
+                "Unexpected LServe head metadata shape: "
+                f"flags={int(retrieval_head_flags.numel())}, "
+                f"expected {num_kv_heads} or {num_query_heads}."
+            )
+        return (
+            retrieval_head_flags.repeat_interleave(repeat).contiguous(),
+            head_rank_table.repeat_interleave(repeat).contiguous(),
+        )
+
+    def _pk_fetch_remote_attention_inputs(
+        self,
+        *,
+        attn_metadata: LServeAttentionMetadata,
+        retrieval_block_tables: torch.Tensor,
+        retrieval_context_lens: torch.Tensor,
+        dynamic_sparse_page_idx: torch.Tensor,
+        num_query_heads: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fetch selected remote pages and build CSR inputs for remote attention."""
+        from vllm.distributed.kv_transfer import get_kv_transfer_group
+        from vllm.v1.attention.backends.lserve_tma_fetch import _load_extension
+
+        connector = get_kv_transfer_group()
+        is_ready = getattr(connector, "is_pk_ready", None)
+        if is_ready is None or not is_ready():
+            raise RuntimeError("LServe split attention requires a ready PK fetcher.")
+        ext = _load_extension()
+        if not ext.is_initialized():
+            raise RuntimeError("LServe split attention PK extension is not initialized.")
+
+        if (
+            retrieval_block_tables.ndim != 2
+            or dynamic_sparse_page_idx.numel() == 0
+            or attn_metadata.req_ids is None
+            or attn_metadata.retrieval_group_idx is None
+        ):
+            empty_pages = torch.empty(
+                (0, 0), dtype=torch.int8, device=retrieval_block_tables.device,
+            )
+            empty_offsets = torch.zeros(
+                num_query_heads + 1,
+                dtype=torch.int32,
+                device=retrieval_block_tables.device,
+            )
+            empty_lengths = torch.zeros(
+                num_query_heads,
+                dtype=torch.int32,
+                device=retrieval_block_tables.device,
+            )
+            return empty_pages, empty_offsets, empty_lengths
+
+        num_rows = int(retrieval_block_tables.shape[0])
+        row_request_indices = self._get_unified_kv_row_request_indices(
+            attn_metadata, num_rows,
+        )
+        if row_request_indices is None:
+            return (
+                torch.empty((0, 0), dtype=torch.int8, device=retrieval_block_tables.device),
+                torch.zeros(num_rows * num_query_heads + 1, dtype=torch.int32,
+                            device=retrieval_block_tables.device),
+                torch.zeros(num_rows * num_query_heads, dtype=torch.int32,
+                            device=retrieval_block_tables.device),
+            )
+
+        layer_position = self._resolve_layer_position(attn_metadata)
+        selected_rows = dynamic_sparse_page_idx[:num_rows].reshape(
+            num_rows, -1,
+        ).contiguous().to(torch.int32)
+        context_lens_i32 = retrieval_context_lens[:num_rows].contiguous().to(
+            torch.int32,
+        )
+        block_tables_i32 = retrieval_block_tables[:num_rows].contiguous().to(
+            torch.int32,
+        )
+        row_to_request = self._get_unified_kv_row_to_request_tensor(
+            attn_metadata, num_rows, device=retrieval_block_tables.device,
+        )
+        selected_page_count = (
+            _lserve_pk_selected_page_count_for_metrics(
+                selected_rows,
+                context_lens_i32,
+                row_to_request,
+                tokens_per_block=self.tokens_per_block,
+                max_table_len=int(block_tables_i32.shape[1]),
+            )
+            if _lserve_pk_fire_and_wait_metrics_enabled()
+            else None
+        )
+
+        request_tag = self._next_pk_request_tag()
+        ext.launch_detect_misses(
+            block_tables_i32,
+            selected_rows,
+            context_lens_i32,
+            row_to_request,
+            self.tokens_per_block,
+            request_tag,
+            layer_position,
+        )
+        error_code, last_tag, miss_count = _launch_lserve_pk_fire_and_wait_and_record(
+            ext,
+            request_tag,
+            selected_page_count=selected_page_count,
+        )
+        if error_code != 0:
+            error_names = {0: "OK", 1: "TIMEOUT", 2: "OVERFLOW"}
+            raise RuntimeError(
+                "LServe split attention PK fetch failed: "
+                f"error_code={error_code} ({error_names.get(error_code, 'UNKNOWN')}), "
+                f"request_tag={request_tag}, last_completed_tag={last_tag}."
+            )
+        if miss_count == 0:
+            empty_pages = torch.empty(
+                (0, 0), dtype=torch.int8, device=retrieval_block_tables.device,
+            )
+            empty_offsets = torch.zeros(
+                num_rows * num_query_heads + 1,
+                dtype=torch.int32,
+                device=retrieval_block_tables.device,
+            )
+            empty_lengths = torch.zeros(
+                num_rows * num_query_heads,
+                dtype=torch.int32,
+                device=retrieval_block_tables.device,
+            )
+            return empty_pages, empty_offsets, empty_lengths
+
+        staging_ptr = connector.get_pk_staging_ptr()
+        if staging_ptr == 0:
+            raise RuntimeError("LServe split attention: PK staging pointer is 0.")
+        retrieval_layout = attn_metadata.retrieval_kv_layouts[layer_position]
+        page_stride = int(retrieval_layout[2])
+
+        if dynamic_sparse_page_idx.ndim == 3:
+            selected_by_head = dynamic_sparse_page_idx[:num_rows].reshape(
+                num_rows * num_query_heads, -1,
+            )
+        else:
+            selected_by_head = dynamic_sparse_page_idx[:num_rows].unsqueeze(1).expand(
+                num_rows, num_query_heads, -1,
+            ).reshape(num_rows * num_query_heads, -1)
+        selected_by_head = selected_by_head.contiguous().to(torch.int32)
+        row_to_request_heads = row_to_request.repeat_interleave(num_query_heads)
+
+        remote_page_table, _remote_page_counts = (
+            ext.launch_build_remote_page_table_for_heads(
+                block_tables_i32,
+                selected_by_head,
+                context_lens_i32,
+                row_to_request_heads,
+                self.tokens_per_block,
+            )
+        )
+        remote_valid = remote_page_table >= 0
+        row_page_counts = remote_valid.sum(dim=1).to(torch.int32)
+        row_head_offsets = torch.zeros(
+            row_page_counts.numel() + 1,
+            dtype=torch.int32,
+            device=retrieval_block_tables.device,
+        )
+        row_head_offsets[1:] = row_page_counts.cumsum(0).to(torch.int32)
+        row_head_lengths = (row_page_counts * self.tokens_per_block).to(torch.int32)
+        staging_indices = remote_page_table[remote_valid].to(torch.int64).contiguous()
+        remote_pages = ext.launch_gather_staging_pages(
+            staging_indices,
+            int(staging_ptr),
+            page_stride,
+        )
+        return remote_pages, row_head_offsets, row_head_lengths
+
+    def _pk_fetch_remote_pointer_table(
+        self,
+        *,
+        attn_metadata: LServeAttentionMetadata,
+        retrieval_block_tables: torch.Tensor,
+        retrieval_context_lens: torch.Tensor,
+        dynamic_sparse_page_idx: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Fetch selected remote pages and build a remote-only 3D pointer table."""
+        from vllm.distributed.kv_transfer import get_kv_transfer_group
+        from vllm.v1.attention.backends.lserve_tma_fetch import _load_extension
+
+        connector = get_kv_transfer_group()
+        is_ready = getattr(connector, "is_pk_ready", None)
+        if is_ready is None or not is_ready():
+            raise RuntimeError("LServe split attention requires a ready PK fetcher.")
+        ext = _load_extension()
+        if not ext.is_initialized():
+            raise RuntimeError("LServe split attention PK extension is not initialized.")
+        if (
+            retrieval_block_tables.ndim != 2
+            or dynamic_sparse_page_idx.numel() == 0
+            or attn_metadata.req_ids is None
+            or attn_metadata.retrieval_group_idx is None
+        ):
+            return None
+
+        num_rows = int(retrieval_block_tables.shape[0])
+        row_request_indices = self._get_unified_kv_row_request_indices(
+            attn_metadata, num_rows,
+        )
+        if row_request_indices is None:
+            return None
+
+        layer_position = self._resolve_layer_position(attn_metadata)
+        selected_rows = dynamic_sparse_page_idx[:num_rows].reshape(
+            num_rows, -1,
+        ).contiguous().to(torch.int32)
+        context_lens_i32 = retrieval_context_lens[:num_rows].contiguous().to(
+            torch.int32,
+        )
+        block_tables_i32 = retrieval_block_tables[:num_rows].contiguous().to(
+            torch.int32,
+        )
+        row_to_request = self._get_unified_kv_row_to_request_tensor(
+            attn_metadata, num_rows, device=retrieval_block_tables.device,
+        )
+        selected_page_count = (
+            _lserve_pk_selected_page_count_for_metrics(
+                selected_rows,
+                context_lens_i32,
+                row_to_request,
+                tokens_per_block=self.tokens_per_block,
+                max_table_len=int(block_tables_i32.shape[1]),
+            )
+            if _lserve_pk_fire_and_wait_metrics_enabled()
+            else None
+        )
+
+        request_tag = self._next_pk_request_tag()
+        ext.launch_detect_misses(
+            block_tables_i32,
+            selected_rows,
+            context_lens_i32,
+            row_to_request,
+            self.tokens_per_block,
+            request_tag,
+            layer_position,
+        )
+        error_code, last_tag, miss_count = _launch_lserve_pk_fire_and_wait_and_record(
+            ext,
+            request_tag,
+            selected_page_count=selected_page_count,
+        )
+        if error_code != 0:
+            error_names = {0: "OK", 1: "TIMEOUT", 2: "OVERFLOW"}
+            raise RuntimeError(
+                "LServe split attention PK fetch failed: "
+                f"error_code={error_code} ({error_names.get(error_code, 'UNKNOWN')}), "
+                f"request_tag={request_tag}, last_completed_tag={last_tag}."
+            )
+        if miss_count == 0:
+            return None
+
+        staging_ptr = connector.get_pk_staging_ptr()
+        if staging_ptr == 0:
+            raise RuntimeError("LServe split attention: PK staging pointer is 0.")
+        retrieval_layout = attn_metadata.retrieval_kv_layouts[layer_position]
+        page_stride = int(retrieval_layout[2])
+        v_offset = int(retrieval_layout[1]) - int(retrieval_layout[0])
+        return ext.launch_build_remote_pointer_table(
+            block_tables_i32,
+            row_to_request,
+            int(staging_ptr),
+            page_stride,
+            v_offset,
+        )
+
+    def _forward_fine_grained_sparse_phase4(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_metadata: LServeAttentionMetadata,
+        decode_retrieval_block_tables: torch.Tensor,
+        decode_streaming_block_tables: torch.Tensor,
+        retrieval_head_flags: torch.Tensor,
+        head_rank_table: torch.Tensor,
+        dynamic_sparse_page_idx: torch.Tensor,
+        retrieval_context_lens: torch.Tensor,
+        *,
+        num_retrieval_kv_heads: int,
+        num_streaming_kv_heads: int,
+        timestep: int,
+        size_per_retrieval_token: int,
+        size_per_streaming_token: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Phase 4: split resident/remote retrieval attention and merge LSE."""
+        local_selected_pages, remote_selected_pages = (
+            self._split_selected_pages_by_residency(
+                decode_retrieval_block_tables,
+                dynamic_sparse_page_idx,
+                retrieval_context_lens,
+            )
+        )
+        local_output, local_lse = (
+            self._get_kernels().fine_grained_sparse_attention_with_lse(
+                q, k, v,
+                decode_retrieval_block_tables,
+                decode_streaming_block_tables,
+                retrieval_head_flags,
+                head_rank_table,
+                local_selected_pages.contiguous(),
+                retrieval_context_lens,
+                self.alibi_slopes,
+                self.memory_max_len,
+                self.tokens_per_block,
+                size_per_retrieval_token,
+                size_per_streaming_token,
+                self.sink_size,
+                self.local_size,
+                _ceil_div(self.sink_size, self.tokens_per_block),
+                _ceil_div(self.local_size, self.tokens_per_block),
+                num_retrieval_kv_heads,
+                num_streaming_kv_heads,
+                timestep,
+                self.rotary_embedding_dim,
+                self.rotary_base,
+                self.rope_scaling_factor,
+                self.neox_rotary_style,
+                self.int4_kv,
+                self.kv_cache_with_zeros,
+                self.sub_chunk_size,
+                num_retrieval_kv_heads * self.head_dim,
+                self.multiblock_switch,
+                *self._get_layer_kv_layout_args(attn_metadata),
+            )
+        )
+
+        remote_pointer_table = self._pk_fetch_remote_pointer_table(
+            attn_metadata=attn_metadata,
+            retrieval_block_tables=decode_retrieval_block_tables,
+            retrieval_context_lens=retrieval_context_lens,
+            dynamic_sparse_page_idx=dynamic_sparse_page_idx,
+        )
+        if remote_pointer_table is None:
+            return local_output, dynamic_sparse_page_idx
+        remote_output, remote_lse = (
+            self._get_kernels().fine_grained_sparse_attention_with_lse(
+                q, k, v,
+                remote_pointer_table,
+                decode_streaming_block_tables,
+                retrieval_head_flags,
+                head_rank_table,
+                remote_selected_pages.contiguous(),
+                retrieval_context_lens,
+                self.alibi_slopes,
+                self.memory_max_len,
+                self.tokens_per_block,
+                size_per_retrieval_token,
+                size_per_streaming_token,
+                self.sink_size,
+                self.local_size,
+                _ceil_div(self.sink_size, self.tokens_per_block),
+                _ceil_div(self.local_size, self.tokens_per_block),
+                num_retrieval_kv_heads,
+                num_streaming_kv_heads,
+                timestep,
+                self.rotary_embedding_dim,
+                self.rotary_base,
+                self.rope_scaling_factor,
+                self.neox_rotary_style,
+                self.int4_kv,
+                self.kv_cache_with_zeros,
+                self.sub_chunk_size,
+                num_retrieval_kv_heads * self.head_dim,
+                self.multiblock_switch,
+                *self._get_layer_kv_layout_args(attn_metadata),
+                include_current_token=False,
+                disable_streaming_heads=True,
+            )
+        )
+        output = torch.empty_like(local_output)
+        output_lse = torch.empty_like(local_lse, dtype=torch.float32)
+        merge_attn_states(
+            output,
+            local_output,
+            local_lse,
+            remote_output,
+            remote_lse,
+            output_lse,
+            None,
+        )
+        return output, dynamic_sparse_page_idx
+
+    def _get_unified_kv_row_to_request_tensor(
+        self,
+        attn_metadata: LServeAttentionMetadata,
+        num_rows: int,
+        *,
+        device: torch.device | None = None,
+    ) -> torch.Tensor:
+        """Build a GPU [num_rows] int32 tensor mapping rows to request indices."""
+        if device is None:
+            device = attn_metadata.retrieval_context_lens.device
+
+        cache = self._get_metadata_row_cache(attn_metadata)
+        cache_key = ("row_to_request_tensor", num_rows, device.type, device.index)
+        cached = cache.get(cache_key)
+        if isinstance(cached, torch.Tensor) and cached.device == device:
+            return cached
+
+        if attn_metadata.req_ids is None:
+            row_to_request = torch.arange(num_rows, dtype=torch.int32, device=device)
+            cache[cache_key] = row_to_request
+            return row_to_request
+
+        num_req_ids = len(attn_metadata.req_ids)
+        if num_rows <= num_req_ids:
+            row_to_request = torch.arange(num_rows, dtype=torch.int32, device=device)
+            cache[cache_key] = row_to_request
+            return row_to_request
+
+        cu_seqlens = self._get_decode_cu_seqlens(attn_metadata)
+        query_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(
+            device=device, dtype=torch.int64,
+        )
+        row_to_request = torch.repeat_interleave(
+            torch.arange(num_req_ids, device=device, dtype=torch.int32),
+            query_lens,
+        )[:num_rows].contiguous()
+        cache[cache_key] = row_to_request
+        return row_to_request
 
     def _dynamic_select_topk_pages(
         self,
@@ -2754,14 +4362,32 @@ class LServeDecodeAttention:
                 )
             )
         remote_page_tensors: list[torch.Tensor] = []
-        decode_retrieval_block_tables, remote_page_tensors = (
-            self._maybe_fetch_unified_kv_remote_pages(
-                attn_metadata=attn_metadata,
-                retrieval_block_tables=decode_retrieval_block_tables,
-                retrieval_context_lens=retrieval_context_lens,
-                dynamic_sparse_page_idx=dynamic_sparse_page_idx,
+        if _lserve_unified_kv_fetch_mode() == "tma":
+            # Phase 4: split local/remote attention + merge
+            # Works with or without TMA worker — uses host fetch as fallback
+            return self._forward_fine_grained_sparse_phase4(
+                q, k, v, attn_metadata,
+                decode_retrieval_block_tables,
+                decode_streaming_block_tables,
+                retrieval_head_flags,
+                head_rank_table,
+                dynamic_sparse_page_idx,
+                retrieval_context_lens,
+                num_retrieval_kv_heads=num_retrieval_kv_heads,
+                num_streaming_kv_heads=num_streaming_kv_heads,
+                timestep=timestep,
+                size_per_retrieval_token=size_per_retrieval_token,
+                size_per_streaming_token=size_per_streaming_token,
             )
-        )
+        else:
+            decode_retrieval_block_tables, remote_page_tensors = (
+                self._maybe_fetch_unified_kv_remote_pages(
+                    attn_metadata=attn_metadata,
+                    retrieval_block_tables=decode_retrieval_block_tables,
+                    retrieval_context_lens=retrieval_context_lens,
+                    dynamic_sparse_page_idx=dynamic_sparse_page_idx,
+                )
+            )
         output = self._get_kernels().fine_grained_sparse_attention(
             q,
             k,
@@ -3742,6 +5368,15 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
         self._paged_min_max_pool = None
         self._debug_events_emitted = 0
 
+        _report_lserve_page_size_once(
+            tokens_per_block=self.tokens_per_block,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_size,
+            kv_dtype=self.kv_dtype,
+            kv_quant_granularity=self.kv_quant_granularity,
+            sparse_decode_mode=self.sparse_decode_mode,
+            sub_chunk_size=self.sub_chunk_size,
+        )
         self._debug_log_init()
 
     def _should_debug_layer(self, layer_idx: int) -> bool:

@@ -52,4 +52,7 @@ torch::Tensor single_query_attention(const torch::Tensor q,
                                      const int64_t streaming_base_k_ptr,
                                      const int64_t streaming_base_v_ptr,
                                      const int streaming_bytes_per_block_k,
-                                     const int streaming_bytes_per_block_v);
+                                     const int streaming_bytes_per_block_v,
+                                     c10::optional<torch::Tensor> output_lse_ = c10::nullopt,
+                                     const bool include_current_token = true,
+                                     const bool disable_streaming_heads = false);

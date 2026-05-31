@@ -387,4 +387,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     "single_query_page_selector",
     &single_query_page_selector,
     "single query page selector kernel for dynamic_sparse with min-max stats");
+  m.def(
+    "build_selector_stats_pointer_table",
+    &build_selector_stats_pointer_table,
+    "build LServe selector stats pointer table");
 }

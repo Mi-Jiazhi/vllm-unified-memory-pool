@@ -1195,6 +1195,28 @@ define_extension_target(
   USE_SABI 3
   WITH_SOABI)
 
+#
+# LServe TMA Fetch extension (Hopper sm_90 only, optional)
+#
+if(VLLM_GPU_LANG STREQUAL "CUDA")
+  # Check if sm_90 is in the target architectures
+  list(FIND VLLM_GPU_ARCHES "9.0" _sm90_idx)
+  if(NOT _sm90_idx EQUAL -1)
+    message(STATUS "Enabling LServe TMA Fetch extension (sm_90).")
+    set(VLLM_LSERVE_TMA_FETCH_SRC
+      "csrc/lserve_tma_fetch/lserve_tma_fetch.cu")
+    define_extension_target(
+      _lserve_tma_fetch_C
+      DESTINATION vllm
+      LANGUAGE CUDA
+      SOURCES ${VLLM_LSERVE_TMA_FETCH_SRC}
+      COMPILE_FLAGS ${VLLM_GPU_FLAGS} -gencode=arch=compute_90,code=sm_90
+      ARCHITECTURES "9.0"
+      USE_SABI 3
+      WITH_SOABI)
+  endif()
+endif()
+
 if(VLLM_GPU_LANG STREQUAL "HIP")
   #
   # _rocm_C extension

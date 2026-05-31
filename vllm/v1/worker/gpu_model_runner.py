@@ -146,6 +146,12 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
+from vllm.v1.lserve_unified_kv import (
+    LSERVE_REMOTE_BLOCK_ID,
+    get_unified_kv_warm_policy,
+    is_lserve_unified_kv_enabled,
+    read_lserve_layer_score_topk_warm_pages,
+)
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -2732,6 +2738,57 @@ class GPUModelRunner(
                     self, "_lserve_block_id_table_cache", lserve_table_cache
                 )
 
+            def _score_topk_layer_retrieval_rows(
+                layer_name: str,
+            ) -> list[list[int]]:
+                if (
+                    not is_lserve_unified_kv_enabled()
+                    or get_unified_kv_warm_policy() != "score_topk"
+                    or not retrieval_rows
+                ):
+                    return retrieval_rows
+                layer_rows: list[list[int]] = []
+                changed = False
+                for req_idx, row in enumerate(retrieval_rows):
+                    if req_idx >= num_reqs:
+                        layer_rows.append(row)
+                        continue
+                    request_id = str(self.input_batch.req_ids[req_idx])
+                    selected_pages = read_lserve_layer_score_topk_warm_pages(
+                        request_id,
+                        layer_name,
+                        kv_cache_gid,
+                        len(row),
+                    )
+                    if selected_pages is None:
+                        layer_rows.append(row)
+                        continue
+                    local_block_ids = [
+                        int(block_id)
+                        for block_id in row
+                        if int(block_id) != LSERVE_REMOTE_BLOCK_ID
+                    ]
+                    reserved_block_ids = local_block_ids[:len(selected_pages)]
+                    reserved_block_set = set(reserved_block_ids)
+                    layer_row = [LSERVE_REMOTE_BLOCK_ID] * len(row)
+                    for page_id, block_id in zip(
+                        selected_pages,
+                        reserved_block_ids,
+                        strict=False,
+                    ):
+                        if 0 <= page_id < len(layer_row):
+                            layer_row[page_id] = block_id
+                    for page_id, block_id in enumerate(row):
+                        block_id = int(block_id)
+                        if (
+                            block_id != LSERVE_REMOTE_BLOCK_ID
+                            and block_id not in reserved_block_set
+                        ):
+                            layer_row[page_id] = block_id
+                    layer_rows.append(layer_row)
+                    changed = True
+                return layer_rows if changed else retrieval_rows
+
             empty_retrieval_block_id_table = _empty_lserve_block_id_table(1)
             empty_streaming_block_id_table = _empty_lserve_block_id_table(
                 streaming_capacity
@@ -2747,6 +2804,18 @@ class GPUModelRunner(
                 retrieval_head_count = int(retrieval_head_counts[layer_idx])
                 layer_has_retrieval_heads = retrieval_head_count > 0
                 layer_has_streaming_heads = retrieval_head_count < num_kv_heads
+                layer_retrieval_rows = retrieval_rows
+                layer_retrieval_block_id_table = retrieval_block_id_table
+                if layer_has_retrieval_heads:
+                    layer_retrieval_rows = _score_topk_layer_retrieval_rows(
+                        layer_name
+                    )
+                    if layer_retrieval_rows is not retrieval_rows:
+                        layer_retrieval_block_id_table = (
+                            _build_lserve_block_id_table_from_cpu(
+                                layer_retrieval_rows
+                            )
+                        )
 
                 # Fix 12: Place min-max stats between K and V data so C++
                 # kernels can access stats at k_ptr + mBytesPerSeq +
@@ -2766,7 +2835,7 @@ class GPUModelRunner(
                                 bytes_per_block_k=retrieval_spec.page_size_bytes,
                                 bytes_per_block_v=retrieval_spec.page_size_bytes,
                             )
-                            for block_ids in retrieval_rows
+                            for block_ids in layer_retrieval_rows
                         ]
                         retrieval_pointer_table, retrieval_pointer_np = (
                             _pad_lserve_pointer_rows(retrieval_pointer_rows)
@@ -2775,7 +2844,7 @@ class GPUModelRunner(
                         if compare_pointer_tables:
                             resolved_pointer_np = (
                                 _resolve_lserve_block_id_rows_to_pointer_np(
-                                    retrieval_rows,
+                                    layer_retrieval_rows,
                                     base_k_ptr=retrieval_raw.data_ptr(),
                                     base_v_ptr=retrieval_v_ptr,
                                     bytes_per_block_k=(
@@ -2795,7 +2864,7 @@ class GPUModelRunner(
                     retrieval_tables.append(
                         retrieval_pointer_table
                         if use_legacy_pointer_table
-                        else retrieval_block_id_table
+                        else layer_retrieval_block_id_table
                     )
                 else:
                     retrieval_tables.append(empty_retrieval_block_id_table)
@@ -8026,7 +8095,126 @@ class GPUModelRunner(
                 kv_transfer_group.register_kv_caches(kv_caches)
             kv_transfer_group.set_host_xfer_buffer_ops(copy_kv_blocks)
 
-    def _get_attention_kv_cache_gid(self) -> int:
+        # Initialize GPU-native TMA fetch worker for Unified KV (P/D + tma mode)
+        self._maybe_init_tma_fetch_worker(kv_caches)
+
+    def _maybe_init_tma_fetch_worker(
+        self, kv_caches: dict
+    ) -> None:
+        """Initialize TmaFetchWorker if P/D mode + LSERVE_UNIFIED_KV_FETCH_MODE=tma.
+
+        The worker needs:
+          - prefill's KV cache pool (first KV cache tensor)
+          - prefill's block table (from KV connector)
+          - decode device index
+        """
+        import os
+        if not is_lserve_unified_kv_enabled():
+            return
+        if os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host").lower() != "tma":
+            return
+        if not has_kv_transfer_group():
+            return
+
+        connector = get_kv_transfer_group()
+
+        # kv_caches is a dict[layer_name, Tensor]. Get the first tensor.
+        if not kv_caches:
+            logger.warning(
+                "TMA fetch: no KV caches available, skipping TMA worker init."
+            )
+            return
+
+        # Use the first KV cache tensor as the pool
+        first_layer_name = next(iter(kv_caches))
+        kv_pool = kv_caches[first_layer_name]
+        if not isinstance(kv_pool, torch.Tensor) or kv_pool.ndim != 2:
+            logger.warning(
+                "TMA fetch: KV cache tensor has unexpected shape %s, "
+                "skipping TMA worker init.",
+                tuple(kv_pool.shape),
+            )
+            return
+
+        # Block table: get from connector if available, otherwise build from
+        # kv_cache_config
+        block_table = self._get_prefill_block_table_for_tma()
+        if block_table is None:
+            logger.warning(
+                "TMA fetch: could not obtain block table, "
+                "skipping TMA worker init."
+            )
+            return
+
+        decode_device = kv_pool.device.index
+        # For true P/D, prefill and decode are different devices.
+        # In single-node P/D, the connector knows the peer device.
+        prefill_device = getattr(connector, "prefill_device", None)
+        if prefill_device is None:
+            # Infer: in 2-GPU P/D, decode is current, prefill is the other
+            if torch.cuda.device_count() >= 2:
+                prefill_device = 1 - decode_device
+            else:
+                logger.warning(
+                    "TMA fetch: cannot determine prefill device, "
+                    "skipping TMA worker init."
+                )
+                return
+
+        from vllm.v1.attention.backends.lserve_tma_fetch import (
+            initialize_tma_fetch_worker,
+        )
+
+        try:
+            initialize_tma_fetch_worker(
+                kv_cache_pool=kv_pool,
+                block_table=block_table,
+                decode_device=decode_device,
+                num_sms=int(os.environ.get("LSERVE_TMA_FETCH_NUM_SMS", "4")),
+            )
+            logger.info(
+                "LServe TMA fetch worker initialized: "
+                "prefill_device=%d, decode_device=%d, "
+                "kv_pool_shape=%s, block_table_shape=%s",
+                prefill_device,
+                decode_device,
+                tuple(kv_pool.shape),
+                tuple(block_table.shape),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to initialize TMA fetch worker, "
+                "will use host fetch path.",
+                exc_info=True,
+            )
+
+    def _get_prefill_block_table_for_tma(self) -> "torch.Tensor | None":
+        """Get a block table tensor suitable for the TMA persistent kernel.
+
+        Returns a [max_reqs, max_pages] int32 tensor on the prefill GPU,
+        or None if unavailable.
+        """
+        # Try to get from connector
+        connector = get_kv_transfer_group()
+        if hasattr(connector, "get_block_table_tensor"):
+            bt = connector.get_block_table_tensor()
+            if bt is not None:
+                return bt
+
+        # Fallback: build from kv_cache_config
+        if not hasattr(self, "kv_cache_config") or self.kv_cache_config is None:
+            return None
+
+        # Use a reasonable default shape
+        max_reqs = 256
+        max_pages = 4096
+        device = self.device if hasattr(self, "device") else "cuda:0"
+
+        # Identity block table (will be updated by scheduler in-place)
+        block_table = torch.arange(
+            max_pages, dtype=torch.int32, device=device
+        ).unsqueeze(0).expand(max_reqs, -1).contiguous()
+        return block_table
         """Find the KV cache group index for attention layers."""
         for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
             if group.allocate_only:

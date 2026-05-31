@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import os
 from dataclasses import dataclass
 from enum import IntEnum
@@ -67,8 +69,178 @@ def get_unified_kv_warm_policy() -> LServeUnifiedKVWarmPolicy:
 
 
 def get_unified_kv_warm_page_budget() -> int:
-    """Return the maximum warm retrieval pages, where 0 means unlimited."""
+    """Return the maximum warm retrieval pages, where 0 means policy default."""
     return env_nonnegative_int("LSERVE_UNIFIED_KV_WARM_PAGE_BUDGET", 0)
+
+
+def get_unified_kv_warm_topk_tokens(prompt_len: int) -> int:
+    """Return score-topk token budget, defaulting to one third of prompt len."""
+    value = os.getenv("LSERVE_UNIFIED_KV_WARM_TOPK_TOKENS")
+    if value:
+        try:
+            return max(1, int(value))
+        except ValueError:
+            pass
+    return max(1, math.ceil(max(1, prompt_len) / 3))
+
+
+def get_unified_kv_score_topk_file() -> str:
+    """Return the JSONL file used to share score-topk warm pages."""
+    return os.path.abspath(
+        os.path.expanduser(
+            os.getenv(
+                "LSERVE_UNIFIED_KV_SCORE_TOPK_FILE",
+                "lserve_unified_kv_score_topk_pages.jsonl",
+            )
+        )
+    )
+
+
+def is_lserve_unified_kv_record_metrics_enabled() -> bool:
+    """Return whether Unified KV metric sidecar files should be written."""
+    return env_flag_enabled("LSERVE_UNIFIED_KV_RECORD_METRICS")
+
+
+def _read_score_topk_records() -> list[dict[str, object]]:
+    if not is_lserve_unified_kv_record_metrics_enabled():
+        return []
+    path = get_unified_kv_score_topk_file()
+    if not os.path.exists(path):
+        return []
+    records: list[dict[str, object]] = []
+    try:
+        with open(path, encoding="utf-8") as score_file:
+            for line in score_file:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict):
+                    records.append(record)
+    except OSError:
+        return []
+    return records
+
+
+def _sanitize_page_ids(
+    values: object,
+    num_logical_pages: int,
+) -> list[int] | None:
+    if not isinstance(values, list):
+        return None
+    return sorted({
+        int(page_id)
+        for page_id in values
+        if isinstance(page_id, int | float)
+        and 0 <= int(page_id) < num_logical_pages
+    })
+
+
+def read_lserve_score_topk_warm_pages(
+    request_id: str,
+    group_idx: int,
+    num_logical_pages: int,
+) -> list[int] | None:
+    """Read the latest score-topk union pages for one request/group."""
+    selected: list[int] | None = None
+    for record in _read_score_topk_records():
+        if record.get("request_id") != request_id:
+            continue
+        groups = record.get("groups")
+        if not isinstance(groups, dict):
+            continue
+        pages = _sanitize_page_ids(groups.get(str(group_idx)), num_logical_pages)
+        if pages is not None:
+            selected = pages
+    return selected
+
+
+def read_lserve_layer_score_topk_warm_pages(
+    request_id: str,
+    layer_name: str,
+    group_idx: int,
+    num_logical_pages: int,
+) -> list[int] | None:
+    """Read latest score-topk pages for one request/layer/group."""
+    selected: list[int] | None = None
+    for record in _read_score_topk_records():
+        if record.get("request_id") != request_id:
+            continue
+        layers = record.get("layers")
+        if not isinstance(layers, dict):
+            continue
+        layer_entry = layers.get(layer_name)
+        if not isinstance(layer_entry, dict):
+            continue
+        groups = layer_entry.get("groups")
+        if not isinstance(groups, dict):
+            continue
+        pages = _sanitize_page_ids(groups.get(str(group_idx)), num_logical_pages)
+        if pages is not None:
+            selected = pages
+    return selected
+
+
+def read_lserve_score_topk_reserve_pages(
+    request_id: str,
+    group_idx: int,
+    num_logical_pages: int,
+) -> list[int] | None:
+    """Return stable reservation slots sized for per-layer score-topk pages."""
+    max_pages = 0
+    for record in _read_score_topk_records():
+        if record.get("request_id") != request_id:
+            continue
+        layers = record.get("layers")
+        if not isinstance(layers, dict):
+            continue
+        for layer_entry in layers.values():
+            if not isinstance(layer_entry, dict):
+                continue
+            groups = layer_entry.get("groups")
+            if not isinstance(groups, dict):
+                continue
+            pages = _sanitize_page_ids(groups.get(str(group_idx)), num_logical_pages)
+            if pages is not None:
+                max_pages = max(max_pages, len(pages))
+    if max_pages <= 0:
+        return None
+    return list(range(min(max_pages, num_logical_pages)))
+
+
+def append_lserve_score_topk_warm_pages(
+    request_id: str,
+    groups: dict[int, list[int]],
+    *,
+    layers: dict[str, dict[int, list[int]]] | None = None,
+) -> None:
+    """Append score-topk selected pages for cross-process decode allocation."""
+    if not is_lserve_unified_kv_record_metrics_enabled():
+        return
+    if not groups and not layers:
+        return
+    path = get_unified_kv_score_topk_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    record: dict[str, object] = {"request_id": request_id}
+    if groups:
+        record["groups"] = {
+            str(group_idx): pages for group_idx, pages in groups.items()
+        }
+    if layers:
+        record["layers"] = {
+            layer_name: {
+                "groups": {
+                    str(group_idx): pages
+                    for group_idx, pages in layer_groups.items()
+                }
+            }
+            for layer_name, layer_groups in layers.items()
+        }
+    with open(path, "a", encoding="utf-8") as score_file:
+        score_file.write(json.dumps(record, sort_keys=True) + "\n")
 
 
 def get_unified_kv_stride() -> int:
@@ -112,6 +284,8 @@ def select_lserve_unified_kv_warm_pages(
         if page_budget is None
         else max(0, page_budget)
     )
+    if policy == "score_topk" and page_budget <= 0:
+        page_budget = max(1, math.ceil(num_logical_pages / 3))
     stride = get_unified_kv_stride() if stride is None else max(1, stride)
 
     if policy == "all":
@@ -124,7 +298,7 @@ def select_lserve_unified_kv_warm_pages(
         score_count = min(num_logical_pages, len(scores))
         selected = sorted(
             range(score_count),
-            key=lambda idx: scores[idx],
+            key=lambda idx: (scores[idx], idx),
             reverse=True,
         )
     else:

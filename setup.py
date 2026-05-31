@@ -962,6 +962,11 @@ if _is_cuda() or _is_hip():
     # copying the relevant .py files from the source repository.
     ext_modules.append(CMakeExtension(name="vllm.triton_kernels", optional=True))
 
+if _is_cuda():
+    # LServe TMA Fetch (Hopper sm_90 only, optional)
+    ext_modules.append(
+        CMakeExtension(name="vllm._lserve_tma_fetch_C", optional=True))
+
 if _is_hip():
     ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
 
