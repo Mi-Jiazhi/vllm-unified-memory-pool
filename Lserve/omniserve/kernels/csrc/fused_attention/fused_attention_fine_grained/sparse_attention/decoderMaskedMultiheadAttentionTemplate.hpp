@@ -1784,7 +1784,14 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
                     }
                     const bool is_valid_time = k_cache_valid[k_loop] && !is_oob_time && (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;
                     // Store the product to shared memory. There's one qk value per timestep. Update the max.
-                    if (tidx % THREADS_PER_KEY == 0)
+                    // Guard physic_time_now < block_valid_context_length: the loop upper bound is
+                    // rounded up to UNROLLED_K_PER_WARP, so the tail iterations can reach
+                    // physic_time_now == block_valid_context_length (the current-token slot, written
+                    // above as qk_smem[block_valid_context_length]) or beyond. Writing here would
+                    // clobber the current token (e.g. with -INFINITY -> dropped from softmax). Only
+                    // page slots in [0, block_valid_context_length) are consumed by the softmax loops,
+                    // so confine both the valid and the -INFINITY (remote-miss mask) writes to them.
+                    if (tidx % THREADS_PER_KEY == 0 && physic_time_now < block_valid_context_length)
                     {
                         if (is_valid_time)
                         {
@@ -1922,7 +1929,14 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
                     const bool is_valid_time = k_cache_valid[k_loop] && !is_oob_time && (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;
                     // const bool is_valid_time = local_time_now < context_length;
                     // Store the product to shared memory. There's one qk value per timestep. Update the max.
-                    if (tidx % THREADS_PER_KEY == 0)
+                    // Guard physic_time_now < block_valid_context_length: the loop upper bound is
+                    // rounded up to UNROLLED_K_PER_WARP, so the tail iterations can reach
+                    // physic_time_now == block_valid_context_length (the current-token slot, written
+                    // above as qk_smem[block_valid_context_length]) or beyond. Writing here would
+                    // clobber the current token (e.g. with -INFINITY -> dropped from softmax). Only
+                    // page slots in [0, block_valid_context_length) are consumed by the softmax loops,
+                    // so confine both the valid and the -INFINITY (remote-miss mask) writes to them.
+                    if (tidx % THREADS_PER_KEY == 0 && physic_time_now < block_valid_context_length)
                     {
                         if (is_valid_time)
                         {
