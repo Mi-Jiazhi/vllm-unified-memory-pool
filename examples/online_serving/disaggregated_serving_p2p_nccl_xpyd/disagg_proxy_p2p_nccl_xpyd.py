@@ -120,6 +120,17 @@ async def forward_request(url, data, request_id):
                     yield content
 
 
+async def post_json_request(url, data, request_id):
+    async with aiohttp.ClientSession(timeout=AIOHTTP_TIMEOUT) as session:
+        headers = {
+            "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
+            "X-Request-Id": request_id,
+        }
+        async with session.post(url=url, json=data, headers=headers) as response:
+            response.raise_for_status()
+            return await response.json(content_type=None)
+
+
 @app.route("/v1/completions", methods=["POST"])
 @app.route("/v1/chat/completions", methods=["POST"])
 async def handle_request():
@@ -131,6 +142,10 @@ async def handle_request():
         prefill_request["max_tokens"] = 1
         if "max_completion_tokens" in prefill_request:
             prefill_request["max_completion_tokens"] = 1
+        # Part B carrier: the internal prefill leg must be non-streaming so
+        # kv_transfer_params can come back in the final JSON body.
+        prefill_request["stream"] = False
+        prefill_request.pop("stream_options", None)
 
         global count
         global prefill_instances
@@ -159,15 +174,18 @@ async def handle_request():
             f"{decode_zmq_addr}_{random_uuid()}"
         )
 
-        # finish prefill
-        async for _ in forward_request(
+        # Finish prefill and copy its connector params into the decode leg.
+        prefill_response = await post_json_request(
             f"http://{prefill_addr}{request.path}", prefill_request, request_id
-        ):
-            continue
+        )
+        decode_request = original_request_data.copy()
+        kv_transfer_params = prefill_response.get("kv_transfer_params")
+        if kv_transfer_params is not None:
+            decode_request["kv_transfer_params"] = kv_transfer_params
 
         # return decode
         generator = forward_request(
-            f"http://{decode_addr}{request.path}", original_request_data, request_id
+            f"http://{decode_addr}{request.path}", decode_request, request_id
         )
         response = await make_response(generator)
         response.timeout = None

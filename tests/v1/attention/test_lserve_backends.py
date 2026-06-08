@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -10,6 +11,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import CommonAttentionMetadata
+import vllm.v1.attention.backends.lserve as lserve_backend
 from vllm.v1.attention.backends.lserve import (
     LServeAttentionMetadataBuilder,
     LServeDecodeAttention,
@@ -20,7 +22,13 @@ pytestmark = pytest.mark.cpu_test
 
 
 def _dummy_vllm_config() -> VllmConfig:
-    return cast(VllmConfig, object())
+    return cast(
+        VllmConfig,
+        SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context={}),
+            lserve_sp_attn_config=None,
+        ),
+    )
 
 
 def _make_common_attention_metadata() -> CommonAttentionMetadata:
@@ -46,6 +54,16 @@ def _make_common_attention_metadata() -> CommonAttentionMetadata:
             [[400], [410, 411]],
             [[500, 501], [510]],
             [[600], [610, 611, 612]],
+        ),
+        lserve_retrieval_kv_layouts=(
+            (1000, 2000, 128, 128),
+            (3000, 4000, 256, 256),
+            (5000, 6000, 512, 512),
+        ),
+        lserve_streaming_kv_layouts=(
+            (7000, 8000, 64, 64),
+            (9000, 10000, 128, 128),
+            (11000, 12000, 256, 256),
         ),
         lserve_retrieval_context_lens=torch.tensor([5, 7], dtype=torch.int32),
         lserve_streaming_context_lens=torch.tensor([3, 4], dtype=torch.int32),
@@ -75,10 +93,10 @@ def _make_builder(layer_names: list[str]) -> LServeAttentionMetadataBuilder:
     )
 
 
-def _make_decode_attention() -> LServeDecodeAttention:
+def _make_decode_attention(layer_idx: int = 0) -> LServeDecodeAttention:
     """Construct a decode dispatcher instance for metadata-alignment tests."""
     return LServeDecodeAttention(
-        layer_idx=0,
+        layer_idx=layer_idx,
         head_dim=128,
         memory_max_len=4096,
         tokens_per_block=16,
@@ -177,6 +195,48 @@ def test_metadata_builder_accepts_pointer_table_tensors() -> None:
     assert metadata.streaming_block_tables[0].shape == (2, 2, 3)
     assert metadata.max_retrieval_block_table_len == 2
     assert metadata.max_streaming_block_table_len == 3
+
+
+def test_pk_fetch_uses_global_layer_idx_not_group_local_position() -> None:
+    """Verify PK request headers use the stable global layer key."""
+    decode_attn = _make_decode_attention(layer_idx=7)
+    metadata = _make_builder(["layers.7.attn"]).build(
+        0,
+        _make_common_attention_metadata(),
+    )
+
+    assert metadata.layer_indices == (7,)
+    assert decode_attn._resolve_layer_position(metadata) == 0
+    assert decode_attn._pk_fetch_layer_idx(metadata) == 7
+
+
+def test_pk_fetch_builds_row_to_slot_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Part B request-index to producer-slot metadata construction."""
+    decode_attn = _make_decode_attention()
+    metadata = _make_builder(["layers.0.attn"]).build(
+        0,
+        _make_common_attention_metadata(),
+    )
+    metadata = replace(metadata, req_ids=("req-a", "req-b"))
+
+    class _FakeConnector:
+        def get_lserve_pk_slot_for_request(self, request_id: str):
+            return {"req-a": (3, 11), "req-b": (5, 13)}[request_id]
+
+    monkeypatch.setattr(
+        lserve_backend, "get_kv_transfer_group", lambda: _FakeConnector(),
+    )
+
+    row_to_slot, row_to_slot_epoch, num_requests = (
+        decode_attn._get_unified_kv_row_to_slot_tensors(
+            metadata,
+            device=torch.device("cpu"),
+        )
+    )
+
+    assert num_requests == 2
+    assert torch.equal(row_to_slot, torch.tensor([3, 5], dtype=torch.int32))
+    assert torch.equal(row_to_slot_epoch, torch.tensor([11, 13], dtype=torch.int32))
 
 
 def test_metadata_builder_requires_lserve_specific_fields() -> None:

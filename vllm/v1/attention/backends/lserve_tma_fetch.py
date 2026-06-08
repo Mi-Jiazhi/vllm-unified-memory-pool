@@ -40,6 +40,31 @@ logger = logging.getLogger(__name__)
 _extension = None
 
 
+def _validate_extension_abi(ext) -> None:
+    """Fail fast when an installed extension was built from an old ABI."""
+    required_symbols = (
+        "get_request_buffer_bytes",
+        "pk_install_request_slot",
+    )
+    missing = [name for name in required_symbols if not hasattr(ext, name)]
+    if missing:
+        raise RuntimeError(
+            "lserve_tma_fetch CUDA extension ABI is outdated; missing "
+            f"{missing}. Rebuild and reinstall it with: "
+            "cd csrc/lserve_tma_fetch && python setup.py install"
+        )
+    request_buffer_bytes = int(ext.get_request_buffer_bytes())
+    # Header + offsets + page ids + req ids + row_to_slot + row_to_slot_epoch.
+    min_request_buffer_bytes = (4 + 257 + 4096 + 4096 + 256 + 256) * 4
+    if request_buffer_bytes < min_request_buffer_bytes:
+        raise RuntimeError(
+            "lserve_tma_fetch CUDA extension ABI is outdated: "
+            f"request buffer is {request_buffer_bytes} bytes, expected at "
+            f"least {min_request_buffer_bytes}. Rebuild and reinstall it with: "
+            "cd csrc/lserve_tma_fetch && python setup.py install"
+        )
+
+
 def _load_extension():
     """Load the pre-built lserve_tma_fetch CUDA extension.
 
@@ -52,6 +77,7 @@ def _load_extension():
 
     try:
         from vllm._lserve_tma_fetch_C import lserve_tma_fetch as ext
+        _validate_extension_abi(ext)
         _extension = ext
         return ext
     except ImportError:
@@ -59,6 +85,7 @@ def _load_extension():
 
     try:
         import vllm._lserve_tma_fetch_C as ext  # type: ignore[import]
+        _validate_extension_abi(ext)
         _extension = ext
         return ext
     except ImportError:
@@ -66,6 +93,7 @@ def _load_extension():
 
     try:
         import lserve_tma_fetch as ext  # type: ignore[import]
+        _validate_extension_abi(ext)
         _extension = ext
         return ext
     except ImportError:

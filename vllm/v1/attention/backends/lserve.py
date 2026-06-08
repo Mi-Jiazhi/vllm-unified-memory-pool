@@ -65,12 +65,7 @@ _LSERVE_PAGE_SIZE_LOGGED = False
 def _lserve_pk_fire_and_wait_metrics_enabled() -> bool:
     """Return whether PK fire_and_wait timing metrics should be written."""
     value = os.environ.get("LSERVE_PK_FIRE_AND_WAIT_RECORD_METRICS", "")
-    if value.lower() in {"1", "true", "yes", "on"}:
-        return True
-    return bool(
-        os.environ.get("LSERVE_PK_FIRE_AND_WAIT_METRICS_FILE")
-        or os.environ.get("LSERVE_PK_FIRE_AND_WAIT_TIMINGS_FILE")
-    )
+    return value.lower() in {"1", "true", "yes", "on"}
 
 
 def _lserve_pk_fire_and_wait_metrics_file() -> str:
@@ -117,11 +112,255 @@ def _lserve_pk_selected_page_count_for_metrics(
     return int(torch.unique(pair_ids[valid_mask]).numel())
 
 
+def _lserve_pk_head_page_metrics_for_metrics(
+    selected_pages: torch.Tensor,
+    block_tables: torch.Tensor,
+    context_lens: torch.Tensor,
+    row_to_request: torch.Tensor,
+    *,
+    tokens_per_block: int,
+    request_ids: Sequence[str] | None,
+) -> dict[str, object]:
+    """Return miss stats with identity keyed by (request, head, page)."""
+    if (
+        selected_pages.numel() == 0
+        or block_tables.ndim != 2
+        or block_tables.shape[1] == 0
+    ):
+        return {}
+
+    if selected_pages.ndim == 2:
+        selected_by_head = selected_pages.unsqueeze(1)
+    elif selected_pages.ndim == 3:
+        selected_by_head = selected_pages
+    else:
+        return {}
+
+    selected_cpu = selected_by_head.detach().to("cpu", dtype=torch.int64)
+    block_tables_cpu = block_tables.detach().to("cpu", dtype=torch.int64)
+    context_lens_cpu = context_lens.detach().reshape(-1).to("cpu", dtype=torch.int64)
+    row_to_request_cpu = row_to_request.detach().reshape(-1).to(
+        "cpu", dtype=torch.int64,
+    )
+    num_rows = min(
+        int(selected_cpu.shape[0]),
+        int(block_tables_cpu.shape[0]),
+        int(context_lens_cpu.numel()),
+        int(row_to_request_cpu.numel()),
+    )
+    if num_rows <= 0:
+        return {}
+
+    selected_head_pages: set[tuple[int, int, int]] = set()
+    miss_head_pages: set[tuple[int, int, int]] = set()
+    max_table_len = int(block_tables_cpu.shape[1])
+    num_heads = int(selected_cpu.shape[1])
+    selected_counts_by_head = [0 for _ in range(num_heads)]
+    miss_counts_by_head = [0 for _ in range(num_heads)]
+    per_head_selected: list[set[tuple[int, int]]] = [
+        set() for _ in range(num_heads)
+    ]
+    per_head_miss: list[set[tuple[int, int]]] = [set() for _ in range(num_heads)]
+    per_request_selected: dict[str, list[set[int]]] = {}
+    per_request_miss: dict[str, list[set[int]]] = {}
+
+    for row_idx in range(num_rows):
+        req_idx = int(row_to_request_cpu[row_idx].item())
+        if req_idx < 0:
+            continue
+        if request_ids is not None and req_idx < len(request_ids):
+            req_key = str(request_ids[req_idx])
+        else:
+            req_key = str(req_idx)
+        request_selected = per_request_selected.setdefault(
+            req_key,
+            [set() for _ in range(num_heads)],
+        )
+        request_miss = per_request_miss.setdefault(
+            req_key,
+            [set() for _ in range(num_heads)],
+        )
+        context_len = max(0, int(context_lens_cpu[row_idx].item()))
+        max_logical_pages = min(
+            max_table_len,
+            (context_len + tokens_per_block - 1) // tokens_per_block,
+        )
+        if max_logical_pages <= 0:
+            continue
+
+        for head_idx in range(num_heads):
+            row_head_pages = {
+                int(page_id)
+                for page_id in selected_cpu[row_idx, head_idx].tolist()
+                if 0 <= int(page_id) < max_logical_pages
+            }
+            for page_id in row_head_pages:
+                selected_key = (req_idx, head_idx, page_id)
+                selected_head_pages.add(selected_key)
+                per_head_selected[head_idx].add((req_idx, page_id))
+                request_selected[head_idx].add(page_id)
+                block_id = int(block_tables_cpu[row_idx, page_id].item())
+                if block_id == LSERVE_REMOTE_BLOCK_ID:
+                    miss_head_pages.add(selected_key)
+                    per_head_miss[head_idx].add((req_idx, page_id))
+                    request_miss[head_idx].add(page_id)
+
+    for head_idx in range(num_heads):
+        selected_counts_by_head[head_idx] = len(per_head_selected[head_idx])
+        miss_counts_by_head[head_idx] = len(per_head_miss[head_idx])
+
+    selected_count = len(selected_head_pages)
+    miss_count = len(miss_head_pages)
+    selected_page_ids_by_head = {
+        str(head_idx): sorted({
+            page_id for _req_idx, page_id in per_head_selected[head_idx]
+        })
+        for head_idx in range(num_heads)
+        if per_head_selected[head_idx]
+    }
+    miss_page_ids_by_head = {
+        str(head_idx): sorted({
+            page_id for _req_idx, page_id in per_head_miss[head_idx]
+        })
+        for head_idx in range(num_heads)
+        if per_head_miss[head_idx]
+    }
+    head_page_index_diagnostics = {
+        req_key: {
+            "selected_page_ids_by_head": {
+                str(head_idx): sorted(pages)
+                for head_idx, pages in enumerate(selected_by_head)
+                if pages
+            },
+            "miss_page_ids_by_head": {
+                str(head_idx): sorted(pages)
+                for head_idx, pages in enumerate(per_request_miss[req_key])
+                if pages
+            },
+        }
+        for req_key, selected_by_head in per_request_selected.items()
+    }
+    return {
+        "selected_head_page_num": selected_count,
+        "miss_head_page_num": miss_count,
+        "head_page_miss_rate": (
+            float(miss_count) / float(selected_count)
+            if selected_count > 0
+            else 0.0
+        ),
+        "selected_head_page_num_by_head": selected_counts_by_head,
+        "miss_head_page_num_by_head": miss_counts_by_head,
+        "selected_page_ids_by_head": selected_page_ids_by_head,
+        "miss_page_ids_by_head": miss_page_ids_by_head,
+        "head_page_index_diagnostics": head_page_index_diagnostics,
+    }
+
+
+def _lserve_pk_page_index_diagnostics_for_metrics(
+    selected_rows: torch.Tensor,
+    block_tables: torch.Tensor,
+    context_lens: torch.Tensor,
+    row_to_request: torch.Tensor,
+    *,
+    tokens_per_block: int,
+    request_ids: Sequence[str] | None,
+) -> dict[str, object]:
+    """Return local-resident and miss page indexes for PK metrics."""
+    if (
+        selected_rows.numel() == 0
+        or block_tables.ndim != 2
+        or block_tables.shape[1] == 0
+    ):
+        return {}
+
+    selected_cpu = selected_rows.detach().reshape(selected_rows.shape[0], -1).to(
+        "cpu", dtype=torch.int64,
+    )
+    block_tables_cpu = block_tables.detach().to("cpu", dtype=torch.int64)
+    context_lens_cpu = context_lens.detach().reshape(-1).to("cpu", dtype=torch.int64)
+    row_to_request_cpu = row_to_request.detach().reshape(-1).to(
+        "cpu", dtype=torch.int64,
+    )
+    num_rows = min(
+        int(selected_cpu.shape[0]),
+        int(block_tables_cpu.shape[0]),
+        int(context_lens_cpu.numel()),
+        int(row_to_request_cpu.numel()),
+    )
+    if num_rows <= 0:
+        return {}
+
+    by_request: dict[str, dict[str, object]] = {}
+    max_table_len = int(block_tables_cpu.shape[1])
+    for row_idx in range(num_rows):
+        req_idx = int(row_to_request_cpu[row_idx].item())
+        if req_idx < 0:
+            continue
+        if request_ids is not None and req_idx < len(request_ids):
+            req_key = str(request_ids[req_idx])
+        else:
+            req_key = str(req_idx)
+
+        context_len = max(0, int(context_lens_cpu[row_idx].item()))
+        max_logical_pages = min(
+            max_table_len,
+            (context_len + tokens_per_block - 1) // tokens_per_block,
+        )
+        if max_logical_pages <= 0:
+            continue
+
+        entry = by_request.setdefault(
+            req_key,
+            {
+                "context_len": context_len,
+                "cached_pages": set(),
+                "selected_pages": set(),
+                "miss_pages": set(),
+            },
+        )
+        entry["context_len"] = max(int(entry["context_len"]), context_len)
+        cached_pages = entry["cached_pages"]
+        selected_pages = entry["selected_pages"]
+        miss_pages = entry["miss_pages"]
+        assert isinstance(cached_pages, set)
+        assert isinstance(selected_pages, set)
+        assert isinstance(miss_pages, set)
+
+        for page_id in range(max_logical_pages):
+            block_id = int(block_tables_cpu[row_idx, page_id].item())
+            if block_id != LSERVE_REMOTE_BLOCK_ID:
+                cached_pages.add(page_id)
+
+        for raw_page_id in selected_cpu[row_idx].tolist():
+            page_id = int(raw_page_id)
+            if page_id < 0 or page_id >= max_logical_pages:
+                continue
+            selected_pages.add(page_id)
+            block_id = int(block_tables_cpu[row_idx, page_id].item())
+            if block_id == LSERVE_REMOTE_BLOCK_ID:
+                miss_pages.add(page_id)
+
+    serializable: dict[str, object] = {}
+    for req_key, entry in by_request.items():
+        context_len = int(entry["context_len"])
+        cached_page_ids = sorted(cast(set[int], entry["cached_pages"]))
+        selected_page_ids = sorted(cast(set[int], entry["selected_pages"]))
+        miss_page_ids = sorted(cast(set[int], entry["miss_pages"]))
+        serializable[req_key] = {
+            "context_len": context_len,
+            "cached_page_ids": cached_page_ids,
+            "selected_page_ids": selected_page_ids,
+            "miss_page_ids": miss_page_ids,
+        }
+    return {"page_index_diagnostics": serializable} if serializable else {}
+
+
 def _record_lserve_pk_fire_and_wait_timing(
     *,
     elapsed_ms: float,
     miss_page_num: int,
     selected_page_num: int | None = None,
+    diagnostics: dict[str, object] | None = None,
 ) -> None:
     if not _lserve_pk_fire_and_wait_metrics_enabled():
         return
@@ -136,6 +375,8 @@ def _record_lserve_pk_fire_and_wait_timing(
             if selected_page_num > 0
             else 0.0
         )
+    if diagnostics:
+        record.update(diagnostics)
     path = _lserve_pk_fire_and_wait_metrics_file()
     try:
         expanded_path = os.path.abspath(os.path.expanduser(path))
@@ -157,6 +398,7 @@ def _launch_lserve_pk_fire_and_wait_and_record(
     request_tag: int,
     timeout_iters: int = 10000000,
     selected_page_count: int | None = None,
+    diagnostics: dict[str, object] | None = None,
 ) -> tuple[int, int, int]:
     if _lserve_pk_fire_and_wait_metrics_enabled():
         fire_wait_start = torch.cuda.Event(enable_timing=True)
@@ -171,6 +413,7 @@ def _launch_lserve_pk_fire_and_wait_and_record(
             elapsed_ms=fire_wait_start.elapsed_time(fire_wait_end),
             miss_page_num=miss_count,
             selected_page_num=selected_page_count,
+            diagnostics=diagnostics,
         )
         return int(error_code), int(last_tag), miss_count
 
@@ -379,6 +622,67 @@ def _lserve_debug_layer_filter() -> int | None:
         return None
 
 
+def _lserve_parse_int_set(value: str | None) -> set[int] | None:
+    """Parse comma-separated integers; return None when unset or invalid."""
+    if value is None or value.strip() == "":
+        return None
+    result: set[int] = set()
+    try:
+        for item in value.replace("+", ",").split(","):
+            item = item.strip()
+            if item:
+                result.add(int(item))
+    except ValueError:
+        logger.warning("Ignoring invalid integer list %r.", value)
+        return None
+    return result
+
+
+def _lserve_unified_kv_debug_compare_enabled() -> bool:
+    """Return whether phase4/baseline comparison logs are enabled."""
+    value = os.environ.get("LSERVE_UNIFIED_KV_DEBUG_COMPARE", "")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _lserve_unified_kv_debug_layers() -> set[int] | None:
+    """Return optional layer filters for phase4 comparison logs."""
+    layers = _lserve_parse_int_set(os.environ.get("LSERVE_UNIFIED_KV_DEBUG_LAYERS"))
+    if layers is not None:
+        return layers
+    layer = _lserve_debug_layer_filter()
+    return None if layer is None else {layer}
+
+
+def _lserve_unified_kv_debug_timesteps() -> set[int] | None:
+    """Return optional timestep filters for phase4 comparison logs."""
+    return _lserve_parse_int_set(os.environ.get("LSERVE_UNIFIED_KV_DEBUG_TIMESTEPS"))
+
+
+def _lserve_unified_kv_debug_row() -> int:
+    """Return row index to sample in phase4 comparison logs."""
+    value = os.environ.get("LSERVE_UNIFIED_KV_DEBUG_ROW", "0")
+    try:
+        return max(0, int(value))
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid LSERVE_UNIFIED_KV_DEBUG_ROW=%r; using 0.",
+            value,
+        )
+        return 0
+
+
+def _lserve_unified_kv_debug_max_events() -> int:
+    """Return maximum phase4 comparison events emitted per decode object."""
+    value = os.environ.get(
+        "LSERVE_UNIFIED_KV_DEBUG_MAX_EVENTS",
+        os.environ.get("LSERVE_RUNTIME_DEBUG_MAX_EVENTS", "64"),
+    )
+    try:
+        return max(1, int(value))
+    except ValueError:
+        return 64
+
+
 def _lserve_pd_skip_prompt_extend_attention() -> bool:
     """Return whether P/D prompt-extend should skip synthetic D recomputation."""
     if not has_kv_transfer_group():
@@ -397,6 +701,7 @@ def _lserve_cudagraph_unsafe_env_enabled() -> bool:
         "LSERVE_COMPARE_POINTER_TABLES",
         "LSERVE_USE_LEGACY_POINTER_TABLE",
         "LSERVE_UNIFIED_KV_RECORD_METRICS",
+        "LSERVE_UNIFIED_KV_DEBUG_COMPARE",
         "LSERVE_UNIFIED_KV_MISS_RATE_FILE",
         "LSERVE_UNIFIED_KV_MISS_RATE_LOG_PATH",
         "LSERVE_UNIFIED_KV_FETCH_LATENCY_FILE",
@@ -412,8 +717,6 @@ def _lserve_cudagraph_unsafe_env_enabled() -> bool:
         or os.environ.get("LSERVE_UNIFIED_KV_MISS_RATE_LOG_PATH")
         or os.environ.get("LSERVE_UNIFIED_KV_FETCH_LATENCY_FILE")
         or os.environ.get("LSERVE_UNIFIED_KV_FETCH_LATENCY_LOG_PATH")
-        or os.environ.get("LSERVE_PK_FIRE_AND_WAIT_METRICS_FILE")
-        or os.environ.get("LSERVE_PK_FIRE_AND_WAIT_TIMINGS_FILE")
     )
 
 
@@ -1664,6 +1967,7 @@ class LServeDecodeAttention:
         )
         self._tma_fetch_worker: "TmaFetchWorker | None" = None
         self._pk_request_tag = int(time.time() * 1000) % (2**30)
+        self._phase4_debug_events_emitted = 0
 
     def _next_pk_request_tag(self) -> int:
         self._pk_request_tag = (self._pk_request_tag + 1) % (2**30)
@@ -1702,6 +2006,138 @@ class LServeDecodeAttention:
             raise ValueError(
                 f"LServe metadata does not contain layer index {self.layer_idx}."
             ) from exc
+
+    def _pk_fetch_layer_idx(self, attn_metadata: LServeAttentionMetadata) -> int:
+        """Return the globally stable layer key used by the PK fetch protocol."""
+        self._resolve_layer_position(attn_metadata)
+        return self.layer_idx
+
+    def _phase4_debug_should_log(self, timestep: int) -> bool:
+        """Return whether to emit a phase4 comparison debug event."""
+        if not _lserve_unified_kv_debug_compare_enabled():
+            return False
+        if self._phase4_debug_events_emitted >= _lserve_unified_kv_debug_max_events():
+            return False
+        layers = _lserve_unified_kv_debug_layers()
+        if layers is not None and self.layer_idx not in layers:
+            return False
+        timesteps = _lserve_unified_kv_debug_timesteps()
+        if timesteps is not None and timestep not in timesteps:
+            return False
+        return True
+
+    def _phase4_debug_emit(self, record: dict[str, object]) -> None:
+        """Emit one JSON phase4 comparison debug record."""
+        if not _lserve_unified_kv_debug_compare_enabled():
+            return
+        if self._phase4_debug_events_emitted >= _lserve_unified_kv_debug_max_events():
+            return
+        self._phase4_debug_events_emitted += 1
+        record = dict(record)
+        record.setdefault("tag", "lserve_phase4_compare")
+        record.setdefault("layer", self.layer_idx)
+        record.setdefault("pid", os.getpid())
+        logger.warning(
+            "[LSERVE_PHASE4_COMPARE] %s",
+            json.dumps(record, sort_keys=True, separators=(",", ":")),
+        )
+
+    @staticmethod
+    def _phase4_tensor_stats(tensor: torch.Tensor | None) -> dict[str, object]:
+        """Return compact numeric stats for debug comparisons."""
+        if tensor is None:
+            return {"is_none": True}
+        data = tensor.detach().float()
+        if data.numel() == 0:
+            return {
+                "shape": list(tensor.shape),
+                "dtype": str(tensor.dtype),
+                "numel": 0,
+            }
+        finite = torch.isfinite(data)
+        finite_count = int(finite.sum().item())
+        stats: dict[str, object] = {
+            "shape": list(tensor.shape),
+            "dtype": str(tensor.dtype),
+            "numel": int(data.numel()),
+            "nan_count": int(torch.isnan(data).sum().item()),
+            "inf_count": int(torch.isinf(data).sum().item()),
+            "finite_count": finite_count,
+            "abs_max": float(data.abs().max().item()),
+            "norm": float(torch.linalg.vector_norm(data).item()),
+        }
+        if finite_count > 0:
+            finite_data = data[finite]
+            stats.update({
+                "min": float(finite_data.min().item()),
+                "max": float(finite_data.max().item()),
+                "mean": float(finite_data.mean().item()),
+            })
+        return stats
+
+    @staticmethod
+    def _phase4_page_stats(
+        pages: torch.Tensor | None,
+        *,
+        row: int,
+        limit: int = 16,
+    ) -> dict[str, object]:
+        """Return compact stats for selected/local/remote page tensors."""
+        if pages is None:
+            return {"is_none": True}
+        detached = pages.detach()
+        flat = detached.reshape(-1)
+        stats: dict[str, object] = {
+            "shape": list(detached.shape),
+            "dtype": str(detached.dtype),
+            "numel": int(detached.numel()),
+            "negative_count": int((flat < 0).sum().item()) if flat.numel() else 0,
+            "nonnegative_count": int((flat >= 0).sum().item()) if flat.numel() else 0,
+        }
+        if detached.ndim == 3 and detached.shape[0] > 0:
+            row_idx = min(row, int(detached.shape[0]) - 1)
+            sample = detached[row_idx, 0, :]
+        elif detached.ndim == 2 and detached.shape[0] > 0:
+            row_idx = min(row, int(detached.shape[0]) - 1)
+            sample = detached[row_idx, :]
+        else:
+            sample = flat
+        sample_cpu = sample[:limit].to("cpu", dtype=torch.int64).tolist()
+        stats["sample"] = [int(x) for x in sample_cpu]
+        return stats
+
+    def _phase4_split_stats(
+        self,
+        selected: torch.Tensor,
+        local: torch.Tensor,
+        remote: torch.Tensor,
+        *,
+        row: int,
+    ) -> dict[str, object]:
+        """Return row/head-0 set coverage stats for split selected pages."""
+        def _sample(tensor: torch.Tensor) -> list[int]:
+            if tensor.ndim == 3 and tensor.shape[0] > 0:
+                row_idx = min(row, int(tensor.shape[0]) - 1)
+                values = tensor[row_idx, 0, :]
+            elif tensor.ndim == 2 and tensor.shape[0] > 0:
+                row_idx = min(row, int(tensor.shape[0]) - 1)
+                values = tensor[row_idx, :]
+            else:
+                values = tensor.reshape(-1)
+            return [int(x) for x in values.detach().to("cpu", dtype=torch.int64).tolist()]
+
+        selected_set = {x for x in _sample(selected) if x >= 0}
+        local_set = {x for x in _sample(local) if x >= 0}
+        remote_set = {x for x in _sample(remote) if x >= 0}
+        return {
+            "coverage_ok": selected_set == (local_set | remote_set),
+            "disjoint_ok": len(local_set & remote_set) == 0,
+            "selected_count": len(selected_set),
+            "local_count": len(local_set),
+            "remote_count": len(remote_set),
+            "missing_from_split": sorted(selected_set - (local_set | remote_set)),
+            "overlap": sorted(local_set & remote_set),
+        }
 
     def _get_cached_page_indices(
         self,
@@ -2575,6 +3011,12 @@ class LServeDecodeAttention:
         row_to_request = self._get_unified_kv_row_to_request_tensor(
             attn_metadata, num_rows, device=retrieval_block_tables.device,
         )
+        row_to_slot, row_to_slot_epoch, num_requests = (
+            self._get_unified_kv_row_to_slot_tensors(
+                attn_metadata,
+                device=retrieval_block_tables.device,
+            )
+        )
         selected_page_count = (
             _lserve_pk_selected_page_count_for_metrics(
                 selected_rows,
@@ -2586,6 +3028,29 @@ class LServeDecodeAttention:
             if _lserve_pk_fire_and_wait_metrics_enabled()
             else None
         )
+        page_index_diagnostics = (
+            _lserve_pk_page_index_diagnostics_for_metrics(
+                selected_rows,
+                block_tables_i32,
+                context_lens_i32,
+                row_to_request,
+                tokens_per_block=self.tokens_per_block,
+                request_ids=attn_metadata.req_ids,
+            )
+            if _lserve_pk_fire_and_wait_metrics_enabled()
+            else None
+        )
+        if page_index_diagnostics is not None:
+            page_index_diagnostics.update(
+                _lserve_pk_head_page_metrics_for_metrics(
+                    dynamic_sparse_page_idx[:num_rows],
+                    block_tables_i32,
+                    context_lens_i32,
+                    row_to_request,
+                    tokens_per_block=self.tokens_per_block,
+                    request_ids=attn_metadata.req_ids,
+                )
+            )
 
         # Step 1: detect_misses (writes to IPC request buffer)
         request_tag = self._next_pk_request_tag()
@@ -2594,9 +3059,12 @@ class LServeDecodeAttention:
             selected_rows,
             context_lens_i32,
             row_to_request,
+            row_to_slot,
+            row_to_slot_epoch,
+            num_requests,
             self.tokens_per_block,
             request_tag,
-            layer_position,
+            self._pk_fetch_layer_idx(attn_metadata),
         )
 
         # Step 2: fire_and_wait (signal prefill, poll completion)
@@ -2604,6 +3072,7 @@ class LServeDecodeAttention:
             ext,
             request_tag,
             selected_page_count=selected_page_count,
+            diagnostics=page_index_diagnostics,
         )
 
         # Check status
@@ -3457,6 +3926,12 @@ class LServeDecodeAttention:
         row_to_request = self._get_unified_kv_row_to_request_tensor(
             attn_metadata, num_rows, device=retrieval_block_tables.device,
         )
+        row_to_slot, row_to_slot_epoch, num_requests = (
+            self._get_unified_kv_row_to_slot_tensors(
+                attn_metadata,
+                device=retrieval_block_tables.device,
+            )
+        )
         selected_page_count = (
             _lserve_pk_selected_page_count_for_metrics(
                 selected_rows,
@@ -3468,6 +3943,29 @@ class LServeDecodeAttention:
             if _lserve_pk_fire_and_wait_metrics_enabled()
             else None
         )
+        page_index_diagnostics = (
+            _lserve_pk_page_index_diagnostics_for_metrics(
+                selected_rows,
+                block_tables_i32,
+                context_lens_i32,
+                row_to_request,
+                tokens_per_block=self.tokens_per_block,
+                request_ids=attn_metadata.req_ids,
+            )
+            if _lserve_pk_fire_and_wait_metrics_enabled()
+            else None
+        )
+        if page_index_diagnostics is not None:
+            page_index_diagnostics.update(
+                _lserve_pk_head_page_metrics_for_metrics(
+                    dynamic_sparse_page_idx[:num_rows],
+                    block_tables_i32,
+                    context_lens_i32,
+                    row_to_request,
+                    tokens_per_block=self.tokens_per_block,
+                    request_ids=attn_metadata.req_ids,
+                )
+            )
 
         request_tag = self._next_pk_request_tag()
         ext.launch_detect_misses(
@@ -3475,14 +3973,18 @@ class LServeDecodeAttention:
             selected_rows,
             context_lens_i32,
             row_to_request,
+            row_to_slot,
+            row_to_slot_epoch,
+            num_requests,
             self.tokens_per_block,
             request_tag,
-            layer_position,
+            self._pk_fetch_layer_idx(attn_metadata),
         )
         error_code, last_tag, miss_count = _launch_lserve_pk_fire_and_wait_and_record(
             ext,
             request_tag,
             selected_page_count=selected_page_count,
+            diagnostics=page_index_diagnostics,
         )
         if error_code != 0:
             error_names = {0: "OK", 1: "TIMEOUT", 2: "OVERFLOW"}
@@ -3597,6 +4099,12 @@ class LServeDecodeAttention:
         row_to_request = self._get_unified_kv_row_to_request_tensor(
             attn_metadata, num_rows, device=retrieval_block_tables.device,
         )
+        row_to_slot, row_to_slot_epoch, num_requests = (
+            self._get_unified_kv_row_to_slot_tensors(
+                attn_metadata,
+                device=retrieval_block_tables.device,
+            )
+        )
         selected_page_count = (
             _lserve_pk_selected_page_count_for_metrics(
                 selected_rows,
@@ -3608,6 +4116,29 @@ class LServeDecodeAttention:
             if _lserve_pk_fire_and_wait_metrics_enabled()
             else None
         )
+        page_index_diagnostics = (
+            _lserve_pk_page_index_diagnostics_for_metrics(
+                selected_rows,
+                block_tables_i32,
+                context_lens_i32,
+                row_to_request,
+                tokens_per_block=self.tokens_per_block,
+                request_ids=attn_metadata.req_ids,
+            )
+            if _lserve_pk_fire_and_wait_metrics_enabled()
+            else None
+        )
+        if page_index_diagnostics is not None:
+            page_index_diagnostics.update(
+                _lserve_pk_head_page_metrics_for_metrics(
+                    dynamic_sparse_page_idx[:num_rows],
+                    block_tables_i32,
+                    context_lens_i32,
+                    row_to_request,
+                    tokens_per_block=self.tokens_per_block,
+                    request_ids=attn_metadata.req_ids,
+                )
+            )
 
         request_tag = self._next_pk_request_tag()
         ext.launch_detect_misses(
@@ -3615,14 +4146,18 @@ class LServeDecodeAttention:
             selected_rows,
             context_lens_i32,
             row_to_request,
+            row_to_slot,
+            row_to_slot_epoch,
+            num_requests,
             self.tokens_per_block,
             request_tag,
-            layer_position,
+            self._pk_fetch_layer_idx(attn_metadata),
         )
         error_code, last_tag, miss_count = _launch_lserve_pk_fire_and_wait_and_record(
             ext,
             request_tag,
             selected_page_count=selected_page_count,
+            diagnostics=page_index_diagnostics,
         )
         if error_code != 0:
             error_names = {0: "OK", 1: "TIMEOUT", 2: "OVERFLOW"}
@@ -3640,6 +4175,20 @@ class LServeDecodeAttention:
         retrieval_layout = attn_metadata.retrieval_kv_layouts[layer_position]
         page_stride = int(retrieval_layout[2])
         v_offset = int(retrieval_layout[1]) - int(retrieval_layout[0])
+        get_layer_page_bytes = getattr(
+            connector, "get_lserve_pk_page_bytes_for_layer", None,
+        )
+        if get_layer_page_bytes is not None:
+            expected_page_stride = get_layer_page_bytes(self.layer_idx)
+            if (
+                expected_page_stride is not None
+                and int(expected_page_stride) != page_stride
+            ):
+                raise RuntimeError(
+                    "LServe split attention PK staging stride mismatch: "
+                    f"layer_idx={self.layer_idx} pointer_stride={page_stride} "
+                    f"producer_page_bytes={expected_page_stride}."
+                )
         return ext.launch_build_remote_pointer_table(
             block_tables_i32,
             row_to_request,
@@ -3675,6 +4224,33 @@ class LServeDecodeAttention:
                 retrieval_context_lens,
             )
         )
+        debug_enabled = self._phase4_debug_should_log(timestep)
+        debug_row = _lserve_unified_kv_debug_row()
+        if debug_enabled:
+            self._phase4_debug_emit({
+                "event": "phase4_split",
+                "timestep": int(timestep),
+                "mode": "unified",
+                "q_shape": list(q.shape),
+                "retrieval_context_lens": self._phase4_page_stats(
+                    retrieval_context_lens, row=debug_row,
+                ),
+                "selected": self._phase4_page_stats(
+                    dynamic_sparse_page_idx, row=debug_row,
+                ),
+                "local": self._phase4_page_stats(
+                    local_selected_pages, row=debug_row,
+                ),
+                "remote": self._phase4_page_stats(
+                    remote_selected_pages, row=debug_row,
+                ),
+                "split": self._phase4_split_stats(
+                    dynamic_sparse_page_idx,
+                    local_selected_pages,
+                    remote_selected_pages,
+                    row=debug_row,
+                ),
+            })
         local_output, local_lse = (
             self._get_kernels().fine_grained_sparse_attention_with_lse(
                 q, k, v,
@@ -3708,6 +4284,14 @@ class LServeDecodeAttention:
                 *self._get_layer_kv_layout_args(attn_metadata),
             )
         )
+        if debug_enabled:
+            self._phase4_debug_emit({
+                "event": "phase4_local",
+                "timestep": int(timestep),
+                "mode": "unified",
+                "local_output": self._phase4_tensor_stats(local_output),
+                "local_lse": self._phase4_tensor_stats(local_lse),
+            })
 
         remote_pointer_table = self._pk_fetch_remote_pointer_table(
             attn_metadata=attn_metadata,
@@ -3716,7 +4300,22 @@ class LServeDecodeAttention:
             dynamic_sparse_page_idx=dynamic_sparse_page_idx,
         )
         if remote_pointer_table is None:
+            if debug_enabled:
+                self._phase4_debug_emit({
+                    "event": "phase4_no_remote",
+                    "timestep": int(timestep),
+                    "mode": "unified",
+                    "output": self._phase4_tensor_stats(local_output),
+                    "local_lse": self._phase4_tensor_stats(local_lse),
+                })
             return local_output, dynamic_sparse_page_idx
+        if debug_enabled:
+            self._phase4_debug_emit({
+                "event": "phase4_remote_pointer_table",
+                "timestep": int(timestep),
+                "mode": "unified",
+                "remote_pointer_table": _summarize_block_table(remote_pointer_table),
+            })
         remote_output, remote_lse = (
             self._get_kernels().fine_grained_sparse_attention_with_lse(
                 q, k, v,
@@ -3763,6 +4362,18 @@ class LServeDecodeAttention:
             output_lse,
             None,
         )
+        if debug_enabled:
+            self._phase4_debug_emit({
+                "event": "phase4_remote_merge",
+                "timestep": int(timestep),
+                "mode": "unified",
+                "local_output": self._phase4_tensor_stats(local_output),
+                "remote_output": self._phase4_tensor_stats(remote_output),
+                "merged_output": self._phase4_tensor_stats(output),
+                "local_lse": self._phase4_tensor_stats(local_lse),
+                "remote_lse": self._phase4_tensor_stats(remote_lse),
+                "merged_lse": self._phase4_tensor_stats(output_lse),
+            })
         return output, dynamic_sparse_page_idx
 
     def _get_unified_kv_row_to_request_tensor(
@@ -3803,6 +4414,53 @@ class LServeDecodeAttention:
         )[:num_rows].contiguous()
         cache[cache_key] = row_to_request
         return row_to_request
+
+    def _get_unified_kv_row_to_slot_tensors(
+        self,
+        attn_metadata: LServeAttentionMetadata,
+        *,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """Build request-indexed producer PK slot/epoch tensors."""
+        if attn_metadata.req_ids is None:
+            empty = torch.empty(0, dtype=torch.int32, device=device)
+            return empty, empty, 0
+        cache = self._get_metadata_row_cache(attn_metadata)
+        cache_key = ("row_to_slot_tensors", device.type, device.index)
+        cached = cache.get(cache_key)
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 3
+            and isinstance(cached[0], torch.Tensor)
+            and isinstance(cached[1], torch.Tensor)
+            and cached[0].device == device
+            and cached[1].device == device
+        ):
+            return cast(tuple[torch.Tensor, torch.Tensor, int], cached)
+
+        connector = get_kv_transfer_group()
+        get_slot = getattr(connector, "get_lserve_pk_slot_for_request", None)
+        if get_slot is None:
+            raise RuntimeError(
+                "LServe PK fetch requires connector slot metadata support."
+            )
+        slots: list[int] = []
+        epochs: list[int] = []
+        for request_id in attn_metadata.req_ids:
+            slot_epoch = get_slot(request_id)
+            if slot_epoch is None:
+                raise RuntimeError(
+                    "LServe PK fetch missing producer slot metadata for "
+                    f"request {request_id!r}."
+                )
+            slot, epoch = slot_epoch
+            slots.append(int(slot))
+            epochs.append(int(epoch))
+        row_to_slot = torch.tensor(slots, dtype=torch.int32, device=device)
+        row_to_slot_epoch = torch.tensor(epochs, dtype=torch.int32, device=device)
+        result = (row_to_slot, row_to_slot_epoch, len(slots))
+        cache[cache_key] = result
+        return result
 
     def _dynamic_select_topk_pages(
         self,
@@ -4421,6 +5079,24 @@ class LServeDecodeAttention:
             self.multiblock_switch,
             *self._get_layer_kv_layout_args(attn_metadata),
         )
+        if self._phase4_debug_should_log(timestep):
+            debug_row = _lserve_unified_kv_debug_row()
+            self._phase4_debug_emit({
+                "event": "sparse_output",
+                "timestep": int(timestep),
+                "mode": (
+                    "baseline" if not is_lserve_unified_kv_enabled()
+                    else _lserve_unified_kv_fetch_mode()
+                ),
+                "q_shape": list(q.shape),
+                "selected": self._phase4_page_stats(
+                    dynamic_sparse_page_idx, row=debug_row,
+                ),
+                "retrieval_context_lens": self._phase4_page_stats(
+                    retrieval_context_lens, row=debug_row,
+                ),
+                "output": self._phase4_tensor_stats(output),
+            })
         del remote_page_tensors
         return output, dynamic_sparse_page_idx
 
@@ -6381,7 +7057,8 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
     ) -> None:
         """Record score-topk warm retrieval pages from last-token attention."""
         if (
-            not is_lserve_unified_kv_enabled()
+            not _lserve_pk_fire_and_wait_metrics_enabled()
+            or not is_lserve_unified_kv_enabled()
             or get_unified_kv_warm_policy() != "score_topk"
             or attn_metadata.req_ids is None
             or attn_metadata.retrieval_group_idx is None
@@ -6433,18 +7110,23 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                 prompt_key.shape[1],
                 query_group,
                 prompt_query.shape[-1],
-            ).mean(dim=1)
+            )
             q_retrieval = q_by_kv_head.index_select(0, retrieval_kv_heads)
             k_retrieval = prompt_key[req_start:req_end].float().index_select(
                 1,
                 retrieval_kv_heads,
             )
-            token_scores_by_head = torch.einsum(
-                "hd,thd->ht",
+            token_scores_by_query_head = torch.einsum(
+                "hgd,thd->hgt",
                 q_retrieval,
                 k_retrieval,
             ) * self.scale
-            token_scores = torch.softmax(token_scores_by_head, dim=-1).mean(dim=0)
+            token_scores_by_query_head = torch.softmax(
+                token_scores_by_query_head,
+                dim=-1,
+            )
+            token_scores_by_head = token_scores_by_query_head.mean(dim=1)
+            token_scores = token_scores_by_head.mean(dim=0)
             num_pages = _ceil_div(seq_len, self.tokens_per_block)
             if num_pages <= 0:
                 continue
@@ -6459,6 +7141,16 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                 dtype=torch.float32,
             )
             page_scores.scatter_add_(0, page_ids, token_scores.to(torch.float32))
+            page_scores_by_head = torch.zeros(
+                (token_scores_by_head.shape[0], num_pages),
+                device=token_scores_by_head.device,
+                dtype=torch.float32,
+            )
+            page_scores_by_head.scatter_add_(
+                1,
+                page_ids.unsqueeze(0).expand(token_scores_by_head.shape[0], -1),
+                token_scores_by_head.to(torch.float32),
+            )
             configured_page_budget = get_unified_kv_warm_page_budget()
             if configured_page_budget > 0:
                 topk_pages = min(num_pages, configured_page_budget)
@@ -6474,11 +7166,23 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                 page_budget=topk_pages,
                 scores=page_scores.detach().cpu().tolist(),
             )
+            page_scores_by_head_cpu = page_scores_by_head.detach().cpu().tolist()
+            retrieval_head_ids = retrieval_kv_heads.detach().cpu().tolist()
+            selected_pages_by_head = {
+                int(head_id): select_lserve_unified_kv_warm_pages(
+                    num_pages,
+                    policy="score_topk",
+                    page_budget=topk_pages,
+                    scores=page_scores_by_head_cpu[head_rank],
+                )
+                for head_rank, head_id in enumerate(retrieval_head_ids)
+            }
             record_method(
                 request_id=request_id,
                 layer_name=layer_name,
                 group_idx=attn_metadata.retrieval_group_idx,
                 logical_page_ids=selected_pages,
+                logical_page_ids_by_head=selected_pages_by_head,
             )
 
     def _resolve_layer_idx(self, layer: AttentionLayer) -> int:

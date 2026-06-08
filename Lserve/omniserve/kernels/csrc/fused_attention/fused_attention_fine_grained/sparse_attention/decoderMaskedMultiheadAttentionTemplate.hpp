@@ -762,7 +762,7 @@ namespace mmha
         // The number of threads in a threadblock.
         unsigned THREADS_PER_BLOCK,
 
-        bool IS_RETRIEVAL_HEAD, 
+        bool IS_RETRIEVAL_HEAD,
         // Whether enable multi-block mode for long-sequence-length.
         bool DO_MULTI_BLOCK = false,
         bool DO_DYNAMIC_SPARSE = false,
@@ -859,7 +859,7 @@ namespace mmha
             // NOTE: In multi-block mode, dynamic sparse has already considered when computing the timesteps_per_block, no need to compute dynamic_sparse_max_timesteps again.
             const int dynamic_sparse_max_timesteps = (DO_DYNAMIC_SPARSE && !DO_MULTI_BLOCK) ? (params.num_dynamic_sparse_pages - 1) * tokens_per_block + (timestep - 1) % tokens_per_block + 1 : timestep;  // Considering dynamic sparse for reducing the context length.
             const auto max_timesteps = min(dynamic_sparse_max_timesteps, max_seq_len); // const auto max_timesteps = DO_CROSS_ATTENTION ? max_seq_len : min(timestep, max_seq_len);
-            
+
             logits_smem_ += divUp(max_timesteps + 1, 4u) * 16;
         }
         Tk *logits_smem = reinterpret_cast<Tk *>(logits_smem_);
@@ -996,7 +996,7 @@ namespace mmha
 
         constexpr int MAX_TIMESTEP_SCALES = SMEM_PRELOAD ? 2048 : 1;
         __shared__ half k_scales_history_smem[MAX_TIMESTEP_SCALES], k_zeros_history_smem[MAX_TIMESTEP_SCALES], v_scales_history_smem[MAX_TIMESTEP_SCALES], v_zeros_history_smem[MAX_TIMESTEP_SCALES];
-        
+
         if constexpr (SMEM_PRELOAD)
         {
             int cur_timestep_idx = threadIdx.x * 8;
@@ -1023,7 +1023,7 @@ namespace mmha
             //     *reinterpret_cast<uint4*>(v_zeros_history_smem + cur_timestep_idx) = make_uint4(0, 0, 0, 0);
 
             // }
-            
+
             bool ld_scale_zero_pred = cur_timestep_idx < tlength;
             if (ld_scale_zero_pred)
             {
@@ -1586,7 +1586,7 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
 
         // Pick a number of keys to make sure all the threads of a warp enter (due to shfl_sync).
         // Take all previous cache as context when we have no beam searching in order to batch as many LDGs as possible.
-        
+
         const int context_length = tlength; // const int context_length = HAS_BEAMS ? input_length : tlength;
         // const auto context_ti_end = MULTI_BLOCK_FLAG
         //                                 ? divUp(timesteps_per_block, UNROLLED_K_PER_WARP) * UNROLLED_K_PER_WARP
@@ -1597,7 +1597,7 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
         // params.num_dynamic_sparse_pages - 1 because we always have the last page in the num_dynamic_sparse_pages
         // (context_length - 1) % tokens_per_block + 1 is for the case when the current token is the first token in the new page
         const int dynamic_sparse_valid_context_length = DO_DYNAMIC_SPARSE ? (params.num_dynamic_sparse_pages - 1) * tokens_per_block + (context_length - 1) % tokens_per_block + 1 : context_length;  // Considering dynamic sparse for reducing the context length.
-        
+
         const int global_valid_context_length = IS_RETRIEVAL_HEAD ? dynamic_sparse_valid_context_length: min(kvCacheBuffer.sinkTokenLen + kvCacheBuffer.localTokenLen - 1, context_length);  // NOTE (Shang): DO_DYNAMIC_SPARSE is always false on the STREAMING Heads.
         // NOTE (Shang): Shall we add - 1 to the kvCacheBuffer.sinkTokenLen + kvCacheBuffer.localTokenLen? Need to verify later.
 
@@ -1614,6 +1614,14 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
         const int sink_end_idx = kvCacheBuffer.sinkTokenLen;
         const int local_start_idx = IS_RETRIEVAL_HEAD ? 0 : context_length - kvCacheBuffer.localTokenLen;   // NOTE (Shang): Removed + 1 here. Need to verify later.
         const int local_end_idx = context_length;
+
+        // Baseline/non-split decode never contains remote-page sentinels in the
+        // dynamic sparse page list, so keep the original fast path there. Phase-4
+        // split attention may pass -1 holes in the local/remote selected-page
+        // lists; those calls must use the guarded C/D/E path even when the local
+        // branch still includes the current token.
+        const bool use_unmasked_sparse_path =
+            params.include_current_token && params.output_lse == nullptr;
 
         const auto valid_context_ti_end = divUp(static_cast<unsigned>(block_valid_context_length), UNROLLED_K_PER_WARP) * UNROLLED_K_PER_WARP;
 
@@ -1641,167 +1649,259 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
         // Handle both context and generation key cache without beam searching.
         // Explict batching of LDGs (by K_LOOP_UNROLL) as it doesn't depend on indirection tables.
 
-        if constexpr (ENABLE_ZEROS)
+        if (use_unmasked_sparse_path)
         {
-            // Now we will use kscales, kzeros, etc. so we need pipeline wait prior
-            if constexpr (SMEM_PRELOAD)
+            if constexpr (ENABLE_ZEROS)
             {
-                __pipeline_wait_prior(0);
-            }
-            for (int ti = k_idx.x; ti < valid_context_ti_end; ti += UNROLLED_K_PER_ITER)
-            {
-                // const int time_now = MULTI_BLOCK_FLAG ? ti + c_tile_times_timesteps_per_block : ti;
-                const int physic_time_base = ti;
-                const int logic_time_base = ti + c_tile_times_timesteps_per_block; // add by JXGuo: c_tile_times_timesteps_per_block is 0 if !MULTI_BLOCK_FLAG
-
-                // The keys loaded from the key cache.
-                K_vec_m k_vec_cache[K_LOOP_UNROLL][K_VECS_PER_THREAD];
-                float k_scale_quant_orig_local[K_LOOP_UNROLL];
-                float k_zeros_local[K_LOOP_UNROLL];
-                bool k_cache_valid[K_LOOP_UNROLL];
-
-
-                int logic_time_base_shifted = logic_time_base;  // shift according to the dynamic_sparse page idx
-                if constexpr (DO_DYNAMIC_SPARSE){
-                    // NOTE (Shang): For dynamic_sparse, we redirect the logic_time_now to the correct page.
-                    // the largest value of ti = k_idx.x: (NUM_THREADS_PER_BLOCK / THREADS_PER_KEY) -1 = K_PER_ITER - 1
-                    assert (params.tokens_per_block % (K_LOOP_UNROLL * K_PER_ITER) == 0);     // Otherwise, we cannot make sure that the page idx will not change during the loop. K_LOOP_UNROLL * K_PER_ITER = UNROLLED_K_PER_ITER
-
-                    const int page_idx = logic_time_base / tokens_per_block;
-                    if (page_idx < params.num_dynamic_sparse_pages){
-                        const int page_offset = logic_time_base % tokens_per_block;
-                        const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
-                        logic_time_base_shifted = dynamic_sparse_page_idxes >= 0 ? dynamic_sparse_page_idxes * tokens_per_block + page_offset : _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;
-                    }
-                    else{
-                        logic_time_base_shifted = _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;        // avoid overflow in the following addition
-                    }
-                }
-
-#pragma unroll
-                for (int k_loop = 0; k_loop < K_LOOP_UNROLL; ++k_loop)
+                // Now we will use kscales, kzeros, etc. so we need pipeline wait prior
+                if constexpr (SMEM_PRELOAD)
                 {
-                    // Haotian: we probably do not need this because each page also contains slots for OOB tokens
-                    // const int valid_time_now = min(time_now + k_loop * K_PER_ITER, context_length - 1);
-
-                    const int _logic_time_now = logic_time_base_shifted + k_loop * K_PER_ITER;
-                    const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
-
-                    k_cache_valid[k_loop] = false;
-                    if (is_oob_time)
-                    {
-                        continue;
-                    }
-                    // const int seqIdx = bi / beam_width * beam_width;
-                    const int seqIdx = bi;
-                    const int local_idx = kvCacheBuffer.getLocalIdx(logic_time_now);
-                    // Base pointer to k cache block fo r beam's batch
-                    Tcache *k_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getKBlockPtr(seqIdx, logic_time_now));
-                    if (k_cache_batch == nullptr)
-                    {
-                        continue;
-                    }
-                    k_cache_valid[k_loop] = true;
-                    half *k_scale_quant_orig_local_ptr = reinterpret_cast<half *>(k_cache_batch + kvCacheBuffer.mBytesPerSeq);
-                    half *k_zeros_local_ptr = k_scale_quant_orig_local_ptr + kvCacheBuffer.mTokensPerBlock * num_head_kv_buffer;
-                    int k_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + local_idx;
-                    // k_scale_quant_orig_local[k_loop] = __half2float(params.k_scale_quant_orig[(seqIdx * max_seq_len + valid_time_now) * num_heads_kv + hi_kv]);
-                    if constexpr (SMEM_PRELOAD)
-                    {
-                        k_scale_quant_orig_local[k_loop] = k_scales_history_smem[logic_time_now];//__half2float(k_scale_quant_orig_local_ptr[k_scale_quant_orig_local_index]);
-                        k_zeros_local[k_loop] = k_zeros_history_smem[logic_time_now];//__half2float(k_zeros_local_ptr[k_scale_quant_orig_local_index]);
-                    }
-                    else
-                    {
-                        k_scale_quant_orig_local[k_loop] = __half2float(k_scale_quant_orig_local_ptr[k_scale_quant_orig_local_index]);
-                        k_zeros_local[k_loop] = __half2float(k_zeros_local_ptr[k_scale_quant_orig_local_index]);
-                    }
-
-#pragma unroll
-                    for (int k_vec_i = 0; k_vec_i < K_VECS_PER_THREAD; ++k_vec_i)
-                    {
-                        // Make sure we read data within the bound.
-                        // Dh OOB values will be handled by zero_q.
-                        // Seq OOB values will be masked out when storing back to smem.
-                        auto const jj = min(k_idx.y + k_vec_i * K_ELTS_PER_CHUNK, Dh - K_VEC_SIZE);
-
-                        int inBlockIdx = kvCacheBuffer.getKVLocalIdx(logic_time_now, head_rank, Dh / (ENABLE_4BITS_CACHE ? 2 : 1), jj / (ENABLE_4BITS_CACHE ? 2 : 1));
-                        k_vec_cache[k_loop][k_vec_i] = *reinterpret_cast<const K_vec_m *>(&k_cache_batch[inBlockIdx]);
-                    }
+                    __pipeline_wait_prior(0);
                 }
-
-#pragma unroll
-                for (int k_loop = 0; k_loop < K_LOOP_UNROLL; ++k_loop)
+                for (int ti = k_idx.x; ti < valid_context_ti_end; ti += UNROLLED_K_PER_ITER)
                 {
-                    const int _logic_time_now = logic_time_base_shifted + k_loop * K_PER_ITER;
+                    // const int time_now = MULTI_BLOCK_FLAG ? ti + c_tile_times_timesteps_per_block : ti;
+                    const int physic_time_base = ti;
+                    const int logic_time_base = ti + c_tile_times_timesteps_per_block; // add by JXGuo: c_tile_times_timesteps_per_block is 0 if !MULTI_BLOCK_FLAG
 
-                    const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
-                    // const int loop_time_now = time_now + k_loop * K_PER_ITER;
-                    // const int local_time_now = loop_time_now >= kvCacheBuffer.sinkTokenLen ? loop_time_now + sink_local_gap : loop_time_now;
-                    const int physic_time_now = physic_time_base + k_loop * K_PER_ITER;
-                    float k_scale = k_cache_valid[k_loop] ? k_scale_quant_orig_local[k_loop] : 1.0f;
-                    float k_zero = k_cache_valid[k_loop] ? k_zeros_local[k_loop] : 0.0f;
+                    // The keys loaded from the key cache.
+                    K_vec_m k_vec_cache[K_LOOP_UNROLL][K_VECS_PER_THREAD];
+                    float k_scale_quant_orig_local[K_LOOP_UNROLL];
+                    float k_zeros_local[K_LOOP_UNROLL];
 
-                    K_vec_k k_vec[K_VECS_PER_THREAD];
-#pragma unroll
-                    for (int k_vec_i = 0; k_vec_i < K_VECS_PER_THREAD; ++k_vec_i)
+
+                    int logic_time_base_shifted = logic_time_base;  // shift according to the dynamic_sparse page idx
+                    if constexpr (DO_DYNAMIC_SPARSE){
+                        // NOTE (Shang): For dynamic_sparse, we redirect the logic_time_now to the correct page.
+                        // the largest value of ti = k_idx.x: (NUM_THREADS_PER_BLOCK / THREADS_PER_KEY) -1 = K_PER_ITER - 1
+                        assert (params.tokens_per_block % (K_LOOP_UNROLL * K_PER_ITER) == 0);     // Otherwise, we cannot make sure that the page idx will not change during the loop. K_LOOP_UNROLL * K_PER_ITER = UNROLLED_K_PER_ITER
+
+                        const int page_idx = logic_time_base / tokens_per_block;
+                        if (page_idx < params.num_dynamic_sparse_pages){
+                            const int page_offset = logic_time_base % tokens_per_block;
+                            const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
+                            logic_time_base_shifted = dynamic_sparse_page_idxes * tokens_per_block + page_offset;
+                        }
+                        else{
+                            logic_time_base_shifted = _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;        // avoid overflow in the following addition
+                        }
+                    }
+
+    #pragma unroll
+                    for (int k_loop = 0; k_loop < K_LOOP_UNROLL; ++k_loop)
                     {
-                        if (!k_cache_valid[k_loop])
+                        // Haotian: we probably do not need this because each page also contains slots for OOB tokens
+                        // const int valid_time_now = min(time_now + k_loop * K_PER_ITER, context_length - 1);
+
+                        const int _logic_time_now = logic_time_base_shifted + k_loop * K_PER_ITER;
+                        const int logic_time_now = min(_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now, context_length - 1);
+
+                        // const int seqIdx = bi / beam_width * beam_width;
+                        const int seqIdx = bi;
+                        const int local_idx = kvCacheBuffer.getLocalIdx(logic_time_now);
+                        // Base pointer to k cache block fo r beam's batch
+                        Tcache *k_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getKBlockPtr(seqIdx, logic_time_now));
+                        half *k_scale_quant_orig_local_ptr = reinterpret_cast<half *>(k_cache_batch + kvCacheBuffer.mBytesPerSeq);
+                        half *k_zeros_local_ptr = k_scale_quant_orig_local_ptr + kvCacheBuffer.mTokensPerBlock * num_head_kv_buffer;
+                        int k_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + local_idx;
+                        // k_scale_quant_orig_local[k_loop] = __half2float(params.k_scale_quant_orig[(seqIdx * max_seq_len + valid_time_now) * num_heads_kv + hi_kv]);
+                        if constexpr (SMEM_PRELOAD)
                         {
-                            zero(k_vec[k_vec_i]);
-                        }
-                        // TODO (shang): modify for 4bit kv
-                        // we move quantization to here for better batching of inflight LDGs.
-                        else if constexpr (ENABLE_4BITS_CACHE)
-                        {
-                            convert_from_4bit_kv_cache<K_vec_m, K_vec_k, Tcache, T_scale>(
-                                &k_vec[k_vec_i], k_vec_cache[k_loop][k_vec_i], k_scale, k_zero);
-                        }
-                        else if constexpr (ENABLE_8BITS_CACHE)
-                        {
-                            convert_from_8bit_kv_cache<K_vec_m, K_vec_k, Tcache, T_scale>(
-                                &k_vec[k_vec_i], k_vec_cache[k_loop][k_vec_i], k_scale, k_zero);
+                            k_scale_quant_orig_local[k_loop] = k_scales_history_smem[logic_time_now];//__half2float(k_scale_quant_orig_local_ptr[k_scale_quant_orig_local_index]);
+                            k_zeros_local[k_loop] = k_zeros_history_smem[logic_time_now];//__half2float(k_zeros_local_ptr[k_scale_quant_orig_local_index]);
                         }
                         else
                         {
-                            // K_vek is same as K_vec_cache in this case.
-                            k_vec[k_vec_i] = *reinterpret_cast<K_vec_k *>(&k_vec_cache[k_loop][k_vec_i]);
+                            k_scale_quant_orig_local[k_loop] = __half2float(k_scale_quant_orig_local_ptr[k_scale_quant_orig_local_index]);
+                            k_zeros_local[k_loop] = __half2float(k_zeros_local_ptr[k_scale_quant_orig_local_index]);
+                        }
+
+    #pragma unroll
+                        for (int k_vec_i = 0; k_vec_i < K_VECS_PER_THREAD; ++k_vec_i)
+                        {
+                            // Make sure we read data within the bound.
+                            // Dh OOB values will be handled by zero_q.
+                            // Seq OOB values will be masked out when storing back to smem.
+                            auto const jj = min(k_idx.y + k_vec_i * K_ELTS_PER_CHUNK, Dh - K_VEC_SIZE);
+
+                            int inBlockIdx = kvCacheBuffer.getKVLocalIdx(logic_time_now, head_rank, Dh / (ENABLE_4BITS_CACHE ? 2 : 1), jj / (ENABLE_4BITS_CACHE ? 2 : 1));
+                            k_vec_cache[k_loop][k_vec_i] = *reinterpret_cast<const K_vec_m *>(&k_cache_batch[inBlockIdx]);
                         }
                     }
 
-                    // Perform the dot product and normalize qk.
-                    //
-                    // WARNING: ALL THE THREADS OF A WARP MUST ENTER!!!
-                    
-                    // float qk_{Qk_dot<T, THREADS_PER_KEY>::dot(q_vec, k_vec) * params.inv_sqrt_dh};
-                    assert (K_VECS_PER_THREAD == 1);
-                    float qk_ = qk_hmma_dot_simple<THREADS_PER_KEY>(q_vec[0], k_vec[0]) * params.inv_sqrt_dh;
+    #pragma unroll
+                    for (int k_loop = 0; k_loop < K_LOOP_UNROLL; ++k_loop)
+                    {
+                        const int _logic_time_now = logic_time_base_shifted + k_loop * K_PER_ITER;
 
-                    // For multi-block mode, we still need to make sure it will not be OOB.
-                    if (MULTI_BLOCK_FLAG && physic_time_now >= timesteps_per_block)
-                    {
-                        continue;
-                    }
-                    const bool is_valid_time = k_cache_valid[k_loop] && !is_oob_time && (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;
-                    // Store the product to shared memory. There's one qk value per timestep. Update the max.
-                    // Guard physic_time_now < block_valid_context_length: the loop upper bound is
-                    // rounded up to UNROLLED_K_PER_WARP, so the tail iterations can reach
-                    // physic_time_now == block_valid_context_length (the current-token slot, written
-                    // above as qk_smem[block_valid_context_length]) or beyond. Writing here would
-                    // clobber the current token (e.g. with -INFINITY -> dropped from softmax). Only
-                    // page slots in [0, block_valid_context_length) are consumed by the softmax loops,
-                    // so confine both the valid and the -INFINITY (remote-miss mask) writes to them.
-                    if (tidx % THREADS_PER_KEY == 0 && physic_time_now < block_valid_context_length)
-                    {
-                        if (is_valid_time)
+                        const int logic_time_now = _logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now;
+                        // const int loop_time_now = time_now + k_loop * K_PER_ITER;
+                        // const int local_time_now = loop_time_now >= kvCacheBuffer.sinkTokenLen ? loop_time_now + sink_local_gap : loop_time_now;
+                        const int physic_time_now = physic_time_base + k_loop * K_PER_ITER;
+                        float k_scale = k_scale_quant_orig_local[k_loop];
+                        float k_zero = k_zeros_local[k_loop];
+
+                        K_vec_k k_vec[K_VECS_PER_THREAD];
+    #pragma unroll
+                        for (int k_vec_i = 0; k_vec_i < K_VECS_PER_THREAD; ++k_vec_i)
+                        {
+                            // TODO (shang): modify for 4bit kv
+                            // we move quantization to here for better batching of inflight LDGs.
+                            if constexpr (ENABLE_4BITS_CACHE)
+                            {
+                                convert_from_4bit_kv_cache<K_vec_m, K_vec_k, Tcache, T_scale>(
+                                    &k_vec[k_vec_i], k_vec_cache[k_loop][k_vec_i], k_scale, k_zero);
+                            }
+                            else if constexpr (ENABLE_8BITS_CACHE)
+                            {
+                                convert_from_8bit_kv_cache<K_vec_m, K_vec_k, Tcache, T_scale>(
+                                    &k_vec[k_vec_i], k_vec_cache[k_loop][k_vec_i], k_scale, k_zero);
+                            }
+                            else
+                            {
+                                // K_vek is same as K_vec_cache in this case.
+                                k_vec[k_vec_i] = *reinterpret_cast<K_vec_k *>(&k_vec_cache[k_loop][k_vec_i]);
+                            }
+                        }
+
+                        // Perform the dot product and normalize qk.
+                        //
+                        // WARNING: ALL THE THREADS OF A WARP MUST ENTER!!!
+
+                        // float qk_{Qk_dot<T, THREADS_PER_KEY>::dot(q_vec, k_vec) * params.inv_sqrt_dh};
+                        assert (K_VECS_PER_THREAD == 1);
+                        float qk_ = qk_hmma_dot_simple<THREADS_PER_KEY>(q_vec[0], k_vec[0]) * params.inv_sqrt_dh;
+
+                        // For multi-block mode, we still need to make sure it will not be OOB.
+                        if (MULTI_BLOCK_FLAG && physic_time_now >= timesteps_per_block)
+                        {
+                            continue;
+                        }
+                        const bool is_valid_time = (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;
+                        // Store the product to shared memory. There's one qk value per timestep. Update the max.
+                        if (is_valid_time && tidx % THREADS_PER_KEY == 0)
                         {
                             // Calculate the max for softmax, and store qk back to smem.
+                            // Don't need mask here as we remove paddings in kv cache.
                             qk_max = fmaxf(qk_max, qk_);
                             qk_smem[physic_time_now] = qk_;
                         }
-                        else
+                    }
+                }
+            }
+            else
+            {
+
+                for (int ti = k_idx.x; ti < valid_context_ti_end; ti += UNROLLED_K_PER_ITER)
+                {
+                    // const int time_now = MULTI_BLOCK_FLAG ? ti + c_tile_times_timesteps_per_block : ti;
+                    const int physic_time_base = ti;
+                    const int logic_time_base = ti + c_tile_times_timesteps_per_block;
+
+                    int logic_time_base_shifted = logic_time_base;  // shift according to the dynamic_sparse page idx
+                    if constexpr (DO_DYNAMIC_SPARSE){
+                        // NOTE (Shang): For dynamic_sparse, we redirect the logic_time_now to the correct page.
+                        // the largest value of ti = k_idx.x: (NUM_THREADS_PER_BLOCK / THREADS_PER_KEY) -1 = K_PER_ITER - 1
+                        assert (params.tokens_per_block % (K_LOOP_UNROLL * K_PER_ITER) == 0);     // Otherwise, we cannot make sure that the page idx will not change during the loop. K_LOOP_UNROLL * K_PER_ITER = UNROLLED_K_PER_ITER
+
+                        const int page_idx = logic_time_base / tokens_per_block;
+                        if (page_idx < params.num_dynamic_sparse_pages){
+                            const int page_offset = logic_time_base % tokens_per_block;
+                            const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
+                            logic_time_base_shifted = dynamic_sparse_page_idxes * tokens_per_block + page_offset;
+                        }
+                        else{
+                            logic_time_base_shifted = _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;        // avoid overflow in the following addition
+                        }
+                    }
+
+                    // The keys loaded from the key cache.
+                    K_vec_m k_vec_cache[K_LOOP_UNROLL][K_VECS_PER_THREAD];
+                    float k_scale_quant_orig_local[K_LOOP_UNROLL];
+
+    #pragma unroll
+                    for (int k_loop = 0; k_loop < K_LOOP_UNROLL; ++k_loop)
+                    {
+                        const int _logic_time_now = logic_time_base_shifted + k_loop * K_PER_ITER;
+                        // const int logic_time_now = _logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now;
+
+                        const int logic_time_now = min(_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now, context_length - 1);
+
+                        // const int seqIdx = bi / beam_width * beam_width;
+                        const int seqIdx = bi;
+                        const int local_idx = kvCacheBuffer.getLocalIdx(logic_time_now);
+                        // Base pointer to k cache block fo r beam's batch
+                        Tcache *k_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getKBlockPtr(seqIdx, logic_time_now));
+                        half *k_scale_quant_orig_local_ptr = reinterpret_cast<half *>(k_cache_batch + kvCacheBuffer.mBytesPerSeq);
+                        int k_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + local_idx;
+                        // k_scale_quant_orig_local[k_loop] = __half2float(params.k_scale_quant_orig[(seqIdx * max_seq_len + valid_time_now) * num_heads_kv + hi_kv]);
+                        k_scale_quant_orig_local[k_loop] = __half2float(k_scale_quant_orig_local_ptr[k_scale_quant_orig_local_index]);
+    #pragma unroll
+                        for (int k_vec_i = 0; k_vec_i < K_VECS_PER_THREAD; ++k_vec_i)
                         {
-                            qk_smem[physic_time_now] = -INFINITY;
+                            // Make sure we read data within the bound.
+                            // Dh OOB values will be handled by zero_q.
+                            // Seq OOB values will be masked out when storing back to smem.
+                            auto const jj = min(k_idx.y + k_vec_i * K_ELTS_PER_CHUNK, Dh - K_VEC_SIZE);
+
+                            int inBlockIdx = kvCacheBuffer.getKVLocalIdx(logic_time_now, head_rank, Dh / (ENABLE_4BITS_CACHE ? 2 : 1), jj / (ENABLE_4BITS_CACHE ? 2 : 1));
+                            k_vec_cache[k_loop][k_vec_i] = *reinterpret_cast<const K_vec_m *>(&k_cache_batch[inBlockIdx]);
+                        }
+                    }
+
+    #pragma unroll
+                    for (int k_loop = 0; k_loop < K_LOOP_UNROLL; ++k_loop)
+                    {
+                        const int _logic_time_now = logic_time_base_shifted + k_loop * K_PER_ITER;
+                        const int logic_time_now = _logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now;
+                        const int physic_time_now = physic_time_base + k_loop * K_PER_ITER;
+                        float k_scale = k_scale_quant_orig_local[k_loop];
+
+                        K_vec_k k_vec[K_VECS_PER_THREAD];
+    #pragma unroll
+                        for (int k_vec_i = 0; k_vec_i < K_VECS_PER_THREAD; ++k_vec_i)
+                        {
+                            // TODO (shang): modify for 4bit kv
+                            // we move quantization to here for better batching of inflight LDGs.
+                            if constexpr (ENABLE_4BITS_CACHE)
+                            {
+                                convert_from_4bit_kv_cache<K_vec_m, K_vec_k, Tcache, T_scale>(
+                                    &k_vec[k_vec_i], k_vec_cache[k_loop][k_vec_i], k_scale);
+                            }
+                            else if constexpr (ENABLE_8BITS_CACHE)
+                            {
+                                convert_from_8bit_kv_cache<K_vec_m, K_vec_k, Tcache, T_scale>(
+                                    &k_vec[k_vec_i], k_vec_cache[k_loop][k_vec_i], k_scale);
+                            }
+                            else
+                            {
+                                // K_vek is same as K_vec_cache in this case.
+                                k_vec[k_vec_i] = *reinterpret_cast<K_vec_k *>(&k_vec_cache[k_loop][k_vec_i]);
+                            }
+                        }
+
+                        // Perform the dot product and normalize qk.
+                        //
+                        // WARNING: ALL THE THREADS OF A WARP MUST ENTER!!!
+                        // float qk_{Qk_dot<T, THREADS_PER_KEY>::dot(q_vec, k_vec) * params.inv_sqrt_dh};
+                        assert (K_VECS_PER_THREAD == 1);
+
+                        float qk_ = qk_hmma_dot_simple<THREADS_PER_KEY>(q_vec[0], k_vec[0]) * params.inv_sqrt_dh;
+
+                        // For multi-block mode, we still need to make sure it will not be OOB.
+                        if (MULTI_BLOCK_FLAG && physic_time_now >= timesteps_per_block)
+                        {
+                            continue;
+                        }
+                        const bool is_valid_time = (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;
+                        // const bool is_valid_time = local_time_now < context_length;
+                        // Store the product to shared memory. There's one qk value per timestep. Update the max.
+                        if (is_valid_time && tidx % THREADS_PER_KEY == 0)
+                        {
+                            // Calculate the max for softmax, and store qk back to smem.
+                            // Don't need mask here as we remove paddings in kv cache.
+                            qk_max = fmaxf(qk_max, qk_);
+                            qk_smem[physic_time_now] = qk_;
                         }
                     }
                 }
@@ -1809,144 +1909,319 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
         }
         else
         {
-
-            for (int ti = k_idx.x; ti < valid_context_ti_end; ti += UNROLLED_K_PER_ITER)
+            if constexpr (ENABLE_ZEROS)
             {
-                // const int time_now = MULTI_BLOCK_FLAG ? ti + c_tile_times_timesteps_per_block : ti;
-                const int physic_time_base = ti;
-                const int logic_time_base = ti + c_tile_times_timesteps_per_block;
-
-                int logic_time_base_shifted = logic_time_base;  // shift according to the dynamic_sparse page idx
-                if constexpr (DO_DYNAMIC_SPARSE){
-                    // NOTE (Shang): For dynamic_sparse, we redirect the logic_time_now to the correct page.
-                    // the largest value of ti = k_idx.x: (NUM_THREADS_PER_BLOCK / THREADS_PER_KEY) -1 = K_PER_ITER - 1
-                    assert (params.tokens_per_block % (K_LOOP_UNROLL * K_PER_ITER) == 0);     // Otherwise, we cannot make sure that the page idx will not change during the loop. K_LOOP_UNROLL * K_PER_ITER = UNROLLED_K_PER_ITER
-
-                    const int page_idx = logic_time_base / tokens_per_block;
-                    if (page_idx < params.num_dynamic_sparse_pages){
-                        const int page_offset = logic_time_base % tokens_per_block;
-                        const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
-                        logic_time_base_shifted = dynamic_sparse_page_idxes >= 0 ? dynamic_sparse_page_idxes * tokens_per_block + page_offset : _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;
-                    }
-                    else{
-                        logic_time_base_shifted = _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;        // avoid overflow in the following addition
-                    }
-                }
-
-                // The keys loaded from the key cache.
-                K_vec_m k_vec_cache[K_LOOP_UNROLL][K_VECS_PER_THREAD];
-                float k_scale_quant_orig_local[K_LOOP_UNROLL];
-                bool k_cache_valid[K_LOOP_UNROLL];
-
-#pragma unroll
-                for (int k_loop = 0; k_loop < K_LOOP_UNROLL; ++k_loop)
+                // Now we will use kscales, kzeros, etc. so we need pipeline wait prior
+                if constexpr (SMEM_PRELOAD)
                 {
-                    const int _logic_time_now = logic_time_base_shifted + k_loop * K_PER_ITER;
-                    // const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
-
-                    const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
-
-                    k_cache_valid[k_loop] = false;
-                    if (is_oob_time)
-                    {
-                        continue;
-                    }
-                    // const int seqIdx = bi / beam_width * beam_width;
-                    const int seqIdx = bi;
-                    const int local_idx = kvCacheBuffer.getLocalIdx(logic_time_now);
-                    // Base pointer to k cache block fo r beam's batch
-                    Tcache *k_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getKBlockPtr(seqIdx, logic_time_now));
-                    if (k_cache_batch == nullptr)
-                    {
-                        continue;
-                    }
-                    k_cache_valid[k_loop] = true;
-                    half *k_scale_quant_orig_local_ptr = reinterpret_cast<half *>(k_cache_batch + kvCacheBuffer.mBytesPerSeq);
-                    int k_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + local_idx;
-                    // k_scale_quant_orig_local[k_loop] = __half2float(params.k_scale_quant_orig[(seqIdx * max_seq_len + valid_time_now) * num_heads_kv + hi_kv]);
-                    k_scale_quant_orig_local[k_loop] = __half2float(k_scale_quant_orig_local_ptr[k_scale_quant_orig_local_index]);
-#pragma unroll
-                    for (int k_vec_i = 0; k_vec_i < K_VECS_PER_THREAD; ++k_vec_i)
-                    {
-                        // Make sure we read data within the bound.
-                        // Dh OOB values will be handled by zero_q.
-                        // Seq OOB values will be masked out when storing back to smem.
-                        auto const jj = min(k_idx.y + k_vec_i * K_ELTS_PER_CHUNK, Dh - K_VEC_SIZE);
-
-                        int inBlockIdx = kvCacheBuffer.getKVLocalIdx(logic_time_now, head_rank, Dh / (ENABLE_4BITS_CACHE ? 2 : 1), jj / (ENABLE_4BITS_CACHE ? 2 : 1));
-                        k_vec_cache[k_loop][k_vec_i] = *reinterpret_cast<const K_vec_m *>(&k_cache_batch[inBlockIdx]);
-                    }
+                    __pipeline_wait_prior(0);
                 }
-
-#pragma unroll
-                for (int k_loop = 0; k_loop < K_LOOP_UNROLL; ++k_loop)
+                for (int ti = k_idx.x; ti < valid_context_ti_end; ti += UNROLLED_K_PER_ITER)
                 {
-                    const int _logic_time_now = logic_time_base_shifted + k_loop * K_PER_ITER;
-                    const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
-                    const int physic_time_now = physic_time_base + k_loop * K_PER_ITER;
-                    float k_scale = k_cache_valid[k_loop] ? k_scale_quant_orig_local[k_loop] : 1.0f;
+                    // const int time_now = MULTI_BLOCK_FLAG ? ti + c_tile_times_timesteps_per_block : ti;
+                    const int physic_time_base = ti;
+                    const int logic_time_base = ti + c_tile_times_timesteps_per_block; // add by JXGuo: c_tile_times_timesteps_per_block is 0 if !MULTI_BLOCK_FLAG
 
-                    K_vec_k k_vec[K_VECS_PER_THREAD];
-#pragma unroll
-                    for (int k_vec_i = 0; k_vec_i < K_VECS_PER_THREAD; ++k_vec_i)
+                    // The keys loaded from the key cache.
+                    K_vec_m k_vec_cache[K_LOOP_UNROLL][K_VECS_PER_THREAD];
+                    float k_scale_quant_orig_local[K_LOOP_UNROLL];
+                    float k_zeros_local[K_LOOP_UNROLL];
+                    bool k_cache_valid[K_LOOP_UNROLL];
+
+
+                    int logic_time_base_shifted = logic_time_base;  // shift according to the dynamic_sparse page idx
+                    if constexpr (DO_DYNAMIC_SPARSE){
+                        // NOTE (Shang): For dynamic_sparse, we redirect the logic_time_now to the correct page.
+                        // the largest value of ti = k_idx.x: (NUM_THREADS_PER_BLOCK / THREADS_PER_KEY) -1 = K_PER_ITER - 1
+                        assert (params.tokens_per_block % (K_LOOP_UNROLL * K_PER_ITER) == 0);     // Otherwise, we cannot make sure that the page idx will not change during the loop. K_LOOP_UNROLL * K_PER_ITER = UNROLLED_K_PER_ITER
+
+                        const int page_idx = logic_time_base / tokens_per_block;
+                        if (page_idx < params.num_dynamic_sparse_pages){
+                            const int page_offset = logic_time_base % tokens_per_block;
+                            const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
+                            logic_time_base_shifted = dynamic_sparse_page_idxes >= 0 ? dynamic_sparse_page_idxes * tokens_per_block + page_offset : _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;
+                        }
+                        else{
+                            logic_time_base_shifted = _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;        // avoid overflow in the following addition
+                        }
+                    }
+
+    #pragma unroll
+                    for (int k_loop = 0; k_loop < K_LOOP_UNROLL; ++k_loop)
                     {
-                        if (!k_cache_valid[k_loop])
+                        // Haotian: we probably do not need this because each page also contains slots for OOB tokens
+                        // const int valid_time_now = min(time_now + k_loop * K_PER_ITER, context_length - 1);
+
+                        const int _logic_time_now = logic_time_base_shifted + k_loop * K_PER_ITER;
+                        const bool is_missing_time = _logic_time_now < 0 || _logic_time_now >= _MAX_INT / 2;
+                        const int logic_time_now = is_missing_time ? 0 : min(_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now, context_length - 1);
+
+                        k_cache_valid[k_loop] = false;
+                        if (is_missing_time)
                         {
-                            zero(k_vec[k_vec_i]);
+                            continue;
                         }
-                        // TODO (shang): modify for 4bit kv
-                        // we move quantization to here for better batching of inflight LDGs.
-                        else if constexpr (ENABLE_4BITS_CACHE)
+                        // const int seqIdx = bi / beam_width * beam_width;
+                        const int seqIdx = bi;
+                        const int local_idx = kvCacheBuffer.getLocalIdx(logic_time_now);
+                        // Base pointer to k cache block fo r beam's batch
+                        Tcache *k_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getKBlockPtr(seqIdx, logic_time_now));
+                        if (k_cache_batch == nullptr)
                         {
-                            convert_from_4bit_kv_cache<K_vec_m, K_vec_k, Tcache, T_scale>(
-                                &k_vec[k_vec_i], k_vec_cache[k_loop][k_vec_i], k_scale);
+                            continue;
                         }
-                        else if constexpr (ENABLE_8BITS_CACHE)
+                        k_cache_valid[k_loop] = true;
+                        half *k_scale_quant_orig_local_ptr = reinterpret_cast<half *>(k_cache_batch + kvCacheBuffer.mBytesPerSeq);
+                        half *k_zeros_local_ptr = k_scale_quant_orig_local_ptr + kvCacheBuffer.mTokensPerBlock * num_head_kv_buffer;
+                        int k_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + local_idx;
+                        // k_scale_quant_orig_local[k_loop] = __half2float(params.k_scale_quant_orig[(seqIdx * max_seq_len + valid_time_now) * num_heads_kv + hi_kv]);
+                        if constexpr (SMEM_PRELOAD)
                         {
-                            convert_from_8bit_kv_cache<K_vec_m, K_vec_k, Tcache, T_scale>(
-                                &k_vec[k_vec_i], k_vec_cache[k_loop][k_vec_i], k_scale);
+                            k_scale_quant_orig_local[k_loop] = k_scales_history_smem[logic_time_now];//__half2float(k_scale_quant_orig_local_ptr[k_scale_quant_orig_local_index]);
+                            k_zeros_local[k_loop] = k_zeros_history_smem[logic_time_now];//__half2float(k_zeros_local_ptr[k_scale_quant_orig_local_index]);
                         }
                         else
                         {
-                            // K_vek is same as K_vec_cache in this case.
-                            k_vec[k_vec_i] = *reinterpret_cast<K_vec_k *>(&k_vec_cache[k_loop][k_vec_i]);
+                            k_scale_quant_orig_local[k_loop] = __half2float(k_scale_quant_orig_local_ptr[k_scale_quant_orig_local_index]);
+                            k_zeros_local[k_loop] = __half2float(k_zeros_local_ptr[k_scale_quant_orig_local_index]);
+                        }
+
+    #pragma unroll
+                        for (int k_vec_i = 0; k_vec_i < K_VECS_PER_THREAD; ++k_vec_i)
+                        {
+                            // Make sure we read data within the bound.
+                            // Dh OOB values will be handled by zero_q.
+                            // Seq OOB values will be masked out when storing back to smem.
+                            auto const jj = min(k_idx.y + k_vec_i * K_ELTS_PER_CHUNK, Dh - K_VEC_SIZE);
+
+                            int inBlockIdx = kvCacheBuffer.getKVLocalIdx(logic_time_now, head_rank, Dh / (ENABLE_4BITS_CACHE ? 2 : 1), jj / (ENABLE_4BITS_CACHE ? 2 : 1));
+                            k_vec_cache[k_loop][k_vec_i] = *reinterpret_cast<const K_vec_m *>(&k_cache_batch[inBlockIdx]);
                         }
                     }
 
-                    // Perform the dot product and normalize qk.
-                    //
-                    // WARNING: ALL THE THREADS OF A WARP MUST ENTER!!!
-                    // float qk_{Qk_dot<T, THREADS_PER_KEY>::dot(q_vec, k_vec) * params.inv_sqrt_dh};
-                    assert (K_VECS_PER_THREAD == 1);
-
-                    float qk_ = qk_hmma_dot_simple<THREADS_PER_KEY>(q_vec[0], k_vec[0]) * params.inv_sqrt_dh;
-
-                    // For multi-block mode, we still need to make sure it will not be OOB.
-                    if (MULTI_BLOCK_FLAG && physic_time_now >= timesteps_per_block)
+    #pragma unroll
+                    for (int k_loop = 0; k_loop < K_LOOP_UNROLL; ++k_loop)
                     {
-                        continue;
-                    }
-                    const bool is_valid_time = k_cache_valid[k_loop] && !is_oob_time && (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;
-                    // const bool is_valid_time = local_time_now < context_length;
-                    // Store the product to shared memory. There's one qk value per timestep. Update the max.
-                    // Guard physic_time_now < block_valid_context_length: the loop upper bound is
-                    // rounded up to UNROLLED_K_PER_WARP, so the tail iterations can reach
-                    // physic_time_now == block_valid_context_length (the current-token slot, written
-                    // above as qk_smem[block_valid_context_length]) or beyond. Writing here would
-                    // clobber the current token (e.g. with -INFINITY -> dropped from softmax). Only
-                    // page slots in [0, block_valid_context_length) are consumed by the softmax loops,
-                    // so confine both the valid and the -INFINITY (remote-miss mask) writes to them.
-                    if (tidx % THREADS_PER_KEY == 0 && physic_time_now < block_valid_context_length)
-                    {
-                        if (is_valid_time)
+                        const int _logic_time_now = logic_time_base_shifted + k_loop * K_PER_ITER;
+
+                        const bool is_missing_time = _logic_time_now < 0 || _logic_time_now >= _MAX_INT / 2;
+                        const int logic_time_now = is_missing_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
+                        // const int loop_time_now = time_now + k_loop * K_PER_ITER;
+                        // const int local_time_now = loop_time_now >= kvCacheBuffer.sinkTokenLen ? loop_time_now + sink_local_gap : loop_time_now;
+                        const int physic_time_now = physic_time_base + k_loop * K_PER_ITER;
+                        float k_scale = k_cache_valid[k_loop] ? k_scale_quant_orig_local[k_loop] : 1.0f;
+                        float k_zero = k_cache_valid[k_loop] ? k_zeros_local[k_loop] : 0.0f;
+
+                        K_vec_k k_vec[K_VECS_PER_THREAD];
+    #pragma unroll
+                        for (int k_vec_i = 0; k_vec_i < K_VECS_PER_THREAD; ++k_vec_i)
                         {
-                            // Calculate the max for softmax, and store qk back to smem.
-                            qk_max = fmaxf(qk_max, qk_);
-                            qk_smem[physic_time_now] = qk_;
+                            if (!k_cache_valid[k_loop])
+                            {
+                                zero(k_vec[k_vec_i]);
+                            }
+                            // TODO (shang): modify for 4bit kv
+                            // we move quantization to here for better batching of inflight LDGs.
+                            else if constexpr (ENABLE_4BITS_CACHE)
+                            {
+                                convert_from_4bit_kv_cache<K_vec_m, K_vec_k, Tcache, T_scale>(
+                                    &k_vec[k_vec_i], k_vec_cache[k_loop][k_vec_i], k_scale, k_zero);
+                            }
+                            else if constexpr (ENABLE_8BITS_CACHE)
+                            {
+                                convert_from_8bit_kv_cache<K_vec_m, K_vec_k, Tcache, T_scale>(
+                                    &k_vec[k_vec_i], k_vec_cache[k_loop][k_vec_i], k_scale, k_zero);
+                            }
+                            else
+                            {
+                                // K_vek is same as K_vec_cache in this case.
+                                k_vec[k_vec_i] = *reinterpret_cast<K_vec_k *>(&k_vec_cache[k_loop][k_vec_i]);
+                            }
                         }
-                        else
+
+                        // Perform the dot product and normalize qk.
+                        //
+                        // WARNING: ALL THE THREADS OF A WARP MUST ENTER!!!
+
+                        // float qk_{Qk_dot<T, THREADS_PER_KEY>::dot(q_vec, k_vec) * params.inv_sqrt_dh};
+                        assert (K_VECS_PER_THREAD == 1);
+                        float qk_ = qk_hmma_dot_simple<THREADS_PER_KEY>(q_vec[0], k_vec[0]) * params.inv_sqrt_dh;
+
+                        // For multi-block mode, we still need to make sure it will not be OOB.
+                        if (MULTI_BLOCK_FLAG && physic_time_now >= timesteps_per_block)
                         {
-                            qk_smem[physic_time_now] = -INFINITY;
+                            continue;
+                        }
+                        const bool should_mask_time = is_missing_time || !k_cache_valid[k_loop];
+                        const bool is_valid_time = !should_mask_time && (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;
+                        // Store the product to shared memory. There's one qk value per timestep. Update the max.
+                        // Guard physic_time_now < block_valid_context_length: the loop upper bound is
+                        // rounded up to UNROLLED_K_PER_WARP, so the tail iterations can reach
+                        // physic_time_now == block_valid_context_length (the current-token slot, written
+                        // above as qk_smem[block_valid_context_length]) or beyond. Writing here would
+                        // clobber the current token (e.g. with -INFINITY -> dropped from softmax). Only
+                        // page slots in [0, block_valid_context_length) are consumed by the softmax loops,
+                        // so confine both the valid and the -INFINITY (remote-miss mask) writes to them.
+                        if (tidx % THREADS_PER_KEY == 0 && physic_time_now < block_valid_context_length)
+                        {
+                            if (is_valid_time)
+                            {
+                                // Calculate the max for softmax, and store qk back to smem.
+                                qk_max = fmaxf(qk_max, qk_);
+                                qk_smem[physic_time_now] = qk_;
+                            }
+                            else if (should_mask_time)
+                            {
+                                qk_smem[physic_time_now] = -INFINITY;
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+
+                for (int ti = k_idx.x; ti < valid_context_ti_end; ti += UNROLLED_K_PER_ITER)
+                {
+                    // const int time_now = MULTI_BLOCK_FLAG ? ti + c_tile_times_timesteps_per_block : ti;
+                    const int physic_time_base = ti;
+                    const int logic_time_base = ti + c_tile_times_timesteps_per_block;
+
+                    int logic_time_base_shifted = logic_time_base;  // shift according to the dynamic_sparse page idx
+                    if constexpr (DO_DYNAMIC_SPARSE){
+                        // NOTE (Shang): For dynamic_sparse, we redirect the logic_time_now to the correct page.
+                        // the largest value of ti = k_idx.x: (NUM_THREADS_PER_BLOCK / THREADS_PER_KEY) -1 = K_PER_ITER - 1
+                        assert (params.tokens_per_block % (K_LOOP_UNROLL * K_PER_ITER) == 0);     // Otherwise, we cannot make sure that the page idx will not change during the loop. K_LOOP_UNROLL * K_PER_ITER = UNROLLED_K_PER_ITER
+
+                        const int page_idx = logic_time_base / tokens_per_block;
+                        if (page_idx < params.num_dynamic_sparse_pages){
+                            const int page_offset = logic_time_base % tokens_per_block;
+                            const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
+                            logic_time_base_shifted = dynamic_sparse_page_idxes >= 0 ? dynamic_sparse_page_idxes * tokens_per_block + page_offset : _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;
+                        }
+                        else{
+                            logic_time_base_shifted = _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;        // avoid overflow in the following addition
+                        }
+                    }
+
+                    // The keys loaded from the key cache.
+                    K_vec_m k_vec_cache[K_LOOP_UNROLL][K_VECS_PER_THREAD];
+                    float k_scale_quant_orig_local[K_LOOP_UNROLL];
+                    bool k_cache_valid[K_LOOP_UNROLL];
+
+    #pragma unroll
+                    for (int k_loop = 0; k_loop < K_LOOP_UNROLL; ++k_loop)
+                    {
+                        const int _logic_time_now = logic_time_base_shifted + k_loop * K_PER_ITER;
+                        // const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
+
+                        const bool is_missing_time = _logic_time_now < 0 || _logic_time_now >= _MAX_INT / 2;
+                        const int logic_time_now = is_missing_time ? 0 : min(_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now, context_length - 1);
+
+                        k_cache_valid[k_loop] = false;
+                        if (is_missing_time)
+                        {
+                            continue;
+                        }
+                        // const int seqIdx = bi / beam_width * beam_width;
+                        const int seqIdx = bi;
+                        const int local_idx = kvCacheBuffer.getLocalIdx(logic_time_now);
+                        // Base pointer to k cache block fo r beam's batch
+                        Tcache *k_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getKBlockPtr(seqIdx, logic_time_now));
+                        if (k_cache_batch == nullptr)
+                        {
+                            continue;
+                        }
+                        k_cache_valid[k_loop] = true;
+                        half *k_scale_quant_orig_local_ptr = reinterpret_cast<half *>(k_cache_batch + kvCacheBuffer.mBytesPerSeq);
+                        int k_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + local_idx;
+                        // k_scale_quant_orig_local[k_loop] = __half2float(params.k_scale_quant_orig[(seqIdx * max_seq_len + valid_time_now) * num_heads_kv + hi_kv]);
+                        k_scale_quant_orig_local[k_loop] = __half2float(k_scale_quant_orig_local_ptr[k_scale_quant_orig_local_index]);
+    #pragma unroll
+                        for (int k_vec_i = 0; k_vec_i < K_VECS_PER_THREAD; ++k_vec_i)
+                        {
+                            // Make sure we read data within the bound.
+                            // Dh OOB values will be handled by zero_q.
+                            // Seq OOB values will be masked out when storing back to smem.
+                            auto const jj = min(k_idx.y + k_vec_i * K_ELTS_PER_CHUNK, Dh - K_VEC_SIZE);
+
+                            int inBlockIdx = kvCacheBuffer.getKVLocalIdx(logic_time_now, head_rank, Dh / (ENABLE_4BITS_CACHE ? 2 : 1), jj / (ENABLE_4BITS_CACHE ? 2 : 1));
+                            k_vec_cache[k_loop][k_vec_i] = *reinterpret_cast<const K_vec_m *>(&k_cache_batch[inBlockIdx]);
+                        }
+                    }
+
+    #pragma unroll
+                    for (int k_loop = 0; k_loop < K_LOOP_UNROLL; ++k_loop)
+                    {
+                        const int _logic_time_now = logic_time_base_shifted + k_loop * K_PER_ITER;
+                        const bool is_missing_time = _logic_time_now < 0 || _logic_time_now >= _MAX_INT / 2;
+                        const int logic_time_now = is_missing_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
+                        const int physic_time_now = physic_time_base + k_loop * K_PER_ITER;
+                        float k_scale = k_cache_valid[k_loop] ? k_scale_quant_orig_local[k_loop] : 1.0f;
+
+                        K_vec_k k_vec[K_VECS_PER_THREAD];
+    #pragma unroll
+                        for (int k_vec_i = 0; k_vec_i < K_VECS_PER_THREAD; ++k_vec_i)
+                        {
+                            if (!k_cache_valid[k_loop])
+                            {
+                                zero(k_vec[k_vec_i]);
+                            }
+                            // TODO (shang): modify for 4bit kv
+                            // we move quantization to here for better batching of inflight LDGs.
+                            else if constexpr (ENABLE_4BITS_CACHE)
+                            {
+                                convert_from_4bit_kv_cache<K_vec_m, K_vec_k, Tcache, T_scale>(
+                                    &k_vec[k_vec_i], k_vec_cache[k_loop][k_vec_i], k_scale);
+                            }
+                            else if constexpr (ENABLE_8BITS_CACHE)
+                            {
+                                convert_from_8bit_kv_cache<K_vec_m, K_vec_k, Tcache, T_scale>(
+                                    &k_vec[k_vec_i], k_vec_cache[k_loop][k_vec_i], k_scale);
+                            }
+                            else
+                            {
+                                // K_vek is same as K_vec_cache in this case.
+                                k_vec[k_vec_i] = *reinterpret_cast<K_vec_k *>(&k_vec_cache[k_loop][k_vec_i]);
+                            }
+                        }
+
+                        // Perform the dot product and normalize qk.
+                        //
+                        // WARNING: ALL THE THREADS OF A WARP MUST ENTER!!!
+                        // float qk_{Qk_dot<T, THREADS_PER_KEY>::dot(q_vec, k_vec) * params.inv_sqrt_dh};
+                        assert (K_VECS_PER_THREAD == 1);
+
+                        float qk_ = qk_hmma_dot_simple<THREADS_PER_KEY>(q_vec[0], k_vec[0]) * params.inv_sqrt_dh;
+
+                        // For multi-block mode, we still need to make sure it will not be OOB.
+                        if (MULTI_BLOCK_FLAG && physic_time_now >= timesteps_per_block)
+                        {
+                            continue;
+                        }
+                        const bool should_mask_time = is_missing_time || !k_cache_valid[k_loop];
+                        const bool is_valid_time = !should_mask_time && (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;
+                        // const bool is_valid_time = local_time_now < context_length;
+                        // Store the product to shared memory. There's one qk value per timestep. Update the max.
+                        // Guard physic_time_now < block_valid_context_length: the loop upper bound is
+                        // rounded up to UNROLLED_K_PER_WARP, so the tail iterations can reach
+                        // physic_time_now == block_valid_context_length (the current-token slot, written
+                        // above as qk_smem[block_valid_context_length]) or beyond. Writing here would
+                        // clobber the current token (e.g. with -INFINITY -> dropped from softmax). Only
+                        // page slots in [0, block_valid_context_length) are consumed by the softmax loops,
+                        // so confine both the valid and the -INFINITY (remote-miss mask) writes to them.
+                        if (tidx % THREADS_PER_KEY == 0 && physic_time_now < block_valid_context_length)
+                        {
+                            if (is_valid_time)
+                            {
+                                // Calculate the max for softmax, and store qk back to smem.
+                                qk_max = fmaxf(qk_max, qk_);
+                                qk_smem[physic_time_now] = qk_;
+                            }
+                            else if (should_mask_time)
+                            {
+                                qk_smem[physic_time_now] = -INFINITY;
+                            }
                         }
                     }
                 }
@@ -1995,73 +2270,150 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
 
         // Each thread will handle one float (either qk_smem/logit).
         // const int logit_loop_end = MULTI_BLOCK_FLAG ? timesteps_per_block : tlength;
-        const int physic_logit_loop_end = block_valid_context_length + 1;    // We +1 here because we use < rather than <= in the loop condition
-        for (int ti = tidx; ti < physic_logit_loop_end; ti += THREADS_PER_BLOCK)
+        if (use_unmasked_sparse_path)
         {
-            // const int time_now = MULTI_BLOCK_FLAG ? ti + c_tile_times_timesteps_per_block : ti;
-            const int physic_time_now = ti;
-            int _logic_time_now = ti + c_tile_times_timesteps_per_block;
-            // printf("physic_logit_loop_end: %d\n", physic_logit_loop_end);
-            // printf("Softmax _logic_time_now: %d\n", _logic_time_now);
-            if constexpr (DO_DYNAMIC_SPARSE){
-                // NOTE (Shang): IMPORTANT! We should hoist this out of the loop (if possible - Each looping is inside the same page).
-                // TODO (Shang): The current token is also consiered here. If the current token is the first one in the new page, the logit_time_now should be considered specially.
-                if (_logic_time_now == global_valid_context_length){    // For the current token (_logic_time_now == global_valid_context_length), we don't need to consider the dynamic_sparse_page_idxes
-                     _logic_time_now = context_length;       // The real time step of the current token
-                }
-                else{
-                // {
-                    const int page_idx = _logic_time_now / tokens_per_block;
-                    // printf("Softmax page_idx: %d\n", page_idx);
-                    if (page_idx < params.num_dynamic_sparse_pages){
-                        const int page_offset = _logic_time_now % tokens_per_block;
-                        const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
-                        _logic_time_now = dynamic_sparse_page_idxes >= 0 ? dynamic_sparse_page_idxes * tokens_per_block + page_offset : _MAX_INT;
+            const int physic_logit_loop_end = block_valid_context_length + 1;    // We +1 here because we use < rather than <= in the loop condition
+            for (int ti = tidx; ti < physic_logit_loop_end; ti += THREADS_PER_BLOCK)
+            {
+                // const int time_now = MULTI_BLOCK_FLAG ? ti + c_tile_times_timesteps_per_block : ti;
+                const int physic_time_now = ti;
+                int _logic_time_now = ti + c_tile_times_timesteps_per_block;
+                // printf("physic_logit_loop_end: %d\n", physic_logit_loop_end);
+                // printf("Softmax _logic_time_now: %d\n", _logic_time_now);
+                if constexpr (DO_DYNAMIC_SPARSE){
+                    // NOTE (Shang): IMPORTANT! We should hoist this out of the loop (if possible - Each looping is inside the same page).
+                    // TODO (Shang): The current token is also consiered here. If the current token is the first one in the new page, the logit_time_now should be considered specially.
+                    if (_logic_time_now == global_valid_context_length){    // For the current token (_logic_time_now == global_valid_context_length), we don't need to consider the dynamic_sparse_page_idxes
+                         _logic_time_now = context_length;       // The real time step of the current token
                     }
                     else{
-                        _logic_time_now = _MAX_INT;
+                    // {
+                        const int page_idx = _logic_time_now / tokens_per_block;
+                        // printf("Softmax page_idx: %d\n", page_idx);
+                        if (page_idx < params.num_dynamic_sparse_pages){
+                            const int page_offset = _logic_time_now % tokens_per_block;
+                            const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
+                            _logic_time_now = dynamic_sparse_page_idxes * tokens_per_block + page_offset;
+                        }
+                        else{
+                            _logic_time_now = _MAX_INT;
+                        }
                     }
                 }
-            }
-            const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
-            // printf("Softmax real logic_time_now: %d\n", _logic_time_now);
-            // For single-block mode, we don't need the mask since it has been skipped.
-            // if (!MULTI_BLOCK_FLAG)
+                const int logic_time_now = _logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now;
+                // printf("Softmax real logic_time_now: %d\n", _logic_time_now);
+                // For single-block mode, we don't need the mask since it has been skipped.
+                // if (!MULTI_BLOCK_FLAG)
 
-            // if (blockIdx.x == 0 && blockIdx.y == 0)
-            // {
-            //     printf("tidx: %d, logic_time_now: %d, tlength: %d\n", threadIdx.x, logic_time_now, tlength);
-            // }
-            
+                // if (blockIdx.x == 0 && blockIdx.y == 0)
+                // {
+                //     printf("tidx: %d, logic_time_now: %d, tlength: %d\n", threadIdx.x, logic_time_now, tlength);
+                // }
 
-            // const bool is_valid_time = !is_oob_time && (time_now <= sink_end_idx || time_now >= local_start_idx) && time_now <= tlength;
-            // if (is_valid_time)
-            if (!MULTI_BLOCK_FLAG)
-            {
-                float logit = __expf(qk_smem[physic_time_now] - qk_max);
-                sum += logit;
-                qk_smem[physic_time_now] = logit;
-            }
-            else
-            {
-                // Not supported yet: multi-block mode with FP8_MHA
-                if (logic_time_now < tlength && physic_time_now != timesteps_per_block)
+
+                // const bool is_valid_time = (time_now <= sink_end_idx || time_now >= local_start_idx) && time_now <= tlength;
+                // if (is_valid_time)
+                if (!MULTI_BLOCK_FLAG)
                 {
                     float logit = __expf(qk_smem[physic_time_now] - qk_max);
                     sum += logit;
                     qk_smem[physic_time_now] = logit;
-                    // if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x < 8)
-                    // {
-                    //     printf("Softmax sum: %f,  logit in branch 1: %f\n", sum, logit);
-                    // }
                 }
-                else if (logic_time_now == tlength && params.include_current_token)
+                else
                 {
-                    float logit = __expf(qk_current_smem[0] - qk_max);
-                    sum += logit;
-                    qk_current_smem[0] = logit;
+                    // Not supported yet: multi-block mode with FP8_MHA
+                    if (logic_time_now < tlength && physic_time_now != timesteps_per_block)
+                    {
+                        float logit = __expf(qk_smem[physic_time_now] - qk_max);
+                        sum += logit;
+                        qk_smem[physic_time_now] = logit;
+                        // if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x < 8)
+                        // {
+                        //     printf("Softmax sum: %f,  logit in branch 1: %f\n", sum, logit);
+                        // }
+                    }
+                    else if (logic_time_now == tlength && params.include_current_token)
+                    {
+                        float logit = __expf(qk_current_smem[0] - qk_max);
+                        sum += logit;
+                        qk_current_smem[0] = logit;
 
-                    // printf("Softmax sum: %f,  logit in branch 2 : %f, logic_time_now %d\n", sum, logit, logic_time_now);
+                        // printf("Softmax sum: %f,  logit in branch 2 : %f, logic_time_now %d\n", sum, logit, logic_time_now);
+                    }
+                }
+            }
+        }
+        else
+        {
+            const int physic_logit_loop_end = block_valid_context_length + 1;    // We +1 here because we use < rather than <= in the loop condition
+            for (int ti = tidx; ti < physic_logit_loop_end; ti += THREADS_PER_BLOCK)
+            {
+                // const int time_now = MULTI_BLOCK_FLAG ? ti + c_tile_times_timesteps_per_block : ti;
+                const int physic_time_now = ti;
+                int _logic_time_now = ti + c_tile_times_timesteps_per_block;
+                // printf("physic_logit_loop_end: %d\n", physic_logit_loop_end);
+                // printf("Softmax _logic_time_now: %d\n", _logic_time_now);
+                if constexpr (DO_DYNAMIC_SPARSE){
+                    // NOTE (Shang): IMPORTANT! We should hoist this out of the loop (if possible - Each looping is inside the same page).
+                    // TODO (Shang): The current token is also consiered here. If the current token is the first one in the new page, the logit_time_now should be considered specially.
+                    if (_logic_time_now == global_valid_context_length){    // For the current token (_logic_time_now == global_valid_context_length), we don't need to consider the dynamic_sparse_page_idxes
+                         _logic_time_now = context_length;       // The real time step of the current token
+                    }
+                    else{
+                    // {
+                        const int page_idx = _logic_time_now / tokens_per_block;
+                        // printf("Softmax page_idx: %d\n", page_idx);
+                        if (page_idx < params.num_dynamic_sparse_pages){
+                            const int page_offset = _logic_time_now % tokens_per_block;
+                            const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
+                            _logic_time_now = dynamic_sparse_page_idxes >= 0 ? dynamic_sparse_page_idxes * tokens_per_block + page_offset : _MAX_INT;
+                        }
+                        else{
+                            _logic_time_now = _MAX_INT;
+                        }
+                    }
+                }
+                const bool is_missing_time = _logic_time_now < 0 || _logic_time_now >= _MAX_INT / 2;
+                const int logic_time_now = is_missing_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
+                // printf("Softmax real logic_time_now: %d\n", _logic_time_now);
+                // For single-block mode, we don't need the mask since it has been skipped.
+                // if (!MULTI_BLOCK_FLAG)
+
+                // if (blockIdx.x == 0 && blockIdx.y == 0)
+                // {
+                //     printf("tidx: %d, logic_time_now: %d, tlength: %d\n", threadIdx.x, logic_time_now, tlength);
+                // }
+
+
+                // const bool is_valid_time = !is_oob_time && (time_now <= sink_end_idx || time_now >= local_start_idx) && time_now <= tlength;
+                // if (is_valid_time)
+                if (!MULTI_BLOCK_FLAG)
+                {
+                    float logit = __expf(qk_smem[physic_time_now] - qk_max);
+                    sum += logit;
+                    qk_smem[physic_time_now] = logit;
+                }
+                else
+                {
+                    // Not supported yet: multi-block mode with FP8_MHA
+                    if (logic_time_now < tlength && physic_time_now != timesteps_per_block)
+                    {
+                        float logit = __expf(qk_smem[physic_time_now] - qk_max);
+                        sum += logit;
+                        qk_smem[physic_time_now] = logit;
+                        // if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x < 8)
+                        // {
+                        //     printf("Softmax sum: %f,  logit in branch 1: %f\n", sum, logit);
+                        // }
+                    }
+                    else if (logic_time_now == tlength && params.include_current_token)
+                    {
+                        float logit = __expf(qk_current_smem[0] - qk_max);
+                        sum += logit;
+                        qk_current_smem[0] = logit;
+
+                        // printf("Softmax sum: %f,  logit in branch 2 : %f, logic_time_now %d\n", sum, logit, logic_time_now);
+                    }
                 }
             }
         }
@@ -2069,6 +2421,9 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
         // Compute the sum.
         sum = block_sum<WARPS_PER_BLOCK>(&red_smem[WARPS_PER_BLOCK], sum);
 
+        // Phase-4 split attention: export the single-block LSE so the caller can
+        // merge resident/remote partial softmax states. No-op when output_lse is
+        // null (e.g. baseline / non-split decode).
         if (!MULTI_BLOCK_FLAG && tidx == 0 && params.output_lse != nullptr)
         {
             params.output_lse[hi * params.batch_size + bi] =
@@ -2080,53 +2435,110 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
 
         // const int normlization_loop_end = MULTI_BLOCK_FLAG ? timesteps_per_block : tlength;
 
-        const int physic_normlization_loop_end = block_valid_context_length + 1;
-        for (int ti = tidx; ti < physic_normlization_loop_end; ti += THREADS_PER_BLOCK)
+        if (use_unmasked_sparse_path)
         {
+            const int physic_normlization_loop_end = block_valid_context_length + 1;
+            for (int ti = tidx; ti < physic_normlization_loop_end; ti += THREADS_PER_BLOCK)
+            {
 
-            // const int time_now = MULTI_BLOCK_FLAG ? ti + c_tile_times_timesteps_per_block : ti;
-            const int physic_time_now = ti;
-            int _logic_time_now = ti + c_tile_times_timesteps_per_block;
-            if constexpr (DO_DYNAMIC_SPARSE){
-                // NOTE (Shang): IMPORTANT! We should hoist this out of the loop (if possible - Each looping is inside the same page).
-                // TODO (Shang): The current token is also considered here. If the current token is the first one in the new page, the logit_time_now should be considered specially.
-                if (_logic_time_now == global_valid_context_length){    // For the current token (_logic_time_now == global_valid_context_length), we don't need to consider the dynamic_sparse_page_idxes
-                    _logic_time_now = context_length;       // The real time step of the current token
-                }
-                else{
-                // {
-                    const int page_idx = _logic_time_now / tokens_per_block;
-                    // printf("Softmax page_idx: %d\n", page_idx);
-                    if (page_idx < params.num_dynamic_sparse_pages){
-                        const int page_offset = _logic_time_now % tokens_per_block;
-                        const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
-                        _logic_time_now = dynamic_sparse_page_idxes >= 0 ? dynamic_sparse_page_idxes * tokens_per_block + page_offset : _MAX_INT;
+                // const int time_now = MULTI_BLOCK_FLAG ? ti + c_tile_times_timesteps_per_block : ti;
+                const int physic_time_now = ti;
+                int _logic_time_now = ti + c_tile_times_timesteps_per_block;
+                if constexpr (DO_DYNAMIC_SPARSE){
+                    // NOTE (Shang): IMPORTANT! We should hoist this out of the loop (if possible - Each looping is inside the same page).
+                    // TODO (Shang): The current token is also considered here. If the current token is the first one in the new page, the logit_time_now should be considered specially.
+                    if (_logic_time_now == global_valid_context_length){    // For the current token (_logic_time_now == global_valid_context_length), we don't need to consider the dynamic_sparse_page_idxes
+                        _logic_time_now = context_length;       // The real time step of the current token
                     }
                     else{
-                        _logic_time_now = _MAX_INT;
+                    // {
+                        const int page_idx = _logic_time_now / tokens_per_block;
+                        // printf("Softmax page_idx: %d\n", page_idx);
+                        if (page_idx < params.num_dynamic_sparse_pages){
+                            const int page_offset = _logic_time_now % tokens_per_block;
+                            const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
+                            _logic_time_now = dynamic_sparse_page_idxes * tokens_per_block + page_offset;
+                        }
+                        else{
+                            _logic_time_now = _MAX_INT;
+                        }
+                    }
+
+                }
+                const int logic_time_now = _logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now; // this min operation should be useless
+
+                // const bool is_valid_time = (time_now <= sink_end_idx || time_now >= local_start_idx) && time_now <= tlength;
+                // const bool is_valid_time = time_now <= tlength;
+                // if (is_valid_time)
+                if (!MULTI_BLOCK_FLAG)
+                {
+                    convert_from_float(&logits_smem[physic_time_now], qk_smem[physic_time_now] * inv_sum);
+                }
+                else
+                {
+                    // no scaling factor inv_sum applied here, will apply the scaling factor after all blocks finished
+                    if (logic_time_now < tlength && physic_time_now != timesteps_per_block)
+                    {
+                        convert_from_float(&logits_smem[physic_time_now], qk_smem[physic_time_now]);
+                    }
+                    else if (logic_time_now == tlength && params.include_current_token)
+                    {
+                        convert_from_float(&logits_current_smem[0], qk_current_smem[0]);
                     }
                 }
+            }
+        }
+        else
+        {
+            const int physic_normlization_loop_end = block_valid_context_length + 1;
+            for (int ti = tidx; ti < physic_normlization_loop_end; ti += THREADS_PER_BLOCK)
+            {
 
-            }
-            const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now); // this min operation should be useless
-            
-            // const bool is_valid_time = !is_oob_time && (time_now <= sink_end_idx || time_now >= local_start_idx) && time_now <= tlength;
-            // const bool is_valid_time = time_now <= tlength;
-            // if (is_valid_time)
-            if (!MULTI_BLOCK_FLAG)
-            {
-                convert_from_float(&logits_smem[physic_time_now], qk_smem[physic_time_now] * inv_sum);
-            }
-            else
-            {
-                // no scaling factor inv_sum applied here, will apply the scaling factor after all blocks finished
-                if (logic_time_now < tlength && physic_time_now != timesteps_per_block)
-                {
-                    convert_from_float(&logits_smem[physic_time_now], qk_smem[physic_time_now]);
+                // const int time_now = MULTI_BLOCK_FLAG ? ti + c_tile_times_timesteps_per_block : ti;
+                const int physic_time_now = ti;
+                int _logic_time_now = ti + c_tile_times_timesteps_per_block;
+                if constexpr (DO_DYNAMIC_SPARSE){
+                    // NOTE (Shang): IMPORTANT! We should hoist this out of the loop (if possible - Each looping is inside the same page).
+                    // TODO (Shang): The current token is also considered here. If the current token is the first one in the new page, the logit_time_now should be considered specially.
+                    if (_logic_time_now == global_valid_context_length){    // For the current token (_logic_time_now == global_valid_context_length), we don't need to consider the dynamic_sparse_page_idxes
+                        _logic_time_now = context_length;       // The real time step of the current token
+                    }
+                    else{
+                    // {
+                        const int page_idx = _logic_time_now / tokens_per_block;
+                        // printf("Softmax page_idx: %d\n", page_idx);
+                        if (page_idx < params.num_dynamic_sparse_pages){
+                            const int page_offset = _logic_time_now % tokens_per_block;
+                            const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
+                            _logic_time_now = dynamic_sparse_page_idxes >= 0 ? dynamic_sparse_page_idxes * tokens_per_block + page_offset : _MAX_INT;
+                        }
+                        else{
+                            _logic_time_now = _MAX_INT;
+                        }
+                    }
+
                 }
-                else if (logic_time_now == tlength && params.include_current_token)
+                const bool is_missing_time = _logic_time_now < 0 || _logic_time_now >= _MAX_INT / 2;
+                const int logic_time_now = is_missing_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now); // this min operation should be useless
+
+                // const bool is_valid_time = !is_oob_time && (time_now <= sink_end_idx || time_now >= local_start_idx) && time_now <= tlength;
+                // const bool is_valid_time = time_now <= tlength;
+                // if (is_valid_time)
+                if (!MULTI_BLOCK_FLAG)
                 {
-                    convert_from_float(&logits_current_smem[0], qk_current_smem[0]);
+                    convert_from_float(&logits_smem[physic_time_now], qk_smem[physic_time_now] * inv_sum);
+                }
+                else
+                {
+                    // no scaling factor inv_sum applied here, will apply the scaling factor after all blocks finished
+                    if (logic_time_now < tlength && physic_time_now != timesteps_per_block)
+                    {
+                        convert_from_float(&logits_smem[physic_time_now], qk_smem[physic_time_now]);
+                    }
+                    else if (logic_time_now == tlength && params.include_current_token)
+                    {
+                        convert_from_float(&logits_current_smem[0], qk_current_smem[0]);
+                    }
                 }
             }
         }
@@ -2176,235 +2588,456 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
         V_vec_acum out;
         zero(out);
 
-        // Loop over the timesteps to compute the partial outputs.
-        if (is_valid_vi)
+        if (use_unmasked_sparse_path)
         {
-            // Handle only context value cache with beam searching.
-            // Handle both context and generation value cache without beam searching.
-            // Explict batching of LDGs (by V_LOOP_UNROLL) as it doesn't depend on indirection tables.
-            // Take all previous cache as context when we have no beam searching in order to batch as many LDGs as possible.
-            int physic_v_loop_end = block_valid_context_length;
-            if constexpr (ENABLE_ZEROS)
+            // Loop over the timesteps to compute the partial outputs.
+            if (is_valid_vi)
             {
-                for (int ti = vo; ti < physic_v_loop_end; ti += UNROLLED_V_PER_ITER)
+                // Handle only context value cache with beam searching.
+                // Handle both context and generation value cache without beam searching.
+                // Explict batching of LDGs (by V_LOOP_UNROLL) as it doesn't depend on indirection tables.
+                // Take all previous cache as context when we have no beam searching in order to batch as many LDGs as possible.
+                int physic_v_loop_end = block_valid_context_length;
+                if constexpr (ENABLE_ZEROS)
                 {
+                    for (int ti = vo; ti < physic_v_loop_end; ti += UNROLLED_V_PER_ITER)
+                    {
 
-                    const int physic_time_base = ti;
-                    const int logic_time_base = ti + c_tile_times_timesteps_per_block;
+                        const int physic_time_base = ti;
+                        const int logic_time_base = ti + c_tile_times_timesteps_per_block;
 
-                    int logic_time_base_shifted = logic_time_base;  // shift according to the dynamic_sparse page idx
-                    if constexpr (DO_DYNAMIC_SPARSE){
-                        // NOTE (Shang): For dynamic_sparse, we redirect the logic_time_now to the correct page.
-                        // the largest value of ti = k_idx.x: (NUM_THREADS_PER_BLOCK / THREADS_PER_KEY) -1 = K_PER_ITER - 1
-                        assert (params.tokens_per_block % (V_LOOP_UNROLL * V_PER_ITER) == 0);     // Otherwise, we cannot make sure that the page idx will not change during the loop. K_LOOP_UNROLL * K_PER_ITER = UNROLLED_K_PER_ITER
+                        int logic_time_base_shifted = logic_time_base;  // shift according to the dynamic_sparse page idx
+                        if constexpr (DO_DYNAMIC_SPARSE){
+                            // NOTE (Shang): For dynamic_sparse, we redirect the logic_time_now to the correct page.
+                            // the largest value of ti = k_idx.x: (NUM_THREADS_PER_BLOCK / THREADS_PER_KEY) -1 = K_PER_ITER - 1
+                            assert (params.tokens_per_block % (V_LOOP_UNROLL * V_PER_ITER) == 0);     // Otherwise, we cannot make sure that the page idx will not change during the loop. K_LOOP_UNROLL * K_PER_ITER = UNROLLED_K_PER_ITER
 
-                        const int page_idx = logic_time_base / tokens_per_block;
-                        if (page_idx < params.num_dynamic_sparse_pages){
-                            const int page_offset = logic_time_base % tokens_per_block;
-                            const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
-                            logic_time_base_shifted = dynamic_sparse_page_idxes >= 0 ? dynamic_sparse_page_idxes * tokens_per_block + page_offset : _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;
+                            const int page_idx = logic_time_base / tokens_per_block;
+                            if (page_idx < params.num_dynamic_sparse_pages){
+                                const int page_offset = logic_time_base % tokens_per_block;
+                                const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
+                                logic_time_base_shifted = dynamic_sparse_page_idxes * tokens_per_block + page_offset;
+                            }
+                            else{
+                                logic_time_base_shifted = _MAX_INT - V_LOOP_UNROLL * V_PER_ITER;        // avoid overflow in the following addition
+                            }
                         }
-                        else{
-                            logic_time_base_shifted = _MAX_INT - V_LOOP_UNROLL * V_PER_ITER;        // avoid overflow in the following addition
+
+
+                        V_vec_m v_vec_cache[V_LOOP_UNROLL];
+                        float v_scale_quant_orig_local[V_LOOP_UNROLL];
+                        float v_zeros_local[V_LOOP_UNROLL];
+    #pragma unroll
+                        for (int v_loop = 0; v_loop < V_LOOP_UNROLL; v_loop++)
+                        {
+                            // Fetch offset based on cache_indir when beam sampling
+                            const int _logic_time_now = logic_time_base_shifted + v_loop * V_PER_ITER;
+                            // const int logic_time_now = _logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now;
+                            const int logic_time_now = min(_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now, context_length - 1);
+
+                            int rowIdx = bi / beam_width * beam_width;
+
+                            const int inBlockIdx = kvCacheBuffer.getKVLocalIdx(logic_time_now, head_rank, Dh / (ENABLE_4BITS_CACHE ? 2 : 1), vi / (ENABLE_4BITS_CACHE ? 2 : 1));
+                            // The base pointer for the value in the cache buffer.
+                            Tcache *v_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getVBlockPtr(rowIdx, logic_time_now));
+
+                            half *v_scale_quant_orig_local_ptr = reinterpret_cast<half *>(v_cache_batch + kvCacheBuffer.mBytesPerSeq);
+                            int v_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + kvCacheBuffer.getLocalIdx(logic_time_now);
+                            half *v_zeros_local_ptr = v_scale_quant_orig_local_ptr + kvCacheBuffer.mTokensPerBlock * num_head_kv_buffer;
+
+                            v_vec_cache[v_loop] = *reinterpret_cast<const V_vec_m *>(&v_cache_batch[inBlockIdx]);
+                            if constexpr (SMEM_PRELOAD)
+                            {
+                                v_scale_quant_orig_local[v_loop] = v_scales_history_smem[logic_time_now];//__half2float(v_scale_quant_orig_local_ptr[v_scale_quant_orig_local_index]);
+                                v_zeros_local[v_loop] = v_zeros_history_smem[logic_time_now];//__half2float(v_zeros_local_ptr[v_scale_quant_orig_local_index]);
+                            }
+                            else
+                            {
+                                v_scale_quant_orig_local[v_loop] = __half2float(v_scale_quant_orig_local_ptr[v_scale_quant_orig_local_index]);
+                                v_zeros_local[v_loop] = __half2float(v_zeros_local_ptr[v_scale_quant_orig_local_index]);
+                            }
+                        }
+
+    #pragma unroll
+                        for (int v_loop = 0; v_loop < V_LOOP_UNROLL; v_loop++)
+                        {
+                            V_vec_k v_vec;
+                            // we move quantization to here for better batching of inflight LDGs.
+                            if constexpr (ENABLE_4BITS_CACHE)
+                            {
+                                convert_from_4bit_kv_cache<V_vec_m, V_vec_k, Tcache, T_scale>(
+                                    &v_vec, v_vec_cache[v_loop], v_scale_quant_orig_local[v_loop], v_zeros_local[v_loop]);
+                            }
+                            else if constexpr (ENABLE_8BITS_CACHE)
+                            {
+                                convert_from_8bit_kv_cache<V_vec_m, V_vec_k, Tcache, T_scale>(
+                                    &v_vec, v_vec_cache[v_loop], v_scale_quant_orig_local[v_loop], v_zeros_local[v_loop]);
+                            }
+                            else
+                            {
+                                // V_vek is same as V_vec_cache in this case.
+                                v_vec = *reinterpret_cast<V_vec_k *>(&v_vec_cache[v_loop]);
+                            }
+
+                            const int _logic_time_now = logic_time_base_shifted + v_loop * V_PER_ITER;
+
+                            const int logic_time_now = _logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now;
+                            const int physic_time_now = physic_time_base + v_loop * V_PER_ITER;
+                            // int time_idx = local_time_idx; //+ (MULTI_BLOCK_FLAG ? c_tile_times_timesteps_per_block : 0);
+
+                            // const bool is_mask = (MULTI_BLOCK_FLAG && local_time_idx >= timesteps_per_block) || (time_idx >= context_length);
+                            const bool logic_is_valid = (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;     // local_end_idx = context_length
+                            const bool physic_is_valid = physic_time_now < block_valid_context_length;
+                            // if (blockIdx.x == 0 && blockIdx.y == 0){
+                            //     if (logic_time_now == local_end_idx - 1){
+                            //         printf("logic_time_now: %d, logic_time_base_shifted_2: %d, page_idx: %d, physic_time_base: %d, logic_time_base: %d, vo: %d\n", logic_time_now, logic_time_base_shifted_2, page_idx, physic_time_base, logic_time_base, vo);
+                            //     }
+                            //     // printf("logic_time_now: %d, local_end_idx: %d, logic_is_valid: %d, physic_time_now: %d, block_valid_context_length: %d\n", logic_time_now, local_end_idx, logic_is_valid, physic_time_now, block_valid_context_length);
+                            // }
+
+                            // Load the logits from shared memory.
+                            if (logic_is_valid && physic_is_valid)
+                            {
+    #if defined(MMHA_USE_FP32_ACUM_FOR_LOGITS)
+                                float logit = logits_smem[physic_time_now];
+                                out = fma(logit, cast_to_float(v_vec), out);
+    #else  // MMHA_USE_FP32_ACUM_FOR_LOGITS
+                                Tk logit = logits_smem[physic_time_now];
+                                out = fma(logit, v_vec, out);
+    #endif // MMHA_USE_FP32_ACUM_FOR_LOGITS
+                            }
                         }
                     }
-
-
-                    V_vec_m v_vec_cache[V_LOOP_UNROLL];
-                    float v_scale_quant_orig_local[V_LOOP_UNROLL];
-                    float v_zeros_local[V_LOOP_UNROLL];
-                    bool v_cache_valid[V_LOOP_UNROLL];
-#pragma unroll
-                    for (int v_loop = 0; v_loop < V_LOOP_UNROLL; v_loop++)
+                }
+                else
+                {
+                    for (int ti = vo; ti < physic_v_loop_end; ti += UNROLLED_V_PER_ITER)
                     {
-                        // Fetch offset based on cache_indir when beam sampling
-                        const int _logic_time_now = logic_time_base_shifted + v_loop * V_PER_ITER;
-                        // const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
-                        const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
+                        const int physic_time_base = ti;
+                        const int logic_time_base = ti + c_tile_times_timesteps_per_block;
 
-                        v_cache_valid[v_loop] = false;
-                        if (is_oob_time)
-                        {
-                            continue;
+                        int logic_time_base_shifted = logic_time_base;  // shift according to the dynamic_sparse page idx
+                        if constexpr (DO_DYNAMIC_SPARSE){
+                            // NOTE (Shang): For dynamic_sparse, we redirect the logic_time_now to the correct page.
+                            // the largest value of ti = k_idx.x: (NUM_THREADS_PER_BLOCK / THREADS_PER_KEY) -1 = K_PER_ITER - 1
+                            assert (params.tokens_per_block % (V_LOOP_UNROLL * V_PER_ITER) == 0);     // Otherwise, we cannot make sure that the page idx will not change during the loop. K_LOOP_UNROLL * K_PER_ITER = UNROLLED_K_PER_ITER
+
+                            const int page_idx = logic_time_base / tokens_per_block;
+                            if (page_idx < params.num_dynamic_sparse_pages){
+                                const int page_offset = logic_time_base % tokens_per_block;
+                                const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
+                                logic_time_base_shifted = dynamic_sparse_page_idxes * tokens_per_block + page_offset;
+                            }
+                            else{
+                                logic_time_base_shifted = _MAX_INT - V_LOOP_UNROLL * V_PER_ITER;        // avoid overflow in the following addition
+                            }
                         }
-                        int rowIdx = bi / beam_width * beam_width;
 
-                        const int inBlockIdx = kvCacheBuffer.getKVLocalIdx(logic_time_now, head_rank, Dh / (ENABLE_4BITS_CACHE ? 2 : 1), vi / (ENABLE_4BITS_CACHE ? 2 : 1));
-                        // The base pointer for the value in the cache buffer.
-                        Tcache *v_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getVBlockPtr(rowIdx, logic_time_now));
-                        if (v_cache_batch == nullptr)
+                        V_vec_m v_vec_cache[V_LOOP_UNROLL];
+                        float v_scale_quant_orig_local[V_LOOP_UNROLL];
+    #pragma unroll
+                        for (int v_loop = 0; v_loop < V_LOOP_UNROLL; v_loop++)
                         {
-                            continue;
-                        }
-                        v_cache_valid[v_loop] = true;
+                            // Fetch offset based on cache_indir when beam sampling
+                            int _logic_time_now = logic_time_base_shifted + v_loop * V_PER_ITER;
+                            // const int logic_time_now = _logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now;
+                            const int logic_time_now = min(_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now, context_length - 1);
 
-                        half *v_scale_quant_orig_local_ptr = reinterpret_cast<half *>(v_cache_batch + kvCacheBuffer.mBytesPerSeq);
-                        int v_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + kvCacheBuffer.getLocalIdx(logic_time_now);
-                        half *v_zeros_local_ptr = v_scale_quant_orig_local_ptr + kvCacheBuffer.mTokensPerBlock * num_head_kv_buffer;
+                            int rowIdx = bi / beam_width * beam_width;
 
-                        v_vec_cache[v_loop] = *reinterpret_cast<const V_vec_m *>(&v_cache_batch[inBlockIdx]);
-                        if constexpr (SMEM_PRELOAD)
-                        {
-                            v_scale_quant_orig_local[v_loop] = v_scales_history_smem[logic_time_now];//__half2float(v_scale_quant_orig_local_ptr[v_scale_quant_orig_local_index]);
-                            v_zeros_local[v_loop] = v_zeros_history_smem[logic_time_now];//__half2float(v_zeros_local_ptr[v_scale_quant_orig_local_index]);
-                        }
-                        else
-                        {
+                            const int inBlockIdx = kvCacheBuffer.getKVLocalIdx(logic_time_now, head_rank, Dh / (ENABLE_4BITS_CACHE ? 2 : 1), vi / (ENABLE_4BITS_CACHE ? 2 : 1));
+                            // The base pointer for the value in the cache buffer.
+                            Tcache *v_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getVBlockPtr(rowIdx, logic_time_now));
+
+                            half *v_scale_quant_orig_local_ptr = reinterpret_cast<half *>(v_cache_batch + kvCacheBuffer.mBytesPerSeq);
+                            int v_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + kvCacheBuffer.getLocalIdx(logic_time_now);
+
+                            v_vec_cache[v_loop] = *reinterpret_cast<const V_vec_m *>(&v_cache_batch[inBlockIdx]);
+                            // v_scale_quant_orig_local[v_loop] = __half2float(params.v_scale_quant_orig[(rowIdx * max_seq_len + time_idx) * num_heads_kv + hi_kv]);
                             v_scale_quant_orig_local[v_loop] = __half2float(v_scale_quant_orig_local_ptr[v_scale_quant_orig_local_index]);
-                            v_zeros_local[v_loop] = __half2float(v_zeros_local_ptr[v_scale_quant_orig_local_index]);   
                         }
-                    }
 
-#pragma unroll
-                    for (int v_loop = 0; v_loop < V_LOOP_UNROLL; v_loop++)
-                    {
-                        const int _logic_time_now = logic_time_base_shifted + v_loop * V_PER_ITER;
+    #pragma unroll
+                        for (int v_loop = 0; v_loop < V_LOOP_UNROLL; v_loop++)
+                        {
+                            V_vec_k v_vec;
+                            // we move quantization to here for better batching of inflight LDGs.
+                            if constexpr (ENABLE_4BITS_CACHE)
+                            {
+                                convert_from_4bit_kv_cache<V_vec_m, V_vec_k, Tcache, T_scale>(
+                                    &v_vec, v_vec_cache[v_loop], v_scale_quant_orig_local[v_loop]);
+                            }
+                            else if constexpr (ENABLE_8BITS_CACHE)
+                            {
+                                convert_from_8bit_kv_cache<V_vec_m, V_vec_k, Tcache, T_scale>(
+                                    &v_vec, v_vec_cache[v_loop], v_scale_quant_orig_local[v_loop]);
+                            }
+                            else
+                            {
+                                // V_vek is same as V_vec_cache in this case.
+                                v_vec = *reinterpret_cast<V_vec_k *>(&v_vec_cache[v_loop]);
+                            }
 
-                        const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
-                        const int physic_time_now = physic_time_base + v_loop * V_PER_ITER;
-                        // int time_idx = local_time_idx; //+ (MULTI_BLOCK_FLAG ? c_tile_times_timesteps_per_block : 0);
+                            int _logic_time_now = logic_time_base_shifted + v_loop * V_PER_ITER;
+                            const int logic_time_now = _logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now;
+                            const int physic_time_now = physic_time_base + v_loop * V_PER_ITER;
+                            // int time_idx = local_time_idx;// + (MULTI_BLOCK_FLAG ? c_tile_times_timesteps_per_block : 0);
 
-                        // const bool is_mask = (MULTI_BLOCK_FLAG && local_time_idx >= timesteps_per_block) || (time_idx >= context_length);
-                        const bool logic_is_valid = v_cache_valid[v_loop] && !is_oob_time && (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;     // local_end_idx = context_length
-                        const bool physic_is_valid = physic_time_now < block_valid_context_length;
-                        // if (blockIdx.x == 0 && blockIdx.y == 0){
-                        //     if (logic_time_now == local_end_idx - 1){
-                        //         printf("logic_time_now: %d, logic_time_base_shifted_2: %d, page_idx: %d, physic_time_base: %d, logic_time_base: %d, vo: %d\n", logic_time_now, logic_time_base_shifted_2, page_idx, physic_time_base, logic_time_base, vo);
-                        //     }
-                        //     // printf("logic_time_now: %d, local_end_idx: %d, logic_is_valid: %d, physic_time_now: %d, block_valid_context_length: %d\n", logic_time_now, local_end_idx, logic_is_valid, physic_time_now, block_valid_context_length);
-                        // }
-
-                        // Load the logits from shared memory.
-                        if (!(logic_is_valid && physic_is_valid))
-                        {
-                            continue;
+                            // const bool is_mask = (MULTI_BLOCK_FLAG && local_time_idx >= timesteps_per_block) || (time_idx >= context_length);
+                            const bool logic_is_valid = (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;
+                            const bool physic_is_valid = physic_time_now < block_valid_context_length;
+                            // Load the logits from shared memory.
+                            if (logic_is_valid && physic_is_valid)
+                            {
+    #if defined(MMHA_USE_FP32_ACUM_FOR_LOGITS)
+                                float logit = logits_smem[physic_time_now];
+                                out = fma(logit, cast_to_float(v_vec), out);
+    #else  // MMHA_USE_FP32_ACUM_FOR_LOGITS
+                                Tk logit = logits_smem[physic_time_now];
+                                out = fma(logit, v_vec, out);
+    #endif // MMHA_USE_FP32_ACUM_FOR_LOGITS
+                            }
                         }
-                        V_vec_k v_vec;
-                        // we move quantization to here for better batching of inflight LDGs.
-                        if constexpr (ENABLE_4BITS_CACHE)
-                        {
-                            convert_from_4bit_kv_cache<V_vec_m, V_vec_k, Tcache, T_scale>(
-                                &v_vec, v_vec_cache[v_loop], v_scale_quant_orig_local[v_loop], v_zeros_local[v_loop]);
-                        }
-                        else if constexpr (ENABLE_8BITS_CACHE)
-                        {
-                            convert_from_8bit_kv_cache<V_vec_m, V_vec_k, Tcache, T_scale>(
-                                &v_vec, v_vec_cache[v_loop], v_scale_quant_orig_local[v_loop], v_zeros_local[v_loop]);
-                        }
-                        else
-                        {
-                            // V_vek is same as V_vec_cache in this case.
-                            v_vec = *reinterpret_cast<V_vec_k *>(&v_vec_cache[v_loop]);
-                        }
-#if defined(MMHA_USE_FP32_ACUM_FOR_LOGITS)
-                        float logit = logits_smem[physic_time_now];
-                        out = fma(logit, cast_to_float(v_vec), out);
-#else  // MMHA_USE_FP32_ACUM_FOR_LOGITS
-                        Tk logit = logits_smem[physic_time_now];
-                        out = fma(logit, v_vec, out);
-#endif // MMHA_USE_FP32_ACUM_FOR_LOGITS
                     }
                 }
             }
-            else
+        }
+        else
+        {
+            // Loop over the timesteps to compute the partial outputs.
+            if (is_valid_vi)
             {
-                for (int ti = vo; ti < physic_v_loop_end; ti += UNROLLED_V_PER_ITER)
+                // Handle only context value cache with beam searching.
+                // Handle both context and generation value cache without beam searching.
+                // Explict batching of LDGs (by V_LOOP_UNROLL) as it doesn't depend on indirection tables.
+                // Take all previous cache as context when we have no beam searching in order to batch as many LDGs as possible.
+                int physic_v_loop_end = block_valid_context_length;
+                if constexpr (ENABLE_ZEROS)
                 {
-                    const int physic_time_base = ti;
-                    const int logic_time_base = ti + c_tile_times_timesteps_per_block;
+                    for (int ti = vo; ti < physic_v_loop_end; ti += UNROLLED_V_PER_ITER)
+                    {
 
-                    int logic_time_base_shifted = logic_time_base;  // shift according to the dynamic_sparse page idx
-                    if constexpr (DO_DYNAMIC_SPARSE){
-                        // NOTE (Shang): For dynamic_sparse, we redirect the logic_time_now to the correct page.
-                        // the largest value of ti = k_idx.x: (NUM_THREADS_PER_BLOCK / THREADS_PER_KEY) -1 = K_PER_ITER - 1
-                        assert (params.tokens_per_block % (V_LOOP_UNROLL * V_PER_ITER) == 0);     // Otherwise, we cannot make sure that the page idx will not change during the loop. K_LOOP_UNROLL * K_PER_ITER = UNROLLED_K_PER_ITER
+                        const int physic_time_base = ti;
+                        const int logic_time_base = ti + c_tile_times_timesteps_per_block;
 
-                        const int page_idx = logic_time_base / tokens_per_block;
-                        if (page_idx < params.num_dynamic_sparse_pages){
-                            const int page_offset = logic_time_base % tokens_per_block;
-                            const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
-                            logic_time_base_shifted = dynamic_sparse_page_idxes >= 0 ? dynamic_sparse_page_idxes * tokens_per_block + page_offset : _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;
+                        int logic_time_base_shifted = logic_time_base;  // shift according to the dynamic_sparse page idx
+                        if constexpr (DO_DYNAMIC_SPARSE){
+                            // NOTE (Shang): For dynamic_sparse, we redirect the logic_time_now to the correct page.
+                            // the largest value of ti = k_idx.x: (NUM_THREADS_PER_BLOCK / THREADS_PER_KEY) -1 = K_PER_ITER - 1
+                            assert (params.tokens_per_block % (V_LOOP_UNROLL * V_PER_ITER) == 0);     // Otherwise, we cannot make sure that the page idx will not change during the loop. K_LOOP_UNROLL * K_PER_ITER = UNROLLED_K_PER_ITER
+
+                            const int page_idx = logic_time_base / tokens_per_block;
+                            if (page_idx < params.num_dynamic_sparse_pages){
+                                const int page_offset = logic_time_base % tokens_per_block;
+                                const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
+                                logic_time_base_shifted = dynamic_sparse_page_idxes >= 0 ? dynamic_sparse_page_idxes * tokens_per_block + page_offset : _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;
+                            }
+                            else{
+                                logic_time_base_shifted = _MAX_INT - V_LOOP_UNROLL * V_PER_ITER;        // avoid overflow in the following addition
+                            }
                         }
-                        else{
-                            logic_time_base_shifted = _MAX_INT - V_LOOP_UNROLL * V_PER_ITER;        // avoid overflow in the following addition
+
+
+                        V_vec_m v_vec_cache[V_LOOP_UNROLL];
+                        float v_scale_quant_orig_local[V_LOOP_UNROLL];
+                        float v_zeros_local[V_LOOP_UNROLL];
+                        bool v_cache_valid[V_LOOP_UNROLL];
+    #pragma unroll
+                        for (int v_loop = 0; v_loop < V_LOOP_UNROLL; v_loop++)
+                        {
+                            // Fetch offset based on cache_indir when beam sampling
+                            const int _logic_time_now = logic_time_base_shifted + v_loop * V_PER_ITER;
+                            // const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
+                            const bool is_missing_time = _logic_time_now < 0 || _logic_time_now >= _MAX_INT / 2;
+                            const int logic_time_now = is_missing_time ? 0 : min(_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now, context_length - 1);
+
+                            v_cache_valid[v_loop] = false;
+                            if (is_missing_time)
+                            {
+                                continue;
+                            }
+                            int rowIdx = bi / beam_width * beam_width;
+
+                            const int inBlockIdx = kvCacheBuffer.getKVLocalIdx(logic_time_now, head_rank, Dh / (ENABLE_4BITS_CACHE ? 2 : 1), vi / (ENABLE_4BITS_CACHE ? 2 : 1));
+                            // The base pointer for the value in the cache buffer.
+                            Tcache *v_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getVBlockPtr(rowIdx, logic_time_now));
+                            if (v_cache_batch == nullptr)
+                            {
+                                continue;
+                            }
+                            v_cache_valid[v_loop] = true;
+
+                            half *v_scale_quant_orig_local_ptr = reinterpret_cast<half *>(v_cache_batch + kvCacheBuffer.mBytesPerSeq);
+                            int v_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + kvCacheBuffer.getLocalIdx(logic_time_now);
+                            half *v_zeros_local_ptr = v_scale_quant_orig_local_ptr + kvCacheBuffer.mTokensPerBlock * num_head_kv_buffer;
+
+                            v_vec_cache[v_loop] = *reinterpret_cast<const V_vec_m *>(&v_cache_batch[inBlockIdx]);
+                            if constexpr (SMEM_PRELOAD)
+                            {
+                                v_scale_quant_orig_local[v_loop] = v_scales_history_smem[logic_time_now];//__half2float(v_scale_quant_orig_local_ptr[v_scale_quant_orig_local_index]);
+                                v_zeros_local[v_loop] = v_zeros_history_smem[logic_time_now];//__half2float(v_zeros_local_ptr[v_scale_quant_orig_local_index]);
+                            }
+                            else
+                            {
+                                v_scale_quant_orig_local[v_loop] = __half2float(v_scale_quant_orig_local_ptr[v_scale_quant_orig_local_index]);
+                                v_zeros_local[v_loop] = __half2float(v_zeros_local_ptr[v_scale_quant_orig_local_index]);
+                            }
+                        }
+
+    #pragma unroll
+                        for (int v_loop = 0; v_loop < V_LOOP_UNROLL; v_loop++)
+                        {
+                            const int _logic_time_now = logic_time_base_shifted + v_loop * V_PER_ITER;
+
+                            const bool is_missing_time = _logic_time_now < 0 || _logic_time_now >= _MAX_INT / 2;
+                            const int logic_time_now = is_missing_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
+                            const int physic_time_now = physic_time_base + v_loop * V_PER_ITER;
+                            // int time_idx = local_time_idx; //+ (MULTI_BLOCK_FLAG ? c_tile_times_timesteps_per_block : 0);
+
+                            // const bool is_mask = (MULTI_BLOCK_FLAG && local_time_idx >= timesteps_per_block) || (time_idx >= context_length);
+                            const bool logic_is_valid = v_cache_valid[v_loop] && !is_missing_time && (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;     // local_end_idx = context_length
+                            const bool physic_is_valid = physic_time_now < block_valid_context_length;
+                            // if (blockIdx.x == 0 && blockIdx.y == 0){
+                            //     if (logic_time_now == local_end_idx - 1){
+                            //         printf("logic_time_now: %d, logic_time_base_shifted_2: %d, page_idx: %d, physic_time_base: %d, logic_time_base: %d, vo: %d\n", logic_time_now, logic_time_base_shifted_2, page_idx, physic_time_base, logic_time_base, vo);
+                            //     }
+                            //     // printf("logic_time_now: %d, local_end_idx: %d, logic_is_valid: %d, physic_time_now: %d, block_valid_context_length: %d\n", logic_time_now, local_end_idx, logic_is_valid, physic_time_now, block_valid_context_length);
+                            // }
+
+                            // Load the logits from shared memory.
+                            if (!(logic_is_valid && physic_is_valid))
+                            {
+                                continue;
+                            }
+                            V_vec_k v_vec;
+                            // we move quantization to here for better batching of inflight LDGs.
+                            if constexpr (ENABLE_4BITS_CACHE)
+                            {
+                                convert_from_4bit_kv_cache<V_vec_m, V_vec_k, Tcache, T_scale>(
+                                    &v_vec, v_vec_cache[v_loop], v_scale_quant_orig_local[v_loop], v_zeros_local[v_loop]);
+                            }
+                            else if constexpr (ENABLE_8BITS_CACHE)
+                            {
+                                convert_from_8bit_kv_cache<V_vec_m, V_vec_k, Tcache, T_scale>(
+                                    &v_vec, v_vec_cache[v_loop], v_scale_quant_orig_local[v_loop], v_zeros_local[v_loop]);
+                            }
+                            else
+                            {
+                                // V_vek is same as V_vec_cache in this case.
+                                v_vec = *reinterpret_cast<V_vec_k *>(&v_vec_cache[v_loop]);
+                            }
+    #if defined(MMHA_USE_FP32_ACUM_FOR_LOGITS)
+                            float logit = logits_smem[physic_time_now];
+                            out = fma(logit, cast_to_float(v_vec), out);
+    #else  // MMHA_USE_FP32_ACUM_FOR_LOGITS
+                            Tk logit = logits_smem[physic_time_now];
+                            out = fma(logit, v_vec, out);
+    #endif // MMHA_USE_FP32_ACUM_FOR_LOGITS
                         }
                     }
-                    
-                    V_vec_m v_vec_cache[V_LOOP_UNROLL];
-                    float v_scale_quant_orig_local[V_LOOP_UNROLL];
-                    bool v_cache_valid[V_LOOP_UNROLL];
-#pragma unroll
-                    for (int v_loop = 0; v_loop < V_LOOP_UNROLL; v_loop++)
+                }
+                else
+                {
+                    for (int ti = vo; ti < physic_v_loop_end; ti += UNROLLED_V_PER_ITER)
                     {
-                        // Fetch offset based on cache_indir when beam sampling
-                        int _logic_time_now = logic_time_base_shifted + v_loop * V_PER_ITER;
-                        // const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
-                        const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
+                        const int physic_time_base = ti;
+                        const int logic_time_base = ti + c_tile_times_timesteps_per_block;
 
-                        v_cache_valid[v_loop] = false;
-                        if (is_oob_time)
-                        {
-                            continue;
-                        }
-                        int rowIdx = bi / beam_width * beam_width;
+                        int logic_time_base_shifted = logic_time_base;  // shift according to the dynamic_sparse page idx
+                        if constexpr (DO_DYNAMIC_SPARSE){
+                            // NOTE (Shang): For dynamic_sparse, we redirect the logic_time_now to the correct page.
+                            // the largest value of ti = k_idx.x: (NUM_THREADS_PER_BLOCK / THREADS_PER_KEY) -1 = K_PER_ITER - 1
+                            assert (params.tokens_per_block % (V_LOOP_UNROLL * V_PER_ITER) == 0);     // Otherwise, we cannot make sure that the page idx will not change during the loop. K_LOOP_UNROLL * K_PER_ITER = UNROLLED_K_PER_ITER
 
-                        const int inBlockIdx = kvCacheBuffer.getKVLocalIdx(logic_time_now, head_rank, Dh / (ENABLE_4BITS_CACHE ? 2 : 1), vi / (ENABLE_4BITS_CACHE ? 2 : 1));
-                        // The base pointer for the value in the cache buffer.
-                        Tcache *v_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getVBlockPtr(rowIdx, logic_time_now));
-                        if (v_cache_batch == nullptr)
-                        {
-                            continue;
+                            const int page_idx = logic_time_base / tokens_per_block;
+                            if (page_idx < params.num_dynamic_sparse_pages){
+                                const int page_offset = logic_time_base % tokens_per_block;
+                                const int dynamic_sparse_page_idxes = dynamic_sparse_page_idxes_base_ptr[page_idx];
+                                logic_time_base_shifted = dynamic_sparse_page_idxes >= 0 ? dynamic_sparse_page_idxes * tokens_per_block + page_offset : _MAX_INT - K_LOOP_UNROLL * K_PER_ITER;
+                            }
+                            else{
+                                logic_time_base_shifted = _MAX_INT - V_LOOP_UNROLL * V_PER_ITER;        // avoid overflow in the following addition
+                            }
                         }
-                        v_cache_valid[v_loop] = true;
 
-                        half *v_scale_quant_orig_local_ptr = reinterpret_cast<half *>(v_cache_batch + kvCacheBuffer.mBytesPerSeq);
-                        int v_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + kvCacheBuffer.getLocalIdx(logic_time_now);
+                        V_vec_m v_vec_cache[V_LOOP_UNROLL];
+                        float v_scale_quant_orig_local[V_LOOP_UNROLL];
+                        bool v_cache_valid[V_LOOP_UNROLL];
+    #pragma unroll
+                        for (int v_loop = 0; v_loop < V_LOOP_UNROLL; v_loop++)
+                        {
+                            // Fetch offset based on cache_indir when beam sampling
+                            int _logic_time_now = logic_time_base_shifted + v_loop * V_PER_ITER;
+                            // const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
+                            const bool is_missing_time = _logic_time_now < 0 || _logic_time_now >= _MAX_INT / 2;
+                            const int logic_time_now = is_missing_time ? 0 : min(_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now, context_length - 1);
 
-                        v_vec_cache[v_loop] = *reinterpret_cast<const V_vec_m *>(&v_cache_batch[inBlockIdx]);
-                        // v_scale_quant_orig_local[v_loop] = __half2float(params.v_scale_quant_orig[(rowIdx * max_seq_len + time_idx) * num_heads_kv + hi_kv]);
-                        v_scale_quant_orig_local[v_loop] = __half2float(v_scale_quant_orig_local_ptr[v_scale_quant_orig_local_index]);
-                    }
+                            v_cache_valid[v_loop] = false;
+                            if (is_missing_time)
+                            {
+                                continue;
+                            }
+                            int rowIdx = bi / beam_width * beam_width;
 
-#pragma unroll
-                    for (int v_loop = 0; v_loop < V_LOOP_UNROLL; v_loop++)
-                    {
-                        int _logic_time_now = logic_time_base_shifted + v_loop * V_PER_ITER;
-                        const bool is_oob_time = _logic_time_now < 0 || _logic_time_now >= context_length; const int logic_time_now = is_oob_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
-                        const int physic_time_now = physic_time_base + v_loop * V_PER_ITER;
-                        // int time_idx = local_time_idx;// + (MULTI_BLOCK_FLAG ? c_tile_times_timesteps_per_block : 0);
+                            const int inBlockIdx = kvCacheBuffer.getKVLocalIdx(logic_time_now, head_rank, Dh / (ENABLE_4BITS_CACHE ? 2 : 1), vi / (ENABLE_4BITS_CACHE ? 2 : 1));
+                            // The base pointer for the value in the cache buffer.
+                            Tcache *v_cache_batch = reinterpret_cast<Tcache *>(kvCacheBuffer.getVBlockPtr(rowIdx, logic_time_now));
+                            if (v_cache_batch == nullptr)
+                            {
+                                continue;
+                            }
+                            v_cache_valid[v_loop] = true;
 
-                        // const bool is_mask = (MULTI_BLOCK_FLAG && local_time_idx >= timesteps_per_block) || (time_idx >= context_length);
-                        const bool logic_is_valid = v_cache_valid[v_loop] && !is_oob_time && (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;
-                        const bool physic_is_valid = physic_time_now < block_valid_context_length;
-                        // Load the logits from shared memory.
-                        if (!(logic_is_valid && physic_is_valid))
-                        {
-                            continue;
+                            half *v_scale_quant_orig_local_ptr = reinterpret_cast<half *>(v_cache_batch + kvCacheBuffer.mBytesPerSeq);
+                            int v_scale_quant_orig_local_index = head_rank * kvCacheBuffer.mTokensPerBlock + kvCacheBuffer.getLocalIdx(logic_time_now);
+
+                            v_vec_cache[v_loop] = *reinterpret_cast<const V_vec_m *>(&v_cache_batch[inBlockIdx]);
+                            // v_scale_quant_orig_local[v_loop] = __half2float(params.v_scale_quant_orig[(rowIdx * max_seq_len + time_idx) * num_heads_kv + hi_kv]);
+                            v_scale_quant_orig_local[v_loop] = __half2float(v_scale_quant_orig_local_ptr[v_scale_quant_orig_local_index]);
                         }
-                        V_vec_k v_vec;
-                        // we move quantization to here for better batching of inflight LDGs.
-                        if constexpr (ENABLE_4BITS_CACHE)
+
+    #pragma unroll
+                        for (int v_loop = 0; v_loop < V_LOOP_UNROLL; v_loop++)
                         {
-                            convert_from_4bit_kv_cache<V_vec_m, V_vec_k, Tcache, T_scale>(
-                                &v_vec, v_vec_cache[v_loop], v_scale_quant_orig_local[v_loop]);
+                            int _logic_time_now = logic_time_base_shifted + v_loop * V_PER_ITER;
+                            const bool is_missing_time = _logic_time_now < 0 || _logic_time_now >= _MAX_INT / 2;
+                            const int logic_time_now = is_missing_time ? 0 : (_logic_time_now >= kvCacheBuffer.sinkTokenLen ? _logic_time_now + sink_local_gap : _logic_time_now);
+                            const int physic_time_now = physic_time_base + v_loop * V_PER_ITER;
+                            // int time_idx = local_time_idx;// + (MULTI_BLOCK_FLAG ? c_tile_times_timesteps_per_block : 0);
+
+                            // const bool is_mask = (MULTI_BLOCK_FLAG && local_time_idx >= timesteps_per_block) || (time_idx >= context_length);
+                            const bool logic_is_valid = v_cache_valid[v_loop] && !is_missing_time && (logic_time_now < sink_end_idx || logic_time_now >= local_start_idx) && logic_time_now < local_end_idx;
+                            const bool physic_is_valid = physic_time_now < block_valid_context_length;
+                            // Load the logits from shared memory.
+                            if (!(logic_is_valid && physic_is_valid))
+                            {
+                                continue;
+                            }
+                            V_vec_k v_vec;
+                            // we move quantization to here for better batching of inflight LDGs.
+                            if constexpr (ENABLE_4BITS_CACHE)
+                            {
+                                convert_from_4bit_kv_cache<V_vec_m, V_vec_k, Tcache, T_scale>(
+                                    &v_vec, v_vec_cache[v_loop], v_scale_quant_orig_local[v_loop]);
+                            }
+                            else if constexpr (ENABLE_8BITS_CACHE)
+                            {
+                                convert_from_8bit_kv_cache<V_vec_m, V_vec_k, Tcache, T_scale>(
+                                    &v_vec, v_vec_cache[v_loop], v_scale_quant_orig_local[v_loop]);
+                            }
+                            else
+                            {
+                                // V_vek is same as V_vec_cache in this case.
+                                v_vec = *reinterpret_cast<V_vec_k *>(&v_vec_cache[v_loop]);
+                            }
+    #if defined(MMHA_USE_FP32_ACUM_FOR_LOGITS)
+                            float logit = logits_smem[physic_time_now];
+                            out = fma(logit, cast_to_float(v_vec), out);
+    #else  // MMHA_USE_FP32_ACUM_FOR_LOGITS
+                            Tk logit = logits_smem[physic_time_now];
+                            out = fma(logit, v_vec, out);
+    #endif // MMHA_USE_FP32_ACUM_FOR_LOGITS
                         }
-                        else if constexpr (ENABLE_8BITS_CACHE)
-                        {
-                            convert_from_8bit_kv_cache<V_vec_m, V_vec_k, Tcache, T_scale>(
-                                &v_vec, v_vec_cache[v_loop], v_scale_quant_orig_local[v_loop]);
-                        }
-                        else
-                        {
-                            // V_vek is same as V_vec_cache in this case.
-                            v_vec = *reinterpret_cast<V_vec_k *>(&v_vec_cache[v_loop]);
-                        }
-#if defined(MMHA_USE_FP32_ACUM_FOR_LOGITS)
-                        float logit = logits_smem[physic_time_now];
-                        out = fma(logit, cast_to_float(v_vec), out);
-#else  // MMHA_USE_FP32_ACUM_FOR_LOGITS
-                        Tk logit = logits_smem[physic_time_now];
-                        out = fma(logit, v_vec, out);
-#endif // MMHA_USE_FP32_ACUM_FOR_LOGITS
                     }
                 }
             }
@@ -2437,7 +3070,7 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
                     v = *reinterpret_cast<const V_vec_k *>(&params.v[v_offset]);
                 }
             }
-            
+
             // if (handle_kv)
             // {
             //     // Compute the V values with bias.
@@ -2665,6 +3298,9 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
 
                 // Compute the final_sum.
                 final_sum = block_sum<WARPS_PER_BLOCK>(&red_smem[WARPS_PER_BLOCK], final_sum);
+
+                // Phase-4 split attention: export the multi-block LSE. No-op when
+                // output_lse is null (baseline / non-split decode).
                 if (tidx == 0 && params.output_lse != nullptr)
                 {
                     params.output_lse[hi * params.batch_size + bi] =
@@ -2776,7 +3412,7 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
         // The type of the cache.
         typename Tcache,
         // Type of struct containing KV cache
-        typename RetrievalKVCacheBuffer, typename StreamingKVCacheBuffer, 
+        typename RetrievalKVCacheBuffer, typename StreamingKVCacheBuffer,
         // The hidden dimension per head.
         unsigned Dh,
         // The number of threads in a threadblock.
@@ -2800,7 +3436,7 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
         Multihead_attention_params<T> params, RetrievalKVCacheBuffer retrieval_kv_buffer, StreamingKVCacheBuffer streaming_kv_buffer){
             const int qheads_per_kv_head = params.num_heads / params.num_kv_heads;
             const int kv_head_idx = blockIdx.x / qheads_per_kv_head;
-            
+
             const int is_retrieval_head = params.retrieval_head_flags_ptr[kv_head_idx]!=0;
             const int head_rank = params.head_rank_table_ptr[kv_head_idx];
 
@@ -2822,7 +3458,7 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
                 masked_multihead_attention_kernel<T, Tcache, StreamingKVCacheBuffer, Dh, THREADS_PER_BLOCK, false, false /*DO_MULTI_BLOCK*/, false /*DO_DYNAMIC_SPARSE*/, INT4KV, KV_WITH_ZEROS, SMEM_PRELOAD, THREADS_PER_KEY, THREADS_PER_VALUE, V_LOOP_UNROLL>(params, streaming_kv_buffer, head_rank);
             }
         }
-    
+
 
     template <typename T, int Dh, bool DO_MULTI_BLOCK>
     inline size_t smem_size_in_bytes(const Multihead_attention_params<T> &params, int threads_per_block)
@@ -2836,7 +3472,7 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
         int max_shared_mem;
         cudaDeviceGetAttribute(&max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
         // printf("Max shared memory: %d\n", max_shared_mem);
-        
+
         // printf("params.timestep: %d, params.timesteps_per_block: %d, params.memory_max_len: %d\n", params.timestep, params.timesteps_per_block, params.memory_max_len);
 
         // Dynamic sparse blocks may have different last-page occupancy across
@@ -2846,8 +3482,8 @@ if constexpr (ENABLE_4BITS_CACHE && ENABLE_ZEROS)
         const int local_timestep = params.do_dynamic_sparse ? params.num_dynamic_sparse_pages * params.tokens_per_block : params.timestep;
 
         const int max_timesteps = max(min((DO_MULTI_BLOCK ? params.timesteps_per_block : local_timestep), params.memory_max_len), params.streaming_sink_token_num + params.streaming_local_token_num);
-        
-        
+
+
         // printf("max_timesteps in smem_size_in_bytes(): %d\n", max_timesteps);
         const auto qk_elts = static_cast<std::size_t>(divUp(max_timesteps + 1, 4)); // explicit cast because of the sign
         const auto qk_sz = qk_elts * 16;

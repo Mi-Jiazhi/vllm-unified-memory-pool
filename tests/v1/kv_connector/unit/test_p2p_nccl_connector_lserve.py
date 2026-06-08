@@ -105,7 +105,9 @@ class _FakeP2PEngine:
         tensor_id: str,
         tensor: torch.Tensor,
         remote_address: str | None = None,
+        **kwargs,
     ) -> bool:
+        del kwargs
         assert remote_address is not None
         self.storage[(remote_address, tensor_id)] = tensor.clone()
         return True
@@ -114,13 +116,55 @@ class _FakeP2PEngine:
         self,
         tensor_id: str,
         remote_address: str | None = None,
+        **kwargs,
     ) -> torch.Tensor | None:
+        del kwargs
         assert remote_address is not None
         tensor = self.storage.get((remote_address, tensor_id))
         return None if tensor is None else tensor.clone()
 
     def wait_for_sent(self) -> None:
         """Match the real engine's interface without asynchronous work."""
+
+
+class _FakeFinishedRequest:
+    def __init__(self, request_id: str) -> None:
+        self.request_id = request_id
+
+
+class _FakeDecodeRequest:
+    def __init__(self, request_id: str, kv_transfer_params: dict[str, int]) -> None:
+        self.request_id = request_id
+        self.kv_transfer_params = kv_transfer_params
+
+
+def _make_new_req_scheduler_output(
+    *,
+    req_id: str,
+    block_ids: tuple[list[int], ...] = ([1, 3], [0, 2]),
+) -> SchedulerOutput:
+    return SchedulerOutput(
+        scheduled_new_reqs=[
+            NewRequestData(
+                req_id=req_id,
+                prompt_token_ids=[1, 2, 3, 4],
+                mm_features=[],
+                sampling_params=None,
+                pooling_params=None,
+                block_ids=block_ids,
+                num_computed_tokens=0,
+                lora_request=None,
+            )
+        ],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_scheduled_tokens={req_id: 4},
+        total_num_scheduled_tokens=4,
+        scheduled_spec_decode_tokens={},
+        scheduled_encoder_inputs={},
+        num_common_prefix_blocks=[0, 0],
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+    )
 
 
 def test_build_connector_meta_preserves_all_lserve_group_block_ids(
@@ -139,28 +183,7 @@ def test_build_connector_meta_preserves_all_lserve_group_block_ids(
         kv_cache_config=kv_cache_config,
     )
 
-    scheduler_output = SchedulerOutput(
-        scheduled_new_reqs=[
-            NewRequestData(
-                req_id="req-1",
-                prompt_token_ids=[1, 2, 3, 4],
-                mm_features=[],
-                sampling_params=None,
-                pooling_params=None,
-                block_ids=([1, 3], [0, 2]),
-                num_computed_tokens=0,
-                lora_request=None,
-            )
-        ],
-        scheduled_cached_reqs=CachedRequestData.make_empty(),
-        num_scheduled_tokens={"req-1": 4},
-        total_num_scheduled_tokens=4,
-        scheduled_spec_decode_tokens={},
-        scheduled_encoder_inputs={},
-        num_common_prefix_blocks=[0, 0],
-        finished_req_ids=set(),
-        free_encoder_mm_hashes=[],
-    )
+    scheduler_output = _make_new_req_scheduler_output(req_id="req-1")
 
     metadata = connector.build_connector_meta(scheduler_output)
 
@@ -170,6 +193,118 @@ def test_build_connector_meta_preserves_all_lserve_group_block_ids(
     assert request.get_group_block_ids(0).tolist() == [1, 3]
     assert request.get_group_block_ids(1).tolist() == [0, 2]
     assert request.total_num_blocks == 4
+
+
+def test_lserve_pk_slot_allocates_returns_and_reuses_with_epoch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify producer-side Part B pk_slot allocation and response params."""
+    monkeypatch.setenv("LSERVE_UNIFIED_KV", "1")
+    monkeypatch.setenv("LSERVE_UNIFIED_KV_FETCH_MODE", "tma")
+    kv_cache_config = _make_lserve_kv_cache_config()
+    vllm_config = create_vllm_config(
+        model=_make_local_model_dir(tmp_path),
+        kv_connector="P2pNcclConnector",
+        kv_role="kv_producer",
+    )
+    connector = P2pNcclConnector(
+        vllm_config,
+        role=KVConnectorRole.SCHEDULER,
+        kv_cache_config=kv_cache_config,
+    )
+
+    metadata = connector.build_connector_meta(
+        _make_new_req_scheduler_output(req_id="req-1")
+    )
+    req_meta = metadata.requests[0]
+    assert req_meta.lserve_pk_slot == 0
+    assert req_meta.lserve_pk_slot_epoch == 1
+    assert connector._lserve_pk_slots_by_request["req-1"] == (0, 1)
+    assert connector._lserve_fetch_requests["req-1"] is req_meta
+
+    # A0 keeps producer blocks pinned, and Part B returns the slot carrier.
+    delay_free, params = connector.request_finished(
+        _FakeFinishedRequest("req-1"), [1, 3],
+    )
+    assert delay_free is True
+    assert params == {"lserve_pk_slot": 0, "lserve_pk_slot_epoch": 1}
+
+    connector._drop_lserve_request_state("req-1")
+    metadata2 = connector.build_connector_meta(
+        _make_new_req_scheduler_output(req_id="req-2")
+    )
+    req_meta2 = metadata2.requests[0]
+    assert req_meta2.lserve_pk_slot == 0
+    assert req_meta2.lserve_pk_slot_epoch == 2
+
+
+def test_lserve_pk_slot_params_flow_into_decode_metadata_and_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify decode-side connector metadata carries the producer pk_slot."""
+    monkeypatch.setenv("LSERVE_UNIFIED_KV", "1")
+    monkeypatch.setenv("LSERVE_UNIFIED_KV_FETCH_MODE", "tma")
+    kv_cache_config = _make_lserve_kv_cache_config()
+    vllm_config = create_vllm_config(
+        model=_make_local_model_dir(tmp_path),
+        kv_connector="P2pNcclConnector",
+        kv_role="kv_consumer",
+    )
+    connector = P2pNcclConnector(
+        vllm_config,
+        role=KVConnectorRole.SCHEDULER,
+        kv_cache_config=kv_cache_config,
+    )
+    connector._requests_need_load["req-1"] = (
+        _FakeDecodeRequest(
+            "req-1",
+            {"lserve_pk_slot": 7, "lserve_pk_slot_epoch": 3},
+        ),
+        ([9], [8]),
+        4,
+    )
+
+    metadata = connector.build_connector_meta(
+        _make_new_req_scheduler_output(req_id="req-1", block_ids=([9], [8]))
+    )
+    req_meta = metadata.requests[0]
+    assert req_meta.lserve_pk_slot == 7
+    assert req_meta.lserve_pk_slot_epoch == 3
+
+    connector._role = KVConnectorRole.WORKER
+    connector.parse_request_id = lambda request_id, is_prefill=True: ("prefill", 9000)
+    connector.bind_connector_metadata(metadata)
+    assert connector._lserve_pk_slots_by_request["req-1"] == (7, 3)
+    assert connector.get_lserve_pk_slot_for_request("req-1") == (7, 3)
+
+
+def test_lserve_pk_request_buffer_fallback_covers_extended_abi() -> None:
+    """Guard against regressing to the old undersized request-buffer formula."""
+    required_int_slots = (
+        4  # request_tag, layer_idx, num_requests, total_miss_pages
+        + 257  # request_page_offsets[MAX_BATCH_SIZE + 1]
+        + 4096  # miss_page_ids
+        + 4096  # miss_req_ids
+        + 256  # row_to_slot
+        + 256  # row_to_slot_epoch
+    )
+    assert P2pNcclConnector.PK_REQUEST_BUFFER_SLOTS >= required_int_slots
+
+
+def test_parse_lserve_disagg_request_id_uses_non_greedy_addresses() -> None:
+    request_id = (
+        "cmpl-___prefill_addr_28.127.32.19:14679"
+        "___decode_addr_28.127.32.19:14680_deadbeef-0"
+    )
+
+    assert P2pNcclConnector.parse_request_id(
+        request_id, is_prefill=False,
+    ) == ("28.127.32.19", 14679)
+    assert P2pNcclConnector.parse_request_id(
+        request_id, is_prefill=True,
+    ) == ("28.127.32.19", 14680)
 
 
 def test_lserve_raw_pages_roundtrip_between_producer_and_consumer(

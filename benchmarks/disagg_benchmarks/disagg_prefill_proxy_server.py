@@ -132,7 +132,7 @@ def main():
         payload: dict,
         headers: dict[str, str],
         request_id: str,
-    ):
+    ) -> dict:
         url = f"{PREFILL_BASE}{request_path}"
         start_ts = time.perf_counter()
         logger.info("[prefill] start request_id=%s url=%s", request_id, url)
@@ -146,13 +146,16 @@ def main():
                     raise RuntimeError(
                         f"Prefill backend error {resp.status}: {error_text}"
                     )
-                await resp.read()
+                response_json = await resp.json(content_type=None)
                 logger.info(
-                    "[prefill] done request_id=%s status=%s elapsed=%.2fs",
+                    "[prefill] done request_id=%s status=%s elapsed=%.2fs "
+                    "has_kv_transfer_params=%s",
                     request_id,
                     resp.status,
                     time.perf_counter() - start_ts,
+                    "kv_transfer_params" in response_json,
                 )
+                return response_json
         except asyncio.TimeoutError as exc:
             raise RuntimeError(f"Prefill service timeout at {url}") from exc
         except aiohttp.ClientError as exc:
@@ -208,6 +211,10 @@ def main():
             prefill_request["max_tokens"] = 1
             if "max_completion_tokens" in prefill_request:
                 prefill_request["max_completion_tokens"] = 1
+            # The internal prefill leg must be non-streaming so connector
+            # kv_transfer_params can be returned in the final JSON body.
+            prefill_request["stream"] = False
+            prefill_request.pop("stream_options", None)
 
             # Execute prefill stage
             # The request id encodes both KV socket addresses so the backend can
@@ -219,13 +226,25 @@ def main():
             )
 
             headers = _build_headers(request_id)
-            await _run_prefill(request.path, prefill_request, headers, request_id)
+            prefill_response = await _run_prefill(
+                request.path, prefill_request, headers, request_id
+            )
 
             # Execute decode stage and stream response
-            # Pass the unmodified user request so the decode phase can continue
-            # sampling with the already-populated KV cache.
+            # Keep the user's decode streaming choice, but inject the connector
+            # params assigned by prefill so decode can echo the producer PK slot.
+            decode_request = original_request_data.copy()
+            kv_transfer_params = prefill_response.get("kv_transfer_params")
+            if kv_transfer_params is not None:
+                decode_request["kv_transfer_params"] = kv_transfer_params
+            else:
+                logger.warning(
+                    "[prefill] response missing kv_transfer_params "
+                    "request_id=%s",
+                    request_id,
+                )
             generator = _stream_decode(
-                request.path, original_request_data, headers, request_id
+                request.path, decode_request, headers, request_id
             )
             response = await make_response(generator)
             response.timeout = None  # Disable timeout for streaming response
@@ -296,6 +315,7 @@ def main():
             "prompt": "Hello",
             "max_tokens": 1,
             "temperature": 0,
+            "stream": False,
         }
         request_id = (
             f"___prefill_addr_{PREFILL_KV_ADDR}___decode_addr_"
@@ -305,11 +325,17 @@ def main():
 
         try:
             # Request 1: establish connection + exchange handles
-            await _run_prefill("/v1/completions", warmup_payload, headers, request_id)
+            warmup_prefill_response = await _run_prefill(
+                "/v1/completions", warmup_payload, headers, request_id
+            )
+            warmup_decode_payload = warmup_payload.copy()
+            kv_transfer_params = warmup_prefill_response.get("kv_transfer_params")
+            if kv_transfer_params is not None:
+                warmup_decode_payload["kv_transfer_params"] = kv_transfer_params
             # Consume decode response (don't need the output)
             async with aiohttp.ClientSession(timeout=AIOHTTP_TIMEOUT) as session:
                 url = f"{DECODE_BASE}/v1/completions"
-                async with session.post(url=url, json=warmup_payload, headers=headers) as resp:
+                async with session.post(url=url, json=warmup_decode_payload, headers=headers) as resp:
                     await resp.read()
             logger.info("[warmup] Request 1 done — IPC handles exchanged.")
 
@@ -322,10 +348,16 @@ def main():
                 f"{DECODE_KV_ADDR}___warmup2_{uuid.uuid4().hex}"
             )
             headers_2 = _build_headers(request_id_2)
-            await _run_prefill("/v1/completions", warmup_payload, headers_2, request_id_2)
+            warmup_prefill_response_2 = await _run_prefill(
+                "/v1/completions", warmup_payload, headers_2, request_id_2
+            )
+            warmup_decode_payload_2 = warmup_payload.copy()
+            kv_transfer_params_2 = warmup_prefill_response_2.get("kv_transfer_params")
+            if kv_transfer_params_2 is not None:
+                warmup_decode_payload_2["kv_transfer_params"] = kv_transfer_params_2
             async with aiohttp.ClientSession(timeout=AIOHTTP_TIMEOUT) as session:
                 url = f"{DECODE_BASE}/v1/completions"
-                async with session.post(url=url, json=warmup_payload, headers=headers_2) as resp:
+                async with session.post(url=url, json=warmup_decode_payload_2, headers=headers_2) as resp:
                     await resp.read()
             logger.info("[warmup] Request 2 done — persistent kernel should be launched.")
             logger.info("[warmup] PK IPC warmup complete ✓")

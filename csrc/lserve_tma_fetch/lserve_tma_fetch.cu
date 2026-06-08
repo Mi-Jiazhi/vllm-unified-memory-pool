@@ -22,15 +22,18 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
+#include <pybind11/stl.h>
 
 #include <ATen/cuda/CUDAContext.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <tuple>
+#include <vector>
 
 namespace py = pybind11;
 
@@ -65,10 +68,13 @@ namespace py = pybind11;
 // ---------------------------------------------------------------------------
 
 constexpr int MAX_BATCH_SIZE = 256;
+constexpr int MAX_PK_SLOTS = 256;
+constexpr int MAX_KV_GROUPS = 32;
 constexpr int MAX_TOTAL_MISS_PAGES = 4096;
 constexpr int TILE_R = 16;
 constexpr int TILE_C = 224;  // bytes per row in uint8 view (GCD of common page sizes / 16)
 constexpr uint32_t TILE_BYTES = TILE_R * TILE_C * sizeof(uint8_t);  // 3584B
+constexpr int MAX_TMA_BOX_ROWS = 256;
 constexpr int32_t REMOTE_BLOCK_ID = -1;
 constexpr int PERSISTENT_NUM_SMS = 4;
 constexpr int PERSISTENT_BLOCK_THREADS = 128;
@@ -91,6 +97,9 @@ struct alignas(128) BatchFetchRequest {
     int32_t total_miss_pages;
     int32_t request_page_offsets[MAX_BATCH_SIZE + 1];
     int32_t miss_page_ids[MAX_TOTAL_MISS_PAGES];
+    int32_t miss_req_ids[MAX_TOTAL_MISS_PAGES];
+    int32_t row_to_slot[MAX_BATCH_SIZE];
+    int32_t row_to_slot_epoch[MAX_BATCH_SIZE];
 };
 
 struct alignas(64) FetchStatus {
@@ -313,6 +322,9 @@ __global__ void detect_misses_kernel(
     const int32_t* __restrict__ selected_pages,  // [num_rows, budget]
     const int32_t* __restrict__ context_lens,    // [num_rows]
     const int32_t* __restrict__ row_to_request,  // [num_rows] -> request index
+    const int32_t* __restrict__ row_to_slot,     // [num_requests] -> producer pk_slot
+    const int32_t* __restrict__ row_to_slot_epoch, // [num_requests] -> expected slot epoch
+    int num_requests,
     int num_rows,
     int max_table_len,
     int budget,
@@ -332,6 +344,9 @@ __global__ void detect_misses_kernel(
     const int ctx_len = context_lens[row_idx];
     const int max_pages = (ctx_len + tokens_per_block - 1) / tokens_per_block;
     const int req_idx = row_to_request[row_idx];
+    if (req_idx < 0 || req_idx >= num_requests || req_idx >= MAX_BATCH_SIZE) {
+        return;
+    }
 
     const int32_t* row_selected = selected_pages + row_idx * budget;
     const int32_t* row_block_table = block_tables + req_idx * max_table_len;
@@ -365,6 +380,7 @@ __global__ void detect_misses_kernel(
                 int32_t slot = atomicAdd(total_miss_count, 1);
                 if (slot < MAX_TOTAL_MISS_PAGES) {
                     request_buf->miss_page_ids[slot] = page_id;
+                    request_buf->miss_req_ids[slot] = req_idx;
                     // Record staging index for this (request, page_id)
                     req_staging_map[page_id] = slot;
                 }
@@ -383,8 +399,12 @@ __global__ void detect_misses_kernel(
             int32_t total = atomicAdd(total_miss_count, 0);
             request_buf->request_tag = request_tag;
             request_buf->layer_idx = layer_idx;
-            request_buf->num_requests = num_rows;
+            request_buf->num_requests = num_requests;
             request_buf->total_miss_pages = min(total, MAX_TOTAL_MISS_PAGES);
+            for (int i = 0; i < num_requests && i < MAX_BATCH_SIZE; ++i) {
+                request_buf->row_to_slot[i] = row_to_slot[i];
+                request_buf->row_to_slot_epoch[i] = row_to_slot_epoch[i];
+            }
             __threadfence_system();  // ensure all writes visible to peer GPU
         }
     }
@@ -777,6 +797,44 @@ __device__ __forceinline__ void reset_prefill_gather_timing(
     atomicExch(&timing->request_tag, request_tag);
 }
 
+__device__ __forceinline__ int32_t lookup_physical_page(
+    const BatchFetchRequest* request_buf,
+    int miss_index,
+    int32_t logical_page,
+    const int32_t* fallback_block_table,
+    const int32_t* req_block_table,
+    const int32_t* slot_epoch,
+    const int32_t* layer_to_group,
+    int num_layer_to_group,
+    int num_block_table_groups)
+{
+    if (req_block_table == nullptr || slot_epoch == nullptr ||
+        layer_to_group == nullptr || num_layer_to_group <= 0 ||
+        num_block_table_groups <= 0) {
+        return fallback_block_table[logical_page];
+    }
+    const int layer_idx = request_buf->layer_idx;
+    if (layer_idx < 0 || layer_idx >= num_layer_to_group) return -1;
+    const int group_idx = layer_to_group[layer_idx];
+    if (group_idx < 0 || group_idx >= num_block_table_groups) return -1;
+    if (miss_index < 0 || miss_index >= request_buf->total_miss_pages) return -1;
+    const int req_idx = request_buf->miss_req_ids[miss_index];
+    if (req_idx < 0 || req_idx >= request_buf->num_requests ||
+        req_idx >= MAX_BATCH_SIZE) {
+        return -1;
+    }
+    const int pk_slot = request_buf->row_to_slot[req_idx];
+    const int expected_epoch = request_buf->row_to_slot_epoch[req_idx];
+    if (pk_slot < 0 || pk_slot >= MAX_PK_SLOTS) return -1;
+    if (expected_epoch <= 0 || slot_epoch[pk_slot] != expected_epoch) return -1;
+    if (logical_page < 0 || logical_page >= MAX_LOGICAL_PAGES_PER_REQUEST) return -1;
+    const int64_t offset =
+        (static_cast<int64_t>(group_idx) * MAX_PK_SLOTS + pk_slot) *
+            MAX_LOGICAL_PAGES_PER_REQUEST +
+        logical_page;
+    return req_block_table[offset];
+}
+
 // Double-buffered TMA gather: load from KV cache, store to peer staging
 __device__ void run_gather_pages_tiled(
     const CUtensorMap* tma_desc,
@@ -784,7 +842,12 @@ __device__ void run_gather_pages_tiled(
     uint8_t* peer_staging,
     const BatchFetchRequest* request_buf,
     const int32_t* block_table,
+    const int32_t* req_block_table,
+    const int32_t* slot_epoch,
+    const int32_t* layer_to_group,
     int max_pages_per_request,
+    int num_layer_to_group,
+    int num_block_table_groups,
     int rows_per_page,
     int bytes_per_page,
     PeerStoreMode peer_store_mode,
@@ -817,9 +880,10 @@ __device__ void run_gather_pages_tiled(
         const uint64_t lookup_start = tid == 0 ? page_start : 0;
         int32_t logical_page = request_buf->miss_page_ids[p];
 
-        // Lookup physical page from prefill's block table
-        // (For phase 1: single-request mode, logical_page indexes directly)
-        int32_t physical_page = block_table[logical_page];
+        int32_t physical_page = lookup_physical_page(
+            request_buf, p, logical_page, block_table, req_block_table,
+            slot_epoch, layer_to_group, num_layer_to_group,
+            num_block_table_groups);
         if (tid == 0) page_lookup_cycles += clock64() - lookup_start;
         if (physical_page < 0) continue;
 
@@ -917,7 +981,12 @@ __device__ void run_gather_pages_page_tma(
     uint8_t* page_smem,
     const BatchFetchRequest* request_buf,
     const int32_t* block_table,
+    const int32_t* req_block_table,
+    const int32_t* slot_epoch,
+    const int32_t* layer_to_group,
     int max_pages_per_request,
+    int num_layer_to_group,
+    int num_block_table_groups,
     int rows_per_page,
     int bytes_per_page,
     PrefillGatherTiming* timing)
@@ -945,7 +1014,10 @@ __device__ void run_gather_pages_page_tma(
         const uint64_t page_start = tid == 0 ? clock64() : 0;
         const uint64_t lookup_start = tid == 0 ? page_start : 0;
         int32_t logical_page = request_buf->miss_page_ids[p];
-        int32_t physical_page = block_table[logical_page];
+        int32_t physical_page = lookup_physical_page(
+            request_buf, p, logical_page, block_table, req_block_table,
+            slot_epoch, layer_to_group, num_layer_to_group,
+            num_block_table_groups);
         if (tid == 0) page_lookup_cycles += clock64() - lookup_start;
         if (physical_page < 0) continue;
 
@@ -994,19 +1066,25 @@ __device__ void run_gather_pages_page_tma(
 }
 
 __global__ void prefill_persistent_gather_kernel(
-    const __grid_constant__ CUtensorMap tma_desc,
-    const __grid_constant__ CUtensorMap peer_staging_tma_desc,
-    const __grid_constant__ CUtensorMap tma_page_desc,
-    const __grid_constant__ CUtensorMap peer_staging_tma_page_desc,
+    const CUtensorMap* __restrict__ tma_descs,
+    const CUtensorMap* __restrict__ peer_staging_tma_descs,
+    const CUtensorMap* __restrict__ tma_page_descs,
+    const CUtensorMap* __restrict__ peer_staging_tma_page_descs,
+    const int32_t* __restrict__ rows_per_page_table,
+    const int32_t* __restrict__ page_bytes_table,
+    int num_layers,
     uint8_t* __restrict__ peer_staging,
     BatchFetchRequest* __restrict__ request_buf,
     int32_t* __restrict__ request_signal,
     int32_t* __restrict__ peer_completion_signal,
     int32_t* __restrict__ stop_flag,
     const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ req_block_table,
+    const int32_t* __restrict__ slot_epoch,
+    const int32_t* __restrict__ layer_to_group,
     int max_pages_per_request,
-    int rows_per_page,
-    int bytes_per_page,
+    int num_layer_to_group,
+    int num_block_table_groups,
     int32_t peer_store_mode,
     PrefillGatherTiming* __restrict__ timing,
     int min_sleep,
@@ -1065,26 +1143,43 @@ __global__ void prefill_persistent_gather_kernel(
             }
             __syncthreads();
 
+            const int layer_slot =
+                (request_buf->layer_idx >= 0 && request_buf->layer_idx < num_layers)
+                    ? request_buf->layer_idx
+                    : 0;
+            const int rows_per_page = rows_per_page_table[layer_slot];
+            const int bytes_per_page = page_bytes_table[layer_slot];
+
             if (static_cast<PeerStoreMode>(peer_store_mode) ==
                 PeerStoreMode::TmaPageStore) {
                 run_gather_pages_page_tma(
-                    &tma_page_desc,
-                    &peer_staging_tma_page_desc,
+                    &tma_page_descs[layer_slot],
+                    &peer_staging_tma_page_descs[layer_slot],
                     dyn_smem,
                     request_buf,
                     block_table,
+                    req_block_table,
+                    slot_epoch,
+                    layer_to_group,
                     max_pages_per_request,
+                    num_layer_to_group,
+                    num_block_table_groups,
                     rows_per_page,
                     bytes_per_page,
                     timing);
             } else {
                 run_gather_pages_tiled(
-                    &tma_desc,
-                    &peer_staging_tma_desc,
+                    &tma_descs[layer_slot],
+                    &peer_staging_tma_descs[layer_slot],
                     peer_staging,
                     request_buf,
                     block_table,
+                    req_block_table,
+                    slot_epoch,
+                    layer_to_group,
                     max_pages_per_request,
+                    num_layer_to_group,
+                    num_block_table_groups,
                     rows_per_page,
                     bytes_per_page,
                     static_cast<PeerStoreMode>(peer_store_mode),
@@ -1231,6 +1326,9 @@ struct PersistentWorkerState {
     FetchStatus* d_status = nullptr;
     uint32_t* d_dedup_bitmap = nullptr;  // [MAX_BATCH_SIZE, BITMAP_WORDS_PER_REQUEST]
     int32_t* d_page_to_staging_map = nullptr;  // [MAX_BATCH_SIZE * MAX_LOGICAL_PAGES_PER_REQUEST]
+    int32_t* d_req_block_table = nullptr;  // [groups, slots, logical_pages]
+    int32_t* d_slot_epoch = nullptr;       // [MAX_PK_SLOTS]
+    int32_t* d_layer_to_group = nullptr;   // [num_layer_to_group]
     uint8_t* d_staging = nullptr;
 
     // Configuration
@@ -1239,12 +1337,21 @@ struct PersistentWorkerState {
     int page_elems = 0;
     int rows_per_page = 0;
     int max_pages_per_request = 0;
+    int num_block_table_groups = 1;
+    int num_layer_to_group = 0;
 
     // TMA descriptor
     CUtensorMap tma_desc{};
     CUtensorMap peer_staging_tma_desc{};
     CUtensorMap tma_page_desc{};
     CUtensorMap peer_staging_tma_page_desc{};
+    CUtensorMap* d_tma_descs = nullptr;
+    CUtensorMap* d_peer_staging_tma_descs = nullptr;
+    CUtensorMap* d_tma_page_descs = nullptr;
+    CUtensorMap* d_peer_staging_tma_page_descs = nullptr;
+    int32_t* d_rows_per_page = nullptr;
+    int32_t* d_page_bytes = nullptr;
+    int num_layers = 0;
     PeerStoreMode peer_store_mode = PeerStoreMode::ThreadStore;
 
     // Persistent kernel runs in its own CUDA context to avoid blocking
@@ -1257,6 +1364,7 @@ struct PersistentWorkerState {
 
     // Keep tensors alive
     torch::Tensor live_kv_pool;
+    std::vector<torch::Tensor> live_kv_pools;
     torch::Tensor live_staging;
 };
 
@@ -1276,6 +1384,8 @@ void init_prefill_worker(
     int num_sms,
     int block_threads)
 {
+    TORCH_CHECK(false,
+                "non-IPC LServe PK path is unsupported; use FETCH_MODE=tma IPC path");
     TORCH_CHECK(!g_worker.initialized, "Prefill TMA worker already initialized");
     TORCH_CHECK(kv_cache_pool.is_cuda(), "kv_cache_pool must be CUDA tensor");
     TORCH_CHECK(kv_cache_pool.scalar_type() == torch::kBFloat16,
@@ -1287,17 +1397,27 @@ void init_prefill_worker(
                 "decode_staging must be bfloat16");
 
     int prefill_device = kv_cache_pool.device().index();
-    int page_elems = static_cast<int>(kv_cache_pool.size(1));
+    const int page_elems = static_cast<int>(kv_cache_pool.size(1));
+    TORCH_CHECK(decode_staging.size(1) == kv_cache_pool.size(1),
+                "decode_staging page width must match kv_cache_pool page width");
 
-    TORCH_CHECK(page_elems % TILE_C == 0,
-                "page_elems must be divisible by TILE_C=64");
-    int rows_per_page = page_elems / TILE_C;
+    // kv_cache_pool/decode_staging are bf16 views of raw LServe page bytes.
+    // The persistent fetch kernels and TMA descriptors operate in uint8 units,
+    // so use the byte width of a page here. Using the bf16 element count would
+    // copy only the first half of each page: K/stat bytes could be present while
+    // the V region remains zero, yielding finite remote LSE but zero output.
+    const int page_bytes = page_elems * static_cast<int>(kv_cache_pool.element_size());
+    TORCH_CHECK(page_bytes % TILE_C == 0,
+                "page_bytes must be divisible by TILE_C=", TILE_C,
+                ", got page_bytes=", page_bytes);
+    int rows_per_page = page_bytes / TILE_C;
     TORCH_CHECK(rows_per_page % TILE_R == 0,
-                "rows_per_page must be divisible by TILE_R=16");
+                "rows_per_page must be divisible by TILE_R=", TILE_R,
+                " (page_bytes=", page_bytes, ", TILE_C=", TILE_C, ")");
 
     g_worker.prefill_device = prefill_device;
     g_worker.decode_device = decode_device;
-    g_worker.page_elems = page_elems;
+    g_worker.page_elems = page_bytes;
     g_worker.rows_per_page = rows_per_page;
     g_worker.max_pages_per_request = static_cast<int>(block_table.size(1));
     g_worker.peer_store_mode = get_peer_store_mode();
@@ -1369,6 +1489,15 @@ void init_prefill_worker(
 
         const size_t staging_map_bytes = MAX_BATCH_SIZE * MAX_LOGICAL_PAGES_PER_REQUEST * sizeof(int32_t);
         CHECK_CUDA(cudaMalloc(&g_worker.d_page_to_staging_map, staging_map_bytes));
+        const size_t req_table_bytes =
+            static_cast<size_t>(MAX_KV_GROUPS) * MAX_PK_SLOTS *
+            MAX_LOGICAL_PAGES_PER_REQUEST * sizeof(int32_t);
+        CHECK_CUDA(cudaMalloc(&g_worker.d_req_block_table, req_table_bytes));
+        CHECK_CUDA(cudaMemset(g_worker.d_req_block_table, 0xFF, req_table_bytes));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_slot_epoch,
+                              MAX_PK_SLOTS * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemset(g_worker.d_slot_epoch, 0,
+                              MAX_PK_SLOTS * sizeof(int32_t)));
     }
 
     g_worker.d_staging = reinterpret_cast<uint8_t*>(decode_staging.data_ptr());
@@ -1410,10 +1539,10 @@ void init_prefill_worker(
                                     + 2 * sizeof(uint64_t) + 2 * sizeof(int32_t);
         int launch_smem = std::min(98304, max_smem);
         if (g_worker.peer_store_mode == PeerStoreMode::TmaPageStore) {
-            TORCH_CHECK(page_elems <= max_smem,
-                        "tma_page peer-store mode requires page bytes <= max dynamic shared memory, got page_elems=",
-                        page_elems, ", max_smem=", max_smem);
-            launch_smem = page_elems;
+            TORCH_CHECK(page_bytes <= max_smem,
+                        "tma_page peer-store mode requires page bytes <= max dynamic shared memory, got page_bytes=",
+                        page_bytes, ", max_smem=", max_smem);
+            launch_smem = page_bytes;
         }
         if (launch_smem > 0) {
             CHECK_CUDA(cudaFuncSetAttribute(
@@ -1427,19 +1556,25 @@ void init_prefill_worker(
 
         prefill_persistent_gather_kernel<<<grid, block, launch_smem,
                                            g_worker.persistent_stream>>>(
-            g_worker.tma_desc,
-            g_worker.peer_staging_tma_desc,
-            g_worker.tma_page_desc,
-            g_worker.peer_staging_tma_page_desc,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            0,
             g_worker.d_staging,
             g_worker.d_request_buf,
             g_worker.d_request_signal,
             g_worker.d_completion_signal,
             g_worker.d_stop_flag,
             reinterpret_cast<const int32_t*>(block_table.data_ptr()),
+            nullptr,
+            nullptr,
+            nullptr,
             g_worker.max_pages_per_request,
-            rows_per_page,
-            page_elems,
+            0,
+            0,
             static_cast<int32_t>(g_worker.peer_store_mode),
             g_worker.d_prefill_timing,
             64,    // min_sleep
@@ -1478,6 +1613,19 @@ void shutdown_worker()
             }
             cudaFree(g_worker.d_stop_flag);
             if (g_worker.d_prefill_timing) cudaFree(g_worker.d_prefill_timing);
+            if (g_worker.d_req_block_table) cudaFree(g_worker.d_req_block_table);
+            if (g_worker.d_slot_epoch) cudaFree(g_worker.d_slot_epoch);
+            if (g_worker.d_layer_to_group) cudaFree(g_worker.d_layer_to_group);
+            if (g_worker.d_tma_descs) cudaFree(g_worker.d_tma_descs);
+            if (g_worker.d_peer_staging_tma_descs) {
+                cudaFree(g_worker.d_peer_staging_tma_descs);
+            }
+            if (g_worker.d_tma_page_descs) cudaFree(g_worker.d_tma_page_descs);
+            if (g_worker.d_peer_staging_tma_page_descs) {
+                cudaFree(g_worker.d_peer_staging_tma_page_descs);
+            }
+            if (g_worker.d_rows_per_page) cudaFree(g_worker.d_rows_per_page);
+            if (g_worker.d_page_bytes) cudaFree(g_worker.d_page_bytes);
             if (g_worker.pk_context) {
                 cuCtxDestroy(g_worker.pk_context);
             }
@@ -1515,6 +1663,15 @@ void shutdown_worker()
             CHECK_CUDA(cudaFree(g_worker.d_status));
             CHECK_CUDA(cudaFree(g_worker.d_dedup_bitmap));
             CHECK_CUDA(cudaFree(g_worker.d_page_to_staging_map));
+            if (g_worker.d_req_block_table) {
+                CHECK_CUDA(cudaFree(g_worker.d_req_block_table));
+            }
+            if (g_worker.d_slot_epoch) {
+                CHECK_CUDA(cudaFree(g_worker.d_slot_epoch));
+            }
+            if (g_worker.d_layer_to_group) {
+                CHECK_CUDA(cudaFree(g_worker.d_layer_to_group));
+            }
         }
     }
 
@@ -1605,6 +1762,9 @@ void launch_detect_misses(
     torch::Tensor selected_pages,
     torch::Tensor context_lens,
     torch::Tensor row_to_request,
+    torch::Tensor row_to_slot,
+    torch::Tensor row_to_slot_epoch,
+    int num_requests,
     int tokens_per_block,
     int request_tag,
     int layer_idx)
@@ -1614,6 +1774,17 @@ void launch_detect_misses(
     int num_rows = block_tables.size(0);
     int max_table_len = block_tables.size(1);
     int budget = selected_pages.size(1);
+    TORCH_CHECK(num_requests >= 0 && num_requests <= MAX_BATCH_SIZE,
+                "num_requests out of range for PK request buffer");
+    TORCH_CHECK(row_to_slot.is_cuda() && row_to_slot.dtype() == torch::kInt32,
+                "row_to_slot must be CUDA int32 tensor");
+    TORCH_CHECK(row_to_slot_epoch.is_cuda() &&
+                row_to_slot_epoch.dtype() == torch::kInt32,
+                "row_to_slot_epoch must be CUDA int32 tensor");
+    TORCH_CHECK(row_to_slot.numel() >= num_requests,
+                "row_to_slot must have at least num_requests entries");
+    TORCH_CHECK(row_to_slot_epoch.numel() >= num_requests,
+                "row_to_slot_epoch must have at least num_requests entries");
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
@@ -1639,6 +1810,9 @@ void launch_detect_misses(
         selected_pages.data_ptr<int32_t>(),
         context_lens.data_ptr<int32_t>(),
         row_to_request.data_ptr<int32_t>(),
+        row_to_slot.data_ptr<int32_t>(),
+        row_to_slot_epoch.data_ptr<int32_t>(),
+        num_requests,
         num_rows,
         max_table_len,
         budget,
@@ -2051,44 +2225,71 @@ bool is_initialized()
 // ---------------------------------------------------------------------------
 
 void init_prefill_worker_ipc(
-    torch::Tensor kv_cache_pool,     // [total_blocks, page_size_bytes] int8 on prefill
+    std::vector<torch::Tensor> kv_cache_pools, // dense by global layer idx
+    torch::Tensor page_bytes_per_layer, // [num_layers] int32
     torch::Tensor block_table,       // [max_reqs, max_pages] int32 on prefill
     int64_t ipc_staging_ptr,         // IPC-mapped ptr to decode's staging buffer
     int64_t ipc_completion_ptr,      // IPC-mapped ptr to decode's completion signal
     int64_t local_signal_in_ptr,     // local ptr to signal_in (from cudaMalloc)
     int64_t local_request_buffer_ptr,// local ptr to request_buffer (from cudaMalloc)
-    int page_size_bytes,             // bytes per KV page in staging
     int max_miss_pages,              // max pages in staging buffer
+    torch::Tensor layer_to_group,    // [num_layers] int32 global layer -> group id
     int num_sms,
     int block_threads)
 {
     TORCH_CHECK(!g_worker.initialized, "Prefill TMA worker already initialized");
-    TORCH_CHECK(kv_cache_pool.is_cuda(), "kv_cache_pool must be CUDA tensor");
-    TORCH_CHECK(kv_cache_pool.is_contiguous(), "kv_cache_pool must be contiguous");
+    TORCH_CHECK(!kv_cache_pools.empty(), "kv_cache_pools must be non-empty");
+    TORCH_CHECK(page_bytes_per_layer.dim() == 1,
+                "page_bytes_per_layer must be 1D");
+    TORCH_CHECK(page_bytes_per_layer.dtype() == torch::kInt32,
+                "page_bytes_per_layer must have dtype int32");
+    TORCH_CHECK(page_bytes_per_layer.numel() ==
+                static_cast<int64_t>(kv_cache_pools.size()),
+                "page_bytes_per_layer must match kv_cache_pools length");
+    for (const auto& pool : kv_cache_pools) {
+        TORCH_CHECK(pool.is_cuda(), "all kv_cache_pools must be CUDA tensors");
+        TORCH_CHECK(pool.is_contiguous(),
+                    "all kv_cache_pools must be contiguous");
+    }
     TORCH_CHECK(block_table.is_cuda(), "block_table must be CUDA tensor");
     TORCH_CHECK(ipc_staging_ptr != 0, "IPC staging pointer must be non-zero");
     TORCH_CHECK(ipc_completion_ptr != 0, "IPC completion pointer must be non-zero");
     TORCH_CHECK(local_signal_in_ptr != 0, "Local signal_in pointer must be non-zero");
     TORCH_CHECK(local_request_buffer_ptr != 0, "Local request_buffer pointer must be non-zero");
+    TORCH_CHECK(layer_to_group.is_cuda(), "layer_to_group must be CUDA tensor");
+    TORCH_CHECK(layer_to_group.dtype() == torch::kInt32,
+                "layer_to_group must have dtype int32");
+    TORCH_CHECK(layer_to_group.is_contiguous(),
+                "layer_to_group must be contiguous");
 
-    int prefill_device = kv_cache_pool.device().index();
-    // Treat as raw bytes: page_size_bytes uint8 elements per page
-    int page_bytes = page_size_bytes;
-
-    TORCH_CHECK(page_bytes % TILE_C == 0,
-                "page_size_bytes must be divisible by TILE_C=", TILE_C,
-                ", got page_size_bytes=", page_bytes);
-    int rows_per_page = page_bytes / TILE_C;
-    TORCH_CHECK(rows_per_page % TILE_R == 0,
-                "rows_per_page must be divisible by TILE_R=", TILE_R,
-                ", got rows_per_page=", rows_per_page,
-                " (page_size_bytes=", page_bytes, ", TILE_C=", TILE_C, ")");
+    int prefill_device = kv_cache_pools[0].device().index();
+    auto page_bytes_cpu = page_bytes_per_layer.to(torch::kCPU).contiguous();
+    const int32_t* page_bytes_host = page_bytes_cpu.data_ptr<int32_t>();
+    const int num_layers = static_cast<int>(kv_cache_pools.size());
+    int max_page_bytes = 0;
+    std::vector<int32_t> rows_per_page_host(num_layers, 0);
+    for (int layer = 0; layer < num_layers; ++layer) {
+        const int page_bytes = page_bytes_host[layer];
+        TORCH_CHECK(page_bytes > 0, "page_bytes_per_layer entries must be positive");
+        TORCH_CHECK(page_bytes % TILE_C == 0,
+                    "page bytes must be divisible by TILE_C=", TILE_C,
+                    ", got page_bytes=", page_bytes, " at layer=", layer);
+        const int rows_per_page = page_bytes / TILE_C;
+        TORCH_CHECK(rows_per_page % TILE_R == 0,
+                    "rows_per_page must be divisible by TILE_R=", TILE_R,
+                    " at layer=", layer);
+        rows_per_page_host[layer] = rows_per_page;
+        max_page_bytes = std::max(max_page_bytes, page_bytes);
+    }
 
     g_worker.prefill_device = prefill_device;
     g_worker.decode_device = -1;  // not used in IPC mode
-    g_worker.page_elems = page_bytes;  // in uint8 units = bytes
-    g_worker.rows_per_page = rows_per_page;
+    g_worker.page_elems = max_page_bytes;  // in uint8 units = bytes
+    g_worker.rows_per_page = max_page_bytes / TILE_C;
     g_worker.max_pages_per_request = static_cast<int>(block_table.size(1));
+    g_worker.num_layers = num_layers;
+    g_worker.num_layer_to_group = static_cast<int>(layer_to_group.numel());
+    g_worker.num_block_table_groups = MAX_KV_GROUPS;
     g_worker.peer_store_mode = get_peer_store_mode();
 
     // Use the IPC-mapped and local pointers directly
@@ -2110,6 +2311,33 @@ void init_prefill_worker_ipc(
                               sizeof(PrefillGatherTiming)));
         CHECK_CUDA(cudaMemset(g_worker.d_prefill_timing, 0,
                               sizeof(PrefillGatherTiming)));
+        const size_t req_table_bytes =
+            static_cast<size_t>(MAX_KV_GROUPS) * MAX_PK_SLOTS *
+            MAX_LOGICAL_PAGES_PER_REQUEST * sizeof(int32_t);
+        CHECK_CUDA(cudaMalloc(&g_worker.d_req_block_table, req_table_bytes));
+        CHECK_CUDA(cudaMemset(g_worker.d_req_block_table, 0xFF, req_table_bytes));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_slot_epoch,
+                              MAX_PK_SLOTS * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemset(g_worker.d_slot_epoch, 0,
+                              MAX_PK_SLOTS * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_layer_to_group,
+                              layer_to_group.numel() * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_layer_to_group,
+                              layer_to_group.data_ptr<int32_t>(),
+                              layer_to_group.numel() * sizeof(int32_t),
+                              cudaMemcpyDeviceToDevice));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_rows_per_page,
+                              num_layers * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_rows_per_page,
+                              rows_per_page_host.data(),
+                              num_layers * sizeof(int32_t),
+                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_page_bytes,
+                              num_layers * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_page_bytes,
+                              page_bytes_host,
+                              num_layers * sizeof(int32_t),
+                              cudaMemcpyHostToDevice));
     }
 
     // Note: in IPC mode, detect_misses and fire_and_wait run on decode process.
@@ -2125,21 +2353,63 @@ void init_prefill_worker_ipc(
     {
         ScopedDevice guard(prefill_device);
 
-        // Total bytes in pool / TILE_C = total rows in the 2D uint8 view
-        int64_t total_pool_bytes = kv_cache_pool.numel() * kv_cache_pool.element_size();
-        uint64_t total_rows = static_cast<uint64_t>(total_pool_bytes) / TILE_C;
-        g_worker.tma_desc = create_tma_descriptor(
-            kv_cache_pool.data_ptr(), total_rows);
-        g_worker.tma_page_desc = create_tma_descriptor(
-            kv_cache_pool.data_ptr(), total_rows,
-            static_cast<uint32_t>(rows_per_page));
-        const uint64_t staging_rows =
-            (static_cast<uint64_t>(max_miss_pages) * page_bytes) / TILE_C;
-        g_worker.peer_staging_tma_desc = create_tma_descriptor(
-            reinterpret_cast<void*>(ipc_staging_ptr), staging_rows);
-        g_worker.peer_staging_tma_page_desc = create_tma_descriptor(
-            reinterpret_cast<void*>(ipc_staging_ptr), staging_rows,
-            static_cast<uint32_t>(rows_per_page));
+        std::vector<CUtensorMap> tma_descs(num_layers);
+        std::vector<CUtensorMap> peer_staging_tma_descs(num_layers);
+        std::vector<CUtensorMap> tma_page_descs(num_layers);
+        std::vector<CUtensorMap> peer_staging_tma_page_descs(num_layers);
+        for (int layer = 0; layer < num_layers; ++layer) {
+            const auto& pool = kv_cache_pools[layer];
+            const int rows_per_page = rows_per_page_host[layer];
+            const int page_bytes = page_bytes_host[layer];
+            const int64_t total_pool_bytes = pool.numel() * pool.element_size();
+            const uint64_t total_rows =
+                static_cast<uint64_t>(total_pool_bytes) / TILE_C;
+            tma_descs[layer] = create_tma_descriptor(pool.data_ptr(), total_rows);
+            const uint64_t staging_rows =
+                (static_cast<uint64_t>(max_miss_pages) * page_bytes) / TILE_C;
+            peer_staging_tma_descs[layer] = create_tma_descriptor(
+                reinterpret_cast<void*>(ipc_staging_ptr), staging_rows);
+            if (g_worker.peer_store_mode == PeerStoreMode::TmaPageStore) {
+                TORCH_CHECK(rows_per_page <= MAX_TMA_BOX_ROWS,
+                            "tma_page peer-store mode cannot encode full-page "
+                            "TMA descriptors with rows_per_page=", rows_per_page,
+                            " at layer=", layer,
+                            "; use LSERVE_TMA_FETCH_PEER_STORE_MODE=tma");
+                tma_page_descs[layer] = create_tma_descriptor(
+                    pool.data_ptr(), total_rows,
+                    static_cast<uint32_t>(rows_per_page));
+                peer_staging_tma_page_descs[layer] = create_tma_descriptor(
+                    reinterpret_cast<void*>(ipc_staging_ptr), staging_rows,
+                    static_cast<uint32_t>(rows_per_page));
+            } else {
+                // Unused in tiled/thread modes; keep valid placeholders.
+                tma_page_descs[layer] = tma_descs[layer];
+                peer_staging_tma_page_descs[layer] = peer_staging_tma_descs[layer];
+            }
+        }
+        CHECK_CUDA(cudaMalloc(&g_worker.d_tma_descs,
+                              num_layers * sizeof(CUtensorMap)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_tma_descs, tma_descs.data(),
+                              num_layers * sizeof(CUtensorMap),
+                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_peer_staging_tma_descs,
+                              num_layers * sizeof(CUtensorMap)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_peer_staging_tma_descs,
+                              peer_staging_tma_descs.data(),
+                              num_layers * sizeof(CUtensorMap),
+                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_tma_page_descs,
+                              num_layers * sizeof(CUtensorMap)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_tma_page_descs, tma_page_descs.data(),
+                              num_layers * sizeof(CUtensorMap),
+                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_peer_staging_tma_page_descs,
+                              num_layers * sizeof(CUtensorMap)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_peer_staging_tma_page_descs,
+                              peer_staging_tma_page_descs.data(),
+                              num_layers * sizeof(CUtensorMap),
+                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaDeviceSynchronize());
     }
 
     // Launch persistent kernel in a SEPARATE CUDA context.
@@ -2165,10 +2435,10 @@ void init_prefill_worker_ipc(
             &max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, prefill_device));
         int launch_smem = std::min(98304, max_smem);
         if (g_worker.peer_store_mode == PeerStoreMode::TmaPageStore) {
-            TORCH_CHECK(page_bytes <= max_smem,
+            TORCH_CHECK(max_page_bytes <= max_smem,
                         "tma_page peer-store mode requires page bytes <= max dynamic shared memory, got page_size_bytes=",
-                        page_bytes, ", max_smem=", max_smem);
-            launch_smem = page_bytes;
+                        max_page_bytes, ", max_smem=", max_smem);
+            launch_smem = max_page_bytes;
         }
         if (launch_smem > 0) {
             CHECK_CUDA(cudaFuncSetAttribute(
@@ -2182,19 +2452,25 @@ void init_prefill_worker_ipc(
 
         prefill_persistent_gather_kernel<<<grid, block, launch_smem,
                                            g_worker.persistent_stream>>>(
-            g_worker.tma_desc,
-            g_worker.peer_staging_tma_desc,
-            g_worker.tma_page_desc,
-            g_worker.peer_staging_tma_page_desc,
+            g_worker.d_tma_descs,
+            g_worker.d_peer_staging_tma_descs,
+            g_worker.d_tma_page_descs,
+            g_worker.d_peer_staging_tma_page_descs,
+            g_worker.d_rows_per_page,
+            g_worker.d_page_bytes,
+            g_worker.num_layers,
             g_worker.d_staging,
             g_worker.d_request_buf,
             g_worker.d_request_signal,
             g_worker.d_completion_signal,
             g_worker.d_stop_flag,
             reinterpret_cast<const int32_t*>(block_table.data_ptr()),
+            g_worker.d_req_block_table,
+            g_worker.d_slot_epoch,
+            g_worker.d_layer_to_group,
             g_worker.max_pages_per_request,
-            rows_per_page,
-            page_bytes,
+            g_worker.num_layer_to_group,
+            g_worker.num_block_table_groups,
             static_cast<int32_t>(g_worker.peer_store_mode),
             g_worker.d_prefill_timing,
             64,    // min_sleep ns
@@ -2207,7 +2483,7 @@ void init_prefill_worker_ipc(
     }
 
     // Keep tensors alive for lifetime of worker
-    g_worker.live_kv_pool = kv_cache_pool;
+    g_worker.live_kv_pools = std::move(kv_cache_pools);
     g_worker.ipc_mode = true;
     g_worker.initialized = true;
 
@@ -2215,13 +2491,13 @@ void init_prefill_worker_ipc(
            "(%d SMs, %d threads/block)\n"
            "  staging_ptr=0x%lx, completion_ptr=0x%lx\n"
            "  signal_in_ptr=0x%lx, request_buf_ptr=0x%lx\n"
-           "  page_elems=%d, rows_per_page=%d, max_pages=%d\n",
+           "  max_page_bytes=%d, layers=%d, max_pages=%d\n",
            prefill_device, num_sms, block_threads,
            (unsigned long)ipc_staging_ptr,
            (unsigned long)ipc_completion_ptr,
            (unsigned long)local_signal_in_ptr,
            (unsigned long)local_request_buffer_ptr,
-           page_bytes, rows_per_page, g_worker.max_pages_per_request);
+           max_page_bytes, g_worker.num_layers, g_worker.max_pages_per_request);
 }
 
 // ---------------------------------------------------------------------------
@@ -2294,6 +2570,50 @@ void init_decode_worker_ipc(
            (unsigned long)local_completion_ptr);
 }
 
+int64_t get_request_buffer_bytes()
+{
+    return static_cast<int64_t>(sizeof(BatchFetchRequest));
+}
+
+void pk_install_request_slot(
+    int pk_slot,
+    int group_idx,
+    int slot_epoch,
+    torch::Tensor block_ids)
+{
+    TORCH_CHECK(g_worker.initialized, "Worker not initialized");
+    TORCH_CHECK(g_worker.d_req_block_table != nullptr,
+                "PK request block table is not allocated");
+    TORCH_CHECK(g_worker.d_slot_epoch != nullptr,
+                "PK slot epoch table is not allocated");
+    TORCH_CHECK(0 <= pk_slot && pk_slot < MAX_PK_SLOTS,
+                "pk_slot out of range");
+    TORCH_CHECK(0 <= group_idx && group_idx < g_worker.num_block_table_groups,
+                "group_idx out of range");
+    TORCH_CHECK(slot_epoch > 0, "slot_epoch must be positive");
+    TORCH_CHECK(block_ids.dim() == 1, "block_ids must be 1D");
+    TORCH_CHECK(block_ids.numel() <= MAX_LOGICAL_PAGES_PER_REQUEST,
+                "block_ids exceeds MAX_LOGICAL_PAGES_PER_REQUEST");
+
+    auto ids = block_ids.to(torch::kInt32).contiguous();
+    ScopedDevice guard(g_worker.prefill_device);
+    const int64_t base =
+        (static_cast<int64_t>(group_idx) * MAX_PK_SLOTS + pk_slot) *
+        MAX_LOGICAL_PAGES_PER_REQUEST;
+    int32_t* dst = g_worker.d_req_block_table + base;
+    CHECK_CUDA(cudaMemset(dst, 0xFF,
+                          MAX_LOGICAL_PAGES_PER_REQUEST * sizeof(int32_t)));
+    if (ids.numel() > 0) {
+        const cudaMemcpyKind kind = ids.is_cuda()
+            ? cudaMemcpyDeviceToDevice
+            : cudaMemcpyHostToDevice;
+        CHECK_CUDA(cudaMemcpy(dst, ids.data_ptr<int32_t>(),
+                              ids.numel() * sizeof(int32_t), kind));
+    }
+    CHECK_CUDA(cudaMemcpy(g_worker.d_slot_epoch + pk_slot, &slot_epoch,
+                          sizeof(int32_t), cudaMemcpyHostToDevice));
+}
+
 // ---------------------------------------------------------------------------
 // pybind11 module
 // ---------------------------------------------------------------------------
@@ -2330,6 +2650,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("selected_pages"),
           py::arg("context_lens"),
           py::arg("row_to_request"),
+          py::arg("row_to_slot"),
+          py::arg("row_to_slot_epoch"),
+          py::arg("num_requests"),
           py::arg("tokens_per_block"),
           py::arg("request_tag"),
           py::arg("layer_idx"));
@@ -2400,14 +2723,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 
     m.def("init_prefill_worker_ipc", &init_prefill_worker_ipc,
           "Initialize persistent kernel on prefill using IPC-mapped pointers",
-          py::arg("kv_cache_pool"),
+          py::arg("kv_cache_pools"),
+          py::arg("page_bytes_per_layer"),
           py::arg("block_table"),
           py::arg("ipc_staging_ptr"),
           py::arg("ipc_completion_ptr"),
           py::arg("local_signal_in_ptr"),
           py::arg("local_request_buffer_ptr"),
-          py::arg("page_size_bytes"),
           py::arg("max_miss_pages"),
+          py::arg("layer_to_group"),
           py::arg("num_sms") = PERSISTENT_NUM_SMS,
           py::arg("block_threads") = PERSISTENT_BLOCK_THREADS);
 
@@ -2418,4 +2742,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("local_staging_ptr"),
           py::arg("local_completion_ptr"),
           py::arg("decode_device"));
+
+    m.def("get_request_buffer_bytes", &get_request_buffer_bytes,
+          "Return sizeof(BatchFetchRequest) for Python IPC allocation");
+
+    m.def("pk_install_request_slot", &pk_install_request_slot,
+          "Install one request/group physical block table into a PK slot",
+          py::arg("pk_slot"),
+          py::arg("group_idx"),
+          py::arg("slot_epoch"),
+          py::arg("block_ids"));
 }

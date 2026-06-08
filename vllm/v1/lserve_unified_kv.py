@@ -14,6 +14,7 @@ from typing import Literal
 
 LServeUnifiedKVWarmPolicy = Literal["all", "stride", "recent", "score_topk"]
 LSERVE_REMOTE_BLOCK_ID = -1
+LSERVE_UNIFIED_KV_WARM_SINK_PAGES = 10
 
 
 class LServeRetrievalPageState(IntEnum):
@@ -101,8 +102,13 @@ def is_lserve_unified_kv_record_metrics_enabled() -> bool:
     return env_flag_enabled("LSERVE_UNIFIED_KV_RECORD_METRICS")
 
 
+def is_lserve_pk_fire_and_wait_record_metrics_enabled() -> bool:
+    """Return whether PK fire_and_wait diagnostics should be written."""
+    return env_flag_enabled("LSERVE_PK_FIRE_AND_WAIT_RECORD_METRICS")
+
+
 def _read_score_topk_records() -> list[dict[str, object]]:
-    if not is_lserve_unified_kv_record_metrics_enabled():
+    if not is_lserve_pk_fire_and_wait_record_metrics_enabled():
         return []
     path = get_unified_kv_score_topk_file()
     if not os.path.exists(path):
@@ -216,11 +222,14 @@ def append_lserve_score_topk_warm_pages(
     groups: dict[int, list[int]],
     *,
     layers: dict[str, dict[int, list[int]]] | None = None,
+    layer_head_groups: (
+        dict[str, dict[int, dict[int, list[int]]]] | None
+    ) = None,
 ) -> None:
     """Append score-topk selected pages for cross-process decode allocation."""
-    if not is_lserve_unified_kv_record_metrics_enabled():
+    if not is_lserve_pk_fire_and_wait_record_metrics_enabled():
         return
-    if not groups and not layers:
+    if not groups and not layers and not layer_head_groups:
         return
     path = get_unified_kv_score_topk_file()
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -229,16 +238,28 @@ def append_lserve_score_topk_warm_pages(
         record["groups"] = {
             str(group_idx): pages for group_idx, pages in groups.items()
         }
-    if layers:
-        record["layers"] = {
-            layer_name: {
-                "groups": {
-                    str(group_idx): pages
-                    for group_idx, pages in layer_groups.items()
+    if layers or layer_head_groups:
+        serialized_layers: dict[str, dict[str, object]] = {}
+        if layers:
+            serialized_layers = {
+                layer_name: {
+                    "groups": {
+                        str(group_idx): pages
+                        for group_idx, pages in layer_groups.items()
+                    }
                 }
+                for layer_name, layer_groups in layers.items()
             }
-            for layer_name, layer_groups in layers.items()
-        }
+        for layer_name, layer_groups in (layer_head_groups or {}).items():
+            layer_entry = serialized_layers.setdefault(layer_name, {})
+            layer_entry["head_groups"] = {
+                str(group_idx): {
+                    str(head_idx): pages
+                    for head_idx, pages in head_groups.items()
+                }
+                for group_idx, head_groups in layer_groups.items()
+            }
+        record["layers"] = serialized_layers
     with open(path, "a", encoding="utf-8") as score_file:
         score_file.write(json.dumps(record, sort_keys=True) + "\n")
 
@@ -312,13 +333,21 @@ def select_lserve_unified_kv_warm_pages(
             selected = list(range(num_logical_pages))
 
     last_page = num_logical_pages - 1
-    if last_page not in selected:
-        selected.append(last_page)
+    sink_pages = list(range(min(LSERVE_UNIFIED_KV_WARM_SINK_PAGES,
+                                num_logical_pages)))
+    protected_pages = sink_pages.copy()
+    if last_page not in protected_pages:
+        protected_pages.append(last_page)
+
+    if policy != "all":
+        protected_set = set(protected_pages)
+        selected = protected_pages + [
+            page_id for page_id in selected if page_id not in protected_set
+        ]
 
     if page_budget > 0 and len(selected) > page_budget:
-        selected = selected[:page_budget]
-        if last_page not in selected:
-            selected[-1] = last_page
+        effective_budget = max(page_budget, len(protected_pages))
+        selected = selected[:effective_budget]
 
     if num_logical_pages > 0 and not selected:
         selected = [last_page]
