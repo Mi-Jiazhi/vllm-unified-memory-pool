@@ -413,6 +413,7 @@ class CommonAttentionMetadata:
     lserve_kv_page_indices: torch.Tensor | None = None
     lserve_cu_seqlens: torch.Tensor | None = None
     lserve_padding_offsets: torch.Tensor | None = None
+    lserve_is_single_token_prompt_extend: bool = False
 
     # WARNING: Deprecated fields. Will be removed in a future release (v0.15.0)
     _seq_lens_cpu: torch.Tensor | None = None

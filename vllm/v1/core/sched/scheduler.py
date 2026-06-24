@@ -386,10 +386,19 @@ class Scheduler(SchedulerInterface):
         scheduled_timestamp = time.monotonic()
 
         self.kv_cache_manager.new_step_starts()
+        isolate_lserve_pd_prompt_extend = (
+            len(self.running) < self.max_num_running_reqs
+            and token_budget > 0
+            and self._next_waiting_request_is_lserve_pd_prompt_extend()
+        )
 
         # First, schedule the RUNNING requests.
         req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
+        while (
+            req_index < len(self.running)
+            and token_budget > 0
+            and not isolate_lserve_pd_prompt_extend
+        ):
             request = self.running[req_index]
 
             if (
@@ -608,6 +617,18 @@ class Scheduler(SchedulerInterface):
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
                     continue
+
+                request_is_lserve_pd_prompt_extend = (
+                    self._is_lserve_pd_prompt_extend_request(request)
+                )
+                if isolate_lserve_pd_prompt_extend:
+                    if not request_is_lserve_pd_prompt_extend:
+                        break
+                elif request_is_lserve_pd_prompt_extend and num_scheduled_tokens:
+                    # LServe P/D first-token handoff must remain batch-homogeneous:
+                    # the decode worker skips attention for the synthetic prompt
+                    # extend at the attention-batch level.
+                    break
 
                 num_external_computed_tokens = 0
                 load_kv_async = False
@@ -1616,6 +1637,37 @@ class Scheduler(SchedulerInterface):
             RequestStatus.WAITING_FOR_REMOTE_KVS,
             RequestStatus.WAITING_FOR_STREAMING_REQ,
         )
+
+    def _is_lserve_pd_decode_consumer(self) -> bool:
+        return (
+            bool(getattr(self.kv_cache_config, "lserve_group_pairs", None))
+            and self.connector is not None
+            and not bool(getattr(self.connector, "is_producer", True))
+        )
+
+    def _is_lserve_pd_prompt_extend_request(self, request: Request) -> bool:
+        if not self._is_lserve_pd_decode_consumer():
+            return False
+        if request.num_computed_tokens != 0:
+            return False
+        prompt_token_ids = request.prompt_token_ids or []
+        if len(prompt_token_ids) <= 1:
+            return False
+        # Decode-side P/D handoff imports all prompt KV except the final prompt
+        # token. The remaining scheduled token is a synthetic prompt extend whose
+        # hidden state is replaced by the prefill worker's exact hidden row.
+        return request.num_tokens - (len(prompt_token_ids) - 1) == 1
+
+    def _next_waiting_request_is_lserve_pd_prompt_extend(self) -> bool:
+        if not self._is_lserve_pd_decode_consumer():
+            return False
+        request_queue = self._select_waiting_queue_for_scheduling()
+        if request_queue is None:
+            return False
+        request = request_queue.peek_request()
+        if self._is_blocked_waiting_status(request.status):
+            return False
+        return self._is_lserve_pd_prompt_extend_request(request)
 
     def _enqueue_waiting_request(self, request: Request) -> None:
         if self._is_blocked_waiting_status(request.status):

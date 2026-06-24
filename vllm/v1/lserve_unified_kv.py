@@ -8,13 +8,19 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
+import time
 from dataclasses import dataclass
 from enum import IntEnum
+from collections.abc import Sequence
 from typing import Literal
 
 LServeUnifiedKVWarmPolicy = Literal["all", "stride", "recent", "score_topk"]
+LServeUnifiedKVEvictionPolicy = Literal["none", "lru"]
 LSERVE_REMOTE_BLOCK_ID = -1
 LSERVE_UNIFIED_KV_WARM_SINK_PAGES = 10
+_DECODE_LRU_LOCK = threading.Lock()
+_DECODE_LRU_METRIC_LOCK = threading.Lock()
 
 
 class LServeRetrievalPageState(IntEnum):
@@ -36,6 +42,39 @@ class LServeRetrievalPageEntry:
     remote_owner_rank: int | None = None
     score: float | None = None
     last_access_step: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class LServeDecodeLRUInstall:
+    """One planned decode-side retrieval page cache replacement."""
+
+    logical_page_id: int
+    target_block_id: int
+    victim_logical_page_id: int
+
+
+@dataclass(kw_only=True)
+class LServeDecodeLRUResidency:
+    """Mutable decode-side per-layer retrieval page cache state."""
+
+    request_id: str
+    layer_name: str
+    group_idx: int
+    logical_to_block: dict[int, int]
+    block_to_logical: dict[int, int]
+    last_access_step: dict[int, int]
+    protected_pages: set[int]
+    reserved_block_ids: tuple[int, ...]
+    prompt_logical_pages: int
+    logical_page_count: int
+    local_page_budget: int
+    version: int = 0
+
+
+_DECODE_LRU_RESIDENCY: dict[
+    tuple[str, str, int],
+    LServeDecodeLRUResidency,
+] = {}
 
 
 def env_flag_enabled(name: str) -> bool:
@@ -74,6 +113,19 @@ def get_unified_kv_warm_page_budget() -> int:
     return env_nonnegative_int("LSERVE_UNIFIED_KV_WARM_PAGE_BUDGET", 0)
 
 
+def get_unified_kv_local_page_budget() -> int:
+    """Return the decode-side retrieval page cache capacity, 0 for warm size."""
+    return env_nonnegative_int("LSERVE_UNIFIED_KV_LOCAL_PAGE_BUDGET", 0)
+
+
+def get_unified_kv_eviction_policy() -> LServeUnifiedKVEvictionPolicy:
+    """Return the configured Unified KV decode cache eviction policy."""
+    policy = os.getenv("LSERVE_UNIFIED_KV_EVICTION_POLICY", "none").lower()
+    if policy in {"none", "lru"}:
+        return policy  # type: ignore[return-value]
+    return "none"
+
+
 def get_unified_kv_warm_topk_tokens(prompt_len: int) -> int:
     """Return score-topk token budget, defaulting to one third of prompt len."""
     value = os.getenv("LSERVE_UNIFIED_KV_WARM_TOPK_TOKENS")
@@ -105,6 +157,43 @@ def is_lserve_unified_kv_record_metrics_enabled() -> bool:
 def is_lserve_pk_fire_and_wait_record_metrics_enabled() -> bool:
     """Return whether PK fire_and_wait diagnostics should be written."""
     return env_flag_enabled("LSERVE_PK_FIRE_AND_WAIT_RECORD_METRICS")
+
+
+def get_lserve_pk_lru_metrics_file() -> str:
+    """Return the JSONL file used for PK/TMA LRU diagnostics."""
+    configured_path = os.getenv("LSERVE_PK_LRU_METRICS_FILE")
+    if configured_path:
+        return configured_path
+    fire_wait_path = (
+        os.getenv("LSERVE_PK_FIRE_AND_WAIT_METRICS_FILE")
+        or os.getenv("LSERVE_PK_FIRE_AND_WAIT_TIMINGS_FILE")
+        or "lserve_pk_fire_and_wait_metrics.jsonl"
+    )
+    fire_wait_dir = os.path.dirname(os.path.expanduser(fire_wait_path))
+    if fire_wait_dir:
+        return os.path.join(fire_wait_dir, "lserve_pk_lru_metrics.jsonl")
+    return "lserve_pk_lru_metrics.jsonl"
+
+
+def append_lserve_pk_lru_metric(record: dict[str, object]) -> None:
+    """Append one PK/TMA LRU metric when fire/wait metrics are enabled."""
+    if not is_lserve_pk_fire_and_wait_record_metrics_enabled():
+        return
+    path = get_lserve_pk_lru_metrics_file()
+    try:
+        expanded_path = os.path.abspath(os.path.expanduser(path))
+        metric_dir = os.path.dirname(expanded_path)
+        if metric_dir:
+            os.makedirs(metric_dir, exist_ok=True)
+        record.setdefault("schema_version", 1)
+        record.setdefault("pid", os.getpid())
+        record.setdefault("timestamp", time.time())
+        line = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        with _DECODE_LRU_METRIC_LOCK:
+            with open(expanded_path, "a", encoding="utf-8") as metric_file:
+                metric_file.write(line + "\n")
+    except OSError:
+        return
 
 
 def _read_score_topk_records() -> list[dict[str, object]]:
@@ -280,6 +369,371 @@ def is_lserve_unified_kv_decode_residency_enabled() -> bool:
         is_lserve_unified_kv_enabled()
         and env_flag_enabled("LSERVE_UNIFIED_KV_DECODE_RESIDENCY")
     )
+
+
+def is_lserve_unified_kv_lru_enabled() -> bool:
+    """Return whether decode-side Unified KV LRU installation is enabled."""
+    return (
+        is_lserve_unified_kv_enabled()
+        and get_unified_kv_eviction_policy() == "lru"
+        and get_unified_kv_warm_policy() != "all"
+    )
+
+
+def _ceil_div(value: int, divisor: int) -> int:
+    if value <= 0:
+        return 0
+    return (value + divisor - 1) // divisor
+
+
+def _decode_lru_key(
+    request_id: str,
+    layer_name: str,
+    group_idx: int,
+) -> tuple[str, str, int]:
+    return request_id, layer_name, int(group_idx)
+
+
+def _protected_lru_prompt_pages(prompt_logical_pages: int) -> set[int]:
+    protected = set(range(min(LSERVE_UNIFIED_KV_WARM_SINK_PAGES,
+                              max(0, prompt_logical_pages))))
+    if prompt_logical_pages > 0:
+        protected.add(prompt_logical_pages - 1)
+    return protected
+
+
+def _sanitize_lru_row(block_row: Sequence[int]) -> list[int]:
+    return [int(block_id) for block_id in block_row]
+
+
+def _build_lru_initial_state(
+    *,
+    request_id: str,
+    layer_name: str,
+    group_idx: int,
+    block_row: Sequence[int],
+    prompt_len: int,
+    tokens_per_block: int,
+    access_step: int,
+) -> LServeDecodeLRUResidency:
+    row = _sanitize_lru_row(block_row)
+    logical_page_count = len(row)
+    prompt_logical_pages = min(
+        logical_page_count,
+        _ceil_div(prompt_len, max(1, tokens_per_block)),
+    )
+    protected_pages = _protected_lru_prompt_pages(prompt_logical_pages)
+    local_prompt_pages = [
+        (page_id, block_id)
+        for page_id, block_id in enumerate(row[:prompt_logical_pages])
+        if block_id >= 0
+    ]
+    local_page_budget = get_unified_kv_local_page_budget()
+    if local_page_budget > 0:
+        protected_local = [
+            item for item in local_prompt_pages if item[0] in protected_pages
+        ]
+        remaining_budget = max(0, local_page_budget - len(protected_local))
+        unprotected_local = [
+            item for item in local_prompt_pages if item[0] not in protected_pages
+        ]
+        local_prompt_pages = protected_local + unprotected_local[:remaining_budget]
+
+    logical_to_block: dict[int, int] = {}
+    block_to_logical: dict[int, int] = {}
+    reserved_block_ids: list[int] = []
+    for page_id, block_id in local_prompt_pages:
+        if block_id in block_to_logical:
+            continue
+        logical_to_block[page_id] = block_id
+        block_to_logical[block_id] = page_id
+        reserved_block_ids.append(block_id)
+
+    return LServeDecodeLRUResidency(
+        request_id=request_id,
+        layer_name=layer_name,
+        group_idx=int(group_idx),
+        logical_to_block=logical_to_block,
+        block_to_logical=block_to_logical,
+        last_access_step={
+            page_id: int(access_step) for page_id in logical_to_block
+        },
+        protected_pages=protected_pages,
+        reserved_block_ids=tuple(reserved_block_ids),
+        prompt_logical_pages=prompt_logical_pages,
+        logical_page_count=logical_page_count,
+        local_page_budget=local_page_budget,
+    )
+
+
+def _lru_state_matches_base_row(
+    state: LServeDecodeLRUResidency,
+    block_row: Sequence[int],
+    prompt_len: int,
+    tokens_per_block: int,
+) -> bool:
+    row = _sanitize_lru_row(block_row)
+    prompt_logical_pages = min(
+        len(row),
+        _ceil_div(prompt_len, max(1, tokens_per_block)),
+    )
+    if (
+        state.prompt_logical_pages != prompt_logical_pages
+        or state.local_page_budget != get_unified_kv_local_page_budget()
+    ):
+        return False
+    base_prompt_blocks = {
+        block_id for block_id in row[:prompt_logical_pages] if block_id >= 0
+    }
+    return set(state.reserved_block_ids).issubset(base_prompt_blocks)
+
+
+def _lru_row_from_state(
+    state: LServeDecodeLRUResidency,
+    block_row: Sequence[int],
+) -> list[int]:
+    row = _sanitize_lru_row(block_row)
+    prompt_pages = min(state.prompt_logical_pages, len(row))
+    for page_id in range(prompt_pages):
+        row[page_id] = LSERVE_REMOTE_BLOCK_ID
+    for page_id, block_id in state.logical_to_block.items():
+        if 0 <= page_id < len(row):
+            row[page_id] = block_id
+    return row
+
+
+def get_lserve_decode_lru_block_row(
+    *,
+    request_id: str,
+    layer_name: str,
+    group_idx: int,
+    block_row: Sequence[int],
+    prompt_len: int,
+    tokens_per_block: int,
+    access_step: int,
+) -> tuple[list[int], int]:
+    """Return the per-layer dynamic LRU row for a request.
+
+    The base row remains scheduler-owned. This overlays only prompt retrieval
+    pages that can be restored from prefill; decode-generated pages are kept
+    from the base row and are never part of the LRU victim pool.
+    """
+    key = _decode_lru_key(request_id, layer_name, group_idx)
+    with _DECODE_LRU_LOCK:
+        state = _DECODE_LRU_RESIDENCY.get(key)
+        if state is None or not _lru_state_matches_base_row(
+            state,
+            block_row,
+            prompt_len,
+            tokens_per_block,
+        ):
+            state = _build_lru_initial_state(
+                request_id=request_id,
+                layer_name=layer_name,
+                group_idx=group_idx,
+                block_row=block_row,
+                prompt_len=prompt_len,
+                tokens_per_block=tokens_per_block,
+                access_step=access_step,
+            )
+            _DECODE_LRU_RESIDENCY[key] = state
+        else:
+            state.logical_page_count = len(block_row)
+        return _lru_row_from_state(state, block_row), state.version
+
+
+def record_lserve_decode_lru_residency_snapshot(
+    *,
+    request_id: str,
+    layer_name: str,
+    group_idx: int,
+    base_block_row: Sequence[int],
+    lru_block_row: Sequence[int],
+    prompt_len: int,
+    tokens_per_block: int,
+    access_step: int,
+    version: int,
+) -> None:
+    """Record the dynamic LRU block row observed during metadata construction."""
+    if (
+        not is_lserve_pk_fire_and_wait_record_metrics_enabled()
+        or not is_lserve_unified_kv_lru_enabled()
+    ):
+        return
+    base_row = _sanitize_lru_row(base_block_row)
+    lru_row = _sanitize_lru_row(lru_block_row)
+    if len(base_row) != len(lru_row):
+        return
+    prompt_logical_pages = min(
+        len(base_row),
+        _ceil_div(prompt_len, max(1, tokens_per_block)),
+    )
+    base_remote_now_local: list[int] = []
+    base_local_now_remote: list[int] = []
+    lru_resident_pages: list[int] = []
+    lru_resident_blocks: dict[int, int] = {}
+    for page_id in range(prompt_logical_pages):
+        base_block_id = int(base_row[page_id])
+        lru_block_id = int(lru_row[page_id])
+        if lru_block_id >= 0:
+            lru_resident_pages.append(page_id)
+            lru_resident_blocks[page_id] = lru_block_id
+        if base_block_id == LSERVE_REMOTE_BLOCK_ID and lru_block_id >= 0:
+            base_remote_now_local.append(page_id)
+        elif base_block_id >= 0 and lru_block_id == LSERVE_REMOTE_BLOCK_ID:
+            base_local_now_remote.append(page_id)
+
+    # Avoid duplicating the static warm table before any install has changed it.
+    if version <= 0 and not base_remote_now_local and not base_local_now_remote:
+        return
+
+    append_lserve_pk_lru_metric({
+        "event": "lserve_pk_lru_residency_snapshot",
+        "request_id": request_id,
+        "layer": layer_name,
+        "group_idx": int(group_idx),
+        "access_step": int(access_step),
+        "prompt_len": int(prompt_len),
+        "prompt_logical_pages": prompt_logical_pages,
+        "version": int(version),
+        "resident_pages": lru_resident_pages,
+        "resident_page_count": len(lru_resident_pages),
+        "resident_blocks": lru_resident_blocks,
+        "base_remote_now_local_pages": base_remote_now_local,
+        "base_remote_now_local_blocks": {
+            page_id: int(lru_row[page_id])
+            for page_id in base_remote_now_local
+        },
+        "base_local_now_remote_pages": base_local_now_remote,
+    })
+
+
+def touch_lserve_decode_lru_pages(
+    *,
+    request_id: str,
+    layer_name: str,
+    group_idx: int,
+    logical_page_ids: Sequence[int],
+    access_step: int,
+) -> None:
+    """Update LRU access timestamps for pages that are currently resident."""
+    key = _decode_lru_key(request_id, layer_name, group_idx)
+    with _DECODE_LRU_LOCK:
+        state = _DECODE_LRU_RESIDENCY.get(key)
+        if state is None:
+            return
+        step = int(access_step)
+        for page_id in logical_page_ids:
+            page_id = int(page_id)
+            if page_id in state.logical_to_block:
+                state.last_access_step[page_id] = step
+
+
+def plan_lserve_decode_lru_installs(
+    *,
+    request_id: str,
+    layer_name: str,
+    group_idx: int,
+    miss_page_ids: Sequence[int],
+    selected_page_ids: Sequence[int],
+    access_step: int,
+) -> tuple[list[LServeDecodeLRUInstall], list[int]]:
+    """Choose LRU victims for selected miss pages without mutating state."""
+    key = _decode_lru_key(request_id, layer_name, group_idx)
+    selected = {int(page_id) for page_id in selected_page_ids}
+    with _DECODE_LRU_LOCK:
+        state = _DECODE_LRU_RESIDENCY.get(key)
+        if state is None:
+            return [], [int(page_id) for page_id in miss_page_ids]
+        logical_to_block = dict(state.logical_to_block)
+        last_access_step = dict(state.last_access_step)
+        installs: list[LServeDecodeLRUInstall] = []
+        fallback_pages: list[int] = []
+        for raw_page_id in miss_page_ids:
+            page_id = int(raw_page_id)
+            if page_id in logical_to_block:
+                last_access_step[page_id] = int(access_step)
+                continue
+            if (
+                page_id < 0
+                or page_id >= state.prompt_logical_pages
+                or page_id in state.protected_pages
+            ):
+                fallback_pages.append(page_id)
+                continue
+            victim_candidates = [
+                (
+                    last_access_step.get(victim_page, 0),
+                    victim_page,
+                    block_id,
+                )
+                for victim_page, block_id in logical_to_block.items()
+                if (
+                    victim_page not in selected
+                    and victim_page not in state.protected_pages
+                )
+            ]
+            if not victim_candidates:
+                fallback_pages.append(page_id)
+                continue
+            _, victim_page, target_block_id = min(victim_candidates)
+            installs.append(
+                LServeDecodeLRUInstall(
+                    logical_page_id=page_id,
+                    target_block_id=target_block_id,
+                    victim_logical_page_id=victim_page,
+                )
+            )
+            logical_to_block.pop(victim_page, None)
+            last_access_step.pop(victim_page, None)
+            logical_to_block[page_id] = target_block_id
+            last_access_step[page_id] = int(access_step)
+            selected.add(page_id)
+        return installs, fallback_pages
+
+
+def commit_lserve_decode_lru_installs(
+    *,
+    request_id: str,
+    layer_name: str,
+    group_idx: int,
+    installs: Sequence[LServeDecodeLRUInstall],
+    access_step: int,
+) -> None:
+    """Commit successful fetch/scatter installs into the residency state."""
+    if not installs:
+        return
+    key = _decode_lru_key(request_id, layer_name, group_idx)
+    with _DECODE_LRU_LOCK:
+        state = _DECODE_LRU_RESIDENCY.get(key)
+        if state is None:
+            return
+        step = int(access_step)
+        for install in installs:
+            current_page = state.block_to_logical.get(install.target_block_id)
+            if current_page is not None:
+                state.logical_to_block.pop(current_page, None)
+                state.last_access_step.pop(current_page, None)
+            state.logical_to_block.pop(install.victim_logical_page_id, None)
+            state.last_access_step.pop(install.victim_logical_page_id, None)
+            state.logical_to_block[install.logical_page_id] = install.target_block_id
+            state.block_to_logical[install.target_block_id] = install.logical_page_id
+            state.last_access_step[install.logical_page_id] = step
+        state.version += 1
+
+
+def clear_lserve_decode_lru_residency(request_id: str | None = None) -> None:
+    """Clear decode-side LRU state for one request or all requests."""
+    with _DECODE_LRU_LOCK:
+        if request_id is None:
+            _DECODE_LRU_RESIDENCY.clear()
+            return
+        request_id = str(request_id)
+        stale_keys = [
+            key for key in _DECODE_LRU_RESIDENCY if key[0] == request_id
+        ]
+        for key in stale_keys:
+            _DECODE_LRU_RESIDENCY.pop(key, None)
 
 
 def select_lserve_unified_kv_warm_pages(

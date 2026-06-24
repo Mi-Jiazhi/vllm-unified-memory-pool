@@ -3,6 +3,7 @@
 """A GPU worker class."""
 
 import gc
+import importlib
 import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
@@ -149,6 +150,7 @@ class Worker(WorkerBase):
         # Only validate profiler config is valid, don't instantiate yet
         if self.profiler_config.profiler not in ("torch", "cuda", None):
             raise ValueError(f"Unknown profiler type: {self.profiler_config.profiler}")
+        self._eager_profile_started = False
 
         self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
         # pending non-blocking PP send work from the previous iteration
@@ -273,6 +275,56 @@ class Worker(WorkerBase):
 
             # Set random seed.
             set_random_seed(self.model_config.seed)
+
+            eager_start_torch_profiler = (
+                os.getenv("LSERVE_EAGER_START_TORCH_PROFILER", "0") != "0"
+                or os.getenv("VLLM_EAGER_START_TORCH_PROFILER", "0") != "0"
+            )
+            eager_start_cuda_profiler = (
+                os.getenv("LSERVE_EAGER_START_CUDA_PROFILER", "0") != "0"
+            )
+            if eager_start_torch_profiler or eager_start_cuda_profiler:
+                if self.profiler_config.profiler == "torch":
+                    try:
+                        warm_apply_bias_rope_update_kv_cache_kernels = getattr(
+                            importlib.import_module("lserve_kernels.context"),
+                            "warm_apply_bias_rope_update_kv_cache_kernels",
+                        )
+                        warm_apply_bias_rope_update_kv_cache_kernels()
+                    except Exception:
+                        logger.warning(
+                            "Failed to pre-warm LServe KV-update CUDA kernels "
+                            "before torch profiler start.",
+                            exc_info=True,
+                        )
+                    logger.info(
+                        "Starting torch profiler eagerly during worker init."
+                    )
+                    self.profile(True, "worker_init")
+                    self._eager_profile_started = True
+                elif self.profiler_config.profiler == "cuda":
+                    try:
+                        warm_apply_bias_rope_update_kv_cache_kernels = getattr(
+                            importlib.import_module("lserve_kernels.context"),
+                            "warm_apply_bias_rope_update_kv_cache_kernels",
+                        )
+                        warm_apply_bias_rope_update_kv_cache_kernels()
+                    except Exception:
+                        logger.warning(
+                            "Failed to pre-warm LServe KV-update CUDA kernels "
+                            "before CUDA profiler start.",
+                            exc_info=True,
+                        )
+                    logger.info(
+                        "Starting CUDA profiler eagerly during worker init."
+                    )
+                    self.profile(True, "worker_init")
+                    self._eager_profile_started = True
+                else:
+                    logger.warning(
+                        "An eager profiler start was requested, but neither "
+                        "torch nor CUDA profiler is enabled."
+                    )
 
             # Now take memory snapshot after NCCL is initialized
             gc.collect()
@@ -685,6 +737,48 @@ class Worker(WorkerBase):
             else:
                 self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
 
+        if has_kv_transfer_group():
+            kv_transfer_group = get_kv_transfer_group()
+            launch_deferred_lserve_pk = getattr(
+                kv_transfer_group, "launch_deferred_lserve_pk", None)
+            if launch_deferred_lserve_pk is not None:
+                prewarm_slot_mapping = getattr(
+                    self.model_runner.input_batch.block_table,
+                    "prewarm_compute_slot_mapping",
+                    None,
+                )
+                if prewarm_slot_mapping is not None:
+                    logger.info(
+                        "LServe PK: prewarming slot-mapping Triton kernels "
+                        "before deferred PK launch."
+                    )
+                    prewarm_slot_mapping()
+                    logger.info(
+                        "LServe PK: slot-mapping Triton kernels prewarmed "
+                        "before deferred PK launch."
+                    )
+                else:
+                    logger.warning(
+                        "LServe PK: slot-mapping prewarm unavailable; "
+                        "continuing with deferred PK launch."
+                    )
+                # By default the producer PK launch is deferred to the first
+                # prefill (done in the connector's wait_for_save), so that
+                # extension/runtime first-touch lazy init completes in a
+                # PK-free context and does not hang on the service kernel.
+                # Set LSERVE_UNIFIED_KV_PK_LAUNCH_AFTER_PREFILL=0 to restore the
+                # legacy warmup-time launch.
+                launch_after_first_prefill = os.environ.get(
+                    "LSERVE_UNIFIED_KV_PK_LAUNCH_AFTER_PREFILL", "0"
+                ).lower() in ("1", "true", "yes")
+                if launch_after_first_prefill:
+                    logger.info(
+                        "LServe PK: deferring persistent kernel launch to the "
+                        "first prefill (warmup-time launch skipped)."
+                    )
+                else:
+                    launch_deferred_lserve_pk()
+
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
@@ -849,6 +943,13 @@ class Worker(WorkerBase):
             )
 
         if is_start:
+            if self._eager_profile_started:
+                logger.info_once(
+                    "Profiler was already started eagerly during worker init.",
+                    scope="local",
+                )
+                return
+
             # Generate the trace name by combining prefix with comprehensive rank suffix
             from vllm.distributed.utils import get_worker_rank_suffix
 
@@ -889,7 +990,15 @@ class Worker(WorkerBase):
             if self.profiler is None:
                 logger.warning("Profiler was not started, nothing to stop.")
                 return
+            if self.profiler_config.profiler == "cuda" and has_kv_transfer_group():
+                connector = get_kv_transfer_group()
+                shutdown_pk = getattr(
+                    connector, "shutdown_lserve_pk_for_profiler_stop", None
+                )
+                if shutdown_pk is not None:
+                    shutdown_pk()
             self.profiler.stop()
+            self._eager_profile_started = False
 
     def execute_dummy_batch(self) -> None:
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)

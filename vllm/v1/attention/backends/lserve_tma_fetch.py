@@ -45,6 +45,13 @@ def _validate_extension_abi(ext) -> None:
     required_symbols = (
         "get_request_buffer_bytes",
         "pk_install_request_slot",
+        "lru_abi_version",
+        "lru_get_block_rows_for_layer_cpu",
+        "lru_plan_installs_from_compact_cpu",
+        "lru_plan_installs_from_compact_gpu_inputs",
+        "lru_commit_installs_cpu",
+        "lru_clear_cpu",
+        "launch_build_remote_page_table_with_lru_inputs",
     )
     missing = [name for name in required_symbols if not hasattr(ext, name)]
     if missing:
@@ -115,11 +122,140 @@ MAX_TOTAL_MISS_PAGES = 4096
 PERSISTENT_NUM_SMS = 4
 PERSISTENT_BLOCK_THREADS = 128
 DEFAULT_TIMEOUT_ITERS = 100000
+LRU_ABI_VERSION = 1
 
 # Error codes from FetchStatus
 ERROR_OK = 0
 ERROR_TIMEOUT = 1
 ERROR_OVERFLOW = 2
+
+
+def _require_lru_extension():
+    """Return extension only when the full C++ LRU manager ABI is present."""
+    ext = _load_extension()
+    version_fn = getattr(ext, "lru_abi_version", None)
+    if version_fn is None:
+        raise RuntimeError(
+            "lserve_tma_fetch CUDA extension ABI is outdated; missing C++ "
+            "LRU manager. Rebuild and reinstall it with: "
+            "cd csrc/lserve_tma_fetch && python setup.py install"
+        )
+    version = int(version_fn())
+    if version < LRU_ABI_VERSION:
+        raise RuntimeError(
+            "lserve_tma_fetch CUDA extension C++ LRU ABI is outdated: "
+            f"version={version}, expected>={LRU_ABI_VERSION}. Rebuild with: "
+            "cd csrc/lserve_tma_fetch && python setup.py install"
+        )
+    required_symbols = (
+        "lru_get_block_rows_for_layer_cpu",
+        "lru_plan_installs_from_compact_cpu",
+        "lru_commit_installs_cpu",
+        "lru_clear_cpu",
+        "launch_build_remote_page_table_with_lru_inputs",
+    )
+    missing = [name for name in required_symbols if not hasattr(ext, name)]
+    if missing:
+        raise RuntimeError(
+            "lserve_tma_fetch CUDA extension C++ LRU ABI is incomplete; "
+            f"missing {missing}. Rebuild with: "
+            "cd csrc/lserve_tma_fetch && python setup.py install"
+        )
+    return ext
+
+
+def lru_get_block_rows_for_layer_cpu(
+    *,
+    request_ids: list[str],
+    layer_name: str,
+    group_idx: int,
+    base_rows: torch.Tensor,
+    row_lengths: torch.Tensor,
+    prompt_lens: torch.Tensor,
+    access_steps: torch.Tensor,
+    tokens_per_block: int,
+    local_page_budget: int,
+) -> dict[str, object]:
+    """Batched C++ LRU row overlay for one layer/group."""
+    ext = _require_lru_extension()
+    return dict(ext.lru_get_block_rows_for_layer_cpu(
+        request_ids,
+        layer_name,
+        int(group_idx),
+        base_rows.contiguous().to("cpu", dtype=torch.int64),
+        row_lengths.contiguous().to("cpu", dtype=torch.int64),
+        prompt_lens.contiguous().to("cpu", dtype=torch.int64),
+        access_steps.contiguous().to("cpu", dtype=torch.int64),
+        int(tokens_per_block),
+        int(local_page_budget),
+    ))
+
+
+def lru_plan_installs_from_compact_cpu(
+    *,
+    request_ids: list[str],
+    layer_name: str,
+    group_idx: int,
+    row_request_indices: torch.Tensor,
+    context_lens: torch.Tensor,
+    remote_page_ids: torch.Tensor,
+    remote_page_table: torch.Tensor,
+    remote_page_counts: torch.Tensor,
+    local_page_ids: torch.Tensor,
+    local_page_counts: torch.Tensor,
+    fallback_access_step: int,
+    include_details: bool,
+) -> dict[str, torch.Tensor]:
+    """Plan request-granular LRU installs from compact PK/TMA GPU inputs.
+
+    The extension packs the small GPU tensors and performs a single D2H copy
+    internally to avoid many tiny `.to("cpu")` copy launches in Python.
+    """
+    ext = _require_lru_extension()
+    return dict(ext.lru_plan_installs_from_compact_gpu_inputs(
+        request_ids,
+        layer_name,
+        int(group_idx),
+        row_request_indices.contiguous().to("cpu", dtype=torch.int64),
+        context_lens.contiguous(),
+        remote_page_ids.contiguous(),
+        remote_page_table.contiguous(),
+        remote_page_counts.contiguous(),
+        local_page_ids.contiguous(),
+        local_page_counts.contiguous(),
+        int(fallback_access_step),
+        bool(include_details),
+    ))
+
+
+def lru_commit_installs_cpu(
+    *,
+    request_ids: list[str],
+    layer_name: str,
+    group_idx: int,
+    plan: dict[str, torch.Tensor],
+    request_success_mask: torch.Tensor,
+) -> None:
+    """Commit only successful request slices from a C++ LRU install plan."""
+    ext = _require_lru_extension()
+    ext.lru_commit_installs_cpu(
+        request_ids,
+        layer_name,
+        int(group_idx),
+        plan["request_indices"].contiguous().to("cpu", dtype=torch.int64),
+        plan["request_offsets"].contiguous().to("cpu", dtype=torch.int64),
+        plan["logical_page_ids"].contiguous().to("cpu", dtype=torch.int64),
+        plan["target_block_ids"].contiguous().to("cpu", dtype=torch.int64),
+        plan["victim_page_ids"].contiguous().to("cpu", dtype=torch.int64),
+        plan["access_steps"].contiguous().to("cpu", dtype=torch.int64),
+        request_success_mask.contiguous().to("cpu", dtype=torch.int64),
+    )
+
+
+def lru_clear_cpu(request_id: str | None = None) -> None:
+    """Clear C++ decode-side LRU state for one request or all requests."""
+    ext = _require_lru_extension()
+    ext.lru_clear_cpu(request_id)
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +530,29 @@ class TmaFetchWorker:
             Shape ``[num_rows]``.  Number of remote pages per row.
         """
         return self._ext.launch_build_remote_page_table(
+            block_tables.contiguous(),
+            selected_pages.contiguous(),
+            context_lens.contiguous(),
+            row_to_request.contiguous(),
+            tokens_per_block,
+        )
+
+    def build_remote_page_table_with_lru_inputs(
+        self,
+        *,
+        block_tables: torch.Tensor,
+        selected_pages: torch.Tensor,
+        context_lens: torch.Tensor,
+        row_to_request: torch.Tensor,
+        tokens_per_block: int = 64,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build remote page table and compact CPU-side LRU install inputs.
+
+        Returns ``remote_page_table`` and ``remote_page_counts`` for attention,
+        plus aligned ``remote_page_ids`` and compact selected-local page ids so
+        Python does not need to rescan ``selected_pages``.
+        """
+        return self._ext.launch_build_remote_page_table_with_lru_inputs(
             block_tables.contiguous(),
             selected_pages.contiguous(),
             context_lens.contiguous(),

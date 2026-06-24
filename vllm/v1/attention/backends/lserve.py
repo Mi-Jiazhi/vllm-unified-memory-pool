@@ -41,11 +41,16 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.lserve_kv_cache import compute_kv_block_bytes
 from vllm.v1.lserve_unified_kv import (
     LSERVE_REMOTE_BLOCK_ID,
+    LServeDecodeLRUInstall,
+    commit_lserve_decode_lru_installs,
     get_unified_kv_warm_page_budget,
     get_unified_kv_warm_topk_tokens,
     get_unified_kv_warm_policy,
     is_lserve_unified_kv_enabled,
+    is_lserve_unified_kv_lru_enabled,
+    plan_lserve_decode_lru_installs,
     select_lserve_unified_kv_warm_pages,
+    touch_lserve_decode_lru_pages,
 )
 
 if TYPE_CHECKING:
@@ -75,6 +80,18 @@ def _lserve_pk_fire_and_wait_metrics_file() -> str:
         or os.environ.get("LSERVE_PK_FIRE_AND_WAIT_TIMINGS_FILE")
         or "lserve_pk_fire_and_wait_metrics.jsonl"
     )
+
+
+def _lserve_pk_lru_metrics_file() -> str:
+    """Return the JSONL file for PK/TMA LRU install metrics."""
+    configured_path = os.environ.get("LSERVE_PK_LRU_METRICS_FILE")
+    if configured_path:
+        return configured_path
+    fire_wait_path = _lserve_pk_fire_and_wait_metrics_file()
+    fire_wait_dir = os.path.dirname(os.path.expanduser(fire_wait_path))
+    if fire_wait_dir:
+        return os.path.join(fire_wait_dir, "lserve_pk_lru_metrics.jsonl")
+    return "lserve_pk_lru_metrics.jsonl"
 
 
 def _lserve_pk_selected_page_count_for_metrics(
@@ -388,6 +405,29 @@ def _record_lserve_pk_fire_and_wait_timing(
     except OSError:
         logger.warning(
             "Failed to append LServe PK fire_and_wait timing metrics path=%s",
+            path,
+            exc_info=True,
+        )
+
+
+def _record_lserve_pk_lru_metrics(record: dict[str, object]) -> None:
+    """Record one PK/TMA LRU install event."""
+    if not _lserve_pk_fire_and_wait_metrics_enabled():
+        return
+    path = _lserve_pk_lru_metrics_file()
+    try:
+        expanded_path = os.path.abspath(os.path.expanduser(path))
+        os.makedirs(os.path.dirname(expanded_path), exist_ok=True)
+        record.setdefault("schema_version", 1)
+        record.setdefault("pid", os.getpid())
+        record.setdefault("timestamp", time.time())
+        line = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        with _LSERVE_PK_FIRE_AND_WAIT_LOG_LOCK:
+            with open(expanded_path, "a", encoding="utf-8") as metric_file:
+                metric_file.write(line + "\n")
+    except OSError:
+        logger.warning(
+            "Failed to append LServe PK/TMA LRU metrics path=%s",
             path,
             exc_info=True,
         )
@@ -1001,6 +1041,7 @@ class LServeAttentionMetadata(AttentionMetadata):
     max_seq_len: int
     query_start_loc: torch.Tensor
     is_prompt: bool
+    is_single_token_prompt_extend: bool
 
     retrieval_block_tables: tuple[torch.Tensor, ...]
     streaming_block_tables: tuple[torch.Tensor, ...]
@@ -1013,6 +1054,7 @@ class LServeAttentionMetadata(AttentionMetadata):
     retrieval_stats_layouts: tuple[tuple[int, int], ...]
     head_mask_type: tuple[torch.Tensor, ...]
     retrieval_head_flags: tuple[torch.Tensor, ...]
+    retrieval_head_indices: tuple[torch.Tensor, ...]
     head_rank_table: tuple[torch.Tensor, ...]
     num_retrieval_kv_heads: tuple[int, ...]
     num_streaming_kv_heads: tuple[int, ...]
@@ -1273,6 +1315,49 @@ def _load_lserve_context_kernels() -> _LServeContextKernels:
     return cast(_LServeContextKernels, cast(object, module))
 
 
+_LSERVE_SELECTOR_STATS_KERNEL_WARMED = False
+
+
+def _warm_selector_stats_pointer_table(kernels: _LServeAttentionKernels) -> None:
+    """Force the ``build_selector_stats_pointer_table`` CUDA module to load once.
+
+    The Unified KV remote-stats selector kernel is only exercised on real decode
+    requests, so under default lazy CUDA module loading its cubin is loaded the
+    first time it runs. When that first load happens inside a torch-profiler
+    (CUPTI) window it triggers a cross-thread module-load callback that crashes
+    the process. Launching a tiny no-op invocation here during normal warmup
+    (well before ``/start_profile``) pre-loads the module and avoids that.
+    """
+    global _LSERVE_SELECTOR_STATS_KERNEL_WARMED
+    if _LSERVE_SELECTOR_STATS_KERNEL_WARMED:
+        return
+    if not torch.cuda.is_available():
+        return
+    fn = getattr(kernels, "build_selector_stats_pointer_table", None)
+    if fn is None:
+        # Older kernel builds without the Unified KV selector entry point.
+        _LSERVE_SELECTOR_STATS_KERNEL_WARMED = True
+        return
+    try:
+        device = torch.cuda.current_device()
+        max_logical_pages = torch.zeros(1, dtype=torch.int64, device=device)
+        stats_base_ptrs = torch.zeros(1, dtype=torch.int64, device=device)
+        stats_pages = torch.zeros(1, dtype=torch.int64, device=device)
+        valid_req_rows = torch.zeros(1, dtype=torch.bool, device=device)
+        # base_ptr == 0 makes the kernel emit 0 without dereferencing anything.
+        fn(max_logical_pages, stats_base_ptrs, stats_pages, valid_req_rows, 1, 1)
+        torch.cuda.synchronize(device)
+    except Exception:
+        logger.warning(
+            "LServe: failed to pre-warm build_selector_stats_pointer_table "
+            "kernel module; torch profiler may segfault on first remote-stats "
+            "decode.",
+            exc_info=True,
+        )
+    finally:
+        _LSERVE_SELECTOR_STATS_KERNEL_WARMED = True
+
+
 class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMetadata]):
     """Build Task 11 LServe metadata from ``CommonAttentionMetadata``."""
 
@@ -1293,6 +1378,7 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
         self.compilation_config = vllm_config.compilation_config
         sp_attn_config = getattr(vllm_config, "lserve_sp_attn_config", None)
         self._cached_head_masks: tuple[torch.Tensor, ...] | None = None
+        self._cached_retrieval_head_indices: tuple[torch.Tensor, ...] | None = None
         self._cached_head_rank_tables: tuple[torch.Tensor, ...] | None = None
         self._cached_num_retrieval_kv_heads: tuple[int, ...] | None = None
         self._cached_num_streaming_kv_heads: tuple[int, ...] | None = None
@@ -1303,6 +1389,7 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
                 dtype=torch.int32,
             )
             head_masks: list[torch.Tensor] = []
+            retrieval_head_indices: list[torch.Tensor] = []
             head_rank_tables: list[torch.Tensor] = []
             num_retrieval_kv_heads: list[int] = []
             num_streaming_kv_heads: list[int] = []
@@ -1310,7 +1397,12 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
                 head_mask_cpu = full_attention_heads[layer_index].reshape(-1)
                 retrieval_count = int(head_mask_cpu.sum().item())
                 head_mask = head_mask_cpu.to(device=self.device)
+                retrieval_head_idx = torch.nonzero(
+                    head_mask_cpu != 0,
+                    as_tuple=False,
+                ).reshape(-1).to(device=self.device, dtype=torch.int32)
                 head_masks.append(head_mask)
+                retrieval_head_indices.append(retrieval_head_idx)
                 head_rank_tables.append(_build_head_rank_table(head_mask))
                 num_retrieval_kv_heads.append(retrieval_count)
                 num_streaming_kv_heads.append(
@@ -1318,6 +1410,7 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
                 )
 
             self._cached_head_masks = tuple(head_masks)
+            self._cached_retrieval_head_indices = tuple(retrieval_head_indices)
             self._cached_head_rank_tables = tuple(head_rank_tables)
             self._cached_num_retrieval_kv_heads = tuple(num_retrieval_kv_heads)
             self._cached_num_streaming_kv_heads = tuple(num_streaming_kv_heads)
@@ -1409,6 +1502,7 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
         legacy_streaming_block_tables: list[torch.Tensor] = []
         head_mask_types: list[torch.Tensor] = []
         retrieval_head_flags: list[torch.Tensor] = []
+        retrieval_head_indices: list[torch.Tensor] = []
         head_rank_tables: list[torch.Tensor] = []
         num_retrieval_kv_heads: list[int] = []
         num_streaming_kv_heads: list[int] = []
@@ -1487,24 +1581,37 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
                     )
                 )
             if self._cached_head_masks is not None:
+                assert self._cached_retrieval_head_indices is not None
+                assert self._cached_head_rank_tables is not None
+                assert self._cached_num_retrieval_kv_heads is not None
+                assert self._cached_num_streaming_kv_heads is not None
                 head_mask = self._cached_head_masks[layer_position]
+                retrieval_head_idx = self._cached_retrieval_head_indices[
+                    layer_position
+                ]
                 head_rank_table = self._cached_head_rank_tables[layer_position]
                 retrieval_count = self._cached_num_retrieval_kv_heads[layer_position]
                 streaming_count = self._cached_num_streaming_kv_heads[layer_position]
             else:
-                head_mask_entry_tensor = torch.as_tensor(
+                head_mask_entry_cpu = torch.as_tensor(
                     head_mask_entry,
                     dtype=torch.int32,
+                    device="cpu",
                 ).reshape(-1)
-                retrieval_count = int(head_mask_entry_tensor.sum().item())
-                streaming_count = int(head_mask_entry_tensor.numel() - retrieval_count)
-                head_mask = head_mask_entry_tensor.to(device=self.device)
+                retrieval_count = int(head_mask_entry_cpu.sum().item())
+                streaming_count = int(head_mask_entry_cpu.numel() - retrieval_count)
+                head_mask = head_mask_entry_cpu.to(device=self.device)
+                retrieval_head_idx = torch.nonzero(
+                    head_mask_entry_cpu != 0,
+                    as_tuple=False,
+                ).reshape(-1).to(device=self.device, dtype=torch.int32)
                 head_rank_table = _build_head_rank_table(head_mask)
 
             retrieval_block_tables.append(retrieval_table)
             streaming_block_tables.append(streaming_table)
             head_mask_types.append(head_mask)
             retrieval_head_flags.append(head_mask)
+            retrieval_head_indices.append(retrieval_head_idx)
             head_rank_tables.append(head_rank_table)
             num_retrieval_kv_heads.append(retrieval_count)
             num_streaming_kv_heads.append(streaming_count)
@@ -1628,6 +1735,7 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
             max_seq_len=cm.max_seq_len,
             query_start_loc=cm.query_start_loc,
             is_prompt=is_prompt,
+            is_single_token_prompt_extend=cm.lserve_is_single_token_prompt_extend,
             retrieval_block_tables=tuple(retrieval_block_tables),
             streaming_block_tables=tuple(streaming_block_tables),
             legacy_retrieval_block_tables=(
@@ -1645,6 +1753,7 @@ class LServeAttentionMetadataBuilder(AttentionMetadataBuilder[LServeAttentionMet
             retrieval_stats_layouts=retrieval_stats_layouts,
             head_mask_type=tuple(head_mask_types),
             retrieval_head_flags=tuple(retrieval_head_flags),
+            retrieval_head_indices=tuple(retrieval_head_indices),
             head_rank_table=tuple(head_rank_tables),
             num_retrieval_kv_heads=tuple(num_retrieval_kv_heads),
             num_streaming_kv_heads=tuple(num_streaming_kv_heads),
@@ -1996,6 +2105,7 @@ class LServeDecodeAttention:
         """Return injected kernels or load the installed wrapper module lazily."""
         if self._kernels is None:
             self._kernels = _load_lserve_attention_kernels()
+        _warm_selector_stats_pointer_table(self._kernels)
         return self._kernels
 
     def _resolve_layer_position(self, attn_metadata: LServeAttentionMetadata) -> int:
@@ -2584,6 +2694,353 @@ class LServeDecodeAttention:
             non_blocking=False,
         )
 
+    def _copy_unified_kv_staging_pages_to_blocks(
+        self,
+        *,
+        staging_base_ptr: int,
+        page_stride: int,
+        target_block_ids: Sequence[int],
+        staging_indices: Sequence[int],
+        retrieval_layout: tuple[int, int, int, int],
+        device: torch.device,
+    ) -> bool:
+        """Copy PK/TMA staging pages into existing decode KV cache blocks."""
+        if not target_block_ids:
+            return True
+        if (
+            device.type != "cuda"
+            or staging_base_ptr <= 0
+            or page_stride <= 0
+            or len(target_block_ids) != len(staging_indices)
+        ):
+            return False
+
+        try:
+            base_k_ptr = int(retrieval_layout[0])
+        except (TypeError, ValueError, IndexError):
+            return False
+        if base_k_ptr <= 0:
+            return False
+
+        cuda_memcpy_async = getattr(
+            self,
+            "_lserve_lru_cuda_memcpy_async",
+            None,
+        )
+        if cuda_memcpy_async is None:
+            try:
+                cuda_rt = ctypes.CDLL("libcudart.so")
+                cuda_memcpy_async = cuda_rt.cudaMemcpyAsync
+                cuda_memcpy_async.restype = ctypes.c_int
+                cuda_memcpy_async.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                ]
+            except (OSError, AttributeError):
+                logger.warning(
+                    "LServe Unified KV LRU could not load cudaMemcpyAsync "
+                    "for PK/TMA install.",
+                    exc_info=True,
+                )
+                return False
+            self._lserve_lru_cuda_rt = cuda_rt
+            self._lserve_lru_cuda_memcpy_async = cuda_memcpy_async
+
+        stream = torch.cuda.current_stream(device)
+        stream_ptr = stream.cuda_stream
+        for target_block_id, staging_idx in zip(
+            target_block_ids,
+            staging_indices,
+            strict=True,
+        ):
+            target_block_id = int(target_block_id)
+            staging_idx = int(staging_idx)
+            if target_block_id < 0 or staging_idx < 0:
+                return False
+            dst_addr = base_k_ptr + target_block_id * page_stride
+            src_addr = staging_base_ptr + staging_idx * page_stride
+            if dst_addr <= 0 or src_addr <= 0:
+                return False
+            ret = cuda_memcpy_async(
+                ctypes.c_void_p(dst_addr),
+                ctypes.c_void_p(src_addr),
+                ctypes.c_size_t(page_stride),
+                ctypes.c_int(1),  # cudaMemcpyDeviceToDevice
+                ctypes.c_void_p(stream_ptr),
+            )
+            if ret != 0:
+                logger.warning(
+                    "LServe Unified KV LRU PK/TMA install copy failed: "
+                    "cuda_error=%d target_block=%d staging_idx=%d",
+                    ret,
+                    target_block_id,
+                    staging_idx,
+                )
+                return False
+        return True
+
+    def _maybe_install_pk_lru_pages_from_staging(
+        self,
+        *,
+        attn_metadata: LServeAttentionMetadata,
+        retrieval_block_tables: torch.Tensor,
+        retrieval_context_lens: torch.Tensor,
+        dynamic_sparse_page_idx: torch.Tensor,
+        selected_rows: torch.Tensor,
+        block_tables_i32: torch.Tensor,
+        row_request_indices: list[int],
+        remote_page_table: torch.Tensor,
+        remote_page_counts: torch.Tensor,
+        staging_base_ptr: int,
+        page_stride: int,
+        retrieval_layout: tuple[int, int, int, int],
+        request_tag: int | None = None,
+        pk_miss_count: int | None = None,
+        remote_page_ids: torch.Tensor | None = None,
+        local_page_ids: torch.Tensor | None = None,
+        local_page_counts: torch.Tensor | None = None,
+    ) -> None:
+        """Install PK/TMA-fetched staging pages into LRU-selected local blocks."""
+        layer_position = self._resolve_layer_position(attn_metadata)
+        layer_name = attn_metadata.layer_names[layer_position]
+        base_record: dict[str, object] = {
+            "event": "lserve_pk_lru_install",
+            "layer": layer_name,
+            "layer_idx": self.layer_idx,
+            "layer_position": layer_position,
+            "request_tag": request_tag,
+            "pk_miss_count": pk_miss_count,
+            "timestep": int(attn_metadata.max_seq_len),
+        }
+        if attn_metadata.retrieval_group_idx is not None:
+            base_record["group_idx"] = attn_metadata.retrieval_group_idx
+
+        def record_lru_event(
+            skip_reason: str | None = None,
+            **extra: object,
+        ) -> None:
+            record = dict(base_record)
+            if skip_reason is not None:
+                record["skip_reason"] = skip_reason
+            record.update(extra)
+            _record_lserve_pk_lru_metrics(record)
+
+        if (
+            not is_lserve_unified_kv_lru_enabled()
+        ):
+            record_lru_event("lru_disabled")
+            return
+        if attn_metadata.req_ids is None or attn_metadata.retrieval_group_idx is None:
+            record_lru_event("missing_request_metadata")
+            return
+        if retrieval_block_tables.ndim != 2:
+            record_lru_event(
+                "invalid_block_table",
+                block_table_ndim=int(retrieval_block_tables.ndim),
+            )
+            return
+        if remote_page_table.numel() == 0:
+            record_lru_event("empty_remote_page_table")
+            return
+
+        num_rows = int(retrieval_block_tables.shape[0])
+        if num_rows == 0:
+            record_lru_event("no_rows")
+            return
+        table_device = retrieval_block_tables.device
+        max_table_len = int(retrieval_block_tables.shape[1])
+        if max_table_len <= 0:
+            record_lru_event("empty_block_table")
+            return
+
+        if (
+            remote_page_ids is None
+            or local_page_ids is None
+            or local_page_counts is None
+        ):
+            raise RuntimeError(
+                "LServe PK/TMA C++ LRU install requires compact LRU inputs. "
+                "Rebuild lserve_tma_fetch with "
+                "launch_build_remote_page_table_with_lru_inputs."
+            )
+
+        from vllm.v1.attention.backends.lserve_tma_fetch import (
+            lru_commit_installs_cpu,
+            lru_plan_installs_from_compact_cpu,
+        )
+
+        metrics_enabled = _lserve_pk_fire_and_wait_metrics_enabled()
+        row_request_tensor = torch.tensor(
+            row_request_indices[:num_rows],
+            dtype=torch.int64,
+        )
+        request_ids = [str(request_id) for request_id in attn_metadata.req_ids]
+        plan = lru_plan_installs_from_compact_cpu(
+            request_ids=request_ids,
+            layer_name=layer_name,
+            group_idx=attn_metadata.retrieval_group_idx,
+            row_request_indices=row_request_tensor,
+            context_lens=retrieval_context_lens[:num_rows],
+            remote_page_ids=remote_page_ids[:num_rows],
+            remote_page_table=remote_page_table[:num_rows],
+            remote_page_counts=remote_page_counts[:num_rows],
+            local_page_ids=local_page_ids[:num_rows],
+            local_page_counts=local_page_counts[:num_rows],
+            fallback_access_step=int(attn_metadata.max_seq_len),
+            include_details=metrics_enabled,
+        )
+
+        request_indices = plan["request_indices"].tolist()
+        request_offsets = plan["request_offsets"].tolist()
+        access_steps = plan["access_steps"].tolist()
+        selected_counts = plan["selected_counts"].tolist()
+        remote_counts = plan["remote_counts"].tolist()
+        fallback_counts = plan["fallback_counts"].tolist()
+        no_plan_counts = plan["no_plan_counts"].tolist()
+        logical_page_ids = plan["logical_page_ids"]
+        target_block_ids = plan["target_block_ids"]
+        victim_page_ids = plan["victim_page_ids"]
+        staging_indices = plan["staging_indices"]
+        request_success = [0] * len(request_indices)
+
+        request_records: list[dict[str, object]] = [] if metrics_enabled else []
+        total_remote_pages = 0
+        total_planned_installs = 0
+        total_installed_pages = 0
+        total_evicted_pages = 0
+        total_fallback_pages = 0
+        total_no_plan_pages = 0
+        total_copy_failed_pages = 0
+        total_selected_pages = 0
+
+        selected_offsets = (
+            plan["selected_offsets"].tolist() if metrics_enabled else []
+        )
+        selected_page_details = (
+            plan["selected_page_ids"].tolist() if metrics_enabled else []
+        )
+        miss_offsets = plan["miss_offsets"].tolist() if metrics_enabled else []
+        miss_page_details = plan["miss_page_ids"].tolist() if metrics_enabled else []
+        fallback_offsets = (
+            plan["fallback_offsets"].tolist() if metrics_enabled else []
+        )
+        fallback_page_details = (
+            plan["fallback_page_ids"].tolist() if metrics_enabled else []
+        )
+
+        for plan_idx, req_idx in enumerate(request_indices):
+            begin = int(request_offsets[plan_idx])
+            end = int(request_offsets[plan_idx + 1])
+            install_count = max(0, end - begin)
+            selected_page_count = int(selected_counts[plan_idx])
+            remote_page_count = int(remote_counts[plan_idx])
+            fallback_page_count = int(fallback_counts[plan_idx])
+            no_plan_page_count = int(no_plan_counts[plan_idx])
+            total_remote_pages += remote_page_count
+            total_fallback_pages += fallback_page_count
+            total_selected_pages += selected_page_count
+            total_no_plan_pages += no_plan_page_count
+
+            request_record: dict[str, object] | None = None
+            if metrics_enabled:
+                selected_pages = selected_page_details[
+                    selected_offsets[plan_idx]:selected_offsets[plan_idx + 1]
+                ]
+                miss_pages = miss_page_details[
+                    miss_offsets[plan_idx]:miss_offsets[plan_idx + 1]
+                ]
+                fallback_pages = fallback_page_details[
+                    fallback_offsets[plan_idx]:fallback_offsets[plan_idx + 1]
+                ]
+                request_record = {
+                    "request_id": attn_metadata.req_ids[int(req_idx)],
+                    "access_step": int(access_steps[plan_idx]),
+                    "selected_pages": selected_pages,
+                    "selected_pages_count": selected_page_count,
+                    "remote_pages": miss_pages,
+                    "remote_pages_count": remote_page_count,
+                    "miss_rate": (
+                        float(remote_page_count) / float(selected_page_count)
+                        if selected_page_count > 0
+                        else 0.0
+                    ),
+                    "planned_install_pages": logical_page_ids[begin:end].tolist(),
+                    "fallback_pages": fallback_pages,
+                    "target_block_ids": target_block_ids[begin:end].tolist(),
+                    "victim_logical_page_ids": victim_page_ids[begin:end].tolist(),
+                    "staging_indices": staging_indices[begin:end].tolist(),
+                }
+
+            if install_count == 0:
+                if request_record is not None:
+                    request_record["copied"] = False
+                    request_record["committed"] = False
+                    request_record["skip_reason"] = "no_lru_victim"
+                    request_records.append(request_record)
+                continue
+
+            total_planned_installs += install_count
+            copied = self._copy_unified_kv_staging_pages_to_blocks(
+                staging_base_ptr=staging_base_ptr,
+                page_stride=page_stride,
+                target_block_ids=target_block_ids[begin:end].tolist(),
+                staging_indices=staging_indices[begin:end].tolist(),
+                retrieval_layout=retrieval_layout,
+                device=table_device,
+            )
+            if request_record is not None:
+                request_record["copied"] = bool(copied)
+            if not copied:
+                total_copy_failed_pages += install_count
+                if request_record is not None:
+                    request_record["committed"] = False
+                    request_record["skip_reason"] = "copy_failed"
+                    request_records.append(request_record)
+                continue
+            request_success[plan_idx] = 1
+            total_installed_pages += install_count
+            total_evicted_pages += install_count
+            if request_record is not None:
+                request_record["committed"] = True
+                request_records.append(request_record)
+
+        if request_indices:
+            lru_commit_installs_cpu(
+                request_ids=request_ids,
+                layer_name=layer_name,
+                group_idx=attn_metadata.retrieval_group_idx,
+                plan=plan,
+                request_success_mask=torch.tensor(
+                    request_success,
+                    dtype=torch.int64,
+                ),
+            )
+
+        if metrics_enabled:
+            record_lru_event(
+                None,
+                num_rows=num_rows,
+                selected_pages=total_selected_pages,
+                remote_pages=total_remote_pages,
+                miss_rate=(
+                    float(total_remote_pages) / float(total_selected_pages)
+                    if total_selected_pages > 0
+                    else 0.0
+                ),
+                planned_installs=total_planned_installs,
+                installed_pages=total_installed_pages,
+                evicted_pages=total_evicted_pages,
+                fallback_pages=total_fallback_pages,
+                no_plan_pages=total_no_plan_pages,
+                copy_failed_pages=total_copy_failed_pages,
+                requests=request_records,
+                staging_base_ptr=int(staging_base_ptr),
+                page_stride=int(page_stride),
+            )
+
     def _maybe_fetch_unified_kv_selector_stats(
         self,
         *,
@@ -2751,6 +3208,8 @@ class LServeDecodeAttention:
         layer_name = attn_metadata.layer_names[layer_position]
         connector = get_kv_transfer_group()
         request_pages_by_req: dict[int, set[int]] = {}
+        selected_page_sets_by_req: dict[int, set[int]] = {}
+        access_step_by_req: dict[int, int] = {}
         selected_pages_by_req: dict[int, int] = {}
         miss_pages_by_req: dict[int, int] = {}
         active_req_indices: set[int] = set()
@@ -2789,6 +3248,21 @@ class LServeDecodeAttention:
         valid_counts = valid_mask.sum(dim=1)  # [num_rows]
         miss_counts = is_remote.sum(dim=1)    # [num_rows]
 
+        if valid_mask.any():
+            valid_row_indices, valid_col_indices = torch.where(valid_mask)
+            valid_page_ids_gpu = selected_int64[
+                valid_row_indices, valid_col_indices
+            ]
+            valid_rows_cpu = valid_row_indices.cpu().tolist()
+            valid_pages_cpu = valid_page_ids_gpu.cpu().tolist()
+            for row_idx, page_id in zip(valid_rows_cpu, valid_pages_cpu):
+                req_idx = row_request_indices[row_idx]
+                if req_idx >= len(attn_metadata.req_ids):
+                    continue
+                selected_page_sets_by_req.setdefault(req_idx, set()).add(
+                    int(page_id)
+                )
+
         # Get unique remote page IDs per request (small readback)
         # Only transfer the remote page indices to CPU (not the full block table)
         if is_remote.any():
@@ -2811,11 +3285,16 @@ class LServeDecodeAttention:
         # Build per-request metrics from the GPU counts (small transfer)
         valid_counts_cpu = valid_counts.cpu().tolist()
         miss_counts_cpu = miss_counts.cpu().tolist()
+        context_lens_cpu = context_lens_gpu.cpu().tolist()
         for row_idx in range(num_rows):
             req_idx = row_request_indices[row_idx]
             if req_idx >= len(attn_metadata.req_ids):
                 continue
             active_req_indices.add(req_idx)
+            access_step_by_req[req_idx] = max(
+                access_step_by_req.get(req_idx, 0),
+                int(context_lens_cpu[row_idx]),
+            )
             selected_pages_by_req[req_idx] = (
                 selected_pages_by_req.get(req_idx, 0) + valid_counts_cpu[row_idx]
             )
@@ -2852,10 +3331,24 @@ class LServeDecodeAttention:
             "selected_pages": total_selected_pages,
             "miss_pages": total_miss_pages,
             "dedup_miss_pages": total_dedup_miss_pages,
+            "hit_pages": max(0, total_selected_pages - total_miss_pages),
             "miss_rate": miss_rate,
             "requests": request_metric_records,
         }
         _record_lserve_unified_kv_miss_rate(common_metric_record)
+
+        if is_lserve_unified_kv_lru_enabled():
+            for req_idx, selected_pages in selected_page_sets_by_req.items():
+                touch_lserve_decode_lru_pages(
+                    request_id=attn_metadata.req_ids[req_idx],
+                    layer_name=layer_name,
+                    group_idx=attn_metadata.retrieval_group_idx,
+                    logical_page_ids=sorted(selected_pages),
+                    access_step=access_step_by_req.get(
+                        req_idx,
+                        int(attn_metadata.max_seq_len),
+                    ),
+                )
 
         if not request_pages_by_req:
             _record_lserve_unified_kv_fetch_latency({
@@ -2872,6 +3365,7 @@ class LServeDecodeAttention:
                 "LServe Unified KV selected remote pages, but the active KV "
                 "connector does not support remote-page fetch."
             )
+        install_fetch_method = getattr(connector, "fetch_lserve_remote_pages", None)
 
         retrieval_layout = attn_metadata.retrieval_kv_layouts[layer_position]
         staged_page_tensors: list[torch.Tensor] = []
@@ -2880,27 +3374,133 @@ class LServeDecodeAttention:
         fetch_window_start_s = time.perf_counter()
         v_offset = retrieval_layout[1] - retrieval_layout[0]
         page_stride = retrieval_layout[2]
+        overlay_table_cpu: torch.Tensor | None = None
+        installed_page_count = 0
+        evicted_page_count = 0
+        no_victim_fallback_pages = 0
+
+        def ensure_overlay_table_cpu() -> torch.Tensor:
+            nonlocal overlay_table_cpu
+            if overlay_table_cpu is None:
+                overlay_table_cpu = retrieval_block_tables.detach().to(
+                    "cpu",
+                    dtype=torch.int64,
+                )
+            return overlay_table_cpu
+
+        def apply_installs_to_overlay(
+            req_idx: int,
+            installs: Sequence[LServeDecodeLRUInstall],
+        ) -> None:
+            if not installs:
+                return
+            table_cpu = ensure_overlay_table_cpu()
+            table_cols = int(table_cpu.shape[1])
+            for row_idx, row_req_idx in enumerate(row_request_indices):
+                if row_req_idx != req_idx:
+                    continue
+                for install in installs:
+                    victim_page = install.victim_logical_page_id
+                    if 0 <= victim_page < table_cols:
+                        table_cpu[row_idx, victim_page] = LSERVE_REMOTE_BLOCK_ID
+                    page_id = install.logical_page_id
+                    if 0 <= page_id < table_cols:
+                        table_cpu[row_idx, page_id] = install.target_block_id
+
         for req_idx, miss_pages_set in request_pages_by_req.items():
             miss_pages = sorted(miss_pages_set)
+            lru_installs: list[LServeDecodeLRUInstall] = []
+            staging_pages = miss_pages
+            access_step = access_step_by_req.get(
+                req_idx,
+                int(attn_metadata.max_seq_len),
+            )
+            if (
+                is_lserve_unified_kv_lru_enabled()
+                and install_fetch_method is not None
+            ):
+                lru_installs, staging_pages = plan_lserve_decode_lru_installs(
+                    request_id=attn_metadata.req_ids[req_idx],
+                    layer_name=layer_name,
+                    group_idx=attn_metadata.retrieval_group_idx,
+                    miss_page_ids=miss_pages,
+                    selected_page_ids=sorted(
+                        selected_page_sets_by_req.get(req_idx, set())
+                    ),
+                    access_step=access_step,
+                )
+                if lru_installs:
+                    install_pages = [
+                        install.logical_page_id for install in lru_installs
+                    ]
+                    target_block_ids = torch.tensor(
+                        [install.target_block_id for install in lru_installs],
+                        dtype=torch.long,
+                        device=table_device,
+                    )
+                    install_start_s = time.perf_counter()
+                    installed = install_fetch_method(
+                        request_id=attn_metadata.req_ids[req_idx],
+                        layer_name=layer_name,
+                        group_idx=attn_metadata.retrieval_group_idx,
+                        logical_page_ids=install_pages,
+                        target_block_ids=target_block_ids,
+                    )
+                    install_time_ms = (
+                        time.perf_counter() - install_start_s
+                    ) * 1000.0
+                    fetch_metric_records.append({
+                        "request_id": attn_metadata.req_ids[req_idx],
+                        "pages": len(install_pages),
+                        "logical_page_ids": install_pages,
+                        "target_block_ids": [
+                            install.target_block_id for install in lru_installs
+                        ],
+                        "evicted_logical_page_ids": [
+                            install.victim_logical_page_id
+                            for install in lru_installs
+                        ],
+                        "fetch_time_ms": install_time_ms,
+                        "installed": bool(installed),
+                    })
+                    if installed:
+                        commit_lserve_decode_lru_installs(
+                            request_id=attn_metadata.req_ids[req_idx],
+                            layer_name=layer_name,
+                            group_idx=attn_metadata.retrieval_group_idx,
+                            installs=lru_installs,
+                            access_step=access_step,
+                        )
+                        apply_installs_to_overlay(req_idx, lru_installs)
+                        installed_page_count += len(lru_installs)
+                        evicted_page_count += len(lru_installs)
+                    else:
+                        staging_pages = sorted(set(staging_pages) | set(
+                            install_pages
+                        ))
+                no_victim_fallback_pages += len(staging_pages)
+            if not staging_pages:
+                continue
             fetch_start_s = time.perf_counter()
             page_tensor = fetch_method(
                 request_id=attn_metadata.req_ids[req_idx],
                 layer_name=layer_name,
                 group_idx=attn_metadata.retrieval_group_idx,
-                logical_page_ids=miss_pages,
+                logical_page_ids=staging_pages,
             )
             fetch_time_ms = (time.perf_counter() - fetch_start_s) * 1000.0
             fetch_metric_records.append({
                 "request_id": attn_metadata.req_ids[req_idx],
-                "pages": len(miss_pages),
-                "logical_page_ids": miss_pages,
+                "pages": len(staging_pages),
+                "logical_page_ids": staging_pages,
                 "fetch_time_ms": fetch_time_ms,
+                "installed": False,
             })
-            if page_tensor is None or page_tensor.shape[0] != len(miss_pages):
+            if page_tensor is None or page_tensor.shape[0] != len(staging_pages):
                 raise RuntimeError(
                     "LServe Unified KV remote-page fetch failed for "
                     f"request={attn_metadata.req_ids[req_idx]!r} "
-                    f"layer={layer_name!r} pages={miss_pages}."
+                    f"layer={layer_name!r} pages={staging_pages}."
                 )
             if page_tensor.ndim != 2 or int(page_tensor.shape[1]) < page_stride:
                 raise RuntimeError(
@@ -2910,16 +3510,20 @@ class LServeDecodeAttention:
                 )
             staged_page_tensors.append(page_tensor)
             fetched_ptrs: dict[int, tuple[int, int]] = {}
-            for fetch_row, page_id in enumerate(miss_pages):
+            for fetch_row, page_id in enumerate(staging_pages):
                 page_base_ptr = page_tensor.data_ptr() + fetch_row * page_stride
                 fetched_ptrs[page_id] = (page_base_ptr, page_base_ptr + v_offset)
-            fetched_ptrs_by_request[req_idx] = fetched_ptrs
+            existing_ptrs = fetched_ptrs_by_request.setdefault(req_idx, {})
+            existing_ptrs.update(fetched_ptrs)
         total_fetch_time_ms = (time.perf_counter() - fetch_window_start_s) * 1000.0
         _record_lserve_unified_kv_fetch_latency({
             **common_metric_record,
             "event": "lserve_unified_kv_fetch_latency",
             "fetch_time_ms": total_fetch_time_ms,
             "fetched_pages": total_dedup_miss_pages,
+            "installed_pages": installed_page_count,
+            "evicted_pages": evicted_page_count,
+            "no_victim_fallback_pages": no_victim_fallback_pages,
             "fetches": fetch_metric_records,
         })
 
@@ -2933,8 +3537,20 @@ class LServeDecodeAttention:
                     torch.cuda.current_stream(page_tensor.device)
                 )
 
+        overlay_block_tables = (
+            overlay_table_cpu.to(
+                device=retrieval_block_tables.device,
+                dtype=retrieval_block_tables.dtype,
+                non_blocking=False,
+            )
+            if overlay_table_cpu is not None
+            else retrieval_block_tables
+        )
+        if not staged_page_tensors:
+            return overlay_block_tables, []
+
         pointer_table = self._build_unified_kv_pointer_table(
-            retrieval_block_tables=retrieval_block_tables,
+            retrieval_block_tables=overlay_block_tables,
             row_request_indices=row_request_indices,
             fetched_ptrs_by_request=fetched_ptrs_by_request,
             retrieval_layout=retrieval_layout,
@@ -4189,6 +4805,38 @@ class LServeDecodeAttention:
                     f"layer_idx={self.layer_idx} pointer_stride={page_stride} "
                     f"producer_page_bytes={expected_page_stride}."
                 )
+        (
+            remote_page_table,
+            remote_page_counts,
+            remote_page_ids,
+            local_page_ids,
+            local_page_counts,
+        ) = ext.launch_build_remote_page_table_with_lru_inputs(
+            block_tables_i32,
+            selected_rows,
+            context_lens_i32,
+            row_to_request,
+            self.tokens_per_block,
+        )
+        self._maybe_install_pk_lru_pages_from_staging(
+            attn_metadata=attn_metadata,
+            retrieval_block_tables=retrieval_block_tables,
+            retrieval_context_lens=context_lens_i32,
+            dynamic_sparse_page_idx=dynamic_sparse_page_idx,
+            selected_rows=selected_rows,
+            block_tables_i32=block_tables_i32,
+            row_request_indices=row_request_indices,
+            remote_page_table=remote_page_table,
+            remote_page_counts=remote_page_counts,
+            staging_base_ptr=int(staging_ptr),
+            page_stride=page_stride,
+            retrieval_layout=retrieval_layout,
+            request_tag=request_tag,
+            pk_miss_count=miss_count,
+            remote_page_ids=remote_page_ids,
+            local_page_ids=local_page_ids,
+            local_page_counts=local_page_counts,
+        )
         return ext.launch_build_remote_pointer_table(
             block_tables_i32,
             row_to_request,
@@ -7232,10 +7880,9 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
         *,
         device: torch.device,
     ) -> torch.Tensor:
+        del device
         layer_position = self._get_layer_position(layer_idx, attn_metadata)
-        return torch.where(attn_metadata.retrieval_head_flags[layer_position] != 0)[0].to(
-            device=device, dtype=torch.int32
-        )
+        return attn_metadata.retrieval_head_indices[layer_position]
 
     def _get_decode_attn(self, layer_idx: int) -> LServeDecodeAttention:
         if self._decode_attn is None:
@@ -7348,15 +7995,7 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
         """Return whether a prompt batch is a one-token cached-prefix extend."""
         if not attn_metadata.is_prompt or attn_metadata.max_seq_len <= 1:
             return False
-        query_lens = (
-            attn_metadata.query_start_loc[1 : attn_metadata.num_reqs + 1]
-            - attn_metadata.query_start_loc[: attn_metadata.num_reqs]
-        )
-        seq_lens = attn_metadata.seq_lens[: attn_metadata.num_reqs]
-        return bool(
-            torch.all(query_lens == 1).item()
-            and torch.any(seq_lens > 1).item()
-        )
+        return attn_metadata.is_single_token_prompt_extend
 
     @override
     def forward(

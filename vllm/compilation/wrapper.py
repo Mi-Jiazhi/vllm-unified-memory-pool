@@ -15,6 +15,9 @@ import vllm.envs as envs
 from vllm.config import CompilationMode, CUDAGraphMode, get_current_vllm_config
 from vllm.config.compilation import DynamicShapesType
 from vllm.logger import init_logger
+from vllm.compilation.sm_carveout import (
+    lserve_torch_compile_sm_carveout_context,
+)
 from vllm.utils.nvtx_pytorch_hooks import layerwise_nvtx_marker_context
 
 logger = init_logger(__name__)
@@ -153,7 +156,7 @@ class TorchCompileWithNoGuardsWrapper:
                 msg += "upgrade PyTorch version to use AOT compile."
                 logger.warning(msg)
 
-        with aot_context:
+        with aot_context, lserve_torch_compile_sm_carveout_context():
             self._compiled_callable = torch.compile(
                 compiled_ptr,
                 fullgraph=True,

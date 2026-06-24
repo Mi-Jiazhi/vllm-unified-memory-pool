@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import multiprocessing as mp
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -43,10 +44,12 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 LServeLayerInfo = tuple[int, int, str, LServeKVCacheSpec, LServeKVCacheSpec]
+LServeRetrievalPageTable = dict[int, tuple[torch.Tensor, int]]
 LSERVE_PREFILL_HIDDEN_TENSOR_KEY = "__lserve_prefill_hidden__"
 LSERVE_UNIFIED_KV_FETCH_REQ_KEY = "__lserve_unified_kv_fetch_req__"
 LSERVE_UNIFIED_KV_FETCH_RESP_KEY = "__lserve_unified_kv_fetch_resp__"
@@ -94,18 +97,6 @@ def _p2p_lserve_profile_enabled() -> bool:
     return value.lower() in {"1", "true", "yes", "on"}
 
 
-def _p2p_lserve_profile_sync_enabled() -> bool:
-    """Return whether P2P profile timers should synchronize CUDA work."""
-    value = os.environ.get("LSERVE_PD_PROFILE_SYNC", "1")
-    return value.lower() in {"1", "true", "yes", "on"}
-
-
-def _p2p_profile_sync_cuda(enabled: bool) -> None:
-    """Synchronize the current CUDA device when profile timing needs it."""
-    if enabled and torch.cuda.is_available():
-        torch.cuda.synchronize()
-
-
 def _lserve_unified_kv_debug_enabled() -> bool:
     """Return whether Unified KV planning debug logging is enabled."""
     value = os.environ.get("LSERVE_UNIFIED_KV_DEBUG", "")
@@ -134,6 +125,73 @@ def _lserve_unified_kv_tma_fetch_enabled() -> bool:
         and os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host").lower()
         == "tma"
     )
+
+
+def _lserve_tma_fetch_worker_mode() -> str:
+    """Return the persistent-kernel worker placement mode."""
+    mode = os.environ.get("LSERVE_TMA_FETCH_WORKER_MODE", "in_process")
+    mode = mode.strip().lower().replace("-", "_")
+    if mode in {"", "inprocess", "in_process", "main"}:
+        return "in_process"
+    if mode == "mps":
+        return "mps"
+    raise ValueError(
+        "Invalid LSERVE_TMA_FETCH_WORKER_MODE="
+        f"{mode!r}. Expected one of: in_process, mps."
+    )
+
+
+def _lserve_tma_fetch_mps_enabled() -> bool:
+    return _lserve_tma_fetch_worker_mode() == "mps"
+
+
+def _lserve_pk_launch_after_first_prefill() -> bool:
+    """Return whether the producer PK launch is deferred to the first prefill.
+
+    When True (default), the persistent kernel is NOT launched during warmup;
+    instead it is launched after the first prefill forward (from
+    ``wait_for_save``). This lets CUDA Runtime / extension first-touch lazy
+    initialization (e.g. omniserve ``apply_bias_rope_update_kv_cache``)
+    complete in a PK-free context, avoiding a device-wide implicit sync that
+    would otherwise hang on the infinite-loop service kernel.
+
+    When False, the legacy warmup-time launch is preserved (parity with the
+    pre-change behavior) for rollback.
+    """
+    return os.environ.get(
+        "LSERVE_UNIFIED_KV_PK_LAUNCH_AFTER_PREFILL", "1"
+    ).lower() in ("1", "true", "yes")
+
+
+def _lserve_pk_shutdown_after_launch() -> bool:
+    """Return whether to stop the producer PK immediately after launch.
+
+    This is a profiling-only diagnostic mode. It isolates persistent-kernel
+    initialization/launch side effects from the steady resident service kernel.
+    Decode-side remote misses will fail unless the run is configured to avoid
+    PK fetches, e.g. by using full warm retrieval residency.
+    """
+    return os.environ.get(
+        "LSERVE_TMA_FETCH_SHUTDOWN_AFTER_LAUNCH", ""
+    ).lower() in ("1", "true", "yes", "on")
+
+
+def _lserve_tma_fetch_dummy_resident_enabled() -> bool:
+    """Return whether to launch a dummy resident kernel instead of real PK."""
+    return os.environ.get(
+        "LSERVE_TMA_FETCH_DUMMY_RESIDENT", ""
+    ).lower() in ("1", "true", "yes", "on")
+
+
+def _lserve_env_int(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    if value is None or value.strip() == "":
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        logger.warning("Ignoring invalid integer env %s=%r", name, value)
+        return default
 
 
 def _lserve_unified_kv_service_poll_s() -> float:
@@ -172,6 +230,26 @@ def _lserve_unified_kv_send_timeout_s() -> float:
     except ValueError:
         return 480.0
     return max(0.0, timeout_s)
+
+
+def _lserve_pk_ipc_send_timeout_s() -> float:
+    """Return the total timeout for PK IPC handle send retries."""
+    value = os.environ.get("LSERVE_PK_IPC_SEND_TIMEOUT_SEC", "600")
+    try:
+        timeout_s = float(value)
+    except ValueError:
+        return 600.0
+    return max(0.0, timeout_s)
+
+
+def _lserve_pk_ipc_send_retry_interval_s() -> float:
+    """Return the retry interval for PK IPC handle sends."""
+    value = os.environ.get("LSERVE_PK_IPC_SEND_RETRY_INTERVAL_SEC", "10")
+    try:
+        interval_s = float(value)
+    except ValueError:
+        return 10.0
+    return max(0.0, interval_s)
 
 
 def _p2p_lserve_debug_checksum_enabled() -> bool:
@@ -276,6 +354,12 @@ class ReqMeta:
     # Producer-assigned persistent-kernel resident-table slot for Part B.
     lserve_pk_slot: int | None = None
     lserve_pk_slot_epoch: int | None = None
+    _device_block_id_cache: dict[tuple[Any, ...], torch.Tensor] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _lserve_transfer_block_id_cache: dict[
+        tuple[int, str, bool], torch.Tensor
+    ] = field(default_factory=dict, init=False, repr=False)
 
     @property
     def total_num_blocks(self) -> int:
@@ -303,18 +387,32 @@ class ReqMeta:
         kv_cache_spec: LServeKVCacheSpec,
     ) -> torch.Tensor:
         """Return physical block IDs that should be transferred for a group."""
+        cache_key = (
+            group_idx,
+            kv_cache_spec.cache_mode,
+            is_lserve_unified_kv_enabled(),
+        )
+        cached = self._lserve_transfer_block_id_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         block_ids = self.get_group_block_ids(group_idx)
         if (
             kv_cache_spec.cache_mode != "retrieval"
             or not is_lserve_unified_kv_enabled()
         ):
+            self._lserve_transfer_block_id_cache[cache_key] = block_ids
             return block_ids
 
         logical_page_ids = self.get_lserve_retrieval_logical_page_ids(group_idx)
         if logical_page_ids is None:
-            return block_ids[block_ids != LSERVE_REMOTE_BLOCK_ID]
+            transfer_block_ids = block_ids[block_ids != LSERVE_REMOTE_BLOCK_ID]
+            self._lserve_transfer_block_id_cache[cache_key] = transfer_block_ids
+            return transfer_block_ids
         if len(logical_page_ids) == 0 or len(block_ids) == 0:
-            return torch.empty(0, dtype=torch.long)
+            transfer_block_ids = torch.empty(0, dtype=torch.long)
+            self._lserve_transfer_block_id_cache[cache_key] = transfer_block_ids
+            return transfer_block_ids
 
         valid_logical_page_ids = [
             int(logical_page_id)
@@ -326,9 +424,36 @@ class ReqMeta:
             )
         ]
         if not valid_logical_page_ids:
-            return torch.empty(0, dtype=torch.long)
+            transfer_block_ids = torch.empty(0, dtype=torch.long)
+            self._lserve_transfer_block_id_cache[cache_key] = transfer_block_ids
+            return transfer_block_ids
         index = torch.tensor(valid_logical_page_ids, dtype=torch.long)
-        return block_ids.index_select(0, index)
+        transfer_block_ids = block_ids.index_select(0, index)
+        self._lserve_transfer_block_id_cache[cache_key] = transfer_block_ids
+        return transfer_block_ids
+
+    def cache_block_ids_on_device(
+        self,
+        cache_key: tuple[Any, ...],
+        block_ids: torch.Tensor,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return block IDs on device, caching request-scoped CUDA indices."""
+        if block_ids.device == device and block_ids.dtype == torch.long:
+            return block_ids
+        if len(block_ids) == 0:
+            return block_ids.to(device=device, dtype=torch.long)
+        device_cache_key = (*cache_key, str(device))
+        cached = self._device_block_id_cache.get(device_cache_key)
+        if cached is not None and cached.shape == block_ids.shape:
+            return cached
+        device_block_ids = block_ids.to(
+            device=device,
+            dtype=torch.long,
+            non_blocking=True,
+        )
+        self._device_block_id_cache[device_cache_key] = device_block_ids
+        return device_block_ids
 
     @staticmethod
     def make_meta(
@@ -443,7 +568,14 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         self._pk_kernel_launched: bool = False
         self._pk_decode_payload: dict | None = None  # prefill stores decode's payload
         self._pk_decode_worker_ready_to_init: bool = False
+        self._pk_mps_process: mp.Process | None = None
+        self._pk_mps_conn: Any | None = None
+        self._pk_mps_ready: bool = False
         self._lserve_layer_info = self._build_lserve_layer_info()
+        self._lserve_retrieval_page_table_cache: (
+            LServeRetrievalPageTable | None
+        ) = None
+        self._lserve_max_retrieval_page_bytes_cache: int | None = None
         self._debug_events_emitted = 0
         self._request_remote_addresses: dict[str, str] = {}
         self._lserve_prefill_hidden_states: dict[str, torch.Tensor] = {}
@@ -474,7 +606,9 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         # the deadline passes. Decode side records the ids it has already
         # notified as done so each decode worker reports its own completion.
         self._lserve_pending_send: dict[str, float] = {}
+        self._lserve_released_pending_send: set[str] = set()
         self._lserve_decode_done_notified: set[str] = set()
+        self._lserve_decode_done_miss_log_ts: dict[str, float] = {}
         # Part B: producer-owned PK slot namespace. The same dictionaries are
         # also used on decode as a read-only cache of the slot/epoch received
         # through connector metadata.
@@ -510,6 +644,15 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             None if kv_cache_config is None else len(kv_cache_config.kv_cache_groups),
             None if kv_cache_config is None else kv_cache_config.lserve_group_pairs,
         )
+        if role == KVConnectorRole.WORKER and _lserve_unified_kv_tma_fetch_enabled():
+            logger.info(
+                "LServe PK: TMA fetch configured "
+                "(fetch_mode=%s, worker_mode=%s, is_producer=%s, local_rank=%s)",
+                os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host"),
+                _lserve_tma_fetch_worker_mode(),
+                self.is_producer,
+                self._local_rank,
+            )
 
         if (
             role == KVConnectorRole.WORKER
@@ -542,6 +685,7 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                 self.is_producer,
                 len(connector_metadata.requests),
             )
+            self._buffer_lserve_pending_send_releases()
             for request in connector_metadata.requests:
                 if _lserve_unified_kv_tma_fetch_enabled():
                     self._cache_lserve_pk_slot(
@@ -556,6 +700,7 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     time.monotonic() + _lserve_unified_kv_send_timeout_s(),
                 )
                 self._pk_install_request_slot(request)
+            self._buffer_lserve_pending_send_releases()
         elif self.is_producer:
             logger.warning(
                 "LServe Unified KV host fetch service NOT enabled on producer "
@@ -823,9 +968,32 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             table[layer_idx] = retrieval_gid
         return table
 
-    def _lserve_retrieval_page_table(
+    def _invalidate_lserve_retrieval_page_table_cache(self) -> None:
+        """Drop cached LServe PK geometry derived from raw KV tensors."""
+        self._lserve_retrieval_page_table_cache = None
+        self._lserve_max_retrieval_page_bytes_cache = None
+
+    def _maybe_release_lserve_retrieval_page_table_cache(self) -> None:
+        """Release cached geometry once no request-level LServe state remains."""
+        if (
+            self._lserve_fetch_requests
+            or self._lserve_pending_send
+            or self._request_remote_addresses
+            or self._lserve_pk_slots_by_request
+            or self._requests_need_load
+            or self.chunked_prefill
+            or self._lserve_decode_stats_sidecar
+            or self._lserve_score_topk_pages_by_request
+            or self._lserve_layer_score_topk_pages_by_request
+            or self._lserve_layer_score_topk_head_pages_by_request
+            or self._lserve_score_topk_deferred_sent
+        ):
+            return
+        self._invalidate_lserve_retrieval_page_table_cache()
+
+    def _build_lserve_retrieval_page_table(
         self,
-    ) -> dict[int, tuple[torch.Tensor, int]]:
+    ) -> LServeRetrievalPageTable:
         """Part A (D1): authoritative per-layer retrieval page geometry.
 
         Returns a map keyed by global ``layer_idx`` (Part 0 contract) to
@@ -843,7 +1011,7 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
 
         if not self._lserve_layer_info or not self._kv_cache_raw_tensors:
             return {}
-        page_table: dict[int, tuple[torch.Tensor, int]] = {}
+        page_table: LServeRetrievalPageTable = {}
         for layer_name, info in self._lserve_layer_info.items():
             retrieval_spec = info[3]
             if retrieval_spec.num_kv_heads <= 0:
@@ -867,16 +1035,31 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             page_table[layer_idx] = (raw_tensor, page_bytes)
         return page_table
 
+    def _lserve_retrieval_page_table(
+        self,
+    ) -> LServeRetrievalPageTable:
+        """Return the cached per-layer retrieval page geometry table."""
+        if self._lserve_retrieval_page_table_cache is None:
+            self._lserve_retrieval_page_table_cache = (
+                self._build_lserve_retrieval_page_table()
+            )
+        return self._lserve_retrieval_page_table_cache
+
     def _max_retrieval_page_bytes(self) -> int:
         """Return the largest retrieval page size across all retrieval layers.
 
         Used to size the single PK staging buffer / kernel page geometry so
         every per-layer page fits (Part A / Part C). Returns 0 if unavailable.
         """
+        if self._lserve_max_retrieval_page_bytes_cache is not None:
+            return self._lserve_max_retrieval_page_bytes_cache
         page_table = self._lserve_retrieval_page_table()
         if not page_table:
+            self._lserve_max_retrieval_page_bytes_cache = 0
             return 0
-        return max(page_bytes for _, page_bytes in page_table.values())
+        max_page_bytes = max(page_bytes for _, page_bytes in page_table.values())
+        self._lserve_max_retrieval_page_bytes_cache = max_page_bytes
+        return max_page_bytes
 
     def _build_lserve_pk_ipc_layer_inputs(
         self,
@@ -896,9 +1079,117 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                 layer_idx,
                 (fallback_tensor, fallback_page_bytes),
             )
-            kv_pools.append(raw_tensor.contiguous())
+            if not raw_tensor.is_contiguous():
+                raise RuntimeError(
+                    "LServe PK: retrieval KV raw tensor for global layer "
+                    f"{layer_idx} must be contiguous."
+                )
+            kv_pools.append(raw_tensor)
             page_bytes_per_layer.append(int(page_bytes))
         return kv_pools, page_bytes_per_layer, layer_to_group
+
+    @staticmethod
+    def _build_lserve_pk_segment_payload_from_ranges(
+        layer_ranges: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Build deduplicated segment metadata plus per-layer tensor views."""
+        segment_id_by_base: dict[int, int] = {}
+        segments: list[dict[str, Any]] = []
+        layers: list[dict[str, Any]] = []
+        for entry in layer_ranges:
+            segment_base = int(entry["segment_base"])
+            segment_size = int(entry["segment_size"])
+            data_ptr = int(entry["data_ptr"])
+            tensor_num_bytes = int(entry["tensor_num_bytes"])
+            if segment_base <= 0 or segment_size <= 0:
+                raise ValueError("LServe PK MPS: invalid CUDA segment range.")
+            if data_ptr < segment_base:
+                raise ValueError("LServe PK MPS: tensor pointer precedes segment.")
+            tensor_offset = data_ptr - segment_base
+            if tensor_offset + tensor_num_bytes > segment_size:
+                raise ValueError(
+                    "LServe PK MPS: tensor view exceeds CUDA segment range."
+                )
+            segment_id = segment_id_by_base.get(segment_base)
+            if segment_id is None:
+                segment_id = len(segments)
+                segment_id_by_base[segment_base] = segment_id
+                segments.append({
+                    "segment_id": segment_id,
+                    "segment_base": segment_base,
+                    "segment_size": segment_size,
+                    "handle": entry["handle"],
+                })
+            layers.append({
+                "layer_idx": int(entry["layer_idx"]),
+                "segment_id": segment_id,
+                "tensor_offset": tensor_offset,
+                "tensor_num_bytes": tensor_num_bytes,
+                "page_bytes": int(entry["page_bytes"]),
+            })
+        return segments, layers
+
+    def _build_lserve_pk_mps_kv_ipc_payload(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[int], list[int]]:
+        """Export retrieval KV as deduplicated IPC segments for the MPS worker."""
+        import ctypes
+        from vllm.distributed.device_communicators.cuda_wrapper import (
+            CudaRTLibrary,
+        )
+        from vllm.v1.attention.backends.lserve_tma_fetch import _load_extension
+
+        kv_pools, page_bytes_per_layer, layer_to_group = (
+            self._build_lserve_pk_ipc_layer_inputs()
+        )
+        lib = CudaRTLibrary()
+        ext = _load_extension()
+        layer_ranges: list[dict[str, Any]] = []
+        handle_by_base: dict[int, bytes] = {}
+        for layer_idx, (tensor, page_bytes) in enumerate(
+            zip(kv_pools, page_bytes_per_layer, strict=True)
+        ):
+            if not tensor.is_cuda:
+                raise RuntimeError(
+                    f"LServe PK MPS: layer {layer_idx} KV tensor is not CUDA."
+                )
+            if not tensor.is_contiguous():
+                raise RuntimeError(
+                    f"LServe PK MPS: layer {layer_idx} KV tensor is not contiguous."
+                )
+            data_ptr = int(tensor.data_ptr())
+            segment_base, segment_size = ext.get_pointer_range(data_ptr)
+            segment_base = int(segment_base)
+            segment_size = int(segment_size)
+            handle = handle_by_base.get(segment_base)
+            if handle is None:
+                try:
+                    ipc_handle = lib.cudaIpcGetMemHandle(
+                        ctypes.c_void_p(segment_base)
+                    )
+                except Exception as exc:
+                    raise RuntimeError(
+                        "LServe PK MPS: failed to export retrieval KV CUDA IPC "
+                        f"handle for segment_base=0x{segment_base:x}. "
+                        "If expandable_segments/CUmem VMM is enabled, MPS PK "
+                        "requires a dedicated cudaMalloc-exportable retrieval "
+                        "KV pool."
+                    ) from exc
+                handle = bytes(ipc_handle)
+                handle_by_base[segment_base] = handle
+            layer_ranges.append({
+                "layer_idx": layer_idx,
+                "segment_base": segment_base,
+                "segment_size": segment_size,
+                "data_ptr": data_ptr,
+                "tensor_num_bytes": tensor.numel() * tensor.element_size(),
+                "page_bytes": int(page_bytes),
+                "handle": handle,
+            })
+        segments, layers = self._build_lserve_pk_segment_payload_from_ranges(
+            layer_ranges
+        )
+        return segments, layers, page_bytes_per_layer, layer_to_group
 
     def _allocate_lserve_pk_slot(self, request_id: str) -> tuple[int, int]:
         """Allocate or return the stable producer PK slot for one request."""
@@ -1002,19 +1293,47 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             or request.lserve_pk_slot_epoch is None
         ):
             return
+        if _lserve_tma_fetch_dummy_resident_enabled():
+            self._unified_kv_debug_log(
+                "Part B skipping pk_slot install for dummy resident PK "
+                "request_id=%s slot=%s epoch=%s",
+                request.request_id,
+                request.lserve_pk_slot,
+                request.lserve_pk_slot_epoch,
+            )
+            return
         try:
-            from vllm.v1.attention.backends.lserve_tma_fetch import _load_extension
-            ext = _load_extension()
-            if not ext.is_initialized():
-                return
             for group_idx in sorted(self._get_lserve_retrieval_group_ids()):
                 block_ids = request.get_group_block_ids(group_idx)
-                ext.pk_install_request_slot(
-                    int(request.lserve_pk_slot),
-                    int(group_idx),
-                    int(request.lserve_pk_slot_epoch),
-                    block_ids.to(dtype=torch.int32).contiguous(),
-                )
+                if _lserve_tma_fetch_mps_enabled():
+                    if not self._pk_mps_ready:
+                        self._unified_kv_debug_log(
+                            "Part B deferring MPS pk_slot install until worker "
+                            "ready request_id=%s slot=%s epoch=%s",
+                            request.request_id,
+                            request.lserve_pk_slot,
+                            request.lserve_pk_slot_epoch,
+                        )
+                        return
+                    self._pk_mps_install_slot(
+                        slot=int(request.lserve_pk_slot),
+                        group_idx=int(group_idx),
+                        epoch=int(request.lserve_pk_slot_epoch),
+                        block_ids=block_ids,
+                    )
+                else:
+                    from vllm.v1.attention.backends.lserve_tma_fetch import (
+                        _load_extension,
+                    )
+                    ext = _load_extension()
+                    if not ext.is_initialized():
+                        return
+                    ext.pk_install_request_slot(
+                        int(request.lserve_pk_slot),
+                        int(group_idx),
+                        int(request.lserve_pk_slot_epoch),
+                        block_ids.to(dtype=torch.int32).contiguous(),
+                    )
             self._unified_kv_debug_log(
                 "Part B installed pk_slot request_id=%s slot=%s epoch=%s",
                 request.request_id,
@@ -1306,10 +1625,30 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                 tensor_id = self._make_lserve_decode_done_tensor_id(request_id)
                 if self.p2p_nccl_engine.pop_recv_tensor(tensor_id) is not None:
                     done = True
+                elif _lserve_unified_kv_debug_enabled():
+                    last_log = self._lserve_decode_done_miss_log_ts.get(
+                        request_id,
+                        0.0,
+                    )
+                    if now - last_log >= 5.0:
+                        self._lserve_decode_done_miss_log_ts[request_id] = now
+                        self._unified_kv_debug_log(
+                            "A0 producer decode_done not found "
+                            "request_id=%s tensor_id=%s pending_for=%.3fs "
+                            "timeout_in=%.3fs",
+                            request_id,
+                            tensor_id,
+                            _lserve_unified_kv_send_timeout_s() - max(
+                                0.0,
+                                expire - now,
+                            ),
+                            max(0.0, expire - now),
+                        )
             timed_out = now >= expire
             if done or timed_out:
                 released.add(request_id)
                 self._lserve_pending_send.pop(request_id, None)
+                self._lserve_decode_done_miss_log_ts.pop(request_id, None)
                 if timed_out and not done:
                     logger.warning(
                         "LServe A0: releasing pinned KV for request %s on "
@@ -1324,6 +1663,24 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     )
         return released
 
+    def _buffer_lserve_pending_send_releases(self) -> None:
+        """Poll producer-side release signals before the next forward.
+
+        Unified-KV producer blocks are delay-freed until decode sends a done
+        notification. If the producer is under KV pressure, scheduling can
+        produce no forward work; polling here lets no-forward and metadata-bind
+        paths surface completed sends to the scheduler instead of waiting for a
+        later model step.
+        """
+        if not (self.is_producer and _lserve_unified_kv_host_fetch_enabled()):
+            return
+        released = self._release_lserve_pending_send()
+        if not released:
+            return
+        for request_id in released:
+            self._drop_lserve_request_state(request_id)
+        self._lserve_released_pending_send.update(released)
+
     def _drop_lserve_request_state(self, request_id: str) -> None:
         """Drop all producer-side per-request Unified-KV state for a request."""
         self._release_lserve_pk_slot(request_id)
@@ -1332,6 +1689,8 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         self._lserve_fetch_next_recv_seq.pop(request_id, None)
         self._lserve_fetch_next_send_seq.pop(request_id, None)
         self._lserve_decode_done_notified.discard(request_id)
+        self._lserve_decode_done_miss_log_ts.pop(request_id, None)
+        self._maybe_release_lserve_retrieval_page_table_cache()
 
     def _make_lserve_stats_tensor_id(
         self,
@@ -1436,9 +1795,12 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         ):
             return None
         pages = raw_tensor.view(-1, page_size_bytes)
-        gathered = pages.index_select(
-            0, block_ids.to(device=pages.device, dtype=torch.long)
+        index = (
+            block_ids
+            if block_ids.device == pages.device and block_ids.dtype == torch.long
+            else block_ids.to(device=pages.device, dtype=torch.long)
         )
+        gathered = pages.index_select(0, index)
         return gathered[:, slice_start : slice_start + slice_bytes].contiguous()
 
     def _handle_lserve_unified_kv_fetch_request(
@@ -1606,8 +1968,8 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         group_idx: int,
         logical_page_ids: list[int],
         target_block_ids: torch.Tensor,
-        raw_tensor: torch.Tensor,
-        kv_cache_spec: LServeKVCacheSpec,
+        raw_tensor: torch.Tensor | None = None,
+        kv_cache_spec: LServeKVCacheSpec | None = None,
     ) -> bool:
         """Fetch remote retrieval pages from prefill and scatter into decode.
 
@@ -1615,6 +1977,23 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         target block ids for the fetched pages. This method only transports and
         scatters page bytes.
         """
+        if raw_tensor is None:
+            raw_tensor = self._kv_cache_raw_tensors.get(layer_name)
+        if kv_cache_spec is None:
+            layer_info = self._lserve_layer_info.get(layer_name)
+            if layer_info is not None and int(layer_info[0]) == int(group_idx):
+                kv_cache_spec = layer_info[3]
+        if raw_tensor is None or kv_cache_spec is None:
+            logger.warning(
+                "Unified KV fetch scatter missing decode tensor/spec "
+                "request_id=%s layer=%s group=%d has_raw=%s has_spec=%s",
+                request_id,
+                layer_name,
+                group_idx,
+                raw_tensor is not None,
+                kv_cache_spec is not None,
+            )
+            return False
         if len(target_block_ids) != len(logical_page_ids):
             raise ValueError(
                 "target_block_ids must match logical_page_ids length for "
@@ -1831,6 +2210,8 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> None:
         """Bind raw KV tensors so the connector can access allocate-only groups."""
         self._kv_cache_raw_tensors = kv_cache_raw_tensors
+        self._invalidate_lserve_retrieval_page_table_cache()
+        self._lserve_retrieval_page_table()
         self._debug_log(
             "bind raw tensors count=%d sample=%s",
             len(kv_cache_raw_tensors),
@@ -1969,6 +2350,7 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                 "signal_in_bytes": signal_in_bytes,
                 "request_buffer_bytes": request_buffer_bytes,
                 "alloc_size": alloc_size,
+                "device": self._local_rank,
             })
             self._pk_handles_to_send = payload
             logger.info(
@@ -2015,6 +2397,7 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                 "max_page_bytes": page_size_bytes,
                 "max_miss_pages": self.PK_MAX_MISS_PAGES,
                 "alloc_size": alloc_size,
+                "device": self._local_rank,
             })
             self._pk_handles_to_send = payload
             page_table = self._lserve_retrieval_page_table()
@@ -2062,9 +2445,8 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
           2. Block-wait for peer's handles
           3. Launch kernel (prefill) or init worker (decode)
 
-        After kernel launch, patches torch.cuda.synchronize to use stream-level
-        sync (persistent kernel runs forever on its own stream — device-level
-        sync would hang).
+        In MPS mode the producer persistent kernel runs in a separate process,
+        so normal device-wide synchronizes in the vLLM process remain valid.
         """
         peer_address = self._pk_get_peer_address()
         peer_store_mode = _lserve_tma_fetch_peer_store_mode()
@@ -2082,17 +2464,19 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         # Step 2: Block-wait for peer's handles
         self._pk_blocking_receive_handles()
 
-        # Step 3: Launch kernel / init worker
+        # Step 3: Launch decode worker immediately, but defer the producer
+        # persistent kernel until CUDA graph capture and allocator trimming are
+        # finished. Once the PK is resident in the main context, allocator
+        # operations such as empty_cache can implicitly wait on the whole
+        # context and hang on the infinite-loop service kernel.
         if self.is_producer and self._pk_decode_payload is not None:
-            self._pk_kernel_launched = self._pk_launch_prefill_kernel(
-                self._pk_decode_payload
+            logger.info(
+                "LServe PK: prefill persistent kernel launch deferred until "
+                "post-capture warmup."
             )
         elif not self.is_producer and self._pk_decode_worker_ready_to_init:
             self._pk_init_decode_worker()
             self._pk_kernel_launched = True
-
-        # No need to patch torch.cuda.synchronize — PK runs in its own
-        # CUDA context, so cudaDeviceSynchronize in main context won't hang.
 
         logger.info(
             "LServe PK: IPC exchange complete — persistent kernel ready=%s "
@@ -2100,6 +2484,32 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             self._pk_kernel_launched,
             self.is_producer,
         )
+
+    def launch_deferred_lserve_pk(self) -> None:
+        """Launch the producer PK after CUDA graph capture/allocator cleanup."""
+        if not self.is_producer or self._pk_kernel_launched:
+            return
+        if self._pk_decode_payload is None:
+            return
+        self._pk_kernel_launched = self._pk_launch_prefill_kernel(
+            self._pk_decode_payload
+        )
+        if self._pk_kernel_launched and _lserve_tma_fetch_mps_enabled():
+            logger.info(
+                "LServe PK: deferred MPS persistent kernel launch complete."
+            )
+        elif self._pk_kernel_launched:
+            logger.info("LServe PK: deferred persistent kernel launch complete.")
+        if self._pk_kernel_launched and _lserve_pk_shutdown_after_launch():
+            logger.warning(
+                "LServe PK: LSERVE_TMA_FETCH_SHUTDOWN_AFTER_LAUNCH is set; "
+                "stopping producer persistent kernel immediately after launch. "
+                "This is a profiling-only diagnostic mode and decode-side PK "
+                "remote misses will fail unless the run avoids them."
+            )
+            self.shutdown_lserve_pk(
+                reason="LSERVE_TMA_FETCH_SHUTDOWN_AFTER_LAUNCH"
+            )
 
     def _pk_infer_page_size(self) -> int:
         """Infer the PK staging page size in bytes.
@@ -2150,11 +2560,43 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             bytearray(self._pk_handles_to_send), dtype=torch.uint8
         ).clone()
 
-        self.p2p_nccl_engine.send_host_tensor(
-            tensor_id=tensor_id,
-            tensor=handle_tensor,
-            remote_address=remote_address,
-        )
+        timeout_s = _lserve_pk_ipc_send_timeout_s()
+        retry_interval_s = _lserve_pk_ipc_send_retry_interval_s()
+        start = time.monotonic()
+        attempt = 0
+        while True:
+            attempt += 1
+            sent = self.p2p_nccl_engine.send_host_tensor(
+                tensor_id=tensor_id,
+                tensor=handle_tensor,
+                remote_address=remote_address,
+            )
+            if sent:
+                break
+
+            elapsed = time.monotonic() - start
+            if elapsed >= timeout_s:
+                raise RuntimeError(
+                    f"LServe PK: timed out sending "
+                    f"{'prefill' if self.is_producer else 'decode'} IPC "
+                    f"handles to {'decode' if self.is_producer else 'prefill'} "
+                    f"at {remote_address} after {elapsed:.1f}s "
+                    f"({attempt} attempts, tensor_id={tensor_id})."
+                )
+            sleep_s = min(retry_interval_s, max(0.0, timeout_s - elapsed))
+            logger.warning(
+                "LServe PK: failed to send %s IPC handles to %s "
+                "(attempt=%d, elapsed=%.1fs, retry_in=%.1fs, tensor_id=%s)",
+                "prefill" if self.is_producer else "decode",
+                "decode" if self.is_producer else "prefill",
+                attempt,
+                elapsed,
+                sleep_s,
+                tensor_id,
+            )
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+
         self._pk_handles_sent = True
         logger.info(
             "LServe PK: sent %s IPC handles to %s (%d bytes, tensor_id=%s)",
@@ -2230,8 +2672,8 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     pattern_value=0xAB,
                     num_bytes=64,
                 )
-                # Store payload for deferred kernel launch
-                # (cannot launch here — would hang cudaDeviceSynchronize)
+                # Store payload for deferred kernel launch after both sides
+                # finish exchanging IPC handles.
                 self._pk_decode_payload = payload
             else:
                 # Decode receives prefill's [signal_in | request_buffer] allocation
@@ -2264,10 +2706,12 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     pattern_value=0xCD,
                     num_bytes=min(32, payload.get("signal_in_bytes", 32)),
                 )
-                # Defer decode worker init (same as prefill — avoid cudaDeviceSynchronize hang)
+                # Defer decode worker init until the IPC exchange is complete.
                 self._pk_decode_worker_ready_to_init = True
 
         except Exception:
+            if _lserve_tma_fetch_mps_enabled():
+                raise
             logger.warning(
                 "LServe PK: failed to open received IPC handles",
                 exc_info=True,
@@ -2424,9 +2868,338 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     "(prefill may not have written yet)"
                 )
 
+    def _pk_mps_check_preflight(self, num_sms: int) -> None:
+        pipe_dir = os.environ.get("CUDA_MPS_PIPE_DIRECTORY")
+        if not pipe_dir:
+            raise RuntimeError(
+                "LServe PK MPS mode requires CUDA_MPS_PIPE_DIRECTORY to be set."
+            )
+        if not os.path.isdir(pipe_dir):
+            raise RuntimeError(
+                "LServe PK MPS mode CUDA_MPS_PIPE_DIRECTORY does not exist: "
+                f"{pipe_dir!r}."
+            )
+        if not torch.cuda.is_available():
+            raise RuntimeError("LServe PK MPS mode requires CUDA to be available.")
+        props = torch.cuda.get_device_properties(self._local_rank)
+        sm_count = int(props.multi_processor_count)
+        percent_value = os.environ.get("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "100")
+        try:
+            active_percent = float(percent_value)
+        except ValueError as exc:
+            raise RuntimeError(
+                "Invalid CUDA_MPS_ACTIVE_THREAD_PERCENTAGE="
+                f"{percent_value!r}."
+            ) from exc
+        effective_sms = max(1, int(sm_count * active_percent / 100.0))
+        if effective_sms < num_sms:
+            raise RuntimeError(
+                "LServe PK MPS mode has insufficient SM-equivalent quota: "
+                f"effective_sms={effective_sms}, required_grid_blocks={num_sms}, "
+                f"device_sms={sm_count}, active_thread_percent={active_percent}."
+            )
+
+    def _pk_mps_recv(self, timeout_s: float, *, expected: str | None = None) -> dict:
+        conn = self._pk_mps_conn
+        if conn is None:
+            raise RuntimeError("LServe PK MPS worker connection is not initialized.")
+        proc = self._pk_mps_process
+        if conn.poll(0):
+            msg = conn.recv()
+            if msg.get("type") == "error":
+                raise RuntimeError(
+                    "LServe PK MPS worker failed: "
+                    f"{msg.get('error')}\n{msg.get('traceback', '')}"
+                )
+            if expected is not None and msg.get("type") != expected:
+                raise RuntimeError(
+                    "Unexpected LServe PK MPS worker response: "
+                    f"expected={expected!r}, got={msg!r}."
+                )
+            return msg
+        if proc is not None and not proc.is_alive():
+            raise RuntimeError(
+                "LServe PK MPS worker exited unexpectedly "
+                f"(exitcode={proc.exitcode})."
+            )
+        if not conn.poll(timeout_s):
+            raise RuntimeError(
+                "Timed out waiting for LServe PK MPS worker response "
+                f"(expected={expected!r}, timeout={timeout_s}s)."
+            )
+        msg = conn.recv()
+        if msg.get("type") == "error":
+            raise RuntimeError(
+                "LServe PK MPS worker failed: "
+                f"{msg.get('error')}\n{msg.get('traceback', '')}"
+            )
+        if expected is not None and msg.get("type") != expected:
+            raise RuntimeError(
+                "Unexpected LServe PK MPS worker response: "
+                f"expected={expected!r}, got={msg!r}."
+            )
+        return msg
+
+    def _pk_mps_send_and_wait(
+        self,
+        msg: dict[str, Any],
+        *,
+        expected: str = "ack",
+        timeout_s: float | None = None,
+    ) -> dict:
+        conn = self._pk_mps_conn
+        if conn is None:
+            raise RuntimeError("LServe PK MPS worker connection is not initialized.")
+        proc = self._pk_mps_process
+        if proc is not None and not proc.is_alive():
+            raise RuntimeError(
+                "LServe PK MPS worker is not alive "
+                f"(exitcode={proc.exitcode})."
+            )
+        conn.send(msg)
+        return self._pk_mps_recv(
+            timeout_s if timeout_s is not None else _lserve_pk_ipc_send_timeout_s(),
+            expected=expected,
+        )
+
+    def _pk_launch_prefill_kernel_mps(self, decode_payload: dict) -> bool:
+        """Launch the prefill persistent kernel in a dedicated MPS client."""
+        import pickle
+        from vllm.v1.attention.backends.lserve_tma_fetch_mps_worker import (
+            run_mps_worker_main,
+        )
+
+        if not self._pk_handles_to_send:
+            raise RuntimeError("LServe PK MPS: prefill control payload is missing.")
+        control_payload = pickle.loads(self._pk_handles_to_send)
+        num_blocks = (
+            self._kv_cache_config.num_blocks if self._kv_cache_config else 0
+        )
+        if num_blocks <= 0:
+            raise RuntimeError("LServe PK MPS: num_blocks is unknown.")
+
+        num_sms = int(os.environ.get("LSERVE_TMA_FETCH_NUM_SMS", "4"))
+        block_threads = int(os.environ.get("LSERVE_TMA_FETCH_BLOCK_THREADS", "128"))
+        self._pk_mps_check_preflight(num_sms)
+
+        kv_segments, kv_layers, _, layer_to_group = (
+            self._build_lserve_pk_mps_kv_ipc_payload()
+        )
+        max_pages = min(num_blocks, 8192)
+        payload = {
+            "prefill_device": self._local_rank,
+            "decode_device": int(decode_payload.get("device", -1)),
+            "control_payload": control_payload,
+            "decode_payload": decode_payload,
+            "kv_segments": kv_segments,
+            "kv_layers": kv_layers,
+            "layer_to_group": layer_to_group,
+            "max_pages_per_request": max_pages,
+            "max_miss_pages": decode_payload.get(
+                "max_miss_pages", self.PK_MAX_MISS_PAGES
+            ),
+            "num_sms": num_sms,
+            "block_threads": block_threads,
+        }
+
+        ctx = mp.get_context("spawn")
+        parent_conn, child_conn = ctx.Pipe()
+        proc = ctx.Process(
+            target=run_mps_worker_main,
+            args=(child_conn,),
+            name=f"lserve-pk-mps-worker-rank{self._rank}",
+        )
+        proc.daemon = True
+        proc.start()
+        child_conn.close()
+        self._pk_mps_process = proc
+        self._pk_mps_conn = parent_conn
+        parent_conn.send({"cmd": "init", "payload": payload})
+        ready = self._pk_mps_recv(_lserve_pk_ipc_send_timeout_s(),
+                                  expected="ready")
+        self._pk_mps_ready = True
+        for request in list(self._lserve_fetch_requests.values()):
+            self._pk_install_request_slot(request)
+        logger.info(
+            "LServe PK: MPS worker launched persistent kernel "
+            "(pid=%s, segments=%s, layers=%s, num_sms=%d, block_threads=%d)",
+            proc.pid,
+            ready.get("segments"),
+            ready.get("layers"),
+            num_sms,
+            block_threads,
+        )
+        return True
+
+    def _pk_mps_install_slot(
+        self,
+        *,
+        slot: int,
+        group_idx: int,
+        epoch: int,
+        block_ids: torch.Tensor,
+    ) -> None:
+        if not self._pk_mps_ready:
+            raise RuntimeError(
+                "LServe PK MPS worker is not ready; cannot install request slot."
+            )
+        ids_cpu = block_ids.to(dtype=torch.int32, device="cpu").contiguous()
+        self._pk_mps_send_and_wait({
+            "cmd": "install_slot",
+            "slot": int(slot),
+            "group_idx": int(group_idx),
+            "epoch": int(epoch),
+            "block_ids": ids_cpu.tolist(),
+        })
+
+    def _pk_shutdown_mps_worker(self) -> None:
+        if self._pk_mps_conn is None and self._pk_mps_process is None:
+            return
+        try:
+            if self._pk_mps_conn is not None and self._pk_mps_ready:
+                self._pk_mps_send_and_wait(
+                    {"cmd": "shutdown"},
+                    timeout_s=_lserve_pk_ipc_send_timeout_s(),
+                )
+        finally:
+            if self._pk_mps_conn is not None:
+                self._pk_mps_conn.close()
+            if self._pk_mps_process is not None:
+                self._pk_mps_process.join(timeout=5)
+                if self._pk_mps_process.is_alive():
+                    self._pk_mps_process.terminate()
+                    self._pk_mps_process.join(timeout=5)
+            self._pk_mps_conn = None
+            self._pk_mps_process = None
+            self._pk_mps_ready = False
+
+    def _dummy_resident_config(self) -> tuple[int, int, int, int, int, int]:
+        mode_name = os.environ.get(
+            "LSERVE_TMA_FETCH_DUMMY_MODE", "spin"
+        ).strip().lower()
+        if mode_name in ("idle", "sleep", "minimal", "noop"):
+            mode = 0
+        elif mode_name in ("spin", "active", "lcg"):
+            mode = 1
+        else:
+            raise ValueError(
+                "Invalid LSERVE_TMA_FETCH_DUMMY_MODE="
+                f"{mode_name!r}. Expected one of: idle, spin."
+            )
+        blocks = _lserve_env_int(
+            "LSERVE_TMA_FETCH_DUMMY_BLOCKS",
+            _lserve_env_int("LSERVE_TMA_FETCH_NUM_SMS", 4),
+        )
+        block_threads = _lserve_env_int(
+            "LSERVE_TMA_FETCH_DUMMY_BLOCK_THREADS",
+            _lserve_env_int("LSERVE_TMA_FETCH_BLOCK_THREADS", 128),
+        )
+        smem_kib = _lserve_env_int("LSERVE_TMA_FETCH_DUMMY_SMEM_KIB", 120)
+        spin_iters = _lserve_env_int("LSERVE_TMA_FETCH_DUMMY_SPIN_ITERS", 256)
+        sleep_default = 1_000_000 if mode == 0 else 64
+        sleep_ns = _lserve_env_int(
+            "LSERVE_TMA_FETCH_DUMMY_SLEEP_NS", sleep_default
+        )
+        return blocks, block_threads, smem_kib * 1024, spin_iters, sleep_ns, mode
+
+    def _pk_launch_dummy_resident_kernel_mps(self) -> bool:
+        """Launch a dummy resident kernel in the dedicated MPS client."""
+        from vllm.v1.attention.backends.lserve_tma_fetch_mps_worker import (
+            run_mps_worker_main,
+        )
+
+        blocks, block_threads, smem_bytes, spin_iters, sleep_ns, mode = (
+            self._dummy_resident_config()
+        )
+        self._pk_mps_check_preflight(blocks)
+        ctx = mp.get_context("spawn")
+        parent_conn, child_conn = ctx.Pipe()
+        proc = ctx.Process(
+            target=run_mps_worker_main,
+            args=(child_conn,),
+            name=f"lserve-dummy-pk-mps-worker-rank{self._rank}",
+        )
+        proc.daemon = True
+        proc.start()
+        child_conn.close()
+        self._pk_mps_process = proc
+        self._pk_mps_conn = parent_conn
+        parent_conn.send({
+            "cmd": "init_dummy",
+            "payload": {
+                "prefill_device": self._local_rank,
+                "num_blocks": blocks,
+                "block_threads": block_threads,
+                "smem_bytes": smem_bytes,
+                "spin_iters": spin_iters,
+                "sleep_ns": sleep_ns,
+                "mode": mode,
+            },
+        })
+        self._pk_mps_recv(_lserve_pk_ipc_send_timeout_s(), expected="ready")
+        self._pk_mps_ready = True
+        logger.warning(
+            "LServe PK: launched DUMMY MPS resident kernel "
+            "(pid=%s, blocks=%d, block_threads=%d, smem_bytes=%d, "
+            "spin_iters=%d, sleep_ns=%d, mode=%s). "
+            "Decode PK remote misses will fail; "
+            "use only for profiling runs that avoid misses.",
+            proc.pid,
+            blocks,
+            block_threads,
+            smem_bytes,
+            spin_iters,
+            sleep_ns,
+            "idle" if mode == 0 else "spin",
+        )
+        return True
+
+    def _pk_launch_dummy_resident_kernel(self) -> bool:
+        """Launch a dummy resident kernel in the producer process."""
+        try:
+            from vllm.v1.attention.backends.lserve_tma_fetch import _load_extension
+
+            blocks, block_threads, smem_bytes, spin_iters, sleep_ns, mode = (
+                self._dummy_resident_config()
+            )
+            _load_extension().init_dummy_resident_worker(
+                self._local_rank,
+                blocks,
+                block_threads,
+                smem_bytes,
+                spin_iters,
+                sleep_ns,
+                mode,
+            )
+            logger.warning(
+                "LServe PK: launched DUMMY in-process resident kernel "
+                "(blocks=%d, block_threads=%d, smem_bytes=%d, spin_iters=%d, "
+                "sleep_ns=%d, mode=%s). Decode PK remote misses will fail; use only "
+                "for profiling runs that avoid misses.",
+                blocks,
+                block_threads,
+                smem_bytes,
+                spin_iters,
+                sleep_ns,
+                "idle" if mode == 0 else "spin",
+            )
+            return True
+        except Exception:
+            logger.warning(
+                "LServe PK: failed to launch dummy resident kernel",
+                exc_info=True,
+            )
+            return False
+
     def _pk_launch_prefill_kernel(self, decode_payload: dict) -> bool:
         """Launch persistent kernel on prefill after receiving decode's IPC handles."""
         try:
+            if _lserve_tma_fetch_dummy_resident_enabled():
+                if _lserve_tma_fetch_mps_enabled():
+                    return self._pk_launch_dummy_resident_kernel_mps()
+                return self._pk_launch_dummy_resident_kernel()
+            if _lserve_tma_fetch_mps_enabled():
+                return self._pk_launch_prefill_kernel_mps(decode_payload)
             peer_store_mode = _lserve_tma_fetch_peer_store_mode()
             from vllm.v1.attention.backends.lserve_tma_fetch import _load_extension
             ext = _load_extension()
@@ -2503,6 +3276,8 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             )
             return True
         except Exception:
+            if _lserve_tma_fetch_mps_enabled():
+                raise
             logger.warning(
                 "LServe PK: failed to launch persistent kernel on prefill",
                 exc_info=True,
@@ -2542,6 +3317,42 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
     def is_pk_ready(self) -> bool:
         """Return True if the persistent kernel worker is ready on this side."""
         return self._pk_kernel_launched
+
+    def shutdown_lserve_pk(self, *, reason: str) -> bool:
+        """Stop the prefill persistent kernel if it is currently resident."""
+        if not self.is_producer or not self._pk_kernel_launched:
+            return False
+        try:
+            if _lserve_tma_fetch_mps_enabled():
+                logger.info("LServe PK: stopping MPS worker (%s).", reason)
+                self._pk_shutdown_mps_worker()
+                self._pk_kernel_launched = False
+                logger.info("LServe PK: MPS worker stopped (%s).", reason)
+                return True
+            from vllm.v1.attention.backends.lserve_tma_fetch import _load_extension
+
+            logger.info("LServe PK: stopping persistent kernel (%s).", reason)
+            _load_extension().shutdown_worker()
+            self._pk_kernel_launched = False
+            logger.info("LServe PK: persistent kernel stopped (%s).", reason)
+            return True
+        except Exception:
+            logger.warning(
+                "LServe PK: failed to stop persistent kernel (%s)",
+                reason,
+                exc_info=True,
+            )
+            return False
+
+    def shutdown_lserve_pk_for_profiler_stop(self) -> None:
+        """Stop the prefill persistent kernel before CUDA profiler stop.
+
+        The LServe PK is a long-running service kernel. If ``cudaProfilerStop``
+        is called while it is still resident, Nsight Systems may not show a
+        completed kernel interval. This hook lets profiling code signal the PK
+        to return while the CUDA profiler capture range is still active.
+        """
+        self.shutdown_lserve_pk(reason="profiler stop")
 
     def get_pk_staging_ptr(self) -> int:
         """Return decode's local staging buffer pointer (for pointer table)."""
@@ -2666,22 +3477,26 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         if page_size_bytes == 0 or len(block_ids) == 0:
             return None
         pages = raw_tensor.view(-1, page_size_bytes)
-        gathered = pages.index_select(
-            0, block_ids.to(device=pages.device, dtype=torch.long)
-        ).contiguous()
-        self._debug_log(
-            "gather pages raw_shape=%s raw_dtype=%s raw_device=%s "
-            "page_size=%d pages_shape=%s block_ids=%s gathered_shape=%s "
-            "checksum=%s",
-            tuple(raw_tensor.shape),
-            raw_tensor.dtype,
-            raw_tensor.device,
-            page_size_bytes,
-            tuple(pages.shape),
-            _summarize_block_ids(block_ids),
-            tuple(gathered.shape),
-            _debug_tensor_checksum(gathered),
+        index = (
+            block_ids
+            if block_ids.device == pages.device and block_ids.dtype == torch.long
+            else block_ids.to(device=pages.device, dtype=torch.long)
         )
+        gathered = pages.index_select(0, index).contiguous()
+        if _p2p_lserve_debug_enabled():
+            self._debug_log(
+                "gather pages raw_shape=%s raw_dtype=%s raw_device=%s "
+                "page_size=%d pages_shape=%s block_ids=%s gathered_shape=%s "
+                "checksum=%s",
+                tuple(raw_tensor.shape),
+                raw_tensor.dtype,
+                raw_tensor.device,
+                page_size_bytes,
+                tuple(pages.shape),
+                _summarize_block_ids(block_ids),
+                tuple(gathered.shape),
+                _debug_tensor_checksum(gathered),
+            )
         return gathered
 
     def _scatter_lserve_pages(
@@ -2870,14 +3685,18 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> int:
         """Infer one physical page size from the actual raw tensor allocation."""
         num_blocks = self._kv_cache_config.num_blocks if self._kv_cache_config else 0
-        if num_blocks > 0 and raw_tensor.numel() % num_blocks == 0:
-            page_size = raw_tensor.numel() // num_blocks
+        tensor_bytes = raw_tensor.numel() * raw_tensor.element_size()
+        if num_blocks > 0 and tensor_bytes % num_blocks == 0:
+            page_size = tensor_bytes // num_blocks
             self._debug_log(
-                "page size inferred tensor_key=%s numel=%d num_blocks=%d "
-                "page_size=%d spec_page_size=%d real_spec_page_size=%d "
-                "cache_mode=%s num_heads=%d sparse_decode_mode=%s",
+                "page size inferred tensor_key=%s numel=%d element_size=%d "
+                "tensor_bytes=%d num_blocks=%d page_size=%d "
+                "spec_page_size=%d real_spec_page_size=%d cache_mode=%s "
+                "num_heads=%d sparse_decode_mode=%s",
                 tensor_key,
                 raw_tensor.numel(),
+                raw_tensor.element_size(),
+                tensor_bytes,
                 num_blocks,
                 page_size,
                 fallback_spec.page_size_bytes,
@@ -2889,9 +3708,12 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             return page_size
         logger.warning(
             "P2P LServe falling back to spec page size for tensor_key=%s "
-            "numel=%d num_blocks=%d spec_page_size=%d",
+            "numel=%d element_size=%d tensor_bytes=%d num_blocks=%d "
+            "spec_page_size=%d",
             tensor_key,
             raw_tensor.numel(),
+            raw_tensor.element_size(),
+            tensor_bytes,
             num_blocks,
             fallback_spec.page_size_bytes,
         )
@@ -3518,7 +4340,6 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         connector_metadata = self._get_connector_metadata()
         assert isinstance(connector_metadata, P2pNcclConnectorMetadata)
         profile_enabled = _p2p_lserve_profile_enabled()
-        profile_sync = profile_enabled and _p2p_lserve_profile_sync_enabled()
         for request in connector_metadata.requests:
             request_id = request.request_id
             ip, port = self.parse_request_id(request_id, True)
@@ -3555,11 +4376,21 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                             layer_name,
                             group_idx,
                         )
+                        device_block_ids_cache_key = (
+                            "score_topk_transfer",
+                            layer_name,
+                            group_idx,
+                        )
                         logical_page_ids = None
                     else:
                         block_ids = request.get_lserve_transfer_block_ids(
                             group_idx,
                             kv_cache_spec,
+                        )
+                        device_block_ids_cache_key = (
+                            "lserve_transfer",
+                            group_idx,
+                            kv_cache_spec.cache_mode,
                         )
                         logical_page_ids = (
                             request.get_lserve_retrieval_logical_page_ids(group_idx)
@@ -3594,10 +4425,17 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                             kv_cache_spec,
                         ):
                             stats_block_ids = request.get_group_block_ids(group_idx)
+                            device_stats_block_ids = (
+                                request.cache_block_ids_on_device(
+                                    ("group", group_idx),
+                                    stats_block_ids,
+                                    raw_tensor.device,
+                                )
+                            )
                             stats_tensor = self._gather_lserve_page_slices(
                                 raw_tensor,
                                 page_size_bytes,
-                                stats_block_ids,
+                                device_stats_block_ids,
                                 slice_start=kv_cache_spec.kv_tensor_block_bytes,
                                 slice_bytes=kv_cache_spec.minmax_stats_bytes,
                             )
@@ -3625,15 +4463,18 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                             )
                         continue
                     if profile_enabled:
-                        _p2p_profile_sync_cuda(profile_sync)
                         gather_start = time.perf_counter()
+                    device_block_ids = request.cache_block_ids_on_device(
+                        device_block_ids_cache_key,
+                        block_ids,
+                        raw_tensor.device,
+                    )
                     page_tensor = self._gather_lserve_pages(
                         raw_tensor,
                         page_size_bytes,
-                        block_ids,
+                        device_block_ids,
                     )
                     if profile_enabled:
-                        _p2p_profile_sync_cuda(profile_sync)
                         gather_end = time.perf_counter()
                     if page_tensor is None:
                         continue
@@ -3647,7 +4488,7 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                             "[LSERVE_PD_PROFILE] producer_save_layer "
                             "request_id=%s layer=%s tensor_key=%s group=%d "
                             "cache_mode=%s pages=%d bytes=%d gather=%.6fs "
-                            "send_enqueue=%.6fs sync=%s",
+                            "send_enqueue=%.6fs",
                             request_id,
                             layer_name,
                             tensor_key,
@@ -3657,7 +4498,6 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                             page_tensor.numel() * page_tensor.element_size(),
                             gather_end - gather_start,
                             time.perf_counter() - send_start,
-                            profile_sync,
                         )
                     if self._should_transfer_lserve_page_stats(
                         request,
@@ -3665,10 +4505,15 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                         kv_cache_spec,
                     ):
                         stats_block_ids = request.get_group_block_ids(group_idx)
+                        device_stats_block_ids = request.cache_block_ids_on_device(
+                            ("group", group_idx),
+                            stats_block_ids,
+                            raw_tensor.device,
+                        )
                         stats_tensor = self._gather_lserve_page_slices(
                             raw_tensor,
                             page_size_bytes,
-                            stats_block_ids,
+                            device_stats_block_ids,
                             slice_start=kv_cache_spec.kv_tensor_block_bytes,
                             slice_bytes=kv_cache_spec.minmax_stats_bytes,
                         )
@@ -3711,11 +4556,9 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                 continue
 
             if profile_enabled:
-                _p2p_profile_sync_cuda(profile_sync)
                 gather_start = time.perf_counter()
             kv_cache = extract_kv_from_layer(kv_layer, request.get_group_block_ids(0))
             if profile_enabled:
-                _p2p_profile_sync_cuda(profile_sync)
                 gather_end = time.perf_counter()
             if kv_cache is None:
                 logger.warning(
@@ -3736,14 +4579,13 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                 logger.warning(
                     "[LSERVE_PD_PROFILE] producer_save_layer request_id=%s "
                     "layer=%s pages=%d bytes=%d gather=%.6fs "
-                    "send_enqueue=%.6fs sync=%s",
+                    "send_enqueue=%.6fs",
                     request_id,
                     layer_name,
                     len(request.get_group_block_ids(0)),
                     kv_cache.numel() * kv_cache.element_size(),
                     gather_end - gather_start,
                     time.perf_counter() - send_start,
-                    profile_sync,
                 )
 
     def _get_lserve_score_topk_target_block_ids(
@@ -3872,10 +4714,19 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                         _summarize_block_ids(block_ids),
                     )
                     if len(block_ids) > 0 and page_size_bytes > 0:
+                        device_block_ids = request.cache_block_ids_on_device(
+                            (
+                                "score_topk_transfer",
+                                layer_name,
+                                group_idx,
+                            ),
+                            block_ids,
+                            raw_tensor.device,
+                        )
                         page_tensor = self._gather_lserve_pages(
                             raw_tensor,
                             page_size_bytes,
-                            block_ids,
+                            device_block_ids,
                         )
                         if page_tensor is not None:
                             self.p2p_nccl_engine.send_tensor(
@@ -3889,10 +4740,15 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                         kv_cache_spec,
                     ):
                         stats_block_ids = request.get_group_block_ids(group_idx)
+                        device_stats_block_ids = request.cache_block_ids_on_device(
+                            ("group", group_idx),
+                            stats_block_ids,
+                            raw_tensor.device,
+                        )
                         stats_tensor = self._gather_lserve_page_slices(
                             raw_tensor,
                             page_size_bytes,
-                            stats_block_ids,
+                            device_stats_block_ids,
                             slice_start=kv_cache_spec.kv_tensor_block_bytes,
                             slice_bytes=kv_cache_spec.minmax_stats_bytes,
                         )
@@ -3920,6 +4776,24 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
                     "[LSERVE_PD_PROFILE] producer_wait_for_save elapsed=%.6fs",
                     time.perf_counter() - start,
                 )
+            # Launch the persistent fetch kernel only AFTER the first prefill's
+            # forward AND the KV-transfer send has fully completed
+            # (``wait_for_sent`` above drains the send queue, which lazily
+            # bootstraps the P2P NCCL communicator via ``ncclCommInitRank`` and
+            # its peer/IPC setup). Launching the PK earlier makes the CUDA
+            # context non-quiescent and runs the kernel launch +
+            # ``cudaDeviceEnablePeerAccess`` concurrently with the NCCL comm
+            # bootstrap, which segfaults under CUDA_MODULE_LOADING=EAGER or
+            # hangs the collective comm init otherwise. Doing it here serializes
+            # the two: NCCL sets up P2P first, then the PK's peer-access enable
+            # simply returns "already enabled". Idempotent:
+            # launch_deferred_lserve_pk early-returns once the kernel is
+            # launched or when no decode payload exists. The PK is only needed
+            # for on-demand decode miss fetches, which cannot arrive until the
+            # decode side has received this KV and run its own forward, so this
+            # is still comfortably ahead of the first fetch.
+            if _lserve_pk_launch_after_first_prefill():
+                self.launch_deferred_lserve_pk()
 
     def get_finished(
         self, finished_req_ids: set[str], **kwargs: Any
@@ -3977,12 +4851,18 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         # fires). Surface released ids in finished_sending so the scheduler
         # frees the producer blocks; drop the per-request snapshot now.
         if producer_unified_kv:
+            if self._lserve_released_pending_send:
+                finished_sending = (
+                    (finished_sending or set()) | self._lserve_released_pending_send
+                )
+                self._lserve_released_pending_send = set()
             released = self._release_lserve_pending_send()
             if released:
                 for request_id in released:
                     self._drop_lserve_request_state(request_id)
                 finished_sending = (finished_sending or set()) | released
 
+        self._maybe_release_lserve_retrieval_page_table_cache()
         return finished_sending or None, finished_recving or None
 
     # ==============================
@@ -4337,6 +5217,7 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
             if stats_key[0] == request.request_id:
                 self._lserve_decode_stats_sidecar.pop(stats_key, None)
 
+        self._maybe_release_lserve_retrieval_page_table_cache()
         return delay_free_blocks, kv_transfer_params
 
     def request_finished_all_groups(
@@ -4352,6 +5233,7 @@ class P2pNcclConnector(KVConnectorBase_V1, SupportsHMA):
         """Drop scheduler-side LServe state once workers report send completion."""
         for request_id in connector_output.finished_sending or ():
             self._drop_lserve_request_state(request_id)
+        self._maybe_release_lserve_retrieval_page_table_cache()
 
     # ==============================
     # Static methods

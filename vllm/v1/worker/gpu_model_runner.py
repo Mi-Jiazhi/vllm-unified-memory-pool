@@ -5,6 +5,7 @@ import functools
 import gc
 import itertools
 import os
+import re
 import threading
 import time
 from collections import defaultdict
@@ -25,6 +26,9 @@ import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
 from vllm.compilation.monitor import set_cudagraph_capturing_enabled
+from vllm.compilation.sm_carveout import (
+    lserve_torch_compile_sm_carveout_context,
+)
 from vllm.config import (
     CompilationMode,
     CUDAGraphMode,
@@ -148,8 +152,11 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
 from vllm.v1.lserve_unified_kv import (
     LSERVE_REMOTE_BLOCK_ID,
+    clear_lserve_decode_lru_residency,
+    get_unified_kv_local_page_budget,
     get_unified_kv_warm_policy,
     is_lserve_unified_kv_enabled,
+    is_lserve_unified_kv_lru_enabled,
     read_lserve_layer_score_topk_warm_pages,
 )
 from vllm.v1.outputs import (
@@ -241,6 +248,12 @@ def _lserve_profile_sync_cuda(enabled: bool) -> None:
     """Synchronize the current CUDA device when profiling needs GPU timing."""
     if enabled and torch.cuda.is_available():
         torch.cuda.synchronize()
+
+
+def _lserve_hang_diag_enabled() -> bool:
+    """Return whether to emit blocking-point diagnostics."""
+    value = os.environ.get("LSERVE_HANG_DIAG", "")
+    return value.lower() in {"1", "true", "yes", "on"}
 
 
 def _lserve_logit_debug_enabled() -> bool:
@@ -1159,7 +1172,16 @@ class GPUModelRunner(
     def _zero_block_ids(self, block_ids: list[int]) -> None:
         """Zero the KV cache memory for the given block IDs."""
         if hasattr(self, "_kv_block_zeroer"):
+            if _lserve_hang_diag_enabled():
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _zero_block_ids begin count=%d "
+                    "sample=%s",
+                    len(block_ids),
+                    block_ids[:16],
+                )
             self._kv_block_zeroer.zero_block_ids(block_ids)
+            if _lserve_hang_diag_enabled():
+                logger.warning("[LSERVE_HANG_DIAG] _zero_block_ids done")
 
     # Note: used for model runner override.
     def _init_device_properties(self) -> None:
@@ -1181,10 +1203,27 @@ class GPUModelRunner(
         The SamplingMetadata is updated and copied to the GPU if there is a
         new/resumed/paused/finished request in the batch.
         """
+        hang_diag = _lserve_hang_diag_enabled()
+        if hang_diag:
+            new_block_ids_to_zero = scheduler_output.new_block_ids_to_zero or []
+            logger.warning(
+                "[LSERVE_HANG_DIAG] _update_states begin finished=%s "
+                "new_reqs=%d cached_reqs=%d new_blocks_to_zero=%d",
+                scheduler_output.finished_req_ids,
+                len(scheduler_output.scheduled_new_reqs),
+                len(scheduler_output.scheduled_cached_reqs.req_ids),
+                len(new_block_ids_to_zero),
+            )
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
             self.num_prompt_logprobs.pop(req_id, None)
+            clear_lserve_decode_lru_residency(req_id)
+            if is_lserve_unified_kv_lru_enabled():
+                from vllm.v1.attention.backends.lserve_tma_fetch import (
+                    lru_clear_cpu,
+                )
+                lru_clear_cpu(req_id)
         self.late_interaction_runner.on_requests_finished(
             scheduler_output.finished_req_ids
         )
@@ -1200,7 +1239,15 @@ class GPUModelRunner(
         # Zero GPU memory for freshly allocated cache blocks to prevent
         # stale NaN/data from corrupting attention or SSM computation.
         if scheduler_output.new_block_ids_to_zero:
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _update_states zero new blocks begin"
+                )
             self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _update_states zero new blocks done"
+                )
 
         # Free the cached encoder outputs.
         for mm_hash in scheduler_output.free_encoder_mm_hashes:
@@ -1241,10 +1288,24 @@ class GPUModelRunner(
         # Add new requests to the cached states.
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _update_states add new req begin "
+                    "req_id=%s prompt_len=%d block_groups=%d",
+                    req_id,
+                    len(new_req_data.prompt_token_ids),
+                    len(new_req_data.block_ids),
+                )
             if req_id in self.requests:
                 # For streaming case only.
                 req_state = self._update_streaming_request(req_id, new_req_data)
                 reqs_to_add.append(req_state)
+                if hang_diag:
+                    logger.warning(
+                        "[LSERVE_HANG_DIAG] _update_states updated streaming "
+                        "req_id=%s",
+                        req_id,
+                    )
                 continue
 
             sampling_params = new_req_data.sampling_params
@@ -1300,6 +1361,12 @@ class GPUModelRunner(
                 self._init_xdrope_positions(req_state)
 
             reqs_to_add.append(req_state)
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _update_states add new req done "
+                    "req_id=%s",
+                    req_id,
+                )
             # Track new requests for ngram_gpu full tensor copy
             if is_ngram_gpu:
                 ngram_gpu_new_reqs.append(req_state)
@@ -1470,15 +1537,55 @@ class GPUModelRunner(
         # Add the new or resumed requests to the persistent batch.
         # The smaller empty indices are filled first.
         for request in reqs_to_add:
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _update_states input_batch.add_request "
+                    "begin req_id=%s num_tokens=%d block_groups=%d",
+                    request.req_id,
+                    request.num_tokens,
+                    len(request.block_ids),
+                )
             self.input_batch.add_request(request)
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _update_states input_batch.add_request "
+                    "done req_id=%s",
+                    request.req_id,
+                )
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _update_states update spec token ids "
+                    "begin req_id=%s",
+                    request.req_id,
+                )
             self.input_batch.update_req_spec_token_ids(request, scheduled_spec_tokens)
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _update_states update spec token ids "
+                    "done req_id=%s",
+                    request.req_id,
+                )
 
         # Condense the batched states if there are gaps left by removed requests
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _update_states condense begin")
         self.input_batch.condense()
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _update_states condense done")
         # Allow attention backend to reorder the batch, potentially
+        if hang_diag:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] _update_states reorder begin threshold=%s",
+                self.reorder_batch_threshold,
+            )
         self._may_reorder_batch(scheduler_output)
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _update_states reorder done")
         # Refresh batch metadata with any pending updates.
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _update_states refresh_metadata begin")
         self.input_batch.refresh_metadata()
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _update_states refresh_metadata done")
 
         # Incrementally update ngram_gpu tensors after batch is stable
         if is_ngram_gpu:
@@ -1597,6 +1704,10 @@ class GPUModelRunner(
         NOTE: prompt_token_ids includes intermediate output tokens - tokens
         previously generated but now are input context (part of the prompt).
         """
+        clear_lserve_decode_lru_residency(req_id)
+        if is_lserve_unified_kv_lru_enabled():
+            from vllm.v1.attention.backends.lserve_tma_fetch import lru_clear_cpu
+            lru_clear_cpu(req_id)
         self.input_batch.remove_request(req_id)
         req_state = self.requests[req_id]
 
@@ -1744,12 +1855,36 @@ class GPUModelRunner(
         (-1 for new requests).
         """
 
+        hang_diag = _lserve_hang_diag_enabled()
+        if hang_diag:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] _prepare_input_ids begin "
+                "total_tokens=%d prev_sampled=%s",
+                total_num_scheduled_tokens,
+                self.input_batch.prev_sampled_token_ids is not None,
+            )
         if self.input_batch.prev_sampled_token_ids is None:
             # Normal scheduling case
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _prepare_input_ids input_ids H2D begin"
+                )
             self.input_ids.copy_to_gpu(total_num_scheduled_tokens)
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _prepare_input_ids input_ids H2D done"
+                )
             if self.enable_prompt_embeds:
+                if hang_diag:
+                    logger.warning(
+                        "[LSERVE_HANG_DIAG] _prepare_input_ids embeds H2D begin"
+                    )
                 self.inputs_embeds.copy_to_gpu(total_num_scheduled_tokens)
                 self.is_token_ids.copy_to_gpu(total_num_scheduled_tokens)
+                if hang_diag:
+                    logger.warning(
+                        "[LSERVE_HANG_DIAG] _prepare_input_ids embeds H2D done"
+                    )
             return
 
         # Async scheduling case, where some decode requests from the previous
@@ -1918,10 +2053,23 @@ class GPUModelRunner(
         assert total_num_scheduled_tokens > 0
         num_reqs = self.input_batch.num_reqs
         assert num_reqs > 0
+        hang_diag = _lserve_hang_diag_enabled()
+        if hang_diag:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] _prepare_inputs begin num_reqs=%d "
+                "total_tokens=%d scheduled_tokens=%s",
+                num_reqs,
+                total_num_scheduled_tokens,
+                num_scheduled_tokens.tolist(),
+            )
 
         # OPTIMIZATION: Start copying the block table first.
         # This way, we can overlap the copy with the following CPU operations.
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs block_table commit begin")
         self.input_batch.block_table.commit_block_table(num_reqs)
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs block_table commit done")
 
         # Get request indices.
         # E.g., [2, 5, 3] -> [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
@@ -1932,6 +2080,8 @@ class GPUModelRunner(
         cu_num_tokens = self._get_cumsum_and_arange(
             num_scheduled_tokens, self.query_pos.np
         )
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs cumsum/arange done")
 
         # Get positions.
         positions_np = (
@@ -1967,6 +2117,8 @@ class GPUModelRunner(
             token_indices_tensor,
             out=self.input_ids.cpu[:total_num_scheduled_tokens],
         )
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs token index_select done")
         if self.enable_prompt_embeds:
             is_token_ids = self.input_batch.is_token_ids_tensor.flatten()
             torch.index_select(
@@ -2020,7 +2172,15 @@ class GPUModelRunner(
         # Note: pad query_start_loc to be non-decreasing, as kernels
         # like FlashAttention requires that
         self.query_start_loc.np[num_reqs + 1 :].fill(cu_num_tokens[-1])
+        if hang_diag:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] _prepare_inputs query_start_loc copy begin"
+            )
         self.query_start_loc.copy_to_gpu()
+        if hang_diag:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] _prepare_inputs query_start_loc copy done"
+            )
         query_start_loc = self.query_start_loc.gpu[: num_reqs + 1]
 
         # Compute optimistic seq_lens (assumes all draft tokens from previous
@@ -2047,7 +2207,15 @@ class GPUModelRunner(
         self.discard_request_mask.np[:num_reqs] = (
             self.optimistic_seq_lens_cpu[:num_reqs].numpy() < num_tokens_np
         )
+        if hang_diag:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] _prepare_inputs discard mask copy begin"
+            )
         self.discard_request_mask.copy_to_gpu(num_reqs)
+        if hang_diag:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] _prepare_inputs discard mask copy done"
+            )
 
         # Sync num_accepted_tokens from CPU (set by
         # _update_states_after_model_execute for hybrid models).
@@ -2072,10 +2240,26 @@ class GPUModelRunner(
                     self.input_batch.num_accepted_tokens_cpu[:num_reqs]
                 )
             self.num_accepted_tokens.np[num_reqs:].fill(1)
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _prepare_inputs num_accepted copy begin"
+                )
             self.num_accepted_tokens.copy_to_gpu()
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _prepare_inputs num_accepted copy done"
+                )
         else:
             self.num_accepted_tokens.np.fill(1)
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _prepare_inputs num_accepted fill begin"
+                )
             self.num_accepted_tokens.gpu.fill_(1)
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _prepare_inputs num_accepted fill done"
+                )
 
         # Update num_computed_tokens on GPU. In async spec decode,
         # CPU values are optimistic (all drafts accepted). The kernel
@@ -2100,41 +2284,83 @@ class GPUModelRunner(
                 cpu_values,
             )
         else:
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _prepare_inputs num_computed copy begin"
+                )
             self.num_computed_tokens[:num_reqs].copy_(
                 self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
                 non_blocking=True,
             )
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] _prepare_inputs num_computed copy done"
+                )
 
         self.req_indices.np[:total_num_scheduled_tokens] = req_indices
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs req_indices copy begin")
         self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs req_indices copy done")
         req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
 
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs query_pos copy begin")
         self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs query_pos copy done")
         self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
+        if hang_diag:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] _prepare_inputs num_scheduled copy begin"
+            )
         self.num_scheduled_tokens.copy_to_gpu(num_reqs)
+        if hang_diag:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] _prepare_inputs num_scheduled copy done"
+            )
         num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs positions compute begin")
         self.positions[:total_num_scheduled_tokens] = (
             self.num_computed_tokens[req_indices_gpu].to(torch.int64)
             + self.query_pos.gpu[:total_num_scheduled_tokens]
         )
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs positions compute done")
         self.seq_lens[:num_reqs] = (
             self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
         )
         self.seq_lens[num_reqs:].fill_(0)
 
+        if hang_diag:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] _prepare_inputs compute_slot_mapping begin"
+            )
         self.input_batch.block_table.compute_slot_mapping(
             num_reqs,
             self.query_start_loc.gpu[: num_reqs + 1],
             self.positions[:total_num_scheduled_tokens],
+            query_start_loc_cpu=self.query_start_loc.np[: num_reqs + 1],
+            positions_cpu=positions_np[:total_num_scheduled_tokens],
         )
+        if hang_diag:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] _prepare_inputs compute_slot_mapping done"
+            )
 
         # Copy the tensors to the GPU.
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs input_ids copy begin")
         self._prepare_input_ids(
             scheduler_output,
             num_reqs,
             total_num_scheduled_tokens,
             cu_num_tokens,
         )
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs input_ids copy done")
 
         if self.uses_mrope:
             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
@@ -2207,6 +2433,8 @@ class GPUModelRunner(
                 self.input_batch, num_scheduled_tokens, num_sampled_tokens
             )
 
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs done")
         return (
             logits_indices,
             spec_decode_metadata,
@@ -2789,6 +3017,63 @@ class GPUModelRunner(
                     changed = True
                 return layer_rows if changed else retrieval_rows
 
+            def _lru_layer_retrieval_rows(
+                layer_name: str,
+                base_rows: list[list[int]],
+            ) -> list[list[int]]:
+                if not is_lserve_unified_kv_lru_enabled() or not base_rows:
+                    return base_rows
+                active_rows = min(num_reqs, len(base_rows))
+                if active_rows <= 0:
+                    return base_rows
+                max_cols = max((len(row) for row in base_rows[:active_rows]),
+                               default=0)
+                if max_cols <= 0:
+                    return base_rows
+                base_np = np.full((active_rows, max_cols), -1, dtype=np.int64)
+                row_lengths_np = np.empty(active_rows, dtype=np.int64)
+                prompt_lens_np = np.empty(active_rows, dtype=np.int64)
+                access_steps_np = np.empty(active_rows, dtype=np.int64)
+                request_ids: list[str] = []
+                for req_idx, row in enumerate(base_rows[:active_rows]):
+                    row_len = len(row)
+                    row_lengths_np[req_idx] = row_len
+                    if row_len:
+                        base_np[req_idx, :row_len] = row
+                    prompt_len = int(self.input_batch.num_prompt_tokens[req_idx])
+                    prompt_lens_np[req_idx] = prompt_len
+                    access_steps_np[req_idx] = (
+                        int(seq_lens_cpu_np[req_idx])
+                        if req_idx < len(seq_lens_cpu_np)
+                        else prompt_len
+                    )
+                    request_ids.append(str(self.input_batch.req_ids[req_idx]))
+
+                from vllm.v1.attention.backends.lserve_tma_fetch import (
+                    lru_get_block_rows_for_layer_cpu,
+                )
+                result = lru_get_block_rows_for_layer_cpu(
+                    request_ids=request_ids,
+                    layer_name=layer_name,
+                    group_idx=kv_cache_gid,
+                    base_rows=torch.from_numpy(base_np),
+                    row_lengths=torch.from_numpy(row_lengths_np),
+                    prompt_lens=torch.from_numpy(prompt_lens_np),
+                    access_steps=torch.from_numpy(access_steps_np),
+                    tokens_per_block=tokens_per_block,
+                    local_page_budget=get_unified_kv_local_page_budget(),
+                )
+                if not bool(result["changed"]):
+                    return base_rows
+                overlaid_np = cast(torch.Tensor, result["rows"]).numpy()
+                layer_rows = [
+                    overlaid_np[req_idx, :int(row_lengths_np[req_idx])].tolist()
+                    for req_idx in range(active_rows)
+                ]
+                if active_rows < len(base_rows):
+                    layer_rows.extend(base_rows[active_rows:])
+                return layer_rows
+
             empty_retrieval_block_id_table = _empty_lserve_block_id_table(1)
             empty_streaming_block_id_table = _empty_lserve_block_id_table(
                 streaming_capacity
@@ -2809,6 +3094,10 @@ class GPUModelRunner(
                 if layer_has_retrieval_heads:
                     layer_retrieval_rows = _score_topk_layer_retrieval_rows(
                         layer_name
+                    )
+                    layer_retrieval_rows = _lru_layer_retrieval_rows(
+                        layer_name,
+                        layer_retrieval_rows,
                     )
                     if layer_retrieval_rows is not retrieval_rows:
                         layer_retrieval_block_id_table = (
@@ -3002,6 +3291,22 @@ class GPUModelRunner(
         # Used by mamba backends to distinguish actual decodes from
         # short extends.
         is_prefilling = num_computed_tokens_cpu < num_prompt_tokens_cpu
+        lserve_is_single_token_prompt_extend = False
+        if num_scheduled_tokens is not None and num_reqs > 0:
+            scheduled_token_counts = [
+                int(num_scheduled_tokens.get(req_id, 0))
+                for req_id in self.input_batch.req_ids[:num_reqs]
+            ]
+            if scheduled_token_counts and all(
+                count == 1 for count in scheduled_token_counts
+            ):
+                seq_lens_after_schedule = (
+                    self.input_batch.num_computed_tokens_cpu[:num_reqs]
+                    + np.asarray(scheduled_token_counts, dtype=np.int32)
+                )
+                lserve_is_single_token_prompt_extend = bool(
+                    np.any(seq_lens_after_schedule > 1)
+                )
 
         if self.use_async_spec_decode:
             # GPU tensors are authoritative in async mode.
@@ -3022,6 +3327,7 @@ class GPUModelRunner(
             slot_mapping=slot_mapping_gid_0,
             causal=True,
             is_prefilling=is_prefilling,
+            lserve_is_single_token_prompt_extend=lserve_is_single_token_prompt_extend,
         )
 
         if self.dcp_world_size > 1:
@@ -4346,13 +4652,79 @@ class GPUModelRunner(
         Returns:
             Model output tensor
         """
-        return self.model(
-            input_ids=input_ids,
-            positions=positions,
-            intermediate_tensors=intermediate_tensors,
-            inputs_embeds=inputs_embeds,
-            **model_kwargs,
+        with self._lserve_hang_diag_forward_hooks():
+            return self.model(
+                input_ids=input_ids,
+                positions=positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                **model_kwargs,
+            )
+
+    @contextmanager
+    def _lserve_hang_diag_forward_hooks(self):
+        if not _lserve_hang_diag_enabled():
+            yield
+            return
+
+        module_patterns = (
+            re.compile(r"(^|.*\.)layers\.\d+$"),
+            re.compile(
+                r"(^|.*\.)layers\.\d+\."
+                r"(self_attn|mlp|block_sparse_moe)$"
+            ),
+            re.compile(
+                r"(^|.*\.)layers\.\d+\."
+                r"(input_layernorm|post_attention_layernorm)$"
+            ),
+            re.compile(r"(^|.*\.)(embed_tokens|norm)$"),
         )
+
+        def should_trace_module(name: str) -> bool:
+            if name == "":
+                return True
+            return any(pattern.match(name) for pattern in module_patterns)
+
+        handles = []
+
+        def make_pre_hook(name: str):
+            label = name or "<root>"
+
+            def pre_hook(module, inputs):
+                del inputs
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] forward module begin %s class=%s",
+                    label,
+                    module.__class__.__name__,
+                )
+
+            return pre_hook
+
+        def make_post_hook(name: str):
+            label = name or "<root>"
+
+            def post_hook(module, inputs, output):
+                del inputs, output
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] forward module done %s class=%s",
+                    label,
+                    module.__class__.__name__,
+                )
+
+            return post_hook
+
+        model = self.get_model()
+        for name, module in model.named_modules():
+            if not should_trace_module(name):
+                continue
+            handles.append(module.register_forward_pre_hook(make_pre_hook(name)))
+            handles.append(module.register_forward_hook(make_post_hook(name)))
+
+        try:
+            yield
+        finally:
+            for handle in handles:
+                handle.remove()
 
     @staticmethod
     def _is_uniform_decode(
@@ -4650,6 +5022,15 @@ class GPUModelRunner(
         profile_forward_end = profile_total_start
         profile_postprocess_start = profile_total_start
         profile_postprocess_end = profile_total_start
+        hang_diag = _lserve_hang_diag_enabled()
+        if hang_diag:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] execute_model begin total_tokens=%d "
+                "scheduled_reqs=%s finished_req_ids=%s",
+                scheduler_output.total_num_scheduled_tokens,
+                list(scheduler_output.num_scheduled_tokens),
+                scheduler_output.finished_req_ids,
+            )
 
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         if profile_enabled:
@@ -4711,10 +5092,19 @@ class GPUModelRunner(
                 )
             )
 
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] execute_model _prepare_inputs begin "
+                    "req_ids=%s tokens=%s",
+                    list(req_ids),
+                    tokens,
+                )
             logits_indices, spec_decode_metadata = self._prepare_inputs(
                 scheduler_output,
                 num_scheduled_tokens_np,
             )
+            if hang_diag:
+                logger.warning("[LSERVE_HANG_DIAG] execute_model _prepare_inputs done")
 
             cascade_attn_prefix_lens = None
             # Disable cascade attention when using microbatching (DBO)
@@ -4849,6 +5239,18 @@ class GPUModelRunner(
             ) = self._preprocess(
                 scheduler_output, num_tokens_padded, intermediate_tensors
             )
+            if hang_diag:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] execute_model preprocess done "
+                    "req_ids=%s num_reqs=%d total_tokens=%d max_tokens=%d "
+                    "cudagraph_mode=%s has_prefill=%s",
+                    list(req_ids),
+                    num_reqs,
+                    num_tokens_unpadded,
+                    max_num_scheduled_tokens,
+                    cudagraph_mode,
+                    has_prefilling_requests,
+                )
 
         if profile_enabled:
             _lserve_profile_sync_cuda(profile_sync)
@@ -4885,6 +5287,8 @@ class GPUModelRunner(
         if profile_enabled:
             _lserve_profile_sync_cuda(profile_sync)
             profile_forward_start = time.perf_counter()
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] execute_model forward context begin")
         with (
             set_forward_context(
                 attn_metadata,
@@ -4903,6 +5307,8 @@ class GPUModelRunner(
                 defer_finalize=defer_kv_connector_finalize,
             ) as kv_connector_output,
         ):
+            if hang_diag:
+                logger.warning("[LSERVE_HANG_DIAG] execute_model model_forward begin")
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
@@ -4910,6 +5316,10 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
+            if hang_diag:
+                logger.warning("[LSERVE_HANG_DIAG] execute_model model_forward done")
+        if hang_diag:
+            logger.warning("[LSERVE_HANG_DIAG] execute_model forward context done")
 
         if profile_enabled:
             _lserve_profile_sync_cuda(profile_sync)
@@ -4917,6 +5327,8 @@ class GPUModelRunner(
             profile_postprocess_start = profile_forward_end
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
+            if hang_diag:
+                logger.warning("[LSERVE_HANG_DIAG] execute_model postprocess begin")
             if self.use_aux_hidden_state_outputs:
                 # True when EAGLE 3 is used.
                 hidden_states, aux_hidden_states = model_output
@@ -6084,7 +6496,8 @@ class GPUModelRunner(
         ):
             backend = self.vllm_config.compilation_config.init_backend(self.vllm_config)
             compilation_counter.stock_torch_compile_count += 1
-            self.model.compile(fullgraph=True, backend=backend)
+            with lserve_torch_compile_sm_carveout_context():
+                self.model.compile(fullgraph=True, backend=backend)
             return
         # for other compilation modes, cudagraph behavior is controlled by
         # CudagraphWrapper and CudagraphDispatcher of vllm.
@@ -8187,6 +8600,19 @@ class GPUModelRunner(
                 "will use host fetch path.",
                 exc_info=True,
             )
+
+    def prewarm_slot_mapping_kernel(self) -> None:
+        """Preload slot-mapping Triton kernels before launching LServe PK."""
+        prewarm = getattr(
+            self.input_batch.block_table,
+            "prewarm_compute_slot_mapping",
+            None,
+        )
+        if prewarm is None:
+            return
+        logger.info("LServe PK: prewarming slot-mapping Triton kernels.")
+        prewarm()
+        logger.info("LServe PK: slot-mapping Triton kernels prewarmed.")
 
     def _get_prefill_block_table_for_tma(self) -> "torch.Tensor | None":
         """Get a block table tensor suitable for the TMA persistent kernel.

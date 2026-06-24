@@ -32,6 +32,24 @@ from vllm.utils.torch_utils import current_stream
 logger = logging.getLogger(__name__)
 
 DEFAULT_MEM_POOL_SIZE_GB = 32
+LSERVE_UNIFIED_KV_DECODE_DONE_KEY = "__lserve_unified_kv_decode_done__"
+
+
+def _lserve_unified_kv_debug_enabled() -> bool:
+    """Return whether Unified KV control-plane debug logging is enabled."""
+    value = os.environ.get("LSERVE_UNIFIED_KV_DEBUG", "")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _lserve_hang_diag_enabled() -> bool:
+    """Return whether to emit blocking-point diagnostics."""
+    value = os.environ.get("LSERVE_HANG_DIAG", "")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _is_lserve_decode_done_tensor_id(tensor_id: str) -> bool:
+    """Return whether this host tensor is a Unified-KV decode-done signal."""
+    return LSERVE_UNIFIED_KV_DECODE_DONE_KEY in tensor_id
 
 
 @contextmanager
@@ -70,6 +88,7 @@ class SendQueueItem:
     remote_address: str
     tensor: torch.Tensor
     ready_event: torch.cuda.Event | None = None
+    sequence_id: int = 0
 
 
 class P2pNcclEngine:
@@ -162,6 +181,9 @@ class P2pNcclEngine:
             # tensor_id: torch.Tensor
             self.send_queue: deque[SendQueueItem] = deque()
             self.inflight_sends = 0
+            self.current_send_tensor_id: str | None = None
+            self.current_send_stage: str | None = None
+            self._send_queue_next_seq = 0
             if self.send_type == "PUT_ASYNC":
                 self._send_thread = threading.Thread(
                     target=self.send_async, daemon=True
@@ -283,7 +305,23 @@ class P2pNcclEngine:
 
         if self.send_type == "PUT_ASYNC":
             with self.send_queue_cv:
+                self._send_queue_next_seq += 1
+                item.sequence_id = self._send_queue_next_seq
                 self.send_queue.append(item)
+                if _lserve_hang_diag_enabled():
+                    logger.warning(
+                        "[LSERVE_HANG_DIAG] P2P enqueue seq=%d tensor_id=%s "
+                        "remote=%s queue_len=%d inflight=%d shape=%s "
+                        "dtype=%s ready_event=%s",
+                        item.sequence_id,
+                        tensor_id,
+                        remote_address,
+                        len(self.send_queue),
+                        self.inflight_sends,
+                        tuple(tensor.shape),
+                        tensor.dtype,
+                        ready_event is not None,
+                    )
                 self.send_queue_cv.notify()
             return True
 
@@ -362,6 +400,19 @@ class P2pNcclEngine:
         sock.setsockopt(zmq.RCVTIMEO, 10_000)
         try:
             sock.connect(f"tcp://{remote_address}")
+            if (
+                _lserve_unified_kv_debug_enabled()
+                and _is_lserve_decode_done_tensor_id(tensor_id)
+            ):
+                logger.warning(
+                    "[LSERVE_UNIFIED_KV_DEBUG] P2P PUT_HOST send "
+                    "decode_done tensor_id=%s local=%s remote=%s shape=%s dtype=%s",
+                    tensor_id,
+                    self.zmq_address,
+                    remote_address,
+                    tuple(host_tensor.shape),
+                    host_tensor.dtype,
+                )
             sock.send(msgpack.dumps(data))
             response = sock.recv()
             if response != b"0":
@@ -373,6 +424,17 @@ class P2pNcclEngine:
                     response.decode(),
                 )
                 return False
+            if (
+                _lserve_unified_kv_debug_enabled()
+                and _is_lserve_decode_done_tensor_id(tensor_id)
+            ):
+                logger.warning(
+                    "[LSERVE_UNIFIED_KV_DEBUG] P2P PUT_HOST ack "
+                    "decode_done tensor_id=%s local=%s remote=%s",
+                    tensor_id,
+                    self.zmq_address,
+                    remote_address,
+                )
             return True
         except zmq.Again:
             logger.error(
@@ -511,8 +573,20 @@ class P2pNcclEngine:
         """
         with self.recv_store_cv:
             tensor = self.recv_store.pop(tensor_id, None)
+            store_size = len(self.recv_store)
         if tensor is None:
             return None
+        if (
+            _lserve_unified_kv_debug_enabled()
+            and _is_lserve_decode_done_tensor_id(tensor_id)
+        ):
+            logger.warning(
+                "[LSERVE_UNIFIED_KV_DEBUG] P2P pop_recv_tensor hit "
+                "decode_done tensor_id=%s local=%s store_size_after=%d",
+                tensor_id,
+                self.zmq_address,
+                store_size,
+            )
 
         if isinstance(tensor, tuple):
             addr, dtype, shape = tensor
@@ -549,6 +623,15 @@ class P2pNcclEngine:
             elif data["cmd"] == "PUT":
                 tensor_id = data["tensor_id"]
                 try:
+                    if _lserve_hang_diag_enabled():
+                        logger.warning(
+                            "[LSERVE_HANG_DIAG] P2P listener PUT recv "
+                            "tensor_id=%s remote=%s shape=%s dtype=%s",
+                            tensor_id,
+                            remote_address.decode(),
+                            data["shape"],
+                            data["dtype"],
+                        )
                     with torch.cuda.stream(self.recv_stream):
                         tensor = torch.empty(
                             data["shape"],
@@ -556,8 +639,22 @@ class P2pNcclEngine:
                             device=self.device,
                         )
                     self.router_socket.send_multipart([remote_address, b"0"])
+                    if _lserve_hang_diag_enabled():
+                        logger.warning(
+                            "[LSERVE_HANG_DIAG] P2P listener PUT ack sent "
+                            "tensor_id=%s remote=%s",
+                            tensor_id,
+                            remote_address.decode(),
+                        )
                     comm, rank = self.comms[remote_address.decode()]
                     self.recv(comm, tensor, rank ^ 1, self.recv_stream)
+                    if _lserve_hang_diag_enabled():
+                        logger.warning(
+                            "[LSERVE_HANG_DIAG] P2P listener PUT recv done "
+                            "tensor_id=%s remote=%s",
+                            tensor_id,
+                            remote_address.decode(),
+                        )
                     tensor_size = tensor.element_size() * tensor.numel()
                     if self.buffer_size + tensor_size > self.buffer_size_threshold:
                         # Store Tensor in memory pool
@@ -597,10 +694,31 @@ class P2pNcclEngine:
                         data["shape"]
                     )
                     with self.recv_store_cv:
+                        existed = tensor_id in self.recv_store
                         self.buffer_size += tensor.element_size() * tensor.numel()
                         self.recv_store[tensor_id] = tensor
                         self.have_received_tensor_id(tensor_id)
+                        request_id = tensor_id.split("#")[0]
+                        tracked_count = len(
+                            self.recv_request_id_to_tensor_ids.get(request_id, ())
+                        )
+                        store_size = len(self.recv_store)
                         self.recv_store_cv.notify()
+                    if (
+                        _lserve_unified_kv_debug_enabled()
+                        and _is_lserve_decode_done_tensor_id(tensor_id)
+                    ):
+                        logger.warning(
+                            "[LSERVE_UNIFIED_KV_DEBUG] P2P PUT_HOST recv_store "
+                            "decode_done tensor_id=%s local=%s remote=%s "
+                            "existed=%s store_size=%d tracked_for_request=%d",
+                            tensor_id,
+                            self.zmq_address,
+                            remote_address.decode(),
+                            existed,
+                            store_size,
+                            tracked_count,
+                        )
                     self.router_socket.send_multipart([remote_address, b"0"])
                 except Exception:
                     logger.exception(
@@ -656,13 +774,61 @@ class P2pNcclEngine:
         while True:
             with self.send_queue_cv:
                 while not self.send_queue:
+                    if _lserve_hang_diag_enabled():
+                        logger.warning(
+                            "[LSERVE_HANG_DIAG] P2P send_async worker wait "
+                            "queue_len=0 inflight=%d",
+                            self.inflight_sends,
+                        )
                     self.send_queue_cv.wait()
+                    if _lserve_hang_diag_enabled():
+                        logger.warning(
+                            "[LSERVE_HANG_DIAG] P2P send_async worker wake "
+                            "queue_len=%d inflight=%d",
+                            len(self.send_queue),
+                            self.inflight_sends,
+                        )
                 item = self.send_queue.popleft()
                 self.inflight_sends += 1
+                self.current_send_tensor_id = item.tensor_id
+                self.current_send_stage = "dequeued"
+                if _lserve_hang_diag_enabled():
+                    logger.warning(
+                        "[LSERVE_HANG_DIAG] P2P send_async begin seq=%d "
+                        "tensor_id=%s remote=%s queue_len=%d inflight=%d",
+                        item.sequence_id,
+                        item.tensor_id,
+                        item.remote_address,
+                        len(self.send_queue),
+                        self.inflight_sends,
+                    )
             try:
                 self.send_sync(item)
+            except Exception:
+                logger.exception(
+                    "[LSERVE_HANG_DIAG] P2P send_async exception seq=%d "
+                    "tensor_id=%s stage=%s queue_len=%d inflight=%d",
+                    item.sequence_id,
+                    item.tensor_id,
+                    self.current_send_stage,
+                    len(self.send_queue),
+                    self.inflight_sends,
+                )
+                raise
             finally:
                 with self.send_queue_cv:
+                    if _lserve_hang_diag_enabled():
+                        logger.warning(
+                            "[LSERVE_HANG_DIAG] P2P send_async end seq=%d "
+                            "tensor_id=%s stage=%s queue_len=%d inflight=%d",
+                            item.sequence_id,
+                            item.tensor_id,
+                            self.current_send_stage,
+                            len(self.send_queue),
+                            self.inflight_sends,
+                        )
+                    self.current_send_tensor_id = None
+                    self.current_send_stage = None
                     self.inflight_sends -= 1
                     if not self.send_queue and self.inflight_sends == 0:
                         self.send_queue_cv.notify_all()
@@ -673,7 +839,21 @@ class P2pNcclEngine:
             start_time = time.time()
             with self.send_queue_cv:
                 while self.send_queue or self.inflight_sends > 0:
-                    self.send_queue_cv.wait()
+                    if not _lserve_hang_diag_enabled():
+                        self.send_queue_cv.wait()
+                        continue
+                    self.send_queue_cv.wait(timeout=5.0)
+                    if self.send_queue or self.inflight_sends > 0:
+                        logger.warning(
+                            "[LSERVE_HANG_DIAG] P2P wait_for_sent pending "
+                            "elapsed=%.3fs queue_len=%d inflight=%d "
+                            "current_tensor=%s stage=%s",
+                            time.time() - start_time,
+                            len(self.send_queue),
+                            self.inflight_sends,
+                            self.current_send_tensor_id,
+                            self.current_send_stage,
+                        )
             duration = time.time() - start_time
             logger.debug(
                 "🚧[PUT_ASYNC]It took %.3fms to wait for the send_queue"
@@ -692,7 +872,22 @@ class P2pNcclEngine:
 
             tensor = item.tensor
             if item.ready_event is not None:
+                self.current_send_stage = "wait_ready_event"
+                if _lserve_hang_diag_enabled():
+                    logger.warning(
+                        "[LSERVE_HANG_DIAG] P2P send_sync ready_event wait "
+                        "seq=%d tensor_id=%s",
+                        item.sequence_id,
+                        item.tensor_id,
+                    )
                 self.send_stream.wait_event(item.ready_event)
+                if _lserve_hang_diag_enabled():
+                    logger.warning(
+                        "[LSERVE_HANG_DIAG] P2P send_sync ready_event queued "
+                        "seq=%d tensor_id=%s",
+                        item.sequence_id,
+                        item.tensor_id,
+                    )
 
             sock = self.socks[item.remote_address]
             comm, rank = self.comms[item.remote_address]
@@ -709,9 +904,47 @@ class P2pNcclEngine:
                 rank,
                 tuple(tensor.shape),
             )
+            self.current_send_stage = "zmq_put_send"
+            if _lserve_hang_diag_enabled():
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] P2P send_sync zmq PUT "
+                    "seq=%d tensor_id=%s remote=%s rank=%d shape=%s dtype=%s",
+                    item.sequence_id,
+                    item.tensor_id,
+                    item.remote_address,
+                    rank,
+                    tuple(tensor.shape),
+                    tensor.dtype,
+                )
             sock.send(msgpack.dumps(data))
+            if _lserve_hang_diag_enabled():
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] P2P send_sync zmq PUT sent "
+                    "seq=%d tensor_id=%s remote=%s",
+                    item.sequence_id,
+                    item.tensor_id,
+                    item.remote_address,
+                )
 
+            self.current_send_stage = "wait_peer_ack"
+            if _lserve_hang_diag_enabled():
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] P2P send_sync wait ACK "
+                    "seq=%d tensor_id=%s remote=%s",
+                    item.sequence_id,
+                    item.tensor_id,
+                    item.remote_address,
+                )
             response = sock.recv()
+            if _lserve_hang_diag_enabled():
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] P2P send_sync ACK received "
+                    "seq=%d tensor_id=%s remote=%s response=%s",
+                    item.sequence_id,
+                    item.tensor_id,
+                    item.remote_address,
+                    response,
+                )
             if response != b"0":
                 logger.error(
                     "🔴Send Tensor, Peer Out Of Memory/Threshold, %s 👉 %s, "
@@ -726,7 +959,27 @@ class P2pNcclEngine:
                 )
                 return False
 
+            self.current_send_stage = "nccl_send"
+            if _lserve_hang_diag_enabled():
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] P2P send_sync NCCL send begin "
+                    "seq=%d tensor_id=%s remote=%s shape=%s dtype=%s",
+                    item.sequence_id,
+                    item.tensor_id,
+                    item.remote_address,
+                    tuple(tensor.shape),
+                    tensor.dtype,
+                )
             self.send(comm, tensor.to(self.device), rank ^ 1, self.send_stream)
+            self.current_send_stage = "done"
+            if _lserve_hang_diag_enabled():
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] P2P send_sync NCCL send done "
+                    "seq=%d tensor_id=%s remote=%s",
+                    item.sequence_id,
+                    item.tensor_id,
+                    item.remote_address,
+                )
             logger.debug(
                 "P2P send done tensor_id=%s remote_address=%s rank=%d shape=%s",
                 item.tensor_id,
@@ -762,6 +1015,19 @@ class P2pNcclEngine:
             )
             for tensor_id in tensor_ids:
                 if tensor_id in self.recv_store:
+                    if (
+                        _lserve_unified_kv_debug_enabled()
+                        and _is_lserve_decode_done_tensor_id(tensor_id)
+                    ):
+                        logger.warning(
+                            "[LSERVE_UNIFIED_KV_DEBUG] P2P get_finished cleanup "
+                            "skipping decode_done tensor_id=%s request_id=%s "
+                            "local=%s",
+                            tensor_id,
+                            request_id,
+                            self.zmq_address,
+                        )
+                        continue
                     with self.recv_store_cv:
                         tensor = self.recv_store.pop(tensor_id, None)
                     if isinstance(tensor, tuple):
@@ -814,7 +1080,21 @@ class P2pNcclEngine:
                 comm,
                 cudaStream_t(stream.cuda_stream),
             )
+        if _lserve_hang_diag_enabled():
+            logger.warning(
+                "[LSERVE_HANG_DIAG] P2P ncclSend stream synchronize begin "
+                "dst=%d shape=%s dtype=%s",
+                dst,
+                tuple(tensor.shape),
+                tensor.dtype,
+            )
         stream.synchronize()
+        if _lserve_hang_diag_enabled():
+            logger.warning(
+                "[LSERVE_HANG_DIAG] P2P ncclSend stream synchronize done "
+                "dst=%d",
+                dst,
+            )
 
     def recv(self, comm, tensor: torch.Tensor, src: int, stream=None):
         assert tensor.device == self.device, (
@@ -833,7 +1113,21 @@ class P2pNcclEngine:
                 comm,
                 cudaStream_t(stream.cuda_stream),
             )
+        if _lserve_hang_diag_enabled():
+            logger.warning(
+                "[LSERVE_HANG_DIAG] P2P ncclRecv stream synchronize begin "
+                "src=%d shape=%s dtype=%s",
+                src,
+                tuple(tensor.shape),
+                tensor.dtype,
+            )
         stream.synchronize()
+        if _lserve_hang_diag_enabled():
+            logger.warning(
+                "[LSERVE_HANG_DIAG] P2P ncclRecv stream synchronize done "
+                "src=%d",
+                src,
+            )
 
     def close(self) -> None:
         self._listener_thread.join()

@@ -521,6 +521,14 @@ def parse_args():
         help="Fraction of each dataset to evaluate.",
     )
     parser.add_argument(
+        "--repeat-first-input",
+        action="store_true",
+        help=(
+            "After data-fraction slicing, repeat the first LongBench sample for "
+            "the same number of requests."
+        ),
+    )
+    parser.add_argument(
         "--max-model-len",
         type=int,
         default=None,
@@ -625,6 +633,7 @@ def main():
     print(f"Disagg proxy: {args.api_base_url}")
     print(f"Client concurrency: {args.client_concurrency}")
     print(f"Sync requests: {args.sync_requests}")
+    print(f"Repeat first input: {args.repeat_first_input}")
 
     tokenizer = AutoTokenizer.from_pretrained(
         args.model, trust_remote_code=True, use_fast=False
@@ -666,6 +675,15 @@ def main():
                 f"  [data-fraction={args.data_fraction}] Using {n_samples}/{len(data)} samples"
             )
             data = data[:n_samples]
+        if args.repeat_first_input:
+            if not data:
+                raise ValueError(f"Dataset '{dataset}' is empty; cannot repeat first input.")
+            repeat_count = len(data)
+            data = [data[0] for _ in range(repeat_count)]
+            print(
+                "  [repeat-first-input] Reusing the first LongBench sample for "
+                f"{repeat_count} requests"
+            )
 
         prompt_format = dataset2prompt[dataset]
         max_gen = dataset2maxlen[dataset]

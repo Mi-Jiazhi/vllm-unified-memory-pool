@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import numpy as np
 import torch
 
@@ -13,6 +15,11 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.cp_utils import get_total_cp_world_size
 
 logger = init_logger(__name__)
+
+
+def _lserve_hang_diag_enabled() -> bool:
+    value = os.environ.get("LSERVE_HANG_DIAG", "")
+    return value.lower() in {"1", "true", "yes", "on"}
 
 
 class BlockTable:
@@ -143,10 +150,21 @@ class BlockTable:
         num_reqs: int,
         query_start_loc: torch.Tensor,
         positions: torch.Tensor,
+        query_start_loc_cpu: np.ndarray | None = None,
+        positions_cpu: np.ndarray | None = None,
     ) -> None:
         num_tokens = positions.shape[0]
         total_cp_world_size = self.pcp_world_size * self.dcp_world_size
         total_cp_rank = self.pcp_rank * self.dcp_world_size + self.dcp_rank
+        if _lserve_hang_diag_enabled():
+            logger.warning(
+                "[LSERVE_HANG_DIAG] BlockTable compute_slot_mapping kernel begin "
+                "block_size=%d num_reqs=%d num_tokens=%d max_tokens=%d",
+                self.block_size,
+                num_reqs,
+                num_tokens,
+                self.max_num_batched_tokens,
+            )
         _compute_slot_mapping_kernel[(num_reqs + 1,)](
             num_tokens,
             self.max_num_batched_tokens,
@@ -162,6 +180,49 @@ class BlockTable:
             PAD_ID=PAD_SLOT_ID,
             BLOCK_SIZE=1024,
         )
+        if _lserve_hang_diag_enabled():
+            logger.warning(
+                "[LSERVE_HANG_DIAG] BlockTable compute_slot_mapping kernel done "
+                "block_size=%d",
+                self.block_size,
+            )
+
+    def prewarm_compute_slot_mapping(self) -> None:
+        """Preload the Triton slot-mapping kernel before service kernels run."""
+        query_start_loc = torch.tensor(
+            [0, 1],
+            dtype=torch.int32,
+            device=self.device,
+        )
+        positions = torch.zeros(1, dtype=torch.int64, device=self.device)
+        if _lserve_hang_diag_enabled():
+            logger.warning(
+                "[LSERVE_HANG_DIAG] BlockTable prewarm slot mapping begin "
+                "block_size=%d",
+                self.block_size,
+            )
+        _compute_slot_mapping_kernel[(2,)](
+            1,
+            1,
+            query_start_loc,
+            positions,
+            self.block_table.gpu,
+            self.block_table.gpu.stride(0),
+            self.block_size,
+            self.slot_mapping.gpu,
+            TOTAL_CP_WORLD_SIZE=self.pcp_world_size * self.dcp_world_size,
+            TOTAL_CP_RANK=self.pcp_rank * self.dcp_world_size + self.dcp_rank,
+            CP_KV_CACHE_INTERLEAVE_SIZE=self.cp_kv_cache_interleave_size,
+            PAD_ID=PAD_SLOT_ID,
+            BLOCK_SIZE=1024,
+        )
+        torch.cuda.current_stream(self.device).synchronize()
+        if _lserve_hang_diag_enabled():
+            logger.warning(
+                "[LSERVE_HANG_DIAG] BlockTable prewarm slot mapping done "
+                "block_size=%d",
+                self.block_size,
+            )
 
     def commit_block_table(self, num_reqs: int) -> None:
         self.block_table.copy_to_gpu(num_reqs)
@@ -298,9 +359,47 @@ class MultiGroupBlockTable:
         num_reqs: int,
         query_start_loc: torch.Tensor,
         positions: torch.Tensor,
+        query_start_loc_cpu: np.ndarray | None = None,
+        positions_cpu: np.ndarray | None = None,
     ) -> None:
-        for block_table in self.block_tables:
-            block_table.compute_slot_mapping(num_reqs, query_start_loc, positions)
+        for group_idx, block_table in enumerate(self.block_tables):
+            if _lserve_hang_diag_enabled():
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] MultiGroupBlockTable compute_slot_mapping "
+                    "group begin group_idx=%d num_groups=%d",
+                    group_idx,
+                    len(self.block_tables),
+                )
+            block_table.compute_slot_mapping(
+                num_reqs,
+                query_start_loc,
+                positions,
+                query_start_loc_cpu=query_start_loc_cpu,
+                positions_cpu=positions_cpu,
+            )
+            if _lserve_hang_diag_enabled():
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] MultiGroupBlockTable compute_slot_mapping "
+                    "group done group_idx=%d",
+                    group_idx,
+                )
+
+    def prewarm_compute_slot_mapping(self) -> None:
+        for group_idx, block_table in enumerate(self.block_tables):
+            if _lserve_hang_diag_enabled():
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] MultiGroupBlockTable prewarm "
+                    "group begin group_idx=%d num_groups=%d",
+                    group_idx,
+                    len(self.block_tables),
+                )
+            block_table.prewarm_compute_slot_mapping()
+            if _lserve_hang_diag_enabled():
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] MultiGroupBlockTable prewarm "
+                    "group done group_idx=%d",
+                    group_idx,
+                )
 
     def commit_block_table(self, num_reqs: int) -> None:
         for block_table in self.block_tables:

@@ -31,8 +31,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <mutex>
 #include <string>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace py = pybind11;
@@ -86,6 +90,44 @@ enum class PeerStoreMode : int32_t {
     TmaPageStore = 2,
 };
 
+// CUDA stream priorities are numerically inverted: lower values mean higher
+// priority. Keep the previous high-priority behavior by default, but allow
+// experiments that de-prioritize the resident service kernel.
+int lserve_pk_stream_priority(int least_prio, int greatest_prio) {
+    const char* env = std::getenv("LSERVE_TMA_FETCH_STREAM_PRIORITY");
+    std::string mode = env == nullptr ? "high" : env;
+    std::transform(mode.begin(), mode.end(), mode.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+
+    if (mode == "high" || mode == "greatest") {
+        return greatest_prio;
+    }
+    if (mode == "low" || mode == "least") {
+        return least_prio;
+    }
+    if (mode == "default" || mode == "normal") {
+        return 0;
+    }
+    TORCH_CHECK(false,
+                "Invalid LSERVE_TMA_FETCH_STREAM_PRIORITY=", mode,
+                ". Expected one of: high, default, low.");
+}
+
+void create_lserve_pk_stream(cudaStream_t* stream) {
+    int least_prio = 0;
+    int greatest_prio = 0;
+    CHECK_CUDA(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
+    const int priority = lserve_pk_stream_priority(least_prio, greatest_prio);
+    CHECK_CUDA(cudaStreamCreateWithPriority(stream, cudaStreamNonBlocking,
+                                            priority));
+    printf("[LServe PK] Persistent stream priority=%d "
+           "(range least=%d greatest=%d, mode=%s)\n",
+           priority, least_prio, greatest_prio,
+           std::getenv("LSERVE_TMA_FETCH_STREAM_PRIORITY") == nullptr
+               ? "high"
+               : std::getenv("LSERVE_TMA_FETCH_STREAM_PRIORITY"));
+}
+
 // ---------------------------------------------------------------------------
 // Data structures
 // ---------------------------------------------------------------------------
@@ -115,6 +157,61 @@ struct alignas(64) FetchStatus {
     uint64_t total_cycles;
 };
 
+__device__ __forceinline__ uint32_t lserve_dummy_lcg_step(uint32_t x) {
+    return x * 1664525u + 1013904223u;
+}
+
+__global__ void dummy_resident_kernel(
+    int32_t* __restrict__ stop_flag,
+    uint64_t* __restrict__ heartbeat,
+    int spin_iters,
+    int sleep_ns,
+    int smem_bytes,
+    int mode)
+{
+    extern __shared__ uint8_t smem[];
+    const int tid = threadIdx.x;
+    __shared__ int32_t s_stop;
+    if (mode == 0) {
+        while (true) {
+            if (tid == 0) {
+                s_stop = atomicAdd(stop_flag, 0);
+            }
+            __syncthreads();
+            if (s_stop != 0) return;
+            if (sleep_ns > 0) {
+                __nanosleep(static_cast<unsigned>(sleep_ns));
+            }
+        }
+    }
+
+    uint32_t state = static_cast<uint32_t>((blockIdx.x + 1) * 977u + tid);
+    if (smem_bytes > 0) {
+        for (int offset = tid; offset < smem_bytes; offset += blockDim.x) {
+            smem[offset] = static_cast<uint8_t>(state + offset);
+        }
+    }
+    __syncthreads();
+
+    uint64_t local = 0;
+    while (atomicAdd(stop_flag, 0) == 0) {
+        for (int i = 0; i < spin_iters; ++i) {
+            state = lserve_dummy_lcg_step(state + static_cast<uint32_t>(i));
+            if (smem_bytes > 0) {
+                state ^= static_cast<uint32_t>(
+                    smem[(tid + i) % smem_bytes]);
+            }
+            local += static_cast<uint64_t>(state & 0xffu);
+        }
+        if (tid == 0) {
+            heartbeat[blockIdx.x] = local;
+        }
+        if (sleep_ns > 0) {
+            __nanosleep(static_cast<unsigned>(sleep_ns));
+        }
+    }
+}
+
 struct alignas(128) PrefillGatherTiming {
     int32_t request_tag;
     int32_t total_pages;
@@ -134,6 +231,848 @@ struct alignas(128) PrefillGatherTiming {
     uint64_t active_total_cycles;
     uint64_t active_total_max_cycles;
 };
+
+// ---------------------------------------------------------------------------
+// Decode-side Unified KV LRU state manager (CPU)
+// ---------------------------------------------------------------------------
+
+constexpr int64_t LSERVE_UNIFIED_KV_WARM_SINK_PAGES_CPP = 10;
+constexpr int64_t LSERVE_LRU_ABI_VERSION = 1;
+
+struct LruKey {
+    std::string request_id;
+    std::string layer_name;
+    int32_t group_idx;
+
+    bool operator==(const LruKey& other) const {
+        return request_id == other.request_id
+            && layer_name == other.layer_name
+            && group_idx == other.group_idx;
+    }
+};
+
+struct LruKeyHash {
+    size_t operator()(const LruKey& key) const {
+        size_t seed = std::hash<std::string>{}(key.request_id);
+        seed ^= std::hash<std::string>{}(key.layer_name) + 0x9e3779b9
+            + (seed << 6) + (seed >> 2);
+        seed ^= std::hash<int32_t>{}(key.group_idx) + 0x9e3779b9
+            + (seed << 6) + (seed >> 2);
+        return seed;
+    }
+};
+
+struct LruState {
+    std::unordered_map<int64_t, int64_t> logical_to_block;
+    std::unordered_map<int64_t, int64_t> block_to_logical;
+    std::unordered_map<int64_t, int64_t> last_access_step;
+    std::unordered_set<int64_t> protected_pages;
+    std::vector<int64_t> reserved_block_ids;
+    int64_t prompt_logical_pages = 0;
+    int64_t logical_page_count = 0;
+    int64_t local_page_budget = 0;
+    int64_t version = 0;
+};
+
+static std::mutex g_lru_mutex;
+static std::unordered_map<LruKey, LruState, LruKeyHash> g_lru_states;
+
+static int64_t ceil_div_i64(int64_t value, int64_t divisor) {
+    if (value <= 0) return 0;
+    return (value + divisor - 1) / divisor;
+}
+
+static std::unordered_set<int64_t> protected_lru_prompt_pages_cpp(
+    int64_t prompt_logical_pages) {
+    std::unordered_set<int64_t> protected_pages;
+    const int64_t sink_pages = std::min(
+        LSERVE_UNIFIED_KV_WARM_SINK_PAGES_CPP,
+        std::max<int64_t>(0, prompt_logical_pages));
+    for (int64_t page = 0; page < sink_pages; ++page) {
+        protected_pages.insert(page);
+    }
+    if (prompt_logical_pages > 0) {
+        protected_pages.insert(prompt_logical_pages - 1);
+    }
+    return protected_pages;
+}
+
+static LruState build_lru_initial_state_cpp(
+    const int64_t* row,
+    int64_t row_len,
+    int64_t prompt_len,
+    int64_t tokens_per_block,
+    int64_t access_step,
+    int64_t local_page_budget) {
+    LruState state;
+    state.logical_page_count = row_len;
+    state.prompt_logical_pages = std::min(
+        row_len,
+        ceil_div_i64(prompt_len, std::max<int64_t>(1, tokens_per_block)));
+    state.protected_pages = protected_lru_prompt_pages_cpp(
+        state.prompt_logical_pages);
+    state.local_page_budget = local_page_budget;
+
+    std::vector<std::pair<int64_t, int64_t>> protected_local;
+    std::vector<std::pair<int64_t, int64_t>> unprotected_local;
+    for (int64_t page = 0; page < state.prompt_logical_pages; ++page) {
+        const int64_t block_id = row[page];
+        if (block_id < 0) continue;
+        if (state.protected_pages.count(page) != 0) {
+            protected_local.emplace_back(page, block_id);
+        } else {
+            unprotected_local.emplace_back(page, block_id);
+        }
+    }
+
+    std::vector<std::pair<int64_t, int64_t>> local_prompt_pages;
+    if (local_page_budget > 0) {
+        local_prompt_pages.insert(
+            local_prompt_pages.end(),
+            protected_local.begin(),
+            protected_local.end());
+        const int64_t remaining_budget = std::max<int64_t>(
+            0, local_page_budget - static_cast<int64_t>(protected_local.size()));
+        for (int64_t idx = 0;
+             idx < remaining_budget
+             && idx < static_cast<int64_t>(unprotected_local.size());
+             ++idx) {
+            local_prompt_pages.push_back(unprotected_local[idx]);
+        }
+    } else {
+        local_prompt_pages.insert(
+            local_prompt_pages.end(),
+            protected_local.begin(),
+            protected_local.end());
+        local_prompt_pages.insert(
+            local_prompt_pages.end(),
+            unprotected_local.begin(),
+            unprotected_local.end());
+    }
+
+    for (const auto& page_block : local_prompt_pages) {
+        const int64_t page_id = page_block.first;
+        const int64_t block_id = page_block.second;
+        if (state.block_to_logical.count(block_id) != 0) continue;
+        state.logical_to_block[page_id] = block_id;
+        state.block_to_logical[block_id] = page_id;
+        state.last_access_step[page_id] = access_step;
+        state.reserved_block_ids.push_back(block_id);
+    }
+    return state;
+}
+
+static bool lru_state_matches_base_row_cpp(
+    const LruState& state,
+    const int64_t* row,
+    int64_t row_len,
+    int64_t prompt_len,
+    int64_t tokens_per_block,
+    int64_t local_page_budget) {
+    const int64_t prompt_logical_pages = std::min(
+        row_len,
+        ceil_div_i64(prompt_len, std::max<int64_t>(1, tokens_per_block)));
+    if (state.prompt_logical_pages != prompt_logical_pages
+        || state.local_page_budget != local_page_budget) {
+        return false;
+    }
+    std::unordered_set<int64_t> base_prompt_blocks;
+    for (int64_t page = 0; page < prompt_logical_pages; ++page) {
+        const int64_t block_id = row[page];
+        if (block_id >= 0) {
+            base_prompt_blocks.insert(block_id);
+        }
+    }
+    for (const int64_t block_id : state.reserved_block_ids) {
+        if (base_prompt_blocks.count(block_id) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void fill_lru_row_from_state_cpp(
+    const LruState& state,
+    const int64_t* base_row,
+    int64_t* out_row,
+    int64_t row_len,
+    int64_t row_stride,
+    bool* changed) {
+    for (int64_t col = 0; col < row_stride; ++col) {
+        out_row[col] = col < row_len ? base_row[col] : REMOTE_BLOCK_ID;
+    }
+    const int64_t prompt_pages = std::min(state.prompt_logical_pages, row_len);
+    for (int64_t page = 0; page < prompt_pages; ++page) {
+        out_row[page] = REMOTE_BLOCK_ID;
+    }
+    for (const auto& item : state.logical_to_block) {
+        const int64_t page_id = item.first;
+        const int64_t block_id = item.second;
+        if (0 <= page_id && page_id < row_len) {
+            out_row[page_id] = block_id;
+        }
+    }
+    if (changed != nullptr) {
+        for (int64_t col = 0; col < row_len; ++col) {
+            if (out_row[col] != base_row[col]) {
+                *changed = true;
+                break;
+            }
+        }
+    }
+}
+
+static torch::Tensor vector_i64_to_tensor(const std::vector<int64_t>& values) {
+    auto tensor = torch::empty(
+        {static_cast<int64_t>(values.size())},
+        torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+    if (!values.empty()) {
+        std::copy(values.begin(), values.end(), tensor.data_ptr<int64_t>());
+    }
+    return tensor;
+}
+
+static void check_cpu_i64_tensor(
+    const torch::Tensor& tensor,
+    const char* name,
+    int64_t expected_dim) {
+    TORCH_CHECK(!tensor.is_cuda(), name, " must be a CPU tensor");
+    TORCH_CHECK(tensor.dtype() == torch::kInt64, name, " must have dtype int64");
+    TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
+    TORCH_CHECK(tensor.dim() == expected_dim, name, " must have expected dim");
+}
+
+static void check_cuda_i32_tensor(
+    const torch::Tensor& tensor,
+    const char* name,
+    int64_t expected_dim) {
+    TORCH_CHECK(tensor.is_cuda(), name, " must be a CUDA tensor");
+    TORCH_CHECK(tensor.dtype() == torch::kInt32, name, " must have dtype int32");
+    TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
+    TORCH_CHECK(tensor.dim() == expected_dim, name, " must have expected dim");
+}
+
+__global__ void pack_lru_compact_inputs_kernel(
+    const int32_t* __restrict__ context_lens,
+    const int32_t* __restrict__ remote_page_ids,
+    const int32_t* __restrict__ remote_page_table,
+    const int32_t* __restrict__ remote_page_counts,
+    const int32_t* __restrict__ local_page_ids,
+    const int32_t* __restrict__ local_page_counts,
+    int64_t* __restrict__ packed,
+    int64_t num_rows,
+    int64_t remote_budget,
+    int64_t local_budget)
+{
+    const int64_t context_off = 0;
+    const int64_t remote_counts_off = context_off + num_rows;
+    const int64_t local_counts_off = remote_counts_off + num_rows;
+    const int64_t remote_page_ids_off = local_counts_off + num_rows;
+    const int64_t remote_page_table_off =
+        remote_page_ids_off + num_rows * remote_budget;
+    const int64_t local_page_ids_off =
+        remote_page_table_off + num_rows * remote_budget;
+    const int64_t total =
+        local_page_ids_off + num_rows * local_budget;
+
+    for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        if (idx < remote_counts_off) {
+            packed[idx] = static_cast<int64_t>(context_lens[idx - context_off]);
+        } else if (idx < local_counts_off) {
+            packed[idx] = static_cast<int64_t>(
+                remote_page_counts[idx - remote_counts_off]);
+        } else if (idx < remote_page_ids_off) {
+            packed[idx] = static_cast<int64_t>(
+                local_page_counts[idx - local_counts_off]);
+        } else if (idx < remote_page_table_off) {
+            packed[idx] = static_cast<int64_t>(
+                remote_page_ids[idx - remote_page_ids_off]);
+        } else if (idx < local_page_ids_off) {
+            packed[idx] = static_cast<int64_t>(
+                remote_page_table[idx - remote_page_table_off]);
+        } else {
+            packed[idx] = static_cast<int64_t>(
+                local_page_ids[idx - local_page_ids_off]);
+        }
+    }
+}
+
+int64_t lru_abi_version() {
+    return LSERVE_LRU_ABI_VERSION;
+}
+
+py::dict lru_get_block_rows_for_layer_cpu(
+    const std::vector<std::string>& request_ids,
+    const std::string& layer_name,
+    int64_t group_idx,
+    torch::Tensor base_rows,
+    torch::Tensor row_lengths,
+    torch::Tensor prompt_lens,
+    torch::Tensor access_steps,
+    int64_t tokens_per_block,
+    int64_t local_page_budget) {
+    check_cpu_i64_tensor(base_rows, "base_rows", 2);
+    check_cpu_i64_tensor(row_lengths, "row_lengths", 1);
+    check_cpu_i64_tensor(prompt_lens, "prompt_lens", 1);
+    check_cpu_i64_tensor(access_steps, "access_steps", 1);
+
+    const int64_t num_rows = base_rows.size(0);
+    const int64_t row_stride = base_rows.size(1);
+    TORCH_CHECK(static_cast<int64_t>(request_ids.size()) >= num_rows,
+                "request_ids must cover base rows");
+    TORCH_CHECK(row_lengths.size(0) >= num_rows,
+                "row_lengths must cover base rows");
+    TORCH_CHECK(prompt_lens.size(0) >= num_rows,
+                "prompt_lens must cover base rows");
+    TORCH_CHECK(access_steps.size(0) >= num_rows,
+                "access_steps must cover base rows");
+
+    auto out_rows = torch::empty_like(base_rows);
+    auto versions = torch::empty(
+        {num_rows},
+        torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+    bool changed = false;
+
+    const int64_t* base_ptr = base_rows.data_ptr<int64_t>();
+    const int64_t* row_len_ptr = row_lengths.data_ptr<int64_t>();
+    const int64_t* prompt_ptr = prompt_lens.data_ptr<int64_t>();
+    const int64_t* access_ptr = access_steps.data_ptr<int64_t>();
+    int64_t* out_ptr = out_rows.data_ptr<int64_t>();
+    int64_t* version_ptr = versions.data_ptr<int64_t>();
+
+    {
+        py::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(g_lru_mutex);
+        for (int64_t row_idx = 0; row_idx < num_rows; ++row_idx) {
+            const int64_t row_len = std::min(
+                std::max<int64_t>(0, row_len_ptr[row_idx]),
+                row_stride);
+            const int64_t* base_row = base_ptr + row_idx * row_stride;
+            int64_t* out_row = out_ptr + row_idx * row_stride;
+            const LruKey key{request_ids[static_cast<size_t>(row_idx)],
+                             layer_name,
+                             static_cast<int32_t>(group_idx)};
+            auto state_it = g_lru_states.find(key);
+            if (state_it == g_lru_states.end()
+                || !lru_state_matches_base_row_cpp(
+                    state_it->second,
+                    base_row,
+                    row_len,
+                    prompt_ptr[row_idx],
+                    tokens_per_block,
+                    local_page_budget)) {
+                LruState state = build_lru_initial_state_cpp(
+                    base_row,
+                    row_len,
+                    prompt_ptr[row_idx],
+                    tokens_per_block,
+                    access_ptr[row_idx],
+                    local_page_budget);
+                auto inserted = g_lru_states.insert_or_assign(key, std::move(state));
+                state_it = inserted.first;
+            } else {
+                state_it->second.logical_page_count = row_len;
+            }
+            fill_lru_row_from_state_cpp(
+                state_it->second,
+                base_row,
+                out_row,
+                row_len,
+                row_stride,
+                &changed);
+            version_ptr[row_idx] = state_it->second.version;
+        }
+    }
+
+    py::dict result;
+    result["rows"] = out_rows;
+    result["versions"] = versions;
+    result["changed"] = changed;
+    return result;
+}
+
+py::dict lru_plan_installs_from_compact_cpu(
+    const std::vector<std::string>& request_ids,
+    const std::string& layer_name,
+    int64_t group_idx,
+    torch::Tensor row_request_indices,
+    torch::Tensor context_lens,
+    torch::Tensor remote_page_ids,
+    torch::Tensor remote_page_table,
+    torch::Tensor remote_page_counts,
+    torch::Tensor local_page_ids,
+    torch::Tensor local_page_counts,
+    int64_t fallback_access_step,
+    bool include_details) {
+    check_cpu_i64_tensor(row_request_indices, "row_request_indices", 1);
+    check_cpu_i64_tensor(context_lens, "context_lens", 1);
+    check_cpu_i64_tensor(remote_page_ids, "remote_page_ids", 2);
+    check_cpu_i64_tensor(remote_page_table, "remote_page_table", 2);
+    check_cpu_i64_tensor(remote_page_counts, "remote_page_counts", 1);
+    check_cpu_i64_tensor(local_page_ids, "local_page_ids", 2);
+    check_cpu_i64_tensor(local_page_counts, "local_page_counts", 1);
+
+    const int64_t num_rows = row_request_indices.size(0);
+    const int64_t remote_budget = remote_page_ids.size(1);
+    const int64_t local_budget = local_page_ids.size(1);
+    TORCH_CHECK(context_lens.size(0) >= num_rows, "context_lens too short");
+    TORCH_CHECK(remote_page_table.size(0) >= num_rows,
+                "remote_page_table rows too short");
+    TORCH_CHECK(remote_page_counts.size(0) >= num_rows,
+                "remote_page_counts too short");
+    TORCH_CHECK(local_page_counts.size(0) >= num_rows,
+                "local_page_counts too short");
+
+    struct RequestAgg {
+        bool active = false;
+        int64_t access_step = 0;
+        std::unordered_set<int64_t> selected;
+        std::unordered_map<int64_t, int64_t> staging_by_page;
+    };
+
+    std::vector<RequestAgg> aggs(request_ids.size());
+    const int64_t* row_req_ptr = row_request_indices.data_ptr<int64_t>();
+    const int64_t* context_ptr = context_lens.data_ptr<int64_t>();
+    const int64_t* remote_page_ptr = remote_page_ids.data_ptr<int64_t>();
+    const int64_t* remote_table_ptr = remote_page_table.data_ptr<int64_t>();
+    const int64_t* remote_count_ptr = remote_page_counts.data_ptr<int64_t>();
+    const int64_t* local_page_ptr = local_page_ids.data_ptr<int64_t>();
+    const int64_t* local_count_ptr = local_page_counts.data_ptr<int64_t>();
+
+    std::vector<int64_t> request_indices;
+    std::vector<int64_t> request_offsets{0};
+    std::vector<int64_t> access_steps;
+    std::vector<int64_t> selected_counts;
+    std::vector<int64_t> remote_counts_out;
+    std::vector<int64_t> fallback_counts;
+    std::vector<int64_t> no_plan_counts;
+    std::vector<int64_t> logical_page_ids;
+    std::vector<int64_t> target_block_ids;
+    std::vector<int64_t> victim_page_ids;
+    std::vector<int64_t> staging_indices;
+    std::vector<int64_t> selected_offsets{0};
+    std::vector<int64_t> selected_detail;
+    std::vector<int64_t> miss_offsets{0};
+    std::vector<int64_t> miss_detail;
+    std::vector<int64_t> fallback_offsets{0};
+    std::vector<int64_t> fallback_detail;
+
+    {
+        py::gil_scoped_release release;
+        for (int64_t row = 0; row < num_rows; ++row) {
+            const int64_t req_idx = row_req_ptr[row];
+            if (req_idx < 0 || req_idx >= static_cast<int64_t>(request_ids.size())) {
+                continue;
+            }
+            RequestAgg& agg = aggs[static_cast<size_t>(req_idx)];
+            agg.active = true;
+            agg.access_step = std::max(agg.access_step, context_ptr[row]);
+
+            const int64_t local_count = std::min(
+                std::max<int64_t>(0, local_count_ptr[row]),
+                local_budget);
+            for (int64_t slot = 0; slot < local_count; ++slot) {
+                const int64_t page_id = local_page_ptr[row * local_budget + slot];
+                if (page_id >= 0) {
+                    agg.selected.insert(page_id);
+                }
+            }
+
+            const int64_t remote_count = std::min(
+                std::max<int64_t>(0, remote_count_ptr[row]),
+                remote_budget);
+            for (int64_t slot = 0; slot < remote_count; ++slot) {
+                const int64_t page_id = remote_page_ptr[row * remote_budget + slot];
+                const int64_t staging_idx = remote_table_ptr[
+                    row * remote_budget + slot];
+                if (page_id < 0 || staging_idx < 0) {
+                    continue;
+                }
+                agg.selected.insert(page_id);
+                if (agg.staging_by_page.count(page_id) == 0) {
+                    agg.staging_by_page[page_id] = staging_idx;
+                }
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(g_lru_mutex);
+        for (int64_t req_idx = 0;
+             req_idx < static_cast<int64_t>(aggs.size());
+             ++req_idx) {
+            RequestAgg& agg = aggs[static_cast<size_t>(req_idx)];
+            if (!agg.active || agg.staging_by_page.empty()) {
+                continue;
+            }
+            if (agg.access_step == 0) {
+                agg.access_step = fallback_access_step;
+            }
+
+            std::vector<int64_t> selected_pages(
+                agg.selected.begin(), agg.selected.end());
+            std::sort(selected_pages.begin(), selected_pages.end());
+
+            std::vector<int64_t> miss_pages;
+            miss_pages.reserve(agg.staging_by_page.size());
+            for (const auto& item : agg.staging_by_page) {
+                miss_pages.push_back(item.first);
+            }
+            std::sort(miss_pages.begin(), miss_pages.end());
+
+            request_indices.push_back(req_idx);
+            access_steps.push_back(agg.access_step);
+            selected_counts.push_back(static_cast<int64_t>(selected_pages.size()));
+            remote_counts_out.push_back(static_cast<int64_t>(miss_pages.size()));
+            if (include_details) {
+                selected_detail.insert(
+                    selected_detail.end(), selected_pages.begin(), selected_pages.end());
+                selected_offsets.push_back(
+                    static_cast<int64_t>(selected_detail.size()));
+                miss_detail.insert(
+                    miss_detail.end(), miss_pages.begin(), miss_pages.end());
+                miss_offsets.push_back(static_cast<int64_t>(miss_detail.size()));
+            }
+
+            std::vector<int64_t> request_fallback_pages;
+            const int64_t installs_before = static_cast<int64_t>(
+                logical_page_ids.size());
+
+            const LruKey key{request_ids[static_cast<size_t>(req_idx)],
+                             layer_name,
+                             static_cast<int32_t>(group_idx)};
+            auto state_it = g_lru_states.find(key);
+            if (state_it == g_lru_states.end()) {
+                request_fallback_pages = miss_pages;
+            } else {
+                LruState& state = state_it->second;
+                for (const int64_t page_id : selected_pages) {
+                    if (state.logical_to_block.count(page_id) != 0) {
+                        state.last_access_step[page_id] = agg.access_step;
+                    }
+                }
+
+                auto logical_to_block = state.logical_to_block;
+                auto last_access_step = state.last_access_step;
+                std::unordered_set<int64_t> selected(
+                    selected_pages.begin(), selected_pages.end());
+
+                for (const int64_t page_id : miss_pages) {
+                    if (logical_to_block.count(page_id) != 0) {
+                        last_access_step[page_id] = agg.access_step;
+                        continue;
+                    }
+                    if (page_id < 0
+                        || page_id >= state.prompt_logical_pages
+                        || state.protected_pages.count(page_id) != 0) {
+                        request_fallback_pages.push_back(page_id);
+                        continue;
+                    }
+
+                    bool found_victim = false;
+                    int64_t best_step = std::numeric_limits<int64_t>::max();
+                    int64_t best_page = std::numeric_limits<int64_t>::max();
+                    int64_t best_block = std::numeric_limits<int64_t>::max();
+                    for (const auto& item : logical_to_block) {
+                        const int64_t victim_page = item.first;
+                        const int64_t block_id = item.second;
+                        if (selected.count(victim_page) != 0
+                            || state.protected_pages.count(victim_page) != 0) {
+                            continue;
+                        }
+                        const auto last_it = last_access_step.find(victim_page);
+                        const int64_t step = (
+                            last_it == last_access_step.end() ? 0 : last_it->second);
+                        if (!found_victim
+                            || std::make_tuple(step, victim_page, block_id)
+                                < std::make_tuple(best_step, best_page, best_block)) {
+                            found_victim = true;
+                            best_step = step;
+                            best_page = victim_page;
+                            best_block = block_id;
+                        }
+                    }
+
+                    if (!found_victim) {
+                        request_fallback_pages.push_back(page_id);
+                        continue;
+                    }
+
+                    logical_page_ids.push_back(page_id);
+                    target_block_ids.push_back(best_block);
+                    victim_page_ids.push_back(best_page);
+                    staging_indices.push_back(agg.staging_by_page[page_id]);
+
+                    logical_to_block.erase(best_page);
+                    last_access_step.erase(best_page);
+                    logical_to_block[page_id] = best_block;
+                    last_access_step[page_id] = agg.access_step;
+                    selected.insert(page_id);
+                }
+            }
+
+            const int64_t installs_after = static_cast<int64_t>(
+                logical_page_ids.size());
+            fallback_counts.push_back(
+                static_cast<int64_t>(request_fallback_pages.size()));
+            no_plan_counts.push_back(
+                installs_after == installs_before
+                    ? static_cast<int64_t>(miss_pages.size())
+                    : 0);
+            if (include_details) {
+                fallback_detail.insert(
+                    fallback_detail.end(),
+                    request_fallback_pages.begin(),
+                    request_fallback_pages.end());
+                fallback_offsets.push_back(
+                    static_cast<int64_t>(fallback_detail.size()));
+            }
+            request_offsets.push_back(installs_after);
+        }
+    }
+
+    if (!include_details) {
+        selected_offsets.assign(request_indices.size() + 1, 0);
+        miss_offsets.assign(request_indices.size() + 1, 0);
+        fallback_offsets.assign(request_indices.size() + 1, 0);
+    }
+
+    py::dict result;
+    result["request_indices"] = vector_i64_to_tensor(request_indices);
+    result["request_offsets"] = vector_i64_to_tensor(request_offsets);
+    result["access_steps"] = vector_i64_to_tensor(access_steps);
+    result["selected_counts"] = vector_i64_to_tensor(selected_counts);
+    result["remote_counts"] = vector_i64_to_tensor(remote_counts_out);
+    result["fallback_counts"] = vector_i64_to_tensor(fallback_counts);
+    result["no_plan_counts"] = vector_i64_to_tensor(no_plan_counts);
+    result["logical_page_ids"] = vector_i64_to_tensor(logical_page_ids);
+    result["target_block_ids"] = vector_i64_to_tensor(target_block_ids);
+    result["victim_page_ids"] = vector_i64_to_tensor(victim_page_ids);
+    result["staging_indices"] = vector_i64_to_tensor(staging_indices);
+    result["selected_offsets"] = vector_i64_to_tensor(selected_offsets);
+    result["selected_page_ids"] = vector_i64_to_tensor(selected_detail);
+    result["miss_offsets"] = vector_i64_to_tensor(miss_offsets);
+    result["miss_page_ids"] = vector_i64_to_tensor(miss_detail);
+    result["fallback_offsets"] = vector_i64_to_tensor(fallback_offsets);
+    result["fallback_page_ids"] = vector_i64_to_tensor(fallback_detail);
+    return result;
+}
+
+py::dict lru_plan_installs_from_compact_gpu_inputs(
+    const std::vector<std::string>& request_ids,
+    const std::string& layer_name,
+    int64_t group_idx,
+    torch::Tensor row_request_indices,
+    torch::Tensor context_lens,
+    torch::Tensor remote_page_ids,
+    torch::Tensor remote_page_table,
+    torch::Tensor remote_page_counts,
+    torch::Tensor local_page_ids,
+    torch::Tensor local_page_counts,
+    int64_t fallback_access_step,
+    bool include_details) {
+    check_cpu_i64_tensor(row_request_indices, "row_request_indices", 1);
+    check_cuda_i32_tensor(context_lens, "context_lens", 1);
+    check_cuda_i32_tensor(remote_page_ids, "remote_page_ids", 2);
+    check_cuda_i32_tensor(remote_page_table, "remote_page_table", 2);
+    check_cuda_i32_tensor(remote_page_counts, "remote_page_counts", 1);
+    check_cuda_i32_tensor(local_page_ids, "local_page_ids", 2);
+    check_cuda_i32_tensor(local_page_counts, "local_page_counts", 1);
+
+    const int64_t num_rows = row_request_indices.size(0);
+    const int64_t remote_budget = remote_page_ids.size(1);
+    const int64_t local_budget = local_page_ids.size(1);
+    TORCH_CHECK(context_lens.size(0) >= num_rows, "context_lens too short");
+    TORCH_CHECK(remote_page_table.size(0) >= num_rows,
+                "remote_page_table rows too short");
+    TORCH_CHECK(remote_page_counts.size(0) >= num_rows,
+                "remote_page_counts too short");
+    TORCH_CHECK(local_page_counts.size(0) >= num_rows,
+                "local_page_counts too short");
+    TORCH_CHECK(remote_page_table.size(1) == remote_budget,
+                "remote_page_table budget mismatch");
+    TORCH_CHECK(local_page_ids.size(1) == local_budget,
+                "local_page_ids budget mismatch");
+
+    const int64_t context_off = 0;
+    const int64_t remote_counts_off = context_off + num_rows;
+    const int64_t local_counts_off = remote_counts_off + num_rows;
+    const int64_t remote_page_ids_off = local_counts_off + num_rows;
+    const int64_t remote_page_table_off =
+        remote_page_ids_off + num_rows * remote_budget;
+    const int64_t local_page_ids_off =
+        remote_page_table_off + num_rows * remote_budget;
+    const int64_t packed_values =
+        local_page_ids_off + num_rows * local_budget;
+
+    auto packed_gpu = torch::empty(
+        {packed_values},
+        torch::TensorOptions()
+            .dtype(torch::kInt64)
+            .device(context_lens.device()));
+
+    if (packed_values > 0) {
+        constexpr int threads = 256;
+        const int64_t blocks_i64 = std::min<int64_t>(
+            (packed_values + threads - 1) / threads,
+            65535);
+        const dim3 blocks(static_cast<unsigned int>(std::max<int64_t>(1, blocks_i64)));
+        pack_lru_compact_inputs_kernel<<<
+            blocks,
+            threads,
+            0,
+            at::cuda::getCurrentCUDAStream(context_lens.get_device())>>>(
+            context_lens.data_ptr<int32_t>(),
+            remote_page_ids.data_ptr<int32_t>(),
+            remote_page_table.data_ptr<int32_t>(),
+            remote_page_counts.data_ptr<int32_t>(),
+            local_page_ids.data_ptr<int32_t>(),
+            local_page_counts.data_ptr<int32_t>(),
+            packed_gpu.data_ptr<int64_t>(),
+            num_rows,
+            remote_budget,
+            local_budget);
+        CHECK_CUDA(cudaGetLastError());
+    }
+
+    std::vector<int64_t> packed_host(static_cast<size_t>(packed_values));
+    if (packed_values > 0) {
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream(
+            context_lens.get_device());
+        CHECK_CUDA(cudaMemcpyAsync(
+            packed_host.data(),
+            packed_gpu.data_ptr<int64_t>(),
+            static_cast<size_t>(packed_values) * sizeof(int64_t),
+            cudaMemcpyDeviceToHost,
+            stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+    }
+
+    auto options = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU);
+    auto context_cpu = torch::from_blob(
+        packed_host.data() + context_off, {num_rows}, options);
+    auto remote_counts_cpu = torch::from_blob(
+        packed_host.data() + remote_counts_off, {num_rows}, options);
+    auto local_counts_cpu = torch::from_blob(
+        packed_host.data() + local_counts_off, {num_rows}, options);
+    auto remote_page_ids_cpu = torch::from_blob(
+        packed_host.data() + remote_page_ids_off,
+        {num_rows, remote_budget},
+        options);
+    auto remote_page_table_cpu = torch::from_blob(
+        packed_host.data() + remote_page_table_off,
+        {num_rows, remote_budget},
+        options);
+    auto local_page_ids_cpu = torch::from_blob(
+        packed_host.data() + local_page_ids_off,
+        {num_rows, local_budget},
+        options);
+
+    return lru_plan_installs_from_compact_cpu(
+        request_ids,
+        layer_name,
+        group_idx,
+        row_request_indices,
+        context_cpu,
+        remote_page_ids_cpu,
+        remote_page_table_cpu,
+        remote_counts_cpu,
+        local_page_ids_cpu,
+        local_counts_cpu,
+        fallback_access_step,
+        include_details);
+}
+
+void lru_commit_installs_cpu(
+    const std::vector<std::string>& request_ids,
+    const std::string& layer_name,
+    int64_t group_idx,
+    torch::Tensor request_indices,
+    torch::Tensor request_offsets,
+    torch::Tensor logical_page_ids,
+    torch::Tensor target_block_ids,
+    torch::Tensor victim_page_ids,
+    torch::Tensor access_steps,
+    torch::Tensor request_success_mask) {
+    check_cpu_i64_tensor(request_indices, "request_indices", 1);
+    check_cpu_i64_tensor(request_offsets, "request_offsets", 1);
+    check_cpu_i64_tensor(logical_page_ids, "logical_page_ids", 1);
+    check_cpu_i64_tensor(target_block_ids, "target_block_ids", 1);
+    check_cpu_i64_tensor(victim_page_ids, "victim_page_ids", 1);
+    check_cpu_i64_tensor(access_steps, "access_steps", 1);
+    check_cpu_i64_tensor(request_success_mask, "request_success_mask", 1);
+
+    const int64_t num_requests = request_indices.size(0);
+    TORCH_CHECK(request_offsets.size(0) == num_requests + 1,
+                "request_offsets length mismatch");
+    TORCH_CHECK(access_steps.size(0) >= num_requests,
+                "access_steps length mismatch");
+    TORCH_CHECK(request_success_mask.size(0) >= num_requests,
+                "request_success_mask length mismatch");
+
+    const int64_t* req_ptr = request_indices.data_ptr<int64_t>();
+    const int64_t* offsets_ptr = request_offsets.data_ptr<int64_t>();
+    const int64_t* logical_ptr = logical_page_ids.data_ptr<int64_t>();
+    const int64_t* target_ptr = target_block_ids.data_ptr<int64_t>();
+    const int64_t* victim_ptr = victim_page_ids.data_ptr<int64_t>();
+    const int64_t* access_ptr = access_steps.data_ptr<int64_t>();
+    const int64_t* success_ptr = request_success_mask.data_ptr<int64_t>();
+
+    py::gil_scoped_release release;
+    std::lock_guard<std::mutex> lock(g_lru_mutex);
+    for (int64_t row = 0; row < num_requests; ++row) {
+        if (success_ptr[row] == 0) continue;
+        const int64_t req_idx = req_ptr[row];
+        if (req_idx < 0 || req_idx >= static_cast<int64_t>(request_ids.size())) {
+            continue;
+        }
+        const int64_t begin = offsets_ptr[row];
+        const int64_t end = offsets_ptr[row + 1];
+        if (begin >= end) continue;
+
+        const LruKey key{request_ids[static_cast<size_t>(req_idx)],
+                         layer_name,
+                         static_cast<int32_t>(group_idx)};
+        auto state_it = g_lru_states.find(key);
+        if (state_it == g_lru_states.end()) {
+            continue;
+        }
+        LruState& state = state_it->second;
+        for (int64_t idx = begin; idx < end; ++idx) {
+            const int64_t logical_page = logical_ptr[idx];
+            const int64_t target_block = target_ptr[idx];
+            const int64_t victim_page = victim_ptr[idx];
+            auto current_it = state.block_to_logical.find(target_block);
+            if (current_it != state.block_to_logical.end()) {
+                const int64_t current_page = current_it->second;
+                state.logical_to_block.erase(current_page);
+                state.last_access_step.erase(current_page);
+            }
+            state.logical_to_block.erase(victim_page);
+            state.last_access_step.erase(victim_page);
+            state.logical_to_block[logical_page] = target_block;
+            state.block_to_logical[target_block] = logical_page;
+            state.last_access_step[logical_page] = access_ptr[row];
+        }
+        state.version += 1;
+    }
+}
+
+void lru_clear_cpu(py::object request_id_obj = py::none()) {
+    std::lock_guard<std::mutex> lock(g_lru_mutex);
+    if (request_id_obj.is_none()) {
+        g_lru_states.clear();
+        return;
+    }
+    const std::string request_id = py::cast<std::string>(request_id_obj);
+    for (auto it = g_lru_states.begin(); it != g_lru_states.end();) {
+        if (it->first.request_id == request_id) {
+            it = g_lru_states.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // ScopedDevice: restore caller's CUDA device on scope exit
@@ -535,6 +1474,84 @@ __global__ void build_remote_page_table_kernel(
     // Write final count for this row
     if (threadIdx.x == 0) {
         remote_page_counts[row_idx] = s_count;
+    }
+}
+
+__global__ void build_remote_page_table_with_lru_inputs_kernel(
+    const int32_t* __restrict__ block_tables,        // [num_requests, max_table_len]
+    const int32_t* __restrict__ selected_pages,      // [num_rows, budget]
+    const int32_t* __restrict__ context_lens,        // [num_rows]
+    const int32_t* __restrict__ row_to_request,      // [num_rows]
+    const int32_t* __restrict__ page_to_staging_map, // [MAX_BATCH_SIZE * MAX_LOGICAL_PAGES_PER_REQUEST]
+    int num_rows,
+    int num_requests,
+    int max_table_len,
+    int budget,
+    int tokens_per_block,
+    // Outputs
+    int32_t* __restrict__ remote_page_table,         // [num_rows, budget] compact staging indices
+    int32_t* __restrict__ remote_page_counts,        // [num_rows]
+    int32_t* __restrict__ remote_page_ids,           // [num_rows, budget] compact logical page ids
+    int32_t* __restrict__ local_page_ids,            // [num_rows, budget] compact selected local page ids
+    int32_t* __restrict__ local_page_counts)         // [num_rows]
+{
+    const int row_idx = blockIdx.x;
+    if (row_idx >= num_rows) return;
+
+    const int req_idx = row_to_request[row_idx];
+    if (req_idx < 0 || req_idx >= num_requests || req_idx >= MAX_BATCH_SIZE) {
+        if (threadIdx.x == 0) {
+            remote_page_counts[row_idx] = 0;
+            local_page_counts[row_idx] = 0;
+        }
+        return;
+    }
+
+    const int ctx_len = context_lens[row_idx];
+    const int max_pages = (ctx_len + tokens_per_block - 1) / tokens_per_block;
+    const int32_t* row_selected = selected_pages + row_idx * budget;
+    const int32_t* row_block_table = block_tables + req_idx * max_table_len;
+    const int32_t* req_staging_map = page_to_staging_map + req_idx * MAX_LOGICAL_PAGES_PER_REQUEST;
+
+    int32_t* remote_out_row = remote_page_table + row_idx * budget;
+    int32_t* remote_page_row = remote_page_ids + row_idx * budget;
+    int32_t* local_page_row = local_page_ids + row_idx * budget;
+
+    __shared__ int32_t s_remote_count;
+    __shared__ int32_t s_local_count;
+    if (threadIdx.x == 0) {
+        s_remote_count = 0;
+        s_local_count = 0;
+    }
+    __syncthreads();
+
+    for (int i = threadIdx.x; i < budget; i += blockDim.x) {
+        const int32_t page_id = row_selected[i];
+        if (page_id < 0 || page_id >= max_pages) continue;
+        if (page_id >= max_table_len || page_id >= MAX_LOGICAL_PAGES_PER_REQUEST) continue;
+
+        const int32_t block_id = row_block_table[page_id];
+        if (block_id == REMOTE_BLOCK_ID) {
+            const int32_t staging_idx = req_staging_map[page_id];
+            if (staging_idx >= 0) {
+                const int32_t out_slot = atomicAdd(&s_remote_count, 1);
+                if (out_slot < budget) {
+                    remote_out_row[out_slot] = staging_idx;
+                    remote_page_row[out_slot] = page_id;
+                }
+            }
+        } else if (block_id >= 0) {
+            const int32_t out_slot = atomicAdd(&s_local_count, 1);
+            if (out_slot < budget) {
+                local_page_row[out_slot] = page_id;
+            }
+        }
+    }
+
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        remote_page_counts[row_idx] = s_remote_count;
+        local_page_counts[row_idx] = s_local_count;
     }
 }
 
@@ -1317,6 +2334,7 @@ struct PersistentWorkerState {
     BatchFetchRequest* d_request_buf = nullptr;
     int32_t* d_request_signal = nullptr;
     int32_t* d_stop_flag = nullptr;
+    uint64_t* d_dummy_heartbeat = nullptr;
     PrefillGatherTiming* d_prefill_timing = nullptr;
 
     // Decode GPU allocations
@@ -1354,9 +2372,9 @@ struct PersistentWorkerState {
     int num_layers = 0;
     PeerStoreMode peer_store_mode = PeerStoreMode::ThreadStore;
 
-    // Persistent kernel runs in its own CUDA context to avoid blocking
-    // cudaDeviceSynchronize() in the main context.
-    CUcontext pk_context = nullptr;
+    // Persistent kernel runs in the main CUDA context on its own stream.
+    // Python patches device-wide synchronizes to stream synchronizes while the
+    // service kernel is resident, avoiding cross-context time-slicing overhead.
     cudaStream_t persistent_stream = nullptr;
 
     bool initialized = false;
@@ -1526,10 +2544,7 @@ void init_prefill_worker(
     {
         ScopedDevice guard(prefill_device);
 
-        int least_prio = 0, greatest_prio = 0;
-        CHECK_CUDA(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
-        CHECK_CUDA(cudaStreamCreateWithPriority(
-            &g_worker.persistent_stream, cudaStreamNonBlocking, greatest_prio));
+        create_lserve_pk_stream(&g_worker.persistent_stream);
 
         // Reserve shared memory for TMA tiles
         int max_smem = 0;
@@ -1578,7 +2593,7 @@ void init_prefill_worker(
             static_cast<int32_t>(g_worker.peer_store_mode),
             g_worker.d_prefill_timing,
             64,    // min_sleep
-            8192   // max_sleep
+            10000000   // max_sleep
         );
         CHECK_CUDA(cudaGetLastError());
     }
@@ -1600,10 +2615,7 @@ void shutdown_worker()
     if (g_worker.ipc_mode) {
         // IPC mode: only free locally-allocated buffers
         if (g_worker.prefill_device >= 0 && g_worker.d_stop_flag) {
-            // Switch to PK context to stop the kernel
-            if (g_worker.pk_context) {
-                cuCtxSetCurrent(g_worker.pk_context);
-            }
+            ScopedDevice guard(g_worker.prefill_device);
             int32_t one = 1;
             cudaMemcpy(g_worker.d_stop_flag, &one, sizeof(int32_t),
                        cudaMemcpyHostToDevice);
@@ -1612,6 +2624,7 @@ void shutdown_worker()
                 cudaStreamDestroy(g_worker.persistent_stream);
             }
             cudaFree(g_worker.d_stop_flag);
+            if (g_worker.d_dummy_heartbeat) cudaFree(g_worker.d_dummy_heartbeat);
             if (g_worker.d_prefill_timing) cudaFree(g_worker.d_prefill_timing);
             if (g_worker.d_req_block_table) cudaFree(g_worker.d_req_block_table);
             if (g_worker.d_slot_epoch) cudaFree(g_worker.d_slot_epoch);
@@ -1626,9 +2639,6 @@ void shutdown_worker()
             }
             if (g_worker.d_rows_per_page) cudaFree(g_worker.d_rows_per_page);
             if (g_worker.d_page_bytes) cudaFree(g_worker.d_page_bytes);
-            if (g_worker.pk_context) {
-                cuCtxDestroy(g_worker.pk_context);
-            }
         }
         if (g_worker.decode_device >= 0) {
             // Decode side: free locally allocated buffers
@@ -1653,6 +2663,9 @@ void shutdown_worker()
             CHECK_CUDA(cudaFree(g_worker.d_request_buf));
             CHECK_CUDA(cudaFree(g_worker.d_request_signal));
             CHECK_CUDA(cudaFree(g_worker.d_stop_flag));
+            if (g_worker.d_dummy_heartbeat) {
+                CHECK_CUDA(cudaFree(g_worker.d_dummy_heartbeat));
+            }
             CHECK_CUDA(cudaFree(g_worker.d_prefill_timing));
         }
         {
@@ -1676,6 +2689,73 @@ void shutdown_worker()
     }
 
     g_worker = PersistentWorkerState{};
+}
+
+void init_dummy_resident_worker(
+    int prefill_device,
+    int num_blocks,
+    int block_threads,
+    int smem_bytes,
+    int spin_iters,
+    int sleep_ns,
+    int mode)
+{
+    TORCH_CHECK(!g_worker.initialized, "Persistent worker already initialized");
+    TORCH_CHECK(prefill_device >= 0, "prefill_device must be non-negative");
+    TORCH_CHECK(num_blocks > 0, "num_blocks must be positive");
+    TORCH_CHECK(block_threads > 0, "block_threads must be positive");
+    TORCH_CHECK(smem_bytes >= 0, "smem_bytes must be non-negative");
+    TORCH_CHECK(spin_iters >= 0, "spin_iters must be non-negative");
+    TORCH_CHECK(sleep_ns >= 0, "sleep_ns must be non-negative");
+    TORCH_CHECK(mode == 0 || mode == 1,
+                "dummy resident mode must be 0 (idle) or 1 (spin)");
+
+    ScopedDevice guard(prefill_device);
+    int max_smem = 0;
+    CHECK_CUDA(cudaDeviceGetAttribute(
+        &max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+        prefill_device));
+    TORCH_CHECK(
+        smem_bytes <= max_smem,
+        "dummy resident smem_bytes exceeds device opt-in max: smem_bytes=",
+        smem_bytes, ", max_smem=", max_smem);
+
+    CHECK_CUDA(cudaMalloc(&g_worker.d_stop_flag, sizeof(int32_t)));
+    CHECK_CUDA(cudaMemset(g_worker.d_stop_flag, 0, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&g_worker.d_dummy_heartbeat,
+                          static_cast<size_t>(num_blocks) * sizeof(uint64_t)));
+    CHECK_CUDA(cudaMemset(g_worker.d_dummy_heartbeat, 0,
+                          static_cast<size_t>(num_blocks) * sizeof(uint64_t)));
+    if (smem_bytes > 0) {
+        CHECK_CUDA(cudaFuncSetAttribute(
+            dummy_resident_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            smem_bytes));
+        CHECK_CUDA(cudaFuncSetAttribute(
+            dummy_resident_kernel,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared));
+    }
+    create_lserve_pk_stream(&g_worker.persistent_stream);
+    dummy_resident_kernel<<<dim3(num_blocks), dim3(block_threads), smem_bytes,
+                            g_worker.persistent_stream>>>(
+        g_worker.d_stop_flag,
+        g_worker.d_dummy_heartbeat,
+        spin_iters,
+        sleep_ns,
+        smem_bytes,
+        mode);
+    CHECK_CUDA(cudaGetLastError());
+
+    g_worker.prefill_device = prefill_device;
+    g_worker.decode_device = -1;
+    g_worker.ipc_mode = true;
+    g_worker.initialized = true;
+    printf("[LServe PK] Dummy resident kernel launched on prefill GPU %d "
+           "(%d blocks, %d threads/block, smem_bytes=%d, spin_iters=%d, "
+           "sleep_ns=%d, mode=%s)\n",
+           prefill_device, num_blocks, block_threads, smem_bytes, spin_iters,
+           sleep_ns, mode == 0 ? "idle" : "spin");
 }
 
 // ---------------------------------------------------------------------------
@@ -1872,6 +2952,91 @@ std::tuple<torch::Tensor, torch::Tensor> launch_build_remote_page_table(
     );
 
     return std::make_tuple(remote_page_table, remote_page_counts);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+launch_build_remote_page_table_with_lru_inputs(
+    torch::Tensor block_tables,
+    torch::Tensor selected_pages,
+    torch::Tensor context_lens,
+    torch::Tensor row_to_request,
+    int tokens_per_block)
+{
+    TORCH_CHECK(g_worker.initialized, "Worker not initialized");
+    TORCH_CHECK(block_tables.is_cuda(), "block_tables must be CUDA tensor");
+    TORCH_CHECK(selected_pages.is_cuda(), "selected_pages must be CUDA tensor");
+    TORCH_CHECK(context_lens.is_cuda(), "context_lens must be CUDA tensor");
+    TORCH_CHECK(row_to_request.is_cuda(), "row_to_request must be CUDA tensor");
+    TORCH_CHECK(block_tables.dim() == 2, "block_tables must be 2D");
+    TORCH_CHECK(selected_pages.dim() == 2, "selected_pages must be 2D");
+    TORCH_CHECK(context_lens.dim() == 1, "context_lens must be 1D");
+    TORCH_CHECK(row_to_request.dim() == 1, "row_to_request must be 1D");
+    TORCH_CHECK(block_tables.dtype() == torch::kInt32,
+                "block_tables must have dtype int32");
+    TORCH_CHECK(selected_pages.dtype() == torch::kInt32,
+                "selected_pages must have dtype int32");
+    TORCH_CHECK(context_lens.dtype() == torch::kInt32,
+                "context_lens must have dtype int32");
+    TORCH_CHECK(row_to_request.dtype() == torch::kInt32,
+                "row_to_request must have dtype int32");
+    TORCH_CHECK(block_tables.is_contiguous(), "block_tables must be contiguous");
+    TORCH_CHECK(selected_pages.is_contiguous(), "selected_pages must be contiguous");
+    TORCH_CHECK(context_lens.is_contiguous(), "context_lens must be contiguous");
+    TORCH_CHECK(row_to_request.is_contiguous(), "row_to_request must be contiguous");
+
+    const int num_rows = selected_pages.size(0);
+    const int num_requests = block_tables.size(0);
+    const int max_table_len = block_tables.size(1);
+    const int budget = selected_pages.size(1);
+    TORCH_CHECK(context_lens.size(0) >= num_rows,
+                "context_lens length must cover selected rows");
+    TORCH_CHECK(row_to_request.size(0) >= num_rows,
+                "row_to_request length must cover selected rows");
+
+    auto device = block_tables.device();
+    auto options = torch::TensorOptions().dtype(torch::kInt32).device(device);
+    auto remote_page_table = torch::full({num_rows, budget}, -1, options);
+    auto remote_page_counts = torch::zeros({num_rows}, options);
+    auto remote_page_ids = torch::full({num_rows, budget}, -1, options);
+    auto local_page_ids = torch::full({num_rows, budget}, -1, options);
+    auto local_page_counts = torch::zeros({num_rows}, options);
+
+    if (num_rows == 0 || budget == 0) {
+        return std::make_tuple(
+            remote_page_table,
+            remote_page_counts,
+            remote_page_ids,
+            local_page_ids,
+            local_page_counts);
+    }
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid(num_rows);
+    dim3 block(std::min(budget, 256));
+    build_remote_page_table_with_lru_inputs_kernel<<<grid, block, 0, stream>>>(
+        block_tables.data_ptr<int32_t>(),
+        selected_pages.data_ptr<int32_t>(),
+        context_lens.data_ptr<int32_t>(),
+        row_to_request.data_ptr<int32_t>(),
+        g_worker.d_page_to_staging_map,
+        num_rows,
+        num_requests,
+        max_table_len,
+        budget,
+        tokens_per_block,
+        remote_page_table.data_ptr<int32_t>(),
+        remote_page_counts.data_ptr<int32_t>(),
+        remote_page_ids.data_ptr<int32_t>(),
+        local_page_ids.data_ptr<int32_t>(),
+        local_page_counts.data_ptr<int32_t>()
+    );
+
+    return std::make_tuple(
+        remote_page_table,
+        remote_page_counts,
+        remote_page_ids,
+        local_page_ids,
+        local_page_counts);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> launch_build_remote_page_table_for_heads(
@@ -2212,6 +3377,25 @@ bool is_initialized()
     return g_worker.initialized;
 }
 
+std::tuple<int64_t, int64_t> get_pointer_range(int64_t ptr)
+{
+    TORCH_CHECK(ptr != 0, "Pointer must be non-zero");
+    CUdeviceptr range_start = 0;
+    size_t range_size = 0;
+    CHECK_CU(cuPointerGetAttribute(
+        &range_start,
+        CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,
+        static_cast<CUdeviceptr>(ptr)));
+    CHECK_CU(cuPointerGetAttribute(
+        &range_size,
+        CU_POINTER_ATTRIBUTE_RANGE_SIZE,
+        static_cast<CUdeviceptr>(ptr)));
+    TORCH_CHECK(range_start != 0, "Pointer range start is zero");
+    TORCH_CHECK(range_size > 0, "Pointer range size is zero");
+    return std::make_tuple(static_cast<int64_t>(range_start),
+                           static_cast<int64_t>(range_size));
+}
+
 // ---------------------------------------------------------------------------
 // init_prefill_worker_ipc
 //
@@ -2409,26 +3593,17 @@ void init_prefill_worker_ipc(
                               peer_staging_tma_page_descs.data(),
                               num_layers * sizeof(CUtensorMap),
                               cudaMemcpyHostToDevice));
-        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_CUDA(cudaGetLastError());
     }
 
-    // Launch persistent kernel in a SEPARATE CUDA context.
-    // This ensures cudaDeviceSynchronize() in the main context (PyTorch)
-    // does NOT wait for the infinite-loop persistent kernel.
+    // Launch persistent kernel in the main CUDA context on a dedicated stream.
+    // Keeping it in-context avoids driver context time-slicing with PyTorch
+    // inference kernels; Python-side synchronization must avoid device-wide
+    // sync while this infinite-loop service kernel is resident.
     {
-        CUcontext main_ctx = nullptr;
-        CHECK_CU(cuCtxGetCurrent(&main_ctx));
+        ScopedDevice guard(prefill_device);
 
-        // Create a new context on the same device
-        CUdevice cu_device;
-        CHECK_CU(cuDeviceGet(&cu_device, prefill_device));
-        CHECK_CU(cuCtxCreate(&g_worker.pk_context, 0, cu_device));
-        // Now pk_context is current
-
-        int least_prio = 0, greatest_prio = 0;
-        CHECK_CUDA(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
-        CHECK_CUDA(cudaStreamCreateWithPriority(
-            &g_worker.persistent_stream, cudaStreamNonBlocking, greatest_prio));
+        create_lserve_pk_stream(&g_worker.persistent_stream);
 
         int max_smem = 0;
         CHECK_CUDA(cudaDeviceGetAttribute(
@@ -2477,9 +3652,6 @@ void init_prefill_worker_ipc(
             8192   // max_sleep ns
         );
         CHECK_CUDA(cudaGetLastError());
-
-        // Restore main context — persistent kernel continues in pk_context
-        CHECK_CU(cuCtxSetCurrent(main_ctx));
     }
 
     // Keep tensors alive for lifetime of worker
@@ -2498,6 +3670,275 @@ void init_prefill_worker_ipc(
            (unsigned long)local_signal_in_ptr,
            (unsigned long)local_request_buffer_ptr,
            max_page_bytes, g_worker.num_layers, g_worker.max_pages_per_request);
+}
+
+// ---------------------------------------------------------------------------
+// init_prefill_worker_ipc_raw
+//
+// MPS-worker initialization. The worker process opens CUDA IPC segment handles
+// itself and passes per-layer raw KV view pointers here. No torch::Tensor from
+// the prefill process is valid in this process.
+// ---------------------------------------------------------------------------
+
+void init_prefill_worker_ipc_raw(
+    std::vector<int64_t> kv_cache_ptrs,
+    std::vector<int64_t> kv_cache_bytes,
+    std::vector<int32_t> page_bytes_per_layer,
+    int prefill_device,
+    int decode_device,
+    int max_pages_per_request,
+    int64_t ipc_staging_ptr,
+    int64_t ipc_completion_ptr,
+    int64_t local_signal_in_ptr,
+    int64_t local_request_buffer_ptr,
+    int max_miss_pages,
+    std::vector<int32_t> layer_to_group,
+    int num_sms,
+    int block_threads)
+{
+    TORCH_CHECK(!g_worker.initialized, "Prefill TMA worker already initialized");
+    TORCH_CHECK(!kv_cache_ptrs.empty(), "kv_cache_ptrs must be non-empty");
+    TORCH_CHECK(kv_cache_ptrs.size() == kv_cache_bytes.size(),
+                "kv_cache_ptrs and kv_cache_bytes must have the same length");
+    TORCH_CHECK(kv_cache_ptrs.size() == page_bytes_per_layer.size(),
+                "kv_cache_ptrs and page_bytes_per_layer must have the same length");
+    TORCH_CHECK(!layer_to_group.empty(), "layer_to_group must be non-empty");
+    TORCH_CHECK(layer_to_group.size() == kv_cache_ptrs.size(),
+                "layer_to_group must match kv_cache_ptrs length");
+    TORCH_CHECK(prefill_device >= 0, "prefill_device must be non-negative");
+    TORCH_CHECK(max_pages_per_request > 0,
+                "max_pages_per_request must be positive");
+    TORCH_CHECK(max_miss_pages > 0, "max_miss_pages must be positive");
+    TORCH_CHECK(ipc_staging_ptr != 0, "IPC staging pointer must be non-zero");
+    TORCH_CHECK(ipc_completion_ptr != 0,
+                "IPC completion pointer must be non-zero");
+    TORCH_CHECK(local_signal_in_ptr != 0,
+                "Local signal_in pointer must be non-zero");
+    TORCH_CHECK(local_request_buffer_ptr != 0,
+                "Local request_buffer pointer must be non-zero");
+
+    const int num_layers = static_cast<int>(kv_cache_ptrs.size());
+    int max_page_bytes = 0;
+    std::vector<int32_t> rows_per_page_host(num_layers, 0);
+    for (int layer = 0; layer < num_layers; ++layer) {
+        const int64_t ptr = kv_cache_ptrs[layer];
+        const int64_t total_pool_bytes = kv_cache_bytes[layer];
+        const int page_bytes = page_bytes_per_layer[layer];
+        TORCH_CHECK(ptr != 0, "kv_cache_ptrs entries must be non-zero");
+        TORCH_CHECK(total_pool_bytes > 0,
+                    "kv_cache_bytes entries must be positive");
+        TORCH_CHECK(page_bytes > 0,
+                    "page_bytes_per_layer entries must be positive");
+        TORCH_CHECK(total_pool_bytes % TILE_C == 0,
+                    "KV pool bytes must be divisible by TILE_C=", TILE_C,
+                    ", got bytes=", total_pool_bytes, " at layer=", layer);
+        TORCH_CHECK(page_bytes % TILE_C == 0,
+                    "page bytes must be divisible by TILE_C=", TILE_C,
+                    ", got page_bytes=", page_bytes, " at layer=", layer);
+        const int rows_per_page = page_bytes / TILE_C;
+        TORCH_CHECK(rows_per_page % TILE_R == 0,
+                    "rows_per_page must be divisible by TILE_R=", TILE_R,
+                    " at layer=", layer);
+        rows_per_page_host[layer] = rows_per_page;
+        max_page_bytes = std::max(max_page_bytes, page_bytes);
+    }
+
+    {
+        ScopedDevice guard(prefill_device);
+        if (decode_device >= 0 && decode_device != prefill_device) {
+            int can_access = 0;
+            CHECK_CUDA(cudaDeviceCanAccessPeer(
+                &can_access, prefill_device, decode_device));
+            TORCH_CHECK(can_access != 0,
+                        "MPS worker cannot access decode device ",
+                        decode_device, " from prefill device ", prefill_device);
+            cudaError_t err = cudaDeviceEnablePeerAccess(decode_device, 0);
+            if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
+                CHECK_CUDA(err);
+            }
+            cudaGetLastError();
+        }
+    }
+
+    g_worker.prefill_device = prefill_device;
+    g_worker.decode_device = -1;
+    g_worker.page_elems = max_page_bytes;
+    g_worker.rows_per_page = max_page_bytes / TILE_C;
+    g_worker.max_pages_per_request = max_pages_per_request;
+    g_worker.num_layers = num_layers;
+    g_worker.num_layer_to_group = static_cast<int>(layer_to_group.size());
+    g_worker.num_block_table_groups = MAX_KV_GROUPS;
+    g_worker.peer_store_mode = get_peer_store_mode();
+    g_worker.d_request_signal = reinterpret_cast<int32_t*>(local_signal_in_ptr);
+    g_worker.d_request_buf =
+        reinterpret_cast<BatchFetchRequest*>(local_request_buffer_ptr);
+    g_worker.d_staging = reinterpret_cast<uint8_t*>(ipc_staging_ptr);
+    g_worker.d_completion_signal =
+        reinterpret_cast<int32_t*>(ipc_completion_ptr);
+
+    {
+        ScopedDevice guard(prefill_device);
+        CHECK_CUDA(cudaMalloc(&g_worker.d_stop_flag, sizeof(int32_t)));
+        CHECK_CUDA(cudaMemset(g_worker.d_stop_flag, 0, sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_prefill_timing,
+                              sizeof(PrefillGatherTiming)));
+        CHECK_CUDA(cudaMemset(g_worker.d_prefill_timing, 0,
+                              sizeof(PrefillGatherTiming)));
+        const size_t req_table_bytes =
+            static_cast<size_t>(MAX_KV_GROUPS) * MAX_PK_SLOTS *
+            MAX_LOGICAL_PAGES_PER_REQUEST * sizeof(int32_t);
+        CHECK_CUDA(cudaMalloc(&g_worker.d_req_block_table, req_table_bytes));
+        CHECK_CUDA(cudaMemset(g_worker.d_req_block_table, 0xFF,
+                              req_table_bytes));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_slot_epoch,
+                              MAX_PK_SLOTS * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemset(g_worker.d_slot_epoch, 0,
+                              MAX_PK_SLOTS * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_layer_to_group,
+                              layer_to_group.size() * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_layer_to_group,
+                              layer_to_group.data(),
+                              layer_to_group.size() * sizeof(int32_t),
+                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_rows_per_page,
+                              num_layers * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_rows_per_page,
+                              rows_per_page_host.data(),
+                              num_layers * sizeof(int32_t),
+                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_page_bytes,
+                              num_layers * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_page_bytes,
+                              page_bytes_per_layer.data(),
+                              num_layers * sizeof(int32_t),
+                              cudaMemcpyHostToDevice));
+    }
+
+    g_worker.d_total_miss_count = nullptr;
+    g_worker.d_blocks_done_counter = nullptr;
+    g_worker.d_status = nullptr;
+    g_worker.d_dedup_bitmap = nullptr;
+    g_worker.d_page_to_staging_map = nullptr;
+
+    {
+        ScopedDevice guard(prefill_device);
+        std::vector<CUtensorMap> tma_descs(num_layers);
+        std::vector<CUtensorMap> peer_staging_tma_descs(num_layers);
+        std::vector<CUtensorMap> tma_page_descs(num_layers);
+        std::vector<CUtensorMap> peer_staging_tma_page_descs(num_layers);
+        for (int layer = 0; layer < num_layers; ++layer) {
+            const int rows_per_page = rows_per_page_host[layer];
+            const int page_bytes = page_bytes_per_layer[layer];
+            const int64_t total_pool_bytes = kv_cache_bytes[layer];
+            const uint64_t total_rows =
+                static_cast<uint64_t>(total_pool_bytes) / TILE_C;
+            void* kv_ptr = reinterpret_cast<void*>(kv_cache_ptrs[layer]);
+            tma_descs[layer] = create_tma_descriptor(kv_ptr, total_rows);
+            const uint64_t staging_rows =
+                (static_cast<uint64_t>(max_miss_pages) * page_bytes) / TILE_C;
+            peer_staging_tma_descs[layer] = create_tma_descriptor(
+                reinterpret_cast<void*>(ipc_staging_ptr), staging_rows);
+            if (g_worker.peer_store_mode == PeerStoreMode::TmaPageStore) {
+                TORCH_CHECK(rows_per_page <= MAX_TMA_BOX_ROWS,
+                            "tma_page peer-store mode cannot encode full-page "
+                            "TMA descriptors with rows_per_page=", rows_per_page,
+                            " at layer=", layer,
+                            "; use LSERVE_TMA_FETCH_PEER_STORE_MODE=tma");
+                tma_page_descs[layer] = create_tma_descriptor(
+                    kv_ptr, total_rows, static_cast<uint32_t>(rows_per_page));
+                peer_staging_tma_page_descs[layer] = create_tma_descriptor(
+                    reinterpret_cast<void*>(ipc_staging_ptr), staging_rows,
+                    static_cast<uint32_t>(rows_per_page));
+            } else {
+                tma_page_descs[layer] = tma_descs[layer];
+                peer_staging_tma_page_descs[layer] =
+                    peer_staging_tma_descs[layer];
+            }
+        }
+        CHECK_CUDA(cudaMalloc(&g_worker.d_tma_descs,
+                              num_layers * sizeof(CUtensorMap)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_tma_descs, tma_descs.data(),
+                              num_layers * sizeof(CUtensorMap),
+                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_peer_staging_tma_descs,
+                              num_layers * sizeof(CUtensorMap)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_peer_staging_tma_descs,
+                              peer_staging_tma_descs.data(),
+                              num_layers * sizeof(CUtensorMap),
+                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_tma_page_descs,
+                              num_layers * sizeof(CUtensorMap)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_tma_page_descs, tma_page_descs.data(),
+                              num_layers * sizeof(CUtensorMap),
+                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMalloc(&g_worker.d_peer_staging_tma_page_descs,
+                              num_layers * sizeof(CUtensorMap)));
+        CHECK_CUDA(cudaMemcpy(g_worker.d_peer_staging_tma_page_descs,
+                              peer_staging_tma_page_descs.data(),
+                              num_layers * sizeof(CUtensorMap),
+                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaGetLastError());
+    }
+
+    {
+        ScopedDevice guard(prefill_device);
+        create_lserve_pk_stream(&g_worker.persistent_stream);
+
+        int max_smem = 0;
+        CHECK_CUDA(cudaDeviceGetAttribute(
+            &max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+            prefill_device));
+        int launch_smem = std::min(98304, max_smem);
+        if (g_worker.peer_store_mode == PeerStoreMode::TmaPageStore) {
+            TORCH_CHECK(max_page_bytes <= max_smem,
+                        "tma_page peer-store mode requires page bytes <= max "
+                        "dynamic shared memory, got page_size_bytes=",
+                        max_page_bytes, ", max_smem=", max_smem);
+            launch_smem = max_page_bytes;
+        }
+        if (launch_smem > 0) {
+            CHECK_CUDA(cudaFuncSetAttribute(
+                prefill_persistent_gather_kernel,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                launch_smem));
+        }
+
+        prefill_persistent_gather_kernel<<<dim3(num_sms), dim3(block_threads),
+                                           launch_smem,
+                                           g_worker.persistent_stream>>>(
+            g_worker.d_tma_descs,
+            g_worker.d_peer_staging_tma_descs,
+            g_worker.d_tma_page_descs,
+            g_worker.d_peer_staging_tma_page_descs,
+            g_worker.d_rows_per_page,
+            g_worker.d_page_bytes,
+            g_worker.num_layers,
+            g_worker.d_staging,
+            g_worker.d_request_buf,
+            g_worker.d_request_signal,
+            g_worker.d_completion_signal,
+            g_worker.d_stop_flag,
+            nullptr,
+            g_worker.d_req_block_table,
+            g_worker.d_slot_epoch,
+            g_worker.d_layer_to_group,
+            g_worker.max_pages_per_request,
+            g_worker.num_layer_to_group,
+            g_worker.num_block_table_groups,
+            static_cast<int32_t>(g_worker.peer_store_mode),
+            g_worker.d_prefill_timing,
+            64,
+            8192);
+        CHECK_CUDA(cudaGetLastError());
+    }
+
+    g_worker.ipc_mode = true;
+    g_worker.initialized = true;
+
+    printf("[LServe PK] Raw IPC persistent kernel launched on prefill GPU %d "
+           "(%d SMs, %d threads/block, layers=%d, max_page_bytes=%d)\n",
+           prefill_device, num_sms, block_threads, num_layers,
+           max_page_bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -2638,6 +4079,72 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           "Return (request_signal, completion_signal, request_buf, "
           "staging, total_miss_count, status) raw device pointers");
 
+    m.def("lru_abi_version", &lru_abi_version,
+          "Return decode-side C++ LRU manager ABI version.");
+
+    m.def("lru_get_block_rows_for_layer_cpu",
+          &lru_get_block_rows_for_layer_cpu,
+          "Overlay one layer/group of decode-side LRU block rows on CPU.",
+          py::arg("request_ids"),
+          py::arg("layer_name"),
+          py::arg("group_idx"),
+          py::arg("base_rows"),
+          py::arg("row_lengths"),
+          py::arg("prompt_lens"),
+          py::arg("access_steps"),
+          py::arg("tokens_per_block"),
+          py::arg("local_page_budget"));
+
+    m.def("lru_plan_installs_from_compact_cpu",
+          &lru_plan_installs_from_compact_cpu,
+          "Plan decode-side LRU installs from compact PK/TMA inputs on CPU.",
+          py::arg("request_ids"),
+          py::arg("layer_name"),
+          py::arg("group_idx"),
+          py::arg("row_request_indices"),
+          py::arg("context_lens"),
+          py::arg("remote_page_ids"),
+          py::arg("remote_page_table"),
+          py::arg("remote_page_counts"),
+          py::arg("local_page_ids"),
+          py::arg("local_page_counts"),
+          py::arg("fallback_access_step"),
+          py::arg("include_details"));
+
+    m.def("lru_plan_installs_from_compact_gpu_inputs",
+          &lru_plan_installs_from_compact_gpu_inputs,
+          "Pack compact GPU LRU inputs, copy once to host, and plan installs.",
+          py::arg("request_ids"),
+          py::arg("layer_name"),
+          py::arg("group_idx"),
+          py::arg("row_request_indices"),
+          py::arg("context_lens"),
+          py::arg("remote_page_ids"),
+          py::arg("remote_page_table"),
+          py::arg("remote_page_counts"),
+          py::arg("local_page_ids"),
+          py::arg("local_page_counts"),
+          py::arg("fallback_access_step"),
+          py::arg("include_details"));
+
+    m.def("lru_commit_installs_cpu",
+          &lru_commit_installs_cpu,
+          "Commit successful request slices from a C++ LRU install plan.",
+          py::arg("request_ids"),
+          py::arg("layer_name"),
+          py::arg("group_idx"),
+          py::arg("request_indices"),
+          py::arg("request_offsets"),
+          py::arg("logical_page_ids"),
+          py::arg("target_block_ids"),
+          py::arg("victim_page_ids"),
+          py::arg("access_steps"),
+          py::arg("request_success_mask"));
+
+    m.def("lru_clear_cpu", &lru_clear_cpu,
+          "Clear C++ decode-side LRU state for one request or all requests.",
+          py::arg("request_id") = py::none());
+
     m.def("launch_split_selected_pages_by_residency",
           &launch_split_selected_pages_by_residency,
           "Split selected pages into local-only and remote-only page tensors.",
@@ -2665,6 +4172,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("launch_build_remote_page_table", &launch_build_remote_page_table,
           "Build compact per-row remote page table for Phase 4 remote attention. "
           "Returns (remote_page_table[num_rows, budget], remote_page_counts[num_rows]).",
+          py::arg("block_tables"),
+          py::arg("selected_pages"),
+          py::arg("context_lens"),
+          py::arg("row_to_request"),
+          py::arg("tokens_per_block"));
+
+    m.def("launch_build_remote_page_table_with_lru_inputs",
+          &launch_build_remote_page_table_with_lru_inputs,
+          "Build remote staging tables plus compact LRU install inputs. "
+          "Returns (remote_page_table, remote_page_counts, remote_page_ids, "
+          "local_page_ids, local_page_counts).",
           py::arg("block_tables"),
           py::arg("selected_pages"),
           py::arg("context_lens"),
@@ -2721,6 +4239,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("is_initialized", &is_initialized,
           "Return whether persistent worker is active");
 
+    m.def("get_pointer_range", &get_pointer_range,
+          "Return (allocation_range_start, allocation_range_size) for a CUDA pointer",
+          py::arg("ptr"));
+
     m.def("init_prefill_worker_ipc", &init_prefill_worker_ipc,
           "Initialize persistent kernel on prefill using IPC-mapped pointers",
           py::arg("kv_cache_pools"),
@@ -2734,6 +4256,33 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("layer_to_group"),
           py::arg("num_sms") = PERSISTENT_NUM_SMS,
           py::arg("block_threads") = PERSISTENT_BLOCK_THREADS);
+
+    m.def("init_prefill_worker_ipc_raw", &init_prefill_worker_ipc_raw,
+          "Initialize persistent kernel from raw IPC-opened pointers for an MPS worker",
+          py::arg("kv_cache_ptrs"),
+          py::arg("kv_cache_bytes"),
+          py::arg("page_bytes_per_layer"),
+          py::arg("prefill_device"),
+          py::arg("decode_device"),
+          py::arg("max_pages_per_request"),
+          py::arg("ipc_staging_ptr"),
+          py::arg("ipc_completion_ptr"),
+          py::arg("local_signal_in_ptr"),
+          py::arg("local_request_buffer_ptr"),
+          py::arg("max_miss_pages"),
+          py::arg("layer_to_group"),
+          py::arg("num_sms") = PERSISTENT_NUM_SMS,
+          py::arg("block_threads") = PERSISTENT_BLOCK_THREADS);
+
+    m.def("init_dummy_resident_worker", &init_dummy_resident_worker,
+          "Initialize a dummy resident kernel for serving interference diagnostics",
+          py::arg("prefill_device"),
+          py::arg("num_blocks"),
+          py::arg("block_threads"),
+          py::arg("smem_bytes"),
+          py::arg("spin_iters"),
+          py::arg("sleep_ns"),
+          py::arg("mode"));
 
     m.def("init_decode_worker_ipc", &init_decode_worker_ipc,
           "Initialize decode-side worker with IPC-mapped pointers to prefill",

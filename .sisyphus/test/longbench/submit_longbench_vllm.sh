@@ -39,15 +39,21 @@ STATIC_SPARSITY=${STATIC_SPARSITY:-0.5}
 LSERVE_KV_DTYPE=${LSERVE_KV_DTYPE:-"int8"}  # int4 / int8
 SYNC_REQUESTS=${SYNC_REQUESTS:-0}
 CLIENT_CONCURRENCY=${CLIENT_CONCURRENCY:-6}
+REPEAT_FIRST_INPUT=${REPEAT_FIRST_INPUT:-0}
 if [ "${SYNC_REQUESTS}" = "1" ]; then
     REQUEST_MODE_SUFFIX="sync"
 else
     REQUEST_MODE_SUFFIX="async_c${CLIENT_CONCURRENCY}"
 fi
-if [ "${ATTN_BACKEND}" = "FLASH_ATTN" ]; then
-    SUFFIX="flash_attn_pd_p2pnccl_${REQUEST_MODE_SUFFIX}"
+if [ "${REPEAT_FIRST_INPUT}" = "1" ]; then
+    REQUEST_INPUT_SUFFIX="_repeat_first"
 else
-    SUFFIX="lserve_pd_p2pnccl_sparse${STATIC_SPARSITY}_${SPARSE_DECODE_MODE}_${LSERVE_KV_DTYPE}_${REQUEST_MODE_SUFFIX}"
+    REQUEST_INPUT_SUFFIX=""
+fi
+if [ "${ATTN_BACKEND}" = "FLASH_ATTN" ]; then
+    SUFFIX="flash_attn_pd_p2pnccl_${REQUEST_MODE_SUFFIX}${REQUEST_INPUT_SUFFIX}"
+else
+    SUFFIX="lserve_pd_p2pnccl_sparse${STATIC_SPARSITY}_${SPARSE_DECODE_MODE}_${LSERVE_KV_DTYPE}_${REQUEST_MODE_SUFFIX}${REQUEST_INPUT_SUFFIX}"
 fi
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-16384}
 DATA_DIR=${DATA_DIR:-/dockerdata/.cache/huggingface/datasets/downloads/extracted/43b5247cb67c11d14221be6ecde565177a7bcdc796534584a0254ccfbf9ee3ee/data}
@@ -309,6 +315,7 @@ printf "Enable profile: %s (set ENABLE_PROFILE=1 to enable)\n" \
     "$([ "${ENABLE_PROFILE}" = "0" ] && echo off || echo on)"
 printf "Sync requests: %s\n" "${SYNC_REQUESTS}"
 printf "Client concurrency: %s\n" "${CLIENT_CONCURRENCY}"
+printf "Repeat first input: %s\n" "${REPEAT_FIRST_INPUT}"
 printf "Suffix: %s\n\n" "${SUFFIX}"
 printf "VLLM_HOST_IP: %s\n" "${VLLM_HOST_IP}"
 printf "no_proxy: %s\n" "${no_proxy}"
@@ -502,6 +509,9 @@ printf "============================================================\n"
 PRED_EXTRA_ARGS=()
 if [ "${SYNC_REQUESTS}" = "1" ]; then
     PRED_EXTRA_ARGS+=(--sync-requests)
+fi
+if [ "${REPEAT_FIRST_INPUT}" = "1" ]; then
+    PRED_EXTRA_ARGS+=(--repeat-first-input)
 fi
 
 if [ "${ENABLE_PROFILE}" != "0" ]; then

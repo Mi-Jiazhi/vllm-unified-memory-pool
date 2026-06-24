@@ -5,6 +5,8 @@ Define KV connector functionality mixin for model runners.
 """
 
 import copy
+import os
+import time
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING
@@ -30,6 +32,11 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
 logger = init_logger(__name__)
+
+
+def _lserve_hang_diag_enabled() -> bool:
+    value = os.environ.get("LSERVE_HANG_DIAG", "")
+    return value.lower() in {"1", "true", "yes", "on"}
 
 
 # Defined as a kv connector functionality mixin for ModelRunner (GPU, TPU)
@@ -93,22 +100,61 @@ class KVConnectorModelRunnerMixin:
         kv_connector = get_kv_transfer_group()
         assert isinstance(kv_connector, KVConnectorBase)
         assert scheduler_output.kv_connector_metadata is not None
+        diag_enabled = _lserve_hang_diag_enabled()
+        req_ids = [
+            getattr(request, "request_id", "<unknown>")
+            for request in getattr(
+                scheduler_output.kv_connector_metadata, "requests", ()
+            )
+        ]
+        if diag_enabled:
+            logger.warning(
+                "[LSERVE_HANG_DIAG] KV connector begin req_ids=%s "
+                "wait_for_save=%s defer_finalize=%s",
+                req_ids,
+                wait_for_save,
+                defer_finalize,
+            )
         kv_connector.bind_connector_metadata(scheduler_output.kv_connector_metadata)
 
         # Background KV cache transfers happen here.
         # These transfers are designed to be async and the requests
         # involved may be disjoint from the running requests.
         # Do this here to save a collective_rpc.
+        if diag_enabled:
+            logger.warning("[LSERVE_HANG_DIAG] KV connector start_load_kv begin")
         kv_connector.start_load_kv(get_forward_context())
+        if diag_enabled:
+            logger.warning("[LSERVE_HANG_DIAG] KV connector start_load_kv done")
         try:
             yield output
         finally:
             if wait_for_save and not defer_finalize:
+                if diag_enabled:
+                    logger.warning(
+                        "[LSERVE_HANG_DIAG] KV connector wait_for_save begin"
+                    )
+                    wait_start = time.perf_counter()
                 kv_connector.wait_for_save()
+                if diag_enabled:
+                    logger.warning(
+                        "[LSERVE_HANG_DIAG] KV connector wait_for_save done "
+                        "elapsed=%.3fs",
+                        time.perf_counter() - wait_start,
+                    )
 
+            if diag_enabled:
+                logger.warning("[LSERVE_HANG_DIAG] KV connector get_finished begin")
             output.finished_sending, output.finished_recving = (
                 kv_connector.get_finished(scheduler_output.finished_req_ids)
             )
+            if diag_enabled:
+                logger.warning(
+                    "[LSERVE_HANG_DIAG] KV connector get_finished done "
+                    "finished_sending=%s finished_recving=%s",
+                    output.finished_sending,
+                    output.finished_recving,
+                )
             output.invalid_block_ids = kv_connector.get_block_ids_with_load_errors()
 
             output.kv_connector_stats = kv_connector.get_kv_connector_stats()

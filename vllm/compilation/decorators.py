@@ -31,6 +31,7 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 from .monitor import monitor_profiling_run, monitor_torch_compile
+from .sm_carveout import lserve_torch_compile_sm_carveout_context
 
 if TYPE_CHECKING:
     # Only added on nightly/2.10 so wrap
@@ -583,6 +584,7 @@ def _support_torch_compile(
             maybe_use_cudagraph_partition_wrapper(self.vllm_config),
             torch.fx.experimental._config.patch(**fx_config_patches),
             torch._inductor.config.patch(**inductor_config_patches),
+            lserve_torch_compile_sm_carveout_context(),
         ):
             use_aot_compile = envs.VLLM_USE_AOT_COMPILE
             if self.vllm_config.compilation_config.backend == "eager":

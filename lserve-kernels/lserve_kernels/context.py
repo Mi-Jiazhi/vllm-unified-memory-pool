@@ -36,6 +36,99 @@ except ImportError as exc:
     ) from exc
 
 
+_APPLY_BIAS_ROPE_UPDATE_KV_CACHE_WARMED = False
+
+
+def warm_apply_bias_rope_update_kv_cache_kernels(
+    *,
+    head_dim: int = 128,
+    tokens_per_block: int = 64,
+    device: Optional[torch.device] = None,
+) -> None:
+    """Force LServe prefill KV-update CUDA modules to load before profiling.
+
+    CUDA's default lazy module loading can defer loading these cubins until the
+    first real prefill request.  If that first load occurs while torch profiler
+    has CUPTI active, module-load callbacks can crash the process.  This helper
+    performs tiny launches against temporary buffers so the cubins are loaded
+    before the profiling window starts.
+    """
+    global _APPLY_BIAS_ROPE_UPDATE_KV_CACHE_WARMED
+    if _APPLY_BIAS_ROPE_UPDATE_KV_CACHE_WARMED:
+        return
+    if not torch.cuda.is_available():
+        _APPLY_BIAS_ROPE_UPDATE_KV_CACHE_WARMED = True
+        return
+
+    device = device or torch.device("cuda", torch.cuda.current_device())
+    num_heads = 2
+    num_kv_heads = 2
+    num_retrieval_kv_heads = 1
+    num_streaming_kv_heads = 1
+    qkv_width = (num_heads + 2 * num_kv_heads) * head_dim
+    token_bytes_per_path = head_dim  # int8 KV, one KV head per path.
+    block_bytes = tokens_per_block * token_bytes_per_path
+
+    qkv = torch.zeros((1, qkv_width), dtype=torch.float16, device=device)
+    query_lens = torch.ones(1, dtype=torch.int32, device=device)
+    kv_seq_lens = torch.ones(1, dtype=torch.int32, device=device)
+    padding_offsets = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    retrieval_block_tables = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    streaming_block_tables = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    retrieval_head_flags = torch.tensor([1, 0], dtype=torch.int32, device=device)
+    head_rank_table = torch.zeros(2, dtype=torch.int32, device=device)
+
+    retrieval_k = torch.empty(block_bytes, dtype=torch.uint8, device=device)
+    retrieval_v = torch.empty(block_bytes, dtype=torch.uint8, device=device)
+    streaming_k = torch.empty(block_bytes, dtype=torch.uint8, device=device)
+    streaming_v = torch.empty(block_bytes, dtype=torch.uint8, device=device)
+    kv_scale = torch.ones(1, dtype=torch.float32, device=device)
+
+    common_args = (
+        query_lens,
+        kv_seq_lens,
+        padding_offsets,
+        retrieval_block_tables,
+        streaming_block_tables,
+        retrieval_head_flags,
+        head_rank_table,
+        num_heads,
+        num_kv_heads,
+        1,  # max_seq_len
+        tokens_per_block,
+        token_bytes_per_path,
+        token_bytes_per_path,
+        0,  # sink_size
+        1,  # local_size
+        0,  # sink_blocks
+        1,  # local_blocks
+        num_retrieval_kv_heads,
+        num_streaming_kv_heads,
+        head_dim,
+        10000.0,
+        1.0,
+        1,  # max_position_embeddings
+        True,  # neox_rotary_style
+        False,  # int4_kv
+        False,  # kv_cache_with_zeros
+        retrieval_k.data_ptr(),
+        retrieval_v.data_ptr(),
+        block_bytes,
+        block_bytes,
+        streaming_k.data_ptr(),
+        streaming_v.data_ptr(),
+        block_bytes,
+        block_bytes,
+    )
+
+    try:
+        apply_bias_rope_update_kv_cache_fine_grained(qkv.clone(), *common_args)
+        apply_bias_rope_update_kv_cache_per_tensor(qkv.clone(), kv_scale, *common_args)
+        torch.cuda.synchronize(device)
+    finally:
+        _APPLY_BIAS_ROPE_UPDATE_KV_CACHE_WARMED = True
+
+
 def apply_bias_rope_update_kv_cache_per_tensor(
     qkv_proj_act_buffer: torch.Tensor,
     kv_scale_orig_quant: Optional[torch.Tensor],

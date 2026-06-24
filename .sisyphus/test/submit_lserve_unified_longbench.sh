@@ -11,7 +11,20 @@ printf "[script] mtime=%s\n" "$(stat -c '%y' "${_THIS_SCRIPT}" 2>/dev/null || ec
 printf "[script] md5=%s\n"   "$(md5sum "${_THIS_SCRIPT}" 2>/dev/null | awk '{print $1}')"
 printf "[script] host=%s pid=%s\n" "$(hostname)" "$$"
 
-
+# ---- CLI argument parsing ----
+_CLI_ENABLE_NSYS_PROFILER=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --enable-profiler|--enable_profiler)
+            _CLI_ENABLE_NSYS_PROFILER=1
+            shift
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+# ---- end CLI argument parsing ----
 
 VLLM_ROOT=/dockerdata/vllm-unified-memory-pool
 PROXY_SCRIPT="${VLLM_ROOT}/benchmarks/disagg_benchmarks/disagg_prefill_proxy_server.py"
@@ -28,8 +41,8 @@ DATA_DIR=${DATA_DIR:-/dockerdata/.cache/huggingface/datasets/downloads/extracted
 
 LONGBENCH_MIN_PROMPT_TOKENS=${LONGBENCH_MIN_PROMPT_TOKENS:-2048}
 LONGBENCH_DATA_FRACTION=${LONGBENCH_DATA_FRACTION:-1}
+LONGBENCH_REPEAT_FIRST_INPUT=${LONGBENCH_REPEAT_FIRST_INPUT:-${REPEAT_FIRST_INPUT:-0}}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072}
-MAX_NUM_SEQS=${MAX_NUM_SEQS:-1}
 MAX_NUM_BATCHED_TOKENS=${MAX_NUM_BATCHED_TOKENS:-131072}
 SPARSE_DECODE_MODE=${SPARSE_DECODE_MODE:-sparse}
 STATIC_SPARSITY=${STATIC_SPARSITY:-0.5}
@@ -40,19 +53,64 @@ GPU_MEMORY_UTIL_DECODE=${GPU_MEMORY_UTIL_DECODE:-0.45}
 RUN_BASELINE=${RUN_BASELINE:-1}
 SYNC_REQUESTS=${SYNC_REQUESTS:-1}
 CLIENT_CONCURRENCY=${CLIENT_CONCURRENCY:-1}
+MAX_NUM_SEQS=${MAX_NUM_SEQS:-1}
 LONGBENCH_TASK=${LONGBENCH_TASK:-2wikimqa}
-# 1 = enable torch profiler on decode server; 0 = off.
+# Torch profiler modes (mutually composable; ENABLE_PROFILE=1 enables both sides):
+#   ENABLE_PROFILE=1            -> prefill + decode
+#   ENABLE_PROFILE_prefill=1    -> prefill only
+#   ENABLE_PROFILE_decode=1     -> decode only
 ENABLE_PROFILE=${ENABLE_PROFILE:-0}
-
+ENABLE_PROFILE_prefill=${ENABLE_PROFILE_prefill:-0}
+ENABLE_PROFILE_decode=${ENABLE_PROFILE_decode:-0}
+PROFILE_PREFILL=0
+PROFILE_DECODE=0
+if [ "${ENABLE_PROFILE}" != "0" ]; then
+    PROFILE_PREFILL=1
+    PROFILE_DECODE=1
+fi
+if [ "${ENABLE_PROFILE_prefill}" != "0" ]; then
+    PROFILE_PREFILL=1
+fi
+if [ "${ENABLE_PROFILE_decode}" != "0" ]; then
+    PROFILE_DECODE=1
+fi
+export LSERVE_UNIFIED_KV_EVICTION_POLICY=${LSERVE_UNIFIED_KV_EVICTION_POLICY:-lru}
 
 RUN_EVAL=${RUN_EVAL:-1}
 PROXY_TIMEOUT=${PROXY_TIMEOUT:-7200}
+VLLM_SERVER_STARTUP_TIMEOUT=${VLLM_SERVER_STARTUP_TIMEOUT:-1800}
+
+# Nsight Compute on the prefill vLLM server. Disabled by default because NCU
+# serializes/replays profiled launches and can heavily perturb serving latency.
+ENABLE_NCU_PREFILL=${ENABLE_NCU_PREFILL:-0}
+NCU_PREFILL_PHASE=${NCU_PREFILL_PHASE:-all}  # unified, baseline, or all
+NCU_PREFILL_KERNEL_NAME=${NCU_PREFILL_KERNEL_NAME:-regex:triton_tem_fused__to_copy_add_mean_mm_mul_pow_rsqrt_t_2|triton_mm_persistent_tma}
+NCU_PREFILL_LAUNCH_SKIP=${NCU_PREFILL_LAUNCH_SKIP:-128}
+NCU_PREFILL_LAUNCH_COUNT=${NCU_PREFILL_LAUNCH_COUNT:-3}
+NCU_PREFILL_SECTIONS=${NCU_PREFILL_SECTIONS:-LaunchStats,Occupancy,SpeedOfLight,SchedulerStats,WarpStateStats,MemoryWorkloadAnalysis}
+# Do not use application replay by default: vLLM/LServe binds fixed HTTP/ZMQ
+# ports during initialization, and application replay can re-run that path.
+NCU_PREFILL_EXTRA_ARGS=${NCU_PREFILL_EXTRA_ARGS:---replay-mode kernel}
+NCU_PREFILL_SHUTDOWN_GRACE=${NCU_PREFILL_SHUTDOWN_GRACE:-120}
+PROCESS_CLEANUP_GRACE=${PROCESS_CLEANUP_GRACE:-5}
+
+# Nsight Systems profiler. Wraps prefill/decode commands with `nsys profile`
+# when enabled.  Disabled by default.  Set ENABLE_NSYS_PROFILER=1 or pass
+# --enable-profiler on the command line to activate.
+# Priority: env var > CLI --enable-profiler > default (0).
+ENABLE_NSYS_PROFILER=${ENABLE_NSYS_PROFILER:-${_CLI_ENABLE_NSYS_PROFILER}}
+NSYS_PROFILER_PHASE=${NSYS_PROFILER_PHASE:-all}   # unified, baseline, or all
+NSYS_PROFILER_ROLE=${NSYS_PROFILER_ROLE:-all}      # prefill, decode, or all
+NSYS_PROFILER_TRACE=${NSYS_PROFILER_TRACE:-cuda,nvtx}
+NSYS_PROFILER_CAPTURE_RANGE=${NSYS_PROFILER_CAPTURE_RANGE:-cudaProfilerApi}
+NSYS_PROFILER_EXTRA_ARGS=${NSYS_PROFILER_EXTRA_ARGS:---gpu-metrics-devices=cuda-visible --gpu-metrics-frequency=10000}
 
 PREFILL_HTTP_PORT=${PREFILL_HTTP_PORT:-8110}
 DECODE_HTTP_PORT=${DECODE_HTTP_PORT:-8210}
 PROXY_PORT=${PROXY_PORT:-8010}
 PREFILL_KV_PORT=${PREFILL_KV_PORT:-14679}
 DECODE_KV_PORT=${DECODE_KV_PORT:-14680}
+LSERVE_KV_ENGINE_ID=${LSERVE_KV_ENGINE_ID:-$(cat /proc/sys/kernel/random/uuid)}
 export VLLM_HOST_IP=${VLLM_HOST_IP:-$(hostname -I | awk '{print $1}')}
 export VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1
 
@@ -64,28 +122,135 @@ export no_proxy="127.0.0.1,localhost,${VLLM_HOST_IP},${no_proxy:-}"
 export NO_PROXY="${no_proxy}"
 # Large torch traces can take a long time to flush on stop_profile.
 export VLLM_RPC_TIMEOUT=${VLLM_RPC_TIMEOUT:-1800000}
+VLLM_PROFILE_START_TIMEOUT=${VLLM_PROFILE_START_TIMEOUT:-300}
 VLLM_PROFILE_STOP_TIMEOUT=${VLLM_PROFILE_STOP_TIMEOUT:-1800}
 
 RUN_ID=${RUN_ID:-$(date +%Y%m%d_%H%M%S)}
 OUTPUT_DIR=${OUTPUT_DIR:-/root/mount_data/vllm-unified-memory-pool/.sisyphus/test/unified_kv_remote_stats}
+# MPS pipe dir MUST be a SHORT path on a LOCAL filesystem: Unix-socket sun_path
+# is capped at ~108 bytes, and networked/overlay mounts (e.g. mount_data) cannot
+# host the named pipes, so the daemon silently fails to start there. Keep it in
+# /tmp; only point these at custom dirs if they satisfy both constraints.
+export CUDA_MPS_PIPE_DIRECTORY=${CUDA_MPS_PIPE_DIRECTORY:-/dockerdata/tmp/nvidia-mps}
+export CUDA_MPS_LOG_DIRECTORY=${CUDA_MPS_LOG_DIRECTORY:-/dockerdata/tmp/nvidia-mps-log}
 OUT_DIR="${OUTPUT_DIR}/${RUN_ID}"
-mkdir -p "${OUT_DIR}"
+mkdir -p "${OUT_DIR}" "${CUDA_MPS_PIPE_DIRECTORY}" "${CUDA_MPS_LOG_DIRECTORY}"
+# Start the MPS control daemon idempotently (no-op if one is already running on
+# this pipe dir), then print the server list to confirm it is reachable.
+if ! echo get_server_list | nvidia-cuda-mps-control >/dev/null 2>&1; then
+    nvidia-cuda-mps-control -d || true
+fi
+echo get_server_list | nvidia-cuda-mps-control || true   # 验证 daemon 在跑
+
+TORCH_PROFILER_DIR=${TORCH_PROFILER_DIR:-/dockerdata/vllm_profile/${RUN_ID}}
+_DEFAULT_PREFILL_PROFILER_CONFIG=$(cat <<EOF
+{"profiler":"torch","torch_profiler_dir":"${TORCH_PROFILER_DIR}/prefill","torch_profiler_with_stack":true,"torch_profiler_record_shapes":true,"torch_profiler_use_gzip":true,"torch_profiler_dump_cuda_time_total":true,"ignore_frontend":true}
+EOF
+)
+_DEFAULT_DECODE_PROFILER_CONFIG=$(cat <<EOF
+{"profiler":"torch","torch_profiler_dir":"${TORCH_PROFILER_DIR}/decode","torch_profiler_with_stack":true,"torch_profiler_record_shapes":true,"torch_profiler_use_gzip":true,"torch_profiler_dump_cuda_time_total":true,"ignore_frontend":true}
+EOF
+)
+prefill_profiler_config="${PREFILL_PROFILER_CONFIG:-${_DEFAULT_PREFILL_PROFILER_CONFIG}}"
+decode_profiler_config="${DECODE_PROFILER_CONFIG:-${_DEFAULT_DECODE_PROFILER_CONFIG}}"
 
 export LSERVE_PK_FIRE_AND_WAIT_RECORD_METRICS=${LSERVE_PK_FIRE_AND_WAIT_RECORD_METRICS:-0}
 export LSERVE_PK_FIRE_AND_WAIT_METRICS_FILE=${LSERVE_PK_FIRE_AND_WAIT_METRICS_FILE:-${OUT_DIR}/lserve_pk_fire_and_wait_metrics.jsonl}
+export LSERVE_PK_LRU_METRICS_FILE=${LSERVE_PK_LRU_METRICS_FILE:-${OUT_DIR}/lserve_pk_lru_metrics.jsonl}
 USER_LSERVE_UNIFIED_KV_MISS_RATE_FILE="${LSERVE_UNIFIED_KV_MISS_RATE_FILE:-}"
 USER_LSERVE_UNIFIED_KV_FETCH_LATENCY_FILE="${LSERVE_UNIFIED_KV_FETCH_LATENCY_FILE:-}"
 USER_LSERVE_UNIFIED_KV_SCORE_TOPK_FILE="${LSERVE_UNIFIED_KV_SCORE_TOPK_FILE:-}"
 
 PIDS=()
+NCU_PIDS=()
+
+is_ncu_pid() {
+    local needle="$1"
+    local pid
+    for pid in "${NCU_PIDS[@]:-}"; do
+        if [ "${pid}" = "${needle}" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+child_pids() {
+    local pid="$1"
+    pgrep -P "${pid}" 2>/dev/null || true
+}
+
+kill_process_tree() {
+    local signal="$1"
+    local pid="$2"
+    local child
+    for child in $(child_pids "${pid}"); do
+        kill_process_tree "${signal}" "${child}"
+    done
+    if kill -0 "${pid}" 2>/dev/null; then
+        kill "-${signal}" "${pid}" 2>/dev/null || true
+    fi
+}
+
+pids_listening_on_port() {
+    local port="$1"
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltnp "( sport = :${port} )" 2>/dev/null \
+            | awk 'match($0, /pid=[0-9]+/) { print substr($0, RSTART + 4, RLENGTH - 4) }' \
+            | sort -u
+    elif command -v lsof >/dev/null 2>&1; then
+        lsof -tiTCP:"${port}" -sTCP:LISTEN 2>/dev/null | sort -u
+    fi
+}
+
+kill_known_port_listeners() {
+    local signal="$1"
+    local port pid
+    for port in \
+        "${PREFILL_HTTP_PORT}" "${DECODE_HTTP_PORT}" "${PROXY_PORT}" \
+        "${PREFILL_KV_PORT}" "${DECODE_KV_PORT}"
+    do
+        for pid in $(pids_listening_on_port "${port}"); do
+            if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+                kill_process_tree "${signal}" "${pid}"
+            fi
+        done
+    done
+}
 
 # Terminate background servers for the active validation phase.
 cleanup() {
-    for pid in "${PIDS[@]:-}"; do
+    local ncu_signaled=0
+    for pid in "${NCU_PIDS[@]:-}"; do
         if kill -0 "${pid}" 2>/dev/null; then
-            kill "${pid}" 2>/dev/null || true
+            # Let Nsight Compute handle interruption and flush the .ncu-rep.
+            kill -INT "${pid}" 2>/dev/null || true
+            ncu_signaled=1
         fi
     done
+    if [ "${ncu_signaled}" = "1" ]; then
+        sleep "${NCU_PREFILL_SHUTDOWN_GRACE}"
+    fi
+    for pid in "${PIDS[@]:-}"; do
+        if kill -0 "${pid}" 2>/dev/null; then
+            if is_ncu_pid "${pid}"; then
+                # If NCU is still alive after the grace period, fall through to
+                # terminate it so cleanup cannot hang forever.
+                :
+            fi
+            kill_process_tree TERM "${pid}"
+        fi
+    done
+    # Nsight wrappers can exit after report generation while leaving vLLM server
+    # children reparented. Kill by well-known ports as a shutdown backstop.
+    kill_known_port_listeners TERM
+    sleep "${PROCESS_CLEANUP_GRACE}"
+    for pid in "${PIDS[@]:-}"; do
+        if kill -0 "${pid}" 2>/dev/null; then
+            kill_process_tree KILL "${pid}"
+        fi
+    done
+    kill_known_port_listeners KILL
 }
 
 trap cleanup EXIT
@@ -93,10 +258,17 @@ trap cleanup EXIT
 # Stop servers and wait for process exit before starting the next phase.
 stop_servers() {
     cleanup
+    local pid
+    for pid in "${NCU_PIDS[@]:-}"; do
+        if [ -n "${pid}" ]; then
+            wait "${pid}" 2>/dev/null || true
+        fi
+    done
     for pid in "${PIDS[@]:-}"; do
         wait "${pid}" 2>/dev/null || true
     done
     PIDS=()
+    NCU_PIDS=()
 }
 
 # Poll an HTTP endpoint until vLLM or the proxy is ready.
@@ -242,6 +414,101 @@ ensure_port_free() {
     return 0
 }
 
+ncu_prefill_enabled_for_phase() {
+    local phase="$1"
+    local enabled
+    local phase_selector
+    enabled="$(printf '%s' "${ENABLE_NCU_PREFILL}" | tr '[:upper:]' '[:lower:]')"
+    phase_selector="$(printf '%s' "${NCU_PREFILL_PHASE}" | tr '[:upper:]' '[:lower:]')"
+    case "${enabled}" in
+        1|true|yes|on) ;;
+        *) return 1 ;;
+    esac
+    case "${phase_selector}" in
+        all|"${phase}") return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+build_ncu_prefill_cmd() {
+    local phase_dir="$1"
+    local -n out_cmd="$2"
+    local -a section_args=()
+    local section
+    local old_ifs="${IFS}"
+    IFS=','
+    for section in ${NCU_PREFILL_SECTIONS}; do
+        if [ -n "${section}" ]; then
+            section_args+=(--section "${section}")
+        fi
+    done
+    IFS="${old_ifs}"
+
+    # shellcheck disable=SC2206
+    local -a extra_args=( ${NCU_PREFILL_EXTRA_ARGS} )
+    out_cmd=(
+        ncu
+        --target-processes all
+        --kernel-name "${NCU_PREFILL_KERNEL_NAME}"
+        --launch-skip "${NCU_PREFILL_LAUNCH_SKIP}"
+        --launch-count "${NCU_PREFILL_LAUNCH_COUNT}"
+        --force-overwrite
+        -o "${phase_dir}/prefill_ncu"
+        "${section_args[@]}"
+        "${extra_args[@]}"
+    )
+}
+
+# Check whether nsys profiler is enabled for a given phase and role.
+# Usage: nsys_profiler_enabled_for_phase <phase> <role>
+#   phase: "unified" or "baseline"
+#   role:  "prefill" or "decode"
+nsys_profiler_enabled_for_phase() {
+    local phase="$1"
+    local role="${2:-all}"
+    local enabled
+    local phase_selector
+    local role_selector
+    enabled="$(printf '%s' "${ENABLE_NSYS_PROFILER}" | tr '[:upper:]' '[:lower:]')"
+    phase_selector="$(printf '%s' "${NSYS_PROFILER_PHASE}" | tr '[:upper:]' '[:lower:]')"
+    role_selector="$(printf '%s' "${NSYS_PROFILER_ROLE}" | tr '[:upper:]' '[:lower:]')"
+    case "${enabled}" in
+        1|true|yes|on) ;;
+        *) return 1 ;;
+    esac
+    case "${phase_selector}" in
+        all|"${phase}") ;;
+        *) return 1 ;;
+    esac
+    case "${role_selector}" in
+        all|"${role}") return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Build the nsys profile command array for a given role (prefill/decode).
+# Usage: build_nsys_profiler_cmd <role> <phase_dir> <nameref_out_cmd>
+build_nsys_profiler_cmd() {
+    local role="$1"       # "prefill" or "decode"
+    local phase_dir="$2"
+    local -n out_cmd="$3"
+    # shellcheck disable=SC2206
+    local -a extra_args=( ${NSYS_PROFILER_EXTRA_ARGS} )
+    local -a capture_args=()
+    if [ -n "${NSYS_PROFILER_CAPTURE_RANGE}" ] && \
+       [ "${NSYS_PROFILER_CAPTURE_RANGE}" != "none" ]; then
+        capture_args=(--capture-range="${NSYS_PROFILER_CAPTURE_RANGE}")
+    fi
+    out_cmd=(
+        nsys profile
+        -t "${NSYS_PROFILER_TRACE}"
+        "${capture_args[@]}"
+        --force-overwrite=true
+        -o "${phase_dir}/${role}_nsys_${RUN_ID}"
+        "${extra_args[@]}"
+    )
+}
+
 # 等待 disagg proxy 端口能被 connect。proxy 自身只注册 POST /v1/completions，
 # GET / 会返回 404 —— 因此就绪判据是"任意 HTTP 响应（非 000）+ PID 存活"，
 # 用子 shell 套住 set +e，避免 curl 非 0 退出码触发外层 set -e 静默退出。
@@ -297,21 +564,50 @@ LSERVE_ARGS=(
 SCHEDULER_ARGS=(--no-async-scheduling)
 
 PREFILL_KV_CONFIG=$(cat <<EOF
-{"kv_connector":"P2pNcclConnector","kv_role":"kv_producer","kv_rank":0,"kv_parallel_size":2,"kv_buffer_size":"1e9","kv_port":"${PREFILL_KV_PORT}","kv_connector_extra_config":{"proxy_ip":"${VLLM_HOST_IP}","proxy_port":"30001","http_ip":"${VLLM_HOST_IP}","http_port":"${PREFILL_HTTP_PORT}","send_type":"PUT_ASYNC","nccl_num_channels":"16"}}
+{"kv_connector":"P2pNcclConnector","engine_id":"${LSERVE_KV_ENGINE_ID}","kv_role":"kv_producer","kv_rank":0,"kv_parallel_size":2,"kv_buffer_size":"1e9","kv_port":"${PREFILL_KV_PORT}","kv_connector_extra_config":{"proxy_ip":"${VLLM_HOST_IP}","proxy_port":"30001","http_ip":"${VLLM_HOST_IP}","http_port":"${PREFILL_HTTP_PORT}","send_type":"PUT_ASYNC","nccl_num_channels":"16"}}
 EOF
 )
 
 DECODE_KV_CONFIG=$(cat <<EOF
-{"kv_connector":"P2pNcclConnector","kv_role":"kv_consumer","kv_rank":1,"kv_parallel_size":2,"kv_buffer_size":"8e9","kv_port":"${DECODE_KV_PORT}","kv_connector_extra_config":{"proxy_ip":"${VLLM_HOST_IP}","proxy_port":"30001","http_ip":"${VLLM_HOST_IP}","http_port":"${DECODE_HTTP_PORT}","send_type":"PUT_ASYNC","nccl_num_channels":"16"}}
+{"kv_connector":"P2pNcclConnector","engine_id":"${LSERVE_KV_ENGINE_ID}","kv_role":"kv_consumer","kv_rank":1,"kv_parallel_size":2,"kv_buffer_size":"8e9","kv_port":"${DECODE_KV_PORT}","kv_connector_extra_config":{"proxy_ip":"${VLLM_HOST_IP}","proxy_port":"30001","http_ip":"${VLLM_HOST_IP}","http_port":"${DECODE_HTTP_PORT}","send_type":"PUT_ASYNC","nccl_num_channels":"16"}}
 EOF
 )
 
-# PD proxy does not expose /start_profile or /stop_profile; hit the decode
-# vLLM HTTP port directly.
+# PD proxy does not expose /start_profile or /stop_profile; hit each vLLM
+# HTTP port directly.
+prefill_start_profile() {
+    local code
+    code=$(
+        curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' \
+            --max-time "${VLLM_PROFILE_START_TIMEOUT}" \
+            -X POST "http://127.0.0.1:${PREFILL_HTTP_PORT}/start_profile"
+    )
+    printf '[prefill] POST /start_profile -> HTTP %s\n' "${code}"
+    if [[ "${code}" != "200" ]]; then
+        printf '[prefill] ERROR: start_profile expected HTTP 200\n' >&2
+        return 1
+    fi
+}
+
+prefill_stop_profile() {
+    local code
+    code=$(
+        curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' \
+            --max-time "${VLLM_PROFILE_STOP_TIMEOUT}" \
+            -X POST "http://127.0.0.1:${PREFILL_HTTP_PORT}/stop_profile"
+    )
+    printf '[prefill] POST /stop_profile -> HTTP %s\n' "${code}"
+    if [[ "${code}" != "200" ]]; then
+        printf '[prefill] ERROR: stop_profile expected HTTP 200\n' >&2
+        return 1
+    fi
+}
+
 decode_start_profile() {
     local code
     code=$(
         curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' \
+            --max-time "${VLLM_PROFILE_START_TIMEOUT}" \
             -X POST "http://127.0.0.1:${DECODE_HTTP_PORT}/start_profile"
     )
     printf '[decode] POST /start_profile -> HTTP %s\n' "${code}"
@@ -341,11 +637,26 @@ run_phase() {
     local unified="$2"
     local phase_dir="${OUT_DIR}/${phase}"
     local phase_suffix="unified_kv_${phase}"
+    local -a prefill_profiler_args=()
     local -a decode_profiler_args=()
+    local -a prefill_ncu_cmd=()
+    local -a prefill_nsys_cmd=()
+    local -a decode_nsys_cmd=()
     mkdir -p "${phase_dir}"
 
-    if [ "${ENABLE_PROFILE}" != "0" ]; then
-        decode_profiler_args=(--profiler-config '{"profiler":"torch","torch_profiler_dir":"/dockerdata/vllm_profile"}')
+    if [ "${PROFILE_PREFILL}" = "1" ]; then
+        prefill_profiler_args=(--profiler-config "${prefill_profiler_config}")
+    fi
+    if [ "${PROFILE_DECODE}" = "1" ]; then
+        decode_profiler_args=(--profiler-config "${decode_profiler_config}")
+    fi
+    if nsys_profiler_enabled_for_phase "${phase}" prefill && \
+       [ "${PROFILE_PREFILL}" != "1" ]; then
+        prefill_profiler_args=(--profiler-config '{"profiler":"cuda"}')
+    fi
+    if nsys_profiler_enabled_for_phase "${phase}" decode && \
+       [ "${PROFILE_DECODE}" != "1" ]; then
+        decode_profiler_args=(--profiler-config '{"profiler":"cuda"}')
     fi
 
     export LSERVE_UNIFIED_KV_RECORD_METRICS=${LSERVE_UNIFIED_KV_RECORD_METRICS:-0}
@@ -370,17 +681,69 @@ run_phase() {
         printf "Unified KV miss-rate file: %s\n" "${LSERVE_UNIFIED_KV_MISS_RATE_FILE}"
         printf "Unified KV fetch-latency file: %s\n" "${LSERVE_UNIFIED_KV_FETCH_LATENCY_FILE}"
     fi
+    printf "PK fire/wait metrics: %s\n" "${LSERVE_PK_FIRE_AND_WAIT_RECORD_METRICS}"
+    pk_metrics_enabled="$(printf '%s' "${LSERVE_PK_FIRE_AND_WAIT_RECORD_METRICS}" | tr '[:upper:]' '[:lower:]')"
+    case "${pk_metrics_enabled}" in
+        1|true|yes|on)
+            printf "PK fire/wait metrics file: %s\n" "${LSERVE_PK_FIRE_AND_WAIT_METRICS_FILE}"
+            printf "PK LRU metrics file: %s\n" "${LSERVE_PK_LRU_METRICS_FILE}"
+            ;;
+    esac
+    if ncu_prefill_enabled_for_phase "${phase}"; then
+        if ! command -v ncu >/dev/null 2>&1; then
+            echo "ERROR: ENABLE_NCU_PREFILL is set but 'ncu' is not on PATH." >&2
+            return 1
+        fi
+        build_ncu_prefill_cmd "${phase_dir}" prefill_ncu_cmd
+        printf '%q ' "${prefill_ncu_cmd[@]}" > "${phase_dir}/prefill_ncu_cmd.txt"
+        printf 'vllm serve %q ...\n' "${MODEL_ID}" >> "${phase_dir}/prefill_ncu_cmd.txt"
+        printf "NCU prefill: enabled for phase=%s\n" "${phase}"
+        printf "  kernel-name: %s\n" "${NCU_PREFILL_KERNEL_NAME}"
+        printf "  launch-skip/count: %s/%s\n" \
+            "${NCU_PREFILL_LAUNCH_SKIP}" "${NCU_PREFILL_LAUNCH_COUNT}"
+        printf "  sections: %s\n" "${NCU_PREFILL_SECTIONS}"
+        printf "  output: %s\n" "${phase_dir}/prefill_ncu.ncu-rep"
+    else
+        printf "NCU prefill: disabled for phase=%s\n" "${phase}"
+    fi
+
+    if nsys_profiler_enabled_for_phase "${phase}" prefill || \
+       nsys_profiler_enabled_for_phase "${phase}" decode; then
+        if ! command -v nsys >/dev/null 2>&1; then
+            echo "ERROR: ENABLE_NSYS_PROFILER is set but 'nsys' is not on PATH." >&2
+            return 1
+        fi
+    fi
+    if nsys_profiler_enabled_for_phase "${phase}" prefill; then
+        build_nsys_profiler_cmd prefill "${phase_dir}" prefill_nsys_cmd
+        printf "NSYS profiler: prefill enabled for phase=%s\n" "${phase}"
+        printf "  capture range: %s\n" "${NSYS_PROFILER_CAPTURE_RANGE}"
+        printf "  prefill output: %s\n" "${phase_dir}/prefill_nsys_${RUN_ID}.nsys-rep"
+    else
+        printf "NSYS profiler: prefill disabled for phase=%s\n" "${phase}"
+    fi
+    if nsys_profiler_enabled_for_phase "${phase}" decode; then
+        build_nsys_profiler_cmd decode  "${phase_dir}" decode_nsys_cmd
+        printf "NSYS profiler: decode  enabled for phase=%s\n" "${phase}"
+        printf "  capture range: %s\n" "${NSYS_PROFILER_CAPTURE_RANGE}"
+        printf "  decode  output: %s\n" "${phase_dir}/decode_nsys_${RUN_ID}.nsys-rep"
+    else
+        printf "NSYS profiler: decode  disabled for phase=%s\n" "${phase}"
+    fi
 
     export LSERVE_PD_DEBUG=${LSERVE_PD_DEBUG:-0}
     export LSERVE_PD_DEBUG_MAX_EVENTS=${LSERVE_PD_DEBUG_MAX_EVENTS:-10000}
-    export LSERVE_PD_PROFILE=${LSERVE_PD_PROFILE:-1}
-    export LSERVE_PD_PROFILE_SYNC=${LSERVE_PD_PROFILE_SYNC:-1}
-    export LSERVE_PREFILL_PROFILE=${LSERVE_PREFILL_PROFILE:-1}
-    export LSERVE_PREFILL_PROFILE_SYNC=${LSERVE_PREFILL_PROFILE_SYNC:-1}
-    export LSERVE_API_PROFILE=${LSERVE_API_PROFILE:-1}
-    export LSERVE_SCHEDULER_PROFILE=${LSERVE_SCHEDULER_PROFILE:-1}
+    export LSERVE_PD_PROFILE=${LSERVE_PD_PROFILE:-0}
+    export LSERVE_PD_PROFILE_SYNC=${LSERVE_PD_PROFILE_SYNC:-0}
+    export LSERVE_PREFILL_PROFILE=${LSERVE_PREFILL_PROFILE:-0}
+    export LSERVE_PREFILL_PROFILE_SYNC=${LSERVE_PREFILL_PROFILE_SYNC:-0}
+    export LSERVE_API_PROFILE=${LSERVE_API_PROFILE:-0}
+    export LSERVE_SCHEDULER_PROFILE=${LSERVE_SCHEDULER_PROFILE:-0}
     export LSERVE_UNIFIED_KV_DEBUG=${LSERVE_UNIFIED_KV_DEBUG:-0}
     export LSERVE_UNIFIED_KV_FETCH_MODE=${LSERVE_UNIFIED_KV_FETCH_MODE:-tma}
+    if [ "${LSERVE_UNIFIED_KV_FETCH_MODE}" = "tma" ]; then
+        export LSERVE_TMA_FETCH_WORKER_MODE=${LSERVE_TMA_FETCH_WORKER_MODE:-mps}
+    fi
     export LSERVE_UNIFIED_KV_FETCH_RECV_TIMEOUT_SEC=${LSERVE_UNIFIED_KV_FETCH_RECV_TIMEOUT_SEC:-300}
     export LSERVE_UNIFIED_KV_SERVICE_POLL_MS=${LSERVE_UNIFIED_KV_SERVICE_POLL_MS:-1}
     export LSERVE_UNIFIED_KV_WARM_POLICY=${LSERVE_UNIFIED_KV_WARM_POLICY:-score_topk}
@@ -400,13 +763,23 @@ run_phase() {
     # 启动前确认目标端口未被占用，避免 wait_for_http_endpoint 拿到
     # 旧进程/无关服务的响应被误判为"已就绪"。proxy 端口同时检查。
     printf "which vllm: $(which vllm)\n"
+    printf "LServe KV engine_id: ${LSERVE_KV_ENGINE_ID}\n"
+    printf "LServe Unified KV fetch mode: ${LSERVE_UNIFIED_KV_FETCH_MODE}, worker mode: ${LSERVE_TMA_FETCH_WORKER_MODE:-unset}\n"
     ensure_port_free "${PREFILL_HTTP_PORT}" "Prefill HTTP" || return 1
     ensure_port_free "${DECODE_HTTP_PORT}"  "Decode HTTP"  || return 1
     ensure_port_free "${PROXY_PORT}"        "Proxy HTTP"   || return 1
     ensure_port_free "${PREFILL_KV_PORT}"   "Prefill KV"   || return 1
     ensure_port_free "${DECODE_KV_PORT}"    "Decode KV"    || return 1
 
-    CUDA_VISIBLE_DEVICES=0 vllm serve "${MODEL_ID}" \
+    local prefill_eager_cuda_profiler=0
+    if nsys_profiler_enabled_for_phase "${phase}" prefill && \
+       [ "${PROFILE_PREFILL}" != "1" ]; then
+        prefill_eager_cuda_profiler=1
+    fi
+
+    LSERVE_EAGER_START_TORCH_PROFILER="${PROFILE_PREFILL}" \
+    LSERVE_EAGER_START_CUDA_PROFILER="${prefill_eager_cuda_profiler}" \
+    CUDA_VISIBLE_DEVICES=0 "${prefill_ncu_cmd[@]}" "${prefill_nsys_cmd[@]}" vllm serve "${MODEL_ID}" \
         --host 0.0.0.0 \
         --port "${PREFILL_HTTP_PORT}" \
         --tensor-parallel-size 1 \
@@ -421,10 +794,14 @@ run_phase() {
         --enable-log-requests \
         --no-enable-prefix-caching \
         --kv-transfer-config "${PREFILL_KV_CONFIG}" \
+        "${prefill_profiler_args[@]}" \
         "${LSERVE_ARGS[@]}" \
         > "${phase_dir}/prefill.log" 2>&1 &
     local prefill_pid=$!
     PIDS+=("${prefill_pid}")
+    if ncu_prefill_enabled_for_phase "${phase}"; then
+        NCU_PIDS+=("${prefill_pid}")
+    fi
 
     printf "Starting decode server...\n"
     # CUDA_VISIBLE_DEVICES=1 nsys profile \
@@ -436,7 +813,7 @@ run_phase() {
     # --duration 180 \
     # -o "${phase_dir}/decode_nsys" \
     # vllm serve "${MODEL_ID}" \
-    CUDA_VISIBLE_DEVICES=1 vllm serve "${MODEL_ID}" \
+    CUDA_VISIBLE_DEVICES=1 "${decode_nsys_cmd[@]}" vllm serve "${MODEL_ID}" \
         --host 0.0.0.0 \
         --port "${DECODE_HTTP_PORT}" \
         --tensor-parallel-size 1 \
@@ -461,10 +838,18 @@ run_phase() {
     #   {"object":"list","data":[{"id":"...","object":"model",...}]}
     # 用 `"object"[[:space:]]*:[[:space:]]*"model"` 作判据即可稳定检测就绪。
     local _models_ready_re='"object"[[:space:]]*:[[:space:]]*"model"'
-    wait_for_http_endpoint "http://127.0.0.1:${PREFILL_HTTP_PORT}/v1/models" 600 \
+    wait_for_http_endpoint "http://127.0.0.1:${PREFILL_HTTP_PORT}/v1/models" "${VLLM_SERVER_STARTUP_TIMEOUT}" \
         "${_models_ready_re}" "${prefill_pid}" -- "${phase_dir}/prefill.log" || return 1
-    wait_for_http_endpoint "http://127.0.0.1:${DECODE_HTTP_PORT}/v1/models" 600 \
+    wait_for_http_endpoint "http://127.0.0.1:${DECODE_HTTP_PORT}/v1/models" "${VLLM_SERVER_STARTUP_TIMEOUT}" \
         "${_models_ready_re}" "${decode_pid}" -- "${phase_dir}/decode.log" || return 1
+
+    printf "Starting profiler before proxy warmup...\n"
+    if [ "${PROFILE_PREFILL}" = "1" ]; then
+        prefill_start_profile
+    fi
+    if [ "${PROFILE_DECODE}" = "1" ]; then
+        decode_start_profile
+    fi
 
     printf "Starting proxy...\n"
     python "${PROXY_SCRIPT}" \
@@ -481,15 +866,24 @@ run_phase() {
 
     wait_for_proxy_ready "${PROXY_PORT}" "${proxy_pid}" "${phase_dir}/proxy.log" || return 1
 
+    if nsys_profiler_enabled_for_phase "${phase}" prefill && \
+       [ "${PROFILE_PREFILL}" != "1" ]; then
+        prefill_start_profile
+    fi
+    if nsys_profiler_enabled_for_phase "${phase}" decode && \
+       [ "${PROFILE_DECODE}" != "1" ]; then
+        decode_start_profile
+    fi
+
     printf "Running LongBench task through disagg proxy...\n"
     PRED_EXTRA_ARGS=()
     if [ "${SYNC_REQUESTS}" = "1" ]; then
         PRED_EXTRA_ARGS+=(--sync-requests)
     fi
-
-    if [ "${ENABLE_PROFILE}" != "0" ]; then
-        decode_start_profile
+    if [ "${LONGBENCH_REPEAT_FIRST_INPUT}" = "1" ]; then
+        PRED_EXTRA_ARGS+=(--repeat-first-input)
     fi
+
     python "${LONGBENCH_PRED_SCRIPT}" \
         --model "${MODEL_ID}" \
         --base-model "${BASE_MODEL}" \
@@ -508,8 +902,19 @@ run_phase() {
         --overwrite-existing \
         "${PRED_EXTRA_ARGS[@]}" \
         > "${phase_dir}/longbench.log" 2>&1
-    if [ "${ENABLE_PROFILE}" != "0" ]; then
+    if [ "${PROFILE_DECODE}" = "1" ]; then
         decode_stop_profile
+    fi
+    if [ "${PROFILE_PREFILL}" = "1" ]; then
+        prefill_stop_profile
+    fi
+    if nsys_profiler_enabled_for_phase "${phase}" decode && \
+       [ "${PROFILE_DECODE}" != "1" ]; then
+        decode_stop_profile
+    fi
+    if nsys_profiler_enabled_for_phase "${phase}" prefill && \
+       [ "${PROFILE_PREFILL}" != "1" ]; then
+        prefill_stop_profile
     fi
 
     if [ "${RUN_EVAL}" = "1" ]; then
@@ -529,21 +934,37 @@ printf "LongBench task: %s\n" "${LONGBENCH_TASK}"
 printf "LongBench data dir: %s\n" "${DATA_DIR}"
 printf "LongBench min prompt tokens: %s\n" "${LONGBENCH_MIN_PROMPT_TOKENS}"
 printf "LongBench data fraction: %s\n" "${LONGBENCH_DATA_FRACTION}"
+printf "LongBench repeat first input: %s\n" "${LONGBENCH_REPEAT_FIRST_INPUT}"
 printf "Max model len: %s\n" "${MAX_MODEL_LEN}"
 printf "Max num batched tokens: %s\n" "${MAX_NUM_BATCHED_TOKENS}"
 printf "Dynamic sparse token budget: %s\n" "${DYNAMIC_SPARSE_TOKEN_BUDGET}"
 printf "Sync requests: %s\n" "${SYNC_REQUESTS}"
 printf "Client concurrency: %s\n" "${CLIENT_CONCURRENCY}"
 printf "Proxy timeout: %s\n" "${PROXY_TIMEOUT}"
+printf "vLLM server startup timeout: %s\n" "${VLLM_SERVER_STARTUP_TIMEOUT}"
 printf "VLLM_HOST_IP: %s\n" "${VLLM_HOST_IP}"
 printf "no_proxy: %s\n" "${no_proxy}"
 printf "http_proxy=%s https_proxy=%s\n" "${http_proxy:-<unset>}" "${https_proxy:-<unset>}"
-if [ "${ENABLE_PROFILE}" = "0" ]; then
-    _profile_status=off
-else
-    _profile_status=on
+_profile_status="off"
+if [ "${PROFILE_PREFILL}" = "1" ] || [ "${PROFILE_DECODE}" = "1" ]; then
+    _profile_parts=()
+    if [ "${PROFILE_PREFILL}" = "1" ]; then
+        _profile_parts+=("prefill")
+    fi
+    if [ "${PROFILE_DECODE}" = "1" ]; then
+        _profile_parts+=("decode")
+    fi
+    _profile_status="${_profile_parts[*]}"
 fi
-printf "Enable profile: %s; set ENABLE_PROFILE=1 to enable\n" "${_profile_status}"
+printf "Enable profile: %s\n" "${_profile_status}"
+printf "  ENABLE_PROFILE=1 (both); ENABLE_PROFILE_prefill=1; ENABLE_PROFILE_decode=1\n"
+printf "Enable NCU prefill: %s phase=%s launch-skip/count=%s/%s\n" \
+    "${ENABLE_NCU_PREFILL}" "${NCU_PREFILL_PHASE}" \
+    "${NCU_PREFILL_LAUNCH_SKIP}" "${NCU_PREFILL_LAUNCH_COUNT}"
+printf "  NCU prefill kernel-name: %s\n" "${NCU_PREFILL_KERNEL_NAME}"
+printf "Enable NSYS profiler: %s phase=%s role=%s trace=%s\n" \
+    "${ENABLE_NSYS_PROFILER}" "${NSYS_PROFILER_PHASE}" "${NSYS_PROFILER_ROLE}" "${NSYS_PROFILER_TRACE}"
+printf "  NSYS_PROFILER_EXTRA_ARGS: %s\n" "${NSYS_PROFILER_EXTRA_ARGS:-<none>}"
 
 # 提前确认 vllm 可执行命令存在；否则 vllm serve 会瞬间退出，
 # 让等待循环进入"端口被占用者假阳性"或"傻等到 timeout"的迷惑路径。
