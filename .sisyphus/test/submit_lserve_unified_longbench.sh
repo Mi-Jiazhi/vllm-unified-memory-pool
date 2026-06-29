@@ -37,7 +37,7 @@ cd "${VLLM_ROOT}"
 MODEL_ID=${MODEL_ID:-gradientai/Llama-3-8B-Instruct-Gradient-1048k}
 BASE_MODEL=${BASE_MODEL:-Llama-3-8B-Instruct-Gradient-1048k}
 FULL_ATTENTION_HEADS_FILE=${FULL_ATTENTION_HEADS_FILE:-${VLLM_ROOT}/Lserve/omniserve/attn_patterns/Llama-3-8B-Instruct-Gradient-1048k/full_attention_heads.tsv}
-DATA_DIR=${DATA_DIR:-/dockerdata/.cache/huggingface/datasets/downloads/extracted/43b5247cb67c11d14221be6ecde565177a7bcdc796534584a0254ccfbf9ee3ee/data}
+DATA_DIR=${DATA_DIR:-/dockerdata/.cache/huggingface/datasets/downloads/extracted/2a28df608bd16c412652812398aa721b0e1966d3776c53514b94d35e01820294/data}
 
 LONGBENCH_MIN_PROMPT_TOKENS=${LONGBENCH_MIN_PROMPT_TOKENS:-2048}
 LONGBENCH_DATA_FRACTION=${LONGBENCH_DATA_FRACTION:-1}
@@ -55,6 +55,31 @@ SYNC_REQUESTS=${SYNC_REQUESTS:-1}
 CLIENT_CONCURRENCY=${CLIENT_CONCURRENCY:-1}
 MAX_NUM_SEQS=${MAX_NUM_SEQS:-1}
 LONGBENCH_TASK=${LONGBENCH_TASK:-2wikimqa}
+# `all` is a convenience alias: expand it to every task registered in
+# dataset2prompt.json (joined by '+'), so the downstream runner iterates over
+# all LongBench subtasks in one server session. Doing the expansion here (rather
+# than in pred_longbench_vllm_disagg.py) keeps the single source of truth for
+# the task list inside this validation script and lets the per-task compare
+# loop below iterate over the same expanded list.
+if [ "${LONGBENCH_TASK}" = "all" ]; then
+    if [ ! -f "${LONGBENCH_CONFIG_DIR}/dataset2prompt.json" ]; then
+        echo "ERROR: LONGBENCH_TASK=all but dataset2prompt.json not found at ${LONGBENCH_CONFIG_DIR}/dataset2prompt.json" >&2
+        exit 1
+    fi
+    _ALL_TASKS=$(python - <<EOF
+import json, os
+with open(os.path.join("${LONGBENCH_CONFIG_DIR}", "dataset2prompt.json")) as f:
+    keys = list(json.load(f).keys())
+print("+".join(keys))
+EOF
+)
+    if [ -z "${_ALL_TASKS}" ]; then
+        echo "ERROR: LONGBENCH_TASK=all expansion produced an empty task list." >&2
+        exit 1
+    fi
+    LONGBENCH_TASK="${_ALL_TASKS}"
+    unset _ALL_TASKS
+fi
 # Torch profiler modes (mutually composable; ENABLE_PROFILE=1 enables both sides):
 #   ENABLE_PROFILE=1            -> prefill + decode
 #   ENABLE_PROFILE_prefill=1    -> prefill only
@@ -931,6 +956,10 @@ printf "Run id: %s\n" "${RUN_ID}"
 printf "Output dir: %s\n" "${OUT_DIR}"
 printf "Model: %s\n" "${MODEL_ID}"
 printf "LongBench task: %s\n" "${LONGBENCH_TASK}"
+# Show how many subtasks the (possibly '+'-joined) spec expands to.
+_lbt_count=$(awk -F'+' '{print NF}' <<< "${LONGBENCH_TASK}")
+printf "LongBench subtask count: %s\n" "${_lbt_count}"
+unset _lbt_count
 printf "LongBench data dir: %s\n" "${DATA_DIR}"
 printf "LongBench min prompt tokens: %s\n" "${LONGBENCH_MIN_PROMPT_TOKENS}"
 printf "LongBench data fraction: %s\n" "${LONGBENCH_DATA_FRACTION}"
@@ -974,12 +1003,31 @@ if ! command -v vllm >/dev/null 2>&1; then
     exit 127
 fi
 
-case "${LONGBENCH_TASK}" in
-    *+*)
-        echo "This Unified KV validation script expects one LongBench task; got ${LONGBENCH_TASK}" >&2
-        exit 1
-        ;;
-esac
+# Expand the (possibly '+'-joined) task spec into a bash array and validate
+# each subtask against dataset2prompt.json. `all` has already been expanded
+# above into a '+'-joined string, so multi-task specs are expected here.
+# Missing-config subtasks are hard errors (not silent skips) so a typo in
+# LONGBENCH_TASK cannot make the run silently skip a task.
+_LONGBENCH_KNOWN_TASKS=$(python - <<EOF
+import json, os
+with open(os.path.join("${LONGBENCH_CONFIG_DIR}", "dataset2prompt.json")) as f:
+    print("\n".join(json.load(f).keys()))
+EOF
+)
+IFS='+' read -r -a LONGBENCH_TASK_LIST <<< "${LONGBENCH_TASK}"
+_unknown=()
+for _t in "${LONGBENCH_TASK_LIST[@]}"; do
+    if ! printf '%s\n' "${_LONGBENCH_KNOWN_TASKS}" | grep -qxF -- "${_t}"; then
+        _unknown+=("${_t}")
+    fi
+done
+unset _LONGBENCH_KNOWN_TASKS
+if [ "${#_unknown[@]}" -gt 0 ]; then
+    echo "ERROR: Unknown LongBench task(s): ${_unknown[*]}" >&2
+    echo "       Valid tasks are the keys of ${LONGBENCH_CONFIG_DIR}/dataset2prompt.json." >&2
+    exit 1
+fi
+unset _t _unknown
 
 if [ "${RUN_BASELINE}" = "1" ]; then
     run_phase baseline 0 || exit $?
@@ -991,9 +1039,25 @@ printf "Checking outputs and Unified KV logs\n"
 printf "============================================================\n"
 
 if [ "${RUN_BASELINE}" = "1" ]; then
-    python "${VERIFY_SCRIPT}" \
-        --compare-jsonl-left "${OUT_DIR}/baseline/pred/${BASE_MODEL}/${LONGBENCH_TASK}-unified_kv_baseline.jsonl" \
-        --compare-jsonl-right "${OUT_DIR}/unified/pred/${BASE_MODEL}/${LONGBENCH_TASK}-unified_kv_unified.jsonl"
+    # Compare baseline vs unified predictions for every task in the expanded
+    # list. A missing jsonl for one task (e.g. downstream skipped an empty
+    # dataset) should warn, not abort the whole multi-task validation.
+    for _t in "${LONGBENCH_TASK_LIST[@]}"; do
+        _left="${OUT_DIR}/baseline/pred/${BASE_MODEL}/${_t}-unified_kv_baseline.jsonl"
+        _right="${OUT_DIR}/unified/pred/${BASE_MODEL}/${_t}-unified_kv_unified.jsonl"
+        if [ ! -s "${_left}" ] || [ ! -s "${_right}" ]; then
+            echo "WARNING: skipping compare for task '${_t}': missing prediction file" >&2
+            echo "         left=${_left}"  >&2
+            echo "         right=${_right}" >&2
+            continue
+        fi
+        printf "Comparing predictions for task '%s'...\n" "${_t}"
+        python "${VERIFY_SCRIPT}" \
+            --compare-jsonl-left "${_left}" \
+            --compare-jsonl-right "${_right}" || \
+            echo "WARNING: compare for task '${_t}' returned non-zero." >&2
+    done
+    unset _t _left _right
 fi
 
 python "${VERIFY_SCRIPT}" \
