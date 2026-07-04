@@ -4,9 +4,6 @@
 Define KV connector functionality mixin for model runners.
 """
 
-import copy
-import os
-import time
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING
@@ -22,7 +19,6 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import (
-    EMPTY_MODEL_RUNNER_OUTPUT,
     KVConnectorOutput,
     ModelRunnerOutput,
 )
@@ -32,11 +28,6 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
 logger = init_logger(__name__)
-
-
-def _lserve_hang_diag_enabled() -> bool:
-    value = os.environ.get("LSERVE_HANG_DIAG", "")
-    return value.lower() in {"1", "true", "yes", "on"}
 
 
 # Defined as a kv connector functionality mixin for ModelRunner (GPU, TPU)
@@ -54,12 +45,7 @@ class KVConnectorModelRunnerMixin:
         ):
             pass
 
-        if kv_connector_output.is_empty():
-            return EMPTY_MODEL_RUNNER_OUTPUT
-
-        output = copy.copy(EMPTY_MODEL_RUNNER_OUTPUT)
-        output.kv_connector_output = kv_connector_output
-        return output
+        return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
 
     @staticmethod
     def maybe_get_kv_connector_output(
@@ -100,61 +86,22 @@ class KVConnectorModelRunnerMixin:
         kv_connector = get_kv_transfer_group()
         assert isinstance(kv_connector, KVConnectorBase)
         assert scheduler_output.kv_connector_metadata is not None
-        diag_enabled = _lserve_hang_diag_enabled()
-        req_ids = [
-            getattr(request, "request_id", "<unknown>")
-            for request in getattr(
-                scheduler_output.kv_connector_metadata, "requests", ()
-            )
-        ]
-        if diag_enabled:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] KV connector begin req_ids=%s "
-                "wait_for_save=%s defer_finalize=%s",
-                req_ids,
-                wait_for_save,
-                defer_finalize,
-            )
         kv_connector.bind_connector_metadata(scheduler_output.kv_connector_metadata)
 
         # Background KV cache transfers happen here.
         # These transfers are designed to be async and the requests
         # involved may be disjoint from the running requests.
         # Do this here to save a collective_rpc.
-        if diag_enabled:
-            logger.warning("[LSERVE_HANG_DIAG] KV connector start_load_kv begin")
         kv_connector.start_load_kv(get_forward_context())
-        if diag_enabled:
-            logger.warning("[LSERVE_HANG_DIAG] KV connector start_load_kv done")
         try:
             yield output
         finally:
             if wait_for_save and not defer_finalize:
-                if diag_enabled:
-                    logger.warning(
-                        "[LSERVE_HANG_DIAG] KV connector wait_for_save begin"
-                    )
-                    wait_start = time.perf_counter()
                 kv_connector.wait_for_save()
-                if diag_enabled:
-                    logger.warning(
-                        "[LSERVE_HANG_DIAG] KV connector wait_for_save done "
-                        "elapsed=%.3fs",
-                        time.perf_counter() - wait_start,
-                    )
 
-            if diag_enabled:
-                logger.warning("[LSERVE_HANG_DIAG] KV connector get_finished begin")
             output.finished_sending, output.finished_recving = (
                 kv_connector.get_finished(scheduler_output.finished_req_ids)
             )
-            if diag_enabled:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] KV connector get_finished done "
-                    "finished_sending=%s finished_recving=%s",
-                    output.finished_sending,
-                    output.finished_recving,
-                )
             output.invalid_block_ids = kv_connector.get_block_ids_with_load_errors()
 
             output.kv_connector_stats = kv_connector.get_kv_connector_stats()
@@ -167,7 +114,6 @@ class KVConnectorModelRunnerMixin:
     @staticmethod
     def use_uniform_kv_cache(
         attn_groups: list[list[AttentionGroup]],
-        cache_dtype: CacheDType,
     ) -> bool:
         """
         Determines whether a uniform KV layout should be used.
@@ -181,9 +127,9 @@ class KVConnectorModelRunnerMixin:
             have the same page size.
         2. A KV connector is configured, and the KV connector instance prefers
             to use this layout (prefer_cross_layer_blocks() returns True)
-        2. The flash attention backend supports this layout
-            (get_kv_cache_stride_order(True) includes a placement for a
-            num_layers dimension)
+        3. The attention backend indexes KV by the block stride
+            (kv_cache_spec.indexes_kv_by_block_stride), i.e. num_blocks is the
+            outermost physical dim so per-block all-layers data is contiguous.
 
         Note that the actual placement of the num_layers dimensions
         in the unified layers tensors will be determined by the attention
@@ -193,7 +139,6 @@ class KVConnectorModelRunnerMixin:
 
         Args:
             attn_groups: The list of attention groups for this model
-            cache_dtype: The KV cache dtype
         Returns:
             True if we should use a uniform KV cache layout.
         """
@@ -210,30 +155,7 @@ class KVConnectorModelRunnerMixin:
         kv_cache_spec = attn_group.kv_cache_spec
         if not isinstance(kv_cache_spec, AttentionSpec):
             return False
-
-        attn_backend = attn_group.backend
-        kv_cache_shape = attn_backend.get_kv_cache_shape(
-            1234,
-            kv_cache_spec.block_size,
-            kv_cache_spec.num_kv_heads,
-            kv_cache_spec.head_size,
-            cache_dtype_str=cache_dtype,
-        )
-
-        try:
-            kv_cache_stride_order = attn_backend.get_kv_cache_stride_order(
-                include_num_layers_dimension=True
-            )
-        except (AttributeError, NotImplementedError):
-            return False
-
-        # check that attention backend includes a layers dimension
-        if len(kv_cache_stride_order) != len(kv_cache_shape) + 1:
-            return False
-
-        # stride_order[0] == 0 means num_layers stays first in physical
-        # layout (identity permutation), so cross-layer is unsupported.
-        return kv_cache_stride_order[0] != 0
+        return kv_cache_spec.indexes_kv_by_block_stride
 
     @staticmethod
     def allocate_uniform_kv_caches(

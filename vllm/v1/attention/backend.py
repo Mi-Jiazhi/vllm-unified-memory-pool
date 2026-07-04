@@ -5,11 +5,17 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar
-from collections.abc import Sequence
 
 import numpy as np
 import torch
 from typing_extensions import deprecated
+
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic64Sym,
+    kFp8Dynamic128Sym,
+    kFp8StaticTensorSym,
+    kNvfp4Dynamic,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -18,7 +24,9 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.platforms.interface import DeviceCapability
     from vllm.v1.attention.backends.utils import KVCacheLayoutType
-    from vllm.v1.kv_cache_interface import AttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+
+from vllm.v1.kv_cache_interface import get_kv_quant_mode
 
 
 class AttentionType(str, Enum):
@@ -47,10 +55,6 @@ class MultipleOf:
 class AttentionBackend(ABC):
     """Abstract class for attention backends."""
 
-    # For some attention backends, we allocate an output tensor before
-    # calling the custom op. When piecewise cudagraph is enabled, this
-    # makes sure the output tensor is allocated inside the cudagraph.
-    accept_output_buffer: bool = False
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list["CacheDType"]] = [
         "auto",
@@ -60,10 +64,6 @@ class AttentionBackend(ABC):
 
     # Does attention's forward() include kv cache update?
     forward_includes_kv_cache_update: bool = True
-
-    # Does attention's forward() include RoPE application?
-    # If True, the model layer should skip applying RoPE.
-    forward_includes_rope: bool = False
 
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
@@ -202,6 +202,38 @@ class AttentionBackend(ABC):
         return min(s.base if isinstance(s, MultipleOf) else s for s in supported_sizes)
 
     @classmethod
+    def indexes_kv_by_block_stride(cls) -> bool:
+        """Whether the backend reads KV pages by the runtime block stride.
+
+        True when ``num_blocks`` is the outermost physical dimension of the KV
+        cache, so the backend tolerates a non-contiguous block dim. This gates
+        page size padding and cross-layer uniform KV layout.
+
+        Returns:
+            True if the backend's physical KV layout is num-blocks-first. False
+            otherwise, including when the backend does not define a layered
+            stride order.
+        """
+        try:
+            kv_cache_stride_order = cls.get_kv_cache_stride_order(
+                include_num_layers_dimension=False
+            )
+            layered_kv_cache_stride_order = cls.get_kv_cache_stride_order(
+                include_num_layers_dimension=True
+            )
+        except (AttributeError, NotImplementedError):
+            return False
+
+        # Check that attention backend includes a layers dimension.
+        if len(layered_kv_cache_stride_order) != len(kv_cache_stride_order) + 1:
+            return False
+
+        # stride_order[0] == 0 means num_layers stays first in physical
+        # layout (identity permutation), so indexing by block stride is
+        # not supported.
+        return layered_kv_cache_stride_order[0] != 0
+
+    @classmethod
     def is_mla(cls) -> bool:
         return False
 
@@ -237,6 +269,14 @@ class AttentionBackend(ABC):
         return False
 
     @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return False
+
+    @classmethod
+    def supports_kv_connector(cls) -> bool:
+        return True
+
+    @classmethod
     def supports_attn_type(cls, attn_type: str) -> bool:
         """Check if backend supports a given attention type.
 
@@ -259,6 +299,7 @@ class AttentionBackend(ABC):
         use_mla: bool,
         has_sink: bool,
         use_sparse: bool,
+        use_mm_prefix: bool,
         device_capability: "DeviceCapability",
     ) -> str | None:
         return None
@@ -278,6 +319,8 @@ class AttentionBackend(ABC):
         device_capability: "DeviceCapability",
         attn_type: str,
         use_non_causal: bool = False,
+        use_batch_invariant: bool = False,
+        use_kv_connector: bool = False,
     ) -> list[str]:
         invalid_reasons = []
         if not cls.supports_head_size(head_size):
@@ -312,6 +355,10 @@ class AttentionBackend(ABC):
             invalid_reasons.append(f"attention type {attn_type} not supported")
         if use_non_causal and not cls.supports_non_causal():
             invalid_reasons.append("non-causal attention not supported")
+        if use_batch_invariant and not cls.supports_batch_invariance():
+            invalid_reasons.append("batch invariance not supported")
+        if use_kv_connector and not cls.supports_kv_connector():
+            invalid_reasons.append("KV connector not supported")
         combination_reason = cls.supports_combination(
             head_size,
             dtype,
@@ -320,6 +367,7 @@ class AttentionBackend(ABC):
             use_mla,
             has_sink,
             use_sparse,
+            use_mm_prefix,
             device_capability,
         )
         if combination_reason is not None:
@@ -371,7 +419,7 @@ class CommonAttentionMetadata:
     block_table_tensor: torch.Tensor
     slot_mapping: torch.Tensor
 
-    causal: bool = True
+    causal: bool | torch.Tensor = True
 
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
@@ -385,35 +433,34 @@ class CommonAttentionMetadata:
     dcp_local_seq_lens_cpu: torch.Tensor | None = None
     """Sequence lengths of the local rank in decode context parallelism world"""
 
+    positions: torch.Tensor | None = None
+    """(num_actual_tokens,) token positions.  Optional; set when the caller
+    has positions available so that builders can pre-compute position-dependent
+    sparse metadata for DeepSeek V4 C128A layers."""
+
     is_prefilling: torch.Tensor | None = None
     """(batch_size,) bool tensor: True if request is still in prefill phase
     (num_computed_tokens < num_prompt_tokens). Used by some backends to
     distinguish actual decodes from short extends."""
 
-    lserve_retrieval_block_tables: (
-        Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None
-    ) = None
-    lserve_streaming_block_tables: (
-        Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None
-    ) = None
-    lserve_legacy_retrieval_block_tables: (
-        Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None
-    ) = None
-    lserve_legacy_streaming_block_tables: (
-        Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None
-    ) = None
-    lserve_retrieval_context_lens: torch.Tensor | None = None
-    lserve_streaming_context_lens: torch.Tensor | None = None
-    lserve_retrieval_kv_layouts: Sequence[tuple[int, int, int, int]] | None = None
-    lserve_streaming_kv_layouts: Sequence[tuple[int, int, int, int]] | None = None
-    lserve_retrieval_stats_layouts: Sequence[tuple[int, int]] | None = None
-    lserve_req_ids: Sequence[str] | None = None
-    lserve_retrieval_group_idx: int | None = None
-    lserve_head_mask_type: torch.Tensor | None = None
-    lserve_kv_page_indices: torch.Tensor | None = None
-    lserve_cu_seqlens: torch.Tensor | None = None
-    lserve_padding_offsets: torch.Tensor | None = None
-    lserve_is_single_token_prompt_extend: bool = False
+    seq_lens_cpu_upper_bound: torch.Tensor | None = None
+    """(batch_size,) CPU upper bound on seq_lens. Precise for prefill rows
+    and for all rows outside async spec decode; optimistic for async-spec
+    decode rows (assumes every draft was accepted). Not safe for kernels
+    that need exact per-row context lengths on decode rows."""
+
+    mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
+    """PrefixLM bidirectional ranges for multimodal tokens. Maps
+    request index to list of (start, end) token position ranges
+    where bidirectional attention should apply. None for text-only
+    batches or non-PrefixLM models."""
+
+    rswa_prefix_lens: torch.Tensor | None = None
+    """(batch_size,) per-request prefix length (prompt/image token count) for
+    Reference Sliding Window Attention (R-SWA). Tokens with logical index below
+    this stay globally visible; later (generated) tokens additionally see a
+    fixed sliding window. None disables R-SWA. The attention backend copies this
+    into its own persistent buffer and reads ``rswa_window`` from model config."""
 
     # WARNING: Deprecated fields. Will be removed in a future release (v0.15.0)
     _seq_lens_cpu: torch.Tensor | None = None
@@ -473,38 +520,6 @@ class CommonAttentionMetadata:
         self, num_actual_tokens: int, num_actual_reqs: int
     ) -> "CommonAttentionMetadata":
         maybe_slice_reqs = lambda x: x[:num_actual_reqs] if x is not None else None
-
-        def maybe_slice_lserve_tensor(x: torch.Tensor | None) -> torch.Tensor | None:
-            if x is None or x.ndim == 0:
-                return x
-            if x.shape[0] == self.num_reqs + 1:
-                return x[: num_actual_reqs + 1]
-            if x.shape[0] == self.num_reqs:
-                return x[:num_actual_reqs]
-            if x.shape[0] == self.num_actual_tokens:
-                return x[:num_actual_tokens]
-            return x
-
-        def maybe_slice_lserve_block_tables(
-            x: Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None,
-        ) -> Sequence[torch.Tensor | Sequence[Sequence[int]]] | torch.Tensor | None:
-            if x is None:
-                return None
-            if isinstance(x, torch.Tensor):
-                if x.ndim == 3:
-                    return x[:, :num_actual_reqs]
-                if x.ndim == 2:
-                    return x[:num_actual_reqs]
-                return x
-
-            sliced_layers: list[torch.Tensor | Sequence[Sequence[int]]] = []
-            for layer_tables in x:
-                if isinstance(layer_tables, torch.Tensor):
-                    sliced_layers.append(layer_tables[:num_actual_reqs])
-                else:
-                    sliced_layers.append(layer_tables[:num_actual_reqs])
-            return tuple(sliced_layers)
-
         return CommonAttentionMetadata(
             query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
@@ -521,7 +536,9 @@ class CommonAttentionMetadata:
             max_seq_len=self.max_seq_len,
             block_table_tensor=self.block_table_tensor[:num_actual_reqs],
             slot_mapping=self.slot_mapping[:num_actual_tokens],
-            causal=self.causal,
+            causal=self.causal[:num_actual_reqs]
+            if isinstance(self.causal, torch.Tensor)
+            else self.causal,
             logits_indices_padded=self.logits_indices_padded,
             num_logits_indices=self.num_logits_indices,
             encoder_seq_lens=maybe_slice_reqs(self.encoder_seq_lens),
@@ -529,37 +546,7 @@ class CommonAttentionMetadata:
             dcp_local_seq_lens=maybe_slice_reqs(self.dcp_local_seq_lens),
             dcp_local_seq_lens_cpu=maybe_slice_reqs(self.dcp_local_seq_lens_cpu),
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
-            lserve_retrieval_block_tables=maybe_slice_lserve_block_tables(
-                self.lserve_retrieval_block_tables
-            ),
-            lserve_streaming_block_tables=maybe_slice_lserve_block_tables(
-                self.lserve_streaming_block_tables
-            ),
-            lserve_legacy_retrieval_block_tables=maybe_slice_lserve_block_tables(
-                self.lserve_legacy_retrieval_block_tables
-            ),
-            lserve_legacy_streaming_block_tables=maybe_slice_lserve_block_tables(
-                self.lserve_legacy_streaming_block_tables
-            ),
-            lserve_retrieval_context_lens=maybe_slice_lserve_tensor(
-                self.lserve_retrieval_context_lens
-            ),
-            lserve_streaming_context_lens=maybe_slice_lserve_tensor(
-                self.lserve_streaming_context_lens
-            ),
-            lserve_retrieval_kv_layouts=self.lserve_retrieval_kv_layouts,
-            lserve_streaming_kv_layouts=self.lserve_streaming_kv_layouts,
-            lserve_retrieval_stats_layouts=self.lserve_retrieval_stats_layouts,
-            lserve_req_ids=maybe_slice_reqs(self.lserve_req_ids),
-            lserve_retrieval_group_idx=self.lserve_retrieval_group_idx,
-            lserve_head_mask_type=self.lserve_head_mask_type,
-            lserve_kv_page_indices=maybe_slice_lserve_tensor(
-                self.lserve_kv_page_indices
-            ),
-            lserve_cu_seqlens=maybe_slice_lserve_tensor(self.lserve_cu_seqlens),
-            lserve_padding_offsets=maybe_slice_lserve_tensor(
-                self.lserve_padding_offsets
-            ),
+            rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
         )
 
 
@@ -833,6 +820,13 @@ class AttentionImplBase(ABC, Generic[T]):
 class AttentionImpl(AttentionImplBase[T], Generic[T]):
     """Standard attention implementation with forward method."""
 
+    kv_cache_dtype: str
+
+    @property
+    def kv_quant_mode(self) -> "KVQuantMode":
+        """Return the KV cache quantization mode for this layer."""
+        return get_kv_quant_mode(self.kv_cache_dtype)
+
     @abstractmethod
     def __init__(
         self,
@@ -858,20 +852,23 @@ class AttentionImpl(AttentionImplBase[T], Generic[T]):
         value: torch.Tensor,
         kv_cache: torch.Tensor,
         attn_metadata: T,
-        output: torch.Tensor | None = None,
+        output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         raise NotImplementedError
 
-    def fused_output_quant_supported(self, quant_key: "QuantKey"):
+    def fused_output_quant_supported(self, quant_key: "QuantKey") -> bool:
         """
         Does this attention implementation support fused output quantization.
         This is used by the AttnFusionPass to only fuse output quantization
         onto implementations that support it.
 
-        :param quant_key: QuantKey object that describes the quantization op
-        :return: is fusion supported for this type of quantization
+        Args:
+            quant_key: QuantKey object that describes the quantization op
+
+        Returns:
+            is fusion supported for this type of quantization
         """
         return False
 
@@ -942,6 +939,7 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
         attn_metadata: T,
         k_scale: torch.Tensor,
         output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
     ) -> None:
         """MHA-style prefill forward pass."""
         raise NotImplementedError
@@ -956,6 +954,19 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """MQA-style decode forward pass."""
         raise NotImplementedError
+
+    def fused_output_quant_supported(self, quant_key: "QuantKey"):
+        """
+        Does this attention implementation support fused output quantization.
+        Since MLA quantization is done manually in forward_impl (common code),
+        all MLA backends support it by default.
+        """
+        return quant_key in (
+            kFp8StaticTensorSym,
+            kNvfp4Dynamic,
+            kFp8Dynamic128Sym,
+            kFp8Dynamic64Sym,
+        )
 
     def do_kv_cache_update(
         self,
@@ -986,6 +997,19 @@ class SparseMLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     Sparse MLA implementations only support decode (MQA-style) attention.
     They do not support prefill (MHA-style) attention.
     """
+
+    def fused_output_quant_supported(self, quant_key: "QuantKey"):
+        """
+        Does this attention implementation support fused output quantization.
+        Since MLA quantization is done manually in forward_impl (common code),
+        all MLA backends support it by default.
+        """
+        return quant_key in (
+            kFp8StaticTensorSym,
+            kNvfp4Dynamic,
+            kFp8Dynamic128Sym,
+            kFp8Dynamic64Sym,
+        )
 
     @abstractmethod
     def __init__(

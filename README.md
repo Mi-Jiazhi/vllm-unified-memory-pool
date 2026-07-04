@@ -1,328 +1,110 @@
-# LServe Unified KV Remote Page Fetching - Complete Analysis
+<!-- markdownlint-disable MD001 MD041 -->
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">
+    <img alt="vLLM" src="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-light.png" width=55%>
+  </picture>
+</p>
 
-## 📋 Overview
+<h3 align="center">
+Easy, fast, and cheap LLM serving for everyone
+</h3>
 
-This is a **comprehensive technical analysis** of the remote page fetching mechanism in the LServe unified KV system. The analysis provides complete documentation of how decode workers transparently fetch cold KV cache pages from prefill workers via P2P NCCL communication.
+<p align="center">
+| <a href="https://docs.vllm.ai"><b>Documentation</b></a> | <a href="https://blog.vllm.ai/"><b>Blog</b></a> | <a href="https://arxiv.org/abs/2309.06180"><b>Paper</b></a> | <a href="https://x.com/vllm_project"><b>Twitter/X</b></a> | <a href="https://discuss.vllm.ai"><b>User Forum</b></a> | <a href="https://slack.vllm.ai"><b>Developer Slack</b></a> |
+</p>
 
-**Analysis Date:** 2026-05-20  
-**Status:** ✅ Complete  
-**Scope:** Very thorough (7 core files, ~100KB analyzed)
-
----
-
-## 📚 Documents Included
-
-### 1. **DOCUMENTATION_INDEX.md** (START HERE!)
-**Meta-guide** to all documentation. Use this to navigate based on your needs.
-- Quick navigation by use case
-- Key code locations reference table
-- Glossary of key concepts
-- Environment variables list
-- Testing considerations
-
-**Read this first if you want to:**
-- Find specific information quickly
-- Understand what's covered
-- Get quick references
+🔥 We have built a vLLM website to help you get started with vLLM. Please visit [vllm.ai](https://vllm.ai) to learn more.
+For events, please visit [vllm.ai/events](https://vllm.ai/events) to join us.
 
 ---
 
-### 2. **ANALYSIS_SUMMARY.md** (HIGH-LEVEL OVERVIEW)
-**Executive summary** of the entire system.
-- Key components (8 total, with line numbers)
-- Critical design decisions
-- Optimizations and limitations
-- Integration points
-- Data flow diagram
-- Performance considerations
+## About
 
-**Read this if you want to:**
-- Understand the architecture quickly
-- Review design decisions
-- Get context for implementation
-- Understand performance characteristics
+vLLM is a fast and easy-to-use library for LLM inference and serving.
 
----
+Originally developed in the [Sky Computing Lab](https://sky.cs.berkeley.edu) at UC Berkeley, vLLM has grown into one of the most active open-source AI projects built and maintained by a diverse community of many dozens of academic institutions and companies from over 2000 contributors.
 
-### 3. **lserve_remote_fetch_analysis.md** (DETAILED REFERENCE)
-**Complete technical deep dive** with code examples and implementation details.
-- 12 sections covering every aspect
-- Code snippets with line numbers
-- Data structures explained
-- Protocol specifications
-- Error handling
-- Metrics tracked
+vLLM is fast with:
 
-**Read this if you want to:**
-- Implement or modify the system
-- Debug issues
-- Do thorough code review
-- Understand every detail
+- State-of-the-art serving throughput
+- Efficient management of attention key and value memory with [**PagedAttention**](https://blog.vllm.ai/2023/06/20/vllm.html)
+- Continuous batching of incoming requests, chunked prefill, prefix caching
+- Fast and flexible model execution with piecewise and full CUDA/HIP graphs
+- Quantization: FP8, MXFP8/MXFP4, NVFP4, INT8, INT4, GPTQ/AWQ, GGUF, compressed-tensors, ModelOpt, TorchAO, and [more](https://docs.vllm.ai/en/latest/features/quantization/index.html)
+- Optimized attention kernels including FlashAttention, FlashInfer, TRTLLM-GEN, FlashMLA, and Triton
+- Optimized GEMM/MoE kernels for various precisions using CUTLASS, TRTLLM-GEN, CuTeDSL
+- Speculative decoding including n-gram, suffix, EAGLE, DFlash
+- Automatic kernel generation and graph-level transformations using torch.compile
+- Disaggregated prefill, decode, and encode
 
----
+vLLM is flexible and easy to use with:
 
-### 4. **lserve_remote_fetch_architecture.txt** (VISUAL OVERVIEW)
-**ASCII diagrams and architecture visualizations.**
-- System architecture with boxes and flows
-- Data communication paths
-- Memory layouts
-- Pointer arithmetic
-- Key concepts summary
+- Seamless integration with popular Hugging Face models
+- High-throughput serving with various decoding algorithms, including *parallel sampling*, *beam search*, and more
+- Tensor, pipeline, data, expert, and context parallelism for distributed inference
+- Streaming outputs
+- Generation of structured outputs using xgrammar or guidance
+- Tool calling and reasoning parsers
+- OpenAI-compatible API server, plus Anthropic Messages API and gRPC support
+- Efficient multi-LoRA support for dense and MoE layers
+- Support for NVIDIA GPUs, AMD GPUs, and x86/ARM/PowerPC CPUs. Additionally, diverse hardware plugins such as Google TPUs, Intel Gaudi, IBM Spyre, Huawei Ascend, Rebellions NPU, Apple Silicon, MetaX GPU, and more.
 
-**Read this if you want to:**
-- Visualize the system
-- Understand data flows
-- Present to others
-- Quick visual reference
+vLLM seamlessly supports 200+ model architectures on Hugging Face, including:
 
----
+- Decoder-only LLMs (e.g., Llama, Qwen, Gemma)
+- Mixture-of-Expert LLMs (e.g., Mixtral, DeepSeek-V3, Qwen-MoE, GPT-OSS)
+- Hybrid attention and state-space models (e.g., Mamba, Qwen3.5)
+- Multi-modal models (e.g., LLaVA, Qwen-VL, Pixtral)
+- Embedding and retrieval models (e.g., E5-Mistral, GTE, ColBERT)
+- Reward and classification models (e.g., Qwen-Math)
 
-## 🎯 Quick Start
+Find the full list of supported models [here](https://docs.vllm.ai/en/latest/models/supported_models.html).
 
-### If you have **5 minutes:**
-Read: **DOCUMENTATION_INDEX.md** → Quick reference tables
+## Getting Started
 
-### If you have **15 minutes:**
-Read: **ANALYSIS_SUMMARY.md** → Whole document
+Install vLLM with [`uv`](https://docs.astral.sh/uv/) (recommended) or `pip`:
 
-### If you have **30 minutes:**
-1. Read: **ANALYSIS_SUMMARY.md**
-2. Visualize: **lserve_remote_fetch_architecture.txt**
-3. Skim: **lserve_remote_fetch_analysis.md** § sections 1-3
-
-### If you have **1 hour+:**
-Read in order:
-1. **DOCUMENTATION_INDEX.md** (navigate)
-2. **ANALYSIS_SUMMARY.md** (overview)
-3. **lserve_remote_fetch_architecture.txt** (visualize)
-4. **lserve_remote_fetch_analysis.md** (deep dive)
-
----
-
-## 🔍 Finding Information
-
-### By Question
-
-**Q: What is LSERVE_REMOTE_BLOCK_ID?**
-- Quick: ANALYSIS_SUMMARY.md § "LSERVE_REMOTE_BLOCK_ID = -1"
-- Detailed: lserve_remote_fetch_analysis.md § "1. LSERVE_REMOTE_BLOCK_ID"
-
-**Q: How does miss detection work?**
-- Quick: ANALYSIS_SUMMARY.md § "Miss Detection"
-- Detailed: lserve_remote_fetch_analysis.md § "4. Miss Page Collection"
-- Visual: lserve_remote_fetch_architecture.txt § "Miss Detection"
-
-**Q: How is data transferred between workers?**
-- Quick: ANALYSIS_SUMMARY.md § "P2P NCCL Communication"
-- Detailed: lserve_remote_fetch_analysis.md § "6. P2P NCCL Engine Communication"
-- Visual: lserve_remote_fetch_architecture.txt § "Communication Protocol"
-
-**Q: Where's the code for [specific component]?**
-- Quick reference: DOCUMENTATION_INDEX.md § "Key Code Locations"
-
-### By Use Case
-
-**I need to review a proposed change:**
-→ Start with ANALYSIS_SUMMARY.md § "Critical Design Decisions"
-
-**I need to modify fetch logic:**
-→ lserve_remote_fetch_analysis.md § "3. Core Remote Fetch Flow" (lines 2027-2197)
-
-**I'm debugging a performance issue:**
-→ ANALYSIS_SUMMARY.md § "Performance Considerations" + lserve_remote_fetch_analysis.md § "10. Metrics"
-
-**I'm adding a new feature:**
-→ ANALYSIS_SUMMARY.md § "Integration Points" + lserve_remote_fetch_analysis.md § "11. Limitations"
-
----
-
-## 📊 System Architecture Overview
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│ PREFILL WORKER                                                  │
-│ • Maintains full KV cache for all pages                         │
-│ • Responds to fetch requests from decode workers               │
-└────────────────────────┬────────────────────────────────────────┘
-                         │ P2P NCCL + ZMQ
-                         │ (Request/Response)
-                         ▼
-┌─────────────────────────────────────────────────────────────────┐
-│ DECODE WORKER                                                   │
-│ 1. Block Tables (local block IDs or LSERVE_REMOTE_BLOCK_ID)  │
-│ 2. Miss Detection (batched GPU→CPU sync)                      │
-│ 3. Remote Page Fetching (per-request loop)                    │
-│ 4. Unified Pointer Table (mixed local/remote refs)            │
-│ 5. Attention Kernel (direct pointer dereference)              │
-└─────────────────────────────────────────────────────────────────┘
+```bash
+uv pip install vllm
 ```
 
-Key Features:
-- **Efficient:** Single GPU sync point for miss detection
-- **Transparent:** Kernel doesn't distinguish local vs remote
-- **Safe:** Stream recording prevents use-after-free
-- **Observable:** Rich metrics for performance analysis
+Or [build from source](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/index.html#build-wheel-from-source) for development.
 
----
+Visit our [documentation](https://docs.vllm.ai/en/latest/) to learn more.
 
-## 🔧 Key Components
+- [Installation](https://docs.vllm.ai/en/latest/getting_started/installation.html)
+- [Quickstart](https://docs.vllm.ai/en/latest/getting_started/quickstart.html)
+- [List of Supported Models](https://docs.vllm.ai/en/latest/models/supported_models.html)
 
-| Component | What | Where | Lines |
-|-----------|------|-------|-------|
-| Constant | Sentinel for remote pages | `vllm/v1/lserve_unified_kv.py` | 16 |
-| Block Table | Residency map | `vllm/v1/worker/gpu_model_runner.py` | 2750-2790 |
-| Core Fetch | Main fetch orchestrator | `vllm/v1/attention/backends/lserve.py` | 2027-2197 |
-| Miss Detection | Batched remote page ID collection | `vllm/v1/attention/backends/lserve.py` | 1758-1836 |
-| Connector IF | Request interface | `vllm/distributed/.../p2p_nccl_connector.py` | 1048-1220 |
-| NCCL Engine | P2P communication | `vllm/distributed/.../p2p_nccl_engine.py` | 338-503 |
-| Pointer Table | Unified reference | `vllm/v1/attention/backends/lserve.py` | 1852-1891 |
+## Contributing
 
----
+We welcome and value any contributions and collaborations.
+Please check out [Contributing to vLLM](https://docs.vllm.ai/en/latest/contributing/index.html) for how to get involved.
 
-## 📈 Performance Characteristics
+## Citation
 
-- **Miss Detection Latency:** Single GPU→CPU sync (~microseconds)
-- **P2P Latency:** ZMQ (~10-100ms) + NCCL (~1-50ms)
-- **Pointer Table Build:** CPU (~milliseconds)
-- **Total Typical Range:** 10-100ms per attention with misses
+If you use vLLM for your research, please cite our [paper](https://arxiv.org/abs/2309.06180):
 
----
+```bibtex
+@inproceedings{kwon2023efficient,
+  title={Efficient Memory Management for Large Language Model Serving with PagedAttention},
+  author={Woosuk Kwon and Zhuohan Li and Siyuan Zhuang and Ying Sheng and Lianmin Zheng and Cody Hao Yu and Joseph E. Gonzalez and Hao Zhang and Ion Stoica},
+  booktitle={Proceedings of the ACM SIGOPS 29th Symposium on Operating Systems Principles},
+  year={2023}
+}
+```
 
-## ⚡ Optimization Strategies
+## Contact Us
 
-1. **Batched Miss Detection**
-   - Single GPU gather + single GPU→CPU transfer
-   - CPU-side deduplication (not GPU)
+<!-- --8<-- [start:contact-us] -->
+- For technical questions and feature requests, please use GitHub [Issues](https://github.com/vllm-project/vllm/issues)
+- For discussing with fellow users, please use the [vLLM Forum](https://discuss.vllm.ai)
+- For coordinating contributions and development, please use [Slack](https://slack.vllm.ai)
+- For security disclosures, please use GitHub's [Security Advisories](https://github.com/vllm-project/vllm/security/advisories) feature
+- For collaborations and partnerships, please contact us at [collaboration@vllm.ai](mailto:collaboration@vllm.ai)
+<!-- --8<-- [end:contact-us] -->
 
-2. **Per-Request Deduplication**
-   - Avoids duplicate fetches for same page across rows
+## Media Kit
 
-3. **Pointer Table Architecture**
-   - Avoids copying local pages
-   - References both permanent (local) and temporary (remote) buffers
-
-4. **Stream Recording**
-   - Ensures fetched buffers stay alive during kernel execution
-
----
-
-## ⚠️ Current Limitations
-
-1. **Synchronous Fetch:** Blocks attention launch until all pages received
-2. **Sequential:** Per-request fetches not parallelized
-3. **Fixed Stride:** Assumes uniform page size and layout
-4. **Layout Constraint:** Requires contiguous K+stats+V arrangement
-
----
-
-## 🧪 Testing & Validation
-
-Suggested test coverage:
-- Miss detection accuracy
-- Pointer table correctness
-- Deduplication logic
-- Row-to-request mapping
-- Stream recording lifecycle
-- Network failure handling
-- Large batch scenarios
-
-See DOCUMENTATION_INDEX.md § "Testing & Validation" for details.
-
----
-
-## 📝 Environment Variables
-
-Key variables for control:
-- `LSERVE_UNIFIED_KV`: Enable unified KV system
-- `LSERVE_UNIFIED_KV_DECODE_RESIDENCY`: Decode only allocates warm pages
-- `LSERVE_UNIFIED_KV_WARM_POLICY`: Selection policy (all/stride/recent/score_topk)
-- `LSERVE_UNIFIED_KV_RECORD_METRICS`: Write metrics to JSONL
-
-See DOCUMENTATION_INDEX.md § "Environment Variables" for complete list.
-
----
-
-## 🤝 Integration Points
-
-### Upstream
-- `SingleTypeKVCacheManager`: Sets LSERVE_REMOTE_BLOCK_ID
-- Decode residency policy determines warm vs cold pages
-
-### Downstream
-- C++ CUDA attention kernel receives pointer table
-- Uses raw GPU pointers for mixed local/remote access
-
-### Lateral
-- Prefill worker maintains full KV cache
-- Responds to fetch requests with marshalled pages
-
----
-
-## 📚 File Descriptions
-
-| File | Size | Purpose |
-|------|------|---------|
-| DOCUMENTATION_INDEX.md | 9.2KB | Navigation guide + quick reference |
-| ANALYSIS_SUMMARY.md | 12KB | Executive summary overview |
-| lserve_remote_fetch_analysis.md | 29KB | Complete technical reference |
-| lserve_remote_fetch_architecture.txt | 38KB | Visual diagrams and flows |
-
-**Total:** ~88KB of documentation covering ~100KB of source code
-
----
-
-## 🚀 Next Steps
-
-### For Code Review
-1. Read ANALYSIS_SUMMARY.md
-2. Review "Critical Design Decisions" section
-3. Check "Integration Points"
-4. Reference specific line numbers in lserve_remote_fetch_analysis.md
-
-### For Implementation
-1. Start with DOCUMENTATION_INDEX.md § Quick Navigation
-2. Read lserve_remote_fetch_analysis.md § relevant section
-3. Review code at referenced line numbers
-4. Check "Current Limitations" for constraints
-
-### For Debugging
-1. Reference DOCUMENTATION_INDEX.md § Glossary
-2. Check error location in ANALYSIS_SUMMARY.md § Data Flow
-3. Read error handling in lserve_remote_fetch_analysis.md § section 11
-4. Trace with metrics in section 10
-
----
-
-## ✅ Analysis Completeness
-
-This analysis covers:
-- ✅ All 7 core source files
-- ✅ ~170 lines of method `_maybe_fetch_unified_kv_remote_pages()`
-- ✅ Miss detection algorithm and batched path
-- ✅ Block table structure
-- ✅ Row-to-request mapping for query expansion
-- ✅ P2P NCCL communication protocol (both modes: PUT and GET)
-- ✅ Pointer table construction logic
-- ✅ Stream recording for tensor lifetime management
-- ✅ LSERVE_REMOTE_BLOCK_ID constant and usage
-- ✅ Metrics and monitoring
-- ✅ Error handling and limitations
-- ✅ Integration points
-
----
-
-## 📞 Questions?
-
-Refer to:
-1. DOCUMENTATION_INDEX.md for quick navigation
-2. ANALYSIS_SUMMARY.md for design context
-3. lserve_remote_fetch_analysis.md for implementation details
-4. lserve_remote_fetch_architecture.txt for visual understanding
-
----
-
-**Generated:** 2026-05-20  
-**Scope:** LServe Unified KV Remote Page Fetching System  
-**Breadth:** Very thorough analysis
-
-Start with **DOCUMENTATION_INDEX.md** for navigation →
+- If you wish to use vLLM's logo, please refer to [our media kit repo](https://github.com/vllm-project/media-kit)

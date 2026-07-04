@@ -4,8 +4,6 @@
 import functools
 import gc
 import itertools
-import os
-import re
 import threading
 import time
 from collections import defaultdict
@@ -23,12 +21,13 @@ import torch.nn as nn
 from tqdm import tqdm
 
 import vllm.envs as envs
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphWrapper,
+    is_breakable_cudagraph_enabled,
+)
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
 from vllm.compilation.monitor import set_cudagraph_capturing_enabled
-from vllm.compilation.sm_carveout import (
-    lserve_torch_compile_sm_carveout_context,
-)
 from vllm.config import (
     CompilationMode,
     CUDAGraphMode,
@@ -50,6 +49,7 @@ from vllm.distributed.parallel_state import (
     is_global_first_rank,
     prepare_communication_buffer_for_model,
 )
+from vllm.distributed.weight_transfer.base import SparseWeightPatch
 from vllm.forward_context import (
     BatchDescriptor,
     set_forward_context,
@@ -61,7 +61,9 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
 )
-from vllm.model_executor.models.utils import extract_layer_index
+from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+    initialize_mamba_ssu_backend,
+)
 from vllm.model_executor.layers.rotary_embedding import (
     MRotaryEmbedding,
     XDRotaryEmbedding,
@@ -72,6 +74,7 @@ from vllm.model_executor.model_loader.reload import (
     initialize_layerwise_reload,
 )
 from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
     MultiModalEmbeddings,
     SupportsMRoPE,
     SupportsMultiModal,
@@ -101,7 +104,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
-from vllm.multimodal.utils import group_and_batch_mm_kwargs
+from vllm.multimodal.utils import get_mm_features_in_window, group_and_batch_mm_kwargs
 from vllm.platforms import current_platform
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingType
@@ -112,8 +115,10 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.nvtx_pytorch_hooks import PytHooks
-from vllm.utils.platform_utils import is_pin_memory_available, num_compute_units
+from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
+    PIN_MEMORY,
+    async_tensor_h2d,
     get_dtype_size,
     is_quantized_kv_cache,
     kv_cache_dtype_str_to_dtype,
@@ -149,16 +154,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
-from vllm.v1.lserve_unified_kv import (
-    LSERVE_REMOTE_BLOCK_ID,
-    clear_lserve_decode_lru_residency,
-    get_unified_kv_local_page_budget,
-    get_unified_kv_warm_policy,
-    is_lserve_unified_kv_enabled,
-    is_lserve_unified_kv_lru_enabled,
-    read_lserve_layer_score_topk_warm_pages,
-)
+from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -169,6 +165,8 @@ from vllm.v1.outputs import (
     LogprobsTensors,
     ModelRunnerOutput,
     PoolerOutput,
+    RoutedExpertsLists,
+    RoutedExpertsTensors,
     SamplerOutput,
     make_empty_encoder_model_runner_output,
 )
@@ -178,10 +176,12 @@ from vllm.v1.sample.logits_processor.interface import LogitsProcessor
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.rejection_sampler import RejectionSampler
 from vllm.v1.sample.sampler import Sampler
+from vllm.v1.spec_decode.custom_class_proposer import create_custom_proposer
 from vllm.v1.spec_decode.dflash import DFlashProposer
 from vllm.v1.spec_decode.draft_model import DraftModelProposer
 from vllm.v1.spec_decode.eagle import EagleProposer
 from vllm.v1.spec_decode.extract_hidden_states import ExtractHiddenStatesProposer
+from vllm.v1.spec_decode.gemma4 import Gemma4Proposer
 from vllm.v1.spec_decode.medusa import MedusaProposer
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.v1.spec_decode.ngram_proposer_gpu import (
@@ -190,6 +190,7 @@ from vllm.v1.spec_decode.ngram_proposer_gpu import (
     update_ngram_gpu_tensors_incremental,
     update_scheduler_for_invalid_drafts,
 )
+from vllm.v1.spec_decode.step3p5 import Step3p5MTPProposer
 from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 from vllm.v1.spec_decode.utils import update_num_computed_tokens_for_batch_change
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
@@ -201,6 +202,7 @@ from vllm.v1.worker.cp_utils import (
 )
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
+from vllm.v1.worker.gpu.attn_utils import _reshape_attention_kv_cache
 from vllm.v1.worker.gpu.pool.late_interaction_runner import LateInteractionRunner
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
@@ -227,121 +229,9 @@ from .utils import (
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.spec_decode.ngram_proposer import NgramProposer
-    from vllm.v1.worker.gpu.mm.encoder_cudagraph import EncoderCudaGraphManager
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
 logger = init_logger(__name__)
-
-
-def _lserve_prefill_profile_enabled() -> bool:
-    """Return whether lightweight LServe prefill stage profiling is enabled."""
-    value = os.environ.get("LSERVE_PREFILL_PROFILE", "")
-    return value.lower() in {"1", "true", "yes", "on"}
-
-
-def _lserve_prefill_profile_sync_enabled() -> bool:
-    """Return whether profiling should synchronize CUDA between stage timers."""
-    value = os.environ.get("LSERVE_PREFILL_PROFILE_SYNC", "1")
-    return value.lower() in {"1", "true", "yes", "on"}
-
-
-def _lserve_profile_sync_cuda(enabled: bool) -> None:
-    """Synchronize the current CUDA device when profiling needs GPU timing."""
-    if enabled and torch.cuda.is_available():
-        torch.cuda.synchronize()
-
-
-def _lserve_hang_diag_enabled() -> bool:
-    """Return whether to emit blocking-point diagnostics."""
-    value = os.environ.get("LSERVE_HANG_DIAG", "")
-    return value.lower() in {"1", "true", "yes", "on"}
-
-
-def _lserve_logit_debug_enabled() -> bool:
-    """Return whether first-token logit comparison logs are enabled."""
-    value = os.environ.get("LSERVE_LOGIT_DEBUG", "")
-    return value.lower() in {"1", "true", "yes", "on"}
-
-
-def _lserve_logit_debug_topk() -> int:
-    """Return how many top logits to include in debug logs."""
-    value = os.environ.get("LSERVE_LOGIT_DEBUG_TOPK", "20")
-    try:
-        return max(1, min(int(value), 100))
-    except ValueError:
-        return 20
-
-
-def _lserve_logit_debug_max_events() -> int:
-    """Return the maximum number of first-token logit debug events to emit."""
-    value = os.environ.get("LSERVE_LOGIT_DEBUG_MAX_EVENTS", "32")
-    try:
-        return max(0, int(value))
-    except ValueError:
-        return 32
-
-
-def _lserve_decode_logit_debug_enabled() -> bool:
-    """Return whether per-generation-step logit logs are enabled."""
-    value = os.environ.get("LSERVE_DECODE_LOGIT_DEBUG", "")
-    return value.lower() in {"1", "true", "yes", "on"}
-
-
-def _lserve_decode_logit_debug_max_steps() -> int:
-    """Return the largest generated-token index to include in debug logs."""
-    value = os.environ.get("LSERVE_DECODE_LOGIT_DEBUG_MAX_STEPS", "16")
-    try:
-        return max(0, int(value))
-    except ValueError:
-        return 16
-
-
-def _lserve_decode_logit_debug_max_events() -> int:
-    """Return the maximum number of per-step logit debug events to emit."""
-    value = os.environ.get("LSERVE_DECODE_LOGIT_DEBUG_MAX_EVENTS", "128")
-    try:
-        return max(0, int(value))
-    except ValueError:
-        return 128
-
-
-def _lserve_decode_logit_debug_prompt_checksum() -> int | None:
-    """Return an optional prompt checksum filter for per-step logit logs."""
-    value = os.environ.get("LSERVE_DECODE_LOGIT_DEBUG_PROMPT_CHECKSUM", "")
-    if not value.strip():
-        return None
-    try:
-        return int(value)
-    except ValueError:
-        return None
-
-
-def _lserve_hidden_debug_enabled() -> bool:
-    """Return whether LServe PD hidden-state exchange logs are enabled."""
-    value = os.environ.get("LSERVE_HIDDEN_DEBUG", "")
-    return value.lower() in {"1", "true", "yes", "on"}
-
-
-def _lserve_hidden_debug_max_events() -> int:
-    """Return the maximum number of hidden-state debug events to emit."""
-    value = os.environ.get("LSERVE_HIDDEN_DEBUG_MAX_EVENTS", "64")
-    try:
-        return max(0, int(value))
-    except ValueError:
-        return 64
-
-
-def _lserve_pd_prefill_hidden_required(kv_cache_config: Any) -> bool:
-    """Return whether this runner must exchange LServe P/D prefill hidden."""
-    return getattr(kv_cache_config, "lserve_group_pairs", None) is not None
-
-
-def _token_checksum(token_ids: np.ndarray) -> int:
-    """Compute a stable compact checksum for prompt-token alignment."""
-    checksum = 0
-    modulus = 2**63 - 1
-    for idx, token_id in enumerate(token_ids.tolist()):
-        checksum = (checksum + (idx + 1) * int(token_id)) % modulus
-    return checksum
 
 AttnMetadataDict: TypeAlias = dict[str, AttentionMetadata]
 # list when ubatching is enabled
@@ -358,6 +248,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         invalid_req_indices: list[int],
         async_output_copy_stream: torch.cuda.Stream,
         vocab_size: int,
+        routed_experts: RoutedExpertsTensors | None = None,
     ):
         self._model_runner_output = model_runner_output
         self._invalid_req_indices = invalid_req_indices
@@ -370,6 +261,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         self._sampled_token_ids = sampled_token_ids
         self.vocab_size = vocab_size
         self._logprobs_tensors = logprobs_tensors
+        self._routed_experts = routed_experts
 
         # Initiate the copy on a separate stream, but do not synchronize it.
         default_stream = torch.cuda.current_stream()
@@ -381,6 +273,11 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
             self._logprobs_tensors_cpu = (
                 self._logprobs_tensors.to_cpu_nonblocking()
                 if self._logprobs_tensors
+                else None
+            )
+            self._routed_experts_cpu = (
+                self._routed_experts.to_cpu_nonblocking()
+                if self._routed_experts is not None
                 else None
             )
             self.async_copy_ready_event.record()
@@ -414,6 +311,11 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         output = self._model_runner_output
         output.sampled_token_ids = valid_sampled_token_ids
         output.logprobs = logprobs_lists
+
+        if self._routed_experts_cpu is not None:
+            output.routed_experts = self._routed_experts_cpu.tolists()
+        del self._routed_experts
+
         return output
 
 
@@ -541,7 +443,6 @@ class GPUModelRunner(
         scheduler_config = self.scheduler_config
         parallel_config = self.parallel_config
         self.device = device
-        self.pin_memory = is_pin_memory_available()
         self.dtype = self.model_config.dtype
 
         self.kv_cache_dtype = kv_cache_dtype_str_to_dtype(
@@ -605,9 +506,13 @@ class GPUModelRunner(
         self.use_async_scheduling = self.scheduler_config.async_scheduling
 
         # Sampler
-        self.sampler = Sampler(logprobs_mode=self.model_config.logprobs_mode)
+        self.sampler = Sampler(
+            logprobs_mode=self.model_config.logprobs_mode,
+            use_fp64_gumbel=self.model_config.use_fp64_gumbel,
+        )
 
         self.eplb_state: EplbState | None = None
+        self._moe_model: MixtureOfExperts | None = None
         # NOTE(yongji): flag to temporarily disable EPLB during scaling up/down
         self.eep_eplb_suppressed = False
         """
@@ -649,8 +554,14 @@ class GPUModelRunner(
                 | DraftModelProposer
                 | MedusaProposer
                 | ExtractHiddenStatesProposer
+                | Gemma4Proposer
+                | Step3p5MTPProposer
             )
-            if self.speculative_config.method == "ngram":
+            if self.speculative_config.method == "custom_class":
+                self.drafter = create_custom_proposer(  # type: ignore[assignment]
+                    self.vllm_config
+                )
+            elif self.speculative_config.method == "ngram":
                 from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 
                 self.drafter = NgramProposer(self.vllm_config)
@@ -677,6 +588,10 @@ class GPUModelRunner(
                 self._ngram_pinned_val_buf = torch.zeros(
                     self.max_num_reqs, dtype=torch.int32, pin_memory=True
                 )
+            elif self.speculative_config.use_gemma4_mtp():
+                self.drafter = Gemma4Proposer(self.vllm_config, self.device, self)
+            elif self.speculative_config.use_step3p5_mtp():
+                self.drafter = Step3p5MTPProposer(self.vllm_config, self.device, self)
             elif self.speculative_config.use_dflash():
                 self.drafter = DFlashProposer(self.vllm_config, self.device, self)
                 self.use_aux_hidden_state_outputs = True
@@ -702,12 +617,16 @@ class GPUModelRunner(
                     "Unknown speculative decoding method: "
                     f"{self.speculative_config.method}"
                 )
-            self.rejection_sampler = RejectionSampler(self.sampler)
+            self.rejection_sampler = RejectionSampler(
+                self.sampler, self.speculative_config, self.device
+            )
 
         self.num_spec_tokens = 0
+        self.prev_num_spec_tokens = 0
         self.valid_sampled_token_count_gpu: torch.Tensor | None = None
         if self.speculative_config:
             self.num_spec_tokens = self.speculative_config.num_speculative_tokens
+            self.prev_num_spec_tokens = self.num_spec_tokens
             draft_config = self.speculative_config.draft_model_config
             if draft_config is not None and draft_config.max_model_len is not None:
                 self.effective_drafter_max_model_len = draft_config.max_model_len
@@ -748,15 +667,14 @@ class GPUModelRunner(
             max_model_len=max(self.max_model_len, self.max_encoder_len),
             max_num_batched_tokens=self.max_num_tokens,
             device=self.device,
-            pin_memory=self.pin_memory,
             vocab_size=self.model_config.get_vocab_size(),
             block_sizes=[placeholder_block_size],
             kernel_block_sizes=[placeholder_block_size],
-            is_spec_decode=bool(self.vllm_config.speculative_config),
+            num_spec_tokens=self.num_spec_tokens,
             logitsprocs=build_logitsprocs(
                 self.vllm_config,
                 self.device,
-                self.pin_memory,
+                PIN_MEMORY,
                 self.is_pooling_model,
                 custom_logitsprocs,
             ),
@@ -768,6 +686,7 @@ class GPUModelRunner(
             or self.vllm_config.reasoning_config is not None,
             is_pooling_model=self.is_pooling_model,
             cp_kv_cache_interleave_size=self.parallel_config.cp_kv_cache_interleave_size,
+            reasoning_config=self.vllm_config.reasoning_config,
         )
 
         # Separate cuda stream for overlapping transfer of sampled token ids from
@@ -810,7 +729,7 @@ class GPUModelRunner(
             self.max_num_reqs, dtype=torch.int32, device=self.device
         )
         self.optimistic_seq_lens_cpu = torch.zeros(
-            self.max_num_reqs, dtype=torch.int32, pin_memory=self.pin_memory
+            self.max_num_reqs, dtype=torch.int32, pin_memory=PIN_MEMORY
         )
         self.num_computed_tokens = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=self.device
@@ -846,16 +765,6 @@ class GPUModelRunner(
         self.num_accepted_tokens = self._make_buffer(
             self.max_num_reqs, dtype=torch.int32
         )
-
-        # Only relevant for multimodal models
-        if self.supports_mm_inputs:
-            # Double buffer to avoid race condition: previous iteration's async
-            # copy may still be reading from CPU while current iteration writes.
-            self.is_mm_embed_buffers = [
-                self._make_buffer(self.max_num_tokens, dtype=torch.bool),
-                self._make_buffer(self.max_num_tokens, dtype=torch.bool),
-            ]
-            self.is_mm_embed_idx = 0
 
         # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
         if self.uses_mrope:
@@ -925,6 +834,8 @@ class GPUModelRunner(
 
         # Cached outputs.
         self._draft_token_ids: list[list[int]] | torch.Tensor | None = None
+        self._draft_probs: torch.Tensor | None = None
+        self._draft_prob_req_ids: list[str] | None = None
         # N-gram GPU path: async D2H buffer/event for per-request valid draft counts.
         self._num_valid_draft_tokens: torch.Tensor | None = None
         self._num_valid_draft_tokens_cpu: torch.Tensor | None = None
@@ -935,7 +846,7 @@ class GPUModelRunner(
             and self.speculative_config.use_ngram_gpu()
         ):
             self._num_valid_draft_tokens_cpu = torch.empty(
-                self.max_num_reqs, dtype=torch.int32, pin_memory=self.pin_memory
+                self.max_num_reqs, dtype=torch.int32, pin_memory=PIN_MEMORY
             )
             self._num_valid_draft_tokens_event = torch.cuda.Event()
             self._num_valid_draft_tokens_copy_stream = torch.cuda.Stream()
@@ -946,7 +857,7 @@ class GPUModelRunner(
             (self.max_num_reqs, 1),
             dtype=torch.int64,
             device="cpu",
-            pin_memory=self.pin_memory,
+            pin_memory=PIN_MEMORY,
         )
 
         # Pre-allocated tensor for copying valid sampled token counts to CPU,
@@ -968,7 +879,7 @@ class GPUModelRunner(
                 (self.max_num_reqs, self.num_spec_tokens),
                 dtype=torch.int64,
                 device="cpu",
-                pin_memory=self.pin_memory,
+                pin_memory=PIN_MEMORY,
             )
             if self.use_async_scheduling:
                 self.valid_sampled_token_count_event = torch.Event()
@@ -977,7 +888,7 @@ class GPUModelRunner(
                     self.max_num_reqs,
                     dtype=torch.int32,
                     device="cpu",
-                    pin_memory=self.pin_memory,
+                    pin_memory=PIN_MEMORY,
                 )
 
         # Model weight offloader
@@ -988,7 +899,12 @@ class GPUModelRunner(
         self.execute_model_state: ExecuteModelState | None = None
         self.kv_connector_output: KVConnectorOutput | None = None
         self.mamba_state_idx: dict[str, int] = {}
-        self._mamba_copy_bufs: mamba_utils.MambaCopyBuffers | None = None
+        self._mamba_bufs: mamba_utils.MambaBuffers | None = None
+        self.mamba_prev_last_scheduled_idx: CpuGpuBuffer | None = None
+        if self.cache_config.mamba_cache_mode == "all" and self.num_spec_tokens > 0:
+            self.mamba_prev_last_scheduled_idx = self._make_buffer(
+                self.max_num_reqs, dtype=torch.int32
+            )
         self.layerwise_nvtx_hooks_registered = False
 
     def update_max_model_len(self, max_model_len: int) -> None:
@@ -1015,6 +931,9 @@ class GPUModelRunner(
         """
         self.encoder_cache.clear()
         self.late_interaction_runner.clear()
+
+    def post_kv_cache_wake_up(self) -> None:
+        self.init_fp8_kv_scales()
 
     @torch.inference_mode()
     def init_fp8_kv_scales(self) -> None:
@@ -1081,19 +1000,26 @@ class GPUModelRunner(
             *size,
             dtype=dtype,
             device=self.device,
-            pin_memory=self.pin_memory,
             with_numpy=numpy,
         )
 
-    def _get_mamba_copy_bufs(self) -> mamba_utils.MambaCopyBuffers:
-        if self._mamba_copy_bufs is None:
-            self._mamba_copy_bufs = mamba_utils.MambaCopyBuffers.create(
-                self.max_num_reqs,
-                self.kv_cache_config,
-                self.model.get_mamba_state_copy_func(),
-                self._make_buffer,
+    def _get_mamba_bufs(self) -> mamba_utils.MambaBuffers:
+        # Only reachable on the ``mamba_cache_mode == "align"`` path.
+        # The postprocess sub-object is additionally gated on spec
+        # decode + hybrid model.
+        assert self.cache_config.mamba_cache_mode == "align"
+        if self._mamba_bufs is None:
+            self._mamba_bufs = mamba_utils.MambaBuffers.create(
+                max_num_reqs=self.max_num_reqs,
+                kv_cache_config=self.kv_cache_config,
+                copy_funcs=self.model.get_mamba_state_copy_func(),
+                make_buffer=self._make_buffer,
+                device=self.device,
+                with_postprocess_align=(
+                    self.speculative_config is not None and self.model_config.is_hybrid
+                ),
             )
-        return self._mamba_copy_bufs
+        return self._mamba_bufs
 
     def _init_model_kwargs(self):
         model_kwargs = dict[str, Any]()
@@ -1116,16 +1042,23 @@ class GPUModelRunner(
         if len(token_type_id_requests) == 0:
             return model_kwargs
 
-        seq_lens = self.seq_lens[:num_reqs]
+        # Build ids on CPU using the CPU-resident upper bound for seq_lens;
+        # `torch.arange(seq_lens[i])` with a GPU scalar would force a sync.
+        seq_lens_cpu = self.optimistic_seq_lens_cpu[:num_reqs].tolist()
         token_type_ids = []
 
         for i in range(num_reqs):
-            pos = token_type_id_requests.get(i, seq_lens[i])
-            ids = (torch.arange(seq_lens[i]) >= pos).int()
+            seq_len_i = seq_lens_cpu[i]
+            pos = token_type_id_requests.get(i, seq_len_i)
+            ids = (torch.arange(seq_len_i) >= pos).int()
             token_type_ids.append(ids)
 
-        model_kwargs["token_type_ids"] = torch.concat(token_type_ids).to(
-            device=self.device
+        token_type_ids_cpu = torch.empty(
+            sum(seq_lens_cpu), dtype=torch.int32, pin_memory=PIN_MEMORY
+        )
+        torch.cat(token_type_ids, out=token_type_ids_cpu)
+        model_kwargs["token_type_ids"] = token_type_ids_cpu.to(
+            device=self.device, non_blocking=True
         )
         return model_kwargs
 
@@ -1157,31 +1090,22 @@ class GPUModelRunner(
     def _init_kv_zero_meta(self) -> None:
         """One-time precomputation for _zero_block_ids.
 
-        Delegates to KVBlockZeroer.init_meta with the runner's state.
         Called from gpu_worker.py outside the CuMem pool context.
         """
-        self._kv_block_zeroer = KVBlockZeroer(self.device, self.pin_memory)
-        self._kv_block_zeroer.init_meta(
+        self._kv_block_zeroer = KVBlockZeroer(
+            self.device,
+            pin_memory=PIN_MEMORY,
             attn_groups_iter=self._kv_cache_spec_attn_group_iterator(),
             kernel_block_sizes=self._kernel_block_sizes,
             cache_dtype=self.cache_config.cache_dtype,
             runner_only_attn_layers=self.runner_only_attn_layers,
-            static_forward_context=(self.compilation_config.static_forward_context),
+            static_forward_context=self.compilation_config.static_forward_context,
         )
 
     def _zero_block_ids(self, block_ids: list[int]) -> None:
         """Zero the KV cache memory for the given block IDs."""
         if hasattr(self, "_kv_block_zeroer"):
-            if _lserve_hang_diag_enabled():
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _zero_block_ids begin count=%d "
-                    "sample=%s",
-                    len(block_ids),
-                    block_ids[:16],
-                )
             self._kv_block_zeroer.zero_block_ids(block_ids)
-            if _lserve_hang_diag_enabled():
-                logger.warning("[LSERVE_HANG_DIAG] _zero_block_ids done")
 
     # Note: used for model runner override.
     def _init_device_properties(self) -> None:
@@ -1193,6 +1117,13 @@ class GPUModelRunner(
     def _sync_device(self) -> None:
         torch.accelerator.synchronize()
 
+    def _get_or_create_async_output_copy_stream(self) -> torch.cuda.Stream:
+        stream = self.async_output_copy_stream
+        if stream is None:
+            stream = torch.cuda.Stream()
+            self.async_output_copy_stream = stream
+        return stream
+
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Callable | None:
         """Update the cached states and the persistent batch with the scheduler
         output.
@@ -1203,27 +1134,10 @@ class GPUModelRunner(
         The SamplingMetadata is updated and copied to the GPU if there is a
         new/resumed/paused/finished request in the batch.
         """
-        hang_diag = _lserve_hang_diag_enabled()
-        if hang_diag:
-            new_block_ids_to_zero = scheduler_output.new_block_ids_to_zero or []
-            logger.warning(
-                "[LSERVE_HANG_DIAG] _update_states begin finished=%s "
-                "new_reqs=%d cached_reqs=%d new_blocks_to_zero=%d",
-                scheduler_output.finished_req_ids,
-                len(scheduler_output.scheduled_new_reqs),
-                len(scheduler_output.scheduled_cached_reqs.req_ids),
-                len(new_block_ids_to_zero),
-            )
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
             self.num_prompt_logprobs.pop(req_id, None)
-            clear_lserve_decode_lru_residency(req_id)
-            if is_lserve_unified_kv_lru_enabled():
-                from vllm.v1.attention.backends.lserve_tma_fetch import (
-                    lru_clear_cpu,
-                )
-                lru_clear_cpu(req_id)
         self.late_interaction_runner.on_requests_finished(
             scheduler_output.finished_req_ids
         )
@@ -1239,15 +1153,7 @@ class GPUModelRunner(
         # Zero GPU memory for freshly allocated cache blocks to prevent
         # stale NaN/data from corrupting attention or SSM computation.
         if scheduler_output.new_block_ids_to_zero:
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _update_states zero new blocks begin"
-                )
             self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _update_states zero new blocks done"
-                )
 
         # Free the cached encoder outputs.
         for mm_hash in scheduler_output.free_encoder_mm_hashes:
@@ -1288,24 +1194,10 @@ class GPUModelRunner(
         # Add new requests to the cached states.
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _update_states add new req begin "
-                    "req_id=%s prompt_len=%d block_groups=%d",
-                    req_id,
-                    len(new_req_data.prompt_token_ids),
-                    len(new_req_data.block_ids),
-                )
             if req_id in self.requests:
                 # For streaming case only.
                 req_state = self._update_streaming_request(req_id, new_req_data)
                 reqs_to_add.append(req_state)
-                if hang_diag:
-                    logger.warning(
-                        "[LSERVE_HANG_DIAG] _update_states updated streaming "
-                        "req_id=%s",
-                        req_id,
-                    )
                 continue
 
             sampling_params = new_req_data.sampling_params
@@ -1333,6 +1225,7 @@ class GPUModelRunner(
                 req_id=req_id,
                 prompt_token_ids=new_req_data.prompt_token_ids,
                 prompt_embeds=new_req_data.prompt_embeds,
+                prompt_is_token_ids=new_req_data.prompt_is_token_ids,
                 mm_features=new_req_data.mm_features,
                 sampling_params=sampling_params,
                 pooling_params=pooling_params,
@@ -1361,12 +1254,6 @@ class GPUModelRunner(
                 self._init_xdrope_positions(req_state)
 
             reqs_to_add.append(req_state)
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _update_states add new req done "
-                    "req_id=%s",
-                    req_id,
-                )
             # Track new requests for ngram_gpu full tensor copy
             if is_ngram_gpu:
                 ngram_gpu_new_reqs.append(req_state)
@@ -1518,13 +1405,27 @@ class GPUModelRunner(
             # For the last rank, we don't need to update the token_ids_cpu
             # because the sampled tokens are already cached.
             if not is_last_rank:
-                # Add new_token_ids to token_ids_cpu.
-                start_token_index = num_computed_tokens
-                end_token_index = num_computed_tokens + len(new_token_ids)
-                self.input_batch.token_ids_cpu[
-                    req_index, start_token_index:end_token_index
-                ] = new_token_ids
-                self.input_batch.num_tokens_no_spec[req_index] = end_token_index
+                start_token_index = self.input_batch.num_tokens_no_spec[req_index]
+                # For chunked prefill, num_computed_tokens may less
+                # than num_tokens_no_spec.
+                # Async scheduled PP: no new_token_ids, advance num_tokens_no_spec
+                # according to num_computed_tokens.
+                end_token_index = max(
+                    start_token_index,
+                    num_computed_tokens + len(new_token_ids),
+                )
+                if end_token_index > start_token_index:
+                    if new_token_ids:
+                        # Add new_token_ids to token_ids_cpu.
+                        num_new_tokens = end_token_index - start_token_index
+                        tokens_to_append = new_token_ids[-num_new_tokens:]
+                        self.input_batch.token_ids_cpu[
+                            req_index, start_token_index:end_token_index
+                        ] = tokens_to_append
+                    self.input_batch.is_token_ids[
+                        req_index, start_token_index:end_token_index
+                    ] = True
+                    self.input_batch.num_tokens_no_spec[req_index] = end_token_index
 
             # Add spec_token_ids to token_ids_cpu.
             self.input_batch.update_req_spec_token_ids(req_state, scheduled_spec_tokens)
@@ -1537,55 +1438,15 @@ class GPUModelRunner(
         # Add the new or resumed requests to the persistent batch.
         # The smaller empty indices are filled first.
         for request in reqs_to_add:
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _update_states input_batch.add_request "
-                    "begin req_id=%s num_tokens=%d block_groups=%d",
-                    request.req_id,
-                    request.num_tokens,
-                    len(request.block_ids),
-                )
             self.input_batch.add_request(request)
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _update_states input_batch.add_request "
-                    "done req_id=%s",
-                    request.req_id,
-                )
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _update_states update spec token ids "
-                    "begin req_id=%s",
-                    request.req_id,
-                )
             self.input_batch.update_req_spec_token_ids(request, scheduled_spec_tokens)
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _update_states update spec token ids "
-                    "done req_id=%s",
-                    request.req_id,
-                )
 
         # Condense the batched states if there are gaps left by removed requests
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _update_states condense begin")
         self.input_batch.condense()
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _update_states condense done")
         # Allow attention backend to reorder the batch, potentially
-        if hang_diag:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] _update_states reorder begin threshold=%s",
-                self.reorder_batch_threshold,
-            )
         self._may_reorder_batch(scheduler_output)
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _update_states reorder done")
         # Refresh batch metadata with any pending updates.
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _update_states refresh_metadata begin")
         self.input_batch.refresh_metadata()
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _update_states refresh_metadata done")
 
         # Incrementally update ngram_gpu tensors after batch is stable
         if is_ngram_gpu:
@@ -1647,51 +1508,49 @@ class GPUModelRunner(
         if not self.speculative_config or not self.model_config.is_hybrid:
             return
 
-        # TODO: Remove .cpu() sync to enable fully async for hybrid model;
-        # Use num_computed_tokens.gpu instead of req.num_computed_tokens to
-        # support aligned mamba cache mode.
-        # Find the number of accepted tokens for each sequence.
+        # Count the number of accepted tokens for each sequence.
+        # Valid tokens are contiguous from position 0, so counting non-(-1)
+        # tokens gives us the first -1 position (i.e., number of accepted).
         num_reqs = output_token_ids.size(0)
-        self.num_accepted_tokens.gpu[:num_reqs] = (
-            (
-                torch.cat(
-                    [
-                        output_token_ids,
-                        torch.full(
-                            (num_reqs, 1),
-                            -1,
-                            device=output_token_ids.device,
-                        ),
-                    ],
-                    dim=1,
-                )
-                == -1
-            )
-            .int()
-            .argmax(-1)
-        )
+        self.num_accepted_tokens.gpu[:num_reqs] = (output_token_ids != -1).sum(dim=1)
 
         if self.cache_config.mamba_cache_mode == "align":
-            for i, num_tokens in enumerate(
-                self.num_accepted_tokens.gpu[:num_reqs].cpu().numpy()
-            ):
-                self.input_batch.num_accepted_tokens_cpu[i] = num_tokens
-            mamba_utils.postprocess_mamba(
-                scheduler_output,
-                self.kv_cache_config,
-                self.input_batch,
-                self.requests,
-                self.mamba_state_idx,
-                self.compilation_config.static_forward_context,
-                self.model.get_mamba_state_copy_func(),
-                self._get_mamba_copy_bufs(),
+            # Fused GPU postprocess: state copies + per-request accepted-token
+            # update without CPU-GPU sync. The metadata
+            # (num_scheduled_tokens, num_draft_tokens, num_computed_tokens) is
+            # pre-staged to GPU buffers in _prepare_inputs.
+            mamba_utils.postprocess_mamba_align_gpu(
+                bufs=self._get_mamba_bufs(),
+                num_reqs=num_reqs,
+                num_accepted_tokens_gpu=self.num_accepted_tokens.gpu,
+                num_accepted_tokens_cpu_tensor=(
+                    self.input_batch.num_accepted_tokens_cpu_tensor
+                ),
+                input_batch=self.input_batch,
+                kv_cache_config=self.kv_cache_config,
+                forward_context=self.compilation_config.static_forward_context,
+                mamba_state_copy_funcs=self.model.get_mamba_state_copy_func(),
             )
+
+            assert self.num_accepted_tokens_event is not None
+            self.num_accepted_tokens_event.record()
         else:
             self.input_batch.num_accepted_tokens_cpu_tensor[:num_reqs].copy_(
                 self.num_accepted_tokens.gpu[:num_reqs], non_blocking=True
             )
             assert self.num_accepted_tokens_event is not None
             self.num_accepted_tokens_event.record()
+
+            if self.cache_config.mamba_cache_mode == "all":
+                mamba_utils.postprocess_mamba_all(
+                    scheduler_output,
+                    self.kv_cache_config,
+                    self.input_batch,
+                    self.requests,
+                    self.mamba_state_idx,
+                    self.num_spec_tokens,
+                    num_reqs,
+                )
 
     def _update_streaming_request(
         self, req_id: str, new_req_data: NewRequestData
@@ -1704,10 +1563,6 @@ class GPUModelRunner(
         NOTE: prompt_token_ids includes intermediate output tokens - tokens
         previously generated but now are input context (part of the prompt).
         """
-        clear_lserve_decode_lru_residency(req_id)
-        if is_lserve_unified_kv_lru_enabled():
-            from vllm.v1.attention.backends.lserve_tma_fetch import lru_clear_cpu
-            lru_clear_cpu(req_id)
         self.input_batch.remove_request(req_id)
         req_state = self.requests[req_id]
 
@@ -1735,15 +1590,32 @@ class GPUModelRunner(
     def _init_mrope_positions(self, req_state: CachedRequestState):
         model = self.get_model()
         assert supports_mrope(model), "M-RoPE support is not implemented."
-        assert req_state.prompt_token_ids is not None, (
-            "M-RoPE requires prompt_token_ids to be available."
-        )
         mrope_model = cast(SupportsMRoPE, model)
+
+        # `prompt_embeds` is a passthrough modality (no grid_thw), models'
+        # M-RoPE code assumes per-feature grid info, so filter it out. The
+        # prompt_embeds positions are treated as text positions for M-RoPE.
+        mrope_features = [
+            f for f in req_state.mm_features if f.modality != "prompt_embeds"
+        ]
+
+        if req_state.prompt_token_ids is not None:
+            input_tokens = req_state.prompt_token_ids
+        elif req_state.prompt_embeds is not None:
+            # For embeddings-only inputs, get_mrope_input_positions only
+            # needs the sequence length when mm_features is empty (which is
+            # the case here since prompt_embeds are filtered out above).
+            seq_len = req_state.prompt_embeds.shape[0]
+            input_tokens = list(range(seq_len))
+        else:
+            raise ValueError(
+                "M-RoPE requires either prompt_token_ids or prompt_embeds."
+            )
 
         req_state.mrope_positions, req_state.mrope_position_delta = (
             mrope_model.get_mrope_input_positions(
-                req_state.prompt_token_ids,
-                req_state.mm_features,
+                input_tokens,
+                mrope_features,
             )
         )
 
@@ -1778,7 +1650,7 @@ class GPUModelRunner(
         for _, _, mm_kwargs_batch in group_and_batch_mm_kwargs(
             mm_kwargs,
             device=self.device,
-            pin_memory=self.pin_memory,
+            pin_memory=PIN_MEMORY,
         ):
             mm_kwargs_combined.update(mm_kwargs_batch)
 
@@ -1855,36 +1727,12 @@ class GPUModelRunner(
         (-1 for new requests).
         """
 
-        hang_diag = _lserve_hang_diag_enabled()
-        if hang_diag:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] _prepare_input_ids begin "
-                "total_tokens=%d prev_sampled=%s",
-                total_num_scheduled_tokens,
-                self.input_batch.prev_sampled_token_ids is not None,
-            )
         if self.input_batch.prev_sampled_token_ids is None:
             # Normal scheduling case
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _prepare_input_ids input_ids H2D begin"
-                )
             self.input_ids.copy_to_gpu(total_num_scheduled_tokens)
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _prepare_input_ids input_ids H2D done"
-                )
             if self.enable_prompt_embeds:
-                if hang_diag:
-                    logger.warning(
-                        "[LSERVE_HANG_DIAG] _prepare_input_ids embeds H2D begin"
-                    )
                 self.inputs_embeds.copy_to_gpu(total_num_scheduled_tokens)
                 self.is_token_ids.copy_to_gpu(total_num_scheduled_tokens)
-                if hang_diag:
-                    logger.warning(
-                        "[LSERVE_HANG_DIAG] _prepare_input_ids embeds H2D done"
-                    )
             return
 
         # Async scheduling case, where some decode requests from the previous
@@ -1918,7 +1766,7 @@ class GPUModelRunner(
             spec_flattened_indices.extend(
                 range(flattened_index - draft_len + 1, flattened_index + 1)
             )
-            start = prev_index * self.num_spec_tokens
+            start = prev_index * self.prev_num_spec_tokens
             # prev_draft_token_indices is used to find which draft_tokens_id
             # should be copied to input_ids
             # example: prev draft_tokens_id [[1,2], [3,4], [5, 6]]
@@ -1931,13 +1779,17 @@ class GPUModelRunner(
 
         num_common_tokens = len(sample_flattened_indices)
         total_without_spec = total_num_scheduled_tokens - total_num_spec_tokens
+        if self.enable_prompt_embeds:
+            # The multimodal embed path reads is_token_ids.gpu; its .cpu copy is
+            # refreshed every step but the async fast paths below only scatter
+            # input_ids.gpu, so refresh is_token_ids.gpu here too.
+            self.is_token_ids.copy_to_gpu(total_num_scheduled_tokens)
         if num_common_tokens < total_without_spec:
             # If not all requests are decodes from the last iteration,
             # we need to copy the input_ids_cpu to the GPU first.
             self.input_ids.copy_to_gpu(total_num_scheduled_tokens)
             if self.enable_prompt_embeds:
                 self.inputs_embeds.copy_to_gpu(total_num_scheduled_tokens)
-                self.is_token_ids.copy_to_gpu(total_num_scheduled_tokens)
         if num_common_tokens == 0:
             # No requests in common with the previous iteration
             # So input_ids.cpu will have all the input ids.
@@ -1951,15 +1803,13 @@ class GPUModelRunner(
                 self.input_batch.prev_sampled_token_ids[:num_common_tokens, 0],
                 non_blocking=True,
             )
-            if self.enable_prompt_embeds:
-                self.is_token_ids.gpu[:num_common_tokens] = True
             return
         # Upload the index tensors asynchronously so the scatter can be non-blocking.
         sampled_tokens_index_tensor = torch.tensor(
-            sample_flattened_indices, dtype=torch.int64, pin_memory=self.pin_memory
+            sample_flattened_indices, dtype=torch.int64, pin_memory=PIN_MEMORY
         ).to(self.device, non_blocking=True)
         prev_common_req_indices_tensor = torch.tensor(
-            prev_indices, dtype=torch.int64, pin_memory=self.pin_memory
+            prev_indices, dtype=torch.int64, pin_memory=PIN_MEMORY
         ).to(self.device, non_blocking=True)
         self.input_ids.gpu.scatter_(
             dim=0,
@@ -1975,10 +1825,10 @@ class GPUModelRunner(
 
         assert isinstance(self._draft_token_ids, torch.Tensor)
         draft_tokens_index_tensor = torch.tensor(
-            spec_flattened_indices, dtype=torch.int64, pin_memory=self.pin_memory
+            spec_flattened_indices, dtype=torch.int64, pin_memory=PIN_MEMORY
         ).to(self.device, non_blocking=True)
         prev_draft_token_indices_tensor = torch.tensor(
-            prev_draft_token_indices, dtype=torch.int64, pin_memory=self.pin_memory
+            prev_draft_token_indices, dtype=torch.int64, pin_memory=PIN_MEMORY
         ).to(self.device, non_blocking=True)
 
         # because input_ids dtype is torch.int32,
@@ -2045,31 +1895,17 @@ class GPUModelRunner(
         SpecDecodeMetadata | None,
     ]:
         """
-        :return: tuple[
-            logits_indices, spec_decode_metadata,
-        ]
+        Returns:
+            tuple[logits_indices, spec_decode_metadata]
         """
         total_num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         assert total_num_scheduled_tokens > 0
         num_reqs = self.input_batch.num_reqs
         assert num_reqs > 0
-        hang_diag = _lserve_hang_diag_enabled()
-        if hang_diag:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] _prepare_inputs begin num_reqs=%d "
-                "total_tokens=%d scheduled_tokens=%s",
-                num_reqs,
-                total_num_scheduled_tokens,
-                num_scheduled_tokens.tolist(),
-            )
 
         # OPTIMIZATION: Start copying the block table first.
         # This way, we can overlap the copy with the following CPU operations.
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs block_table commit begin")
         self.input_batch.block_table.commit_block_table(num_reqs)
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs block_table commit done")
 
         # Get request indices.
         # E.g., [2, 5, 3] -> [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
@@ -2080,8 +1916,6 @@ class GPUModelRunner(
         cu_num_tokens = self._get_cumsum_and_arange(
             num_scheduled_tokens, self.query_pos.np
         )
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs cumsum/arange done")
 
         # Get positions.
         positions_np = (
@@ -2117,8 +1951,6 @@ class GPUModelRunner(
             token_indices_tensor,
             out=self.input_ids.cpu[:total_num_scheduled_tokens],
         )
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs token index_select done")
         if self.enable_prompt_embeds:
             is_token_ids = self.input_batch.is_token_ids_tensor.flatten()
             torch.index_select(
@@ -2172,15 +2004,7 @@ class GPUModelRunner(
         # Note: pad query_start_loc to be non-decreasing, as kernels
         # like FlashAttention requires that
         self.query_start_loc.np[num_reqs + 1 :].fill(cu_num_tokens[-1])
-        if hang_diag:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] _prepare_inputs query_start_loc copy begin"
-            )
         self.query_start_loc.copy_to_gpu()
-        if hang_diag:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] _prepare_inputs query_start_loc copy done"
-            )
         query_start_loc = self.query_start_loc.gpu[: num_reqs + 1]
 
         # Compute optimistic seq_lens (assumes all draft tokens from previous
@@ -2207,19 +2031,17 @@ class GPUModelRunner(
         self.discard_request_mask.np[:num_reqs] = (
             self.optimistic_seq_lens_cpu[:num_reqs].numpy() < num_tokens_np
         )
-        if hang_diag:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] _prepare_inputs discard mask copy begin"
-            )
         self.discard_request_mask.copy_to_gpu(num_reqs)
-        if hang_diag:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] _prepare_inputs discard mask copy done"
-            )
 
         # Sync num_accepted_tokens from CPU (set by
         # _update_states_after_model_execute for hybrid models).
-        if self.num_accepted_tokens_event is not None:
+        # Skipped under async scheduling (non-align): the CPU copy races with
+        # the in-flight D2H copy and with input-batch row moves.
+        needs_cpu_accepted_counts = self.num_accepted_tokens_event is not None and not (
+            self.use_async_scheduling and self.cache_config.mamba_cache_mode != "align"
+        )
+        if needs_cpu_accepted_counts:
+            assert self.num_accepted_tokens_event is not None
             self.num_accepted_tokens_event.synchronize()
             # Async mode: condense() reordered indices, use prev_positions mapping
             if self.use_async_scheduling and prev_req_id_to_index:
@@ -2240,26 +2062,21 @@ class GPUModelRunner(
                     self.input_batch.num_accepted_tokens_cpu[:num_reqs]
                 )
             self.num_accepted_tokens.np[num_reqs:].fill(1)
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _prepare_inputs num_accepted copy begin"
-                )
             self.num_accepted_tokens.copy_to_gpu()
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _prepare_inputs num_accepted copy done"
-                )
         else:
+            # Default to 1; update_num_computed_tokens_for_batch_change below
+            # corrects rows that had drafts from valid_sampled_token_count.
             self.num_accepted_tokens.np.fill(1)
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _prepare_inputs num_accepted fill begin"
-                )
             self.num_accepted_tokens.gpu.fill_(1)
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _prepare_inputs num_accepted fill done"
-                )
+
+        if self.mamba_prev_last_scheduled_idx is not None:
+            mamba_utils.preprocess_mamba_all_specdec(
+                scheduler_output,
+                self.input_batch,
+                self.mamba_state_idx,
+                num_reqs,
+                self.mamba_prev_last_scheduled_idx,
+            )
 
         # Update num_computed_tokens on GPU. In async spec decode,
         # CPU values are optimistic (all drafts accepted). The kernel
@@ -2284,83 +2101,41 @@ class GPUModelRunner(
                 cpu_values,
             )
         else:
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _prepare_inputs num_computed copy begin"
-                )
             self.num_computed_tokens[:num_reqs].copy_(
                 self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
                 non_blocking=True,
             )
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] _prepare_inputs num_computed copy done"
-                )
 
         self.req_indices.np[:total_num_scheduled_tokens] = req_indices
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs req_indices copy begin")
         self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs req_indices copy done")
         req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
 
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs query_pos copy begin")
         self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs query_pos copy done")
         self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
-        if hang_diag:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] _prepare_inputs num_scheduled copy begin"
-            )
         self.num_scheduled_tokens.copy_to_gpu(num_reqs)
-        if hang_diag:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] _prepare_inputs num_scheduled copy done"
-            )
         num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs positions compute begin")
         self.positions[:total_num_scheduled_tokens] = (
             self.num_computed_tokens[req_indices_gpu].to(torch.int64)
             + self.query_pos.gpu[:total_num_scheduled_tokens]
         )
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs positions compute done")
         self.seq_lens[:num_reqs] = (
             self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
         )
         self.seq_lens[num_reqs:].fill_(0)
 
-        if hang_diag:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] _prepare_inputs compute_slot_mapping begin"
-            )
         self.input_batch.block_table.compute_slot_mapping(
             num_reqs,
             self.query_start_loc.gpu[: num_reqs + 1],
             self.positions[:total_num_scheduled_tokens],
-            query_start_loc_cpu=self.query_start_loc.np[: num_reqs + 1],
-            positions_cpu=positions_np[:total_num_scheduled_tokens],
         )
-        if hang_diag:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] _prepare_inputs compute_slot_mapping done"
-            )
 
         # Copy the tensors to the GPU.
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs input_ids copy begin")
         self._prepare_input_ids(
             scheduler_output,
             num_reqs,
             total_num_scheduled_tokens,
             cu_num_tokens,
         )
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs input_ids copy done")
 
         if self.uses_mrope:
             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
@@ -2433,8 +2208,6 @@ class GPUModelRunner(
                 self.input_batch, num_scheduled_tokens, num_sampled_tokens
             )
 
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] _prepare_inputs done")
         return (
             logits_indices,
             spec_decode_metadata,
@@ -2456,7 +2229,8 @@ class GPUModelRunner(
         slot_mappings: dict[int, torch.Tensor] | None = None,
     ) -> tuple[PerLayerAttnMetadata, CommonAttentionMetadata | None]:
         """
-        :return: tuple[attn_metadata, spec_decode_common_attn_metadata]
+        Returns:
+            tuple[attn_metadata, spec_decode_common_attn_metadata]
         """
         # Attention metadata is not needed for attention free models
         if len(self.kv_cache_config.kv_cache_groups) == 0:
@@ -2498,787 +2272,23 @@ class GPUModelRunner(
             blk_table_tensor[num_reqs:num_reqs_padded].fill_(NULL_BLOCK_ID)
             return blk_table_tensor
 
-        def _compute_padding_offsets(
-            cu_seqlens: torch.Tensor,
-            max_seqlen: int,
-        ) -> torch.Tensor:
-            """Reproduce OmniServe's 1D padding-offset layout."""
-            total_tokens = int(cu_seqlens[-1].item()) if cu_seqlens.numel() else 0
-            padding_offsets = torch.empty(
-                total_tokens, dtype=torch.int32, device=self.device
-            )
-            for batch_idx in range(cu_seqlens.numel() - 1):
-                seq_begin = int(cu_seqlens[batch_idx].item())
-                seq_end = int(cu_seqlens[batch_idx + 1].item())
-                padding_offsets[seq_begin:seq_end] = batch_idx * max_seqlen - seq_begin
-            return padding_offsets
-
-        def _get_lserve_window_tokens() -> tuple[int, int]:
-            """Read streaming window sizes from DecAttnConfig."""
-            sp_attn_config = getattr(self.vllm_config, "lserve_sp_attn_config", None)
-            if sp_attn_config is None:
-                return 0, 0
-            dec_attn_config = getattr(sp_attn_config, "dec_attn_config", None)
-            if dec_attn_config is None:
-                return 0, 0
-            sink_size = getattr(dec_attn_config, "dec_sink_token", 0)
-            local_size = getattr(dec_attn_config, "dec_local_token", 0)
-            return int(sink_size or 0), int(local_size or 0)
-
-        def _empty_lserve_block_id_table(min_cols: int) -> torch.Tensor:
-            """Return an all-null LServe block-id table."""
-            return torch.full(
-                (num_reqs_padded, min_cols),
-                -1,
-                dtype=torch.int32,
-                device=self.device,
-            )
-
-        def _build_lserve_block_id_table_from_cpu(
-            block_id_rows: list[list[int]],
-            min_cols: int = 1,
-        ) -> torch.Tensor:
-            """Build an int32 LServe block-id table with legacy row padding.
-
-            The previous LServe path constructed a per-request K/V pointer table
-            from the CPU block table and zero-padded columns past each row's
-            logical length. Keep that row/column contract while passing compact
-            block IDs instead of full K/V pointers to CUDA.
-            """
-            max_cols = max((len(row) for row in block_id_rows), default=0)
-            max_cols = max(max_cols, min_cols)
-            if max_cols == 0:
-                return _empty_lserve_block_id_table(0)
-            table_np = np.full(
-                (len(block_id_rows), max_cols),
-                -1,
-                dtype=np.int32,
-            )
-            for row_idx, block_ids in enumerate(block_id_rows):
-                if block_ids:
-                    table_np[row_idx, :len(block_ids)] = block_ids
-            return torch.from_numpy(table_np).to(
-                device=self.device,
-                non_blocking=True,
-            )
-
-        def _translate_lserve_block_ids_to_kv_ptrs(
-            block_ids: list[int],
-            *,
-            base_k_ptr: int,
-            base_v_ptr: int,
-            bytes_per_block_k: int,
-            bytes_per_block_v: int,
-        ) -> tuple[list[int], list[int]]:
-            """Translate one legacy LServe block-id row into K/V pointers."""
-            k_ptrs = [
-                base_k_ptr + block_id * bytes_per_block_k
-                for block_id in block_ids
-            ]
-            v_ptrs = [
-                base_v_ptr + block_id * bytes_per_block_v
-                for block_id in block_ids
-            ]
-            return k_ptrs, v_ptrs
-
-        def _pad_lserve_pointer_rows(
-            pointer_rows: list[tuple[list[int], list[int]]],
-            min_cols: int = 1,
-        ) -> tuple[torch.Tensor, np.ndarray]:
-            """Build the legacy 3D K/V pointer table and its CPU copy."""
-            max_cols = max((len(k_ptrs) for k_ptrs, _ in pointer_rows), default=0)
-            max_cols = max(max_cols, min_cols)
-            pointer_np = np.zeros(
-                (len(pointer_rows), 2, max_cols),
-                dtype=np.int64,
-            )
-            for row_idx, (k_ptrs, v_ptrs) in enumerate(pointer_rows):
-                if k_ptrs:
-                    pointer_np[row_idx, 0, :len(k_ptrs)] = k_ptrs
-                    pointer_np[row_idx, 1, :len(v_ptrs)] = v_ptrs
-            pointer_tensor = torch.from_numpy(pointer_np).to(
-                device=self.device,
-                non_blocking=True,
-            )
-            return pointer_tensor, pointer_np
-
-        def _empty_lserve_pointer_table(
-            min_cols: int,
-        ) -> tuple[torch.Tensor, np.ndarray]:
-            """Return a batch-major all-null legacy K/V pointer table."""
-            return _pad_lserve_pointer_rows(
-                [([], []) for _ in range(num_reqs_padded)],
-                min_cols=min_cols,
-            )
-
-        def _resolve_lserve_block_id_rows_to_pointer_np(
-            block_id_rows: list[list[int]],
-            *,
-            base_k_ptr: int,
-            base_v_ptr: int,
-            bytes_per_block_k: int,
-            bytes_per_block_v: int,
-            min_cols: int = 1,
-        ) -> np.ndarray:
-            """Resolve compact block IDs exactly as the CUDA path should."""
-            max_cols = max((len(row) for row in block_id_rows), default=0)
-            max_cols = max(max_cols, min_cols)
-            pointer_np = np.zeros(
-                (len(block_id_rows), 2, max_cols),
-                dtype=np.int64,
-            )
-            for row_idx, block_ids in enumerate(block_id_rows):
-                for col_idx, block_id in enumerate(block_ids):
-                    if block_id < 0:
-                        continue
-                    pointer_np[row_idx, 0, col_idx] = (
-                        base_k_ptr + block_id * bytes_per_block_k
-                    )
-                    pointer_np[row_idx, 1, col_idx] = (
-                        base_v_ptr + block_id * bytes_per_block_v
-                    )
-            return pointer_np
-
-        def _compare_lserve_pointer_tables(
-            label: str,
-            layer_name: str,
-            legacy_pointer_np: np.ndarray,
-            resolved_pointer_np: np.ndarray,
-        ) -> None:
-            """Log the first mismatches between old pointers and new IDs."""
-            if legacy_pointer_np.shape != resolved_pointer_np.shape:
-                logger.error(
-                    "[LSERVE_POINTER_COMPARE] %s layer=%s shape mismatch "
-                    "legacy=%s resolved=%s",
-                    label,
-                    layer_name,
-                    legacy_pointer_np.shape,
-                    resolved_pointer_np.shape,
-                )
-                return
-            mismatch = legacy_pointer_np != resolved_pointer_np
-            if not np.any(mismatch):
-                return
-            max_events = int(os.environ.get(
-                "LSERVE_POINTER_COMPARE_MAX_EVENTS", "16"))
-            event_count = int(getattr(self, "_lserve_pointer_compare_events", 0))
-            if event_count >= max_events:
-                return
-            mismatch_idx = np.argwhere(mismatch)
-            first = mismatch_idx[:8].tolist()
-            details = []
-            for row_idx, kv_idx, col_idx in first:
-                details.append(
-                    f"row={row_idx} kv={kv_idx} col={col_idx} "
-                    f"legacy={int(legacy_pointer_np[row_idx, kv_idx, col_idx])} "
-                    f"resolved={int(resolved_pointer_np[row_idx, kv_idx, col_idx])}"
-                )
-            logger.error(
-                "[LSERVE_POINTER_COMPARE] %s layer=%s mismatches=%d first=%s",
-                label,
-                layer_name,
-                int(mismatch.sum()),
-                " | ".join(details),
-            )
-            setattr(self, "_lserve_pointer_compare_events", event_count + 1)
-
-        def _build_streaming_cyclic_block_table_unchecked(
-            block_ids: list[int],
-            *,
-            sink_block_count: int,
-            local_block_count: int,
-            num_logical_blocks: int,
-        ) -> list[int]:
-            """Build the legacy LServe sink/local cyclic streaming row."""
-            capacity = sink_block_count + local_block_count
-            if capacity == 0 or num_logical_blocks == 0:
-                return []
-            if num_logical_blocks <= capacity:
-                return block_ids[:num_logical_blocks]
-
-            table = block_ids[:capacity]
-            for logical_idx in range(capacity, num_logical_blocks):
-                alias_idx = sink_block_count + (
-                    (logical_idx - sink_block_count) % local_block_count
-                )
-                table.append(table[alias_idx])
-            return table
-
-        def _populate_lserve_common_metadata(
-            kv_cache_gid: int,
-            common_attn_metadata: CommonAttentionMetadata,
-        ) -> None:
-            lserve_group_pairs = self.kv_cache_config.lserve_group_pairs or {}
-            if kv_cache_gid not in lserve_group_pairs:
-                return
-
-            sp_attn_config = getattr(self.vllm_config, "lserve_sp_attn_config", None)
-            if sp_attn_config is None:
-                return
-
-            streaming_gid = lserve_group_pairs[kv_cache_gid]
-            retrieval_group = kv_cache_groups[kv_cache_gid]
-            streaming_group = kv_cache_groups[streaming_gid]
-            retrieval_specs = cast(
-                UniformTypeKVCacheSpecs, retrieval_group.kv_cache_spec
-            ).kv_cache_specs
-            streaming_specs = cast(
-                UniformTypeKVCacheSpecs, streaming_group.kv_cache_spec
-            ).kv_cache_specs
-            sink_size, local_size = _get_lserve_window_tokens()
-            retrieval_context_lens = self.seq_lens[:num_reqs_padded].to(
-                dtype=torch.int32
-            )
-            seq_lens_cpu_np = self.optimistic_seq_lens_cpu.numpy()[:num_reqs_padded]
-            streaming_window = sink_size + local_size
-            retrieval_head_counts = getattr(
-                self, "_lserve_retrieval_head_counts", None
-            )
-            if retrieval_head_counts is None:
-                retrieval_head_counts = (
-                    sp_attn_config.full_attention_heads.sum(dim=1).tolist()
-                )
-                setattr(
-                    self, "_lserve_retrieval_head_counts", retrieval_head_counts
-                )
-            num_kv_heads = sp_attn_config.num_kv_heads
-            has_streaming_heads = any(
-                retrieval_head_count < num_kv_heads
-                for retrieval_head_count in retrieval_head_counts
-            )
-            if not has_streaming_heads:
-                # When every KV head is marked as retrieval, the fine-grained
-                # LServe kernels should observe an empty streaming path. Keep
-                # streaming lengths at zero so the fused RoPE/KV-update kernel
-                # does not see non-zero streaming metadata alongside zero
-                # streaming heads.
-                streaming_context_lens = torch.zeros_like(retrieval_context_lens)
-                streaming_context_lens_cpu_np = np.zeros_like(seq_lens_cpu_np)
-            elif streaming_window > 0:
-                streaming_context_lens = torch.minimum(
-                    retrieval_context_lens,
-                    torch.full_like(retrieval_context_lens, streaming_window),
-                )
-                streaming_context_lens_cpu_np = np.minimum(
-                    seq_lens_cpu_np,
-                    streaming_window,
-                )
-            else:
-                streaming_context_lens = retrieval_context_lens.clone()
-                streaming_context_lens_cpu_np = seq_lens_cpu_np
-
-            query_lens = (
-                self.query_start_loc.gpu[1 : num_reqs_padded + 1]
-                - self.query_start_loc.gpu[:num_reqs_padded]
-            ).to(dtype=torch.int32)
-            cu_seqlens = torch.empty(
-                num_reqs_padded + 1, dtype=torch.int32, device=self.device
-            )
-            cu_seqlens[0] = 0
-            cu_seqlens[1:] = torch.cumsum(query_lens, dim=0)
-
-            padding_offsets = None
-            if bool(common_attn_metadata.max_query_len > 1) or bool(
-                torch.all(is_prefilling).item()
-            ):
-                # LServe's fused RoPE/KV-update kernel reconstructs
-                # ``batch_beam_idx`` from ``global_token_idx / seq_len`` where
-                # ``seq_len`` is wired to ``common_attn_metadata.max_seq_len``.
-                # Therefore padding_offsets must be built against the same
-                # virtual row width. Using max_query_len works only for pure
-                # fresh-prefill batches where query_len == full seq_len, but it
-                # breaks mixed/chunked prefill because cached requests have
-                # query_len << full seq_len.
-                padding_offsets = _compute_padding_offsets(
-                    cu_seqlens,
-                    common_attn_metadata.max_seq_len,
-                )
-                # The LServe CUDA kernel loops over qkv.size(0) which equals
-                # num_tokens_padded (CUDAGraph-padded), but padding_offsets
-                # only covers num_actual_tokens.  Pad with zeros so that
-                # extra kernel iterations read valid (zero) offsets instead
-                # of accessing out-of-bounds memory.
-                if padding_offsets.numel() < num_tokens_padded:
-                    pad_size = num_tokens_padded - padding_offsets.numel()
-                    padding_offsets = torch.cat([
-                        padding_offsets,
-                        torch.zeros(pad_size, dtype=padding_offsets.dtype,
-                                    device=padding_offsets.device),
-                    ])
-
-            retrieval_block_table = self.input_batch.block_table[kv_cache_gid]
-            streaming_block_table = self.input_batch.block_table[streaming_gid]
-            tokens_per_block = retrieval_group.kv_cache_spec.block_size
-            sink_block_count = cdiv(sink_size, tokens_per_block) if sink_size else 0
-            local_block_count = cdiv(local_size, tokens_per_block) if local_size else 0
-            streaming_capacity = sink_block_count + local_block_count
-
-            retrieval_block_counts_cpu_np = (
-                seq_lens_cpu_np + tokens_per_block - 1
-            ) // tokens_per_block
-            streaming_block_counts_cpu_np = (
-                streaming_context_lens_cpu_np + tokens_per_block - 1
-            ) // tokens_per_block
-            if streaming_capacity == 0:
-                streaming_block_counts_cpu_np = np.zeros_like(
-                    streaming_block_counts_cpu_np
-                )
-            retrieval_table_np = retrieval_block_table.get_numpy_array()
-            streaming_table_np = streaming_block_table.get_numpy_array()
-
-            streaming_key_by_layer = {
-                layer_name: cache_key
-                for layer_name, cache_key in zip(
-                    streaming_group.layer_names,
-                    streaming_group.cache_keys,
-                    strict=True,
-                )
-            }
-
-            retrieval_tables: list[torch.Tensor] = []
-            streaming_tables: list[torch.Tensor] = []
-            legacy_retrieval_tables: list[torch.Tensor] = []
-            legacy_streaming_tables: list[torch.Tensor] = []
-            retrieval_layouts: list[tuple[int, int, int, int]] = []
-            streaming_layouts: list[tuple[int, int, int, int]] = []
-            retrieval_stats_layouts: list[tuple[int, int]] = []
-            use_legacy_pointer_table = (
-                os.environ.get("LSERVE_USE_LEGACY_POINTER_TABLE", "0") == "1"
-            )
-            legacy_pointer_components = os.environ.get(
-                "LSERVE_LEGACY_POINTER_COMPONENTS", ""
-            )
-            compare_pointer_tables = (
-                os.environ.get("LSERVE_COMPARE_POINTER_TABLES", "0") == "1"
-                or use_legacy_pointer_table
-                or bool(legacy_pointer_components)
-            )
-            build_legacy_pointer_tables = (
-                compare_pointer_tables
-                or use_legacy_pointer_table
-                or bool(legacy_pointer_components)
-            )
-            if compare_pointer_tables and not getattr(
-                self, "_lserve_pointer_compare_enabled_logged", False
-            ):
-                logger.warning(
-                    "[LSERVE_POINTER_COMPARE] enabled use_legacy=%s "
-                    "num_reqs=%d num_reqs_padded=%d",
-                    use_legacy_pointer_table,
-                    num_reqs,
-                    num_reqs_padded,
-                )
-                setattr(self, "_lserve_pointer_compare_enabled_logged", True)
-
-            retrieval_layer_head_counts = [
-                int(retrieval_head_counts[extract_layer_index(layer_name)])
-                for layer_name in retrieval_group.layer_names
-            ]
-            has_retrieval_layer = any(
-                retrieval_head_count > 0
-                for retrieval_head_count in retrieval_layer_head_counts
-            )
-            has_streaming_layer = any(
-                retrieval_head_count < num_kv_heads
-                for retrieval_head_count in retrieval_layer_head_counts
-            )
-            req_id_key = tuple(self.input_batch.req_ids[:num_reqs])
-            retrieval_block_count_key = tuple(
-                int(count) for count in retrieval_block_counts_cpu_np.tolist()
-            )
-            streaming_block_count_key = tuple(
-                int(count) for count in streaming_block_counts_cpu_np.tolist()
-            )
-            lserve_table_cache_key = (
-                for_cudagraph_capture,
-                req_id_key,
-                num_reqs_padded,
-                retrieval_block_count_key,
-                streaming_block_count_key,
-                streaming_capacity,
-                use_legacy_pointer_table,
-            )
-            lserve_table_cache = getattr(
-                self, "_lserve_block_id_table_cache", {}
-            )
-            cached_lserve_tables = lserve_table_cache.get(kv_cache_gid)
-            if (
-                cached_lserve_tables is not None
-                and cached_lserve_tables[0] == lserve_table_cache_key
-            ):
-                (
-                    _,
-                    retrieval_rows,
-                    retrieval_block_id_table,
-                    streaming_rows,
-                    streaming_block_id_table,
-                ) = cached_lserve_tables
-            else:
-                retrieval_rows: list[list[int]] = []
-                retrieval_block_id_table = _empty_lserve_block_id_table(1)
-                if has_retrieval_layer:
-                    retrieval_rows = [
-                        retrieval_table_np[
-                            req_idx, :int(retrieval_block_counts_cpu_np[req_idx])
-                        ].tolist()
-                        for req_idx in range(num_reqs_padded)
-                    ]
-                    if not use_legacy_pointer_table:
-                        retrieval_block_id_table = (
-                            _build_lserve_block_id_table_from_cpu(retrieval_rows)
-                        )
-
-                streaming_rows: list[list[int]] = []
-                streaming_block_id_table = (
-                    _empty_lserve_block_id_table(streaming_capacity)
-                )
-                if has_streaming_layer:
-                    for req_idx in range(num_reqs_padded):
-                        seq_len = int(seq_lens_cpu_np[req_idx])
-                        full_logical_blocks = cdiv(seq_len, tokens_per_block)
-                        streaming_ids = streaming_table_np[
-                            req_idx, :full_logical_blocks
-                        ].tolist()
-                        streaming_rows.append(
-                            _build_streaming_cyclic_block_table_unchecked(
-                                streaming_ids,
-                                sink_block_count=sink_block_count,
-                                local_block_count=local_block_count,
-                                num_logical_blocks=int(
-                                    streaming_block_counts_cpu_np[req_idx]
-                                ),
-                            )
-                        )
-                    if not use_legacy_pointer_table:
-                        streaming_block_id_table = (
-                            _build_lserve_block_id_table_from_cpu(
-                                streaming_rows, min_cols=streaming_capacity
-                            )
-                        )
-                lserve_table_cache[kv_cache_gid] = (
-                    lserve_table_cache_key,
-                    retrieval_rows,
-                    retrieval_block_id_table,
-                    streaming_rows,
-                    streaming_block_id_table,
-                )
-                setattr(
-                    self, "_lserve_block_id_table_cache", lserve_table_cache
-                )
-
-            def _score_topk_layer_retrieval_rows(
-                layer_name: str,
-            ) -> list[list[int]]:
-                if (
-                    not is_lserve_unified_kv_enabled()
-                    or get_unified_kv_warm_policy() != "score_topk"
-                    or not retrieval_rows
-                ):
-                    return retrieval_rows
-                layer_rows: list[list[int]] = []
-                changed = False
-                for req_idx, row in enumerate(retrieval_rows):
-                    if req_idx >= num_reqs:
-                        layer_rows.append(row)
-                        continue
-                    request_id = str(self.input_batch.req_ids[req_idx])
-                    selected_pages = read_lserve_layer_score_topk_warm_pages(
-                        request_id,
-                        layer_name,
-                        kv_cache_gid,
-                        len(row),
-                    )
-                    if selected_pages is None:
-                        layer_rows.append(row)
-                        continue
-                    local_block_ids = [
-                        int(block_id)
-                        for block_id in row
-                        if int(block_id) != LSERVE_REMOTE_BLOCK_ID
-                    ]
-                    reserved_block_ids = local_block_ids[:len(selected_pages)]
-                    reserved_block_set = set(reserved_block_ids)
-                    layer_row = [LSERVE_REMOTE_BLOCK_ID] * len(row)
-                    for page_id, block_id in zip(
-                        selected_pages,
-                        reserved_block_ids,
-                        strict=False,
-                    ):
-                        if 0 <= page_id < len(layer_row):
-                            layer_row[page_id] = block_id
-                    for page_id, block_id in enumerate(row):
-                        block_id = int(block_id)
-                        if (
-                            block_id != LSERVE_REMOTE_BLOCK_ID
-                            and block_id not in reserved_block_set
-                        ):
-                            layer_row[page_id] = block_id
-                    layer_rows.append(layer_row)
-                    changed = True
-                return layer_rows if changed else retrieval_rows
-
-            def _lru_layer_retrieval_rows(
-                layer_name: str,
-                base_rows: list[list[int]],
-            ) -> list[list[int]]:
-                if not is_lserve_unified_kv_lru_enabled() or not base_rows:
-                    return base_rows
-                active_rows = min(num_reqs, len(base_rows))
-                if active_rows <= 0:
-                    return base_rows
-                max_cols = max((len(row) for row in base_rows[:active_rows]),
-                               default=0)
-                if max_cols <= 0:
-                    return base_rows
-                base_np = np.full((active_rows, max_cols), -1, dtype=np.int64)
-                row_lengths_np = np.empty(active_rows, dtype=np.int64)
-                prompt_lens_np = np.empty(active_rows, dtype=np.int64)
-                access_steps_np = np.empty(active_rows, dtype=np.int64)
-                request_ids: list[str] = []
-                for req_idx, row in enumerate(base_rows[:active_rows]):
-                    row_len = len(row)
-                    row_lengths_np[req_idx] = row_len
-                    if row_len:
-                        base_np[req_idx, :row_len] = row
-                    prompt_len = int(self.input_batch.num_prompt_tokens[req_idx])
-                    prompt_lens_np[req_idx] = prompt_len
-                    access_steps_np[req_idx] = (
-                        int(seq_lens_cpu_np[req_idx])
-                        if req_idx < len(seq_lens_cpu_np)
-                        else prompt_len
-                    )
-                    request_ids.append(str(self.input_batch.req_ids[req_idx]))
-
-                from vllm.v1.attention.backends.lserve_tma_fetch import (
-                    lru_get_block_rows_for_layer_cpu,
-                )
-                result = lru_get_block_rows_for_layer_cpu(
-                    request_ids=request_ids,
-                    layer_name=layer_name,
-                    group_idx=kv_cache_gid,
-                    base_rows=torch.from_numpy(base_np),
-                    row_lengths=torch.from_numpy(row_lengths_np),
-                    prompt_lens=torch.from_numpy(prompt_lens_np),
-                    access_steps=torch.from_numpy(access_steps_np),
-                    tokens_per_block=tokens_per_block,
-                    local_page_budget=get_unified_kv_local_page_budget(),
-                )
-                if not bool(result["changed"]):
-                    return base_rows
-                overlaid_np = cast(torch.Tensor, result["rows"]).numpy()
-                layer_rows = [
-                    overlaid_np[req_idx, :int(row_lengths_np[req_idx])].tolist()
-                    for req_idx in range(active_rows)
-                ]
-                if active_rows < len(base_rows):
-                    layer_rows.extend(base_rows[active_rows:])
-                return layer_rows
-
-            empty_retrieval_block_id_table = _empty_lserve_block_id_table(1)
-            empty_streaming_block_id_table = _empty_lserve_block_id_table(
-                streaming_capacity
-            )
-            for layer_name in retrieval_group.layer_names:
-                layer_idx = extract_layer_index(layer_name)
-                retrieval_spec = cast(LServeKVCacheSpec, retrieval_specs[layer_name])
-                streaming_spec = cast(LServeKVCacheSpec, streaming_specs[layer_name])
-                retrieval_raw = self.kv_cache_raw_tensors[layer_name]
-                streaming_raw = self.kv_cache_raw_tensors[
-                    streaming_key_by_layer[layer_name]
-                ]
-                retrieval_head_count = int(retrieval_head_counts[layer_idx])
-                layer_has_retrieval_heads = retrieval_head_count > 0
-                layer_has_streaming_heads = retrieval_head_count < num_kv_heads
-                layer_retrieval_rows = retrieval_rows
-                layer_retrieval_block_id_table = retrieval_block_id_table
-                if layer_has_retrieval_heads:
-                    layer_retrieval_rows = _score_topk_layer_retrieval_rows(
-                        layer_name
-                    )
-                    layer_retrieval_rows = _lru_layer_retrieval_rows(
-                        layer_name,
-                        layer_retrieval_rows,
-                    )
-                    if layer_retrieval_rows is not retrieval_rows:
-                        layer_retrieval_block_id_table = (
-                            _build_lserve_block_id_table_from_cpu(
-                                layer_retrieval_rows
-                            )
-                        )
-
-                # Fix 12: Place min-max stats between K and V data so C++
-                # kernels can access stats at k_ptr + mBytesPerSeq +
-                # quant_offset. Page layout: [K tensor | stats | V tensor].
-                retrieval_v_ptr = (
-                    retrieval_raw.data_ptr()
-                    + retrieval_spec.kv_tensor_block_bytes
-                    + retrieval_spec.minmax_stats_bytes
-                )
-                if layer_has_retrieval_heads:
-                    if build_legacy_pointer_tables:
-                        retrieval_pointer_rows = [
-                            _translate_lserve_block_ids_to_kv_ptrs(
-                                block_ids,
-                                base_k_ptr=retrieval_raw.data_ptr(),
-                                base_v_ptr=retrieval_v_ptr,
-                                bytes_per_block_k=retrieval_spec.page_size_bytes,
-                                bytes_per_block_v=retrieval_spec.page_size_bytes,
-                            )
-                            for block_ids in layer_retrieval_rows
-                        ]
-                        retrieval_pointer_table, retrieval_pointer_np = (
-                            _pad_lserve_pointer_rows(retrieval_pointer_rows)
-                        )
-                        legacy_retrieval_tables.append(retrieval_pointer_table)
-                        if compare_pointer_tables:
-                            resolved_pointer_np = (
-                                _resolve_lserve_block_id_rows_to_pointer_np(
-                                    layer_retrieval_rows,
-                                    base_k_ptr=retrieval_raw.data_ptr(),
-                                    base_v_ptr=retrieval_v_ptr,
-                                    bytes_per_block_k=(
-                                        retrieval_spec.page_size_bytes
-                                    ),
-                                    bytes_per_block_v=(
-                                        retrieval_spec.page_size_bytes
-                                    ),
-                                )
-                            )
-                            _compare_lserve_pointer_tables(
-                                "retrieval",
-                                layer_name,
-                                retrieval_pointer_np,
-                                resolved_pointer_np,
-                            )
-                    retrieval_tables.append(
-                        retrieval_pointer_table
-                        if use_legacy_pointer_table
-                        else layer_retrieval_block_id_table
-                    )
-                else:
-                    retrieval_tables.append(empty_retrieval_block_id_table)
-                    if build_legacy_pointer_tables:
-                        legacy_retrieval_table, _ = _empty_lserve_pointer_table(1)
-                        legacy_retrieval_tables.append(legacy_retrieval_table)
-                retrieval_layouts.append((
-                    retrieval_raw.data_ptr(),
-                    retrieval_v_ptr,
-                    retrieval_spec.page_size_bytes,
-                    retrieval_spec.page_size_bytes,
-                ))
-                retrieval_stats_layouts.append((
-                    retrieval_spec.kv_tensor_block_bytes,
-                    retrieval_spec.minmax_stats_bytes,
-                ))
-
-                streaming_v_ptr = (
-                    streaming_raw.data_ptr()
-                    + streaming_spec.kv_tensor_block_bytes
-                    + streaming_spec.minmax_stats_bytes
-                )
-                if layer_has_streaming_heads:
-                    if build_legacy_pointer_tables:
-                        streaming_pointer_rows = [
-                            _translate_lserve_block_ids_to_kv_ptrs(
-                                block_ids,
-                                base_k_ptr=streaming_raw.data_ptr(),
-                                base_v_ptr=streaming_v_ptr,
-                                bytes_per_block_k=streaming_spec.page_size_bytes,
-                                bytes_per_block_v=streaming_spec.page_size_bytes,
-                            )
-                            for block_ids in streaming_rows
-                        ]
-                        streaming_pointer_table, streaming_pointer_np = (
-                            _pad_lserve_pointer_rows(
-                                streaming_pointer_rows,
-                                min_cols=streaming_capacity,
-                            )
-                        )
-                        legacy_streaming_tables.append(streaming_pointer_table)
-                        if compare_pointer_tables:
-                            resolved_pointer_np = (
-                                _resolve_lserve_block_id_rows_to_pointer_np(
-                                    streaming_rows,
-                                    base_k_ptr=streaming_raw.data_ptr(),
-                                    base_v_ptr=streaming_v_ptr,
-                                    bytes_per_block_k=(
-                                        streaming_spec.page_size_bytes
-                                    ),
-                                    bytes_per_block_v=(
-                                        streaming_spec.page_size_bytes
-                                    ),
-                                    min_cols=streaming_capacity,
-                                )
-                            )
-                            _compare_lserve_pointer_tables(
-                                "streaming",
-                                layer_name,
-                                streaming_pointer_np,
-                                resolved_pointer_np,
-                            )
-                    streaming_tables.append(
-                        streaming_pointer_table
-                        if use_legacy_pointer_table
-                        else streaming_block_id_table
-                    )
-                else:
-                    streaming_tables.append(empty_streaming_block_id_table)
-                    if build_legacy_pointer_tables:
-                        legacy_streaming_table, _ = _empty_lserve_pointer_table(
-                            streaming_capacity
-                        )
-                        legacy_streaming_tables.append(legacy_streaming_table)
-                streaming_layouts.append((
-                    streaming_raw.data_ptr(),
-                    streaming_v_ptr,
-                    streaming_spec.page_size_bytes,
-                    streaming_spec.page_size_bytes,
-                ))
-
-            common_attn_metadata.lserve_retrieval_block_tables = retrieval_tables
-            common_attn_metadata.lserve_streaming_block_tables = streaming_tables
-            common_attn_metadata.lserve_req_ids = tuple(
-                str(req_id) for req_id in self.input_batch.req_ids[:num_reqs]
-            )
-            common_attn_metadata.lserve_retrieval_group_idx = kv_cache_gid
-            if build_legacy_pointer_tables:
-                common_attn_metadata.lserve_legacy_retrieval_block_tables = (
-                    legacy_retrieval_tables
-                )
-                common_attn_metadata.lserve_legacy_streaming_block_tables = (
-                    legacy_streaming_tables
-                )
-            common_attn_metadata.lserve_retrieval_kv_layouts = retrieval_layouts
-            common_attn_metadata.lserve_streaming_kv_layouts = streaming_layouts
-            common_attn_metadata.lserve_retrieval_stats_layouts = (
-                retrieval_stats_layouts
-            )
-            lserve_head_mask_type = getattr(
-                self, "_lserve_head_mask_type_gpu", None
-            )
-            if lserve_head_mask_type is None:
-                lserve_head_mask_type = sp_attn_config.full_attention_heads.to(
-                    device=self.device, dtype=torch.int32
-                )
-                setattr(
-                    self, "_lserve_head_mask_type_gpu", lserve_head_mask_type
-                )
-            common_attn_metadata.lserve_head_mask_type = (
-                lserve_head_mask_type
-            )
-            common_attn_metadata.lserve_retrieval_context_lens = retrieval_context_lens
-            common_attn_metadata.lserve_streaming_context_lens = streaming_context_lens
-            common_attn_metadata.lserve_cu_seqlens = cu_seqlens
-            common_attn_metadata.lserve_padding_offsets = padding_offsets
-
         assert slot_mappings is not None
         block_table_gid_0 = _get_block_table(0)
         slot_mapping_gid_0 = slot_mappings[0]
 
         if self.routed_experts_initialized:
+            # Copy this step's attention slot_mapping into our private
+            # device buffer. The shared ``slot_mappings[attn_gid]`` is
+            # owned by the attention block table and will be overwritten
+            # by the next ``_prepare_inputs``; we need a stable snapshot
+            # because the async D2H may still be in flight on the copy
+            # stream when the next step runs.
             attn_gid = self.routed_experts_attn_gid
             slot_mapping_attn = slot_mappings[attn_gid]
-            self.slot_mapping = slot_mapping_attn[:num_tokens].cpu().numpy()
+            self.routed_experts_slot_mapping_device[:num_tokens].copy_(
+                slot_mapping_attn[:num_tokens]
+            )
+
         num_computed_tokens_cpu = self.input_batch.num_computed_tokens_cpu_tensor[
             :num_reqs_padded
         ]
@@ -3286,32 +2296,51 @@ class GPUModelRunner(
             :num_reqs_padded
         ]
         seq_lens_cpu = self.optimistic_seq_lens_cpu[:num_reqs_padded]
+        seq_lens_cpu_upper_bound = seq_lens_cpu
 
         # is_prefilling: True if request is still in prefill phase.
         # Used by mamba backends to distinguish actual decodes from
         # short extends.
         is_prefilling = num_computed_tokens_cpu < num_prompt_tokens_cpu
-        lserve_is_single_token_prompt_extend = False
-        if num_scheduled_tokens is not None and num_reqs > 0:
-            scheduled_token_counts = [
-                int(num_scheduled_tokens.get(req_id, 0))
-                for req_id in self.input_batch.req_ids[:num_reqs]
-            ]
-            if scheduled_token_counts and all(
-                count == 1 for count in scheduled_token_counts
-            ):
-                seq_lens_after_schedule = (
-                    self.input_batch.num_computed_tokens_cpu[:num_reqs]
-                    + np.asarray(scheduled_token_counts, dtype=np.int32)
-                )
-                lserve_is_single_token_prompt_extend = bool(
-                    np.any(seq_lens_after_schedule > 1)
-                )
+        # Zero out padded rows so stale data from condense() doesn't
+        # misclassify padding as prefill in CUDA graph mode.
+        is_prefilling[num_reqs:] = False
 
         if self.use_async_spec_decode:
             # GPU tensors are authoritative in async mode.
             seq_lens_cpu = None
             num_computed_tokens_cpu = None
+
+        # Compute mm_prefix bidirectional ranges before building
+        # attention metadata so builders handle them during build().
+        # Ranges exceeding sliding_window are skipped to prevent
+        # early tokens from attending across the entire image span.
+        req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
+        if self.is_mm_prefix_lm:
+            req_doc_ranges = {}
+            hf_text_config = self.model_config.hf_text_config
+            _bidi_sw = getattr(hf_text_config, "sliding_window", None)
+            for req_id in self.input_batch.req_ids:
+                image_doc_ranges = []
+                req_state = self.requests[req_id]
+                for mm_feature in req_state.mm_features:
+                    if mm_feature.modality == "audio":
+                        continue
+                    pos_info = mm_feature.mm_position
+                    img_doc_range = pos_info.extract_embeds_range()
+                    for r in img_doc_range:
+                        if _bidi_sw is not None and (r[1] - r[0] + 1) > _bidi_sw:
+                            continue
+                        image_doc_ranges.append(r)
+                req_idx = self.input_batch.req_id_to_index[req_id]
+                req_doc_ranges[req_idx] = image_doc_ranges
+
+        # Reference Sliding Window Attention (R-SWA): pass per-request prompt
+        # lengths so the attention backend can keep the prefix globally visible.
+        # The backend owns the persistent CUDA-graph-safe GPU buffer.
+        rswa_prefix_lens = None
+        if self.model_config.rswa_window is not None:
+            rswa_prefix_lens = num_prompt_tokens_cpu
 
         cm_base = CommonAttentionMetadata(
             query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
@@ -3319,6 +2348,7 @@ class GPUModelRunner(
             seq_lens=self.seq_lens[:num_reqs_padded],
             _seq_lens_cpu=seq_lens_cpu,
             _num_computed_tokens_cpu=num_computed_tokens_cpu,
+            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             num_reqs=num_reqs_padded,
             num_actual_tokens=num_tokens_padded,
             max_query_len=max_query_len,
@@ -3327,7 +2357,9 @@ class GPUModelRunner(
             slot_mapping=slot_mapping_gid_0,
             causal=True,
             is_prefilling=is_prefilling,
-            lserve_is_single_token_prompt_extend=lserve_is_single_token_prompt_extend,
+            positions=self.positions[:num_tokens_padded],
+            mm_req_doc_ranges=req_doc_ranges,
+            rswa_prefix_lens=rswa_prefix_lens,
         )
 
         if self.dcp_world_size > 1:
@@ -3390,6 +2422,13 @@ class GPUModelRunner(
                         :num_reqs_padded
                     ],
                 )
+                if (
+                    isinstance(builder, Mamba2AttentionMetadataBuilder)
+                    and self.mamba_prev_last_scheduled_idx is not None
+                ):
+                    extra_attn_metadata_args["prev_last_scheduled_idx"] = (
+                        self.mamba_prev_last_scheduled_idx.gpu[:num_reqs_padded]
+                    )
 
             if for_cudagraph_capture:
                 attn_metadata_i = builder.build_for_cudagraph_capture(
@@ -3441,14 +2480,29 @@ class GPUModelRunner(
                 cm.block_table_tensor = _get_block_table(kv_cache_gid)
                 cm.slot_mapping = slot_mappings[kv_cache_gid]
 
-            _populate_lserve_common_metadata(kv_cache_gid, cm)
-
             if self.speculative_config and spec_decode_common_attn_metadata is None:
-                if isinstance(self.drafter, (EagleProposer, DFlashProposer)):
+                if isinstance(
+                    self.drafter,
+                    (
+                        EagleProposer,
+                        DFlashProposer,
+                        Gemma4Proposer,
+                        ExtractHiddenStatesProposer,
+                    ),
+                ):
                     if self.drafter.kv_cache_gid == kv_cache_gid:
                         spec_decode_common_attn_metadata = cm
                 else:
                     spec_decode_common_attn_metadata = cm
+            # Capture per-group block tables for multi-group proposers.
+            if self.speculative_config and isinstance(self.drafter, Step3p5MTPProposer):
+                self.drafter.set_per_group_attn_metadata(
+                    kv_cache_gid, cm.block_table_tensor, cm.slot_mapping
+                )
+            elif self.speculative_config and isinstance(self.drafter, Gemma4Proposer):
+                self.drafter.set_per_group_block_table(
+                    kv_cache_gid, cm.block_table_tensor
+                )
 
             for attn_gid in range(len(self.attn_groups[kv_cache_gid])):
                 if ubatch_slices is not None:
@@ -3457,26 +2511,6 @@ class GPUModelRunner(
 
                 else:
                     _build_attn_group_metadata(kv_cache_gid, attn_gid, cm)
-
-        if self.is_mm_prefix_lm:
-            req_doc_ranges = {}
-            for req_id in self.input_batch.req_ids:
-                image_doc_ranges = []
-                req_state = self.requests[req_id]
-                for mm_feature in req_state.mm_features:
-                    pos_info = mm_feature.mm_position
-                    img_doc_range = pos_info.extract_embeds_range()
-                    image_doc_ranges.extend(img_doc_range)
-                req_idx = self.input_batch.req_id_to_index[req_id]
-                req_doc_ranges[req_idx] = image_doc_ranges
-
-            if isinstance(attn_metadata, list):
-                for ub_metadata in attn_metadata:
-                    for _metadata in ub_metadata.values():
-                        _metadata.mm_prefix_range = req_doc_ranges  # type: ignore[attr-defined]
-            else:
-                for _metadata in attn_metadata.values():
-                    _metadata.mm_prefix_range = req_doc_ranges  # type: ignore[attr-defined]
 
         if spec_decode_common_attn_metadata is not None and (
             num_reqs != num_reqs_padded or num_tokens != num_tokens_padded
@@ -3497,9 +2531,11 @@ class GPUModelRunner(
         num_common_prefix_blocks: list[int],
     ) -> list[list[int]] | None:
         """
-        :return: Optional[cascade_attn_prefix_lens]
-            cascade_attn_prefix_lens is 2D: ``[kv_cache_group_id][attn_group_idx]``,
-            None if we should not use cascade attention
+        Returns:
+            Optional[cascade_attn_prefix_lens]
+                cascade_attn_prefix_lens is 2D:
+                ``[kv_cache_group_id][attn_group_idx]``,
+                None if we should not use cascade attention
         """
 
         use_cascade_attn = False
@@ -3767,21 +2803,16 @@ class GPUModelRunner(
         # [0, 1, 2, 5, 6, 9]
         target_logits_indices += self._arange_scratch[: cu_num_draft_tokens[-1]]
 
-        # TODO: Optimize the CPU -> GPU copy.
-        cu_num_draft_tokens = torch.from_numpy(cu_num_draft_tokens).to(
-            self.device, non_blocking=True
+        cu_num_draft_tokens = async_tensor_h2d(cu_num_draft_tokens, device=self.device)
+        cu_num_sampled_tokens = async_tensor_h2d(
+            cu_num_sampled_tokens, device=self.device
         )
-        cu_num_sampled_tokens = torch.from_numpy(cu_num_sampled_tokens).to(
-            self.device, non_blocking=True
+        logits_indices = async_tensor_h2d(logits_indices, device=self.device)
+        target_logits_indices = async_tensor_h2d(
+            target_logits_indices, device=self.device
         )
-        logits_indices = torch.from_numpy(logits_indices).to(
-            self.device, non_blocking=True
-        )
-        target_logits_indices = torch.from_numpy(target_logits_indices).to(
-            self.device, non_blocking=True
-        )
-        bonus_logits_indices = torch.from_numpy(bonus_logits_indices).to(
-            self.device, non_blocking=True
+        bonus_logits_indices = async_tensor_h2d(
+            bonus_logits_indices, device=self.device
         )
 
         # Compute the draft token ids.
@@ -3810,10 +2841,9 @@ class GPUModelRunner(
         # There might have leftover indices in logits_indices[num_logits:]
         # from previous iterations, whose values may be greater than the
         # batch size in the current iteration. To ensure indices are always
-        # valid, we fill the padded indices with the last index.
-        self.kv_sharing_fast_prefill_logits_indices[num_logits:].fill_(
-            logits_indices[-1].item()
-        )
+        # valid, fill the padded indices with the last index. Broadcast the
+        # scalar GPU-side to avoid a D2H sync on `.item()`.
+        self.kv_sharing_fast_prefill_logits_indices[num_logits:] = logits_indices[-1]
         # Dispatch for the decoder portion of the model.
         _, batch_desc = self.cudagraph_dispatcher.dispatch(
             num_logits, invalid_modes={CUDAGraphMode.FULL}
@@ -3877,6 +2907,33 @@ class GPUModelRunner(
         if not mm_kwargs:
             return []
 
+        # `prompt_embeds` is a passthrough modality, the tensor is already in
+        # the model embedding space, so no encoder runs. Inject each
+        # `prompt_embeds` tensor directly into the encoder cache here so that
+        # `_gather_mm_embeddings` can splice it via the standard `is_mm_embed`
+        # path.
+        pe_indices = [
+            i
+            for i, (modality, _) in enumerate(mm_kwargs)
+            if modality == "prompt_embeds"
+        ]
+        if pe_indices:
+            for i in pe_indices:
+                pe_tensor = mm_kwargs[i][1]["embedding"].data
+                assert isinstance(pe_tensor, torch.Tensor)
+
+                self.encoder_cache[mm_hashes[i]] = pe_tensor.to(self.device)
+                self.maybe_save_ec_to_connector(self.encoder_cache, mm_hashes[i])
+            # Filter out `prompt_embeds` items from mm_kwargs/mm_hashes/mm_lora_refs
+            # since they don't require further encoder processing.
+            mm_hashes = [h for i, h in enumerate(mm_hashes) if i not in pe_indices]
+            mm_kwargs = [k for i, k in enumerate(mm_kwargs) if i not in pe_indices]
+            mm_lora_refs = [
+                r for i, r in enumerate(mm_lora_refs) if i not in pe_indices
+            ]
+            if not mm_kwargs:
+                return []  # nothing left to encode after filtering out `prompt_embeds`
+
         should_time = bool(
             self.observability_config
             and self.observability_config.enable_mm_processor_stats
@@ -3926,7 +2983,20 @@ class GPUModelRunner(
             )
             self.lora_manager.set_active_adapters(lora_requests, tower_mapping)
 
-            if hasattr(self.model, "get_num_mm_connector_tokens"):
+            # Only set connector mapping if the model actually has a connector.
+            # Some multimodal models inherit a stub `get_num_mm_connector_tokens`
+            # from `SupportsMultiModal`, which returns None and should not be
+            # treated as a signal that connector LoRA is supported.
+            mm_mapping = (
+                self.model.get_mm_mapping()  # type: ignore[attr-defined]
+                if hasattr(self.model, "get_mm_mapping")
+                else None
+            )
+            if (
+                mm_mapping is not None
+                and mm_mapping.connector
+                and hasattr(self.model, "get_num_mm_connector_tokens")
+            ):
                 post_op_counts = [
                     self.model.get_num_mm_connector_tokens(num_tokens)  # type: ignore[attr-defined]
                     for num_tokens in encoder_token_counts
@@ -3952,9 +3022,7 @@ class GPUModelRunner(
         # Track the current index in mm_kwargs/mm_lora_refs to map groups to request IDs
         current_item_idx = 0
         for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
-            mm_kwargs,
-            device=self.device,
-            pin_memory=self.pin_memory,
+            mm_kwargs, device=self.device, pin_memory=PIN_MEMORY
         ):
             batch_outputs: MultiModalEmbeddings
 
@@ -3988,7 +3056,7 @@ class GPUModelRunner(
                             group_and_batch_mm_kwargs(
                                 [video_mm_kwargs_item],
                                 device=self.device,
-                                pin_memory=self.pin_memory,
+                                pin_memory=PIN_MEMORY,
                             )
                         )
 
@@ -4045,14 +3113,13 @@ class GPUModelRunner(
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
         total_num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
 
-        # Swap to the other buffer to avoid race condition with previous
-        # iteration's async copy that may still be reading from CPU.
-        self.is_mm_embed_idx = 1 - self.is_mm_embed_idx
-        is_mm_embed_buf = self.is_mm_embed_buffers[self.is_mm_embed_idx]
-
         mm_embeds = list[torch.Tensor]()
-        is_mm_embed = is_mm_embed_buf.cpu
-        is_mm_embed[:total_num_scheduled_tokens] = False
+        is_mm_embed = torch.zeros(
+            total_num_scheduled_tokens,
+            dtype=torch.bool,
+            device="cpu",
+            pin_memory=PIN_MEMORY,
+        )
 
         req_start_idx = 0
         should_sync_mrope_positions = False
@@ -4065,22 +3132,17 @@ class GPUModelRunner(
             req_state = self.requests[req_id]
             num_computed_tokens = req_state.num_computed_tokens + shift_computed_tokens
 
-            for mm_feature in req_state.mm_features:
+            mm_features = req_state.mm_features
+            lo, hi = get_mm_features_in_window(
+                mm_features,
+                start=num_computed_tokens,
+                end=num_computed_tokens + num_scheduled_tokens,
+            )
+            for i in range(lo, hi):
+                mm_feature = mm_features[i]
                 pos_info = mm_feature.mm_position
                 start_pos = pos_info.offset
                 num_encoder_tokens = pos_info.length
-
-                # The encoder output is needed if the two ranges overlap:
-                # [num_computed_tokens,
-                #  num_computed_tokens + num_scheduled_tokens) and
-                # [start_pos, start_pos + num_encoder_tokens)
-                if start_pos >= num_computed_tokens + num_scheduled_tokens:
-                    # The encoder output is not needed in this step.
-                    break
-                if start_pos + num_encoder_tokens <= num_computed_tokens:
-                    # The encoder output is already processed and stored
-                    # in the decoder's KV cache.
-                    continue
 
                 start_idx = max(num_computed_tokens - start_pos, 0)
                 end_idx = min(
@@ -4098,7 +3160,16 @@ class GPUModelRunner(
 
                 mm_hash = mm_feature.identifier
                 encoder_output = self.encoder_cache.get(mm_hash, None)
-                assert encoder_output is not None, f"Encoder cache miss for {mm_hash}."
+                if encoder_output is None:
+                    # A feature starting at/after the processed boundary is only
+                    # reached via the drafter's +1 look-ahead and might not be
+                    # encoded yet; fall back to the token embedding for drafting.
+                    if (
+                        start_pos
+                        >= req_state.num_computed_tokens + num_scheduled_tokens
+                    ):
+                        continue
+                    raise RuntimeError(f"Encoder cache miss for {mm_hash}.")
 
                 if (is_embed := pos_info.is_embed) is not None:
                     is_embed = is_embed[start_idx:end_idx]
@@ -4135,8 +3206,6 @@ class GPUModelRunner(
             mm_embeds.extend(mm_embeds_req)
             req_start_idx += num_scheduled_tokens
 
-        is_mm_embed = is_mm_embed_buf.copy_to_gpu(total_num_scheduled_tokens)
-
         if should_sync_mrope_positions:
             self._calc_mrope_positions(scheduler_output)
             self.mrope_positions.copy_to_gpu(total_num_scheduled_tokens)
@@ -4150,10 +3219,50 @@ class GPUModelRunner(
     def get_model(self) -> nn.Module:
         if not hasattr(self, "model"):
             raise ValueError("Cannot get model before model has been initialized")
-        if isinstance(self.model, (CUDAGraphWrapper, UBatchWrapper)):
+        if isinstance(
+            self.model, (CUDAGraphWrapper, UBatchWrapper, BreakableCUDAGraphWrapper)
+        ):
             # get raw model out of the cudagraph wrapper.
             return self.model.unwrap()
         return self.model
+
+    def apply_sparse_weight_patches(self, patches: Iterable[SparseWeightPatch]) -> None:
+        """Apply sparse flat-index patches directly to existing model params."""
+        model = self.get_model()
+        for patch in patches:
+            param = model.get_parameter(patch.name)
+            if not param.data.is_contiguous():
+                raise NotImplementedError(
+                    "Sparse weight updates currently require contiguous params: "
+                    f"{patch.name}"
+                )
+
+            if patch.indices.dtype != torch.int32:
+                raise ValueError(
+                    "Sparse weight updates currently require int32 indices: "
+                    f"{patch.name}"
+                )
+            if patch.indices.ndim != 1 or patch.values.ndim != 1:
+                raise ValueError(
+                    f"Sparse weight patches must be 1D flattened updates: {patch.name}"
+                )
+            if patch.indices.numel() != patch.values.numel():
+                raise ValueError(
+                    "`indices` and `values` must have matching lengths for "
+                    f"{patch.name}"
+                )
+            if patch.values.dtype != param.dtype:
+                raise ValueError(
+                    f"Sparse values dtype {patch.values.dtype} does not match "
+                    f"parameter dtype {param.dtype} for {patch.name}"
+                )
+
+            flat_param = param.data.view(-1)
+            flat_param.index_copy_(
+                0,
+                patch.indices.to(device=flat_param.device, dtype=torch.long),
+                patch.values.to(device=flat_param.device),
+            )
 
     def get_supported_generation_tasks(self) -> list[GenerationTask]:
         model = self.get_model()
@@ -4190,7 +3299,7 @@ class GPUModelRunner(
 
         return tuple(tasks)
 
-    def sync_and_slice_intermediate_tensors(
+    def sync_and_gather_intermediate_tensors(
         self,
         num_tokens: int,
         intermediate_tensors: IntermediateTensors | None,
@@ -4201,24 +3310,23 @@ class GPUModelRunner(
         tp = self.vllm_config.parallel_config.tensor_parallel_size
         is_rs = is_residual_scattered_for_sp(self.vllm_config, num_tokens)
 
-        # When sequence parallelism is enabled, the "residual" tensor is sharded
-        # across tensor parallel ranks, so each rank only needs its own slice.
+        # When sequence parallelism is enabled, the "residual" tensor is
+        # sharded across TP ranks. All-gather it here because downstream
+        # QKV + Attention needs the full residual before the SP split point.
         if sync_self:
             assert intermediate_tensors is not None
             for k, v in intermediate_tensors.items():
                 is_scattered = k == "residual" and is_rs
-                copy_len = num_tokens // tp if is_scattered else num_tokens
-                self.intermediate_tensors[k][:copy_len].copy_(
-                    v[:copy_len], non_blocking=True
+                if is_scattered:
+                    local_len = num_tokens // tp
+                    v = get_tp_group().all_gather(v[:local_len], dim=0)
+
+                self.intermediate_tensors[k][:num_tokens].copy_(
+                    v[:num_tokens], non_blocking=True
                 )
 
         return IntermediateTensors(
-            {
-                k: v[: num_tokens // tp]
-                if k == "residual" and is_rs
-                else v[:num_tokens]
-                for k, v in self.intermediate_tensors.items()
-            }
+            {k: v[:num_tokens] for k, v in self.intermediate_tensors.items()}
         )
 
     def eplb_step(self, is_dummy: bool = False, is_profile: bool = False) -> None:
@@ -4229,8 +3337,7 @@ class GPUModelRunner(
             return
 
         assert self.eplb_state is not None
-        model = self.get_model()
-        assert is_mixture_of_experts(model)
+        assert self._moe_model is not None
         self.eplb_state.step(
             is_dummy,
             is_profile,
@@ -4242,11 +3349,10 @@ class GPUModelRunner(
         expanded_physical_to_logical: torch.Tensor,
         old_num_physical_experts: int,
     ) -> None:
-        model = self.get_model()
-        assert is_mixture_of_experts(model)
+        assert self._moe_model is not None
 
         self.eplb_state = EplbState.from_mapping(
-            model=model,
+            model=self._moe_model,
             model_config=self.model_config,
             device=self.device,
             parallel_config=self.parallel_config,
@@ -4303,21 +3409,21 @@ class GPUModelRunner(
             model_runner_output.pooler_output = [None] * num_reqs
             return model_runner_output
 
-        if self.use_async_scheduling:
-            return AsyncGPUPoolingModelRunnerOutput(
-                model_runner_output=model_runner_output,
+        if not current_platform.is_cuda_alike():
+            # cpu/xpu runners cannot use the CUDA stream/event-based wrapper.
+            model_runner_output.pooler_output = _copy_pooler_output_to_cpu(
                 raw_pooler_output=raw_pooler_output,
                 finished_mask=finished_mask,
-                async_output_copy_stream=self.async_output_copy_stream,
             )
+            self._sync_device()
+            return model_runner_output
 
-        model_runner_output.pooler_output = _copy_pooler_output_to_cpu(
+        return AsyncGPUPoolingModelRunnerOutput(
+            model_runner_output=model_runner_output,
             raw_pooler_output=raw_pooler_output,
             finished_mask=finished_mask,
+            async_output_copy_stream=self._get_or_create_async_output_copy_stream(),
         )
-        self._sync_device()
-
-        return model_runner_output
 
     def _pad_for_sequence_parallelism(self, num_scheduled_tokens: int) -> int:
         # Pad tokens to multiple of tensor_parallel_size when
@@ -4371,14 +3477,41 @@ class GPUModelRunner(
             # NOTE(woosuk): To unify token ids and soft tokens (vision
             # embeddings), we always use embeddings (rather than token ids)
             # as input to the multimodal model, even when the input is text.
-            inputs_embeds_scheduled = self.model.embed_input_ids(
-                self.input_ids.gpu[:num_scheduled_tokens],
-                multimodal_embeddings=mm_embeds,
-                is_multimodal=is_mm_embed,
-            )
+            if self.enable_prompt_embeds and self.input_batch.req_prompt_embeds:
+                # Some positions carry precomputed prompt_embeds: they are
+                # already in self.inputs_embeds and marked is_token_ids=False.
+                # Embed only the token-id positions (zeroing the placeholder ids
+                # at prompt_embeds positions so the embedding gather cannot read
+                # out-of-range ids), and write them back without clobbering the
+                # prompt_embeds positions.
+                is_token_ids = self.is_token_ids.gpu[:num_scheduled_tokens]
+                safe_input_ids = torch.where(
+                    is_token_ids,
+                    self.input_ids.gpu[:num_scheduled_tokens],
+                    0,
+                )
+                inputs_embeds_scheduled = self.model.embed_input_ids(
+                    safe_input_ids,
+                    multimodal_embeddings=mm_embeds,
+                    is_multimodal=is_mm_embed,
+                )
+                target = self.inputs_embeds.gpu[:num_scheduled_tokens]
+                self.inputs_embeds.gpu[:num_scheduled_tokens] = torch.where(
+                    is_token_ids.unsqueeze(-1),
+                    inputs_embeds_scheduled,
+                    target,
+                )
+            else:
+                inputs_embeds_scheduled = self.model.embed_input_ids(
+                    self.input_ids.gpu[:num_scheduled_tokens],
+                    multimodal_embeddings=mm_embeds,
+                    is_multimodal=is_mm_embed,
+                )
 
-            # TODO(woosuk): Avoid the copy. Optimize.
-            self.inputs_embeds.gpu[:num_scheduled_tokens].copy_(inputs_embeds_scheduled)
+                # TODO(woosuk): Avoid the copy. Optimize.
+                self.inputs_embeds.gpu[:num_scheduled_tokens].copy_(
+                    inputs_embeds_scheduled
+                )
 
             input_ids, inputs_embeds = self._prepare_mm_inputs(num_input_tokens)
             model_kwargs = {
@@ -4398,13 +3531,11 @@ class GPUModelRunner(
             # If a batch only has token ids, then including the embedding layer
             # in the CUDA graph will be more performant (like in the else case
             # below).
-            token_ids_idx = (
-                self.is_token_ids.gpu[:num_scheduled_tokens]
-                .nonzero(as_tuple=False)
-                .squeeze(1)
-            )
+            is_token_ids = self.is_token_ids.np[:num_scheduled_tokens]
+            token_ids_idx_np = np.nonzero(is_token_ids)[0]
             # Some tokens ids may need to become embeds
-            if token_ids_idx.numel() > 0:
+            if token_ids_idx_np.size > 0:
+                token_ids_idx = async_tensor_h2d(token_ids_idx_np, device=self.device)
                 token_ids = self.input_ids.gpu[token_ids_idx]
                 tokens_to_embeds = self.model.embed_input_ids(input_ids=token_ids)
                 self.inputs_embeds.gpu[token_ids_idx] = tokens_to_embeds
@@ -4434,7 +3565,7 @@ class GPUModelRunner(
             intermediate_tensors = None
         else:
             assert intermediate_tensors is not None
-            intermediate_tensors = self.sync_and_slice_intermediate_tensors(
+            intermediate_tensors = self.sync_and_gather_intermediate_tensors(
                 num_input_tokens, intermediate_tensors, True
             )
 
@@ -4478,9 +3609,10 @@ class GPUModelRunner(
             draft_token_ids_cpu, _ = self._get_draft_token_ids_cpu()
             self.input_batch.update_async_spec_token_ids(draft_token_ids_cpu)
 
+        draft_probs = self._get_spec_decode_draft_probs(spec_decode_metadata)
         sampler_output = self.rejection_sampler(
             spec_decode_metadata,
-            None,  # draft_probs
+            draft_probs,
             logits,
             sampling_metadata,
         )
@@ -4493,7 +3625,6 @@ class GPUModelRunner(
         logits: torch.Tensor | None,
         hidden_states: torch.Tensor,
         num_scheduled_tokens: int,
-        spec_decode_metadata: SpecDecodeMetadata | None,
     ) -> tuple[
         dict[str, int],
         LogprobsLists | None,
@@ -4527,6 +3658,21 @@ class GPUModelRunner(
         invalid_req_indices = []
         logprobs_lists = None
         if not self.use_async_scheduling:
+            # Sync scheduling: issue routed experts D2H into the pinned
+            # CPU buffer BEFORE ``_to_list`` below. ``_to_list`` does
+            # ``event.synchronize()`` on the async copy stream which
+            # waits for every D2H queued on the default stream since
+            # the last sync, so this enqueue is naturally covered
+            # without requiring its own synchronize.
+            if self.routed_experts_initialized:
+                buf = self.routed_experts_capturer.get_device_buffer()
+                total = scheduler_output.total_num_scheduled_tokens
+                self.routed_experts_cpu[:total].copy_(buf[:total], non_blocking=True)
+                self.routed_experts_slot_mapping_cpu[:total].copy_(
+                    self.routed_experts_slot_mapping_device[:total],
+                    non_blocking=True,
+                )
+
             # Get the valid generated tokens.
             max_gen_len = sampled_token_ids.shape[-1]
             if max_gen_len == 1:
@@ -4652,79 +3798,13 @@ class GPUModelRunner(
         Returns:
             Model output tensor
         """
-        with self._lserve_hang_diag_forward_hooks():
-            return self.model(
-                input_ids=input_ids,
-                positions=positions,
-                intermediate_tensors=intermediate_tensors,
-                inputs_embeds=inputs_embeds,
-                **model_kwargs,
-            )
-
-    @contextmanager
-    def _lserve_hang_diag_forward_hooks(self):
-        if not _lserve_hang_diag_enabled():
-            yield
-            return
-
-        module_patterns = (
-            re.compile(r"(^|.*\.)layers\.\d+$"),
-            re.compile(
-                r"(^|.*\.)layers\.\d+\."
-                r"(self_attn|mlp|block_sparse_moe)$"
-            ),
-            re.compile(
-                r"(^|.*\.)layers\.\d+\."
-                r"(input_layernorm|post_attention_layernorm)$"
-            ),
-            re.compile(r"(^|.*\.)(embed_tokens|norm)$"),
+        return self.model(
+            input_ids=input_ids,
+            positions=positions,
+            intermediate_tensors=intermediate_tensors,
+            inputs_embeds=inputs_embeds,
+            **model_kwargs,
         )
-
-        def should_trace_module(name: str) -> bool:
-            if name == "":
-                return True
-            return any(pattern.match(name) for pattern in module_patterns)
-
-        handles = []
-
-        def make_pre_hook(name: str):
-            label = name or "<root>"
-
-            def pre_hook(module, inputs):
-                del inputs
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] forward module begin %s class=%s",
-                    label,
-                    module.__class__.__name__,
-                )
-
-            return pre_hook
-
-        def make_post_hook(name: str):
-            label = name or "<root>"
-
-            def post_hook(module, inputs, output):
-                del inputs, output
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] forward module done %s class=%s",
-                    label,
-                    module.__class__.__name__,
-                )
-
-            return post_hook
-
-        model = self.get_model()
-        for name, module in model.named_modules():
-            if not should_trace_module(name):
-                continue
-            handles.append(module.register_forward_pre_hook(make_pre_hook(name)))
-            handles.append(module.register_forward_hook(make_post_hook(name)))
-
-        try:
-            yield
-        finally:
-            for handle in handles:
-                handle.remove()
 
     @staticmethod
     def _is_uniform_decode(
@@ -4827,7 +3907,6 @@ class GPUModelRunner(
                     allow_microbatching=allow_microbatching,
                     num_tokens_padded=num_tokens_padded,
                     uniform_decode=uniform_decode,
-                    num_scheduled_tokens_per_request=num_scheduled_tokens_np,
                     cudagraph_mode=cudagraph_mode.value,
                 )
             )
@@ -4972,6 +4051,15 @@ class GPUModelRunner(
 
         return slot_mappings_by_gid, slot_mappings_by_layer
 
+    def _is_all_reqs_chunked_prefill(self) -> bool:
+        """Check if all scheduled requests are marked to discard sampled tokens.
+
+        This is true when `discard_request_mask` is set for every scheduled
+        request (e.g., for chunked prefill requests that are not the last
+        prefill chunk)."""
+        num_reqs = self.input_batch.num_reqs
+        return bool(self.discard_request_mask.np[:num_reqs].all())
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -4985,11 +4073,7 @@ class GPUModelRunner(
             )
 
         if self.routed_experts_initialized:
-            capturer = RoutedExpertsCapturer.get_instance()
-            if capturer is not None:
-                capturer.clear_buffer()  # noqa
-            else:
-                logger.error("RoutedExpertsCapturer not initialized.")
+            self.routed_experts_capturer.clear_buffer()
 
         # If ngram_gpu is used, we need to copy the scheduler_output to avoid
         # the modification has influence on the scheduler_output in engine core process.
@@ -5013,29 +4097,7 @@ class GPUModelRunner(
             assert kv_connector_metadata is not None
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
-        profile_enabled = _lserve_prefill_profile_enabled()
-        profile_sync = profile_enabled and _lserve_prefill_profile_sync_enabled()
-        profile_total_start = time.perf_counter()
-        profile_preprocess_start = profile_total_start
-        profile_preprocess_end = profile_total_start
-        profile_forward_start = profile_total_start
-        profile_forward_end = profile_total_start
-        profile_postprocess_start = profile_total_start
-        profile_postprocess_end = profile_total_start
-        hang_diag = _lserve_hang_diag_enabled()
-        if hang_diag:
-            logger.warning(
-                "[LSERVE_HANG_DIAG] execute_model begin total_tokens=%d "
-                "scheduled_reqs=%s finished_req_ids=%s",
-                scheduler_output.total_num_scheduled_tokens,
-                list(scheduler_output.num_scheduled_tokens),
-                scheduler_output.finished_req_ids,
-            )
-
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
-        if profile_enabled:
-            _lserve_profile_sync_cuda(profile_sync)
-            profile_preprocess_start = time.perf_counter()
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
             self.synchronize_input_prep(),
@@ -5082,29 +4144,11 @@ class GPUModelRunner(
             num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
             max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
             num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
-            has_lserve_metadata = bool(
-                self.kv_cache_config.lserve_group_pairs
-            )
-            has_prefilling_requests = bool(
-                np.any(
-                    self.input_batch.num_computed_tokens_cpu[:num_reqs]
-                    < self.input_batch.num_prompt_tokens[:num_reqs]
-                )
-            )
 
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] execute_model _prepare_inputs begin "
-                    "req_ids=%s tokens=%s",
-                    list(req_ids),
-                    tokens,
-                )
             logits_indices, spec_decode_metadata = self._prepare_inputs(
                 scheduler_output,
                 num_scheduled_tokens_np,
             )
-            if hang_diag:
-                logger.warning("[LSERVE_HANG_DIAG] execute_model _prepare_inputs done")
 
             cascade_attn_prefix_lens = None
             # Disable cascade attention when using microbatching (DBO)
@@ -5128,7 +4172,6 @@ class GPUModelRunner(
                 num_scheduled_tokens_np=num_scheduled_tokens_np,
                 max_num_scheduled_tokens=max_num_scheduled_tokens,
                 use_cascade_attn=cascade_attn_prefix_lens is not None,
-                force_eager=has_lserve_metadata and has_prefilling_requests,
                 num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
             )
 
@@ -5179,6 +4222,7 @@ class GPUModelRunner(
                 if deferred_state_corrections_fn:
                     deferred_state_corrections_fn()
                     deferred_state_corrections_fn = None
+                mamba_bufs = self._get_mamba_bufs()
                 mamba_utils.preprocess_mamba(
                     scheduler_output,
                     self.kv_cache_config,
@@ -5188,7 +4232,7 @@ class GPUModelRunner(
                     self.requests,
                     self.compilation_config.static_forward_context,
                     self.model.get_mamba_state_copy_func(),
-                    self._get_mamba_copy_bufs(),
+                    mamba_bufs.preprocess,
                 )
                 # preprocess_mamba resets num_accepted_tokens_cpu to 1
                 # for requests whose state was copied to a new block.
@@ -5198,6 +4242,21 @@ class GPUModelRunner(
                     self.input_batch.num_accepted_tokens_cpu[:num_reqs]
                 )
                 self.num_accepted_tokens.copy_to_gpu(num_reqs)
+
+                # Stage per-request inputs for the fused postprocess kernel
+                # only when that kernel will actually run. The kernel is
+                # gated on spec-decode + hybrid (see MambaBuffers.create);
+                # without it, ``mamba_bufs.postprocess_align`` is None and
+                # the staging buffers don't exist.
+                if mamba_bufs.postprocess_align is not None:
+                    mamba_utils.stage_postprocess_inputs_to_gpu(
+                        mamba_bufs.postprocess_align,
+                        scheduler_output,
+                        self.input_batch.req_ids,
+                        num_reqs,
+                        self.requests,
+                        self.mamba_state_idx,
+                    )
 
             use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
             ubatch_slices_attn = ubatch_slices_padded if pad_attn else ubatch_slices
@@ -5239,22 +4298,6 @@ class GPUModelRunner(
             ) = self._preprocess(
                 scheduler_output, num_tokens_padded, intermediate_tensors
             )
-            if hang_diag:
-                logger.warning(
-                    "[LSERVE_HANG_DIAG] execute_model preprocess done "
-                    "req_ids=%s num_reqs=%d total_tokens=%d max_tokens=%d "
-                    "cudagraph_mode=%s has_prefill=%s",
-                    list(req_ids),
-                    num_reqs,
-                    num_tokens_unpadded,
-                    max_num_scheduled_tokens,
-                    cudagraph_mode,
-                    has_prefilling_requests,
-                )
-
-        if profile_enabled:
-            _lserve_profile_sync_cuda(profile_sync)
-            profile_preprocess_end = time.perf_counter()
 
         # Set cudagraph mode to none if calc_kv_scales is true.
         # KV scales calculation involves dynamic operations that are incompatible
@@ -5274,21 +4317,15 @@ class GPUModelRunner(
         # Run the model.
         # Use persistent buffers for CUDA graphs.
         # When spec decode is enabled, defer connector finalization
-        # (wait_for_save + clear metadata) until after draft model runs. LServe
-        # P/D hidden transfer also needs deferral because the final prompt
-        # hidden row is only available during postprocess, after model_forward.
-        defer_kv_connector_finalize = (
-            self.speculative_config is not None
-            or (
-                _lserve_pd_prefill_hidden_required(self.kv_cache_config)
-                and has_kv_transfer_group()
+        # (wait_for_save + clear metadata) until after draft model runs.
+        defer_kv_connector_finalize = self.speculative_config is not None
+        # Update the EPLB meta.
+        if self.eplb_state is not None:
+            self.eplb_state.prepare_forward(
+                self.model_config,
+                num_tokens_unpadded,
+                ubatch_slices_padded,
             )
-        )
-        if profile_enabled:
-            _lserve_profile_sync_cuda(profile_sync)
-            profile_forward_start = time.perf_counter()
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] execute_model forward context begin")
         with (
             set_forward_context(
                 attn_metadata,
@@ -5307,8 +4344,6 @@ class GPUModelRunner(
                 defer_finalize=defer_kv_connector_finalize,
             ) as kv_connector_output,
         ):
-            if hang_diag:
-                logger.warning("[LSERVE_HANG_DIAG] execute_model model_forward begin")
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
@@ -5316,19 +4351,8 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
-            if hang_diag:
-                logger.warning("[LSERVE_HANG_DIAG] execute_model model_forward done")
-        if hang_diag:
-            logger.warning("[LSERVE_HANG_DIAG] execute_model forward context done")
-
-        if profile_enabled:
-            _lserve_profile_sync_cuda(profile_sync)
-            profile_forward_end = time.perf_counter()
-            profile_postprocess_start = profile_forward_end
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
-            if hang_diag:
-                logger.warning("[LSERVE_HANG_DIAG] execute_model postprocess begin")
             if self.use_aux_hidden_state_outputs:
                 # True when EAGLE 3 is used.
                 hidden_states, aux_hidden_states = model_output
@@ -5342,7 +4366,6 @@ class GPUModelRunner(
                 if not get_pp_group().is_last_rank:
                     # Return the intermediate tensors.
                     assert isinstance(hidden_states, IntermediateTensors)
-                    hidden_states.kv_connector_output = kv_connector_output
                     self.kv_connector_output = kv_connector_output
                     return hidden_states
 
@@ -5356,12 +4379,6 @@ class GPUModelRunner(
                     )
 
                 sample_hidden_states = hidden_states[logits_indices]
-                sample_hidden_states = (
-                    self._exchange_lserve_prefill_hidden_states(
-                        sample_hidden_states,
-                        num_scheduled_tokens_np,
-                    )
-                )
                 logits = self.model.compute_logits(sample_hidden_states)
             else:
                 # Rare case.
@@ -5381,12 +4398,6 @@ class GPUModelRunner(
                     )
                     logits = None
                 else:
-                    sample_hidden_states = (
-                        self._exchange_lserve_prefill_hidden_states(
-                            sample_hidden_states,
-                            num_scheduled_tokens_np,
-                        )
-                    )
                     logits = self.model.compute_logits(sample_hidden_states)
 
                 model_output_broadcast_data: dict[str, Any] = {}
@@ -5398,21 +4409,6 @@ class GPUModelRunner(
                 )
                 assert broadcasted is not None
                 logits = broadcasted["logits"]
-
-            self._debug_log_first_token_logits(
-                logits,
-                logits_indices,
-                num_scheduled_tokens_np,
-            )
-            self._debug_log_decode_step_logits(
-                logits,
-                logits_indices,
-                num_scheduled_tokens_np,
-            )
-
-        if profile_enabled:
-            _lserve_profile_sync_cuda(profile_sync)
-            profile_postprocess_end = time.perf_counter()
 
         self.execute_model_state = ExecuteModelState(
             scheduler_output,
@@ -5433,313 +4429,22 @@ class GPUModelRunner(
         if deferred_state_corrections_fn:
             deferred_state_corrections_fn()
 
-        if profile_enabled:
-            kv_role = "none"
-            if has_kv_transfer_group():
-                kv_role = (
-                    "producer"
-                    if bool(getattr(get_kv_transfer_group(), "is_producer", False))
-                    else "consumer"
-                )
-            logger.warning(
-                "[LSERVE_PREFILL_PROFILE] role=%s req_ids=%s num_reqs=%d "
-                "total_tokens=%d max_scheduled_tokens=%d has_prefilling=%s "
-                "cudagraph_mode=%s preprocess=%.6fs forward=%.6fs "
-                "postprocess=%.6fs total=%.6fs sync=%s",
-                kv_role,
-                list(req_ids[:num_reqs]),
-                num_reqs,
-                num_scheduled_tokens,
-                max_num_scheduled_tokens,
-                has_prefilling_requests,
-                cudagraph_mode,
-                profile_preprocess_end - profile_preprocess_start,
-                profile_forward_end - profile_forward_start,
-                profile_postprocess_end - profile_postprocess_start,
-                profile_postprocess_end - profile_total_start,
-                profile_sync,
-            )
-
         return None
 
-    def _exchange_lserve_prefill_hidden_states(
-        self,
-        sample_hidden_states: torch.Tensor,
-        num_scheduled_tokens_np: np.ndarray,
-    ) -> torch.Tensor:
-        """Send or receive prefill-side prompt hidden states for LServe PD.
-
-        In P/D serving, the decode worker normally recomputes the final prompt
-        token as a single-token prompt-extend. For LServe this can differ from
-        standalone full-prefill numerics, so the prefill worker sends the exact
-        hidden row used for first-token logits and the decode worker substitutes
-        it before `compute_logits`.
-        """
-        if not _lserve_pd_prefill_hidden_required(self.kv_cache_config):
-            return sample_hidden_states
-        if not has_kv_transfer_group():
-            return sample_hidden_states
-
-        kv_connector = get_kv_transfer_group()
-        is_kv_producer = bool(getattr(kv_connector, "is_producer", False))
-        num_reqs = self.input_batch.num_reqs
-        num_sample_rows = min(num_reqs, sample_hidden_states.shape[0])
-        if num_sample_rows <= 0:
-            return sample_hidden_states
-
-        producer_hidden_states: dict[str, torch.Tensor] = {}
-        consumer_req_ids: list[str] = []
-        consumer_req_indices: list[int] = []
-        for req_idx, req_id in enumerate(self.input_batch.req_ids[:num_sample_rows]):
-            num_computed = int(self.input_batch.num_computed_tokens_cpu[req_idx])
-            num_scheduled = int(num_scheduled_tokens_np[req_idx])
-            prompt_len = int(self.input_batch.num_prompt_tokens[req_idx])
-            if not (num_computed < prompt_len <= num_computed + num_scheduled):
-                continue
-
-            if is_kv_producer:
-                producer_hidden_states[req_id] = sample_hidden_states[
-                    req_idx : req_idx + 1
-                ].detach()
-            elif num_scheduled == 1:
-                consumer_req_ids.append(req_id)
-                consumer_req_indices.append(req_idx)
-
-        if producer_hidden_states and hasattr(
-            kv_connector, "send_lserve_prefill_hidden_states"
-        ):
-            kv_connector.send_lserve_prefill_hidden_states(producer_hidden_states)
-
-        if not consumer_req_ids or not hasattr(
-            kv_connector, "recv_lserve_prefill_hidden_states"
-        ):
-            return sample_hidden_states
-
-        hidden_by_req_id = kv_connector.recv_lserve_prefill_hidden_states(
-            consumer_req_ids
+    def _input_fits_in_drafter(
+        self, common_attn_metadata: CommonAttentionMetadata | None
+    ) -> bool:
+        if common_attn_metadata is None:
+            return False
+        assert self.speculative_config is not None
+        # DFlash queries one extra token (the bonus token) beyond num_spec_tokens
+        num_drafter_query_tokens = self.num_spec_tokens + (
+            1 if self.speculative_config.use_dflash() else 0
         )
-        if not hidden_by_req_id:
-            return sample_hidden_states
-
-        updated_sample_hidden_states = sample_hidden_states.clone()
-        for req_id, req_idx in zip(
-            consumer_req_ids,
-            consumer_req_indices,
-            strict=True,
-        ):
-            remote_hidden = hidden_by_req_id.get(req_id)
-            if remote_hidden is None:
-                continue
-            if remote_hidden.numel() != updated_sample_hidden_states[req_idx].numel():
-                logger.warning(
-                    "LServe PD prefill hidden shape mismatch req_id=%s "
-                    "remote_shape=%s local_shape=%s",
-                    req_id,
-                    tuple(remote_hidden.shape),
-                    tuple(updated_sample_hidden_states[req_idx].shape),
-                )
-                continue
-            self._debug_log_lserve_hidden_state(
-                req_id=req_id,
-                req_idx=req_idx,
-                remote_hidden=remote_hidden,
-            )
-            updated_sample_hidden_states[req_idx].copy_(
-                remote_hidden.reshape(-1).to(
-                    device=updated_sample_hidden_states.device,
-                    dtype=updated_sample_hidden_states.dtype,
-                )
-            )
-        return updated_sample_hidden_states
-
-    def _debug_log_lserve_hidden_state(
-        self,
-        *,
-        req_id: str,
-        req_idx: int,
-        remote_hidden: torch.Tensor,
-    ) -> None:
-        """Log compact stats for remote prefill hidden received by decode."""
-        if not _lserve_hidden_debug_enabled():
-            return
-        max_events = _lserve_hidden_debug_max_events()
-        emitted = getattr(self, "_lserve_hidden_debug_emitted", 0)
-        if max_events == 0 or emitted >= max_events:
-            return
-
-        prompt_len = int(self.input_batch.num_prompt_tokens[req_idx])
-        prompt_tokens = self.input_batch.token_ids_cpu[req_idx, :prompt_len]
-        row = remote_hidden.detach().float().reshape(-1)
-        logger.warning(
-            "[LSERVE_HIDDEN_DEBUG] req_id=%s prompt_len=%d "
-            "prompt_checksum=%d shape=%s dtype=%s finite=%s max=%.6f "
-            "min=%.6f mean=%.6f norm=%.6f",
-            req_id,
-            prompt_len,
-            _token_checksum(prompt_tokens),
-            tuple(remote_hidden.shape),
-            remote_hidden.dtype,
-            bool(torch.isfinite(row).all().item()),
-            float(row.max().item()),
-            float(row.min().item()),
-            float(row.mean().item()),
-            float(torch.linalg.vector_norm(row).item()),
+        return (
+            common_attn_metadata.max_seq_len + num_drafter_query_tokens
+            <= self.effective_drafter_max_model_len
         )
-        self._lserve_hidden_debug_emitted = emitted + 1
-
-    def _debug_log_first_token_logits(
-        self,
-        logits: torch.Tensor | None,
-        logits_indices: torch.Tensor,
-        num_scheduled_tokens_np: np.ndarray,
-    ) -> None:
-        """Log first-output-token logits for prefill and prompt-extend cases."""
-        if not _lserve_logit_debug_enabled() or logits is None:
-            return
-        max_events = _lserve_logit_debug_max_events()
-        emitted = getattr(self, "_lserve_logit_debug_emitted", 0)
-        if max_events == 0 or emitted >= max_events:
-            return
-
-        num_reqs = self.input_batch.num_reqs
-        if logits.shape[0] < num_reqs or logits_indices.shape[0] < num_reqs:
-            return
-
-        topk = min(_lserve_logit_debug_topk(), logits.shape[-1])
-        for req_idx, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
-            if emitted >= max_events:
-                break
-
-            num_computed = int(self.input_batch.num_computed_tokens_cpu[req_idx])
-            num_scheduled = int(num_scheduled_tokens_np[req_idx])
-            prompt_len = int(self.input_batch.num_prompt_tokens[req_idx])
-            if prompt_len <= 0 or num_computed + num_scheduled != prompt_len:
-                continue
-
-            if num_computed == 0 and num_scheduled == prompt_len:
-                phase = "full_prefill_last_prompt"
-            elif num_scheduled == 1 and num_computed == prompt_len - 1:
-                phase = "single_token_prompt_extend"
-            else:
-                phase = "chunked_prefill_last_prompt"
-
-            prompt_tokens = self.input_batch.token_ids_cpu[req_idx, :prompt_len]
-            prompt_prefix = prompt_tokens[: min(8, prompt_len)].tolist()
-            prompt_suffix = prompt_tokens[max(0, prompt_len - 8) :].tolist()
-            row = logits[req_idx].detach().float()
-            values, token_ids = torch.topk(row, k=topk)
-            values_cpu = values.cpu().tolist()
-            token_ids_cpu = token_ids.cpu().tolist()
-            finite = bool(torch.isfinite(row).all().item())
-
-            logger.warning(
-                "[LSERVE_LOGIT_DEBUG] phase=%s req_id=%s prompt_len=%d "
-                "prompt_checksum=%d prompt_prefix=%s prompt_suffix=%s "
-                "num_computed=%d num_scheduled=%d logits_index=%d "
-                "finite=%s row_max=%.6f row_min=%.6f top_token_ids=%s "
-                "top_logits=%s",
-                phase,
-                req_id,
-                prompt_len,
-                _token_checksum(prompt_tokens),
-                prompt_prefix,
-                prompt_suffix,
-                num_computed,
-                num_scheduled,
-                int(logits_indices[req_idx].item()),
-                finite,
-                float(row.max().item()),
-                float(row.min().item()),
-                token_ids_cpu,
-                values_cpu,
-            )
-            emitted += 1
-
-        self._lserve_logit_debug_emitted = emitted
-
-    def _debug_log_decode_step_logits(
-        self,
-        logits: torch.Tensor | None,
-        logits_indices: torch.Tensor,
-        num_scheduled_tokens_np: np.ndarray,
-    ) -> None:
-        """Log logits for early generated-token steps of selected prompts."""
-        if not _lserve_decode_logit_debug_enabled() or logits is None:
-            return
-        max_events = _lserve_decode_logit_debug_max_events()
-        emitted = getattr(self, "_lserve_decode_logit_debug_emitted", 0)
-        if max_events == 0 or emitted >= max_events:
-            return
-
-        num_reqs = self.input_batch.num_reqs
-        if logits.shape[0] < num_reqs or logits_indices.shape[0] < num_reqs:
-            return
-
-        max_steps = _lserve_decode_logit_debug_max_steps()
-        checksum_filter = _lserve_decode_logit_debug_prompt_checksum()
-        topk = min(_lserve_logit_debug_topk(), logits.shape[-1])
-        for req_idx, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
-            if emitted >= max_events:
-                break
-
-            num_computed = int(self.input_batch.num_computed_tokens_cpu[req_idx])
-            num_scheduled = int(num_scheduled_tokens_np[req_idx])
-            prompt_len = int(self.input_batch.num_prompt_tokens[req_idx])
-            if prompt_len <= 0 or num_scheduled <= 0:
-                continue
-
-            if num_computed + num_scheduled == prompt_len:
-                output_token_index = 0
-                phase = (
-                    "full_prefill_last_prompt"
-                    if num_computed == 0
-                    else "prompt_extend_last_prompt"
-                )
-            elif num_scheduled == 1 and num_computed >= prompt_len:
-                output_token_index = num_computed - prompt_len + 1
-                phase = "decode"
-            else:
-                continue
-
-            if output_token_index > max_steps:
-                continue
-
-            prompt_tokens = self.input_batch.token_ids_cpu[req_idx, :prompt_len]
-            prompt_checksum = _token_checksum(prompt_tokens)
-            if checksum_filter is not None and prompt_checksum != checksum_filter:
-                continue
-
-            prompt_prefix = prompt_tokens[: min(8, prompt_len)].tolist()
-            prompt_suffix = prompt_tokens[max(0, prompt_len - 8) :].tolist()
-            row = logits[req_idx].detach().float()
-            values, token_ids = torch.topk(row, k=topk)
-            finite = bool(torch.isfinite(row).all().item())
-
-            logger.warning(
-                "[LSERVE_DECODE_LOGIT_DEBUG] phase=%s req_id=%s "
-                "prompt_len=%d prompt_checksum=%d output_token_index=%d "
-                "prompt_prefix=%s prompt_suffix=%s num_computed=%d "
-                "num_scheduled=%d logits_index=%d finite=%s row_max=%.6f "
-                "row_min=%.6f top_token_ids=%s top_logits=%s",
-                phase,
-                req_id,
-                prompt_len,
-                prompt_checksum,
-                output_token_index,
-                prompt_prefix,
-                prompt_suffix,
-                num_computed,
-                num_scheduled,
-                int(logits_indices[req_idx].item()),
-                finite,
-                float(row.max().item()),
-                float(row.min().item()),
-                token_ids.cpu().tolist(),
-                values.cpu().tolist(),
-            )
-            emitted += 1
-
-        self._lserve_decode_logit_debug_emitted = emitted
 
     @torch.inference_mode
     def sample_tokens(
@@ -5749,19 +4454,11 @@ class GPUModelRunner(
             kv_connector_output = self.kv_connector_output
             self.kv_connector_output = None
             # receive sampled token ids from the last PP rank.
-            if self.use_async_scheduling and get_pp_group().world_size > 1:
+            if self.use_async_scheduling and not get_pp_group().is_last_rank:
                 self._pp_receive_prev_sampled_token_ids_to_input_batch()
-            if not kv_connector_output:
-                return None  # type: ignore[return-value]
-
             # In case of PP with kv transfer, we need to pass through the
             # kv_connector_output
-            if kv_connector_output.is_empty():
-                return EMPTY_MODEL_RUNNER_OUTPUT
-
-            output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
-            output.kv_connector_output = kv_connector_output
-            return output
+            return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
 
         # Unpack ephemeral state.
         (
@@ -5802,6 +4499,8 @@ class GPUModelRunner(
                 )
 
         self._draft_token_ids = None
+        self._draft_probs = None
+        self._draft_prob_req_ids = None
         self._draft_token_req_ids = None
         self.valid_sampled_token_count_gpu = None
         self.input_batch.prev_sampled_token_ids = None
@@ -5825,9 +4524,9 @@ class GPUModelRunner(
         spec_config = self.speculative_config
         propose_drafts_after_bookkeeping = False
         if spec_config is not None:
-            input_fits_in_drafter = spec_decode_common_attn_metadata is not None and (
-                spec_decode_common_attn_metadata.max_seq_len + self.num_spec_tokens
-                <= self.effective_drafter_max_model_len
+            # Decide whether to run the drafter or zero out draft tokens.
+            input_fits_in_drafter = self._input_fits_in_drafter(
+                spec_decode_common_attn_metadata
             )
             use_gpu_toks = (
                 spec_config.use_eagle()
@@ -5842,7 +4541,8 @@ class GPUModelRunner(
                     EagleProposer
                     | DFlashProposer
                     | DraftModelProposer
-                    | ExtractHiddenStatesProposer,
+                    | ExtractHiddenStatesProposer
+                    | Gemma4Proposer,
                 )
                 sampled_token_ids = sampler_output.sampled_token_ids
                 if input_fits_in_drafter:
@@ -5860,10 +4560,6 @@ class GPUModelRunner(
                     self._copy_valid_sampled_token_count(
                         next_token_ids, valid_sampled_tokens_count
                     )
-                    self._draft_token_ids = torch.zeros(
-                        1, device=self.device, dtype=torch.int32
-                    ).expand(len(self.input_batch.req_ids), self.num_spec_tokens)
-                    self._copy_draft_token_ids_to_cpu(scheduler_output, zeros_only=True)
             elif (
                 spec_config.use_ngram_gpu()
                 and not spec_config.disable_padded_drafter_batch
@@ -5886,14 +4582,21 @@ class GPUModelRunner(
                     self._copy_valid_sampled_token_count(
                         next_token_ids, valid_sampled_tokens_count
                     )
-                    # Since we couldn't run the drafter,
-                    # just use zeros for the draft tokens.
-                    self._draft_token_ids = torch.zeros(
-                        1, device=self.device, dtype=torch.int32
-                    ).expand(len(self.input_batch.req_ids), self.num_spec_tokens)
-                    self._copy_draft_token_ids_to_cpu(scheduler_output, zeros_only=True)
             else:
                 propose_drafts_after_bookkeeping = input_fits_in_drafter
+
+            if not input_fits_in_drafter:
+                # Zero out draft tokens so the scheduler doesn't schedule
+                # stale drafts from the previous step.
+                # For Nemotron-H: it is necessary to zero out the draft tokens,
+                # otherwise the stale tokens will corrupt Mamba recurrent
+                # state and logprobs for sequences near max_model_len.
+                self._draft_token_ids = torch.zeros(
+                    1, device=self.device, dtype=torch.int32
+                ).expand(len(self.input_batch.req_ids), self.num_spec_tokens)
+                self._draft_probs = None
+                self._draft_prob_req_ids = None
+                self._copy_draft_token_ids_to_cpu(scheduler_output, zeros_only=True)
 
         with record_function_or_nullcontext("gpu_model_runner: bookkeep"):
             (
@@ -5910,7 +4613,6 @@ class GPUModelRunner(
                 logits,
                 hidden_states,
                 scheduler_output.total_num_scheduled_tokens,
-                spec_decode_metadata,
             )
 
         if propose_drafts_after_bookkeeping:
@@ -5919,15 +4621,9 @@ class GPUModelRunner(
             propose_draft_token_ids(valid_sampled_token_ids)
 
         # Finalize KV connector (wait_for_save + clear metadata) after
-        # draft model runs or after LServe P/D prefill hidden has been queued.
-        finalize_deferred_kv_connector = (
-            spec_config is not None
-            or (
-                _lserve_pd_prefill_hidden_required(self.kv_cache_config)
-                and has_kv_transfer_group()
-            )
-        )
-        if finalize_deferred_kv_connector:
+        # draft model runs. Deferred from target model forward to allow
+        # draft model to also save its KV cache.
+        if spec_config is not None:
             self.finalize_kv_connector()
 
         with record_function_or_nullcontext("gpu_model_runner: eplb"):
@@ -5938,13 +4634,6 @@ class GPUModelRunner(
         self.kv_connector_output = None
 
         with record_function_or_nullcontext("gpu_model_runner: ModelRunnerOutput"):
-            if self.routed_experts_initialized:
-                capturer = RoutedExpertsCapturer.get_instance()
-                if capturer is not None:
-                    capturer.save_captured_experts(indices=self.slot_mapping)  # noqa
-                else:
-                    logger.error("RoutedExpertsCapturer not initialized.")
-
             output = ModelRunnerOutput(
                 req_ids=req_ids_output_copy,
                 req_id_to_index=req_id_to_index_output_copy,
@@ -5957,21 +4646,55 @@ class GPUModelRunner(
                 else None,
                 num_nans_in_logits=num_nans_in_logits,
                 cudagraph_stats=cudagraph_stats,
+                routed_experts=None,
             )
 
         if not self.use_async_scheduling:
+            if self.routed_experts_initialized:
+                # Sync path: D2H was issued in ``_bookkeeping_sync`` and
+                # synchronized by ``_to_list``'s event.synchronize(), so
+                # the pinned buffers are ready to be wrapped as numpy.
+                total = scheduler_output.total_num_scheduled_tokens
+                output.routed_experts = RoutedExpertsLists(
+                    routing_data=self.routed_experts_cpu[:total].numpy(),
+                    slot_mapping=self.routed_experts_slot_mapping_cpu[:total].numpy(),
+                )
             return output
 
         with record_function_or_nullcontext(
             "gpu_model_runner: AsyncGPUModelRunnerOutput"
         ):
+            # Async path: produce a device-side snapshot that the async
+            # copy stream can D2H later. Both tensors must be private
+            # clones because:
+            #   - ``routing_data`` source is the shared capturer buffer,
+            #     which is ``clear_buffer()``-ed at the start of the
+            #     next step on the default stream.
+            #   - ``slot_mapping`` source is our own
+            #     ``routed_experts_slot_mapping_device``, which the
+            #     next ``_prepare_inputs`` overwrites on the default
+            #     stream while the D2H is still pending on the copy
+            #     stream.
+            # Without clones, the copy stream would read torn data.
+            routed_experts_snapshot = None
+            if self.routed_experts_initialized:
+                buf = self.routed_experts_capturer.get_device_buffer()
+                total = scheduler_output.total_num_scheduled_tokens
+                routed_experts_snapshot = RoutedExpertsTensors(
+                    routing_data=buf[:total].clone(),
+                    slot_mapping=self.routed_experts_slot_mapping_device[
+                        :total
+                    ].clone(),
+                )
+
             async_output = AsyncGPUModelRunnerOutput(
                 model_runner_output=output,
                 sampled_token_ids=sampler_output.sampled_token_ids,
                 logprobs_tensors=sampler_output.logprobs_tensors,
                 invalid_req_indices=invalid_req_indices,
-                async_output_copy_stream=self.async_output_copy_stream,
+                async_output_copy_stream=self._get_or_create_async_output_copy_stream(),
                 vocab_size=self.input_batch.vocab_size,
+                routed_experts=routed_experts_snapshot,
             )
         with record_function_or_nullcontext(
             "gpu_model_runner: set_async_sampled_token_ids"
@@ -5995,9 +4718,12 @@ class GPUModelRunner(
         assert sampled_token_ids.dim() == 2 and sampled_token_ids.shape[-1] == 1, (
             "PP+async expects sampled_token_ids to have shape [num_reqs, 1]"
         )
-        torch.distributed.broadcast(
-            sampled_token_ids, src=pp.rank, group=pp.device_group
-        )
+        # Skip for chunked prefill: sampled tokens are dummy
+        # and will be discarded, no need to broadcast.
+        if not self._is_all_reqs_chunked_prefill():
+            torch.distributed.broadcast(
+                sampled_token_ids, src=pp.rank, group=pp.device_group
+            )
 
     def _pp_receive_prev_sampled_token_ids_to_input_batch(self) -> None:
         """Receive sampled token ids broadcast from last PP stage"""
@@ -6006,7 +4732,9 @@ class GPUModelRunner(
         num_reqs = self.input_batch.num_reqs
         # `prev_sampled_token_ids` is expected to have shape [num_reqs, 1].
         recv = torch.empty((num_reqs, 1), dtype=torch.int32, device=self.device)
-        torch.distributed.broadcast(recv, src=pp.last_rank, group=pp.device_group)
+        # skip for chunked prefill.
+        if not self._is_all_reqs_chunked_prefill():
+            torch.distributed.broadcast(recv, src=pp.last_rank, group=pp.device_group)
         self.input_batch.prev_sampled_token_ids = recv
 
         # construct `prev_req_id_to_index` here so `_prepare_input_ids`
@@ -6022,6 +4750,9 @@ class GPUModelRunner(
             # appending a placeholder (-1) token id.
             if (req_state := self.requests.get(req_id)) is not None:
                 req_state.output_token_ids.append(-1)
+            pos = self.input_batch.num_tokens_no_spec[i]
+            self.input_batch.is_token_ids[i, pos] = True
+            self.input_batch.num_tokens_no_spec[i] = pos + 1
         self.input_batch.prev_req_id_to_index = prev_req_id_to_index
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
@@ -6033,6 +4764,9 @@ class GPUModelRunner(
     def _copy_draft_token_ids_to_cpu(
         self, scheduler_output: "SchedulerOutput", zeros_only: bool = False
     ) -> None:
+        if torch.is_tensor(self._draft_token_ids):
+            assert isinstance(self._draft_token_ids, torch.Tensor)
+            self.prev_num_spec_tokens = self._draft_token_ids.shape[1]
         # Check if we need to copy draft tokens to CPU. In async scheduling,
         # we only copy when needed for structured output, penalties or bad_words.
         if self.use_async_scheduling and not (
@@ -6051,16 +4785,17 @@ class GPUModelRunner(
         assert self.draft_token_ids_cpu is not None
         default_stream = torch.cuda.current_stream()
         num_reqs = draft_token_ids.shape[0]
+        num_spec_tokens = draft_token_ids.shape[1]
         with torch.cuda.stream(self.draft_token_ids_copy_stream):
             if not zeros_only:
                 # Trigger async copy of draft token ids to cpu.
                 self.draft_token_ids_copy_stream.wait_stream(default_stream)
-                self.draft_token_ids_cpu[:num_reqs].copy_(
+                self.draft_token_ids_cpu[:num_reqs, :num_spec_tokens].copy_(
                     draft_token_ids, non_blocking=True
                 )
             else:
                 # No copy needed, just zero-out cpu tensor.
-                self.draft_token_ids_cpu[:num_reqs] = 0
+                self.draft_token_ids_cpu[:num_reqs, :num_spec_tokens] = 0
             self.draft_token_ids_event.record()
 
     def _get_draft_token_ids_cpu(self) -> tuple[list[list[int]], list[str]]:
@@ -6072,7 +4807,11 @@ class GPUModelRunner(
         assert self.draft_token_ids_event is not None
         assert self.draft_token_ids_cpu is not None
         self.draft_token_ids_event.synchronize()
-        return self.draft_token_ids_cpu[: len(req_ids)].tolist(), req_ids
+        assert isinstance(self._draft_token_ids, torch.Tensor)
+        num_spec_tokens = self._draft_token_ids.shape[1]
+        return self.draft_token_ids_cpu[
+            : len(req_ids), :num_spec_tokens
+        ].tolist(), req_ids
 
     def _copy_valid_sampled_token_count(
         self, next_token_ids: torch.Tensor, valid_sampled_tokens_count: torch.Tensor
@@ -6108,6 +4847,35 @@ class GPUModelRunner(
         sampled_count_event.synchronize()
         return counts_cpu[: prev_sampled_token_ids.shape[0]].tolist()
 
+    def _get_spec_decode_draft_probs(
+        self, spec_decode_metadata: SpecDecodeMetadata
+    ) -> torch.Tensor | None:
+        if self._draft_probs is None or self._draft_prob_req_ids is None:
+            return None
+
+        row_by_req_id = {
+            req_id: idx for idx, req_id in enumerate(self._draft_prob_req_ids)
+        }
+        draft_probs_rows: list[torch.Tensor] = []
+        for req_id, num_draft in zip(
+            self.input_batch.req_ids, spec_decode_metadata.num_draft_tokens
+        ):
+            if num_draft == 0:
+                continue
+            row_idx = row_by_req_id.get(req_id)
+            if row_idx is None:
+                logger.warning(
+                    "Missing cached draft probabilities for request %s; "
+                    "falling back to legacy speculative rejection behavior.",
+                    req_id,
+                )
+                return None
+            draft_probs_rows.append(self._draft_probs[row_idx, :num_draft])
+
+        if not draft_probs_rows:
+            return None
+        return torch.cat(draft_probs_rows, dim=0).contiguous()
+
     def propose_draft_token_ids(
         self,
         scheduler_output: "SchedulerOutput",
@@ -6123,12 +4891,24 @@ class GPUModelRunner(
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         spec_config = self.speculative_config
         assert spec_config is not None
+        num_spec_tokens_to_schedule = scheduler_output.num_spec_tokens_to_schedule
+        self._draft_probs = None
+        self._draft_prob_req_ids = None
         if spec_config.method == "ngram":
             from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 
             assert isinstance(sampled_token_ids, list)
             assert isinstance(self.drafter, NgramProposer)
             draft_token_ids = self.drafter.propose(
+                num_spec_tokens_to_schedule,
+                sampled_token_ids,
+                self.input_batch.num_tokens_no_spec,
+                self.input_batch.token_ids_cpu,
+                slot_mappings=slot_mappings,
+            )
+        elif spec_config.method == "custom_class":
+            assert isinstance(sampled_token_ids, list)
+            draft_token_ids = cast(Any, self.drafter).propose(
                 sampled_token_ids,
                 self.input_batch.num_tokens_no_spec,
                 self.input_batch.token_ids_cpu,
@@ -6154,6 +4934,7 @@ class GPUModelRunner(
             batch_size = next_token_ids.shape[0]
 
             draft_token_ids, num_valid_draft_tokens = self.drafter.propose(
+                num_spec_tokens_to_schedule,
                 self.num_tokens_no_spec_gpu[:batch_size],
                 self.token_ids_gpu_tensor[:batch_size],
                 valid_sampled_token_ids_gpu,
@@ -6175,7 +4956,10 @@ class GPUModelRunner(
             assert isinstance(sampled_token_ids, list)
             assert isinstance(self.drafter, SuffixDecodingProposer)
             draft_token_ids = self.drafter.propose(
-                self.input_batch, sampled_token_ids, slot_mappings=slot_mappings
+                num_spec_tokens_to_schedule,
+                self.input_batch,
+                sampled_token_ids,
+                slot_mappings=slot_mappings,
             )
         elif spec_config.method == "medusa":
             assert isinstance(sampled_token_ids, list)
@@ -6195,10 +4979,11 @@ class GPUModelRunner(
                 ):
                     indices.append(offset + len(tokens) - 1)
                     offset += num_draft + 1
-                indices = torch.tensor(indices, device=self.device)
+                indices = async_tensor_h2d(indices, device=self.device)
                 hidden_states = sample_hidden_states[indices]
 
             draft_token_ids = self.drafter.propose(
+                num_speculative_tokens=num_spec_tokens_to_schedule,
                 target_hidden_states=hidden_states,
                 sampling_metadata=sampling_metadata,
                 slot_mappings=slot_mappings,
@@ -6216,6 +5001,7 @@ class GPUModelRunner(
             target_hidden_states = [h[:num_scheduled_tokens] for h in aux_hidden_states]
 
             draft_token_ids = self.drafter.propose(
+                num_speculative_tokens=num_spec_tokens_to_schedule,
                 sampled_token_ids=sampled_token_ids,
                 target_hidden_states=target_hidden_states,
                 common_attn_metadata=common_attn_metadata,
@@ -6239,7 +5025,8 @@ class GPUModelRunner(
             or spec_config.uses_draft_model()
         ):
             assert isinstance(
-                self.drafter, EagleProposer | DFlashProposer | DraftModelProposer
+                self.drafter,
+                EagleProposer | DFlashProposer | DraftModelProposer | Gemma4Proposer,
             )
 
             if spec_config.disable_padded_drafter_batch:
@@ -6276,6 +5063,16 @@ class GPUModelRunner(
                 self._copy_valid_sampled_token_count(
                     next_token_ids, valid_sampled_tokens_count
                 )
+
+            # Let the target override the hidden state fed to the drafter
+            # (e.g. DeepSeek V4 MTP needs the pre-hc_head residual). Safe to
+            # rebind here: hidden_states was already consumed for sampling
+            # above and is not used again in this branch.
+            alt = getattr(
+                self.get_model(), "get_mtp_target_hidden_states", lambda: None
+            )()
+            if alt is not None:
+                hidden_states = alt
 
             num_rejected_tokens_gpu = None
             if spec_decode_metadata is None:
@@ -6338,6 +5135,7 @@ class GPUModelRunner(
                 mm_embed_inputs = None
 
             draft_token_ids = self.drafter.propose(
+                num_speculative_tokens=num_spec_tokens_to_schedule,
                 target_token_ids=target_token_ids,
                 target_positions=target_positions,
                 target_hidden_states=target_hidden_states,
@@ -6349,6 +5147,11 @@ class GPUModelRunner(
                 num_rejected_tokens_gpu=num_rejected_tokens_gpu,
                 slot_mappings=slot_mappings,
             )
+            if hasattr(self.drafter, "take_last_draft_probs"):
+                draft_probs = self.drafter.take_last_draft_probs()
+                if draft_probs is not None:
+                    self._draft_probs = draft_probs
+                    self._draft_prob_req_ids = self.input_batch.req_ids.copy()
 
         return draft_token_ids
 
@@ -6394,7 +5197,8 @@ class GPUModelRunner(
                     )
                 if hasattr(self, "drafter"):
                     logger.info_once("Loading drafter model...")
-                    self.drafter.load_model(self.model)
+                    if hasattr(self.drafter, "load_model"):
+                        self.drafter.load_model(self.model)
                     if (
                         hasattr(self.drafter, "model")
                         and is_mixture_of_experts(self.drafter.model)
@@ -6418,29 +5222,40 @@ class GPUModelRunner(
                             self.drafter.model,
                             spec_config.draft_model_config,
                         )
+                        assert hasattr(self.drafter, "set_eplb_state")
+                        self.drafter.set_eplb_state(self.eplb_state)
                         eplb_models += 1
 
-                if self.use_aux_hidden_state_outputs:
-                    if not supports_eagle3(self.get_model()):
-                        raise RuntimeError(
-                            "Model does not support EAGLE3 interface but "
-                            "aux_hidden_state_outputs was requested"
-                        )
+                self._setup_eagle3_aux_hidden_state_outputs()
 
-                    # Try to get auxiliary layers from speculative config,
-                    # otherwise use model's default layers
-                    aux_layers = self._get_eagle3_aux_layers_from_config()
-                    if aux_layers:
-                        logger.info(
-                            "Using auxiliary layers from speculative config: %s",
-                            aux_layers,
-                        )
-                    else:
-                        aux_layers = (
-                            self.model.get_eagle3_default_aux_hidden_state_layers()
-                        )
+                # Resolve the MoE model, unwrapping VLM wrappers if needed.
+                # VLM models (e.g. KimiK25ForConditionalGeneration) wrap the
+                # actual MoE language model but don't implement
+                # MixtureOfExperts themselves.
+                moe_candidate = self.model
+                if not is_mixture_of_experts(moe_candidate) and isinstance(
+                    moe_candidate, SupportsMultiModal
+                ):
+                    moe_candidate = moe_candidate.get_language_model()
+                if is_mixture_of_experts(moe_candidate):
+                    self._moe_model = moe_candidate
 
-                    self.model.set_aux_hidden_state_layers(aux_layers)
+                if (
+                    self._moe_model is not None
+                    and self.parallel_config.enable_eplb
+                    and not load_dummy_weights
+                ):
+                    logger.info_once(
+                        "EPLB is enabled for model %s.",
+                        self.model_config.model,
+                    )
+                    assert self.eplb_state is not None
+                    self.eplb_state.add_model(
+                        self._moe_model,
+                        self.model_config,
+                    )
+                    eplb_models += 1
+
                 time_after_load = time.perf_counter()
             self.model_memory_usage = m.consumed_memory
         except torch.cuda.OutOfMemoryError as e:
@@ -6458,7 +5273,6 @@ class GPUModelRunner(
             "Model loading took %s GiB memory and %.6f seconds",
             format_gib(self.model_memory_usage),
             time_after_load - time_before_load,
-            scope="local",
         )
         if not load_dummy_weights:
             prepare_communication_buffer_for_model(self.model)
@@ -6477,27 +5291,24 @@ class GPUModelRunner(
         )  # Temporary hack for dynamic res video w/o support for bs>1 yet
 
         if (
-            is_mixture_of_experts(self.model)
+            self._moe_model is not None
             and self.parallel_config.enable_eplb
             and not load_dummy_weights
+            and self.eplb_state is not None
+            and self.eplb_state.is_async
         ):
-            logger.info_once("EPLB is enabled for model %s.", self.model_config.model)
-            assert self.eplb_state is not None
-            self.eplb_state.add_model(
-                self.model,
-                self.model_config,
-            )
-            if self.eplb_state.is_async:
-                self.eplb_state.start_async_loop()
+            self.eplb_state.start_async_loop()
 
         if (
             self.vllm_config.compilation_config.mode
             == CompilationMode.STOCK_TORCH_COMPILE
         ):
+            from vllm.env_override import _apply_constrain_to_fx_strides_patch
+
+            _apply_constrain_to_fx_strides_patch()
             backend = self.vllm_config.compilation_config.init_backend(self.vllm_config)
             compilation_counter.stock_torch_compile_count += 1
-            with lserve_torch_compile_sm_carveout_context():
-                self.model.compile(fullgraph=True, backend=backend)
+            self.model.compile(fullgraph=True, backend=backend)
             return
         # for other compilation modes, cudagraph behavior is controlled by
         # CudagraphWrapper and CudagraphDispatcher of vllm.
@@ -6506,6 +5317,17 @@ class GPUModelRunner(
         cudagraph_mode = self.compilation_config.cudagraph_mode
         assert cudagraph_mode is not None
         if (
+            is_breakable_cudagraph_enabled()
+            and cudagraph_mode != CUDAGraphMode.NONE
+            and not self.parallel_config.use_ubatching
+        ):
+            self.model = BreakableCUDAGraphWrapper(self.model, self.vllm_config)
+            drafter = getattr(self, "drafter", None)
+            if drafter is not None and hasattr(drafter, "model"):
+                drafter.model = BreakableCUDAGraphWrapper(
+                    drafter.model, self.vllm_config
+                )
+        elif (
             cudagraph_mode.has_full_cudagraphs()
             and not self.parallel_config.use_ubatching
         ):
@@ -6523,6 +5345,27 @@ class GPUModelRunner(
                 )
 
         get_offloader().post_init()
+
+    def _setup_eagle3_aux_hidden_state_outputs(self) -> None:
+        if not self.use_aux_hidden_state_outputs:
+            return
+
+        if not supports_eagle3(self.get_model()):
+            raise RuntimeError(
+                "Model does not support EAGLE3 interface but "
+                "aux_hidden_state_outputs was requested"
+            )
+        # Try to get auxiliary layers from speculative config,
+        # otherwise use model's default layers
+        aux_layers = self._get_eagle3_aux_layers_from_config()
+        if aux_layers:
+            logger.info(
+                "Using auxiliary layers from speculative config: %s", aux_layers
+            )
+        else:
+            aux_layers = self.model.get_eagle3_default_aux_hidden_state_layers()
+
+        self.model.set_aux_hidden_state_layers(aux_layers)
 
     def _get_eagle3_aux_layers_from_config(self) -> tuple[int, ...] | None:
         """Extract Eagle3 auxiliary layer indices from speculative config.
@@ -6543,8 +5386,16 @@ class GPUModelRunner(
         layer_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
         if not layer_ids:
             dflash_config = getattr(hf_config, "dflash_config", None)
+            eagle_config = getattr(hf_config, "eagle_config", None)
+
             if dflash_config and isinstance(dflash_config, dict):
-                layer_ids = dflash_config.get("target_layer_ids")
+                # Add 1 to convert DFlash's aux layer id semantics
+                layer_ids = [
+                    i + 1 for i in (dflash_config.get("target_layer_ids") or [])
+                ]
+
+            if eagle_config and isinstance(eagle_config, dict):
+                layer_ids = eagle_config.get("eagle_aux_hidden_state_layer_ids")
 
         if layer_ids and isinstance(layer_ids, (list, tuple)):
             return tuple(layer_ids)
@@ -6560,11 +5411,12 @@ class GPUModelRunner(
         """
         Reload weights from a weights iterator or from disk
 
-        :param weights_iterator: weights to load into model
-        :param weights_path: path to load weights from if weights_iterator is not
-            provided. Use path of original model if neither is provided.
-        :param is_checkpoint_format: set to False if weights have already been processed
-            into kernel format (repacking, renaming, etc.)
+        Args:
+            weights_iterator: weights to load into model
+            weights_path: path to load weights from if weights_iterator is not
+                provided. Use path of original model if neither is provided.
+            is_checkpoint_format: set to False if weights have already been
+                processed into kernel format (repacking, renaming, etc.)
         """
         # TODO(@kylesayrs): generalize to all runners and loaders
         # argument validation
@@ -6595,7 +5447,7 @@ class GPUModelRunner(
             )
 
         # begin loading weights
-        logger.info_once("Reloading weights inplace...", scope="local")
+        logger.info_once("Reloading weights inplace...")
         if is_checkpoint_format:
             # load weights from checkpoint/ original model format
             initialize_layerwise_reload(model)
@@ -6607,7 +5459,6 @@ class GPUModelRunner(
             logger.warning_once(
                 "Reloading with `is_checkpoint_format=True` requires that "
                 "weights be in kernel format and already sharded",
-                scope="local",
             )
             loaded_weights = set()
             for name, loaded_weight in weights_iterator:
@@ -6621,7 +5472,6 @@ class GPUModelRunner(
         logger.info_once(
             "Reloading and processing weights took %.2f seconds",
             diff_seconds,
-            scope="local",
         )
         if self.model_config.quantization is None and loaded_weights is not None:
             weights_not_loaded = weights_to_load - loaded_weights
@@ -6630,6 +5480,9 @@ class GPUModelRunner(
                     "Following weights were not loaded from checkpoint: %s",
                     weights_not_loaded,
                 )
+
+        self.reset_encoder_cache()
+        self.reset_mm_cache()
 
     def _get_prompt_logprobs_dict(
         self,
@@ -6640,7 +5493,6 @@ class GPUModelRunner(
         if not num_prompt_logprobs_dict:
             return {}
 
-        in_progress_dict = self.input_batch.in_progress_prompt_logprobs_cpu
         prompt_logprobs_dict: dict[str, LogprobsTensors | None] = {}
 
         # Since prompt logprobs are a rare feature, prioritize simple,
@@ -6659,19 +5511,19 @@ class GPUModelRunner(
                 continue
 
             num_prompt_tokens = len(request.prompt_token_ids)
-            prompt_token_ids = torch.tensor(request.prompt_token_ids).to(
-                self.device, non_blocking=True
+            prompt_token_ids = async_tensor_h2d(
+                request.prompt_token_ids, device=self.device
             )
 
             # Set up target LogprobsTensors object.
-            logprobs_tensors = in_progress_dict.get(req_id)
-            if not logprobs_tensors:
+            logprobs_tensors = request.in_progress_prompt_logprobs_cpu
+            if logprobs_tensors is None:
                 # Create empty logprobs CPU tensors for the entire prompt.
                 # If chunked, we'll copy in slice by slice.
                 logprobs_tensors = LogprobsTensors.empty_cpu(
                     num_prompt_tokens - 1, num_prompt_logprobs + 1
                 )
-                in_progress_dict[req_id] = logprobs_tensors
+                request.in_progress_prompt_logprobs_cpu = logprobs_tensors
 
             # Determine number of logits to retrieve.
             start_idx = request.num_computed_tokens
@@ -6728,7 +5580,7 @@ class GPUModelRunner(
         # num_prompt_logprobs_dict.
         for req_id in completed_prefill_reqs:
             del num_prompt_logprobs_dict[req_id]
-            del in_progress_dict[req_id]
+            self.requests[req_id].in_progress_prompt_logprobs_cpu = None
 
         # Must synchronize the non-blocking GPU->CPU transfers.
         if prompt_logprobs_dict:
@@ -6827,7 +5679,7 @@ class GPUModelRunner(
             for _, _, mm_kwargs_batch in group_and_batch_mm_kwargs(
                 [(modality, dummy_mm_item)] * max_items_per_batch,
                 device=self.device,
-                pin_memory=self.pin_memory,
+                pin_memory=PIN_MEMORY,
             )
         )
 
@@ -6989,11 +5841,17 @@ class GPUModelRunner(
         attn_metadata: PerLayerAttnMetadata | None = None
 
         slot_mappings_by_group, slot_mappings = self._get_slot_mappings(
-            num_tokens_padded=num_tokens,
+            num_tokens_padded=num_tokens_padded,
             num_reqs_padded=num_reqs_padded,
             num_tokens_unpadded=num_tokens_unpadded,
             ubatch_slices=ubatch_slices_padded,
         )
+
+        # Dummy runs have no real slot assignments — fill with -1 so
+        # concat_and_cache kernels skip the KV write.
+        if slot_mappings_by_group is not None:
+            for sm in slot_mappings_by_group.values():
+                sm.fill_(-1)
 
         # _dummy_run shares pinned CPU buffers (seq_lens, query_start_loc,
         # etc.) with execute_model.  It must participate in the same event
@@ -7023,6 +5881,9 @@ class GPUModelRunner(
                     num_scheduled_tokens, self.query_pos.np
                 )
                 self.query_start_loc.np[1 : num_reqs + 1] = cum_num_tokens
+                self.query_start_loc.np[num_reqs + 1 : num_reqs_padded + 1].fill(
+                    cum_num_tokens[-1]
+                )
                 self.query_start_loc.copy_to_gpu()
 
                 # Sync block table CPU->GPU so cleared rows from
@@ -7087,7 +5948,7 @@ class GPUModelRunner(
                         )
                     )
 
-                intermediate_tensors = self.sync_and_slice_intermediate_tensors(
+                intermediate_tensors = self.sync_and_gather_intermediate_tensors(
                     num_tokens_padded, None, False
                 )
 
@@ -7135,7 +5996,8 @@ class GPUModelRunner(
                     EagleProposer
                     | DFlashProposer
                     | DraftModelProposer
-                    | ExtractHiddenStatesProposer,
+                    | ExtractHiddenStatesProposer
+                    | Gemma4Proposer,
                 )
                 assert self.speculative_config is not None
                 # Eagle currently only supports PIECEWISE cudagraphs.
@@ -7241,6 +6103,26 @@ class GPUModelRunner(
             sampler_output = self.sampler(
                 logits=logits, sampling_metadata=dummy_metadata
             )
+            # Also warm forward_native (taken when generators dict is non-empty),
+            # but skip the extra call in 'processed_logits' / 'processed_logprobs'
+            # modes — there TopKTopPSampler binds forward = forward_native at
+            # init time, so the warmup call is redundant and only inflates peak
+            # memory during profile_run.
+            # No .clone() of logits: warmup output is discarded, so any in-place
+            # mutation by forward_native does not affect correctness.
+            if self.sampler.logprobs_mode not in (
+                "processed_logits",
+                "processed_logprobs",
+            ):
+                self.sampler(
+                    logits=logits,
+                    sampling_metadata=replace(
+                        dummy_metadata,
+                        generators={
+                            0: torch.Generator(device=self.device).manual_seed(0)
+                        },
+                    ),
+                )
         except RuntimeError as e:
             if "out of memory" in str(e):
                 raise RuntimeError(
@@ -7258,10 +6140,18 @@ class GPUModelRunner(
             )
 
             num_tokens = sum(len(ids) for ids in draft_token_ids)
-            # draft_probs = torch.randn(
-            #     num_tokens, logits.shape[-1], device=self.device,
-            #     dtype=logits.dtype)
             draft_probs = None
+            if (
+                self.speculative_config.rejection_sample_method == "standard"
+                and self.speculative_config.draft_sample_method == "probabilistic"
+            ):
+                draft_probs = torch.rand(
+                    num_tokens,
+                    logits.shape[-1],
+                    device=self.device,
+                    dtype=torch.float32,
+                )
+                draft_probs = torch.softmax(draft_probs, dim=-1)
             logits = torch.randn(
                 num_tokens + num_reqs,
                 logits.shape[-1],
@@ -7402,7 +6292,6 @@ class GPUModelRunner(
                             encoder_budget,
                             max_mm_items_per_batch,
                             dummy_modality,
-                            scope="local",
                         )
 
                         # Create dummy batch of multimodal inputs.
@@ -7446,6 +6335,7 @@ class GPUModelRunner(
         )
 
         kv_cache_spec = self.get_kv_cache_spec()
+        KVCacheSpecRegistry.check_kv_cache_spec_registry(kv_cache_spec)
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, kv_cache_spec)
         min_blocks = self.compilation_config.max_cudagraph_capture_size or 1
 
@@ -7476,6 +6366,30 @@ class GPUModelRunner(
                 gc.unfreeze()
                 gc.collect()
 
+    def shutdown(self) -> None:
+        """Release GPU tensors (model weights, KV caches, workspace) so that
+        memory is reclaimable when running in the same process."""
+        from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
+        from vllm.v1.worker.workspace import reset_workspace_manager
+
+        # Calls torch.accelerator.synchronize()
+        self._cleanup_profiling_kv_cache()
+        if current_platform.is_rocm():
+            # Drop captured graphs before distributed teardown. On ROCm, delayed
+            # graph destruction can surface HSA faults in the next engine startup.
+            CUDAGraphWrapper.clear_all_graphs()
+            BreakableCUDAGraphWrapper.clear_all_graphs()
+            self.encoder_cudagraph_manager = None
+        self.compilation_config.static_forward_context.clear()
+        self.model = None  # type: ignore[assignment]
+        _ROPE_DICT.clear()
+
+        reset_workspace_manager()
+        if current_platform.is_rocm():
+            gc.collect()
+            torch.accelerator.empty_cache()
+            torch.accelerator.synchronize()
+
     def _cleanup_profiling_kv_cache(self) -> None:
         torch.accelerator.synchronize()
         if hasattr(self, "kv_caches") and self.kv_caches:
@@ -7497,11 +6411,54 @@ class GPUModelRunner(
                 layer.kv_cache = (
                     torch.tensor([]) if isinstance(kv_cache, torch.Tensor) else []
                 )
+            # Clean up quantized KV cache scale views
+            # (int8_per_token_head, fp8_per_token_head)
+            if hasattr(layer, "impl"):
+                if hasattr(layer.impl, "_k_scale_cache"):
+                    layer.impl._k_scale_cache = None
+                if hasattr(layer.impl, "_v_scale_cache"):
+                    layer.impl._v_scale_cache = None
 
         gc.collect()
         torch.accelerator.empty_cache()
 
         logger.debug("Cleaned up profiling KV cache and CUDA graphs")
+
+    @torch.inference_mode()
+    def _create_encoder_cudagraph_manager(self) -> "EncoderCudaGraphManager | None":
+        if not (
+            self.compilation_config.cudagraph_mm_encoder and self.supports_mm_inputs
+        ):
+            return None
+
+        # Use get_model() to unwrap CUDAGraphWrapper/UBatchWrapper, because
+        # @runtime_checkable Protocol isinstance() checks do not work through
+        # __getattr__ forwarding.
+        from vllm.model_executor.models.interfaces import (
+            SupportsEncoderCudaGraph,
+            supports_encoder_cudagraph,
+        )
+        from vllm.v1.worker.encoder_cudagraph import (
+            EncoderCudaGraphManager,
+        )
+
+        raw_model = self.get_model()
+        if not supports_encoder_cudagraph(raw_model):
+            return None
+
+        return EncoderCudaGraphManager(
+            vllm_config=self.vllm_config,
+            device=self.device,
+            dtype=self.dtype,
+            model=cast(SupportsEncoderCudaGraph, raw_model),
+        )
+
+    @torch.inference_mode()
+    def _maybe_init_encoder_cudagraph_manager(self) -> None:
+        if self.encoder_cudagraph_manager is None:
+            self.encoder_cudagraph_manager = self._create_encoder_cudagraph_manager()
+            if self.encoder_cudagraph_manager is not None:
+                logger.info("Initialized EncoderCudaGraphManager for vision encoder")
 
     @torch.inference_mode()
     def profile_cudagraph_memory(self) -> int:
@@ -7511,92 +6468,140 @@ class GPUModelRunner(
         saved_num_cudagraph_captured = compilation_counter.num_cudagraph_captured
 
         capture_descs = self.cudagraph_dispatcher.get_capture_descs()
+        # Use a temporary manager for memory profiling. The persistent manager
+        # is initialized later so it does not keep profiling-only graph state.
+        encoder_cudagraph_manager = self._create_encoder_cudagraph_manager()
 
-        total_graphs = sum(len(descs) for _, descs in capture_descs)
+        decoder_graphs = sum(len(descs) for _, descs in capture_descs)
+        encoder_graphs = (
+            encoder_cudagraph_manager.get_num_graphs_to_capture()
+            if encoder_cudagraph_manager is not None
+            else 0
+        )
+        total_graphs = decoder_graphs + encoder_graphs
         if total_graphs == 0:
             logger.debug("No CUDA graphs will be captured, skipping profiling")
             self._cleanup_profiling_kv_cache()
             return 0
 
-        logger.info(
-            "Profiling CUDA graph memory: %s",
-            ", ".join(
+        graph_groups = [
+            *(
                 f"{mode.name}={len(descs)} (largest={descs[0].num_tokens})"
                 for mode, descs in capture_descs
                 if descs
             ),
-        )
+        ]
+        if encoder_graphs > 0:
+            graph_groups.append(
+                f"ENCODER={encoder_graphs} "
+                f"(largest={encoder_cudagraph_manager.token_budgets[-1]})"
+            )
+
+        logger.info("Profiling CUDA graph memory: %s", ", ".join(graph_groups))
 
         # Use a temporary pool for profiling to avoid fragmentation in the main pool.
         profiling_pool = current_platform.graph_pool_handle()
+        encoder_profiling_pool = current_platform.graph_pool_handle()
         original_pools: dict[int, Any] = {}
-        for instance in list(CUDAGraphWrapper._all_instances):
+        all_wrappers = list(CUDAGraphWrapper._all_instances) + list(
+            BreakableCUDAGraphWrapper._all_instances
+        )
+        for instance in all_wrappers:
             original_pools[id(instance)] = instance.graph_pool
             instance.graph_pool = profiling_pool
 
-        set_cudagraph_capturing_enabled(True)
-        with self._freeze_gc(), graph_capture(device=self.device):
-            shared_memory_estimate = {}
-            per_graph_estimate = {}
-            torch.accelerator.synchronize()
-            torch.accelerator.empty_cache()
+        shared_memory_estimate = {}
+        per_graph_estimate = {}
+        encoder_memory_estimate = 0
 
-            for mode, descs in capture_descs:
-                profile_descs = descs[:2]
-                mem_samples: list[int] = []
+        # Cleanup-only guard: CUDA graph capture errors should still propagate
+        # because encoder graph capture is opt-in.
+        try:
+            set_cudagraph_capturing_enabled(True)
+            with self._freeze_gc(), graph_capture(device=self.device):
+                torch.accelerator.synchronize()
+                torch.accelerator.empty_cache()
 
-                for i, desc in enumerate(profile_descs):
-                    mem_before = torch.cuda.mem_get_info()[0]
-                    self._warmup_and_capture(
-                        desc,
-                        cudagraph_runtime_mode=mode,
-                        profile_seq_lens=(
-                            min(
-                                self.max_model_len,
-                                self.max_num_tokens // desc.num_tokens,
-                            )
-                            if mode == CUDAGraphMode.FULL and i == 0
-                            else None
-                        ),
+                for mode, descs in capture_descs:
+                    profile_descs = descs[:2]
+                    mem_samples: list[int] = []
+
+                    for i, desc in enumerate(profile_descs):
+                        mem_before = torch.cuda.mem_get_info()[0]
+                        self._warmup_and_capture(
+                            desc,
+                            cudagraph_runtime_mode=mode,
+                            profile_seq_lens=(
+                                min(
+                                    self.max_model_len,
+                                    self.max_num_tokens // desc.num_tokens,
+                                )
+                                if mode == CUDAGraphMode.FULL and i == 0
+                                else None
+                            ),
+                        )
+                        torch.accelerator.synchronize()
+                        free_after = torch.cuda.mem_get_info()[0]
+                        mem_samples.append(mem_before - free_after)
+
+                    first_capture = mem_samples[0]
+                    # Use at least 1 MiB per graph for driver overhead
+                    per_graph = max(
+                        mem_samples[1] if len(mem_samples) > 1 else 0, 1 << 20
                     )
+
+                    shared_memory_estimate[mode] = first_capture
+                    per_graph_estimate[mode] = per_graph * (len(descs) - 1)
+
+                    logger.debug(
+                        "Estimated %s CUDA graph memory: "
+                        "%.2f MiB first-capture + (%d-1) × %.2f MiB per-graph",
+                        mode.name,
+                        first_capture / (1 << 20),
+                        len(descs),
+                        per_graph / (1 << 20),
+                    )
+
+                if encoder_cudagraph_manager is not None:
+                    mem_before = torch.cuda.mem_get_info()[0]
+                    encoder_cudagraph_manager.capture(graph_pool=encoder_profiling_pool)
                     torch.accelerator.synchronize()
                     free_after = torch.cuda.mem_get_info()[0]
-                    mem_samples.append(mem_before - free_after)
+                    encoder_memory_estimate = max(mem_before - free_after, 0)
 
-                first_capture = mem_samples[0]
-                # Use at least 1 MiB per graph for driver overhead
-                per_graph = max(mem_samples[1] if len(mem_samples) > 1 else 0, 1 << 20)
-
-                shared_memory_estimate[mode] = first_capture
-                per_graph_estimate[mode] = per_graph * (len(descs) - 1)
-
-                logger.debug(
-                    "Estimated %s CUDA graph memory: "
-                    "%.2f MiB first-capture + (%d-1) × %.2f MiB per-graph",
-                    mode.name,
-                    first_capture / (1 << 20),
-                    len(descs),
-                    per_graph / (1 << 20),
-                )
-
-        set_cudagraph_capturing_enabled(False)
-        CUDAGraphWrapper.clear_all_graphs()
-        for instance in list(CUDAGraphWrapper._all_instances):
-            if id(instance) in original_pools:
-                instance.graph_pool = original_pools[id(instance)]
-        for key_set in self.cudagraph_dispatcher.cudagraph_keys.values():
-            key_set.clear()
-        self.cudagraph_dispatcher.keys_initialized = False
-        self.maybe_remove_all_loras(self.lora_config)
-        self._cleanup_profiling_kv_cache()
-        compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
+                    logger.debug(
+                        "Estimated encoder CUDA graph memory: %.2f MiB for %d graphs",
+                        encoder_memory_estimate / (1 << 20),
+                        encoder_graphs,
+                    )
+        finally:
+            set_cudagraph_capturing_enabled(False)
+            CUDAGraphWrapper.clear_all_graphs()
+            BreakableCUDAGraphWrapper.clear_all_graphs()
+            if encoder_cudagraph_manager is not None:
+                encoder_cudagraph_manager.clear()
+            all_wrappers = list(CUDAGraphWrapper._all_instances) + list(
+                BreakableCUDAGraphWrapper._all_instances
+            )
+            for instance in all_wrappers:
+                if id(instance) in original_pools:
+                    instance.graph_pool = original_pools[id(instance)]
+            for key_set in self.cudagraph_dispatcher.cudagraph_keys.values():
+                key_set.clear()
+            self.cudagraph_dispatcher.keys_initialized = False
+            self.maybe_remove_all_loras(self.lora_config)
+            self._cleanup_profiling_kv_cache()
+            compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
 
         # FULL and PIECEWISE graphs share the global pool at runtime and are
         # never replayed concurrently, so the pool overlays their memory.
         # Take the max to avoid double-counting the overlap.
-        total_estimate = max(shared_memory_estimate.values()) + sum(
+        decoder_estimate = max(shared_memory_estimate.values(), default=0) + sum(
             per_graph_estimate.values()
         )
+        # Encoder graphs use a manager-local pool at runtime, separate from the
+        # decoder pool, so add their estimate instead of overlaying it.
+        total_estimate = decoder_estimate + encoder_memory_estimate
         logger.info(
             "Estimated CUDA graph memory: %.2f GiB total",
             total_estimate / (1 << 30),
@@ -7614,31 +6619,7 @@ class GPUModelRunner(
             return 0
 
         # Initialize encoder CUDA graph manager if enabled.
-        # Use get_model() to unwrap CUDAGraphWrapper/UBatchWrapper,
-        # because @runtime_checkable Protocol isinstance() checks do not
-        # work through __getattr__ forwarding.
-        if (
-            self.compilation_config.cudagraph_mm_encoder
-            and self.supports_mm_inputs
-            and self.encoder_cudagraph_manager is None
-        ):
-            from vllm.model_executor.models.interfaces import (
-                SupportsEncoderCudaGraph,
-                supports_encoder_cudagraph,
-            )
-            from vllm.v1.worker.gpu.mm.encoder_cudagraph import (
-                EncoderCudaGraphManager,
-            )
-
-            raw_model = self.get_model()
-            if supports_encoder_cudagraph(raw_model):
-                self.encoder_cudagraph_manager = EncoderCudaGraphManager(
-                    vllm_config=self.vllm_config,
-                    device=self.device,
-                    dtype=self.dtype,
-                    model=cast(SupportsEncoderCudaGraph, raw_model),
-                )
-                logger.info("Initialized EncoderCudaGraphManager for vision encoder")
+        self._maybe_init_encoder_cudagraph_manager()
 
         compilation_counter.num_gpu_runner_capture_triggers += 1
 
@@ -7665,7 +6646,8 @@ class GPUModelRunner(
 
             # Capture encoder CUDA graphs if enabled
             if self.encoder_cudagraph_manager is not None:
-                self.encoder_cudagraph_manager.capture()
+                encoder_graph_pool = current_platform.graph_pool_handle()
+                self.encoder_cudagraph_manager.capture(graph_pool=encoder_graph_pool)
 
             torch.accelerator.synchronize()
             end_free_gpu_memory = torch.cuda.mem_get_info()[0]
@@ -7692,7 +6674,6 @@ class GPUModelRunner(
             "Graph capturing finished in %.0f secs, took %.2f GiB",
             elapsed_time,
             cuda_graph_size / (1 << 30),
-            scope="local",
         )
         return cuda_graph_size
 
@@ -7717,6 +6698,7 @@ class GPUModelRunner(
                 skip_eplb=True,
                 remove_lora=False,
                 num_active_loras=desc.num_active_loras,
+                profile_seq_lens=profile_seq_lens,
             )
         self._dummy_run(
             desc.num_tokens,
@@ -7791,8 +6773,21 @@ class GPUModelRunner(
         assert len(self.attn_groups) == 0, "Attention backends are already initialized"
 
         class AttentionGroupKey(NamedTuple):
+            """Deduplication key for attention groups within a KV cache group.
+
+            Splits on per-rank ``num_heads_q`` in addition to backend + spec
+            so layers with different Q-head counts (e.g. a spec-decode draft
+            with fewer attention heads than its target) get separate metadata
+            builders. The builders' scratch (e.g. ``softmax_segm_*`` in
+            ``triton_attn``, ``num_qo_heads`` in FlashInfer) is sized by
+            ``num_heads_q`` and assumes uniformity within the group; see
+            ``get_num_attention_heads_from_layers`` in
+            ``vllm/v1/attention/backends/utils.py``.
+            """
+
             attn_backend: type[AttentionBackend]
             kv_cache_spec: KVCacheSpec
+            num_heads_q: int
 
         def get_attn_backends_for_group(
             kv_cache_group_spec: KVCacheGroupSpec,
@@ -7821,9 +6816,16 @@ class GPUModelRunner(
                 layer_kv_cache_spec = kv_cache_group_spec.kv_cache_spec
                 if isinstance(layer_kv_cache_spec, UniformTypeKVCacheSpecs):
                     layer_kv_cache_spec = layer_kv_cache_spec.kv_cache_specs[layer_name]
-                key = (full_cls_name, layer_kv_cache_spec)
+                # Non-Attention layer types (e.g. Mamba1, ShortConv) do not
+                # expose ``num_heads``; fall back to 0 so they cluster as
+                # before. Such layers never coexist with Attention in a
+                # single KV cache group (different KVCacheSpec), so the
+                # fallback can never spuriously merge them with attention
+                # layers.
+                num_heads_q = getattr(layers[layer_name], "num_heads", 0)
+                key = (full_cls_name, layer_kv_cache_spec, num_heads_q)
                 attn_backends[key] = AttentionGroupKey(
-                    attn_backend, layer_kv_cache_spec
+                    attn_backend, layer_kv_cache_spec, num_heads_q
                 )
                 attn_backend_layers[key].append(layer_name)
             return (
@@ -7836,11 +6838,11 @@ class GPUModelRunner(
             kv_cache_group_id: int,
         ) -> list[AttentionGroup]:
             attn_groups: list[AttentionGroup] = []
-            for (attn_backend, kv_cache_spec), layer_names in attn_backends_map.items():
+            for key, layer_names in attn_backends_map.items():
                 attn_group = AttentionGroup(
-                    attn_backend,
+                    key.attn_backend,
                     layer_names,
-                    kv_cache_spec,
+                    key.kv_cache_spec,
                     kv_cache_group_id,
                 )
 
@@ -7850,10 +6852,6 @@ class GPUModelRunner(
         attention_backend_maps = []
         attention_backend_list = []
         for kv_cache_group_spec in kv_cache_config.kv_cache_groups:
-            if kv_cache_group_spec.allocate_only:
-                attention_backend_maps.append({})
-                attention_backend_list.append(set())
-                continue
             attn_backends = get_attn_backends_for_group(kv_cache_group_spec)
             attention_backend_maps.append(attn_backends[0])
             attention_backend_list.append(attn_backends[1])
@@ -7900,7 +6898,8 @@ class GPUModelRunner(
             or self.speculative_config.uses_draft_model()
         ):
             assert isinstance(
-                self.drafter, EagleProposer | DFlashProposer | DraftModelProposer
+                self.drafter,
+                EagleProposer | DFlashProposer | DraftModelProposer | Gemma4Proposer,
             )
             self.drafter.initialize_attn_backend(kv_cache_config, kernel_block_sizes)
 
@@ -7917,7 +6916,7 @@ class GPUModelRunner(
         cudagraph_mode.
         """
         min_cg_support = AttentionCGSupport.ALWAYS
-        min_cg_backend_name = None
+        min_cg_attn_backend = None
 
         for attn_backend_set, kv_cache_group in zip(
             attention_backends, kv_cache_groups
@@ -7930,152 +6929,18 @@ class GPUModelRunner(
                 )
                 if cg_support.value < min_cg_support.value:
                     min_cg_support = cg_support
-                    min_cg_backend_name = attn_backend.__name__
-        # Flexible resolve the cudagraph mode
-        cudagraph_mode = self.compilation_config.cudagraph_mode
-        assert cudagraph_mode is not None
-        # check cudagraph for mixed batch is supported
-        if (
-            cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL
-            and min_cg_support != AttentionCGSupport.ALWAYS
-        ):
-            msg = (
-                f"CUDAGraphMode.{cudagraph_mode.name} is not supported "
-                f"with {min_cg_backend_name} backend (support: "
-                f"{min_cg_support})"
-            )
-            if min_cg_support == AttentionCGSupport.NEVER:
-                # if not supported any full cudagraphs, just raise it.
-                msg += (
-                    "; please try cudagraph_mode=PIECEWISE, and "
-                    "make sure compilation mode is VLLM_COMPILE"
-                )
-                raise ValueError(msg)
-
-            # attempt to resolve the full cudagraph related mode
-            if self.compilation_config.splitting_ops_contain_attention():
-                msg += "; setting cudagraph_mode=FULL_AND_PIECEWISE"
-                cudagraph_mode = self.compilation_config.cudagraph_mode = (
-                    CUDAGraphMode.FULL_AND_PIECEWISE
-                )
-            else:
-                msg += "; setting cudagraph_mode=FULL_DECODE_ONLY"
-                cudagraph_mode = self.compilation_config.cudagraph_mode = (
-                    CUDAGraphMode.FULL_DECODE_ONLY
-                )
-            logger.warning(msg)
-
-        # check that if we are doing decode full-cudagraphs it is supported
-        if (
-            cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-            and min_cg_support == AttentionCGSupport.NEVER
-        ):
-            msg = (
-                f"CUDAGraphMode.{cudagraph_mode.name} is not supported "
-                f"with {min_cg_backend_name} backend (support: "
-                f"{min_cg_support})"
-            )
-            if self.compilation_config.mode == CompilationMode.VLLM_COMPILE and (
-                self.compilation_config.splitting_ops_contain_attention()
-                or self.compilation_config.use_inductor_graph_partition
-            ):
-                msg += (
-                    "; setting cudagraph_mode=PIECEWISE because "
-                    "attention is compiled piecewise"
-                )
-                cudagraph_mode = self.compilation_config.cudagraph_mode = (
-                    CUDAGraphMode.PIECEWISE
-                )
-            else:
-                msg += (
-                    "; setting cudagraph_mode=NONE because "
-                    "attention is not compiled piecewise"
-                )
-                cudagraph_mode = self.compilation_config.cudagraph_mode = (
-                    CUDAGraphMode.NONE
-                )
-            logger.warning(msg)
-
-        # check that if we are doing spec-decode + decode full-cudagraphs it is
-        # supported
-        if (
-            cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-            and self.uniform_decode_query_len > 1
-            and min_cg_support.value < AttentionCGSupport.UNIFORM_BATCH.value
-        ):
-            msg = (
-                f"CUDAGraphMode.{cudagraph_mode.name} is not supported"
-                f" with spec-decode for attention backend "
-                f"{min_cg_backend_name} (support: {min_cg_support})"
-            )
-            if self.compilation_config.splitting_ops_contain_attention():
-                msg += "; setting cudagraph_mode=PIECEWISE"
-                cudagraph_mode = self.compilation_config.cudagraph_mode = (
-                    CUDAGraphMode.PIECEWISE
-                )
-            else:
-                msg += "; setting cudagraph_mode=NONE"
-                cudagraph_mode = self.compilation_config.cudagraph_mode = (
-                    CUDAGraphMode.NONE
-                )
-            logger.warning(msg)
-
-        # double check that we can support full cudagraph if they are requested
-        # even after automatic downgrades
-        if (
-            cudagraph_mode.has_full_cudagraphs()
-            and min_cg_support == AttentionCGSupport.NEVER
-        ):
-            raise ValueError(
-                f"CUDAGraphMode.{cudagraph_mode.name} is not "
-                f"supported with {min_cg_backend_name} backend ("
-                f"support:{min_cg_support}) "
-                "; please try cudagraph_mode=PIECEWISE, "
-                "and make sure compilation mode is VLLM_COMPILE"
-            )
-
-        # if we have dedicated decode cudagraphs, and spec-decode is enabled,
-        # we need to adjust the cudagraph sizes to be a multiple of the uniform
-        # decode query length to avoid: https://github.com/vllm-project/vllm/issues/28207
-        # temp-fix: https://github.com/vllm-project/vllm/issues/28207#issuecomment-3504004536
-        # Will be removed in the near future when we have separate cudagraph capture
-        # sizes for decode and mixed prefill-decode.
-        if (
-            cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-            and cudagraph_mode.separate_routine()
-            and self.uniform_decode_query_len > 1
-        ):
-            self.compilation_config.adjust_cudagraph_sizes_for_spec_decode(
-                self.uniform_decode_query_len, self.parallel_config.tensor_parallel_size
-            )
-
-        # For Mamba models with FULL decode cudagraphs, each decode
-        # sequence needs one Mamba cache block. The decode cudagraph
-        # dispatcher already caps batch sizes at max_num_seqs, so we just
-        # need to verify that enough blocks exist. Raising here instead
-        # of silently capping cudagraph_capture_sizes avoids unintended
-        # restrictions on PIECEWISE (prefill) cudagraphs.
-        # See: https://github.com/vllm-project/vllm/issues/34094
-        if cudagraph_mode.has_full_cudagraphs() and not is_profiling:
-            has_mamba = any(
-                isinstance(g.kv_cache_spec, MambaSpec) for g in kv_cache_groups
-            )
-            if has_mamba and self.kv_cache_config is not None:
-                num_blocks = self.kv_cache_config.num_blocks
-                if self.max_num_reqs > num_blocks:
-                    raise ValueError(
-                        f"max_num_seqs ({self.max_num_reqs}) exceeds "
-                        f"available Mamba cache blocks ({num_blocks}). "
-                        f"Each decode sequence requires one Mamba cache "
-                        f"block, so CUDA graph capture cannot proceed. "
-                        f"Please lower max_num_seqs to at most "
-                        f"{num_blocks} or increase "
-                        f"gpu_memory_utilization."
-                    )
-
+                    min_cg_attn_backend = attn_backend.__name__
+        cudagraph_mode = self.compilation_config.resolve_cudagraph_mode_and_sizes(
+            min_cg_support,
+            min_cg_attn_backend,
+            self.uniform_decode_query_len,
+            self.parallel_config.tensor_parallel_size,
+            self.kv_cache_config,
+            self.max_num_reqs,
+            is_profiling=is_profiling,
+        )
         # Trigger cudagraph dispatching keys initialization after
         # resolved cudagraph mode.
-        self.compilation_config.cudagraph_mode = cudagraph_mode
         self.cudagraph_dispatcher.initialize_cudagraph_keys(
             cudagraph_mode, self.uniform_decode_query_len
         )
@@ -8087,7 +6952,10 @@ class GPUModelRunner(
         ):
             assert isinstance(
                 self.drafter,
-                EagleProposer | DFlashProposer | ExtractHiddenStatesProposer,
+                EagleProposer
+                | DFlashProposer
+                | ExtractHiddenStatesProposer
+                | Gemma4Proposer,
             )
             self.drafter.initialize_cudagraph_keys(cudagraph_mode)
 
@@ -8148,11 +7016,6 @@ class GPUModelRunner(
             block_sizes != self._init_block_sizes
             or kernel_block_sizes != self._init_kernel_block_sizes
         ):
-            assert self.offload_config.uva.cpu_offload_gb == 0, (
-                "Cannot re-initialize the input batch when CPU weight "
-                "offloading is enabled. See https://github.com/vllm-project/vllm/pull/18298 "  # noqa: E501
-                "for more details."
-            )
             self._init_block_sizes = block_sizes
             self._init_kernel_block_sizes = kernel_block_sizes
             self.input_batch = InputBatch(
@@ -8160,15 +7023,15 @@ class GPUModelRunner(
                 max_model_len=max_model_len,
                 max_num_batched_tokens=self.max_num_tokens,
                 device=self.device,
-                pin_memory=self.pin_memory,
                 vocab_size=self.model_config.get_vocab_size(),
                 block_sizes=block_sizes,
                 kernel_block_sizes=kernel_block_sizes,
                 max_num_blocks_per_req=max_num_blocks,
-                is_spec_decode=bool(self.vllm_config.speculative_config),
+                num_spec_tokens=self.num_spec_tokens,
                 logitsprocs=self.input_batch.logitsprocs,
                 logitsprocs_need_output_token_ids=self.input_batch.logitsprocs_need_output_token_ids,
                 is_pooling_model=self.is_pooling_model,
+                reasoning_config=self.vllm_config.reasoning_config,
             )
 
         assert self._init_block_sizes == block_sizes, (
@@ -8194,21 +7057,30 @@ class GPUModelRunner(
             corresponding memory buffer for KV cache.
         """
         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
+        packed_backing: torch.Tensor | None = None
         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
-            tensor = torch.zeros(
-                kv_cache_tensor.size, dtype=torch.int8, device=self.device
-            )
-            for cache_key in kv_cache_tensor.tensor_keys:
-                kv_cache_raw_tensors[cache_key] = tensor
+            if kv_cache_tensor.block_stride > 0:
+                # Allocate once; all packed tensors alias the same backing.
+                if packed_backing is None:
+                    packed_backing = torch.zeros(
+                        kv_cache_tensor.size,
+                        dtype=torch.int8,
+                        device=self.device,
+                    )
+                tensor = packed_backing
+            else:
+                tensor = torch.zeros(
+                    kv_cache_tensor.size, dtype=torch.int8, device=self.device
+                )
+            for layer_name in kv_cache_tensor.shared_by:
+                kv_cache_raw_tensors[layer_name] = tensor
 
         layer_names = set()
         for group in kv_cache_config.kv_cache_groups:
-            for layer_name, cache_key in zip(
-                group.layer_names, group.cache_keys, strict=True
-            ):
+            for layer_name in group.layer_names:
                 if layer_name in self.runner_only_attn_layers:
                     continue
-                layer_names.add(cache_key)
+                layer_names.add(layer_name)
         assert layer_names == set(kv_cache_raw_tensors.keys()), (
             "Some layers are not correctly initialized"
         )
@@ -8225,7 +7097,6 @@ class GPUModelRunner(
 
     def _reshape_kv_cache_tensors(
         self,
-        kv_cache_config: KVCacheConfig,
         kv_cache_raw_tensors: dict[str, torch.Tensor],
         kernel_block_sizes: list[int],
     ) -> dict[str, torch.Tensor]:
@@ -8233,7 +7104,6 @@ class GPUModelRunner(
         Reshape the KV cache tensors to the desired shape and dtype.
 
         Args:
-            kv_cache_config: The KV cache config
             kv_cache_raw_tensors: The KV cache buffer of each layer, with
                 correct size but uninitialized shape.
             kernel_block_sizes: The kernel block sizes for each KV cache group.
@@ -8243,6 +7113,14 @@ class GPUModelRunner(
         """
         kv_caches: dict[str, torch.Tensor] = {}
         has_attn, has_mamba = False, False
+
+        # Map layer names to (offset, block_stride) within the packed
+        # backing tensor so we can create strided views per layer.
+        layer_packing: dict[str, tuple[int, int]] = {}
+        for kv_tensor in self.kv_cache_config.kv_cache_tensors:
+            if kv_tensor.block_stride > 0:
+                for ln in kv_tensor.shared_by:
+                    layer_packing[ln] = (kv_tensor.offset, kv_tensor.block_stride)
         for group in self._kv_cache_spec_attn_group_iterator():
             kv_cache_spec = group.kv_cache_spec
             attn_backend = group.backend
@@ -8254,49 +7132,48 @@ class GPUModelRunner(
                 if layer_name in self.runner_only_attn_layers:
                     continue
                 raw_tensor = kv_cache_raw_tensors[layer_name]
-                assert raw_tensor.numel() % kv_cache_spec.page_size_bytes == 0
-                num_blocks = raw_tensor.numel() // kv_cache_spec.page_size_bytes
-                if isinstance(kv_cache_spec, LServeKVCacheSpec):
-                    kv_caches[layer_name] = raw_tensor
-                elif isinstance(kv_cache_spec, AttentionSpec):
+                packing = layer_packing.get(layer_name)
+                if packing is not None:
+                    _, blk_stride = packing
+                    num_blocks = raw_tensor.numel() // blk_stride
+                else:
+                    assert raw_tensor.numel() % kv_cache_spec.page_size_bytes == 0
+                    num_blocks = raw_tensor.numel() // kv_cache_spec.page_size_bytes
+                if isinstance(kv_cache_spec, AttentionSpec):
                     has_attn = True
                     num_blocks_per_kv_block = (
                         kv_cache_spec.block_size // kernel_block_size
                     )
                     kernel_num_blocks = num_blocks * num_blocks_per_kv_block
 
+                    # For MLA with compression, storage_block_size != block_size
+                    if kv_cache_spec.storage_block_size != kv_cache_spec.block_size:
+                        shape_block_size = kv_cache_spec.storage_block_size
+                    else:
+                        shape_block_size = kernel_block_size
+
                     kv_cache_shape = attn_backend.get_kv_cache_shape(
                         kernel_num_blocks,
-                        kernel_block_size,
+                        shape_block_size,
                         kv_cache_spec.num_kv_heads,
                         kv_cache_spec.head_size,
                         cache_dtype_str=self.cache_config.cache_dtype,
                     )
-                    dtype = kv_cache_spec.dtype
                     try:
                         kv_cache_stride_order = attn_backend.get_kv_cache_stride_order()
                         assert len(kv_cache_stride_order) == len(kv_cache_shape)
                     except (AttributeError, NotImplementedError):
                         kv_cache_stride_order = tuple(range(len(kv_cache_shape)))
-                    # The allocation respects the backend-defined stride order
-                    # to ensure the semantic remains consistent for each
-                    # backend. We first obtain the generic kv cache shape and
-                    # then permute it according to the stride order which could
-                    # result in a non-contiguous tensor.
-                    kv_cache_shape = tuple(
-                        kv_cache_shape[i] for i in kv_cache_stride_order
+                    raw_tensor = kv_cache_raw_tensors[layer_name]
+                    kv_caches[layer_name] = _reshape_attention_kv_cache(
+                        raw_tensor,
+                        kv_cache_spec,
+                        kv_cache_shape,
+                        kv_cache_stride_order,
+                        kernel_num_blocks,
+                        packing,
                     )
-                    # Maintain original KV shape view.
-                    inv_order = [
-                        kv_cache_stride_order.index(i)
-                        for i in range(len(kv_cache_stride_order))
-                    ]
-                    kv_caches[layer_name] = (
-                        kv_cache_raw_tensors[layer_name]
-                        .view(dtype)
-                        .view(kv_cache_shape)
-                        .permute(*inv_order)
-                    )
+
                 elif isinstance(kv_cache_spec, MambaSpec):
                     has_mamba = True
                     raw_tensor = kv_cache_raw_tensors[layer_name]
@@ -8380,8 +7257,7 @@ class GPUModelRunner(
 
         # Try creating KV caches optimized for kv-connector transfers
         cache_dtype = self.cache_config.cache_dtype
-        self.kv_cache_raw_tensors = {}
-        if self.use_uniform_kv_cache(self.attn_groups, cache_dtype):
+        if self.use_uniform_kv_cache(self.attn_groups):
             kv_caches, cross_layers_kv_cache, attn_backend = (
                 self.allocate_uniform_kv_caches(
                     kv_cache_config,
@@ -8397,11 +7273,10 @@ class GPUModelRunner(
             # Fallback to the general case
             # Initialize the memory buffer for KV cache
             kv_cache_raw_tensors = self._allocate_kv_cache_tensors(kv_cache_config)
-            self.kv_cache_raw_tensors = kv_cache_raw_tensors
 
             # Change the memory buffer to the desired shape
             kv_caches = self._reshape_kv_cache_tensors(
-                kv_cache_config, kv_cache_raw_tensors, kernel_block_sizes
+                kv_cache_raw_tensors, kernel_block_sizes
             )
 
         # Set up cross-layer KV cache sharing
@@ -8418,10 +7293,6 @@ class GPUModelRunner(
             self.kv_caches,
             num_attn_module,
         )
-        if has_kv_transfer_group():
-            kv_connector = get_kv_transfer_group()
-            if hasattr(kv_connector, "bind_kv_cache_raw_tensors"):
-                kv_connector.bind_kv_cache_raw_tensors(self.kv_cache_raw_tensors)
         return kv_caches
 
     def maybe_add_kv_sharing_layers_to_kv_cache_groups(
@@ -8465,10 +7336,13 @@ class GPUModelRunner(
         """
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
-        self._mamba_copy_bufs = None
+        self._mamba_bufs = None
         self.may_add_encoder_only_layers_to_kv_cache_config()
         self.maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
         self.initialize_attn_backend(kv_cache_config, is_profiling=is_profiling)
+        initialize_mamba_ssu_backend(
+            self.vllm_config.mamba_config, self.kv_cache_config
+        )
         # The kernel block size for all KV cache groups. For example, if
         # kv_cache_manager uses block_size 256 for a given group, but the attention
         # backends for that group only supports block_size 64, we will return
@@ -8497,7 +7371,7 @@ class GPUModelRunner(
             # group
             self.drafter.validate_same_kv_cache_group(kv_cache_config)
 
-        if has_kv_transfer_group():
+        if has_kv_transfer_group() and not is_profiling:
             kv_transfer_group = get_kv_transfer_group()
             if self.cross_layers_kv_cache is not None:
                 assert self.cross_layers_attn_backend is not None
@@ -8508,147 +7382,17 @@ class GPUModelRunner(
                 kv_transfer_group.register_kv_caches(kv_caches)
             kv_transfer_group.set_host_xfer_buffer_ops(copy_kv_blocks)
 
-        # Initialize GPU-native TMA fetch worker for Unified KV (P/D + tma mode)
-        self._maybe_init_tma_fetch_worker(kv_caches)
+    def _get_attention_kv_cache_gid(self) -> int:
+        """Find the KV cache group index for attention layers.
 
-    def _maybe_init_tma_fetch_worker(
-        self, kv_caches: dict
-    ) -> None:
-        """Initialize TmaFetchWorker if P/D mode + LSERVE_UNIFIED_KV_FETCH_MODE=tma.
-
-        The worker needs:
-          - prefill's KV cache pool (first KV cache tensor)
-          - prefill's block table (from KV connector)
-          - decode device index
+        Must match :attr:`RoutedExpertsManager.attn_gid` in the scheduler:
+        both pick the first ``FullAttentionSpec`` group so hybrid models
+        (Mamba / linear-attention layers that use other AttentionSpec
+        subclasses) end up indexing the same slot layout on both sides.
+        Falls back to 0 only for legacy single-group configs.
         """
-        import os
-        if not is_lserve_unified_kv_enabled():
-            return
-        if os.environ.get("LSERVE_UNIFIED_KV_FETCH_MODE", "host").lower() != "tma":
-            return
-        if not has_kv_transfer_group():
-            return
-
-        connector = get_kv_transfer_group()
-
-        # kv_caches is a dict[layer_name, Tensor]. Get the first tensor.
-        if not kv_caches:
-            logger.warning(
-                "TMA fetch: no KV caches available, skipping TMA worker init."
-            )
-            return
-
-        # Use the first KV cache tensor as the pool
-        first_layer_name = next(iter(kv_caches))
-        kv_pool = kv_caches[first_layer_name]
-        if not isinstance(kv_pool, torch.Tensor) or kv_pool.ndim != 2:
-            logger.warning(
-                "TMA fetch: KV cache tensor has unexpected shape %s, "
-                "skipping TMA worker init.",
-                tuple(kv_pool.shape),
-            )
-            return
-
-        # Block table: get from connector if available, otherwise build from
-        # kv_cache_config
-        block_table = self._get_prefill_block_table_for_tma()
-        if block_table is None:
-            logger.warning(
-                "TMA fetch: could not obtain block table, "
-                "skipping TMA worker init."
-            )
-            return
-
-        decode_device = kv_pool.device.index
-        # For true P/D, prefill and decode are different devices.
-        # In single-node P/D, the connector knows the peer device.
-        prefill_device = getattr(connector, "prefill_device", None)
-        if prefill_device is None:
-            # Infer: in 2-GPU P/D, decode is current, prefill is the other
-            if torch.cuda.device_count() >= 2:
-                prefill_device = 1 - decode_device
-            else:
-                logger.warning(
-                    "TMA fetch: cannot determine prefill device, "
-                    "skipping TMA worker init."
-                )
-                return
-
-        from vllm.v1.attention.backends.lserve_tma_fetch import (
-            initialize_tma_fetch_worker,
-        )
-
-        try:
-            initialize_tma_fetch_worker(
-                kv_cache_pool=kv_pool,
-                block_table=block_table,
-                decode_device=decode_device,
-                num_sms=int(os.environ.get("LSERVE_TMA_FETCH_NUM_SMS", "4")),
-            )
-            logger.info(
-                "LServe TMA fetch worker initialized: "
-                "prefill_device=%d, decode_device=%d, "
-                "kv_pool_shape=%s, block_table_shape=%s",
-                prefill_device,
-                decode_device,
-                tuple(kv_pool.shape),
-                tuple(block_table.shape),
-            )
-        except Exception:
-            logger.warning(
-                "Failed to initialize TMA fetch worker, "
-                "will use host fetch path.",
-                exc_info=True,
-            )
-
-    def prewarm_slot_mapping_kernel(self) -> None:
-        """Preload slot-mapping Triton kernels before launching LServe PK."""
-        prewarm = getattr(
-            self.input_batch.block_table,
-            "prewarm_compute_slot_mapping",
-            None,
-        )
-        if prewarm is None:
-            return
-        logger.info("LServe PK: prewarming slot-mapping Triton kernels.")
-        prewarm()
-        logger.info("LServe PK: slot-mapping Triton kernels prewarmed.")
-
-    def _get_prefill_block_table_for_tma(self) -> "torch.Tensor | None":
-        """Get a block table tensor suitable for the TMA persistent kernel.
-
-        Returns a [max_reqs, max_pages] int32 tensor on the prefill GPU,
-        or None if unavailable.
-        """
-        # Try to get from connector
-        connector = get_kv_transfer_group()
-        if hasattr(connector, "get_block_table_tensor"):
-            bt = connector.get_block_table_tensor()
-            if bt is not None:
-                return bt
-
-        # Fallback: build from kv_cache_config
-        if not hasattr(self, "kv_cache_config") or self.kv_cache_config is None:
-            return None
-
-        # Use a reasonable default shape
-        max_reqs = 256
-        max_pages = 4096
-        device = self.device if hasattr(self, "device") else "cuda:0"
-
-        # Identity block table (will be updated by scheduler in-place)
-        block_table = torch.arange(
-            max_pages, dtype=torch.int32, device=device
-        ).unsqueeze(0).expand(max_reqs, -1).contiguous()
-        return block_table
-        """Find the KV cache group index for attention layers."""
         for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
-            if group.allocate_only:
-                continue
-            group_spec = group.kv_cache_spec
-            if isinstance(group_spec, UniformTypeKVCacheSpecs):
-                group_spec = next(iter(group_spec.kv_cache_specs.values()))
-            if isinstance(group_spec, (AttentionSpec, LServeKVCacheSpec)):
+            if isinstance(group.kv_cache_spec, FullAttentionSpec):
                 return gid
         return 0
 
@@ -8657,39 +7401,51 @@ class GPUModelRunner(
             "Initializing routed experts capturer, enable_return_routed_experts: %s",
             self.model_config.enable_return_routed_experts,
         )
-        routed_experts_capturer = RoutedExpertsCapturer.create()
-        self.routed_experts_attn_gid = self._get_attention_kv_cache_gid()
-        min_block_size = min(
-            [
-                group.kv_cache_spec.block_size
-                for group in self.kv_cache_config.kv_cache_groups
-            ]
-        )
-        num_groups = len(self.kv_cache_config.kv_cache_groups)
-        self.max_num_kv_tokens = (
-            self.kv_cache_config.num_blocks // num_groups
-        ) * min_block_size
-        dcp_size = self.vllm_config.parallel_config.decode_context_parallel_size
-        pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
-        if pcp_size * dcp_size > 1:
-            self.max_num_kv_tokens *= pcp_size * dcp_size
-
-        routed_experts_capturer.init_buffer(
+        self.routed_experts_capturer = RoutedExpertsCapturer(
             max_num_batched_tokens=self.scheduler_config.max_num_batched_tokens,
-            max_num_kv_tokens=self.max_num_kv_tokens,
             vllm_config=self.vllm_config,
         )
-        self._bind_routed_experts_capturer(routed_experts_capturer)
+        self.routed_experts_attn_gid = self._get_attention_kv_cache_gid()
+        self._bind_routed_experts_capturer(self.routed_experts_capturer)
+
+        # Pinned CPU buffer for non-blocking D2H of ``routing_data`` on
+        # the sync scheduling path. Shape / dtype mirror the device
+        # capturer exactly so ``copy_`` is a straight memcpy.
+        self.routed_experts_cpu = torch.empty(
+            self.routed_experts_capturer.device_buffer.shape,
+            dtype=self.routed_experts_capturer.device_buffer.dtype,
+            device="cpu",
+            pin_memory=PIN_MEMORY,
+        )
+        # ``slot_mapping`` dtype is fixed to int64 by
+        # ``block_table.slot_mapping``; we mirror that here.
+        max_tokens = self.scheduler_config.max_num_batched_tokens
+        self.routed_experts_slot_mapping_cpu = torch.empty(
+            (max_tokens,),
+            dtype=torch.int64,
+            device="cpu",
+            pin_memory=PIN_MEMORY,
+        )
+        # Private device buffer so the shared ``block_table.slot_mapping``
+        # can be overwritten by the next ``_prepare_inputs`` while the
+        # D2H is still pending on the copy stream. Written in
+        # ``_prepare_inputs``, read in ``_bookkeeping_sync`` (sync path)
+        # or cloned into a snapshot (async path).
+        self.routed_experts_slot_mapping_device = torch.empty(
+            (max_tokens,),
+            dtype=torch.int64,
+            device=self.device,
+        )
         self.routed_experts_initialized = True
 
     def _bind_routed_experts_capturer(self, capturer: RoutedExpertsCapturer) -> None:
-        from vllm.model_executor.layers.fused_moe.layer import FusedMoE
+        from vllm.model_executor.layers.fused_moe.layer import MoERunner
         from vllm.model_executor.layers.fused_moe.router.base_router import (
             BaseRouter,
         )
 
         for module in self.compilation_config.static_forward_context.values():
-            if isinstance(module, FusedMoE) and isinstance(module.router, BaseRouter):
+            if isinstance(module, MoERunner) and isinstance(module.router, BaseRouter):
                 layer_id = module.layer_id
 
                 def _capture_fn(topk_ids, _layer_id=layer_id, _capturer=capturer):
@@ -8751,6 +7507,13 @@ class GPUModelRunner(
                 continue
             # Skip modules that don't need KV cache (eg encoder-only attention)
             if spec := attn_module.get_kv_cache_spec(self.vllm_config):
+                if isinstance(spec, AttentionSpec):
+                    backend = attn_module.get_attn_backend()
+                    # indexes_kv_by_block_stride() -> get_kv_cache_stride_order()
+                    # -> get_kv_cache_layout() needs the current vLLM config.
+                    with set_current_vllm_config(self.vllm_config):
+                        indexes = backend.indexes_kv_by_block_stride()
+                    spec = replace(spec, indexes_kv_by_block_stride=indexes)
                 kv_cache_spec[layer_name] = spec
 
         return kv_cache_spec
