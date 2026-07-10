@@ -28,7 +28,8 @@ _LSERVE_ENGINE_ARG_DEFAULTS = {
 
 
 def _is_lserve_backend(attention_backend: Any) -> bool:
-    if attention_backend == AttentionBackendEnum.LSERVE:
+    lserve_backend = getattr(AttentionBackendEnum, "LSERVE", None)
+    if lserve_backend is not None and attention_backend == lserve_backend:
         return True
 
     backend_name = getattr(attention_backend, "name", None)
