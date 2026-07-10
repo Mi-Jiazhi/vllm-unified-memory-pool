@@ -1665,7 +1665,14 @@ class EngineArgs:
         return engine_args
 
     def _get_model_config_hf_overrides(self) -> HfOverrides:
-        if self.attention_backend != AttentionBackendEnum.LSERVE:
+        backend = self.attention_backend
+        if isinstance(backend, AttentionBackendEnum):
+            backend_name = backend.name
+        elif isinstance(backend, str):
+            backend_name = backend.upper()
+        else:
+            backend_name = None
+        if backend_name != "LSERVE":
             return self.hf_overrides
 
         user_hf_overrides = self.hf_overrides

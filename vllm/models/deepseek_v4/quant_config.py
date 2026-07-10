@@ -11,6 +11,10 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     UnquantizedFusedMoEMethod,
 )
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
@@ -34,7 +38,8 @@ class DeepseekV4FP8Config(Fp8Config):
     - ``expert_dtype="fp4"`` (e.g. DeepSeek-V4-Flash): MXFP4 experts
       with ue8m0 (e8m0fnu) FP8 linear scales.
     - ``expert_dtype="fp8"`` (e.g. DeepSeek-V4-Flash-Base): FP8 block
-      experts with float32 FP8 linear scales.
+      experts. Linear scales follow ``quantization_config.scale_fmt`` when
+      present, and otherwise keep the legacy expert-dtype-based default.
 
     The dispatch and the linear scale dtype are both keyed off
     ``expert_dtype`` from the model's hf_config; missing values default
@@ -50,6 +55,7 @@ class DeepseekV4FP8Config(Fp8Config):
         super().__init__(*args, **kwargs)
         self._resolved_expert_dtype: str | None = None
         self._resolved_moe_quant_algo: str | None = None
+        self._resolved_scale_fmt: str | None = None
         self._nvfp4_config: ModelOptNvFp4Config | None = None
         # ``is_scale_e8m0`` is a property that resolves on first read,
         # by which time the current vllm_config has been set.
@@ -79,9 +85,36 @@ class DeepseekV4FP8Config(Fp8Config):
 
     @property
     def is_scale_e8m0(self) -> bool:
-        # FP4 checkpoints store FP8 linear scales as e8m0fnu; FP8 expert
-        # checkpoints (Flash-Base) store them as float32.
+        scale_fmt = self.scale_fmt
+        if scale_fmt:
+            return scale_fmt in {"e8m0", "ue8m0", "float8_e8m0fnu"}
+        # Legacy checkpoints did not always include scale_fmt. Preserve the old
+        # default for those: FP4-expert checkpoints store FP8 linear scales as
+        # E8M0, while FP8-expert checkpoints historically used float32 scales.
         return self.expert_dtype == "fp4"
+
+    @property
+    def scale_fmt(self) -> str:
+        if self._resolved_scale_fmt is None:
+            try:
+                hf_config = get_current_vllm_config().model_config.hf_config
+            except Exception:
+                return ""
+            quant_cfg = getattr(hf_config, "quantization_config", None) or {}
+            scale_fmt = str(quant_cfg.get("scale_fmt") or "").lower()
+            supported = {"", "fp32", "float32", "e8m0", "ue8m0", "float8_e8m0fnu"}
+            if scale_fmt not in supported:
+                raise ValueError(
+                    f"Unsupported DeepSeek V4 scale_fmt={scale_fmt!r}; "
+                    f"expected one of {tuple(sorted(supported))}."
+                )
+            self._resolved_scale_fmt = scale_fmt
+            from vllm.logger import init_logger
+
+            init_logger(__name__).info_once(
+                "DeepSeek V4 FP8 linear scale_fmt resolved to %r", scale_fmt
+            )
+        return self._resolved_scale_fmt
 
     def _resolve_moe_overrides(self) -> None:
         if self._resolved_moe_quant_algo is not None:
@@ -152,6 +185,15 @@ class DeepseekV4FP8Config(Fp8Config):
                 return Mxfp4MoEMethod(layer.moe_config)
             # expert_dtype == "fp8": fall through to Fp8Config which
             # returns Fp8MoEMethod with block-wise float32 scales.
+        elif isinstance(layer, LinearBase) and prefix.endswith(".wo_a"):
+            # DeepSeek V4 ships ``wo_a`` as unquantized bf16 (no companion
+            # scale in the checkpoint), unlike the sibling fp8 block-quant
+            # attention projections. Forcing fp8 block quant on it leaves the
+            # zero-initialized ``weight_scale_inv`` unloaded, so dequant
+            # collapses the weight to all-zeros and the O projection outputs
+            # garbage. Keep it in bf16 and let the o_proj einsum consume it
+            # directly.
+            return UnquantizedLinearMethod()
         return super().get_quant_method(layer, prefix)
 
     def is_mxfp4_quant(self, prefix, layer):
