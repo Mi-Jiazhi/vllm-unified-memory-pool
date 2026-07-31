@@ -159,6 +159,27 @@ def build_prompts(
     return prompts, kept_indices
 
 
+def _decode_length_overrides(max_gen_length, eos_token_ids):
+    """Return (max_tokens, extra_payload) for request sampling params.
+
+    Default: honor EOS via ``stop_token_ids`` (normal LongBench scoring).
+    When ``LONGBENCH_FORCE_MAX_TOKENS=N`` is set, force EVERY request to decode
+    exactly N tokens -- ignore EOS, ``min_tokens=N``, no stop ids. This is a
+    profiling knob to build a steady high decode batch (LongBench short-answer
+    tasks otherwise hit EOS in ~20 tokens, so requests leave decode before the
+    batch can fill). Leave unset for normal accuracy runs.
+    """
+    force = os.environ.get("LONGBENCH_FORCE_MAX_TOKENS")
+    if not force:
+        return max_gen_length, {"stop_token_ids": eos_token_ids}
+    n = int(force)
+    # NOTE: no min_tokens -- in disagg P/D the proxy issues the prefill leg with
+    # max_tokens=1, and min_tokens=n would fail its sampling-param check
+    # (min_tokens must be <= max_tokens). ignore_eos + max_tokens=n already makes
+    # the decode leg run the full n steps.
+    return n, {"ignore_eos": True, "stop_token_ids": []}
+
+
 async def send_completion_request(
     session,
     api_base_url,
@@ -169,16 +190,19 @@ async def send_completion_request(
     timeout,
 ):
     """Send one OpenAI-compatible completion request to the disagg proxy."""
+    max_tokens, sampling_overrides = _decode_length_overrides(
+        max_gen_length, eos_token_ids,
+    )
     payload = {
         "model": model,
         "prompt": prompt,
-        "max_tokens": max_gen_length,
+        "max_tokens": max_tokens,
         "temperature": 0.0,
         "top_p": 1.0,
         # Keep disagg serving aligned with local LLM.generate() sampling params.
-        "stop_token_ids": eos_token_ids,
         "skip_special_tokens": True,
         "spaces_between_special_tokens": True,
+        **sampling_overrides,
     }
     request_timeout = aiohttp.ClientTimeout(total=timeout)
 
@@ -210,16 +234,19 @@ async def send_completion_request(
 
 def _build_completion_payload(model, prompt, max_gen_length, eos_token_ids):
     """Build the OpenAI-compatible completion request payload."""
+    max_tokens, sampling_overrides = _decode_length_overrides(
+        max_gen_length, eos_token_ids,
+    )
     return {
         "model": model,
         "prompt": prompt,
-        "max_tokens": max_gen_length,
+        "max_tokens": max_tokens,
         "temperature": 0.0,
         "top_p": 1.0,
         # Keep disagg serving aligned with local LLM.generate() sampling params.
-        "stop_token_ids": eos_token_ids,
         "skip_special_tokens": True,
         "spaces_between_special_tokens": True,
+        **sampling_overrides,
     }
 
 
@@ -687,6 +714,13 @@ def main():
 
         prompt_format = dataset2prompt[dataset]
         max_gen = dataset2maxlen[dataset]
+        # Profiling knob: when forcing a fixed decode length, use it here too so
+        # the prompt is truncated to leave room (prompt_max_len = max_length -
+        # max_gen). Otherwise the prompt fills max_model_len and the forced
+        # generation stops at the context limit after only a few tokens.
+        _force_gen = os.environ.get("LONGBENCH_FORCE_MAX_TOKENS")
+        if _force_gen:
+            max_gen = int(_force_gen)
         prompt_max_len = max_length - max_gen
 
         preds = get_predictions(

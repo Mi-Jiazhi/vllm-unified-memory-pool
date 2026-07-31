@@ -3971,6 +3971,57 @@ void copy_staging_pages_to_blocks_from_lists(
 }
 
 // ---------------------------------------------------------------------------
+// Persistent scratch for run_lru_install_fused's compact-input pack + D2H.
+//
+// Two problems this fixes on the worker thread (both stalled the decode main
+// thread and showed up as a GPU bubble):
+//  1. The D2H destination used to be a std::vector (PAGEABLE) host buffer. A
+//     cudaMemcpyAsync into pageable memory is NOT async -- it blocks the calling
+//     thread for the whole copy (~59us observed) and holds CUDA driver context
+//     resources, so the decode main thread's cudaLaunchKernel (e.g. merge) can't
+//     get in => GPU idles. A PINNED (cudaHostAlloc) destination makes the copy a
+//     true async DMA that returns immediately; only the explicit
+//     cudaStreamSynchronize waits, without hogging the driver lock.
+//  2. The device source used to be a per-install torch::empty, which grabs the
+//     process-global PyTorch caching-allocator lock. A persistent cudaMalloc
+//     buffer avoids that entirely.
+//
+// Grow-only, single buffer each. Safe without an event guard because the worker
+// is single-threaded and run_lru_install_fused cudaStreamSynchronizes after the
+// D2H before returning, so both buffers are fully consumed before the next call.
+// ---------------------------------------------------------------------------
+struct LruPackScratch {
+    int64_t* d_pack = nullptr;   // device source for the pack kernel + D2H
+    int64_t* h_pack = nullptr;   // PINNED host destination for the D2H
+    int64_t capacity = 0;        // in int64 elements
+};
+
+static LruPackScratch g_lru_pack;
+
+static void ensure_lru_pack_scratch(int64_t needed_elems) {
+    if (g_lru_pack.d_pack != nullptr && g_lru_pack.h_pack != nullptr
+        && g_lru_pack.capacity >= needed_elems) {
+        return;
+    }
+    // Grow-only. cudaFree/cudaFreeHost sync the device, but this only happens
+    // while the buffers are still growing (a few times during warmup); at steady
+    // state capacity is stable and this is a pure early-return.
+    if (g_lru_pack.d_pack != nullptr) {
+        CHECK_CUDA(cudaFree(g_lru_pack.d_pack));
+        g_lru_pack.d_pack = nullptr;
+    }
+    if (g_lru_pack.h_pack != nullptr) {
+        CHECK_CUDA(cudaFreeHost(g_lru_pack.h_pack));
+        g_lru_pack.h_pack = nullptr;
+    }
+    const size_t bytes = static_cast<size_t>(needed_elems) * sizeof(int64_t);
+    CHECK_CUDA(cudaMalloc(&g_lru_pack.d_pack, bytes));
+    CHECK_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&g_lru_pack.h_pack),
+                             bytes, cudaHostAllocDefault));
+    g_lru_pack.capacity = needed_elems;
+}
+
+// ---------------------------------------------------------------------------
 // run_lru_install_fused: the entire LRU install (plan -> staging->KV scatter ->
 // commit) in ONE call with the GIL released for its whole duration. Used by the
 // background *thread* install path so the worker thread never holds the GIL
@@ -4054,16 +4105,17 @@ py::dict run_lru_install_fused(
         auto lpc_c = local_page_counts.contiguous();
 
         // Pack the 6 compact CUDA int32 inputs into ONE int64 GPU buffer, then one
-        // D2H to host on the worker's current stream (same as the GPU-input planner
-        // path). The packed host ints are fed straight to the CPU planner core --
-        // no py::dict / from_blob. This D2H is now off the decode critical path
-        // (worker thread, GIL released), which is the whole point of thread mode.
-        std::vector<int64_t> packed_host(static_cast<size_t>(packed_values));
+        // D2H to a PINNED host buffer on the worker's current stream. Persistent
+        // scratch (device src + pinned dst): the pinned dst keeps the D2H a true
+        // async DMA (a pageable dst blocked the worker ~59us and hogged the driver
+        // context lock, stalling the decode main thread => GPU bubble), and the
+        // persistent device src avoids the caching-allocator lock. The packed host
+        // ints are fed straight to the CPU planner core -- no py::dict / from_blob.
+        int64_t* packed_host = nullptr;
         if (packed_values > 0) {
-            auto packed_gpu = torch::empty(
-                {packed_values},
-                torch::TensorOptions().dtype(torch::kInt64)
-                    .device(ctx_c.device()));
+            ensure_lru_pack_scratch(packed_values);
+            int64_t* d_packed = g_lru_pack.d_pack;
+            packed_host = g_lru_pack.h_pack;  // pinned
             constexpr int threads = 256;
             const int64_t blocks_i64 = std::min<int64_t>(
                 (packed_values + threads - 1) / threads, 65535);
@@ -4078,18 +4130,18 @@ py::dict run_lru_install_fused(
                 rpc_c.data_ptr<int32_t>(),
                 lpi_c.data_ptr<int32_t>(),
                 lpc_c.data_ptr<int32_t>(),
-                packed_gpu.data_ptr<int64_t>(),
+                d_packed,
                 num_rows, remote_budget, local_budget);
             CHECK_CUDA(cudaGetLastError());
             cudaStream_t stream = at::cuda::getCurrentCUDAStream(
                 ctx_c.get_device());
             CHECK_CUDA(cudaMemcpyAsync(
-                packed_host.data(), packed_gpu.data_ptr<int64_t>(),
+                packed_host, d_packed,
                 static_cast<size_t>(packed_values) * sizeof(int64_t),
                 cudaMemcpyDeviceToHost, stream));
             CHECK_CUDA(cudaStreamSynchronize(stream));
         }
-        const int64_t* pk = packed_host.data();
+        const int64_t* pk = packed_host;
 
         LruPlanResult plan = plan_installs_core_nogil(
             row_req_ptr,

@@ -104,6 +104,14 @@ class LruInstallWorker:
     # -- worker thread ------------------------------------------------------
 
     def _loop(self) -> None:
+        # Bind this dedicated worker thread's current device+stream ONCE (below,
+        # on the first job). The per-job ``with torch.cuda.stream(stream)`` context
+        # manager was ~30-38us of GIL-held torch.cuda Python every install
+        # (device-index resolution, is_available checks, current_stream
+        # save/restore) -- pure GIL contention that stalled the decode main
+        # thread. This thread only ever runs install jobs, so its current stream
+        # can stay the worker stream permanently; no per-job save/restore needed.
+        stream_bound = False
         while True:
             item = self._queue.get()
             if item is None:  # shutdown sentinel
@@ -113,13 +121,16 @@ class LruInstallWorker:
             try:
                 stream = self._stream
                 if stream is not None:
-                    with torch.cuda.stream(stream):
-                        # NOSYNC ordering: wait (on the worker stream, GPU-side)
-                        # for the decode-stream fetch to complete before reading
-                        # the live staging buffer.
-                        if wait_event is not None:
-                            stream.wait_event(wait_event)
-                        job()
+                    if not stream_bound:
+                        torch.cuda.set_device(stream.device)
+                        torch.cuda.set_stream(stream)
+                        stream_bound = True
+                    # NOSYNC ordering: wait (on the worker stream, GPU-side)
+                    # for the decode-stream fetch to complete before reading
+                    # the live staging buffer.
+                    if wait_event is not None:
+                        stream.wait_event(wait_event)
+                    job()
                     # Ensure worker-stream copies out of staging have completed
                     # before drain() lets the caller overwrite staging.
                     stream.synchronize()

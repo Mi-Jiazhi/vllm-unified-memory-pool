@@ -16,6 +16,8 @@
 #include "ATen/cuda/CUDAContext.h"
 #include <c10/cuda/CUDAGuard.h>
 #include <limits>
+#include <map>
+#include <utility>
 #include <vector>
 
 #include "../../common/input_metadata_helper.h"
@@ -223,6 +225,73 @@ void set_params(Masked_multihead_attention_params<T> &params,
 //   True,
 // )
 
+// Persistent multi-block scratch. The multi-block decode path used to allocate
+// and zero four buffers on every call (partial_out/sum/max/block_counter). With
+// phase-4 split attention that is two calls per layer, so 8 fill kernels and 8
+// caching-allocator hits per layer per step -- decode is launch-bound, and that
+// dominated the host time (~40us of a ~53us single_query_attention).
+//
+// The buffers are reused instead, and only zeroed when (re)allocated:
+//   * partial_out/max/sum: every tile block unconditionally writes its own slot
+//     (template hpp:3213-3224), and the reduction only reads oo/tidx < gridDim.z
+//     (hpp:3262, 3294, 3332). Since oo = tidx / THREADS_PER_VALUE and
+//     gridDim.z = seq_len_tile = floor(THREADS_PER_BLOCK / THREADS_PER_VALUE)
+//     (decoderMaskedMultiheadAttention.cu:358), oo never exceeds gridDim.z - 1.
+//     No slot is read before being written, so pre-zeroing is dead work.
+//   * block_counter: must start at 0, but the kernel resets it itself at the end
+//     of the reduction (hpp:3398-3400), so it is already 0 on entry after the
+//     first launch. Only a fresh allocation needs the memset.
+//
+// Reuse is safe because every launch synchronizes through the reduction before
+// its results are consumed, and both phase-4 calls (local, then remote) run in
+// order on the same decode stream.
+struct MultiBlockScratch {
+    at::Tensor partial_out;
+    at::Tensor partial_sum;
+    at::Tensor partial_max;
+    at::Tensor block_counter;
+};
+
+// Keyed by (device, dtype) so a mixed-dtype/multi-GPU process cannot alias.
+static std::map<std::pair<int, int>, MultiBlockScratch>& multi_block_scratch_cache() {
+    static std::map<std::pair<int, int>, MultiBlockScratch> cache;
+    return cache;
+}
+
+// Returns scratch sized at least for (max_seq_len_tile, batch_size, nheads),
+// growing (and zeroing) only when the current buffers are too small.
+static MultiBlockScratch& get_multi_block_scratch(
+    const torch::Tensor& q, int max_seq_len_tile, int batch_size, int nheads, int headdim) {
+    const auto key = std::make_pair(
+        static_cast<int>(q.get_device()), static_cast<int>(q.scalar_type()));
+    MultiBlockScratch& s = multi_block_scratch_cache()[key];
+
+    const int64_t out_elems =
+        static_cast<int64_t>(max_seq_len_tile) * batch_size * nheads * headdim;
+    const int64_t stats_elems =
+        static_cast<int64_t>(batch_size) * nheads * max_seq_len_tile;
+    const int64_t counter_elems = static_cast<int64_t>(batch_size) * nheads;
+
+    if (!s.partial_out.defined() || s.partial_out.numel() < out_elems) {
+        s.partial_out = torch::empty(
+            {out_elems}, torch::TensorOptions().dtype(q.dtype()).device(q.device()));
+    }
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(q.device());
+    if (!s.partial_sum.defined() || s.partial_sum.numel() < stats_elems) {
+        s.partial_sum = torch::empty({stats_elems}, f32);
+    }
+    if (!s.partial_max.defined() || s.partial_max.numel() < stats_elems) {
+        s.partial_max = torch::empty({stats_elems}, f32);
+    }
+    // Only the counter needs a defined initial value; the kernel keeps it at 0
+    // afterwards, so this memset happens once per (device, dtype, grown size).
+    if (!s.block_counter.defined() || s.block_counter.numel() < counter_elems) {
+        s.block_counter = torch::zeros(
+            {counter_elems}, torch::TensorOptions().dtype(torch::kInt32).device(q.device()));
+    }
+    return s;
+}
+
 torch::Tensor single_query_attention(const torch::Tensor q,
                                      const torch::Tensor k,
                                      const torch::Tensor v,
@@ -403,17 +472,15 @@ torch::Tensor single_query_attention(const torch::Tensor q,
             // int max_shared_mem;
             // cudaDeviceGetAttribute(&max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
             max_seq_len_tile = 100;
-            auto partial_out_options = torch::TensorOptions().dtype(q.dtype()).device(q.device());
-            at::Tensor _partial_out = torch::zeros({max_seq_len_tile, batch_size, nheads * headdim}, partial_out_options);
-            auto partial_sum_options = torch::TensorOptions().dtype(torch::kFloat32).device(q.device());
-            at::Tensor _partial_sum = torch::zeros({batch_size, nheads, max_seq_len_tile}, partial_sum_options);
-            at::Tensor _partial_max = torch::zeros({batch_size, nheads, max_seq_len_tile}, partial_sum_options);
-            auto block_counter_options = torch::TensorOptions().dtype(torch::kInt32).device(q.device());
-            at::Tensor _block_counter = torch::zeros({batch_size, nheads}, block_counter_options);
-            partial_out = reinterpret_cast<DataType*>(_partial_out.data_ptr());
-            partial_sum = reinterpret_cast<float*>(_partial_sum.data_ptr());
-            partial_max = reinterpret_cast<float*>(_partial_max.data_ptr());
-            block_counter = reinterpret_cast<int*>(_block_counter.data_ptr());
+            // Persistent scratch: no per-call allocation, no per-call zeroing.
+            // See the MultiBlockScratch comment above for why skipping the fills
+            // is safe.
+            MultiBlockScratch& scratch = get_multi_block_scratch(
+                q, max_seq_len_tile, batch_size, nheads, headdim);
+            partial_out = reinterpret_cast<DataType*>(scratch.partial_out.data_ptr());
+            partial_sum = reinterpret_cast<float*>(scratch.partial_sum.data_ptr());
+            partial_max = reinterpret_cast<float*>(scratch.partial_max.data_ptr());
+            block_counter = reinterpret_cast<int*>(scratch.block_counter.data_ptr());
         }
 
         Masked_multihead_attention_params<DataType> params;

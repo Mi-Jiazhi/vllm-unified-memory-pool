@@ -9864,6 +9864,26 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
             return False
         return attn_metadata.is_single_token_prompt_extend
 
+    def _cast_reuse(self, name: str, src: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Cast ``src`` to ``dtype`` into a persistent per-role buffer.
+
+        A plain ``src.to(dtype)`` allocates a fresh tensor every decode step. The
+        allocation -- not the cast kernel -- is what stalls the host ~100µs+ here:
+        the background LRU install thread holds the CUDA caching-allocator lock,
+        so a per-step allocation blocks on that lock while the GPU idles (a large
+        bubble). Reusing the buffer needs no allocation, so it never contends for
+        that lock; ``copy_`` does the dtype cast in place. The kernel consumes the
+        buffer within the same step before the next reuse, so same-stream ordering
+        makes it race-free (same reasoning as ``_merge_output_buf``). Realloc only
+        on shape/device change.
+        """
+        buf = getattr(self, name, None)
+        if buf is None or buf.shape != src.shape or buf.device != src.device or buf.dtype != dtype:
+            buf = torch.empty_like(src, dtype=dtype)
+            setattr(self, name, buf)
+        buf.copy_(src)
+        return buf
+
     @override
     def forward(
         self,
@@ -10062,9 +10082,9 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
                     )
                 )
                 if decode_query.dtype != torch.float16:
-                    decode_query = decode_query.to(torch.float16)
-                    decode_key = decode_key.to(torch.float16)
-                    decode_value = decode_value.to(torch.float16)
+                    decode_query = self._cast_reuse("_dec_q_f16", decode_query, torch.float16)
+                    decode_key = self._cast_reuse("_dec_k_f16", decode_key, torch.float16)
+                    decode_value = self._cast_reuse("_dec_v_f16", decode_value, torch.float16)
                 result, extra = self._get_decode_attn(layer_idx).forward(
                     decode_query,
                     decode_key,
@@ -10090,9 +10110,9 @@ class LServeAttentionImpl(AttentionImpl[LServeAttentionMetadata]):
         else:
             orig_dtype = query.dtype
             if orig_dtype != torch.float16:
-                query = query.to(torch.float16)
-                key = key.to(torch.float16)
-                value = value.to(torch.float16)
+                query = self._cast_reuse("_dec_q2_f16", query, torch.float16)
+                key = self._cast_reuse("_dec_k2_f16", key, torch.float16)
+                value = self._cast_reuse("_dec_v2_f16", value, torch.float16)
 
             kv_scale_quant_orig = self._get_kv_scale_quant_orig(
                 layer,
