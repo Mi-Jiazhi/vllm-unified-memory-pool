@@ -11,6 +11,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -35,6 +36,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
     NixlConnectorMetadata,
     NixlHandshakePayload,
+    NixlPackedLayerRegion,
     ReqId,
     ReqMeta,
     TransferHandle,
@@ -257,6 +259,13 @@ class NixlBaseConnectorWorker:
         if vllm_config.kv_transfer_config is None:
             raise ValueError("kv_transfer_config must be set for NixlConnector")
         self.kv_transfer_config = vllm_config.kv_transfer_config
+        self._unified_kv_admission_commands = {}
+        self._unified_kv_admission_results = []
+        self._unified_kv_staged_candidates = []
+        self._unified_kv_staged_candidate_by_identity = {}
+        self._unified_kv_worker_step = 0
+        self._unified_kv_active_generations = {}
+        self._unified_kv_retired_generations = {}
 
         self.nixl_backends = vllm_config.kv_transfer_config.get_from_extra_config(
             "backends", ["UCX"]
@@ -418,6 +427,18 @@ class NixlBaseConnectorWorker:
         self.src_xfer_handles_by_tp_ratio: dict[int, list[int]] = {}
         # Map of engine_id -> {tp_rank: nixl_prepped_dlist_handle (int)}.
         self.dst_xfer_side_handles = defaultdict[EngineId, dict[int, int]](dict)
+        # Packed per-layer page descriptors are distinct from the full-frame
+        # descriptors above. Demand fetch must never use a producer block id to
+        # index the decode-local KV pool.
+        self.local_packed_layer_regions: dict[str, NixlPackedLayerRegion] = {}
+        self.local_packed_layer_xfer_handle: int | None = None
+        self._staging_local_dlist_handles: list[int] = []
+        self.remote_packed_layer_regions = defaultdict[
+            EngineId, dict[int, dict[str, NixlPackedLayerRegion]]
+        ](dict)
+        self.remote_packed_layer_xfer_handles = defaultdict[EngineId, dict[int, int]](
+            dict
+        )
 
         # Map of engine_id -> num_blocks. All ranks in the same deployment will
         # have the same number of blocks.
@@ -847,9 +868,113 @@ class NixlBaseConnectorWorker:
         # Forwarding a real layer name rather than a synthetic key
         self.register_kv_caches({first_layer: kv_cache})
 
+    def _build_packed_layer_regions(
+        self,
+        kv_caches: dict[str, torch.Tensor],
+        storage: torch.UntypedStorage,
+        frame_stride_bytes: int,
+    ) -> tuple[NixlPackedLayerRegion, ...]:
+        tensor_layouts = {
+            layer_name: (tensor.offset, tensor.block_stride)
+            for tensor in self.kv_cache_config.kv_cache_tensors
+            if tensor.block_stride > 0
+            for layer_name in tensor.shared_by
+        }
+        namespace_by_layer = {
+            layer_name: namespace_id
+            for namespace_id, group in enumerate(self.kv_cache_config.kv_cache_groups)
+            for layer_name in group.layer_names
+        }
+        base_addr = storage.data_ptr()
+        candidates: list[tuple[int, str, Any, int]] = []
+        for layer_name, spec in self._layer_specs.items():
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = spec.kv_cache_specs[layer_name]
+            if layer_name not in tensor_layouts or layer_name not in kv_caches:
+                continue
+            if not hasattr(spec, "real_page_size_bytes"):
+                continue
+            offset, configured_stride = tensor_layouts[layer_name]
+            if configured_stride != frame_stride_bytes:
+                raise RuntimeError(
+                    f"Unified KV NIXL: layer {layer_name!r} frame stride "
+                    f"{configured_stride} != packed allocation stride "
+                    f"{frame_stride_bytes}."
+                )
+            namespace_id = namespace_by_layer[layer_name]
+            candidates.append((namespace_id, layer_name, spec, offset))
+
+        regions: list[NixlPackedLayerRegion] = []
+        for ordinal, (namespace_id, layer_name, spec, offset) in enumerate(
+            sorted(candidates)
+        ):
+            cache = kv_caches[layer_name]
+            payload_bytes = int(spec.real_page_size_bytes)
+            slot_bytes = int(spec.page_size_bytes)
+            actual_offset = cache.data_ptr() - base_addr
+            actual_stride = cache.stride(0) * cache.element_size()
+            if actual_offset != offset:
+                raise RuntimeError(
+                    f"Unified KV NIXL: layer {layer_name!r} data offset "
+                    f"{actual_offset} != configured offset {offset}."
+                )
+            if actual_stride != frame_stride_bytes:
+                raise RuntimeError(
+                    f"Unified KV NIXL: layer {layer_name!r} tensor stride "
+                    f"{actual_stride} != packed frame stride {frame_stride_bytes}."
+                )
+            if payload_bytes > slot_bytes or offset + slot_bytes > frame_stride_bytes:
+                raise RuntimeError(
+                    f"Unified KV NIXL: invalid packed geometry for {layer_name!r}: "
+                    f"payload={payload_bytes}, slot={slot_bytes}, offset={offset}, "
+                    f"frame_stride={frame_stride_bytes}."
+                )
+            if (
+                getattr(spec, "model_version", None) == "deepseek_v4"
+                and spec.storage_block_size == 16
+                and (payload_bytes, slot_bytes) != (9344, 9792)
+            ):
+                raise RuntimeError(
+                    f"Unified KV NIXL: DeepSeek V4 page16 geometry for "
+                    f"{layer_name!r} must be payload=9344/slot=9792, got "
+                    f"{payload_bytes}/{slot_bytes}."
+                )
+            regions.append(
+                NixlPackedLayerRegion(
+                    layer_name=layer_name,
+                    namespace_id=namespace_id,
+                    region_ordinal=ordinal,
+                    payload_bytes=payload_bytes,
+                    slot_bytes=slot_bytes,
+                    frame_stride_bytes=frame_stride_bytes,
+                    layer_offset_bytes=offset,
+                    num_blocks=self.num_blocks,
+                )
+            )
+        return tuple(regions)
+
+    @staticmethod
+    def _build_packed_layer_blocks(
+        base_addr: int,
+        device_id: int,
+        regions: tuple[NixlPackedLayerRegion, ...],
+    ) -> list[tuple[int, int, int]]:
+        return [
+            (
+                base_addr
+                + block_id * region.frame_stride_bytes
+                + region.layer_offset_bytes,
+                region.payload_bytes,
+                device_id,
+            )
+            for region in regions
+            for block_id in range(region.num_blocks)
+        ]
+
     def _register_packed_kv_cache(
         self,
         storage: torch.UntypedStorage,
+        kv_caches: dict[str, torch.Tensor],
     ) -> None:
         """Register a packed KV cache as a single NIXL region.
 
@@ -890,6 +1015,12 @@ class NixlBaseConnectorWorker:
 
         self.device_id = device_id
         caches_data = [(base_addr, total_size, self.device_id, "")]
+        packed_layer_regions = self._build_packed_layer_regions(
+            kv_caches, storage, block_stride
+        )
+        self.local_packed_layer_regions = {
+            region.layer_name: region for region in packed_layer_regions
+        }
 
         self.block_len_per_layer = [block_stride]
         self.num_regions = 1
@@ -905,6 +1036,16 @@ class NixlBaseConnectorWorker:
         self.src_xfer_handles_by_block_size[self.block_size], (self.src_blocks_data) = (
             self.register_local_xfer_handler(self.block_size)
         )
+        packed_layer_blocks = self._build_packed_layer_blocks(
+            base_addr, self.device_id, packed_layer_regions
+        )
+        if packed_layer_blocks:
+            layer_descs = self.nixl_wrapper.get_xfer_descs(
+                packed_layer_blocks, self.nixl_memory_type
+            )
+            self.local_packed_layer_xfer_handle = self.nixl_wrapper.prep_xfer_dlist(
+                "NIXL_INIT_AGENT", layer_descs
+            )
 
         agent_metadata = NixlAgentMetadata(
             engine_id=self.engine_id,
@@ -922,6 +1063,7 @@ class NixlBaseConnectorWorker:
             physical_blocks_per_logical_kv_block=(
                 self._physical_blocks_per_logical_kv_block
             ),
+            packed_layer_regions=packed_layer_regions,
         )
         assert self.compat_hash is not None
         encoder = msgspec.msgpack.Encoder()
@@ -943,7 +1085,7 @@ class NixlBaseConnectorWorker:
             }
             data_ptrs = {cache.data_ptr() for cache in kv_caches.values()}
             if len(storage_ptrs) == 1 and len(data_ptrs) > 1:
-                self._register_packed_kv_cache(storage)
+                self._register_packed_kv_cache(storage, kv_caches)
                 self.device_kv_caches = kv_caches
                 return
 
@@ -1589,6 +1731,27 @@ class NixlBaseConnectorWorker:
         self.dst_xfer_side_handles[engine_id][remote_tp_rank] = (
             self.nixl_wrapper.prep_xfer_dlist(remote_agent_name, descs)
         )
+        if nixl_agent_meta.packed_layer_regions:
+            if len(nixl_agent_meta.kv_caches_base_addr) != 1:
+                raise RuntimeError(
+                    "Unified KV NIXL packed layer descriptors require exactly "
+                    "one packed remote memory region."
+                )
+            remote_layer_blocks = self._build_packed_layer_blocks(
+                nixl_agent_meta.kv_caches_base_addr[0],
+                nixl_agent_meta.device_id,
+                nixl_agent_meta.packed_layer_regions,
+            )
+            remote_layer_descs = self.nixl_wrapper.get_xfer_descs(
+                remote_layer_blocks, self.nixl_memory_type
+            )
+            self.remote_packed_layer_xfer_handles[engine_id][remote_tp_rank] = (
+                self.nixl_wrapper.prep_xfer_dlist(remote_agent_name, remote_layer_descs)
+            )
+            self.remote_packed_layer_regions[engine_id][remote_tp_rank] = {
+                region.layer_name: region
+                for region in nixl_agent_meta.packed_layer_regions
+            }
 
         if block_size_ratio > 1:
             # when prefill with smaller block_size, we need to init a
@@ -1599,6 +1762,41 @@ class NixlBaseConnectorWorker:
 
         return remote_agent_name
 
+    def _validate_packed_layer_regions(
+        self, remote_regions: tuple[NixlPackedLayerRegion, ...]
+    ) -> None:
+        remote_by_layer = {region.layer_name: region for region in remote_regions}
+        if len(remote_by_layer) != len(remote_regions):
+            raise RuntimeError("Unified KV NIXL remote layer regions are not unique.")
+        if set(remote_by_layer) != set(self.local_packed_layer_regions):
+            raise RuntimeError(
+                "Unified KV NIXL packed layer set mismatch: "
+                f"local={sorted(self.local_packed_layer_regions)}, "
+                f"remote={sorted(remote_by_layer)}."
+            )
+        ordinals = {region.region_ordinal for region in remote_regions}
+        if ordinals != set(range(len(remote_regions))):
+            raise RuntimeError(
+                "Unified KV NIXL remote layer region ordinals must be contiguous."
+            )
+        for layer_name, remote in remote_by_layer.items():
+            local = self.local_packed_layer_regions[layer_name]
+            comparable = (
+                "namespace_id",
+                "region_ordinal",
+                "payload_bytes",
+                "slot_bytes",
+                "frame_stride_bytes",
+                "layer_offset_bytes",
+            )
+            for field_name in comparable:
+                if getattr(local, field_name) != getattr(remote, field_name):
+                    raise RuntimeError(
+                        f"Unified KV NIXL geometry mismatch for {layer_name!r} "
+                        f"field {field_name}: local={getattr(local, field_name)}, "
+                        f"remote={getattr(remote, field_name)}."
+                    )
+
     def _validate_remote_agent_handshake(
         self, nixl_agent_meta: NixlAgentMetadata, remote_tp_size: int
     ):
@@ -1607,6 +1805,8 @@ class NixlBaseConnectorWorker:
         invariants hold true.
         """
         remote_engine_id = nixl_agent_meta.engine_id
+        if self.local_packed_layer_regions or nixl_agent_meta.packed_layer_regions:
+            self._validate_packed_layer_regions(nixl_agent_meta.packed_layer_regions)
 
         assert self.transfer_topo is not None
         remote_info = self.transfer_topo.get_engine_info(remote_engine_id)
@@ -1880,12 +2080,15 @@ class NixlBaseConnectorWorker:
                 indices=indices,
             )
 
-    def get_finished(self) -> tuple[set[str], set[str]]:
+    def get_finished(
+        self, finished_req_ids: set[str] | None = None
+    ) -> tuple[set[str], set[str]]:
         """
         Get requests that are done sending or recving on this specific worker.
         The scheduler process (via the MultiprocExecutor) will use this output
         to track which workers are done.
         """
+        self.release_unified_kv_staging(finished_req_ids or set())
         assert self.transfer_topo is not None
         done_sending = self._get_new_notifs()
         done_recving = self._pop_done_transfers(self._recving_transfers)
@@ -2313,6 +2516,341 @@ class NixlBaseConnectorWorker:
             block_len = self.block_len_per_layer[layer_idx] // (2 if half_block else 1)
         return block_len
 
+    def bind_unified_kv_admission_commands(self, metadata) -> None:
+        """Replace the current step's free-target admission command table."""
+        from vllm.v1.unified_kv.admission import (
+            UnifiedKVAdmissionCommandMetadata,
+        )
+
+        self._unified_kv_worker_step = getattr(self, "_unified_kv_worker_step", 0) + 1
+        if metadata is None:
+            getattr(self, "_unified_kv_admission_commands", {}).clear()
+            return
+        if not isinstance(metadata, UnifiedKVAdmissionCommandMetadata):
+            raise TypeError("Unexpected Unified KV admission command metadata.")
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        replacement_enabled = get_unified_kv_config().replacement_enabled
+        commands = {}
+        for command in metadata.commands:
+            if command.replacement_phase not in ("prepare", "commit", "rollback"):
+                raise ValueError("unsupported Unified KV replacement command phase")
+            if (
+                command.victim_logical_page_id is not None
+                and command.replacement_phase == "prepare"
+                and not replacement_enabled
+            ):
+                raise ValueError("free targets only until replacement is enabled")
+            existing = commands.get(command.identity)
+            if existing is not None and existing != command:
+                raise ValueError(
+                    f"Conflicting admission command for {command.identity!r}."
+                )
+            commands[command.identity] = command
+        self._unified_kv_admission_commands = commands
+        active_generations = getattr(self, "_unified_kv_active_generations", None)
+        if active_generations is None:
+            active_generations = self._unified_kv_active_generations = {}
+        for command in commands.values():
+            active_generations[command.request_id] = max(
+                active_generations.get(command.request_id, 0),
+                command.request_generation,
+            )
+
+    def get_unified_kv_admission_command(self, identity):
+        """Resolve against the command table for the current worker step."""
+        return getattr(self, "_unified_kv_admission_commands", {}).get(identity)
+
+    def record_unified_kv_admission_result(self, result) -> None:
+        """Collect one successful page admission for the next worker metadata."""
+        from vllm.v1.unified_kv.admission import AdmissionResult
+
+        if not isinstance(result, AdmissionResult):
+            raise TypeError("Unified KV admission result has an unexpected type.")
+        command = getattr(self, "_unified_kv_admission_commands", {}).get(
+            result.identity
+        )
+        if command is None:
+            self.record_unified_kv_admission_rejected()
+            raise ValueError(
+                "Unified KV admission result has no matching worker command."
+            )
+        if (
+            result.target_block_id != command.target_block_id
+            or result.staged_version != command.staged_version
+            or result.fetch_epoch != command.staging_fetch_epoch
+            or result.layer_name != command.layer_name
+            or result.staged_score != command.staged_score
+            or result.victim_logical_page_id != command.victim_logical_page_id
+            or result.victim_version != command.victim_version
+            or result.victim_fetch_epoch != command.victim_fetch_epoch
+            or result.victim_score != command.victim_score
+            or result.victim_request_id != command.victim_request_id
+            or result.victim_request_generation != command.victim_request_generation
+            or (
+                command.victim_logical_page_id is not None
+                and result.replacement_phase != "copied"
+            )
+        ):
+            self.record_unified_kv_admission_rejected()
+            raise ValueError("Unified KV admission result conflicts with its command.")
+        completed = replace(
+            result, worker_step=getattr(self, "_unified_kv_worker_step", 0)
+        )
+        results = getattr(self, "_unified_kv_admission_results", None)
+        if results is None:
+            results = self._unified_kv_admission_results = []
+        for existing in results:
+            if existing.identity == completed.identity:
+                if existing != completed:
+                    raise ValueError(
+                        "Conflicting Unified KV admission results for "
+                        f"identity={completed.identity!r}."
+                    )
+                stats = getattr(self, "xfer_stats", None)
+                if stats is not None:
+                    stats.record_admission_install_ack_dedup()
+                return
+        results.append(completed)
+        stats = getattr(self, "xfer_stats", None)
+        if stats is not None:
+            stats.record_admission_install_ack()
+
+    @staticmethod
+    def _make_unified_kv_staged_candidate(candidate):
+        """Normalize a retained staging entry to admission wire metadata."""
+        from vllm.v1.unified_kv.admission import AdmissionResult
+
+        if isinstance(candidate, AdmissionResult):
+            if candidate.action != "staging_only":
+                raise ValueError("Staged candidates must use the staging_only action.")
+            if candidate.copy_completed or candidate.target_block_id is not None:
+                raise ValueError("Staged candidates cannot contain a target block.")
+            if any(
+                value is not None
+                for value in (
+                    candidate.victim_logical_page_id,
+                    candidate.victim_version,
+                    candidate.victim_fetch_epoch,
+                    candidate.victim_score,
+                )
+            ):
+                raise ValueError("Staged candidates support free targets only.")
+            return candidate
+
+        key = getattr(candidate, "key", candidate)
+        values = {
+            name: getattr(candidate, name, getattr(key, name, None))
+            for name in (
+                "request_id",
+                "namespace_id",
+                "layer_name",
+                "logical_page_id",
+                "fetch_epoch",
+                "staged_version",
+                "staged_score",
+                "request_generation",
+            )
+        }
+        if values["staged_version"] is None:
+            values["staged_version"] = 0
+        return AdmissionResult(
+            request_id=values["request_id"],
+            namespace_id=values["namespace_id"],
+            layer_name=values["layer_name"],
+            logical_page_id=values["logical_page_id"],
+            action="staging_only",
+            copy_completed=False,
+            target_block_id=None,
+            victim_logical_page_id=None,
+            fetch_epoch=values["fetch_epoch"],
+            staged_version=values["staged_version"],
+            victim_version=None,
+            staged_score=values["staged_score"],
+            victim_score=None,
+            worker_step=0,
+            victim_fetch_epoch=None,
+            request_generation=values["request_generation"] or 0,
+        )
+
+    def record_unified_kv_staged_candidate(self, candidate) -> None:
+        """Collect a retained staging candidate without requiring a command."""
+        staged = replace(
+            self._make_unified_kv_staged_candidate(candidate),
+            worker_step=getattr(self, "_unified_kv_worker_step", 0),
+        )
+        candidates = getattr(self, "_unified_kv_staged_candidates", None)
+        if candidates is None:
+            candidates = self._unified_kv_staged_candidates = []
+        by_identity = getattr(self, "_unified_kv_staged_candidate_by_identity", None)
+        if by_identity is None:
+            by_identity = self._unified_kv_staged_candidate_by_identity = {
+                existing.identity: existing for existing in candidates
+            }
+        active_generations = getattr(self, "_unified_kv_active_generations", {})
+        retired_generations = getattr(self, "_unified_kv_retired_generations", {})
+        active_generation = active_generations.get(staged.request_id)
+        if (active_generation is None and staged.request_id in retired_generations) or (
+            active_generation is not None
+            and staged.request_generation != active_generation
+        ):
+            self.release_unified_kv_staging(
+                {(staged.request_id, staged.request_generation)}
+            )
+            stats = getattr(self, "xfer_stats", None)
+            if stats is not None:
+                stats.record_admission_worker_rejected()
+            return
+        existing = by_identity.get(staged.identity)
+        if existing is not None:
+            if existing != staged:
+                raise ValueError(
+                    "Conflicting Unified KV staged candidates for "
+                    f"identity={staged.identity!r}."
+                )
+            stats = getattr(self, "xfer_stats", None)
+            if stats is not None:
+                stats.record_admission_candidate_dedup()
+            return
+        by_identity[staged.identity] = staged
+        candidates.append(staged)
+        stats = getattr(self, "xfer_stats", None)
+        if stats is not None:
+            stats.record_admission_candidate()
+
+    record_unified_kv_staging_candidate = record_unified_kv_staged_candidate
+    record_unified_kv_admission_candidate = record_unified_kv_staged_candidate
+
+    def set_unified_kv_request_generations(self, generations: dict[str, int]) -> None:
+        """Publish scheduler generations used to reject stale candidates."""
+        previous = getattr(self, "_unified_kv_active_generations", {})
+        retired = getattr(self, "_unified_kv_retired_generations", None)
+        if retired is None:
+            retired = self._unified_kv_retired_generations = {}
+        for request_id, generation in previous.items():
+            if generations.get(request_id) != generation:
+                retired.setdefault(request_id, set()).add(generation)
+        self._unified_kv_active_generations = dict(generations)
+
+    def record_unified_kv_admission_backend_duplicate_reads(
+        self, count: int = 1
+    ) -> None:
+        stats = getattr(self, "xfer_stats", None)
+        if stats is not None:
+            stats.record_admission_backend_duplicate_reads(count)
+
+    def record_unified_kv_admission_copy(
+        self, count: int = 1, payload_bytes: int = 0
+    ) -> None:
+        stats = getattr(self, "xfer_stats", None)
+        if stats is not None:
+            stats.record_admission_worker_copy(count, payload_bytes)
+
+    def record_unified_kv_admission_retained(
+        self, count: int = 1, occupancy: int | None = None
+    ) -> None:
+        stats = getattr(self, "xfer_stats", None)
+        if stats is not None:
+            stats.record_admission_worker_retained(count)
+            if occupancy is not None:
+                stats.set_admission_retained_occupancy(occupancy)
+
+    def record_unified_kv_admission_rejected(self, count: int = 1) -> None:
+        stats = getattr(self, "xfer_stats", None)
+        if stats is not None:
+            stats.record_admission_worker_rejected(count)
+
+    def record_unified_kv_admission_duplicate_read(self, count: int = 1) -> None:
+        stats = getattr(self, "xfer_stats", None)
+        if stats is not None:
+            stats.record_admission_duplicate_read(count)
+
+    def record_unified_kv_admission_retained_hit(self, count: int = 1) -> None:
+        stats = getattr(self, "xfer_stats", None)
+        if stats is not None:
+            stats.record_admission_retained_hit(count)
+
+    def record_unified_kv_admission_retained_release(self, count: int = 1) -> None:
+        stats = getattr(self, "xfer_stats", None)
+        if stats is not None:
+            stats.record_admission_retained_release(count)
+
+    # Short callback spellings used by staging providers.
+    record_unified_kv_copy = record_unified_kv_admission_copy
+    record_unified_kv_retained = record_unified_kv_admission_retained
+    record_unified_kv_rejected = record_unified_kv_admission_rejected
+    record_unified_kv_admission_worker_copy = record_unified_kv_admission_copy
+    record_unified_kv_admission_worker_retained = record_unified_kv_admission_retained
+    record_unified_kv_admission_worker_rejected = record_unified_kv_admission_rejected
+    record_unified_kv_duplicate_read = record_unified_kv_admission_duplicate_read
+    record_unified_kv_retained_hit = record_unified_kv_admission_retained_hit
+    record_unified_kv_retained_release = record_unified_kv_admission_retained_release
+
+    def build_unified_kv_admission_worker_meta(self):
+        """Drain completed admissions and staged candidates for this step."""
+        from vllm.v1.unified_kv.admission import UnifiedKVAdmissionWorkerMetadata
+
+        admission_results = getattr(self, "_unified_kv_admission_results", None) or []
+        staged_candidates = getattr(self, "_unified_kv_staged_candidates", None) or []
+        if not admission_results and not staged_candidates:
+            return None
+        results = tuple(admission_results)
+        candidates = tuple(staged_candidates)
+        admission_results.clear()
+        staged_candidates.clear()
+        getattr(self, "_unified_kv_staged_candidate_by_identity", {}).clear()
+        fields = getattr(UnifiedKVAdmissionWorkerMetadata, "__dataclass_fields__", {})
+        if "staged_candidates" not in fields:
+            # Keep older metadata schemas usable while the explicit field is
+            # rolled out. Staging-only results still bypass command validation.
+            return UnifiedKVAdmissionWorkerMetadata(results=results + candidates)
+        return UnifiedKVAdmissionWorkerMetadata(
+            results=results, staged_candidates=candidates
+        )
+
+    def release_unified_kv_staging(
+        self, finished_req_ids: set[str] | set[tuple[str, int]]
+    ) -> None:
+        """Release retained staging pages by request ID or exact generation."""
+        if not finished_req_ids:
+            return
+        from vllm.v1.unified_kv.staging_registry import (
+            release_retained_staging_requests,
+        )
+
+        retired_generations = getattr(self, "_unified_kv_retired_generations", {})
+        exact_ids = {
+            (request_id, generation)
+            for request_id in finished_req_ids
+            if isinstance(request_id, str)
+            for generation in retired_generations.get(request_id, ())
+        }
+        exact_ids.update(
+            identity for identity in finished_req_ids if isinstance(identity, tuple)
+        )
+        legacy_ids = {
+            request_id
+            for request_id in finished_req_ids
+            if isinstance(request_id, str) and request_id not in retired_generations
+        }
+        release_retained_staging_requests(exact_ids | legacy_ids)
+
+    def build_connector_worker_meta(self):
+        """Build producer-side Unified KV warm metadata at the wire boundary."""
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.warm_metadata import (
+            UnifiedKVWarmPageWorkerMetadata,
+            get_unified_kv_warm_page_collector,
+        )
+
+        config = get_unified_kv_config()
+        if not config.enabled or config.role != "producer":
+            return None
+        candidates = get_unified_kv_warm_page_collector().take_all()
+        if not candidates:
+            return None
+        return UnifiedKVWarmPageWorkerMetadata.from_candidates(candidates)
+
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         """
         Get the KV transfer stats for the connector.
@@ -2359,7 +2897,14 @@ class NixlBaseConnectorWorker:
             return
 
         now = time.perf_counter()
+        active_demand_engines = {
+            meta.remote.engine_id
+            for meta in getattr(self, "_demand_fetch_requests", {}).values()
+            if meta.remote is not None
+        }
         for eid, last_active in list(self._engine_last_active.items()):
+            if eid in active_demand_engines:
+                continue
             if now - last_active > self._engine_ttl:
                 self._cleanup_remote_engine(eid)
 
@@ -2376,6 +2921,9 @@ class NixlBaseConnectorWorker:
 
         for handle in self.dst_xfer_side_handles.pop(engine_id).values():
             self.nixl_wrapper.release_dlist_handle(handle)
+        for handle in self.remote_packed_layer_xfer_handles.pop(engine_id, {}).values():
+            self.nixl_wrapper.release_dlist_handle(handle)
+        self.remote_packed_layer_regions.pop(engine_id, None)
         for agent_name in self._remote_agents.pop(engine_id).values():
             self.nixl_wrapper.remove_remote_agent(agent_name)
 
@@ -2406,6 +2954,15 @@ class NixlBaseConnectorWorker:
             for handle in handles:
                 self.nixl_wrapper.release_xfer_handle(handle)
         self._recving_transfers.clear()
+        for handle in getattr(self, "_active_demand_fetch_handles", set()):
+            self.nixl_wrapper.release_xfer_handle(handle)
+        getattr(self, "_active_demand_fetch_handles", set()).clear()
+        if self.local_packed_layer_xfer_handle is not None:
+            self.nixl_wrapper.release_dlist_handle(self.local_packed_layer_xfer_handle)
+            self.local_packed_layer_xfer_handle = None
+        for handle in self._staging_local_dlist_handles:
+            self.nixl_wrapper.release_dlist_handle(handle)
+        self._staging_local_dlist_handles.clear()
         for handle in self.src_xfer_handles_by_block_size.values():
             self.nixl_wrapper.release_dlist_handle(handle)
         self.src_xfer_handles_by_block_size.clear()

@@ -59,5 +59,23 @@ async def show_server_info(
     return JSONResponse(content=server_info)
 
 
+@router.get("/unified_kv_runtime")
+async def show_unified_kv_runtime(raw_request: Request):
+    """Return live Unified KV group metadata and admission counters."""
+    engine_client = raw_request.app.state.engine_client
+    engine_core = getattr(engine_client, "engine_core", engine_client)
+    if hasattr(engine_core, "call_utility_async"):
+        metadata, admission = await asyncio.gather(
+            engine_core.call_utility_async("get_kv_cache_group_metadata"),
+            engine_core.call_utility_async("get_unified_kv_admission_runtime"),
+        )
+    else:
+        metadata, admission = await asyncio.gather(
+            asyncio.to_thread(engine_core.get_kv_cache_group_metadata),
+            asyncio.to_thread(engine_core.get_unified_kv_admission_runtime),
+        )
+    return JSONResponse(content={"groups": metadata, "admission": admission})
+
+
 def attach_router(app: FastAPI):
     app.include_router(router)

@@ -36,6 +36,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request
+from vllm.v1.unified_kv.config import get_unified_kv_config
+from vllm.v1.unified_kv.policy import transfer_mode_for_kv_cache_spec
 from vllm.v1.utils import tensor_data
 
 # BlockHash represents the hash of a single KV-cache block used for
@@ -922,6 +924,33 @@ def get_max_concurrency_for_kv_cache_config(
     """
     Get the maximum concurrency for the given KV cache configuration.
     """
+    if all(
+        isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+        for group in kv_cache_config.kv_cache_groups
+    ):
+        partial_pages: list[int] = []
+        legacy_pages = 0
+        for group in kv_cache_config.kv_cache_groups:
+            spec = cast(UniformTypeKVCacheSpecs, group.kv_cache_spec)
+            num_pages = spec.max_memory_usage_pages(vllm_config)
+            is_partial_csa = all(
+                transfer_mode_for_kv_cache_spec(spec.kv_cache_specs[layer_name])
+                == "partial"
+                for layer_name in group.layer_names
+            )
+            if is_partial_csa:
+                partial_pages.append(num_pages)
+            else:
+                legacy_pages += num_pages
+
+        if partial_pages:
+            # Legacy managers share the root allocator, so their requirements
+            # add. Per-layer CSA managers use independent namespaces, so only
+            # the largest CSA requirement contributes. This is also the M1
+            # shared-CSA requirement when ``partial_pages`` has one element.
+            num_blocks_per_request = legacy_pages + max(partial_pages)
+            return kv_cache_config.num_blocks / num_blocks_per_request
+
     num_layer_per_group = max(
         len(group.layer_names) for group in kv_cache_config.kv_cache_groups
     )
@@ -1236,9 +1265,22 @@ def _bucket_layers_by_page_size(
     (they have independent block tables so block-id namespaces never collide).
     """
     buckets: dict[int, list[list[str]]] = defaultdict(list)
+    # Per-layer CSA groups (Milestone 2) must NOT alias the same physical
+    # slot: each layer's namespace pool reuses the same numeric block ids, so
+    # every CSA layer needs a globally unique slot. Share one slot counter
+    # across all partial-transfer groups; other groups keep per-group
+    # counters and the existing intentional aliasing.
+    partial_slot_count: dict[int, int] = defaultdict(int)
     for group in kv_cache_groups:
         spec = group.kv_cache_spec
-        slot_count: dict[int, int] = defaultdict(int)
+        is_partial_csa = isinstance(spec, UniformTypeKVCacheSpecs) and all(
+            transfer_mode_for_kv_cache_spec(spec.kv_cache_specs[layer_name])
+            == "partial"
+            for layer_name in group.layer_names
+        )
+        slot_count: dict[int, int] = (
+            partial_slot_count if is_partial_csa else defaultdict(int)
+        )
         for layer_name in group.layer_names:
             if isinstance(spec, UniformTypeKVCacheSpecs):
                 ps = spec.kv_cache_specs[layer_name].page_size_bytes
@@ -1498,6 +1540,8 @@ def unify_hybrid_kv_cache_specs(kv_cache_spec: dict[str, KVCacheSpec]):
 
 def group_and_unify_kv_cache_specs(
     kv_cache_spec: dict[str, KVCacheSpec],
+    *,
+    split_unified_kv_transfer_modes: bool = False,
 ) -> list[UniformTypeKVCacheSpecs] | None:
     """
     Group the KV cache specs and unify each group into one UniformTypeKVCacheSpecs.
@@ -1508,7 +1552,7 @@ def group_and_unify_kv_cache_specs(
     ):
         return None
 
-    mla_specs: dict[str, KVCacheSpec] = {}
+    grouped_mla_specs: dict[str, dict[str, KVCacheSpec]] = defaultdict(dict)
     grouped_swa_mla_specs: dict[tuple[int, int], dict[str, KVCacheSpec]] = defaultdict(
         dict
     )
@@ -1519,11 +1563,19 @@ def group_and_unify_kv_cache_specs(
         if isinstance(spec, SlidingWindowMLASpec):
             grouped_swa_mla_specs[(spec.block_size, spec.sliding_window)][name] = spec
         elif isinstance(spec, MLAAttentionSpec):
-            mla_specs[name] = spec
+            transfer_mode = (
+                transfer_mode_for_kv_cache_spec(spec)
+                if split_unified_kv_transfer_modes
+                else "combined"
+            )
+            grouped_mla_specs[transfer_mode][name] = spec
 
-    assert len(mla_specs) > 0
-    mla_uniform_spec = UniformTypeKVCacheSpecs.from_specs(mla_specs)
-    assert mla_uniform_spec is not None
+    assert grouped_mla_specs
+    mla_uniform_specs: list[UniformTypeKVCacheSpecs] = []
+    for spec_dict in grouped_mla_specs.values():
+        uniform_spec = UniformTypeKVCacheSpecs.from_specs(spec_dict)
+        assert uniform_spec is not None
+        mla_uniform_specs.append(uniform_spec)
 
     swa_uniform_specs: list[UniformTypeKVCacheSpecs] = []
     for spec_dict in grouped_swa_mla_specs.values():
@@ -1531,7 +1583,7 @@ def group_and_unify_kv_cache_specs(
         assert uniform_spec is not None
         swa_uniform_specs.append(uniform_spec)
 
-    return [mla_uniform_spec, *swa_uniform_specs]
+    return [*mla_uniform_specs, *swa_uniform_specs]
 
 
 def _approximate_gcd(values: Sequence[int], *, lower_bound: int | None = None) -> int:
@@ -1578,17 +1630,48 @@ def _get_kv_cache_groups_uniform_groups(
     assert len(grouped_specs) > 0 and all(
         isinstance(spec, UniformTypeKVCacheSpecs) for spec in grouped_specs
     )
-    # For now, we restrict the first grouped_spec to be UniformTypeKVCacheSpecs
-    # containing only MLAAttentionSpec.
-    full_mla_spec = grouped_specs[0]
-    assert all(
-        isinstance(spec, MLAAttentionSpec)
-        for spec in full_mla_spec.kv_cache_specs.values()
+    mla_specs = [
+        group
+        for group in grouped_specs
+        if all(
+            isinstance(spec, MLAAttentionSpec) for spec in group.kv_cache_specs.values()
+        )
+    ]
+    assert mla_specs
+
+    # Milestone 2 (per-layer block table): with Unified KV enabled at a
+    # non-default CSA storage page, split the shared CSA ("partial") group
+    # into one residency group per C4A layer so every layer owns an
+    # independent block table/namespace. Group identity is the stable layer
+    # name, identical for producer and consumer. HCA/indexer/MTP layers are
+    # not partial-transfer and stay in the combined full group.
+    unified_kv_config = get_unified_kv_config()
+    split_csa_per_layer = (
+        unified_kv_config.enabled and unified_kv_config.csa_storage_page_size != 64
     )
-    full_mla_group = KVCacheGroupSpec(
-        layer_names=list(full_mla_spec.kv_cache_specs.keys()),
-        kv_cache_spec=full_mla_spec,
-    )
+    mla_groups: list[KVCacheGroupSpec] = []
+    for spec in mla_specs:
+        is_partial_csa = all(
+            transfer_mode_for_kv_cache_spec(s) == "partial"
+            for s in spec.kv_cache_specs.values()
+        )
+        if split_csa_per_layer and is_partial_csa and len(spec.kv_cache_specs) > 1:
+            for layer_name, layer_spec in spec.kv_cache_specs.items():
+                sub_spec = UniformTypeKVCacheSpecs.from_specs({layer_name: layer_spec})
+                assert sub_spec is not None
+                mla_groups.append(
+                    KVCacheGroupSpec(
+                        layer_names=[layer_name],
+                        kv_cache_spec=sub_spec,
+                    )
+                )
+        else:
+            mla_groups.append(
+                KVCacheGroupSpec(
+                    layer_names=list(spec.kv_cache_specs),
+                    kv_cache_spec=spec,
+                )
+            )
 
     # We define a layer tuple as a group of layers with different page sizes, and
     # one UniformTypeKVCacheSpecs contains a list of layer tuples.
@@ -1602,14 +1685,22 @@ def _get_kv_cache_groups_uniform_groups(
     ]
     # Choose `num_layer_tuples` to minimize total padding across groups.
     num_layer_tuples = _approximate_gcd(
-        num_layer_tuples_per_group, lower_bound=num_layer_tuples_per_group[0]
+        num_layer_tuples_per_group,
+        lower_bound=max(spec.get_num_layer_tuples() for spec in mla_specs),
     )
     # Round up to the nearest multiple of `num_layer_tuples` (i.e., padding)
     num_layer_tuples_per_group = [
         round_up(x, num_layer_tuples) for x in num_layer_tuples_per_group
     ]
 
-    swa_mla_specs = grouped_specs[1:]
+    swa_mla_specs = [
+        group
+        for group in grouped_specs
+        if all(
+            isinstance(spec, SlidingWindowMLASpec)
+            for spec in group.kv_cache_specs.values()
+        )
+    ]
     assert all(
         isinstance(spec, SlidingWindowMLASpec)
         for group in swa_mla_specs
@@ -1620,18 +1711,33 @@ def _get_kv_cache_groups_uniform_groups(
     # Possibly padding layer tuples for this.
     # Additionally, we also pad KV blocks in each SWA layer, to align the page size
     # with the corresponding layer in the full-MLA group.
-    all_page_sizes = full_mla_spec.get_page_sizes()
+    all_page_sizes = {
+        page_size for mla_spec in mla_specs for page_size in mla_spec.get_page_sizes()
+    }
+    # The largest page in the whole layout. When no MLA page can hold a
+    # SWA/state page (e.g. the C4A compressor state page 32832B next to a
+    # small UNIFIED_KV CSA storage page), pad it up to this page instead of
+    # forming a new bucket: that bucket exists anyway (e.g. the SWA 37440B
+    # bucket), so merging in adds no new packed slots. When this *is* the
+    # largest page (the SWA page itself), padding to it is a no-op.
+    max_page_size = max(
+        page_size
+        for spec in [*mla_specs, *swa_mla_specs]
+        for page_size in spec.get_page_sizes()
+    )
     swa_mla_groups = []
     for sm_spec in swa_mla_specs:
         sm_page_sizes = sm_spec.get_page_sizes()
         layers_per_size: dict[int, list[str]] = defaultdict(list)
-        assert max(sm_page_sizes) <= max(all_page_sizes)
 
         # Unify page size by padding layers' page_size to the nearest larger page_size.
         # Compute candidate (nearest larger page_size) for each unique page size.
         size_to_candidate: dict[int, int] = {}
         for ps in sm_page_sizes:
-            size_to_candidate[ps] = min(x for x in all_page_sizes if x >= ps)
+            larger_page_sizes = [x for x in all_page_sizes if x >= ps]
+            size_to_candidate[ps] = (
+                min(larger_page_sizes) if larger_page_sizes else max_page_size
+            )
         # Pad and collect layer names per page size.
         for layer_name, layer_spec in sm_spec.kv_cache_specs.items():
             current_size = layer_spec.page_size_bytes
@@ -1667,7 +1773,7 @@ def _get_kv_cache_groups_uniform_groups(
                 )
             )
 
-    return [full_mla_group, *swa_mla_groups]
+    return [*mla_groups, *swa_mla_groups]
 
 
 def _annotate_eagle_groups_deepseek_v4(
@@ -1725,7 +1831,10 @@ def get_kv_cache_groups(
         # full attention, or all layers are sliding window attention with the
         # same window size). Put all layers into one group.
         return _get_kv_cache_groups_uniform_type(uniform_spec)
-    elif grouped_specs := group_and_unify_kv_cache_specs(kv_cache_spec):
+    elif grouped_specs := group_and_unify_kv_cache_specs(
+        kv_cache_spec,
+        split_unified_kv_transfer_modes=get_unified_kv_config().enabled,
+    ):
         # DeepseekV4 case: All layers need the same number of token slots,
         # yet some layers are full attention while others are sliding window
         # attention in different sizes. Need to group layers into multiple
@@ -1825,27 +1934,47 @@ def _max_memory_usage_bytes_from_groups(
         isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
         for group in kv_cache_groups
     ):
-        # Special case (only DeepseekV4 for now): all groups are
-        # UniformTypeKVCacheSpecs.
-        # They must already be page_size aligned and share a common padded
-        # layer-tuple layout. Even groups with fewer actual tuples still reserve
-        # the global number of tuple slots in the shared tensor layout.
-        full_mla_spec = cast(UniformTypeKVCacheSpecs, kv_cache_groups[0].kv_cache_spec)
-        layer_tuple_bytes = sum(full_mla_spec.get_page_sizes())
-        num_layer_tuples = max(
-            cast(UniformTypeKVCacheSpecs, group.kv_cache_spec).get_num_layer_tuples()
-            for group in kv_cache_groups
+        # DeepSeek V4 packed layout. One BlockPool allocation reserves a full
+        # packed block stride, even though a cache group uses only its own
+        # tensor slots. Sum each group's maximum page count and multiply by
+        # the packed bytes reserved for one block ID.
+        packed_bytes_per_block = sum(
+            page_size * len(slots)
+            for page_size, slots in _bucket_layers_by_page_size(kv_cache_groups).items()
         )
 
-        total_max_mem_usage_bytes = 0
-        for group in kv_cache_groups:
-            group_spec = cast(UniformTypeKVCacheSpecs, group.kv_cache_spec)
-            g_max_mem_usage_pages = group_spec.max_memory_usage_pages(vllm_config)
-            g_max_mem_usage_page_bytes = (
-                num_layer_tuples * g_max_mem_usage_pages * layer_tuple_bytes
+        def is_partial_csa(group: KVCacheGroupSpec) -> bool:
+            spec = cast(UniformTypeKVCacheSpecs, group.kv_cache_spec)
+            return all(
+                transfer_mode_for_kv_cache_spec(spec.kv_cache_specs[name]) == "partial"
+                for name in group.layer_names
             )
-            total_max_mem_usage_bytes += g_max_mem_usage_page_bytes
-        return total_max_mem_usage_bytes
+
+        # Per-layer CSA groups (Milestone 2) draw from independent namespace
+        # id spaces, but their pages live in the same shared frame array at
+        # distinct slots: block id k serves every CSA layer's k-th page at
+        # its own slot simultaneously. Their frame requirement is therefore
+        # the *maximum* admission of any CSA group, not the sum (which would
+        # charge each layer a full stride for pages that share a frame).
+        # A single shared CSA group (Milestone 1) is a one-element max, i.e.
+        # unchanged.
+        partial_pages = [
+            cast(UniformTypeKVCacheSpecs, group.kv_cache_spec).max_memory_usage_pages(
+                vllm_config
+            )
+            for group in kv_cache_groups
+            if is_partial_csa(group)
+        ]
+        other_pages = sum(
+            cast(
+                UniformTypeKVCacheSpecs,
+                group.kv_cache_spec,
+            ).max_memory_usage_pages(vllm_config)
+            for group in kv_cache_groups
+            if not is_partial_csa(group)
+        )
+        total_max_pages = other_pages + (max(partial_pages) if partial_pages else 0)
+        return packed_bytes_per_block * total_max_pages
 
     # General case: group_size pools, each shared by one layer per group
     # Memory = group_size * page_size * blocks_for_max_len

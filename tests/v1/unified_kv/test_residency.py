@@ -1,0 +1,207 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import pytest
+
+from vllm.v1.unified_kv.residency import (
+    REMOTE_PAGE_BLOCK_ID,
+    PageResidencyState,
+    ResidencyKey,
+    ResidencyRecord,
+    ResidencyStateStore,
+    ResidencyTransitionError,
+    build_page_residency,
+)
+
+pytestmark = pytest.mark.cpu_test
+
+
+def test_remote_page_block_id_is_not_valid_block_zero():
+    assert REMOTE_PAGE_BLOCK_ID == -1
+    assert REMOTE_PAGE_BLOCK_ID != 0
+
+
+def test_build_page_residency_marks_local_and_remote_pages():
+    entries = build_page_residency(
+        5,
+        {0: 10, 3: 12},
+        remote_owner_rank=7,
+        scores=[0.1, 0.2, 0.3, 0.4, 0.5],
+    )
+
+    assert [entry.logical_page_id for entry in entries] == [0, 1, 2, 3, 4]
+    assert [entry.state for entry in entries] == [
+        PageResidencyState.LOCAL_READY,
+        PageResidencyState.REMOTE,
+        PageResidencyState.REMOTE,
+        PageResidencyState.LOCAL_READY,
+        PageResidencyState.REMOTE,
+    ]
+    assert [entry.local_block_id for entry in entries] == [
+        10,
+        None,
+        None,
+        12,
+        None,
+    ]
+    assert [entry.block_id_or_remote for entry in entries] == [
+        10,
+        REMOTE_PAGE_BLOCK_ID,
+        REMOTE_PAGE_BLOCK_ID,
+        12,
+        REMOTE_PAGE_BLOCK_ID,
+    ]
+    assert all(entry.remote_owner_rank == 7 for entry in entries)
+    assert entries[4].score == 0.5
+
+
+def test_remote_pages_do_not_carry_releasable_local_blocks():
+    entries = build_page_residency(3, {1: 42})
+
+    remote_entries = [
+        entry for entry in entries if entry.state == PageResidencyState.REMOTE
+    ]
+    assert remote_entries
+    assert all(entry.local_block_id is None for entry in remote_entries)
+    assert all(
+        entry.block_id_or_remote == REMOTE_PAGE_BLOCK_ID
+        for entry in remote_entries
+    )
+
+
+def test_local_block_id_must_not_use_remote_sentinel():
+    with pytest.raises(ValueError, match="remote sentinel"):
+        build_page_residency(2, {0: REMOTE_PAGE_BLOCK_ID})
+
+
+def test_negative_page_count_builds_empty_residency():
+    assert build_page_residency(-1, {}) == []
+
+
+def _key(page=0):
+    return ResidencyKey(namespace_id=1, request_id="r0", logical_page_id=page)
+
+
+def test_state_store_enforces_payload_invariants_and_versions():
+    store = ResidencyStateStore()
+    key = _key()
+    assert store.ensure_remote(key).version == 0
+
+    fetching = store.transition(
+        key,
+        PageResidencyState.REMOTE,
+        PageResidencyState.FETCHING,
+        staging_slot=3,
+        fetch_epoch=7,
+    )
+    assert fetching.version == 1
+    assert fetching.local_block_id is None
+    assert fetching.staging_slot == 3
+    assert fetching.fetch_epoch == 7
+
+    staged = store.transition(
+        key,
+        PageResidencyState.FETCHING,
+        PageResidencyState.STAGED,
+        expected_epoch=7,
+    )
+    assert staged.version == 2
+    assert staged.staging_slot == 3
+    remote = store.transition(
+        key, PageResidencyState.STAGED, PageResidencyState.REMOTE,
+        expected_epoch=7,
+    )
+    assert remote.version == 3
+    assert remote.local_block_id is None
+    assert remote.staging_slot is None
+    assert remote.fetch_epoch is None
+
+
+def test_state_store_rejects_illegal_and_stale_transitions():
+    store = ResidencyStateStore()
+    key = _key()
+    store.initialize_local(key, 11)
+
+    with pytest.raises(ResidencyTransitionError, match="illegal"):
+        store.transition(key, PageResidencyState.LOCAL_READY,
+                         PageResidencyState.REMOTE)
+    store.transition(key, PageResidencyState.LOCAL_READY,
+                     PageResidencyState.EVICTING)
+    with pytest.raises(ResidencyTransitionError, match="stale"):
+        store.transition(key, PageResidencyState.EVICTING,
+                         PageResidencyState.REMOTE, expected_epoch=1)
+
+
+def test_state_store_transition_many_rolls_back_atomically():
+    store = ResidencyStateStore()
+    first, second = _key(0), _key(1)
+    store.ensure_remote(first)
+    store.ensure_remote(second)
+    before = store.snapshot()
+
+    with pytest.raises(ResidencyTransitionError):
+        store.transition_many([
+            {
+                "key": first,
+                "expected_state": PageResidencyState.REMOTE,
+                "target_state": PageResidencyState.FETCHING,
+                "staging_slot": 0,
+                "fetch_epoch": 5,
+            },
+            {
+                "key": second,
+                "expected_state": PageResidencyState.LOCAL_READY,
+                "target_state": PageResidencyState.REMOTE,
+            },
+        ])
+    assert store.snapshot() == before
+    assert store.trace(first) == (before[first],)
+
+
+def test_state_store_snapshots_are_request_ordered_and_discardable():
+    store = ResidencyStateStore()
+    store.initialize_local(_key(2), 12)
+    store.ensure_remote(_key(0))
+    store.ensure_remote(ResidencyKey(2, "r0", 1))
+
+    snapshot = store.snapshot_request(1, "r0")
+    assert [record.key.logical_page_id for record in snapshot] == [0, 2]
+    assert store.discard_request(1, "r0") == 2
+    assert store.snapshot_request(1, "r0") == ()
+
+
+def test_residency_record_rejects_invalid_payload():
+    with pytest.raises(ValueError, match="staging_slot"):
+        ResidencyRecord(key=_key(), state=PageResidencyState.FETCHING)
+    with pytest.raises(ValueError, match="local_block_id"):
+        ResidencyRecord(key=_key(), state=PageResidencyState.LOCAL_READY)
+
+
+def test_staged_page_can_be_promoted_with_epoch_compare_and_swap():
+    store = ResidencyStateStore()
+    key = _key()
+    store.ensure_remote(key)
+    store.transition(
+        key,
+        PageResidencyState.REMOTE,
+        PageResidencyState.FETCHING,
+        staging_slot=2,
+        fetch_epoch=9,
+    )
+    store.transition(
+        key,
+        PageResidencyState.FETCHING,
+        PageResidencyState.STAGED,
+        expected_epoch=9,
+    )
+    promoted = store.transition(
+        key,
+        PageResidencyState.STAGED,
+        PageResidencyState.LOCAL_READY,
+        expected_epoch=9,
+        local_block_id=12,
+    )
+    assert promoted.local_block_id == 12
+    assert promoted.staging_slot is None
+    assert promoted.fetch_epoch is None
+

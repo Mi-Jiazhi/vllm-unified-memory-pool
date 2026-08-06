@@ -12,6 +12,8 @@ if TYPE_CHECKING:
 
 from vllm.v1.metrics.stats import KVCacheEvictionEvent
 
+BlockMetricsKey = int | tuple[int, int]
+
 
 class BlockMetricsState:
     """Tracks lifecycle metrics for a single KV cache block."""
@@ -52,24 +54,50 @@ class KVCacheMetricsCollector:
         )
         self.sample_rate = sample_rate
 
-        self.block_metrics: dict[int, BlockMetricsState] = {}
+        self.block_metrics: dict[BlockMetricsKey, BlockMetricsState] = {}
 
         self._eviction_events: list[KVCacheEvictionEvent] = []
 
     def should_sample_block(self) -> bool:
         return random.random() < self.sample_rate
 
-    def on_block_allocated(self, block: "KVCacheBlock") -> None:
-        if self.should_sample_block():
-            self.block_metrics[block.block_id] = BlockMetricsState()
+    @staticmethod
+    def _block_key(
+        block: "KVCacheBlock",
+        namespace_id: int | None,
+    ) -> BlockMetricsKey:
+        if namespace_id is None:
+            return block.block_id
+        return namespace_id, block.block_id
 
-    def on_block_accessed(self, block: "KVCacheBlock") -> None:
-        metrics = self.block_metrics.get(block.block_id)
+    def on_block_allocated(
+        self,
+        block: "KVCacheBlock",
+        namespace_id: int | None = None,
+    ) -> None:
+        if self.should_sample_block():
+            self.block_metrics[self._block_key(block, namespace_id)] = (
+                BlockMetricsState()
+            )
+
+    def on_block_accessed(
+        self,
+        block: "KVCacheBlock",
+        namespace_id: int | None = None,
+    ) -> None:
+        metrics = self.block_metrics.get(self._block_key(block, namespace_id))
         if metrics:
             metrics.record_access()
 
-    def on_block_evicted(self, block: "KVCacheBlock") -> None:
-        metrics = self.block_metrics.pop(block.block_id, None)
+    def on_block_evicted(
+        self,
+        block: "KVCacheBlock",
+        namespace_id: int | None = None,
+    ) -> None:
+        metrics = self.block_metrics.pop(
+            self._block_key(block, namespace_id),
+            None,
+        )
         if not metrics:
             return
 
@@ -82,6 +110,8 @@ class KVCacheMetricsCollector:
                 lifetime_seconds=lifetime,
                 idle_seconds=idle_time,
                 reuse_gaps_seconds=reuse_gaps,
+                namespace_id=namespace_id,
+                block_id=block.block_id,
             )
         )
 

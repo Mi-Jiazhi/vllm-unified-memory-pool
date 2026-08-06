@@ -65,6 +65,11 @@ class AttentionBackend(ABC):
     # Does attention's forward() include kv cache update?
     forward_includes_kv_cache_update: bool = True
 
+    # Can this backend correctly consume a block table that carries Unified KV
+    # remote-page sentinels (``REMOTE_PAGE_BLOCK_ID``)? Default False: partial
+    # residency block tables must not reach the kernel until a backend opts in.
+    supports_unified_kv_remote_blocks: ClassVar[bool] = False
+
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
         return [MultipleOf(1)]
@@ -420,6 +425,13 @@ class CommonAttentionMetadata:
     slot_mapping: torch.Tensor
 
     causal: bool | torch.Tensor = True
+    block_table_by_layer: dict[str, torch.Tensor] | None = None
+    """Optional layer-qualified block tables for per-layer KV namespaces."""
+    unified_kv_request_ids: tuple[str | None, ...] | None = None
+    unified_kv_request_generations: tuple[int, ...] | None = None
+    unified_kv_prompt_lens: tuple[int, ...] | None = None
+    unified_kv_computed_starts: tuple[int, ...] | None = None
+    """Request identity and ranges used for final-prefill warm capture."""
 
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
@@ -470,6 +482,35 @@ class CommonAttentionMetadata:
 
     def batch_size(self) -> int:
         return self.seq_lens.shape[0]
+
+    def contains_remote_pages(self) -> bool:
+        """Whether ``block_table_tensor`` holds any Unified KV remote sentinel.
+
+        Under partial KV residency a decode-side block table may carry
+        ``REMOTE_PAGE_BLOCK_ID`` (``-1``) for logical pages that live on a
+        remote producer instead of a local physical block. Backends that do not
+        declare ``supports_unified_kv_remote_blocks`` must refuse such a block
+        table rather than silently mapping the sentinel to block ``0``.
+        """
+        block_table = self.block_table_tensor
+        if block_table is None or block_table.numel() == 0:
+            return False
+        # Local block ids are non-negative; only the remote sentinel is < 0.
+        return bool((block_table < 0).any().item())
+
+    def for_layer(self, layer_name: str) -> "CommonAttentionMetadata":
+        """Select the block table owned by ``layer_name`` when available."""
+        if self.block_table_by_layer is None:
+            return self
+        try:
+            block_table = self.block_table_by_layer[layer_name]
+        except KeyError as exc:
+            raise KeyError(
+                f"No block table is registered for attention layer {layer_name!r}."
+            ) from exc
+        if block_table is self.block_table_tensor:
+            return self
+        return replace(self, block_table_tensor=block_table)
 
     def naive_query_lens(self) -> torch.Tensor:
         """Naive because it assumes that query ends where the next query starts."""
@@ -536,6 +577,26 @@ class CommonAttentionMetadata:
             max_seq_len=self.max_seq_len,
             block_table_tensor=self.block_table_tensor[:num_actual_reqs],
             slot_mapping=self.slot_mapping[:num_actual_tokens],
+            block_table_by_layer={
+                layer_name: block_table[:num_actual_reqs]
+                for layer_name, block_table in self.block_table_by_layer.items()
+            }
+            if self.block_table_by_layer is not None
+            else None,
+            unified_kv_request_ids=self.unified_kv_request_ids[:num_actual_reqs]
+            if self.unified_kv_request_ids is not None
+            else None,
+            unified_kv_request_generations=(
+                self.unified_kv_request_generations[:num_actual_reqs]
+                if self.unified_kv_request_generations is not None
+                else None
+            ),
+            unified_kv_prompt_lens=self.unified_kv_prompt_lens[:num_actual_reqs]
+            if self.unified_kv_prompt_lens is not None
+            else None,
+            unified_kv_computed_starts=self.unified_kv_computed_starts[:num_actual_reqs]
+            if self.unified_kv_computed_starts is not None
+            else None,
             causal=self.causal[:num_actual_reqs]
             if isinstance(self.causal, torch.Tensor)
             else self.causal,
@@ -548,6 +609,44 @@ class CommonAttentionMetadata:
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
             rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
         )
+
+
+def assert_no_unhandled_remote_pages(
+    common_attn_metadata: CommonAttentionMetadata,
+    *,
+    supports_remote_blocks: bool,
+    backend_name: str,
+) -> None:
+    """Fail closed if a block table carries Unified KV remote sentinels.
+
+    Under partial KV residency a decode-side block table may contain
+    ``REMOTE_PAGE_BLOCK_ID`` (``-1``) for logical pages that live on a remote
+    producer. Kernels that clamp block ids to ``>= 0`` would silently remap such
+    a page to block ``0`` and read the wrong KV. Backends that cannot consume
+    remote pages must reject the block table with a clear error instead.
+
+    Args:
+        common_attn_metadata: The batch metadata whose block table is checked.
+        supports_remote_blocks: Whether the calling backend can consume remote
+            sentinels (``AttentionBackend.supports_unified_kv_remote_blocks``).
+        backend_name: Backend name used in the error message.
+
+    Raises:
+        RuntimeError: If a remote sentinel is present and unsupported.
+    """
+    if supports_remote_blocks:
+        return
+    if not common_attn_metadata.contains_remote_pages():
+        return
+    from vllm.v1.unified_kv.residency import REMOTE_PAGE_BLOCK_ID
+
+    raise RuntimeError(
+        f"Unified KV: attention backend {backend_name!r} received a block table "
+        f"containing the remote-page sentinel REMOTE_PAGE_BLOCK_ID="
+        f"{REMOTE_PAGE_BLOCK_ID}, but the backend does not declare "
+        "supports_unified_kv_remote_blocks. Refusing to run to avoid silently "
+        "mapping a remote page to a local block."
+    )
 
 
 M = TypeVar("M")

@@ -12,6 +12,7 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model
 from vllm.tracing import instrument
+from vllm.v1.core.block_pool_types import QualifiedBlockId
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig
 from vllm.v1.utils import CpuGpuBuffer
@@ -168,13 +169,27 @@ class CPUModelRunner(GPUModelRunner):
     def _sync_device(self) -> None:
         pass
 
-    def _zero_block_ids(self, block_ids: list[int]) -> None:
+    def _zero_block_ids(
+        self,
+        block_ids: list[int | QualifiedBlockId],
+    ) -> None:
         # Zero full-attention blocks to prevent stale data corruption on partial writes.
         # Encoder-only (runner-only) layers are not FullAttentionSpec, so the
         # spec filter below already excludes them; no runner-only skip needed.
+        global_ids = [block_id for block_id in block_ids if isinstance(block_id, int)]
+        ids_by_namespace: dict[int, list[int]] = {}
+        for block_id in block_ids:
+            if isinstance(block_id, QualifiedBlockId):
+                ids_by_namespace.setdefault(block_id.namespace_id, []).append(
+                    block_id.block_id
+                )
+
         seen_ptrs: set[int] = set()
-        for group in self.kv_cache_config.kv_cache_groups:
+        for group_idx, group in enumerate(self.kv_cache_config.kv_cache_groups):
             if not isinstance(group.kv_cache_spec, FullAttentionSpec):
+                continue
+            group_block_ids = global_ids + ids_by_namespace.get(group_idx, [])
+            if not group_block_ids:
                 continue
             for layer_name in group.layer_names:
                 ctx = self.compilation_config.static_forward_context.get(layer_name)
@@ -186,7 +201,7 @@ class CPUModelRunner(GPUModelRunner):
                 if kv.data_ptr() in seen_ptrs:
                     continue
                 seen_ptrs.add(kv.data_ptr())
-                for block_id in block_ids:
+                for block_id in group_block_ids:
                     kv[block_id].zero_()
 
     # =========================================================================

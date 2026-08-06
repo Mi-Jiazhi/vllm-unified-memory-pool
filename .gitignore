@@ -316,3 +316,10 @@ Lserve/**/.cache/
 .sisyphus/notepads
 benchmarks/**/*.png
 benchmarks/**/*.pdf
+*.safetensors
+*.json
+*.jsonl
+*.ncu-rep
+*.nsys-rep
+*.txt
+*.json.gz

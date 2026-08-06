@@ -1,0 +1,364 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Backend-neutral static warm-page transfer planning and packing."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol
+
+import torch
+
+from vllm.v1.unified_kv.handoff import UnifiedKVRequestHandoff
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+
+@dataclass(frozen=True, kw_only=True)
+class StaticWarmTransferSpec:
+    """One logical transfer operation for one layer namespace."""
+
+    request_id: str
+    layer_name: str
+    namespace_id: int
+    logical_page_ids: tuple[int, ...]
+    source_block_ids: tuple[int, ...]
+    target_block_ids: tuple[int, ...]
+    storage_page_size: int
+    transfer_mode: str
+
+    def __post_init__(self) -> None:
+        count = len(self.logical_page_ids)
+        if len(self.source_block_ids) != count:
+            raise ValueError("source_block_ids must match logical_page_ids.")
+        if len(self.target_block_ids) != count:
+            raise ValueError("target_block_ids must match logical_page_ids.")
+        if self.storage_page_size <= 0:
+            raise ValueError("storage_page_size must be positive.")
+        if any(page_id < 0 for page_id in self.logical_page_ids):
+            raise ValueError("logical_page_ids must be non-negative.")
+        if len(set(self.logical_page_ids)) != count:
+            raise ValueError("logical_page_ids must be unique.")
+        if any(block_id < 0 for block_id in self.source_block_ids):
+            raise ValueError("source_block_ids must be physical block ids.")
+        if any(block_id < 0 for block_id in self.target_block_ids):
+            raise ValueError("target_block_ids must be physical block ids.")
+
+
+@dataclass(frozen=True, kw_only=True)
+class PackedStaticWarmTransfer:
+    """Packed tensors for one layer-level logical transfer operation."""
+
+    spec: StaticWarmTransferSpec
+    components: Mapping[str, torch.Tensor]
+
+    @property
+    def payload_bytes(self) -> int:
+        return sum(
+            tensor.numel() * tensor.element_size()
+            for tensor in self.components.values()
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class StaticWarmGroupTransferPlan:
+    """Connector group block lists plus layer-qualified logical operations."""
+
+    local_block_ids: tuple[list[int], ...]
+    remote_block_ids: tuple[list[int], ...]
+    transfers: tuple[StaticWarmTransferSpec, ...]
+
+
+class StaticWarmTransferBackend(Protocol):
+    """Minimal backend contract: one call transfers one layer page batch."""
+
+    def transfer_layer_batch(
+        self,
+        transfer: PackedStaticWarmTransfer,
+    ) -> None: ...
+
+
+def _validate_layer_handoff(
+    handoff: UnifiedKVRequestHandoff,
+    layer_name: str,
+) -> tuple[tuple[int, ...], int, str]:
+    required_maps = (
+        handoff.warm_pages_by_layer,
+        handoff.logical_page_count_by_layer,
+        handoff.storage_page_size_by_layer,
+        handoff.transfer_mode_by_layer,
+    )
+    if any(layer_name not in mapping for mapping in required_maps):
+        raise ValueError(f"Unified KV handoff is missing layer {layer_name!r}.")
+
+    logical_page_count = handoff.logical_page_count_by_layer[layer_name]
+    logical_page_ids = tuple(handoff.warm_pages_by_layer[layer_name])
+    if tuple(sorted(set(logical_page_ids))) != logical_page_ids:
+        raise ValueError(f"Warm pages for {layer_name!r} must be unique and sorted.")
+    if any(
+        page_id < 0 or page_id >= logical_page_count for page_id in logical_page_ids
+    ):
+        raise ValueError(
+            f"Warm pages for {layer_name!r} exceed its logical page range."
+        )
+    transfer_mode = handoff.transfer_mode_by_layer[layer_name]
+    if transfer_mode not in ("full", "partial"):
+        raise ValueError(
+            f"Invalid transfer mode {transfer_mode!r} for layer {layer_name!r}."
+        )
+    if transfer_mode == "full" and logical_page_ids != tuple(range(logical_page_count)):
+        raise ValueError(f"Full-transfer layer {layer_name!r} must include every page.")
+    return (
+        logical_page_ids,
+        handoff.storage_page_size_by_layer[layer_name],
+        transfer_mode,
+    )
+
+
+def build_static_warm_transfer_spec(
+    *,
+    handoff: UnifiedKVRequestHandoff,
+    layer_name: str,
+    namespace_id: int,
+    source_blocks_by_logical_page: Mapping[int, int],
+    target_blocks_by_logical_page: Mapping[int, int],
+) -> StaticWarmTransferSpec:
+    """Build one ordered layer/page batch from producer and consumer tables."""
+    logical_page_ids, storage_page_size, transfer_mode = _validate_layer_handoff(
+        handoff,
+        layer_name,
+    )
+    try:
+        source_block_ids = tuple(
+            source_blocks_by_logical_page[page_id] for page_id in logical_page_ids
+        )
+        target_block_ids = tuple(
+            target_blocks_by_logical_page[page_id] for page_id in logical_page_ids
+        )
+    except KeyError as exc:
+        raise ValueError(
+            f"Missing physical block for {layer_name!r} logical page {exc.args[0]}."
+        ) from exc
+
+    return StaticWarmTransferSpec(
+        request_id=handoff.request_id,
+        layer_name=layer_name,
+        namespace_id=namespace_id,
+        logical_page_ids=logical_page_ids,
+        source_block_ids=source_block_ids,
+        target_block_ids=target_block_ids,
+        storage_page_size=storage_page_size,
+        transfer_mode=transfer_mode,
+    )
+
+
+def build_static_warm_group_transfer_plan(
+    *,
+    handoff: UnifiedKVRequestHandoff,
+    kv_cache_config: KVCacheConfig,
+    local_block_ids: Sequence[Sequence[int]],
+    remote_block_ids: Sequence[Sequence[int]],
+) -> StaticWarmGroupTransferPlan:
+    """Filter connector block lists while preserving layer/page identity.
+
+    Partial groups are required to be per-layer. Full-transfer groups may
+    contain multiple layers because they share one complete logical table.
+    """
+    groups = kv_cache_config.kv_cache_groups
+    if len(local_block_ids) != len(groups) or len(remote_block_ids) != len(groups):
+        raise ValueError("Connector block groups must match KV cache groups.")
+
+    filtered_local: list[list[int]] = []
+    filtered_remote: list[list[int]] = []
+    transfers: list[StaticWarmTransferSpec] = []
+    for namespace_id, (group, local_ids, remote_ids) in enumerate(
+        zip(groups, local_block_ids, remote_block_ids, strict=True)
+    ):
+        if not group.layer_names:
+            raise ValueError(f"KV cache group {namespace_id} has no layers.")
+        representative = group.layer_names[0]
+        logical_page_ids, _, transfer_mode = _validate_layer_handoff(
+            handoff,
+            representative,
+        )
+        for layer_name in group.layer_names[1:]:
+            other_ids, _, other_mode = _validate_layer_handoff(
+                handoff,
+                layer_name,
+            )
+            if other_mode != "full" or other_ids != logical_page_ids:
+                raise ValueError(
+                    "Partial Unified KV groups must contain exactly one layer."
+                )
+
+        logical_page_count = handoff.logical_page_count_by_layer[representative]
+        if len(remote_ids) < logical_page_count:
+            raise ValueError(
+                f"Remote group {namespace_id} has {len(remote_ids)} blocks for "
+                f"{logical_page_count} logical pages."
+            )
+        if len(local_ids) != len(logical_page_ids):
+            raise ValueError(
+                f"Local group {namespace_id} has {len(local_ids)} blocks for "
+                f"{len(logical_page_ids)} transferred pages."
+            )
+
+        selected_remote = [remote_ids[page_id] for page_id in logical_page_ids]
+        filtered_local.append(list(local_ids))
+        filtered_remote.append(selected_remote)
+        transfers.append(
+            build_static_warm_transfer_spec(
+                handoff=handoff,
+                layer_name=representative,
+                namespace_id=namespace_id,
+                source_blocks_by_logical_page=dict(enumerate(remote_ids)),
+                target_blocks_by_logical_page=dict(
+                    zip(logical_page_ids, local_ids, strict=True)
+                ),
+            )
+        )
+
+        if transfer_mode == "full" and selected_remote != list(
+            remote_ids[:logical_page_count]
+        ):
+            raise AssertionError("Full-transfer block order changed unexpectedly.")
+
+    return StaticWarmGroupTransferPlan(
+        local_block_ids=tuple(filtered_local),
+        remote_block_ids=tuple(filtered_remote),
+        transfers=tuple(transfers),
+    )
+
+
+def pack_static_warm_transfer(
+    spec: StaticWarmTransferSpec,
+    components: Mapping[str, torch.Tensor],
+) -> PackedStaticWarmTransfer:
+    """Gather all data/scales for a layer into one page-batched payload."""
+    if not components:
+        raise ValueError("At least one page tensor component is required.")
+    packed: dict[str, torch.Tensor] = {}
+    for name, tensor in components.items():
+        if tensor.ndim == 0:
+            raise ValueError(f"Page tensor component {name!r} must have a block axis.")
+        indices = torch.tensor(
+            spec.source_block_ids,
+            dtype=torch.long,
+            device=tensor.device,
+        )
+        packed[name] = tensor.index_select(0, indices).contiguous()
+    return PackedStaticWarmTransfer(spec=spec, components=packed)
+
+
+def install_packed_static_warm_transfer(
+    transfer: PackedStaticWarmTransfer,
+    target_components: Mapping[str, torch.Tensor],
+) -> None:
+    """Scatter one packed layer batch into consumer physical blocks."""
+    if set(target_components) != set(transfer.components):
+        raise ValueError("Packed and target tensor components must match.")
+    for name, packed in transfer.components.items():
+        target = target_components[name]
+        indices = torch.tensor(
+            transfer.spec.target_block_ids,
+            dtype=torch.long,
+            device=target.device,
+        )
+        target.index_copy_(0, indices, packed.to(device=target.device))
+
+
+def execute_static_warm_transfers(
+    backend: StaticWarmTransferBackend,
+    transfers: Sequence[PackedStaticWarmTransfer],
+) -> None:
+    """Submit exactly one backend operation per layer batch."""
+    for transfer in transfers:
+        backend.transfer_layer_batch(transfer)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProducerKVLease:
+    """Pinned producer blocks for one request generation."""
+
+    request_id: str
+    generation: int
+    blocks_by_layer: Mapping[str, tuple[int, ...]]
+    deadline: float
+
+
+class ProducerKVLifecycle:
+    """Track producer pinning until decode completion, abort, or timeout."""
+
+    def __init__(self, *, timeout_s: float = 480.0) -> None:
+        if timeout_s <= 0:
+            raise ValueError("timeout_s must be positive.")
+        self.timeout_s = timeout_s
+        self._leases: dict[str, ProducerKVLease] = {}
+        self._next_generation: dict[str, int] = {}
+
+    def pin(
+        self,
+        request_id: str,
+        blocks_by_layer: Mapping[str, Sequence[int]],
+        *,
+        now: float | None = None,
+    ) -> ProducerKVLease:
+        """Pin a new request generation, replacing only identical retries."""
+        now = time.monotonic() if now is None else now
+        normalized = {
+            layer_name: tuple(block_ids)
+            for layer_name, block_ids in blocks_by_layer.items()
+        }
+        active = self._leases.get(request_id)
+        if active is not None and active.blocks_by_layer != normalized:
+            raise ValueError(
+                f"Request {request_id!r} is already pinned with different blocks."
+            )
+        generation = self._next_generation.get(request_id, 0) + 1
+        self._next_generation[request_id] = generation
+        lease = ProducerKVLease(
+            request_id=request_id,
+            generation=generation,
+            blocks_by_layer=normalized,
+            deadline=now + self.timeout_s,
+        )
+        self._leases[request_id] = lease
+        return lease
+
+    def get(self, request_id: str) -> ProducerKVLease | None:
+        return self._leases.get(request_id)
+
+    def complete(
+        self,
+        request_id: str,
+        *,
+        generation: int | None = None,
+    ) -> ProducerKVLease | None:
+        """Release a completed generation; stale notifications are ignored."""
+        lease = self._leases.get(request_id)
+        if lease is None:
+            return None
+        if generation is not None and generation != lease.generation:
+            return None
+        return self._leases.pop(request_id)
+
+    def abort(
+        self,
+        request_id: str,
+        *,
+        generation: int | None = None,
+    ) -> ProducerKVLease | None:
+        """Treat an explicit consumer abort as a terminal completion."""
+        return self.complete(request_id, generation=generation)
+
+    def expire(self, *, now: float | None = None) -> list[ProducerKVLease]:
+        """Release leases whose timeout backstop has elapsed."""
+        now = time.monotonic() if now is None else now
+        expired = [lease for lease in self._leases.values() if lease.deadline <= now]
+        for lease in expired:
+            self._leases.pop(lease.request_id, None)
+        return expired

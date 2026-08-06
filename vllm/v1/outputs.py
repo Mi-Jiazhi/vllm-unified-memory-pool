@@ -236,6 +236,8 @@ class ModelRunnerOutput:
     req_ids: list[str]
     # req_id -> index
     req_id_to_index: dict[str, int]
+    # One lifecycle generation per request ID. Empty means legacy metadata.
+    request_generations: list[int] = field(default_factory=list)
 
     # num_reqs x num_generated_tokens
     # num_generated_tokens is the number of tokens
@@ -313,6 +315,7 @@ class DraftTokenIds:
     req_ids: list[str]
     # num_reqs x num_draft_tokens
     draft_token_ids: list[list[int]]
+    request_generations: list[int] = field(default_factory=list)
 
 
 def make_empty_encoder_model_runner_output(

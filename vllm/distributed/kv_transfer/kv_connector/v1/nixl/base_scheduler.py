@@ -4,6 +4,7 @@
 
 import threading
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -36,6 +37,11 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     MambaSpec,
     SlidingWindowSpec,
+)
+from vllm.v1.unified_kv.handoff import get_unified_kv_request_handoff
+from vllm.v1.unified_kv.static_transfer import (
+    StaticWarmTransferSpec,
+    build_static_warm_group_transfer_plan,
 )
 
 if TYPE_CHECKING:
@@ -118,6 +124,15 @@ class NixlBaseConnectorScheduler:
         self._heartbeat_by_engine: dict[EngineId, HeartbeatInfo] = {}
         # Reverse lookup: local req_id -> (engine_id, remote_req_id) for O(1) removal
         self._heartbeat_req_engine: dict[ReqId, tuple[EngineId, ReqId]] = {}
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        self._unified_kv_demand_enabled = (
+            get_unified_kv_config().split_attention_enabled
+        )
+        self._unified_kv_partial_reqs: set[ReqId] = set()
+        self._unified_kv_warm_candidates = {}
+        self._last_worker_meta: object | None = None
+        self._pending_unified_kv_admission_commands = {}
         self._last_heartbeat_time: float = 0.0
 
         # Gather Sliding Window sizes for each kv cache group (if any) in number of
@@ -179,6 +194,11 @@ class NixlBaseConnectorScheduler:
         # effectively disabled for Bidirectional KV transfer.
         if params is None or not params.get("do_remote_prefill"):
             return
+        handoff = get_unified_kv_request_handoff(params, request_id=request.request_id)
+        if self._unified_kv_demand_enabled or (
+            handoff is not None and "partial" in handoff.transfer_mode_by_layer.values()
+        ):
+            self._unified_kv_partial_reqs.add(request.request_id)
         # Only track if all required remote fields are present.
         remote_engine_id = params.get("remote_engine_id")
         remote_request_id = params.get("remote_request_id")
@@ -388,19 +408,164 @@ class NixlBaseConnectorScheduler:
                 # Therefore, only pop if `not is_partial`.
                 self._reqs_need_save.pop(req_id)
 
+    def _build_unified_kv_producer_handoff(
+        self,
+        request: "Request",
+        block_ids: BlockIds,
+    ):
+        from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.handoff import build_unified_kv_request_handoff
+        from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
+
+        config = get_unified_kv_config()
+        if not config.enabled or config.role != "producer":
+            return None
+        # Handoff policies describe the destination, not the producer.
+        target_config = replace(config, role="consumer")
+        policy_map = UnifiedKVPolicyMap.from_kv_cache_config(
+            target_config, self.kv_cache_config
+        )
+        policies = {
+            layer_name: policy_map.policy_for_layer(layer_name)
+            for group in self.kv_cache_config.kv_cache_groups
+            for layer_name in group.layer_names
+        }
+        partial_layers = {
+            layer_name
+            for layer_name, policy in policies.items()
+            if policy.transfer_mode == "partial"
+        }
+        candidates = self._unified_kv_warm_candidates.pop(request.request_id, {})
+        missing = partial_layers - set(candidates)
+        if missing:
+            raise RuntimeError(
+                "Missing Unified KV warm candidates for producer request "
+                f"{request.request_id!r}: {sorted(missing)!r}."
+            )
+
+        logical_page_count_by_layer: dict[str, int] = {}
+        storage_page_size_by_layer: dict[str, int] = {}
+        for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups):
+            if group_id >= len(block_ids):
+                raise ValueError("KV block IDs do not cover every cache group.")
+            group_spec = group.kv_cache_spec
+            for layer_name in group.layer_names:
+                layer_spec = group_spec
+                if isinstance(group_spec, UniformTypeKVCacheSpecs):
+                    layer_spec = group_spec.kv_cache_specs[layer_name]
+                logical_page_count_by_layer[layer_name] = cdiv(
+                    request.num_prompt_tokens, layer_spec.block_size
+                )
+                storage_page_size_by_layer[layer_name] = getattr(
+                    layer_spec, "storage_block_size", layer_spec.block_size
+                )
+
+        candidates = {
+            layer_name: replace(
+                candidate,
+                storage_page_size=storage_page_size_by_layer[layer_name],
+                prompt_logical_pages=logical_page_count_by_layer[layer_name],
+            )
+            for layer_name, candidate in candidates.items()
+        }
+        return build_unified_kv_request_handoff(
+            request_id=request.request_id,
+            candidates=candidates,
+            layer_policies=policies,
+            logical_page_count_by_layer=logical_page_count_by_layer,
+            storage_page_size_by_layer=storage_page_size_by_layer,
+            remote_owner_by_layer={
+                layer_name: self.engine_id for layer_name in partial_layers
+            },
+        )
+
+    def queue_unified_kv_admission_commands(self, metadata: object | None) -> None:
+        """Queue validated scheduler commands for the next worker step."""
+        from vllm.v1.unified_kv.admission import (
+            UnifiedKVAdmissionCommandMetadata,
+        )
+
+        if metadata is None:
+            return
+        if not isinstance(metadata, UnifiedKVAdmissionCommandMetadata):
+            raise TypeError(
+                "Unified KV admission commands must use the command metadata type."
+            )
+        for command in metadata.commands:
+            if (
+                command.victim_logical_page_id is not None
+                and command.replacement_phase == "prepare"
+            ):
+                raise ValueError("Victim admission commands are not supported.")
+            identity = command.identity
+            existing = self._pending_unified_kv_admission_commands.get(identity)
+            if existing is not None and existing != command:
+                raise ValueError(f"Conflicting admission command for {identity!r}.")
+            self._pending_unified_kv_admission_commands[identity] = command
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
         meta = NixlConnectorMetadata()
+        if self._pending_unified_kv_admission_commands:
+            from vllm.v1.unified_kv.admission import (
+                UnifiedKVAdmissionCommandMetadata,
+            )
+
+            meta.unified_kv_admission_commands = UnifiedKVAdmissionCommandMetadata(
+                commands=tuple(self._pending_unified_kv_admission_commands.values())
+            )
+            self._pending_unified_kv_admission_commands.clear()
 
         # Loop through scheduled reqs and convert to ReqMeta.
         for req_id, (req, block_ids) in self._reqs_need_recv.items():
             assert req.kv_transfer_params is not None
+            params = req.kv_transfer_params
+            static_warm_transfers: tuple[StaticWarmTransferSpec, ...] = ()
+            initial_remote_block_ids = None
+            handoff = get_unified_kv_request_handoff(
+                params,
+                request_id=req_id,
+            )
+            remote_block_ids = params.get("remote_block_ids")
+            if (
+                handoff is not None
+                and remote_block_ids
+                and any(len(group) > 0 for group in block_ids)
+            ):
+                warm_local_block_ids: list[list[int]] = []
+                for group, local_ids in zip(
+                    self.kv_cache_config.kv_cache_groups,
+                    block_ids,
+                    strict=True,
+                ):
+                    representative = group.layer_names[0]
+                    warm_pages = handoff.warm_pages_by_layer[representative]
+                    if any(page_id >= len(local_ids) for page_id in warm_pages):
+                        raise ValueError(
+                            f"Local block table for {representative!r} does not "
+                            "cover every handoff warm page."
+                        )
+                    warm_local_block_ids.append(
+                        [local_ids[page_id] for page_id in warm_pages]
+                    )
+                plan = build_static_warm_group_transfer_plan(
+                    handoff=handoff,
+                    kv_cache_config=self.kv_cache_config,
+                    local_block_ids=warm_local_block_ids,
+                    remote_block_ids=remote_block_ids,
+                )
+                block_ids = plan.local_block_ids
+                initial_remote_block_ids = plan.remote_block_ids
+                static_warm_transfers = plan.transfers
             meta.add_new_req_to_recv(
                 request_id=req_id,
                 local_block_ids=block_ids,
-                kv_transfer_params=req.kv_transfer_params,
+                kv_transfer_params=params,
+                static_warm_transfers=static_warm_transfers,
+                initial_remote_block_ids=initial_remote_block_ids,
             )
 
         if self.use_host_buffer:
@@ -425,10 +590,48 @@ class NixlBaseConnectorScheduler:
 
         return meta
 
+    def update_connector_worker_meta(self, worker_meta: object | None) -> None:
+        """Consume worker metadata before finished requests are freed."""
+        from vllm.v1.unified_kv.warm_metadata import UnifiedKVWarmPageWorkerMetadata
+
+        if worker_meta is self._last_worker_meta:
+            return
+        self._last_worker_meta = worker_meta
+        if type(worker_meta).__name__ == "MultiKVConnectorWorkerMetadata":
+            for child_meta in getattr(worker_meta, "metadata", ()):
+                if child_meta is not None:
+                    self.update_connector_worker_meta(child_meta)
+            return
+        if not isinstance(worker_meta, UnifiedKVWarmPageWorkerMetadata):
+            return
+        for request_id, candidates in worker_meta.to_candidates().items():
+            existing = self._unified_kv_warm_candidates.get(request_id)
+            if existing is None:
+                self._unified_kv_warm_candidates[request_id] = candidates
+            else:
+                for layer_name, candidate in candidates.items():
+                    previous = existing.get(layer_name)
+                    if previous is not None and (
+                        previous.request_id != candidate.request_id
+                        or previous.layer_name != candidate.layer_name
+                        or previous.storage_page_size != candidate.storage_page_size
+                        or previous.prompt_logical_pages
+                        != candidate.prompt_logical_pages
+                        or previous.compressed_topk_indices.tolist()
+                        != candidate.compressed_topk_indices.tolist()
+                    ):
+                        raise ValueError(
+                            "Conflicting Unified KV warm candidate for "
+                            f"{request_id!r}/{layer_name!r}."
+                        )
+                    existing[layer_name] = candidate
+
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
-        """Stop heartbeating for requests whose KV transfer completed."""
+        """Consume worker metadata and stop heartbeating completed requests."""
+        self.update_connector_worker_meta(connector_output.kv_connector_worker_meta)
         for req_id in connector_output.finished_recving or ():
-            self._stop_heartbeat(req_id)
+            if req_id not in self._unified_kv_partial_reqs:
+                self._stop_heartbeat(req_id)
 
     def has_pending_push_work(self) -> bool:
         return False

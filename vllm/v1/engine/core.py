@@ -53,7 +53,10 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import (
+    PartialResidencyManager,
+    register_all_kvcache_specs,
+)
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
     EEPNotificationType,
@@ -77,12 +80,17 @@ from vllm.v1.engine.utils import (
     get_physical_gpu_ids_for_local_dp_rank,
 )
 from vllm.v1.executor import Executor
-from vllm.v1.kv_cache_interface import KVCacheConfig, get_kv_cache_spec_kind
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    UniformTypeKVCacheSpecs,
+    get_kv_cache_spec_kind,
+)
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.unified_kv.policy import transfer_mode_for_kv_cache_spec
 from vllm.v1.utils import IterationDetails, compute_iteration_details
 from vllm.version import __version__ as VLLM_VERSION
 
@@ -294,6 +302,15 @@ class EngineCore:
         kv_cache_configs = get_kv_cache_configs(
             vllm_config, kv_cache_specs, available_gpu_memory
         )
+        first_worker_config = kv_cache_configs[0]
+        self._kv_cache_group_layer_specs = tuple(
+            (
+                tuple(group.kv_cache_spec.kv_cache_specs.values())
+                if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+                else (group.kv_cache_spec,)
+            )
+            for group in first_worker_config.kv_cache_groups
+        )
 
         # If auto-fit reduced max_model_len, sync the new value to workers.
         # This is needed because workers were spawned before memory profiling
@@ -350,21 +367,71 @@ class EngineCore:
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.model_executor.supported_tasks
 
+    def get_unified_kv_admission_runtime(self) -> dict[str, int]:
+        """Return a JSON-safe snapshot of Unified KV admission counters."""
+        return self.scheduler.get_unified_kv_admission_runtime()
+
     def get_kv_cache_group_metadata(self) -> list[dict[str, int | str | None]]:
         """Return msgspec-serializable metadata for scheduler KV cache groups."""
         kv_cache_config = getattr(self.scheduler, "kv_cache_config", None)
-        if kv_cache_config is None:
+        kv_cache_manager = getattr(self.scheduler, "kv_cache_manager", None)
+        if kv_cache_config is None or kv_cache_manager is None:
             return []
 
         metadata: list[dict[str, int | str | None]] = []
-        for group_idx, group in enumerate(kv_cache_config.kv_cache_groups):
+        managers = kv_cache_manager.coordinator.single_type_managers
+        source_group_specs = getattr(self, "_kv_cache_group_layer_specs", ())
+        for group_idx, (group, manager) in enumerate(
+            zip(kv_cache_config.kv_cache_groups, managers, strict=True)
+        ):
             spec = group.kv_cache_spec
+            partial_manager = isinstance(manager, PartialResidencyManager)
+            layer_specs = (
+                source_group_specs[group_idx]
+                if group_idx < len(source_group_specs)
+                else (spec,)
+            )
+            csa_specs = tuple(
+                layer_spec
+                for layer_spec in layer_specs
+                if transfer_mode_for_kv_cache_spec(layer_spec) == "partial"
+            )
+            csa_storage_page_sizes = {
+                layer_spec.block_size // int(getattr(layer_spec, "compress_ratio", 1))
+                for layer_spec in csa_specs
+            }
+            if len(csa_storage_page_sizes) > 1:
+                raise ValueError(
+                    "A DeepSeek V4 CSA KV cache group contains multiple "
+                    "storage page sizes."
+                )
+            semantic_transfer_mode = (
+                "partial"
+                if len(csa_specs) == len(layer_specs)
+                else "full"
+                if not csa_specs
+                else "mixed"
+            )
             metadata.append(
                 {
                     "group_idx": group_idx,
                     "kind": get_kv_cache_spec_kind(spec).value,
                     "block_size": spec.block_size,
                     "sliding_window": getattr(spec, "sliding_window", None),
+                    "layer_count": len(group.layer_names),
+                    "model_version": getattr(spec, "model_version", None),
+                    "compress_ratio": getattr(spec, "compress_ratio", None),
+                    "semantic_transfer_mode": semantic_transfer_mode,
+                    "csa_layer_count": len(csa_specs),
+                    "csa_storage_page_size": (
+                        next(iter(csa_storage_page_sizes))
+                        if csa_storage_page_sizes
+                        else None
+                    ),
+                    "manager_type": type(manager).__name__,
+                    "remote_page_count": (
+                        manager.get_remote_page_count() if partial_manager else 0
+                    ),
                 }
             )
         return metadata

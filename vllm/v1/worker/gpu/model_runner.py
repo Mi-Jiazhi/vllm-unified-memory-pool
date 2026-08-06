@@ -794,6 +794,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 all_token_ids=new_req_data.prefill_token_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
+                request_generation=new_req_data.request_generation,
             )
             req_index = self.req_states.req_id_to_index[req_id]
 
@@ -852,6 +853,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def prepare_inputs(
         self, scheduler_output: SchedulerOutput, batch_desc: BatchExecutionDescriptor
     ) -> InputBatch:
+        set_generations = getattr(
+            self.kv_connector, "set_unified_kv_request_generations", None
+        )
+        if set_generations is not None:
+            set_generations(
+                {
+                    req_id: req.request_generation
+                    for req_id, req in self.requests.items()
+                }
+            )
+
         num_tokens = scheduler_output.total_num_scheduled_tokens
         num_tokens_after_padding = batch_desc.num_tokens
         assert num_tokens > 0
@@ -1032,6 +1044,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits_np=cu_num_logits_np,
             has_structured_output_reqs=scheduler_output.has_structured_output_requests,
             rswa_prefix_lens=rswa_prefix_lens,
+            request_generations_np=np.asarray(
+                [self.req_states.request_generations[req_id] for req_id in req_ids],
+                dtype=np.int64,
+            ),
         )
 
     def prepare_attn(
@@ -1378,6 +1394,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Non-last PP rank: hidden_states is None because this rank produced
             # IntermediateTensors instead of final hidden states. Receive the
             # sampled tokens broadcast from the last rank and update local state.
+            input_batch.request_generations_np = np.asarray(
+                [
+                    self.req_states.request_generations[req_id]
+                    for req_id in input_batch.req_ids
+                ],
+                dtype=np.int64,
+            )
             assert self.pp_handler is not None
             all_decode_next = self.pp_handler.receive(input_batch)
             # Optimistically update num_computed_tokens for entire batch here.
@@ -1422,6 +1445,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # NOTE(woosuk): req_id_to_index is unused in this model runner.
             # Only for compatibility with the existing model runner and scheduler.
             req_id_to_index={req_id: i for i, req_id in enumerate(input_batch.req_ids)},
+            request_generations=[
+                self.req_states.request_generations[req_id]
+                for req_id in input_batch.req_ids
+            ],
             sampled_token_ids=None,  # type: ignore
             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
         )
@@ -1528,6 +1555,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         model_runner_output = ModelRunnerOutput(
             req_ids=input_batch.req_ids,
             req_id_to_index={req_id: i for i, req_id in enumerate(input_batch.req_ids)},
+            request_generations=[
+                self.req_states.request_generations[req_id]
+                for req_id in input_batch.req_ids
+            ],
             kv_connector_output=kv_connector_output,
         )
         async_output = AsyncPoolingOutput(

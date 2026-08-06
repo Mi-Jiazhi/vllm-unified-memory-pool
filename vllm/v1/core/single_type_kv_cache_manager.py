@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import math
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Sequence
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, BlockPoolNamespace
 from vllm.v1.core.kv_cache_utils import (
     BlockHashList,
     BlockHashWithGroupId,
@@ -28,6 +29,31 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request
+from vllm.v1.unified_kv.admission import AdmissionResult
+from vllm.v1.unified_kv.decode_cache import (
+    AdmissionCandidate,
+    AdmissionPlan,
+    plan_admission,
+    validate_admission_plan,
+)
+from vllm.v1.unified_kv.policy import UnifiedKVGroupPolicy
+from vllm.v1.unified_kv.replacement import (
+    ReplacementCommitResult,
+    ReplacementPhase,
+    ReplacementStateSnapshot,
+    ReplacementTransaction,
+    validate_replacement_cas,
+)
+from vllm.v1.unified_kv.residency import (
+    REMOTE_PAGE_BLOCK_ID,
+    LogicalPageEntry,
+    PageResidencyState,
+    ResidencyKey,
+    ResidencyRecord,
+    ResidencyStateStore,
+    ResidencyTransitionError,
+)
+from vllm.v1.unified_kv.warm_pages import select_warm_pages
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -39,7 +65,7 @@ class SingleTypeKVCacheManager(ABC):
     def __init__(
         self,
         kv_cache_spec: KVCacheSpec,
-        block_pool: BlockPool,
+        block_pool: BlockPool | BlockPoolNamespace,
         enable_caching: bool,
         kv_cache_group_id: int,
         scheduler_block_size: int,
@@ -556,6 +582,13 @@ class SingleTypeKVCacheManager(ABC):
         # The default behavior is to not skip any tokens.
         return 0
 
+    def is_allocation_temporarily_blocked(
+        self,
+        new_computed_blocks: Sequence[KVCacheBlock],
+    ) -> bool:
+        """Return whether allocation must be deferred for this scheduler step."""
+        return False
+
     def new_step_starts(self) -> None:
         # do nothing by default
         return None
@@ -620,6 +653,1198 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             else:
                 break
         return num_common_blocks
+
+
+class PartialResidencyManager(FullAttentionManager):
+    """Full-attention manager with a partially resident logical block table.
+
+    ``req_to_blocks`` remains the only mutable residency source: real
+    ``KVCacheBlock`` objects denote local pages and a block with id
+    ``REMOTE_PAGE_BLOCK_ID`` denotes a remote page. Rich residency metadata is
+    derived from that table on demand.
+    """
+
+    def __init__(
+        self,
+        kv_cache_spec: KVCacheSpec,
+        *,
+        unified_kv_policy: UnifiedKVGroupPolicy,
+        residency_store: ResidencyStateStore | None = None,
+        **kwargs,
+    ) -> None:
+        if not isinstance(kv_cache_spec, FullAttentionSpec):
+            raise ValueError(
+                "PartialResidencyManager requires a FullAttentionSpec-compatible "
+                f"cache spec, got {type(kv_cache_spec).__name__}."
+            )
+        if not unified_kv_policy.enabled:
+            raise ValueError("PartialResidencyManager requires an enabled policy.")
+        if unified_kv_policy.transfer_mode != "partial":
+            raise ValueError(
+                "PartialResidencyManager requires transfer_mode='partial'."
+            )
+        if (
+            unified_kv_policy.warm_policy != "all"
+            and not unified_kv_policy.dry_run
+            and not unified_kv_policy.allow_remote_blocks
+            and not unified_kv_policy.supports_remote_fetch
+        ):
+            raise RuntimeError(
+                "Unified KV partial residency requires dry-run mode, remote "
+                "block allowance, or remote-fetch capability."
+            )
+
+        super().__init__(kv_cache_spec, **kwargs)
+        self.unified_kv_policy = unified_kv_policy
+        self.residency_store = residency_store or ResidencyStateStore()
+        if not isinstance(self.block_pool, BlockPoolNamespace):
+            raise ValueError(
+                "PartialResidencyManager requires a namespace-local block pool."
+            )
+        if self.block_pool.namespace_id != unified_kv_policy.group_id:
+            raise ValueError(
+                "PartialResidencyManager namespace must match its stable "
+                f"group id: {self.block_pool.namespace_id} != "
+                f"{unified_kv_policy.group_id}."
+            )
+        self.namespace_id = self.block_pool.namespace_id
+        # Prefix caching is unsafe while the logical table can contain remote
+        # sentinels. The namespace pool has no hash cache.
+        self.enable_caching = False
+        self._remote_block = KVCacheBlock(
+            block_id=REMOTE_PAGE_BLOCK_ID,
+            is_null=True,
+        )
+        self.req_to_prompt_logical_pages: dict[str, int] = {}
+        self.req_to_static_warm_pages: dict[str, tuple[int, ...]] = {}
+        self.req_to_protected_pages: dict[str, set[int]] = {}
+        # Admission metadata is deliberately manager-local.  It is a CPU
+        # projection only; block tables and the residency store remain the
+        # source of truth for physical ownership and state transitions.
+        self.req_to_probationary_pages: dict[str, set[int]] = {}
+        self.page_frequency: dict[tuple[str, int], int] = {}
+        self.page_last_access_step: dict[tuple[str, int], int] = {}
+        self._pending_admission_results: deque[object] = deque()
+        self._admission_results_by_identity: dict[tuple, AdmissionResult] = {}
+        self._committed_admission_results: set[AdmissionResult] = set()
+        self._admission_reconcile_rejections: dict[str, int] = {}
+
+    def _record_admission_reconcile_rejection(self, reason: str) -> bool:
+        self._admission_reconcile_rejections[reason] = (
+            self._admission_reconcile_rejections.get(reason, 0) + 1
+        )
+        return False
+
+    @property
+    def admission_reconcile_rejections(self) -> dict[str, int]:
+        return dict(self._admission_reconcile_rejections)
+
+    @property
+    def pending_admission_results(self) -> tuple[object, ...]:
+        """Return validated worker admission results for diagnostics."""
+        return tuple(self._pending_admission_results)
+
+    def cache_admission_result(self, result: object) -> None:
+        """Cache metadata without changing residency or block ownership."""
+        if isinstance(result, AdmissionResult):
+            existing = self._admission_results_by_identity.get(result.identity)
+            if existing is not None:
+                if existing != result:
+                    return
+                return
+            self._admission_results_by_identity[result.identity] = result
+        self._pending_admission_results.append(result)
+
+    def reconcile_staged_candidate(self, result: AdmissionResult) -> bool:
+        """Reconcile one worker-retained page into scheduler-side STAGED state.
+
+        The logical block table stays remote until a later install result is
+        committed. Reconciliation is compare-and-swap based so duplicate
+        metadata is harmless while conflicting or stale metadata is rejected.
+        """
+        if not isinstance(result, AdmissionResult):
+            return self._record_admission_reconcile_rejection("invalid_result")
+        if (
+            result.action != "staging_only"
+            or result.copy_completed
+            or result.target_block_id is not None
+            or result.namespace_id != self.namespace_id
+            or any(
+                value is not None
+                for value in (
+                    result.victim_logical_page_id,
+                    result.victim_version,
+                    result.victim_fetch_epoch,
+                    result.victim_score,
+                )
+            )
+        ):
+            return self._record_admission_reconcile_rejection("invalid_shape")
+        if result.staged_score is not None:
+            try:
+                if not math.isfinite(float(result.staged_score)):
+                    return self._record_admission_reconcile_rejection("invalid_score")
+            except (TypeError, ValueError, OverflowError):
+                return self._record_admission_reconcile_rejection("invalid_score")
+
+        blocks = self.req_to_blocks.get(result.request_id)
+        if blocks is None or result.logical_page_id >= len(blocks):
+            return self._record_admission_reconcile_rejection("missing_page")
+        if blocks[result.logical_page_id].block_id != REMOTE_PAGE_BLOCK_ID:
+            return self._record_admission_reconcile_rejection("page_not_remote")
+
+        key = self._residency_key(
+            result.request_id,
+            result.logical_page_id,
+            result.request_generation,
+        )
+        record = self.residency_store.snapshot(key)
+        if record is None:
+            return self._record_admission_reconcile_rejection("missing_record")
+        cached = self._admission_results_by_identity.get(result.identity)
+        if cached is not None and cached != result:
+            return self._record_admission_reconcile_rejection("cached_conflict")
+
+        try:
+            if record.state == PageResidencyState.STAGED:
+                valid = (
+                    record.version == result.staged_version
+                    and record.fetch_epoch == result.fetch_epoch
+                )
+            elif record.state == PageResidencyState.FETCHING:
+                valid = (
+                    record.fetch_epoch == result.fetch_epoch
+                    and record.version + 1 == result.staged_version
+                )
+                if valid:
+                    self.residency_store.transition(
+                        key,
+                        PageResidencyState.FETCHING,
+                        PageResidencyState.STAGED,
+                        expected_epoch=result.fetch_epoch,
+                        reason="admission_reconcile",
+                    )
+            elif record.state == PageResidencyState.REMOTE:
+                valid = record.version + 2 == result.staged_version
+                if valid:
+                    # The scheduler does not own the worker arena slot. A
+                    # stable placeholder is sufficient for the scheduler-side
+                    # residency record; the worker command resolves the real
+                    # retained slot by request/page/epoch.
+                    self.residency_store.transition(
+                        key,
+                        PageResidencyState.REMOTE,
+                        PageResidencyState.FETCHING,
+                        staging_slot=result.logical_page_id,
+                        fetch_epoch=result.fetch_epoch,
+                        reason="admission_reconcile",
+                    )
+                    self.residency_store.transition(
+                        key,
+                        PageResidencyState.FETCHING,
+                        PageResidencyState.STAGED,
+                        expected_epoch=result.fetch_epoch,
+                        reason="admission_reconcile",
+                    )
+            else:
+                valid = False
+        except (ResidencyTransitionError, TypeError, ValueError):
+            return self._record_admission_reconcile_rejection("transition_error")
+
+        if not valid:
+            return self._record_admission_reconcile_rejection("version_epoch_mismatch")
+        self.cache_admission_result(result)
+        return True
+
+    def cleanup_staged_admission(
+        self, request_id: str, request_generation: int | None = None
+    ) -> None:
+        """Return scheduler-side in-flight staging records before request free."""
+        for record in self.residency_store.snapshot_request(
+            self.namespace_id, request_id
+        ):
+            if (
+                request_generation is not None
+                and record.key.request_generation != request_generation
+            ):
+                continue
+            if record.state not in (
+                PageResidencyState.FETCHING,
+                PageResidencyState.STAGED,
+            ):
+                continue
+            try:
+                self.residency_store.transition(
+                    record.key,
+                    record.state,
+                    PageResidencyState.REMOTE,
+                    expected_epoch=record.fetch_epoch,
+                    reason="admission_cleanup",
+                )
+            except (ResidencyTransitionError, TypeError, ValueError):
+                continue
+
+    # Compatibility spellings for callers that refer to the operation as
+    # releasing or cleaning up retained staging.
+    release_staged_admission = cleanup_staged_admission
+    cleanup_staged_candidates = cleanup_staged_admission
+
+    def commit_admission_result(self, result: AdmissionResult) -> bool:
+        """Commit one scheduler-authoritative completed page admission.
+
+        Staging-only results are retained for diagnostics but never alter the
+        block table.  Free-target installation validates the staged record and
+        target reservation before touching either the block pool or residency
+        store. Victim replacement remains disabled until scratch-backed
+        transaction rollback is available.
+        """
+        if not isinstance(result, AdmissionResult):
+            return False
+        if result.action == "staging_only":
+            self.cache_admission_result(result)
+            return False
+        if result in self._committed_admission_results:
+            return True
+        cached = self._admission_results_by_identity.get(result.identity)
+        if (
+            cached is not None
+            and cached != result
+            and not (cached.action == "staging_only" and result.action == "install")
+        ):
+            return False
+        if result.namespace_id != self.namespace_id or not result.copy_completed:
+            return False
+        if (
+            result.victim_logical_page_id is not None
+            or result.victim_version is not None
+            or result.victim_fetch_epoch is not None
+            or result.victim_score is not None
+        ):
+            return False
+        target_id = result.target_block_id
+        if target_id is None or target_id < 0:
+            return False
+        if result.staged_score is not None:
+            try:
+                if not math.isfinite(float(result.staged_score)):
+                    return False
+            except (TypeError, ValueError, OverflowError):
+                return False
+
+        plan = AdmissionPlan(
+            staged_key=self._residency_key(
+                result.request_id,
+                result.logical_page_id,
+                result.request_generation,
+            ),
+            action="install",
+            target_block_id=target_id,
+            expected_staged_version=result.staged_version,
+            expected_staged_epoch=result.fetch_epoch,
+            staged_score=result.staged_score,
+        )
+        try:
+            if not self.validate_admission_plan(plan):
+                return False
+        except (ResidencyTransitionError, TypeError, ValueError, KeyError):
+            return False
+
+        key = plan.staged_key
+        blocks = self.req_to_blocks.get(result.request_id)
+        if blocks is None or result.logical_page_id >= len(blocks):
+            return False
+        record = self.residency_store.snapshot(key)
+        if record is None or record.state != PageResidencyState.STAGED:
+            return False
+        if record.version != result.staged_version:
+            return False
+        if record.fetch_epoch != result.fetch_epoch:
+            return False
+        if blocks[result.logical_page_id].block_id != REMOTE_PAGE_BLOCK_ID:
+            return False
+        if result.logical_page_id in self.req_to_protected_pages.get(
+            result.request_id, ()
+        ):
+            return False
+        if target_id >= len(self.block_pool.blocks):
+            return False
+        target_block = self.block_pool.blocks[target_id]
+        if target_block.block_id != target_id:
+            return False
+        if target_block.is_null or target_block.ref_cnt != 0:
+            return False
+
+        try:
+            # ``touch`` is the normal BlockPool reservation path.  Keeping the
+            # block object (rather than writing an integer ID) preserves pool
+            # ownership and free-queue accounting.
+            self.block_pool.touch([target_block])
+            try:
+                self.residency_store.transition(
+                    key,
+                    PageResidencyState.STAGED,
+                    PageResidencyState.LOCAL_READY,
+                    expected_epoch=result.fetch_epoch,
+                    local_block_id=target_id,
+                    reason="admission_commit",
+                )
+            except Exception:
+                self.block_pool.free_blocks([target_block])
+                return False
+            blocks[result.logical_page_id] = target_block
+            self.req_to_probationary_pages.setdefault(result.request_id, set()).add(
+                result.logical_page_id
+            )
+            metadata_key = (result.request_id, result.logical_page_id)
+            self.page_frequency[metadata_key] = (
+                self.page_frequency.get(metadata_key, 0) + 1
+            )
+            self.page_last_access_step[metadata_key] = result.worker_step
+        except (TypeError, ValueError, ResidencyTransitionError):
+            return False
+
+        self.cache_admission_result(result)
+        self._committed_admission_results.add(result)
+        return True
+
+    def _residency_key(
+        self,
+        request_id: str,
+        logical_page_id: int,
+        request_generation: int = 0,
+    ) -> ResidencyKey:
+        return ResidencyKey(
+            self.namespace_id,
+            request_id,
+            logical_page_id,
+            request_generation,
+        )
+
+    def _record_remote_page(self, request_id: str, logical_page_id: int) -> None:
+        key = self._residency_key(request_id, logical_page_id)
+        record = self.residency_store.snapshot(key)
+        if record is None:
+            self.residency_store.ensure_remote(key, reason="manager_remote")
+            return
+        if record.state not in (
+            PageResidencyState.REMOTE,
+            PageResidencyState.FETCHING,
+            PageResidencyState.STAGED,
+        ):
+            raise ResidencyTransitionError(
+                f"Residency state for remote page {key!r} is {record.state.name}"
+            )
+
+    def _record_local_page(
+        self, request_id: str, logical_page_id: int, block_id: int
+    ) -> None:
+        if block_id == REMOTE_PAGE_BLOCK_ID:
+            raise ValueError("local residency cannot use the remote sentinel")
+        key = self._residency_key(request_id, logical_page_id)
+        record = self.residency_store.snapshot(key)
+        if record is None:
+            self.residency_store.initialize_local(key, block_id, reason="manager_local")
+            return
+        if record.local_block_id is not None and record.local_block_id != block_id:
+            raise ResidencyTransitionError(
+                f"Residency block mismatch for {key!r}: "
+                f"store={record.local_block_id}, table={block_id}"
+            )
+        if record.state == PageResidencyState.REMOTE:
+            self.residency_store.transition(
+                key,
+                PageResidencyState.REMOTE,
+                PageResidencyState.LOCAL_READY,
+                local_block_id=block_id,
+                reason="manager_local",
+            )
+        elif record.state == PageResidencyState.EVICTING:
+            self.residency_store.transition(
+                key,
+                PageResidencyState.EVICTING,
+                PageResidencyState.LOCAL_READY,
+                local_block_id=block_id,
+                reason="manager_local",
+            )
+        elif record.state != PageResidencyState.LOCAL_READY:
+            raise ResidencyTransitionError(
+                f"Cannot make {key!r} local from {record.state.name}"
+            )
+
+    def _sync_residency_projection(
+        self, request_id: str, blocks: Sequence[KVCacheBlock]
+    ) -> None:
+        for logical_page_id, block in enumerate(blocks):
+            if block.block_id == REMOTE_PAGE_BLOCK_ID:
+                self._record_remote_page(request_id, logical_page_id)
+            else:
+                self._record_local_page(request_id, logical_page_id, block.block_id)
+
+    def set_static_warm_pages(
+        self,
+        request_id: str,
+        warm_page_ids: Sequence[int],
+        *,
+        logical_page_count: int,
+    ) -> None:
+        """Install the producer-selected warm set before request allocation."""
+        pages = tuple(warm_page_ids)
+        if tuple(sorted(set(pages))) != pages:
+            raise ValueError("Static warm pages must be unique and sorted.")
+        if any(page_id < 0 or page_id >= logical_page_count for page_id in pages):
+            raise ValueError("Static warm page exceeds the logical page range.")
+        existing = self.req_to_static_warm_pages.get(request_id)
+        if existing is not None and existing != pages:
+            raise ValueError(
+                f"Request {request_id!r} already has a different warm set."
+            )
+        self.req_to_static_warm_pages[request_id] = pages
+        self.req_to_prompt_logical_pages[request_id] = logical_page_count
+
+    def _select_warm_pages(
+        self,
+        request_id: str,
+        num_pages: int,
+    ) -> list[int]:
+        if request_id in self.req_to_static_warm_pages:
+            pages = self.req_to_static_warm_pages[request_id]
+            expected_pages = self.req_to_prompt_logical_pages[request_id]
+            if expected_pages != num_pages:
+                raise ValueError(
+                    "Static warm handoff logical page count mismatch for "
+                    f"{request_id!r}: {expected_pages} != {num_pages}."
+                )
+            return list(pages)
+        return select_warm_pages(
+            num_pages,
+            policy=self.unified_kv_policy.warm_policy,
+            page_budget=self.unified_kv_policy.local_page_budget,
+            stride=self.unified_kv_policy.stride,
+        )
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+    ) -> int:
+        del num_tokens_main_model, apply_admission_cap
+        if new_computed_blocks:
+            raise ValueError(
+                "Prefix-cache hits are disabled for partial Unified KV groups."
+            )
+
+        num_required_pages = cdiv(num_tokens, self.block_size)
+        if request_id in self.req_to_blocks:
+            return max(
+                num_required_pages - len(self.req_to_blocks[request_id]),
+                0,
+            )
+
+        num_computed_pages = min(
+            cdiv(total_computed_tokens, self.block_size),
+            num_required_pages,
+        )
+        num_warm_pages = len(self._select_warm_pages(request_id, num_computed_pages))
+        return num_warm_pages + max(num_required_pages - num_computed_pages, 0)
+
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        if new_computed_blocks:
+            raise ValueError(
+                "Prefix-cache hits are disabled for partial Unified KV groups."
+            )
+        req_blocks = self.req_to_blocks[request_id]
+        assert not req_blocks
+        total_computed_tokens = num_local_computed_tokens + num_external_computed_tokens
+        logical_page_count = cdiv(
+            total_computed_tokens,
+            self.block_size,
+        )
+        expected_page_count = self.req_to_prompt_logical_pages.get(request_id)
+        if (
+            expected_page_count is not None
+            and expected_page_count != logical_page_count
+        ):
+            raise ValueError(
+                "Static warm handoff logical page count mismatch for "
+                f"{request_id!r}: {expected_page_count} != "
+                f"{logical_page_count}."
+            )
+        self.req_to_prompt_logical_pages[request_id] = logical_page_count
+        self.num_cached_block[request_id] = 0
+
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        total_computed_tokens = num_local_computed_tokens + num_external_computed_tokens
+        num_logical_pages = cdiv(total_computed_tokens, self.block_size)
+        if num_logical_pages <= 0:
+            return
+
+        req_blocks = self.req_to_blocks[request_id]
+        assert not req_blocks
+        warm_page_ids = self._select_warm_pages(request_id, num_logical_pages)
+        allocated_blocks = self.block_pool.get_new_blocks(len(warm_page_ids))
+        req_blocks.extend([self._remote_block] * num_logical_pages)
+        for logical_page_id, block in zip(warm_page_ids, allocated_blocks):
+            req_blocks[logical_page_id] = block
+
+        self.req_to_prompt_logical_pages[request_id] = num_logical_pages
+        self.req_to_protected_pages[request_id] = set(warm_page_ids)
+        self.req_to_probationary_pages.setdefault(request_id, set())
+        for logical_page_id in range(num_logical_pages):
+            self.page_frequency.setdefault((request_id, logical_page_id), 0)
+            self.page_last_access_step.setdefault((request_id, logical_page_id), 0)
+        self._sync_residency_projection(request_id, req_blocks)
+        self.new_block_ids.extend(block.block_id for block in allocated_blocks)
+
+    def allocate_new_blocks(
+        self,
+        request_id: str,
+        num_tokens: int,
+        num_tokens_main_model: int,
+    ) -> list[KVCacheBlock]:
+        del num_tokens_main_model
+        req_blocks = self.req_to_blocks[request_id]
+        self.req_to_prompt_logical_pages.setdefault(request_id, 0)
+        self.num_cached_block.setdefault(request_id, 0)
+        num_required_pages = cdiv(num_tokens, self.block_size)
+        num_new_pages = num_required_pages - len(req_blocks)
+        if num_new_pages <= 0:
+            self._sync_residency_projection(request_id, req_blocks)
+            return []
+
+        first_new_page = len(req_blocks)
+        new_blocks = self.block_pool.get_new_blocks(num_new_pages)
+        req_blocks.extend(new_blocks)
+        self.req_to_protected_pages.setdefault(request_id, set()).update(
+            range(first_new_page, first_new_page + num_new_pages)
+        )
+        self.req_to_probationary_pages.setdefault(request_id, set())
+        for logical_page_id in range(first_new_page, first_new_page + num_new_pages):
+            self.page_frequency.setdefault((request_id, logical_page_id), 0)
+            self.page_last_access_step.setdefault((request_id, logical_page_id), 0)
+        self._sync_residency_projection(request_id, req_blocks)
+        self.new_block_ids.extend(block.block_id for block in new_blocks)
+        return new_blocks
+
+    def get_local_blocks_by_logical_page(
+        self,
+        request_id: str,
+    ) -> dict[int, int]:
+        """Return the local physical mapping without exposing sentinels."""
+        return {
+            logical_page_id: block.block_id
+            for logical_page_id, block in enumerate(
+                self.req_to_blocks.get(request_id, ())
+            )
+            if block.block_id != REMOTE_PAGE_BLOCK_ID
+        }
+
+    def get_protected_pages(self, request_id: str) -> frozenset[int]:
+        """Return pages that static allocation must not evict."""
+        return frozenset(self.req_to_protected_pages.get(request_id, ()))
+
+    def mark_probationary_pages(
+        self, request_id: str, logical_page_ids: Sequence[int]
+    ) -> None:
+        """Record runtime pages eligible for CPU-only admission eviction."""
+        blocks = self.req_to_blocks.get(request_id, ())
+        protected = self.req_to_protected_pages.get(request_id, set())
+        pages = self.req_to_probationary_pages.setdefault(request_id, set())
+        for logical_page_id in logical_page_ids:
+            page_id = int(logical_page_id)
+            if page_id < 0 or page_id >= len(blocks):
+                raise ValueError(f"logical page {page_id} is outside the block table")
+            if page_id in protected:
+                raise ValueError(f"protected page {page_id} cannot be probationary")
+            if blocks[page_id].block_id == REMOTE_PAGE_BLOCK_ID:
+                raise ValueError(f"remote page {page_id} cannot be probationary")
+            pages.add(page_id)
+
+    def promote_probationary_page(
+        self,
+        request_id: str,
+        logical_page_id: int,
+        *,
+        protected_budget: int | None = None,
+    ) -> None:
+        """Promote a local probationary page and demote excess protected pages."""
+        blocks = self.req_to_blocks.get(request_id)
+        if blocks is None or logical_page_id < 0 or logical_page_id >= len(blocks):
+            raise ValueError(
+                f"logical page {logical_page_id} is outside the block table"
+            )
+        if blocks[logical_page_id].block_id == REMOTE_PAGE_BLOCK_ID:
+            raise ValueError(f"remote page {logical_page_id} cannot be promoted")
+        probationary = self.req_to_probationary_pages.setdefault(request_id, set())
+        if logical_page_id not in probationary:
+            return
+        protected = self.req_to_protected_pages.setdefault(request_id, set())
+        protected.add(logical_page_id)
+        probationary.discard(logical_page_id)
+        budget = len(protected) if protected_budget is None else int(protected_budget)
+        if budget < 0:
+            raise ValueError(f"protected_budget must be non-negative, got {budget}.")
+        while len(protected) > budget:
+            victim = min(
+                protected,
+                key=lambda page_id: (
+                    self.page_last_access_step.get((request_id, page_id), 0),
+                    page_id,
+                ),
+            )
+            protected.remove(victim)
+            if victim != logical_page_id:
+                probationary.add(victim)
+
+    def demote_protected_page(self, request_id: str, logical_page_id: int) -> None:
+        """Demote one local protected page into probationary state."""
+        protected = self.req_to_protected_pages.get(request_id, set())
+        if logical_page_id not in protected:
+            return
+        protected.remove(logical_page_id)
+        if (
+            request_id in self.req_to_blocks
+            and self.req_to_blocks[request_id][logical_page_id].block_id
+            != REMOTE_PAGE_BLOCK_ID
+        ):
+            self.req_to_probationary_pages.setdefault(request_id, set()).add(
+                logical_page_id
+            )
+
+    def commit_replacement_transaction(
+        self,
+        transaction: ReplacementTransaction,
+        *,
+        pinned_pages: Sequence[ResidencyKey] = (),
+        selected_pages: Sequence[ResidencyKey] = (),
+    ) -> ReplacementCommitResult:
+        """Commit a copied victim replacement on the scheduler side.
+
+        The worker owns byte movement and scratch.  This method owns only the
+        block-table and residency commit, and returns a snapshot that can be
+        passed to :meth:`rollback_replacement_transaction` if a later
+        scheduler-side operation rejects the transaction.
+        """
+        if transaction.phase != ReplacementPhase.COPIED:
+            raise ResidencyTransitionError(
+                "replacement commit requires a COPIED transaction"
+            )
+        key = transaction.key
+        staged = self.residency_store.snapshot(key.staged_key)
+        victim = self.residency_store.snapshot(key.victim_key)
+        if staged is None or victim is None:
+            raise ResidencyTransitionError("replacement residency record missing")
+        if not validate_replacement_cas(
+            key,
+            staged,
+            victim,
+            victim_probationary=key.victim_key.logical_page_id
+            in self.req_to_probationary_pages.get(key.victim_key.request_id, ()),
+            victim_protected=key.victim_key.logical_page_id
+            in self.req_to_protected_pages.get(key.victim_key.request_id, ()),
+            victim_pinned=key.victim_key in set(pinned_pages),
+            victim_selected=key.victim_key in set(selected_pages),
+        ):
+            raise ResidencyTransitionError("replacement CAS validation failed")
+
+        staged_blocks = self.req_to_blocks.get(key.staged_key.request_id)
+        victim_blocks = self.req_to_blocks.get(key.victim_key.request_id)
+        if staged_blocks is None or victim_blocks is None:
+            raise ResidencyTransitionError("replacement block table is missing")
+        staged_block = staged_blocks[key.staged_key.logical_page_id]
+        victim_block = victim_blocks[key.victim_key.logical_page_id]
+        if staged_block.block_id != REMOTE_PAGE_BLOCK_ID:
+            raise ResidencyTransitionError("staged page is not remote")
+        if victim_block.block_id != key.target_block_id:
+            raise ResidencyTransitionError("victim block table changed")
+
+        staged_protected = (
+            key.staged_key.logical_page_id
+            in self.req_to_protected_pages.get(key.staged_key.request_id, ())
+        )
+        staged_probationary = (
+            key.staged_key.logical_page_id
+            in self.req_to_probationary_pages.get(key.staged_key.request_id, ())
+        )
+        victim_protected = (
+            key.victim_key.logical_page_id
+            in self.req_to_protected_pages.get(key.victim_key.request_id, ())
+        )
+        victim_probationary = (
+            key.victim_key.logical_page_id
+            in self.req_to_probationary_pages.get(key.victim_key.request_id, ())
+        )
+        snapshot = ReplacementStateSnapshot(
+            staged_record=staged,
+            victim_record=victim,
+            staged_block=staged_block,
+            victim_block=victim_block,
+            staged_protected=staged_protected,
+            staged_probationary=staged_probationary,
+            victim_protected=victim_protected,
+            victim_probationary=victim_probationary,
+        )
+        try:
+            self.residency_store.transition(
+                key.victim_key,
+                PageResidencyState.LOCAL_READY,
+                PageResidencyState.EVICTING,
+                expected_epoch=key.victim_fetch_epoch,
+                local_block_id=key.target_block_id,
+                reason="replacement_prepare_commit",
+            )
+            self.residency_store.transition(
+                key.staged_key,
+                PageResidencyState.STAGED,
+                PageResidencyState.LOCAL_READY,
+                expected_epoch=key.staged_fetch_epoch,
+                local_block_id=key.target_block_id,
+                reason="replacement_commit",
+            )
+            staged_blocks[key.staged_key.logical_page_id] = victim_block
+            victim_blocks[key.victim_key.logical_page_id] = self._remote_block
+            self.residency_store.transition(
+                key.victim_key,
+                PageResidencyState.EVICTING,
+                PageResidencyState.REMOTE,
+                reason="replacement_commit",
+            )
+            self.req_to_probationary_pages.setdefault(
+                key.staged_key.request_id, set()
+            ).add(key.staged_key.logical_page_id)
+            self.req_to_probationary_pages.setdefault(
+                key.victim_key.request_id, set()
+            ).discard(key.victim_key.logical_page_id)
+        except Exception:
+            self.rollback_replacement_transaction(transaction, snapshot)
+            raise
+        return ReplacementCommitResult(key, snapshot)
+
+    def rollback_replacement_transaction(
+        self,
+        transaction: ReplacementTransaction,
+        snapshot: ReplacementStateSnapshot,
+    ) -> bool:
+        """Restore scheduler mappings and residency after replacement failure."""
+        if transaction.phase != ReplacementPhase.ABORTED:
+            transaction.abort("scheduler rollback")
+        staged_blocks = self.req_to_blocks.get(snapshot.staged_record.key.request_id)
+        victim_blocks = self.req_to_blocks.get(snapshot.victim_record.key.request_id)
+        if staged_blocks is None or victim_blocks is None:
+            return False
+        staged_blocks[snapshot.staged_record.key.logical_page_id] = (
+            snapshot.staged_block
+        )
+        victim_blocks[snapshot.victim_record.key.logical_page_id] = (
+            snapshot.victim_block
+        )
+        self.residency_store.restore_snapshot(
+            {
+                snapshot.staged_record.key: snapshot.staged_record,
+                snapshot.victim_record.key: snapshot.victim_record,
+            },
+            reason="replacement_rollback",
+        )
+        for request_id, page_id, protected, probationary in (
+            (
+                snapshot.staged_record.key.request_id,
+                snapshot.staged_record.key.logical_page_id,
+                snapshot.staged_protected,
+                snapshot.staged_probationary,
+            ),
+            (
+                snapshot.victim_record.key.request_id,
+                snapshot.victim_record.key.logical_page_id,
+                snapshot.victim_protected,
+                snapshot.victim_probationary,
+            ),
+        ):
+            self.req_to_protected_pages.setdefault(request_id, set()).discard(page_id)
+            self.req_to_probationary_pages.setdefault(request_id, set()).discard(
+                page_id
+            )
+            if protected:
+                self.req_to_protected_pages[request_id].add(page_id)
+            if probationary:
+                self.req_to_probationary_pages[request_id].add(page_id)
+        return True
+
+    @staticmethod
+    def finalize_replacement_transaction(
+        transaction: ReplacementTransaction,
+    ) -> bool:
+        """Mark a scheduler-committed transaction terminal."""
+        return transaction.finalize()
+
+    def record_page_access(
+        self,
+        request_id: str,
+        logical_page_ids: Sequence[int],
+        *,
+        access_step: int,
+    ) -> None:
+        """Update manager-local frequency and recency metadata only."""
+        for logical_page_id in logical_page_ids:
+            key = (request_id, int(logical_page_id))
+            self.page_frequency[key] = self.page_frequency.get(key, 0) + 1
+            self.page_last_access_step[key] = int(access_step)
+
+    def _validate_admission_projection(
+        self, request_generation: int | None = None
+    ) -> dict[ResidencyKey, ResidencyRecord]:
+        """Validate records for one generation against the manager block table."""
+        records = self.residency_store.snapshot()
+        if not isinstance(records, dict):
+            raise ResidencyTransitionError("invalid residency snapshot")
+        namespace_records = {
+            key: record
+            for key, record in records.items()
+            if key.namespace_id == self.namespace_id
+        }
+        request_ids = set(self.req_to_blocks)
+        request_ids.update(key.request_id for key in namespace_records)
+        by_key: dict[ResidencyKey, ResidencyRecord] = {}
+        for request_id in request_ids:
+            blocks = self.req_to_blocks.get(request_id, ())
+            request_records = self.residency_store.snapshot_request(
+                self.namespace_id, request_id
+            )
+            if request_generation is not None:
+                request_records = tuple(
+                    record
+                    for record in request_records
+                    if record.key.request_generation == request_generation
+                )
+            if len(request_records) != len(blocks):
+                raise ResidencyTransitionError(
+                    f"Residency snapshot length mismatch for {request_id!r}: "
+                    f"{len(request_records)} != {len(blocks)}"
+                )
+            for record in request_records:
+                page_id = record.key.logical_page_id
+                if page_id < 0 or page_id >= len(blocks):
+                    raise ResidencyTransitionError(
+                        f"Residency page {record.key!r} is outside the block table"
+                    )
+                table_block_id = blocks[page_id].block_id
+                local_state = record.state in (
+                    PageResidencyState.LOCAL_READY,
+                    PageResidencyState.EVICTING,
+                )
+                if local_state:
+                    matches = record.local_block_id == table_block_id
+                else:
+                    matches = (
+                        record.local_block_id is None
+                        and table_block_id == REMOTE_PAGE_BLOCK_ID
+                    )
+                if not matches:
+                    raise ResidencyTransitionError(
+                        f"Residency block mismatch for {record.key!r}: "
+                        f"store={record.local_block_id}, table={table_block_id}"
+                    )
+                by_key[record.key] = record
+        return by_key
+
+    def _admission_candidate(
+        self,
+        record,
+        *,
+        pinned: bool,
+        score: float | None = None,
+    ) -> AdmissionCandidate:
+        request_id = record.key.request_id
+        page_id = record.key.logical_page_id
+        return AdmissionCandidate(
+            key=record.key,
+            state=record.state,
+            local_block_id=record.local_block_id,
+            score=(
+                float(score)
+                if score is not None
+                else float(self.page_frequency.get((request_id, page_id), 0))
+            ),
+            frequency=self.page_frequency.get((request_id, page_id), 0),
+            last_access_step=self.page_last_access_step.get((request_id, page_id), 0),
+            protected=page_id in self.req_to_protected_pages.get(request_id, ()),
+            pinned=pinned,
+            probationary=page_id in self.req_to_probationary_pages.get(request_id, ()),
+            version=record.version,
+            fetch_epoch=record.fetch_epoch,
+        )
+
+    def plan_staged_admission(
+        self,
+        request_id: str,
+        logical_page_id: int,
+        *,
+        score: float = 0.0,
+        selected_pages: Sequence[int | ResidencyKey] = (),
+        pinned_pages: Sequence[int | ResidencyKey] = (),
+        selected_keys: Sequence[ResidencyKey] = (),
+        expected_version: int | None = None,
+        expected_epoch: int | None = None,
+        excluded_block_ids: Sequence[int] = (),
+        request_generation: int = 0,
+    ) -> AdmissionPlan:
+        """Plan staged-page admission without mutating manager or GPU state."""
+        by_key = self._validate_admission_projection(request_generation)
+        staged_key = self._residency_key(
+            request_id, int(logical_page_id), request_generation
+        )
+        staged_record = by_key.get(staged_key)
+        if staged_record is None:
+            raise ResidencyTransitionError(f"no residency record for {staged_key!r}")
+        if staged_record.state != PageResidencyState.STAGED:
+            raise ResidencyTransitionError(
+                f"admission source {staged_key!r} is {staged_record.state.name}"
+            )
+        if expected_version is not None and staged_record.version != expected_version:
+            raise ResidencyTransitionError("staged residency version mismatch")
+        if expected_epoch is not None and staged_record.fetch_epoch != expected_epoch:
+            raise ResidencyTransitionError("staged residency epoch mismatch")
+
+        selected = set(selected_keys)
+        selected.update(
+            page_id
+            if isinstance(page_id, ResidencyKey)
+            else self._residency_key(request_id, int(page_id), request_generation)
+            for page_id in selected_pages
+        )
+        pinned = {
+            page_id
+            if isinstance(page_id, ResidencyKey)
+            else self._residency_key(request_id, int(page_id), request_generation)
+            for page_id in pinned_pages
+        }
+        staged = self._admission_candidate(
+            staged_record, pinned=staged_key in pinned, score=score
+        )
+        residents = [
+            self._admission_candidate(record, pinned=record.key in pinned)
+            for key, record in by_key.items()
+            if key != staged_key
+        ]
+        excluded = set(excluded_block_ids)
+        free_block_ids = [
+            block.block_id
+            for block in self.block_pool.blocks
+            if (
+                block.ref_cnt == 0
+                and not block.is_null
+                and block.block_id not in excluded
+            )
+        ]
+        return plan_admission(
+            staged,
+            residents,
+            free_block_ids,
+            selected,
+        )
+
+    def validate_admission_plan(
+        self,
+        plan: AdmissionPlan,
+        *,
+        score: float | None = None,
+        selected_pages: Sequence[int | ResidencyKey] = (),
+        pinned_pages: Sequence[int | ResidencyKey] = (),
+    ) -> bool:
+        """Validate a plan against a fresh store/table snapshot (fail closed)."""
+        try:
+            request_generation = plan.staged_key.request_generation
+            by_key = self._validate_admission_projection(request_generation)
+            staged_record = by_key.get(plan.staged_key)
+            if staged_record is None:
+                return False
+            pinned = {
+                page_id
+                if isinstance(page_id, ResidencyKey)
+                else self._residency_key(
+                    plan.staged_key.request_id,
+                    int(page_id),
+                    request_generation,
+                )
+                for page_id in (*selected_pages, *pinned_pages)
+            }
+            staged = self._admission_candidate(
+                staged_record,
+                pinned=plan.staged_key in pinned,
+                score=score if score is not None else plan.staged_score,
+            )
+            victim = None
+            if plan.victim_key is not None:
+                victim_record = by_key.get(plan.victim_key)
+                if victim_record is None:
+                    return False
+                victim = self._admission_candidate(
+                    victim_record,
+                    pinned=plan.victim_key in pinned,
+                    score=plan.victim_score,
+                )
+            if not validate_admission_plan(plan, staged, victim):
+                return False
+            if plan.victim_key is None and plan.action == "install":
+                free_ids = {
+                    block.block_id
+                    for block in self.block_pool.blocks
+                    if block.ref_cnt == 0 and not block.is_null
+                }
+                if plan.target_block_id not in free_ids:
+                    return False
+            return True
+        except (ResidencyTransitionError, ValueError, TypeError):
+            return False
+
+    # Keep the staged spelling as the primary manager API; the shorter name is
+    # retained as a compatibility alias for callers already using the planner.
+    plan_admission = plan_staged_admission
+    plan_decode_admission = plan_staged_admission
+    validate_decode_admission_plan = validate_admission_plan
+    plan_page_admission = plan_staged_admission
+    validate_page_admission_plan = validate_admission_plan
+
+    def get_page_residency(self, request_id: str) -> list[LogicalPageEntry]:
+        """Return the store snapshot after validating the block-table projection."""
+        req_blocks = self.req_to_blocks.get(request_id, ())
+        records = self.residency_store.snapshot_request(self.namespace_id, request_id)
+        if len(records) != len(req_blocks):
+            raise ResidencyTransitionError(
+                f"Residency snapshot length mismatch for {request_id!r}: "
+                f"{len(records)} != {len(req_blocks)}"
+            )
+        for record in records:
+            table_block_id = req_blocks[record.key.logical_page_id].block_id
+            expected_block_id = (
+                None if table_block_id == REMOTE_PAGE_BLOCK_ID else table_block_id
+            )
+            if record.local_block_id != expected_block_id:
+                raise ResidencyTransitionError(
+                    f"Residency block mismatch for {record.key!r}: "
+                    f"store={record.local_block_id}, table={table_block_id}"
+                )
+        return [
+            LogicalPageEntry(
+                logical_page_id=record.key.logical_page_id,
+                state=record.state,
+                local_block_id=record.local_block_id,
+            )
+            for record in records
+        ]
+
+    def get_remote_page_count(self) -> int:
+        """Return the number of unresolved logical pages across requests."""
+        records = self.residency_store.snapshot()
+        assert isinstance(records, dict)
+        return sum(
+            record.state == PageResidencyState.REMOTE for record in records.values()
+        )
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        records = self.residency_store.snapshot_request(self.namespace_id, request_id)
+        for record in records:
+            if record.state in (
+                PageResidencyState.FETCHING,
+                PageResidencyState.STAGED,
+            ):
+                raise ResidencyTransitionError(
+                    f"Cannot free in-flight residency {record.key!r}"
+                )
+
+        blocks = super().pop_blocks_for_free(request_id)
+        for record in records:
+            if record.state == PageResidencyState.LOCAL_READY:
+                self.residency_store.transition(
+                    record.key,
+                    PageResidencyState.LOCAL_READY,
+                    PageResidencyState.EVICTING,
+                    local_block_id=record.local_block_id,
+                    reason="manager_free",
+                )
+                self.residency_store.transition(
+                    record.key,
+                    PageResidencyState.EVICTING,
+                    PageResidencyState.REMOTE,
+                    reason="manager_free",
+                )
+        self.residency_store.discard_request(self.namespace_id, request_id)
+        self.req_to_prompt_logical_pages.pop(request_id, None)
+        self.req_to_static_warm_pages.pop(request_id, None)
+        self.req_to_protected_pages.pop(request_id, None)
+        self.req_to_probationary_pages.pop(request_id, None)
+        for identity in tuple(self._admission_results_by_identity):
+            if identity[0] == request_id:
+                self._admission_results_by_identity.pop(identity, None)
+        self._committed_admission_results = {
+            result
+            for result in self._committed_admission_results
+            if result.request_id != request_id
+        }
+        self._pending_admission_results = deque(
+            result
+            for result in self._pending_admission_results
+            if getattr(result, "request_id", None) != request_id
+        )
+        for key in tuple(self.page_frequency):
+            if key[0] == request_id:
+                self.page_frequency.pop(key, None)
+                self.page_last_access_step.pop(key, None)
+        return [
+            block
+            for block in blocks
+            if block.block_id != REMOTE_PAGE_BLOCK_ID and not block.is_null
+        ]
+
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+    ) -> None:
+        del request, num_tokens, retention_interval
+
+    def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
+        del running_request_id
+        return 0
+
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        kv_cache_spec: KVCacheSpec,
+        drop_eagle_block: bool,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        pcp_world_size: int = 1,
+    ) -> tuple[list[KVCacheBlock], ...]:
+        del (
+            block_hashes,
+            max_length,
+            block_pool,
+            kv_cache_spec,
+            drop_eagle_block,
+            alignment_tokens,
+            dcp_world_size,
+            pcp_world_size,
+        )
+        return tuple([] for _ in kv_cache_group_ids)
 
 
 class RSWAManager(FullAttentionManager):
@@ -1183,6 +2408,15 @@ class MambaManager(SingleTypeKVCacheManager):
         """
         return 0
 
+    def is_allocation_temporarily_blocked(
+        self,
+        new_computed_blocks: Sequence[KVCacheBlock],
+    ) -> bool:
+        return bool(
+            new_computed_blocks
+            and new_computed_blocks[-1].block_hash in self.cached_blocks_this_step
+        )
+
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -1193,10 +2427,7 @@ class MambaManager(SingleTypeKVCacheManager):
         apply_admission_cap: bool = False,
     ) -> int:
         assert isinstance(self.kv_cache_spec, MambaSpec)
-        if (
-            len(new_computed_blocks) > 0
-            and new_computed_blocks[-1].block_hash in self.cached_blocks_this_step
-        ):
+        if self.is_allocation_temporarily_blocked(new_computed_blocks):
             # Mamba can't rely on blocks generated by other requests in the current step
             # To put it in the next step, we return num_gpu_blocks + 1 so
             # that kv_cache_manager will think there is no enough blocks to allocate now
@@ -1456,6 +2687,7 @@ def get_manager_for_kv_cache_spec(
     kv_cache_spec: KVCacheSpec,
     max_num_batched_tokens: int,
     max_model_len: int,
+    unified_kv_policy: UnifiedKVGroupPolicy | None = None,
     **kwargs,
 ) -> SingleTypeKVCacheManager:
     """
@@ -1469,6 +2701,9 @@ def get_manager_for_kv_cache_spec(
         kv_cache_spec: The KVCacheSpec instance
         max_num_batched_tokens: The maximum number of tokens in a batch
         max_model_len: The maximum context length the model could serve
+        unified_kv_policy: Optional external policy used to select a partial
+            residency manager without changing the KVCacheSpec type.
+
     Returns:
         An instance of the appropriate SingleTypeKVCacheManager subclass
     """
@@ -1476,6 +2711,23 @@ def get_manager_for_kv_cache_spec(
     assert manager_class is not None, (
         f"No manager registered for KVCacheSpec {type(kv_cache_spec)}"
     )
+    if (
+        unified_kv_policy is not None
+        and unified_kv_policy.enabled
+        and unified_kv_policy.transfer_mode == "partial"
+    ):
+        if manager_class is not FullAttentionManager:
+            raise ValueError(
+                "Unified KV partial residency currently supports only KV cache "
+                "specs managed by FullAttentionManager, got "
+                f"{type(kv_cache_spec).__name__}."
+            )
+        return PartialResidencyManager(
+            kv_cache_spec,
+            unified_kv_policy=unified_kv_policy,
+            **kwargs,
+        )
+
     # SlidingWindow / ChunkedLocalAttention managers recycle blocks;
     # the runtime admission cap must match the recycling-aware bound the
     # startup pool sizer uses (single source of truth: the spec method).

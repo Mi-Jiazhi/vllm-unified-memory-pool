@@ -1,0 +1,382 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Worker-local registry for Unified KV staging providers."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import replace
+from typing import Any, Protocol
+
+from vllm.v1.unified_kv.replacement import (
+    ReplacementScratchArena,
+    ReplacementWorkerExecutor,
+)
+from vllm.v1.unified_kv.residency import ResidencyStateStore
+from vllm.v1.unified_kv.staging import StagingArena, compute_staging_geometry
+from vllm.v1.unified_kv.staging_fetch import StagingPageGeometry
+
+logger = logging.getLogger(__name__)
+
+
+class StagingProviderProtocol(Protocol):
+    def submit(self, **kwargs): ...
+
+    def wait(self, prepared) -> None: ...
+
+    def copy_staged_page_to_persistent(
+        self,
+        prepared,
+        target_cache,
+        target_block_id: int,
+        *,
+        page_key=None,
+    ) -> None: ...
+
+    def lookup_admission_command(self, identity): ...
+
+    def record_admission_result(self, result) -> None: ...
+
+    def set_admission_callbacks(
+        self,
+        *,
+        command_lookup=None,
+        result_sink=None,
+        candidate_sink=None,
+        copy_sink=None,
+        retained_sink=None,
+        rejected_sink=None,
+        duplicate_read_sink=None,
+        retained_hit_sink=None,
+        retained_release_sink=None,
+        backend_duplicate_sink=None,
+    ) -> None: ...
+
+    def retain(self, prepared, *, page_key=None): ...
+
+    def lookup_retained(
+        self,
+        request_id: str,
+        logical_page_id: int,
+        fetch_epoch: int,
+        request_generation: int = 0,
+    ): ...
+
+    def retained_candidates(self, fetch_epoch=None): ...
+
+    def release_retained(self, prepared, *, page_key=None) -> int: ...
+
+    def release_retained_page(
+        self,
+        request_id: str,
+        logical_page_id: int,
+        fetch_epoch: int,
+        request_generation: int = 0,
+    ) -> bool: ...
+
+    def copy_retained_page_to_persistent(
+        self,
+        target_cache,
+        target_block_id: int,
+        *,
+        request_id: str,
+        logical_page_id: int,
+        fetch_epoch: int,
+        request_generation: int = 0,
+    ) -> None: ...
+
+    def release_after_current_stream(self, prepared) -> None: ...
+
+    def abort(self, prepared) -> None: ...
+
+
+_registry: dict[str, StagingProviderProtocol] = {}
+
+
+def register_staging_provider(
+    layer_name: str,
+    provider: StagingProviderProtocol,
+    *,
+    command_lookup: Callable[[tuple[str, int, str, int, int]], Any | None]
+    | None = None,
+    result_sink: Callable[[Any], None] | None = None,
+    candidate_sink: Callable[[Any], None] | None = None,
+    copy_sink: Callable[[int], None] | None = None,
+    retained_sink: Callable[[int, int], None] | None = None,
+    rejected_sink: Callable[[int], None] | None = None,
+    duplicate_read_sink: Callable[[int], None] | None = None,
+    retained_hit_sink: Callable[[int], None] | None = None,
+    retained_release_sink: Callable[[int], None] | None = None,
+    backend_duplicate_sink: Callable[[int], None] | None = None,
+) -> None:
+    if any(
+        callback is not None
+        for callback in (
+            command_lookup,
+            result_sink,
+            candidate_sink,
+            copy_sink,
+            retained_sink,
+            rejected_sink,
+            duplicate_read_sink,
+            retained_hit_sink,
+            retained_release_sink,
+        )
+    ):
+        set_callbacks = getattr(provider, "set_admission_callbacks", None)
+        if set_callbacks is None:
+            raise TypeError(
+                "Staging providers with admission callbacks must expose "
+                "set_admission_callbacks."
+            )
+        callback_kwargs = {
+            "command_lookup": command_lookup,
+            "result_sink": result_sink,
+        }
+        if any(
+            callback is not None
+            for callback in (
+                candidate_sink,
+                copy_sink,
+                retained_sink,
+                rejected_sink,
+                duplicate_read_sink,
+                retained_hit_sink,
+                retained_release_sink,
+            )
+        ):
+            callback_kwargs.update(
+                candidate_sink=candidate_sink,
+                copy_sink=copy_sink,
+                retained_sink=retained_sink,
+                rejected_sink=rejected_sink,
+                duplicate_read_sink=duplicate_read_sink,
+                retained_hit_sink=retained_hit_sink,
+                retained_release_sink=retained_release_sink,
+                backend_duplicate_sink=backend_duplicate_sink,
+            )
+        set_callbacks(**callback_kwargs)
+    if layer_name in _registry:
+        logger.warning(
+            "Staging provider already registered for %s; replacing.", layer_name
+        )
+    _registry[layer_name] = provider
+
+
+def has_staging_provider(layer_name: str) -> bool:
+    return layer_name in _registry
+
+
+def get_staging_provider(layer_name: str) -> StagingProviderProtocol:
+    provider = _registry.get(layer_name)
+    if provider is None:
+        raise RuntimeError(
+            f"No Unified KV staging provider is registered for layer "
+            f"{layer_name!r}. The worker must register a connector-backed "
+            "provider before partial residency is used."
+        )
+    return provider
+
+
+def lookup_retained_staging(
+    *,
+    layer_name: str,
+    request_id: str,
+    logical_page_id: int,
+    fetch_epoch: int,
+    request_generation: int = 0,
+) -> int:
+    """Resolve a retained slot through the layer-safe provider registry."""
+    return get_staging_provider(layer_name).lookup_retained(
+        request_id, logical_page_id, fetch_epoch, request_generation
+    )
+
+
+def release_retained_staging(
+    *,
+    layer_name: str,
+    request_id: str,
+    logical_page_id: int,
+    fetch_epoch: int,
+    request_generation: int = 0,
+) -> bool:
+    """Release a retained slot through the layer-safe provider registry."""
+    return get_staging_provider(layer_name).release_retained_page(
+        request_id, logical_page_id, fetch_epoch, request_generation
+    )
+
+
+def release_retained_staging_requests(
+    request_ids: set[str] | set[tuple[str, int]],
+) -> int:
+    """Release retained pages by request ID or exact request generation."""
+    released = 0
+    for provider in tuple(_registry.values()):
+        for entry in provider.retained_candidates():
+            generation = getattr(entry.key, "request_generation", 0)
+            identity = (entry.key.request_id, generation)
+            if entry.key.request_id not in request_ids and identity not in request_ids:
+                continue
+            if generation:
+                released_page = provider.release_retained_page(
+                    entry.key.request_id,
+                    entry.key.logical_page_id,
+                    entry.key.fetch_epoch,
+                    generation,
+                )
+            else:
+                released_page = provider.release_retained_page(
+                    entry.key.request_id,
+                    entry.key.logical_page_id,
+                    entry.key.fetch_epoch,
+                )
+            if released_page:
+                released += 1
+    return released
+
+
+def clear_staging_providers() -> None:
+    _registry.clear()
+
+
+def register_csa_staging_providers(
+    *,
+    csa_groups: list,
+    kv_caches: dict[str, object],
+    connector,
+    max_model_len: int,
+    index_topk: int,
+    staging_max_bytes: int,
+    retained_page_budget: int = 0,
+    retained_ttl_events: int = 0,
+    replacement_enabled: bool = False,
+    replacement_scratch_pages: int = 0,
+    command_lookup: Callable[[tuple[str, int, str, int, int]], Any | None]
+    | None = None,
+    result_sink: Callable[[Any], None] | None = None,
+    copy_sink: Callable[[int], None] | None = None,
+    retained_sink: Callable[[int, int], None] | None = None,
+    rejected_sink: Callable[[int], None] | None = None,
+    duplicate_read_sink: Callable[[int], None] | None = None,
+    retained_hit_sink: Callable[[int], None] | None = None,
+    retained_release_sink: Callable[[int], None] | None = None,
+    backend_duplicate_sink: Callable[[int], None] | None = None,
+) -> int:
+    """Register one lightweight provider per C4A layer over one shared arena."""
+    from vllm.v1.unified_kv.staging_provider import UnifiedKVStagingProvider
+
+    layer_specs: list[tuple[object, str, object]] = []
+    for group in csa_groups:
+        spec = group.kv_cache_spec
+        if getattr(spec, "compress_ratio", 1) != 4:
+            continue
+        for layer_name in group.layer_names:
+            pool = kv_caches.get(layer_name)
+            if pool is not None:
+                layer_specs.append((group, layer_name, pool))
+    if not layer_specs:
+        return 0
+
+    _, _, first_pool = layer_specs[0]
+    slot_bytes = max(
+        int(group.kv_cache_spec.page_size_bytes) for group, _, _ in layer_specs
+    )
+    storage_block_size = min(
+        int(group.kv_cache_spec.storage_block_size) for group, _, _ in layer_specs
+    )
+    csa_main_block_size = min(
+        int(group.kv_cache_spec.block_size) for group, _, _ in layer_specs
+    )
+    geometry = compute_staging_geometry(
+        page_bytes=slot_bytes,
+        storage_block_size=storage_block_size,
+        csa_main_block_size=csa_main_block_size,
+        max_model_len=max_model_len,
+        index_topk=index_topk,
+        staging_max_bytes=staging_max_bytes,
+    )
+    # The provider claims the union across the whole decode batch. Use the full
+    # configured byte budget rather than shrinking the shared arena to one
+    # request's minimum working set.
+    geometry = replace(geometry, capacity_pages=geometry.cap_pages)
+    arena = StagingArena(
+        geometry,
+        device=first_pool.device,
+        retained_max_pages=retained_page_budget,
+        retained_ttl_events=retained_ttl_events,
+    )
+    scratch = (
+        ReplacementScratchArena(
+            num_slots=replacement_scratch_pages,
+            storage_block_size=storage_block_size,
+            device=first_pool.device,
+        )
+        if replacement_enabled
+        else None
+    )
+    layer_residency_stores = {
+        layer_name: ResidencyStateStore() for _, layer_name, _ in layer_specs
+    }
+
+    layer_geometries: dict[str, StagingPageGeometry] = {}
+    for group, layer_name, pool in layer_specs:
+        spec = group.kv_cache_spec
+        if pool.device != first_pool.device:
+            raise RuntimeError("Unified KV C4A layers must share one decode device.")
+        layer_geometries[layer_name] = StagingPageGeometry(
+            storage_block_size=int(spec.storage_block_size),
+            payload_bytes=int(spec.real_page_size_bytes),
+            source_slot_bytes=int(spec.page_size_bytes),
+            destination_slot_bytes=slot_bytes,
+        )
+
+    fetch_backend = connector.create_unified_kv_staging_fetch_backend(
+        arena=arena,
+        layer_geometries=layer_geometries,
+    )
+    if fetch_backend is None:
+        raise RuntimeError(
+            "Unified KV partial residency requires a connector-backed staging "
+            f"fetch backend; {type(connector).__name__} does not provide one."
+        )
+
+    registered = 0
+    for group, layer_name, _ in layer_specs:
+        provider = UnifiedKVStagingProvider(
+            arena=arena,
+            fetch_backend=fetch_backend,
+            layer_name=layer_name,
+            namespace_id=group.kv_cache_group_id,
+            geometry=layer_geometries[layer_name],
+            residency_store=layer_residency_stores[layer_name],
+            command_lookup=command_lookup,
+            result_sink=result_sink,
+            copy_sink=copy_sink,
+            retained_sink=retained_sink,
+            rejected_sink=rejected_sink,
+            duplicate_read_sink=duplicate_read_sink,
+            retained_hit_sink=retained_hit_sink,
+            retained_release_sink=retained_release_sink,
+            backend_duplicate_sink=backend_duplicate_sink,
+            replacement_executor=(
+                ReplacementWorkerExecutor(scratch, layer_name=layer_name)
+                if scratch is not None
+                else None
+            ),
+        )
+        candidate_sink = getattr(connector, "record_unified_kv_staged_candidate", None)
+        if candidate_sink is not None:
+            provider.set_staged_candidate_sink(candidate_sink)
+        register_staging_provider(layer_name, provider)
+        registered += 1
+    arena.set_retained_eviction_sink(
+        lambda entry: _registry[entry.key.layer_name].evict_retained(entry)
+    )
+    logger.info(
+        "Registered %d Unified KV C4A staging providers over one %d-byte arena.",
+        registered,
+        geometry.total_bytes,
+    )
+    return registered

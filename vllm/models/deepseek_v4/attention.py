@@ -44,6 +44,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.models.deepseek_v4.accuracy_trace import capture_dsv4_tensor
 from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope
 from vllm.models.deepseek_v4.compressor import DeepseekCompressor
 from vllm.utils.multi_stream_utils import (
@@ -57,6 +58,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.unified_kv.config import get_unified_kv_config
 
 logger = init_logger(__name__)
 
@@ -346,6 +348,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self.kv_norm.weight.data,
             self.eps,
         )
+        capture_dsv4_tensor(f"{self.prefix}.qr_norm", qr)
+        capture_dsv4_tensor(f"{self.prefix}.kv_norm", kv)
 
         # attention_impl is wrapped with @eager_break_during_capture: this is
         # where the breakable cudagraph capture breaks (the attention op runs
@@ -361,9 +365,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             o_padded,
         )
         o = o_padded[:, : self.n_local_heads, :]
+        capture_dsv4_tensor(f"{self.prefix}.mqa_out", o)
 
         # Inverse-RoPE + wo_a + wo_b output projection (platform-specific).
-        return self._o_proj(o, positions)
+        projected = self._o_proj(o, positions)
+        capture_dsv4_tensor(f"{self.prefix}.projected", projected)
+        return projected
 
     def attn_gemm_parallel_execute(self, hidden_states) -> tuple[Any, ...]:
         aux_streams = self.aux_stream_list
@@ -607,8 +614,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # alignment; plain bf16 / per-tensor fp8 rows use natural element-size
         # pages.
         uses_fp8_ds_mla_layout = self.kv_cache_dtype == "fp8_ds_mla"
+        block_size = vllm_config.cache_config.block_size
+        if self.compress_ratio == 4:
+            block_size = get_unified_kv_config().csa_main_block_size_for(block_size)
         return MLAAttentionSpec(
-            block_size=vllm_config.cache_config.block_size,
+            block_size=block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=torch.uint8 if uses_fp8_ds_mla_layout else self.kv_cache_torch_dtype,

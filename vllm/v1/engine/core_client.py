@@ -140,6 +140,14 @@ class EngineCoreClient(ABC):
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         raise NotImplementedError
 
+    def get_kv_cache_group_metadata(
+        self,
+    ) -> list[dict[str, int | str | None]]:
+        raise NotImplementedError
+
+    def get_unified_kv_admission_runtime(self) -> dict[str, int]:
+        raise NotImplementedError
+
     def add_request(self, request: EngineCoreRequest) -> None:
         raise NotImplementedError
 
@@ -293,6 +301,14 @@ class InprocClient(EngineCoreClient):
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.engine_core.get_supported_tasks()
+
+    def get_kv_cache_group_metadata(
+        self,
+    ) -> list[dict[str, int | str | None]]:
+        return self.engine_core.get_kv_cache_group_metadata()
+
+    def get_unified_kv_admission_runtime(self) -> dict[str, int]:
+        return self.engine_core.get_unified_kv_admission_runtime()
 
     def add_request(self, request: EngineCoreRequest) -> None:
         req, request_wave = self.engine_core.preprocess_add_request(request)
@@ -883,6 +899,14 @@ class SyncMPClient(MPClient):
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.call_utility("get_supported_tasks")
 
+    def get_kv_cache_group_metadata(
+        self,
+    ) -> list[dict[str, int | str | None]]:
+        return self.call_utility("get_kv_cache_group_metadata")
+
+    def get_unified_kv_admission_runtime(self) -> dict[str, int]:
+        return self.call_utility("get_unified_kv_admission_runtime")
+
     def add_request(self, request: EngineCoreRequest) -> None:
         if self.is_dp:
             self.engines_running = True
@@ -1117,6 +1141,9 @@ class AsyncMPClient(MPClient):
 
     async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
         return await self.call_utility_async("get_supported_tasks")
+
+    async def get_unified_kv_admission_runtime_async(self) -> dict[str, int]:
+        return await self.call_utility_async("get_unified_kv_admission_runtime")
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         request.client_index = self.client_index

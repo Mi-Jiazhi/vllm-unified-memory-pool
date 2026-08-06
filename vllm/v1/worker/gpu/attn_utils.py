@@ -451,6 +451,32 @@ def build_slot_mappings_by_layer(
     return slot_mappings_by_layer
 
 
+def build_block_tables_by_layer(
+    block_tables: Sequence[torch.Tensor],
+    kv_cache_config: KVCacheConfig,
+) -> dict[str, torch.Tensor]:
+    """Map every KV-cache layer to its owning group's block table."""
+    if len(block_tables) != len(kv_cache_config.kv_cache_groups):
+        raise ValueError(
+            "Expected one block table per KV cache group, got "
+            f"{len(block_tables)} tables for "
+            f"{len(kv_cache_config.kv_cache_groups)} groups."
+        )
+    block_table_by_layer: dict[str, torch.Tensor] = {}
+    for block_table, kv_cache_group in zip(
+        block_tables,
+        kv_cache_config.kv_cache_groups,
+        strict=True,
+    ):
+        for layer_name in kv_cache_group.layer_names:
+            if layer_name in block_table_by_layer:
+                raise ValueError(
+                    f"KV cache layer {layer_name!r} belongs to multiple groups."
+                )
+            block_table_by_layer[layer_name] = block_table
+    return block_table_by_layer
+
+
 def build_attn_metadata(
     attn_groups: list[list[AttentionGroup]],
     num_reqs: int,
@@ -470,6 +496,10 @@ def build_attn_metadata(
     for_cudagraph_capture: bool = False,
     causal: bool = True,
     rswa_prefix_lens: torch.Tensor | None = None,
+    unified_kv_request_ids: tuple[str | None, ...] | None = None,
+    unified_kv_request_generations: tuple[int, ...] | None = None,
+    unified_kv_prompt_lens: tuple[int, ...] | None = None,
+    unified_kv_computed_starts: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if dcp_local_seq_lens is not None:
@@ -478,6 +508,10 @@ def build_attn_metadata(
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
     attn_metadata: dict[str, Any] = {}
+    block_table_by_layer = build_block_tables_by_layer(
+        block_tables,
+        kv_cache_config,
+    )
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
         block_table = block_tables[i]
@@ -499,10 +533,15 @@ def build_attn_metadata(
             max_query_len=max_query_len,
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
+            block_table_by_layer=block_table_by_layer,
             causal=causal,
             dcp_local_seq_lens=dcp_local_seq_lens,
             positions=positions,
             rswa_prefix_lens=rswa_prefix_lens,
+            unified_kv_request_ids=unified_kv_request_ids,
+            unified_kv_request_generations=unified_kv_request_generations,
+            unified_kv_prompt_lens=unified_kv_prompt_lens,
+            unified_kv_computed_starts=unified_kv_computed_starts,
             **common_attn_metadata_extra_kwargs,
         )
 

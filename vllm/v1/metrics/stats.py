@@ -165,6 +165,8 @@ class KVCacheEvictionEvent:
     lifetime_seconds: float
     idle_seconds: float
     reuse_gaps_seconds: tuple[float, ...]
+    namespace_id: int | None = None
+    block_id: int | None = None
 
 
 @dataclass

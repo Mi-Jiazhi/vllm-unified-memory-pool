@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Custom Sparse Attention Indexer layers."""
 
+import json
+import os
+
 import torch
 
 import vllm.envs as envs
@@ -31,14 +34,116 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
+from vllm.v1.unified_kv.config import get_unified_kv_config
+from vllm.v1.unified_kv.warm_metadata import (
+    get_unified_kv_warm_page_collector,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
 
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
+_DSV4_TOPK_TRACE_DECODE_STEPS: dict[str, int] = {}
+_DSV4_TOPK_TRACE_REQUEST_INDICES: dict[str, int] = {}
 
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
 MXFP4_BLOCK_SIZE = 32
+
+
+def _csa_layer_name_from_indexer(layer_name: str) -> str:
+    marker = ".indexer."
+    if marker in layer_name:
+        return layer_name.split(marker, 1)[0]
+    return layer_name
+
+
+def _collect_dsv4_prefill_warm_metadata(
+    layer_name: str,
+    metadata: DeepseekV32IndexerMetadata,
+    topk_indices_buffer: torch.Tensor,
+) -> None:
+    """Capture final-prefill top-k tensors without a device-to-host copy."""
+    config = get_unified_kv_config()
+    chunk_metadata = metadata.unified_kv_prefill_chunk
+    if not config.enabled or config.role == "consumer" or chunk_metadata is None:
+        return
+    get_unified_kv_warm_page_collector().observe(
+        layer_name=_csa_layer_name_from_indexer(layer_name),
+        chunk_metadata=chunk_metadata,
+        topk_indices=topk_indices_buffer,
+        storage_page_size=config.csa_storage_page_size,
+    )
+
+
+def _trace_dsv4_topk_indices(
+    layer_name: str,
+    metadata: DeepseekV32IndexerMetadata,
+    topk_indices_buffer: torch.Tensor,
+    storage_block_size: int,
+) -> None:
+    """Optionally append DeepSeek V4 per-layer top-k indices to JSONL."""
+    trace_path = os.getenv("DSV4_TOPK_TRACE_PATH")
+    if not trace_path:
+        return
+    if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+        return
+
+    seq_len = int(metadata.seq_lens.max().item())
+    min_seq_len = int(os.getenv("DSV4_TOPK_TRACE_MIN_SEQ_LEN", "0"))
+    if seq_len < min_seq_len:
+        return
+
+    max_decode_steps = int(os.getenv("DSV4_TOPK_TRACE_MAX_DECODE_STEPS", "20"))
+    records: list[dict[str, object]] = []
+    if metadata.num_prefill_tokens > 0:
+        request_index = _DSV4_TOPK_TRACE_REQUEST_INDICES.get(layer_name, -1)
+        if request_index < 0 or _DSV4_TOPK_TRACE_DECODE_STEPS.get(layer_name, 0) > 0:
+            request_index += 1
+            _DSV4_TOPK_TRACE_REQUEST_INDICES[layer_name] = request_index
+            _DSV4_TOPK_TRACE_DECODE_STEPS[layer_name] = 0
+        # The benchmark submits one request per generate call. Chunked prefill
+        # can emit multiple records for that request; analysis keeps the record
+        # with the largest sequence length.
+        row = metadata.num_decode_tokens + metadata.num_prefill_tokens - 1
+        records.append(
+            {
+                "phase": "prefill",
+                "request_index": request_index,
+                "layer_name": layer_name,
+                "token_step": -1,
+                "seq_len": seq_len,
+                "storage_block_size": storage_block_size,
+                "topk_indices": topk_indices_buffer[row].detach().cpu().tolist(),
+            }
+        )
+
+    if metadata.num_decode_tokens > 0:
+        request_index = _DSV4_TOPK_TRACE_REQUEST_INDICES.get(layer_name, 0)
+        decode_step = _DSV4_TOPK_TRACE_DECODE_STEPS.get(layer_name, 0)
+        num_rows = min(
+            metadata.num_decode_tokens,
+            max(max_decode_steps - decode_step, 0),
+        )
+        for row in range(num_rows):
+            records.append(
+                {
+                    "phase": "decode",
+                    "request_index": request_index,
+                    "layer_name": layer_name,
+                    "token_step": decode_step + row,
+                    "seq_len": seq_len,
+                    "storage_block_size": storage_block_size,
+                    "topk_indices": topk_indices_buffer[row].detach().cpu().tolist(),
+                }
+            )
+        _DSV4_TOPK_TRACE_DECODE_STEPS[layer_name] = decode_step + num_rows
+
+    if not records:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(trace_path)), exist_ok=True)
+    with open(trace_path, "a", encoding="utf-8") as output:
+        for record in records:
+            output.write(json.dumps(record, separators=(",", ":")) + "\n")
 
 
 @triton.jit
@@ -533,6 +638,17 @@ def sparse_attn_indexer(
                 topk_indices
             )
 
+    _collect_dsv4_prefill_warm_metadata(
+        k_cache_prefix,
+        attn_metadata_narrowed,
+        topk_indices_buffer,
+    )
+    _trace_dsv4_topk_indices(
+        k_cache_prefix,
+        attn_metadata_narrowed,
+        topk_indices_buffer,
+        storage_block_size=int(kv_cache.shape[1]),
+    )
     return topk_indices_buffer
 
 

@@ -8,6 +8,7 @@ from typing import Literal, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
+from vllm.v1.core.block_pool_types import QualifiedBlockId
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -18,6 +19,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
+from vllm.v1.unified_kv.handoff import UnifiedKVRequestHandoff
+from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
 
 logger = init_logger(__name__)
 
@@ -107,6 +110,24 @@ class KVCacheBlocks:
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
 
 
+class KVCacheRequestUnschedulableError(RuntimeError):
+    """A request's KV requirements exceed an otherwise empty allocator."""
+
+    def __init__(
+        self,
+        request_id: str,
+        requirements: dict[int | None, int],
+        capacities: dict[int | None, int],
+    ) -> None:
+        self.request_id = request_id
+        self.requirements = requirements
+        self.capacities = capacities
+        super().__init__(
+            f"Request {request_id!r} can never fit in the KV cache: "
+            f"requirements={requirements}, capacities={capacities}."
+        )
+
+
 class KVCacheManager:
     def __init__(
         self,
@@ -123,6 +144,7 @@ class KVCacheManager:
         pcp_world_size: int = 1,
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
+        unified_kv_policy_map: UnifiedKVPolicyMap | None = None,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -152,6 +174,7 @@ class KVCacheManager:
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
+            unified_kv_policy_map=unified_kv_policy_map,
         )
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
@@ -241,6 +264,29 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(computed_blocks), num_new_computed_tokens
 
+    def _raise_if_permanently_unschedulable(
+        self,
+        request_id: str,
+        requirements: dict[int | None, int],
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+    ) -> None:
+        if self.coordinator.is_allocation_temporarily_blocked(new_computed_blocks):
+            return
+        total_requirements = requirements.copy()
+        for namespace_id, held_blocks in self.coordinator.get_num_held_blocks_by_pool(
+            request_id
+        ).items():
+            total_requirements[namespace_id] = (
+                total_requirements.get(namespace_id, 0) + held_blocks
+            )
+        if self.coordinator.can_allocate_from_empty(total_requirements):
+            return
+        raise KVCacheRequestUnschedulableError(
+            request_id,
+            total_requirements,
+            self.coordinator.get_empty_pool_capacities(total_requirements),
+        )
+
     def allocate_slots(
         self,
         request: Request,
@@ -252,8 +298,9 @@ class KVCacheManager:
         delay_cache_blocks: bool = False,
         num_encoder_tokens: int = 0,
         full_sequence_must_fit: bool = False,
-        reserved_blocks: int = 0,
+        reserved_blocks: int | dict[int | None, int] = 0,
         has_scheduled_reqs: bool = True,
+        raise_on_permanent_failure: bool = False,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -279,13 +326,15 @@ class KVCacheManager:
                 free blocks to hold the full sequence, accounting for prefix cache hits
                 and sliding window. Used as an admission gate to prevent over-admitting
                 requests when chunked prefill would otherwise only check the first chunk
-            reserved_blocks: Number of free blocks that must be left available for
-                other in-flight sequences to complete. The actual allocation is only
-                made if it fits within (free blocks - reserved_blocks). Used to gate
-                async KV-connector loads so their initial allocation cannot consume
-                blocks an already in-flight (prefilling) sequence is relying on.
+            reserved_blocks: Free blocks that must be left available for other
+                in-flight sequences to complete. A mapping reserves blocks per
+                namespace; an integer applies the same reservation to every
+                allocator for backward compatibility. Used to gate async
+                KV-connector loads.
             has_scheduled_reqs: Whether any requests are already scheduled to run
                 this step, controls whether watermark is applied.
+            raise_on_permanent_failure: Raise a request-scoped error when the
+                requirements cannot fit even with every allocator empty.
 
         Blocks layout:
         ```
@@ -373,7 +422,7 @@ class KVCacheManager:
             # First check and fail if the full request sequence won't fit.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+            requirements = self.coordinator.get_num_blocks_to_allocate_by_pool(
                 request_id=request.request_id,
                 num_tokens=full_num_tokens,
                 new_computed_blocks=new_computed_block_list,
@@ -382,8 +431,16 @@ class KVCacheManager:
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
             )
-            required_blocks = num_blocks_to_allocate + watermark_blocks
-            if required_blocks > self.block_pool.get_num_free_blocks():
+            if not self.coordinator.can_allocate(
+                requirements,
+                watermark_blocks=watermark_blocks,
+            ):
+                if raise_on_permanent_failure:
+                    self._raise_if_permanently_unschedulable(
+                        request.request_id,
+                        requirements,
+                        new_computed_block_list,
+                    )
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -403,7 +460,7 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+        requirements = self.coordinator.get_num_blocks_to_allocate_by_pool(
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
@@ -415,10 +472,17 @@ class KVCacheManager:
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
-        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + watermark_blocks
-        if required_blocks > available_blocks:
-            # Cannot allocate new blocks
+        if not self.coordinator.can_allocate(
+            requirements,
+            reserved_blocks=reserved_blocks,
+            watermark_blocks=watermark_blocks,
+        ):
+            if raise_on_permanent_failure:
+                self._raise_if_permanently_unschedulable(
+                    request.request_id,
+                    requirements,
+                    new_computed_block_list,
+                )
             return None
 
         if (
@@ -589,6 +653,67 @@ class KVCacheManager:
         """Get the blocks of a request."""
         return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
 
+    def apply_unified_kv_handoff(
+        self,
+        handoff: UnifiedKVRequestHandoff,
+    ) -> None:
+        """Install per-layer static warm sets before consumer allocation."""
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            PartialResidencyManager,
+        )
+
+        if not any(
+            isinstance(manager, PartialResidencyManager)
+            for manager in self.coordinator.single_type_managers
+        ):
+            raise ValueError(
+                "Unified KV handoff requires a consumer partial-residency manager."
+            )
+
+        known_layers = {
+            layer_name
+            for group in self.kv_cache_config.kv_cache_groups
+            for layer_name in group.layer_names
+        }
+        handoff_layers = set(handoff.warm_pages_by_layer)
+        if handoff_layers != known_layers:
+            missing = known_layers - handoff_layers
+            extra = handoff_layers - known_layers
+            raise ValueError(
+                "Unified KV handoff layers do not match the KV cache layout: "
+                f"missing={sorted(missing)!r}, extra={sorted(extra)!r}."
+            )
+
+        for group, manager in zip(
+            self.kv_cache_config.kv_cache_groups,
+            self.coordinator.single_type_managers,
+            strict=True,
+        ):
+            if not isinstance(manager, PartialResidencyManager):
+                continue
+            if len(group.layer_names) != 1:
+                raise ValueError(
+                    "Partial Unified KV allocation requires per-layer groups."
+                )
+            layer_name = group.layer_names[0]
+            if handoff.transfer_mode_by_layer[layer_name] != "partial":
+                raise ValueError(
+                    f"Partial manager layer {layer_name!r} has a full handoff."
+                )
+            storage_page_size = handoff.storage_page_size_by_layer[layer_name]
+            compress_ratio = getattr(manager.kv_cache_spec, "compress_ratio", 1)
+            if manager.block_size != storage_page_size * compress_ratio:
+                raise ValueError(
+                    f"Storage page size mismatch for {layer_name!r}: manager "
+                    f"block size {manager.block_size}, handoff compressed page "
+                    f"size {storage_page_size}, ratio {compress_ratio}."
+                )
+            manager.set_static_warm_pages(
+                handoff.request_id,
+                handoff.warm_pages_by_layer[layer_name],
+                logical_page_count=handoff.logical_page_count_by_layer[layer_name],
+            )
+
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""
         return self.get_blocks(request_id).get_block_ids()
@@ -610,11 +735,19 @@ class KVCacheManager:
         # Only create new KVCacheBlocks for non-empty blocks
         return KVCacheBlocks(blocks) if any(blocks) else self.empty_kv_cache_blocks
 
-    def take_new_block_ids(self) -> list[int]:
+    def take_new_block_ids(self) -> list[int | QualifiedBlockId]:
         """Drain and return new attention block IDs for zeroing."""
-        ids: list[int] = []
+        has_namespaces = bool(self.block_pool.namespace_pools)
+        ids: list[int | QualifiedBlockId] = []
         for mgr in self.coordinator.single_type_managers:
-            ids.extend(mgr.take_new_block_ids())
+            manager_ids = mgr.take_new_block_ids()
+            if has_namespaces:
+                ids.extend(
+                    QualifiedBlockId(mgr.kv_cache_group_id, block_id)
+                    for block_id in manager_ids
+                )
+            else:
+                ids.extend(manager_ids)
         return ids
 
     def new_step_starts(self) -> None:

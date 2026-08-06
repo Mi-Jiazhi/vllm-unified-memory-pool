@@ -12,6 +12,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 from vllm.logger import init_logger
+from vllm.v1.unified_kv.admission import UnifiedKVAdmissionCommandMetadata
+from vllm.v1.unified_kv.static_transfer import StaticWarmTransferSpec
 
 logger = init_logger(__name__)
 
@@ -39,8 +41,23 @@ PUSH_REG_NOTIF_PREFIX = b"PUSH_REG:"
 #   2: Add remote_request_id to kv_transfer_params
 #   3: Add physical_blocks_per_logical_kv_block to NixlAgentMetadata
 #   4: Add KV block lease renewal through heartbeats
+#   5: Add packed per-layer page regions for Unified KV demand fetch
 #
-NIXL_CONNECTOR_VERSION: int = 4
+NIXL_CONNECTOR_VERSION: int = 5
+
+
+@dataclass(frozen=True)
+class NixlPackedLayerRegion:
+    """One layer slot repeated in every block of a packed KV allocation."""
+
+    layer_name: str
+    namespace_id: int
+    region_ordinal: int
+    payload_bytes: int
+    slot_bytes: int
+    frame_stride_bytes: int
+    layer_offset_bytes: int
+    num_blocks: int
 
 
 @dataclass
@@ -56,6 +73,7 @@ class NixlAgentMetadata:
     ssm_sizes: tuple[int, int]
     attn_backend_name: str
     physical_blocks_per_logical_kv_block: int
+    packed_layer_regions: tuple[NixlPackedLayerRegion, ...] = ()
 
 
 @dataclass
@@ -151,7 +169,7 @@ class HeartbeatInfo:
 
 @dataclass
 class RemoteMeta:
-    block_ids: BlockIds
+    block_ids: tuple[tuple[int, ...], ...]
     host: str
     port: int
     engine_id: str
@@ -167,6 +185,10 @@ class ReqMeta:
     remote: RemoteMeta | None = None
     # Remote block size, discovered during NIXL handshake (push mode).
     remote_block_size: int | None = None
+    static_warm_transfers: tuple[StaticWarmTransferSpec, ...] = ()
+    # Initial static residency is only a filtered view. ``remote.block_ids``
+    # remains the complete producer directory for later demand fetches.
+    initial_remote_block_ids: tuple[tuple[int, ...], ...] | None = None
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -184,6 +206,9 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): newly finished request blocks to be matched
         # against pending D registrations on the P worker.
         self.push_finished_blocks: dict[ReqId, BlockIds] = {}
+        self.unified_kv_admission_commands: (
+            UnifiedKVAdmissionCommandMetadata | None
+        ) = None
 
     def _add_new_req(
         self,
@@ -213,10 +238,21 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         request_id: ReqId,
         local_block_ids: BlockIds,
         kv_transfer_params: dict[str, Any],
+        *,
+        static_warm_transfers: tuple[StaticWarmTransferSpec, ...] = (),
+        initial_remote_block_ids: BlockIds | None = None,
     ):
         req = self._add_new_req(local_block_ids, kv_transfer_params)
+        req.static_warm_transfers = static_warm_transfers
+        req.initial_remote_block_ids = (
+            tuple(tuple(group) for group in initial_remote_block_ids)
+            if initial_remote_block_ids is not None
+            else None
+        )
         req.remote = RemoteMeta(
-            block_ids=kv_transfer_params["remote_block_ids"],
+            block_ids=tuple(
+                tuple(group) for group in kv_transfer_params["remote_block_ids"]
+            ),
             engine_id=kv_transfer_params["remote_engine_id"],
             request_id=kv_transfer_params["remote_request_id"],
             host=kv_transfer_params["remote_host"],

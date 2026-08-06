@@ -1660,6 +1660,112 @@ __global__ void gather_staging_pages_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// fire_kernel / wait_kernel
+//
+// Split form of fire_and_wait_kernel. The fused version spin-polls on the
+// caller's stream, so anything queued behind it cannot run concurrently with
+// the transfer. Splitting lets the consumer submit `fire` on a side stream, run
+// local attention on the main stream, and only then join via `wait`.
+//
+// Both write the same FetchStatus record so existing status/timing readers keep
+// working: `fire` initializes it, `wait` fills the poll fields. Neither copies
+// to host -- a synchronous read inside a layer would erase the overlap.
+// ---------------------------------------------------------------------------
+
+__global__ void fire_kernel(
+    const int32_t* __restrict__ total_miss_count,
+    int32_t* __restrict__ peer_request_signal,
+    int32_t* __restrict__ local_completion_signal,
+    FetchStatus* __restrict__ status,
+    int32_t request_tag)
+{
+    if (threadIdx.x != 0) return;
+
+    const uint64_t t0 = clock64();
+    const int32_t miss_count = *total_miss_count;
+
+    status->error_code = 0;
+    status->last_completed_tag = 0;
+    status->miss_count = miss_count;
+    status->poll_iters = 0;
+    status->load_reset_cycles = 0;
+    status->fence_system_cycles = 0;
+    status->signal_cycles = 0;
+    status->poll_cycles = 0;
+    status->completion_cycles = 0;
+    status->total_cycles = 0;
+    atomicExch(local_completion_signal, 0);
+    const uint64_t t_after_reset = clock64();
+    status->load_reset_cycles = t_after_reset - t0;
+
+    // Nothing to fetch: mark the tag completed so wait_kernel returns without
+    // ever touching the peer signal.
+    if (miss_count == 0) {
+        status->last_completed_tag = request_tag;
+        status->total_cycles = clock64() - t0;
+        return;
+    }
+
+    if (miss_count > MAX_TOTAL_MISS_PAGES) {
+        status->error_code = 2;  // overflow
+        status->total_cycles = clock64() - t0;
+        return;
+    }
+
+    const uint64_t t_before_fence = clock64();
+    __threadfence_system();  // request_buf writes must be visible to the peer
+    const uint64_t t_after_fence = clock64();
+    status->fence_system_cycles = t_after_fence - t_before_fence;
+
+    atomicExch(peer_request_signal, request_tag);
+    status->signal_cycles = clock64() - t_after_fence;
+    status->total_cycles = clock64() - t0;
+}
+
+__global__ void wait_kernel(
+    int32_t* __restrict__ local_completion_signal,
+    FetchStatus* __restrict__ status,
+    int32_t request_tag,
+    int32_t timeout_iters)
+{
+    if (threadIdx.x != 0) return;
+
+    // fire_kernel already resolved the no-work and overflow cases.
+    if (status->error_code != 0 || status->miss_count == 0) return;
+
+    const int32_t loop_iters = timeout_iters > 0 ? timeout_iters : 0;
+    const uint64_t t_poll_start = clock64();
+    for (int i = 0; i < loop_iters; i++) {
+        if (atomicAdd(local_completion_signal, 0) == request_tag) {
+            const uint64_t t_poll_done = clock64();
+            atomicExch(local_completion_signal, 0);
+            __threadfence();
+            status->poll_iters = i + 1;
+            status->poll_cycles = t_poll_done - t_poll_start;
+            status->completion_cycles = clock64() - t_poll_done;
+            status->last_completed_tag = request_tag;
+            return;
+        }
+        __nanosleep(100);
+    }
+
+    const int32_t completed = atomicAdd(local_completion_signal, 0);
+    const uint64_t t_poll_done = clock64();
+    status->poll_iters = loop_iters + 1;
+    status->poll_cycles = t_poll_done - t_poll_start;
+    if (completed == request_tag) {
+        atomicExch(local_completion_signal, 0);
+        __threadfence();
+        status->completion_cycles = clock64() - t_poll_done;
+        status->last_completed_tag = request_tag;
+        return;
+    }
+
+    status->error_code = 1;  // timeout
+    status->last_completed_tag = completed;
+}
+
+// ---------------------------------------------------------------------------
 // Kernel 2: fire_and_wait_kernel
 //
 // 1 block, 32 threads. Only thread 0 does real work.
@@ -3169,7 +3275,8 @@ torch::Tensor launch_gather_staging_pages(
 }
 
 // ---------------------------------------------------------------------------
-// launch_fire_and_wait
+// launch_fire_and_wait  (fused, kept for compatibility)
+// launch_fire / launch_wait  (split, for overlapped fetch)
 // ---------------------------------------------------------------------------
 
 void launch_fire_and_wait(int request_tag, int timeout_iters)
@@ -3185,6 +3292,66 @@ void launch_fire_and_wait(int request_tag, int timeout_iters)
         timeout_iters
     );
 }
+
+namespace {
+
+// Resolve a caller-supplied raw stream handle. 0 means "current stream", which
+// keeps the fused-path behaviour for callers that do not want a side stream.
+cudaStream_t resolve_stream(int64_t stream_handle)
+{
+    if (stream_handle == 0) {
+        return at::cuda::getCurrentCUDAStream();
+    }
+    return reinterpret_cast<cudaStream_t>(stream_handle);
+}
+
+}  // namespace
+
+void launch_fire(int request_tag, int64_t stream_handle)
+{
+    TORCH_CHECK(g_worker.initialized, "Worker not initialized");
+
+    fire_kernel<<<1, 32, 0, resolve_stream(stream_handle)>>>(
+        g_worker.d_total_miss_count,
+        g_worker.d_request_signal,
+        g_worker.d_completion_signal,
+        g_worker.d_status,
+        request_tag
+    );
+    CHECK_CUDA(cudaGetLastError());
+}
+
+void launch_wait(int request_tag, int timeout_iters, int64_t stream_handle)
+{
+    TORCH_CHECK(g_worker.initialized, "Worker not initialized");
+
+    wait_kernel<<<1, 32, 0, resolve_stream(stream_handle)>>>(
+        g_worker.d_completion_signal,
+        g_worker.d_status,
+        request_tag,
+        timeout_iters
+    );
+    CHECK_CUDA(cudaGetLastError());
+}
+
+// Copy the status record to a caller-owned pinned host buffer *asynchronously*.
+// The overlapped path must never block inside a layer, so the caller records an
+// event and inspects the buffer only after the event is observed complete
+// (typically on the next step).
+void copy_fetch_status_async(int64_t host_ptr, int64_t stream_handle)
+{
+    TORCH_CHECK(g_worker.initialized, "Worker not initialized");
+    TORCH_CHECK(host_ptr != 0, "host_ptr must be non-zero");
+
+    CHECK_CUDA(cudaMemcpyAsync(
+        reinterpret_cast<void*>(host_ptr),
+        g_worker.d_status,
+        sizeof(FetchStatus),
+        cudaMemcpyDeviceToHost,
+        resolve_stream(stream_handle)));
+}
+
+int64_t fetch_status_bytes() { return static_cast<int64_t>(sizeof(FetchStatus)); }
 
 // ---------------------------------------------------------------------------
 // launch_build_pointer_table
@@ -4168,6 +4335,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           "Signal prefill + poll completion (blocks decode stream)",
           py::arg("request_tag"),
           py::arg("timeout_iters") = DEFAULT_TIMEOUT_ITERS);
+
+    m.def("launch_fire", &launch_fire,
+          "Signal prefill and return immediately. stream=0 uses the current "
+          "stream; pass a side stream to overlap the transfer with compute.",
+          py::arg("request_tag"),
+          py::arg("stream") = 0);
+
+    m.def("launch_wait", &launch_wait,
+          "Poll for fetch completion on the given stream (0 = current).",
+          py::arg("request_tag"),
+          py::arg("timeout_iters") = DEFAULT_TIMEOUT_ITERS,
+          py::arg("stream") = 0);
+
+    m.def("copy_fetch_status_async", &copy_fetch_status_async,
+          "Async D2H copy of the FetchStatus record into a pinned host buffer. "
+          "Does not synchronize; the caller must gate reads on an event.",
+          py::arg("host_ptr"),
+          py::arg("stream") = 0);
+
+    m.def("fetch_status_bytes", &fetch_status_bytes,
+          "Return sizeof(FetchStatus) for pinned-buffer allocation");
 
     m.def("launch_build_remote_page_table", &launch_build_remote_page_table,
           "Build compact per-row remote page table for Phase 4 remote attention. "

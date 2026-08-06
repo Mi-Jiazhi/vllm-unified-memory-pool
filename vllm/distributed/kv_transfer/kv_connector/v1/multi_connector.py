@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -38,6 +38,12 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+    from vllm.v1.unified_kv.admission import UnifiedKVAdmissionCommandMetadata
+    from vllm.v1.unified_kv.staging import StagingArena
+    from vllm.v1.unified_kv.staging_fetch import (
+        StagingPageGeometry,
+        UnifiedKVStagingFetchBackend,
+    )
 
 logger = init_logger(__name__)
 
@@ -250,6 +256,20 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             c.bind_gpu_block_pool(gpu_block_pool)
 
+    def create_unified_kv_staging_fetch_backend(
+        self,
+        *,
+        arena: "StagingArena",
+        layer_geometries: Mapping[str, "StagingPageGeometry"],
+    ) -> "UnifiedKVStagingFetchBackend | None":
+        for connector in self._connectors:
+            backend = connector.create_unified_kv_staging_fetch_backend(
+                arena=arena, layer_geometries=layer_geometries
+            )
+            if backend is not None:
+                return backend
+        return None
+
     # We must override the base class method here because we need to bind
     # the metadata to each connector in the order of the connectors in the
     # MultiKVConnectorMetadata.
@@ -369,6 +389,150 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return MultiKVConnectorWorkerMetadata(metadata=tuple(metadata_list))
 
+    def build_unified_kv_admission_worker_meta(self):
+        """Collect and aggregate optional admission metadata from connectors."""
+        admission_meta = [
+            c.build_unified_kv_admission_worker_meta() for c in self._connectors
+        ]
+        merged = None
+        for metadata in admission_meta:
+            if metadata is None:
+                continue
+            merged = metadata if merged is None else merged.aggregate(metadata)
+        return merged
+
+    def get_unified_kv_admission_command(self, identity):
+        for connector in self._connectors:
+            command = connector.get_unified_kv_admission_command(identity)
+            if command is not None:
+                return command
+        return None
+
+    def record_unified_kv_admission_result(self, result: object) -> None:
+        identity = getattr(result, "identity", None)
+        for connector in self._connectors:
+            if identity is None or connector.get_unified_kv_admission_command(identity):
+                connector.record_unified_kv_admission_result(result)
+                return
+
+    def record_unified_kv_staged_candidate(self, candidate: object) -> None:
+        """Forward command-independent staging candidates to every child."""
+        for connector in self._connectors:
+            connector.record_unified_kv_staged_candidate(candidate)
+
+    def record_unified_kv_admission_backend_duplicate_reads(
+        self, count: int = 1
+    ) -> None:
+        for connector in self._connectors:
+            connector.record_unified_kv_admission_backend_duplicate_reads(count)
+
+    def record_unified_kv_admission_copy(
+        self, count: int = 1, payload_bytes: int = 0
+    ) -> None:
+        for connector in self._connectors:
+            connector.record_unified_kv_admission_copy(count, payload_bytes)
+
+    def record_unified_kv_admission_retained(
+        self, count: int = 1, occupancy: int | None = None
+    ) -> None:
+        for connector in self._connectors:
+            connector.record_unified_kv_admission_retained(count, occupancy)
+
+    def record_unified_kv_admission_rejected(self, count: int = 1) -> None:
+        for connector in self._connectors:
+            connector.record_unified_kv_admission_rejected(count)
+
+    def record_unified_kv_admission_duplicate_read(self, count: int = 1) -> None:
+        for connector in self._connectors:
+            connector.record_unified_kv_admission_duplicate_read(count)
+
+    def record_unified_kv_admission_retained_hit(self, count: int = 1) -> None:
+        for connector in self._connectors:
+            connector.record_unified_kv_admission_retained_hit(count)
+
+    def record_unified_kv_admission_retained_release(self, count: int = 1) -> None:
+        for connector in self._connectors:
+            connector.record_unified_kv_admission_retained_release(count)
+
+    record_unified_kv_copy = record_unified_kv_admission_copy
+    record_unified_kv_retained = record_unified_kv_admission_retained
+    record_unified_kv_rejected = record_unified_kv_admission_rejected
+    record_unified_kv_admission_worker_copy = record_unified_kv_admission_copy
+    record_unified_kv_admission_worker_retained = record_unified_kv_admission_retained
+    record_unified_kv_admission_worker_rejected = record_unified_kv_admission_rejected
+    record_unified_kv_duplicate_read = record_unified_kv_admission_duplicate_read
+    record_unified_kv_retained_hit = record_unified_kv_admission_retained_hit
+    record_unified_kv_retained_release = record_unified_kv_admission_retained_release
+    record_unified_kv_staging_candidate = record_unified_kv_staged_candidate
+    record_unified_kv_admission_candidate = record_unified_kv_staged_candidate
+
+    def set_unified_kv_request_generations(self, generations: dict[str, int]) -> None:
+        for connector in self._connectors:
+            connector.set_unified_kv_request_generations(generations)
+
+    def release_unified_kv_staging(
+        self, finished_req_ids: set[str] | set[tuple[str, int]]
+    ) -> None:
+        """Release retained staging pages through every child connector."""
+        for connector in self._connectors:
+            connector.release_unified_kv_staging(finished_req_ids)
+
+    def bind_unified_kv_admission_commands(
+        self,
+        metadata: "UnifiedKVAdmissionCommandMetadata | MultiKVConnectorMetadata | None",
+    ) -> None:
+        """Route Unified KV admission commands to worker connectors."""
+        from vllm.v1.unified_kv.admission import UnifiedKVAdmissionCommandMetadata
+
+        if metadata is None:
+            for connector in self._connectors:
+                connector.bind_unified_kv_admission_commands(None)
+            return
+        if isinstance(metadata, MultiKVConnectorMetadata):
+            if len(metadata.metadata) != len(self._connectors):
+                raise ValueError(
+                    "MultiKVConnectorMetadata must match the connector count"
+                )
+            for connector, child_metadata in zip(
+                self._connectors, metadata.metadata, strict=True
+            ):
+                if child_metadata is None:
+                    connector.bind_unified_kv_admission_commands(None)
+                elif isinstance(child_metadata, UnifiedKVAdmissionCommandMetadata):
+                    connector.bind_unified_kv_admission_commands(child_metadata)
+            return
+        if not isinstance(metadata, UnifiedKVAdmissionCommandMetadata):
+            raise TypeError(
+                "metadata must be UnifiedKVAdmissionCommandMetadata, "
+                "MultiKVConnectorMetadata, or None"
+            )
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        replacement_enabled = get_unified_kv_config().replacement_enabled
+        if any(
+            command.victim_logical_page_id is not None
+            and command.replacement_phase == "prepare"
+            and not replacement_enabled
+            for command in metadata.commands
+        ):
+            raise ValueError("victim metadata requires replacement support")
+        super().bind_unified_kv_admission_commands(metadata)
+        for connector in self._connectors:
+            connector.bind_unified_kv_admission_commands(metadata)
+
+    def queue_unified_kv_admission_commands(self, metadata) -> None:
+        from vllm.v1.unified_kv.admission import UnifiedKVAdmissionCommandMetadata
+
+        if metadata is None:
+            return
+        if not isinstance(metadata, UnifiedKVAdmissionCommandMetadata):
+            raise TypeError(
+                "metadata must be UnifiedKVAdmissionCommandMetadata or None"
+            )
+        super().queue_unified_kv_admission_commands(metadata)
+        for connector in self._connectors:
+            connector.queue_unified_kv_admission_commands(metadata)
+
     # TODO: Add a generic implementation of 'get_kv_connector_kv_cache_events'
     # method for the MultiConnector. It should be able to get events from
     # multiple connectors, handling the case where only a subset of the
@@ -428,6 +592,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             metadata.extra_async_saves = self._extra_async_saves
             self._extra_async_saves = {}
         return metadata
+
+    def update_connector_worker_meta(
+        self, worker_meta: KVConnectorWorkerMetadata | None
+    ) -> None:
+        if isinstance(worker_meta, MultiKVConnectorWorkerMetadata):
+            for connector, child_meta in zip(
+                self._connectors, worker_meta.metadata, strict=True
+            ):
+                connector.update_connector_worker_meta(child_meta)
+            return
+        for connector in self._connectors:
+            connector.update_connector_worker_meta(worker_meta)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         multi_connector_worker_meta: MultiKVConnectorWorkerMetadata | None = None

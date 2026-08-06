@@ -2028,6 +2028,197 @@ def test_get_kv_cache_spec_kind_unknown_for_mixed_uniform_type_specs():
     assert get_kv_cache_spec_kind(uniform_mixed_spec) == KVCacheSpecKind.UNKNOWN
 
 
+def test_uniform_groups_keep_oversized_swa_pages_in_own_bucket():
+    """SWA-MLA pages larger than every MLA page keep their own page size.
+
+    With a small Unified KV CSA storage page, the DeepSeek V4 C4A main page
+    shrinks below the SWA page, so grouping must not pad the SWA page into a
+    (nonexistent) larger MLA page nor fail; it forms its own packed bucket.
+    """
+    from vllm.v1.core.kv_cache_utils import (
+        _get_kv_cache_groups_uniform_groups,
+        group_and_unify_kv_cache_specs,
+    )
+
+    c4a_main = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8_ds_mla",
+        compress_ratio=4,
+        alignment=576,
+        model_version="deepseek_v4",
+    )
+    swa_cache = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        sliding_window=4096,
+        cache_dtype_str="fp8_ds_mla",
+        alignment=576,
+        model_version="deepseek_v4",
+    )
+    assert c4a_main.page_size_bytes == 9792
+    assert swa_cache.page_size_bytes == 37440
+    specs = {"c4a.0": c4a_main, "swa.0": swa_cache}
+
+    grouped = group_and_unify_kv_cache_specs(
+        specs,
+        split_unified_kv_transfer_modes=True,
+    )
+    assert grouped is not None
+    groups = _get_kv_cache_groups_uniform_groups(grouped)
+
+    # The SWA page exceeds every MLA page; it stays unpadded (own bucket).
+    assert swa_cache.page_size_bytes == 37440
+    swa_groups = [
+        group
+        for group in groups
+        if all(
+            isinstance(spec, SlidingWindowMLASpec)
+            for spec in group.kv_cache_spec.kv_cache_specs.values()
+        )
+    ]
+    assert len(swa_groups) == 1
+    assert swa_groups[0].layer_names == ["swa.0"]
+
+
+def test_uniform_groups_pad_swa_pages_to_larger_mla_page():
+    """Default geometry keeps the legacy pad-to-MLA-page behavior."""
+    from vllm.v1.core.kv_cache_utils import (
+        _get_kv_cache_groups_uniform_groups,
+        group_and_unify_kv_cache_specs,
+    )
+
+    c4a_main = MLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8_ds_mla",
+        compress_ratio=4,
+        alignment=576,
+        model_version="deepseek_v4",
+    )
+    # fp32 compressor state page: raw 32768B, 576-aligned to 32832B, then
+    # grouping-padded up to the 37440B C4A main page.
+    state_cache = SlidingWindowMLASpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=2048,
+        dtype=torch.float32,
+        sliding_window=8,
+        alignment=576,
+    )
+    assert c4a_main.page_size_bytes == 37440
+    assert state_cache.page_size_bytes == 32832
+    specs = {"c4a.0": c4a_main, "c4s.0": state_cache}
+
+    grouped = group_and_unify_kv_cache_specs(
+        specs,
+        split_unified_kv_transfer_modes=True,
+    )
+    assert grouped is not None
+    _get_kv_cache_groups_uniform_groups(grouped)
+
+    assert state_cache.page_size_bytes == 37440
+    assert state_cache.page_size_padded == 37440
+
+
+def test_per_layer_csa_groups_share_frames_in_memory_estimate(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Per-layer CSA groups draw from namespace id spaces but share the frame
+    array, so the startup estimate charges their admission once (max), not
+    once per layer (sum)."""
+    from types import SimpleNamespace
+
+    from vllm.v1.core.kv_cache_utils import (
+        _get_kv_cache_groups_uniform_groups,
+        _max_memory_usage_bytes_from_groups,
+        group_and_unify_kv_cache_specs,
+    )
+
+    monkeypatch.setenv("UNIFIED_KV", "1")
+    monkeypatch.setenv("UNIFIED_KV_CSA_STORAGE_PAGE_SIZE", "16")
+
+    def c4a_main():
+        return MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            cache_dtype_str="fp8_ds_mla",
+            compress_ratio=4,
+            alignment=576,
+            model_version="deepseek_v4",
+        )
+
+    def swa_cache():
+        return SlidingWindowMLASpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            sliding_window=4096,
+            cache_dtype_str="fp8_ds_mla",
+            alignment=576,
+            model_version="deepseek_v4",
+        )
+
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=16384),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+    )
+
+    specs = {
+        "c4a.0": c4a_main(),
+        "c4a.1": c4a_main(),
+        "swa.0": swa_cache(),
+    }
+    grouped = group_and_unify_kv_cache_specs(
+        specs, split_unified_kv_transfer_modes=True
+    )
+    per_layer_groups = _get_kv_cache_groups_uniform_groups(grouped)
+    csa_groups = [
+        g for g in per_layer_groups if any(n.startswith("c4a.") for n in g.layer_names)
+    ]
+    assert len(csa_groups) == 2  # per-layer split applied
+
+    per_layer_estimate = _max_memory_usage_bytes_from_groups(
+        vllm_config, per_layer_groups
+    )
+
+    # The same layers in one shared group (Milestone 1 semantics) must cost
+    # the same frames: block id k serves every CSA layer's k-th page at its
+    # own slot, so the frame requirement is the max, not the sum.
+    shared_spec = UniformTypeKVCacheSpecs.from_specs(
+        {"c4a.0": c4a_main(), "c4a.1": c4a_main()}
+    )
+    assert shared_spec is not None
+    shared_groups = [
+        KVCacheGroupSpec(
+            layer_names=["c4a.0", "c4a.1"], kv_cache_spec=shared_spec
+        ),
+        *[
+            g
+            for g in per_layer_groups
+            if not any(n.startswith("c4a.") for n in g.layer_names)
+        ],
+    ]
+    shared_estimate = _max_memory_usage_bytes_from_groups(
+        vllm_config, shared_groups
+    )
+
+    assert per_layer_estimate == shared_estimate
+
+
 def test_get_kv_cache_spec_sliding_window_reads_windowed_specs():
     full_attention_spec = FullAttentionSpec(
         block_size=16,

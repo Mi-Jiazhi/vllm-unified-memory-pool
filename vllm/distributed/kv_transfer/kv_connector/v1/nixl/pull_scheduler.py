@@ -10,6 +10,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
 from vllm.logger import init_logger
+from vllm.v1.unified_kv.handoff import (
+    UNIFIED_KV_HANDOFF_PARAM,
+    get_unified_kv_request_handoff,
+    with_unified_kv_request_handoff,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -150,14 +155,25 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                     # a full prefix cache hit on the local node. We need to call
                     # send_notif in _read_blocks to free the memory on the remote node.
 
-                    unhashed_local_block_ids: BlockIds = (
-                        blocks.get_unhashed_block_ids_all_groups()
-                        if num_external_tokens > 0
-                        else ()
+                    handoff = get_unified_kv_request_handoff(
+                        params,
+                        request_id=request.request_id,
                     )
-                    local_block_ids = self.get_sw_clipped_blocks(
-                        unhashed_local_block_ids
-                    )
+                    if handoff is not None:
+                        # Unified partial groups retain the full logical table:
+                        # remote sentinels are needed to index sparse warm pages.
+                        # The static plan handles all groups before the worker
+                        # performs any transfer-specific SWA clipping.
+                        local_block_ids = blocks.get_block_ids()
+                    else:
+                        unhashed_local_block_ids: BlockIds = (
+                            blocks.get_unhashed_block_ids_all_groups()
+                            if num_external_tokens > 0
+                            else ()
+                        )
+                        local_block_ids = self.get_sw_clipped_blocks(
+                            unhashed_local_block_ids
+                        )
 
                     # Get unhashed blocks to pull from remote. Mind that a full prefix
                     # cache hit is indicated with an empty list.
@@ -206,6 +222,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         # Stop heartbeating for aborted requests that never reached finished_recving:
         # normal path cleans up in update_connector_output.
         self._stop_heartbeat(request.request_id)
+        self._unified_kv_partial_reqs.discard(request.request_id)
 
         if params.get("do_remote_prefill"):
             # If do_remote_prefill is still True when the request is finished,
@@ -237,6 +254,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         # TODO: check whether block_ids actually ever be 0. If not we could
         # remove the conditional below
         delay_free_blocks = any(len(group) > 0 for group in block_ids)
+        complete_remote_block_ids = block_ids
         remote_num_tokens = 0
         if delay_free_blocks:
             # Prefill request on remote. It will be read from D upon completion
@@ -262,10 +280,17 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
 
             remote_num_tokens = request.num_computed_tokens
 
-        return delay_free_blocks, dict(
+        handoff = None
+        if is_p_node:
+            handoff = self._build_unified_kv_producer_handoff(
+                request, complete_remote_block_ids
+            )
+        output_params = dict(
             do_remote_prefill=is_p_node,
             do_remote_decode=is_d_node,
-            remote_block_ids=block_ids,
+            remote_block_ids=(
+                complete_remote_block_ids if handoff is not None else block_ids
+            ),
             remote_engine_id=self.engine_id,
             remote_request_id=request.request_id,
             remote_host=self.side_channel_host,
@@ -273,3 +298,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             tp_size=self.vllm_config.parallel_config.tensor_parallel_size,
             remote_num_tokens=remote_num_tokens,
         )
+        if handoff is not None:
+            output_params = with_unified_kv_request_handoff(output_params, handoff)
+        if UNIFIED_KV_HANDOFF_PARAM in params and not is_p_node:
+            output_params[UNIFIED_KV_HANDOFF_PARAM] = params[UNIFIED_KV_HANDOFF_PARAM]
+        return delay_free_blocks, output_params

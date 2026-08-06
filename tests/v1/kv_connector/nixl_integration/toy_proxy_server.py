@@ -112,6 +112,11 @@ def parse_args():
     parser.add_argument(
         "--decoder-ports", "--decoder-port", type=int, nargs="+", default=[8200]
     )
+    parser.add_argument(
+        "--require-unified-kv-handoff",
+        action="store_true",
+        help="Fail closed if the prefill response has no Unified KV handoff.",
+    )
 
     args = parser.parse_args()
 
@@ -220,6 +225,8 @@ async def _handle_completions(api: str, request: Request):
     try:
         req_data = await request.json()
         request_id = str(uuid.uuid4())
+        if global_args.require_unified_kv_handoff:
+            req_data["stream"] = False
 
         # Get the next prefill client in round-robin fashion
         prefill_client_info = get_next_client(request.app, "prefill")
@@ -233,6 +240,22 @@ async def _handle_completions(api: str, request: Request):
         response_json = response.json()
         await response.aclose()  # CRITICAL: Release connection back to pool
         kv_transfer_params = response_json.get("kv_transfer_params", {})
+        if global_args.require_unified_kv_handoff:
+            required_keys = (
+                "do_remote_prefill",
+                "remote_engine_id",
+                "remote_request_id",
+                "remote_host",
+                "remote_port",
+                "remote_block_ids",
+                "unified_kv_handoff",
+            )
+            missing = [key for key in required_keys if not kv_transfer_params.get(key)]
+            if missing or not kv_transfer_params["do_remote_prefill"]:
+                raise RuntimeError(
+                    "Prefill response is missing a usable Unified KV handoff: "
+                    f"missing={missing!r}"
+                )
         if kv_transfer_params:
             req_data["kv_transfer_params"] = kv_transfer_params
 

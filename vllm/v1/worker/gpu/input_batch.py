@@ -98,6 +98,8 @@ class InputBatch:
 
     # [num_reqs_after_padding] per-request prompt length for R-SWA (optional).
     rswa_prefix_lens: torch.Tensor | None = None
+    # Lifecycle generation aligned with req_ids for PP/async fences.
+    request_generations_np: np.ndarray | None = None
 
     @classmethod
     def make_dummy(

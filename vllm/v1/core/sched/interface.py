@@ -168,6 +168,11 @@ class SchedulerInterface(ABC):
         """Number of unfinished requests in the scheduler's internal queue."""
         raise NotImplementedError
 
+    @abstractmethod
+    def get_unified_kv_admission_runtime(self) -> dict[str, int]:
+        """Return a JSON-safe snapshot of Unified KV admission counters."""
+        raise NotImplementedError
+
     def has_unfinished_requests(self) -> bool:
         """Returns True if there are unfinished requests in the scheduler's
         internal queue."""

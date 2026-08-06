@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from types import SimpleNamespace
+
+import pytest
+
+from vllm.v1.unified_kv.config import UnifiedKVConfig, get_unified_kv_config
+
+pytestmark = pytest.mark.cpu_test
+
+
+def test_default_config_disables_unified_kv():
+    config = get_unified_kv_config({})
+
+    assert config == UnifiedKVConfig()
+    assert not config.enabled
+    assert config.warm_policy == "all"
+    assert config.csa_storage_page_size == 64
+    assert config.csa_main_block_size == 256
+    assert not config.require_handoff
+    assert not config.uses_partial_warm_policy
+
+
+def test_parse_enabled_consumer_dry_run_config():
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_ROLE": "consumer",
+            "UNIFIED_KV_WARM_POLICY": "recent",
+            "UNIFIED_KV_WARM_PAGE_BUDGET": "8",
+            "UNIFIED_KV_STRIDE": "4",
+            "UNIFIED_KV_DRY_RUN": "true",
+            "UNIFIED_KV_REQUIRE_HANDOFF": "true",
+        }
+    )
+
+    assert config.enabled
+    assert config.role == "consumer"
+    assert config.warm_policy == "recent"
+    assert config.warm_page_budget == 8
+    assert config.stride == 4
+    assert config.dry_run
+    assert config.require_handoff
+    assert config.csa_storage_page_size == 64
+    assert config.uses_partial_warm_policy
+
+
+def test_parse_retained_budget_and_ttl():
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV_RETAINED_PAGE_BUDGET": "7",
+            "UNIFIED_KV_RETAINED_TTL_EVENTS": "11",
+        }
+    )
+
+    assert config.retained_page_budget == 7
+    assert config.retained_ttl_events == 11
+
+
+def test_replacement_is_disabled_by_default():
+    config = get_unified_kv_config({})
+
+    assert not config.replacement_enabled
+    assert config.replacement_scratch_pages == 0
+
+
+def test_replacement_requires_scratch_pages():
+    with pytest.raises(ValueError, match="replacement_scratch_pages"):
+        get_unified_kv_config({"UNIFIED_KV_REPLACEMENT_ENABLED": "1"})
+
+
+def test_parse_disabled_replacement_scratch_budget():
+    config = get_unified_kv_config({"UNIFIED_KV_REPLACEMENT_SCRATCH_PAGES": "4"})
+
+    assert not config.replacement_enabled
+    assert config.replacement_scratch_pages == 4
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["UNIFIED_KV_RETAINED_PAGE_BUDGET", "UNIFIED_KV_RETAINED_TTL_EVENTS"],
+)
+def test_invalid_retained_policy_values_raise(name):
+    with pytest.raises(ValueError, match=name):
+        get_unified_kv_config({name: "-1"})
+
+
+@pytest.mark.parametrize(
+    ("storage_page_size", "main_block_size"),
+    [(16, 64), (32, 128), (64, 256)],
+)
+def test_parse_supported_csa_storage_page_sizes(
+    storage_page_size: int,
+    main_block_size: int,
+):
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": str(storage_page_size),
+        }
+    )
+
+    assert config.csa_storage_page_size == storage_page_size
+    assert config.csa_main_block_size == main_block_size
+
+
+@pytest.mark.parametrize("value", ["0", "8", "48", "128", "invalid"])
+def test_invalid_csa_storage_page_size_raises_clear_error(value: str):
+    with pytest.raises(ValueError, match="UNIFIED_KV_CSA_STORAGE_PAGE_SIZE"):
+        get_unified_kv_config(
+            {
+                "UNIFIED_KV": "1",
+                "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": value,
+            }
+        )
+
+
+@pytest.mark.parametrize("storage_page_size", ["16", "32"])
+def test_non_default_csa_storage_page_size_requires_unified_kv(
+    storage_page_size: str,
+):
+    with pytest.raises(ValueError, match="requires UNIFIED_KV=1"):
+        get_unified_kv_config(
+            {
+                "UNIFIED_KV": "0",
+                "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": storage_page_size,
+            }
+        )
+
+
+def test_disabled_unified_kv_accepts_explicit_default_storage_page_size():
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "0",
+            "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": "64",
+        }
+    )
+
+    assert config == UnifiedKVConfig()
+
+
+def test_direct_config_construction_rejects_disabled_page16():
+    with pytest.raises(ValueError, match="requires UNIFIED_KV=1"):
+        UnifiedKVConfig(enabled=False, csa_storage_page_size=16)
+
+
+def _platform(monkeypatch: pytest.MonkeyPatch, *, rocm: bool, xpu: bool):
+    platform = SimpleNamespace(
+        is_rocm=lambda: rocm,
+        is_xpu=lambda: xpu,
+    )
+    monkeypatch.setattr("vllm.platforms.current_platform", platform)
+    return platform
+
+
+@pytest.mark.parametrize("storage_page_size", [16, 32])
+def test_csa_storage_page_size_fails_closed_on_rocm(
+    monkeypatch: pytest.MonkeyPatch,
+    storage_page_size: int,
+):
+    _platform(monkeypatch, rocm=True, xpu=False)
+
+    with pytest.raises(ValueError, match="only supported on NVIDIA CUDA"):
+        UnifiedKVConfig(enabled=True, csa_storage_page_size=storage_page_size)
+
+
+@pytest.mark.parametrize("storage_page_size", [16, 32])
+def test_csa_storage_page_size_fails_closed_on_xpu(
+    monkeypatch: pytest.MonkeyPatch,
+    storage_page_size: int,
+):
+    _platform(monkeypatch, rocm=False, xpu=True)
+
+    with pytest.raises(ValueError, match="only supported on NVIDIA CUDA"):
+        UnifiedKVConfig(enabled=True, csa_storage_page_size=storage_page_size)
+
+
+def test_csa_storage_page_size_64_allowed_on_rocm(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _platform(monkeypatch, rocm=True, xpu=False)
+
+    config = UnifiedKVConfig(enabled=True, csa_storage_page_size=64)
+    assert config.csa_storage_page_size == 64
+
+
+def test_csa_storage_page_size_allowed_on_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _platform(monkeypatch, rocm=False, xpu=False)
+
+    config = UnifiedKVConfig(enabled=True, csa_storage_page_size=16)
+    assert config.csa_storage_page_size == 16
+
+
+def test_invalid_policy_raises_clear_error():
+    with pytest.raises(ValueError, match="UNIFIED_KV_WARM_POLICY"):
+        get_unified_kv_config({"UNIFIED_KV_WARM_POLICY": "invalid"})
+
+
+def test_invalid_role_raises_clear_error():
+    with pytest.raises(ValueError, match="UNIFIED_KV_ROLE"):
+        get_unified_kv_config({"UNIFIED_KV_ROLE": "decoder"})
+
+
+def test_invalid_boolean_raises_clear_error():
+    with pytest.raises(ValueError, match="UNIFIED_KV"):
+        get_unified_kv_config({"UNIFIED_KV": "maybe"})
+
+
+def test_invalid_budget_raises_clear_error():
+    with pytest.raises(ValueError, match="UNIFIED_KV_WARM_PAGE_BUDGET"):
+        get_unified_kv_config({"UNIFIED_KV_WARM_PAGE_BUDGET": "-1"})
+
+
+def test_partial_policy_requires_guard_without_dry_run_or_backend_support():
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_WARM_POLICY": "recent",
+        }
+    )
+
+    assert config.remote_blocks_require_guard()
+    with pytest.raises(RuntimeError, match="partial warm policies"):
+        config.validate_runtime_safety()
+
+
+def test_partial_policy_is_allowed_in_dry_run():
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_WARM_POLICY": "stride",
+            "UNIFIED_KV_DRY_RUN": "1",
+        }
+    )
+
+    assert not config.remote_blocks_require_guard()
+    config.validate_runtime_safety()
+
+
+def test_partial_policy_is_allowed_with_backend_support():
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_WARM_POLICY": "score_topk",
+        }
+    )
+
+    assert not config.remote_blocks_require_guard(backend_supports_remote_blocks=True)
+    config.validate_runtime_safety(backend_supports_remote_blocks=True)
+
+
+def test_all_policy_never_requires_remote_block_guard():
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_WARM_POLICY": "all",
+        }
+    )
+
+    assert not config.remote_blocks_require_guard()
+    config.validate_runtime_safety()

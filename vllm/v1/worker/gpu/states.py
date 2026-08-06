@@ -25,6 +25,7 @@ class RequestState:
 
         self.req_id_to_index: dict[str, int] = {}
         self.index_to_req_id: dict[int, str] = {}
+        self.request_generations: dict[str, int] = {}
         self.free_indices = list(range(max_num_reqs))
 
         # NOTE(woosuk): This tensor can be extremely large (e.g., several GBs)
@@ -91,11 +92,13 @@ class RequestState:
         all_token_ids: list[int],
         num_computed_tokens: int,
         max_tokens: int,
+        request_generation: int = 0,
     ) -> None:
         assert len(self.free_indices) > 0, "No free indices"
         req_idx = self.free_indices.pop()
         self.req_id_to_index[req_id] = req_idx
         self.index_to_req_id[req_idx] = req_id
+        self.request_generations[req_id] = request_generation
 
         self.max_seq_len[req_idx] = prompt_len + max_tokens
         self.prompt_len.np[req_idx] = prompt_len
@@ -135,5 +138,6 @@ class RequestState:
         if req_idx is None:
             return None
         self.index_to_req_id.pop(req_idx, None)
+        self.request_generations.pop(req_id, None)
         self.free_indices.append(req_idx)
         return req_idx

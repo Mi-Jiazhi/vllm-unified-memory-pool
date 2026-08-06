@@ -209,6 +209,16 @@ class LLMEngine:
 
         return self._supported_tasks
 
+    def get_kv_cache_group_metadata(
+        self,
+    ) -> list[dict[str, int | str | None]]:
+        """Return runtime metadata for scheduler KV cache groups."""
+        return self.engine_core.get_kv_cache_group_metadata()
+
+    def get_unified_kv_admission_runtime(self) -> dict[str, int]:
+        """Return a JSON-safe snapshot of Unified KV admission counters."""
+        return self.engine_core.get_unified_kv_admission_runtime()
+
     def abort_request(self, request_ids: list[str], internal: bool = False) -> None:
         """Remove request_ids from EngineCore and Detokenizer."""
 

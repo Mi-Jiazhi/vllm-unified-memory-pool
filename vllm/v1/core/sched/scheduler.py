@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import math
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -35,7 +36,11 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderDecoderCacheManager,
 )
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_manager import (
+    KVCacheBlocks,
+    KVCacheManager,
+    KVCacheRequestUnschedulableError,
+)
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
@@ -60,6 +65,20 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.unified_kv.admission import (
+    UnifiedKVAdmissionCommandMetadata,
+    UnifiedKVAdmissionWorkerMetadata,
+    admission_command_from_result,
+)
+from vllm.v1.unified_kv.config import get_unified_kv_config
+from vllm.v1.unified_kv.decode_cache import AdmissionPlan
+from vllm.v1.unified_kv.handoff import get_unified_kv_request_handoff
+from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
+from vllm.v1.unified_kv.replacement import (
+    ReplacementTransaction,
+    ReplacementTransactionKey,
+)
+from vllm.v1.unified_kv.residency import ResidencyKey
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
@@ -170,6 +189,42 @@ class Scheduler(SchedulerInterface):
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}
+        # Admission errors are retained until the matching SchedulerOutput is
+        # processed, which keeps async scheduling steps correctly associated.
+        self._pending_request_errors: dict[str, Request] = {}
+        # Validated worker admission results are retained as a diagnostic queue.
+        # They are intentionally not applied to block tables or residency state.
+        self._pending_admission_results: deque[object] = deque()
+        self._admission_result_identities: set[tuple] = set()
+        self._staged_candidate_identities: set[tuple] = set()
+        self._last_admission_worker_meta: object | None = None
+        self._queued_admission_command_identities: set[tuple] = set()
+        self._queued_admission_targets: set[tuple[int, int]] = set()
+        self._queued_admission_target_by_identity: dict[tuple, tuple[int, int]] = {}
+        # Scheduler-side counters are merged with worker interval snapshots and
+        # exposed through the engine utility API.
+        self._unified_kv_reconcile_diag_seen: dict[int, dict[str, int]] = {}
+        self._unified_kv_admission_runtime: dict[str, int] = {
+            "queued_commands": 0,
+            "scheduler_commits": 0,
+            "rejected_stale": 0,
+            "stale_request": 0,
+            "candidate_generation_stale": 0,
+            "candidate_reconcile_reject": 0,
+            "candidate_no_install_target": 0,
+            "candidate_plan_exception": 0,
+            "install_validate_reject": 0,
+            "install_commit_reject": 0,
+            "candidate_dedup": 0,
+            "install_ack_dedup": 0,
+            "worker_copy": 0,
+            "worker_retained": 0,
+            "worker_rejected": 0,
+            "duplicate_read": 0,
+            "retained_hit": 0,
+            "retained_release": 0,
+            "retained_occupancy": 0,
+        }
         # Scheduling policy
         try:
             self.policy = SchedulingPolicy(self.scheduler_config.policy)
@@ -251,6 +306,17 @@ class Scheduler(SchedulerInterface):
         # Create the KV cache manager.
         if hash_block_size is None:
             hash_block_size = block_size
+        unified_kv_config = get_unified_kv_config()
+        self.unified_kv_require_handoff = unified_kv_config.require_handoff
+        self.unified_kv_replacement_enabled = unified_kv_config.replacement_enabled
+        unified_kv_policy_map = (
+            UnifiedKVPolicyMap.from_kv_cache_config(
+                unified_kv_config,
+                kv_cache_config,
+            )
+            if unified_kv_config.enabled
+            else None
+        )
         self.kv_cache_manager = KVCacheManager(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
@@ -265,6 +331,7 @@ class Scheduler(SchedulerInterface):
             hash_block_size=hash_block_size,
             metrics_collector=self.kv_metrics_collector,
             watermark=self.scheduler_config.watermark,
+            unified_kv_policy_map=unified_kv_policy_map,
         )
         # Bind GPU block pool to the KV connector. This must happen after
         # kv_cache_manager is constructed so block_pool is available.
@@ -385,6 +452,55 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens = num_new_tokens // block_size * block_size
         return num_new_tokens
 
+    def _finish_admission_error(
+        self,
+        request: Request,
+        error: KVCacheRequestUnschedulableError,
+        request_error_ids: list[str],
+    ) -> None:
+        logger.error("%s", error)
+        request_id = request.request_id
+        self._pending_request_errors[request_id] = request
+        request_error_ids.append(request_id)
+        self.finish_requests(request_id, RequestStatus.FINISHED_ERROR)
+
+    def _has_unified_kv_partial_policy(self) -> bool:
+        for manager in self.kv_cache_manager.coordinator.single_type_managers:
+            policy = getattr(manager, "unified_kv_policy", None)
+            if (
+                policy is not None
+                and policy.enabled
+                and policy.transfer_mode == "partial"
+                and policy.warm_policy != "all"
+            ):
+                return True
+        return False
+
+    def _requires_unified_kv_handoff(self, request: Request) -> bool:
+        params = request.kv_transfer_params
+        return bool(
+            self.unified_kv_require_handoff
+            and params is not None
+            and params.get("do_remote_decode")
+            and self._has_unified_kv_partial_policy()
+        )
+
+    def _finish_missing_unified_kv_handoff(
+        self,
+        request: Request,
+        request_error_ids: list[str],
+    ) -> None:
+        request_id = request.request_id
+        logger.error(
+            "Unified KV handoff is required for remote decode request %r, but "
+            "kv_transfer_params has no handoff metadata; refusing to use "
+            "PartialResidencyManager warm-page fallback.",
+            request_id,
+        )
+        self._pending_request_errors[request_id] = request
+        request_error_ids.append(request_id)
+        self.finish_requests(request_id, RequestStatus.FINISHED_ERROR)
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -402,6 +518,7 @@ class Scheduler(SchedulerInterface):
         scheduled_resumed_reqs: list[Request] = []
         scheduled_running_reqs: list[Request] = []
         preempted_reqs: list[Request] = []
+        request_error_ids: list[str] = []
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
@@ -522,13 +639,25 @@ class Scheduler(SchedulerInterface):
                 continue
 
             # Schedule newly needed KV blocks for the request.
+            permanent_allocation_error = False
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
-                    new_blocks = self.kv_cache_manager.allocate_slots(
-                        request,
-                        num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
-                    )
+                    try:
+                        new_blocks = self.kv_cache_manager.allocate_slots(
+                            request,
+                            num_new_tokens,
+                            num_lookahead_tokens=self.num_lookahead_tokens,
+                            raise_on_permanent_failure=True,
+                        )
+                    except KVCacheRequestUnschedulableError as error:
+                        self._finish_admission_error(
+                            request,
+                            error,
+                            request_error_ids,
+                        )
+                        new_blocks = None
+                        permanent_allocation_error = True
+                        break
 
                     if new_blocks is not None:
                         # The request can be scheduled.
@@ -569,6 +698,10 @@ class Scheduler(SchedulerInterface):
                         # No more request to preempt. Cannot schedule this request.
                         break
 
+            if permanent_allocation_error:
+                # The request was removed from the running queue. Continue at
+                # the same index, which now identifies the next request.
+                continue
             if new_blocks is None:
                 # Cannot schedule this request.
                 break
@@ -638,6 +771,19 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                handoff = get_unified_kv_request_handoff(
+                    request.kv_transfer_params,
+                    request_id=request_id,
+                )
+                if self._requires_unified_kv_handoff(request) and handoff is None:
+                    self._finish_missing_unified_kv_handoff(
+                        request,
+                        request_error_ids,
+                    )
+                    continue
+                if handoff is not None:
+                    self.kv_cache_manager.apply_unified_kv_handoff(handoff)
 
                 # try to promote blocked statuses while traversing skipped queue.
                 if self._is_blocked_waiting_status(
@@ -883,7 +1029,7 @@ class Scheduler(SchedulerInterface):
                         for i in encoder_inputs_to_schedule
                     )
 
-                reserved_blocks = 0
+                reserved_blocks: int | dict[int | None, int] = 0
                 if load_kv_async:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
@@ -891,19 +1037,28 @@ class Scheduler(SchedulerInterface):
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
 
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens,
-                    num_new_computed_tokens=num_new_local_computed_tokens,
-                    new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
-                    has_scheduled_reqs=bool(self.running),
-                )
+                try:
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_new_tokens,
+                        num_new_computed_tokens=num_new_local_computed_tokens,
+                        new_computed_blocks=new_computed_blocks,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        num_external_computed_tokens=num_external_computed_tokens,
+                        delay_cache_blocks=load_kv_async,
+                        num_encoder_tokens=num_encoder_tokens,
+                        full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                        reserved_blocks=reserved_blocks,
+                        has_scheduled_reqs=bool(self.running),
+                        raise_on_permanent_failure=True,
+                    )
+                except KVCacheRequestUnschedulableError as error:
+                    self._finish_admission_error(
+                        request,
+                        error,
+                        request_error_ids,
+                    )
+                    continue
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
@@ -1094,6 +1249,7 @@ class Scheduler(SchedulerInterface):
             # It contains the request IDs that are finished in between
             # the previous and the current steps.
             finished_req_ids=self.finished_req_ids,
+            request_error_ids=request_error_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
             new_block_ids_to_zero=new_block_ids_to_zero,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
@@ -1122,6 +1278,173 @@ class Scheduler(SchedulerInterface):
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         return scheduler_output
+
+    def _record_unified_kv_admission_runtime(self, name: str, count: int = 1) -> None:
+        self._unified_kv_admission_runtime[name] = (
+            self._unified_kv_admission_runtime.get(name, 0) + count
+        )
+
+    def _record_unified_kv_admission_rejection(self, reason: str) -> None:
+        if reason == "candidate_reconcile_reject":
+            self._record_unified_kv_admission_runtime("candidate_generation_stale")
+        else:
+            self._record_unified_kv_admission_runtime("rejected_stale")
+        self._record_unified_kv_admission_runtime(reason)
+
+    def _merge_manager_reconcile_diagnostics(self, manager: object) -> None:
+        diagnostics = getattr(manager, "admission_reconcile_rejections", {})
+        if not isinstance(diagnostics, dict):
+            return
+        seen = self._unified_kv_reconcile_diag_seen.setdefault(id(manager), {})
+        for reason, count in diagnostics.items():
+            count = int(count)
+            delta = count - seen.get(reason, 0)
+            if delta > 0:
+                self._record_unified_kv_admission_runtime(f"reconcile_{reason}", delta)
+            seen[reason] = max(seen.get(reason, 0), count)
+
+    def _merge_unified_kv_admission_stats(
+        self, connector_stats: KVConnectorStats | None
+    ) -> None:
+        if connector_stats is None:
+            return
+        data = getattr(connector_stats, "data", None)
+        if not isinstance(data, dict):
+            return
+        intervals = data.get("admission_intervals", ())
+        if not isinstance(intervals, (list, tuple)):
+            return
+        for interval in intervals:
+            if not isinstance(interval, dict):
+                continue
+            for name in (
+                "candidate_total",
+                "install_ack_total",
+                "candidate_dedup",
+                "install_ack_dedup",
+                "worker_copy",
+                "copy_bytes",
+                "selection_duplicate_pages",
+                "backend_duplicate_reads",
+                "worker_retained",
+                "worker_rejected",
+                "duplicate_read",
+                "retained_hit",
+                "retained_release",
+                "retained_occupancy",
+                "retained_peak",
+            ):
+                value = interval.get(name, 0)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    if name == "retained_peak":
+                        self._unified_kv_admission_runtime[name] = max(
+                            self._unified_kv_admission_runtime.get(name, 0), value
+                        )
+                    elif name == "retained_occupancy":
+                        self._unified_kv_admission_runtime[name] = value
+                    else:
+                        self._record_unified_kv_admission_runtime(name, value)
+
+    def get_unified_kv_admission_runtime(self) -> dict[str, int]:
+        """Return a JSON-safe snapshot of Unified KV admission counters."""
+        counters = self._unified_kv_admission_runtime
+        rejected = int(
+            counters.get("rejected_stale", 0) + counters.get("worker_rejected", 0)
+        )
+        runtime = {
+            "staged_candidates": int(counters.get("candidate_total", 0)),
+            "queued_commands": int(counters.get("queued_commands", 0)),
+            "worker_copies": int(counters.get("worker_copy", 0)),
+            "install_acks": int(counters.get("install_ack_total", 0)),
+            "scheduler_commits": int(counters.get("scheduler_commits", 0)),
+            "rejected_or_stale": rejected,
+            "retained_current": int(counters.get("retained_occupancy", 0)),
+            "retained_peak": int(counters.get("retained_peak", 0)),
+            "copy_bytes": int(counters.get("copy_bytes", 0)),
+            # Keep internal names for existing diagnostics/tests.
+            "candidate_dedup": int(counters.get("candidate_dedup", 0)),
+            "install_ack_dedup": int(counters.get("install_ack_dedup", 0)),
+            "worker_copy": int(counters.get("worker_copy", 0)),
+            "worker_retained": int(counters.get("worker_retained", 0)),
+            "worker_rejected": int(counters.get("worker_rejected", 0)),
+            "selection_duplicate_pages": int(
+                counters.get("selection_duplicate_pages", 0)
+            ),
+            "backend_duplicate_reads": int(counters.get("backend_duplicate_reads", 0)),
+            "duplicate_read": int(counters.get("duplicate_read", 0)),
+            "retained_hit": int(counters.get("retained_hit", 0)),
+            "retained_release": int(counters.get("retained_release", 0)),
+            "duplicate_reads": int(counters.get("duplicate_read", 0)),
+            "retained_hits": int(counters.get("retained_hit", 0)),
+            "retained_releases": int(counters.get("retained_release", 0)),
+            "retained_occupancy": int(counters.get("retained_occupancy", 0)),
+            "rejected_stale": int(counters.get("rejected_stale", 0)),
+            "stale_request": int(counters.get("stale_request", 0)),
+            "stale_generation": int(counters.get("stale_generation", 0)),
+            "candidate_generation_stale": int(
+                counters.get("candidate_generation_stale", 0)
+            ),
+            "candidate_reconcile_reject": int(
+                counters.get("candidate_reconcile_reject", 0)
+            ),
+            "candidate_no_install_target": int(
+                counters.get("candidate_no_install_target", 0)
+            ),
+            "candidate_plan_exception": int(
+                counters.get("candidate_plan_exception", 0)
+            ),
+            "install_validate_reject": int(counters.get("install_validate_reject", 0)),
+            "install_commit_reject": int(counters.get("install_commit_reject", 0)),
+        }
+        reconcile_reasons = (
+            "invalid_result",
+            "invalid_shape",
+            "invalid_score",
+            "missing_page",
+            "page_not_remote",
+            "missing_record",
+            "cached_conflict",
+            "transition_error",
+            "version_epoch_mismatch",
+        )
+        for reason in reconcile_reasons:
+            runtime[f"reconcile_{reason}"] = int(counters.get(f"reconcile_{reason}", 0))
+        return runtime
+
+    def queue_unified_kv_admission_commands(self, metadata: object | None) -> None:
+        """Queue validated admission commands for the next worker step."""
+        if self.connector is not None:
+            self.connector.queue_unified_kv_admission_commands(metadata)
+
+    def queue_unified_kv_admission_plan(
+        self, plan: AdmissionPlan, layer_name: str
+    ) -> bool:
+        """Queue one already-validated free-target admission plan."""
+        from vllm.v1.unified_kv.admission import (
+            UnifiedKVAdmissionCommandMetadata,
+            admission_command_from_plan,
+        )
+
+        command = admission_command_from_plan(plan, layer_name)
+        if command is None or self.connector is None:
+            return False
+        queued_identities = getattr(self, "_queued_admission_command_identities", None)
+        if queued_identities is None:
+            queued_identities = self._queued_admission_command_identities = set()
+        queued_targets = getattr(self, "_queued_admission_targets", None)
+        if queued_targets is None:
+            queued_targets = self._queued_admission_targets = set()
+        if command.identity in queued_identities:
+            return True
+        self.queue_unified_kv_admission_commands(
+            UnifiedKVAdmissionCommandMetadata(commands=(command,))
+        )
+        self._record_unified_kv_admission_runtime("queued_commands")
+        queued_identities.add(command.identity)
+        target_key = (command.namespace_id, command.target_block_id)
+        queued_targets.add(target_key)
+        self._queued_admission_target_by_identity[command.identity] = target_key
+        return True
 
     def _build_kv_connector_meta(
         self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
@@ -1256,12 +1579,14 @@ class Scheduler(SchedulerInterface):
         all_token_ids: dict[str, list[int]] = {}
         num_computed_tokens: list[int] = []
         num_output_tokens: list[int] = []
+        request_generations: list[int] = []
         resumed_req_ids = set()
 
         num_running_reqs = len(running_reqs)
         for idx, req in enumerate(itertools.chain(running_reqs, resumed_reqs)):
             req_id = req.request_id
             req_ids.append(req_id)
+            request_generations.append(req.request_generation)
             # NOTE: In PP+async scheduling, we consume token ids via a direct GPU
             # broadcast path (`input_batch.prev_sampled_token_ids`), so we can
             # omit this payload.
@@ -1299,6 +1624,7 @@ class Scheduler(SchedulerInterface):
             new_block_ids=new_block_ids,
             num_computed_tokens=num_computed_tokens,
             num_output_tokens=num_output_tokens,
+            request_generations=request_generations,
         )
 
     def _try_schedule_encoder_inputs(
@@ -1485,6 +1811,394 @@ class Scheduler(SchedulerInterface):
         )
         return GrammarOutput(structured_output_request_ids, bitmask)
 
+    @property
+    def pending_admission_results(self) -> tuple[object, ...]:
+        """Return worker admission results accepted for diagnostics only."""
+        return tuple(self._pending_admission_results)
+
+    def _find_admission_manager(self, layer_name: str, namespace_id: int) -> Any | None:
+        groups = self.kv_cache_config.kv_cache_groups
+        managers = self.kv_cache_manager.coordinator.single_type_managers
+        for group, manager in zip(groups, managers, strict=True):
+            if layer_name not in group.layer_names:
+                continue
+            if getattr(manager, "namespace_id", None) != namespace_id:
+                return None
+            if not hasattr(manager, "validate_admission_plan"):
+                return None
+            return manager
+        return None
+
+    def _release_queued_admission_reservation(self, identity: tuple) -> None:
+        """Release only the target owned by one queued command identity."""
+        self._queued_admission_command_identities.discard(identity)
+        target_key = self._queued_admission_target_by_identity.pop(identity, None)
+        if target_key is not None:
+            self._queued_admission_targets.discard(target_key)
+
+    def _consume_admission_worker_meta(
+        self, worker_meta: object, _seen_meta: set[int] | None = None
+    ) -> None:
+        """Reconcile staged candidates and commit completed installs."""
+        top_level = _seen_meta is None
+        if top_level:
+            if worker_meta is self._last_admission_worker_meta:
+                return
+            self._last_admission_worker_meta = worker_meta
+            _seen_meta = set()
+        assert _seen_meta is not None
+        meta_id = id(worker_meta)
+        if meta_id in _seen_meta:
+            return
+        _seen_meta.add(meta_id)
+
+        if type(worker_meta).__name__ == "MultiKVConnectorWorkerMetadata":
+            for child_meta in getattr(worker_meta, "metadata", ()):
+                if child_meta is not None:
+                    self._consume_admission_worker_meta(child_meta, _seen_meta)
+            return
+        if not isinstance(worker_meta, UnifiedKVAdmissionWorkerMetadata):
+            return
+
+        results = getattr(worker_meta, "results", ())
+        staged_candidates = getattr(worker_meta, "staged_candidates", ())
+        if not isinstance(results, tuple) or not isinstance(staged_candidates, tuple):
+            return
+        # Older workers put staging-only results in ``results``. Newer workers
+        # expose them separately, but accepting both keeps the wire transition
+        # compatible without changing the worker-side protocol here.
+        all_results = (*results, *staged_candidates)
+        accepted: set[tuple[str, tuple]] = set()
+        for result in all_results:
+            request_id = getattr(result, "request_id", None)
+            namespace_id = getattr(result, "namespace_id", None)
+            layer_name = getattr(result, "layer_name", None)
+            logical_page_id = getattr(result, "logical_page_id", None)
+            action = getattr(result, "action", None)
+            request_generation = getattr(result, "request_generation", 0)
+            request = (
+                self.requests.get(request_id) if isinstance(request_id, str) else None
+            )
+            generation_mismatch = request is not None and request_generation != getattr(
+                request, "request_generation", 0
+            )
+            stale_request = (
+                request is None
+                or request.is_finished()
+                or request_id in self.finished_req_ids
+                or generation_mismatch
+            )
+            if stale_request:
+                staged_epoch = getattr(result, "fetch_epoch", None)
+                if (
+                    isinstance(request_id, str)
+                    and request_id
+                    and isinstance(namespace_id, int)
+                    and not isinstance(namespace_id, bool)
+                    and isinstance(layer_name, str)
+                    and layer_name
+                    and isinstance(logical_page_id, int)
+                    and not isinstance(logical_page_id, bool)
+                    and logical_page_id >= 0
+                    and isinstance(staged_epoch, int)
+                    and not isinstance(staged_epoch, bool)
+                    and staged_epoch >= 0
+                ):
+                    identity = (
+                        request_id,
+                        namespace_id,
+                        request_generation,
+                        layer_name,
+                        logical_page_id,
+                        staged_epoch,
+                    )
+                    if identity not in self._admission_result_identities:
+                        self._admission_result_identities.add(identity)
+                        self._record_unified_kv_admission_rejection(
+                            "stale_generation"
+                            if generation_mismatch
+                            else "stale_request"
+                        )
+            if (
+                request is None
+                or request.is_finished()
+                or request_id in self.finished_req_ids
+                or not request_id
+                or isinstance(request_generation, bool)
+                or not isinstance(request_generation, int)
+                or request_generation < 0
+                or request_generation != getattr(request, "request_generation", 0)
+                or isinstance(namespace_id, bool)
+                or not isinstance(namespace_id, int)
+                or not isinstance(layer_name, str)
+                or not layer_name
+                or isinstance(logical_page_id, bool)
+                or not isinstance(logical_page_id, int)
+                or logical_page_id < 0
+                or action not in ("install", "staging_only")
+            ):
+                continue
+            replacement = getattr(result, "victim_logical_page_id", None) is not None
+            if replacement and not self.unified_kv_replacement_enabled:
+                self._record_unified_kv_admission_rejection("replacement_disabled")
+                continue
+            manager = self._find_admission_manager(layer_name, namespace_id)
+            if manager is None:
+                continue
+
+            target_block_id = getattr(result, "target_block_id", None)
+            copy_completed = getattr(result, "copy_completed", None)
+            if not isinstance(copy_completed, bool):
+                continue
+            if action == "staging_only":
+                if copy_completed or target_block_id is not None:
+                    continue
+            elif (
+                not copy_completed
+                or isinstance(target_block_id, bool)
+                or not isinstance(target_block_id, int)
+                or target_block_id < 0
+            ):
+                continue
+
+            if not replacement and any(
+                getattr(result, name, None) is not None
+                for name in (
+                    "victim_logical_page_id",
+                    "victim_version",
+                    "victim_fetch_epoch",
+                    "victim_score",
+                )
+            ):
+                continue
+            staged_version = getattr(result, "staged_version", None)
+            staged_epoch = getattr(result, "fetch_epoch", None)
+            worker_step = getattr(result, "worker_step", None)
+            staged_score = getattr(result, "staged_score", None)
+            if (
+                isinstance(staged_version, bool)
+                or not isinstance(staged_version, int)
+                or staged_version < 0
+                or isinstance(staged_epoch, bool)
+                or not isinstance(staged_epoch, int)
+                or staged_epoch < 0
+                or isinstance(worker_step, bool)
+                or not isinstance(worker_step, int)
+                or worker_step < 0
+            ):
+                continue
+            if staged_score is not None:
+                if isinstance(staged_score, bool) or not isinstance(
+                    staged_score, (int, float)
+                ):
+                    continue
+                try:
+                    if not math.isfinite(float(staged_score)):
+                        continue
+                except (TypeError, ValueError, OverflowError):
+                    continue
+
+            identity = (
+                request_id,
+                namespace_id,
+                request_generation,
+                layer_name,
+                logical_page_id,
+                staged_epoch,
+            )
+            lifecycle_identity = (action, identity)
+            if lifecycle_identity in accepted:
+                continue
+            if action == "install" and identity in self._admission_result_identities:
+                continue
+
+            if action == "staging_only":
+                reconcile = getattr(manager, "reconcile_staged_candidate", None)
+                if reconcile is None:
+                    continue
+                try:
+                    if not reconcile(result):
+                        self._merge_manager_reconcile_diagnostics(manager)
+                        self._record_unified_kv_admission_rejection(
+                            "candidate_reconcile_reject"
+                        )
+                        self._staged_candidate_identities.add(identity)
+                        continue
+                except (TypeError, ValueError, KeyError, RuntimeError):
+                    self._merge_manager_reconcile_diagnostics(manager)
+                    self._record_unified_kv_admission_rejection(
+                        "candidate_reconcile_reject"
+                    )
+                    self._staged_candidate_identities.add(identity)
+                    continue
+                try:
+                    plan = manager.plan_staged_admission(
+                        request_id,
+                        logical_page_id,
+                        score=0.0 if staged_score is None else float(staged_score),
+                        expected_version=staged_version,
+                        expected_epoch=staged_epoch,
+                        request_generation=request_generation,
+                        excluded_block_ids=(
+                            block_id
+                            for namespace, block_id in self._queued_admission_targets
+                            if namespace == namespace_id
+                        ),
+                    )
+                    if (
+                        plan.action != "install"
+                        or (
+                            plan.victim_key is not None
+                            and not self.unified_kv_replacement_enabled
+                        )
+                        or not manager.validate_admission_plan(plan)
+                    ):
+                        self._record_unified_kv_admission_rejection(
+                            "candidate_no_install_target"
+                        )
+                        accepted.add(lifecycle_identity)
+                        if identity not in self._staged_candidate_identities:
+                            self._staged_candidate_identities.add(identity)
+                            self._pending_admission_results.append(result)
+                        continue
+                    if not self.queue_unified_kv_admission_plan(plan, layer_name):
+                        self._record_unified_kv_admission_rejection(
+                            "candidate_plan_exception"
+                        )
+                        continue
+                    if identity not in self._staged_candidate_identities:
+                        self._staged_candidate_identities.add(identity)
+                        self._pending_admission_results.append(result)
+                except (
+                    AttributeError,
+                    TypeError,
+                    ValueError,
+                    KeyError,
+                    RuntimeError,
+                    OverflowError,
+                ):
+                    self._record_unified_kv_admission_rejection(
+                        "candidate_plan_exception"
+                    )
+                    self._staged_candidate_identities.add(identity)
+                    continue
+                accepted.add(lifecycle_identity)
+                if identity not in self._staged_candidate_identities:
+                    self._staged_candidate_identities.add(identity)
+                    self._pending_admission_results.append(result)
+                continue
+
+            staged_key = ResidencyKey(
+                namespace_id,
+                request_id,
+                logical_page_id,
+                request_generation,
+            )
+            if replacement:
+                try:
+                    victim_key = ResidencyKey(
+                        namespace_id,
+                        result.victim_request_id,
+                        result.victim_logical_page_id,
+                        result.victim_request_generation,
+                    )
+                    plan = AdmissionPlan(
+                        staged_key=staged_key,
+                        action="install",
+                        target_block_id=target_block_id,
+                        victim_key=victim_key,
+                        expected_staged_version=staged_version,
+                        expected_staged_epoch=staged_epoch,
+                        expected_victim_version=result.victim_version,
+                        expected_victim_epoch=result.victim_fetch_epoch,
+                        staged_score=staged_score,
+                        victim_score=result.victim_score,
+                    )
+                except (TypeError, ValueError):
+                    continue
+            else:
+                plan = AdmissionPlan(
+                    staged_key=staged_key,
+                    action="install",
+                    target_block_id=target_block_id,
+                    expected_staged_version=staged_version,
+                    expected_staged_epoch=staged_epoch,
+                    staged_score=staged_score,
+                )
+            try:
+                if not manager.validate_admission_plan(plan):
+                    self._record_unified_kv_admission_rejection(
+                        "install_validate_reject"
+                    )
+                    self._release_queued_admission_reservation(identity)
+                    self._admission_result_identities.add(identity)
+                    continue
+            except (TypeError, ValueError, KeyError, RuntimeError):
+                self._record_unified_kv_admission_rejection("install_validate_reject")
+                self._release_queued_admission_reservation(identity)
+                self._admission_result_identities.add(identity)
+                continue
+            commit_result = getattr(manager, "commit_admission_result", None)
+            cache_result = getattr(manager, "cache_admission_result", None)
+            if replacement:
+                transaction = ReplacementTransaction(
+                    ReplacementTransactionKey.from_result(result)
+                )
+                transaction.prepare()
+                transaction.mark_backed_up()
+                transaction.mark_copied()
+                replacement_result = None
+                try:
+                    replacement_result = manager.commit_replacement_transaction(
+                        transaction
+                    )
+                    manager.finalize_replacement_transaction(transaction)
+                    self._record_unified_kv_admission_runtime("scheduler_commits")
+                    finalize = admission_command_from_result(result, phase="commit")
+                    self.queue_unified_kv_admission_commands(
+                        UnifiedKVAdmissionCommandMetadata(commands=(finalize,))
+                    )
+                except (TypeError, ValueError, KeyError, RuntimeError):
+                    if replacement_result is not None:
+                        manager.rollback_replacement_transaction(
+                            transaction, replacement_result.snapshot
+                        )
+                    rollback = admission_command_from_result(result, phase="rollback")
+                    self.queue_unified_kv_admission_commands(
+                        UnifiedKVAdmissionCommandMetadata(commands=(rollback,))
+                    )
+                    self._record_unified_kv_admission_rejection(
+                        "replacement_commit_reject"
+                    )
+                self._release_queued_admission_reservation(identity)
+                accepted.add(identity)
+                continue
+            if commit_result is not None:
+                if cache_result is not None:
+                    cache_result(result)
+                try:
+                    if not commit_result(result):
+                        self._record_unified_kv_admission_rejection(
+                            "install_commit_reject"
+                        )
+                        self._release_queued_admission_reservation(identity)
+                        self._admission_result_identities.add(identity)
+                        continue
+                except (TypeError, ValueError, KeyError, RuntimeError):
+                    self._record_unified_kv_admission_rejection("install_commit_reject")
+                    self._release_queued_admission_reservation(identity)
+                    self._admission_result_identities.add(identity)
+                    continue
+            if cache_result is not None and commit_result is None:
+                cache_result(result)
+            if commit_result is not None or cache_result is not None:
+                self._record_unified_kv_admission_runtime("scheduler_commits")
+            self._release_queued_admission_reservation(identity)
+            accepted.add(identity)
+            if identity not in self._admission_result_identities:
+                self._admission_result_identities.add(identity)
+                self._pending_admission_results.append(result)
+
     def update_from_output(
         self,
         scheduler_output: SchedulerOutput,
@@ -1510,6 +2224,17 @@ class Scheduler(SchedulerInterface):
             perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
+        for request_id in scheduler_output.request_error_ids:
+            error_request = self._pending_request_errors.pop(request_id)
+            outputs[error_request.client_index].append(
+                EngineCoreOutput(
+                    request_id=error_request.request_id,
+                    new_token_ids=[],
+                    finish_reason=error_request.get_finished_reason(),
+                    events=error_request.take_events(),
+                    trace_headers=error_request.trace_headers,
+                )
+            )
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids = None
@@ -1521,6 +2246,18 @@ class Scheduler(SchedulerInterface):
                 kv_connector_output.invalid_block_ids,
                 num_scheduled_tokens,
             )
+
+        # Worker metadata may be required by request_finished() below. Consume
+        # it before finished requests are freed; transfer completion signals are
+        # deliberately handled later because those requests may still be running.
+        if (
+            kv_connector_output
+            and kv_connector_output.kv_connector_worker_meta is not None
+        ):
+            worker_meta = kv_connector_output.kv_connector_worker_meta
+            self._consume_admission_worker_meta(worker_meta)
+            if self.connector is not None:
+                self.connector.update_connector_worker_meta(worker_meta)
 
         # Persist per-step routed experts into the scheduler-side slot
         # buffer (CPU->CPU fancy-index assign; ~few MB per step).
@@ -1546,6 +2283,12 @@ class Scheduler(SchedulerInterface):
         # NOTE(woosuk): As len(num_scheduled_tokens) can be up to 1K or more,
         # the below loop can be a performance bottleneck. We should do our best
         # to avoid expensive operations inside the loop.
+        output_generations = getattr(model_runner_output, "request_generations", ())
+        output_generation_by_req = (
+            dict(zip(model_runner_output.req_ids, output_generations, strict=True))
+            if len(output_generations) == len(model_runner_output.req_ids)
+            else {}
+        )
         stopped_running_reqs: set[Request] = set()
         stopped_preempted_reqs: set[Request] = set()
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
@@ -1562,6 +2305,13 @@ class Scheduler(SchedulerInterface):
                 # cache transfer in KV connector), the aborted request will not
                 # be set to None (in order to finish async KV transfer).
                 # In this case, we use is_finished() to check.
+                continue
+            output_generation = output_generation_by_req.get(req_id)
+            if (
+                output_generation is not None
+                and output_generation != request.request_generation
+            ):
+                self._record_unified_kv_admission_rejection("stale_generation")
                 continue
 
             req_index = model_runner_output.req_id_to_index[req_id]
@@ -1761,6 +2511,7 @@ class Scheduler(SchedulerInterface):
         kv_connector_stats: KVConnectorStats | None = (
             kv_connector_output.kv_connector_stats if kv_connector_output else None
         )
+        self._merge_unified_kv_admission_stats(kv_connector_stats)
         if self.connector:
             # Scheduler-side KV connector stats collected after connector update.
             scheduler_kv_connector_stats = self.connector.get_kv_connector_stats()
@@ -2072,15 +2823,67 @@ class Scheduler(SchedulerInterface):
 
         return [(r.request_id, r.client_index) for r in valid_requests]
 
+    def _purge_queued_admission_request(
+        self, request_id: str, request_generation: int | None = None
+    ) -> None:
+        """Release command reservations for one request generation."""
+        identities = {
+            identity
+            for identity in self._queued_admission_command_identities
+            if identity[0] == request_id
+            and (
+                request_generation is None
+                or len(identity) < 3
+                or identity[2] == request_generation
+            )
+        }
+        self._queued_admission_command_identities.difference_update(identities)
+        for identity in identities:
+            target_key = self._queued_admission_target_by_identity.pop(identity, None)
+            if target_key is not None:
+                self._queued_admission_targets.discard(target_key)
+
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> dict[str, Any] | None:
         assert request.is_finished()
 
         self._inflight_prefills.discard(request)
+        for manager in self.kv_cache_manager.coordinator.single_type_managers:
+            cleanup = getattr(manager, "cleanup_staged_admission", None)
+            if cleanup is not None:
+                cleanup(request.request_id, request.request_generation)
+        self._purge_queued_admission_request(
+            request.request_id, request.request_generation
+        )
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
         self.encoder_cache_manager.free(request)
         request_id = request.request_id
+        self._admission_result_identities = {
+            identity
+            for identity in self._admission_result_identities
+            if not (
+                identity[0] == request_id
+                and (len(identity) < 3 or identity[2] == request.request_generation)
+            )
+        }
+        self._staged_candidate_identities = {
+            identity
+            for identity in self._staged_candidate_identities
+            if not (
+                identity[0] == request_id
+                and (len(identity) < 3 or identity[2] == request.request_generation)
+            )
+        }
+        self._pending_admission_results = deque(
+            result
+            for result in self._pending_admission_results
+            if not (
+                getattr(result, "request_id", None) == request_id
+                and getattr(result, "request_generation", 0)
+                == request.request_generation
+            )
+        )
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
@@ -2093,6 +2896,10 @@ class Scheduler(SchedulerInterface):
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
+        for manager in self.kv_cache_manager.coordinator.single_type_managers:
+            cleanup = getattr(manager, "cleanup_staged_admission", None)
+            if cleanup is not None:
+                cleanup(request.request_id, request.request_generation)
         self._free_request_blocks(request)
         del self.requests[request.request_id]
 
@@ -2357,10 +3164,13 @@ class Scheduler(SchedulerInterface):
 
         return self.connector.request_finished_all_groups(request, block_ids)
 
-    def _request_remaining_blocks(self, request: Request) -> int:
-        """Blocks `request` still needs to allocate to hold its full sequence."""
+    def _request_remaining_blocks(
+        self,
+        request: Request,
+    ) -> dict[int | None, int]:
+        """Per-pool blocks needed to hold the request's full sequence."""
         full_num_tokens = min(request.num_tokens, self.max_model_len)
-        return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
+        return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate_by_pool(
             request_id=request.request_id,
             num_tokens=full_num_tokens,
             new_computed_blocks=self.kv_cache_manager.empty_kv_cache_blocks.blocks,
@@ -2370,12 +3180,17 @@ class Scheduler(SchedulerInterface):
             apply_admission_cap=True,
         )
 
-    def _inflight_prefill_reserved_blocks(self) -> int:
-        """Num blocks in-flight prefills still need to finish (their reservation)."""
-
-        return sum(
-            self._request_remaining_blocks(req) for req in self._inflight_prefills
-        )
+    def _inflight_prefill_reserved_blocks(self) -> dict[int | None, int]:
+        """Per-pool reservations for in-flight prefills."""
+        reservations: dict[int | None, int] = {}
+        for request in self._inflight_prefills:
+            for namespace_id, num_blocks in self._request_remaining_blocks(
+                request
+            ).items():
+                reservations[namespace_id] = (
+                    reservations.get(namespace_id, 0) + num_blocks
+                )
+        return reservations
 
     def _update_waiting_for_remote_kv(self, request: Request) -> None:
         """

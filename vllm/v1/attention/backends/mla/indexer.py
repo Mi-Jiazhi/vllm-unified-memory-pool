@@ -27,6 +27,12 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
+from vllm.v1.unified_kv.warm_metadata import (
+    UnifiedKVPrefillChunkMetadata,
+)
+from vllm.v1.unified_kv.warm_metadata import (
+    build_prefill_chunk_metadata as build_unified_kv_prefill_chunk_metadata,
+)
 from vllm.v1.worker.cp_utils import get_total_cp_world_size
 
 logger = init_logger(__name__)
@@ -214,6 +220,7 @@ class DeepseekV32IndexerMetadata:
 
     decode: DeepSeekV32IndexerDecodeMetadata | None = None
     prefill: DeepseekV32IndexerPrefillMetadata | None = None
+    unified_kv_prefill_chunk: UnifiedKVPrefillChunkMetadata | None = None
 
 
 def get_max_prefill_buffer_size(vllm_config: VllmConfig):
@@ -474,6 +481,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> DeepseekV32IndexerMetadata:
+        if common_attn_metadata.block_table_by_layer is not None:
+            common_attn_metadata = common_attn_metadata.for_layer(self.layer_names[0])
         num_reqs = common_attn_metadata.num_reqs
         num_tokens = common_attn_metadata.num_actual_tokens
         query_start_loc = common_attn_metadata.query_start_loc
@@ -492,6 +501,27 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
+        unified_kv_prefill_chunk = None
+        if (
+            common_attn_metadata.unified_kv_request_ids is not None
+            and common_attn_metadata.unified_kv_prompt_lens is not None
+            and common_attn_metadata.unified_kv_computed_starts is not None
+            and len(common_attn_metadata.unified_kv_request_ids) == num_reqs
+            and len(common_attn_metadata.unified_kv_prompt_lens) == num_reqs
+            and len(common_attn_metadata.unified_kv_computed_starts) == num_reqs
+            and common_attn_metadata.query_start_loc_cpu.numel() == num_reqs + 1
+        ):
+            unified_kv_prefill_chunk = build_unified_kv_prefill_chunk_metadata(
+                request_ids=common_attn_metadata.unified_kv_request_ids,
+                prompt_lens=common_attn_metadata.unified_kv_prompt_lens,
+                computed_starts=common_attn_metadata.unified_kv_computed_starts,
+                query_start_locs=tuple(
+                    int(value)
+                    for value in common_attn_metadata.query_start_loc_cpu.tolist()
+                ),
+                num_decodes=num_decodes,
+                num_prefills=num_prefills,
+            )
 
         compressed_slot_mapping = slot_mapping
         compressed_seq_lens = seq_lens
@@ -638,6 +668,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             num_prefill_tokens=num_prefill_tokens,
             prefill=prefill_metadata,
             decode=decode_metadata,
+            unified_kv_prefill_chunk=unified_kv_prefill_chunk,
         )
 
         return attn_metadata

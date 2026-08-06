@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -17,6 +18,9 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
+    NixlKVConnectorStats,
+)
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalKwargsItem,
@@ -37,6 +41,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.unified_kv.admission import (
+    AdmissionResult,
+    UnifiedKVAdmissionWorkerMetadata,
+)
+from vllm.v1.unified_kv.decode_cache import AdmissionPlan
+from vllm.v1.unified_kv.residency import ResidencyKey
 
 from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, mock_kv
 
@@ -51,6 +61,440 @@ def test_add_requests():
         scheduler.add_request(request)
         assert request.request_id in scheduler.requests
         assert len(scheduler.waiting) == i + 1
+
+
+def test_scheduler_admission_runtime_counts_queue_and_worker_interval():
+    scheduler = create_scheduler()
+    scheduler.connector = Mock()
+    plan = AdmissionPlan(
+        staged_key=ResidencyKey(0, "request", 0),
+        action="install",
+        target_block_id=3,
+        expected_staged_version=2,
+        expected_staged_epoch=7,
+    )
+
+    assert scheduler.queue_unified_kv_admission_plan(plan, "layer.0")
+    assert scheduler.queue_unified_kv_admission_plan(plan, "layer.0")
+
+    stats = NixlKVConnectorStats()
+    stats.record_admission_interval(
+        {
+            "candidate_dedup": 2,
+            "worker_copy": 3,
+            "worker_retained": 1,
+            "retained_occupancy": 4,
+        }
+    )
+    scheduler._merge_unified_kv_admission_stats(stats)
+    runtime = scheduler.get_unified_kv_admission_runtime()
+
+    assert runtime["queued_commands"] == 1
+    assert runtime["candidate_dedup"] == 2
+    assert runtime["worker_copy"] == 3
+    assert runtime["worker_retained"] == 1
+    assert runtime["retained_occupancy"] == 4
+    assert runtime["candidate_generation_stale"] == 0
+    assert runtime["reconcile_version_epoch_mismatch"] == 0
+    assert runtime["duplicate_reads"] == 0
+    assert runtime["retained_hits"] == 0
+    assert runtime["retained_releases"] == 0
+    assert all(isinstance(value, int) for value in runtime.values())
+
+
+def test_scheduler_reconciles_staged_candidate_and_queues_free_target(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    scheduler = create_scheduler()
+    [request] = create_requests(num_requests=1, req_ids=["candidate"])
+    scheduler.add_request(request)
+    queued: list[AdmissionPlan] = []
+
+    class Manager:
+        namespace_id = 0
+
+        def reconcile_staged_candidate(self, result):
+            return True
+
+        def plan_staged_admission(self, request_id, logical_page_id, **kwargs):
+            assert request_id == request.request_id
+            assert logical_page_id == 0
+            assert kwargs["expected_version"] == 2
+            assert kwargs["expected_epoch"] == 7
+            return AdmissionPlan(
+                staged_key=ResidencyKey(0, request.request_id, 0),
+                action="install",
+                target_block_id=3,
+                expected_staged_version=2,
+                expected_staged_epoch=7,
+            )
+
+        def validate_admission_plan(self, plan):
+            return plan.victim_key is None
+
+    manager = Manager()
+    monkeypatch.setattr(
+        scheduler, "_find_admission_manager", lambda layer, namespace: manager
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "queue_unified_kv_admission_plan",
+        lambda plan, layer: queued.append(plan) or True,
+    )
+    result = AdmissionResult(
+        request_id=request.request_id,
+        namespace_id=0,
+        layer_name="layer.0",
+        logical_page_id=0,
+        action="staging_only",
+        copy_completed=False,
+        target_block_id=None,
+        victim_logical_page_id=None,
+        fetch_epoch=7,
+        staged_version=2,
+        victim_version=None,
+        staged_score=1.0,
+        victim_score=None,
+        worker_step=4,
+    )
+
+    metadata = UnifiedKVAdmissionWorkerMetadata(results=(result,))
+    scheduler._consume_admission_worker_meta(metadata)
+    scheduler._consume_admission_worker_meta(metadata)
+
+    assert len(queued) == 1
+    assert scheduler.pending_admission_results == (result,)
+
+
+def test_scheduler_runtime_reports_stale_candidate_and_reconcile_reason(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    scheduler = create_scheduler()
+    [request] = create_requests(num_requests=1, req_ids=["stale-candidate"])
+    scheduler.add_request(request)
+
+    class Manager:
+        namespace_id = 0
+        admission_reconcile_rejections = {"version_epoch_mismatch": 1}
+
+        def reconcile_staged_candidate(self, result):
+            return False
+
+    manager = Manager()
+    monkeypatch.setattr(
+        scheduler, "_find_admission_manager", lambda layer, namespace: manager
+    )
+    result = AdmissionResult(
+        request_id=request.request_id,
+        namespace_id=0,
+        layer_name="layer.0",
+        logical_page_id=0,
+        action="staging_only",
+        copy_completed=False,
+        target_block_id=None,
+        victim_logical_page_id=None,
+        fetch_epoch=7,
+        staged_version=2,
+        victim_version=None,
+        staged_score=1.0,
+        victim_score=None,
+        worker_step=4,
+    )
+
+    scheduler._consume_admission_worker_meta(
+        UnifiedKVAdmissionWorkerMetadata(results=(result,))
+    )
+    runtime = scheduler.get_unified_kv_admission_runtime()
+    assert runtime["candidate_generation_stale"] == 1
+    assert runtime["candidate_reconcile_reject"] == 1
+    assert runtime["reconcile_version_epoch_mismatch"] == 1
+
+
+def test_scheduler_rejects_old_generation_after_new_install(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    scheduler = create_scheduler()
+    [request] = create_requests(num_requests=1, req_ids=["generation-order"])
+    scheduler.add_request(request)
+    committed: list[AdmissionResult] = []
+
+    class Manager:
+        namespace_id = 0
+
+        def reconcile_staged_candidate(self, result):
+            return result.fetch_epoch == 2
+
+        def plan_staged_admission(self, request_id, logical_page_id, **kwargs):
+            return AdmissionPlan(
+                staged_key=ResidencyKey(0, request_id, logical_page_id),
+                action="install",
+                target_block_id=3,
+                expected_staged_version=kwargs["expected_version"],
+                expected_staged_epoch=kwargs["expected_epoch"],
+            )
+
+        def validate_admission_plan(self, plan):
+            return True
+
+        def commit_admission_result(self, result):
+            committed.append(result)
+            return True
+
+    manager = Manager()
+    monkeypatch.setattr(
+        scheduler, "_find_admission_manager", lambda layer, namespace: manager
+    )
+    monkeypatch.setattr(scheduler, "queue_unified_kv_admission_plan", lambda *_: True)
+
+    candidate = AdmissionResult(
+        request_id=request.request_id,
+        namespace_id=0,
+        layer_name="layer.0",
+        logical_page_id=0,
+        action="staging_only",
+        copy_completed=False,
+        target_block_id=None,
+        victim_logical_page_id=None,
+        fetch_epoch=2,
+        staged_version=2,
+        victim_version=None,
+        staged_score=1.0,
+        victim_score=None,
+        worker_step=4,
+    )
+    old_candidate = dataclasses.replace(candidate, fetch_epoch=1)
+    install = dataclasses.replace(
+        candidate, action="install", copy_completed=True, target_block_id=3
+    )
+    scheduler._consume_admission_worker_meta(
+        UnifiedKVAdmissionWorkerMetadata(results=(old_candidate, candidate))
+    )
+    scheduler._consume_admission_worker_meta(
+        UnifiedKVAdmissionWorkerMetadata(results=(install,))
+    )
+
+    assert committed == [install]
+    assert scheduler.get_unified_kv_admission_runtime()["scheduler_commits"] == 1
+
+
+def test_scheduler_accepts_install_ack_after_same_identity_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    scheduler = create_scheduler()
+    [request] = create_requests(num_requests=1, req_ids=["candidate-install"])
+    scheduler.add_request(request)
+    committed: list[AdmissionResult] = []
+
+    class Manager:
+        namespace_id = 0
+
+        def reconcile_staged_candidate(self, result):
+            return True
+
+        def plan_staged_admission(self, request_id, logical_page_id, **kwargs):
+            return AdmissionPlan(
+                staged_key=ResidencyKey(0, request_id, logical_page_id),
+                action="install",
+                target_block_id=3,
+                expected_staged_version=kwargs["expected_version"],
+                expected_staged_epoch=kwargs["expected_epoch"],
+            )
+
+        def validate_admission_plan(self, plan):
+            return True
+
+        def commit_admission_result(self, result):
+            committed.append(result)
+            return True
+
+    manager = Manager()
+    monkeypatch.setattr(
+        scheduler, "_find_admission_manager", lambda layer, namespace: manager
+    )
+    monkeypatch.setattr(scheduler, "queue_unified_kv_admission_plan", lambda *_: True)
+
+    candidate = AdmissionResult(
+        request_id=request.request_id,
+        namespace_id=0,
+        layer_name="layer.0",
+        logical_page_id=0,
+        action="staging_only",
+        copy_completed=False,
+        target_block_id=None,
+        victim_logical_page_id=None,
+        fetch_epoch=7,
+        staged_version=2,
+        victim_version=None,
+        staged_score=1.0,
+        victim_score=None,
+        worker_step=4,
+    )
+    install = dataclasses.replace(
+        candidate,
+        action="install",
+        copy_completed=True,
+        target_block_id=3,
+    )
+
+    scheduler._consume_admission_worker_meta(
+        UnifiedKVAdmissionWorkerMetadata(results=(candidate,))
+    )
+    scheduler._consume_admission_worker_meta(
+        UnifiedKVAdmissionWorkerMetadata(results=(install,))
+    )
+
+    assert committed == [install]
+    assert scheduler.get_unified_kv_admission_runtime()["scheduler_commits"] == 1
+
+
+def test_scheduler_admission_runtime_counts_commit_and_stale_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    scheduler = create_scheduler()
+    [request] = create_requests(num_requests=1, req_ids=["admission"])
+    scheduler.add_request(request)
+
+    class Manager:
+        namespace_id = 0
+
+        def validate_admission_plan(self, plan):
+            return True
+
+        def commit_admission_result(self, result):
+            return result.logical_page_id == 0
+
+    monkeypatch.setattr(
+        scheduler, "_find_admission_manager", lambda layer, namespace: Manager()
+    )
+    result = AdmissionResult(
+        request_id=request.request_id,
+        namespace_id=0,
+        layer_name="layer.0",
+        logical_page_id=0,
+        action="install",
+        copy_completed=True,
+        target_block_id=3,
+        victim_logical_page_id=None,
+        fetch_epoch=7,
+        staged_version=2,
+        victim_version=None,
+        staged_score=1.0,
+        victim_score=None,
+        worker_step=4,
+    )
+
+    stale_result = dataclasses.replace(result, logical_page_id=1)
+    metadata = UnifiedKVAdmissionWorkerMetadata(results=(result, stale_result))
+    scheduler._consume_admission_worker_meta(metadata)
+    scheduler._consume_admission_worker_meta(
+        UnifiedKVAdmissionWorkerMetadata(results=(result, stale_result))
+    )
+
+    runtime = scheduler.get_unified_kv_admission_runtime()
+    assert runtime["scheduler_commits"] == 1
+    assert runtime["rejected_stale"] == 1
+
+
+def test_scheduler_rejects_staged_candidate_for_finished_request(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    scheduler = create_scheduler()
+    [request] = create_requests(num_requests=1, req_ids=["finished"])
+    scheduler.add_request(request)
+    request.status = RequestStatus.FINISHED_STOPPED
+    reconcile = Mock(return_value=True)
+    manager = SimpleNamespace(namespace_id=0, reconcile_staged_candidate=reconcile)
+    monkeypatch.setattr(
+        scheduler, "_find_admission_manager", lambda layer, namespace: manager
+    )
+    result = AdmissionResult(
+        request_id=request.request_id,
+        namespace_id=0,
+        layer_name="layer.0",
+        logical_page_id=0,
+        action="staging_only",
+        copy_completed=False,
+        target_block_id=None,
+        victim_logical_page_id=None,
+        fetch_epoch=7,
+        staged_version=2,
+        victim_version=None,
+        staged_score=1.0,
+        victim_score=None,
+        worker_step=4,
+    )
+
+    scheduler._consume_admission_worker_meta(
+        UnifiedKVAdmissionWorkerMetadata(results=(result,))
+    )
+    reconcile.assert_not_called()
+    assert scheduler.pending_admission_results == ()
+
+
+def test_scheduler_rejects_candidate_from_old_request_generation(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    scheduler = create_scheduler()
+    [request] = create_requests(num_requests=1, req_ids=["generation-reuse"])
+    scheduler.add_request(request)
+    request.request_generation = 1
+    reconcile = Mock(return_value=True)
+    manager = SimpleNamespace(namespace_id=0, reconcile_staged_candidate=reconcile)
+    monkeypatch.setattr(
+        scheduler, "_find_admission_manager", lambda layer, namespace: manager
+    )
+    candidate = AdmissionResult(
+        request_id=request.request_id,
+        namespace_id=0,
+        layer_name="layer.0",
+        logical_page_id=0,
+        action="staging_only",
+        copy_completed=False,
+        target_block_id=None,
+        victim_logical_page_id=None,
+        fetch_epoch=7,
+        staged_version=2,
+        victim_version=None,
+        staged_score=1.0,
+        victim_score=None,
+        worker_step=4,
+        request_generation=0,
+    )
+
+    scheduler._consume_admission_worker_meta(
+        UnifiedKVAdmissionWorkerMetadata(results=(candidate,))
+    )
+
+    reconcile.assert_not_called()
+    assert scheduler.get_unified_kv_admission_runtime()["stale_generation"] == 1
+
+
+def test_schedule_rejects_remote_decode_without_required_unified_kv_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("UNIFIED_KV_REQUIRE_HANDOFF", "1")
+    scheduler = create_scheduler()
+    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+    monkeypatch.setattr(
+        manager,
+        "unified_kv_policy",
+        SimpleNamespace(
+            enabled=True,
+            transfer_mode="partial",
+            warm_policy="recent",
+        ),
+        raising=False,
+    )
+
+    request = create_requests(num_requests=1)[0]
+    request.kv_transfer_params = {"do_remote_decode": True}
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert output.request_error_ids == [request.request_id]
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert request.request_id not in output.num_scheduled_tokens
 
 
 def test_finish_request():
@@ -1898,6 +2342,78 @@ def test_kv_connector_unable_to_allocate(use_ec_connector, ec_role):
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
     assert len(scheduler.running) == 0
     assert len(scheduler.waiting) == 0
+
+
+def test_permanently_unschedulable_request_returns_error():
+    block_size = 4
+    scheduler = create_scheduler(
+        block_size=block_size,
+        num_blocks=5,
+        max_model_len=128,
+    )
+    [request] = create_requests(
+        num_requests=1,
+        num_tokens=5 * block_size,
+        max_tokens=1,
+        block_size=block_size,
+    )
+    scheduler.add_request(request)
+
+    scheduler_output = scheduler.schedule()
+
+    assert scheduler_output.total_num_scheduled_tokens == 0
+    assert scheduler_output.request_error_ids == [request.request_id]
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert request.request_id not in scheduler.requests
+    assert not scheduler.waiting
+    assert not scheduler.running
+
+    empty_output = ModelRunnerOutput(
+        req_ids=[],
+        req_id_to_index={},
+        sampled_token_ids=[],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    outputs = scheduler.update_from_output(scheduler_output, empty_output)
+    [engine_output] = outputs[request.client_index].outputs
+    assert engine_output.request_id == request.request_id
+    assert engine_output.finish_reason == FinishReason.ERROR
+
+
+def test_permanent_admission_failure_does_not_block_queue_head():
+    block_size = 4
+    scheduler = create_scheduler(
+        block_size=block_size,
+        num_blocks=5,
+        max_model_len=128,
+    )
+    [oversized] = create_requests(
+        num_requests=1,
+        num_tokens=5 * block_size,
+        max_tokens=1,
+        block_size=block_size,
+        req_ids=["oversized"],
+    )
+    [feasible] = create_requests(
+        num_requests=1,
+        num_tokens=2 * block_size,
+        max_tokens=1,
+        block_size=block_size,
+        req_ids=["feasible"],
+    )
+    scheduler.add_request(oversized)
+    scheduler.add_request(feasible)
+
+    scheduler_output = scheduler.schedule()
+
+    assert scheduler_output.request_error_ids == [oversized.request_id]
+    assert [request.req_id for request in scheduler_output.scheduled_new_reqs] == [
+        feasible.request_id
+    ]
+    assert oversized.status == RequestStatus.FINISHED_ERROR
+    assert feasible.status == RequestStatus.RUNNING
 
 
 @pytest.mark.parametrize("use_v2_model_runner", [False, True])

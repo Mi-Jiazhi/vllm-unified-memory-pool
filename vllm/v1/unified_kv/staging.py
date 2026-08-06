@@ -1,0 +1,831 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Transient staging arena for Unified KV remote page fetch.
+
+A demand-paging tier needs two independent capacity budgets: the *resident set*
+(pages kept across steps) and the *working set* of one operation (pages that
+must be materialized to complete the current access). This module owns only the
+second. Because DeepSeek V4 selects pages by top-k, the per-operation working
+set is bounded by the selector width rather than by context length, which is why
+the arena is small enough to be a standalone allocation.
+
+The arena is a single contiguous tensor with its own slot space. It deliberately
+reserves no KV block ids: split attention gives the remote pass its own cache
+pointer, so staging bytes never need to be addressable through a namespace block
+table. An earlier design reserved block-id windows instead; that cost
+``S * num_csa_layers`` pages of persistent capacity and reduced every layer's
+mappable page count. Do not reintroduce it.
+
+Arena slot ids and KV block ids are *different address spaces*: the same numeric
+value in each refers to unrelated memory.
+
+See docs/design/unified-kv-staging-workspace.md.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field, replace
+
+import torch
+
+from vllm.utils.math_utils import cdiv
+
+# Sentinel for "this page has no arena slot". Distinct from a valid slot id,
+# which is always >= 0.
+NO_STAGING_SLOT = -1
+
+
+class StagingOverflowError(RuntimeError):
+    """A single layer event needs more arena slots than the arena holds.
+
+    Raised instead of evicting, because every page in the request is needed by
+    the event that is currently running: evicting one to admit another cannot
+    make the event completable, it only makes the failure silent.
+    """
+
+    def __init__(self, *, required_pages: int, capacity_pages: int, page_bytes: int):
+        self.required_pages = required_pages
+        self.capacity_pages = capacity_pages
+        self.page_bytes = page_bytes
+        super().__init__(
+            f"Unified KV staging arena cannot serve one layer event: needs "
+            f"{required_pages} pages ({required_pages * page_bytes} bytes) but "
+            f"holds {capacity_pages} ({capacity_pages * page_bytes} bytes). "
+            f"Raise UNIFIED_KV_STAGING_MAX_BYTES to at least "
+            f"{required_pages * page_bytes}."
+        )
+
+
+class RetainedCapacityError(RuntimeError):
+    """Raised when no inactive retained page can satisfy the budget."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class StagingArenaGeometry:
+    """Resolved arena shape, derived once at startup.
+
+    ``capacity_pages`` is the number of pages the arena holds; it is *not*
+    divided by the number of CSA layers, because the arena is one tensor reused
+    by sequentially executed layers rather than a per-layer reservation.
+    """
+
+    capacity_pages: int
+    page_bytes: int
+    storage_block_size: int
+    required_pages: int
+    cap_pages: int
+
+    @property
+    def total_bytes(self) -> int:
+        return self.capacity_pages * self.page_bytes
+
+
+def compute_staging_geometry(
+    *,
+    page_bytes: int,
+    storage_block_size: int,
+    csa_main_block_size: int,
+    max_model_len: int,
+    index_topk: int,
+    staging_max_bytes: int,
+    num_speculative_tokens: int = 0,
+) -> StagingArenaGeometry:
+    """Resolve arena capacity, failing closed if one event cannot be served.
+
+    The requirement is the exact worst case for one request in one layer event:
+    a top-k over ``index_topk`` compressed tokens can touch at most
+    ``index_topk`` distinct pages per query row, and never more pages than the
+    request actually has. Speculative decode submits ``1 + num_speculative_
+    tokens`` query rows per request and each row carries its own top-k.
+
+    Raises:
+        StagingOverflowError: If the byte cap cannot cover one request.
+        ValueError: On non-positive geometry.
+    """
+    for name, value in (
+        ("page_bytes", page_bytes),
+        ("storage_block_size", storage_block_size),
+        ("csa_main_block_size", csa_main_block_size),
+        ("max_model_len", max_model_len),
+        ("index_topk", index_topk),
+        ("staging_max_bytes", staging_max_bytes),
+    ):
+        if value <= 0:
+            raise ValueError(f"{name} must be positive, got {value}.")
+    if num_speculative_tokens < 0:
+        raise ValueError(
+            f"num_speculative_tokens must be non-negative, got "
+            f"{num_speculative_tokens}."
+        )
+
+    cap_pages = staging_max_bytes // page_bytes
+    max_logical_pages = cdiv(max_model_len, csa_main_block_size)
+    max_query_rows = 1 + num_speculative_tokens
+    required_pages = min(index_topk * max_query_rows, max_logical_pages)
+
+    if required_pages > cap_pages:
+        raise StagingOverflowError(
+            required_pages=required_pages,
+            capacity_pages=cap_pages,
+            page_bytes=page_bytes,
+        )
+
+    return StagingArenaGeometry(
+        capacity_pages=min(cap_pages, max(required_pages, 1)),
+        page_bytes=page_bytes,
+        storage_block_size=storage_block_size,
+        required_pages=required_pages,
+        cap_pages=cap_pages,
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class StagingEntry:
+    """One occupied arena slot.
+
+    ``(namespace_id, request_id, logical_page_id)`` identifies the page, and
+    ``fetch_epoch`` identifies the event that claimed it. A reply carrying a
+    stale epoch refers to a slot that has since been recycled and must be
+    discarded rather than applied.
+    """
+
+    namespace_id: int
+    request_id: str
+    logical_page_id: int
+    staging_block_id: int
+    fetch_epoch: int
+    request_generation: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RetainedStagingKey:
+    """Layer-safe identity for a page retained after its fetch event."""
+
+    namespace_id: int
+    layer_name: str
+    request_id: str
+    logical_page_id: int
+    fetch_epoch: int
+    request_generation: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RetainedStagingEntry:
+    """A retained reference to a slot in the shared staging arena."""
+
+    key: RetainedStagingKey
+    staging_block_id: int
+    last_access_tick: int = 0
+
+
+@dataclass
+class _NamespaceState:
+    fetch_epoch: int = 0
+    entries: dict[tuple[str, int], StagingEntry] = field(default_factory=dict)
+    by_slot: dict[int, StagingEntry] = field(default_factory=dict)
+
+
+class StagingArena:
+    """Slot allocator over one contiguous tensor, with per-namespace epochs.
+
+    Ownership rules that are load-bearing for correctness:
+
+    - A page is claimed at most once per event, so several query rows of the
+      same request that select it share one slot and one transfer.
+    - Slots are recycled, never reused in place: a stale entry is dropped and
+      its slot returned to the free list, so a late reply cannot land in a slot
+      that now belongs to a different page.
+    - Release is gated on a CUDA event, not on host return from the launch. The
+      consuming kernel reads staging bytes asynchronously, so freeing a slot
+      when the host returns would let the next event overwrite bytes still in
+      flight.
+    """
+
+    def __init__(
+        self,
+        geometry: StagingArenaGeometry,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.uint8,
+        allocate: bool = True,
+        retained_max_pages: int = 0,
+        retained_ttl_events: int = 0,
+        retained_eviction_sink: Callable[[RetainedStagingEntry], None] | None = None,
+    ):
+        if retained_max_pages < 0:
+            raise ValueError(
+                f"retained_max_pages must be non-negative, got {retained_max_pages}."
+            )
+        if retained_ttl_events < 0:
+            raise ValueError(
+                f"retained_ttl_events must be non-negative, got {retained_ttl_events}."
+            )
+        self.geometry = geometry
+        self.retained_max_pages = retained_max_pages
+        self.retained_ttl_events = retained_ttl_events
+        self._retained_eviction_sink = retained_eviction_sink
+        self._event_tick = 0
+        self._namespaces: dict[int, _NamespaceState] = {}
+        self._free_slots: list[int] = list(range(geometry.capacity_pages))
+        self._retained: dict[RetainedStagingKey, RetainedStagingEntry] = {}
+        self._retained_by_slot: dict[int, set[RetainedStagingKey]] = {}
+        self._pending_release: list[tuple[int, int, torch.cuda.Event]] = []
+        self.buffer: torch.Tensor | None = None
+        if allocate:
+            self.buffer = torch.zeros(
+                (geometry.capacity_pages, geometry.page_bytes),
+                dtype=dtype,
+                device=device,
+            )
+
+    # -- capacity -----------------------------------------------------------
+
+    @property
+    def capacity_pages(self) -> int:
+        return self.geometry.capacity_pages
+
+    @property
+    def free_pages(self) -> int:
+        return len(self._free_slots)
+
+    @property
+    def retained_pages(self) -> int:
+        """Return the number of retained ownership entries."""
+        return len(self._retained)
+
+    def _state(self, namespace_id: int) -> _NamespaceState:
+        return self._namespaces.setdefault(namespace_id, _NamespaceState())
+
+    def current_epoch(self, namespace_id: int) -> int:
+        return self._state(namespace_id).fetch_epoch
+
+    def begin_event(self, namespace_id: int) -> int:
+        """Bump and return the namespace epoch for a new layer event."""
+        self._event_tick += 1
+        self.expire_retained()
+        state = self._state(namespace_id)
+        state.fetch_epoch += 1
+        return state.fetch_epoch
+
+    def _slot_is_retained(self, staging_block_id: int) -> bool:
+        return staging_block_id in self._retained_by_slot
+
+    def set_retained_eviction_sink(
+        self, sink: Callable[[RetainedStagingEntry], None] | None
+    ) -> None:
+        """Install a callback for budget/TTL eviction."""
+        self._retained_eviction_sink = sink
+
+    def _evict_retained(self, key: RetainedStagingKey) -> bool:
+        entry = self._retained.get(key)
+        if entry is None:
+            return False
+        if self._retained_eviction_sink is not None:
+            self._retained_eviction_sink(entry)
+        return self._remove_retained(key)
+
+    def _retained_entry_is_active(self, entry: RetainedStagingEntry) -> bool:
+        state = self._state(entry.key.namespace_id)
+        transient = state.by_slot.get(entry.staging_block_id)
+        return transient is not None and transient.fetch_epoch == state.fetch_epoch
+
+    def _remove_retained(self, key: RetainedStagingKey) -> bool:
+        entry = self._retained.pop(key, None)
+        if entry is None:
+            return False
+        keys = self._retained_by_slot[entry.staging_block_id]
+        keys.remove(key)
+        if not keys:
+            del self._retained_by_slot[entry.staging_block_id]
+            state = self._state(entry.key.namespace_id)
+            transient = state.by_slot.get(entry.staging_block_id)
+            if transient is None:
+                self._free_slots.append(entry.staging_block_id)
+        return True
+
+    def expire_retained(self) -> int:
+        """Release retained pages older than the configured event TTL."""
+        if self.retained_ttl_events <= 0:
+            return 0
+        expired = [
+            entry.key
+            for entry in self._retained.values()
+            if (
+                self._event_tick - entry.last_access_tick >= self.retained_ttl_events
+                and not self._retained_entry_is_active(entry)
+            )
+        ]
+        return sum(self._evict_retained(key) for key in expired)
+
+    def _ensure_retained_capacity(self) -> None:
+        self.expire_retained()
+        if self.retained_max_pages <= 0:
+            return
+        while len(self._retained) >= self.retained_max_pages:
+            candidates = [
+                entry
+                for entry in self._retained.values()
+                if not self._retained_entry_is_active(entry)
+            ]
+            if not candidates:
+                raise RetainedCapacityError(
+                    "Unified KV retained-page budget is full and all retained "
+                    "pages are currently active."
+                )
+            victim = min(
+                candidates,
+                key=lambda entry: (
+                    entry.last_access_tick,
+                    entry.key.fetch_epoch,
+                    entry.key.namespace_id,
+                    entry.key.layer_name,
+                    entry.key.request_id,
+                    entry.key.logical_page_id,
+                ),
+            )
+            self._evict_retained(victim.key)
+
+    # -- claim / lookup / release -------------------------------------------
+
+    def claim(
+        self,
+        namespace_id: int,
+        pages: Iterable[tuple[str, int]],
+    ) -> dict[tuple[str, int], int]:
+        """Claim slots for ``(request_id, logical_page_id)`` pages.
+
+        Deduplicates within the call and against pages already claimed in this
+        epoch, so the returned mapping has one slot per distinct page.
+
+        Raises:
+            StagingOverflowError: If the distinct pages exceed free capacity.
+                Nothing is claimed when this is raised.
+        """
+        state = self._state(namespace_id)
+        epoch = state.fetch_epoch
+
+        wanted: list[tuple[str, int]] = []
+        seen: set[tuple[str, int]] = set()
+        result: dict[tuple[str, int], int] = {}
+        for key in pages:
+            if key in seen:
+                continue
+            seen.add(key)
+            existing = state.entries.get(key)
+            if existing is not None:
+                if existing.fetch_epoch == epoch:
+                    result[key] = existing.staging_block_id
+                    continue
+                # Recycle the stale entry's slot rather than overwriting the
+                # mapping in place: dropping the reference without freeing the
+                # slot would leak it, silently shrinking the arena until an
+                # event that used to fit starts failing closed.
+                del state.entries[key]
+                state.by_slot.pop(existing.staging_block_id, None)
+                if not self._slot_is_retained(existing.staging_block_id):
+                    self._free_slots.append(existing.staging_block_id)
+            wanted.append(key)
+
+        if len(wanted) > len(self._free_slots):
+            raise StagingOverflowError(
+                required_pages=len(result) + len(wanted),
+                capacity_pages=len(result) + len(self._free_slots),
+                page_bytes=self.geometry.page_bytes,
+            )
+
+        for key in wanted:
+            slot = self._free_slots.pop()
+            entry = StagingEntry(
+                namespace_id=namespace_id,
+                request_id=key[0],
+                logical_page_id=key[1],
+                staging_block_id=slot,
+                fetch_epoch=epoch,
+            )
+            state.entries[key] = entry
+            state.by_slot[slot] = entry
+            result[key] = slot
+        return result
+
+    def retain(
+        self,
+        namespace_id: int,
+        layer_name: str,
+        request_id: str,
+        logical_page_id: int,
+        fetch_epoch: int,
+        request_generation: int = 0,
+    ) -> int:
+        """Retain one current fetch slot beyond transient event cleanup.
+
+        Retention is a second ownership reference to the same arena slot; it
+        never allocates a second pool or evicts another page. Repeating the
+        call for the same layer-safe key returns the existing slot.
+        """
+        key = RetainedStagingKey(
+            namespace_id=namespace_id,
+            layer_name=layer_name,
+            request_id=request_id,
+            logical_page_id=logical_page_id,
+            fetch_epoch=fetch_epoch,
+            request_generation=request_generation,
+        )
+        existing = self._retained.get(key)
+        if existing is not None:
+            self._retained[key] = replace(existing, last_access_tick=self._event_tick)
+            return existing.staging_block_id
+
+        state = self._state(namespace_id)
+        entry = state.entries.get((request_id, logical_page_id))
+        if entry is None or entry.fetch_epoch != fetch_epoch:
+            return NO_STAGING_SLOT
+        self._ensure_retained_capacity()
+        retained = RetainedStagingEntry(
+            key=key,
+            staging_block_id=entry.staging_block_id,
+            last_access_tick=self._event_tick,
+        )
+        self._retained[key] = retained
+        self._retained_by_slot.setdefault(entry.staging_block_id, set()).add(key)
+        return entry.staging_block_id
+
+    retain_page = retain
+
+    def reuse_retained(
+        self,
+        namespace_id: int,
+        layer_name: str,
+        request_id: str,
+        logical_page_id: int,
+        fetch_epoch: int,
+        request_generation: int = 0,
+    ) -> int:
+        """Expose a retained slot to the current transient event."""
+        slot = self.lookup_retained(
+            namespace_id,
+            layer_name,
+            request_id,
+            logical_page_id,
+            fetch_epoch,
+            request_generation,
+        )
+        if slot == NO_STAGING_SLOT:
+            return NO_STAGING_SLOT
+
+        state = self._state(namespace_id)
+        page_key = (request_id, logical_page_id)
+        existing = state.entries.get(page_key)
+        if existing is not None and existing.staging_block_id != slot:
+            raise RuntimeError(
+                f"Retained page {page_key!r} is already mapped to staging "
+                f"slot {existing.staging_block_id}, not {slot}."
+            )
+        slot_owner = state.by_slot.get(slot)
+        if (
+            slot_owner is not None
+            and (
+                slot_owner.request_id,
+                slot_owner.logical_page_id,
+            )
+            != page_key
+        ):
+            raise RuntimeError(
+                f"Retained staging slot {slot} is already owned by "
+                f"{(slot_owner.request_id, slot_owner.logical_page_id)!r}."
+            )
+
+        entry = StagingEntry(
+            namespace_id=namespace_id,
+            request_id=request_id,
+            logical_page_id=logical_page_id,
+            staging_block_id=slot,
+            fetch_epoch=state.fetch_epoch,
+        )
+        state.entries[page_key] = entry
+        state.by_slot[slot] = entry
+        return slot
+
+    def retain_request(
+        self,
+        namespace_id: int,
+        layer_name: str,
+        request_id: str,
+        logical_page_ids: Iterable[int],
+        fetch_epoch: int,
+        request_generation: int = 0,
+    ) -> dict[int, int]:
+        """Retain a request's pages idempotently and return page slots."""
+        result: dict[int, int] = {}
+        for logical_page_id in logical_page_ids:
+            slot = self.retain(
+                namespace_id,
+                layer_name,
+                request_id,
+                logical_page_id,
+                fetch_epoch,
+                request_generation,
+            )
+            if slot == NO_STAGING_SLOT:
+                raise RuntimeError(
+                    f"Page {(request_id, logical_page_id)!r} is no longer "
+                    "owned by its fetch event."
+                )
+            result[logical_page_id] = slot
+        return result
+
+    def lookup_retained(
+        self,
+        namespace_id: int,
+        layer_name: str,
+        request_id: str,
+        logical_page_id: int,
+        fetch_epoch: int,
+        request_generation: int = 0,
+    ) -> int:
+        """Return a retained slot, or ``NO_STAGING_SLOT`` if absent."""
+        key = RetainedStagingKey(
+            namespace_id=namespace_id,
+            layer_name=layer_name,
+            request_id=request_id,
+            logical_page_id=logical_page_id,
+            fetch_epoch=fetch_epoch,
+            request_generation=request_generation,
+        )
+        entry = self._retained.get(key)
+        if entry is None:
+            return NO_STAGING_SLOT
+        self._retained[key] = replace(entry, last_access_tick=self._event_tick)
+        return entry.staging_block_id
+
+    lookup_retained_page = lookup_retained
+
+    def lookup_retained_request(
+        self,
+        namespace_id: int,
+        layer_name: str,
+        request_id: str,
+        fetch_epoch: int,
+    ) -> dict[int, int]:
+        """Return all retained slots for one request and fetch epoch."""
+        return {
+            entry.key.logical_page_id: entry.staging_block_id
+            for entry in self._retained.values()
+            if entry.key.namespace_id == namespace_id
+            and entry.key.layer_name == layer_name
+            and entry.key.request_id == request_id
+            and entry.key.fetch_epoch == fetch_epoch
+        }
+
+    def release_retained(
+        self,
+        namespace_id: int,
+        layer_name: str,
+        request_id: str,
+        logical_page_id: int,
+        fetch_epoch: int,
+        request_generation: int = 0,
+    ) -> bool:
+        """Release one retained slot; repeated release is a no-op."""
+        key = RetainedStagingKey(
+            namespace_id=namespace_id,
+            layer_name=layer_name,
+            request_id=request_id,
+            logical_page_id=logical_page_id,
+            fetch_epoch=fetch_epoch,
+            request_generation=request_generation,
+        )
+        return self._remove_retained(key)
+
+    release_retained_page = release_retained
+
+    def release_retained_request(
+        self,
+        namespace_id: int,
+        layer_name: str,
+        request_id: str,
+        fetch_epoch: int | None = None,
+    ) -> int:
+        """Release all retained pages for a request idempotently."""
+        keys = [
+            key
+            for key in self._retained
+            if key.namespace_id == namespace_id
+            and key.layer_name == layer_name
+            and key.request_id == request_id
+            and (fetch_epoch is None or key.fetch_epoch == fetch_epoch)
+        ]
+        return sum(
+            self.release_retained(
+                key.namespace_id,
+                key.layer_name,
+                key.request_id,
+                key.logical_page_id,
+                key.fetch_epoch,
+            )
+            for key in keys
+        )
+
+    def retained_entries(
+        self, namespace_id: int, layer_name: str | None = None
+    ) -> tuple[RetainedStagingEntry, ...]:
+        """Return retained entries, optionally restricted to one layer."""
+        return tuple(
+            entry
+            for entry in self._retained.values()
+            if entry.key.namespace_id == namespace_id
+            and (layer_name is None or entry.key.layer_name == layer_name)
+        )
+
+    def lookup(
+        self,
+        namespace_id: int,
+        request_id: str,
+        logical_page_id: int,
+    ) -> int:
+        """Return the slot for a page, or ``NO_STAGING_SLOT`` if not resolved.
+
+        A stale-epoch entry reports unresolved rather than returning its slot:
+        the bytes there belong to a later event.
+        """
+        state = self._state(namespace_id)
+        entry = state.entries.get((request_id, logical_page_id))
+        if entry is None or entry.fetch_epoch != state.fetch_epoch:
+            return NO_STAGING_SLOT
+        return entry.staging_block_id
+
+    def is_stale(self, namespace_id: int, fetch_epoch: int) -> bool:
+        """Whether a reply carrying ``fetch_epoch`` must be discarded."""
+        return fetch_epoch != self._state(namespace_id).fetch_epoch
+
+    def release_event(self, namespace_id: int, fetch_epoch: int | None = None) -> int:
+        """Release entries owned by an event.
+
+        With no epoch, release every entry in the namespace (the historical
+        behavior).  Passing ``fetch_epoch`` targets only that event, which is
+        required when a stale completion must be cleaned without releasing a
+        newer event's slots.
+
+        Returns the number of slots returned to the free list. Callers must
+        have already ensured the consuming kernel finished (see
+        ``release_after_event``).
+        """
+        state = self._state(namespace_id)
+        released = 0
+        for key, entry in list(state.entries.items()):
+            if fetch_epoch is not None and entry.fetch_epoch != fetch_epoch:
+                continue
+            del state.entries[key]
+            state.by_slot.pop(entry.staging_block_id, None)
+            if not self._slot_is_retained(entry.staging_block_id):
+                self._free_slots.append(entry.staging_block_id)
+            released += 1
+        return released
+
+    def release_after_event(
+        self,
+        namespace_id: int,
+        event: torch.cuda.Event,
+        fetch_epoch: int | None = None,
+    ) -> None:
+        """Defer release until ``event`` completes.
+
+        The first version synchronizes, which is correct and simple. Deferring
+        to a reclaim queue is an allowed optimization only once the exact-output
+        gates pass, because a premature release corrupts bytes the kernel is
+        still reading and that corruption is silent.  ``fetch_epoch`` targets
+        one event when a newer event has already claimed this namespace.
+        """
+        event.synchronize()
+        self.release_event(namespace_id, fetch_epoch)
+
+    def drop_stale(self, namespace_id: int) -> int:
+        """Recycle entries whose epoch is no longer current."""
+        state = self._state(namespace_id)
+        dropped = 0
+        for key, entry in list(state.entries.items()):
+            if entry.fetch_epoch != state.fetch_epoch:
+                del state.entries[key]
+                state.by_slot.pop(entry.staging_block_id, None)
+                if not self._slot_is_retained(entry.staging_block_id):
+                    self._free_slots.append(entry.staging_block_id)
+                dropped += 1
+        return dropped
+
+    # -- invariants ---------------------------------------------------------
+
+    def assert_invariants(self) -> None:
+        """Fail closed on a corrupted slot table.
+
+        Both violations checked here produce plausible-looking attention output
+        rather than an error, so they must be asserted rather than assumed.
+        """
+        seen_slots: dict[int, tuple[int, str, int]] = {}
+        for namespace_id, state in self._namespaces.items():
+            for key, entry in state.entries.items():
+                if (entry.request_id, entry.logical_page_id) != key:
+                    raise AssertionError(
+                        f"Staging arena: entry key {key} disagrees with entry "
+                        f"{entry!r}."
+                    )
+                slot = entry.staging_block_id
+                owner = seen_slots.get(slot)
+                if owner is not None:
+                    raise AssertionError(
+                        f"Staging arena: slot {slot} is claimed twice, by "
+                        f"{owner} and by ({namespace_id}, {entry.request_id}, "
+                        f"{entry.logical_page_id}); one page's fetch would "
+                        "overwrite the other."
+                    )
+                seen_slots[slot] = (
+                    namespace_id,
+                    entry.request_id,
+                    entry.logical_page_id,
+                )
+
+        for key, entry in self._retained.items():
+            if entry.key != key:
+                raise AssertionError(
+                    f"Staging arena: retained key {key} disagrees with entry {entry!r}."
+                )
+            if key not in self._retained_by_slot.get(entry.staging_block_id, set()):
+                raise AssertionError(
+                    f"Staging arena: retained slot {entry.staging_block_id} "
+                    "is missing its reverse mapping."
+                )
+            seen_slots.setdefault(
+                entry.staging_block_id,
+                (key.namespace_id, key.request_id, key.logical_page_id),
+            )
+        for slot, keys in self._retained_by_slot.items():
+            if not keys or any(self._retained.get(key) is None for key in keys):
+                raise AssertionError(
+                    f"Staging arena: retained reverse mapping for slot {slot} "
+                    "is inconsistent."
+                )
+
+        overlap = seen_slots.keys() & set(self._free_slots)
+        if overlap:
+            raise AssertionError(
+                f"Staging arena: slots {sorted(overlap)} are both occupied and "
+                "on the free list."
+            )
+        total = len(seen_slots) + len(self._free_slots)
+        if total != self.capacity_pages:
+            raise AssertionError(
+                f"Staging arena: {len(seen_slots)} occupied + "
+                f"{len(self._free_slots)} free != capacity "
+                f"{self.capacity_pages}; a slot leaked."
+            )
+
+
+def chunk_requests_to_capacity(
+    request_page_counts: Sequence[tuple[str, int]],
+    capacity_pages: int,
+    *,
+    page_bytes: int = 1,
+) -> list[list[str]]:
+    """Split requests into request-aligned sub-batches that each fit the arena.
+
+    Splitting inside a request is not an option: the layer event needs all of a
+    request's selected pages to produce that request's output, so a partially
+    served request would silently attend a subset of its selection.
+
+    Args:
+        request_page_counts: ``(request_id, distinct_miss_pages)`` in batch
+            order.
+        capacity_pages: Arena capacity in pages.
+        page_bytes: Only used to report required bytes on overflow.
+
+    Raises:
+        StagingOverflowError: If one request alone exceeds ``capacity_pages``.
+        ValueError: If ``capacity_pages`` is not positive.
+    """
+    if capacity_pages <= 0:
+        raise ValueError(f"capacity_pages must be positive, got {capacity_pages}.")
+
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    used = 0
+    for request_id, pages in request_page_counts:
+        if pages < 0:
+            raise ValueError(
+                f"Page count for request {request_id!r} must be non-negative, "
+                f"got {pages}."
+            )
+        if pages > capacity_pages:
+            raise StagingOverflowError(
+                required_pages=pages,
+                capacity_pages=capacity_pages,
+                page_bytes=page_bytes,
+            )
+        if used + pages > capacity_pages and current:
+            chunks.append(current)
+            current = []
+            used = 0
+        current.append(request_id)
+        used += pages
+    if current:
+        chunks.append(current)
+    return chunks

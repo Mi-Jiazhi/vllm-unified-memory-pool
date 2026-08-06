@@ -42,7 +42,7 @@ The class provides the following primitives:
 
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
@@ -66,6 +66,15 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+    from vllm.v1.unified_kv.admission import (
+        UnifiedKVAdmissionCommandMetadata,
+        UnifiedKVAdmissionWorkerMetadata,
+    )
+    from vllm.v1.unified_kv.staging import StagingArena
+    from vllm.v1.unified_kv.staging_fetch import (
+        StagingPageGeometry,
+        UnifiedKVStagingFetchBackend,
+    )
 
 # s_tensor_list, d_tensor_list, s_indices, d_indices, direction
 CopyBlocksOp = Callable[
@@ -282,6 +291,20 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def create_unified_kv_staging_fetch_backend(
+        self,
+        *,
+        arena: "StagingArena",
+        layer_geometries: Mapping[str, "StagingPageGeometry"],
+    ) -> "UnifiedKVStagingFetchBackend | None":
+        """Create a backend that fetches remote pages into ``arena``.
+
+        Connectors that do not implement demand paging return ``None``. A
+        partial-residency caller must fail closed rather than treating a remote
+        producer block id as an index into its local KV cache.
+        """
+        return None
+
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata):
         """
         Handle preempted requests or evicted blocks BEFORE they are overwritten.
@@ -436,6 +459,119 @@ class KVConnectorBase_V1(ABC):
         """
         return None
 
+    def build_unified_kv_admission_worker_meta(
+        self,
+    ) -> "UnifiedKVAdmissionWorkerMetadata | None":
+        """Build optional Unified KV admission metadata for this step."""
+        return None
+
+    def bind_unified_kv_admission_commands(
+        self,
+        metadata: "UnifiedKVAdmissionCommandMetadata | None",
+    ) -> None:
+        """Bind scheduler admission commands on the worker connector.
+
+        The default implementation only validates the free-target command
+        contract. Connectors that own staged-page storage can override this
+        method and perform the copy after calling ``super``.
+        """
+        if metadata is None:
+            return
+        from vllm.v1.unified_kv.admission import UnifiedKVAdmissionCommandMetadata
+
+        if not isinstance(metadata, UnifiedKVAdmissionCommandMetadata):
+            raise TypeError(
+                "metadata must be UnifiedKVAdmissionCommandMetadata or None"
+            )
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        replacement_enabled = get_unified_kv_config().replacement_enabled
+        for command in metadata.commands:
+            if command.replacement_phase not in ("prepare", "commit", "rollback"):
+                raise ValueError("unsupported Unified KV replacement command phase")
+            if command.victim_logical_page_id is not None and not replacement_enabled:
+                raise ValueError(
+                    "Unified KV victim replacement is disabled by configuration"
+                )
+
+    def queue_unified_kv_admission_commands(self, metadata: object | None) -> None:
+        """Queue scheduler admission commands for the next worker step."""
+        del metadata
+
+    def get_unified_kv_admission_command(self, identity):
+        """Resolve the command currently bound for one staging page."""
+        return None
+
+    def record_unified_kv_admission_result(self, result: object) -> None:
+        """Record a completed Unified KV admission result."""
+        del result
+
+    def record_unified_kv_staged_candidate(self, candidate: object) -> None:
+        """Record a staging-only candidate without requiring a command."""
+        del candidate
+
+    def record_unified_kv_admission_copy(
+        self, count: int = 1, payload_bytes: int = 0
+    ) -> None:
+        """Record successful Unified KV staging-to-cache copies."""
+        del count, payload_bytes
+
+    def record_unified_kv_admission_backend_duplicate_reads(
+        self, count: int = 1
+    ) -> None:
+        """Record duplicate page requests reaching the fetch backend."""
+        del count
+
+    def record_unified_kv_admission_retained(
+        self, count: int = 1, occupancy: int | None = None
+    ) -> None:
+        """Record retained-page events and current retained occupancy."""
+        del count, occupancy
+
+    def record_unified_kv_admission_rejected(self, count: int = 1) -> None:
+        """Record a Unified KV admission rejected by the worker."""
+        del count
+
+    def record_unified_kv_admission_duplicate_read(self, count: int = 1) -> None:
+        """Record duplicate remote-page reads within a fetch request."""
+        del count
+
+    def record_unified_kv_admission_retained_hit(self, count: int = 1) -> None:
+        """Record successful lookups of retained staging pages."""
+        del count
+
+    def record_unified_kv_admission_retained_release(self, count: int = 1) -> None:
+        """Record retained staging pages released by the worker."""
+        del count
+
+    record_unified_kv_copy = record_unified_kv_admission_copy
+    record_unified_kv_retained = record_unified_kv_admission_retained
+    record_unified_kv_rejected = record_unified_kv_admission_rejected
+    record_unified_kv_admission_worker_copy = record_unified_kv_admission_copy
+    record_unified_kv_admission_worker_retained = record_unified_kv_admission_retained
+    record_unified_kv_admission_worker_rejected = record_unified_kv_admission_rejected
+    record_unified_kv_duplicate_read = record_unified_kv_admission_duplicate_read
+    record_unified_kv_retained_hit = record_unified_kv_admission_retained_hit
+    record_unified_kv_retained_release = record_unified_kv_admission_retained_release
+
+    def record_unified_kv_staging_candidate(self, candidate: object) -> None:
+        """Compatibility spelling for staging-only candidate recording."""
+        self.record_unified_kv_staged_candidate(candidate)
+
+    def record_unified_kv_admission_candidate(self, candidate: object) -> None:
+        """Compatibility spelling for staging-only candidate recording."""
+        self.record_unified_kv_staged_candidate(candidate)
+
+    def set_unified_kv_request_generations(self, generations: dict[str, int]) -> None:
+        """Publish active request generations to the worker-side connector."""
+        del generations
+
+    def release_unified_kv_staging(
+        self, finished_req_ids: set[str] | set[tuple[str, int]]
+    ) -> None:
+        """Release retained Unified KV staging pages for finished requests."""
+        del finished_req_ids
+
     # ==============================
     # Scheduler-side methods
     # ==============================
@@ -529,6 +665,17 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def update_connector_worker_meta(
+        self, worker_meta: KVConnectorWorkerMetadata | None
+    ) -> None:
+        """Update scheduler state from worker metadata before request cleanup.
+
+        Worker metadata may be needed by ``request_finished`` while processing
+        the same model step, so connectors can consume it before finished
+        requests are freed.
+        """
+        del worker_meta
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """
         Update KVConnector state from worker-side connectors output.
@@ -537,7 +684,7 @@ class KVConnectorBase_V1(ABC):
             connector_output (KVConnectorOutput): the worker-side
                 connectors output.
         """
-        return
+        self.update_connector_worker_meta(connector_output.kv_connector_worker_meta)
 
     def request_finished(
         self,

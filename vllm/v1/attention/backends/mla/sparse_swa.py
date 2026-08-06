@@ -24,6 +24,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SlidingWindowMLASpec,
 )
+from vllm.v1.unified_kv.config import get_unified_kv_config
 
 # DeepseekV4 decode layer types, keyed by compress_ratio. Each type has a distinct
 # (topk, extra_topk, extra_page_block_size) config, so they cannot share a
@@ -32,6 +33,11 @@ from vllm.v1.kv_cache_interface import (
 _LAYER_TYPE_SWAONLY = "swaonly"
 _LAYER_TYPE_C4A = "c4a"
 _LAYER_TYPE_C128A = "c128a"
+# Unified KV split attention runs a second C4A pass over the staging arena. Its
+# extra_topk width and extra page block size differ from the local pass, and
+# FlashMLASchedMeta asserts those fields match the plan it was initialized
+# with, so the remote pass needs its own plan holder.
+_LAYER_TYPE_C4A_REMOTE = "c4a_remote"
 
 
 def _layer_type_for(compress_ratio: int) -> str:
@@ -68,11 +74,11 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
-        # Block size is constrained by tensor sharing between SWA and C4A KV blocks.
-        # Since both block types share the same physical tensor, they must use the
-        # same page size. The C4A KV block shape [256//4, head_dim] = [64, head_dim]
-        # determines the SWA block size of 64 tokens per block.
-        # TODO(yifan): make SWA block size automatically determined and configurable.
+        # Block size is fixed at 64 by the SWA kernel requirement
+        # (get_supported_kernel_block_sizes() == [MultipleOf(64)]). With the
+        # default 64-token CSA storage page the SWA page (64 * 584B) also
+        # matches the C4A main page, so both share packed tensor slots; smaller
+        # CSA storage pages let the SWA page form its own packed bucket.
         self.block_size = 64
         # uint8: fp8_ds_mla UE8M0 paged layout. bfloat16 / float8_e4m3fn:
         # contiguous full-cache layout.
@@ -162,6 +168,11 @@ class DeepseekSparseSWAMetadata:
 
     is_valid_token: torch.Tensor | None = None  # [num_tokens]
     token_to_req_indices: torch.Tensor | None = None  # [num_tokens]
+    # Request ids in batch order ([num_reqs]), used by Unified KV split
+    # attention to map token->req indices to the string ids the staging arena
+    # keys on. None when Unified KV is disabled.
+    unified_kv_request_ids: tuple[str | None, ...] | None = None
+    unified_kv_request_generations: tuple[int, ...] | None = None
     decode_swa_indices: torch.Tensor | None = None  # [num_decode_tokens, window_size]
     decode_swa_lens: torch.Tensor | None = None  # [num_decode_tokens]
     # Paged-coordinate prefill SWA indices/lens (FP8 paged-direct prefill).
@@ -198,6 +209,9 @@ class DeepseekSparseSWAMetadata:
     tile_sched_swaonly: "FlashMLASchedMeta | None" = None
     tile_sched_c4a: "FlashMLASchedMeta | None" = None
     tile_sched_c128a: "FlashMLASchedMeta | None" = None
+    # Separate plan for the Unified KV split-attention remote pass (see
+    # _LAYER_TYPE_C4A_REMOTE). None unless split attention is active.
+    tile_sched_c4a_remote: "FlashMLASchedMeta | None" = None
     flashinfer_sparse_index_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(
         default_factory=dict
     )
@@ -329,6 +343,16 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         self._layer_types: set[str] = set()
         for ratio in compress_ratios:
             self._layer_types.add(_layer_type_for(int(ratio)))
+
+        # Unified KV split attention adds a second C4A pass over the staging
+        # arena. Allocate its plan holder only when the feature can actually
+        # run, so the default path keeps exactly the plans it had before.
+        self._needs_c4a_remote_plan = (
+            _LAYER_TYPE_C4A in self._layer_types
+            and get_unified_kv_config().split_attention_enabled
+        )
+        if self._needs_c4a_remote_plan:
+            self._layer_types.add(_LAYER_TYPE_C4A_REMOTE)
 
         max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
         self.token_to_req_indices = torch.zeros(
@@ -471,6 +495,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             slot_mapping=slot_mapping,
             is_valid_token=is_valid_token,
             token_to_req_indices=token_to_req_indices,
+            unified_kv_request_ids=common_attn_metadata.unified_kv_request_ids,
+            unified_kv_request_generations=(
+                common_attn_metadata.unified_kv_request_generations
+            ),
             decode_swa_indices=self.decode_swa_indices[:num_decode_tokens],
             decode_swa_lens=self.decode_swa_lens[:num_decode_tokens],
             prefill_swa_indices=(
@@ -491,6 +519,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             tile_sched_swaonly=tile_sched[_LAYER_TYPE_SWAONLY],
             tile_sched_c4a=tile_sched[_LAYER_TYPE_C4A],
             tile_sched_c128a=tile_sched[_LAYER_TYPE_C128A],
+            tile_sched_c4a_remote=tile_sched[_LAYER_TYPE_C4A_REMOTE],
             **deepseek_v4_fields,  # type: ignore[arg-type]
         )
 
@@ -512,6 +541,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             _LAYER_TYPE_SWAONLY: None,
             _LAYER_TYPE_C4A: None,
             _LAYER_TYPE_C128A: None,
+            _LAYER_TYPE_C4A_REMOTE: None,
         }
         if (
             num_decode_tokens == 0

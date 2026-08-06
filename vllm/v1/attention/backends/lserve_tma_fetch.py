@@ -23,7 +23,6 @@ Usage::
 from __future__ import annotations
 
 import logging
-
 from typing import TYPE_CHECKING
 
 import torch
@@ -52,6 +51,13 @@ def _validate_extension_abi(ext) -> None:
         "lru_commit_installs_cpu",
         "lru_clear_cpu",
         "launch_build_remote_page_table_with_lru_inputs",
+        # Split fire/wait entry points for overlapped fetch. Without them a
+        # caller would hit AttributeError deep inside a decode layer instead of
+        # a clear error at load time.
+        "launch_fire",
+        "launch_wait",
+        "copy_fetch_status_async",
+        "fetch_status_bytes",
     )
     missing = [name for name in required_symbols if not hasattr(ext, name)]
     if missing:
@@ -69,6 +75,15 @@ def _validate_extension_abi(ext) -> None:
             f"request buffer is {request_buffer_bytes} bytes, expected at "
             f"least {min_request_buffer_bytes}. Rebuild and reinstall it with: "
             "cd csrc/lserve_tma_fetch && python setup.py install"
+        )
+    # The overlapped driver decodes four int32 fields out of this record.
+    status_bytes = int(ext.fetch_status_bytes())
+    if status_bytes < 16:
+        raise RuntimeError(
+            "lserve_tma_fetch CUDA extension ABI is outdated: FetchStatus is "
+            f"{status_bytes} bytes, expected at least 16. Rebuild and "
+            "reinstall it with: cd csrc/lserve_tma_fetch && "
+            "python setup.py install"
         )
 
 

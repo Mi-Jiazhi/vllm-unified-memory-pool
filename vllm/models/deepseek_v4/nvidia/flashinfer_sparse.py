@@ -63,7 +63,10 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4FlashMLABackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
-        return [256]
+        # See DeepseekV4FlashMLABackend: 64/128 cover CSA storage pages 16/32.
+        # GPU verification of this SM100/120-only path is deferred (no SM100+
+        # hardware on the H20 regression host).
+        return [64, 128, 256]
 
     @staticmethod
     def get_name() -> str:

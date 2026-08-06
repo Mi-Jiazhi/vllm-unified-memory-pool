@@ -39,6 +39,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqId,
 )
 from vllm.logger import init_logger
+from vllm.v1.unified_kv.handoff import UNIFIED_KV_HANDOFF_PARAM
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -276,7 +277,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             self._finished_request_blocks[request.request_id] = block_ids
             self._newly_finished_push_blocks[request.request_id] = block_ids
 
-        return delay_free_blocks, dict(
+        output_params = dict(
             do_remote_prefill=True,
             do_remote_decode=False,
             remote_block_ids=block_ids,
@@ -287,6 +288,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             tp_size=self.vllm_config.parallel_config.tensor_parallel_size,
             remote_num_tokens=remote_num_tokens,
         )
+        if UNIFIED_KV_HANDOFF_PARAM in params:
+            output_params[UNIFIED_KV_HANDOFF_PARAM] = params[UNIFIED_KV_HANDOFF_PARAM]
+        return delay_free_blocks, output_params
 
     def build_connector_meta(
         self,

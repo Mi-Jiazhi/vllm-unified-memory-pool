@@ -1233,6 +1233,7 @@ class GPUModelRunner(
                 block_ids=new_req_data.block_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 output_token_ids=[],
+                request_generation=new_req_data.request_generation,
                 lora_request=new_req_data.lora_request,
             )
             self.requests[req_id] = req_state
@@ -2360,6 +2361,18 @@ class GPUModelRunner(
             positions=self.positions[:num_tokens_padded],
             mm_req_doc_ranges=req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
+            unified_kv_request_ids=tuple(self.input_batch.req_ids[:num_reqs]),
+            unified_kv_request_generations=tuple(
+                self.requests[req_id].request_generation
+                for req_id in self.input_batch.req_ids[:num_reqs]
+            ),
+            unified_kv_prompt_lens=tuple(
+                int(value) for value in self.input_batch.num_prompt_tokens[:num_reqs]
+            ),
+            unified_kv_computed_starts=tuple(
+                int(value)
+                for value in self.input_batch.num_computed_tokens_cpu[:num_reqs]
+            ),
         )
 
         if self.dcp_world_size > 1:
@@ -3402,6 +3415,10 @@ class GPUModelRunner(
         model_runner_output = ModelRunnerOutput(
             req_ids=self.input_batch.req_ids.copy(),
             req_id_to_index=self.input_batch.req_id_to_index.copy(),
+            request_generations=[
+                self.requests[req_id].request_generation
+                for req_id in self.input_batch.req_ids
+            ],
             kv_connector_output=kv_connector_output,
         )
 
@@ -4104,6 +4121,19 @@ class GPUModelRunner(
         ):
             # Update persistent batch states.
             deferred_state_corrections_fn = self._update_states(scheduler_output)
+            if has_kv_transfer_group():
+                set_generations = getattr(
+                    get_kv_transfer_group(),
+                    "set_unified_kv_request_generations",
+                    None,
+                )
+                if set_generations is not None:
+                    set_generations(
+                        {
+                            req_id: req.request_generation
+                            for req_id, req in self.requests.items()
+                        }
+                    )
 
             if has_ec_transfer() and not get_ec_transfer().is_consumer:
                 with self.maybe_get_ec_connector_output(
@@ -4637,6 +4667,10 @@ class GPUModelRunner(
             output = ModelRunnerOutput(
                 req_ids=req_ids_output_copy,
                 req_id_to_index=req_id_to_index_output_copy,
+                request_generations=[
+                    self.requests[req_id].request_generation
+                    for req_id in req_ids_output_copy
+                ],
                 sampled_token_ids=valid_sampled_token_ids,
                 logprobs=logprobs_lists,
                 prompt_logprobs_dict=prompt_logprobs_dict,
@@ -7381,6 +7415,67 @@ class GPUModelRunner(
             else:
                 kv_transfer_group.register_kv_caches(kv_caches)
             kv_transfer_group.set_host_xfer_buffer_ops(copy_kv_blocks)
+            self._register_csa_staging_providers(kv_caches, kv_transfer_group)
+
+    def _register_csa_staging_providers(
+        self,
+        kv_caches: dict[str, torch.Tensor],
+        connector,
+    ) -> None:
+        """Register Unified KV staging providers for the C4A layers.
+
+        Only meaningful when split attention is enabled (partial warm policy)
+        and the producer KV is reachable from this worker (the single-process
+        ``kv_both`` layout). Absent that, no provider is registered and the
+        split-attention remote pass fails closed at use time.
+        """
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.staging_registry import (
+            register_csa_staging_providers,
+        )
+
+        unified_config = get_unified_kv_config()
+        if (
+            not unified_config.split_attention_enabled
+            or unified_config.role == "producer"
+        ):
+            return
+        index_topk = self.vllm_config.model_config.hf_config.index_topk
+        register_csa_staging_providers(
+            csa_groups=list(self._attn_group_iterator()),
+            kv_caches=kv_caches,
+            connector=connector,
+            max_model_len=self.max_model_len,
+            index_topk=index_topk,
+            staging_max_bytes=unified_config.staging_max_bytes,
+            retained_page_budget=unified_config.retained_page_budget,
+            retained_ttl_events=unified_config.retained_ttl_events,
+            replacement_enabled=unified_config.replacement_enabled,
+            replacement_scratch_pages=unified_config.replacement_scratch_pages,
+            command_lookup=connector.get_unified_kv_admission_command,
+            result_sink=connector.record_unified_kv_admission_result,
+            copy_sink=getattr(connector, "record_unified_kv_admission_copy", None),
+            retained_sink=getattr(
+                connector, "record_unified_kv_admission_retained", None
+            ),
+            rejected_sink=getattr(
+                connector, "record_unified_kv_admission_rejected", None
+            ),
+            duplicate_read_sink=getattr(
+                connector, "record_unified_kv_admission_duplicate_read", None
+            ),
+            retained_hit_sink=getattr(
+                connector, "record_unified_kv_admission_retained_hit", None
+            ),
+            retained_release_sink=getattr(
+                connector, "record_unified_kv_admission_retained_release", None
+            ),
+            backend_duplicate_sink=getattr(
+                connector,
+                "record_unified_kv_admission_backend_duplicate_reads",
+                None,
+            ),
+        )
 
     def _get_attention_kv_cache_gid(self) -> int:
         """Find the KV cache group index for attention layers.

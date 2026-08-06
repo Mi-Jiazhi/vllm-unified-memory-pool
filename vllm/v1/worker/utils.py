@@ -23,7 +23,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     MultipleOf,
 )
-from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
+from vllm.v1.core.block_pool_types import QualifiedBlockId
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     EncoderOnlyAttentionSpec,
@@ -34,6 +34,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.lserve_kv_cache import LServeKVCacheSpec
 
 logger = init_logger(__name__)
 
@@ -111,14 +112,14 @@ class KVBlockZeroer:
         self.device = device
         self.pin_memory = pin_memory
         self._meta: tuple[torch.Tensor, int, int, int] | None = None
-        self._id_cap: int = 0
-        self._ids_pinned: torch.Tensor | None = None
-        self._ids_gpu: torch.Tensor | None = None
+        self._meta_by_namespace: dict[int, tuple[torch.Tensor, int, int, int]] = {}
+        self._id_buffers: dict[int | None, tuple[int, torch.Tensor, torch.Tensor]] = {}
 
         if runner_only_attn_layers is None:
             runner_only_attn_layers = set()
         seen_ptrs: set[int] = set()
         seg_addrs: list[int] = []
+        seg_addrs_by_namespace: dict[int, list[int]] = {}
         page_size_el: int | None = None
 
         for group in attn_groups_iter:
@@ -136,6 +137,11 @@ class KVBlockZeroer:
                 cache_dtype_str=cache_dtype,
             )
 
+            group_seen_ptrs: set[int] = set()
+            group_seg_addrs = seg_addrs_by_namespace.setdefault(
+                group.kv_cache_group_id,
+                [],
+            )
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
@@ -143,9 +149,9 @@ class KVBlockZeroer:
                 if not isinstance(kv, torch.Tensor):
                     continue
                 dp = kv.data_ptr()
-                if dp in seen_ptrs:
+                if dp in group_seen_ptrs:
                     continue
-                seen_ptrs.add(dp)
+                group_seen_ptrs.add(dp)
 
                 el = kv.element_size()
                 cur_bytes = kv.stride(block_dim) * el
@@ -168,47 +174,65 @@ class KVBlockZeroer:
                 outer_strides = [kv.stride(d) * el for d in outer_dims]
                 for outer in iprod(*(range(kv.shape[d]) for d in outer_dims)):
                     off_bytes = sum(i * s for i, s in zip(outer, outer_strides))
-                    seg_addrs.append(dp + off_bytes)
+                    seg_addr = dp + off_bytes
+                    group_seg_addrs.append(seg_addr)
+                    if dp not in seen_ptrs:
+                        seg_addrs.append(seg_addr)
+                seen_ptrs.add(dp)
 
         if not seg_addrs or page_size_el is None:
             self._meta = None
             return
 
         blk_size = min(largest_power_of_2_divisor(page_size_el), 1024)
-        self._id_cap = 8192
-        self._ids_pinned = torch.empty(
-            self._id_cap,
-            dtype=torch.int64,
-            pin_memory=self.pin_memory,
-        )
-        self._ids_gpu = torch.empty(self._id_cap, dtype=torch.int64, device=self.device)
         self._meta = (
             torch.tensor(seg_addrs, dtype=torch.uint64, device=self.device),
             page_size_el,
             blk_size,
             len(seg_addrs),
         )
+        self._meta_by_namespace = {
+            namespace_id: (
+                torch.tensor(
+                    namespace_seg_addrs,
+                    dtype=torch.uint64,
+                    device=self.device,
+                ),
+                page_size_el,
+                blk_size,
+                len(namespace_seg_addrs),
+            )
+            for namespace_id, namespace_seg_addrs in seg_addrs_by_namespace.items()
+            if namespace_seg_addrs
+        }
 
-    def zero_block_ids(self, block_ids: list[int]) -> None:
-        """Zero the KV cache memory for the given block IDs."""
-        if not block_ids or self._meta is None:
+    def _zero_with_meta(
+        self,
+        buffer_key: int | None,
+        meta: tuple[torch.Tensor, int, int, int],
+        block_ids: list[int],
+    ) -> None:
+        if not block_ids:
             return
-        seg_addrs, page_size_el, blk_size, n_segs = self._meta
+        seg_addrs, page_size_el, blk_size, n_segs = meta
         n_blocks = len(block_ids)
-        if n_blocks > self._id_cap:
-            self._id_cap = n_blocks * 2
-            self._ids_pinned = torch.empty(
-                self._id_cap,
-                dtype=torch.int64,
-                pin_memory=self.pin_memory,
+        buffers = self._id_buffers.get(buffer_key)
+        if buffers is None or n_blocks > buffers[0]:
+            capacity = max(8192, n_blocks * 2)
+            buffers = (
+                capacity,
+                torch.empty(
+                    capacity,
+                    dtype=torch.int64,
+                    pin_memory=self.pin_memory,
+                ),
+                torch.empty(capacity, dtype=torch.int64, device=self.device),
             )
-            self._ids_gpu = torch.empty(
-                self._id_cap, dtype=torch.int64, device=self.device
-            )
-        assert self._ids_pinned is not None and self._ids_gpu is not None
-        self._ids_pinned[:n_blocks].numpy()[:] = block_ids
-        idx = self._ids_gpu[:n_blocks]
-        idx.copy_(self._ids_pinned[:n_blocks], non_blocking=True)
+            self._id_buffers[buffer_key] = buffers
+        _, ids_pinned, ids_gpu = buffers
+        ids_pinned[:n_blocks].numpy()[:] = block_ids
+        idx = ids_gpu[:n_blocks]
+        idx.copy_(ids_pinned[:n_blocks], non_blocking=True)
         grid = (n_blocks * n_segs * (page_size_el // blk_size),)
         _zero_kv_blocks_kernel[grid](
             seg_addrs,
@@ -218,6 +242,32 @@ class KVBlockZeroer:
             PAGE_SIZE_EL=page_size_el,
             BLOCK_SIZE=blk_size,
         )
+
+    def zero_block_ids(
+        self,
+        block_ids: list[int | QualifiedBlockId],
+    ) -> None:
+        """Zero the KV cache memory for the given block IDs."""
+        if not block_ids or self._meta is None:
+            return
+        global_ids: list[int] = []
+        ids_by_namespace: dict[int, list[int]] = {}
+        for block_id in block_ids:
+            if isinstance(block_id, QualifiedBlockId):
+                ids_by_namespace.setdefault(block_id.namespace_id, []).append(
+                    block_id.block_id
+                )
+            else:
+                global_ids.append(block_id)
+
+        self._zero_with_meta(None, self._meta, global_ids)
+        for namespace_id, namespace_block_ids in ids_by_namespace.items():
+            meta = self._meta_by_namespace.get(namespace_id)
+            if meta is None:
+                raise ValueError(
+                    f"No KV cache zeroing metadata for namespace {namespace_id}."
+                )
+            self._zero_with_meta(namespace_id, meta, namespace_block_ids)
 
 
 @dataclass

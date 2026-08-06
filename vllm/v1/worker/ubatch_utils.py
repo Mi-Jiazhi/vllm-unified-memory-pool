@@ -231,6 +231,14 @@ def _make_metadata_with_slice(
 
     block_table_tensor = attn_metadata.block_table_tensor[request_slice]
     slot_mapping = attn_metadata.slot_mapping[token_slice]
+    block_table_by_layer = (
+        {
+            layer_name: block_table[request_slice]
+            for layer_name, block_table in attn_metadata.block_table_by_layer.items()
+        }
+        if attn_metadata.block_table_by_layer is not None
+        else None
+    )
 
     return CommonAttentionMetadata(
         query_start_loc=query_start_loc,
@@ -242,6 +250,18 @@ def _make_metadata_with_slice(
         max_seq_len=max_seq_len,
         block_table_tensor=block_table_tensor,
         slot_mapping=slot_mapping,
+        block_table_by_layer=block_table_by_layer,
+        unified_kv_request_ids=attn_metadata.unified_kv_request_ids[request_slice]
+        if attn_metadata.unified_kv_request_ids is not None
+        else None,
+        unified_kv_prompt_lens=attn_metadata.unified_kv_prompt_lens[request_slice]
+        if attn_metadata.unified_kv_prompt_lens is not None
+        else None,
+        unified_kv_computed_starts=attn_metadata.unified_kv_computed_starts[
+            request_slice
+        ]
+        if attn_metadata.unified_kv_computed_starts is not None
+        else None,
         seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
         _seq_lens_cpu=seq_lens_cpu,
         _num_computed_tokens_cpu=num_computed_tokens_cpu,

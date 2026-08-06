@@ -20,6 +20,7 @@ from vllm.models.deepseek_v4.common.ops.save_partial_states import (
     save_partial_states,
 )
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -32,6 +33,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SlidingWindowMLASpec,
 )
+from vllm.v1.unified_kv.config import UnifiedKVConfig, get_unified_kv_config
 
 
 class CompressorBackend(AttentionBackend):
@@ -104,6 +106,8 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> CompressorMetadata:
+        if common_attn_metadata.block_table_by_layer is not None:
+            common_attn_metadata = common_attn_metadata.for_layer(self.layer_names[0])
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
         num_reqs = common_attn_metadata.num_reqs
         query_lens = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
@@ -118,6 +122,42 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         )
 
 
+def c4_state_block_size(
+    *,
+    cache_block_size: int,
+    fp8_ds_mla_layout: bool,
+    state_dim: int,
+    unified_kv_config: UnifiedKVConfig,
+) -> int:
+    """Return the C4 compressor state cache block size (original-token slots).
+
+    The block size follows the actual C4A main page (which shrinks with
+    UNIFIED_KV_CSA_STORAGE_PAGE_SIZE), bounded below by the legacy page64
+    granularity of 4:
+
+    - storage page 64 (default): main page 37440B -> 37440 // 8192 = 4
+    - storage page 32/16: max(4, 19008 // 8192, 9792 // 8192) -> 4
+
+    The lower bound is what the shared BlockPool can actually sustain: state
+    block size B makes one prefill chunk of T tokens pin ~(T + window) / B
+    global block ids, and every id reserves the full packed block stride, so
+    shrinking B below 4 inflates block-id demand past the pool budget (the
+    state page then exceeds every MLA page and packs into its own bucket via
+    the grouping fallback instead of sharing the C4A bucket).
+
+    The plain (non-fp8_ds_mla) contiguous layout keeps the legacy block size
+    of 4, where state pages evenly divide the contiguous KV pages instead.
+    """
+    if not fp8_ds_mla_layout:
+        return 4
+    main_block_size = unified_kv_config.csa_main_block_size_for(cache_block_size)
+    # Mirrors MLAAttentionSpec page math for deepseek_v4 fp8_ds_mla:
+    # (block_size // compress_ratio) * 584 bytes, padded to 576B alignment.
+    main_page_size_bytes = round_up((main_block_size // 4) * 584, 576)
+    state_slot_bytes = state_dim * torch.float32.itemsize
+    return max(4, main_page_size_bytes // state_slot_bytes)
+
+
 class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
     def __init__(
         self,
@@ -125,6 +165,7 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
         dtype: torch.dtype,
         compress_ratio: int,
         prefix: str,
+        derive_from_c4a_main_page: bool = False,
     ):
         super().__init__()
         self.state_dim = state_dim
@@ -138,29 +179,43 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
 
         assert self.dtype == torch.float32
         assert compress_ratio in [4, 128]
+        self.compress_ratio = compress_ratio
+        # Only the C4A main compressor (not the head_dim=128 indexer
+        # compressor) packs its state pages with the C4A main KV pages and
+        # derives its block size from the actual C4A main page.
+        self.derive_from_c4a_main_page = derive_from_c4a_main_page
         coff = 1 + (compress_ratio == 4)
         self.sliding_window = coff * compress_ratio
-        # Block size is constrained by tensor sharing between compressor states
-        # and KV blocks. Since compressor states share the same physical tensor
-        # as KV blocks, they must use the same page size.
-        # The KV block shape [256//4, head_dim] = [64, 584] determines:
-        # - C4 compressor block shape [4, 2*512*2*4] -> block_size = 4
-        # - C128 compressor block shape [8, 512*2*4] -> block_size = 8
-        # TODO(yifan): make block size automatically determined and configurable.
-        if compress_ratio == 4:
-            self.block_size = 4
-        elif compress_ratio == 128:
-            self.block_size = 8
-        else:
-            raise ValueError(f"Invalid compress ratio: {compress_ratio}")
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         # fp8_ds_mla is the UE8M0 paged layout and needs 576B alignment. Plain
         # full-cache rows share state pages with contiguous KV pages, so padding
         # would break page matching.
         uses_fp8_ds_mla_layout = vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
+        # Block size is constrained by tensor sharing between compressor states
+        # and KV blocks in the packed layout: a state page must not exceed the
+        # page it is packed with. Resolve it here (not in __init__) so the
+        # derivation sees the final backend block size, which the platform
+        # only settles after model construction. The C4A main state geometry
+        # follows the actual C4A main page (which shrinks with
+        # UNIFIED_KV_CSA_STORAGE_PAGE_SIZE); the indexer C4 state keeps 4 and
+        # the C128 state keeps 8.
+        if self.compress_ratio == 4:
+            if self.derive_from_c4a_main_page:
+                block_size = c4_state_block_size(
+                    cache_block_size=vllm_config.cache_config.block_size,
+                    fp8_ds_mla_layout=uses_fp8_ds_mla_layout,
+                    state_dim=self.state_dim,
+                    unified_kv_config=get_unified_kv_config(),
+                )
+            else:
+                block_size = 4
+        elif self.compress_ratio == 128:
+            block_size = 8
+        else:
+            raise ValueError(f"Invalid compress ratio: {self.compress_ratio}")
         return SlidingWindowMLASpec(  # only has one vector instead of K + V
-            block_size=self.block_size,
+            block_size=block_size,
             num_kv_heads=1,
             head_size=self.state_dim,
             dtype=self.dtype,
@@ -242,6 +297,9 @@ class DeepseekCompressor(nn.Module):
             dtype=state_dtype,
             compress_ratio=compress_ratio,
             prefix=f"{prefix}.state_cache",
+            # Only the C4A main compressor (head_dim 512, not the head_dim 128
+            # indexer compressor) packs its state pages with the C4A main KV.
+            derive_from_c4a_main_page=compress_ratio == 4 and self.head_dim == 512,
         )
 
         # Save reference to static_forward_context for forward-time KV cache lookup.

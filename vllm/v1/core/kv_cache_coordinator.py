@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from vllm import envs
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, BlockPoolNamespace
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -26,6 +26,10 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 from vllm.v1.request import Request
+from vllm.v1.unified_kv.policy import (
+    UnifiedKVPolicyMap,
+    policy_for_group,
+)
 
 
 def _validate_prefix_cache_retention_interval(
@@ -76,6 +80,7 @@ class KVCacheCoordinator(ABC):
         scheduler_block_size: int,
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        unified_kv_policy_map: UnifiedKVPolicyMap | None = None,
     ):
         self.kv_cache_config = kv_cache_config
         self.max_model_len = max_model_len
@@ -104,13 +109,56 @@ class KVCacheCoordinator(ABC):
         if use_eagle and not self.eagle_group_ids:
             self.eagle_group_ids = set(range(len(kv_cache_config.kv_cache_groups)))
 
+        group_policies = tuple(
+            policy_for_group(
+                unified_kv_policy_map,
+                i,
+                kv_cache_group.layer_names,
+            )
+            for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
+        )
+        for kv_cache_group, group_policy in zip(
+            self.kv_cache_config.kv_cache_groups,
+            group_policies,
+        ):
+            if not group_policy.enabled or group_policy.allocator_mode == "shared":
+                continue
+            physical_layer_names = set(kv_cache_group.layer_names)
+            if (
+                set(group_policy.layer_names) != physical_layer_names
+                or set(group_policy.enabled_layer_names) != physical_layer_names
+            ):
+                raise ValueError(
+                    "Unified KV namespace allocation must align with a complete "
+                    "physical KV cache group; mixed enabled and disabled layers "
+                    f"are not supported for group {group_policy.group_id}."
+                )
+
+        manager_block_pools = tuple(
+            self.block_pool.get_or_create_namespace(
+                group_policy.group_id,
+                enable_caching=(
+                    enable_caching and group_policy.transfer_mode == "full"
+                ),
+            )
+            if group_policy.enabled and group_policy.allocator_mode == "namespace"
+            else self.block_pool
+            for group_policy in group_policies
+        )
         self.single_type_managers = tuple(
             get_manager_for_kv_cache_spec(
                 kv_cache_spec=kv_cache_group.kv_cache_spec,
                 max_num_batched_tokens=max_num_batched_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
-                enable_caching=enable_caching,
+                unified_kv_policy=group_policies[i],
+                block_pool=manager_block_pools[i],
+                enable_caching=(
+                    enable_caching
+                    and (
+                        not group_policies[i].enabled
+                        or group_policies[i].transfer_mode == "full"
+                    )
+                ),
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
                 pcp_world_size=pcp_world_size,
@@ -160,12 +208,39 @@ class KVCacheCoordinator(ABC):
         Returns:
             The number of blocks to allocate.
         """
-        num_blocks_to_allocate = 0
+        return sum(
+            self.get_num_blocks_to_allocate_by_pool(
+                request_id=request_id,
+                num_tokens=num_tokens,
+                new_computed_blocks=new_computed_blocks,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=total_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
+            ).values()
+        )
+
+    def get_num_blocks_to_allocate_by_pool(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+    ) -> dict[int | None, int]:
+        """Return allocation requirements keyed by pool namespace.
+
+        ``None`` identifies the legacy root pool. Each integer key identifies
+        one independent partial-residency allocator.
+        """
+        requirements: dict[int | None, int] = {}
         for i, manager in enumerate(self.single_type_managers):
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks = manager.get_num_blocks_to_allocate(
                     request_id,
                     num_encoder_tokens,
                     [],
@@ -174,7 +249,7 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                 )
             else:
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks = manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -182,7 +257,100 @@ class KVCacheCoordinator(ABC):
                     num_tokens_main_model,
                     apply_admission_cap=apply_admission_cap,
                 )
-        return num_blocks_to_allocate
+            namespace_id = (
+                manager.block_pool.namespace_id
+                if isinstance(manager.block_pool, BlockPoolNamespace)
+                else None
+            )
+            if num_blocks > 0:
+                requirements[namespace_id] = (
+                    requirements.get(namespace_id, 0) + num_blocks
+                )
+        return requirements
+
+    def is_allocation_temporarily_blocked(
+        self,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+    ) -> bool:
+        """Return whether any group requires deferral to a later step."""
+        return any(
+            manager.is_allocation_temporarily_blocked(group_blocks)
+            for manager, group_blocks in zip(
+                self.single_type_managers,
+                new_computed_blocks,
+                strict=True,
+            )
+        )
+
+    def get_num_held_blocks_by_pool(
+        self,
+        request_id: str,
+    ) -> dict[int | None, int]:
+        """Return physical blocks already held by a request per allocator."""
+        held: dict[int | None, int] = {}
+        for manager in self.single_type_managers:
+            num_blocks = sum(
+                not block.is_null for block in manager.req_to_blocks.get(request_id, ())
+            )
+            if num_blocks == 0:
+                continue
+            namespace_id = (
+                manager.block_pool.namespace_id
+                if isinstance(manager.block_pool, BlockPoolNamespace)
+                else None
+            )
+            held[namespace_id] = held.get(namespace_id, 0) + num_blocks
+        return held
+
+    def can_allocate(
+        self,
+        requirements: dict[int | None, int],
+        *,
+        reserved_blocks: int | dict[int | None, int] = 0,
+        watermark_blocks: int = 0,
+    ) -> bool:
+        """Check admission independently for every allocator."""
+        for namespace_id, required_blocks in requirements.items():
+            pool = (
+                self.block_pool
+                if namespace_id is None
+                else self.block_pool.get_namespace(namespace_id)
+            )
+            namespace_reserved = (
+                reserved_blocks.get(namespace_id, 0)
+                if isinstance(reserved_blocks, dict)
+                else reserved_blocks
+            )
+            available_blocks = pool.get_num_free_blocks() - namespace_reserved
+            if required_blocks + watermark_blocks > available_blocks:
+                return False
+        return True
+
+    def get_empty_pool_capacities(
+        self,
+        requirements: dict[int | None, int],
+    ) -> dict[int | None, int]:
+        """Return usable capacities with every allocator otherwise empty."""
+        return {
+            namespace_id: (
+                self.block_pool
+                if namespace_id is None
+                else self.block_pool.get_namespace(namespace_id)
+            ).num_gpu_blocks
+            - 1
+            for namespace_id in requirements
+        }
+
+    def can_allocate_from_empty(
+        self,
+        requirements: dict[int | None, int],
+    ) -> bool:
+        """Check whether requirements can ever fit without transient pressure."""
+        capacities = self.get_empty_pool_capacities(requirements)
+        return all(
+            required_blocks <= capacities[namespace_id]
+            for namespace_id, required_blocks in requirements.items()
+        )
 
     def allocate_new_computed_blocks(
         self,
@@ -254,16 +422,17 @@ class KVCacheCoordinator(ABC):
         Returns:
             The new allocated blocks.
         """
-        return tuple(
-            manager.allocate_new_blocks(
+        new_blocks_per_group: list[list[KVCacheBlock]] = []
+        for manager in self.single_type_managers:
+            new_blocks = manager.allocate_new_blocks(
                 request_id,
                 num_encoder_tokens
                 if isinstance(manager, CrossAttentionManager)
                 else num_tokens,
                 num_tokens_main_model,
             )
-            for manager in self.single_type_managers
-        )
+            new_blocks_per_group.append(new_blocks)
+        return tuple(new_blocks_per_group)
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         """
@@ -394,6 +563,7 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
         scheduler_block_size: int,
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        unified_kv_policy_map: UnifiedKVPolicyMap | None = None,
     ):
         super().__init__(
             kv_cache_config,
@@ -407,6 +577,7 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            unified_kv_policy_map=unified_kv_policy_map,
         )
         self.num_single_type_manager = len(self.single_type_managers)
 
@@ -444,6 +615,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         scheduler_block_size: int,
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        unified_kv_policy_map: UnifiedKVPolicyMap | None = None,
     ):
         super().__init__(
             kv_cache_config,
@@ -457,6 +629,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            unified_kv_policy_map=unified_kv_policy_map,
         )
         self.kv_cache_spec = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec
         self.block_size = self.kv_cache_spec.block_size
@@ -530,6 +703,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         scheduler_block_size: int,
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        unified_kv_policy_map: UnifiedKVPolicyMap | None = None,
     ):
         super().__init__(
             kv_cache_config,
@@ -543,6 +717,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            unified_kv_policy_map=unified_kv_policy_map,
         )
         # hash_block_size: the block size used to compute block hashes.
         # The actual block size usually equals hash_block_size, but in cases where
@@ -791,6 +966,7 @@ def get_kv_cache_coordinator(
     scheduler_block_size: int,
     hash_block_size: int,
     metrics_collector: KVCacheMetricsCollector | None = None,
+    unified_kv_policy_map: UnifiedKVPolicyMap | None = None,
 ) -> KVCacheCoordinator:
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
@@ -804,6 +980,7 @@ def get_kv_cache_coordinator(
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            unified_kv_policy_map=unified_kv_policy_map,
         )
     if len(kv_cache_config.kv_cache_groups) == 1:
         return UnitaryKVCacheCoordinator(
@@ -818,6 +995,7 @@ def get_kv_cache_coordinator(
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            unified_kv_policy_map=unified_kv_policy_map,
         )
     return HybridKVCacheCoordinator(
         kv_cache_config,
@@ -831,4 +1009,5 @@ def get_kv_cache_coordinator(
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         metrics_collector=metrics_collector,
+        unified_kv_policy_map=unified_kv_policy_map,
     )

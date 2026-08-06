@@ -1,0 +1,617 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""CPU tests for the Unified KV transient staging arena.
+
+Covers the test list in docs/design/unified-kv-staging-workspace.md section 12.
+"""
+
+import pytest
+import torch
+
+from vllm.v1.unified_kv.staging import (
+    NO_STAGING_SLOT,
+    RetainedCapacityError,
+    StagingArena,
+    StagingOverflowError,
+    chunk_requests_to_capacity,
+    compute_staging_geometry,
+)
+
+pytestmark = pytest.mark.cpu_test
+
+# Regression configuration: storage page 16 -> 9792 padded bytes, topk 512.
+PAGE_BYTES_16 = 9792
+INDEX_TOPK = 512
+DEFAULT_CAP = 512 * 1024 * 1024
+
+
+def _geometry(
+    *,
+    max_model_len=32768,
+    storage_block_size=16,
+    page_bytes=PAGE_BYTES_16,
+    num_speculative_tokens=0,
+    staging_max_bytes=DEFAULT_CAP,
+):
+    return compute_staging_geometry(
+        page_bytes=page_bytes,
+        storage_block_size=storage_block_size,
+        csa_main_block_size=storage_block_size * 4,
+        max_model_len=max_model_len,
+        index_topk=INDEX_TOPK,
+        staging_max_bytes=staging_max_bytes,
+        num_speculative_tokens=num_speculative_tokens,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sizing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "max_model_len,expected_required",
+    [
+        (16384, 256),  # page bound: 16384 / 64
+        (32768, 512),  # page bound == topk bound
+        (65536, 512),  # topk bound: cannot select more than index_topk pages
+    ],
+)
+def test_required_pages_is_min_of_topk_and_page_bounds(
+    max_model_len, expected_required
+):
+    geometry = _geometry(max_model_len=max_model_len)
+
+    assert geometry.required_pages == expected_required
+    assert geometry.capacity_pages == expected_required
+    assert geometry.total_bytes == expected_required * PAGE_BYTES_16
+
+
+def test_speculative_rows_raise_requirement():
+    """Each speculative query row carries its own top-k."""
+    without = _geometry(max_model_len=65536)
+    with_spec = _geometry(max_model_len=65536, num_speculative_tokens=1)
+
+    assert without.required_pages == 512
+    # 2 rows * 512 topk = 1024, still under the 1024-page context bound.
+    assert with_spec.required_pages == 1024
+    assert with_spec.total_bytes == 1024 * PAGE_BYTES_16
+
+
+def test_speculative_rows_still_capped_by_context_length():
+    geometry = _geometry(max_model_len=16384, num_speculative_tokens=7)
+
+    # 8 rows * 512 = 4096 topk bound, but the request only has 256 pages.
+    assert geometry.required_pages == 256
+
+
+@pytest.mark.parametrize("storage_block_size", [16, 32, 64])
+def test_geometry_resolves_for_all_storage_pages(storage_block_size):
+    geometry = _geometry(storage_block_size=storage_block_size)
+
+    assert geometry.storage_block_size == storage_block_size
+    assert geometry.capacity_pages > 0
+    assert geometry.total_bytes <= DEFAULT_CAP
+
+
+def test_cap_does_not_scale_with_layer_count():
+    """The arena is one tensor reused by sequential layers, not per-layer.
+
+    Guards the rejected design where staging was budgeted per CSA layer, which
+    cost 21x the bytes and reduced each layer's mappable pages.
+    """
+    geometry = _geometry()
+
+    # Nothing in the signature admits a layer count, and capacity equals the
+    # single-event requirement rather than 21x it.
+    assert geometry.capacity_pages == geometry.required_pages
+    assert geometry.total_bytes == geometry.required_pages * PAGE_BYTES_16
+    assert geometry.total_bytes < 21 * geometry.required_pages * PAGE_BYTES_16
+
+
+def test_default_cap_is_ample_for_planned_matrix():
+    for max_model_len in (16384, 32768, 65536):
+        geometry = _geometry(max_model_len=max_model_len)
+        assert geometry.total_bytes < DEFAULT_CAP // 32
+
+
+# ---------------------------------------------------------------------------
+# Startup validation (fail closed)
+# ---------------------------------------------------------------------------
+
+
+def test_startup_fails_closed_and_reports_required_bytes():
+    """A cap that cannot serve one request must refuse to start."""
+    # Room for 10 pages, but one event needs 512.
+    tiny_cap = 10 * PAGE_BYTES_16
+
+    with pytest.raises(StagingOverflowError) as exc:
+        _geometry(max_model_len=32768, staging_max_bytes=tiny_cap)
+
+    assert exc.value.required_pages == 512
+    assert exc.value.capacity_pages == 10
+    # The operator needs the number to raise the cap to.
+    assert str(512 * PAGE_BYTES_16) in str(exc.value)
+    assert "UNIFIED_KV_STAGING_MAX_BYTES" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"page_bytes": 0},
+        {"storage_block_size": 0},
+        {"max_model_len": 0},
+        {"index_topk": 0},
+        {"staging_max_bytes": 0},
+    ],
+)
+def test_non_positive_geometry_rejected(kwargs):
+    base = dict(
+        page_bytes=PAGE_BYTES_16,
+        storage_block_size=16,
+        csa_main_block_size=64,
+        max_model_len=32768,
+        index_topk=INDEX_TOPK,
+        staging_max_bytes=DEFAULT_CAP,
+    )
+    base.update(kwargs)
+
+    with pytest.raises(ValueError):
+        compute_staging_geometry(**base)
+
+
+def test_negative_speculative_tokens_rejected():
+    with pytest.raises(ValueError):
+        _geometry(num_speculative_tokens=-1)
+
+
+# ---------------------------------------------------------------------------
+# Claim / dedup / lookup
+# ---------------------------------------------------------------------------
+
+
+def _arena(capacity_pages=8):
+    geometry = compute_staging_geometry(
+        page_bytes=PAGE_BYTES_16,
+        storage_block_size=16,
+        csa_main_block_size=64,
+        max_model_len=capacity_pages * 64,
+        index_topk=capacity_pages,
+        staging_max_bytes=DEFAULT_CAP,
+    )
+    assert geometry.capacity_pages == capacity_pages
+    return StagingArena(geometry, allocate=False)
+
+
+def test_claim_dedups_within_one_event():
+    """Several query rows selecting one page share a slot and a transfer."""
+    arena = _arena()
+    arena.begin_event(0)
+
+    slots = arena.claim(0, [("r0", 3), ("r0", 3), ("r0", 3), ("r0", 4)])
+
+    assert len(slots) == 2
+    assert slots[("r0", 3)] != slots[("r0", 4)]
+    assert arena.free_pages == 6
+    arena.assert_invariants()
+
+
+def test_claim_dedups_across_requests_by_identity_not_page_number():
+    """The same page number in two requests is two different pages."""
+    arena = _arena()
+    arena.begin_event(0)
+
+    slots = arena.claim(0, [("r0", 3), ("r1", 3)])
+
+    assert len(slots) == 2
+    assert slots[("r0", 3)] != slots[("r1", 3)]
+    arena.assert_invariants()
+
+
+def test_repeated_claim_in_same_epoch_is_idempotent():
+    arena = _arena()
+    arena.begin_event(0)
+
+    first = arena.claim(0, [("r0", 1)])
+    second = arena.claim(0, [("r0", 1)])
+
+    assert first == second
+    assert arena.free_pages == 7
+
+
+def test_lookup_returns_slot_then_unresolved_after_release():
+    arena = _arena()
+    arena.begin_event(0)
+    slots = arena.claim(0, [("r0", 5)])
+
+    assert arena.lookup(0, "r0", 5) == slots[("r0", 5)]
+    assert arena.lookup(0, "r0", 99) == NO_STAGING_SLOT
+
+    arena.release_event(0)
+    assert arena.lookup(0, "r0", 5) == NO_STAGING_SLOT
+
+
+def test_namespaces_have_independent_slot_meaning():
+    """Same numeric slot id in two namespaces is unrelated memory."""
+    arena = _arena()
+    arena.begin_event(0)
+    arena.begin_event(1)
+
+    arena.claim(0, [("r0", 1)])
+    arena.claim(1, [("r0", 1)])
+
+    # Distinct slots because the arena is one shared id space.
+    assert arena.lookup(0, "r0", 1) != arena.lookup(1, "r0", 1)
+    arena.assert_invariants()
+
+
+# ---------------------------------------------------------------------------
+# Overflow (never evicts)
+# ---------------------------------------------------------------------------
+
+
+def test_claim_overflow_fails_closed_without_claiming_anything():
+    """Evicting a page the running event needs cannot make it completable."""
+    arena = _arena(capacity_pages=4)
+    arena.begin_event(0)
+
+    with pytest.raises(StagingOverflowError) as exc:
+        arena.claim(0, [("r0", page) for page in range(5)])
+
+    assert exc.value.required_pages == 5
+    assert exc.value.capacity_pages == 4
+    # Nothing partially claimed: the arena is untouched.
+    assert arena.free_pages == 4
+    arena.assert_invariants()
+
+
+def test_overflow_error_reports_bytes_for_raising_the_cap():
+    arena = _arena(capacity_pages=2)
+    arena.begin_event(0)
+
+    with pytest.raises(StagingOverflowError) as exc:
+        arena.claim(0, [("r0", 0), ("r0", 1), ("r0", 2)])
+
+    assert str(3 * PAGE_BYTES_16) in str(exc.value)
+
+
+# ---------------------------------------------------------------------------
+# Epochs / staleness
+# ---------------------------------------------------------------------------
+
+
+def test_stale_epoch_entry_is_not_readable():
+    """A late reply must not land in a slot that now holds another page."""
+    arena = _arena()
+    arena.begin_event(0)
+    arena.claim(0, [("r0", 7)])
+    stale_epoch = arena.current_epoch(0)
+
+    arena.begin_event(0)
+
+    assert arena.is_stale(0, stale_epoch)
+    assert not arena.is_stale(0, arena.current_epoch(0))
+    # The page was claimed in the previous epoch, so it reads as unresolved.
+    assert arena.lookup(0, "r0", 7) == NO_STAGING_SLOT
+
+
+def test_stale_entries_are_recycled_not_reused_in_place():
+    arena = _arena()
+    arena.begin_event(0)
+    arena.claim(0, [("r0", 7)])
+    assert arena.free_pages == 7
+
+    arena.begin_event(0)
+    dropped = arena.drop_stale(0)
+
+    assert dropped == 1
+    assert arena.free_pages == 8
+    arena.assert_invariants()
+
+
+def test_epoch_is_per_namespace():
+    arena = _arena()
+    arena.begin_event(0)
+    arena.begin_event(0)
+    arena.begin_event(1)
+
+    assert arena.current_epoch(0) == 2
+    assert arena.current_epoch(1) == 1
+
+
+def test_reclaiming_a_stale_page_does_not_leak_its_slot():
+    """Re-claiming the same page in a later epoch must recycle the old slot.
+
+    Dropping the stale entry without freeing its slot leaks one slot per event.
+    The arena then shrinks silently until an event that used to fit starts
+    failing closed, which looks like a capacity misconfiguration rather than a
+    bug. 21 events matches the C4A layer count of one decode step.
+    """
+    arena = _arena(capacity_pages=4)
+    arena.begin_event(0)
+    arena.claim(0, [("r0", 1)])
+    assert arena.free_pages == 3
+
+    for _ in range(21):
+        arena.begin_event(0)
+        arena.claim(0, [("r0", 1)])
+        arena.assert_invariants()
+
+    assert arena.free_pages == 3, "a slot leaked once per event"
+
+
+# ---------------------------------------------------------------------------
+# Lifetime
+# ---------------------------------------------------------------------------
+
+
+def test_release_returns_slots_and_is_recyclable():
+    arena = _arena(capacity_pages=4)
+    arena.begin_event(0)
+    first = set(arena.claim(0, [("r0", 0), ("r0", 1)]).values())
+
+    released = arena.release_event(0)
+    assert released == 2
+    assert arena.free_pages == 4
+
+    arena.begin_event(0)
+    second = set(arena.claim(0, [("r1", 0), ("r1", 1)]).values())
+
+    # Slots are reusable across events.
+    assert second == first
+    arena.assert_invariants()
+
+
+def test_entry_does_not_survive_two_events():
+    arena = _arena()
+    arena.begin_event(0)
+    arena.claim(0, [("r0", 1)])
+    arena.release_event(0)
+
+    arena.begin_event(0)
+    assert arena.lookup(0, "r0", 1) == NO_STAGING_SLOT
+    assert arena.free_pages == arena.capacity_pages
+
+
+def test_release_after_event_waits_on_recorded_event():
+    """Release is gated on a device event, not on host return."""
+    arena = _arena()
+    arena.begin_event(0)
+    arena.claim(0, [("r0", 1)])
+
+    class _RecordingEvent:
+        def __init__(self):
+            self.synchronized = False
+
+        def synchronize(self):
+            self.synchronized = True
+
+    event = _RecordingEvent()
+    arena.release_after_event(0, event)
+
+    assert event.synchronized, (
+        "release_after_event must wait for the consuming kernel; releasing on "
+        "host return lets the next event overwrite bytes still being read"
+    )
+    assert arena.free_pages == arena.capacity_pages
+
+
+def test_release_event_can_target_stale_epoch():
+    arena = _arena(capacity_pages=4)
+    first_epoch = arena.begin_event(0)
+    arena.claim(0, [("r0", 1)])
+    arena.begin_event(0)
+    arena.claim(0, [("r1", 2)])
+
+    assert arena.release_event(0, first_epoch) == 1
+    assert arena.lookup(0, "r1", 2) != NO_STAGING_SLOT
+    assert arena.free_pages == 3
+
+
+def test_invariants_detect_double_claimed_slot():
+    arena = _arena()
+    arena.begin_event(0)
+    arena.claim(0, [("r0", 1), ("r0", 2)])
+    arena.assert_invariants()
+
+    # Corrupt the table the way a slot-allocation bug would.
+    entry = arena._namespaces[0].entries[("r0", 2)]
+    arena._namespaces[0].entries[("r0", 2)] = type(entry)(
+        namespace_id=entry.namespace_id,
+        request_id=entry.request_id,
+        logical_page_id=entry.logical_page_id,
+        staging_block_id=arena._namespaces[0].entries[("r0", 1)].staging_block_id,
+        fetch_epoch=entry.fetch_epoch,
+    )
+
+    with pytest.raises(AssertionError, match="claimed twice"):
+        arena.assert_invariants()
+
+
+def test_retained_slot_survives_new_event_and_stale_cleanup():
+    arena = _arena(capacity_pages=2)
+    fetch_epoch = arena.begin_event(0)
+    slot = arena.claim(0, [("r0", 1)])["r0", 1]
+
+    assert arena.retain(0, "layer.0", "r0", 1, fetch_epoch) == slot
+    assert arena.retain(0, "layer.0", "r0", 1, fetch_epoch) == slot
+    arena.begin_event(0)
+    assert arena.drop_stale(0) == 1
+    assert arena.lookup_retained(0, "layer.0", "r0", 1, fetch_epoch) == slot
+    assert arena.free_pages == 1
+    arena.assert_invariants()
+
+
+def test_reuse_retained_slot_does_not_allocate_or_fetch_again():
+    arena = _arena(capacity_pages=2)
+    first_epoch = arena.begin_event(0)
+    slot = arena.claim(0, [("r0", 1)])["r0", 1]
+    arena.retain(0, "layer.0", "r0", 1, first_epoch, 7)
+
+    current_epoch = arena.begin_event(0)
+    assert arena.reuse_retained(0, "layer.0", "r0", 1, first_epoch, 7) == slot
+    assert arena.lookup(0, "r0", 1) == slot
+    assert arena.current_epoch(0) == current_epoch
+    assert arena.free_pages == 1
+
+    arena.release_event(0, current_epoch)
+    assert arena.lookup_retained(0, "layer.0", "r0", 1, first_epoch, 7) == slot
+    arena.release_retained(0, "layer.0", "r0", 1, first_epoch, 7)
+    assert arena.free_pages == arena.capacity_pages
+    arena.assert_invariants()
+
+
+def test_retained_budget_evicts_inactive_lru_page():
+    arena = StagingArena(
+        _arena(capacity_pages=3).geometry,
+        allocate=False,
+        retained_max_pages=2,
+    )
+    first_epoch = arena.begin_event(0)
+    arena.claim(0, [("r0", 1), ("r0", 2)])
+    arena.retain(0, "layer.0", "r0", 1, first_epoch)
+    arena.retain(0, "layer.0", "r0", 2, first_epoch)
+    arena.release_event(0, first_epoch)
+
+    second_epoch = arena.begin_event(0)
+    arena.claim(0, [("r0", 3)])
+    arena.retain(0, "layer.0", "r0", 3, second_epoch)
+
+    assert arena.retained_pages == 2
+    assert arena.lookup_retained(0, "layer.0", "r0", 1, first_epoch) < 0
+    assert arena.lookup_retained(0, "layer.0", "r0", 2, first_epoch) >= 0
+    assert arena.lookup_retained(0, "layer.0", "r0", 3, second_epoch) >= 0
+
+
+def test_retained_ttl_releases_inactive_page():
+    arena = StagingArena(
+        _arena(capacity_pages=2).geometry,
+        allocate=False,
+        retained_ttl_events=2,
+    )
+    first_epoch = arena.begin_event(0)
+    arena.claim(0, [("r0", 1)])
+    arena.retain(0, "layer.0", "r0", 1, first_epoch)
+    arena.release_event(0, first_epoch)
+
+    arena.begin_event(0)
+    assert arena.retained_pages == 1
+    arena.begin_event(0)
+    assert arena.retained_pages == 0
+    assert arena.free_pages == arena.capacity_pages
+
+
+def test_retained_budget_does_not_evict_active_page():
+    arena = StagingArena(
+        _arena(capacity_pages=2).geometry,
+        allocate=False,
+        retained_max_pages=1,
+    )
+    epoch = arena.begin_event(0)
+    arena.claim(0, [("r0", 1), ("r0", 2)])
+    arena.retain(0, "layer.0", "r0", 1, epoch)
+
+    with pytest.raises(RetainedCapacityError):
+        arena.retain(0, "layer.0", "r0", 2, epoch)
+
+
+def test_retained_ownership_uses_shared_capacity_without_eviction():
+    arena = _arena(capacity_pages=2)
+    fetch_epoch = arena.begin_event(0)
+    arena.claim(0, [("r0", 1)])
+    arena.retain(0, "layer.0", "r0", 1, fetch_epoch)
+    arena.begin_event(0)
+
+    with pytest.raises(StagingOverflowError):
+        arena.claim(0, [("r1", 2), ("r1", 3)])
+
+    assert arena.lookup_retained(0, "layer.0", "r0", 1, fetch_epoch) != NO_STAGING_SLOT
+    assert arena.free_pages == 1
+    arena.assert_invariants()
+
+
+def test_retained_key_is_layer_safe_for_same_page_identity():
+    arena = _arena(capacity_pages=3)
+    first_epoch = arena.begin_event(0)
+    first_slot = arena.claim(0, [("r0", 1)])["r0", 1]
+    arena.retain(0, "layer.0", "r0", 1, first_epoch)
+
+    second_epoch = arena.begin_event(0)
+    second_slot = arena.claim(0, [("r0", 1)])["r0", 1]
+    arena.retain(0, "layer.1", "r0", 1, second_epoch)
+
+    assert first_slot != second_slot
+    assert arena.lookup_retained(0, "layer.0", "r0", 1, first_epoch) == first_slot
+    assert arena.lookup_retained(0, "layer.1", "r0", 1, second_epoch) == second_slot
+    assert arena.release_retained(0, "layer.0", "r0", 1, first_epoch)
+    assert arena.lookup_retained(0, "layer.1", "r0", 1, second_epoch) == second_slot
+    arena.assert_invariants()
+
+
+# ---------------------------------------------------------------------------
+# Request-aligned chunking
+# ---------------------------------------------------------------------------
+
+
+def test_chunking_is_request_aligned_and_each_chunk_fits():
+    counts = [("r0", 3), ("r1", 3), ("r2", 3), ("r3", 1)]
+
+    chunks = chunk_requests_to_capacity(counts, capacity_pages=7)
+
+    assert chunks == [["r0", "r1"], ["r2", "r3"]]
+    by_id = dict(counts)
+    for chunk in chunks:
+        assert sum(by_id[r] for r in chunk) <= 7
+    # No request is split across chunks.
+    flat = [r for chunk in chunks for r in chunk]
+    assert flat == [r for r, _ in counts]
+    assert len(flat) == len(set(flat))
+
+
+def test_chunking_exact_fit_uses_one_chunk():
+    chunks = chunk_requests_to_capacity([("r0", 4), ("r1", 4)], capacity_pages=8)
+
+    assert chunks == [["r0", "r1"]]
+
+
+def test_single_request_over_capacity_fails_closed():
+    """A request larger than the arena cannot be served by splitting it."""
+    with pytest.raises(StagingOverflowError) as exc:
+        chunk_requests_to_capacity([("r0", 9)], capacity_pages=8)
+
+    assert exc.value.required_pages == 9
+    assert exc.value.capacity_pages == 8
+
+
+def test_chunking_rejects_bad_inputs():
+    with pytest.raises(ValueError):
+        chunk_requests_to_capacity([("r0", 1)], capacity_pages=0)
+    with pytest.raises(ValueError):
+        chunk_requests_to_capacity([("r0", -1)], capacity_pages=4)
+
+
+def test_chunking_empty_batch():
+    assert chunk_requests_to_capacity([], capacity_pages=4) == []
+
+
+# ---------------------------------------------------------------------------
+# Buffer allocation
+# ---------------------------------------------------------------------------
+
+
+def test_arena_allocates_one_contiguous_tensor():
+    geometry = _geometry(max_model_len=1024)
+    arena = StagingArena(geometry, device="cpu")
+
+    assert arena.buffer is not None
+    assert arena.buffer.is_contiguous()
+    assert arena.buffer.shape == (geometry.capacity_pages, PAGE_BYTES_16)
+    assert arena.buffer.dtype == torch.uint8
+
+
+def test_arena_can_skip_allocation_for_planning():
+    arena = StagingArena(_geometry(max_model_len=1024), allocate=False)
+
+    assert arena.buffer is None
+    assert arena.capacity_pages > 0

@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.v1.metrics.utils import create_metric_per_engine
+from vllm.v1.unified_kv.admission import UnifiedKVAdmissionRuntimeCounters
 
 if TYPE_CHECKING:
     from vllm.distributed.nixl_utils import nixlXferTelemetry
@@ -29,6 +30,19 @@ class NixlKVConnectorStats(KVConnectorStats):
         if not self.data:
             # Empty container init, no data is passed in.
             self.reset()
+        else:
+            for key in (
+                "transfer_duration",
+                "post_duration",
+                "bytes_transferred",
+                "num_descriptors",
+                "num_failed_transfers",
+                "num_failed_notifications",
+                "num_kv_expired_reqs",
+                "admission_intervals",
+            ):
+                self.data.setdefault(key, [])
+            self.admission_counters = UnifiedKVAdmissionRuntimeCounters()
 
     def reset(self):
         # Must be serializable
@@ -40,7 +54,11 @@ class NixlKVConnectorStats(KVConnectorStats):
             "num_failed_transfers": [],
             "num_failed_notifications": [],
             "num_kv_expired_reqs": [],
+            # Serialized CPU-only snapshots from the admission runtime. Keep
+            # this optional so stats produced by older workers remain valid.
+            "admission_intervals": [],
         }
+        self.admission_counters = UnifiedKVAdmissionRuntimeCounters()
 
     def record_transfer(self, res: "nixlXferTelemetry"):
         # Keep metrics units consistent with rest of the code: time us->s
@@ -61,7 +79,79 @@ class NixlKVConnectorStats(KVConnectorStats):
         """Record a request that had its KV blocks expire."""
         self.data["num_kv_expired_reqs"].append(1)
 
+    def record_admission_candidate(self, count: int = 1) -> None:
+        self.admission_counters.record_candidate(count)
+
+    def record_admission_install_ack(self, count: int = 1) -> None:
+        self.admission_counters.record_install_ack(count)
+
+    def record_admission_candidate_dedup(self, count: int = 1) -> None:
+        self.admission_counters.record_candidate_dedup(count)
+
+    def record_admission_install_ack_dedup(self, count: int = 1) -> None:
+        self.admission_counters.record_install_ack_dedup(count)
+
+    def record_admission_worker_copy(
+        self, count: int = 1, payload_bytes: int = 0
+    ) -> None:
+        self.admission_counters.record_worker_copy(count, payload_bytes)
+
+    def record_admission_worker_retained(self, count: int = 1) -> None:
+        self.admission_counters.record_worker_retained(count)
+
+    def record_admission_worker_rejected(self, count: int = 1) -> None:
+        self.admission_counters.record_worker_rejected(count)
+
+    def record_admission_selection_duplicate_pages(self, count: int = 1) -> None:
+        self.admission_counters.record_selection_duplicate_pages(count)
+
+    record_admission_duplicate_read = record_admission_selection_duplicate_pages
+
+    def record_admission_backend_duplicate_reads(self, count: int = 1) -> None:
+        self.admission_counters.record_backend_duplicate_reads(count)
+
+    def record_admission_retained_hit(self, count: int = 1) -> None:
+        self.admission_counters.record_retained_hit(count)
+
+    def record_admission_retained_release(self, count: int = 1) -> None:
+        self.admission_counters.record_retained_release(count)
+
+    def set_admission_retained_occupancy(self, value: int) -> None:
+        self.admission_counters.set_retained_occupancy(value)
+
+    def record_admission_interval(
+        self, interval: UnifiedKVAdmissionRuntimeCounters | dict[str, int]
+    ) -> None:
+        if isinstance(interval, dict):
+            interval = UnifiedKVAdmissionRuntimeCounters.from_dict(interval)
+        if not isinstance(interval, UnifiedKVAdmissionRuntimeCounters):
+            raise TypeError("admission interval has an unexpected type")
+        if not interval.is_empty():
+            self.data["admission_intervals"].append(interval.as_dict())
+
+    def snapshot_admission_interval(self) -> UnifiedKVAdmissionRuntimeCounters:
+        interval = self.admission_counters.snapshot()
+        self.admission_counters = UnifiedKVAdmissionRuntimeCounters()
+        self.record_admission_interval(interval)
+        return interval
+
+    record_admission_counters = record_admission_interval
+    take_admission_interval = snapshot_admission_interval
+
+    @property
+    def admission_intervals(self) -> list[dict[str, int]]:
+        return self.data.setdefault("admission_intervals", [])
+
+    # Backward-compatible callback spellings used by connector wrappers.
+    record_admission_copy = record_admission_worker_copy
+    record_admission_retained = record_admission_worker_retained
+    record_admission_rejected = record_admission_worker_rejected
+    record_admission_duplicate_reads = record_admission_duplicate_read
+    record_admission_retained_hits = record_admission_retained_hit
+    record_admission_retained_releases = record_admission_retained_release
+
     def clone_and_reset(self) -> "NixlKVConnectorStats":
+        self.snapshot_admission_interval()
         old = copy.copy(self)
         self.reset()
         return old
@@ -73,22 +163,38 @@ class NixlKVConnectorStats(KVConnectorStats):
             and len(self.data["num_failed_transfers"]) == 0
             and len(self.data["num_failed_notifications"]) == 0
             and len(self.data["num_kv_expired_reqs"]) == 0
+            and not self.data.get("admission_intervals")
+            and self.admission_counters.is_empty()
         )
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
             for k, v in other.data.items():
-                accumulator = self.data[k]
+                if k == "admission_intervals":
+                    continue
+                accumulator = self.data.setdefault(k, [])
                 assert isinstance(accumulator, list)
                 accumulator.extend(v)
+            for interval in other.data.get("admission_intervals", ()):
+                self.data.setdefault("admission_intervals", []).append(dict(interval))
+            other_counters = getattr(other, "admission_counters", None)
+            if (
+                isinstance(other_counters, UnifiedKVAdmissionRuntimeCounters)
+                and not other_counters.is_empty()
+            ):
+                self.admission_counters.merge(other_counters)
         return self
 
     def reduce(self) -> dict[str, int | float]:
-        # Compute compact representative stats suitable for CLI logging
+        # Compute compact representative stats suitable for CLI logging.
+        admission = UnifiedKVAdmissionRuntimeCounters()
+        for interval in self.data.get("admission_intervals", ()):
+            admission.merge(UnifiedKVAdmissionRuntimeCounters.from_dict(interval))
+        admission.merge(self.admission_counters)
         if self.num_successful_transfers == 0:
             # CLI logging only reports successful transfers stats. If all requests in
             # the interval were unsuccessful, Prom will report failures stats instead.
-            return {
+            reduced: dict[str, int | float] = {
                 "Num successful transfers": 0,
                 "Avg xfer time (ms)": 0,
                 "P90 xfer time (ms)": 0,
@@ -98,6 +204,8 @@ class NixlKVConnectorStats(KVConnectorStats):
                 "Throughput (MB/s)": 0,
                 "Avg number of descriptors": 0,
             }
+            self._reduce_admission(admission, reduced)
+            return reduced
 
         xfer_time = np.asarray(self.data["transfer_duration"])
         post_time = np.asarray(self.data["post_duration"])
@@ -113,7 +221,7 @@ class NixlKVConnectorStats(KVConnectorStats):
         total_time_seconds = xfer_time.sum()
         throughput_mb_s = total_mb / total_time_seconds
 
-        return {
+        reduced = {
             "Num successful transfers": n,
             "Avg xfer time (ms)": round(xfer_time.mean() * 1e3, 3),
             "P90 xfer time (ms)": round(np.percentile(xfer_time, 90).item() * 1e3, 3),
@@ -123,6 +231,17 @@ class NixlKVConnectorStats(KVConnectorStats):
             "Throughput (MB/s)": round(throughput_mb_s, 3),
             "Avg number of descriptors": round(descs.mean(), 1),
         }
+        self._reduce_admission(admission, reduced)
+        return reduced
+
+    @staticmethod
+    def _reduce_admission(
+        admission: UnifiedKVAdmissionRuntimeCounters, reduced: dict[str, int | float]
+    ) -> None:
+        if admission.is_empty():
+            return
+        for name in admission.__dataclass_fields__:
+            reduced[f"Admission {name}"] = getattr(admission, name)
 
     @property
     def num_successful_transfers(self) -> int:

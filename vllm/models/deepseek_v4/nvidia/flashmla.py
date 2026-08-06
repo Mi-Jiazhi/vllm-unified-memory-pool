@@ -23,6 +23,15 @@ from vllm.models.deepseek_v4.sparse_mla import (
 from vllm.v1.attention.ops.flashmla import (
     flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
+    get_mla_metadata,
+)
+from vllm.v1.unified_kv.config import get_unified_kv_config
+from vllm.v1.unified_kv.miss_detection import detect_remote_pages
+from vllm.v1.unified_kv.split_attention import (
+    apply_attn_sink,
+    assert_disjoint_cover,
+    compact_selected_slots,
+    merge_split_attention,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -38,6 +47,31 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe()
+        # Resolved lazily from the staging registry on first use. None keeps the
+        # split-attention remote pass failing closed until the worker registers
+        # a provider.
+        self._remote_staging_provider = None
+        self._staging_provider_resolved = False
+
+    def _resolve_staging_provider(self) -> None:
+        """Look up the provider from the build-time registry once.
+
+        Absence is not an error here: the split-attention remote pass asserts on
+        the resolved provider, so a missing registration fails closed at the
+        point of use rather than during model construction.
+        """
+        if self._staging_provider_resolved:
+            return
+        self._staging_provider_resolved = True
+        if get_unified_kv_config().split_attention_enabled:
+            from vllm.v1.unified_kv.staging_registry import (
+                get_staging_provider,
+                has_staging_provider,
+            )
+
+            layer_name = self.prefix
+            if has_staging_provider(layer_name):
+                self._remote_staging_provider = get_staging_provider(layer_name)
 
     def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         return deep_gemm_fp8_o_proj(
@@ -156,6 +190,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
         topk_indices = None
         topk_lens = None
+        split_miss = None
         if not swa_only:
             assert attn_metadata is not None
             assert swa_metadata.is_valid_token is not None
@@ -164,14 +199,40 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             if self.compress_ratio == 4:
                 # C4A: local indices differ per layer (filled by Indexer).
                 assert self.topk_indices_buffer is not None
-                global_indices, topk_lens = compute_global_topk_indices_and_lens(
-                    self.topk_indices_buffer[:num_decode_tokens],
-                    swa_metadata.token_to_req_indices,
-                    attn_metadata.block_table[:num_decodes],
-                    block_size,
-                    is_valid,
-                )
-                topk_indices = global_indices.view(num_decode_tokens, 1, -1)
+                if self._split_attention_enabled():
+                    self._resolve_staging_provider()
+                    split_miss = self._detect_and_split_remote_pages(
+                        self.topk_indices_buffer[:num_decode_tokens],
+                        swa_metadata,
+                        attn_metadata,
+                        num_decodes,
+                        block_size,
+                        is_valid,
+                    )
+                    if split_miss.num_remote == 0:
+                        # 全 local 快速路径：与不做 split 完全一致。
+                        global_indices, topk_lens = (
+                            compute_global_topk_indices_and_lens(
+                                self.topk_indices_buffer[:num_decode_tokens],
+                                swa_metadata.token_to_req_indices,
+                                attn_metadata.block_table[:num_decodes],
+                                block_size,
+                                is_valid,
+                            )
+                        )
+                        topk_indices = global_indices.view(num_decode_tokens, 1, -1)
+                    else:
+                        topk_indices = None
+                        topk_lens = None
+                else:
+                    global_indices, topk_lens = compute_global_topk_indices_and_lens(
+                        self.topk_indices_buffer[:num_decode_tokens],
+                        swa_metadata.token_to_req_indices,
+                        attn_metadata.block_table[:num_decodes],
+                        block_size,
+                        is_valid,
+                    )
+                    topk_indices = global_indices.view(num_decode_tokens, 1, -1)
             else:
                 # C128A: pre-computed during metadata build.
                 topk_indices = attn_metadata.c128a_global_decode_topk_indices
@@ -188,9 +249,22 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # Prepare SWA cache (num_blocks, swa_block_size, 1, head_bytes)
         # Use unsqueeze to preserve strides (handles padded blocks correctly)
         swa_cache = self.swa_cache_layer.kv_cache.unsqueeze(-2)
-        # Reshape KV cache to (num_blocks, block_size, 1, head_bytes)
+        # Keep the original persistent 3-D cache for same-step admission copies.
+        # Attention receives only an unsqueezed view of that cache.
+        persistent_kv_cache = kv_cache
         if kv_cache is not None:
             kv_cache = kv_cache.unsqueeze(-2)
+        if (
+            persistent_kv_cache is not None
+            and self._remote_staging_provider is not None
+        ):
+            finalize = getattr(
+                self._remote_staging_provider,
+                "finalize_replacement_transactions",
+                None,
+            )
+            if finalize is not None:
+                finalize(persistent_kv_cache)
 
         # One FlashMLASchedMeta per layer type, shared across all same-type
         # layers within this decode step. The first forward call per type
@@ -216,6 +290,28 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             "allocate one for this layer type."
         )
 
+        if split_miss is not None and split_miss.num_remote > 0:
+            # Unified KV split attention: remote pages are not resident, so the
+            # single flash_mla_with_kvcache call cannot consume the full top-k
+            # (its global resolution would read the remote sentinel). Run the
+            # local pass now and defer the remote pass to _forward_decode_split.
+            self._forward_decode_split(
+                q=q,
+                swa_cache=swa_cache,
+                kv_cache=kv_cache,
+                persistent_kv_cache=persistent_kv_cache,
+                swa_metadata=swa_metadata,
+                attn_metadata=attn_metadata,
+                split_miss=split_miss,
+                num_decodes=num_decodes,
+                num_decode_tokens=num_decode_tokens,
+                block_size=block_size,
+                topk_indices=self.topk_indices_buffer[:num_decode_tokens],
+                tile_metadata=swa_metadata.tile_sched_c4a,
+                output=output,
+            )
+            return
+
         out, _ = flash_mla_with_kvcache(
             q=q,
             k_cache=swa_cache,
@@ -233,6 +329,377 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             extra_topk_length=topk_lens,
             out=output.unsqueeze(1),
         )
+        if (
+            self.compress_ratio == 4
+            and split_miss is not None
+            and split_miss.num_remote == 0
+        ):
+            self._consume_retained_admissions(persistent_kv_cache)
+
+    @staticmethod
+    def _validate_admission_command(command, identity):
+        from vllm.v1.unified_kv.admission import AdmissionCommand
+
+        if command is None:
+            return None
+        if not isinstance(command, AdmissionCommand):
+            raise TypeError("Unified KV admission lookup returned malformed command.")
+        if command.identity != identity:
+            raise ValueError(
+                "Unified KV admission command identity does not match the staging page."
+            )
+        if command.replacement_phase not in ("prepare", "commit", "rollback"):
+            raise ValueError("Unified KV admission command has invalid phase.")
+        if (
+            isinstance(command.target_block_id, bool)
+            or not isinstance(command.target_block_id, int)
+            or command.target_block_id < 0
+            or isinstance(command.staged_version, bool)
+            or not isinstance(command.staged_version, int)
+            or command.staged_version < 0
+        ):
+            raise ValueError("Unified KV admission command is malformed.")
+        return command
+
+    def _lookup_admission_command(self, identity):
+        lookup = getattr(
+            self._remote_staging_provider, "lookup_admission_command", None
+        )
+        if lookup is None:
+            return None
+        return self._validate_admission_command(lookup(identity), identity)
+
+    def _record_install_result(self, command) -> None:
+        from vllm.v1.unified_kv.admission import AdmissionResult
+
+        victim = command.victim_logical_page_id
+        replacement = victim is not None
+        result = AdmissionResult(
+            request_id=command.request_id,
+            namespace_id=command.namespace_id,
+            layer_name=command.layer_name,
+            logical_page_id=command.logical_page_id,
+            action="install",
+            copy_completed=True,
+            target_block_id=command.target_block_id,
+            victim_logical_page_id=victim,
+            fetch_epoch=command.staging_fetch_epoch,
+            staged_version=command.staged_version,
+            victim_version=command.victim_version,
+            staged_score=command.staged_score,
+            victim_score=command.victim_score,
+            worker_step=0,
+            victim_fetch_epoch=command.victim_fetch_epoch,
+            victim_request_id=command.victim_request_id,
+            victim_request_generation=command.victim_request_generation,
+            replacement_phase="copied" if replacement else "committed",
+        )
+        self._remote_staging_provider.record_admission_result(result)
+
+    def _emit_staged_candidate(self, prepared, page_key) -> None:
+        """Publish a retained page to the provider's candidate callback."""
+        provider = self._remote_staging_provider
+        callback = None
+        for name in (
+            "emit_staged_candidate",
+            "record_staged_candidate",
+            "emit_candidate",
+            "record_candidate",
+        ):
+            callback = getattr(provider, name, None)
+            if callback is not None:
+                break
+        if callback is None:
+            return
+
+        candidate = page_key
+        candidates = getattr(provider, "retained_candidates", None)
+        if candidates is not None:
+            for entry in candidates(prepared.fetch_epoch):
+                key = entry.key
+                if (
+                    key.request_id == page_key.request_id
+                    and key.logical_page_id == page_key.logical_page_id
+                    and key.fetch_epoch == prepared.fetch_epoch
+                ):
+                    candidate = entry
+                    break
+        callback(candidate)
+
+    def _consume_retained_admissions(
+        self,
+        persistent_kv_cache: torch.Tensor | None,
+        *,
+        exclude_keys: frozenset[tuple[str, int]] = frozenset(),
+    ) -> None:
+        provider = self._remote_staging_provider
+        if provider is None or persistent_kv_cache is None:
+            return
+        retained_candidates = getattr(provider, "retained_candidates", None)
+        if retained_candidates is None:
+            return
+        for candidate in retained_candidates():
+            key = candidate.key
+            if (key.request_id, key.logical_page_id) in exclude_keys:
+                continue
+            identity = (
+                key.request_id,
+                key.namespace_id,
+                key.request_generation,
+                self.prefix,
+                key.logical_page_id,
+                key.fetch_epoch,
+            )
+            command = self._lookup_admission_command(identity)
+            if command is None:
+                continue
+            provider.copy_retained_page_to_persistent(
+                persistent_kv_cache,
+                command.target_block_id,
+                request_id=key.request_id,
+                logical_page_id=key.logical_page_id,
+                fetch_epoch=key.fetch_epoch,
+                request_generation=key.request_generation,
+            )
+            self._record_install_result(command)
+            # The retained copy is a device-side transfer; fence it before
+            # returning the arena slot to the provider.
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream())
+            event.synchronize()
+            if not provider.release_retained_page(
+                key.request_id,
+                key.logical_page_id,
+                key.fetch_epoch,
+                key.request_generation,
+            ):
+                raise RuntimeError("Retained Unified KV staging page disappeared.")
+
+    def _split_attention_enabled(self) -> bool:
+        """Whether this layer participates in Unified KV split attention.
+
+        Split attention exists only to serve non-resident pages, so it is active
+        only under a partial warm policy. It is gated on ``compress_ratio == 4``
+        at the call site: C128A/HCA and SWA-only layers never split.
+        """
+        return get_unified_kv_config().split_attention_enabled
+
+    def _detect_and_split_remote_pages(
+        self,
+        topk_indices: torch.Tensor,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+        attn_metadata: DeepseekV4FlashMLAMetadata,
+        num_decodes: int,
+        block_size: int,
+        is_valid: torch.Tensor,
+    ):
+        """Run miss detection on the raw per-layer top-k.
+
+        Must run before global resolution: ``compute_global_topk_indices_and_lens``
+        folds the block-table lookup into the slot id, so residency information
+        is gone afterwards. The block table is indexed by token so padding
+        tokens (``is_valid == 0``) resolve to a row whose page ids are skipped.
+        """
+        num_decode_tokens = topk_indices.shape[0]
+        token_to_req = swa_metadata.token_to_req_indices[:num_decode_tokens]
+        # [num_tokens, max_pages] rows aligned to topk_indices' token order.
+        # Decode tokens' req indices are in [0, num_decodes); prefill tokens
+        # occupy rows num_decodes: and are never present here.
+        block_rows = attn_metadata.block_table[:num_decodes][token_to_req]
+        miss = detect_remote_pages(
+            topk_indices,
+            block_rows,
+            storage_block_size=block_size,
+        )
+        assert_disjoint_cover(miss.page_ids, miss.local_pages, miss.remote_pages)
+        return miss
+
+    def _forward_decode_split(
+        self,
+        *,
+        q: torch.Tensor,
+        swa_cache: torch.Tensor,
+        kv_cache: torch.Tensor | None,
+        persistent_kv_cache: torch.Tensor | None,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+        attn_metadata: DeepseekV4FlashMLAMetadata,
+        split_miss,
+        num_decodes: int,
+        num_decode_tokens: int,
+        block_size: int,
+        topk_indices: torch.Tensor,
+        tile_metadata,
+        output: torch.Tensor,
+    ) -> None:
+        """Local pass + remote pass + LSE merge for one C4A layer.
+
+        The remote pass needs staging bytes that only exist after a fetch. The
+        fetch path is injected through ``_remote_staging_provider``; while it is
+        None the remote pass fails closed rather than reading garbage.
+        """
+        from vllm.v1.unified_kv.split_attention import UNSELECTED_SLOT
+
+        assert self._remote_staging_provider is not None, (
+            "Unified KV split attention reached a non-empty remote set but no "
+            "remote staging provider is installed. Wire the fetch path before "
+            "enabling partial warm policies, or a remote page would be read as "
+            "garbage."
+        )
+
+        token_to_req = swa_metadata.token_to_req_indices[:num_decode_tokens]
+        is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
+        req_ids = attn_metadata.req_id_per_token[:num_decode_tokens]
+
+        # Local pass: mask remote pages to the padding sentinel before global
+        # resolution. compute_global_topk_indices_and_lens expects compressed-
+        # token indices (it divides by block_size internally), so the remote
+        # positions must be -1 here or their sentinel becomes a slot id.
+        local_topk = torch.where(split_miss.is_remote, UNSELECTED_SLOT, topk_indices)
+        local_topk, _ = compact_selected_slots(local_topk)
+        global_local, local_lens = compute_global_topk_indices_and_lens(
+            local_topk,
+            token_to_req,
+            attn_metadata.block_table[:num_decodes],
+            block_size,
+            is_valid,
+        )
+        local_indices = global_local.view(num_decode_tokens, 1, -1)
+
+        # Submit the remote READ before local attention. Correctness-first NIXL
+        # completion is host-polled after the local pass; a CUDA-native
+        # completion bridge can later remove that host wait without changing
+        # this provider boundary.
+        prepared = self._remote_staging_provider.submit(
+            req_ids=req_ids,
+            is_valid=is_valid,
+            topk_indices=topk_indices,
+            is_remote=split_miss.is_remote,
+            storage_block_size=block_size,
+            request_ids=swa_metadata.unified_kv_request_ids,
+            request_generations=getattr(
+                swa_metadata,
+                "unified_kv_request_generations",
+                (0,) * len(swa_metadata.unified_kv_request_ids),
+            ),
+        )
+
+        # The local/remote counts depend on this layer's sparse selection and
+        # residency. FlashMLA plans may only be reused when those lengths are
+        # identical, so split passes use fresh per-layer plan holders.
+        local_tile_metadata = get_mla_metadata()[0]
+        remote_meta = get_mla_metadata()[0]
+
+        try:
+            local_out, local_lse = flash_mla_with_kvcache(
+                q=q,
+                k_cache=swa_cache,
+                block_table=None,
+                head_dim_v=512,
+                tile_scheduler_metadata=local_tile_metadata,
+                cache_seqlens=None,
+                is_fp8_kvcache=True,
+                indices=swa_metadata.decode_swa_indices,
+                topk_length=swa_metadata.decode_swa_lens,
+                softmax_scale=self.scale,
+                attn_sink=None,  # applied once after the merge, never per pass
+                extra_k_cache=kv_cache,
+                extra_indices_in_kvcache=local_indices,
+                extra_topk_length=local_lens,
+            )
+            self._remote_staging_provider.wait(prepared)
+
+            # Remote pass: compressed KV only; SWA is suppressed via
+            # topk_length=0 (zero-width indices are rejected by the kernel).
+            zero_swa = torch.zeros_like(swa_metadata.decode_swa_lens)
+            remote_out, remote_lse = flash_mla_with_kvcache(
+                q=q,
+                k_cache=swa_cache,
+                block_table=None,
+                head_dim_v=512,
+                tile_scheduler_metadata=remote_meta,
+                cache_seqlens=None,
+                is_fp8_kvcache=True,
+                indices=swa_metadata.decode_swa_indices,
+                topk_length=zero_swa,
+                softmax_scale=self.scale,
+                attn_sink=None,
+                extra_k_cache=prepared.staging_cache.unsqueeze(-2),
+                extra_indices_in_kvcache=prepared.remote_indices,
+                extra_topk_length=prepared.remote_lens,
+            )
+
+            merged, merged_lse = merge_split_attention(
+                local_out, local_lse, remote_out, remote_lse
+            )
+            merged = apply_attn_sink(merged, merged_lse, self.attn_sink)
+            output.unsqueeze(1).copy_(merged)
+
+            # Admission is ordered after attention consumed the staging bytes.
+            # Pages without a command become cross-step candidates; retention is
+            # established before the stream fence below.
+            reused_retained = set(getattr(prepared, "reused_retained_page_keys", ()))
+            fetch_epoch_for_page = getattr(
+                self._remote_staging_provider,
+                "fetch_epoch_for_page",
+                lambda _prepared, _page_key: prepared.fetch_epoch,
+            )
+            fresh_page_keys = []
+            for page_key, _ in prepared.page_slots:
+                if page_key in reused_retained:
+                    continue
+                fresh_page_keys.append(page_key)
+                identity = (
+                    page_key.request_id,
+                    page_key.namespace_id,
+                    self.prefix,
+                    page_key.logical_page_id,
+                    fetch_epoch_for_page(prepared, page_key),
+                )
+                command = (
+                    self._lookup_admission_command(identity)
+                    if persistent_kv_cache is not None
+                    else None
+                )
+                if command is None:
+                    retained = self._remote_staging_provider.retain(
+                        prepared, page_key=page_key
+                    )
+                    if not retained:
+                        continue
+                    self._emit_staged_candidate(prepared, page_key)
+                    continue
+
+                # This call runs on the current CUDA stream, after remote
+                # attention has consumed the staging bytes.
+                if command.victim_logical_page_id is None:
+                    self._remote_staging_provider.copy_staged_page_to_persistent(
+                        prepared,
+                        persistent_kv_cache,
+                        command.target_block_id,
+                        page_key=page_key,
+                    )
+                else:
+                    self._remote_staging_provider.copy_replacement_page_to_persistent(
+                        prepared,
+                        persistent_kv_cache,
+                        command.target_block_id,
+                        page_key=page_key,
+                        command=command,
+                    )
+                self._record_install_result(command)
+            self._consume_retained_admissions(
+                persistent_kv_cache,
+                exclude_keys=frozenset(
+                    (key.request_id, key.logical_page_id) for key in fresh_page_keys
+                ),
+            )
+            self._remote_staging_provider.release_after_current_stream(prepared)
+        except Exception:
+            # Error paths are rare; synchronize before recycling slots in case
+            # a CUDA launch succeeded before a later host-side exception.
+            torch.cuda.synchronize()
+            self._remote_staging_provider.abort(prepared)
+            raise
 
     def _forward_prefill(
         self,

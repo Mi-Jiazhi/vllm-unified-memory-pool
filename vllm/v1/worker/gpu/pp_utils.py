@@ -28,7 +28,9 @@ class PendingRecv:
     need_sampled_mask: np.ndarray  # [num_reqs]
     # Snapshot of slot generation counters at receive time, used to
     # detect requests aborted since then.
-    gen_at_receive_np: np.ndarray  # [num_reqs]
+    gen_at_receive_np: np.ndarray
+    # Snapshot of request lifecycle generations at receive time.
+    request_generation_at_receive_np: np.ndarray  # [num_reqs]
 
 
 def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
@@ -80,6 +82,7 @@ class PPHandler:
         # index is freed in RequestStats. Used for invalidating freed req data
         # between PP decodes.
         self.req_idx_gen_np = np.zeros(max_num_reqs, dtype=np.int32)
+        self.request_generation_np = np.zeros(max_num_reqs, dtype=np.int64)
 
         # Dedicated subgroup for the sampled-token broadcast.
         self.broadcast_group = get_pp_group().make_sibling_device_group(
@@ -103,8 +106,12 @@ class PPHandler:
 
         # Skip requests which did not need sampled output and/or those already
         # finished. The post_update kernel skips the -1 entries.
+        generation_changed = (
+            self.request_generation_np[slot.idx_mapping_np]
+            != slot.request_generation_at_receive_np
+        )
         freed = self.req_idx_gen_np[slot.idx_mapping_np] != slot.gen_at_receive_np
-        exclude_mask = freed | ~slot.need_sampled_mask
+        exclude_mask = freed | generation_changed | ~slot.need_sampled_mask
         idx_mapping = slot.idx_mapping
         if exclude_mask.any():
             if exclude_mask.all():
@@ -134,6 +141,11 @@ class PPHandler:
         # Snapshot the per-slot generation counter so a later free of any of
         # these RequestStates request indices is detectable at consume time.
         gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
+        request_generations = input_batch.request_generations_np
+        if request_generations is None:
+            request_generations = np.zeros(input_batch.num_reqs, dtype=np.int64)
+        self.request_generation_np[input_batch.idx_mapping_np] = request_generations
+        request_generation_at_receive_np = request_generations.copy()
 
         num_reqs = input_batch.num_reqs
         with torch.cuda.stream(self.broadcast_stream):
@@ -163,6 +175,7 @@ class PPHandler:
             input_batch.idx_mapping_np,
             need_sampled_mask,
             gen_at_receive_np,
+            request_generation_at_receive_np,
         )
         return bool(need_sampled_mask.all())
 

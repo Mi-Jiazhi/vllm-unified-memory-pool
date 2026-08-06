@@ -21,6 +21,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    assert_no_unhandled_remote_pages,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -50,10 +51,16 @@ class DeepseekV4FlashMLABackend(AttentionBackend):
         "fp8_ds_mla",
         "fp8",  # alias for fp8_ds_mla
     ]
+    # C4A decode splits remote selections into a staging-backed second pass.
+    supports_unified_kv_remote_blocks: ClassVar[bool] = True
 
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
-        return [256]
+        # 64/128 are the C4A main block sizes for CSA storage pages 16/32
+        # (UNIFIED_KV_CSA_STORAGE_PAGE_SIZE); 256 is the default page64
+        # geometry. Kernel-level page16/32 verification lives in
+        # tests/models/deepseek_v4/test_csa_page16_kernels.py.
+        return [64, 128, 256]
 
     @staticmethod
     def get_name() -> str:
@@ -203,6 +210,19 @@ class DeepseekV4FlashMLAMetadataBuilder(
         fast_build: bool = False,
     ) -> DeepseekV4FlashMLAMetadata:
         cm = common_attn_metadata
+        if cm.block_table_by_layer is not None:
+            cm = cm.for_layer(self.layer_names[0])
+        # C4A resolves remote sentinels through its staging-backed split pass.
+        # Other compression modes still clamp block ids below, so they must
+        # reject remote sentinels before that clamp can remap -1 to block 0.
+        assert_no_unhandled_remote_pages(
+            cm,
+            supports_remote_blocks=(
+                self.compress_ratio == 4
+                and DeepseekV4FlashMLABackend.supports_unified_kv_remote_blocks
+            ),
+            backend_name=DeepseekV4FlashMLABackend.get_name(),
+        )
         num_tokens = cm.num_actual_tokens
         starts = np.asarray(cm.query_start_loc_cpu, dtype=np.int32)
         seg_lengths = np.diff(starts)

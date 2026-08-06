@@ -136,6 +136,10 @@ class EngineCoreRequest(
     # KV-transfer request is rejected on the D node before engine admission.
     abort_immediately: bool = False
 
+    # Monotonic engine-local generation. It distinguishes retries that reuse
+    # an externally supplied request ID from delayed results of the old try.
+    request_generation: int = 0
+
     @property
     def params(self) -> SamplingParams | PoolingParams:
         """Return the processed params (sampling or pooling)."""
@@ -199,6 +203,7 @@ class EngineCoreOutput(
     # The number of NaNs in logits.
     # A value greater than 0 indicates that the output is corrupted.
     num_nans_in_logits: int = 0
+    request_generation: int = 0
 
     @property
     def finished(self) -> bool:

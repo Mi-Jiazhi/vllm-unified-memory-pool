@@ -77,8 +77,10 @@ class Request:
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         abort_immediately: bool = False,
+        request_generation: int = 0,
     ) -> None:
         self.request_id = request_id
+        self.request_generation = request_generation
         self.client_index = client_index
         self.priority = priority
         self.sampling_params = sampling_params
@@ -219,6 +221,7 @@ class Request:
             reasoning_ended=request.reasoning_ended,
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
+            request_generation=request.request_generation,
         )
 
     def append_output_token_ids(

@@ -167,8 +167,12 @@ class BlockPool:
         hash_block_size: int,
         enable_kv_cache_events: bool = False,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        namespace_id: int | None = None,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
+        if namespace_id is not None and namespace_id < 0:
+            raise ValueError("namespace_id must be non-negative")
+        self.namespace_id = namespace_id
         self.num_gpu_blocks = num_gpu_blocks
         self.enable_caching = enable_caching
         self.hash_block_size = hash_block_size
@@ -176,6 +180,7 @@ class BlockPool:
         self.blocks: list[KVCacheBlock] = [
             KVCacheBlock(idx) for idx in range(num_gpu_blocks)
         ]
+        self._block_object_ids = {id(block) for block in self.blocks}
         # Free block queue that constructs and manipulates a doubly linked
         # list of free blocks (including eviction candidates when caching is
         # enabled).
@@ -195,6 +200,44 @@ class BlockPool:
         self.kv_event_queue: list[KVCacheEvent] = []
 
         self.metrics_collector = metrics_collector
+        self.namespace_pools: dict[int, BlockPoolNamespace] = {}
+        self._namespace_owner_by_block_object: dict[int, BlockPoolNamespace] = {}
+
+    def get_or_create_namespace(
+        self,
+        namespace_id: int,
+        *,
+        enable_caching: bool = False,
+    ) -> "BlockPoolNamespace":
+        """Get the independent allocator for one packed tensor slot."""
+        namespace = self.namespace_pools.get(namespace_id)
+        if namespace is not None:
+            if namespace.enable_caching != enable_caching:
+                raise ValueError(
+                    f"Namespace {namespace_id} already exists with "
+                    f"enable_caching={namespace.enable_caching}."
+                )
+            return namespace
+        namespace = BlockPoolNamespace(
+            namespace_id=namespace_id,
+            num_gpu_blocks=self.num_gpu_blocks,
+            enable_caching=enable_caching,
+            hash_block_size=self.hash_block_size,
+            enable_kv_cache_events=self.enable_kv_cache_events,
+            metrics_collector=self.metrics_collector,
+        )
+        self.namespace_pools[namespace_id] = namespace
+        self._namespace_owner_by_block_object.update(
+            (id(block), namespace) for block in namespace.blocks
+        )
+        return namespace
+
+    def get_namespace(self, namespace_id: int) -> "BlockPoolNamespace":
+        """Return an existing namespace allocator."""
+        try:
+            return self.namespace_pools[namespace_id]
+        except KeyError as exc:
+            raise KeyError(f"Unknown block-pool namespace {namespace_id}") from exc
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -215,7 +258,8 @@ class BlockPool:
             block_hash_with_group_id = make_block_hash_with_group_id(
                 block_hash, group_id
             )
-            block = self.cached_block_hash_to_block.get_one_block(
+            group_pool = self.namespace_pools.get(group_id, self)
+            block = group_pool.cached_block_hash_to_block.get_one_block(
                 block_hash_with_group_id
             )
             if not block:
@@ -562,13 +606,13 @@ class BlockPool:
                 assert block.ref_cnt == 0
                 block.ref_cnt += 1
                 if self.metrics_collector:
-                    self.metrics_collector.on_block_allocated(block)
+                    self.metrics_collector.on_block_allocated(block, self.namespace_id)
         else:
             for block in ret:
                 assert block.ref_cnt == 0
                 block.ref_cnt += 1
                 if self.metrics_collector:
-                    self.metrics_collector.on_block_allocated(block)
+                    self.metrics_collector.on_block_allocated(block, self.namespace_id)
         return ret
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
@@ -584,7 +628,7 @@ class BlockPool:
         """
         # Clean up metrics tracking first to prevent leaks
         if self.metrics_collector:
-            self.metrics_collector.on_block_evicted(block)
+            self.metrics_collector.on_block_evicted(block, self.namespace_id)
 
         evicted_hashes = self._remove_cached_block_hashes(block)
         if not evicted_hashes:
@@ -609,7 +653,7 @@ class BlockPool:
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
             if self.metrics_collector:
-                self.metrics_collector.on_block_accessed(block)
+                self.metrics_collector.on_block_accessed(block, self.namespace_id)
 
     def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
         """Free a list of blocks. The blocks should be ordered by their
@@ -619,10 +663,29 @@ class BlockPool:
             ordered_blocks: A list of blocks to free ordered by their eviction
                 priority.
         """
+        local_blocks: list[KVCacheBlock] = []
+        namespaced_blocks: dict[BlockPoolNamespace, list[KVCacheBlock]] = {}
+        for block in ordered_blocks:
+            if (
+                self.namespace_id is not None
+                and id(block) not in self._block_object_ids
+            ):
+                raise ValueError(
+                    f"Block {block.block_id} does not belong to namespace "
+                    f"{self.namespace_id}"
+                )
+            namespace = self._namespace_owner_by_block_object.get(id(block))
+            if namespace is None:
+                local_blocks.append(block)
+            else:
+                namespaced_blocks.setdefault(namespace, []).append(block)
+        for namespace, blocks in namespaced_blocks.items():
+            namespace.free_blocks(blocks)
+
         # Identify blocks with hash (LRU cache) and without it (will never match in APC)
         blocks_with_hash = []
         blocks_without_hash = []
-        for block in ordered_blocks:
+        for block in local_blocks:
             block.ref_cnt -= 1
             if block.ref_cnt == 0 and not block.is_null:
                 if block.block_hash is None:
@@ -652,6 +715,10 @@ class BlockPool:
             )
             block = self.blocks[block_id]
             self._maybe_evict_cached_block(block)
+            if self.namespace_id is None:
+                for namespace in self.namespace_pools.values():
+                    if namespace.enable_caching:
+                        namespace._maybe_evict_cached_block(namespace.blocks[block_id])
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -662,22 +729,23 @@ class BlockPool:
             bool: True if the prefix cache is successfully reset,
             False otherwise.
         """
-        num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
-        if num_used_blocks != 1:  # The null block is always marked as used
-            logger.warning(
-                "Failed to reset prefix cache because some "
-                "blocks (%d) are not freed yet",
-                num_used_blocks - 1,
-            )
-            return False
+        pools = (self, *self.namespace_pools.values())
+        for pool in pools:
+            num_used_blocks = pool.num_gpu_blocks - pool.get_num_free_blocks()
+            if num_used_blocks != 1:  # The null block is always marked as used
+                logger.warning(
+                    "Failed to reset prefix cache because namespace %s has "
+                    "%d blocks that are not freed yet",
+                    pool.namespace_id,
+                    num_used_blocks - 1,
+                )
+                return False
 
-        # Remove all hashes so that no new blocks will hit.
-        self.cached_block_hash_to_block = BlockHashToBlockMap()
-        self.cached_block_hashes_by_block.clear()
-
-        # Remove all hashes from all blocks.
-        for block in self.blocks:
-            block.reset_hash()
+        for pool in pools:
+            pool.cached_block_hash_to_block = BlockHashToBlockMap()
+            pool.cached_block_hashes_by_block.clear()
+            for block in pool.blocks:
+                block.reset_hash()
 
         if self.metrics_collector:
             self.metrics_collector.reset()
@@ -706,9 +774,14 @@ class BlockPool:
 
         # Subtract 1 to account for null block.
         total_gpu_blocks = self.num_gpu_blocks - 1
-        if not total_gpu_blocks:
-            return 0
-        return 1.0 - (self.get_num_free_blocks() / total_gpu_blocks)
+        root_usage = (
+            0
+            if not total_gpu_blocks
+            else 1.0 - (self.get_num_free_blocks() / total_gpu_blocks)
+        )
+        return max(
+            (root_usage, *(pool.get_usage() for pool in self.namespace_pools.values()))
+        )
 
     def take_events(self) -> list[KVCacheEvent]:
         """Atomically takes all events and clears the queue.
@@ -720,4 +793,74 @@ class BlockPool:
             return []
         events = self.kv_event_queue
         self.kv_event_queue = []
+        for namespace in self.namespace_pools.values():
+            events.extend(namespace.take_events())
         return events
+
+
+class BlockPoolNamespace(BlockPool):
+    """Independent allocator for one packed KV-cache tensor slot."""
+
+    def __init__(
+        self,
+        *,
+        namespace_id: int,
+        num_gpu_blocks: int,
+        enable_caching: bool,
+        hash_block_size: int,
+        enable_kv_cache_events: bool,
+        metrics_collector: KVCacheMetricsCollector | None,
+    ) -> None:
+        super().__init__(
+            num_gpu_blocks=num_gpu_blocks,
+            enable_caching=enable_caching,
+            hash_block_size=hash_block_size,
+            enable_kv_cache_events=enable_kv_cache_events,
+            metrics_collector=metrics_collector,
+            namespace_id=namespace_id,
+        )
+
+    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        if num_blocks > self.get_num_free_blocks():
+            raise ValueError(
+                f"Cannot get {num_blocks} free blocks from namespace "
+                f"{self.namespace_id}"
+            )
+        if self.enable_caching:
+            return super().get_new_blocks(num_blocks)
+
+        blocks = self.free_block_queue.popleft_n(num_blocks)
+        for block in blocks:
+            assert block.ref_cnt == 0
+            block.ref_cnt = 1
+            if self.metrics_collector:
+                self.metrics_collector.on_block_evicted(block, self.namespace_id)
+                self.metrics_collector.on_block_allocated(block, self.namespace_id)
+        return blocks
+
+    def get_cached_block(
+        self,
+        block_hash: BlockHash,
+        kv_cache_group_ids: list[int],
+    ) -> list[KVCacheBlock] | None:
+        if not self.enable_caching:
+            return None
+        return super().get_cached_block(block_hash, kv_cache_group_ids)
+
+    def cache_full_blocks(self, *args: Any, **kwargs: Any) -> None:
+        if not self.enable_caching:
+            raise RuntimeError(
+                "Prefix caching is disabled for partial Unified KV namespaces."
+            )
+        super().cache_full_blocks(*args, **kwargs)
+
+    def cache_partial_block(
+        self,
+        *args: Any,
+        **kwargs: Any,
+    ) -> BlockHashWithGroupId | None:
+        if not self.enable_caching:
+            raise RuntimeError(
+                "Prefix caching is disabled for partial Unified KV namespaces."
+            )
+        return super().cache_partial_block(*args, **kwargs)

@@ -36,6 +36,24 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        # Initial warm-transfer metadata is short-lived. Partial-residency
+        # requests retain this immutable full producer directory for demand
+        # fetches until decode completion or abort.
+        self._demand_fetch_requests: dict[str, ReqMeta] = {}
+        self._demand_terminal_pending: set[str] = set()
+        self._demand_terminal_notified: dict[str, set[int]] = {}
+        self._demand_terminal_deadlines: dict[str, float] = {}
+        self._demand_terminal_timeout_s = float(
+            self.kv_transfer_config.get_from_extra_config(
+                "unified_kv_terminal_timeout_s", 30.0
+            )
+        )
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        self._unified_kv_demand_enabled = (
+            get_unified_kv_config().split_attention_enabled
+        )
+        self._active_demand_fetch_handles: set[int] = set()
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """
@@ -60,6 +78,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
             # always store metadata for failure recovery
             self._recving_metadata[req_id] = meta
+            if self._unified_kv_demand_enabled:
+                if req_id in self._demand_fetch_requests:
+                    raise RuntimeError(
+                        f"Unified KV NIXL request {req_id!r} was registered twice."
+                    )
+                self._demand_fetch_requests[req_id] = meta
             if remote_engine_id not in self._remote_agents:
                 # Initiate handshake with remote engine to exchange metadata.
                 with self._handshake_lock:
@@ -98,6 +122,78 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # requests sit in the D scheduler WAITING queue.
         self._send_heartbeats(metadata)
 
+    def _read_static_warm_blocks(self, req_id: str, meta: ReqMeta) -> None:
+        assert meta.remote is not None and self.transfer_topo is not None
+        engine_id = meta.remote.engine_id
+        remote_info = self.transfer_topo.get_engine_info(engine_id)
+        if remote_info.remote_tp_size != self.world_size:
+            raise RuntimeError(
+                "Unified KV NIXL static warm transfer currently requires equal "
+                f"P/D TP, got P={remote_info.remote_tp_size}, D={self.world_size}."
+            )
+        remote_rank = self.tp_rank
+        local_handle = self.local_packed_layer_xfer_handle
+        remote_handle = self.remote_packed_layer_xfer_handles.get(engine_id, {}).get(
+            remote_rank
+        )
+        remote_regions = self.remote_packed_layer_regions.get(engine_id, {}).get(
+            remote_rank
+        )
+        if local_handle is None or remote_handle is None or remote_regions is None:
+            raise RuntimeError(
+                "Unified KV NIXL packed layer descriptors are unavailable after "
+                "handshake."
+            )
+
+        local_desc_ids: list[int] = []
+        remote_desc_ids: list[int] = []
+        for transfer in meta.static_warm_transfers:
+            group = self.kv_cache_config.kv_cache_groups[transfer.namespace_id]
+            for layer_name in group.layer_names:
+                local_region = self.local_packed_layer_regions.get(layer_name)
+                remote_region = remote_regions.get(layer_name)
+                if local_region is None or remote_region is None:
+                    raise RuntimeError(
+                        f"Unified KV NIXL missing packed region for {layer_name!r}."
+                    )
+                for source_block, target_block in zip(
+                    transfer.source_block_ids,
+                    transfer.target_block_ids,
+                    strict=True,
+                ):
+                    if not 0 <= source_block < remote_region.num_blocks:
+                        raise IndexError(
+                            f"Unified KV source block {source_block} out of range "
+                            f"for {layer_name!r}."
+                        )
+                    if not 0 <= target_block < local_region.num_blocks:
+                        raise IndexError(
+                            f"Unified KV target block {target_block} out of range "
+                            f"for {layer_name!r}."
+                        )
+                    local_desc_ids.append(
+                        local_region.region_ordinal * local_region.num_blocks
+                        + target_block
+                    )
+                    remote_desc_ids.append(
+                        remote_region.region_ordinal * remote_region.num_blocks
+                        + source_block
+                    )
+
+        if not local_desc_ids:
+            self._recving_transfers[req_id] = []
+            return
+        handle = self.nixl_wrapper.make_prepped_xfer(
+            "READ",
+            local_handle,
+            local_desc_ids,
+            remote_handle,
+            remote_desc_ids,
+            notif_msg="",
+        )
+        self.nixl_wrapper.transfer(handle)
+        self._recving_transfers[req_id].append(handle)
+
     def _read_blocks_for_req(self, req_id: str, meta: ReqMeta):
         assert meta.remote is not None and self.transfer_topo is not None
         engine_id = meta.remote.engine_id
@@ -107,12 +203,19 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         plan = self.tp_mappings[engine_id]
         remote_info = self.transfer_topo.get_engine_info(engine_id)
         tp_ratio = self.transfer_topo.tp_ratio(remote_info.remote_tp_size)
+        if meta.static_warm_transfers:
+            self._read_static_warm_blocks(req_id, meta)
+            return
 
-        meta.remote.block_ids = self._logical_to_remote_kernel_block_ids(
-            meta.remote.block_ids,
+        remote_logical_block_ids = (
+            meta.initial_remote_block_ids
+            if meta.initial_remote_block_ids is not None
+            else meta.remote.block_ids
+        )
+        remote_block_ids = self._logical_to_remote_kernel_block_ids(
+            remote_logical_block_ids,
             remote_info.remote_physical_blocks_per_logical,
         )
-        remote_block_ids = meta.remote.block_ids
         local_block_ids = meta.local_physical_block_ids
         num_groups = len(local_block_ids)
         read_specs = [
@@ -175,9 +278,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 remote_request_id=meta.remote.request_id,
                 local_xfer_side_handle=local_xfer_side_handle,
                 remote_xfer_side_handle=remote_xfer_side_handle,
+                notify_completion=not self._unified_kv_demand_enabled,
             )
 
-        if self.use_mla and tp_ratio < 0 and read_specs:
+        if (
+            self.use_mla
+            and tp_ratio < 0
+            and read_specs
+            and not self._unified_kv_demand_enabled
+        ):
             # ..but we still need to notify the other remote ranks that we
             # have the blocks we need so they can update the request state.
             notif_id = f"{meta.remote.request_id}:{self.world_size}".encode()
@@ -194,6 +303,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         remote_request_id: str,
         local_xfer_side_handle: int,
         remote_xfer_side_handle: int,
+        notify_completion: bool = True,
     ):
         """
         Post a READ point-to-point xfer request from a single local worker to
@@ -249,7 +359,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Full prefix cache hit: do not need to read remote blocks,
         # just notify P worker that we have the blocks we need.
         if len(local_block_ids) == 0:
-            # A full prefix cache hit is indicated with an empty list.
+            # A full prefix cache hit is indicated with an empty list. Unified
+            # partial residency retains the producer lease until decode ends.
+            if not notify_completion:
+                return
             agent_name = self._remote_agents[dst_engine_id][remote_rank]
             try:
                 self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
@@ -306,7 +419,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 local_block_descs_ids,
                 remote_xfer_side_handle,
                 remote_block_descs_ids,
-                notif_msg=notif_id,
+                notif_msg=notif_id if notify_completion else "",
             )
 
             # Begin async xfer.
@@ -380,3 +493,71 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     self._reqs_to_process.remove(req_id)
                     self._reqs_to_send.pop(req_id, None)
         return notified_req_ids
+
+    def _send_demand_terminal_notifications(self) -> None:
+        now = time.monotonic()
+        for req_id in list(self._demand_terminal_pending):
+            deadline = self._demand_terminal_deadlines.get(req_id)
+            if deadline is not None and now >= deadline:
+                logger.warning(
+                    "Unified KV terminal notification for request %s timed out; "
+                    "dropping consumer state and relying on producer lease TTL.",
+                    req_id,
+                )
+                self._demand_terminal_pending.discard(req_id)
+                self._demand_terminal_notified.pop(req_id, None)
+                self._demand_terminal_deadlines.pop(req_id, None)
+                self._demand_fetch_requests.pop(req_id, None)
+                continue
+            # Do not let producer pages go while the initial READ is active.
+            if req_id in self._recving_transfers:
+                continue
+            meta = self._demand_fetch_requests.get(req_id)
+            if meta is None or meta.remote is None:
+                self._demand_terminal_pending.discard(req_id)
+                continue
+            engine_id = meta.remote.engine_id
+            plan = self.tp_mappings.get(engine_id)
+            remote_agents = self._remote_agents.get(engine_id)
+            if plan is None or remote_agents is None:
+                continue
+            notified = self._demand_terminal_notified.setdefault(req_id, set())
+            notif_id = f"{meta.remote.request_id}:{self.world_size}".encode()
+            for remote_rank in plan.all_source_ranks:
+                if remote_rank in notified:
+                    continue
+                agent_name = remote_agents.get(remote_rank)
+                if agent_name is None:
+                    break
+                try:
+                    self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Unified KV terminal notification failed for request %s "
+                        "remote rank %s: %s",
+                        req_id,
+                        remote_rank,
+                        exc,
+                    )
+                    self.xfer_stats.record_failed_notification()
+                    break
+                notified.add(remote_rank)
+            required = set(plan.all_source_ranks)
+            if notified == required:
+                self._demand_terminal_pending.discard(req_id)
+                self._demand_terminal_notified.pop(req_id, None)
+                self._demand_terminal_deadlines.pop(req_id, None)
+                self._demand_fetch_requests.pop(req_id, None)
+
+    def get_finished(
+        self, finished_req_ids: set[str] | None = None
+    ) -> tuple[set[str], set[str]]:
+        done_sending, done_recving = super().get_finished(finished_req_ids)
+        if finished_req_ids:
+            newly_finished = finished_req_ids & self._demand_fetch_requests.keys()
+            self._demand_terminal_pending.update(newly_finished)
+            deadline = time.monotonic() + self._demand_terminal_timeout_s
+            for req_id in newly_finished:
+                self._demand_terminal_deadlines.setdefault(req_id, deadline)
+        self._send_demand_terminal_notifications()
+        return done_sending, done_recving

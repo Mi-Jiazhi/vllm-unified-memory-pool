@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import time
+from collections import Counter
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -31,6 +32,8 @@ from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
 
 logger = init_logger(__name__)
+
+_request_generations: Counter[str] = Counter()
 
 
 class InputProcessor:
@@ -230,6 +233,8 @@ class InputProcessor:
                 " passed to vLLM; use the request_id field."
             )
         request.external_req_id = request.request_id
+        request.request_generation = _request_generations[request.external_req_id]
+        _request_generations[request.external_req_id] += 1
         if envs.VLLM_DISABLE_REQUEST_ID_RANDOMIZATION:
             logger.warning_once(
                 "VLLM_DISABLE_REQUEST_ID_RANDOMIZATION is set and will be "

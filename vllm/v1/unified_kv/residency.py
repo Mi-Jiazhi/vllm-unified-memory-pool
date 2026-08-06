@@ -1,0 +1,467 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Backend-agnostic Unified KV page residency metadata."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from enum import IntEnum
+from threading import RLock
+from typing import Any
+
+REMOTE_PAGE_BLOCK_ID = -1
+
+
+class PageResidencyState(IntEnum):
+    """Decode-side residency state for one logical KV page."""
+
+    REMOTE = 0
+    FETCHING = 1
+    LOCAL_READY = 2
+    EVICTING = 3
+    STAGED = 4
+
+
+@dataclass(frozen=True, slots=True)
+class ResidencyKey:
+    """Identity of a logical page in a request namespace."""
+
+    namespace_id: int
+    request_id: str
+    logical_page_id: int
+    request_generation: int = 0
+
+
+class ResidencyTransitionError(RuntimeError):
+    """Raised when a residency compare-and-swap cannot be applied."""
+
+
+_UNSET = object()
+
+
+@dataclass(frozen=True, slots=True)
+class ResidencyRecord:
+    """Immutable state and payload for one logical page."""
+
+    key: ResidencyKey
+    state: PageResidencyState
+    local_block_id: int | None = None
+    staging_slot: int | None = None
+    fetch_epoch: int | None = None
+    version: int = 0
+    last_reason: str = "init"
+
+    def __post_init__(self) -> None:
+        try:
+            state = PageResidencyState(self.state)
+        except ValueError as exc:
+            raise ValueError(f"unknown residency state: {self.state!r}") from exc
+        object.__setattr__(self, "state", state)
+        if state in (
+            PageResidencyState.REMOTE,
+            PageResidencyState.STAGED,
+            PageResidencyState.FETCHING,
+        ):
+            if state == PageResidencyState.REMOTE:
+                if self.local_block_id is not None or self.staging_slot is not None:
+                    raise ValueError(
+                        "REMOTE pages cannot carry local or staging payload"
+                    )
+            elif self.staging_slot is None or self.fetch_epoch is None:
+                raise ValueError(
+                    f"{state.name} pages require staging_slot and fetch_epoch"
+                )
+            if self.local_block_id is not None:
+                raise ValueError(f"{state.name} pages cannot carry local payload")
+        elif state == PageResidencyState.LOCAL_READY:
+            if self.local_block_id is None or self.staging_slot is not None:
+                raise ValueError(
+                    "LOCAL_READY pages require local_block_id and no staging_slot"
+                )
+        elif state == PageResidencyState.EVICTING:
+            if self.local_block_id is None or self.staging_slot is not None:
+                raise ValueError(
+                    "EVICTING pages require local_block_id and no staging_slot"
+                )
+
+
+@dataclass(frozen=True, slots=True)
+class _TransitionRequest:
+    key: ResidencyKey
+    expected_state: PageResidencyState
+    target_state: PageResidencyState
+    expected_epoch: object = _UNSET
+    local_block_id: object = _UNSET
+    staging_slot: object = _UNSET
+    fetch_epoch: object = _UNSET
+    reason: str = "transition"
+
+
+class ResidencyStateStore:
+    """Thread-safe compare-and-swap store for page residency state."""
+
+    _ALLOWED_TRANSITIONS = frozenset(
+        {
+            (PageResidencyState.REMOTE, PageResidencyState.FETCHING),
+            (PageResidencyState.FETCHING, PageResidencyState.STAGED),
+            (PageResidencyState.FETCHING, PageResidencyState.REMOTE),
+            (PageResidencyState.STAGED, PageResidencyState.REMOTE),
+            (PageResidencyState.STAGED, PageResidencyState.LOCAL_READY),
+            (PageResidencyState.REMOTE, PageResidencyState.LOCAL_READY),
+            (PageResidencyState.LOCAL_READY, PageResidencyState.EVICTING),
+            (PageResidencyState.EVICTING, PageResidencyState.REMOTE),
+            (PageResidencyState.EVICTING, PageResidencyState.LOCAL_READY),
+        }
+    )
+
+    def __init__(self) -> None:
+        self._records: dict[ResidencyKey, ResidencyRecord] = {}
+        self._history: dict[ResidencyKey, list[ResidencyRecord]] = {}
+        self._lock = RLock()
+
+    def ensure_remote(
+        self, key: ResidencyKey, *, reason: str = "init"
+    ) -> ResidencyRecord:
+        """Create a remote record, or return an existing remote record."""
+        with self._lock:
+            record = self._records.get(key)
+            if record is not None:
+                if record.state != PageResidencyState.REMOTE:
+                    raise ResidencyTransitionError(
+                        f"{key!r} is {record.state.name}, not REMOTE"
+                    )
+                return record
+            record = ResidencyRecord(
+                key=key, state=PageResidencyState.REMOTE, last_reason=reason
+            )
+            self._records[key] = record
+            self._history[key] = [record]
+            return record
+
+    def initialize_local(
+        self, key: ResidencyKey, local_block_id: int, *, reason: str = "init"
+    ) -> ResidencyRecord:
+        """Create an initially resident local record."""
+        if local_block_id == REMOTE_PAGE_BLOCK_ID:
+            raise ValueError("local block id uses the remote sentinel")
+        with self._lock:
+            if key in self._records:
+                raise ResidencyTransitionError(f"record already exists for {key!r}")
+            record = ResidencyRecord(
+                key=key,
+                state=PageResidencyState.LOCAL_READY,
+                local_block_id=local_block_id,
+                last_reason=reason,
+            )
+            self._records[key] = record
+            self._history[key] = [record]
+            return record
+
+    def transition(
+        self,
+        key: ResidencyKey,
+        expected_state: PageResidencyState,
+        target_state: PageResidencyState,
+        expected_epoch: object = _UNSET,
+        *,
+        local_block_id: object = _UNSET,
+        staging_slot: object = _UNSET,
+        fetch_epoch: object = _UNSET,
+        reason: str = "transition",
+    ) -> ResidencyRecord:
+        """Atomically transition one page after validating state and epoch."""
+        request = _TransitionRequest(
+            key=key,
+            expected_state=PageResidencyState(expected_state),
+            target_state=PageResidencyState(target_state),
+            expected_epoch=expected_epoch,
+            local_block_id=local_block_id,
+            staging_slot=staging_slot,
+            fetch_epoch=fetch_epoch,
+            reason=reason,
+        )
+        with self._lock:
+            record = self._records.get(key)
+            if record is None:
+                raise ResidencyTransitionError(f"no record for {key!r}")
+            updated = self._validate_and_apply(record, request)
+            self._records[key] = updated
+            self._history[key].append(updated)
+            return updated
+
+    def transition_many(
+        self,
+        transitions: Sequence[Mapping[str, Any] | Sequence[Any]],
+        *,
+        reason: str = "transition_many",
+    ) -> tuple[ResidencyRecord, ...]:
+        """Apply transitions atomically; no record changes on any failure."""
+        requests = tuple(self._parse_transition(item, reason) for item in transitions)
+        with self._lock:
+            working = dict(self._records)
+            updated: list[ResidencyRecord] = []
+            for request in requests:
+                record = working.get(request.key)
+                if record is None:
+                    raise ResidencyTransitionError(f"no record for {request.key!r}")
+                next_record = self._validate_and_apply(record, request)
+                working[request.key] = next_record
+                updated.append(next_record)
+            self._records = working
+            for record in updated:
+                self._history.setdefault(record.key, []).append(record)
+            return tuple(updated)
+
+    def snapshot(
+        self, key: ResidencyKey | None = None
+    ) -> ResidencyRecord | dict[ResidencyKey, ResidencyRecord] | None:
+        """Return an immutable record, or a copy of all records."""
+        with self._lock:
+            if key is not None:
+                return self._records.get(key)
+            return dict(self._records)
+
+    def snapshot_request(
+        self, namespace_id: int, request_id: str
+    ) -> tuple[ResidencyRecord, ...]:
+        """Return a stable logical-page-ordered snapshot for one request."""
+        with self._lock:
+            records = [
+                record
+                for key, record in self._records.items()
+                if key.namespace_id == namespace_id and key.request_id == request_id
+            ]
+            return tuple(sorted(records, key=lambda record: record.key.logical_page_id))
+
+    def discard_request(self, namespace_id: int, request_id: str) -> int:
+        """Discard all records for a request and return the number removed."""
+        with self._lock:
+            keys = [
+                key
+                for key in self._records
+                if key.namespace_id == namespace_id and key.request_id == request_id
+            ]
+            for key in keys:
+                del self._records[key]
+                self._history.pop(key, None)
+            return len(keys)
+
+    def trace(
+        self, key: ResidencyKey | None = None
+    ) -> tuple[ResidencyRecord, ...] | dict[ResidencyKey, tuple[ResidencyRecord, ...]]:
+        """Return immutable state history for one key or all keys."""
+        with self._lock:
+            if key is not None:
+                return tuple(self._history.get(key, ()))
+            return {item: tuple(history) for item, history in self._history.items()}
+
+    def restore_snapshot(
+        self,
+        records: Mapping[ResidencyKey, ResidencyRecord],
+        *,
+        reason: str,
+    ) -> tuple[ResidencyRecord, ...]:
+        """Restore transaction records without moving versions backwards.
+
+        This is intentionally narrower than a general mutation API: callers
+        provide an exact transaction snapshot, and every existing record is
+        restored to the snapshot payload with a fresh monotonically increasing
+        version.  It is used only for aborting a multi-object replacement after
+        another object has already been changed.
+        """
+        if not reason:
+            raise ValueError("reason must be non-empty")
+        with self._lock:
+            updated: list[ResidencyRecord] = []
+            for key, snapshot in records.items():
+                current = self._records.get(key)
+                if current is None:
+                    raise ResidencyTransitionError(
+                        f"cannot restore missing residency record {key!r}"
+                    )
+                restored = replace(
+                    snapshot,
+                    version=max(current.version, snapshot.version) + 1,
+                    last_reason=reason,
+                )
+                self._records[key] = restored
+                self._history.setdefault(key, []).append(restored)
+                updated.append(restored)
+            return tuple(updated)
+
+    def _validate_and_apply(
+        self, record: ResidencyRecord, request: _TransitionRequest
+    ) -> ResidencyRecord:
+        if record.state != request.expected_state:
+            raise ResidencyTransitionError(
+                f"{record.key!r} expected {request.expected_state.name}, "
+                f"found {record.state.name}"
+            )
+        if (
+            request.expected_epoch is not _UNSET
+            and record.fetch_epoch != request.expected_epoch
+        ):
+            raise ResidencyTransitionError(
+                f"stale fetch epoch for {record.key!r}: expected "
+                f"{request.expected_epoch!r}, found {record.fetch_epoch!r}"
+            )
+        pair = (record.state, request.target_state)
+        if pair not in self._ALLOWED_TRANSITIONS:
+            raise ResidencyTransitionError(
+                f"illegal residency transition {record.state.name} -> "
+                f"{request.target_state.name} for {record.key!r}"
+            )
+
+        local = (
+            record.local_block_id
+            if request.local_block_id is _UNSET
+            else request.local_block_id
+        )
+        slot = (
+            record.staging_slot
+            if request.staging_slot is _UNSET
+            else request.staging_slot
+        )
+        epoch = (
+            record.fetch_epoch if request.fetch_epoch is _UNSET else request.fetch_epoch
+        )
+        target = request.target_state
+        if target == PageResidencyState.REMOTE:
+            local = slot = epoch = None
+        elif target in (PageResidencyState.FETCHING, PageResidencyState.STAGED):
+            local = None
+        elif target == PageResidencyState.LOCAL_READY:
+            slot = epoch = None
+            if local is None and record.state == PageResidencyState.EVICTING:
+                local = record.local_block_id
+        elif target == PageResidencyState.EVICTING:
+            slot = epoch = None
+            if local is None:
+                local = record.local_block_id
+        try:
+            return ResidencyRecord(
+                key=record.key,
+                state=target,
+                local_block_id=local,
+                staging_slot=slot,
+                fetch_epoch=epoch,
+                version=record.version + 1,
+                last_reason=request.reason,
+            )
+        except (TypeError, ValueError) as exc:
+            raise ResidencyTransitionError(str(exc)) from exc
+
+    @staticmethod
+    def _parse_transition(
+        item: Mapping[str, Any] | Sequence[Any], default_reason: str
+    ) -> _TransitionRequest:
+        if isinstance(item, Mapping):
+            values = dict(item)
+            key = values.pop("key")
+            values.setdefault("reason", default_reason)
+            return _TransitionRequest(
+                key=key,
+                expected_state=PageResidencyState(values.pop("expected_state")),
+                target_state=PageResidencyState(values.pop("target_state")),
+                **values,
+            )
+        values = tuple(item)
+        if len(values) < 3:
+            raise ValueError(
+                "each transition needs key, expected_state, and target_state"
+            )
+        key, expected_state, target_state = values[:3]
+        extras = values[3:]
+        if len(extras) == 1 and isinstance(extras[0], Mapping):
+            fields = dict(extras[0])
+        else:
+            names = (
+                "expected_epoch",
+                "local_block_id",
+                "staging_slot",
+                "fetch_epoch",
+                "reason",
+            )
+            if len(extras) > len(names):
+                raise ValueError("too many positional transition fields")
+            fields = dict(zip(names, extras))
+        fields.setdefault("reason", default_reason)
+        return _TransitionRequest(
+            key=key,
+            expected_state=PageResidencyState(expected_state),
+            target_state=PageResidencyState(target_state),
+            **fields,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class LogicalPageEntry:
+    """Metadata for one logical KV page under partial residency."""
+
+    logical_page_id: int
+    state: PageResidencyState
+    local_block_id: int | None
+    remote_owner_rank: int | None = None
+    score: float | None = None
+    last_access_step: int = 0
+
+    @property
+    def is_local(self) -> bool:
+        return self.state == PageResidencyState.LOCAL_READY
+
+    @property
+    def block_id_or_remote(self) -> int:
+        if self.local_block_id is None:
+            return REMOTE_PAGE_BLOCK_ID
+        return self.local_block_id
+
+
+def build_page_residency(
+    num_pages: int,
+    local_block_ids_by_page: Mapping[int, int],
+    *,
+    remote_owner_rank: int | None = None,
+    scores: Sequence[float] | None = None,
+) -> list[LogicalPageEntry]:
+    """Build explicit residency entries for logical KV pages.
+
+    Args:
+        num_pages: Number of logical pages in the request/layer.
+        local_block_ids_by_page: Mapping from logical page id to local physical
+            block id. Pages absent from the mapping are marked remote.
+        remote_owner_rank: Optional prefill/producer rank that owns remote pages.
+        scores: Optional page scores carried as metadata.
+
+    Returns:
+        One residency entry per logical page, in logical-page order.
+    """
+    entries: list[LogicalPageEntry] = []
+    for logical_page_id in range(max(0, num_pages)):
+        local_block_id = local_block_ids_by_page.get(logical_page_id)
+        if local_block_id == REMOTE_PAGE_BLOCK_ID:
+            raise ValueError(
+                f"Local block id for logical page {logical_page_id} uses the "
+                f"remote sentinel {REMOTE_PAGE_BLOCK_ID}."
+            )
+        state = (
+            PageResidencyState.LOCAL_READY
+            if local_block_id is not None
+            else PageResidencyState.REMOTE
+        )
+        score = (
+            scores[logical_page_id]
+            if scores is not None and logical_page_id < len(scores)
+            else None
+        )
+        entries.append(
+            LogicalPageEntry(
+                logical_page_id=logical_page_id,
+                state=state,
+                local_block_id=local_block_id,
+                remote_owner_rank=remote_owner_rank,
+                score=score,
+            )
+        )
+    return entries

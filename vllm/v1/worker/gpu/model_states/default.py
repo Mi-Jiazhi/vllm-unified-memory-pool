@@ -169,5 +169,20 @@ class DefaultModelState(ModelState):
             positions=input_batch.positions,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.rswa_prefix_lens,
+            unified_kv_request_ids=tuple(input_batch.req_ids[:num_reqs]),
+            unified_kv_request_generations=(
+                tuple(
+                    int(value)
+                    for value in input_batch.request_generations_np[:num_reqs]
+                )
+                if input_batch.request_generations_np is not None
+                else None
+            ),
+            unified_kv_prompt_lens=tuple(
+                int(value) for value in input_batch.prefill_len_np[:num_reqs]
+            ),
+            unified_kv_computed_starts=tuple(
+                int(value) for value in input_batch.num_computed_tokens_np[:num_reqs]
+            ),
         )
         return attn_metadata

@@ -12,6 +12,7 @@ and worker classes; the connector classes here only forward calls.
 * ``NixlConnector`` – backward-compatible alias for :class:`NixlPullConnector`.
 """
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -27,6 +28,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorWorkerMetadata,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -72,6 +74,11 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+    from vllm.v1.unified_kv.staging import StagingArena
+    from vllm.v1.unified_kv.staging_fetch import (
+        StagingPageGeometry,
+        UnifiedKVStagingFetchBackend,
+    )
 
 logger = init_logger(__name__)
 
@@ -160,6 +167,13 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler Side Methods
     ############################################################
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        commands = getattr(
+            connector_metadata, "unified_kv_admission_commands", None
+        )
+        self.bind_unified_kv_admission_commands(commands)
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
@@ -183,9 +197,20 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
 
+    def queue_unified_kv_admission_commands(self, metadata: object | None) -> None:
+        super().queue_unified_kv_admission_commands(metadata)
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.queue_unified_kv_admission_commands(metadata)
+
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
+
+    def update_connector_worker_meta(
+        self, worker_meta: KVConnectorWorkerMetadata | None
+    ) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.update_connector_worker_meta(worker_meta)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
@@ -222,6 +247,92 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     ############################################################
     # Worker Side Methods
     ############################################################
+    def bind_unified_kv_admission_commands(self, metadata) -> None:
+        super().bind_unified_kv_admission_commands(metadata)
+        if self.connector_worker is not None:
+            self.connector_worker.bind_unified_kv_admission_commands(metadata)
+
+    def get_unified_kv_admission_command(self, identity):
+        if self.connector_worker is None:
+            return None
+        return self.connector_worker.get_unified_kv_admission_command(identity)
+
+    def record_unified_kv_admission_result(self, result: object) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.record_unified_kv_admission_result(result)
+
+    def record_unified_kv_staged_candidate(self, candidate: object) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.record_unified_kv_staged_candidate(candidate)
+
+    def record_unified_kv_admission_backend_duplicate_reads(
+        self, count: int = 1
+    ) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.record_unified_kv_admission_backend_duplicate_reads(
+                count
+            )
+
+    def record_unified_kv_admission_copy(
+        self, count: int = 1, payload_bytes: int = 0
+    ) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.record_unified_kv_admission_copy(
+                count, payload_bytes
+            )
+
+    def record_unified_kv_admission_retained(
+        self, count: int = 1, occupancy: int | None = None
+    ) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.record_unified_kv_admission_retained(
+                count, occupancy
+            )
+
+    def record_unified_kv_admission_rejected(self, count: int = 1) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.record_unified_kv_admission_rejected(count)
+
+    def record_unified_kv_admission_duplicate_read(self, count: int = 1) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.record_unified_kv_admission_duplicate_read(count)
+
+    def record_unified_kv_admission_retained_hit(self, count: int = 1) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.record_unified_kv_admission_retained_hit(count)
+
+    def record_unified_kv_admission_retained_release(self, count: int = 1) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.record_unified_kv_admission_retained_release(
+                count
+            )
+
+    record_unified_kv_copy = record_unified_kv_admission_copy
+    record_unified_kv_retained = record_unified_kv_admission_retained
+    record_unified_kv_rejected = record_unified_kv_admission_rejected
+    record_unified_kv_admission_worker_copy = record_unified_kv_admission_copy
+    record_unified_kv_admission_worker_retained = (
+        record_unified_kv_admission_retained
+    )
+    record_unified_kv_admission_worker_rejected = (
+        record_unified_kv_admission_rejected
+    )
+    record_unified_kv_duplicate_read = record_unified_kv_admission_duplicate_read
+    record_unified_kv_retained_hit = record_unified_kv_admission_retained_hit
+    record_unified_kv_retained_release = record_unified_kv_admission_retained_release
+
+    def set_unified_kv_request_generations(
+        self, generations: dict[str, int]
+    ) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.set_unified_kv_request_generations(generations)
+
+    def release_unified_kv_staging(
+        self, finished_req_ids: set[str] | set[tuple[str, int]]
+    ) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.release_unified_kv_staging(finished_req_ids)
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
@@ -239,7 +350,7 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """Get the finished recving and sending requests."""
         assert self.connector_worker is not None
-        return self.connector_worker.get_finished()
+        return self.connector_worker.get_finished(finished_req_ids)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get block IDs that failed to load via NIXL."""
@@ -250,6 +361,40 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_worker is None:
             return None
         return self.connector_worker.get_kv_connector_stats()
+
+    def build_connector_worker_meta(self):
+        if self.connector_worker is None:
+            return None
+        warm_meta = self.connector_worker.build_connector_worker_meta()
+        build_admission_meta = getattr(
+            self.connector_worker, "build_unified_kv_admission_worker_meta", None
+        )
+        admission_meta = (
+            None if build_admission_meta is None else build_admission_meta()
+        )
+        if warm_meta is None:
+            return admission_meta
+        if admission_meta is None:
+            return warm_meta
+        from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+            MultiKVConnectorWorkerMetadata,
+        )
+
+        return MultiKVConnectorWorkerMetadata(
+            metadata=(warm_meta, admission_meta)
+        )
+
+    def build_unified_kv_admission_worker_meta(self):
+        if self.connector_worker is None:
+            return None
+        build_meta = getattr(
+            self.connector_worker,
+            "build_unified_kv_admission_worker_meta",
+            None,
+        )
+        if build_meta is None:
+            return None
+        return build_meta()
 
     @classmethod
     def build_kv_connector_stats(
@@ -339,6 +484,22 @@ class NixlPullConnector(NixlBaseConnector):
                 vllm_config, self.engine_id, kv_cache_config
             )
 
+    def create_unified_kv_staging_fetch_backend(
+        self,
+        *,
+        arena: "StagingArena",
+        layer_geometries: Mapping[str, "StagingPageGeometry"],
+    ) -> "UnifiedKVStagingFetchBackend | None":
+        if self.connector_worker is None:
+            return None
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.staging_fetch import (
+            NixlUnifiedKVStagingFetchBackend,
+        )
+
+        return NixlUnifiedKVStagingFetchBackend(
+            self.connector_worker, arena, layer_geometries
+        )
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
         assert isinstance(self.connector_worker, NixlPullConnectorWorker)
@@ -356,6 +517,13 @@ class NixlPushConnector(NixlBaseConnector):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, role, kv_cache_config)
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        if get_unified_kv_config().split_attention_enabled:
+            raise RuntimeError(
+                "Unified KV partial residency requires the NixlConnector "
+                "Pull/READ path; NixlPushConnector is not supported."
+            )
         self.connector_scheduler: NixlPushConnectorScheduler | None = None
         self.connector_worker: NixlPushConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
