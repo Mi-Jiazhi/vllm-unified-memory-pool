@@ -462,6 +462,98 @@ def test_reuse_retained_slot_does_not_allocate_or_fetch_again():
     arena.assert_invariants()
 
 
+def test_reuse_retained_pages_handles_mixed_hits_and_misses():
+    arena = _arena(capacity_pages=4)
+    source_epoch = arena.begin_event(0)
+    slots = arena.claim(0, [("r0", 1), ("r0", 2)])
+    arena.retain(0, "layer.0", "r0", 1, source_epoch, 7)
+    arena.retain(0, "layer.0", "r0", 2, source_epoch, 7)
+    arena.release_event(0, source_epoch)
+
+    current_epoch = arena.begin_event(0)
+    reused = arena.reuse_retained_pages(
+        0,
+        "layer.0",
+        [("r0", 1, 7), ("r0", 3, 7), ("r0", 1, 7), ("r0", 2, 7)],
+    )
+
+    assert tuple(reused) == (("r0", 1, 7), ("r0", 2, 7))
+    assert reused[("r0", 1, 7)].staging_block_id == slots[("r0", 1)]
+    assert reused[("r0", 2, 7)].staging_block_id == slots[("r0", 2)]
+    assert all(entry.last_access_tick == arena._event_tick for entry in reused.values())
+    assert arena.lookup(0, "r0", 1) == slots[("r0", 1)]
+    assert arena.lookup(0, "r0", 2) == slots[("r0", 2)]
+    assert arena.lookup(0, "r0", 3) == NO_STAGING_SLOT
+    assert arena.current_epoch(0) == current_epoch
+    assert arena.free_pages == 2
+    arena.assert_invariants()
+
+
+def test_reuse_retained_pages_selects_newest_epoch_and_generation():
+    arena = _arena(capacity_pages=3)
+    first_epoch = arena.begin_event(0)
+    first_slot = arena.claim(0, [("r0", 1)])[("r0", 1)]
+    arena.retain(0, "layer.0", "r0", 1, first_epoch, 7)
+    arena.release_event(0, first_epoch)
+
+    second_epoch = arena.begin_event(0)
+    second_slot = arena.claim(0, [("r0", 1)])[("r0", 1)]
+    arena.retain(0, "layer.0", "r0", 1, second_epoch, 7)
+    arena.release_event(0, second_epoch)
+
+    arena.begin_event(0)
+    reused = arena.reuse_retained_pages(0, "layer.0", [("r0", 1, 8), ("r0", 1, 7)])
+
+    assert first_slot != second_slot
+    assert tuple(reused) == (("r0", 1, 7),)
+    assert reused[("r0", 1, 7)].key.fetch_epoch == second_epoch
+    assert reused[("r0", 1, 7)].staging_block_id == second_slot
+    assert arena.lookup(0, "r0", 1) == second_slot
+    arena.assert_invariants()
+
+
+def test_reuse_retained_pages_preserves_partial_failure_order():
+    arena = _arena(capacity_pages=6)
+    source_epoch = arena.begin_event(0)
+    pages = [("r0", 1), ("r0", 2), ("r0", 3)]
+    arena.claim(0, pages)
+    for request_id, page_id in pages:
+        arena.retain(0, "layer.0", request_id, page_id, source_epoch)
+    arena.release_event(0, source_epoch)
+    retained = arena.lookup_retained_pages(
+        0, "layer.0", [("r0", 1, 0), ("r0", 2, 0), ("r0", 3, 0)]
+    )
+
+    current_epoch = arena.begin_event(0)
+    conflicting_slot = arena.claim(0, [("r0", 2)])[("r0", 2)]
+    assert conflicting_slot != retained[("r0", 2, 0)].staging_block_id
+
+    with pytest.raises(RuntimeError, match="already mapped"):
+        arena.reuse_retained_pages(
+            0, "layer.0", [("r0", 1, 0), ("r0", 2, 0), ("r0", 3, 0)]
+        )
+
+    assert retained[("r0", 1, 0)].key in arena._retained
+    assert arena._retained[retained[("r0", 1, 0)].key].last_access_tick == (
+        arena._event_tick
+    )
+    assert arena._retained[retained[("r0", 2, 0)].key].last_access_tick == (
+        arena._event_tick
+    )
+    assert arena._retained[retained[("r0", 3, 0)].key].last_access_tick < (
+        arena._event_tick
+    )
+    assert arena.lookup(0, "r0", 1) == retained[("r0", 1, 0)].staging_block_id
+    assert arena.lookup(0, "r0", 2) == conflicting_slot
+    assert arena.lookup(0, "r0", 3) == NO_STAGING_SLOT
+
+    assert arena.release_event(0, current_epoch) == 2
+    assert arena.lookup(0, "r0", 1) == NO_STAGING_SLOT
+    assert arena.lookup(0, "r0", 2) == NO_STAGING_SLOT
+    assert arena.retained_pages == 3
+    arena.assert_invariants()
+
+
 def test_retained_budget_evicts_inactive_lru_page():
     arena = StagingArena(
         _arena(capacity_pages=3).geometry,

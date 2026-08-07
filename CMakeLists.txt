@@ -1076,6 +1076,17 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     USE_SABI 3
     WITH_SOABI)
 
+  # Keep the host-only Unified KV planner separate from the large CUDA stable
+  # extension so it can be installed when optional CUDA kernel sources are not
+  # available in the local toolkit.
+  define_extension_target(
+    _unified_kv_staging
+    DESTINATION vllm
+    LANGUAGE CXX
+    SOURCES csrc/libtorch_stable/unified_kv_staging.cpp
+    USE_SABI 3
+    WITH_SOABI)
+
   # Needed to use cuda/hip APIs from C-shim
   if(VLLM_GPU_LANG STREQUAL "CUDA")
     # Set TORCH_TARGET_VERSION for stable ABI compatibility.
@@ -1083,6 +1094,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     # _C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
     # which is currently set to 2.11.
     target_compile_definitions(_C_stable_libtorch PRIVATE
+      TORCH_TARGET_VERSION=0x020B000000000000ULL)
+    target_compile_definitions(_unified_kv_staging PRIVATE
       TORCH_TARGET_VERSION=0x020B000000000000ULL)
     target_compile_definitions(_C_stable_libtorch PRIVATE USE_CUDA)
     if(COOPERATIVE_TOPK_ARCHS)
@@ -1098,6 +1111,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     # _C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
     # which is currently set to 2.10.
     target_compile_definitions(_C_stable_libtorch PRIVATE
+      TORCH_TARGET_VERSION=0x020A000000000000ULL)
+    target_compile_definitions(_unified_kv_staging PRIVATE
       TORCH_TARGET_VERSION=0x020A000000000000ULL)
     target_compile_definitions(_C_stable_libtorch PRIVATE USE_ROCM)
   endif()

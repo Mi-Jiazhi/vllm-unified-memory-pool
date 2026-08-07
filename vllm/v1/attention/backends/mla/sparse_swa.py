@@ -492,9 +492,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             and len(common_attn_metadata.unified_kv_request_ids) == num_reqs
         ):
             request_ids = common_attn_metadata.unified_kv_request_ids
-            request_generations = (
-                common_attn_metadata.unified_kv_request_generations
-            )
+            request_generations = common_attn_metadata.unified_kv_request_generations
             if request_generations is None or len(request_generations) != num_reqs:
                 request_generations = (0,) * len(request_ids)
             query_lens_cpu = query_lens.tolist()
@@ -506,9 +504,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     [request_generations[request_idx]] * query_len
                 )
             unified_kv_token_request_ids = tuple(token_request_ids_list)
-            unified_kv_token_request_generations = tuple(
-                token_request_generations_list
-            )
+            unified_kv_token_request_generations = tuple(token_request_generations_list)
 
         # Per-layer-type tile-scheduler plan holders. Empty FlashMLASchedMeta
         # per present DeepseekV4 layer type; the first flash_mla_with_kvcache call of
@@ -529,9 +525,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 common_attn_metadata.unified_kv_request_generations
             ),
             unified_kv_token_request_ids=unified_kv_token_request_ids,
-            unified_kv_token_request_generations=(
-                unified_kv_token_request_generations
-            ),
+            unified_kv_token_request_generations=(unified_kv_token_request_generations),
             decode_swa_indices=self.decode_swa_indices[:num_decode_tokens],
             decode_swa_lens=self.decode_swa_lens[:num_decode_tokens],
             prefill_swa_indices=(

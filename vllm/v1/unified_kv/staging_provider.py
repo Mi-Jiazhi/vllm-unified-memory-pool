@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -38,6 +39,22 @@ from vllm.v1.unified_kv.staging_fetch import (
     StagingPageRequest,
     UnifiedKVStagingFetchBackend,
 )
+
+
+def _load_unified_kv_staging_op() -> None:
+    if hasattr(torch.ops, "_C") and hasattr(torch.ops._C, "unified_kv_staging_plan"):
+        return
+    package_dir = Path(__file__).resolve().parents[2]
+    for library_path in (
+        package_dir / "_unified_kv_staging.abi3.so",
+        package_dir / "_unified_kv_staging.so",
+    ):
+        if library_path.is_file():
+            torch.ops.load_library(str(library_path))
+            return
+
+
+_load_unified_kv_staging_op()
 
 
 @dataclass
@@ -72,6 +89,47 @@ class _CompletedStagingFetchTicket:
 
     def close(self) -> None:
         pass
+
+
+def _python_unified_kv_staging_plan(
+    selected_token_pages: torch.Tensor, token_request_ordinals: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    selected = selected_token_pages.tolist()
+    ordinals = token_request_ordinals.tolist()
+    sorted_pages = sorted(
+        {(ordinals[token_row], page_id) for token_row, page_id in selected}
+    )
+    first_position: dict[int, int] = {}
+    for position, (token_row, _) in enumerate(selected):
+        request_ordinal = ordinals[token_row]
+        first_position.setdefault(request_ordinal, position)
+    request_order = sorted(
+        first_position, key=lambda ordinal: (first_position[ordinal], ordinal)
+    )
+    pages = [
+        (request_ordinal, page_id)
+        for request_ordinal in request_order
+        for page_request_ordinal, page_id in sorted_pages
+        if page_request_ordinal == request_ordinal
+    ]
+    output_index = {page: index for index, page in enumerate(pages)}
+    selected_to_unique = [
+        output_index[(ordinals[token_row], page_id)] for token_row, page_id in selected
+    ]
+    return (
+        torch.tensor(pages, dtype=torch.int64).view(-1, 2),
+        torch.tensor(selected_to_unique, dtype=torch.int64),
+    )
+
+
+def _unified_kv_staging_plan(
+    selected_token_pages: torch.Tensor, token_request_ordinals: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if hasattr(torch.ops, "_C") and hasattr(torch.ops._C, "unified_kv_staging_plan"):
+        return torch.ops._C.unified_kv_staging_plan(
+            selected_token_pages, token_request_ordinals
+        )
+    return _python_unified_kv_staging_plan(selected_token_pages, token_request_ordinals)
 
 
 def copy_staged_page_to_persistent(
@@ -824,40 +882,46 @@ class UnifiedKVStagingProvider:
                 token_to_request = [self._token_to_request(i) for i in req_ids_cpu]
                 token_to_generation = [0] * len(req_ids_cpu)
 
-        remote_valid = is_remote & is_valid.unsqueeze(1) & (topk_indices >= 0)
-        page_ids = torch.where(
-            remote_valid,
-            topk_indices // storage_block_size,
-            torch.full_like(topk_indices, UNSELECTED_SLOT),
+        request_ordinals: dict[str | None, int] = {}
+        token_request_ordinal_values: list[int] = []
+        for request_id in token_to_request:
+            ordinal = request_ordinals.setdefault(request_id, len(request_ordinals))
+            token_request_ordinal_values.append(ordinal)
+        token_request_ordinals = torch.tensor(
+            token_request_ordinal_values, dtype=torch.int64
         )
-        # Compact the CUDA mask before crossing the device boundary.  Iterating
-        # over remote_valid element-by-element would call bool(cuda_scalar) for
-        # every selected token and create one tiny D2H synchronization per
-        # element.
-        remote_rows, remote_cols = torch.where(remote_valid)
-        remote_page_ids = page_ids[remote_rows, remote_cols]
-        remote_rows_cpu = remote_rows.cpu().tolist()
-        remote_page_ids_cpu = remote_page_ids.cpu().tolist()
 
-        selected_pages = [
-            (token_to_request[token_idx], int(page_id))
-            for token_idx, page_id in zip(
-                remote_rows_cpu, remote_page_ids_cpu, strict=True
+        remote_valid = is_remote & is_valid.unsqueeze(1) & (topk_indices >= 0)
+        remote_rows, remote_cols = torch.where(remote_valid)
+        selected_indices = topk_indices[remote_rows, remote_cols]
+        if remote_rows.numel():
+            # Pack both metadata columns before the single D2H synchronization.
+            selected_token_pages = torch.stack(
+                (
+                    remote_rows.to(dtype=torch.int64),
+                    torch.div(
+                        selected_indices,
+                        storage_block_size,
+                        rounding_mode="floor",
+                    ).to(dtype=torch.int64),
+                ),
+                dim=1,
+            ).cpu()
+            unique_request_pages, selected_to_unique = _unified_kv_staging_plan(
+                selected_token_pages, token_request_ordinals
             )
-        ]
-        remote_pages_by_req: dict[str, set[int]] = {}
-        for request_id, page_id in selected_pages:
-            remote_pages_by_req.setdefault(request_id, set()).add(page_id)
-        remote_pages_by_req = {
-            request_id: sorted(page_ids)
-            for request_id, page_ids in remote_pages_by_req.items()
-        }
-        self._record_duplicate_read(len(selected_pages) - len(set(selected_pages)))
-        pages = [
-            (request_id, page_id)
-            for request_id, request_page_ids in remote_pages_by_req.items()
-            for page_id in request_page_ids
-        ]
+            unique_page_rows = unique_request_pages.tolist()
+            pages = [
+                (token_to_request[int(request_ordinal)], int(page_id))
+                for request_ordinal, page_id in unique_page_rows
+            ]
+            duplicate_count = selected_token_pages.shape[0] - len(pages)
+        else:
+            selected_token_pages = torch.empty((0, 2), dtype=torch.int64, device="cpu")
+            selected_to_unique = torch.empty((0,), dtype=torch.int64)
+            pages = []
+            duplicate_count = 0
+        self._record_duplicate_read(duplicate_count)
         generation_by_request = dict(zip(token_to_request, token_to_generation))
 
         fetch_epoch = self._arena.begin_event(self._namespace_id)
@@ -869,7 +933,7 @@ class UnifiedKVStagingProvider:
         page_fetch_epochs: dict[ResidencyKey, int] = {}
         reused_retained_page_keys: list[ResidencyKey] = []
         try:
-            retained_by_page = self._arena.lookup_retained_pages(
+            reused_by_page = self._arena.reuse_retained_pages(
                 self._namespace_id,
                 self._layer_name,
                 (
@@ -877,58 +941,33 @@ class UnifiedKVStagingProvider:
                     for request_id, page_id in pages
                 ),
             )
-            reused_pages = {
-                page: retained_by_page[
-                    (page[0], page[1], generation_by_request[page[0]])
-                ]
-                for page in pages
-                if (
-                    page[0],
-                    page[1],
-                    generation_by_request[page[0]],
-                )
-                in retained_by_page
-            }
-            for (request_id, logical_page_id), retained in reused_pages.items():
+            page_key_list: list[ResidencyKey] = []
+            fetched_page_key_list: list[ResidencyKey] = []
+            fetch_pages: list[tuple[str, int]] = []
+            for request_id, logical_page_id in pages:
+                request_generation = generation_by_request[request_id]
                 key = ResidencyKey(
                     namespace_id=self._namespace_id,
                     request_id=request_id,
                     logical_page_id=logical_page_id,
-                    request_generation=retained.key.request_generation,
+                    request_generation=request_generation,
                 )
-                slot = self._arena.reuse_retained(
-                    self._namespace_id,
-                    self._layer_name,
-                    request_id,
-                    logical_page_id,
-                    retained.key.fetch_epoch,
-                    retained.key.request_generation,
+                page_key_list.append(key)
+                retained = reused_by_page.get(
+                    (request_id, logical_page_id, request_generation)
                 )
-                if slot == NO_STAGING_SLOT:
-                    raise RuntimeError(
-                        f"Retained Unified KV page {key!r} disappeared during "
-                        "event setup."
-                    )
-                slot_map[(request_id, logical_page_id)] = slot
+                if retained is None:
+                    fetch_pages.append((request_id, logical_page_id))
+                    fetched_page_key_list.append(key)
+                    continue
+
+                slot_map[(request_id, logical_page_id)] = retained.staging_block_id
                 page_fetch_epochs[key] = retained.key.fetch_epoch
                 reused_retained_page_keys.append(key)
 
-            fetch_pages = [page for page in pages if page not in reused_pages]
             slot_map.update(self._arena.claim(self._namespace_id, fetch_pages))
-            page_keys = tuple(
-                ResidencyKey(
-                    namespace_id=self._namespace_id,
-                    request_id=request_id,
-                    logical_page_id=page_id,
-                    request_generation=generation_by_request[request_id],
-                )
-                for request_id, page_id in pages
-            )
-            fetched_page_keys = tuple(
-                key
-                for key in page_keys
-                if (key.request_id, key.logical_page_id) not in reused_pages
-            )
+            page_keys = tuple(page_key_list)
+            fetched_page_keys = tuple(fetched_page_key_list)
             page_fetch_epochs.update((key, fetch_epoch) for key in fetched_page_keys)
             if self._residency_store is not None and fetched_page_keys:
                 self._residency_store.ensure_remote_many(fetched_page_keys)
@@ -954,12 +993,11 @@ class UnifiedKVStagingProvider:
                     layer_name=self._layer_name,
                     namespace_id=self._namespace_id,
                     logical_page_id=page_id,
-                    staging_slot=slot,
+                    staging_slot=slot_map[(request_id, page_id)],
                     fetch_epoch=fetch_epoch,
                     request_generation=generation_by_request[request_id],
                 )
-                for (request_id, page_id), slot in slot_map.items()
-                if (request_id, page_id) not in reused_pages
+                for request_id, page_id in fetch_pages
             ]
             backend_keys = [
                 (
@@ -991,30 +1029,24 @@ class UnifiedKVStagingProvider:
                 slot_ids = torch.empty_like(topk_indices)
                 self._slot_id_buffers[buffer_key] = slot_ids
             slot_ids.fill_(UNSELECTED_SLOT)
-            if remote_rows_cpu:
-                slot_bases_cpu: list[int] = []
-                for request_id, page_id in zip(
-                    (token_to_request[token_idx] for token_idx in remote_rows_cpu),
-                    remote_page_ids_cpu,
-                    strict=True,
-                ):
-                    key = (request_id, int(page_id))
+            if selected_token_pages.shape[0]:
+                unique_slot_bases_cpu = torch.empty(
+                    (len(pages),), dtype=topk_indices.dtype
+                )
+                for page_index, (request_id, page_id) in enumerate(pages):
+                    key = (request_id, page_id)
                     slot = slot_map.get(key)
                     if slot is None:
                         raise RuntimeError(
                             f"Unified KV page {key!r} was selected but not claimed."
                         )
-                    slot_bases_cpu.append(slot * storage_block_size)
+                    unique_slot_bases_cpu[page_index] = slot * storage_block_size
 
-                slot_bases = torch.tensor(
-                    slot_bases_cpu,
-                    dtype=topk_indices.dtype,
-                    device=topk_indices.device,
-                )
-                offsets = (
-                    topk_indices[remote_rows, remote_cols]
-                    .remainder(storage_block_size)
-                    .to(dtype=topk_indices.dtype)
+                slot_bases = unique_slot_bases_cpu.index_select(
+                    0, selected_to_unique
+                ).to(device=topk_indices.device)
+                offsets = selected_indices.remainder(storage_block_size).to(
+                    dtype=topk_indices.dtype
                 )
                 slot_ids[remote_rows, remote_cols] = slot_bases + offsets
             compacted_slot_ids, compacted_remote_lens = compact_selected_slots(slot_ids)

@@ -327,9 +327,7 @@ class StagingArena:
             key.layer_name,
             key.fetch_epoch,
         )
-        epoch_keys = self._retained_keys_by_namespace_layer_epoch[
-            namespace_layer_epoch
-        ]
+        epoch_keys = self._retained_keys_by_namespace_layer_epoch[namespace_layer_epoch]
         epoch_keys.remove(key)
         if not epoch_keys:
             del self._retained_keys_by_namespace_layer_epoch[namespace_layer_epoch]
@@ -573,6 +571,68 @@ class StagingArena:
         state.entries[page_key] = entry
         state.by_slot[slot] = entry
         return slot
+
+    def reuse_retained_pages(
+        self,
+        namespace_id: int,
+        layer_name: str,
+        pages: Iterable[tuple[str, int, int]],
+    ) -> dict[tuple[str, int, int], RetainedStagingEntry]:
+        """Expose selected retained pages to the current transient event."""
+        result: dict[tuple[str, int, int], RetainedStagingEntry] = {}
+        state: _NamespaceState | None = None
+        for request_id, logical_page_id, request_generation in pages:
+            page_index = (
+                namespace_id,
+                layer_name,
+                request_id,
+                logical_page_id,
+                request_generation,
+            )
+            page_epochs = self._retained_by_page.get(page_index)
+            if not page_epochs:
+                continue
+
+            key = page_epochs[max(page_epochs)]
+            entry = self._retained[key]
+            entry = replace(entry, last_access_tick=self._event_tick)
+            self._retained[key] = entry
+
+            if state is None:
+                state = self._state(namespace_id)
+            page_key = (request_id, logical_page_id)
+            slot = entry.staging_block_id
+            existing = state.entries.get(page_key)
+            if existing is not None and existing.staging_block_id != slot:
+                raise RuntimeError(
+                    f"Retained page {page_key!r} is already mapped to staging "
+                    f"slot {existing.staging_block_id}, not {slot}."
+                )
+            slot_owner = state.by_slot.get(slot)
+            if (
+                slot_owner is not None
+                and (
+                    slot_owner.request_id,
+                    slot_owner.logical_page_id,
+                )
+                != page_key
+            ):
+                raise RuntimeError(
+                    f"Retained staging slot {slot} is already owned by "
+                    f"{(slot_owner.request_id, slot_owner.logical_page_id)!r}."
+                )
+
+            transient_entry = StagingEntry(
+                namespace_id=namespace_id,
+                request_id=request_id,
+                logical_page_id=logical_page_id,
+                staging_block_id=slot,
+                fetch_epoch=state.fetch_epoch,
+            )
+            state.entries[page_key] = transient_entry
+            state.by_slot[slot] = transient_entry
+            result[(request_id, logical_page_id, request_generation)] = entry
+        return result
 
     def retain_request(
         self,

@@ -344,6 +344,123 @@ def test_submit_reuses_retained_page_without_backend_read(monkeypatch):
     provider.release_retained_page("r0", 4, first.fetch_epoch)
 
 
+def test_submit_batch_reuse_preserves_mixed_page_order(monkeypatch):
+    class _Event:
+        def record(self, stream):
+            pass
+
+        def synchronize(self):
+            pass
+
+    provider, backend = _provider()
+    first = provider.submit(**_inputs((0, 1), (48, 48)), request_generations=(3, 5))
+    provider.wait(first)
+    provider.retain(first)
+    first_slots = dict(first.page_slots)
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
+    provider.release_after_current_stream(first)
+
+    def fail_scalar_reuse(*args, **kwargs):
+        raise AssertionError("submit must use the Arena batch reuse path")
+
+    monkeypatch.setattr(provider.arena, "lookup_retained_pages", fail_scalar_reuse)
+    monkeypatch.setattr(provider.arena, "reuse_retained", fail_scalar_reuse)
+    reads_before = len(backend.pages)
+    second = provider.submit(
+        **_inputs((0, 1, 0, 1), (48, 48, 64, 64)),
+        request_generations=(3, 5),
+    )
+
+    expected_pages = (
+        ResidencyKey(3, "r0", 3, 3),
+        ResidencyKey(3, "r0", 4, 3),
+        ResidencyKey(3, "r1", 3, 5),
+        ResidencyKey(3, "r1", 4, 5),
+    )
+    expected_reused = (expected_pages[0], expected_pages[2])
+    expected_fetched = (expected_pages[1], expected_pages[3])
+    assert second.page_keys == expected_pages
+    assert second.reused_retained_page_keys == expected_reused
+    assert second.fetched_page_keys == expected_fetched
+    assert tuple(key for key, _ in second.page_slots) == expected_pages
+    assert dict(second.page_slots)[expected_pages[0]] == first_slots[expected_pages[0]]
+    assert dict(second.page_slots)[expected_pages[2]] == first_slots[expected_pages[2]]
+    assert second.page_fetch_epoch_map[expected_pages[0]] == first.fetch_epoch
+    assert second.page_fetch_epoch_map[expected_pages[2]] == first.fetch_epoch
+    assert second.page_fetch_epoch_map[expected_pages[1]] == second.fetch_epoch
+    assert second.page_fetch_epoch_map[expected_pages[3]] == second.fetch_epoch
+    assert [
+        (page.request_id, page.logical_page_id, page.request_generation)
+        for page in backend.pages[reads_before:]
+    ] == [("r0", 4, 3), ("r1", 4, 5)]
+
+    provider.abort(second)
+    provider.release_retained(first)
+    provider.arena.assert_invariants()
+
+
+def test_submit_batch_reuse_isolated_by_request_generation(monkeypatch):
+    class _Event:
+        def record(self, stream):
+            pass
+
+        def synchronize(self):
+            pass
+
+    provider, backend = _provider()
+    first = provider.submit(**_inputs(indices=(64,)), request_generations=(3, 0))
+    provider.wait(first)
+    provider.retain(first)
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
+    provider.release_after_current_stream(first)
+
+    reads_before = len(backend.pages)
+    second = provider.submit(**_inputs(indices=(64,)), request_generations=(4, 0))
+
+    assert len(backend.pages) == reads_before + 1
+    assert second.reused_retained_page_keys == ()
+    assert second.fetched_page_keys == (ResidencyKey(3, "r0", 4, 4),)
+    assert provider.lookup_retained("r0", 4, first.fetch_epoch, 3) >= 0
+
+    provider.abort(second)
+    provider.release_retained(first)
+    provider.arena.assert_invariants()
+
+
+def test_submit_rolls_back_batch_reuse_when_claim_fails(monkeypatch):
+    class _Event:
+        def record(self, stream):
+            pass
+
+        def synchronize(self):
+            pass
+
+    provider, backend = _provider()
+    first = provider.submit(**_inputs(indices=(48,)))
+    provider.wait(first)
+    provider.retain(first)
+    retained_slot = first.page_slots[0][1]
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
+    provider.release_after_current_stream(first)
+    reads_before = len(backend.pages)
+
+    def fail_claim(namespace_id, pages):
+        raise RuntimeError("claim failed")
+
+    monkeypatch.setattr(provider.arena, "claim", fail_claim)
+    with pytest.raises(RuntimeError, match="claim failed"):
+        provider.submit(**_inputs((0, 0), (48, 64)))
+
+    assert len(backend.pages) == reads_before
+    assert provider.arena.lookup(3, "r0", 3) < 0
+    assert provider.lookup_retained("r0", 3, first.fetch_epoch) == retained_slot
+    provider.release_retained(first)
+    provider.arena.assert_invariants()
+
+
 def test_retained_copy_uses_explicit_slot_not_remote_indices(monkeypatch):
     class _Event:
         def record(self, stream):
@@ -556,3 +673,39 @@ def test_copy_failure_can_abort_and_release_staging(monkeypatch):
 
     provider.abort(prepared)
     assert provider.arena.free_pages == provider.arena.capacity_pages
+
+
+def test_unified_kv_staging_plan_is_deterministic_across_threads():
+    if not hasattr(torch.ops, "_C") or not hasattr(
+        torch.ops._C, "unified_kv_staging_plan"
+    ):
+        pytest.skip("stable Unified KV staging planner is not built")
+
+    token_request_ordinals = torch.tensor([10, 20, 10, 30], dtype=torch.int64)
+    selected_token_pages = torch.tensor(
+        [[0, 3], [1, 5], [2, 2], [3, 1], [1, 5], [0, 2]],
+        dtype=torch.int64,
+    )
+    expected_pages = torch.tensor(
+        [[10, 2], [10, 3], [20, 5], [30, 1]], dtype=torch.int64
+    )
+    expected_mapping = torch.tensor([1, 2, 0, 3, 2, 0], dtype=torch.int64)
+
+    old_num_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        single_thread = torch.ops._C.unified_kv_staging_plan(
+            selected_token_pages, token_request_ordinals
+        )
+        torch.set_num_threads(max(2, old_num_threads))
+        multi_thread = torch.ops._C.unified_kv_staging_plan(
+            selected_token_pages.repeat((256, 1)),
+            token_request_ordinals.repeat(256),
+        )
+    finally:
+        torch.set_num_threads(old_num_threads)
+
+    assert torch.equal(single_thread[0], expected_pages)
+    assert torch.equal(single_thread[1], expected_mapping)
+    assert torch.equal(multi_thread[0], expected_pages)
+    assert torch.equal(multi_thread[1], expected_mapping.repeat(256))
