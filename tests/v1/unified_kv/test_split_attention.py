@@ -29,8 +29,16 @@ def test_split_attention_enabled_follows_partial_policy():
     # Split attention only pays off when some pages are remote.
     assert not UnifiedKVConfig(enabled=False).split_attention_enabled
     assert not UnifiedKVConfig(enabled=True, warm_policy="all").split_attention_enabled
+    assert not UnifiedKVConfig(
+        enabled=True,
+        role="producer",
+        warm_policy="score_topk",
+    ).split_attention_enabled
     assert UnifiedKVConfig(
-        enabled=True, warm_policy="score_topk", dry_run=True
+        enabled=True,
+        role="consumer",
+        warm_policy="score_topk",
+        dry_run=True,
     ).split_attention_enabled
 
 
@@ -77,7 +85,7 @@ def test_assert_disjoint_cover_catches_double_count():
     # 5 present in both sets -> would be attended twice.
     local = torch.tensor([[[5, UNSELECTED_SLOT]]], dtype=torch.int32)
     remote = torch.tensor([[[5, 9]]], dtype=torch.int32)
-    with pytest.raises(AssertionError, match="double-count"):
+    with pytest.raises(RuntimeError, match="double-count"):
         assert_disjoint_cover(slots, local, remote)
 
 
@@ -85,7 +93,7 @@ def test_assert_disjoint_cover_catches_dropped_page():
     slots = torch.tensor([[[5, 9]]], dtype=torch.int32)
     local = torch.tensor([[[5, UNSELECTED_SLOT]]], dtype=torch.int32)
     remote = torch.tensor([[[UNSELECTED_SLOT, UNSELECTED_SLOT]]], dtype=torch.int32)
-    with pytest.raises(AssertionError, match="does not cover"):
+    with pytest.raises(RuntimeError, match="does not cover"):
         assert_disjoint_cover(slots, local, remote)
 
 

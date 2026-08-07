@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """LServe TMA Fetch — Python wrapper for GPU-native remote KV page fetch.
 
 This module provides the :class:`TmaFetchWorker` class which manages the
@@ -99,6 +101,7 @@ def _load_extension():
 
     try:
         from vllm._lserve_tma_fetch_C import lserve_tma_fetch as ext
+
         _validate_extension_abi(ext)
         _extension = ext
         return ext
@@ -107,6 +110,7 @@ def _load_extension():
 
     try:
         import vllm._lserve_tma_fetch_C as ext  # type: ignore[import]
+
         _validate_extension_abi(ext)
         _extension = ext
         return ext
@@ -115,6 +119,7 @@ def _load_extension():
 
     try:
         import lserve_tma_fetch as ext  # type: ignore[import]
+
         _validate_extension_abi(ext)
         _extension = ext
         return ext
@@ -193,17 +198,19 @@ def lru_get_block_rows_for_layer_cpu(
 ) -> dict[str, object]:
     """Batched C++ LRU row overlay for one layer/group."""
     ext = _require_lru_extension()
-    return dict(ext.lru_get_block_rows_for_layer_cpu(
-        request_ids,
-        layer_name,
-        int(group_idx),
-        base_rows.contiguous().to("cpu", dtype=torch.int64),
-        row_lengths.contiguous().to("cpu", dtype=torch.int64),
-        prompt_lens.contiguous().to("cpu", dtype=torch.int64),
-        access_steps.contiguous().to("cpu", dtype=torch.int64),
-        int(tokens_per_block),
-        int(local_page_budget),
-    ))
+    return dict(
+        ext.lru_get_block_rows_for_layer_cpu(
+            request_ids,
+            layer_name,
+            int(group_idx),
+            base_rows.contiguous().to("cpu", dtype=torch.int64),
+            row_lengths.contiguous().to("cpu", dtype=torch.int64),
+            prompt_lens.contiguous().to("cpu", dtype=torch.int64),
+            access_steps.contiguous().to("cpu", dtype=torch.int64),
+            int(tokens_per_block),
+            int(local_page_budget),
+        )
+    )
 
 
 def lru_plan_installs_from_compact_cpu(
@@ -227,20 +234,22 @@ def lru_plan_installs_from_compact_cpu(
     internally to avoid many tiny `.to("cpu")` copy launches in Python.
     """
     ext = _require_lru_extension()
-    return dict(ext.lru_plan_installs_from_compact_gpu_inputs(
-        request_ids,
-        layer_name,
-        int(group_idx),
-        row_request_indices.contiguous().to("cpu", dtype=torch.int64),
-        context_lens.contiguous(),
-        remote_page_ids.contiguous(),
-        remote_page_table.contiguous(),
-        remote_page_counts.contiguous(),
-        local_page_ids.contiguous(),
-        local_page_counts.contiguous(),
-        int(fallback_access_step),
-        bool(include_details),
-    ))
+    return dict(
+        ext.lru_plan_installs_from_compact_gpu_inputs(
+            request_ids,
+            layer_name,
+            int(group_idx),
+            row_request_indices.contiguous().to("cpu", dtype=torch.int64),
+            context_lens.contiguous(),
+            remote_page_ids.contiguous(),
+            remote_page_table.contiguous(),
+            remote_page_counts.contiguous(),
+            local_page_ids.contiguous(),
+            local_page_counts.contiguous(),
+            int(fallback_access_step),
+            bool(include_details),
+        )
+    )
 
 
 def lru_commit_installs_cpu(
@@ -276,6 +285,7 @@ def lru_clear_cpu(request_id: str | None = None) -> None:
 # ---------------------------------------------------------------------------
 # TmaFetchWorker
 # ---------------------------------------------------------------------------
+
 
 class TmaFetchWorker:
     """Manages the prefill-side persistent TMA gather kernel and decode-side
@@ -313,8 +323,12 @@ class TmaFetchWorker:
     ) -> None:
         self._ext = _load_extension()
         self._ext.init_prefill_worker(
-            kv_cache_pool, block_table, decode_device, decode_staging,
-            num_sms, block_threads,
+            kv_cache_pool,
+            block_table,
+            decode_device,
+            decode_staging,
+            num_sms,
+            block_threads,
         )
 
         # Cache signal addresses for kernel launches
@@ -646,13 +660,14 @@ def initialize_tma_fetch_worker(
     global _TMA_FETCH_WORKER
 
     if _TMA_FETCH_WORKER is not None:
-        logger.warning("TmaFetchWorker already initialized, shutting down old instance.")
+        logger.warning(
+            "TmaFetchWorker already initialized, shutting down old instance."
+        )
         _TMA_FETCH_WORKER.shutdown()
 
     page_elems = int(kv_cache_pool.shape[1])
     staging = torch.zeros(
-        staging_pages, page_elems,
-        dtype=torch.bfloat16, device=f"cuda:{decode_device}"
+        staging_pages, page_elems, dtype=torch.bfloat16, device=f"cuda:{decode_device}"
     )
 
     worker = TmaFetchWorker(

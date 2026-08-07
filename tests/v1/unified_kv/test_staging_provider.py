@@ -135,6 +135,19 @@ def test_provider_preserves_intra_page_offset():
     assert remote_lens.tolist() == [1]
 
 
+def test_provider_reuses_slot_id_workspace():
+    provider, _ = _provider()
+    first = provider.submit(**_inputs(indices=(37,)))
+    first_storage = first.remote_indices.untyped_storage().data_ptr()
+    provider.abort(first)
+
+    second = provider.submit(**_inputs(indices=(53,)))
+    second_storage = second.remote_indices.untyped_storage().data_ptr()
+    provider.abort(second)
+
+    assert second_storage == first_storage
+
+
 def test_negative_remote_padding_does_not_fetch_or_claim():
     provider, backend = _provider()
     inputs = _inputs(indices=(48,))
@@ -500,6 +513,30 @@ def test_admission_callbacks_use_dynamic_lookup_and_result_sink():
     replacement = object()
     provider.set_admission_callbacks(command_lookup=lambda _: replacement)
     assert provider.lookup_admission_command(identity) is replacement
+
+
+def test_admission_callbacks_support_batch_lookup():
+    provider, _ = _provider()
+    identities = [
+        ("r0", 3, LAYER, 4, 1),
+        ("r1", 3, LAYER, 5, 1),
+    ]
+    commands = {
+        identities[0]: object(),
+        identities[1]: object(),
+    }
+    calls = []
+    provider.set_admission_callbacks(
+        command_batch_lookup=lambda keys: (
+            calls.append(tuple(keys)) or [commands.get(key) for key in keys]
+        )
+    )
+
+    assert provider.lookup_admission_commands(identities) == (
+        commands[identities[0]],
+        commands[identities[1]],
+    )
+    assert calls == [tuple(identities)]
 
 
 def test_copy_failure_can_abort_and_release_staging(monkeypatch):

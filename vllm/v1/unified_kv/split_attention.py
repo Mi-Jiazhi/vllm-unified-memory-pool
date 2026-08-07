@@ -99,21 +99,21 @@ def assert_disjoint_cover(
 
     This is the invariant a double-counting bug violates, and a double-counted
     page produces plausible-looking output, so it must be checked rather than
-    assumed. Intended for tests and debug builds: it syncs the device.
+    assumed. The assertions remain device-side on the success path.
     """
     valid = selected_slots != UNSELECTED_SLOT
     local_valid = local_slots != UNSELECTED_SLOT
     remote_valid = remote_slots != UNSELECTED_SLOT
-    if bool((local_valid & remote_valid).any().item()):
-        raise AssertionError(
-            "Unified KV split attention: a selected page appears in both the "
-            "local and remote sets; the LSE merge would double-count it."
-        )
-    if not bool((local_valid | remote_valid).eq(valid).all().item()):
-        raise AssertionError(
-            "Unified KV split attention: local | remote does not cover the "
-            "selected set; some selected pages would be dropped."
-        )
+    torch._assert_async(
+        ~(local_valid & remote_valid).any(),
+        "Unified KV split attention: a selected page appears in both the "
+        "local and remote sets; the LSE merge would double-count it.",
+    )
+    torch._assert_async(
+        (local_valid | remote_valid).eq(valid).all(),
+        "Unified KV split attention: local | remote does not cover the "
+        "selected set; some selected pages would be dropped.",
+    )
 
 
 def merge_split_attention(

@@ -272,7 +272,9 @@ def test_decode_done_send_failure_does_not_mark_notified(tmp_path: Path) -> None
     mailboxes: dict[str, dict[str, torch.Tensor]] = {}
     decode = _make_connector(tmp_path, "kv_consumer")
     decode.p2p_nccl_engine = _FakeHostEngine(
-        "decode", mailboxes, fail_send=True,
+        "decode",
+        mailboxes,
+        fail_send=True,
     )
     decode.parse_request_id = lambda rid, is_prefill=True: ("prefill", 9000)
 

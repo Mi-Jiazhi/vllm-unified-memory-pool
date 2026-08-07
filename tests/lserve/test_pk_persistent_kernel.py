@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """End-to-end test: Persistent kernel fetch via IPC.
 
 Spawns two processes (prefill + decode) on separate GPUs.
@@ -15,12 +17,10 @@ Requirements: 2 GPUs on same node, sm_90 (Hopper), compiled lserve_tma_fetch.
 
 import ctypes
 import multiprocessing as mp
-import pickle
 import sys
 import time
 
 import torch
-
 
 # Constants
 PK_MAX_MISS_PAGES = 4096
@@ -50,8 +50,9 @@ def prefill_process(
         )
 
         lib = CudaRTLibrary()
-        sys_path_ext = '/root/mount_data/vllm-unified-memory-pool/csrc/lserve_tma_fetch'
+        sys_path_ext = "/root/mount_data/vllm-unified-memory-pool/csrc/lserve_tma_fetch"
         import sys
+
         sys.path.insert(0, sys_path_ext)
         import lserve_tma_fetch as ext
 
@@ -62,8 +63,10 @@ def prefill_process(
         # Fill each block with a unique pattern: block_id * 0.01
         for i in range(NUM_KV_BLOCKS):
             kv_pool[i, :] = float(i) * 0.01
-        print(f"[Prefill] KV pool: {kv_pool.shape}, first block sum={kv_pool[0].sum().item():.4f}, "
-              f"block 5 sum={kv_pool[5].sum().item():.4f}")
+        print(
+            f"[Prefill] KV pool: {kv_pool.shape}, first block sum={kv_pool[0].sum().item():.4f}, "
+            f"block 5 sum={kv_pool[5].sum().item():.4f}"
+        )
 
         # --- Create block table (identity: logical page i = physical block i) ---
         max_pages_per_req = 64
@@ -74,7 +77,9 @@ def prefill_process(
 
         # --- Allocate local signal + request buffers ---
         signal_in_bytes = PK_SIGNAL_SLOTS * 4
-        request_buffer_bytes = ctypes.sizeof(ctypes.c_char) * (16 + PK_MAX_MISS_PAGES) * 4 + 256
+        request_buffer_bytes = (
+            ctypes.sizeof(ctypes.c_char) * (16 + PK_MAX_MISS_PAGES) * 4 + 256
+        )
         # Use a larger allocation to fit BatchFetchRequest struct (~16KB+)
         # BatchFetchRequest is: tag(4) + layer(4) + num_req(4) + total_miss(4) +
         #   offsets(257*4=1028) + miss_pages(4096*4=16384) = ~17428 bytes, align 128
@@ -88,16 +93,20 @@ def prefill_process(
         lib.cudaMemset(ctypes.c_void_p(base_ptr), 0, total_alloc)
         local_signal_ptr = base_ptr + signal_offset
         local_request_ptr = base_ptr + request_offset
-        print(f"[Prefill] Local buffers: signal@0x{local_signal_ptr:x}, request@0x{local_request_ptr:x}")
+        print(
+            f"[Prefill] Local buffers: signal@0x{local_signal_ptr:x}, request@0x{local_request_ptr:x}"
+        )
 
         # Export IPC handle
         handle = lib.cudaIpcGetMemHandle(ctypes.c_void_p(base_ptr))
-        prefill_to_decode.put({
-            "handle": bytes(handle),
-            "signal_in_offset": signal_offset,
-            "request_buffer_offset": request_offset,
-            "alloc_size": total_alloc,
-        })
+        prefill_to_decode.put(
+            {
+                "handle": bytes(handle),
+                "signal_in_offset": signal_offset,
+                "request_buffer_offset": request_offset,
+                "alloc_size": total_alloc,
+            }
+        )
         print("[Prefill] Sent IPC handle to decode")
 
         # --- Receive decode's IPC handle ---
@@ -107,10 +116,14 @@ def prefill_process(
         decode_base_ptr = decode_base.value
 
         ipc_staging_ptr = decode_base_ptr + decode_payload["staging_offset"]
-        ipc_completion_ptr = decode_base_ptr + decode_payload["completion_signal_offset"]
+        ipc_completion_ptr = (
+            decode_base_ptr + decode_payload["completion_signal_offset"]
+        )
         page_size_bytes = decode_payload["page_size_bytes"]
-        print(f"[Prefill] Opened decode's handle: staging=0x{ipc_staging_ptr:x}, "
-              f"completion=0x{ipc_completion_ptr:x}, page_size={page_size_bytes}")
+        print(
+            f"[Prefill] Opened decode's handle: staging=0x{ipc_staging_ptr:x}, "
+            f"completion=0x{ipc_completion_ptr:x}, page_size={page_size_bytes}"
+        )
 
         # --- Launch persistent kernel ---
         ext.init_prefill_worker_ipc(
@@ -122,8 +135,8 @@ def prefill_process(
             local_request_ptr,
             page_size_bytes,
             PK_MAX_MISS_PAGES,
-            4,   # num_sms
-            128, # block_threads
+            4,  # num_sms
+            128,  # block_threads
         )
         print("[Prefill] Persistent kernel launched!")
 
@@ -145,6 +158,7 @@ def prefill_process(
 
     except Exception as e:
         import traceback
+
         traceback.print_exc()
         result_queue.put(f"PREFILL_ERROR: {e}")
 
@@ -164,8 +178,9 @@ def decode_process(
         )
 
         lib = CudaRTLibrary()
-        sys_path_ext = '/root/mount_data/vllm-unified-memory-pool/csrc/lserve_tma_fetch'
+        sys_path_ext = "/root/mount_data/vllm-unified-memory-pool/csrc/lserve_tma_fetch"
         import sys
+
         sys.path.insert(0, sys_path_ext)
         import lserve_tma_fetch as ext
 
@@ -183,20 +198,24 @@ def decode_process(
         lib.cudaMemset(ctypes.c_void_p(base_ptr), 0, total_alloc)
         local_staging_ptr = base_ptr + staging_offset
         local_completion_ptr = base_ptr + completion_offset
-        print(f"[Decode] Local buffers: staging@0x{local_staging_ptr:x} ({staging_bytes} bytes), "
-              f"completion@0x{local_completion_ptr:x}")
+        print(
+            f"[Decode] Local buffers: staging@0x{local_staging_ptr:x} ({staging_bytes} bytes), "
+            f"completion@0x{local_completion_ptr:x}"
+        )
 
         # Export IPC handle
         handle = lib.cudaIpcGetMemHandle(ctypes.c_void_p(base_ptr))
-        decode_to_prefill.put({
-            "handle": bytes(handle),
-            "staging_offset": staging_offset,
-            "completion_signal_offset": completion_offset,
-            "staging_bytes": staging_bytes,
-            "page_size_bytes": page_size_bytes,
-            "max_miss_pages": PK_MAX_MISS_PAGES,
-            "alloc_size": total_alloc,
-        })
+        decode_to_prefill.put(
+            {
+                "handle": bytes(handle),
+                "staging_offset": staging_offset,
+                "completion_signal_offset": completion_offset,
+                "staging_bytes": staging_bytes,
+                "page_size_bytes": page_size_bytes,
+                "max_miss_pages": PK_MAX_MISS_PAGES,
+                "alloc_size": total_alloc,
+            }
+        )
         print("[Decode] Sent IPC handle to prefill")
 
         # --- Receive prefill's IPC handle ---
@@ -207,8 +226,10 @@ def decode_process(
 
         ipc_signal_ptr = prefill_base_ptr + prefill_payload["signal_in_offset"]
         ipc_request_ptr = prefill_base_ptr + prefill_payload["request_buffer_offset"]
-        print(f"[Decode] Opened prefill's handle: signal=0x{ipc_signal_ptr:x}, "
-              f"request=0x{ipc_request_ptr:x}")
+        print(
+            f"[Decode] Opened prefill's handle: signal=0x{ipc_signal_ptr:x}, "
+            f"request=0x{ipc_request_ptr:x}"
+        )
 
         # --- Init decode worker ---
         ext.init_decode_worker_ipc(
@@ -244,8 +265,11 @@ def decode_process(
             [[0, 2, 3, 5, 7, 8, 10, 12]], dtype=torch.int32, device=f"cuda:{device}"
         )
 
-        context_lens = torch.tensor([max_table_len * TOKENS_PER_BLOCK],
-                                     dtype=torch.int32, device=f"cuda:{device}")
+        context_lens = torch.tensor(
+            [max_table_len * TOKENS_PER_BLOCK],
+            dtype=torch.int32,
+            device=f"cuda:{device}",
+        )
         row_to_request = torch.zeros(1, dtype=torch.int32, device=f"cuda:{device}")
 
         print(f"[Decode] Block table: remote pages = {remote_pages}")
@@ -266,8 +290,9 @@ def decode_process(
         torch.cuda.synchronize()
         miss_count = ext.get_total_miss_count()
         print(f"[Decode] detect_misses done: miss_count = {miss_count}")
-        assert miss_count == len(remote_pages), \
+        assert miss_count == len(remote_pages), (
             f"Expected {len(remote_pages)} misses, got {miss_count}"
+        )
 
         # --- Run fire_and_wait ---
         print("[Decode] Launching fire_and_wait (signaling prefill)...")
@@ -278,8 +303,10 @@ def decode_process(
 
         # Check status
         error_code, last_tag = ext.get_fetch_status()
-        print(f"[Decode] fire_and_wait done in {(t1-t0)*1000:.2f}ms: "
-              f"error={error_code}, last_tag={last_tag}")
+        print(
+            f"[Decode] fire_and_wait done in {(t1 - t0) * 1000:.2f}ms: "
+            f"error={error_code}, last_tag={last_tag}"
+        )
 
         if error_code != 0:
             print(f"[Decode] FAILED: error_code={error_code}")
@@ -299,7 +326,10 @@ def decode_process(
         cuda_memcpy = cuda_rt.cudaMemcpy
         cuda_memcpy.restype = ctypes.c_int
         cuda_memcpy.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
         ]
         copy_bytes = miss_count * PAGE_ELEMS * 2
         ret = cuda_memcpy(
@@ -317,8 +347,10 @@ def decode_process(
             actual_mean = staging_tensor[slot_idx].float().mean().item()
             match = abs(actual_mean - expected_val) < 0.001
             status = "✓" if match else "✗"
-            print(f"[Decode] Staging slot {slot_idx} (page {page_id}): "
-                  f"mean={actual_mean:.4f}, expected={expected_val:.4f} {status}")
+            print(
+                f"[Decode] Staging slot {slot_idx} (page {page_id}): "
+                f"mean={actual_mean:.4f}, expected={expected_val:.4f} {status}"
+            )
             if not match:
                 all_pass = False
 
@@ -333,6 +365,7 @@ def decode_process(
 
     except Exception as e:
         import traceback
+
         traceback.print_exc()
         decode_to_prefill.put(f"DECODE_ERROR: {e}")
         result_queue.put(f"DECODE_ERROR: {e}")
@@ -354,9 +387,9 @@ def main():
         print(f"Need sm_90 (Hopper), GPU 0 is sm_{cap[0]}{cap[1]}")
         return 1
 
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print("Persistent Kernel End-to-End Test (IPC Mode)")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
     print(f"GPU 0 (prefill): {torch.cuda.get_device_name(0)}")
     print(f"GPU 1 (decode):  {torch.cuda.get_device_name(1)}")
     print(f"KV pool: {NUM_KV_BLOCKS} blocks × {PAGE_ELEMS} elems (bf16)")
@@ -386,7 +419,7 @@ def main():
     while not result_queue.empty():
         results.append(result_queue.get_nowait())
 
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print(f"Results: {results}")
     if "PREFILL_PASS" in results and "DECODE_PASS" in results:
         print("PERSISTENT KERNEL E2E TEST PASSED ✓")

@@ -23,6 +23,10 @@ import math
 import pytest
 import torch
 
+from tests.kernels.test_compressor_kv_cache import (
+    _reference_kv_compress_norm_rope,
+    _ue8m0_reference,
+)
 from vllm.models.deepseek_v4.common.ops import dequantize_and_gather_k_cache
 from vllm.models.deepseek_v4.common.ops.cache_utils import (
     compute_global_topk_indices_and_lens,
@@ -34,14 +38,7 @@ from vllm.v1.attention.backends.mla.compressor_utils import (
     get_compressed_slot_mapping,
 )
 
-from tests.kernels.test_compressor_kv_cache import (
-    _reference_kv_compress_norm_rope,
-    _ue8m0_reference,
-)
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires CUDA"
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 HEAD_DIM = 512
 NOPE_DIM = 448
@@ -75,9 +72,7 @@ def test_save_partial_states_state_block_geometry(state_block_size: int):
 
     kv = torch.randn(num_tokens, state_width, dtype=torch.float32, device=device)
     score = torch.randn(num_tokens, state_width, dtype=torch.float32, device=device)
-    ape = torch.randn(
-        COMPRESS_RATIO, state_width, dtype=torch.float32, device=device
-    )
+    ape = torch.randn(COMPRESS_RATIO, state_width, dtype=torch.float32, device=device)
     positions = torch.arange(num_tokens, dtype=torch.int64, device=device)
 
     num_pages = (num_tokens + state_block_size - 1) // state_block_size
@@ -175,9 +170,7 @@ def test_global_topk_indices_page_geometry(block_size: int):
     )
     # Guarantee some padding entries.
     topk_indices[:, -3:] = -1
-    token_to_req = torch.tensor(
-        [0, 0, 1, 1, 1], dtype=torch.int32, device=device
-    )
+    token_to_req = torch.tensor([0, 0, 1, 1, 1], dtype=torch.int32, device=device)
     is_valid_token = torch.tensor(
         [True, True, False, True, True], dtype=torch.bool, device=device
     )
@@ -383,9 +376,7 @@ def test_c4_paged_insert_gather_roundtrip(storage_page_size: int):
             f"page {storage_page_size}"
         )
         # NoPE is UE8M0 FP8: worst-case error is 16 * scale.
-        _, scales = _ue8m0_reference(
-            reference[t, :NOPE_DIM].float(), 64, FP8_MAX
-        )
+        _, scales = _ue8m0_reference(reference[t, :NOPE_DIM].float(), 64, FP8_MAX)
         nope_diff = (
             recovered[t, :NOPE_DIM].float() - reference[t, :NOPE_DIM].float()
         ).abs()
@@ -437,9 +428,7 @@ def test_c4_paged_insert_scale_region(storage_page_size: int):
         page, off = slot // storage_page_size, slot % storage_page_size
         block = k_cache[page].view(-1)
 
-        _, scales_ref = _ue8m0_reference(
-            reference[t, :NOPE_DIM].float(), 64, FP8_MAX
-        )
+        _, scales_ref = _ue8m0_reference(reference[t, :NOPE_DIM].float(), 64, FP8_MAX)
         # ue8m0 scale bytes: exponent + 127.
         scale_bytes = block[
             storage_page_size * TOKEN_STRIDE + off * SCALE_DIM : storage_page_size
@@ -471,8 +460,7 @@ def test_c4_paged_insert_scale_region(storage_page_size: int):
             off * TOKEN_STRIDE + NOPE_DIM : off * TOKEN_STRIDE + TOKEN_STRIDE
         ]
         rope_diff = (
-            rope_bytes.view(torch.bfloat16).float()
-            - reference[t, NOPE_DIM:].float()
+            rope_bytes.view(torch.bfloat16).float() - reference[t, NOPE_DIM:].float()
         ).abs()
         assert rope_diff.max().item() <= 2e-3, (
             f"token {t} RoPE diff {rope_diff.max().item()} with storage "

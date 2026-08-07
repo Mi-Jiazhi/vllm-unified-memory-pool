@@ -734,9 +734,7 @@ def test_page16_grouping_and_packed_layout(monkeypatch: pytest.MonkeyPatch):
     assert shared == sorted(specs)
     swa_tensors = [t for t in tensors if SWA_CACHE in t.shared_by]
     assert len(swa_tensors) == 1
-    assert sorted(swa_tensors[0].shared_by) == sorted(
-        [SWA_CACHE, C4_STATE, C128_STATE]
-    )
+    assert sorted(swa_tensors[0].shared_by) == sorted([SWA_CACHE, C4_STATE, C128_STATE])
     assert num_blocks == 100 * 1024 * 1024 // stride
 
 
@@ -849,17 +847,15 @@ def _make_multi_c4a_specs(num_c4a: int = 3, with_mtp: bool = False):
         specs[f"model.layers.{layer_idx}.self_attn.indexer.k_cache"] = (
             DeepseekV4IndexerCache.get_kv_cache_spec(indexer_cache, config)
         )
-        specs[f"model.layers.{layer_idx}.self_attn.swa_cache"] = (
-            SlidingWindowMLASpec(
-                block_size=64,
-                num_kv_heads=1,
-                head_size=512,
-                dtype=torch.uint8,
-                sliding_window=4096,
-                cache_dtype_str="fp8_ds_mla",
-                alignment=576,
-                model_version="deepseek_v4",
-            )
+        specs[f"model.layers.{layer_idx}.self_attn.swa_cache"] = SlidingWindowMLASpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            sliding_window=4096,
+            cache_dtype_str="fp8_ds_mla",
+            alignment=576,
+            model_version="deepseek_v4",
         )
         specs[f"model.layers.{layer_idx}.self_attn.compressor.state_cache"] = (
             SlidingWindowMLASpec(
@@ -932,9 +928,7 @@ def test_per_layer_csa_group_mapping_is_deterministic(
 
     def mapping(groups):
         return {
-            name: idx
-            for idx, group in enumerate(groups)
-            for name in group.layer_names
+            name: idx for idx, group in enumerate(groups) for name in group.layer_names
         }
 
     assert mapping(first) == mapping(second)
@@ -973,9 +967,7 @@ def test_per_layer_csa_mtp_layer_gets_own_eagle_group(
     )
     groups = _get_kv_cache_groups_uniform_groups(grouped)
 
-    mtp_groups = [
-        group for group in groups if MTP_LAYER_NAME in group.layer_names
-    ]
+    mtp_groups = [group for group in groups if MTP_LAYER_NAME in group.layer_names]
     assert len(mtp_groups) == 1
     assert mtp_groups[0].layer_names == [MTP_LAYER_NAME]
 
@@ -986,9 +978,7 @@ def test_per_layer_csa_mtp_layer_gets_own_eagle_group(
         speculative_config=SimpleNamespace(use_eagle=lambda: True)
     )
     _annotate_eagle_groups_deepseek_v4(vllm_config, specs, groups)
-    eagle_flags = {
-        tuple(group.layer_names): group.is_eagle_group for group in groups
-    }
+    eagle_flags = {tuple(group.layer_names): group.is_eagle_group for group in groups}
     assert eagle_flags[(MTP_LAYER_NAME,)] is True
     for name in C4A_LAYER_NAMES:
         assert eagle_flags.get((name,)) is False

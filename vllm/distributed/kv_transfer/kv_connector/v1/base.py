@@ -42,7 +42,7 @@ The class provides the following primitives:
 
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
@@ -502,6 +502,12 @@ class KVConnectorBase_V1(ABC):
         """Resolve the command currently bound for one staging page."""
         return None
 
+    def get_unified_kv_admission_commands(self, identities: Sequence[object]):
+        """Resolve a batch of commands from the current worker step."""
+        return tuple(
+            self.get_unified_kv_admission_command(identity) for identity in identities
+        )
+
     def record_unified_kv_admission_result(self, result: object) -> None:
         """Record a completed Unified KV admission result."""
         del result
@@ -509,6 +515,11 @@ class KVConnectorBase_V1(ABC):
     def record_unified_kv_staged_candidate(self, candidate: object) -> None:
         """Record a staging-only candidate without requiring a command."""
         del candidate
+
+    def record_unified_kv_staged_candidates(self, candidates: Sequence[object]) -> None:
+        """Record a batch of staging-only candidates."""
+        for candidate in candidates:
+            self.record_unified_kv_staged_candidate(candidate)
 
     def record_unified_kv_admission_copy(
         self, count: int = 1, payload_bytes: int = 0

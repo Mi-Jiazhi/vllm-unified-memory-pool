@@ -123,6 +123,7 @@ class UnifiedKVConfig:
     retained_ttl_events: int = _DEFAULT_RETAINED_TTL_EVENTS
     replacement_enabled: bool = _DEFAULT_REPLACEMENT_ENABLED
     replacement_scratch_pages: int = _DEFAULT_REPLACEMENT_SCRATCH_PAGES
+    record_runtime_metrics: bool = False
 
     def __post_init__(self) -> None:
         if self.staging_max_bytes <= 0:
@@ -200,9 +201,22 @@ class UnifiedKVConfig:
 
         Split attention exists only to serve pages that are not resident, so it
         would add a second kernel launch per layer for no benefit when every
-        page is local. It therefore follows the partial warm policy.
+        page is local. It therefore follows the partial warm policy on the
+        consumer. A producer never fetches remote pages and has no staging
+        provider, so it must keep the ordinary single-pass attention path.
         """
-        return self.uses_partial_warm_policy
+        return self.uses_partial_warm_policy and self.role != "producer"
+
+    @property
+    def requires_piecewise_cudagraph(self) -> bool:
+        """Whether Unified KV needs host execution between CUDA graph pieces.
+
+        Partial-residency decode performs host-side staging, transfer
+        completion, and admission work inside the DeepSeek V4 attention
+        boundary. Those operations cannot be replayed from a full CUDA graph,
+        so the surrounding model must use piecewise/breakable capture.
+        """
+        return self.split_attention_enabled
 
     def remote_topk_width(self, index_topk: int) -> int:
         """Return the fixed padded top-k width for the remote pass.
@@ -286,5 +300,8 @@ def get_unified_kv_config(
             env,
             "UNIFIED_KV_REPLACEMENT_SCRATCH_PAGES",
             _DEFAULT_REPLACEMENT_SCRATCH_PAGES,
+        ),
+        record_runtime_metrics=_parse_bool(
+            env, "UNIFIED_KV_RECORD_RUNTIME_METRICS", default=False
         ),
     )

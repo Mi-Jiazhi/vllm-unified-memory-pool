@@ -231,6 +231,17 @@ class StagingArena:
         self._free_slots: list[int] = list(range(geometry.capacity_pages))
         self._retained: dict[RetainedStagingKey, RetainedStagingEntry] = {}
         self._retained_by_slot: dict[int, set[RetainedStagingKey]] = {}
+        self._retained_keys_by_namespace_layer: dict[
+            tuple[int, str], set[RetainedStagingKey]
+        ] = {}
+        self._retained_keys_by_namespace_layer_epoch: dict[
+            tuple[int, str, int], set[RetainedStagingKey]
+        ] = {}
+        self._retained_count_by_namespace_layer: dict[tuple[int, str], int] = {}
+        self._retained_by_page: dict[
+            tuple[int, str, str, int, int],
+            dict[int, RetainedStagingKey],
+        ] = {}
         self._pending_release: list[tuple[int, int, torch.cuda.Event]] = []
         self.buffer: torch.Tensor | None = None
         if allocate:
@@ -254,6 +265,12 @@ class StagingArena:
     def retained_pages(self) -> int:
         """Return the number of retained ownership entries."""
         return len(self._retained)
+
+    def retained_pages_for(self, namespace_id: int, layer_name: str) -> int:
+        """Count retained entries for one namespace/layer without materializing."""
+        return self._retained_count_by_namespace_layer.get(
+            (namespace_id, layer_name), 0
+        )
 
     def _state(self, namespace_id: int) -> _NamespaceState:
         return self._namespaces.setdefault(namespace_id, _NamespaceState())
@@ -295,6 +312,38 @@ class StagingArena:
         entry = self._retained.pop(key, None)
         if entry is None:
             return False
+        namespace_layer = (key.namespace_id, key.layer_name)
+        namespace_layer_keys = self._retained_keys_by_namespace_layer[namespace_layer]
+        namespace_layer_keys.remove(key)
+        if not namespace_layer_keys:
+            del self._retained_keys_by_namespace_layer[namespace_layer]
+        count = self._retained_count_by_namespace_layer[namespace_layer] - 1
+        if count:
+            self._retained_count_by_namespace_layer[namespace_layer] = count
+        else:
+            del self._retained_count_by_namespace_layer[namespace_layer]
+        namespace_layer_epoch = (
+            key.namespace_id,
+            key.layer_name,
+            key.fetch_epoch,
+        )
+        epoch_keys = self._retained_keys_by_namespace_layer_epoch[
+            namespace_layer_epoch
+        ]
+        epoch_keys.remove(key)
+        if not epoch_keys:
+            del self._retained_keys_by_namespace_layer_epoch[namespace_layer_epoch]
+        page_index = (
+            key.namespace_id,
+            key.layer_name,
+            key.request_id,
+            key.logical_page_id,
+            key.request_generation,
+        )
+        page_epochs = self._retained_by_page[page_index]
+        page_epochs.pop(key.fetch_epoch, None)
+        if not page_epochs:
+            del self._retained_by_page[page_index]
         keys = self._retained_by_slot[entry.staging_block_id]
         keys.remove(key)
         if not keys:
@@ -449,6 +498,24 @@ class StagingArena:
         )
         self._retained[key] = retained
         self._retained_by_slot.setdefault(entry.staging_block_id, set()).add(key)
+        namespace_layer = (key.namespace_id, key.layer_name)
+        self._retained_keys_by_namespace_layer.setdefault(namespace_layer, set()).add(
+            key
+        )
+        self._retained_count_by_namespace_layer[namespace_layer] = (
+            self._retained_count_by_namespace_layer.get(namespace_layer, 0) + 1
+        )
+        self._retained_keys_by_namespace_layer_epoch.setdefault(
+            (key.namespace_id, key.layer_name, key.fetch_epoch), set()
+        ).add(key)
+        page_index = (
+            key.namespace_id,
+            key.layer_name,
+            key.request_id,
+            key.logical_page_id,
+            key.request_generation,
+        )
+        self._retained_by_page.setdefault(page_index, {})[key.fetch_epoch] = key
         return entry.staging_block_id
 
     retain_page = retain
@@ -569,14 +636,41 @@ class StagingArena:
         fetch_epoch: int,
     ) -> dict[int, int]:
         """Return all retained slots for one request and fetch epoch."""
+        keys = self._retained_keys_by_namespace_layer_epoch.get(
+            (namespace_id, layer_name, fetch_epoch), ()
+        )
         return {
-            entry.key.logical_page_id: entry.staging_block_id
-            for entry in self._retained.values()
-            if entry.key.namespace_id == namespace_id
-            and entry.key.layer_name == layer_name
-            and entry.key.request_id == request_id
-            and entry.key.fetch_epoch == fetch_epoch
+            key.logical_page_id: self._retained[key].staging_block_id
+            for key in keys
+            if key.request_id == request_id
         }
+
+    def lookup_retained_pages(
+        self,
+        namespace_id: int,
+        layer_name: str,
+        pages: Iterable[tuple[str, int, int]],
+    ) -> dict[tuple[str, int, int], RetainedStagingEntry]:
+        """Look up selected retained pages without scanning the retained set."""
+        result: dict[tuple[str, int, int], RetainedStagingEntry] = {}
+        for request_id, logical_page_id, request_generation in pages:
+            page_index = (
+                namespace_id,
+                layer_name,
+                request_id,
+                logical_page_id,
+                request_generation,
+            )
+            page_epochs = self._retained_by_page.get(page_index)
+            if not page_epochs:
+                continue
+            # A page can have entries from more than one event.  The newest
+            # epoch is the only candidate that can be reused by the next event.
+            key = page_epochs[max(page_epochs)]
+            result[(request_id, logical_page_id, request_generation)] = self._retained[
+                key
+            ]
+        return result
 
     def release_retained(
         self,
@@ -608,14 +702,15 @@ class StagingArena:
         fetch_epoch: int | None = None,
     ) -> int:
         """Release all retained pages for a request idempotently."""
-        keys = [
-            key
-            for key in self._retained
-            if key.namespace_id == namespace_id
-            and key.layer_name == layer_name
-            and key.request_id == request_id
-            and (fetch_epoch is None or key.fetch_epoch == fetch_epoch)
-        ]
+        if fetch_epoch is None:
+            candidate_keys = self._retained_keys_by_namespace_layer.get(
+                (namespace_id, layer_name), ()
+            )
+        else:
+            candidate_keys = self._retained_keys_by_namespace_layer_epoch.get(
+                (namespace_id, layer_name, fetch_epoch), ()
+            )
+        keys = [key for key in candidate_keys if key.request_id == request_id]
         return sum(
             self.release_retained(
                 key.namespace_id,
@@ -631,12 +726,20 @@ class StagingArena:
         self, namespace_id: int, layer_name: str | None = None
     ) -> tuple[RetainedStagingEntry, ...]:
         """Return retained entries, optionally restricted to one layer."""
-        return tuple(
-            entry
-            for entry in self._retained.values()
-            if entry.key.namespace_id == namespace_id
-            and (layer_name is None or entry.key.layer_name == layer_name)
-        )
+        if layer_name is not None:
+            keys = self._retained_keys_by_namespace_layer.get(
+                (namespace_id, layer_name), ()
+            )
+        else:
+            keys = (
+                key
+                for (entry_namespace, _), namespace_keys in (
+                    self._retained_keys_by_namespace_layer.items()
+                )
+                if entry_namespace == namespace_id
+                for key in namespace_keys
+            )
+        return tuple(self._retained[key] for key in keys)
 
     def lookup(
         self,

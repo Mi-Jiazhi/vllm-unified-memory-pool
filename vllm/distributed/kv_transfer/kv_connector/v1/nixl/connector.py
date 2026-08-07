@@ -169,9 +169,7 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
-        commands = getattr(
-            connector_metadata, "unified_kv_admission_commands", None
-        )
+        commands = getattr(connector_metadata, "unified_kv_admission_commands", None)
         self.bind_unified_kv_admission_commands(commands)
 
     def get_num_new_matched_tokens(
@@ -257,6 +255,11 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return self.connector_worker.get_unified_kv_admission_command(identity)
 
+    def get_unified_kv_admission_commands(self, identities):
+        if self.connector_worker is None:
+            return (None,) * len(identities)
+        return self.connector_worker.get_unified_kv_admission_commands(identities)
+
     def record_unified_kv_admission_result(self, result: object) -> None:
         if self.connector_worker is not None:
             self.connector_worker.record_unified_kv_admission_result(result)
@@ -264,6 +267,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def record_unified_kv_staged_candidate(self, candidate: object) -> None:
         if self.connector_worker is not None:
             self.connector_worker.record_unified_kv_staged_candidate(candidate)
+
+    def record_unified_kv_staged_candidates(self, candidates) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.record_unified_kv_staged_candidates(candidates)
 
     def record_unified_kv_admission_backend_duplicate_reads(
         self, count: int = 1
@@ -277,17 +284,13 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         self, count: int = 1, payload_bytes: int = 0
     ) -> None:
         if self.connector_worker is not None:
-            self.connector_worker.record_unified_kv_admission_copy(
-                count, payload_bytes
-            )
+            self.connector_worker.record_unified_kv_admission_copy(count, payload_bytes)
 
     def record_unified_kv_admission_retained(
         self, count: int = 1, occupancy: int | None = None
     ) -> None:
         if self.connector_worker is not None:
-            self.connector_worker.record_unified_kv_admission_retained(
-                count, occupancy
-            )
+            self.connector_worker.record_unified_kv_admission_retained(count, occupancy)
 
     def record_unified_kv_admission_rejected(self, count: int = 1) -> None:
         if self.connector_worker is not None:
@@ -303,27 +306,19 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def record_unified_kv_admission_retained_release(self, count: int = 1) -> None:
         if self.connector_worker is not None:
-            self.connector_worker.record_unified_kv_admission_retained_release(
-                count
-            )
+            self.connector_worker.record_unified_kv_admission_retained_release(count)
 
     record_unified_kv_copy = record_unified_kv_admission_copy
     record_unified_kv_retained = record_unified_kv_admission_retained
     record_unified_kv_rejected = record_unified_kv_admission_rejected
     record_unified_kv_admission_worker_copy = record_unified_kv_admission_copy
-    record_unified_kv_admission_worker_retained = (
-        record_unified_kv_admission_retained
-    )
-    record_unified_kv_admission_worker_rejected = (
-        record_unified_kv_admission_rejected
-    )
+    record_unified_kv_admission_worker_retained = record_unified_kv_admission_retained
+    record_unified_kv_admission_worker_rejected = record_unified_kv_admission_rejected
     record_unified_kv_duplicate_read = record_unified_kv_admission_duplicate_read
     record_unified_kv_retained_hit = record_unified_kv_admission_retained_hit
     record_unified_kv_retained_release = record_unified_kv_admission_retained_release
 
-    def set_unified_kv_request_generations(
-        self, generations: dict[str, int]
-    ) -> None:
+    def set_unified_kv_request_generations(self, generations: dict[str, int]) -> None:
         if self.connector_worker is not None:
             self.connector_worker.set_unified_kv_request_generations(generations)
 
@@ -380,9 +375,7 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
             MultiKVConnectorWorkerMetadata,
         )
 
-        return MultiKVConnectorWorkerMetadata(
-            metadata=(warm_meta, admission_meta)
-        )
+        return MultiKVConnectorWorkerMetadata(metadata=(warm_meta, admission_meta))
 
     def build_unified_kv_admission_worker_meta(self):
         if self.connector_worker is None:

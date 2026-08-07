@@ -173,6 +173,11 @@ class DeepseekSparseSWAMetadata:
     # keys on. None when Unified KV is disabled.
     unified_kv_request_ids: tuple[str | None, ...] | None = None
     unified_kv_request_generations: tuple[int, ...] | None = None
+    # CPU-side token identity is built once per scheduler step and reused by
+    # every C4A layer.  Recomputing req_ids.detach().cpu().tolist() in each
+    # layer otherwise repeats the same synchronization and Python mapping work.
+    unified_kv_token_request_ids: tuple[str | None, ...] | None = None
+    unified_kv_token_request_generations: tuple[int, ...] | None = None
     decode_swa_indices: torch.Tensor | None = None  # [num_decode_tokens, window_size]
     decode_swa_lens: torch.Tensor | None = None  # [num_decode_tokens]
     # Paged-coordinate prefill SWA indices/lens (FP8 paged-direct prefill).
@@ -480,6 +485,30 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             query_start_loc,
             query_start_loc_cpu,
         )
+        unified_kv_token_request_ids = None
+        unified_kv_token_request_generations = None
+        if (
+            common_attn_metadata.unified_kv_request_ids is not None
+            and len(common_attn_metadata.unified_kv_request_ids) == num_reqs
+        ):
+            request_ids = common_attn_metadata.unified_kv_request_ids
+            request_generations = (
+                common_attn_metadata.unified_kv_request_generations
+            )
+            if request_generations is None or len(request_generations) != num_reqs:
+                request_generations = (0,) * len(request_ids)
+            query_lens_cpu = query_lens.tolist()
+            token_request_ids_list: list[str | None] = []
+            token_request_generations_list: list[int] = []
+            for request_idx, query_len in enumerate(query_lens_cpu):
+                token_request_ids_list.extend([request_ids[request_idx]] * query_len)
+                token_request_generations_list.extend(
+                    [request_generations[request_idx]] * query_len
+                )
+            unified_kv_token_request_ids = tuple(token_request_ids_list)
+            unified_kv_token_request_generations = tuple(
+                token_request_generations_list
+            )
 
         # Per-layer-type tile-scheduler plan holders. Empty FlashMLASchedMeta
         # per present DeepseekV4 layer type; the first flash_mla_with_kvcache call of
@@ -498,6 +527,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             unified_kv_request_ids=common_attn_metadata.unified_kv_request_ids,
             unified_kv_request_generations=(
                 common_attn_metadata.unified_kv_request_generations
+            ),
+            unified_kv_token_request_ids=unified_kv_token_request_ids,
+            unified_kv_token_request_generations=(
+                unified_kv_token_request_generations
             ),
             decode_swa_indices=self.decode_swa_indices[:num_decode_tokens],
             decode_swa_lens=self.decode_swa_lens[:num_decode_tokens],

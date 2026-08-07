@@ -2203,18 +2203,14 @@ def test_per_layer_csa_groups_share_frames_in_memory_estimate(
     )
     assert shared_spec is not None
     shared_groups = [
-        KVCacheGroupSpec(
-            layer_names=["c4a.0", "c4a.1"], kv_cache_spec=shared_spec
-        ),
+        KVCacheGroupSpec(layer_names=["c4a.0", "c4a.1"], kv_cache_spec=shared_spec),
         *[
             g
             for g in per_layer_groups
             if not any(n.startswith("c4a.") for n in g.layer_names)
         ],
     ]
-    shared_estimate = _max_memory_usage_bytes_from_groups(
-        vllm_config, shared_groups
-    )
+    shared_estimate = _max_memory_usage_bytes_from_groups(vllm_config, shared_groups)
 
     assert per_layer_estimate == shared_estimate
 

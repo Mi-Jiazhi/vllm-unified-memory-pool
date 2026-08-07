@@ -80,7 +80,7 @@ class UnifiedKVWarmPageCandidateWire:
     @classmethod
     def from_candidate(
         cls, candidate: UnifiedKVWarmPageCandidate
-    ) -> "UnifiedKVWarmPageCandidateWire":
+    ) -> UnifiedKVWarmPageCandidateWire:
         return cls(
             request_id=candidate.request_id,
             layer_name=candidate.layer_name,
@@ -113,13 +113,11 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
     def from_candidates(
         cls,
         candidates: dict[str, dict[str, UnifiedKVWarmPageCandidate]],
-    ) -> "UnifiedKVWarmPageWorkerMetadata":
+    ) -> UnifiedKVWarmPageWorkerMetadata:
         return cls(
             candidates={
                 request_id: {
-                    layer_name: UnifiedKVWarmPageCandidateWire.from_candidate(
-                        candidate
-                    )
+                    layer_name: UnifiedKVWarmPageCandidateWire.from_candidate(candidate)
                     for layer_name, candidate in request_candidates.items()
                 }
                 for request_id, request_candidates in candidates.items()
@@ -128,11 +126,10 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
-    ) -> "UnifiedKVWarmPageWorkerMetadata":
+    ) -> UnifiedKVWarmPageWorkerMetadata:
         if not isinstance(other, UnifiedKVWarmPageWorkerMetadata):
             raise TypeError(
-                "Cannot aggregate Unified KV metadata with "
-                f"{type(other).__name__}."
+                f"Cannot aggregate Unified KV metadata with {type(other).__name__}."
             )
         merged = {
             request_id: dict(request_candidates)

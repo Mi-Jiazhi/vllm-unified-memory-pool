@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Standalone CUDA IPC validation test.
 
 Validates that two processes on the same node can share GPU memory via
@@ -12,7 +14,6 @@ Requirements: 2 GPUs on same node (NVLink or PCIe P2P capable).
 import ctypes
 import multiprocessing as mp
 import sys
-import time
 
 import torch
 
@@ -24,24 +25,31 @@ def producer_process(handle_queue: mp.Queue, result_queue: mp.Queue, device: int
 
         # Allocate a tensor with known data pattern
         num_elements = 1024
-        tensor = torch.arange(num_elements, dtype=torch.float32, device=f"cuda:{device}")
-        print(f"[Producer] Allocated tensor on cuda:{device}, "
-              f"shape={tensor.shape}, data_ptr=0x{tensor.data_ptr():x}")
+        tensor = torch.arange(
+            num_elements, dtype=torch.float32, device=f"cuda:{device}"
+        )
+        print(
+            f"[Producer] Allocated tensor on cuda:{device}, "
+            f"shape={tensor.shape}, data_ptr=0x{tensor.data_ptr():x}"
+        )
 
         # Export IPC handle using vLLM's existing wrapper
         from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+
         lib = CudaRTLibrary()
         handle = lib.cudaIpcGetMemHandle(ctypes.c_void_p(tensor.data_ptr()))
         handle_bytes = bytes(handle)
         print(f"[Producer] Exported IPC handle ({len(handle_bytes)} bytes)")
 
         # Send handle + metadata to consumer
-        handle_queue.put({
-            "handle": handle_bytes,
-            "shape": tuple(tensor.shape),
-            "dtype": str(tensor.dtype),
-            "numel": num_elements,
-        })
+        handle_queue.put(
+            {
+                "handle": handle_bytes,
+                "shape": tuple(tensor.shape),
+                "dtype": str(tensor.dtype),
+                "numel": num_elements,
+            }
+        )
 
         # Wait for consumer to signal it has read the data
         msg = result_queue.get(timeout=30)
@@ -60,13 +68,16 @@ def producer_process(handle_queue: mp.Queue, result_queue: mp.Queue, device: int
             print(f"[Producer] Verified consumer write: tensor[0] = {actual} ✓")
             handle_queue.put("ALL_PASS")
         else:
-            print(f"[Producer] Write verification FAILED: "
-                  f"expected {expected_val}, got {actual}")
+            print(
+                f"[Producer] Write verification FAILED: "
+                f"expected {expected_val}, got {actual}"
+            )
             handle_queue.put("WRITE_VERIFY_FAIL")
 
     except Exception as e:
         print(f"[Producer] ERROR: {e}")
         import traceback
+
         traceback.print_exc()
         handle_queue.put(f"ERROR: {e}")
 
@@ -81,13 +92,17 @@ def consumer_process(handle_queue: mp.Queue, result_queue: mp.Queue, device: int
         handle_bytes = msg["handle"]
         shape = msg["shape"]
         numel = msg["numel"]
-        print(f"[Consumer] Received IPC handle ({len(handle_bytes)} bytes) "
-              f"for tensor shape={shape}")
+        print(
+            f"[Consumer] Received IPC handle ({len(handle_bytes)} bytes) "
+            f"for tensor shape={shape}"
+        )
 
         # Open IPC handle
         from vllm.distributed.device_communicators.cuda_wrapper import (
-            CudaRTLibrary, cudaIpcMemHandle_t,
+            CudaRTLibrary,
+            cudaIpcMemHandle_t,
         )
+
         lib = CudaRTLibrary()
         handle = cudaIpcMemHandle_t.from_buffer_copy(handle_bytes)
         mapped_ptr = lib.cudaIpcOpenMemHandle(handle)
@@ -107,7 +122,9 @@ def consumer_process(handle_queue: mp.Queue, result_queue: mp.Queue, device: int
         # Verify data matches expected pattern (0, 1, 2, ..., 1023)
         expected = torch.arange(numel, dtype=torch.float32, device=f"cuda:{device}")
         if torch.equal(mapped_tensor, expected):
-            print(f"[Consumer] Read verification: PASS ✓ (first 5: {mapped_tensor[:5].tolist()})")
+            print(
+                f"[Consumer] Read verification: PASS ✓ (first 5: {mapped_tensor[:5].tolist()})"
+            )
             result_queue.put("read_ok")
         else:
             diff = (mapped_tensor - expected).abs().max().item()
@@ -129,6 +146,7 @@ def consumer_process(handle_queue: mp.Queue, result_queue: mp.Queue, device: int
     except Exception as e:
         print(f"[Consumer] ERROR: {e}")
         import traceback
+
         traceback.print_exc()
         result_queue.put(f"ERROR: {e}")
 
@@ -149,9 +167,9 @@ def main():
     if not can_access:
         print("WARNING: No peer access. IPC may still work via PCIe but TMA won't.")
 
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print("CUDA IPC Handle Exchange Test")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
     print(f"GPU 0: {torch.cuda.get_device_name(0)}")
     print(f"GPU 1: {torch.cuda.get_device_name(1)}")
     print()
@@ -161,12 +179,8 @@ def main():
     handle_queue = mp.Queue()
     result_queue = mp.Queue()
 
-    producer = mp.Process(
-        target=producer_process, args=(handle_queue, result_queue, 0)
-    )
-    consumer = mp.Process(
-        target=consumer_process, args=(handle_queue, result_queue, 1)
-    )
+    producer = mp.Process(target=producer_process, args=(handle_queue, result_queue, 0))
+    consumer = mp.Process(target=consumer_process, args=(handle_queue, result_queue, 1))
 
     producer.start()
     consumer.start()
@@ -180,7 +194,7 @@ def main():
     except Exception:
         final = "TIMEOUT"
 
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     if final == "ALL_PASS":
         print("RESULT: ALL TESTS PASSED ✓")
         print("CUDA IPC cross-process GPU memory sharing works!")

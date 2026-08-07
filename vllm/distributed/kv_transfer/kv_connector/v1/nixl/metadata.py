@@ -206,9 +206,9 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): newly finished request blocks to be matched
         # against pending D registrations on the P worker.
         self.push_finished_blocks: dict[ReqId, BlockIds] = {}
-        self.unified_kv_admission_commands: (
-            UnifiedKVAdmissionCommandMetadata | None
-        ) = None
+        self.unified_kv_admission_commands: UnifiedKVAdmissionCommandMetadata | None = (
+            None
+        )
 
     def _add_new_req(
         self,

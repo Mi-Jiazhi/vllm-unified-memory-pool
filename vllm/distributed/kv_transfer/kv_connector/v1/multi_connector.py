@@ -408,6 +408,24 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 return command
         return None
 
+    def get_unified_kv_admission_commands(self, identities):
+        commands = [None] * len(identities)
+        unresolved = list(range(len(identities)))
+        for connector in self._connectors:
+            if not unresolved:
+                break
+            child_commands = connector.get_unified_kv_admission_commands(
+                [identities[index] for index in unresolved]
+            )
+            next_unresolved = []
+            for index, command in zip(unresolved, child_commands, strict=True):
+                if command is None:
+                    next_unresolved.append(index)
+                else:
+                    commands[index] = command
+            unresolved = next_unresolved
+        return tuple(commands)
+
     def record_unified_kv_admission_result(self, result: object) -> None:
         identity = getattr(result, "identity", None)
         for connector in self._connectors:
@@ -419,6 +437,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         """Forward command-independent staging candidates to every child."""
         for connector in self._connectors:
             connector.record_unified_kv_staged_candidate(candidate)
+
+    def record_unified_kv_staged_candidates(self, candidates) -> None:
+        """Forward a batch of staging candidates to every child."""
+        for connector in self._connectors:
+            connector.record_unified_kv_staged_candidates(candidates)
 
     def record_unified_kv_admission_backend_duplicate_reads(
         self, count: int = 1

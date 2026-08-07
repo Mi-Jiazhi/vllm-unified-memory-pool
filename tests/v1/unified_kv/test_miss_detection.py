@@ -82,6 +82,7 @@ def test_split_partitions_selection_by_block_table():
         [UNSELECTED_SLOT, 1, UNSELECTED_SLOT, UNSELECTED_SLOT]
     ]
     assert result.num_remote == 1
+    assert result.num_remote == 1
 
 
 def test_split_is_disjoint_and_covers_the_selection():
@@ -150,7 +151,7 @@ def test_page_beyond_table_width_fails_closed():
     indices = torch.tensor([[16 * 9]], dtype=torch.int32)  # page 9, width 4
     table = _table([[7, -1, 9, -1]])
 
-    with pytest.raises(IndexError, match="outside the block table width"):
+    with pytest.raises(RuntimeError, match="outside the block-table width"):
         detect_remote_pages(indices, table, BLOCK)
 
 

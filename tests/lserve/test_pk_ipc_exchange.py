@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Standalone test: Persistent Kernel bidirectional IPC exchange.
 
 Validates that two processes (simulating prefill & decode on the same node)
@@ -22,7 +24,6 @@ import sys
 
 import torch
 
-
 # Constants
 PK_MAX_MISS_PAGES = 64  # smaller for test
 PK_REQUEST_BUFFER_SLOTS = PK_MAX_MISS_PAGES + 16
@@ -36,14 +37,8 @@ STAGING_BYTES = PK_MAX_MISS_PAGES * PAGE_SIZE_BYTES  # int8
 COMPLETION_SIGNAL_BYTES = PK_SIGNAL_SLOTS * 4  # int32
 
 # Total allocation sizes (aligned to 256 bytes for safety)
-PREFILL_ALLOC_BYTES = (
-    ((SIGNAL_IN_BYTES + 255) // 256) * 256
-    + REQUEST_BUFFER_BYTES
-)
-DECODE_ALLOC_BYTES = (
-    ((STAGING_BYTES + 255) // 256) * 256
-    + COMPLETION_SIGNAL_BYTES
-)
+PREFILL_ALLOC_BYTES = ((SIGNAL_IN_BYTES + 255) // 256) * 256 + REQUEST_BUFFER_BYTES
+DECODE_ALLOC_BYTES = ((STAGING_BYTES + 255) // 256) * 256 + COMPLETION_SIGNAL_BYTES
 
 # Offsets within allocations
 SIGNAL_IN_OFFSET = 0
@@ -72,8 +67,10 @@ def prefill_process(
         alloc_size = PREFILL_ALLOC_BYTES
         alloc_ptr = lib.cudaMalloc(alloc_size)
         base_ptr = alloc_ptr.value
-        print(f"[Prefill] cudaMalloc {alloc_size} bytes on cuda:{device}, "
-              f"ptr=0x{base_ptr:x}")
+        print(
+            f"[Prefill] cudaMalloc {alloc_size} bytes on cuda:{device}, "
+            f"ptr=0x{base_ptr:x}"
+        )
 
         # Create tensor views via offsets
         signal_in_ptr = base_ptr + SIGNAL_IN_OFFSET
@@ -92,22 +89,24 @@ def prefill_process(
         handle_bytes = bytes(handle)
 
         # Send to decode
-        prefill_to_decode.put({
-            "handle": handle_bytes,
-            "signal_in_offset": SIGNAL_IN_OFFSET,
-            "request_buffer_offset": REQUEST_BUFFER_OFFSET,
-            "signal_in_bytes": SIGNAL_IN_BYTES,
-            "request_buffer_bytes": REQUEST_BUFFER_BYTES,
-            "alloc_size": alloc_size,
-        })
-        print(f"[Prefill] Sent IPC handle + offsets to decode "
-              f"(signal@{SIGNAL_IN_OFFSET}, request@{REQUEST_BUFFER_OFFSET})")
+        prefill_to_decode.put(
+            {
+                "handle": handle_bytes,
+                "signal_in_offset": SIGNAL_IN_OFFSET,
+                "request_buffer_offset": REQUEST_BUFFER_OFFSET,
+                "signal_in_bytes": SIGNAL_IN_BYTES,
+                "request_buffer_bytes": REQUEST_BUFFER_BYTES,
+                "alloc_size": alloc_size,
+            }
+        )
+        print(
+            f"[Prefill] Sent IPC handle + offsets to decode "
+            f"(signal@{SIGNAL_IN_OFFSET}, request@{REQUEST_BUFFER_OFFSET})"
+        )
 
         # --- Receive decode's handle ---
         decode_payload = decode_to_prefill.get(timeout=30)
-        decode_handle = cudaIpcMemHandle_t.from_buffer_copy(
-            decode_payload["handle"]
-        )
+        decode_handle = cudaIpcMemHandle_t.from_buffer_copy(decode_payload["handle"])
         decode_base = lib.cudaIpcOpenMemHandle(decode_handle)
         decode_base_ptr = decode_base.value
 
@@ -115,15 +114,20 @@ def prefill_process(
         remote_completion_ptr = (
             decode_base_ptr + decode_payload["completion_signal_offset"]
         )
-        print(f"[Prefill] Opened decode's handle: base=0x{decode_base_ptr:x}, "
-              f"staging@0x{remote_staging_ptr:x}, "
-              f"completion@0x{remote_completion_ptr:x}")
+        print(
+            f"[Prefill] Opened decode's handle: base=0x{decode_base_ptr:x}, "
+            f"staging@0x{remote_staging_ptr:x}, "
+            f"completion@0x{remote_completion_ptr:x}"
+        )
 
         # --- Validate: write to decode's staging via IPC ---
         cuda_memcpy = cuda_rt.cudaMemcpy
         cuda_memcpy.restype = ctypes.c_int
         cuda_memcpy.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
         ]
 
         pattern = torch.arange(64, dtype=torch.uint8, device=f"cuda:{device}")
@@ -137,7 +141,8 @@ def prefill_process(
 
         # Write completion signal: [0xBEEF, 64, 0, 0, ...]
         comp_data = torch.tensor(
-            [0xBEEF, 64, 0, 0, 0, 0, 0, 0], dtype=torch.int32,
+            [0xBEEF, 64, 0, 0, 0, 0, 0, 0],
+            dtype=torch.int32,
             device=f"cuda:{device}",
         )
         ret = cuda_memcpy(
@@ -175,14 +180,12 @@ def prefill_process(
         if signal_vals[0] == 0xDEAD and signal_vals[1] == 42:
             print("[Prefill] ✓ signal_in validation PASSED")
         else:
-            print(f"[Prefill] ✗ signal_in validation FAILED")
+            print("[Prefill] ✗ signal_in validation FAILED")
             result_queue.put("FAIL_SIGNAL_IN")
             return
 
         # Read local request_buffer
-        local_req = torch.zeros(
-            16, dtype=torch.int32, device=f"cuda:{device}"
-        )
+        local_req = torch.zeros(16, dtype=torch.int32, device=f"cuda:{device}")
         ret = cuda_memcpy(
             ctypes.c_void_p(local_req.data_ptr()),
             ctypes.c_void_p(request_buffer_ptr),
@@ -197,7 +200,7 @@ def prefill_process(
         if req_vals == expected_pages:
             print("[Prefill] ✓ request_buffer validation PASSED")
         else:
-            print(f"[Prefill] ✗ request_buffer validation FAILED")
+            print("[Prefill] ✗ request_buffer validation FAILED")
             result_queue.put("FAIL_REQUEST_BUFFER")
             return
 
@@ -205,6 +208,7 @@ def prefill_process(
 
     except Exception as e:
         import traceback
+
         traceback.print_exc()
         result_queue.put(f"PREFILL_ERROR: {e}")
 
@@ -229,8 +233,10 @@ def decode_process(
         alloc_size = DECODE_ALLOC_BYTES
         alloc_ptr = lib.cudaMalloc(alloc_size)
         base_ptr = alloc_ptr.value
-        print(f"[Decode] cudaMalloc {alloc_size} bytes on cuda:{device}, "
-              f"ptr=0x{base_ptr:x}")
+        print(
+            f"[Decode] cudaMalloc {alloc_size} bytes on cuda:{device}, "
+            f"ptr=0x{base_ptr:x}"
+        )
 
         staging_ptr = base_ptr + STAGING_OFFSET
         completion_ptr = base_ptr + COMPLETION_SIGNAL_OFFSET
@@ -248,45 +254,51 @@ def decode_process(
         handle_bytes = bytes(handle)
 
         # Send to prefill
-        decode_to_prefill.put({
-            "handle": handle_bytes,
-            "staging_offset": STAGING_OFFSET,
-            "completion_signal_offset": COMPLETION_SIGNAL_OFFSET,
-            "staging_bytes": STAGING_BYTES,
-            "completion_signal_bytes": COMPLETION_SIGNAL_BYTES,
-            "alloc_size": alloc_size,
-        })
-        print(f"[Decode] Sent IPC handle + offsets to prefill "
-              f"(staging@{STAGING_OFFSET}, completion@{COMPLETION_SIGNAL_OFFSET})")
+        decode_to_prefill.put(
+            {
+                "handle": handle_bytes,
+                "staging_offset": STAGING_OFFSET,
+                "completion_signal_offset": COMPLETION_SIGNAL_OFFSET,
+                "staging_bytes": STAGING_BYTES,
+                "completion_signal_bytes": COMPLETION_SIGNAL_BYTES,
+                "alloc_size": alloc_size,
+            }
+        )
+        print(
+            f"[Decode] Sent IPC handle + offsets to prefill "
+            f"(staging@{STAGING_OFFSET}, completion@{COMPLETION_SIGNAL_OFFSET})"
+        )
 
         # --- Receive prefill's handle ---
         prefill_payload = prefill_to_decode.get(timeout=30)
-        prefill_handle = cudaIpcMemHandle_t.from_buffer_copy(
-            prefill_payload["handle"]
-        )
+        prefill_handle = cudaIpcMemHandle_t.from_buffer_copy(prefill_payload["handle"])
         prefill_base = lib.cudaIpcOpenMemHandle(prefill_handle)
         prefill_base_ptr = prefill_base.value
 
-        remote_signal_in_ptr = (
-            prefill_base_ptr + prefill_payload["signal_in_offset"]
-        )
+        remote_signal_in_ptr = prefill_base_ptr + prefill_payload["signal_in_offset"]
         remote_request_buffer_ptr = (
             prefill_base_ptr + prefill_payload["request_buffer_offset"]
         )
-        print(f"[Decode] Opened prefill's handle: base=0x{prefill_base_ptr:x}, "
-              f"signal_in@0x{remote_signal_in_ptr:x}, "
-              f"request_buf@0x{remote_request_buffer_ptr:x}")
+        print(
+            f"[Decode] Opened prefill's handle: base=0x{prefill_base_ptr:x}, "
+            f"signal_in@0x{remote_signal_in_ptr:x}, "
+            f"request_buf@0x{remote_request_buffer_ptr:x}"
+        )
 
         # --- Validate: write to prefill's buffers via IPC ---
         cuda_memcpy = cuda_rt.cudaMemcpy
         cuda_memcpy.restype = ctypes.c_int
         cuda_memcpy.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
         ]
 
         # Write signal: [0xDEAD, 42, ...]
         signal_data = torch.tensor(
-            [0xDEAD, 42, 0, 0, 0, 0, 0, 0], dtype=torch.int32,
+            [0xDEAD, 42, 0, 0, 0, 0, 0, 0],
+            dtype=torch.int32,
             device=f"cuda:{device}",
         )
         ret = cuda_memcpy(
@@ -298,9 +310,7 @@ def decode_process(
         assert ret == 0, f"cudaMemcpy to signal_in failed: {ret}"
 
         # Write page IDs [10..25] to request_buffer
-        page_ids = torch.arange(
-            10, 26, dtype=torch.int32, device=f"cuda:{device}"
-        )
+        page_ids = torch.arange(10, 26, dtype=torch.int32, device=f"cuda:{device}")
         ret = cuda_memcpy(
             ctypes.c_void_p(remote_request_buffer_ptr),
             ctypes.c_void_p(page_ids.data_ptr()),
@@ -320,9 +330,7 @@ def decode_process(
         torch.cuda.synchronize()
 
         # Read local staging
-        local_staging = torch.zeros(
-            64, dtype=torch.uint8, device=f"cuda:{device}"
-        )
+        local_staging = torch.zeros(64, dtype=torch.uint8, device=f"cuda:{device}")
         ret = cuda_memcpy(
             ctypes.c_void_p(local_staging.data_ptr()),
             ctypes.c_void_p(staging_ptr),
@@ -366,6 +374,7 @@ def decode_process(
 
     except Exception as e:
         import traceback
+
         traceback.print_exc()
         result_queue.put(f"DECODE_ERROR: {e}")
 
@@ -383,15 +392,19 @@ def main():
     can_access = torch.cuda.can_device_access_peer(0, 1)
     print(f"GPU 0 → GPU 1 peer access: {can_access}")
 
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print("Persistent Kernel Bidirectional IPC Exchange Test")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
     print(f"GPU 0 (prefill): {torch.cuda.get_device_name(0)}")
     print(f"GPU 1 (decode):  {torch.cuda.get_device_name(1)}")
-    print(f"Prefill alloc: {PREFILL_ALLOC_BYTES} bytes "
-          f"(signal_in@{SIGNAL_IN_OFFSET} + request_buf@{REQUEST_BUFFER_OFFSET})")
-    print(f"Decode alloc:  {DECODE_ALLOC_BYTES} bytes "
-          f"(staging@{STAGING_OFFSET} + completion@{COMPLETION_SIGNAL_OFFSET})")
+    print(
+        f"Prefill alloc: {PREFILL_ALLOC_BYTES} bytes "
+        f"(signal_in@{SIGNAL_IN_OFFSET} + request_buf@{REQUEST_BUFFER_OFFSET})"
+    )
+    print(
+        f"Decode alloc:  {DECODE_ALLOC_BYTES} bytes "
+        f"(staging@{STAGING_OFFSET} + completion@{COMPLETION_SIGNAL_OFFSET})"
+    )
     print()
 
     prefill_to_decode = mp.Queue()
@@ -417,7 +430,7 @@ def main():
     while not result_queue.empty():
         results.append(result_queue.get_nowait())
 
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print(f"Results: {results}")
     if "PREFILL_PASS" in results and "DECODE_PASS" in results:
         print("ALL TESTS PASSED ✓")

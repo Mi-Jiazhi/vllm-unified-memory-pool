@@ -158,7 +158,8 @@ def test_page_table_skips_zero_retrieval_head_layers(tmp_path: Path) -> None:
 
     assert zero_layer_idx not in page_table
     assert conn._max_retrieval_page_bytes() == max(
-        page_bytes for layer_name, page_bytes in expected.items()
+        page_bytes
+        for layer_name, page_bytes in expected.items()
         if layer_name != "model.layers.1"
     )
 
@@ -199,35 +200,37 @@ def test_pk_infer_page_size_uses_max_not_first_tensor(tmp_path: Path) -> None:
 
 
 def test_mps_segment_payload_dedupes_segments_and_tracks_offsets() -> None:
-    segments, layers = P2pNcclConnector._build_lserve_pk_segment_payload_from_ranges([
-        {
-            "layer_idx": 0,
-            "segment_base": 0x1000,
-            "segment_size": 0x10000,
-            "data_ptr": 0x1200,
-            "tensor_num_bytes": 0x1000,
-            "page_bytes": 256,
-            "handle": b"segment-a",
-        },
-        {
-            "layer_idx": 1,
-            "segment_base": 0x1000,
-            "segment_size": 0x10000,
-            "data_ptr": 0x2200,
-            "tensor_num_bytes": 0x2000,
-            "page_bytes": 512,
-            "handle": b"segment-a",
-        },
-        {
-            "layer_idx": 2,
-            "segment_base": 0x9000,
-            "segment_size": 0x8000,
-            "data_ptr": 0x9000,
-            "tensor_num_bytes": 0x1000,
-            "page_bytes": 1024,
-            "handle": b"segment-b",
-        },
-    ])
+    segments, layers = P2pNcclConnector._build_lserve_pk_segment_payload_from_ranges(
+        [
+            {
+                "layer_idx": 0,
+                "segment_base": 0x1000,
+                "segment_size": 0x10000,
+                "data_ptr": 0x1200,
+                "tensor_num_bytes": 0x1000,
+                "page_bytes": 256,
+                "handle": b"segment-a",
+            },
+            {
+                "layer_idx": 1,
+                "segment_base": 0x1000,
+                "segment_size": 0x10000,
+                "data_ptr": 0x2200,
+                "tensor_num_bytes": 0x2000,
+                "page_bytes": 512,
+                "handle": b"segment-a",
+            },
+            {
+                "layer_idx": 2,
+                "segment_base": 0x9000,
+                "segment_size": 0x8000,
+                "data_ptr": 0x9000,
+                "tensor_num_bytes": 0x1000,
+                "page_bytes": 1024,
+                "handle": b"segment-b",
+            },
+        ]
+    )
 
     assert [segment["segment_id"] for segment in segments] == [0, 1]
     assert [segment["handle"] for segment in segments] == [
@@ -241,17 +244,19 @@ def test_mps_segment_payload_dedupes_segments_and_tracks_offsets() -> None:
 
 def test_mps_segment_payload_rejects_out_of_range_view() -> None:
     with pytest.raises(ValueError, match="exceeds CUDA segment range"):
-        P2pNcclConnector._build_lserve_pk_segment_payload_from_ranges([
-            {
-                "layer_idx": 0,
-                "segment_base": 0x1000,
-                "segment_size": 0x100,
-                "data_ptr": 0x1080,
-                "tensor_num_bytes": 0x100,
-                "page_bytes": 256,
-                "handle": b"segment-a",
-            },
-        ])
+        P2pNcclConnector._build_lserve_pk_segment_payload_from_ranges(
+            [
+                {
+                    "layer_idx": 0,
+                    "segment_base": 0x1000,
+                    "segment_size": 0x100,
+                    "data_ptr": 0x1080,
+                    "tensor_num_bytes": 0x100,
+                    "page_bytes": 256,
+                    "handle": b"segment-a",
+                },
+            ]
+        )
 
 
 def test_page_table_mismatch_hard_errors(tmp_path: Path) -> None:

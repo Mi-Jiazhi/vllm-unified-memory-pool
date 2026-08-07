@@ -64,8 +64,7 @@ def test_remote_pages_do_not_carry_releasable_local_blocks():
     assert remote_entries
     assert all(entry.local_block_id is None for entry in remote_entries)
     assert all(
-        entry.block_id_or_remote == REMOTE_PAGE_BLOCK_ID
-        for entry in remote_entries
+        entry.block_id_or_remote == REMOTE_PAGE_BLOCK_ID for entry in remote_entries
     )
 
 
@@ -108,7 +107,9 @@ def test_state_store_enforces_payload_invariants_and_versions():
     assert staged.version == 2
     assert staged.staging_slot == 3
     remote = store.transition(
-        key, PageResidencyState.STAGED, PageResidencyState.REMOTE,
+        key,
+        PageResidencyState.STAGED,
+        PageResidencyState.REMOTE,
         expected_epoch=7,
     )
     assert remote.version == 3
@@ -123,13 +124,15 @@ def test_state_store_rejects_illegal_and_stale_transitions():
     store.initialize_local(key, 11)
 
     with pytest.raises(ResidencyTransitionError, match="illegal"):
-        store.transition(key, PageResidencyState.LOCAL_READY,
-                         PageResidencyState.REMOTE)
-    store.transition(key, PageResidencyState.LOCAL_READY,
-                     PageResidencyState.EVICTING)
+        store.transition(key, PageResidencyState.LOCAL_READY, PageResidencyState.REMOTE)
+    store.transition(key, PageResidencyState.LOCAL_READY, PageResidencyState.EVICTING)
     with pytest.raises(ResidencyTransitionError, match="stale"):
-        store.transition(key, PageResidencyState.EVICTING,
-                         PageResidencyState.REMOTE, expected_epoch=1)
+        store.transition(
+            key,
+            PageResidencyState.EVICTING,
+            PageResidencyState.REMOTE,
+            expected_epoch=1,
+        )
 
 
 def test_state_store_transition_many_rolls_back_atomically():
@@ -140,20 +143,22 @@ def test_state_store_transition_many_rolls_back_atomically():
     before = store.snapshot()
 
     with pytest.raises(ResidencyTransitionError):
-        store.transition_many([
-            {
-                "key": first,
-                "expected_state": PageResidencyState.REMOTE,
-                "target_state": PageResidencyState.FETCHING,
-                "staging_slot": 0,
-                "fetch_epoch": 5,
-            },
-            {
-                "key": second,
-                "expected_state": PageResidencyState.LOCAL_READY,
-                "target_state": PageResidencyState.REMOTE,
-            },
-        ])
+        store.transition_many(
+            [
+                {
+                    "key": first,
+                    "expected_state": PageResidencyState.REMOTE,
+                    "target_state": PageResidencyState.FETCHING,
+                    "staging_slot": 0,
+                    "fetch_epoch": 5,
+                },
+                {
+                    "key": second,
+                    "expected_state": PageResidencyState.LOCAL_READY,
+                    "target_state": PageResidencyState.REMOTE,
+                },
+            ]
+        )
     assert store.snapshot() == before
     assert store.trace(first) == (before[first],)
 
@@ -204,4 +209,3 @@ def test_staged_page_can_be_promoted_with_epoch_compare_and_swap():
     assert promoted.local_block_id == 12
     assert promoted.staging_slot is None
     assert promoted.fetch_epoch is None
-

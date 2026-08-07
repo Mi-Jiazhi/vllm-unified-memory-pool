@@ -6005,6 +6005,7 @@ class GPUModelRunner(
                     batch_descriptor=batch_desc,
                     ubatch_slices=ubatch_slices_padded,
                     slot_mapping=slot_mappings,
+                    is_profile=is_profile,
                 ),
             ):
                 outputs = self.model(
@@ -7435,6 +7436,18 @@ class GPUModelRunner(
         )
 
         unified_config = get_unified_kv_config()
+        if unified_config.record_runtime_metrics:
+            logger.warning_once(
+                "Unified KV runtime admission metrics are enabled; "
+                "retained/copy/hit/release accounting adds CPU overhead to "
+                "the decode path. Set UNIFIED_KV_RECORD_RUNTIME_METRICS=0 "
+                "to disable metrics without changing admission or LRU behavior."
+            )
+        else:
+            logger.info_once(
+                "Unified KV runtime admission metrics are disabled; "
+                "admission protocol and LRU/residency state transitions remain active."
+            )
         if (
             not unified_config.split_attention_enabled
             or unified_config.role == "producer"
@@ -7453,27 +7466,46 @@ class GPUModelRunner(
             replacement_enabled=unified_config.replacement_enabled,
             replacement_scratch_pages=unified_config.replacement_scratch_pages,
             command_lookup=connector.get_unified_kv_admission_command,
+            command_batch_lookup=connector.get_unified_kv_admission_commands,
             result_sink=connector.record_unified_kv_admission_result,
-            copy_sink=getattr(connector, "record_unified_kv_admission_copy", None),
-            retained_sink=getattr(
-                connector, "record_unified_kv_admission_retained", None
+            copy_sink=(
+                getattr(connector, "record_unified_kv_admission_copy", None)
+                if unified_config.record_runtime_metrics
+                else None
             ),
-            rejected_sink=getattr(
-                connector, "record_unified_kv_admission_rejected", None
+            retained_sink=(
+                getattr(connector, "record_unified_kv_admission_retained", None)
+                if unified_config.record_runtime_metrics
+                else None
             ),
-            duplicate_read_sink=getattr(
-                connector, "record_unified_kv_admission_duplicate_read", None
+            rejected_sink=(
+                getattr(connector, "record_unified_kv_admission_rejected", None)
+                if unified_config.record_runtime_metrics
+                else None
             ),
-            retained_hit_sink=getattr(
-                connector, "record_unified_kv_admission_retained_hit", None
+            duplicate_read_sink=(
+                getattr(connector, "record_unified_kv_admission_duplicate_read", None)
+                if unified_config.record_runtime_metrics
+                else None
             ),
-            retained_release_sink=getattr(
-                connector, "record_unified_kv_admission_retained_release", None
+            retained_hit_sink=(
+                getattr(connector, "record_unified_kv_admission_retained_hit", None)
+                if unified_config.record_runtime_metrics
+                else None
             ),
-            backend_duplicate_sink=getattr(
-                connector,
-                "record_unified_kv_admission_backend_duplicate_reads",
-                None,
+            retained_release_sink=(
+                getattr(connector, "record_unified_kv_admission_retained_release", None)
+                if unified_config.record_runtime_metrics
+                else None
+            ),
+            backend_duplicate_sink=(
+                getattr(
+                    connector,
+                    "record_unified_kv_admission_backend_duplicate_reads",
+                    None,
+                )
+                if unified_config.record_runtime_metrics
+                else None
             ),
         )
 

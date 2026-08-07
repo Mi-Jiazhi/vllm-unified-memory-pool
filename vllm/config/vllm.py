@@ -772,6 +772,30 @@ class VllmConfig:
         )
         self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
+    def _maybe_override_unified_kv_cudagraph_mode(self) -> None:
+        """Keep host-driven Unified KV work outside CUDA graph replay."""
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        unified_kv_config = get_unified_kv_config()
+        if (
+            not unified_kv_config.requires_piecewise_cudagraph
+            or self.model_config is None
+            or self.model_config.enforce_eager
+        ):
+            return
+
+        cudagraph_mode = self.compilation_config.cudagraph_mode
+        if cudagraph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE):
+            return
+
+        logger.warning_once(
+            "Unified KV partial-residency decode performs host-side staging "
+            "and admission work between attention graph pieces. Overriding "
+            "cudagraph_mode from %s to PIECEWISE.",
+            cudagraph_mode.name,
+        )
+        self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+
     def _post_init_kv_transfer_config(self) -> None:
         """Update KVTransferConfig based on top-level configs in VllmConfig.
 
@@ -1167,6 +1191,7 @@ class VllmConfig:
                 "optimization level defaults."
             )
 
+        self._maybe_override_unified_kv_cudagraph_mode()
         self._maybe_override_dynamic_sd_cudagraph_mode()
 
         if (

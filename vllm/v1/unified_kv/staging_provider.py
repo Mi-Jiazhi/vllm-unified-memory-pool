@@ -5,8 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -55,6 +55,9 @@ class PreparedStagingFetch:
     # flattened token-index mapping and must never be used as a copy source.
     page_slots: tuple[tuple[ResidencyKey, int], ...] = ()
     page_fetch_epochs: tuple[tuple[ResidencyKey, int], ...] = ()
+    page_fetch_epoch_map: dict[ResidencyKey, int] = field(
+        default_factory=dict, repr=False
+    )
     fetched_page_keys: tuple[ResidencyKey, ...] = ()
     layer_name: str = ""
     retained_page_keys: tuple[ResidencyKey, ...] = ()
@@ -227,8 +230,11 @@ class UnifiedKVStagingProvider:
         residency_store: ResidencyStateStore | None = None,
         command_lookup: Callable[[tuple[str, int, str, int, int]], Any | None]
         | None = None,
+        command_batch_lookup: Callable[[Sequence[tuple]], Sequence[Any | None]]
+        | None = None,
         result_sink: Callable[[Any], None] | None = None,
         candidate_sink: Callable[[Any], None] | None = None,
+        candidate_batch_sink: Callable[[Sequence[Any]], None] | None = None,
         copy_sink: Callable[[int], None] | None = None,
         retained_sink: Callable[[int, int], None] | None = None,
         rejected_sink: Callable[[int], None] | None = None,
@@ -249,8 +255,10 @@ class UnifiedKVStagingProvider:
         # worker replaces its command table on every bind, while these callbacks
         # continue to resolve the current table at copy time.
         self._command_lookup = command_lookup
+        self._command_batch_lookup = command_batch_lookup
         self._result_sink = result_sink
         self._candidate_sink = candidate_sink
+        self._candidate_batch_sink = candidate_batch_sink
         self._copy_sink = copy_sink
         self._retained_sink = retained_sink
         self._rejected_sink = rejected_sink
@@ -261,12 +269,32 @@ class UnifiedKVStagingProvider:
         self._replacement_executor = replacement_executor
         self._replacement_transactions: dict[tuple, object] = {}
         self._replacement_caches: dict[tuple, torch.Tensor] = {}
+        self._slot_id_buffers: dict[
+            tuple[torch.device, torch.dtype, tuple[int, ...]], torch.Tensor
+        ] = {}
+        self._remote_index_buffers: dict[
+            tuple[torch.device, torch.dtype, tuple[int, ...]], torch.Tensor
+        ] = {}
+        self._remote_lens_buffers: dict[
+            tuple[torch.device, tuple[int, ...]], torch.Tensor
+        ] = {}
 
     def lookup_admission_command(self, identity):
         """Resolve the command currently bound by the connector worker."""
         if self._command_lookup is None:
             return None
         return self._command_lookup(identity)
+
+    def lookup_admission_commands(self, identities: Sequence[tuple]):
+        """Resolve several commands without repeated connector dispatch."""
+        if self._command_batch_lookup is not None:
+            commands = tuple(self._command_batch_lookup(identities))
+            if len(commands) != len(identities):
+                raise ValueError(
+                    "Unified KV admission batch lookup returned the wrong length."
+                )
+            return commands
+        return tuple(self.lookup_admission_command(identity) for identity in identities)
 
     def record_admission_result(self, result) -> None:
         """Send a completed admission result to the connector worker."""
@@ -322,13 +350,115 @@ class UnifiedKVStagingProvider:
 
     emit_staged_candidate = record_staged_candidate
 
+    def record_staged_candidates(
+        self,
+        prepared: PreparedStagingFetch,
+        page_keys: Sequence[ResidencyKey],
+    ) -> None:
+        """Publish several retained pages after one retained-entry lookup."""
+        if (
+            self._candidate_sink is None and self._candidate_batch_sink is None
+        ) or not page_keys:
+            return
+        entry_by_key = {
+            (
+                entry.key.namespace_id,
+                entry.key.request_id,
+                entry.key.logical_page_id,
+                entry.key.fetch_epoch,
+                entry.key.request_generation,
+            ): entry
+            for entry in self.retained_candidates(prepared.fetch_epoch)
+        }
+        residency_keys = tuple(
+            ResidencyKey(
+                key.namespace_id,
+                key.request_id,
+                key.logical_page_id,
+                key.request_generation,
+            )
+            for key in page_keys
+        )
+        records = (
+            self._residency_store.snapshot_many(residency_keys)
+            if self._residency_store is not None
+            else {}
+        )
+        candidates = []
+        for key, residency_key in zip(page_keys, residency_keys, strict=True):
+            fetch_epoch = prepared.page_fetch_epoch_map.get(key, prepared.fetch_epoch)
+            entry = entry_by_key.get(
+                (
+                    residency_key.namespace_id,
+                    residency_key.request_id,
+                    residency_key.logical_page_id,
+                    fetch_epoch,
+                    residency_key.request_generation,
+                )
+            )
+            if entry is None:
+                raise RuntimeError(f"Retained page {key!r} is missing.")
+            candidates.append(
+                self._make_staged_candidate(entry, records.get(residency_key))
+            )
+        if self._candidate_batch_sink is not None:
+            self._candidate_batch_sink(candidates)
+        else:
+            for candidate in candidates:
+                self._candidate_sink(candidate)
+
+    def _make_staged_candidate(self, entry, record=None):
+        from vllm.v1.unified_kv.admission import AdmissionResult
+
+        key = entry.key
+        if self._residency_store is not None and record is None:
+            record = self._residency_store.snapshot(
+                ResidencyKey(
+                    key.namespace_id,
+                    key.request_id,
+                    key.logical_page_id,
+                    key.request_generation,
+                )
+            )
+            if record is None or record.state != PageResidencyState.STAGED:
+                raise RuntimeError("Retained page is not in worker-local STAGED state.")
+            staged_version = record.version
+        else:
+            staged_version = 0
+        return AdmissionResult(
+            request_id=key.request_id,
+            namespace_id=key.namespace_id,
+            layer_name=self._layer_name,
+            logical_page_id=key.logical_page_id,
+            action="staging_only",
+            copy_completed=False,
+            target_block_id=None,
+            victim_logical_page_id=None,
+            fetch_epoch=key.fetch_epoch,
+            staged_version=staged_version,
+            victim_version=None,
+            staged_score=None,
+            victim_score=None,
+            worker_step=0,
+            victim_fetch_epoch=None,
+            request_generation=key.request_generation,
+        )
+
+    def _record_staged_candidate_entry(self, entry, record=None) -> None:
+        if self._candidate_sink is None:
+            return
+        self._candidate_sink(self._make_staged_candidate(entry, record))
+
     def set_admission_callbacks(
         self,
         *,
         command_lookup: Callable[[tuple[str, int, str, int, int]], Any | None]
         | None = None,
+        command_batch_lookup: Callable[[Sequence[tuple]], Sequence[Any | None]]
+        | None = None,
         result_sink: Callable[[Any], None] | None = None,
         candidate_sink: Callable[[Any], None] | None = None,
+        candidate_batch_sink: Callable[[Sequence[Any]], None] | None = None,
         copy_sink: Callable[[int], None] | None = None,
         retained_sink: Callable[[int, int], None] | None = None,
         rejected_sink: Callable[[int], None] | None = None,
@@ -339,8 +469,10 @@ class UnifiedKVStagingProvider:
     ) -> None:
         """Update callback targets without replacing the registered provider."""
         self._command_lookup = command_lookup
+        self._command_batch_lookup = command_batch_lookup
         self._result_sink = result_sink
         self._candidate_sink = candidate_sink
+        self._candidate_batch_sink = candidate_batch_sink
         self._copy_sink = copy_sink
         self._retained_sink = retained_sink
         self._rejected_sink = rejected_sink
@@ -352,6 +484,9 @@ class UnifiedKVStagingProvider:
     def set_staged_candidate_sink(self, candidate_sink) -> None:
         self._candidate_sink = candidate_sink
 
+    def set_staged_candidate_batch_sink(self, candidate_batch_sink) -> None:
+        self._candidate_batch_sink = candidate_batch_sink
+
     def _record_copy(self, count: int = 1) -> None:
         if self._copy_sink is None:
             return
@@ -362,7 +497,13 @@ class UnifiedKVStagingProvider:
 
     def _record_retained(self, count: int = 1) -> None:
         if self._retained_sink is not None:
-            self._retained_sink(count, len(self.retained_candidates()))
+            self._retained_sink(
+                count,
+                self._arena.retained_pages_for(
+                    self._namespace_id,
+                    self._layer_name,
+                ),
+            )
 
     def _record_rejected(self, count: int = 1) -> None:
         if self._rejected_sink is not None:
@@ -403,24 +544,44 @@ class UnifiedKVStagingProvider:
         page_key: ResidencyKey | tuple[str, int] | None = None,
     ) -> tuple[tuple[ResidencyKey, int], ...]:
         """Retain staged pages for later admission after transient cleanup."""
+        page_keys = None if page_key is None else (page_key,)
+        return self.retain_pages(prepared, page_keys=page_keys)
+
+    def retain_pages(
+        self,
+        prepared: PreparedStagingFetch,
+        *,
+        page_keys: Sequence[ResidencyKey | tuple[str, int]] | None = None,
+    ) -> tuple[tuple[ResidencyKey, int], ...]:
+        """Retain multiple staged pages with one metadata pass.
+
+        The page-selection and retained-key bookkeeping used to run once per
+        page.  Batched admission makes those operations linear in the fetch
+        size instead of quadratic when a decode step retains many pages.
+        """
         if prepared.released:
             raise RuntimeError("Cannot retain a released Unified KV staging fetch.")
         if not prepared.staged:
             raise RuntimeError("A staging fetch must complete before retention.")
-        if page_key is None:
+
+        if page_keys is None:
             selected = prepared.page_slots
         else:
-            key = self._normalize_page_key(prepared, page_key)
-            selected = tuple(
-                (candidate, slot)
-                for candidate, slot in prepared.page_slots
-                if candidate == key
+            slot_by_key = dict(prepared.page_slots)
+            normalized_keys = tuple(
+                self._normalize_page_key(prepared, key) for key in page_keys
             )
-            if not selected:
-                raise ValueError(f"Page {key!r} is not staged in this fetch.")
+            selected_list: list[tuple[ResidencyKey, int]] = []
+            for key in normalized_keys:
+                slot = slot_by_key.get(key)
+                if slot is None:
+                    raise ValueError(f"Page {key!r} is not staged in this fetch.")
+                selected_list.append((key, slot))
+            selected = tuple(selected_list)
 
         retained: list[tuple[ResidencyKey, int]] = []
         already_retained = set(prepared.retained_page_keys)
+        fetch_epochs = prepared.page_fetch_epoch_map
         for key, _ in selected:
             try:
                 slot = self._arena.retain(
@@ -428,7 +589,7 @@ class UnifiedKVStagingProvider:
                     self._layer_name,
                     key.request_id,
                     key.logical_page_id,
-                    self.fetch_epoch_for_page(prepared, key),
+                    fetch_epochs.get(key, prepared.fetch_epoch),
                     key.request_generation,
                 )
             except RetainedCapacityError:
@@ -475,6 +636,9 @@ class UnifiedKVStagingProvider:
         prepared: PreparedStagingFetch, page_key: ResidencyKey
     ) -> int:
         """Return the epoch that owns a page in this event."""
+        fetch_epoch = prepared.page_fetch_epoch_map.get(page_key)
+        if fetch_epoch is not None:
+            return fetch_epoch
         for key, fetch_epoch in prepared.page_fetch_epochs:
             if key == page_key:
                 return fetch_epoch
@@ -615,6 +779,8 @@ class UnifiedKVStagingProvider:
         storage_block_size: int,
         request_ids: tuple[str | None, ...] | None = None,
         request_generations: tuple[int, ...] | None = None,
+        token_request_ids: tuple[str | None, ...] | None = None,
+        token_request_generations: tuple[int, ...] | None = None,
     ) -> PreparedStagingFetch:
         if storage_block_size != self._geometry.storage_block_size:
             raise ValueError(
@@ -631,17 +797,32 @@ class UnifiedKVStagingProvider:
         if req_ids.shape != (n_tokens,):
             raise ValueError(f"req_ids shape {tuple(req_ids.shape)} != {(n_tokens,)}")
 
-        req_ids_cpu = req_ids.detach().cpu().tolist()
-        if request_ids is not None:
-            token_to_request = [self._request_id(request_ids, i) for i in req_ids_cpu]
-            if request_generations is None:
-                request_generations = (0,) * len(request_ids)
-            if len(request_generations) != len(request_ids):
-                raise ValueError("request_generations must align with request_ids.")
-            token_to_generation = [request_generations[i] for i in req_ids_cpu]
+        if token_request_ids is not None:
+            if len(token_request_ids) != n_tokens:
+                raise ValueError("token_request_ids must align with req_ids.")
+            token_to_request = list(token_request_ids)
+            if token_request_generations is None:
+                token_to_generation = [0] * n_tokens
+            else:
+                if len(token_request_generations) != n_tokens:
+                    raise ValueError(
+                        "token_request_generations must align with req_ids."
+                    )
+                token_to_generation = list(token_request_generations)
         else:
-            token_to_request = [self._token_to_request(i) for i in req_ids_cpu]
-            token_to_generation = [0] * len(req_ids_cpu)
+            req_ids_cpu = req_ids.detach().cpu().tolist()
+            if request_ids is not None:
+                token_to_request = [
+                    self._request_id(request_ids, i) for i in req_ids_cpu
+                ]
+                if request_generations is None:
+                    request_generations = (0,) * len(request_ids)
+                if len(request_generations) != len(request_ids):
+                    raise ValueError("request_generations must align with request_ids.")
+                token_to_generation = [request_generations[i] for i in req_ids_cpu]
+            else:
+                token_to_request = [self._token_to_request(i) for i in req_ids_cpu]
+                token_to_generation = [0] * len(req_ids_cpu)
 
         remote_valid = is_remote & is_valid.unsqueeze(1) & (topk_indices >= 0)
         page_ids = torch.where(
@@ -688,14 +869,14 @@ class UnifiedKVStagingProvider:
         page_fetch_epochs: dict[ResidencyKey, int] = {}
         reused_retained_page_keys: list[ResidencyKey] = []
         try:
-            retained_by_page = {
+            retained_by_page = self._arena.lookup_retained_pages(
+                self._namespace_id,
+                self._layer_name,
                 (
-                    entry.key.request_id,
-                    entry.key.logical_page_id,
-                    entry.key.request_generation,
-                ): entry
-                for entry in self.retained_candidates()
-            }
+                    (request_id, page_id, generation_by_request[request_id])
+                    for request_id, page_id in pages
+                ),
+            )
             reused_pages = {
                 page: retained_by_page[
                     (page[0], page[1], generation_by_request[page[0]])
@@ -750,8 +931,7 @@ class UnifiedKVStagingProvider:
             )
             page_fetch_epochs.update((key, fetch_epoch) for key in fetched_page_keys)
             if self._residency_store is not None and fetched_page_keys:
-                for key in fetched_page_keys:
-                    self._residency_store.ensure_remote(key)
+                self._residency_store.ensure_remote_many(fetched_page_keys)
                 self._residency_store.transition_many(
                     [
                         {
@@ -801,7 +981,16 @@ class UnifiedKVStagingProvider:
                 else _CompletedStagingFetchTicket()
             )
 
-            slot_ids = torch.full_like(topk_indices, UNSELECTED_SLOT)
+            buffer_key = (
+                topk_indices.device,
+                topk_indices.dtype,
+                tuple(topk_indices.shape),
+            )
+            slot_ids = self._slot_id_buffers.get(buffer_key)
+            if slot_ids is None:
+                slot_ids = torch.empty_like(topk_indices)
+                self._slot_id_buffers[buffer_key] = slot_ids
+            slot_ids.fill_(UNSELECTED_SLOT)
             if remote_rows_cpu:
                 slot_bases_cpu: list[int] = []
                 for request_id, page_id in zip(
@@ -828,7 +1017,21 @@ class UnifiedKVStagingProvider:
                     .to(dtype=topk_indices.dtype)
                 )
                 slot_ids[remote_rows, remote_cols] = slot_bases + offsets
-            slot_ids, remote_lens = compact_selected_slots(slot_ids)
+            compacted_slot_ids, compacted_remote_lens = compact_selected_slots(slot_ids)
+            remote_indices = self._remote_index_buffers.get(buffer_key)
+            if remote_indices is None:
+                remote_indices = torch.empty_like(compacted_slot_ids)
+                self._remote_index_buffers[buffer_key] = remote_indices
+            remote_indices.copy_(compacted_slot_ids)
+            lens_key = (
+                topk_indices.device,
+                tuple(compacted_remote_lens.shape),
+            )
+            remote_lens = self._remote_lens_buffers.get(lens_key)
+            if remote_lens is None:
+                remote_lens = torch.empty_like(compacted_remote_lens)
+                self._remote_lens_buffers[lens_key] = remote_lens
+            remote_lens.copy_(compacted_remote_lens)
             arena_buffer = self._arena.buffer
             assert arena_buffer is not None
             payload_elements = storage_block_size * 584
@@ -843,7 +1046,7 @@ class UnifiedKVStagingProvider:
             assert ticket is not None
             return PreparedStagingFetch(
                 staging_cache=staging_cache,
-                remote_indices=slot_ids.unsqueeze(1),
+                remote_indices=remote_indices.unsqueeze(1),
                 remote_lens=remote_lens,
                 ticket=ticket,
                 namespace_id=self._namespace_id,
@@ -854,6 +1057,7 @@ class UnifiedKVStagingProvider:
                     for key in page_keys
                 ),
                 page_fetch_epochs=tuple(page_fetch_epochs.items()),
+                page_fetch_epoch_map=page_fetch_epochs,
                 fetched_page_keys=fetched_page_keys,
                 layer_name=self._layer_name,
                 retained_page_keys=tuple(reused_retained_page_keys),

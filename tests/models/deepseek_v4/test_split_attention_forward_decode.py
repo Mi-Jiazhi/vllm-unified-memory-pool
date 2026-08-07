@@ -454,6 +454,7 @@ def test_full_local_fast_path_matches_single_pass(env):
     # Force split attention ON but with a fully local table.
     attn = _make_attention(device)
     attn._split_attention_enabled = lambda: True
+    provider = _real_provider_from_pool(kv_cache, block_size, device)
     out_split = _run_decode(
         attn,
         b=b,
@@ -464,6 +465,7 @@ def test_full_local_fast_path_matches_single_pass(env):
         device=device,
         swa_cache=swa_cache,
         kv_cache=kv_cache,
+        remote_provider=provider,
     )
 
     # Same config with split OFF must be identical.
@@ -859,9 +861,9 @@ def test_admission_runtime_gpu_smoke(env):
     target_before = kv_pool[target_block_id].clone()
     swa_cache = _cache(2 * b, env["swa_window"], device)
     topk = _topk(b, 2, device, block_size)
-    q = torch.arange(
-        b * 64 * HEAD_DIM_QK, dtype=torch.float32, device=device
-    ).reshape(b, 64, HEAD_DIM_QK)
+    q = torch.arange(b * 64 * HEAD_DIM_QK, dtype=torch.float32, device=device).reshape(
+        b, 64, HEAD_DIM_QK
+    )
     q = ((q % 17) - 8).to(torch.bfloat16)
 
     events = []

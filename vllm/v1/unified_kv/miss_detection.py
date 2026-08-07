@@ -39,7 +39,7 @@ from vllm.v1.unified_kv.split_attention import (
 )
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(kw_only=True)
 class MissDetectionResult:
     """Outcome of one layer's residency test.
 
@@ -53,10 +53,13 @@ class MissDetectionResult:
     remote_pages: torch.Tensor
     page_ids: torch.Tensor
     is_remote: torch.Tensor
+    _num_remote: int | None = None
 
     @property
     def num_remote(self) -> int:
-        return int((self.remote_pages != UNSELECTED_SLOT).sum().item())
+        if self._num_remote is None:
+            self._num_remote = int((self.remote_pages != UNSELECTED_SLOT).sum().item())
+        return self._num_remote
 
 
 def compressed_indices_to_page_ids(
@@ -123,16 +126,13 @@ def detect_remote_pages(
     valid = page_ids != UNSELECTED_SLOT
 
     max_pages = block_table_row.shape[1]
-    # A selected page beyond the table is a bug upstream, not a miss: treating
-    # it as remote would silently request a page the request does not own.
-    if bool((page_ids >= max_pages).any().item()):
-        offenders = page_ids[page_ids >= max_pages]
-        raise IndexError(
-            f"Unified KV miss detection: selected logical page "
-            f"{int(offenders.max().item())} is outside the block table width "
-            f"{max_pages}. The selector and the block table disagree about the "
-            "page geometry."
-        )
+    # A selected page beyond the table is a bug upstream, not a miss. Keep the
+    # fail-closed check on device so the normal path does not synchronize.
+    torch._assert_async(
+        (page_ids < max_pages).all(),
+        "Unified KV miss detection selected a logical page outside the "
+        "block-table width.",
+    )
 
     gather_idx = torch.where(valid, page_ids, torch.zeros_like(page_ids))
     block_ids = torch.gather(block_table_row, 1, gather_idx.to(torch.int64))

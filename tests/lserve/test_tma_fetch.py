@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for LServe TMA Fetch CUDA kernels.
 
 All tests require 2 GPUs with NVLink peer access (Hopper sm_90).
@@ -12,8 +14,9 @@ Run: pytest tests/lserve/test_tma_fetch.py -v
 """
 
 import os
-import pytest
 import time
+
+import pytest
 import torch
 
 # Skip entire module if requirements not met
@@ -33,6 +36,7 @@ def get_extension():
 
     try:
         import vllm._lserve_tma_fetch_C as ext
+
         _ext = ext
         return ext
     except ImportError:
@@ -40,13 +44,15 @@ def get_extension():
 
     try:
         import lserve_tma_fetch_test as ext
+
         _ext = ext
         return ext
     except ImportError:
         pass
 
-    from torch.utils.cpp_extension import load
     import pathlib
+
+    from torch.utils.cpp_extension import load
 
     src_dir = pathlib.Path(__file__).resolve().parents[2] / "csrc" / "lserve_tma_fetch"
     src_file = str(src_dir / "lserve_tma_fetch.cu")
@@ -61,7 +67,9 @@ def get_extension():
         name="lserve_tma_fetch_test",
         sources=[src_file],
         extra_cuda_cflags=[
-            "-O3", "--use_fast_math", "-lineinfo",
+            "-O3",
+            "--use_fast_math",
+            "-lineinfo",
             f"-gencode=arch=compute_{arch},code=sm_{arch}",
         ],
         extra_ldflags=["-lcuda"],
@@ -102,20 +110,21 @@ def worker(check_hardware):
 
     # KV cache pool with known data pattern on prefill GPU
     kv_pool = torch.randn(
-        NUM_BLOCKS, PAGE_ELEMS,
-        dtype=torch.bfloat16, device=f"cuda:{PREFILL_DEVICE}"
+        NUM_BLOCKS, PAGE_ELEMS, dtype=torch.bfloat16, device=f"cuda:{PREFILL_DEVICE}"
     )
 
     # Block table: identity mapping (logical page i -> physical block i)
     max_requests = 32
-    block_table = torch.arange(
-        NUM_BLOCKS, dtype=torch.int32, device=f"cuda:{PREFILL_DEVICE}"
-    ).unsqueeze(0).expand(max_requests, -1).contiguous()
+    block_table = (
+        torch.arange(NUM_BLOCKS, dtype=torch.int32, device=f"cuda:{PREFILL_DEVICE}")
+        .unsqueeze(0)
+        .expand(max_requests, -1)
+        .contiguous()
+    )
 
     # Staging buffer on decode GPU
     staging = torch.zeros(
-        MAX_MISS_PAGES, PAGE_ELEMS,
-        dtype=torch.bfloat16, device=f"cuda:{DECODE_DEVICE}"
+        MAX_MISS_PAGES, PAGE_ELEMS, dtype=torch.bfloat16, device=f"cuda:{DECODE_DEVICE}"
     )
 
     ext.init_prefill_worker(kv_pool, block_table, DECODE_DEVICE, staging, 4, 128)
@@ -130,6 +139,7 @@ def worker(check_hardware):
 # Test: detect_misses_kernel
 # ===========================================================================
 
+
 class TestDetectMisses:
     """Tests for detect_misses_kernel correctness."""
 
@@ -143,13 +153,22 @@ class TestDetectMisses:
                 num_rows * max_pages, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
             ).reshape(num_rows, max_pages)
 
-            selected = torch.arange(
-                budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).unsqueeze(0).expand(num_rows, -1).contiguous()
+            selected = (
+                torch.arange(budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+                .unsqueeze(0)
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
-            ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
-            r2r = torch.arange(num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+            ctx = torch.full(
+                (num_rows,),
+                max_pages * 64,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
+            r2r = torch.arange(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 1, 0)
             torch.cuda.synchronize()
@@ -164,16 +183,28 @@ class TestDetectMisses:
 
         with torch.cuda.device(DECODE_DEVICE):
             block_tables = torch.full(
-                (num_rows, max_pages), REMOTE, dtype=torch.int32,
-                device=f"cuda:{DECODE_DEVICE}")
+                (num_rows, max_pages),
+                REMOTE,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
 
-            selected = torch.arange(
-                budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).unsqueeze(0).expand(num_rows, -1).contiguous()
+            selected = (
+                torch.arange(budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+                .unsqueeze(0)
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
-            ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
-            r2r = torch.arange(num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+            ctx = torch.full(
+                (num_rows,),
+                max_pages * 64,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
+            r2r = torch.arange(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 2, 0)
             torch.cuda.synchronize()
@@ -192,13 +223,22 @@ class TestDetectMisses:
             ).reshape(num_rows, max_pages)
             block_tables[:, ::4] = REMOTE  # pages 0,4,8,12 remote
 
-            selected = torch.arange(
-                budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).unsqueeze(0).expand(num_rows, -1).contiguous()
+            selected = (
+                torch.arange(budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+                .unsqueeze(0)
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
-            ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
-            r2r = torch.arange(num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+            ctx = torch.full(
+                (num_rows,),
+                max_pages * 64,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
+            r2r = torch.arange(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 3, 0)
             torch.cuda.synchronize()
@@ -214,19 +254,30 @@ class TestDetectMisses:
 
         with torch.cuda.device(DECODE_DEVICE):
             block_tables = torch.full(
-                (num_rows, max_pages), REMOTE, dtype=torch.int32,
-                device=f"cuda:{DECODE_DEVICE}")
+                (num_rows, max_pages),
+                REMOTE,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
 
             # Pages: 0,1,2,3 valid; -1, 999 invalid
-            selected = torch.tensor(
-                [[0, 1, 2, 3, -1, 999, -2, 4]],
-                dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).expand(num_rows, -1).contiguous()
+            selected = (
+                torch.tensor(
+                    [[0, 1, 2, 3, -1, 999, -2, 4]],
+                    dtype=torch.int32,
+                    device=f"cuda:{DECODE_DEVICE}",
+                )
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
             # context = 5 pages (tokens_per_block=64 -> 5*64=320 tokens)
-            ctx = torch.full((num_rows,), 5 * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
-            r2r = torch.arange(num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+            ctx = torch.full(
+                (num_rows,), 5 * 64, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
+            r2r = torch.arange(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 4, 0)
             torch.cuda.synchronize()
@@ -247,19 +298,31 @@ class TestDetectMisses:
 
             # All pages are remote
             block_tables = torch.full(
-                (1, max_pages), REMOTE, dtype=torch.int32,
-                device=f"cuda:{DECODE_DEVICE}")
+                (1, max_pages),
+                REMOTE,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
 
             # All 4 rows select the SAME pages: [0, 1, 2, 3]
-            selected = torch.tensor(
-                [[0, 1, 2, 3]], dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).expand(num_rows, -1).contiguous()
+            selected = (
+                torch.tensor(
+                    [[0, 1, 2, 3]], dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+                )
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
-            ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
+            ctx = torch.full(
+                (num_rows,),
+                max_pages * 64,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
             # All rows map to request 0
-            r2r = torch.zeros(num_rows, dtype=torch.int32,
-                              device=f"cuda:{DECODE_DEVICE}")
+            r2r = torch.zeros(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 5, 0)
             torch.cuda.synchronize()
@@ -267,8 +330,7 @@ class TestDetectMisses:
             # Without dedup: 4 rows * 4 pages = 16
             # With dedup: 4 unique pages (same request, same page_ids)
             count = ext.get_total_miss_count()
-            assert count == 4, \
-                f"Expected 4 deduplicated misses, got {count}"
+            assert count == 4, f"Expected 4 deduplicated misses, got {count}"
 
     def test_dedup_different_requests_no_dedup(self, worker):
         """Different requests selecting same page_id -> NO dedup (correct)."""
@@ -283,32 +345,46 @@ class TestDetectMisses:
 
             # Each request has its own block table row, all remote
             block_tables = torch.full(
-                (num_rows, max_pages), REMOTE, dtype=torch.int32,
-                device=f"cuda:{DECODE_DEVICE}")
+                (num_rows, max_pages),
+                REMOTE,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
 
             # All rows select page 0 and page 1
-            selected = torch.tensor(
-                [[0, 1]], dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).expand(num_rows, -1).contiguous()
+            selected = (
+                torch.tensor(
+                    [[0, 1]], dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+                )
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
-            ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
+            ctx = torch.full(
+                (num_rows,),
+                max_pages * 64,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
             # Each row is a different request
-            r2r = torch.arange(num_rows, dtype=torch.int32,
-                               device=f"cuda:{DECODE_DEVICE}")
+            r2r = torch.arange(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 6, 0)
             torch.cuda.synchronize()
 
             # 4 different requests * 2 pages each = 8 (no cross-request dedup)
             count = ext.get_total_miss_count()
-            assert count == 8, \
+            assert count == 8, (
                 f"Expected 8 misses (no cross-request dedup), got {count}"
+            )
 
 
 # ===========================================================================
 # Test: End-to-end fetch correctness
 # ===========================================================================
+
 
 class TestFetchCorrectness:
     """Verify data arrives correctly in staging buffer."""
@@ -329,10 +405,12 @@ class TestFetchCorrectness:
             ).unsqueeze(0)
             block_tables[0, 5] = REMOTE
 
-            selected = torch.tensor([[3, 5, 7, 10]], dtype=torch.int32,
-                                    device=f"cuda:{DECODE_DEVICE}")
-            ctx = torch.tensor([max_pages * 64], dtype=torch.int32,
-                               device=f"cuda:{DECODE_DEVICE}")
+            selected = torch.tensor(
+                [[3, 5, 7, 10]], dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
+            ctx = torch.tensor(
+                [max_pages * 64], dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
             r2r = torch.zeros(1, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
 
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 10, 0)
@@ -346,8 +424,9 @@ class TestFetchCorrectness:
             # Verify: staging[0] should match kv_pool[5]
             expected = kv_pool[5].cpu().float()
             actual = staging[0].cpu().float()
-            assert torch.allclose(actual, expected, atol=0), \
-                f"Data mismatch! max_diff={( actual - expected).abs().max():.6f}"
+            assert torch.allclose(actual, expected, atol=0), (
+                f"Data mismatch! max_diff={(actual - expected).abs().max():.6f}"
+            )
 
     def test_multi_page_fetch(self, worker):
         """Fetch 4 remote pages, verify all data correct."""
@@ -369,9 +448,12 @@ class TestFetchCorrectness:
             # Select includes all remote pages
             selected = torch.tensor(
                 [[1, 2, 5, 7, 10, 11, 19, 20]],
-                dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
-            ctx = torch.tensor([max_pages * 64], dtype=torch.int32,
-                               device=f"cuda:{DECODE_DEVICE}")
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
+            ctx = torch.tensor(
+                [max_pages * 64], dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
             r2r = torch.zeros(1, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
 
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 11, 0)
@@ -385,7 +467,7 @@ class TestFetchCorrectness:
             # Verify each fetched page in staging matches the KV pool
             # Note: miss_page_ids order depends on atomicAdd race, so we check
             # that ALL expected pages appear somewhere in staging[0:4]
-            staging_cpu = staging[:len(remote_pages)].cpu().float()
+            staging_cpu = staging[: len(remote_pages)].cpu().float()
             for phys_page in remote_pages:
                 expected = kv_pool[phys_page].cpu().float()
                 found = any(
@@ -405,13 +487,22 @@ class TestFetchCorrectness:
                 num_rows * max_pages, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
             ).reshape(num_rows, max_pages)
 
-            selected = torch.arange(
-                budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).unsqueeze(0).expand(num_rows, -1).contiguous()
+            selected = (
+                torch.arange(budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+                .unsqueeze(0)
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
-            ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
-            r2r = torch.arange(num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+            ctx = torch.full(
+                (num_rows,),
+                max_pages * 64,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
+            r2r = torch.arange(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 20, 0)
             ext.launch_fire_and_wait(20, 200000)
@@ -427,6 +518,7 @@ class TestFetchCorrectness:
 # Test: Persistent kernel signal protocol (deadlock-free)
 # ===========================================================================
 
+
 class TestSignalProtocol:
     """Stress tests verifying the persistent kernel doesn't deadlock."""
 
@@ -441,19 +533,30 @@ class TestSignalProtocol:
                 num_rows, max_pages, budget = 2, 16, 4
 
                 block_tables = torch.arange(
-                    num_rows * max_pages, dtype=torch.int32,
-                    device=f"cuda:{DECODE_DEVICE}"
+                    num_rows * max_pages,
+                    dtype=torch.int32,
+                    device=f"cuda:{DECODE_DEVICE}",
                 ).reshape(num_rows, max_pages)
                 block_tables[:, i % max_pages] = REMOTE
 
-                selected = torch.arange(
-                    budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-                ).unsqueeze(0).expand(num_rows, -1).contiguous()
+                selected = (
+                    torch.arange(
+                        budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+                    )
+                    .unsqueeze(0)
+                    .expand(num_rows, -1)
+                    .contiguous()
+                )
 
-                ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                                 device=f"cuda:{DECODE_DEVICE}")
-                r2r = torch.arange(num_rows, dtype=torch.int32,
-                                   device=f"cuda:{DECODE_DEVICE}")
+                ctx = torch.full(
+                    (num_rows,),
+                    max_pages * 64,
+                    dtype=torch.int32,
+                    device=f"cuda:{DECODE_DEVICE}",
+                )
+                r2r = torch.arange(
+                    num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+                )
 
                 ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, tag, 0)
                 ext.launch_fire_and_wait(tag, 300000)
@@ -475,20 +578,31 @@ class TestSignalProtocol:
                 n_remote = i % (budget + 1)
 
                 block_tables = torch.arange(
-                    num_rows * max_pages, dtype=torch.int32,
-                    device=f"cuda:{DECODE_DEVICE}"
+                    num_rows * max_pages,
+                    dtype=torch.int32,
+                    device=f"cuda:{DECODE_DEVICE}",
                 ).reshape(num_rows, max_pages)
                 for j in range(n_remote):
                     block_tables[:, j] = REMOTE
 
-                selected = torch.arange(
-                    budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-                ).unsqueeze(0).expand(num_rows, -1).contiguous()
+                selected = (
+                    torch.arange(
+                        budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+                    )
+                    .unsqueeze(0)
+                    .expand(num_rows, -1)
+                    .contiguous()
+                )
 
-                ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                                 device=f"cuda:{DECODE_DEVICE}")
-                r2r = torch.arange(num_rows, dtype=torch.int32,
-                                   device=f"cuda:{DECODE_DEVICE}")
+                ctx = torch.full(
+                    (num_rows,),
+                    max_pages * 64,
+                    dtype=torch.int32,
+                    device=f"cuda:{DECODE_DEVICE}",
+                )
+                r2r = torch.arange(
+                    num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+                )
 
                 ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, tag, 0)
                 ext.launch_fire_and_wait(tag, 300000)
@@ -506,24 +620,35 @@ class TestSignalProtocol:
             for i in range(30):
                 tag = 200 + i
                 num_rows, max_pages, budget = 4, 32, 8
-                has_misses = (i % 2 == 0)
+                has_misses = i % 2 == 0
 
                 block_tables = torch.arange(
-                    num_rows * max_pages, dtype=torch.int32,
-                    device=f"cuda:{DECODE_DEVICE}"
+                    num_rows * max_pages,
+                    dtype=torch.int32,
+                    device=f"cuda:{DECODE_DEVICE}",
                 ).reshape(num_rows, max_pages)
 
                 if has_misses:
                     block_tables[:, :4] = REMOTE  # 4 remote pages per row
 
-                selected = torch.arange(
-                    budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-                ).unsqueeze(0).expand(num_rows, -1).contiguous()
+                selected = (
+                    torch.arange(
+                        budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+                    )
+                    .unsqueeze(0)
+                    .expand(num_rows, -1)
+                    .contiguous()
+                )
 
-                ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                                 device=f"cuda:{DECODE_DEVICE}")
-                r2r = torch.arange(num_rows, dtype=torch.int32,
-                                   device=f"cuda:{DECODE_DEVICE}")
+                ctx = torch.full(
+                    (num_rows,),
+                    max_pages * 64,
+                    dtype=torch.int32,
+                    device=f"cuda:{DECODE_DEVICE}",
+                )
+                r2r = torch.arange(
+                    num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+                )
 
                 ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, tag, 0)
                 ext.launch_fire_and_wait(tag, 300000)
@@ -537,6 +662,7 @@ class TestSignalProtocol:
 # ===========================================================================
 # Test: build_pointer_table_kernel
 # ===========================================================================
+
 
 class TestBuildPointerTable:
     """Tests for build_pointer_table_kernel."""
@@ -559,10 +685,15 @@ class TestBuildPointerTable:
             miss_index_table = torch.full_like(block_tables, -1)
 
             result = ext.launch_build_pointer_table(
-                block_tables, miss_index_table,
-                local_base_k, local_base_v,
-                stride_k, stride_v,
-                0x200_0000, 4096, 1024,
+                block_tables,
+                miss_index_table,
+                local_base_k,
+                local_base_v,
+                stride_k,
+                stride_v,
+                0x200_0000,
+                4096,
+                1024,
             )
             torch.cuda.synchronize()
 
@@ -590,20 +721,27 @@ class TestBuildPointerTable:
             #           local local remote local  |  remote local local remote
             block_tables = torch.tensor(
                 [[0, 1, REMOTE, 3], [REMOTE, 5, 6, REMOTE]],
-                dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
             )
 
             # miss_index: remote pages get sequential indices 0, 1, 2...
             miss_index_table = torch.tensor(
                 [[-1, -1, 0, -1], [1, -1, -1, 2]],
-                dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
             )
 
             result = ext.launch_build_pointer_table(
-                block_tables, miss_index_table,
-                0x1000, 0x2000,  # local_base_k, local_base_v
-                512, 512,       # stride_k, stride_v
-                staging_base, staging_stride, v_offset_staging,
+                block_tables,
+                miss_index_table,
+                0x1000,
+                0x2000,  # local_base_k, local_base_v
+                512,
+                512,  # stride_k, stride_v
+                staging_base,
+                staging_stride,
+                v_offset_staging,
             )
             torch.cuda.synchronize()
 
@@ -613,15 +751,24 @@ class TestBuildPointerTable:
 
             # Row 0, page 2: remote, miss_index=0
             assert r[0, 0, 2].item() == staging_base + 0 * staging_stride
-            assert r[0, 1, 2].item() == staging_base + 0 * staging_stride + v_offset_staging
+            assert (
+                r[0, 1, 2].item()
+                == staging_base + 0 * staging_stride + v_offset_staging
+            )
 
             # Row 1, page 0: remote, miss_index=1
             assert r[1, 0, 0].item() == staging_base + 1 * staging_stride
-            assert r[1, 1, 0].item() == staging_base + 1 * staging_stride + v_offset_staging
+            assert (
+                r[1, 1, 0].item()
+                == staging_base + 1 * staging_stride + v_offset_staging
+            )
 
             # Row 1, page 3: remote, miss_index=2
             assert r[1, 0, 3].item() == staging_base + 2 * staging_stride
-            assert r[1, 1, 3].item() == staging_base + 2 * staging_stride + v_offset_staging
+            assert (
+                r[1, 1, 3].item()
+                == staging_base + 2 * staging_stride + v_offset_staging
+            )
 
             # Local entries: non-zero, follow base + block_id * stride
             assert r[0, 0, 0].item() == 0x1000 + 0 * 512
@@ -633,6 +780,7 @@ class TestBuildPointerTable:
 # ===========================================================================
 # Test: build_remote_page_table_kernel (Phase 4 prep)
 # ===========================================================================
+
 
 class TestBuildRemotePageTable:
     """Tests for the compact per-row remote page table used by Phase 4."""
@@ -655,14 +803,22 @@ class TestBuildRemotePageTable:
             block_tables[0, 5] = REMOTE
 
             # All rows select pages [0, 1, 2, 3, 4, 5] — includes both remote
-            selected = torch.arange(
-                budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).unsqueeze(0).expand(num_rows, -1).contiguous()
+            selected = (
+                torch.arange(budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+                .unsqueeze(0)
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
-            ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
-            r2r = torch.zeros(num_rows, dtype=torch.int32,
-                              device=f"cuda:{DECODE_DEVICE}")
+            ctx = torch.full(
+                (num_rows,),
+                max_pages * 64,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
+            r2r = torch.zeros(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             # Step 1: detect misses (fills page_to_staging_map)
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 50, 0)
@@ -674,7 +830,10 @@ class TestBuildRemotePageTable:
             # Step 2: build remote page table
             remote_table, remote_counts = ext.launch_build_remote_page_table(
                 block_tables.expand(num_rows, -1).contiguous(),
-                selected, ctx, r2r, 64,
+                selected,
+                ctx,
+                r2r,
+                64,
             )
             torch.cuda.synchronize()
 
@@ -683,15 +842,17 @@ class TestBuildRemotePageTable:
 
             # Each row should have 2 remote pages
             for row in range(num_rows):
-                assert rc[row].item() == 2, \
+                assert rc[row].item() == 2, (
                     f"Row {row}: expected 2 remote pages, got {rc[row].item()}"
+                )
 
             # The staging indices should be 0 and 1 (in some order)
             # All rows share the same request → same staging indices
             for row in range(num_rows):
                 indices = sorted(rt[row, :2].tolist())
-                assert indices == [0, 1], \
+                assert indices == [0, 1], (
                     f"Row {row}: expected staging indices [0,1], got {indices}"
+                )
 
     def test_no_remote_pages(self, worker):
         """All pages local → remote_page_counts should be 0."""
@@ -702,24 +863,41 @@ class TestBuildRemotePageTable:
             max_pages = 16
             budget = 4
 
-            block_tables = torch.arange(
-                max_pages, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).unsqueeze(0).expand(num_rows, -1).contiguous()
+            block_tables = (
+                torch.arange(
+                    max_pages, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+                )
+                .unsqueeze(0)
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
-            selected = torch.arange(
-                budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).unsqueeze(0).expand(num_rows, -1).contiguous()
+            selected = (
+                torch.arange(budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+                .unsqueeze(0)
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
-            ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
-            r2r = torch.arange(num_rows, dtype=torch.int32,
-                               device=f"cuda:{DECODE_DEVICE}")
+            ctx = torch.full(
+                (num_rows,),
+                max_pages * 64,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
+            r2r = torch.arange(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 51, 0)
             torch.cuda.synchronize()
 
             remote_table, remote_counts = ext.launch_build_remote_page_table(
-                block_tables, selected, ctx, r2r, 64,
+                block_tables,
+                selected,
+                ctx,
+                r2r,
+                64,
             )
             torch.cuda.synchronize()
 
@@ -743,8 +921,7 @@ class TestBuildRemotePageTable:
             budget = 4
 
             block_tables = torch.arange(
-                num_rows * max_pages, dtype=torch.int32,
-                device=f"cuda:{DECODE_DEVICE}"
+                num_rows * max_pages, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
             ).reshape(num_rows, max_pages)
             block_tables[0, 0] = REMOTE
             block_tables[1, 0] = REMOTE
@@ -752,14 +929,22 @@ class TestBuildRemotePageTable:
             # row 2: all local
             block_tables[3, 2] = REMOTE
 
-            selected = torch.arange(
-                budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).unsqueeze(0).expand(num_rows, -1).contiguous()
+            selected = (
+                torch.arange(budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+                .unsqueeze(0)
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
-            ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
-            r2r = torch.arange(num_rows, dtype=torch.int32,
-                               device=f"cuda:{DECODE_DEVICE}")
+            ctx = torch.full(
+                (num_rows,),
+                max_pages * 64,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
+            r2r = torch.arange(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 52, 0)
             torch.cuda.synchronize()
@@ -768,7 +953,11 @@ class TestBuildRemotePageTable:
             assert ext.get_total_miss_count() == 4
 
             remote_table, remote_counts = ext.launch_build_remote_page_table(
-                block_tables, selected, ctx, r2r, 64,
+                block_tables,
+                selected,
+                ctx,
+                r2r,
+                64,
             )
             torch.cuda.synchronize()
 
@@ -789,20 +978,27 @@ class TestBuildRemotePageTable:
             budget = 8
 
             block_tables = torch.arange(
-                num_rows * max_pages, dtype=torch.int32,
-                device=f"cuda:{DECODE_DEVICE}"
+                num_rows * max_pages, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
             ).reshape(num_rows, max_pages)
             # Every 3rd page remote
             block_tables[:, ::3] = REMOTE
 
-            selected = torch.arange(
-                budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).unsqueeze(0).expand(num_rows, -1).contiguous()
+            selected = (
+                torch.arange(budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+                .unsqueeze(0)
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
-            ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
-            r2r = torch.arange(num_rows, dtype=torch.int32,
-                               device=f"cuda:{DECODE_DEVICE}")
+            ctx = torch.full(
+                (num_rows,),
+                max_pages * 64,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
+            r2r = torch.arange(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 53, 0)
             torch.cuda.synchronize()
@@ -810,7 +1006,11 @@ class TestBuildRemotePageTable:
             miss_count = ext.get_total_miss_count()
 
             remote_table, remote_counts = ext.launch_build_remote_page_table(
-                block_tables, selected, ctx, r2r, 64,
+                block_tables,
+                selected,
+                ctx,
+                r2r,
+                64,
             )
             torch.cuda.synchronize()
 
@@ -821,8 +1021,9 @@ class TestBuildRemotePageTable:
                 n_remote = rc[row].item()
                 for i in range(n_remote):
                     idx = rt[row, i].item()
-                    assert 0 <= idx < miss_count, \
+                    assert 0 <= idx < miss_count, (
                         f"Row {row}, slot {i}: staging_idx={idx} out of range [0, {miss_count})"
+                    )
 
     def test_consistency_with_dedup(self, worker):
         """Rows of same request sharing remote pages get same staging indices."""
@@ -842,18 +1043,31 @@ class TestBuildRemotePageTable:
             block_tables[0, 3] = REMOTE
             block_tables[0, 7] = REMOTE
 
-            selected = torch.arange(
-                budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).unsqueeze(0).expand(num_rows, -1).contiguous()
+            selected = (
+                torch.arange(budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+                .unsqueeze(0)
+                .expand(num_rows, -1)
+                .contiguous()
+            )
 
-            ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
-            r2r = torch.zeros(num_rows, dtype=torch.int32,
-                              device=f"cuda:{DECODE_DEVICE}")
+            ctx = torch.full(
+                (num_rows,),
+                max_pages * 64,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
+            r2r = torch.zeros(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             ext.launch_detect_misses(
                 block_tables.expand(num_rows, -1).contiguous(),
-                selected, ctx, r2r, 64, 54, 0,
+                selected,
+                ctx,
+                r2r,
+                64,
+                54,
+                0,
             )
             torch.cuda.synchronize()
 
@@ -861,7 +1075,10 @@ class TestBuildRemotePageTable:
 
             remote_table, remote_counts = ext.launch_build_remote_page_table(
                 block_tables.expand(num_rows, -1).contiguous(),
-                selected, ctx, r2r, 64,
+                selected,
+                ctx,
+                r2r,
+                64,
             )
             torch.cuda.synchronize()
 
@@ -874,16 +1091,19 @@ class TestBuildRemotePageTable:
 
             reference_indices = sorted(rt[0, :reference_count].tolist())
             for row in range(1, num_rows):
-                assert rc[row].item() == reference_count, \
+                assert rc[row].item() == reference_count, (
                     f"Row {row} count mismatch: {rc[row].item()} vs {reference_count}"
+                )
                 row_indices = sorted(rt[row, :reference_count].tolist())
-                assert row_indices == reference_indices, \
+                assert row_indices == reference_indices, (
                     f"Row {row} indices mismatch: {row_indices} vs {reference_indices}"
+                )
 
 
 # ===========================================================================
 # Test: Latency benchmark
 # ===========================================================================
+
 
 class TestLatency:
     """Performance measurement (soft assertions)."""
@@ -900,17 +1120,28 @@ class TestLatency:
             ).reshape(num_rows, max_pages)
             block_tables[:, ::4] = REMOTE  # 4 remote pages per row in budget
 
-            selected = torch.arange(
-                budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
-            ).unsqueeze(0).expand(num_rows, -1).contiguous()
-            ctx = torch.full((num_rows,), max_pages * 64, dtype=torch.int32,
-                             device=f"cuda:{DECODE_DEVICE}")
-            r2r = torch.arange(num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+            selected = (
+                torch.arange(budget, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}")
+                .unsqueeze(0)
+                .expand(num_rows, -1)
+                .contiguous()
+            )
+            ctx = torch.full(
+                (num_rows,),
+                max_pages * 64,
+                dtype=torch.int32,
+                device=f"cuda:{DECODE_DEVICE}",
+            )
+            r2r = torch.arange(
+                num_rows, dtype=torch.int32, device=f"cuda:{DECODE_DEVICE}"
+            )
 
             # Warmup
             for i in range(5):
-                ext.launch_detect_misses(block_tables, selected, ctx, r2r, 64, 500+i, 0)
-                ext.launch_fire_and_wait(500+i, 200000)
+                ext.launch_detect_misses(
+                    block_tables, selected, ctx, r2r, 64, 500 + i, 0
+                )
+                ext.launch_fire_and_wait(500 + i, 200000)
                 torch.cuda.synchronize()
 
             # Timed
@@ -926,8 +1157,10 @@ class TestLatency:
 
             avg = sum(latencies) / len(latencies)
             mn, mx = min(latencies), max(latencies)
-            print(f"\n[TMA Fetch] avg={avg:.3f}ms min={mn:.3f}ms max={mx:.3f}ms "
-                  f"({num_rows} rows, 4 remote/row, {PAGE_ELEMS} elems/page)")
+            print(
+                f"\n[TMA Fetch] avg={avg:.3f}ms min={mn:.3f}ms max={mx:.3f}ms "
+                f"({num_rows} rows, 4 remote/row, {PAGE_ELEMS} elems/page)"
+            )
 
             # Should be well under 3ms host-path baseline
             assert avg < 10.0, f"Avg latency {avg:.3f}ms too high"

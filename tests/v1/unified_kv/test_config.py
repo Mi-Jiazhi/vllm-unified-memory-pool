@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from vllm.config import CompilationConfig, CUDAGraphMode
+from vllm.config.vllm import VllmConfig
 from vllm.v1.unified_kv.config import UnifiedKVConfig, get_unified_kv_config
 
 pytestmark = pytest.mark.cpu_test
@@ -19,7 +21,9 @@ def test_default_config_disables_unified_kv():
     assert config.csa_storage_page_size == 64
     assert config.csa_main_block_size == 256
     assert not config.require_handoff
+    assert not config.record_runtime_metrics
     assert not config.uses_partial_warm_policy
+    assert not config.requires_piecewise_cudagraph
 
 
 def test_parse_enabled_consumer_dry_run_config():
@@ -44,6 +48,7 @@ def test_parse_enabled_consumer_dry_run_config():
     assert config.require_handoff
     assert config.csa_storage_page_size == 64
     assert config.uses_partial_warm_policy
+    assert config.requires_piecewise_cudagraph
 
 
 def test_parse_retained_budget_and_ttl():
@@ -56,6 +61,11 @@ def test_parse_retained_budget_and_ttl():
 
     assert config.retained_page_budget == 7
     assert config.retained_ttl_events == 11
+
+
+def test_parse_runtime_metrics_flag():
+    config = get_unified_kv_config({"UNIFIED_KV_RECORD_RUNTIME_METRICS": "1"})
+    assert config.record_runtime_metrics
 
 
 def test_replacement_is_disabled_by_default():
@@ -261,4 +271,39 @@ def test_all_policy_never_requires_remote_block_guard():
     )
 
     assert not config.remote_blocks_require_guard()
+    assert not config.requires_piecewise_cudagraph
     config.validate_runtime_safety()
+
+
+def test_partial_policy_defaults_vllm_config_to_piecewise_cudagraph(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("UNIFIED_KV", "1")
+    monkeypatch.setenv("UNIFIED_KV_WARM_POLICY", "score_topk")
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        compilation_config=CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE
+        ),
+    )
+    VllmConfig._maybe_override_unified_kv_cudagraph_mode(config)
+
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+
+
+def test_full_local_policy_keeps_default_full_cudagraph(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("UNIFIED_KV", "1")
+    monkeypatch.setenv("UNIFIED_KV_WARM_POLICY", "all")
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        compilation_config=CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE
+        ),
+    )
+    VllmConfig._maybe_override_unified_kv_cudagraph_mode(config)
+
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE

@@ -140,6 +140,32 @@ class ResidencyStateStore:
             self._history[key] = [record]
             return record
 
+    def ensure_remote_many(
+        self,
+        keys: Sequence[ResidencyKey],
+        *,
+        reason: str = "init",
+    ) -> tuple[ResidencyRecord, ...]:
+        """Create several REMOTE records under one lock acquisition."""
+        with self._lock:
+            records: list[ResidencyRecord] = []
+            for key in keys:
+                record = self._records.get(key)
+                if record is not None:
+                    if record.state != PageResidencyState.REMOTE:
+                        raise ResidencyTransitionError(
+                            f"{key!r} is {record.state.name}, not REMOTE"
+                        )
+                    records.append(record)
+                    continue
+                record = ResidencyRecord(
+                    key=key, state=PageResidencyState.REMOTE, last_reason=reason
+                )
+                self._records[key] = record
+                self._history[key] = [record]
+                records.append(record)
+            return tuple(records)
+
     def initialize_local(
         self, key: ResidencyKey, local_block_id: int, *, reason: str = "init"
     ) -> ResidencyRecord:
@@ -222,6 +248,13 @@ class ResidencyStateStore:
             if key is not None:
                 return self._records.get(key)
             return dict(self._records)
+
+    def snapshot_many(
+        self, keys: Sequence[ResidencyKey]
+    ) -> dict[ResidencyKey, ResidencyRecord | None]:
+        """Return several records under one lock acquisition."""
+        with self._lock:
+            return {key: self._records.get(key) for key in keys}
 
     def snapshot_request(
         self, namespace_id: int, request_id: str

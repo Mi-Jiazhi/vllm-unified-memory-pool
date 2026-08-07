@@ -2561,6 +2561,11 @@ class NixlBaseConnectorWorker:
         """Resolve against the command table for the current worker step."""
         return getattr(self, "_unified_kv_admission_commands", {}).get(identity)
 
+    def get_unified_kv_admission_commands(self, identities):
+        """Resolve several commands with one table lookup."""
+        commands = getattr(self, "_unified_kv_admission_commands", {})
+        return tuple(commands.get(identity) for identity in identities)
+
     def record_unified_kv_admission_result(self, result) -> None:
         """Collect one successful page admission for the next worker metadata."""
         from vllm.v1.unified_kv.admission import AdmissionResult
@@ -2717,6 +2722,11 @@ class NixlBaseConnectorWorker:
         stats = getattr(self, "xfer_stats", None)
         if stats is not None:
             stats.record_admission_candidate()
+
+    def record_unified_kv_staged_candidates(self, candidates) -> None:
+        """Collect retained staging candidates from one provider callback."""
+        for candidate in candidates:
+            self.record_unified_kv_staged_candidate(candidate)
 
     record_unified_kv_staging_candidate = record_unified_kv_staged_candidate
     record_unified_kv_admission_candidate = record_unified_kv_staged_candidate

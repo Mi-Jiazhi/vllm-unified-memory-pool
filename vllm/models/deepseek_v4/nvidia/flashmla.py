@@ -5,7 +5,10 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import (
+    get_forward_context,
+    is_forward_context_available,
+)
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4.common.ops import (
     combine_topk_swa_indices,
@@ -199,7 +202,12 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             if self.compress_ratio == 4:
                 # C4A: local indices differ per layer (filled by Indexer).
                 assert self.topk_indices_buffer is not None
-                if self._split_attention_enabled():
+                is_profile = (
+                    get_forward_context().is_profile
+                    if is_forward_context_available()
+                    else False
+                )
+                if self._split_attention_enabled() and not is_profile:
                     self._resolve_staging_provider()
                     split_miss = self._detect_and_split_remote_pages(
                         self.topk_indices_buffer[:num_decode_tokens],
@@ -209,21 +217,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         block_size,
                         is_valid,
                     )
-                    if split_miss.num_remote == 0:
-                        # 全 local 快速路径：与不做 split 完全一致。
-                        global_indices, topk_lens = (
-                            compute_global_topk_indices_and_lens(
-                                self.topk_indices_buffer[:num_decode_tokens],
-                                swa_metadata.token_to_req_indices,
-                                attn_metadata.block_table[:num_decodes],
-                                block_size,
-                                is_valid,
-                            )
-                        )
-                        topk_indices = global_indices.view(num_decode_tokens, 1, -1)
-                    else:
-                        topk_indices = None
-                        topk_lens = None
+                    # Partial residency always uses the fixed split dataflow.
+                    # Avoid reading a device-side remote count into Python:
+                    # zero-remote events naturally produce zero remote lengths.
+                    topk_indices = None
+                    topk_lens = None
                 else:
                     global_indices, topk_lens = compute_global_topk_indices_and_lens(
                         self.topk_indices_buffer[:num_decode_tokens],
@@ -290,7 +288,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             "allocate one for this layer type."
         )
 
-        if split_miss is not None and split_miss.num_remote > 0:
+        if split_miss is not None:
             # Unified KV split attention: remote pages are not resident, so the
             # single flash_mla_with_kvcache call cannot consume the full top-k
             # (its global resolution would read the remote sentinel). Run the
@@ -329,12 +327,6 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             extra_topk_length=topk_lens,
             out=output.unsqueeze(1),
         )
-        if (
-            self.compress_ratio == 4
-            and split_miss is not None
-            and split_miss.num_remote == 0
-        ):
-            self._consume_retained_admissions(persistent_kv_cache)
 
     @staticmethod
     def _validate_admission_command(command, identity):
@@ -368,6 +360,20 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         if lookup is None:
             return None
         return self._validate_admission_command(lookup(identity), identity)
+
+    def _lookup_admission_commands(self, identities):
+        lookup = getattr(
+            self._remote_staging_provider, "lookup_admission_commands", None
+        )
+        if lookup is None:
+            return tuple(
+                self._lookup_admission_command(identity) for identity in identities
+            )
+        commands = tuple(lookup(identities))
+        return tuple(
+            self._validate_admission_command(command, identity)
+            for command, identity in zip(commands, identities, strict=True)
+        )
 
     def _record_install_result(self, command) -> None:
         from vllm.v1.unified_kv.admission import AdmissionResult
@@ -569,7 +575,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # completion is host-polled after the local pass; a CUDA-native
         # completion bridge can later remove that host wait without changing
         # this provider boundary.
-        prepared = self._remote_staging_provider.submit(
+        submit_kwargs = dict(
             req_ids=req_ids,
             is_valid=is_valid,
             topk_indices=topk_indices,
@@ -581,7 +587,28 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 "unified_kv_request_generations",
                 (0,) * len(swa_metadata.unified_kv_request_ids),
             ),
+            token_request_ids=getattr(
+                swa_metadata, "unified_kv_token_request_ids", None
+            ),
+            token_request_generations=getattr(
+                swa_metadata, "unified_kv_token_request_generations", None
+            ),
         )
+        try:
+            prepared = self._remote_staging_provider.submit(**submit_kwargs)
+        except TypeError as exc:
+            # Keep small unit-test providers and third-party staging adapters
+            # source-compatible while the optional per-step metadata fields
+            # are rolled out.  The production provider accepts all fields.
+            if "unexpected keyword argument" not in str(exc):
+                raise
+            submit_kwargs.pop("request_generations", None)
+            submit_kwargs.pop("token_request_ids", None)
+            submit_kwargs.pop("token_request_generations", None)
+            prepared = self._remote_staging_provider.submit(**submit_kwargs)
+        page_fetch_epoch_map = getattr(prepared, "page_fetch_epoch_map", None)
+        if page_fetch_epoch_map is None:
+            page_fetch_epoch_map = {}
 
         # The local/remote counts depend on this layer's sparse selection and
         # residency. FlashMLA plans may only be reused when those lengths are
@@ -638,35 +665,35 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # Pages without a command become cross-step candidates; retention is
             # established before the stream fence below.
             reused_retained = set(getattr(prepared, "reused_retained_page_keys", ()))
-            fetch_epoch_for_page = getattr(
-                self._remote_staging_provider,
-                "fetch_epoch_for_page",
-                lambda _prepared, _page_key: prepared.fetch_epoch,
-            )
             fresh_page_keys = []
-            for page_key, _ in prepared.page_slots:
+            retain_page_keys = []
+            actionable_page_keys = [
+                page_key
+                for page_key, _ in prepared.page_slots
+                if page_key not in reused_retained
+            ]
+            identities = [
+                (
+                    page_key.request_id,
+                    page_key.namespace_id,
+                    page_key.request_generation,
+                    self.prefix,
+                    page_key.logical_page_id,
+                    page_fetch_epoch_map.get(page_key, prepared.fetch_epoch),
+                )
+                for page_key in actionable_page_keys
+            ]
+            commands = (
+                DeepseekV4FlashMLAAttention._lookup_admission_commands(self, identities)
+                if persistent_kv_cache is not None
+                else (None,) * len(identities)
+            )
+            for page_key, command in zip(actionable_page_keys, commands, strict=True):
                 if page_key in reused_retained:
                     continue
                 fresh_page_keys.append(page_key)
-                identity = (
-                    page_key.request_id,
-                    page_key.namespace_id,
-                    self.prefix,
-                    page_key.logical_page_id,
-                    fetch_epoch_for_page(prepared, page_key),
-                )
-                command = (
-                    self._lookup_admission_command(identity)
-                    if persistent_kv_cache is not None
-                    else None
-                )
                 if command is None:
-                    retained = self._remote_staging_provider.retain(
-                        prepared, page_key=page_key
-                    )
-                    if not retained:
-                        continue
-                    self._emit_staged_candidate(prepared, page_key)
+                    retain_page_keys.append(page_key)
                     continue
 
                 # This call runs on the current CUDA stream, after remote
@@ -687,6 +714,36 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         command=command,
                     )
                 self._record_install_result(command)
+
+            if retain_page_keys:
+                candidate_batch_enabled = (
+                    getattr(
+                        self._remote_staging_provider,
+                        "_candidate_batch_sink",
+                        None,
+                    )
+                    is not None
+                )
+                if not candidate_batch_enabled:
+                    for page_key in retain_page_keys:
+                        retained = self._remote_staging_provider.retain(
+                            prepared, page_key=page_key
+                        )
+                        if retained:
+                            self._emit_staged_candidate(prepared, page_key)
+                else:
+                    retain_pages = self._remote_staging_provider.retain_pages
+                    retained = retain_pages(
+                        prepared,
+                        page_keys=retain_page_keys,
+                    )
+                    retained_keys = {key for key, _ in retained}
+                    emit_many = self._remote_staging_provider.record_staged_candidates
+                    emit_many(
+                        prepared,
+                        [key for key in retain_page_keys if key in retained_keys],
+                    )
+
             self._consume_retained_admissions(
                 persistent_kv_cache,
                 exclude_keys=frozenset(

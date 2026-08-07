@@ -59,6 +59,11 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.deepseek_v4.accuracy_trace import (
+    begin_dsv4_forward_trace,
+    capture_dsv4_tensor,
+    end_dsv4_forward_trace,
+)
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
     DeepseekV4FlashInferMLAAttention,
@@ -796,6 +801,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         super().__init__()
 
         config = vllm_config.model_config.hf_config
+        self.prefix = prefix
         self.hidden_size = config.hidden_size
 
         self.rms_norm_eps = config.rms_norm_eps
@@ -907,6 +913,7 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         # attn_norm is fused into mhc_pre_tilelang / mhc_fused_post_pre above.
         x = self.attn(positions, x, None)
+        capture_dsv4_tensor(f"{self.prefix}.attn_out", x)
 
         ffn_norm_weight = self.ffn_norm.weight.data
         ffn_norm_eps = self.ffn_norm.variance_epsilon
@@ -928,8 +935,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             norm_weight=ffn_norm_weight,
             norm_eps=ffn_norm_eps,
         )
+        capture_dsv4_tensor(f"{self.prefix}.ffn_input", x)
+        capture_dsv4_tensor(f"{self.prefix}.residual", residual)
 
         x = self.ffn(x, input_ids)
+        capture_dsv4_tensor(f"{self.prefix}.ffn_out", x)
         return x, residual, post_mix, res_mix
 
 
@@ -1060,6 +1070,7 @@ class DeepseekV4Model(nn.Module):
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        begin_dsv4_forward_trace(positions)
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -1087,8 +1098,10 @@ class DeepseekV4Model(nn.Module):
             hidden_states = mhc_post_tilelang(
                 hidden_states, residual, post_mix, res_mix
             )
+            capture_dsv4_tensor("model.post_layers", hidden_states)
 
         if not get_pp_group().is_last_rank:
+            end_dsv4_forward_trace()
             return IntermediateTensors({"hidden_states": hidden_states})
 
         # Stash pre-hc_head residual for the MTP draft (captured copy_).
@@ -1104,6 +1117,8 @@ class DeepseekV4Model(nn.Module):
             self.hc_eps,
         )
         hidden_states = self.norm(hidden_states)
+        capture_dsv4_tensor("model.final_hidden", hidden_states)
+        end_dsv4_forward_trace()
         return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

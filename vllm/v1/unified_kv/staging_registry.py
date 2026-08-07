@@ -37,12 +37,15 @@ class StagingProviderProtocol(Protocol):
 
     def lookup_admission_command(self, identity): ...
 
+    def lookup_admission_commands(self, identities): ...
+
     def record_admission_result(self, result) -> None: ...
 
     def set_admission_callbacks(
         self,
         *,
         command_lookup=None,
+        command_batch_lookup=None,
         result_sink=None,
         candidate_sink=None,
         copy_sink=None,
@@ -101,6 +104,7 @@ def register_staging_provider(
     *,
     command_lookup: Callable[[tuple[str, int, str, int, int]], Any | None]
     | None = None,
+    command_batch_lookup: Callable[[list[tuple]], list[Any | None]] | None = None,
     result_sink: Callable[[Any], None] | None = None,
     candidate_sink: Callable[[Any], None] | None = None,
     copy_sink: Callable[[int], None] | None = None,
@@ -115,6 +119,7 @@ def register_staging_provider(
         callback is not None
         for callback in (
             command_lookup,
+            command_batch_lookup,
             result_sink,
             candidate_sink,
             copy_sink,
@@ -133,6 +138,7 @@ def register_staging_provider(
             )
         callback_kwargs = {
             "command_lookup": command_lookup,
+            "command_batch_lookup": command_batch_lookup,
             "result_sink": result_sink,
         }
         if any(
@@ -255,6 +261,7 @@ def register_csa_staging_providers(
     replacement_scratch_pages: int = 0,
     command_lookup: Callable[[tuple[str, int, str, int, int]], Any | None]
     | None = None,
+    command_batch_lookup: Callable[[list[tuple]], list[Any | None]] | None = None,
     result_sink: Callable[[Any], None] | None = None,
     copy_sink: Callable[[int], None] | None = None,
     retained_sink: Callable[[int, int], None] | None = None,
@@ -352,6 +359,7 @@ def register_csa_staging_providers(
             geometry=layer_geometries[layer_name],
             residency_store=layer_residency_stores[layer_name],
             command_lookup=command_lookup,
+            command_batch_lookup=command_batch_lookup,
             result_sink=result_sink,
             copy_sink=copy_sink,
             retained_sink=retained_sink,
@@ -369,6 +377,11 @@ def register_csa_staging_providers(
         candidate_sink = getattr(connector, "record_unified_kv_staged_candidate", None)
         if candidate_sink is not None:
             provider.set_staged_candidate_sink(candidate_sink)
+        candidate_batch_sink = getattr(
+            connector, "record_unified_kv_staged_candidates", None
+        )
+        if candidate_batch_sink is not None:
+            provider.set_staged_candidate_batch_sink(candidate_batch_sink)
         register_staging_provider(layer_name, provider)
         registered += 1
     arena.set_retained_eviction_sink(
