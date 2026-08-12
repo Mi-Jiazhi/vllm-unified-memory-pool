@@ -6,8 +6,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
-from dataclasses import replace
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 from vllm.v1.unified_kv.replacement import (
@@ -15,7 +14,11 @@ from vllm.v1.unified_kv.replacement import (
     ReplacementWorkerExecutor,
 )
 from vllm.v1.unified_kv.residency import ResidencyStateStore
-from vllm.v1.unified_kv.staging import StagingArena, compute_staging_geometry
+from vllm.v1.unified_kv.staging import (
+    StagingArena,
+    WorkerStagingWorkspace,
+    compute_staging_geometry,
+)
 from vllm.v1.unified_kv.staging_fetch import StagingPageGeometry
 
 logger = logging.getLogger(__name__)
@@ -96,6 +99,64 @@ class StagingProviderProtocol(Protocol):
 
 
 _registry: dict[str, StagingProviderProtocol] = {}
+_registered_arena_bytes = 0
+_registered_scratch_bytes = 0
+_registered_arena: StagingArena | WorkerStagingWorkspace | None = None
+_registered_scratch: ReplacementScratchArena | None = None
+
+
+def get_registered_staging_bytes() -> int:
+    """Return bytes reserved by registered Unified KV staging arenas."""
+    return _registered_arena_bytes
+
+
+def get_registered_replacement_scratch_bytes() -> int:
+    """Return bytes reserved by registered replacement scratch arenas."""
+    return _registered_scratch_bytes
+
+
+def estimate_csa_staging_reserved_bytes(
+    *,
+    kv_cache_specs: Mapping[str, object],
+    max_model_len: int,
+    index_topk: int,
+    staging_max_bytes: int,
+    max_decode_rows: int = 16,
+    replacement_enabled: bool = False,
+    replacement_scratch_pages: int = 0,
+) -> int:
+    """Estimate Unified KV staging bytes before KV-cache allocation.
+
+    The GPU worker calls this during memory profiling, before a staging arena
+    exists.  It must therefore reproduce the shared-arena geometry calculation
+    without consulting the runtime registry.
+    """
+    c4a_specs = [
+        spec
+        for spec in kv_cache_specs.values()
+        if getattr(spec, "compress_ratio", 1) == 4
+    ]
+    if not c4a_specs:
+        return 0
+
+    slot_bytes = max(int(spec.page_size_bytes) for spec in c4a_specs)
+    storage_block_size = min(int(spec.storage_block_size) for spec in c4a_specs)
+    csa_main_block_size = min(int(spec.block_size) for spec in c4a_specs)
+    geometry = compute_staging_geometry(
+        page_bytes=slot_bytes,
+        storage_block_size=storage_block_size,
+        csa_main_block_size=csa_main_block_size,
+        max_model_len=max_model_len,
+        index_topk=index_topk,
+        staging_max_bytes=staging_max_bytes,
+        max_decode_rows=max_decode_rows,
+    )
+    scratch_bytes = (
+        replacement_scratch_pages * storage_block_size * 584
+        if replacement_enabled
+        else 0
+    )
+    return geometry.total_bytes + scratch_bytes
 
 
 def register_staging_provider(
@@ -244,7 +305,13 @@ def release_retained_staging_requests(
 
 
 def clear_staging_providers() -> None:
+    global _registered_arena_bytes, _registered_scratch_bytes
+    global _registered_arena, _registered_scratch
     _registry.clear()
+    _registered_arena_bytes = 0
+    _registered_scratch_bytes = 0
+    _registered_arena = None
+    _registered_scratch = None
 
 
 def register_csa_staging_providers(
@@ -255,6 +322,7 @@ def register_csa_staging_providers(
     max_model_len: int,
     index_topk: int,
     staging_max_bytes: int,
+    max_decode_rows: int = 16,
     retained_page_budget: int = 0,
     retained_ttl_events: int = 0,
     replacement_enabled: bool = False,
@@ -270,9 +338,14 @@ def register_csa_staging_providers(
     retained_hit_sink: Callable[[int], None] | None = None,
     retained_release_sink: Callable[[int], None] | None = None,
     backend_duplicate_sink: Callable[[int], None] | None = None,
+    retention_enabled: bool = True,
+    worker_page_placement: bool = False,
 ) -> int:
     """Register one lightweight provider per C4A layer over one shared arena."""
     from vllm.v1.unified_kv.staging_provider import UnifiedKVStagingProvider
+
+    if worker_page_placement and retention_enabled:
+        raise ValueError("Worker page placement requires retention_enabled=False.")
 
     layer_specs: list[tuple[object, str, object]] = []
     for group in csa_groups:
@@ -303,29 +376,52 @@ def register_csa_staging_providers(
         max_model_len=max_model_len,
         index_topk=index_topk,
         staging_max_bytes=staging_max_bytes,
+        max_decode_rows=max_decode_rows,
     )
-    # The provider claims the union across the whole decode batch. Use the full
-    # configured byte budget rather than shrinking the shared arena to one
-    # request's minimum working set.
-    geometry = replace(geometry, capacity_pages=geometry.cap_pages)
-    arena = StagingArena(
-        geometry,
-        device=first_pool.device,
-        retained_max_pages=retained_page_budget,
-        retained_ttl_events=retained_ttl_events,
-    )
-    scratch = (
-        ReplacementScratchArena(
-            num_slots=replacement_scratch_pages,
-            storage_block_size=storage_block_size,
+    # The arena is reused sequentially by CSA layers.  Its capacity only needs
+    # to cover one layer event, not the entire configured byte cap.  Keeping
+    # ``required_pages`` here is the sizing invariant; the byte cap remains an
+    # upper bound and is used only to reject an undersized configuration.
+    global _registered_arena_bytes, _registered_scratch_bytes
+    global _registered_arena, _registered_scratch
+    if _registered_arena is not None:
+        registered_worker_placement = isinstance(
+            _registered_arena, WorkerStagingWorkspace
+        )
+        if registered_worker_placement != worker_page_placement:
+            raise RuntimeError(
+                "Unified KV staging providers are already registered with a "
+                "different page-placement mode. Clear the registry before "
+                "switching modes."
+            )
+    elif worker_page_placement:
+        _registered_arena = WorkerStagingWorkspace(
+            geometry,
             device=first_pool.device,
         )
-        if replacement_enabled
-        else None
+    else:
+        _registered_arena = StagingArena(
+            geometry,
+            device=first_pool.device,
+            retained_max_pages=retained_page_budget,
+            retained_ttl_events=retained_ttl_events,
+        )
+    arena = _registered_arena
+    if replacement_enabled and not worker_page_placement:
+        if _registered_scratch is None:
+            _registered_scratch = ReplacementScratchArena(
+                num_slots=replacement_scratch_pages,
+                storage_block_size=storage_block_size,
+                device=first_pool.device,
+            )
+        scratch = _registered_scratch
+    else:
+        scratch = None
+    layer_residency_stores = (
+        {}
+        if worker_page_placement
+        else {layer_name: ResidencyStateStore() for _, layer_name, _ in layer_specs}
     )
-    layer_residency_stores = {
-        layer_name: ResidencyStateStore() for _, layer_name, _ in layer_specs
-    }
 
     layer_geometries: dict[str, StagingPageGeometry] = {}
     for group, layer_name, pool in layer_specs:
@@ -350,6 +446,37 @@ def register_csa_staging_providers(
         )
 
     registered = 0
+    # §12/§14: the GPU-driven miss-page path is a property of the backend and the
+    # negotiated peer, so it is resolved once and shared by every layer over this
+    # arena; a backend that does not offer one simply leaves it unset. The copy
+    # engine resolves logical pages against one KV group's rows, so a session can
+    # only exist when these layers share a group.
+    peer_fetch_session = None
+    peer_fetch_request_ids = None
+    session_factory = getattr(fetch_backend, "create_peer_fetch_session", None)
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    target_page = get_unified_kv_config().csa_storage_page_size
+    # Only the partial-residency layers (the configured CSA storage page) join the
+    # fast path; full-attention caches at the default page keep the host path.
+    # Those partial-residency layers share one interleaved packed KV buffer, so
+    # their KV groups share one logical->physical block table (the producer
+    # verifies this at install: block_ids[g] is byte-identical across them). The
+    # single-slot FetchRequest binds one representative namespace whose rows are
+    # installed into the producer's per-request table, and each layer fetches
+    # through its own layer_index selecting the per-layer offset within that
+    # shared block. If the arena ever mixes groups with non-shared block tables,
+    # the exact-output regression fails loudly rather than corrupting silently.
+    fast_namespaces = {
+        group.kv_cache_group_id
+        for group, layer_name, _ in layer_specs
+        if layer_geometries[layer_name].storage_block_size == target_page
+    } or {group.kv_cache_group_id for group, _, _ in layer_specs}
+    if session_factory is not None and fast_namespaces:
+        representative_ns = min(fast_namespaces)
+        peer_fetch_session = session_factory(namespace_id=representative_ns)
+        if peer_fetch_session is not None:
+            peer_fetch_request_ids = fetch_backend.peer_fetch_request_ids
     for group, layer_name, _ in layer_specs:
         provider = UnifiedKVStagingProvider(
             arena=arena,
@@ -357,10 +484,12 @@ def register_csa_staging_providers(
             layer_name=layer_name,
             namespace_id=group.kv_cache_group_id,
             geometry=layer_geometries[layer_name],
-            residency_store=layer_residency_stores[layer_name],
-            command_lookup=command_lookup,
-            command_batch_lookup=command_batch_lookup,
-            result_sink=result_sink,
+            residency_store=layer_residency_stores.get(layer_name),
+            command_lookup=None if worker_page_placement else command_lookup,
+            command_batch_lookup=(
+                None if worker_page_placement else command_batch_lookup
+            ),
+            result_sink=None if worker_page_placement else result_sink,
             copy_sink=copy_sink,
             retained_sink=retained_sink,
             rejected_sink=rejected_sink,
@@ -370,23 +499,43 @@ def register_csa_staging_providers(
             backend_duplicate_sink=backend_duplicate_sink,
             replacement_executor=(
                 ReplacementWorkerExecutor(scratch, layer_name=layer_name)
-                if scratch is not None
+                if scratch is not None and not worker_page_placement
                 else None
             ),
+            retention_enabled=retention_enabled,
         )
-        candidate_sink = getattr(connector, "record_unified_kv_staged_candidate", None)
-        if candidate_sink is not None:
-            provider.set_staged_candidate_sink(candidate_sink)
-        candidate_batch_sink = getattr(
-            connector, "record_unified_kv_staged_candidates", None
-        )
-        if candidate_batch_sink is not None:
-            provider.set_staged_candidate_batch_sink(candidate_batch_sink)
+        if not worker_page_placement:
+            candidate_sink = getattr(
+                connector, "record_unified_kv_staged_candidate", None
+            )
+            if candidate_sink is not None:
+                provider.set_staged_candidate_sink(candidate_sink)
+            candidate_batch_sink = getattr(
+                connector, "record_unified_kv_staged_candidates", None
+            )
+            if candidate_batch_sink is not None:
+                provider.set_staged_candidate_batch_sink(candidate_batch_sink)
+        if peer_fetch_session is not None and (
+            layer_geometries[layer_name].storage_block_size
+            == peer_fetch_session.geometry.storage_block_size
+        ):
+            provider.set_peer_fetch(
+                peer_fetch_session,
+                request_id_lookup=peer_fetch_request_ids,
+            )
         register_staging_provider(layer_name, provider)
         registered += 1
-    arena.set_retained_eviction_sink(
-        lambda entry: _registry[entry.key.layer_name].evict_retained(entry)
-    )
+    # Registration is repeated during profiling/warmup.  The registry owns
+    # one shared arena for the current KV-cache initialization, so account the
+    # current allocation rather than accumulating stale generations.
+    _registered_arena_bytes = arena.total_bytes
+    _registered_scratch_bytes = 0
+    if scratch is not None:
+        _registered_scratch_bytes = scratch.total_bytes
+    if isinstance(arena, StagingArena):
+        arena.set_retained_eviction_sink(
+            lambda entry: _registry[entry.key.layer_name].evict_retained(entry)
+        )
     logger.info(
         "Registered %d Unified KV C4A staging providers over one %d-byte arena.",
         registered,

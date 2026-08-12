@@ -19,6 +19,7 @@ import numpy as np
 import torch
 import zmq
 
+from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     EngineId,
@@ -352,6 +353,17 @@ class NixlBaseConnectorWorker:
         self.engine_id: EngineId = engine_id
         self.tp_rank = get_tensor_model_parallel_rank()
         self.world_size = get_tensor_model_parallel_world_size()
+        # Address of this engine's own handshake listener (started by its
+        # scheduler). Pull-mode handshakes are always consumer-initiated, so a
+        # producer that needs to reach a consumer back (e.g. to answer a peer
+        # fetch registration) has no other way to learn this engine's address
+        # to hand to the peer than to compute it the same way the scheduler
+        # did.
+        self.side_channel_host = envs.VLLM_NIXL_SIDE_CHANNEL_HOST
+        self.side_channel_port = (
+            envs.VLLM_NIXL_SIDE_CHANNEL_PORT
+            + vllm_config.parallel_config.data_parallel_index
+        )
 
         self.num_blocks = kv_cache_config.num_blocks
         self.enable_permute_local_kv = False

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Datastructures defining a GPU input batch
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import cast
 
@@ -481,6 +482,37 @@ class InputBatch:
             self.request_lora_mapping[req_index] = 0
 
         return req_index
+
+    def patch_block_table_entries(
+        self,
+        request: CachedRequestState,
+        group_idx: int,
+        cols: Sequence[int],
+        block_ids: Sequence[int],
+    ) -> None:
+        """Patch one request row and keep its Python block-id mirror coherent."""
+        if len(cols) != len(block_ids):
+            raise ValueError("cols and block_ids must have equal lengths")
+        if group_idx < 0 or group_idx >= len(request.block_ids):
+            raise IndexError(f"invalid KV cache group index: {group_idx}")
+        row = request.block_ids[group_idx]
+        normalized_cols = [int(col) for col in cols]
+        if any(col < 0 or col >= len(row) for col in normalized_cols):
+            raise IndexError(
+                f"block-table patch columns must be in [0, {len(row)}), "
+                f"got {normalized_cols}"
+            )
+        normalized_block_ids = [int(block_id) for block_id in block_ids]
+        for col, block_id in zip(normalized_cols, normalized_block_ids, strict=True):
+            row[col] = block_id
+        req_index = self.req_id_to_index.get(request.req_id)
+        if req_index is None:
+            raise KeyError(f"request {request.req_id!r} is not in the input batch")
+        self.block_table[group_idx].set_entries(
+            req_index,
+            normalized_cols,
+            normalized_block_ids,
+        )
 
     def update_req_spec_token_ids(
         self, request: CachedRequestState, scheduled_spec_tokens: dict[str, list[int]]

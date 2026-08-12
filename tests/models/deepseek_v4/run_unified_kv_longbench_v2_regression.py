@@ -331,6 +331,8 @@ def _pd_runtime_summary(
     remote_page_count_peak: int,
     nixl_bytes_delta: float,
     nixl_transfer_count_delta: float,
+    peer_fetch_enabled: bool,
+    peer_fetch_use_tma: bool | None,
 ) -> dict[str, int | float | str | dict[str, int]]:
     summary = build_runtime_summary("pd", metadata)
     summary.update(
@@ -338,12 +340,27 @@ def _pd_runtime_summary(
         remote_page_count_peak=remote_page_count_peak,
         nixl_bytes_delta=nixl_bytes_delta,
         nixl_transfer_count_delta=nixl_transfer_count_delta,
+        peer_fetch_enabled=peer_fetch_enabled,
+        peer_fetch_use_tma=(
+            "auto" if peer_fetch_use_tma is None else bool(peer_fetch_use_tma)
+        ),
     )
     validate_runtime_summary(summary, "pd")
     if remote_page_count_peak <= 0:
         raise AssertionError("P/D request never exposed a remote page.")
-    if nixl_bytes_delta <= 0 or nixl_transfer_count_delta <= 0:
+    # NIXL baseline: the host-mediated transfer is the only path, so a
+    # request with zero NIXL evidence means nothing ran.
+    if not peer_fetch_enabled and (
+        nixl_bytes_delta <= 0 or nixl_transfer_count_delta <= 0
+    ):
         raise AssertionError("P/D request produced no NIXL transfer evidence.")
+    # When the fast path is enabled, the MPS persistent kernel replaces the
+    # NIXL staging copy, so the NIXL transfer deltas are expected to drop toward
+    # zero. exact-output match plus a non-zero remote-page peak is the success
+    # signal; a fast-path run whose NIXL delta still matches the NIXL baseline
+    # (1436 transfers / ~30.4 GB on bs=1) means the fast path silently fell back
+    # to NIXL. That comparison is recorded, not asserted, because handshake and
+    # metadata NIXL traffic stays nonzero.
     return summary
 
 
@@ -493,12 +510,17 @@ def _run_pd_regression(
         raise AssertionError(f"NIXL reported failed transfers: {failed_delta}.")
 
     metadata, admission = get_runtime()
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    ukv_config = get_unified_kv_config()
     runtime_summary = _pd_runtime_summary(
         metadata,
         admission=admission,
         remote_page_count_peak=peak,
         nixl_bytes_delta=bytes_delta,
         nixl_transfer_count_delta=transfer_count_delta,
+        peer_fetch_enabled=ukv_config.peer_fetch_enabled,
+        peer_fetch_use_tma=ukv_config.peer_fetch_use_tma,
     )
     actual = {
         "schema_version": 1,

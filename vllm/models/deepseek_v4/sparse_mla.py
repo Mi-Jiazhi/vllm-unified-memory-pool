@@ -131,6 +131,13 @@ class DeepseekV4FlashMLAMetadata(AttentionMetadata):
     req_id_per_token: torch.Tensor
     block_size: int
     topk_tokens: int
+    unified_kv_request_ids: tuple[str | None, ...] | None = None
+    unified_kv_request_generations: tuple[int, ...] | None = None
+    unified_kv_prompt_lens: tuple[int, ...] | None = None
+    unified_kv_worker_lru: object | None = None
+    unified_kv_group_idx: int | None = None
+    unified_kv_worker_row: object | None = None
+    unified_kv_worker_patch: object | None = None
 
     # Pre-computed C128A metadata (compress_ratio == 128 only).
     # Decode: global slot ids + valid-entry counts (fused from positions).
@@ -263,6 +270,13 @@ class DeepseekV4FlashMLAMetadataBuilder(
             req_id_per_token=req_id_per_token,
             block_size=self.kv_cache_spec.block_size,
             topk_tokens=self.topk_tokens,
+            unified_kv_request_ids=cm.unified_kv_request_ids,
+            unified_kv_request_generations=cm.unified_kv_request_generations,
+            unified_kv_prompt_lens=cm.unified_kv_prompt_lens,
+            unified_kv_worker_lru=cm.unified_kv_worker_lru,
+            unified_kv_group_idx=cm.unified_kv_group_idx,
+            unified_kv_worker_row=cm.unified_kv_worker_row,
+            unified_kv_worker_patch=cm.unified_kv_worker_patch,
             c128a_global_decode_topk_indices=c128a_fields.get(
                 "c128a_global_decode_topk_indices"
             ),

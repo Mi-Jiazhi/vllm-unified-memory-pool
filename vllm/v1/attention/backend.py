@@ -432,6 +432,11 @@ class CommonAttentionMetadata:
     unified_kv_prompt_lens: tuple[int, ...] | None = None
     unified_kv_computed_starts: tuple[int, ...] | None = None
     """Request identity and ranges used for final-prefill warm capture."""
+    unified_kv_worker_lru: Any | None = None
+    """Worker-local LRU adapter used by split-attention consumers."""
+    unified_kv_group_idx: int | None = None
+    unified_kv_worker_row: Any | None = None
+    unified_kv_worker_patch: Any | None = None
 
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
@@ -597,6 +602,10 @@ class CommonAttentionMetadata:
             unified_kv_computed_starts=self.unified_kv_computed_starts[:num_actual_reqs]
             if self.unified_kv_computed_starts is not None
             else None,
+            unified_kv_worker_lru=self.unified_kv_worker_lru,
+            unified_kv_group_idx=self.unified_kv_group_idx,
+            unified_kv_worker_row=self.unified_kv_worker_row,
+            unified_kv_worker_patch=self.unified_kv_worker_patch,
             causal=self.causal[:num_actual_reqs]
             if isinstance(self.causal, torch.Tensor)
             else self.causal,

@@ -22,10 +22,12 @@ exercises the real integration code without a full model build.
 """
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
 
+from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.models.deepseek_v4.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.v1.attention.ops.flashmla import (
     get_mla_metadata,
@@ -35,6 +37,7 @@ from vllm.v1.unified_kv.admission import (
     AdmissionCommand,
     UnifiedKVAdmissionRuntimeCounters,
 )
+from vllm.v1.unified_kv.peer_fetch import UKV_PEER_FETCH_FAULT_CTX_KEY, PeerFetchFault
 from vllm.v1.unified_kv.residency import ResidencyKey
 
 TOKEN_BYTES = 584
@@ -117,6 +120,7 @@ def _make_attention(device: str) -> SimpleNamespace:
     obj._validate_admission_command = (
         DeepseekV4FlashMLAAttention._validate_admission_command
     )
+    obj._resolve_page_slots = DeepseekV4FlashMLAAttention._resolve_page_slots
     return obj
 
 
@@ -220,7 +224,8 @@ def _run_decode(
         q = torch.randn((b, 64, HEAD_DIM_QK), dtype=torch.bfloat16, device=device)
     output = torch.zeros((b, 64, HEAD_DIM_V), dtype=torch.bfloat16, device=device)
 
-    with torch.inference_mode():
+    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    with override_forward_context(ctx), torch.inference_mode():
         DeepseekV4FlashMLAAttention._forward_decode(
             attn,
             q=q,
@@ -230,7 +235,7 @@ def _run_decode(
             swa_only=False,
             output=output,
         )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     return output
 
 
@@ -558,7 +563,8 @@ def test_split_merge_equals_single_pass_when_staged(env):
     # remote pass reads identical bytes.
 
     output = torch.zeros((b, 64, HEAD_DIM_V), dtype=torch.bfloat16, device=device)
-    with torch.inference_mode():
+    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    with override_forward_context(ctx), torch.inference_mode():
         DeepseekV4FlashMLAAttention._forward_decode(
             attn,
             q=q,
@@ -568,7 +574,7 @@ def test_split_merge_equals_single_pass_when_staged(env):
             swa_only=False,
             output=output,
         )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     # The remote pass reads identical bytes to the single pass, so merged
     # output must match to within fp8 dequant noise.
@@ -591,6 +597,240 @@ def test_split_merge_equals_single_pass_when_staged(env):
     assert torch.equal(
         kv_cache[unchanged_blocks], kv_cache_before_admission[unchanged_blocks]
     )
+
+
+def test_peer_fetch_fault_is_deferred_and_stays_sticky(env):
+    """A terminal peer-fetch fault must not unwind out of the split path.
+
+    Raising mid-layer would skip this rank's remaining collectives (e.g. the
+    o_proj all-reduce) while sibling TP ranks proceed into them, deadlocking
+    on NCCL. Instead the fault must be recorded on the forward context and
+    _forward_decode_split must return normally, so gpu_model_runner can raise
+    on every rank together after the full forward pass.
+    """
+    device = env["device"]
+    b = env["b"]
+    block_size = env["block_size"]
+
+    attn = _make_attention(device)
+    attn._split_attention_enabled = lambda: True
+    swa_cache = _cache(2 * b, env["swa_window"], device)
+    kv_cache = _cache(env["c4a_pages"] * 2, block_size, device)
+    attn.swa_cache_layer.kv_cache = swa_cache
+    attn.topk_indices_buffer = _topk(b, 8, device)
+
+    provider = _staging_provider_copy_from_pool(
+        kv_cache=kv_cache, storage_block_size=block_size, device=device
+    )
+
+    def _wait_raises_fault(prepared):
+        provider.events.append("wait")
+        raise PeerFetchFault(4, 123)
+
+    provider.wait = _wait_raises_fault
+    attn._remote_staging_provider = provider
+
+    swa_meta, attn_meta = _make_metadata(
+        b=b,
+        swa_window=env["swa_window"],
+        c4a_pages=env["c4a_pages"],
+        storage_block_size=block_size,
+        device=device,
+    )
+    # Mark every selected page remote so the split path actually engages.
+    block_table = attn_meta.block_table.clone().fill_(-1)
+    attn_meta.block_table = block_table
+    swa_meta.block_table = block_table
+
+    q = torch.randn((b, 64, HEAD_DIM_QK), dtype=torch.bfloat16, device=device)
+    output = torch.zeros((b, 64, HEAD_DIM_V), dtype=torch.bfloat16, device=device)
+    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    with (
+        override_forward_context(ctx),
+        torch.inference_mode(),
+    ):
+        # Must not raise: the fault is deferred, not propagated.
+        DeepseekV4FlashMLAAttention._forward_decode(
+            attn,
+            q=q,
+            kv_cache=kv_cache,
+            swa_metadata=swa_meta,
+            attn_metadata=attn_meta,
+            swa_only=False,
+            output=output,
+        )
+        torch.accelerator.synchronize()
+        assert ctx.additional_kwargs[UKV_PEER_FETCH_FAULT_CTX_KEY] == (4, 123)
+        assert provider.events == ["submit", "wait", "abort"]
+
+        # A second layer in the same step must see the sticky flag and skip
+        # the fetch entirely rather than risk retriggering the fault.
+        provider.events.clear()
+        DeepseekV4FlashMLAAttention._forward_decode_split(
+            attn,
+            q=q,
+            swa_cache=swa_cache,
+            kv_cache=kv_cache,
+            persistent_kv_cache=None,
+            swa_metadata=swa_meta,
+            attn_metadata=attn_meta,
+            split_miss=SimpleNamespace(is_remote=torch.ones_like(block_table).bool()),
+            num_decodes=b,
+            num_decode_tokens=b,
+            block_size=block_size,
+            topk_indices=attn.topk_indices_buffer,
+            tile_metadata=None,
+            output=output,
+        )
+        assert provider.events == []
+
+
+def test_worker_placement_releases_without_scheduler_admission(env):
+    device = env["device"]
+    b = env["b"]
+    block_size = env["block_size"]
+    c4a_pages = env["c4a_pages"]
+    swa_cache = _cache(2 * b, env["swa_window"], device)
+    kv_cache = _cache(c4a_pages * 2, block_size, device)
+    topk = _topk(b, 8, device)
+    q = torch.randn((b, 64, HEAD_DIM_QK), dtype=torch.bfloat16, device=device)
+    provider = _staging_provider_copy_from_pool(
+        kv_cache=kv_cache,
+        storage_block_size=block_size,
+        device=device,
+    )
+
+    def forbidden_scheduler_api(*args, **kwargs):
+        raise AssertionError("worker placement entered a scheduler admission API")
+
+    provider.lookup_admission_command = forbidden_scheduler_api
+    provider.lookup_admission_commands = forbidden_scheduler_api
+    provider.record_admission_result = forbidden_scheduler_api
+    provider.retain = forbidden_scheduler_api
+    provider.retained_candidates = forbidden_scheduler_api
+
+    class WorkerLRU:
+        def __init__(self):
+            self.events = []
+
+        def sync_row(self, **kwargs):
+            self.events.append(("sync", kwargs["request_id"]))
+
+        def touch(self, **kwargs):
+            self.events.append(("touch", kwargs["request_id"]))
+
+        def plan(self, **kwargs):
+            request_id = kwargs["request_id"]
+            self.events.append(("plan", request_id))
+            if request_id != "r0":
+                return [], False
+            return [
+                SimpleNamespace(
+                    request_id="r0",
+                    logical_page_id=0,
+                    target_block_id=15,
+                    group_idx=0,
+                    victim_logical_page_id=7,
+                )
+            ], False
+
+        def commit(self, remaps, **kwargs):
+            self.events.append(("commit", len(remaps)))
+
+    worker_lru = WorkerLRU()
+    patches = []
+    attn = _make_attention(device)
+    attn._split_attention_enabled = lambda: True
+    attn._staging_provider_resolved = True
+    attn._remote_staging_provider = provider
+    attn._consume_retained_admissions = forbidden_scheduler_api
+    attn.swa_cache_layer.kv_cache = swa_cache
+    attn.topk_indices_buffer = topk
+    swa_meta, attn_meta = _make_metadata(
+        b=b,
+        swa_window=env["swa_window"],
+        c4a_pages=c4a_pages,
+        storage_block_size=block_size,
+        device=device,
+    )
+    table = attn_meta.block_table.clone().fill_(-1)
+    attn_meta.block_table = table
+    swa_meta.block_table = table
+    swa_meta.unified_kv_request_generations = (0,) * b
+    swa_meta.unified_kv_prompt_lens = (c4a_pages * block_size,) * b
+    swa_meta.seq_lens = torch.full(
+        (b,), c4a_pages * block_size, dtype=torch.int32, device=device
+    )
+    attn_meta.unified_kv_worker_lru = worker_lru
+    attn_meta.unified_kv_group_idx = 0
+    attn_meta.unified_kv_worker_row = lambda *args: tuple(range(c4a_pages))
+    attn_meta.unified_kv_worker_patch = patches.append
+    output = torch.zeros((b, 64, HEAD_DIM_V), dtype=torch.bfloat16, device=device)
+
+    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    with (
+        override_forward_context(ctx),
+        torch.inference_mode(),
+        mock.patch(
+            "vllm.models.deepseek_v4.nvidia.flashmla.get_unified_kv_config",
+            return_value=SimpleNamespace(worker_page_placement=True),
+        ),
+    ):
+        DeepseekV4FlashMLAAttention._forward_decode(
+            attn,
+            q=q,
+            kv_cache=kv_cache,
+            swa_metadata=swa_meta,
+            attn_metadata=attn_meta,
+            swa_only=False,
+            output=output,
+        )
+    torch.accelerator.synchronize()
+
+    assert torch.isfinite(output).all()
+    assert provider.events == ["submit", "wait", "copy", "release"]
+    assert [event[0] for event in worker_lru.events[:4]] == [
+        "sync",
+        "touch",
+        "plan",
+        "commit",
+    ]
+    assert len(patches) == 1
+    assert patches[0].logical_page_id == 0
+
+
+def test_worker_placement_missing_metadata_fails_closed(env):
+    attn = _make_attention(env["device"])
+    attn._remote_staging_provider = object()
+
+    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    with (
+        override_forward_context(ctx),
+        mock.patch(
+            "vllm.models.deepseek_v4.nvidia.flashmla.get_unified_kv_config",
+            return_value=SimpleNamespace(worker_page_placement=True),
+        ),
+        pytest.raises(RuntimeError, match="worker page placement metadata"),
+    ):
+        DeepseekV4FlashMLAAttention._forward_decode_split(
+            attn,
+            q=None,
+            swa_cache=None,
+            kv_cache=None,
+            persistent_kv_cache=torch.empty(1, device=env["device"]),
+            swa_metadata=SimpleNamespace(
+                unified_kv_request_ids=("r0",),
+                seq_lens=torch.ones(1, device=env["device"]),
+            ),
+            attn_metadata=SimpleNamespace(),
+            split_miss=None,
+            num_decodes=1,
+            num_decode_tokens=1,
+            block_size=16,
+            topk_indices=None,
+            tile_metadata=None,
+            output=None,
+        )
 
 
 def test_missing_provider_fails_closed(env):
@@ -766,7 +1006,8 @@ def test_mixed_residency_split_with_real_provider(env):
     swa_meta.block_table = table
 
     output = torch.zeros((b, 64, HEAD_DIM_V), dtype=torch.bfloat16, device=device)
-    with torch.inference_mode():
+    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    with override_forward_context(ctx), torch.inference_mode():
         DeepseekV4FlashMLAAttention._forward_decode(
             attn,
             q=q,
@@ -776,7 +1017,7 @@ def test_mixed_residency_split_with_real_provider(env):
             swa_only=False,
             output=output,
         )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     # The split path must actually have run: the provider gathered the two
     # remote pages into the arena. Without this, the test would pass even if
@@ -941,7 +1182,8 @@ def test_admission_runtime_gpu_smoke(env):
         attn_meta.block_table = table
         swa_meta.block_table = table
         output = torch.zeros((b, 64, HEAD_DIM_V), dtype=torch.bfloat16, device=device)
-        with torch.inference_mode():
+        ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        with override_forward_context(ctx), torch.inference_mode():
             DeepseekV4FlashMLAAttention._forward_decode(
                 attn,
                 q=q,
@@ -951,7 +1193,7 @@ def test_admission_runtime_gpu_smoke(env):
                 swa_only=False,
                 output=output,
             )
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         return output
 
     output = run(provider, kv_pool)

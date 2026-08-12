@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -128,6 +129,40 @@ class BlockTable:
         self.num_blocks_per_row[row_idx] = 0
         self.append_row(block_ids, row_idx)
 
+    def set_entries(
+        self,
+        row_idx: int,
+        cols: Sequence[int],
+        block_ids: Sequence[int],
+    ) -> None:
+        """Replace existing entries in one row without changing its length."""
+        if len(cols) != len(block_ids):
+            raise ValueError(
+                f"cols has length {len(cols)} but block_ids has length "
+                f"{len(block_ids)}."
+            )
+        num_kernel_blocks = int(self.num_blocks_per_row[row_idx])
+        max_logical_blocks = num_kernel_blocks // self.blocks_per_kv_block
+        normalized_cols = [int(col) for col in cols]
+        if any(col < 0 or col >= max_logical_blocks for col in normalized_cols):
+            raise IndexError(
+                f"set_entries columns must be in [0, {max_logical_blocks}), got "
+                f"{normalized_cols}."
+            )
+        if self.use_hybrid_blocks:
+            for col, block_id in zip(normalized_cols, block_ids, strict=True):
+                start = col * self.blocks_per_kv_block
+                end = start + self.blocks_per_kv_block
+                self.block_table.np[row_idx, start:end] = int(
+                    block_id
+                ) * self.blocks_per_kv_block + np.arange(
+                    self.blocks_per_kv_block, dtype=np.int32
+                )
+            return
+        self.block_table.np[row_idx, normalized_cols] = np.asarray(
+            block_ids, dtype=np.int32
+        )
+
     def clear_row(self, row_idx: int) -> None:
         num_blocks = self.num_blocks_per_row[row_idx]
         if num_blocks > 0:
@@ -219,8 +254,7 @@ class BlockTable:
         torch.cuda.current_stream(self.device).synchronize()
         if _lserve_hang_diag_enabled():
             logger.warning(
-                "[LSERVE_HANG_DIAG] BlockTable prewarm slot mapping done "
-                "block_size=%d",
+                "[LSERVE_HANG_DIAG] BlockTable prewarm slot mapping done block_size=%d",
                 self.block_size,
             )
 
@@ -348,6 +382,24 @@ class MultiGroupBlockTable:
     def add_row(self, block_ids: tuple[list[int], ...], row_idx: int) -> None:
         for i, block_table in enumerate(self.block_tables):
             block_table.add_row(block_ids[i], row_idx)
+
+    def set_entries(
+        self,
+        row_idx: int,
+        cols: tuple[Sequence[int], ...],
+        block_ids: tuple[Sequence[int], ...],
+    ) -> None:
+        if len(cols) != len(self.block_tables):
+            raise ValueError(
+                f"Expected {len(self.block_tables)} column groups, got {len(cols)}."
+            )
+        if len(block_ids) != len(self.block_tables):
+            raise ValueError(
+                f"Expected {len(self.block_tables)} block-id groups, got "
+                f"{len(block_ids)}."
+            )
+        for i, block_table in enumerate(self.block_tables):
+            block_table.set_entries(row_idx, cols[i], block_ids[i])
 
     def clear_row(self, row_idx: int) -> None:
         for block_table in self.block_tables:

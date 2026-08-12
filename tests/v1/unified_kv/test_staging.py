@@ -14,6 +14,7 @@ from vllm.v1.unified_kv.staging import (
     RetainedCapacityError,
     StagingArena,
     StagingOverflowError,
+    WorkerStagingWorkspace,
     chunk_requests_to_capacity,
     compute_staging_geometry,
 )
@@ -32,6 +33,7 @@ def _geometry(
     storage_block_size=16,
     page_bytes=PAGE_BYTES_16,
     num_speculative_tokens=0,
+    max_decode_rows=1,
     staging_max_bytes=DEFAULT_CAP,
 ):
     return compute_staging_geometry(
@@ -42,6 +44,7 @@ def _geometry(
         index_topk=INDEX_TOPK,
         staging_max_bytes=staging_max_bytes,
         num_speculative_tokens=num_speculative_tokens,
+        max_decode_rows=max_decode_rows,
     )
 
 
@@ -77,6 +80,16 @@ def test_speculative_rows_raise_requirement():
     # 2 rows * 512 topk = 1024, still under the 1024-page context bound.
     assert with_spec.required_pages == 1024
     assert with_spec.total_bytes == 1024 * PAGE_BYTES_16
+
+
+def test_fixed_decode_rows_scale_requirement():
+    geometry = _geometry(
+        max_model_len=65536,
+        max_decode_rows=16,
+    )
+
+    assert geometry.required_pages == 8192
+    assert geometry.capacity_pages == 8192
 
 
 def test_speculative_rows_still_capped_by_context_length():
@@ -707,3 +720,118 @@ def test_arena_can_skip_allocation_for_planning():
 
     assert arena.buffer is None
     assert arena.capacity_pages > 0
+
+
+# ---------------------------------------------------------------------------
+# Worker staging workspace
+# ---------------------------------------------------------------------------
+
+
+def _workspace(capacity_pages=4, *, allocate=False):
+    geometry = _geometry(max_model_len=capacity_pages * 64)
+    assert geometry.capacity_pages == capacity_pages
+    return WorkerStagingWorkspace(geometry, device="cpu", allocate=allocate)
+
+
+def test_worker_staging_workspace_reserves_consecutive_ranges():
+    workspace = _workspace()
+    epoch = workspace.begin_event(0)
+
+    assert workspace.reserve(0, epoch, 2) == range(0, 2)
+    assert workspace.reserve(0, epoch, 1) == range(2, 3)
+    assert workspace.capacity_pages == 4
+    assert workspace.total_bytes == 4 * PAGE_BYTES_16
+    assert workspace.free_pages == 1
+
+
+def test_worker_staging_workspace_overflow_does_not_move_cursor():
+    workspace = _workspace()
+    epoch = workspace.begin_event(0)
+    workspace.reserve(0, epoch, 3)
+
+    with pytest.raises(StagingOverflowError):
+        workspace.reserve(0, epoch, 2)
+
+    assert workspace.free_pages == 1
+    assert workspace.reserve(0, epoch, 1) == range(3, 4)
+
+
+def test_worker_staging_workspace_serializes_namespaces():
+    workspace = _workspace()
+    first_epoch = workspace.begin_event(0)
+    workspace.reserve(0, first_epoch, 1)
+
+    with pytest.raises(RuntimeError, match="already owned"):
+        workspace.begin_event(1)
+
+    assert workspace.release_event(0, first_epoch) == 1
+    second_namespace_epoch = workspace.begin_event(1)
+    assert second_namespace_epoch == 1
+    workspace.reserve(1, second_namespace_epoch, 2)
+    assert workspace.release_event(1, second_namespace_epoch) == 2
+
+    assert workspace.begin_event(0) == first_epoch + 1
+    assert workspace.is_stale(0, first_epoch)
+
+
+def test_worker_staging_workspace_wrong_token_does_not_release():
+    workspace = _workspace()
+    epoch = workspace.begin_event(0)
+    workspace.reserve(0, epoch, 2)
+
+    with pytest.raises(RuntimeError, match="does not own the arena"):
+        workspace.release_event(1, epoch)
+    with pytest.raises(RuntimeError, match="does not own the arena"):
+        workspace.release_event(0, epoch + 1)
+    assert workspace.free_pages == 2
+    with pytest.raises(RuntimeError, match="already owned"):
+        workspace.begin_event(1)
+
+    assert workspace.release_event(0, epoch) == 2
+    assert workspace.free_pages == workspace.capacity_pages
+
+
+def test_worker_staging_workspace_release_waits_once():
+    workspace = _workspace()
+    epoch = workspace.begin_event(0)
+    workspace.reserve(0, epoch, 2)
+
+    class _CountingEvent:
+        def __init__(self):
+            self.synchronize_calls = 0
+
+        def synchronize(self):
+            self.synchronize_calls += 1
+
+    event = _CountingEvent()
+    workspace.release_after_event(0, event, epoch)
+
+    assert event.synchronize_calls == 1
+    assert workspace.free_pages == workspace.capacity_pages
+
+
+def test_worker_staging_workspace_zero_page_event_releases_owner():
+    workspace = _workspace()
+    epoch = workspace.begin_event(0)
+
+    assert workspace.reserve(0, epoch, 0) == range(0, 0)
+    assert workspace.free_pages == workspace.capacity_pages
+    assert workspace.release_event(0, epoch) == 0
+    assert workspace.begin_event(1) == 1
+
+
+def test_worker_staging_workspace_keeps_backing_buffer_stable():
+    workspace = _workspace(allocate=True)
+    buffer = workspace.buffer
+    assert buffer is not None
+    data_ptr = buffer.data_ptr()
+
+    epoch = workspace.begin_event(0)
+    workspace.reserve(0, epoch, workspace.capacity_pages)
+    workspace.release_event(0, epoch)
+    workspace.begin_event(1)
+
+    assert workspace.buffer is buffer
+    assert workspace.buffer.data_ptr() == data_ptr
+    assert workspace.buffer.is_contiguous()
+    assert workspace.buffer.shape == (workspace.capacity_pages, PAGE_BYTES_16)

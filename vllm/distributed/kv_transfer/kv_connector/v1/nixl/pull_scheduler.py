@@ -300,6 +300,17 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         )
         if handoff is not None:
             output_params = with_unified_kv_request_handoff(output_params, handoff)
+            # §5.1: the consumer only stores this id and hands it back, so the
+            # producer's page table stays private to the producer.
+            prefill_request_id = self.allocate_prefill_request_id(request.request_id)
+            output_params["prefill_request_id"] = prefill_request_id
+            # §5.2: the rows the id resolves to are installed on the producer
+            # worker. ``complete_remote_block_ids`` is the full logical table the
+            # consumer indexes into, so it is what the engine must be able to
+            # resolve — not the SWA-clipped view used for the warm transfer.
+            self.record_peer_fetch_page_table(
+                request.request_id, prefill_request_id, complete_remote_block_ids
+            )
         if UNIFIED_KV_HANDOFF_PARAM in params and not is_p_node:
             output_params[UNIFIED_KV_HANDOFF_PARAM] = params[UNIFIED_KV_HANDOFF_PARAM]
         return delay_free_blocks, output_params

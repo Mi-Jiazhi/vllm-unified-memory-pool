@@ -352,38 +352,32 @@ class Worker(WorkerBase):
             if eager_start_torch_profiler or eager_start_cuda_profiler:
                 if self.profiler_config.profiler == "torch":
                     try:
-                        warm_apply_bias_rope_update_kv_cache_kernels = getattr(
-                            importlib.import_module("lserve_kernels.context"),
-                            "warm_apply_bias_rope_update_kv_cache_kernels",
+                        lserve_context = importlib.import_module(
+                            "lserve_kernels.context"
                         )
-                        warm_apply_bias_rope_update_kv_cache_kernels()
+                        lserve_context.warm_apply_bias_rope_update_kv_cache_kernels()
                     except Exception:
                         logger.warning(
                             "Failed to pre-warm LServe KV-update CUDA kernels "
                             "before torch profiler start.",
                             exc_info=True,
                         )
-                    logger.info(
-                        "Starting torch profiler eagerly during worker init."
-                    )
+                    logger.info("Starting torch profiler eagerly during worker init.")
                     self.profile(True, "worker_init")
                     self._eager_profile_started = True
                 elif self.profiler_config.profiler == "cuda":
                     try:
-                        warm_apply_bias_rope_update_kv_cache_kernels = getattr(
-                            importlib.import_module("lserve_kernels.context"),
-                            "warm_apply_bias_rope_update_kv_cache_kernels",
+                        lserve_context = importlib.import_module(
+                            "lserve_kernels.context"
                         )
-                        warm_apply_bias_rope_update_kv_cache_kernels()
+                        lserve_context.warm_apply_bias_rope_update_kv_cache_kernels()
                     except Exception:
                         logger.warning(
                             "Failed to pre-warm LServe KV-update CUDA kernels "
                             "before CUDA profiler start.",
                             exc_info=True,
                         )
-                    logger.info(
-                        "Starting CUDA profiler eagerly during worker init."
-                    )
+                    logger.info("Starting CUDA profiler eagerly during worker init.")
                     self.profile(True, "worker_init")
                     self._eager_profile_started = True
                 else:
@@ -545,10 +539,31 @@ class Worker(WorkerBase):
             "To fix this, ensure consistent GPU memory allocation or "
             "isolate vLLM in its own container."
         )
+        staging_bytes = 0
+        if self.cache_config.kv_cache_memory_bytes is None:
+            from vllm.v1.unified_kv.config import get_unified_kv_config
+            from vllm.v1.unified_kv.staging_registry import (
+                estimate_csa_staging_reserved_bytes,
+            )
+
+            unified_config = get_unified_kv_config()
+            if unified_config.split_attention_enabled:
+                staging_bytes = estimate_csa_staging_reserved_bytes(
+                    kv_cache_specs=self.model_runner.get_kv_cache_spec(),
+                    max_model_len=self.model_config.max_model_len,
+                    index_topk=self.model_config.hf_config.index_topk,
+                    staging_max_bytes=unified_config.staging_max_bytes,
+                    max_decode_rows=16,
+                    replacement_enabled=unified_config.replacement_enabled,
+                    replacement_scratch_pages=(
+                        unified_config.replacement_scratch_pages
+                    ),
+                )
         self.available_kv_cache_memory_bytes = (
             self.requested_memory
             - profile_result.non_kv_cache_memory
             - cudagraph_memory_estimate_applied
+            - staging_bytes
         )
 
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
@@ -707,6 +722,21 @@ class Worker(WorkerBase):
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return self.model_runner.get_kv_cache_spec()
+
+    def apply_peer_fetch_installs_now(
+        self, installs: dict[int, tuple], removals: tuple[int, ...]
+    ) -> None:
+        """Apply queued NIXL peer-fetch page-table installs out of band.
+
+        Invoked via collective_rpc right after the scheduler queues these
+        installs, ahead of the normal per-step connector metadata cadence.
+        """
+        if not has_kv_transfer_group():
+            return
+        connector = get_kv_transfer_group()
+        apply_now = getattr(connector, "apply_peer_fetch_installs_now", None)
+        if apply_now is not None:
+            apply_now(installs, removals)
 
     def update_max_model_len(self, max_model_len: int) -> None:
         """Update max_model_len after auto-fit to GPU memory.
@@ -891,7 +921,8 @@ class Worker(WorkerBase):
         if has_kv_transfer_group():
             kv_transfer_group = get_kv_transfer_group()
             launch_deferred_lserve_pk = getattr(
-                kv_transfer_group, "launch_deferred_lserve_pk", None)
+                kv_transfer_group, "launch_deferred_lserve_pk", None
+            )
             if launch_deferred_lserve_pk is not None:
                 prewarm_slot_mapping = getattr(
                     self.model_runner.input_batch.block_table,

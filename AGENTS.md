@@ -3,6 +3,25 @@
 > These instructions apply to **all** AI-assisted contributions to `vllm-project/vllm`.
 > Breaching these guidelines can result in automatic banning.
 
+## Response Explanation Style (Mandatory)
+
+Assume the user is a computer science PhD who understands general systems,
+architecture, and algorithms, but does not know this repository's private
+implementation details.
+
+For every code explanation, use this macro-to-micro order:
+
+1. **General principle first.** Open with the underlying computer science or
+   engineering mechanism in precise, professional terms. Do not mention
+   repository-specific paths, classes, functions, variables, or branches in
+   this part.
+2. **Repository mapping second.** After establishing the general principle,
+   explain how it maps onto this repository, including its data flow, control
+   flow, internal structures, concrete symbols, and relevant call chain.
+
+Never begin with repository-specific identifiers or assume the user already
+knows the codebase structure.
+
 ## 1. Contribution Policy (Mandatory)
 
 ### Duplicate-work checks

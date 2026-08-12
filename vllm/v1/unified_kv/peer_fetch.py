@@ -1,0 +1,848 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Both halves of the compact miss-page peer fetch driver (§9, §12–§15).
+
+Two GPUs sharing one address space can move pages without ever routing a
+descriptor list through the host: the consumer publishes a compact request into
+memory the producer maps, the producer's resident copy engine drains it, and both
+sides synchronize through release/acquire stores on shared words. The cost model
+that makes this worthwhile is the absence of host round-trips, so the consumer's
+whole job is to keep every step on the device — the completion wait is a tiny
+spinning kernel on a side stream, not a Python poll.
+
+The split between the two classes here mirrors the ownership rule the design
+rests on. The consumer knows which logical pages it is missing and where they
+must land; it never learns a producer physical block id. The producer alone
+resolves logical pages against its own page table and knows its frame layout, so
+every byte-geometry decision that depends on that layout lives on its side. What
+crosses between them is a compact list of logical pages and a handful of shared
+words.
+
+Eligibility is decided entirely before anything is published, because once the
+producer owns the request there is no way back to the host-mediated path.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import multiprocessing as mp
+import os
+import socket
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+# ForwardContext.additional_kwargs key used to defer a fault raised mid-forward
+# until every TP rank can reach consensus and raise together (see
+# gpu_model_runner.py's post-forward check and flashmla.py's decode-split path).
+UKV_PEER_FETCH_FAULT_CTX_KEY = "ukv_peer_fetch_fault"
+
+
+class PeerFetchFault(RuntimeError):
+    """A terminal fault reported by the device-side peer-fetch protocol.
+
+    Distinct from ``RuntimeError`` so callers on the decode-split attention
+    path can catch it specifically and defer the abort until every TP rank
+    can raise together, instead of unwinding immediately and stranding
+    siblings in a collective.
+    """
+
+    def __init__(self, fault_code: int, fault_detail: int) -> None:
+        self.fault_code = fault_code
+        self.fault_detail = fault_detail
+        super().__init__(
+            "Unified KV peer fetch faulted with code "
+            f"{fault_code} (detail {fault_detail}); the fetch was already "
+            "published, so there is no fallback."
+        )
+
+
+def _worker_module():
+    """Import the MPS worker lazily.
+
+    The worker lives under the connector package, whose ``__init__`` pulls in the
+    whole NIXL stack; importing it at module scope would make this module part of
+    that import cycle for no benefit.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+        unified_kv_mps_worker,
+    )
+
+    return unified_kv_mps_worker
+
+
+# Env override for the GPU spin bounds. These are iteration counts inside a
+# device-side spin loop with a 64ns nanosleep, not seconds: a bound exists so a
+# lost producer surfaces as a fault instead of a hung decode step.
+_SLOT_WAIT_ITERS = int(
+    os.environ.get("VLLM_UKV_PEER_FETCH_SLOT_WAIT_ITERS", 20_000_000)
+)
+_COMPLETION_WAIT_ITERS = int(
+    os.environ.get("VLLM_UKV_PEER_FETCH_COMPLETION_WAIT_ITERS", 200_000_000)
+)
+
+
+class PeerFetchUnavailable(RuntimeError):
+    """The fast path cannot be used for this batch; the caller falls back.
+
+    Only ever raised before a request is published. Once ``request_ready`` goes
+    to 1 the fetch is owned by the producer and any error is terminal.
+    """
+
+
+class PeerFetchRejected(RuntimeError):
+    """This pairing can never use the fast path; it stays on the NIXL path."""
+
+
+def local_host_identity() -> str:
+    """Identify this kernel boot, not just this hostname.
+
+    Memory handles are only meaningful within one kernel instance. Two
+    containers on one machine share the boot id and can exchange handles;
+    identical hostnames across machines cannot, so the boot id is the part that
+    actually decides.
+    """
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as handle:
+            boot_id = handle.read().strip()
+    except OSError:
+        boot_id = ""
+    return f"{socket.gethostname()}:{boot_id}"
+
+
+def device_uuid(device: int) -> str:
+    """Stable identity for one physical GPU, independent of enumeration order.
+
+    Device ordinals are per-process (``CUDA_VISIBLE_DEVICES`` renumbers them), so
+    the two sides cannot compare ordinals to decide whether they are talking
+    about the same GPU.
+    """
+    properties = torch.cuda.get_device_properties(device)
+    uuid = getattr(properties, "uuid", None)
+    return str(uuid) if uuid is not None else ""
+
+
+def find_device_by_uuid(uuid: str) -> int | None:
+    """Translate a peer's GPU identity into a local ordinal.
+
+    The peer names its GPU by UUID precisely because ordinals do not carry
+    across processes; this is the inverse lookup that turns that name back into
+    something the local driver accepts.
+    """
+    if not uuid:
+        return None
+    for device in range(torch.accelerator.device_count()):
+        if device_uuid(device) == uuid:
+            return device
+    return None
+
+
+@dataclass(frozen=True, kw_only=True)
+class PeerFetchGeometry:
+    """The consumer's half of the page geometry.
+
+    Frame stride and per-layer offsets are deliberately absent: those describe
+    the producer's allocation, and the consumer must not depend on them.
+    """
+
+    storage_block_size: int
+    payload_bytes: int
+    destination_slot_bytes: int
+
+    def __post_init__(self) -> None:
+        for name in (
+            "storage_block_size",
+            "payload_bytes",
+            "destination_slot_bytes",
+        ):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be positive.")
+        if self.destination_slot_bytes < self.payload_bytes:
+            raise ValueError(
+                f"destination slot {self.destination_slot_bytes} cannot hold "
+                f"payload {self.payload_bytes}."
+            )
+
+
+class PeerFetchSession:
+    """One consumer worker's peer-fetch session against one producer rank.
+
+    A session holds a single in-flight fetch, so the shared request slot needs no
+    queue: back-pressure is the slot's own ``request_ready`` word. The session
+    exists before the producer has accepted anything and only reports ``ready``
+    once the producer's copy engine is resident, so the provider's fallback
+    decision never depends on a pending negotiation.
+    """
+
+    def __init__(
+        self,
+        *,
+        device: int,
+        staging_buffer: torch.Tensor,
+        geometry: PeerFetchGeometry,
+        namespace_id: int,
+        use_tma: bool | None = None,
+    ) -> None:
+        worker = _worker_module()
+        self._worker = worker
+        self._ext = worker.load_extension()
+        self._device = int(device)
+        self._geometry = geometry
+        # The engine keeps one row slab per request, so it must be told which KV
+        # group the consumer's logical page ids index into; the consumer's own
+        # group numbering is the only place that is known.
+        self._namespace_id = int(namespace_id)
+        self._closed = False
+        self._fetch_seq = 0
+        self._ready = False
+        self._rejected: str | None = None
+        self._capabilities: dict[str, Any] = {}
+        self._layer_index_by_name: dict[str, int] = {}
+
+        if not staging_buffer.is_cuda or not staging_buffer.is_contiguous():
+            raise ValueError("staging buffer must be contiguous CUDA memory.")
+        if staging_buffer.device.index != self._device:
+            raise ValueError(
+                f"staging buffer is on device {staging_buffer.device.index}, "
+                f"session is on {self._device}."
+            )
+        self._staging = staging_buffer
+        self._staging_bytes = staging_buffer.numel() * staging_buffer.element_size()
+        if self._staging_bytes < geometry.destination_slot_bytes:
+            raise ValueError("staging buffer cannot hold a single page.")
+
+        major, minor = torch.cuda.get_device_capability(self._device)
+        if (major, minor) < (9, 0):
+            raise ValueError(
+                "Unified KV peer fetch requires SM90 or newer on the decode GPU, "
+                f"found {major}.{minor}."
+            )
+
+        # §8.2: explicit cudaMalloc regions, exported as allocation base plus
+        # offset. A caching-allocator sub-allocation cannot be exported, because
+        # its handle would cover unrelated tensors in the same block.
+        self._control_ptr = int(
+            self._ext.alloc_device(self._ext.control_bytes(), self._device)
+        )
+        self._request_ptr = int(
+            self._ext.alloc_device(self._ext.request_bytes(), self._device)
+        )
+        self._use_tma = bool(self._ext.has_tma()) if use_tma is None else bool(use_tma)
+
+        # §13: the completion wait runs on a side stream so the main stream can
+        # keep issuing local attention while the producer copies.
+        self._side_stream = torch.cuda.Stream(device=self._device)
+        self._slot_ready = torch.cuda.Event()
+        self._published = torch.cuda.Event()
+        self._fetch_done = torch.cuda.Event()
+
+    # --- capacity and eligibility ------------------------------------- #
+
+    @property
+    def max_batch_requests(self) -> int:
+        return int(self._ext.max_batch_requests())
+
+    @property
+    def max_miss_pages(self) -> int:
+        return int(self._ext.max_miss_pages())
+
+    @property
+    def max_pages_per_request(self) -> int:
+        return int(self._ext.max_pages_per_request())
+
+    @property
+    def ready(self) -> bool:
+        return self._ready and not self._closed
+
+    @property
+    def rejected(self) -> str | None:
+        return self._rejected
+
+    @property
+    def capabilities(self) -> dict[str, Any]:
+        return dict(self._capabilities)
+
+    @property
+    def geometry(self) -> PeerFetchGeometry:
+        return self._geometry
+
+    @property
+    def staging_device(self) -> torch.device:
+        return self._staging.device
+
+    def layer_index(self, layer_name: str) -> int:
+        """Producer-side layer ordinal for this layer.
+
+        The engine indexes its layer-offset array by this ordinal, and the array
+        was derived from the producer's own packed regions, so the mapping has to
+        come from the negotiated table rather than from local enumeration.
+        """
+        try:
+            return self._layer_index_by_name[layer_name]
+        except KeyError:
+            raise PeerFetchUnavailable(
+                f"layer {layer_name!r} has no negotiated producer layer index"
+            ) from None
+
+    def check_eligible(
+        self,
+        *,
+        num_requests: int,
+        prefill_request_ids: torch.Tensor,
+        max_miss_pages: int,
+    ) -> None:
+        """Apply every §14 precondition. Raises before anything is published."""
+        if not self.ready:
+            raise PeerFetchUnavailable("peer fetch session is not READY")
+        if num_requests <= 0:
+            raise PeerFetchUnavailable("batch has no requests")
+        if num_requests > self.max_batch_requests:
+            raise PeerFetchUnavailable(
+                f"batch has {num_requests} requests, capacity is "
+                f"{self.max_batch_requests}"
+            )
+        if max_miss_pages > self.max_miss_pages:
+            raise PeerFetchUnavailable(
+                f"static miss-page bound {max_miss_pages} exceeds request "
+                f"buffer capacity {self.max_miss_pages}"
+            )
+        if prefill_request_ids.numel() != num_requests:
+            raise PeerFetchUnavailable(
+                f"got {prefill_request_ids.numel()} producer ids for "
+                f"{num_requests} requests"
+            )
+        # A zero id means the handoff never carried one, so this batch has a
+        # request the producer's page table cannot resolve.
+        if not bool(torch.all(prefill_request_ids > 0).item()):
+            raise PeerFetchUnavailable("batch contains a missing prefill_request_id")
+
+    # --- negotiation (§9 steps 2, 7, 8) -------------------------------- #
+
+    def registration_payload(self) -> dict[str, Any]:
+        """Everything the producer needs to accept or reject this session.
+
+        The consumer describes itself and its buffers and asserts nothing about
+        the producer's machine: same-host, peer-access, NVLink, MPS and SM checks
+        are only answerable where the copy engine will actually run.
+        """
+
+        def region(pointer: int) -> dict[str, Any]:
+            handle, offset, _ = self._ext.export_region(int(pointer))
+            return {"handle": handle, "offset": int(offset)}
+
+        return {
+            "abi_version": int(self._worker.UKV_PEER_FETCH_ABI_VERSION),
+            "host_identity": local_host_identity(),
+            "decode_gpu_uuid": device_uuid(self._device),
+            "use_tma": self._use_tma,
+            "control_bytes": int(self._ext.control_bytes()),
+            "request_bytes": int(self._ext.request_bytes()),
+            "control": region(self._control_ptr),
+            "request": region(self._request_ptr),
+            "staging": region(self._staging.data_ptr()),
+            "staging_bytes": int(self._staging_bytes),
+            "payload_bytes": int(self._geometry.payload_bytes),
+            "destination_slot_bytes": int(self._geometry.destination_slot_bytes),
+            "storage_block_size": int(self._geometry.storage_block_size),
+            "namespace_id": self._namespace_id,
+            "max_requests": self.max_batch_requests,
+            "max_pages_per_request": self.max_pages_per_request,
+        }
+
+    def mark_ready(
+        self,
+        *,
+        capabilities: Mapping[str, Any],
+        layer_index_by_name: Mapping[str, int],
+    ) -> None:
+        """Record ``UKV_GPU_READY``: the producer's engine is resident."""
+        if self._closed:
+            raise RuntimeError("peer fetch session is closed")
+        self._capabilities = dict(capabilities)
+        self._layer_index_by_name = {
+            str(name): int(index) for name, index in layer_index_by_name.items()
+        }
+        self._rejected = None
+        self._ready = True
+        logger.info(
+            "Unified KV peer fetch READY (tma=%s, layers=%d, caps=%s)",
+            self._use_tma,
+            len(self._layer_index_by_name),
+            self._capabilities,
+        )
+
+    def mark_rejected(self, reason: str) -> None:
+        """Record ``UKV_GPU_REJECT``: this pairing stays on the NIXL path."""
+        self._ready = False
+        self._rejected = reason
+        logger.info("Unified KV peer fetch rejected by the producer: %s", reason)
+
+    # --- the fetch itself (§13 ordering) ------------------------------- #
+
+    def wait_request_slot(self) -> None:
+        """Step 1-2: order the main stream behind the slot becoming writable.
+
+        The spin runs on the side stream and the main stream joins it through an
+        event, so the main stream is never occupied by a spinning kernel. The
+        producer releases the slot as soon as it has snapshotted, so this rarely
+        waits; the bound exists to turn a lost producer into a fault.
+        """
+        main_stream = torch.cuda.current_stream(self._device)
+        with torch.cuda.stream(self._side_stream):
+            # The previous fetch's staging bytes are consumed on the main
+            # stream, so the spin must not start before that work is issued.
+            self._side_stream.wait_stream(main_stream)
+            self._ext.wait_request_slot(self._control_ptr, _SLOT_WAIT_ITERS)
+            self._slot_ready.record(self._side_stream)
+        main_stream.wait_event(self._slot_ready)
+
+    def publish(
+        self,
+        *,
+        topk_indices: torch.Tensor,
+        is_remote: torch.Tensor,
+        is_valid: torch.Tensor,
+        token_to_request: torch.Tensor,
+        prefill_request_ids: torch.Tensor,
+        num_requests: int,
+        layer_index: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Step 3: build the compact plan and release-store ``request_ready=1``.
+
+        Returns ``(request_page_offsets, logical_page_ids, total_pages,
+        fetch_seq)``. Everything after this point is terminal on error: the
+        producer already owns the slot.
+        """
+        self._fetch_seq += 1
+        fetch_seq = self._fetch_seq
+        offsets, page_ids, total = self._ext.build_and_publish_plan(
+            topk_indices,
+            is_remote,
+            is_valid,
+            token_to_request,
+            prefill_request_ids,
+            int(num_requests),
+            self._geometry.storage_block_size,
+            fetch_seq,
+            int(layer_index),
+            self._control_ptr,
+            self._request_ptr,
+            _SLOT_WAIT_ITERS,
+        )
+        # Step 5: the side stream may only start waiting for completion after
+        # the request is visible, so it waits on an event recorded here.
+        self._published.record(torch.cuda.current_stream(self._device))
+        return offsets, page_ids, total, fetch_seq
+
+    def map_staging_token_indices(
+        self,
+        *,
+        topk_indices: torch.Tensor,
+        is_remote: torch.Tensor,
+        is_valid: torch.Tensor,
+        token_to_request: torch.Tensor,
+        request_page_offsets: torch.Tensor,
+        logical_page_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Step 4: translate token positions into staging token positions."""
+        return self._ext.map_staging_token_indices(
+            topk_indices,
+            is_remote,
+            is_valid,
+            token_to_request,
+            request_page_offsets,
+            logical_page_ids,
+            self._geometry.storage_block_size,
+            self._control_ptr,
+        )
+
+    def enqueue_completion_wait(self, fetch_seq: int) -> None:
+        """Steps 5-8: park the completion spin on the side stream.
+
+        No host synchronization: the side stream waits for the publish event,
+        spins on ``completion_seq`` in a one-thread kernel, and records a done
+        event the main stream can order remote attention behind.
+        """
+        with torch.cuda.stream(self._side_stream):
+            self._side_stream.wait_event(self._published)
+            self._ext.wait_completion(
+                self._control_ptr, int(fetch_seq), _COMPLETION_WAIT_ITERS
+            )
+            self._fetch_done.record(self._side_stream)
+
+    def wait_fetch_done(self) -> None:
+        """Step 9: order the main stream behind the copy, after local attention."""
+        torch.cuda.current_stream(self._device).wait_event(self._fetch_done)
+
+    def read_control(self) -> tuple[int, int, int, int]:
+        """(request_ready, completion_seq, fault_code, fault_detail)."""
+        state = self._ext.read_control(self._control_ptr)
+        return (int(state[0]), int(state[1]), int(state[2]), int(state[3]))
+
+    def raise_on_fault(self) -> None:
+        _, _, fault_code, fault_detail = self.read_control()
+        if fault_code:
+            raise PeerFetchFault(fault_code, fault_detail)
+
+    # --- teardown ------------------------------------------------------ #
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._ready = False
+        for pointer in (self._control_ptr, self._request_ptr):
+            if pointer:
+                self._ext.free_device(pointer)
+        self._control_ptr = 0
+        self._request_ptr = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class PeerFetchPackedLayout:
+    """The producer's packed KV allocation, as the copy engine addresses it.
+
+    The engine runs in a separate process, so even the producer's own pool must
+    be described by an exportable pointer rather than a local address: the child
+    reopens it in its own address space alongside the consumer's regions.
+    """
+
+    pointer: int
+    total_bytes: int
+    frame_stride_bytes: int
+    payload_bytes: int
+    storage_block_size: int
+    # Ordered by the ordinal the engine will index with; the name-to-ordinal
+    # mapping is what the consumer is told, so the two sides agree on ordinals
+    # without the consumer knowing any byte offset.
+    layer_offsets: tuple[int, ...]
+    layer_index_by_name: Mapping[str, int]
+
+    def __post_init__(self) -> None:
+        if self.pointer == 0 or self.total_bytes <= 0:
+            raise ValueError("packed allocation must be non-empty.")
+        if self.storage_block_size <= 0:
+            raise ValueError("storage_block_size must be positive.")
+        if not self.layer_offsets:
+            raise ValueError("packed allocation exposes no layers.")
+        for offset in self.layer_offsets:
+            if offset < 0 or offset + self.payload_bytes > self.frame_stride_bytes:
+                raise ValueError(
+                    f"layer offset {offset} plus payload {self.payload_bytes} "
+                    f"exceeds frame stride {self.frame_stride_bytes}."
+                )
+        if sorted(self.layer_index_by_name.values()) != list(
+            range(len(self.layer_offsets))
+        ):
+            raise ValueError("layer ordinals must be a dense range.")
+
+
+@contextlib.contextmanager
+def _allow_daemonic_children() -> Iterator[None]:
+    """Let a daemonic vLLM worker process spawn the copy-engine child.
+
+    ``multiprocessing.Process.start()`` refuses whenever the calling process is
+    itself daemonic, on the assumption that a daemon exits quickly and any
+    child it leaves behind would be orphaned. vLLM's TP worker processes are
+    daemonic, but the copy-engine child is a long-lived resource this class
+    already joins or terminates explicitly in ``close()``, so that assumption
+    does not hold here; only the one-shot assertion needs to be defeated.
+    """
+    current = mp.process.current_process()
+    was_daemon = bool(current._config.get("daemon", False))
+    if was_daemon:
+        current._config["daemon"] = False
+    try:
+        yield
+    finally:
+        if was_daemon:
+            current._config["daemon"] = True
+
+
+class PeerFetchProducerHost:
+    """The producer's side: one MPS client hosting the resident copy engine.
+
+    A persistent kernel never retires, and CUDA serializes allocation and
+    device-wide synchronization against resident kernels, so hosting the engine
+    in this process would block this process's own allocator rather than merely
+    its streams. The engine therefore runs in a separate MPS client, and this
+    class is only its supervisor: it validates the pairing, starts the child, and
+    applies low-frequency request-table updates. Per-layer fetches never traverse
+    the pipe.
+    """
+
+    def __init__(self, *, prefill_device: int, consumer_engine_id: str) -> None:
+        worker = _worker_module()
+        self._worker = worker
+        self._ext = worker.load_extension()
+        self._prefill_device = int(prefill_device)
+        self._consumer_engine_id = consumer_engine_id
+        self._process: mp.process.BaseProcess | None = None
+        self._conn: Any = None
+        self._ready = False
+        self._closed = False
+        self._installed: dict[int, int] = {}
+        # Set at pairing time: the consumer's KV group whose rows the engine
+        # resolves. It is not known before the registration arrives.
+        self._namespace_id: int | None = None
+
+    @property
+    def ready(self) -> bool:
+        return self._ready and not self._closed
+
+    @property
+    def consumer_engine_id(self) -> str:
+        return self._consumer_engine_id
+
+    def check_pairing(
+        self,
+        registration: Mapping[str, Any],
+        *,
+        layout: PeerFetchPackedLayout,
+    ) -> tuple[int, dict[str, Any]]:
+        """Run every §9 step-3 gate; return the local decode ordinal and caps.
+
+        Rejection here is not a failure: it is the negotiated answer that this
+        pairing keeps using the host-mediated path, so it must be reported rather
+        than crash the producer.
+        """
+        worker = self._worker
+        abi = int(registration.get("abi_version", -1))
+        if abi != worker.UKV_PEER_FETCH_ABI_VERSION:
+            raise PeerFetchRejected(
+                f"ABI mismatch: consumer {abi}, producer "
+                f"{worker.UKV_PEER_FETCH_ABI_VERSION}"
+            )
+        if registration.get("host_identity") != local_host_identity():
+            raise PeerFetchRejected(
+                "consumer runs on a different host or kernel instance, so its "
+                "memory handles cannot be opened here"
+            )
+        # The consumer's ordinal is meaningless here, so the GPU is located by
+        # UUID in this process's own enumeration.
+        decode_uuid = str(registration.get("decode_gpu_uuid", ""))
+        decode_device = find_device_by_uuid(decode_uuid)
+        if decode_device is None:
+            raise PeerFetchRejected(
+                f"consumer GPU {decode_uuid!r} is not visible to this process"
+            )
+        if int(registration.get("payload_bytes", 0)) != layout.payload_bytes:
+            raise PeerFetchRejected(
+                f"payload {registration.get('payload_bytes')} != producer page "
+                f"payload {layout.payload_bytes}"
+            )
+        if int(registration.get("storage_block_size", 0)) != int(
+            layout.storage_block_size
+        ):
+            raise PeerFetchRejected(
+                f"storage page {registration.get('storage_block_size')} != "
+                f"producer storage page {layout.storage_block_size}"
+            )
+        namespace_id = registration.get("namespace_id")
+        if namespace_id is None or int(namespace_id) < 0:
+            raise PeerFetchRejected(
+                "consumer did not name the KV group its logical page ids index"
+            )
+        try:
+            capabilities = worker.check_prefill_capabilities(
+                self._prefill_device,
+                decode_device,
+                require_tma=bool(registration.get("use_tma")),
+            )
+        except RuntimeError as error:
+            raise PeerFetchRejected(str(error)) from error
+        self._namespace_id = int(namespace_id)
+        return decode_device, capabilities
+
+    def start(
+        self,
+        registration: Mapping[str, Any],
+        *,
+        decode_device: int,
+        layout: PeerFetchPackedLayout,
+        capabilities: Mapping[str, Any],
+        worker_name: str = "unified-kv-peer-fetch",
+    ) -> dict[str, Any]:
+        """Launch the MPS client and wait for its READY report (§9 steps 4-7)."""
+        if self._ready:
+            raise RuntimeError("peer fetch producer host is already started")
+        # The child is a separate process, so the producer's own pool has to be
+        # exported like any other region; the pointer only means something here.
+        packed_handle, packed_offset, _ = self._ext.export_region(int(layout.pointer))
+        payload = {
+            "abi_version": int(self._worker.UKV_PEER_FETCH_ABI_VERSION),
+            "prefill_device": self._prefill_device,
+            "decode_device": int(decode_device),
+            "use_tma": bool(registration.get("use_tma")),
+            "control_bytes": int(registration["control_bytes"]),
+            "request_bytes": int(registration["request_bytes"]),
+            "control": registration["control"],
+            "request": registration["request"],
+            "staging": registration["staging"],
+            "packed": {"handle": packed_handle, "offset": int(packed_offset)},
+            "staging_bytes": int(registration["staging_bytes"]),
+            "packed_bytes": int(layout.total_bytes),
+            "layer_offsets": list(layout.layer_offsets),
+            "frame_stride_bytes": int(layout.frame_stride_bytes),
+            "payload_bytes": int(layout.payload_bytes),
+            "destination_slot_bytes": int(registration["destination_slot_bytes"]),
+            "max_requests": int(registration["max_requests"]),
+            "max_pages_per_request": int(registration["max_pages_per_request"]),
+        }
+        context = mp.get_context("spawn")
+        parent_conn, child_conn = context.Pipe()
+        process = context.Process(
+            target=self._worker.run_mps_worker_main,
+            args=(child_conn,),
+            name=worker_name,
+        )
+        process.daemon = True
+        with _allow_daemonic_children():
+            process.start()
+        child_conn.close()
+        self._process = process
+        self._conn = parent_conn
+        parent_conn.send({"cmd": "init", "payload": payload})
+        try:
+            ready = self._recv("ready")
+        except Exception:
+            self.close()
+            raise
+        self._ready = True
+        logger.info(
+            "Unified KV peer fetch engine resident for consumer %s "
+            "(pid=%s, ctas=%s, tma=%s, caps=%s)",
+            self._consumer_engine_id,
+            ready.get("pid"),
+            ready.get("persistent_ctas"),
+            ready.get("use_tma"),
+            dict(capabilities),
+        )
+        return ready
+
+    def install_request(
+        self, prefill_request_id: int, block_ids: Sequence[Sequence[int]]
+    ) -> int:
+        """Publish one producer request's logical-to-physical page rows.
+
+        The table is the producer's private state; the consumer only ever names
+        the request and a logical page, so retiring an id is enough to make a
+        stale consumer request fault instead of reading recycled blocks. Only the
+        negotiated KV group's rows are installed, because that is the group the
+        consumer's logical page ids index into.
+        """
+        namespace_id = self._namespace_id
+        if namespace_id is None:
+            raise RuntimeError("peer fetch producer host has not negotiated a group")
+        if namespace_id >= len(block_ids):
+            raise RuntimeError(
+                f"producer request {prefill_request_id} has no KV group "
+                f"{namespace_id}; it has {len(block_ids)}"
+            )
+        rows = [int(row) for row in block_ids[namespace_id]]
+        if not rows:
+            return 0
+        message = self._send_and_wait(
+            {
+                "cmd": "install_request",
+                "prefill_request_id": int(prefill_request_id),
+                "block_rows": rows,
+            }
+        )
+        evicted = int(message.get("evicted", 0))
+        self._installed[int(prefill_request_id)] = len(rows)
+        if evicted:
+            self._installed.pop(evicted, None)
+        return evicted
+
+    def remove_request(self, prefill_request_id: int) -> bool:
+        if not self.ready:
+            return False
+        message = self._send_and_wait(
+            {
+                "cmd": "remove_request",
+                "prefill_request_id": int(prefill_request_id),
+            }
+        )
+        self._installed.pop(int(prefill_request_id), None)
+        return bool(message.get("removed", False))
+
+    def installed_request_ids(self) -> frozenset[int]:
+        return frozenset(self._installed)
+
+    def check_alive(self) -> None:
+        """A dead engine after READY is terminal: §9 step 9 has no fallback."""
+        if not self._ready:
+            return
+        process = self._process
+        if process is not None and not process.is_alive():
+            raise RuntimeError(
+                "Unified KV peer fetch engine for consumer "
+                f"{self._consumer_engine_id} died (exitcode="
+                f"{process.exitcode}); published fetches cannot fall back."
+            )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._ready = False
+        if self._conn is not None:
+            try:
+                self._conn.send({"cmd": "shutdown"})
+                if self._conn.poll(30):
+                    self._conn.recv()
+            except Exception:
+                logger.debug(
+                    "Unified KV peer fetch shutdown handshake failed", exc_info=True
+                )
+            finally:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+        if self._process is not None:
+            self._process.join(30)
+            if self._process.is_alive():
+                self._process.terminate()
+                self._process.join(10)
+            self._process = None
+        self._installed.clear()
+
+    # --- pipe plumbing -------------------------------------------------- #
+
+    def _recv(self, expected: str, timeout: float = 300.0) -> dict[str, Any]:
+        conn = self._conn
+        if conn is None:
+            raise RuntimeError("peer fetch producer host has no worker connection")
+        if not conn.poll(timeout):
+            raise RuntimeError(
+                f"peer fetch worker did not reply with {expected!r} within {timeout}s"
+            )
+        message = conn.recv()
+        kind = message.get("type")
+        if kind == "error":
+            raise RuntimeError(
+                "Unified KV peer fetch worker failed: "
+                f"{message.get('error')}\n{message.get('traceback')}"
+            )
+        if kind != expected:
+            raise RuntimeError(f"expected {expected!r} from worker, got {message!r}")
+        return message
+
+    def _send_and_wait(self, message: dict[str, Any]) -> dict[str, Any]:
+        if not self.ready:
+            raise RuntimeError("peer fetch producer host is not ready")
+        conn = self._conn
+        if conn is None:
+            raise RuntimeError("peer fetch producer host has no worker connection")
+        self.check_alive()
+        conn.send(message)
+        return self._recv("ack")

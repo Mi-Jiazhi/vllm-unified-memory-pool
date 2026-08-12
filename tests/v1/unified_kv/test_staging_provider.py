@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import random
+
 import pytest
 import torch
 
 from vllm.platforms import current_platform
+from vllm.v1.unified_kv import staging_provider
 from vllm.v1.unified_kv.admission import AdmissionCommand, AdmissionResult
 from vllm.v1.unified_kv.residency import (
     PageResidencyState,
@@ -12,7 +15,12 @@ from vllm.v1.unified_kv.residency import (
     ResidencyStateStore,
 )
 from vllm.v1.unified_kv.split_attention import UNSELECTED_SLOT
-from vllm.v1.unified_kv.staging import StagingArena, StagingArenaGeometry
+from vllm.v1.unified_kv.staging import (
+    NO_STAGING_SLOT,
+    StagingArena,
+    StagingArenaGeometry,
+    WorkerStagingWorkspace,
+)
 from vllm.v1.unified_kv.staging_fetch import StagingPageGeometry
 from vllm.v1.unified_kv.staging_provider import (
     UnifiedKVStagingProvider,
@@ -92,6 +100,38 @@ def _provider(*, error=None, patterns=None, residency_store=None):
     return provider, backend
 
 
+def _worker_provider(
+    workspace=None,
+    *,
+    namespace_id=3,
+    error=None,
+    retention_enabled=False,
+    residency_store=None,
+):
+    if workspace is None:
+        workspace = WorkerStagingWorkspace(
+            StagingArenaGeometry(
+                capacity_pages=8,
+                page_bytes=PAGE_BYTES,
+                storage_block_size=16,
+                required_pages=8,
+                cap_pages=8,
+            ),
+            device="cpu",
+        )
+    backend = _Backend(workspace, error=error)
+    provider = UnifiedKVStagingProvider(
+        arena=workspace,
+        fetch_backend=backend,
+        layer_name=LAYER,
+        namespace_id=namespace_id,
+        geometry=backend.layer_geometries[LAYER],
+        residency_store=residency_store,
+        retention_enabled=retention_enabled,
+    )
+    return provider, backend
+
+
 def _inputs(req_ids=(0,), indices=(48,), valid=None, remote=None):
     n = len(req_ids)
     topk = torch.full((n, 8), -1, dtype=torch.int32)
@@ -124,6 +164,90 @@ def test_provider_keys_slots_by_request_identity():
 
     assert len(backend.pages) == 2
     assert int(remote_idx[0, 0, 0]) != int(remote_idx[1, 0, 0])
+
+
+def test_page_identity_follows_request_ordinals_not_token_rows():
+    """Resolve planned pages through the ordinal table, not the token table.
+
+    ``req_ids=(1, 1, 0)`` assigns ordinal 0 to "r1" and ordinal 1 to "r0", so
+    the two tables disagree as soon as a request owns several query rows.
+    Reading the token table by ordinal reports "r1" twice and silently drops
+    r0's page, which attends staging bytes belonging to another request.
+    """
+    provider, backend = _provider()
+    prepared = provider.submit(
+        **_inputs((1, 1, 0), (48, 48, 48)), request_generations=(7, 9)
+    )
+
+    assert prepared.page_keys == (
+        ResidencyKey(3, "r1", 3, 9),
+        ResidencyKey(3, "r0", 3, 7),
+    )
+    assert sorted(
+        (page.request_id, page.logical_page_id, page.request_generation)
+        for page in backend.pages
+    ) == [("r0", 3, 7), ("r1", 3, 9)]
+    provider.abort(prepared)
+
+
+def test_token_request_ids_agree_with_batch_request_ids():
+    provider, backend = _provider()
+    expected = provider.submit(
+        **_inputs((1, 1, 0), (48, 48, 64)), request_generations=(7, 9)
+    )
+
+    other, other_backend = _provider()
+    inputs = _inputs((1, 1, 0), (48, 48, 64))
+    inputs.pop("request_ids")
+    prepared = other.submit(
+        **inputs,
+        token_request_ids=("r1", "r1", "r0"),
+        token_request_generations=(9, 9, 7),
+    )
+
+    assert prepared.page_keys == expected.page_keys
+    assert prepared.remote_indices.tolist() == expected.remote_indices.tolist()
+    assert [
+        (page.request_id, page.logical_page_id, page.request_generation)
+        for page in other_backend.pages
+    ] == [
+        (page.request_id, page.logical_page_id, page.request_generation)
+        for page in backend.pages
+    ]
+    provider.abort(expected)
+    other.abort(prepared)
+
+
+def test_token_identity_is_built_once_per_step(monkeypatch):
+    """Layer providers share the per-step token mapping instead of rebuilding it."""
+    layers = [_provider()[0] for _ in range(3)]
+    calls = []
+    original = staging_provider._build_token_identity
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(staging_provider, "_build_token_identity", counting)
+    monkeypatch.setattr(
+        UnifiedKVStagingProvider,
+        "_token_identity_cache",
+        staging_provider._TokenIdentityCache(),
+    )
+
+    inputs = _inputs((0, 1), (48, 48))
+    inputs.pop("request_ids")
+    token_request_ids = ("r0", "r1")
+    token_request_generations = (0, 0)
+    for provider in layers:
+        prepared = provider.submit(
+            **inputs,
+            token_request_ids=token_request_ids,
+            token_request_generations=token_request_generations,
+        )
+        provider.abort(prepared)
+
+    assert len(calls) == 1
 
 
 def test_provider_preserves_intra_page_offset():
@@ -183,6 +307,145 @@ def test_backend_writes_remote_pattern_not_decode_local_poison():
     assert staging[slot].eq(0x3A).all()
     assert not staging[slot].eq(decode_local_poison).all()
     assert backend.arena.buffer[slot, PAYLOAD_BYTES:].eq(0).all()
+
+
+def test_worker_workspace_requires_exclusive_provider_configuration():
+    with pytest.raises(ValueError, match="retention_enabled=False"):
+        _worker_provider(retention_enabled=True)
+    with pytest.raises(ValueError, match="do not support a residency store"):
+        _worker_provider(residency_store=ResidencyStateStore())
+
+
+def test_worker_workspace_provider_lifecycle_uses_only_exclusive_api(monkeypatch):
+    provider, backend = _worker_provider()
+    workspace = provider.arena
+
+    def fail_generic_api(*args, **kwargs):
+        raise AssertionError("exclusive workspace used a general arena API")
+
+    for name in (
+        "reuse_retained_pages",
+        "claim",
+        "retain",
+        "lookup_retained",
+        "retained_entries",
+        "release_retained",
+    ):
+        monkeypatch.setattr(workspace, name, fail_generic_api, raising=False)
+    monkeypatch.setattr(provider, "_transition_to_remote", fail_generic_api)
+
+    class _Event:
+        instances = []
+
+        def __init__(self):
+            self.record_calls = 0
+            self.synchronize_calls = 0
+            self.instances.append(self)
+
+        def record(self, stream):
+            self.record_calls += 1
+
+        def synchronize(self):
+            self.synchronize_calls += 1
+
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
+
+    prepared = provider.submit(**_inputs((0, 1), (48, 64)))
+
+    assert provider.uses_exclusive_workspace
+    assert provider.residency_store is None
+    assert [page.staging_slot for page in backend.pages] == [0, 1]
+    assert tuple(slot for _, slot in prepared.page_slots) == (0, 1)
+    assert prepared.page_keys == ()
+    assert prepared.fetched_page_keys == ()
+    assert prepared.page_fetch_epoch_map == {}
+    assert prepared.reused_retained_page_keys == ()
+    provider.wait(prepared)
+    assert prepared.staged
+
+    assert provider.retain(prepared) == ()
+    assert provider.lookup_retained("r0", 3, prepared.fetch_epoch) == NO_STAGING_SLOT
+    assert provider.retained_candidates(prepared.fetch_epoch) == ()
+    assert provider.release_retained(prepared) == 0
+    assert not provider.release_retained_page("r0", 3, prepared.fetch_epoch)
+
+    provider.release_after_current_stream(prepared)
+    provider.release_after_current_stream(prepared)
+
+    assert prepared.released
+    assert len(_Event.instances) == 1
+    assert _Event.instances[0].record_calls == 1
+    assert _Event.instances[0].synchronize_calls == 1
+    assert workspace.free_pages == workspace.capacity_pages
+
+    next_provider, next_backend = _worker_provider(workspace, namespace_id=4)
+    next_prepared = next_provider.submit(**_inputs(indices=(80,)))
+    assert next_backend.pages[0].staging_slot == 0
+    next_provider.abort(next_prepared)
+
+
+def test_worker_workspace_provider_rejects_wrong_release_token(monkeypatch):
+    provider, _ = _worker_provider()
+    workspace = provider.arena
+    prepared = provider.submit(**_inputs(indices=(64,)))
+    original_epoch = prepared.fetch_epoch
+
+    class _Event:
+        def record(self, stream):
+            pass
+
+        def synchronize(self):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
+    prepared.fetch_epoch += 1
+
+    with pytest.raises(RuntimeError, match="does not own the arena"):
+        provider.release_after_current_stream(prepared)
+
+    assert not prepared.released
+    assert workspace.free_pages == workspace.capacity_pages - 1
+    prepared.fetch_epoch = original_epoch
+    provider.release_after_current_stream(prepared)
+    assert prepared.released
+
+
+def test_worker_workspace_resets_after_submit_and_wait_failures(monkeypatch):
+    provider, backend = _worker_provider()
+    workspace = provider.arena
+
+    def fail_submit(pages):
+        raise RuntimeError("submit failed")
+
+    monkeypatch.setattr(backend, "submit_batch", fail_submit)
+    with pytest.raises(RuntimeError, match="submit failed"):
+        provider.submit(**_inputs())
+    assert workspace.free_pages == workspace.capacity_pages
+
+    wait_provider, wait_backend = _worker_provider(
+        workspace,
+        namespace_id=4,
+        error=RuntimeError("wait failed"),
+    )
+
+    def fail_transition(*args, **kwargs):
+        raise AssertionError("exclusive workspace attempted a residency transition")
+
+    monkeypatch.setattr(wait_provider, "_transition_to_remote", fail_transition)
+    prepared = wait_provider.submit(**_inputs(indices=(64,)))
+    assert wait_backend.pages[0].staging_slot == 0
+    with pytest.raises(RuntimeError, match="wait failed"):
+        wait_provider.wait(prepared)
+
+    assert prepared.released
+    assert prepared.ticket.closed
+    assert workspace.free_pages == workspace.capacity_pages
+    final_provider, final_backend = _worker_provider(workspace, namespace_id=5)
+    final_prepared = final_provider.submit(**_inputs(indices=(96,)))
+    assert final_backend.pages[0].staging_slot == 0
+    final_provider.abort(final_prepared)
 
 
 def test_transfer_failure_releases_claimed_slots():
@@ -676,36 +939,119 @@ def test_copy_failure_can_abort_and_release_staging(monkeypatch):
 
 
 def test_unified_kv_staging_plan_is_deterministic_across_threads():
-    if not hasattr(torch.ops, "_C") or not hasattr(
+    assert hasattr(torch.ops, "_C") and hasattr(
         torch.ops._C, "unified_kv_staging_plan"
-    ):
-        pytest.skip("stable Unified KV staging planner is not built")
+    ), "the native Unified KV staging planner must be built"
 
-    token_request_ordinals = torch.tensor([10, 20, 10, 30], dtype=torch.int64)
+    # Request ordinal 1 owns no page, so its CSR range is empty rather than
+    # absent: a token row indexes the offsets by its own ordinal.
+    token_request_ordinals = torch.tensor([0, 2, 0, 3], dtype=torch.int64)
     selected_token_pages = torch.tensor(
         [[0, 3], [1, 5], [2, 2], [3, 1], [1, 5], [0, 2]],
         dtype=torch.int64,
     )
-    expected_pages = torch.tensor(
-        [[10, 2], [10, 3], [20, 5], [30, 1]], dtype=torch.int64
-    )
+    expected_offsets = torch.tensor([0, 2, 2, 3, 4], dtype=torch.int64)
+    expected_pages = torch.tensor([2, 3, 5, 1], dtype=torch.int64)
     expected_mapping = torch.tensor([1, 2, 0, 3, 2, 0], dtype=torch.int64)
 
     old_num_threads = torch.get_num_threads()
     try:
         torch.set_num_threads(1)
         single_thread = torch.ops._C.unified_kv_staging_plan(
-            selected_token_pages, token_request_ordinals
+            selected_token_pages, token_request_ordinals, 4
         )
         torch.set_num_threads(max(2, old_num_threads))
         multi_thread = torch.ops._C.unified_kv_staging_plan(
             selected_token_pages.repeat((256, 1)),
-            token_request_ordinals.repeat(256),
+            token_request_ordinals,
+            4,
         )
     finally:
         torch.set_num_threads(old_num_threads)
 
-    assert torch.equal(single_thread[0], expected_pages)
-    assert torch.equal(single_thread[1], expected_mapping)
-    assert torch.equal(multi_thread[0], expected_pages)
-    assert torch.equal(multi_thread[1], expected_mapping.repeat(256))
+    assert torch.equal(single_thread[0], expected_offsets)
+    assert torch.equal(single_thread[1], expected_pages)
+    assert torch.equal(single_thread[2], expected_mapping)
+    # Repeating the selections adds only duplicates, so the compact layout is
+    # unchanged and the parallel sort must still agree with the serial one.
+    assert torch.equal(multi_thread[0], expected_offsets)
+    assert torch.equal(multi_thread[1], expected_pages)
+    assert torch.equal(multi_thread[2], expected_mapping.repeat(256))
+    assert single_thread[0][-1].item() == single_thread[1].numel()
+
+
+def test_unified_kv_staging_plan_matches_python_reference():
+    """The native planner and the host reference must agree element-wise."""
+    assert hasattr(torch.ops, "_C") and hasattr(
+        torch.ops._C, "unified_kv_staging_plan"
+    ), "the native Unified KV staging planner must be built"
+
+    rng = random.Random(20240610)
+    for _ in range(200):
+        num_requests = rng.randint(1, 6)
+        num_tokens = rng.randint(1, 12)
+        # Several query rows may share one request, and some requests may own
+        # no selection at all.
+        ordinals = torch.tensor(
+            [rng.randrange(num_requests) for _ in range(num_tokens)],
+            dtype=torch.int64,
+        )
+        num_selected = rng.randint(0, 48)
+        selected = torch.tensor(
+            [
+                [rng.randrange(num_tokens), rng.randrange(10)]
+                for _ in range(num_selected)
+            ],
+            dtype=torch.int64,
+        ).view(-1, 2)
+
+        native = torch.ops._C.unified_kv_staging_plan(selected, ordinals, num_requests)
+        reference = staging_provider._python_unified_kv_staging_plan(
+            selected, ordinals, num_requests
+        )
+        for native_tensor, reference_tensor in zip(native, reference, strict=True):
+            assert torch.equal(native_tensor, reference_tensor)
+
+        offsets, logical_page_ids, mapping = native
+        assert offsets.numel() == num_requests + 1
+        assert offsets[0].item() == 0
+        assert offsets[-1].item() == logical_page_ids.numel()
+        assert torch.all(offsets[1:] >= offsets[:-1])
+        for request in range(num_requests):
+            begin, end = offsets[request].item(), offsets[request + 1].item()
+            pages = logical_page_ids[begin:end]
+            # Deduplicated and ascending inside one request: this is what makes
+            # the per-request binary search on the decode side valid.
+            assert torch.all(pages[1:] > pages[:-1])
+        # Every selection resolves to the compact slot holding its own page.
+        for position, (token_row, page_id) in enumerate(selected.tolist()):
+            compact_index = mapping[position].item()
+            request = ordinals[token_row].item()
+            assert logical_page_ids[compact_index].item() == page_id
+            assert offsets[request].item() <= compact_index
+            assert compact_index < offsets[request + 1].item()
+
+
+def test_unified_kv_staging_plan_rejects_out_of_range_metadata():
+    assert hasattr(torch.ops, "_C") and hasattr(
+        torch.ops._C, "unified_kv_staging_plan"
+    ), "the native Unified KV staging planner must be built"
+
+    with pytest.raises(RuntimeError, match="out-of-range request"):
+        torch.ops._C.unified_kv_staging_plan(
+            torch.tensor([[0, 1]], dtype=torch.int64),
+            torch.tensor([3], dtype=torch.int64),
+            2,
+        )
+    with pytest.raises(RuntimeError, match="out-of-range token row"):
+        torch.ops._C.unified_kv_staging_plan(
+            torch.tensor([[7, 1]], dtype=torch.int64),
+            torch.tensor([0], dtype=torch.int64),
+            1,
+        )
+    with pytest.raises(RuntimeError, match="negative logical page"):
+        torch.ops._C.unified_kv_staging_plan(
+            torch.tensor([[0, -1]], dtype=torch.int64),
+            torch.tensor([0], dtype=torch.int64),
+            1,
+        )

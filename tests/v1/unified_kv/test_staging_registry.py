@@ -6,8 +6,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.v1.unified_kv.staging import StagingArena, WorkerStagingWorkspace
 from vllm.v1.unified_kv.staging_registry import (
     clear_staging_providers,
+    estimate_csa_staging_reserved_bytes,
     get_staging_provider,
     has_staging_provider,
     register_csa_staging_providers,
@@ -110,14 +112,126 @@ def test_registers_only_c4a_layers_over_one_shared_arena():
     provider0 = get_staging_provider("layer.0")
     provider1 = get_staging_provider("layer.1")
     assert provider0.arena is provider1.arena is connector.backend.arena
+    assert isinstance(provider0.arena, StagingArena)
     assert provider0.residency_store is not provider1.residency_store
     assert provider0.residency_store is not None
     assert provider1.residency_store is not None
     assert provider0.namespace_id == 3
     assert provider1.namespace_id == 4
     assert provider0.arena.geometry.page_bytes == 9792
+    assert provider0.arena.capacity_pages == provider0.arena.geometry.required_pages
+    assert provider0.arena.total_bytes == (
+        provider0.arena.geometry.required_pages * 9792
+    )
     provider0.record_staged_candidate("candidate")
     assert connector.candidates == ["candidate"]
+
+
+def test_worker_placement_shares_workspace_without_scheduler_state():
+    c4a = _Spec(4, 16)
+    groups = [
+        _group(["layer.0"], c4a, 3),
+        _group(["layer.1"], c4a, 4),
+    ]
+    caches = {
+        name: torch.zeros((64, 16, 584), dtype=torch.uint8)
+        for name in ("layer.0", "layer.1")
+    }
+    connector = _Connector()
+
+    registered = register_csa_staging_providers(
+        csa_groups=groups,
+        kv_caches=caches,
+        connector=connector,
+        max_model_len=4096,
+        index_topk=8,
+        staging_max_bytes=512 * 1024 * 1024,
+        replacement_enabled=True,
+        replacement_scratch_pages=2,
+        command_lookup=lambda identity: identity,
+        command_batch_lookup=lambda identities: identities,
+        result_sink=lambda result: None,
+        retention_enabled=False,
+        worker_page_placement=True,
+    )
+
+    assert registered == 2
+    provider0 = get_staging_provider("layer.0")
+    provider1 = get_staging_provider("layer.1")
+    assert provider0.arena is provider1.arena is connector.backend.arena
+    assert isinstance(provider0.arena, WorkerStagingWorkspace)
+    assert provider0.residency_store is None
+    assert provider1.residency_store is None
+    assert provider0._command_lookup is None
+    assert provider0._command_batch_lookup is None
+    assert provider0._result_sink is None
+    assert provider0._replacement_executor is None
+    assert provider0._candidate_sink is None
+    provider0.record_staged_candidate("candidate")
+    assert connector.candidates == []
+
+
+@pytest.mark.parametrize("first_worker_placement", [False, True])
+def test_repeated_registration_rejects_placement_mode_mismatch(
+    first_worker_placement,
+):
+    c4a = _Spec(4, 16)
+    groups = [_group(["layer.0"], c4a, 0)]
+    caches = {
+        "layer.0": torch.zeros((64, 16, 584), dtype=torch.uint8),
+    }
+
+    register_csa_staging_providers(
+        csa_groups=groups,
+        kv_caches=caches,
+        connector=_Connector(),
+        max_model_len=4096,
+        index_topk=8,
+        staging_max_bytes=512 * 1024 * 1024,
+        retention_enabled=not first_worker_placement,
+        worker_page_placement=first_worker_placement,
+    )
+
+    with pytest.raises(RuntimeError, match="different page-placement mode"):
+        register_csa_staging_providers(
+            csa_groups=groups,
+            kv_caches=caches,
+            connector=_Connector(),
+            max_model_len=4096,
+            index_topk=8,
+            staging_max_bytes=512 * 1024 * 1024,
+            retention_enabled=first_worker_placement,
+            worker_page_placement=not first_worker_placement,
+        )
+
+
+def test_worker_placement_requires_retention_disabled():
+    c4a = _Spec(4, 16)
+    with pytest.raises(ValueError, match="retention_enabled=False"):
+        register_csa_staging_providers(
+            csa_groups=[_group(["layer.0"], c4a, 0)],
+            kv_caches={
+                "layer.0": torch.zeros((64, 16, 584), dtype=torch.uint8),
+            },
+            connector=_Connector(),
+            max_model_len=4096,
+            index_topk=8,
+            staging_max_bytes=512 * 1024 * 1024,
+            worker_page_placement=True,
+        )
+
+
+def test_estimate_csa_staging_bytes_matches_runtime_geometry():
+    spec = _Spec(4, 16)
+    estimated = estimate_csa_staging_reserved_bytes(
+        kv_cache_specs={"layer.0": spec},
+        max_model_len=4096,
+        index_topk=8,
+        staging_max_bytes=512 * 1024 * 1024,
+        max_decode_rows=16,
+    )
+
+    assert estimated == 128 * 9792
 
 
 def test_skips_layer_without_kv_cache_entry():

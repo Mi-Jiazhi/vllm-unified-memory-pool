@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Run the DeepSeek V4 Unified KV P/D exact regression through NIXL Pull.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+export no_proxy="localhost,127.0.0.1"
+export NO_PROXY="localhost,127.0.0.1"
+
+MODEL="${UNIFIED_KV_PD_MODEL:-/dockerdata/.cache/huggingface/hub/models--sgl-project--DeepSeek-V4-Flash-FP8/snapshots/ae01d80c06cdfe30581edfd0e1c5449dc7ed7f17}"
+export UNIFIED_KV_PD_MODEL="$MODEL"
+PY="$REPO_ROOT/.vllm/bin/python"
+VLLM="$REPO_ROOT/.vllm/bin/vllm"
+P_PORT="${UNIFIED_KV_PD_PREFILL_PORT:-8100}"
+D_PORT="${UNIFIED_KV_PD_DECODE_PORT:-8200}"
+PROXY_PORT="${UNIFIED_KV_PD_PROXY_PORT:-8192}"
+
+export HF_HOME="${HF_HOME:-/dockerdata/.cache/huggingface}"
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export VLLM_USE_DEEP_GEMM=0
+export VLLM_MOE_USE_DEEP_GEMM=0
+export VLLM_DSV4_USE_DEEP_GEMM_O_PROJ=0
+export VLLM_DEEP_GEMM_WARMUP=skip
+export VLLM_ENABLE_V1_MULTIPROCESSING=1
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1
+export UCX_NET_DEVICES=all
+export VLLM_KV_CACHE_LAYOUT=HND
+export VLLM_SERVER_DEV_MODE=1
+export UNIFIED_KV=1
+export UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16
+export UNIFIED_KV_WARM_POLICY=score_topk
+export UNIFIED_KV_WARM_PAGE_BUDGET="${UNIFIED_KV_WARM_PAGE_BUDGET:-32}"
+export UNIFIED_KV_REQUIRE_HANDOFF=1
+
+COMMON_ARGS=(
+  --trust-remote-code
+  --tokenizer-mode deepseek_v4
+  --moe-backend triton
+  --linear-backend triton
+  --kv-cache-dtype fp8
+  --tensor-parallel-size 4
+  --enable-expert-parallel
+  --gpu-memory-utilization 0.9
+  --no-enable-prefix-caching
+  --max-model-len 16384
+  --dynamic-sparse-token-budget 0
+)
+
+P_PID=""
+D_PID=""
+PROXY_PID=""
+cleanup() {
+  set +e
+  for pid in "$PROXY_PID" "$D_PID" "$P_PID"; do
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+}
+trap cleanup EXIT INT TERM
+
+# Both roles see every physical GPU (rather than disjoint CUDA_VISIBLE_DEVICES
+# halves) and instead pin their own compute via --device-ids. The peer-fetch
+# fast path resolves the other side's GPU by UUID (vllm/v1/unified_kv/peer_fetch.py),
+# which only enumerates devices visible to the process, so full visibility on
+# both sides is required for that lookup to ever succeed.
+ALL_GPUS="0,1,2,3,4,5,6,7"
+
+CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
+UNIFIED_KV_ROLE=producer \
+VLLM_NIXL_SIDE_CHANNEL_PORT=5559 \
+CUDA_MPS_PIPE_DIRECTORY="${UNIFIED_KV_PD_MPS_PIPE_DIRECTORY:-/tmp/ukv-mps/pipe}" \
+CUDA_MPS_LOG_DIRECTORY="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}" \
+  "$VLLM" serve "$MODEL" --port "$P_PORT" "${COMMON_ARGS[@]}" \
+  --device-ids "${UNIFIED_KV_PD_PREFILL_GPUS:-0,1,2,3}" \
+  --enforce-eager \
+  --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}' \
+  >"${UNIFIED_KV_PD_PREFILL_LOG:-/tmp/unified_kv_pd_prefill.log}" 2>&1 &
+P_PID=$!
+
+CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
+UNIFIED_KV_ROLE=consumer \
+UNIFIED_KV_PAGE_PLACEMENT=worker \
+VLLM_NIXL_SIDE_CHANNEL_PORT=5659 \
+  "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
+  --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \
+  --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' \
+  >"${UNIFIED_KV_PD_DECODE_LOG:-/tmp/unified_kv_pd_decode.log}" 2>&1 &
+D_PID=$!
+
+wait_server() {
+  local port="$1"
+  local deadline=$((SECONDS + ${UNIFIED_KV_PD_STARTUP_TIMEOUT:-1800}))
+  until curl --noproxy '*' -fsS "http://127.0.0.1:${port}/health" >/dev/null 2>&1; do
+    if (( SECONDS >= deadline )); then
+      echo "Timed out waiting for port ${port}" >&2
+      return 1
+    fi
+    if ! kill -0 "$P_PID" 2>/dev/null || ! kill -0 "$D_PID" 2>/dev/null; then
+      echo "P/D process exited before port ${port} became ready" >&2
+      return 1
+    fi
+    sleep 2
+  done
+}
+wait_server "$P_PORT"
+wait_server "$D_PORT"
+
+"$PY" tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
+  --port "$PROXY_PORT" \
+  --prefiller-hosts 127.0.0.1 --prefiller-ports "$P_PORT" \
+  --decoder-hosts 127.0.0.1 --decoder-ports "$D_PORT" \
+  --require-unified-kv-handoff \
+  >"${UNIFIED_KV_PD_PROXY_LOG:-/tmp/unified_kv_pd_proxy.log}" 2>&1 &
+PROXY_PID=$!
+
+until curl --noproxy '*' -fsS "http://127.0.0.1:${PROXY_PORT}/healthcheck" >/dev/null 2>&1; do
+  if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+    echo "P/D proxy exited before becoming ready" >&2
+    exit 1
+  fi
+  sleep 1
+done
+
+BATCH_SIZES="${UNIFIED_KV_PD_BATCH_SIZES:-1}"
+status=0
+for bs in $BATCH_SIZES; do
+  echo "=== P/D regression: batch_size=${bs} ==="
+  DSV4_REGRESSION_BATCH_SIZE="$bs" \
+  UNIFIED_KV_PD_PROXY_URL="http://127.0.0.1:${PROXY_PORT}" \
+  UNIFIED_KV_PD_DECODE_URL="http://127.0.0.1:${D_PORT}" \
+    "$PY" tests/models/deepseek_v4/run_unified_kv_longbench_v2_regression.py "$@" || status=$?
+done
+exit "$status"

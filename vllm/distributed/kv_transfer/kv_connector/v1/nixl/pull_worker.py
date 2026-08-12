@@ -7,12 +7,16 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
     ReqMeta,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.peer_fetch_negotiation import (
+    PeerFetchNegotiator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     ReadSpec,
@@ -50,10 +54,19 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         )
         from vllm.v1.unified_kv.config import get_unified_kv_config
 
-        self._unified_kv_demand_enabled = (
-            get_unified_kv_config().split_attention_enabled
-        )
+        unified_kv_config = get_unified_kv_config()
+        self._unified_kv_demand_enabled = unified_kv_config.split_attention_enabled
         self._active_demand_fetch_handles: set[int] = set()
+        # §9: the GPU-driven miss-page path needs a negotiation before it can be
+        # used at all, and this worker may play either side of it. Hosting a copy
+        # engine for a peer does not depend on this worker's own residency mode,
+        # so the producer role is gated on the flag alone.
+        self._peer_fetch_negotiator: PeerFetchNegotiator | None = None
+        # (engine_id, host, port, tp_size) of the producer being paired, so the
+        # registration can be retried every step until READY/REJECT.
+        self._peer_fetch_pending_producer: tuple | None = None
+        if unified_kv_config.peer_fetch_enabled:
+            self._peer_fetch_negotiator = PeerFetchNegotiator(self)
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """
@@ -121,6 +134,66 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Send heartbeats to P-side engines to keep KV blocks alive while
         # requests sit in the D scheduler WAITING queue.
         self._send_heartbeats(metadata)
+
+        self._step_peer_fetch(metadata)
+
+    def apply_peer_fetch_installs_now(
+        self, installs: dict[int, BlockIds], removals: tuple[int, ...]
+    ) -> None:
+        """Eagerly apply producer page-table updates outside the step cadence.
+
+        Called via collective_rpc right after the scheduler queues these
+        installs, so the table is updated before the corresponding
+        ``prefill_request_id`` can reach a consumer.
+        """
+        negotiator = self._peer_fetch_negotiator
+        if negotiator is None:
+            return
+        negotiator.apply_page_table_updates(installs, removals)
+
+    def _step_peer_fetch(self, metadata: NixlConnectorMetadata) -> None:
+        """Advance both §9 roles once per step.
+
+        The negotiation is retried from here rather than from a background thread
+        because the handshake it depends on is itself established lazily, and
+        because a producer's page-table updates arrive on this same cadence.
+        """
+        negotiator = self._peer_fetch_negotiator
+        if negotiator is None:
+            return
+        # Producer role: apply the rows the scheduler queued before any consumer
+        # can name them. A published fetch cannot fall back, so the table must
+        # never lag the ids the consumer already holds.
+        negotiator.apply_page_table_updates(
+            metadata.unified_kv_peer_fetch_installs,
+            metadata.unified_kv_peer_fetch_removals,
+        )
+        negotiator.check_alive()
+        # Consumer role: ask each producer this batch reads from to host an
+        # engine. Only one pairing can win; the rest keep the NIXL path.
+        session = negotiator.session
+        if session is None or session.ready:
+            return
+        # The producer completes its side of the NIXL handshake asynchronously,
+        # so a UKV_GPU_REGISTER sent at handoff can arrive before it can answer
+        # (it has no consumer agent to reply to). Retrying only on the handoff
+        # step would leave the session permanently not-READY, so remember the
+        # producer's address and keep retrying until READY or REJECT; the
+        # negotiator rate-limits the resends.
+        producer = self._peer_fetch_pending_producer
+        for meta in metadata.reqs_to_recv.values():
+            if meta.remote is None or meta.remote.prefill_request_id <= 0:
+                continue
+            producer = (
+                meta.remote.engine_id,
+                meta.remote.host,
+                meta.remote.port,
+                meta.tp_size,
+            )
+            self._peer_fetch_pending_producer = producer
+            negotiator.request_registration(*producer)
+        if producer is not None:
+            negotiator.request_registration(*producer)
 
     def _read_static_warm_blocks(self, req_id: str, meta: ReqMeta) -> None:
         assert meta.remote is not None and self.transfer_topo is not None
@@ -450,8 +523,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         """
         assert self.transfer_topo is not None
         notified_req_ids: set[str] = set()
+        negotiator = self._peer_fetch_negotiator
         for notifs in self.nixl_wrapper.get_new_notifs().values():
             for notif in notifs:
+                # §9 messages carry msgpack, so they must be claimed before the
+                # request-id decoding below.
+                if negotiator is not None and negotiator.handle_notification(notif):
+                    continue
                 msg = notif.decode("utf-8")
 
                 # Handle heartbeat messages from D-side.
@@ -548,6 +626,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 self._demand_terminal_notified.pop(req_id, None)
                 self._demand_terminal_deadlines.pop(req_id, None)
                 self._demand_fetch_requests.pop(req_id, None)
+
+    def shutdown(self):
+        # The copy engine outlives this process's streams, so it must be told to
+        # exit before the memory it maps is deregistered below.
+        if self._peer_fetch_negotiator is not None:
+            self._peer_fetch_negotiator.shutdown()
+            self._peer_fetch_negotiator = None
+        super().shutdown()
 
     def get_finished(
         self, finished_req_ids: set[str] | None = None

@@ -378,6 +378,11 @@ class ReplacementScratchArena:
         return len(self._free_slots)
 
     @property
+    def total_bytes(self) -> int:
+        """Return the backing allocation size reserved by scratch storage."""
+        return self.num_slots * self.storage_block_size * self.payload_width
+
+    @property
     def active_backups(self) -> tuple[ScratchBackup, ...]:
         """Return a stable snapshot of reserved scratch slots."""
         with self._lock:

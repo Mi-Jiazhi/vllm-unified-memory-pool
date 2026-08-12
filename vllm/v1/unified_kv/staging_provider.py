@@ -12,7 +12,9 @@ from typing import Any
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.unified_kv.peer_fetch import PeerFetchUnavailable
 from vllm.v1.unified_kv.replacement import (
     ReplacementTransaction,
     ReplacementTransactionKey,
@@ -32,6 +34,7 @@ from vllm.v1.unified_kv.staging import (
     RetainedCapacityError,
     RetainedStagingEntry,
     StagingArena,
+    WorkerStagingWorkspace,
 )
 from vllm.v1.unified_kv.staging_fetch import (
     StagingFetchTicket,
@@ -39,6 +42,8 @@ from vllm.v1.unified_kv.staging_fetch import (
     StagingPageRequest,
     UnifiedKVStagingFetchBackend,
 )
+
+logger = init_logger(__name__)
 
 
 def _load_unified_kv_staging_op() -> None:
@@ -60,15 +65,15 @@ _load_unified_kv_staging_op()
 @dataclass
 class PreparedStagingFetch:
     staging_cache: torch.Tensor
-    remote_indices: torch.Tensor
-    remote_lens: torch.Tensor
+    staging_token_indices: torch.Tensor
+    staging_token_counts: torch.Tensor
     ticket: StagingFetchTicket
     namespace_id: int
     fetch_epoch: int
     page_keys: tuple[ResidencyKey, ...] = ()
     staged: bool = False
     released: bool = False
-    # Explicit page-to-arena-slot ownership.  ``remote_indices`` is a
+    # Explicit page-to-arena-slot ownership.  ``staging_token_indices`` is a
     # flattened token-index mapping and must never be used as a copy source.
     page_slots: tuple[tuple[ResidencyKey, int], ...] = ()
     page_fetch_epochs: tuple[tuple[ResidencyKey, int], ...] = ()
@@ -79,6 +84,32 @@ class PreparedStagingFetch:
     layer_name: str = ""
     retained_page_keys: tuple[ResidencyKey, ...] = ()
     reused_retained_page_keys: tuple[ResidencyKey, ...] = ()
+    # Set when the page list only exists on the device. Resolving it costs a
+    # device-to-host read, so it stays deferred until a host consumer actually
+    # needs page identities, which is after the consuming kernels are queued.
+    page_slot_resolver: Callable[[], tuple[tuple[ResidencyKey, int], ...]] | None = (
+        field(default=None, repr=False)
+    )
+
+    # Existing call sites pass these straight to FlashMLA. The names differ only
+    # in Python; the tensors and the interface are identical.
+    @property
+    def remote_indices(self) -> torch.Tensor:
+        return self.staging_token_indices
+
+    @property
+    def remote_lens(self) -> torch.Tensor:
+        return self.staging_token_counts
+
+    def resolve_page_slots(self) -> tuple[tuple[ResidencyKey, int], ...]:
+        """Page-to-slot table, materialized on first host use."""
+        if self.page_slot_resolver is not None:
+            resolver = self.page_slot_resolver
+            self.page_slot_resolver = None
+            self.page_slots = resolver()
+            if not self.page_keys:
+                self.page_keys = tuple(key for key, _ in self.page_slots)
+        return self.page_slots
 
 
 class _CompletedStagingFetchTicket:
@@ -91,45 +122,198 @@ class _CompletedStagingFetchTicket:
         pass
 
 
+class _PeerFetchStagingTicket:
+    """Ticket whose completion is a device event, not a host poll (§13).
+
+    ``wait`` only orders the main stream behind the copy; the bytes are ready to
+    the consuming kernels without the host ever observing completion. A fault
+    raised by the producer is checked here because this is the first point where
+    reporting it can still precede the reader.
+    """
+
+    __slots__ = ("_session", "_fetch_seq", "_joined")
+
+    def __init__(self, session, fetch_seq: int) -> None:
+        self._session = session
+        self._fetch_seq = fetch_seq
+        self._joined = False
+
+    def wait(self, timeout_s=None) -> None:
+        del timeout_s
+        if self._joined:
+            return
+        self._joined = True
+        self._session.wait_fetch_done()
+        self._session.raise_on_fault()
+
+    def close(self) -> None:
+        # The producer owns the published request; abandoning the wait would let
+        # the next event overwrite staging bytes still being written.
+        self.wait()
+
+
+@dataclass(frozen=True, kw_only=True)
+class _PeerFetchPageSlots:
+    """Deferred page-to-slot table for a device-resident compact plan (§15).
+
+    ``logical_page_ids[i]`` is staged into slot ``i``, so the table is the
+    compact array itself; the CSR offsets are dense over the batch, so expanding
+    them recovers each page's owning request without a second map. Resolution
+    synchronizes, which is why it happens only on demand.
+    """
+
+    namespace_id: int
+    ordinal_to_request: tuple[str | None, ...]
+    generation_by_ordinal: tuple[int, ...]
+    request_page_offsets: torch.Tensor
+    logical_page_ids: torch.Tensor
+    total_pages: torch.Tensor
+
+    def __call__(self) -> tuple[tuple[ResidencyKey, int], ...]:
+        offsets = self.request_page_offsets.cpu().tolist()
+        total = int(self.total_pages.item())
+        pages = self.logical_page_ids[:total].cpu().tolist()
+        table: list[tuple[ResidencyKey, int]] = []
+        for ordinal, request_id in enumerate(self.ordinal_to_request):
+            if request_id is None:
+                continue
+            generation = self.generation_by_ordinal[ordinal]
+            for slot in range(offsets[ordinal], offsets[ordinal + 1]):
+                table.append(
+                    (
+                        ResidencyKey(
+                            namespace_id=self.namespace_id,
+                            request_id=request_id,
+                            logical_page_id=pages[slot],
+                            request_generation=generation,
+                        ),
+                        slot,
+                    )
+                )
+        return tuple(table)
+
+
 def _python_unified_kv_staging_plan(
-    selected_token_pages: torch.Tensor, token_request_ordinals: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+    selected_token_pages: torch.Tensor,
+    token_request_ordinals: torch.Tensor,
+    num_requests: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Host reference for the compact miss-page layout.
+
+    The compact array position defines the staging block, so the ordering rule
+    is the whole contract: requests ascend by batch request ordinal and each
+    owns a possibly empty CSR range, while pages inside one request are
+    deduplicated and ascend by logical page id.
+    """
     selected = selected_token_pages.tolist()
     ordinals = token_request_ordinals.tolist()
-    sorted_pages = sorted(
-        {(ordinals[token_row], page_id) for token_row, page_id in selected}
-    )
-    first_position: dict[int, int] = {}
-    for position, (token_row, _) in enumerate(selected):
-        request_ordinal = ordinals[token_row]
-        first_position.setdefault(request_ordinal, position)
-    request_order = sorted(
-        first_position, key=lambda ordinal: (first_position[ordinal], ordinal)
-    )
-    pages = [
-        (request_ordinal, page_id)
-        for request_ordinal in request_order
-        for page_request_ordinal, page_id in sorted_pages
-        if page_request_ordinal == request_ordinal
-    ]
-    output_index = {page: index for index, page in enumerate(pages)}
-    selected_to_unique = [
+    pages_by_request: dict[int, set[int]] = {
+        request: set() for request in range(num_requests)
+    }
+    for token_row, page_id in selected:
+        pages_by_request[ordinals[token_row]].add(page_id)
+    logical_page_ids: list[int] = []
+    request_page_offsets: list[int] = [0]
+    output_index: dict[tuple[int, int], int] = {}
+    for request in range(num_requests):
+        for page_id in sorted(pages_by_request[request]):
+            output_index[(request, page_id)] = len(logical_page_ids)
+            logical_page_ids.append(page_id)
+        request_page_offsets.append(len(logical_page_ids))
+    selected_to_compact_page = [
         output_index[(ordinals[token_row], page_id)] for token_row, page_id in selected
     ]
     return (
-        torch.tensor(pages, dtype=torch.int64).view(-1, 2),
-        torch.tensor(selected_to_unique, dtype=torch.int64),
+        torch.tensor(request_page_offsets, dtype=torch.int64),
+        torch.tensor(logical_page_ids, dtype=torch.int64),
+        torch.tensor(selected_to_compact_page, dtype=torch.int64),
     )
 
 
 def _unified_kv_staging_plan(
-    selected_token_pages: torch.Tensor, token_request_ordinals: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+    selected_token_pages: torch.Tensor,
+    token_request_ordinals: torch.Tensor,
+    num_requests: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if hasattr(torch.ops, "_C") and hasattr(torch.ops._C, "unified_kv_staging_plan"):
         return torch.ops._C.unified_kv_staging_plan(
-            selected_token_pages, token_request_ordinals
+            selected_token_pages, token_request_ordinals, num_requests
         )
-    return _python_unified_kv_staging_plan(selected_token_pages, token_request_ordinals)
+    return _python_unified_kv_staging_plan(
+        selected_token_pages, token_request_ordinals, num_requests
+    )
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _TokenIdentity:
+    """Token-to-request mapping in dense ordinal space.
+
+    The staging plan works in ordinals rather than request id strings so that
+    page bookkeeping never hashes a string. ``ordinal_to_request`` inverts the
+    mapping for the few places that need the string back; indexing it by token
+    row instead is wrong as soon as a request owns more than one query row.
+    """
+
+    ordinal_to_request: tuple[str | None, ...]
+    generation_by_ordinal: tuple[int, ...]
+    token_request_ordinals: torch.Tensor
+
+
+def _build_token_identity(
+    token_to_request: Sequence[str | None],
+    token_to_generation: Sequence[int] | None,
+) -> _TokenIdentity:
+    ordinals: dict[str | None, int] = {}
+    ordinal_to_request: list[str | None] = []
+    generation_by_ordinal: list[int] = []
+    token_request_ordinals: list[int] = []
+    for token_index, request_id in enumerate(token_to_request):
+        ordinal = ordinals.get(request_id)
+        if ordinal is None:
+            ordinal = len(ordinal_to_request)
+            ordinals[request_id] = ordinal
+            ordinal_to_request.append(request_id)
+            generation_by_ordinal.append(
+                0 if token_to_generation is None else token_to_generation[token_index]
+            )
+        token_request_ordinals.append(ordinal)
+    return _TokenIdentity(
+        ordinal_to_request=tuple(ordinal_to_request),
+        generation_by_ordinal=tuple(generation_by_ordinal),
+        token_request_ordinals=torch.tensor(token_request_ordinals, dtype=torch.int64),
+    )
+
+
+class _TokenIdentityCache:
+    """One-entry memo for the layer-invariant part of a staging submit.
+
+    Every C4A layer in a step is handed the same per-step metadata tuples, so
+    identity comparison hits without hashing them. Holding a reference to the
+    keys keeps their identity meaningful for as long as the entry is live.
+    """
+
+    def __init__(self) -> None:
+        self._keys: tuple[object, object] | None = None
+        self._identity: _TokenIdentity | None = None
+
+    def get(
+        self, token_to_request: object, token_to_generation: object
+    ) -> _TokenIdentity | None:
+        keys = self._keys
+        if keys is None:
+            return None
+        if keys[0] is token_to_request and keys[1] is token_to_generation:
+            return self._identity
+        return None
+
+    def put(
+        self,
+        token_to_request: object,
+        token_to_generation: object,
+        identity: _TokenIdentity,
+    ) -> None:
+        self._keys = (token_to_request, token_to_generation)
+        self._identity = identity
 
 
 def copy_staged_page_to_persistent(
@@ -185,7 +369,7 @@ def copy_staged_page_to_persistent(
             f"{target_cache.shape[0]}."
         )
 
-    slots = dict(prepared.page_slots)
+    slots = dict(prepared.resolve_page_slots())
     if page_key is None:
         if len(slots) != 1:
             raise ValueError(
@@ -276,10 +460,14 @@ def _copy_staging_slot_to_persistent(
 class UnifiedKVStagingProvider:
     """Resolve one C4A layer's misses into a shared worker staging arena."""
 
+    # Shared by every layer provider: the mapping it memoizes depends only on
+    # the scheduler step, and the layers of one step run sequentially.
+    _token_identity_cache = _TokenIdentityCache()
+
     def __init__(
         self,
         *,
-        arena: StagingArena,
+        arena: StagingArena | WorkerStagingWorkspace,
         fetch_backend: UnifiedKVStagingFetchBackend,
         layer_name: str,
         namespace_id: int,
@@ -301,7 +489,18 @@ class UnifiedKVStagingProvider:
         retained_release_sink: Callable[[int], None] | None = None,
         backend_duplicate_sink: Callable[[int], None] | None = None,
         replacement_executor: ReplacementWorkerExecutor | None = None,
+        retention_enabled: bool = True,
     ) -> None:
+        self._uses_exclusive_workspace = isinstance(arena, WorkerStagingWorkspace)
+        if self._uses_exclusive_workspace:
+            if retention_enabled:
+                raise ValueError(
+                    "Worker staging workspaces require retention_enabled=False."
+                )
+            if residency_store is not None:
+                raise ValueError(
+                    "Worker staging workspaces do not support a residency store."
+                )
         self._arena = arena
         self._fetch_backend = fetch_backend
         self._layer_name = layer_name
@@ -324,6 +523,7 @@ class UnifiedKVStagingProvider:
         self._retained_hit_sink = retained_hit_sink
         self._retained_release_sink = retained_release_sink
         self._backend_duplicate_sink = backend_duplicate_sink
+        self._retention_enabled = retention_enabled
         self._replacement_executor = replacement_executor
         self._replacement_transactions: dict[tuple, object] = {}
         self._replacement_caches: dict[tuple, torch.Tensor] = {}
@@ -336,6 +536,42 @@ class UnifiedKVStagingProvider:
         self._remote_lens_buffers: dict[
             tuple[torch.device, tuple[int, ...]], torch.Tensor
         ] = {}
+        # §14: the GPU fast path is opt-in and only ever installed on an
+        # exclusive workspace, because the compact array position defines the
+        # staging block and a shared arena's slot allocator would contradict it.
+        self._peer_fetch: Any | None = None
+        self._peer_fetch_request_ids: Callable[[Sequence[str | None]], Any] | None = (
+            None
+        )
+        self._peer_fetch_token_buffers: dict[
+            tuple[torch.device, int], torch.Tensor
+        ] = {}
+
+    def set_peer_fetch(
+        self,
+        session,
+        *,
+        request_id_lookup: Callable[[Sequence[str | None]], Any],
+    ) -> None:
+        """Install the compact miss-page peer fetch for this layer.
+
+        ``request_id_lookup`` maps this step's request ordinals to producer
+        request ids, returning None when any of them is unknown; that is the
+        §14 condition the provider cannot evaluate itself.
+
+        The session is installed before the two sides have finished negotiating,
+        so nothing here may depend on negotiated values: this layer's producer
+        ordinal is resolved per step, and an unnegotiated session simply reports
+        itself as not ready.
+        """
+        if session is not None and not self._uses_exclusive_workspace:
+            raise ValueError(
+                "Unified KV peer fetch requires a WorkerStagingWorkspace: the "
+                "compact page position is the staging block, so a shared arena's "
+                "slot allocation would disagree with it."
+            )
+        self._peer_fetch = session
+        self._peer_fetch_request_ids = request_id_lookup
 
     def lookup_admission_command(self, identity):
         """Resolve the command currently bound by the connector worker."""
@@ -554,10 +790,12 @@ class UnifiedKVStagingProvider:
             self._copy_sink(count)
 
     def _record_retained(self, count: int = 1) -> None:
-        if self._retained_sink is not None:
+        if self._retained_sink is not None and self._retention_enabled:
+            arena = self._arena
+            assert isinstance(arena, StagingArena)
             self._retained_sink(
                 count,
-                self._arena.retained_pages_for(
+                arena.retained_pages_for(
                     self._namespace_id,
                     self._layer_name,
                 ),
@@ -584,8 +822,12 @@ class UnifiedKVStagingProvider:
             self._retained_release_sink(count)
 
     @property
-    def arena(self) -> StagingArena:
+    def arena(self) -> StagingArena | WorkerStagingWorkspace:
         return self._arena
+
+    @property
+    def uses_exclusive_workspace(self) -> bool:
+        return self._uses_exclusive_workspace
 
     @property
     def namespace_id(self) -> int:
@@ -617,15 +859,19 @@ class UnifiedKVStagingProvider:
         page.  Batched admission makes those operations linear in the fetch
         size instead of quadratic when a decode step retains many pages.
         """
+        if not self._retention_enabled:
+            return ()
         if prepared.released:
             raise RuntimeError("Cannot retain a released Unified KV staging fetch.")
         if not prepared.staged:
             raise RuntimeError("A staging fetch must complete before retention.")
+        arena = self._arena
+        assert isinstance(arena, StagingArena)
 
         if page_keys is None:
-            selected = prepared.page_slots
+            selected = prepared.resolve_page_slots()
         else:
-            slot_by_key = dict(prepared.page_slots)
+            slot_by_key = dict(prepared.resolve_page_slots())
             normalized_keys = tuple(
                 self._normalize_page_key(prepared, key) for key in page_keys
             )
@@ -642,7 +888,7 @@ class UnifiedKVStagingProvider:
         fetch_epochs = prepared.page_fetch_epoch_map
         for key, _ in selected:
             try:
-                slot = self._arena.retain(
+                slot = arena.retain(
                     self._namespace_id,
                     self._layer_name,
                     key.request_id,
@@ -658,7 +904,7 @@ class UnifiedKVStagingProvider:
         retained_keys = set(prepared.retained_page_keys)
         retained_keys.update(key for key, _ in retained)
         prepared.retained_page_keys = tuple(
-            key for key, _ in prepared.page_slots if key in retained_keys
+            key for key, _ in prepared.resolve_page_slots() if key in retained_keys
         )
         newly_retained = sum(key not in already_retained for key, _ in retained)
         if newly_retained:
@@ -675,7 +921,11 @@ class UnifiedKVStagingProvider:
         request_generation: int = 0,
     ) -> int:
         """Look up a retained slot for this provider's layer."""
-        slot = self._arena.lookup_retained(
+        if not self._retention_enabled:
+            return NO_STAGING_SLOT
+        arena = self._arena
+        assert isinstance(arena, StagingArena)
+        slot = arena.lookup_retained(
             self._namespace_id,
             self._layer_name,
             request_id,
@@ -706,13 +956,19 @@ class UnifiedKVStagingProvider:
         self, fetch_epoch: int | None = None
     ) -> tuple[RetainedStagingEntry, ...]:
         """Return retained page metadata for later command consumption."""
-        entries = self._arena.retained_entries(self._namespace_id, self._layer_name)
+        if not self._retention_enabled:
+            return ()
+        arena = self._arena
+        assert isinstance(arena, StagingArena)
+        entries = arena.retained_entries(self._namespace_id, self._layer_name)
         if fetch_epoch is None:
             return entries
         return tuple(entry for entry in entries if entry.key.fetch_epoch == fetch_epoch)
 
     def evict_retained(self, entry: RetainedStagingEntry) -> None:
         """Finalize metadata for an entry evicted by the shared arena policy."""
+        if not self._retention_enabled:
+            return
         key = entry.key
         if key.layer_name != self._layer_name:
             raise ValueError(
@@ -745,6 +1001,8 @@ class UnifiedKVStagingProvider:
         page_key: ResidencyKey | tuple[str, int] | None = None,
     ) -> int:
         """Release retained pages idempotently and return the count removed."""
+        if not self._retention_enabled:
+            return 0
         if page_key is None:
             keys = prepared.retained_page_keys
         else:
@@ -771,7 +1029,11 @@ class UnifiedKVStagingProvider:
         request_generation: int = 0,
     ) -> bool:
         """Release one retained page; repeated calls are harmless."""
-        retained_slot = self._arena.lookup_retained(
+        if not self._retention_enabled:
+            return False
+        arena = self._arena
+        assert isinstance(arena, StagingArena)
+        retained_slot = arena.lookup_retained(
             self._namespace_id,
             self._layer_name,
             request_id,
@@ -797,7 +1059,7 @@ class UnifiedKVStagingProvider:
                     expected_epoch=fetch_epoch,
                     reason="retained_release",
                 )
-        released = self._arena.release_retained(
+        released = arena.release_retained(
             self._namespace_id,
             self._layer_name,
             request_id,
@@ -827,6 +1089,207 @@ class UnifiedKVStagingProvider:
             raise ValueError(f"Page {key!r} belongs to another namespace.")
         return key
 
+    def _resolve_token_identity(
+        self,
+        *,
+        req_ids: torch.Tensor,
+        n_tokens: int,
+        request_ids: tuple[str | None, ...] | None,
+        request_generations: tuple[int, ...] | None,
+        token_request_ids: tuple[str | None, ...] | None,
+        token_request_generations: tuple[int, ...] | None,
+    ) -> _TokenIdentity:
+        """Map decode tokens to request ordinals, reusing the step's result.
+
+        The mapping depends only on the scheduler step, so the shared memo turns
+        it into one pass per step instead of one pass per C4A layer. The
+        ``token_request_ids`` path is also the only one that avoids reading
+        ``req_ids`` back to the host.
+        """
+        if token_request_ids is not None:
+            if len(token_request_ids) != n_tokens:
+                raise ValueError("token_request_ids must align with req_ids.")
+            if (
+                token_request_generations is not None
+                and len(token_request_generations) != n_tokens
+            ):
+                raise ValueError("token_request_generations must align with req_ids.")
+            cached = self._token_identity_cache.get(
+                token_request_ids, token_request_generations
+            )
+            if cached is not None:
+                return cached
+            identity = _build_token_identity(
+                token_request_ids, token_request_generations
+            )
+            self._token_identity_cache.put(
+                token_request_ids, token_request_generations, identity
+            )
+            return identity
+
+        req_ids_cpu = req_ids.detach().cpu().tolist()
+        if request_ids is None:
+            return _build_token_identity(
+                [self._token_to_request(index) for index in req_ids_cpu], None
+            )
+        if request_generations is None:
+            request_generations = (0,) * len(request_ids)
+        if len(request_generations) != len(request_ids):
+            raise ValueError("request_generations must align with request_ids.")
+        return _build_token_identity(
+            [self._request_id(request_ids, index) for index in req_ids_cpu],
+            [request_generations[index] for index in req_ids_cpu],
+        )
+
+    def _peer_fetch_token_to_request(
+        self, identity: _TokenIdentity, device: torch.device
+    ) -> torch.Tensor:
+        """Token-to-request ordinals as an int32 device tensor.
+
+        The mapping is layer-invariant within a step, so the per-shape buffer is
+        refilled rather than reallocated; the host tensor already exists.
+        """
+        ordinals = identity.token_request_ordinals
+        key = (device, ordinals.numel())
+        buffer = self._peer_fetch_token_buffers.get(key)
+        if buffer is None:
+            buffer = torch.empty(ordinals.numel(), dtype=torch.int32, device=device)
+            self._peer_fetch_token_buffers[key] = buffer
+        buffer.copy_(ordinals.to(dtype=torch.int32), non_blocking=True)
+        return buffer
+
+    def _submit_peer_fetch(
+        self,
+        *,
+        is_valid: torch.Tensor,
+        topk_indices: torch.Tensor,
+        is_remote: torch.Tensor,
+        storage_block_size: int,
+        identity: _TokenIdentity,
+    ) -> PreparedStagingFetch | None:
+        """Publish this layer's misses to the peer copy engine (§12.1, §13).
+
+        Returns None when a §14 precondition fails, in which case nothing has
+        been published and the caller runs the host-mediated path. Once the
+        request is published the fetch is owned by the producer, so every error
+        from that point on is terminal rather than a fallback.
+        """
+        session = self._peer_fetch
+        assert session is not None
+        lookup = self._peer_fetch_request_ids
+        if lookup is None:
+            return None
+
+        num_requests = len(identity.ordinal_to_request)
+        device = topk_indices.device
+        # One query row can select at most ``topk`` distinct pages, and every row
+        # of every request in the batch could miss.
+        miss_page_bound = topk_indices.shape[0] * topk_indices.shape[1]
+        try:
+            # The producer's layer ordinal is negotiated, so it is resolved per
+            # step rather than captured at install time.
+            layer_index = session.layer_index(self._layer_name)
+            prefill_request_ids = lookup(identity.ordinal_to_request)
+            if prefill_request_ids is None:
+                raise PeerFetchUnavailable(
+                    "batch is missing a producer request id or spans several "
+                    "producer engines"
+                )
+            session.check_eligible(
+                num_requests=num_requests,
+                prefill_request_ids=prefill_request_ids,
+                max_miss_pages=miss_page_bound,
+            )
+            if self._arena.capacity_pages < miss_page_bound:
+                raise PeerFetchUnavailable(
+                    "staging workspace cannot cover this step's static "
+                    "miss-page upper bound"
+                )
+        except PeerFetchUnavailable as reason:
+            logger.debug(
+                "Unified KV layer %s falls back to the host path: %s",
+                self._layer_name,
+                reason,
+            )
+            return None
+
+        token_to_request = self._peer_fetch_token_to_request(identity, device)
+        topk_i32 = topk_indices.to(dtype=torch.int32)
+        remote_valid = is_remote & is_valid.unsqueeze(1)
+
+        arena = self._arena
+        fetch_epoch = arena.begin_event(self._namespace_id)
+        try:
+            # Step 1-2: the slot must be writable before the request is written.
+            session.wait_request_slot()
+            # Step 3: writes the whole FetchRequest, then release-stores
+            # request_ready=1. Past this line there is no fallback.
+            (
+                request_page_offsets,
+                logical_page_ids,
+                total_pages,
+                fetch_seq,
+            ) = session.publish(
+                topk_indices=topk_i32,
+                is_remote=remote_valid,
+                is_valid=is_valid,
+                token_to_request=token_to_request,
+                prefill_request_ids=prefill_request_ids,
+                num_requests=num_requests,
+                layer_index=layer_index,
+            )
+            # Step 4: the same compact positions become staging token indices.
+            staging_token_indices, staging_token_counts = (
+                session.map_staging_token_indices(
+                    topk_indices=topk_i32,
+                    is_remote=remote_valid,
+                    is_valid=is_valid,
+                    token_to_request=token_to_request,
+                    request_page_offsets=request_page_offsets,
+                    logical_page_ids=logical_page_ids,
+                )
+            )
+            # Steps 5-8: the completion spin is queued now and joined by
+            # ``wait()`` after the caller has issued local attention.
+            session.enqueue_completion_wait(fetch_seq)
+
+            arena_buffer = arena.buffer
+            assert arena_buffer is not None
+            payload_elements = storage_block_size * 584
+            if payload_elements != self._geometry.payload_bytes:
+                raise RuntimeError(
+                    f"Unified KV FlashMLA payload {payload_elements} != configured "
+                    f"{self._geometry.payload_bytes}."
+                )
+            staging_cache = arena_buffer[:, :payload_elements].view(
+                arena_buffer.shape[0], storage_block_size, 584
+            )
+            return PreparedStagingFetch(
+                staging_cache=staging_cache,
+                staging_token_indices=staging_token_indices.unsqueeze(1),
+                staging_token_counts=staging_token_counts,
+                ticket=_PeerFetchStagingTicket(session, fetch_seq),
+                namespace_id=self._namespace_id,
+                fetch_epoch=fetch_epoch,
+                layer_name=self._layer_name,
+                # §15: the page identities only exist on the device. Reading
+                # them back costs a synchronization, so it is deferred until a
+                # host consumer such as the worker LRU actually asks.
+                page_slot_resolver=_PeerFetchPageSlots(
+                    namespace_id=self._namespace_id,
+                    ordinal_to_request=identity.ordinal_to_request,
+                    generation_by_ordinal=identity.generation_by_ordinal,
+                    request_page_offsets=request_page_offsets,
+                    logical_page_ids=logical_page_ids,
+                    total_pages=total_pages,
+                ),
+            )
+        except Exception:
+            # A failure after publication cannot be unwound, but the arena event
+            # still has to be closed so the terminal error is the visible one.
+            arena.release_event(self._namespace_id, fetch_epoch)
+            raise
+
     def submit(
         self,
         *,
@@ -855,41 +1318,27 @@ class UnifiedKVStagingProvider:
         if req_ids.shape != (n_tokens,):
             raise ValueError(f"req_ids shape {tuple(req_ids.shape)} != {(n_tokens,)}")
 
-        if token_request_ids is not None:
-            if len(token_request_ids) != n_tokens:
-                raise ValueError("token_request_ids must align with req_ids.")
-            token_to_request = list(token_request_ids)
-            if token_request_generations is None:
-                token_to_generation = [0] * n_tokens
-            else:
-                if len(token_request_generations) != n_tokens:
-                    raise ValueError(
-                        "token_request_generations must align with req_ids."
-                    )
-                token_to_generation = list(token_request_generations)
-        else:
-            req_ids_cpu = req_ids.detach().cpu().tolist()
-            if request_ids is not None:
-                token_to_request = [
-                    self._request_id(request_ids, i) for i in req_ids_cpu
-                ]
-                if request_generations is None:
-                    request_generations = (0,) * len(request_ids)
-                if len(request_generations) != len(request_ids):
-                    raise ValueError("request_generations must align with request_ids.")
-                token_to_generation = [request_generations[i] for i in req_ids_cpu]
-            else:
-                token_to_request = [self._token_to_request(i) for i in req_ids_cpu]
-                token_to_generation = [0] * len(req_ids_cpu)
-
-        request_ordinals: dict[str | None, int] = {}
-        token_request_ordinal_values: list[int] = []
-        for request_id in token_to_request:
-            ordinal = request_ordinals.setdefault(request_id, len(request_ordinals))
-            token_request_ordinal_values.append(ordinal)
-        token_request_ordinals = torch.tensor(
-            token_request_ordinal_values, dtype=torch.int64
+        identity = self._resolve_token_identity(
+            req_ids=req_ids,
+            n_tokens=n_tokens,
+            request_ids=request_ids,
+            request_generations=request_generations,
+            token_request_ids=token_request_ids,
+            token_request_generations=token_request_generations,
         )
+        ordinal_to_request = identity.ordinal_to_request
+        generation_by_ordinal = identity.generation_by_ordinal
+
+        if self._peer_fetch is not None:
+            prepared = self._submit_peer_fetch(
+                is_valid=is_valid,
+                topk_indices=topk_indices,
+                is_remote=is_remote,
+                storage_block_size=storage_block_size,
+                identity=identity,
+            )
+            if prepared is not None:
+                return prepared
 
         remote_valid = is_remote & is_valid.unsqueeze(1) & (topk_indices >= 0)
         remote_rows, remote_cols = torch.where(remote_valid)
@@ -907,112 +1356,150 @@ class UnifiedKVStagingProvider:
                 ),
                 dim=1,
             ).cpu()
-            unique_request_pages, selected_to_unique = _unified_kv_staging_plan(
-                selected_token_pages, token_request_ordinals
+            (
+                request_page_offsets,
+                logical_page_ids,
+                selected_to_compact_page,
+            ) = _unified_kv_staging_plan(
+                selected_token_pages,
+                identity.token_request_ordinals,
+                len(ordinal_to_request),
             )
-            unique_page_rows = unique_request_pages.tolist()
-            pages = [
-                (token_to_request[int(request_ordinal)], int(page_id))
-                for request_ordinal, page_id in unique_page_rows
-            ]
-            duplicate_count = selected_token_pages.shape[0] - len(pages)
+            # The plan works in ordinal space, so the request id and generation
+            # come from the ordinal tables rather than from the token rows. The
+            # CSR offsets are dense over the batch, so expanding them recovers
+            # the owning request of each compact page without a lookup table.
+            offsets = request_page_offsets.tolist()
+            page_triples = []
+            for request_ordinal in range(len(ordinal_to_request)):
+                request_id = ordinal_to_request[request_ordinal]
+                request_generation = generation_by_ordinal[request_ordinal]
+                for page_id in logical_page_ids[
+                    offsets[request_ordinal] : offsets[request_ordinal + 1]
+                ].tolist():
+                    page_triples.append((request_id, page_id, request_generation))
+            duplicate_count = selected_token_pages.shape[0] - len(page_triples)
         else:
             selected_token_pages = torch.empty((0, 2), dtype=torch.int64, device="cpu")
-            selected_to_unique = torch.empty((0,), dtype=torch.int64)
-            pages = []
+            selected_to_compact_page = torch.empty((0,), dtype=torch.int64)
+            page_triples = []
             duplicate_count = 0
         self._record_duplicate_read(duplicate_count)
-        generation_by_request = dict(zip(token_to_request, token_to_generation))
 
-        fetch_epoch = self._arena.begin_event(self._namespace_id)
+        arena = self._arena
+        fetch_epoch = arena.begin_event(self._namespace_id)
         ticket: StagingFetchTicket | None = None
         transitioned = False
-        slot_map: dict[tuple[str, int], int] = {}
         page_keys: tuple[ResidencyKey, ...] = ()
         fetched_page_keys: tuple[ResidencyKey, ...] = ()
         page_fetch_epochs: dict[ResidencyKey, int] = {}
         reused_retained_page_keys: list[ResidencyKey] = []
         try:
-            reused_by_page = self._arena.reuse_retained_pages(
-                self._namespace_id,
-                self._layer_name,
-                (
-                    (request_id, page_id, generation_by_request[request_id])
-                    for request_id, page_id in pages
-                ),
-            )
-            page_key_list: list[ResidencyKey] = []
-            fetched_page_key_list: list[ResidencyKey] = []
-            fetch_pages: list[tuple[str, int]] = []
-            for request_id, logical_page_id in pages:
-                request_generation = generation_by_request[request_id]
-                key = ResidencyKey(
+            page_key_list = [
+                ResidencyKey(
                     namespace_id=self._namespace_id,
                     request_id=request_id,
                     logical_page_id=logical_page_id,
                     request_generation=request_generation,
                 )
-                page_key_list.append(key)
-                retained = reused_by_page.get(
-                    (request_id, logical_page_id, request_generation)
+                for request_id, logical_page_id, request_generation in page_triples
+            ]
+            if isinstance(arena, WorkerStagingWorkspace):
+                page_slot_ids = arena.reserve(
+                    self._namespace_id, fetch_epoch, len(page_triples)
                 )
-                if retained is None:
-                    fetch_pages.append((request_id, logical_page_id))
-                    fetched_page_key_list.append(key)
-                    continue
+                requests = [
+                    StagingPageRequest(
+                        request_id=request_id,
+                        layer_name=self._layer_name,
+                        namespace_id=self._namespace_id,
+                        logical_page_id=logical_page_id,
+                        staging_slot=staging_slot,
+                        fetch_epoch=fetch_epoch,
+                        request_generation=request_generation,
+                    )
+                    for (
+                        request_id,
+                        logical_page_id,
+                        request_generation,
+                    ), staging_slot in zip(page_triples, page_slot_ids, strict=True)
+                ]
+            else:
+                reused_by_page = arena.reuse_retained_pages(
+                    self._namespace_id,
+                    self._layer_name,
+                    page_triples,
+                )
+                slot_map: dict[tuple[str, int], int] = {}
+                fetched_page_key_list: list[ResidencyKey] = []
+                fetch_pages: list[tuple[str, int]] = []
+                fetch_generations: list[int] = []
+                for triple, key in zip(page_triples, page_key_list, strict=True):
+                    request_id, logical_page_id, request_generation = triple
+                    retained = reused_by_page.get(triple)
+                    if retained is None:
+                        fetch_pages.append((request_id, logical_page_id))
+                        fetch_generations.append(request_generation)
+                        fetched_page_key_list.append(key)
+                        continue
 
-                slot_map[(request_id, logical_page_id)] = retained.staging_block_id
-                page_fetch_epochs[key] = retained.key.fetch_epoch
-                reused_retained_page_keys.append(key)
+                    slot_map[(request_id, logical_page_id)] = retained.staging_block_id
+                    page_fetch_epochs[key] = retained.key.fetch_epoch
+                    reused_retained_page_keys.append(key)
 
-            slot_map.update(self._arena.claim(self._namespace_id, fetch_pages))
-            page_keys = tuple(page_key_list)
-            fetched_page_keys = tuple(fetched_page_key_list)
-            page_fetch_epochs.update((key, fetch_epoch) for key in fetched_page_keys)
-            if self._residency_store is not None and fetched_page_keys:
-                self._residency_store.ensure_remote_many(fetched_page_keys)
-                self._residency_store.transition_many(
-                    [
-                        {
-                            "key": key,
-                            "expected_state": PageResidencyState.REMOTE,
-                            "target_state": PageResidencyState.FETCHING,
-                            "staging_slot": slot_map[
-                                (key.request_id, key.logical_page_id)
-                            ],
-                            "fetch_epoch": fetch_epoch,
-                            "reason": "staging_submit",
-                        }
-                        for key in fetched_page_keys
+                claimed = arena.claim(self._namespace_id, fetch_pages)
+                slot_map.update(claimed)
+                # ``claim`` returns one slot per distinct page, so the shortfall is
+                # exactly the number of pages the backend would have read twice.
+                self._record_backend_duplicate_reads(len(fetch_pages) - len(claimed))
+                page_keys = tuple(page_key_list)
+                fetched_page_keys = tuple(fetched_page_key_list)
+                page_fetch_epochs.update(
+                    (key, fetch_epoch) for key in fetched_page_keys
+                )
+                fetch_slots = [slot_map[page] for page in fetch_pages]
+                if self._residency_store is not None and fetched_page_keys:
+                    self._residency_store.ensure_remote_many(fetched_page_keys)
+                    self._residency_store.transition_many(
+                        [
+                            {
+                                "key": key,
+                                "expected_state": PageResidencyState.REMOTE,
+                                "target_state": PageResidencyState.FETCHING,
+                                "staging_slot": staging_slot,
+                                "fetch_epoch": fetch_epoch,
+                                "reason": "staging_submit",
+                            }
+                            for key, staging_slot in zip(
+                                fetched_page_keys, fetch_slots, strict=True
+                            )
+                        ]
+                    )
+                    transitioned = True
+                requests = [
+                    StagingPageRequest(
+                        request_id=request_id,
+                        layer_name=self._layer_name,
+                        namespace_id=self._namespace_id,
+                        logical_page_id=page_id,
+                        staging_slot=staging_slot,
+                        fetch_epoch=fetch_epoch,
+                        request_generation=request_generation,
+                    )
+                    for (request_id, page_id), staging_slot, request_generation in zip(
+                        fetch_pages, fetch_slots, fetch_generations, strict=True
+                    )
+                ]
+                try:
+                    page_slot_ids = [
+                        slot_map[(request_id, logical_page_id)]
+                        for request_id, logical_page_id, _ in page_triples
                     ]
-                )
-                transitioned = True
-            requests = [
-                StagingPageRequest(
-                    request_id=request_id,
-                    layer_name=self._layer_name,
-                    namespace_id=self._namespace_id,
-                    logical_page_id=page_id,
-                    staging_slot=slot_map[(request_id, page_id)],
-                    fetch_epoch=fetch_epoch,
-                    request_generation=generation_by_request[request_id],
-                )
-                for request_id, page_id in fetch_pages
-            ]
-            backend_keys = [
-                (
-                    request.request_id,
-                    request.namespace_id,
-                    request.layer_name,
-                    request.logical_page_id,
-                    request.fetch_epoch,
-                    request.request_generation,
-                )
-                for request in requests
-            ]
-            self._record_backend_duplicate_reads(
-                len(backend_keys) - len(set(backend_keys))
-            )
+                except KeyError as exc:
+                    raise RuntimeError(
+                        f"Unified KV page {exc.args[0]!r} was selected but not claimed."
+                    ) from exc
+
             ticket = (
                 self._fetch_backend.submit_batch(requests)
                 if requests
@@ -1029,21 +1516,17 @@ class UnifiedKVStagingProvider:
                 slot_ids = torch.empty_like(topk_indices)
                 self._slot_id_buffers[buffer_key] = slot_ids
             slot_ids.fill_(UNSELECTED_SLOT)
+            page_slots = tuple(zip(page_key_list, page_slot_ids, strict=True))
             if selected_token_pages.shape[0]:
-                unique_slot_bases_cpu = torch.empty(
-                    (len(pages),), dtype=topk_indices.dtype
+                # One tensor build instead of a scalar assignment per page: an
+                # element-wise ``__setitem__`` costs microseconds and this loop
+                # runs for every page of every layer of every decode step.
+                unique_slot_bases_cpu = torch.tensor(
+                    [slot * storage_block_size for slot in page_slot_ids],
+                    dtype=topk_indices.dtype,
                 )
-                for page_index, (request_id, page_id) in enumerate(pages):
-                    key = (request_id, page_id)
-                    slot = slot_map.get(key)
-                    if slot is None:
-                        raise RuntimeError(
-                            f"Unified KV page {key!r} was selected but not claimed."
-                        )
-                    unique_slot_bases_cpu[page_index] = slot * storage_block_size
-
                 slot_bases = unique_slot_bases_cpu.index_select(
-                    0, selected_to_unique
+                    0, selected_to_compact_page
                 ).to(device=topk_indices.device)
                 offsets = selected_indices.remainder(storage_block_size).to(
                     dtype=topk_indices.dtype
@@ -1076,24 +1559,22 @@ class UnifiedKVStagingProvider:
                 arena_buffer.shape[0], storage_block_size, 584
             )
             assert ticket is not None
+            retained_keys = tuple(reused_retained_page_keys)
             return PreparedStagingFetch(
                 staging_cache=staging_cache,
-                remote_indices=remote_indices.unsqueeze(1),
-                remote_lens=remote_lens,
+                staging_token_indices=remote_indices.unsqueeze(1),
+                staging_token_counts=remote_lens,
                 ticket=ticket,
                 namespace_id=self._namespace_id,
                 fetch_epoch=fetch_epoch,
                 page_keys=page_keys,
-                page_slots=tuple(
-                    (key, slot_map[(key.request_id, key.logical_page_id)])
-                    for key in page_keys
-                ),
+                page_slots=page_slots,
                 page_fetch_epochs=tuple(page_fetch_epochs.items()),
                 page_fetch_epoch_map=page_fetch_epochs,
                 fetched_page_keys=fetched_page_keys,
                 layer_name=self._layer_name,
-                retained_page_keys=tuple(reused_retained_page_keys),
-                reused_retained_page_keys=tuple(reused_retained_page_keys),
+                retained_page_keys=retained_keys,
+                reused_retained_page_keys=retained_keys,
             )
         except Exception:
             try:
@@ -1187,7 +1668,7 @@ class UnifiedKVStagingProvider:
         transaction = ReplacementTransaction(
             ReplacementTransactionKey.from_command(command)
         )
-        source_slot = dict(prepared.page_slots).get(page_key)
+        source_slot = dict(prepared.resolve_page_slots()).get(page_key)
         if source_slot is None:
             raise ValueError(f"Page {page_key!r} is not staged in this fetch.")
         self._replacement_executor.prepare(transaction, target_cache)
@@ -1288,9 +1769,11 @@ class UnifiedKVStagingProvider:
             return
         event = torch.cuda.Event()
         event.record(torch.cuda.current_stream())
-        self._arena.release_after_event(
-            prepared.namespace_id, event, prepared.fetch_epoch
-        )
+        arena = self._arena
+        arena.release_after_event(prepared.namespace_id, event, prepared.fetch_epoch)
+        if isinstance(arena, WorkerStagingWorkspace):
+            prepared.released = True
+            return
         try:
             if self._residency_store is not None and prepared.fetched_page_keys:
                 retained = set(prepared.retained_page_keys)
@@ -1308,6 +1791,14 @@ class UnifiedKVStagingProvider:
     def abort(self, prepared: PreparedStagingFetch) -> None:
         if prepared.released:
             return
+        arena = self._arena
+        if isinstance(arena, WorkerStagingWorkspace):
+            try:
+                prepared.ticket.close()
+            finally:
+                arena.release_event(prepared.namespace_id, prepared.fetch_epoch)
+                prepared.released = True
+            return
         try:
             prepared.ticket.close()
         finally:
@@ -1316,7 +1807,7 @@ class UnifiedKVStagingProvider:
                 for key in prepared.retained_page_keys:
                     if key in reused:
                         continue
-                    self._arena.release_retained(
+                    arena.release_retained(
                         self._namespace_id,
                         self._layer_name,
                         key.request_id,
@@ -1336,7 +1827,7 @@ class UnifiedKVStagingProvider:
                         ),
                     )
             finally:
-                self._arena.release_event(prepared.namespace_id, prepared.fetch_epoch)
+                arena.release_event(prepared.namespace_id, prepared.fetch_epoch)
                 prepared.released = True
 
     def _transition_to_remote(

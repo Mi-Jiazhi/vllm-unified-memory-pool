@@ -152,19 +152,86 @@ class NixlUnifiedKVStagingFetchBackend:
     def layer_geometries(self) -> Mapping[str, StagingPageGeometry]:
         return self._layer_geometries
 
+    def create_peer_fetch_session(self, *, namespace_id: int):
+        """Build the GPU-driven miss-page session over this arena, if enabled.
+
+        The fast path writes each page into the staging slot its own compact
+        request defines, which presupposes that the caller — not a scheduler —
+        chooses page placement. Returns None whenever that or the negotiation
+        prerequisites do not hold, leaving the host-mediated path in charge.
+        """
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        if not get_unified_kv_config().peer_fetch_available:
+            return None
+        negotiator = self._worker._peer_fetch_negotiator
+        if negotiator is None:
+            return None
+        buffer = self._arena.buffer
+        if buffer is None:
+            return None
+        return negotiator.create_session(
+            buffer, self._layer_geometries, namespace_id=namespace_id
+        )
+
+    def peer_fetch_request_ids(self, request_ids):
+        """Producer request ids for this step, or None if any is unresolvable."""
+        negotiator = self._worker._peer_fetch_negotiator
+        if negotiator is None:
+            return None
+        return negotiator.resolve_request_ids(request_ids)
+
     def submit_batch(
         self, pages: Sequence[StagingPageRequest]
     ) -> NixlStagingFetchTicket:
+        """Resolve every page, then post every transfer (§14).
+
+        Resolution and posting are separated on purpose: a descriptor that fails
+        to resolve after some transfers are already in flight would leave the
+        arena partially written with no way to tell which slots are valid. All
+        validation therefore precedes the first ``transfer()``.
+        """
         if not pages:
             return NixlStagingFetchTicket(
                 self._worker, [], default_timeout_s=self._default_timeout_s
             )
+        capacity = self._arena.capacity_pages
+        active_generations = getattr(self._worker, "_unified_kv_active_generations", {})
+        seen_slots: dict[int, StagingPageRequest] = {}
         grouped: dict[tuple[str, int, str], list[tuple[int, int]]] = defaultdict(list)
         for page in pages:
             geometry = self._layer_geometries.get(page.layer_name)
             if geometry is None:
                 raise RuntimeError(
                     f"Unified KV NIXL has no staging geometry for {page.layer_name!r}."
+                )
+            # A slot outside the arena, or one claimed twice in a batch, would
+            # write bytes the reader attributes to a different page.
+            if not 0 <= page.staging_slot < capacity:
+                raise IndexError(
+                    f"Unified KV staging slot {page.staging_slot} is outside the "
+                    f"{capacity}-page arena for request {page.request_id!r}."
+                )
+            previous = seen_slots.get(page.staging_slot)
+            if previous is not None:
+                raise RuntimeError(
+                    f"Unified KV staging slot {page.staging_slot} is claimed by "
+                    f"both page {previous.logical_page_id} of request "
+                    f"{previous.request_id!r} and page {page.logical_page_id} of "
+                    f"request {page.request_id!r}."
+                )
+            seen_slots[page.staging_slot] = page
+            # A stale generation names a request whose blocks the producer may
+            # already have recycled, so its page directory cannot be trusted.
+            active_generation = active_generations.get(page.request_id)
+            if (
+                active_generation is not None
+                and page.request_generation != active_generation
+            ):
+                raise RuntimeError(
+                    f"Unified KV request {page.request_id!r} generation "
+                    f"{page.request_generation} is stale; the scheduler has "
+                    f"advanced to {active_generation}."
                 )
             meta = self._worker._demand_fetch_requests.get(page.request_id)
             if meta is None or meta.remote is None:
@@ -227,6 +294,9 @@ class NixlUnifiedKVStagingFetchBackend:
 
         handles: list[int] = []
         try:
+            # Every handle is created before any transfer is posted, so a
+            # resolution failure cannot leave part of the batch in flight.
+            posted: list[tuple[str, int]] = []
             for (
                 engine_id,
                 remote_rank,
@@ -252,8 +322,20 @@ class NixlUnifiedKVStagingFetchBackend:
                 )
                 self._worker._active_demand_fetch_handles.add(handle)
                 handles.append(handle)
-                self._worker.nixl_wrapper.transfer(handle)
-                self._worker._engine_last_active[engine_id] = time.perf_counter()
+                posted.append((engine_id, handle))
+            now = time.perf_counter()
+            for engine_id, handle in posted:
+                # ``transfer`` returns synchronously: "DONE" or "PROC" both mean
+                # the request was accepted, anything else means it was not, and
+                # an unchecked return would look like a transfer that never
+                # completes rather than one that never started.
+                state = self._worker.nixl_wrapper.transfer(handle)
+                if state not in ("DONE", "PROC"):
+                    raise RuntimeError(
+                        "Unified KV NIXL staging transfer was rejected with state "
+                        f"{state!r} for engine {engine_id}."
+                    )
+                self._worker._engine_last_active[engine_id] = now
         except Exception:
             for handle in handles:
                 try:

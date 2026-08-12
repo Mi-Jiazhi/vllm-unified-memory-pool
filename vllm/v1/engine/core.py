@@ -571,8 +571,31 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        self._flush_pending_peer_fetch_installs()
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
+
+    def _flush_pending_peer_fetch_installs(self) -> None:
+        """Push newly queued NIXL peer-fetch installs to producer workers now.
+
+        ``update_from_output`` may have just queued page-table rows for a
+        request whose ``prefill_request_id`` is about to be handed to a
+        consumer in this same step's outputs. Left to the normal per-step
+        cadence, that install would not even be dispatched to the producer's
+        workers until next step, racing the id's arrival at the consumer.
+        Flushing eagerly via collective_rpc closes that gap.
+        """
+        connector = self.scheduler.connector
+        if connector is None:
+            return
+        pop_pending = getattr(connector, "pop_pending_peer_fetch_installs", None)
+        if pop_pending is None:
+            return
+        pending = pop_pending()
+        if pending is None:
+            return
+        installs, removals = pending
+        self.collective_rpc("apply_peer_fetch_installs_now", args=(installs, removals))
 
     def post_step(self, model_executed: bool) -> None:
         # When using async scheduling we can't get draft token ids in advance,
@@ -672,6 +695,7 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        self._flush_pending_peer_fetch_installs()
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is

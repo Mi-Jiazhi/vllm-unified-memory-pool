@@ -173,6 +173,7 @@ class DeepseekSparseSWAMetadata:
     # keys on. None when Unified KV is disabled.
     unified_kv_request_ids: tuple[str | None, ...] | None = None
     unified_kv_request_generations: tuple[int, ...] | None = None
+    unified_kv_prompt_lens: tuple[int, ...] | None = None
     # CPU-side token identity is built once per scheduler step and reused by
     # every C4A layer.  Recomputing req_ids.detach().cpu().tolist() in each
     # layer otherwise repeats the same synchronization and Python mapping work.
@@ -524,6 +525,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             unified_kv_request_generations=(
                 common_attn_metadata.unified_kv_request_generations
             ),
+            unified_kv_prompt_lens=common_attn_metadata.unified_kv_prompt_lens,
             unified_kv_token_request_ids=unified_kv_token_request_ids,
             unified_kv_token_request_generations=(unified_kv_token_request_generations),
             decode_swa_indices=self.decode_swa_indices[:num_decode_tokens],

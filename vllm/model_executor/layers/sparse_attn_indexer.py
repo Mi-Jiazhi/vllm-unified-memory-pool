@@ -45,6 +45,9 @@ logger = init_logger(__name__)
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
 _DSV4_TOPK_TRACE_DECODE_STEPS: dict[str, int] = {}
 _DSV4_TOPK_TRACE_REQUEST_INDICES: dict[str, int] = {}
+_DSV4_PER_HEAD_TRACE_DECODE_STEPS: dict[str, int] = {}
+_DSV4_PER_HEAD_TRACE_REQUEST_INDICES: dict[str, int] = {}
+_DSV4_PER_HEAD_TRACE_HEADERS: set[str] = set()
 
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
 MXFP4_BLOCK_SIZE = 32
@@ -144,6 +147,160 @@ def _trace_dsv4_topk_indices(
     with open(trace_path, "a", encoding="utf-8") as output:
         for record in records:
             output.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+
+def _compute_dsv4_decode_per_head_topk(
+    q_quant: torch.Tensor,
+    weights: torch.Tensor,
+    kv_cache: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    topk_tokens: int,
+    head_dim: int,
+) -> torch.Tensor | None:
+    """Compute a debug-only top-k set independently for every indexer head.
+
+    The production indexer reduces the weighted ReLU MQA scores across its
+    64 indexer heads before selecting top-k. This diagnostic reconstructs the
+    per-head scores from the same FP8 Q/K representations and folded scales.
+    It is intentionally a PyTorch path: it is for offline tracing, not serving.
+    """
+    if q_quant.dtype != torch.float8_e4m3fn:
+        return None
+    if kv_cache.dtype != torch.uint8 or kv_cache.ndim != 4:
+        return None
+    if seq_lens.ndim != 2 or q_quant.ndim != 4:
+        return None
+
+    batch_size, next_n, num_heads, q_head_dim = q_quant.shape
+    if q_head_dim != head_dim or weights.shape != (batch_size * next_n, num_heads):
+        return None
+    if block_table.shape[0] != batch_size:
+        return None
+
+    max_seq_len = int(seq_lens.max().item())
+    if max_seq_len <= 0:
+        return torch.full(
+            (batch_size * next_n, num_heads, topk_tokens),
+            -1,
+            dtype=torch.int32,
+            device=q_quant.device,
+        )
+
+    block_size = kv_cache.shape[1]
+    positions = torch.arange(max_seq_len, device=q_quant.device)
+    block_ids = positions // block_size
+    block_offsets = positions % block_size
+    physical_blocks = block_table[:, block_ids]
+
+    # DeepSeek V4's indexer cache stores D FP8 values followed by one FP32
+    # scale per token. The view is [num_blocks, block_size, 1, D + 4].
+    k_rows = kv_cache[physical_blocks, block_offsets, 0]
+    k_fp8 = k_rows[..., :head_dim].view(torch.float8_e4m3fn)
+    k_scale = k_rows[..., head_dim:].view(torch.float32).squeeze(-1)
+
+    q = q_quant.float()
+    k = k_fp8.float() * k_scale.unsqueeze(-1)
+    scores = torch.einsum("bthd,bld->bthl", q, k)
+    scores = scores.clamp_min_(0)
+    scores *= weights.view(batch_size, next_n, num_heads).unsqueeze(-1)
+
+    result = torch.full(
+        (batch_size, next_n, num_heads, topk_tokens),
+        -1,
+        dtype=torch.int32,
+        device=q_quant.device,
+    )
+    for batch_index in range(batch_size):
+        for token_index in range(next_n):
+            seq_len = int(seq_lens[batch_index, token_index].item())
+            if seq_len <= 0:
+                continue
+            k = min(topk_tokens, seq_len)
+            result[batch_index, token_index, :, :k] = torch.topk(
+                scores[batch_index, token_index, :, :seq_len],
+                k=k,
+                dim=-1,
+                largest=True,
+                sorted=True,
+            ).indices.to(torch.int32)
+    return result.view(batch_size * next_n, num_heads, topk_tokens)
+
+
+def _trace_dsv4_decode_per_head_topk(
+    layer_name: str,
+    metadata: DeepseekV32IndexerMetadata,
+    per_head_topk: torch.Tensor | None,
+    storage_block_size: int,
+) -> None:
+    """Append raw per-head decode top-k indices to a binary trace.
+
+    The JSONL sidecar contains offsets and shapes; the adjacent ``.bin`` file
+    stores little-endian int32 indices without JSON expansion.
+    """
+    trace_path = os.getenv("DSV4_PER_HEAD_TOPK_TRACE_PATH")
+    if not trace_path or metadata.num_decode_tokens <= 0 or per_head_topk is None:
+        return
+    if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+        return
+
+    max_decode_steps = int(os.getenv("DSV4_PER_HEAD_TOPK_TRACE_MAX_DECODE_STEPS", "20"))
+    request_index = _DSV4_PER_HEAD_TRACE_REQUEST_INDICES.get(layer_name, 0)
+    decode_step = _DSV4_PER_HEAD_TRACE_DECODE_STEPS.get(layer_name, 0)
+    if decode_step >= max_decode_steps:
+        return
+
+    trace_file = os.path.abspath(trace_path)
+    raw_file = trace_file + ".bin"
+    os.makedirs(os.path.dirname(trace_file), exist_ok=True)
+    if trace_file not in _DSV4_PER_HEAD_TRACE_HEADERS:
+        header = {
+            "kind": "header",
+            "format": "dsv4_per_head_topk_v1",
+            "dtype": "int32",
+            "endianness": "little",
+            "raw_file": os.path.basename(raw_file),
+            "topk_tokens": int(per_head_topk.shape[-1]),
+            "num_indexer_heads": int(per_head_topk.shape[-2]),
+            "storage_block_size": storage_block_size,
+        }
+        with open(trace_file, "a", encoding="utf-8") as output:
+            output.write(json.dumps(header, separators=(",", ":")) + "\n")
+        _DSV4_PER_HEAD_TRACE_HEADERS.add(trace_file)
+
+    raw = per_head_topk[: metadata.num_decode_tokens].detach().to("cpu")
+    raw = raw.contiguous().to(torch.int32)
+    raw_bytes = raw.numpy().tobytes(order="C")
+    with open(raw_file, "ab") as output:
+        offset = output.tell()
+        output.write(raw_bytes)
+
+    seq_lens = metadata.decode.seq_lens if metadata.decode is not None else None
+    if seq_lens is None:
+        return
+    record = {
+        "kind": "decode",
+        "request_index": request_index,
+        "layer_name": layer_name,
+        "token_step": decode_step,
+        "num_rows": int(raw.shape[0]),
+        "seq_lens": seq_lens.detach().cpu().reshape(-1).tolist(),
+        "shape": list(raw.shape),
+        "raw_offset_bytes": offset,
+        "raw_nbytes": len(raw_bytes),
+    }
+    with open(trace_file, "a", encoding="utf-8") as output:
+        output.write(json.dumps(record, separators=(",", ":")) + "\n")
+    _DSV4_PER_HEAD_TRACE_DECODE_STEPS[layer_name] = decode_step + 1
+
+
+def _reset_dsv4_per_head_trace_request(layer_name: str) -> None:
+    """Advance the per-layer request counter at the start of a new prefill."""
+    if _DSV4_PER_HEAD_TRACE_DECODE_STEPS.get(layer_name, 0) > 0:
+        _DSV4_PER_HEAD_TRACE_REQUEST_INDICES[layer_name] = (
+            _DSV4_PER_HEAD_TRACE_REQUEST_INDICES.get(layer_name, 0) + 1
+        )
+    _DSV4_PER_HEAD_TRACE_DECODE_STEPS[layer_name] = 0
 
 
 @triton.jit
@@ -649,6 +806,24 @@ def sparse_attn_indexer(
         topk_indices_buffer,
         storage_block_size=int(kv_cache.shape[1]),
     )
+    if os.getenv("DSV4_PER_HEAD_TOPK_TRACE_PATH") and (has_prefill or has_decode):
+        if has_prefill:
+            _reset_dsv4_per_head_trace_request(k_cache_prefix)
+        if has_decode:
+            _trace_dsv4_decode_per_head_topk(
+                k_cache_prefix,
+                attn_metadata_narrowed,
+                _compute_dsv4_decode_per_head_topk(
+                    q_quant=padded_q_quant_decode_tokens,
+                    weights=weights[:num_padded_tokens],
+                    kv_cache=kv_cache,
+                    seq_lens=seq_lens,
+                    block_table=decode_metadata.block_table,
+                    topk_tokens=topk_tokens,
+                    head_dim=head_dim,
+                ),
+                storage_block_size=int(kv_cache.shape[1]),
+            )
     return topk_indices_buffer
 
 

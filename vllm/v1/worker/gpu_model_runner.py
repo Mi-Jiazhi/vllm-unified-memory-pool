@@ -52,6 +52,7 @@ from vllm.distributed.parallel_state import (
 from vllm.distributed.weight_transfer.base import SparseWeightPatch
 from vllm.forward_context import (
     BatchDescriptor,
+    get_forward_context,
     set_forward_context,
 )
 from vllm.logger import init_logger
@@ -638,6 +639,7 @@ class GPUModelRunner(
 
         # Request states.
         self.requests: dict[str, CachedRequestState] = {}
+        self._unified_kv_worker_lru = None
         # NOTE(rob): num_prompt_logprobs only includes reqs
         # that are currently in the prefill phase.
         self.num_prompt_logprobs: dict[str, int] = {}
@@ -1113,6 +1115,14 @@ class GPUModelRunner(
 
         self.num_sms = num_compute_units(self.device.index)
 
+    def _get_unified_kv_worker_lru(self):
+        """Return the lazily created worker-side Unified KV LRU manager."""
+        if self._unified_kv_worker_lru is None:
+            from vllm.v1.unified_kv.worker_lru import WorkerKVLRU
+
+            self._unified_kv_worker_lru = WorkerKVLRU()
+        return self._unified_kv_worker_lru
+
     # Note: used for model runner override.
     def _sync_device(self) -> None:
         torch.accelerator.synchronize()
@@ -1136,7 +1146,12 @@ class GPUModelRunner(
         """
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
-            self.requests.pop(req_id, None)
+            request = self.requests.pop(req_id, None)
+            if request is not None and self._unified_kv_worker_lru is not None:
+                self._unified_kv_worker_lru.clear_request(
+                    req_id,
+                    request_generation=request.request_generation,
+                )
             self.num_prompt_logprobs.pop(req_id, None)
         self.late_interaction_runner.on_requests_finished(
             scheduler_output.finished_req_ids
@@ -2343,6 +2358,24 @@ class GPUModelRunner(
         if self.model_config.rswa_window is not None:
             rswa_prefix_lens = num_prompt_tokens_cpu
 
+        def _worker_row(request_id: str, request_generation: int, group_idx: int):
+            del request_generation
+            request = self.requests.get(request_id)
+            if request is None:
+                return ()
+            return request.block_ids[group_idx]
+
+        def _worker_patch(remap):
+            request = self.requests.get(remap.request_id)
+            if request is None:
+                return
+            self.input_batch.patch_block_table_entries(
+                request,
+                remap.group_idx,
+                [remap.victim_logical_page_id, remap.logical_page_id],
+                [-1, remap.target_block_id],
+            )
+
         cm_base = CommonAttentionMetadata(
             query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
             query_start_loc_cpu=self.query_start_loc.cpu[: num_reqs_padded + 1],
@@ -2373,6 +2406,10 @@ class GPUModelRunner(
                 int(value)
                 for value in self.input_batch.num_computed_tokens_cpu[:num_reqs]
             ),
+            unified_kv_worker_lru=self._get_unified_kv_worker_lru(),
+            unified_kv_group_idx=0,
+            unified_kv_worker_row=_worker_row,
+            unified_kv_worker_patch=_worker_patch,
         )
 
         if self.dcp_world_size > 1:
@@ -2492,6 +2529,7 @@ class GPUModelRunner(
             if kv_cache_gid > 0:
                 cm.block_table_tensor = _get_block_table(kv_cache_gid)
                 cm.slot_mapping = slot_mappings[kv_cache_gid]
+            cm.unified_kv_group_idx = kv_cache_gid
 
             if self.speculative_config and spec_decode_common_attn_metadata is None:
                 if isinstance(
@@ -4381,6 +4419,35 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
+
+            from vllm.v1.unified_kv.config import get_unified_kv_config
+            from vllm.v1.unified_kv.peer_fetch import UKV_PEER_FETCH_FAULT_CTX_KEY
+
+            if (
+                get_unified_kv_config().split_attention_enabled
+                and self.parallel_config.tensor_parallel_size > 1
+            ):
+                # A peer-fetch fault on any one TP rank was deferred (see
+                # flashmla.py) rather than raised mid-forward, to avoid
+                # stranding sibling ranks in a collective they'd never
+                # complete. Reach consensus with one cheap, unconditional
+                # all-reduce every step, then raise on every rank together.
+                local_fault = get_forward_context().additional_kwargs.get(
+                    UKV_PEER_FETCH_FAULT_CTX_KEY
+                )
+                fault_flag = torch.tensor(
+                    [1 if local_fault is not None else 0],
+                    device=self.device,
+                    dtype=torch.int32,
+                )
+                any_fault = int(get_tp_group().all_reduce(fault_flag).item()) > 0
+                if any_fault:
+                    raise RuntimeError(
+                        "Unified KV peer fetch faulted on at least one TP "
+                        f"rank this step (local fault: {local_fault}); "
+                        "aborting the whole TP group together instead of "
+                        "leaving siblings deadlocked on a collective."
+                    )
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:
@@ -6427,6 +6494,9 @@ class GPUModelRunner(
 
     def _cleanup_profiling_kv_cache(self) -> None:
         torch.accelerator.synchronize()
+        from vllm.v1.unified_kv.staging_registry import clear_staging_providers
+
+        clear_staging_providers()
         if hasattr(self, "kv_caches") and self.kv_caches:
             for i in range(len(self.kv_caches)):
                 self.kv_caches[i] = None  # type: ignore
@@ -7461,6 +7531,7 @@ class GPUModelRunner(
             max_model_len=self.max_model_len,
             index_topk=index_topk,
             staging_max_bytes=unified_config.staging_max_bytes,
+            max_decode_rows=16,
             retained_page_budget=unified_config.retained_page_budget,
             retained_ttl_events=unified_config.retained_ttl_events,
             replacement_enabled=unified_config.replacement_enabled,
@@ -7507,6 +7578,8 @@ class GPUModelRunner(
                 if unified_config.record_runtime_metrics
                 else None
             ),
+            retention_enabled=not unified_config.worker_page_placement,
+            worker_page_placement=unified_config.worker_page_placement,
         )
 
     def _get_attention_kv_cache_gid(self) -> int:

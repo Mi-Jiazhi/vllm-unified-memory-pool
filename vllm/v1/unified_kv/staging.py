@@ -90,6 +90,7 @@ def compute_staging_geometry(
     max_model_len: int,
     index_topk: int,
     staging_max_bytes: int,
+    max_decode_rows: int = 1,
     num_speculative_tokens: int = 0,
 ) -> StagingArenaGeometry:
     """Resolve arena capacity, failing closed if one event cannot be served.
@@ -111,6 +112,7 @@ def compute_staging_geometry(
         ("max_model_len", max_model_len),
         ("index_topk", index_topk),
         ("staging_max_bytes", staging_max_bytes),
+        ("max_decode_rows", max_decode_rows),
     ):
         if value <= 0:
             raise ValueError(f"{name} must be positive, got {value}.")
@@ -119,11 +121,16 @@ def compute_staging_geometry(
             f"num_speculative_tokens must be non-negative, got "
             f"{num_speculative_tokens}."
         )
+    if max_decode_rows <= 0:
+        raise ValueError(f"max_decode_rows must be positive, got {max_decode_rows}.")
 
     cap_pages = staging_max_bytes // page_bytes
     max_logical_pages = cdiv(max_model_len, csa_main_block_size)
-    max_query_rows = 1 + num_speculative_tokens
-    required_pages = min(index_topk * max_query_rows, max_logical_pages)
+    max_query_rows = max_decode_rows * (1 + num_speculative_tokens)
+    required_pages = min(
+        index_topk * max_query_rows,
+        max_logical_pages * max_decode_rows,
+    )
 
     if required_pages > cap_pages:
         raise StagingOverflowError(
@@ -185,6 +192,108 @@ class _NamespaceState:
     fetch_epoch: int = 0
     entries: dict[tuple[str, int], StagingEntry] = field(default_factory=dict)
     by_slot: dict[int, StagingEntry] = field(default_factory=dict)
+
+
+class WorkerStagingWorkspace:
+    """Cursor allocator for one worker's sequential staging events.
+
+    The backing tensor is stable for the workspace lifetime. One event owns the
+    whole arena at a time, so reservations need only advance a cursor and event
+    release resets that cursor in constant time.
+    """
+
+    def __init__(
+        self,
+        geometry: StagingArenaGeometry,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.uint8,
+        allocate: bool = True,
+    ):
+        self.geometry = geometry
+        self._epochs: dict[int, int] = {}
+        self._active_owner: tuple[int, int] | None = None
+        self._cursor = 0
+        self.buffer: torch.Tensor | None = None
+        if allocate:
+            self.buffer = torch.zeros(
+                (geometry.capacity_pages, geometry.page_bytes),
+                dtype=dtype,
+                device=device,
+            )
+
+    @property
+    def capacity_pages(self) -> int:
+        return self.geometry.capacity_pages
+
+    @property
+    def total_bytes(self) -> int:
+        return self.geometry.total_bytes
+
+    @property
+    def free_pages(self) -> int:
+        return self.capacity_pages - self._cursor
+
+    def begin_event(self, namespace_id: int) -> int:
+        """Claim the arena for a new event and return its namespace epoch."""
+        if self._active_owner is not None:
+            raise RuntimeError(
+                "Unified KV worker staging workspace is already owned by "
+                f"event {self._active_owner}."
+            )
+        epoch = self._epochs.get(namespace_id, 0) + 1
+        self._epochs[namespace_id] = epoch
+        self._active_owner = (namespace_id, epoch)
+        self._cursor = 0
+        return epoch
+
+    def reserve(self, namespace_id: int, fetch_epoch: int, page_count: int) -> range:
+        """Reserve consecutive slots for the active event."""
+        if page_count < 0:
+            raise ValueError(f"page_count must be non-negative, got {page_count}.")
+        owner = (namespace_id, fetch_epoch)
+        if self._active_owner != owner:
+            raise RuntimeError(
+                "Unified KV worker staging reservation does not own the arena: "
+                f"expected {self._active_owner}, got {owner}."
+            )
+        stop = self._cursor + page_count
+        if stop > self.capacity_pages:
+            raise StagingOverflowError(
+                required_pages=stop,
+                capacity_pages=self.capacity_pages,
+                page_bytes=self.geometry.page_bytes,
+            )
+        slots = range(self._cursor, stop)
+        self._cursor = stop
+        return slots
+
+    def is_stale(self, namespace_id: int, epoch: int) -> bool:
+        """Whether ``epoch`` is no longer current for its namespace."""
+        return epoch != self._epochs.get(namespace_id, 0)
+
+    def release_event(self, namespace_id: int, epoch: int) -> int:
+        """Reset the active event in constant time if its owner token matches."""
+        owner = (namespace_id, epoch)
+        if self._active_owner != owner:
+            raise RuntimeError(
+                "Unified KV worker staging release does not own the arena: "
+                f"expected {self._active_owner}, got {owner}."
+            )
+        released = self._cursor
+        self._cursor = 0
+        self._active_owner = None
+        return released
+
+    def release_after_event(
+        self,
+        namespace_id: int,
+        event: torch.cuda.Event,
+        epoch: int,
+    ) -> None:
+        """Wait for device consumption, then reset the matching event."""
+        event.synchronize()
+        self.release_event(namespace_id, epoch)
 
 
 class StagingArena:
@@ -256,6 +365,11 @@ class StagingArena:
     @property
     def capacity_pages(self) -> int:
         return self.geometry.capacity_pages
+
+    @property
+    def total_bytes(self) -> int:
+        """Return the backing allocation size reserved by the arena."""
+        return self.geometry.total_bytes
 
     @property
     def free_pages(self) -> int:
@@ -786,6 +900,7 @@ class StagingArena:
         self, namespace_id: int, layer_name: str | None = None
     ) -> tuple[RetainedStagingEntry, ...]:
         """Return retained entries, optionally restricted to one layer."""
+        keys: Iterable[RetainedStagingKey]
         if layer_name is not None:
             keys = self._retained_keys_by_namespace_layer.get(
                 (namespace_id, layer_name), ()
@@ -907,22 +1022,33 @@ class StagingArena:
                     entry.logical_page_id,
                 )
 
-        for key, entry in self._retained.items():
-            if entry.key != key:
+        for retained_key, retained_entry in self._retained.items():
+            if retained_entry.key != retained_key:
                 raise AssertionError(
-                    f"Staging arena: retained key {key} disagrees with entry {entry!r}."
+                    f"Staging arena: retained key {retained_key} disagrees "
+                    f"with entry {retained_entry!r}."
                 )
-            if key not in self._retained_by_slot.get(entry.staging_block_id, set()):
+            if retained_key not in self._retained_by_slot.get(
+                retained_entry.staging_block_id, set()
+            ):
                 raise AssertionError(
-                    f"Staging arena: retained slot {entry.staging_block_id} "
-                    "is missing its reverse mapping."
+                    f"Staging arena: retained slot "
+                    f"{retained_entry.staging_block_id} is missing its "
+                    "reverse mapping."
                 )
             seen_slots.setdefault(
-                entry.staging_block_id,
-                (key.namespace_id, key.request_id, key.logical_page_id),
+                retained_entry.staging_block_id,
+                (
+                    retained_key.namespace_id,
+                    retained_key.request_id,
+                    retained_key.logical_page_id,
+                ),
             )
-        for slot, keys in self._retained_by_slot.items():
-            if not keys or any(self._retained.get(key) is None for key in keys):
+        for slot, retained_keys in self._retained_by_slot.items():
+            if not retained_keys or any(
+                self._retained.get(retained_key) is None
+                for retained_key in retained_keys
+            ):
                 raise AssertionError(
                     f"Staging arena: retained reverse mapping for slot {slot} "
                     "is inconsistent."

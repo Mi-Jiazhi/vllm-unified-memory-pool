@@ -42,8 +42,9 @@ PUSH_REG_NOTIF_PREFIX = b"PUSH_REG:"
 #   3: Add physical_blocks_per_logical_kv_block to NixlAgentMetadata
 #   4: Add KV block lease renewal through heartbeats
 #   5: Add packed per-layer page regions for Unified KV demand fetch
+#   6: Add prefill_request_id for compact miss-page peer fetch
 #
-NIXL_CONNECTOR_VERSION: int = 5
+NIXL_CONNECTOR_VERSION: int = 6
 
 
 @dataclass(frozen=True)
@@ -174,6 +175,10 @@ class RemoteMeta:
     port: int
     engine_id: str
     request_id: str
+    # Producer-assigned 64-bit id, unique for the producer process lifetime and
+    # never reused. The consumer only stores it and hands it back, so it does
+    # not need to know which physical blocks it stands for.
+    prefill_request_id: int = 0
 
 
 @dataclass
@@ -209,6 +214,12 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         self.unified_kv_admission_commands: UnifiedKVAdmissionCommandMetadata | None = (
             None
         )
+        # Producer side (§5.2): logical-to-physical page rows to install in, or
+        # retire from, the peer-fetch request table. The consumer names a
+        # request by its 64-bit id alone, so this table is the only place the
+        # physical identity of its pages exists.
+        self.unified_kv_peer_fetch_installs: dict[int, BlockIds] = {}
+        self.unified_kv_peer_fetch_removals: tuple[int, ...] = ()
 
     def _add_new_req(
         self,
@@ -257,5 +268,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             request_id=kv_transfer_params["remote_request_id"],
             host=kv_transfer_params["remote_host"],
             port=kv_transfer_params["remote_port"],
+            prefill_request_id=int(kv_transfer_params.get("prefill_request_id") or 0),
         )
         self.reqs_to_recv[request_id] = req

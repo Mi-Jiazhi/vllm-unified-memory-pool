@@ -131,6 +131,17 @@ class NixlBaseConnectorScheduler:
         )
         self._unified_kv_partial_reqs: set[ReqId] = set()
         self._unified_kv_warm_candidates = {}
+        # Monotonic 64-bit producer request ids (§5.1). Never reused, so no
+        # generation counter is needed to distinguish a retired id from a live
+        # one; the peer-fetch kernel faults on an id it no longer holds.
+        self._next_prefill_request_id: int = 1
+        self._prefill_request_ids: dict[ReqId, int] = {}
+        # §5.2: the producer's page table is worker state, so the scheduler only
+        # queues the updates the copy engine's process must apply.
+        self._unified_kv_peer_fetch_enabled = get_unified_kv_config().peer_fetch_enabled
+        self._pending_peer_fetch_installs: dict[int, BlockIds] = {}
+        self._pending_peer_fetch_removals: set[int] = set()
+        self._peer_fetch_ids_by_request: dict[ReqId, int] = {}
         self._last_worker_meta: object | None = None
         self._pending_unified_kv_admission_commands = {}
         self._last_heartbeat_time: float = 0.0
@@ -408,6 +419,76 @@ class NixlBaseConnectorScheduler:
                 # Therefore, only pop if `not is_partial`.
                 self._reqs_need_save.pop(req_id)
 
+    def allocate_prefill_request_id(self, request_id: ReqId) -> int:
+        """Assign this producer request its 64-bit peer-fetch id (§5.1).
+
+        The counter is monotonic and never reused, so a consumer holding a
+        retired id cannot be mistaken for one holding a live id: the producer's
+        request table simply no longer contains it, and the copy engine faults
+        rather than reading whatever now occupies those blocks.
+        """
+        existing = self._prefill_request_ids.get(request_id)
+        if existing is not None:
+            return existing
+        assigned = self._next_prefill_request_id
+        self._next_prefill_request_id += 1
+        self._prefill_request_ids[request_id] = assigned
+        return assigned
+
+    def record_peer_fetch_page_table(
+        self, request_id: ReqId, prefill_request_id: int, block_ids: BlockIds
+    ) -> None:
+        """Queue this request's logical-to-physical rows for the copy engine.
+
+        Only the producer knows this mapping and only its engine needs it, so it
+        travels worker-ward rather than over the wire. The rows are indexed by
+        logical page, which is exactly what a consumer request names.
+        """
+        if not self._unified_kv_peer_fetch_enabled or prefill_request_id <= 0:
+            return
+        rows = tuple(tuple(int(block) for block in group) for group in block_ids)
+        if not rows or not rows[0]:
+            return
+        self._pending_peer_fetch_installs[prefill_request_id] = rows
+        self._peer_fetch_ids_by_request[request_id] = prefill_request_id
+
+    def pop_pending_peer_fetch_installs(
+        self,
+    ) -> tuple[dict[int, BlockIds], tuple[int, ...]] | None:
+        """Drain installs queued since the last drain, for an eager flush.
+
+        Lets the caller push a request's page-table rows to the producer
+        workers before the request's ``prefill_request_id`` can reach a
+        consumer, rather than waiting for the next ``build_connector_meta``.
+        """
+        if not self._pending_peer_fetch_installs and (
+            not self._pending_peer_fetch_removals
+        ):
+            return None
+        installs = self._pending_peer_fetch_installs
+        removals = tuple(self._pending_peer_fetch_removals)
+        self._pending_peer_fetch_installs = {}
+        self._pending_peer_fetch_removals = set()
+        return installs, removals
+
+    def retire_prefill_request_id(self, request_id: ReqId) -> int | None:
+        """Drop a finished producer request's id. Returns it if it was live.
+
+        Retiring the id is what makes stale consumer requests fail loudly, so
+        the engine's table must be told as well; an id left installed would let
+        a late request read blocks that have since been reallocated.
+        """
+        retired = self._prefill_request_ids.pop(request_id, None)
+        installed = self._peer_fetch_ids_by_request.pop(request_id, None)
+        # An install that never reached the worker is cancelled in place rather
+        # than queued and immediately removed.
+        if (
+            installed is not None
+            and self._pending_peer_fetch_installs.pop(installed, None) is None
+        ):
+            self._pending_peer_fetch_removals.add(installed)
+        return retired
+
     def _build_unified_kv_producer_handoff(
         self,
         request: "Request",
@@ -574,6 +655,13 @@ class NixlBaseConnectorScheduler:
         meta.reqs_to_send = self._reqs_need_send
         meta.reqs_in_batch = self._reqs_in_batch
         meta.reqs_not_processed = self._reqs_not_processed
+        if self._pending_peer_fetch_installs or self._pending_peer_fetch_removals:
+            meta.unified_kv_peer_fetch_installs = self._pending_peer_fetch_installs
+            meta.unified_kv_peer_fetch_removals = tuple(
+                self._pending_peer_fetch_removals
+            )
+            self._pending_peer_fetch_installs = {}
+            self._pending_peer_fetch_removals = set()
 
         # Package heartbeats, throttled by heartbeat_interval.
         if self._heartbeat_by_engine:
@@ -632,6 +720,11 @@ class NixlBaseConnectorScheduler:
         for req_id in connector_output.finished_recving or ():
             if req_id not in self._unified_kv_partial_reqs:
                 self._stop_heartbeat(req_id)
+        # A producer request whose blocks are released must lose its peer-fetch
+        # id at the same moment: the id is the only thing standing between a late
+        # consumer request and blocks that now belong to someone else.
+        for req_id in connector_output.finished_sending or ():
+            self.retire_prefill_request_id(req_id)
 
     def has_pending_push_work(self) -> bool:
         return False

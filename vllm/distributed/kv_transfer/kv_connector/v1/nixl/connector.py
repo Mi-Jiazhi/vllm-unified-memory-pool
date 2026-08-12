@@ -19,6 +19,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import (
+    BlockIds,
     EngineId,
     get_current_attn_backend,
 )
@@ -242,9 +243,22 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.set_xfer_handshake_metadata(metadata)
 
+    def pop_pending_peer_fetch_installs(
+        self,
+    ) -> tuple[dict[int, BlockIds], tuple[int, ...]] | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.pop_pending_peer_fetch_installs()
+
     ############################################################
     # Worker Side Methods
     ############################################################
+    def apply_peer_fetch_installs_now(
+        self, installs: dict[int, BlockIds], removals: tuple[int, ...]
+    ) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.apply_peer_fetch_installs_now(installs, removals)
+
     def bind_unified_kv_admission_commands(self, metadata) -> None:
         super().bind_unified_kv_admission_commands(metadata)
         if self.connector_worker is not None:

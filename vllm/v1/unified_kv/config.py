@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -13,12 +14,14 @@ from typing import Literal, cast
 from vllm.v1.unified_kv.warm_pages import UnifiedKVWarmPolicy
 
 UnifiedKVRole = Literal["auto", "producer", "consumer"]
+UnifiedKVPagePlacement = Literal["scheduler", "worker"]
 UnifiedKVCSAStoragePageSize = Literal[16, 32, 64]
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off", ""}
 _WARM_POLICIES = {"all", "stride", "recent", "score_topk"}
 _ROLES = {"auto", "producer", "consumer"}
+_PAGE_PLACEMENTS = {"scheduler", "worker"}
 _CSA_STORAGE_PAGE_SIZES = {16, 32, 64}
 _DEFAULT_STAGING_MAX_BYTES = 512 * 1024 * 1024
 _DEFAULT_RETAINED_PAGE_BUDGET = 0
@@ -33,6 +36,21 @@ def _get(env: Mapping[str, str], name: str, default: str) -> str:
 
 def _parse_bool(env: Mapping[str, str], name: str, default: bool = False) -> bool:
     raw = _get(env, name, "1" if default else "0").lower()
+    if raw in _TRUE_VALUES:
+        return True
+    if raw in _FALSE_VALUES:
+        return False
+    raise ValueError(
+        f"Invalid boolean value for {name}: {raw!r}. Expected one of "
+        "0, 1, false, true, no, yes, off, on."
+    )
+
+
+def _parse_optional_bool(env: Mapping[str, str], name: str) -> bool | None:
+    """Parse a tri-state boolean: unset -> None, else a strict bool."""
+    raw = env.get(name, "").strip().lower()
+    if raw == "":
+        return None
     if raw in _TRUE_VALUES:
         return True
     if raw in _FALSE_VALUES:
@@ -89,6 +107,30 @@ def _parse_role(env: Mapping[str, str]) -> UnifiedKVRole:
     return raw  # type: ignore[return-value]
 
 
+def _parse_page_placement(env: Mapping[str, str]) -> UnifiedKVPagePlacement:
+    raw = _get(env, "UNIFIED_KV_PAGE_PLACEMENT", "scheduler").lower()
+    if raw not in _PAGE_PLACEMENTS:
+        raise ValueError(
+            f"Invalid UNIFIED_KV_PAGE_PLACEMENT={raw!r}. Expected scheduler or worker."
+        )
+    return raw  # type: ignore[return-value]
+
+
+def _parse_ratio(env: Mapping[str, str]) -> float:
+    raw = _get(env, "UNIFIED_KV_RESIDENT_PAGE_RATIO", "0.5")
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid floating-point value for UNIFIED_KV_RESIDENT_PAGE_RATIO: {raw!r}."
+        ) from exc
+    if not 0.0 < value <= 1.0:
+        raise ValueError(
+            f"UNIFIED_KV_RESIDENT_PAGE_RATIO must be in (0, 1], got {value}."
+        )
+    return value
+
+
 def _parse_csa_storage_page_size(
     env: Mapping[str, str],
 ) -> UnifiedKVCSAStoragePageSize:
@@ -111,6 +153,8 @@ class UnifiedKVConfig:
 
     enabled: bool = False
     role: UnifiedKVRole = "auto"
+    page_placement: UnifiedKVPagePlacement = "scheduler"
+    resident_page_ratio: float = 0.5
     warm_policy: UnifiedKVWarmPolicy = "all"
     warm_page_budget: int = 0
     stride: int = 1
@@ -123,9 +167,21 @@ class UnifiedKVConfig:
     retained_ttl_events: int = _DEFAULT_RETAINED_TTL_EVENTS
     replacement_enabled: bool = _DEFAULT_REPLACEMENT_ENABLED
     replacement_scratch_pages: int = _DEFAULT_REPLACEMENT_SCRATCH_PAGES
+    peer_fetch_enabled: bool = False
+    peer_fetch_use_tma: bool | None = None
     record_runtime_metrics: bool = False
 
     def __post_init__(self) -> None:
+        if self.page_placement not in _PAGE_PLACEMENTS:
+            raise ValueError(
+                "page_placement must be scheduler or worker, got "
+                f"{self.page_placement!r}."
+            )
+        if not 0.0 < self.resident_page_ratio <= 1.0:
+            raise ValueError(
+                "resident_page_ratio must be in (0, 1], got "
+                f"{self.resident_page_ratio}."
+            )
         if self.staging_max_bytes <= 0:
             raise ValueError(
                 f"staging_max_bytes must be positive, got {self.staging_max_bytes}."
@@ -144,6 +200,13 @@ class UnifiedKVConfig:
             raise ValueError(
                 "replacement_scratch_pages must be non-negative, got "
                 f"{self.replacement_scratch_pages}."
+            )
+        if self.page_placement == "worker" and (
+            self.retained_page_budget != 0 or self.retained_ttl_events != 0
+        ):
+            raise ValueError(
+                "worker page placement is incompatible with retained-page "
+                "budget or TTL; set both to 0."
             )
         if self.replacement_enabled and self.replacement_scratch_pages <= 0:
             raise ValueError(
@@ -196,6 +259,23 @@ class UnifiedKVConfig:
         return self.enabled and self.warm_policy != "all"
 
     @property
+    def worker_page_placement(self) -> bool:
+        """Whether the worker owns page replacement decisions."""
+        return self.enabled and self.page_placement == "worker"
+
+    def resident_pages(self, logical_pages: int) -> int:
+        """Return the initial resident-page count for one request/layer."""
+        logical_pages = max(0, int(logical_pages))
+        if logical_pages == 0:
+            return 0
+        if self.warm_policy == "all":
+            return logical_pages
+        pages = max(1, math.ceil(logical_pages * self.resident_page_ratio))
+        if self.warm_page_budget > 0:
+            pages = min(pages, self.warm_page_budget)
+        return min(logical_pages, pages)
+
+    @property
     def split_attention_enabled(self) -> bool:
         """Whether decode runs local/remote passes plus an LSE merge.
 
@@ -206,6 +286,22 @@ class UnifiedKVConfig:
         provider, so it must keep the ordinary single-pass attention path.
         """
         return self.uses_partial_warm_policy and self.role != "producer"
+
+    @property
+    def peer_fetch_available(self) -> bool:
+        """Whether the GPU-driven miss-page fetch may be attempted.
+
+        The fast path writes staging slots at positions the compact request
+        itself defines, so it presupposes the worker owning page placement; and
+        it only has anything to fetch when residency is partial. Both are
+        preconditions rather than preferences, so an enabled flag alone is not
+        enough.
+        """
+        return (
+            self.peer_fetch_enabled
+            and self.split_attention_enabled
+            and self.worker_page_placement
+        )
 
     @property
     def requires_piecewise_cudagraph(self) -> bool:
@@ -271,6 +367,8 @@ def get_unified_kv_config(
     return UnifiedKVConfig(
         enabled=enabled,
         role=_parse_role(env),
+        page_placement=_parse_page_placement(env),
+        resident_page_ratio=_parse_ratio(env),
         warm_policy=_parse_policy(env),
         warm_page_budget=_parse_nonnegative_int(env, "UNIFIED_KV_WARM_PAGE_BUDGET", 0),
         stride=_parse_positive_int(env, "UNIFIED_KV_STRIDE", 1),
@@ -301,6 +399,8 @@ def get_unified_kv_config(
             "UNIFIED_KV_REPLACEMENT_SCRATCH_PAGES",
             _DEFAULT_REPLACEMENT_SCRATCH_PAGES,
         ),
+        peer_fetch_enabled=_parse_bool(env, "UNIFIED_KV_PEER_FETCH", default=False),
+        peer_fetch_use_tma=_parse_optional_bool(env, "UNIFIED_KV_PEER_FETCH_USE_TMA"),
         record_runtime_metrics=_parse_bool(
             env, "UNIFIED_KV_RECORD_RUNTIME_METRICS", default=False
         ),

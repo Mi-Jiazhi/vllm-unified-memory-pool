@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from threading import RLock
@@ -116,10 +117,33 @@ class ResidencyStateStore:
         }
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, history_limit: int = 32) -> None:
+        """Create an empty store.
+
+        Args:
+            history_limit: Number of past records kept per page for ``trace``.
+                A decode step transitions every fetched page several times, so
+                an unbounded trace grows for the lifetime of the process. Use
+                ``0`` for unbounded.
+        """
+        if history_limit < 0:
+            raise ValueError(
+                f"history_limit must be non-negative, got {history_limit}."
+            )
         self._records: dict[ResidencyKey, ResidencyRecord] = {}
-        self._history: dict[ResidencyKey, list[ResidencyRecord]] = {}
+        self._history: dict[ResidencyKey, deque[ResidencyRecord]] = {}
+        self._history_maxlen = history_limit or None
         self._lock = RLock()
+
+    def _append_history(self, records: Iterable[ResidencyRecord]) -> None:
+        for record in records:
+            entries = self._history.get(record.key)
+            if entries is None:
+                self._history[record.key] = deque(
+                    (record,), maxlen=self._history_maxlen
+                )
+            else:
+                entries.append(record)
 
     def ensure_remote(
         self, key: ResidencyKey, *, reason: str = "init"
@@ -137,7 +161,7 @@ class ResidencyStateStore:
                 key=key, state=PageResidencyState.REMOTE, last_reason=reason
             )
             self._records[key] = record
-            self._history[key] = [record]
+            self._append_history((record,))
             return record
 
     def ensure_remote_many(
@@ -162,7 +186,7 @@ class ResidencyStateStore:
                     key=key, state=PageResidencyState.REMOTE, last_reason=reason
                 )
                 self._records[key] = record
-                self._history[key] = [record]
+                self._append_history((record,))
                 records.append(record)
             return tuple(records)
 
@@ -182,7 +206,7 @@ class ResidencyStateStore:
                 last_reason=reason,
             )
             self._records[key] = record
-            self._history[key] = [record]
+            self._append_history((record,))
             return record
 
     def transition(
@@ -214,7 +238,7 @@ class ResidencyStateStore:
                 raise ResidencyTransitionError(f"no record for {key!r}")
             updated = self._validate_and_apply(record, request)
             self._records[key] = updated
-            self._history[key].append(updated)
+            self._append_history((updated,))
             return updated
 
     def transition_many(
@@ -223,21 +247,33 @@ class ResidencyStateStore:
         *,
         reason: str = "transition_many",
     ) -> tuple[ResidencyRecord, ...]:
-        """Apply transitions atomically; no record changes on any failure."""
+        """Apply transitions atomically; no record changes on any failure.
+
+        Atomicity comes from an undo journal rather than from copying the record
+        table, because the table holds every page of every live request while a
+        batch touches only the pages of one fetch.
+        """
         requests = tuple(self._parse_transition(item, reason) for item in transitions)
         with self._lock:
-            working = dict(self._records)
+            records = self._records
+            journal: list[tuple[ResidencyKey, ResidencyRecord]] = []
             updated: list[ResidencyRecord] = []
-            for request in requests:
-                record = working.get(request.key)
-                if record is None:
-                    raise ResidencyTransitionError(f"no record for {request.key!r}")
-                next_record = self._validate_and_apply(record, request)
-                working[request.key] = next_record
-                updated.append(next_record)
-            self._records = working
-            for record in updated:
-                self._history.setdefault(record.key, []).append(record)
+            try:
+                for request in requests:
+                    record = records.get(request.key)
+                    if record is None:
+                        raise ResidencyTransitionError(f"no record for {request.key!r}")
+                    next_record = self._validate_and_apply(record, request)
+                    journal.append((request.key, record))
+                    records[request.key] = next_record
+                    updated.append(next_record)
+            except Exception:
+                # Reverse order matters: a batch may transition one key twice,
+                # and only the oldest journal entry holds the pre-batch record.
+                for key, previous in reversed(journal):
+                    records[key] = previous
+                raise
+            self._append_history(updated)
             return tuple(updated)
 
     def snapshot(
@@ -320,7 +356,7 @@ class ResidencyStateStore:
                     last_reason=reason,
                 )
                 self._records[key] = restored
-                self._history.setdefault(key, []).append(restored)
+                self._append_history((restored,))
                 updated.append(restored)
             return tuple(updated)
 

@@ -30,6 +30,10 @@ from vllm.v1.attention.ops.flashmla import (
 )
 from vllm.v1.unified_kv.config import get_unified_kv_config
 from vllm.v1.unified_kv.miss_detection import detect_remote_pages
+from vllm.v1.unified_kv.peer_fetch import (
+    UKV_PEER_FETCH_FAULT_CTX_KEY,
+    PeerFetchFault,
+)
 from vllm.v1.unified_kv.split_attention import (
     apply_attn_sink,
     assert_disjoint_cover,
@@ -402,6 +406,19 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         )
         self._remote_staging_provider.record_admission_result(result)
 
+    @staticmethod
+    def _resolve_page_slots(prepared):
+        """Page-to-slot table, tolerating providers without deferred resolution.
+
+        The compact peer-fetch path leaves the page list on the device until a
+        host consumer asks, so this is the only place that materializes it. Test
+        doubles that build the table eagerly keep working unchanged.
+        """
+        resolve = getattr(prepared, "resolve_page_slots", None)
+        if resolve is not None:
+            return resolve()
+        return prepared.page_slots
+
     def _emit_staged_candidate(self, prepared, page_key) -> None:
         """Publish a retained page to the provider's candidate callback."""
         provider = self._remote_staging_provider
@@ -552,6 +569,36 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             "garbage."
         )
 
+        if get_forward_context().additional_kwargs.get(UKV_PEER_FETCH_FAULT_CTX_KEY):
+            # A prior layer already faulted this step. The step is doomed
+            # regardless, so skip the redundant fetch and leave `output`
+            # untouched rather than risk retriggering the terminal fault.
+            return
+
+        worker_placement = get_unified_kv_config().worker_page_placement
+        worker_lru = getattr(attn_metadata, "unified_kv_worker_lru", None)
+        worker_row = getattr(attn_metadata, "unified_kv_worker_row", None)
+        worker_patch = getattr(attn_metadata, "unified_kv_worker_patch", None)
+        worker_group_idx = getattr(attn_metadata, "unified_kv_group_idx", None)
+        if worker_placement:
+            worker_metadata = {
+                "unified_kv_worker_lru": worker_lru,
+                "unified_kv_worker_row": worker_row,
+                "unified_kv_worker_patch": worker_patch,
+                "unified_kv_group_idx": worker_group_idx,
+                "unified_kv_request_ids": getattr(
+                    swa_metadata, "unified_kv_request_ids", None
+                ),
+                "seq_lens": getattr(swa_metadata, "seq_lens", None),
+                "persistent_kv_cache": persistent_kv_cache,
+            }
+            missing = [name for name, value in worker_metadata.items() if value is None]
+            if missing:
+                raise RuntimeError(
+                    "Unified KV worker page placement metadata is missing: "
+                    + ", ".join(missing)
+                )
+
         token_to_req = swa_metadata.token_to_req_indices[:num_decode_tokens]
         is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
         req_ids = attn_metadata.req_id_per_token[:num_decode_tokens]
@@ -662,6 +709,89 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             output.unsqueeze(1).copy_(merged)
 
             # Admission is ordered after attention consumed the staging bytes.
+            if worker_placement:
+                for req_idx in range(num_decodes):
+                    request_id = (
+                        swa_metadata.unified_kv_request_ids[req_idx]
+                        if swa_metadata.unified_kv_request_ids is not None
+                        else None
+                    )
+                    if request_id is None:
+                        continue
+                    generation = (
+                        swa_metadata.unified_kv_request_generations[req_idx]
+                        if swa_metadata.unified_kv_request_generations is not None
+                        else 0
+                    )
+                    selected = split_miss.page_ids[token_to_req == req_idx].reshape(-1)
+                    selected_pages = sorted(
+                        {int(page) for page in selected.tolist() if int(page) >= 0}
+                    )
+                    miss_pages = split_miss.remote_pages[
+                        token_to_req == req_idx
+                    ].reshape(-1)
+                    miss_pages = sorted(
+                        {int(page) for page in miss_pages.tolist() if int(page) >= 0}
+                    )
+                    prompt_len = (
+                        swa_metadata.unified_kv_prompt_lens[req_idx]
+                        if swa_metadata.unified_kv_prompt_lens is not None
+                        else len(worker_row(request_id, generation, worker_group_idx))
+                        * block_size
+                    )
+                    worker_lru.sync_row(
+                        request_id=request_id,
+                        request_generation=generation,
+                        layer_name=self.prefix,
+                        group_idx=worker_group_idx,
+                        block_row=worker_row(request_id, generation, worker_group_idx),
+                        prompt_len=int(prompt_len),
+                        tokens_per_page=block_size,
+                        access_step=int(swa_metadata.seq_lens[req_idx].item()),
+                    )
+                    worker_lru.touch(
+                        request_id=request_id,
+                        request_generation=generation,
+                        layer_name=self.prefix,
+                        group_idx=worker_group_idx,
+                        logical_page_ids=selected_pages,
+                        access_step=int(swa_metadata.seq_lens[req_idx].item()),
+                    )
+                    remaps, _ = worker_lru.plan(
+                        request_id=request_id,
+                        request_generation=generation,
+                        layer_name=self.prefix,
+                        group_idx=worker_group_idx,
+                        miss_page_ids=miss_pages,
+                        selected_page_ids=selected_pages,
+                        access_step=int(swa_metadata.seq_lens[req_idx].item()),
+                    )
+                    for remap in remaps:
+                        page_key = next(
+                            (
+                                key
+                                for key, _ in self._resolve_page_slots(prepared)
+                                if key.request_id == remap.request_id
+                                and key.logical_page_id == remap.logical_page_id
+                            ),
+                            None,
+                        )
+                        if page_key is None:
+                            continue
+                        self._remote_staging_provider.copy_staged_page_to_persistent(
+                            prepared,
+                            persistent_kv_cache,
+                            remap.target_block_id,
+                            page_key=page_key,
+                        )
+                        worker_patch(remap)
+                    worker_lru.commit(
+                        remaps,
+                        access_step=int(swa_metadata.seq_lens[req_idx].item()),
+                    )
+                self._remote_staging_provider.release_after_current_stream(prepared)
+                return
+
             # Pages without a command become cross-step candidates; retention is
             # established before the stream fence below.
             reused_retained = set(getattr(prepared, "reused_retained_page_keys", ()))
@@ -669,7 +799,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             retain_page_keys = []
             actionable_page_keys = [
                 page_key
-                for page_key, _ in prepared.page_slots
+                for page_key, _ in self._resolve_page_slots(prepared)
                 if page_key not in reused_retained
             ]
             identities = [
@@ -751,10 +881,24 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 ),
             )
             self._remote_staging_provider.release_after_current_stream(prepared)
+        except PeerFetchFault as fault:
+            # A peer-fetch fault is terminal (no fallback), but raising here
+            # would skip this rank's remaining collectives for the layer
+            # (e.g. the o_proj all-reduce) while sibling TP ranks that didn't
+            # fault proceed into them, deadlocking on NCCL. Defer the abort:
+            # record it and return normally so every rank stays in lockstep;
+            # gpu_model_runner checks this after the full forward pass and
+            # raises on every rank together.
+            torch.accelerator.synchronize()
+            self._remote_staging_provider.abort(prepared)
+            get_forward_context().additional_kwargs[UKV_PEER_FETCH_FAULT_CTX_KEY] = (
+                fault.fault_code,
+                fault.fault_detail,
+            )
         except Exception:
             # Error paths are rare; synchronize before recycling slots in case
             # a CUDA launch succeeded before a later host-side exception.
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize()
             self._remote_staging_provider.abort(prepared)
             raise
 
