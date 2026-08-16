@@ -242,6 +242,17 @@ class PeerFetchSession:
         self._slot_ready = torch.cuda.Event()
         self._published = torch.cuda.Event()
         self._fetch_done = torch.cuda.Event()
+        # When the extension owns the publish/completion events, all three
+        # call sites below must use it — mixing C++-owned and torch-owned
+        # events across the chain would wait on events nobody records.
+        self._ordered_events = all(
+            hasattr(self._ext, name)
+            for name in (
+                "record_published",
+                "wait_completion_ordered",
+                "wait_fetch_done",
+            )
+        )
 
     # --- capacity and eligibility ------------------------------------- #
 
@@ -297,8 +308,16 @@ class PeerFetchSession:
         num_requests: int,
         prefill_request_ids: torch.Tensor,
         max_miss_pages: int,
+        ids_host_validated: bool = False,
     ) -> None:
-        """Apply every §14 precondition. Raises before anything is published."""
+        """Apply every §14 precondition. Raises before anything is published.
+
+        ``ids_host_validated`` skips the device-side positivity readback: the
+        ``.item()`` sync drains the whole GPU pipeline, which cost 1.34s on
+        the first fetch after CUDA-graph capture. Only pass it when the ids
+        were already validated on the host (``resolve_request_ids`` rejects
+        non-positive ids before staging them).
+        """
         if not self.ready:
             raise PeerFetchUnavailable("peer fetch session is not READY")
         if num_requests <= 0:
@@ -320,7 +339,9 @@ class PeerFetchSession:
             )
         # A zero id means the handoff never carried one, so this batch has a
         # request the producer's page table cannot resolve.
-        if not bool(torch.all(prefill_request_ids > 0).item()):
+        if not ids_host_validated and not bool(
+            torch.all(prefill_request_ids > 0).item()
+        ):
             raise PeerFetchUnavailable("batch contains a missing prefill_request_id")
 
     # --- negotiation (§9 steps 2, 7, 8) -------------------------------- #
@@ -395,6 +416,18 @@ class PeerFetchSession:
         waits; the bound exists to turn a lost producer into a fault.
         """
         main_stream = torch.cuda.current_stream(self._device)
+        ordered = getattr(self._ext, "wait_request_slot_ordered", None)
+        if ordered is not None:
+            # One extension call does the join/spin/rejoin choreography in
+            # C++; the six Python-level stream/event crossings below cost
+            # ~80us of host time per layer on the fetch hot path.
+            ordered(
+                self._control_ptr,
+                main_stream.cuda_stream,
+                self._side_stream.cuda_stream,
+                _SLOT_WAIT_ITERS,
+            )
+            return
         with torch.cuda.stream(self._side_stream):
             # The previous fetch's staging bytes are consumed on the main
             # stream, so the spin must not start before that work is issued.
@@ -438,7 +471,12 @@ class PeerFetchSession:
         )
         # Step 5: the side stream may only start waiting for completion after
         # the request is visible, so it waits on an event recorded here.
-        self._published.record(torch.cuda.current_stream(self._device))
+        if self._ordered_events:
+            self._ext.record_published(
+                torch.cuda.current_stream(self._device).cuda_stream
+            )
+        else:
+            self._published.record(torch.cuda.current_stream(self._device))
         return offsets, page_ids, total, fetch_seq
 
     def map_staging_token_indices(
@@ -470,6 +508,14 @@ class PeerFetchSession:
         spins on ``completion_seq`` in a one-thread kernel, and records a done
         event the main stream can order remote attention behind.
         """
+        if self._ordered_events:
+            self._ext.wait_completion_ordered(
+                self._control_ptr,
+                self._side_stream.cuda_stream,
+                int(fetch_seq),
+                _COMPLETION_WAIT_ITERS,
+            )
+            return
         with torch.cuda.stream(self._side_stream):
             self._side_stream.wait_event(self._published)
             self._ext.wait_completion(
@@ -479,6 +525,11 @@ class PeerFetchSession:
 
     def wait_fetch_done(self) -> None:
         """Step 9: order the main stream behind the copy, after local attention."""
+        if self._ordered_events:
+            self._ext.wait_fetch_done(
+                torch.cuda.current_stream(self._device).cuda_stream
+            )
+            return
         torch.cuda.current_stream(self._device).wait_event(self._fetch_done)
 
     def read_control(self) -> tuple[int, int, int, int]:

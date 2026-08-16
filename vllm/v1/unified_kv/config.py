@@ -28,6 +28,10 @@ _DEFAULT_RETAINED_PAGE_BUDGET = 0
 _DEFAULT_RETAINED_TTL_EVENTS = 0
 _DEFAULT_REPLACEMENT_ENABLED = False
 _DEFAULT_REPLACEMENT_SCRATCH_PAGES = 0
+_DEFAULT_WRITEBACK_DESCRIPTOR_SLOTS = 8
+_DEFAULT_WRITEBACK_SCRATCH_PAGES = 256
+_DEFAULT_WRITEBACK_ENTRIES_PER_DESC = 32
+_DEFAULT_ROW_METADATA_MAX_BYTES = 64 * 1024 * 1024
 
 
 def _get(env: Mapping[str, str], name: str, default: str) -> str:
@@ -170,6 +174,17 @@ class UnifiedKVConfig:
     peer_fetch_enabled: bool = False
     peer_fetch_use_tma: bool | None = None
     record_runtime_metrics: bool = False
+    worker_placement_fast_path: bool = True
+    # When true, the unified-KV host work lives behind an unconditional
+    # eager break at forward_mqa, so decode keeps FULL_AND_PIECEWISE capture
+    # instead of being downgraded to PIECEWISE.
+    full_cudagraph_decode: bool = True
+    conserve_pool: bool = False
+    row_metadata_max_bytes: int = _DEFAULT_ROW_METADATA_MAX_BYTES
+    writeback_descriptor_slots: int = _DEFAULT_WRITEBACK_DESCRIPTOR_SLOTS
+    writeback_scratch_pages: int = _DEFAULT_WRITEBACK_SCRATCH_PAGES
+    writeback_entries_per_desc: int = _DEFAULT_WRITEBACK_ENTRIES_PER_DESC
+    warm_release_timeout_ms: int = 5000
 
     def __post_init__(self) -> None:
         if self.page_placement not in _PAGE_PLACEMENTS:
@@ -212,6 +227,40 @@ class UnifiedKVConfig:
             raise ValueError(
                 "replacement_scratch_pages must be positive when "
                 "replacement_enabled is true."
+            )
+        if self.conserve_pool:
+            if not self.enabled:
+                raise ValueError("pool conservation requires UNIFIED_KV=1")
+            if self.role not in ("producer", "consumer"):
+                raise ValueError(
+                    "pool conservation requires an explicit producer or consumer role"
+                )
+            if not self.peer_fetch_enabled:
+                raise ValueError("pool conservation requires UNIFIED_KV_PEER_FETCH=1")
+            if self.csa_storage_page_size == 64:
+                raise ValueError(
+                    "pool conservation requires non-default per-layer storage pages"
+                )
+            if self.page_placement != "worker":
+                raise ValueError("pool conservation requires worker page placement")
+        for name in (
+            "row_metadata_max_bytes",
+            "writeback_descriptor_slots",
+            "writeback_scratch_pages",
+            "writeback_entries_per_desc",
+            "warm_release_timeout_ms",
+        ):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be non-negative")
+        if self.conserve_pool and (
+            self.writeback_descriptor_slots == 0
+            or self.writeback_scratch_pages == 0
+            or self.writeback_entries_per_desc == 0
+            or self.writeback_entries_per_desc > self.writeback_scratch_pages
+        ):
+            raise ValueError(
+                "conservation writeback capacity must satisfy positive descriptor "
+                "and scratch capacities, with entries_per_desc <= scratch_pages"
             )
         if self.csa_storage_page_size not in _CSA_STORAGE_PAGE_SIZES:
             raise ValueError(
@@ -310,9 +359,12 @@ class UnifiedKVConfig:
         Partial-residency decode performs host-side staging, transfer
         completion, and admission work inside the DeepSeek V4 attention
         boundary. Those operations cannot be replayed from a full CUDA graph,
-        so the surrounding model must use piecewise/breakable capture.
+        so the surrounding model must use piecewise/breakable capture — unless
+        ``full_cudagraph_decode`` keeps them behind the unconditional eager
+        break at ``forward_mqa``, which makes the rest of the decode forward
+        capturable as a full graph again.
         """
-        return self.split_attention_enabled
+        return self.split_attention_enabled and not self.full_cudagraph_decode
 
     def remote_topk_width(self, index_topk: int) -> int:
         """Return the fixed padded top-k width for the remote pass.
@@ -357,12 +409,79 @@ class UnifiedKVConfig:
                 "validation."
             )
 
+    def validate_conservation_runtime(
+        self,
+        *,
+        producer_tp_size: int | None = None,
+        consumer_tp_size: int | None = None,
+        producer_prefix_caching: bool | None = None,
+        peer_fetch_ready: bool | None = None,
+    ) -> None:
+        """Validate deployment facts that are unavailable during env parsing.
+
+        Args:
+            producer_tp_size: Producer tensor-parallel size.
+            consumer_tp_size: Consumer tensor-parallel size.
+            producer_prefix_caching: Whether producer prefix caching is on.
+            peer_fetch_ready: Whether the owning peer-fetch host is READY.
+
+        Raises:
+            RuntimeError: If a conservation precondition is not satisfied.
+        """
+        if not self.conserve_pool:
+            return
+        if (
+            producer_tp_size is not None
+            and consumer_tp_size is not None
+            and producer_tp_size != consumer_tp_size
+        ):
+            raise RuntimeError(
+                "Unified KV pool conservation requires equal producer and "
+                "consumer tensor-parallel sizes."
+            )
+        if producer_prefix_caching:
+            raise RuntimeError(
+                "Unified KV pool conservation does not support producer prefix caching."
+            )
+        if peer_fetch_ready is False:
+            raise RuntimeError(
+                "Unified KV pool ownership release requires a READY peer-fetch host."
+            )
+
 
 def get_unified_kv_config(
     env: Mapping[str, str] | None = None,
 ) -> UnifiedKVConfig:
+    """Return the Unified KV configuration.
+
+    The process environment is static after startup, so the no-argument form
+    (the production path) is parsed once and cached; it shows up on the
+    decode hot path and re-parsing ``os.environ`` costs ~80us per call.
+    Callers passing an explicit ``env`` mapping (tests) always get a fresh
+    parse. Tests that mutate ``os.environ`` must call
+    :func:`reset_unified_kv_config_cache` first.
+    """
+    if env is not None:
+        return _parse_unified_kv_config(env)
+    global _CACHED_CONFIG
+    if _CACHED_CONFIG is None:
+        _CACHED_CONFIG = _parse_unified_kv_config(os.environ)
+    return _CACHED_CONFIG
+
+
+_CACHED_CONFIG: UnifiedKVConfig | None = None
+
+
+def reset_unified_kv_config_cache() -> None:
+    """Drop the cached production config (test isolation only)."""
+    global _CACHED_CONFIG
+    _CACHED_CONFIG = None
+
+
+def _parse_unified_kv_config(
+    env: Mapping[str, str],
+) -> UnifiedKVConfig:
     """Parse Unified KV configuration from an environment mapping."""
-    env = os.environ if env is None else env
     enabled = _parse_bool(env, "UNIFIED_KV", default=False)
     return UnifiedKVConfig(
         enabled=enabled,
@@ -403,5 +522,33 @@ def get_unified_kv_config(
         peer_fetch_use_tma=_parse_optional_bool(env, "UNIFIED_KV_PEER_FETCH_USE_TMA"),
         record_runtime_metrics=_parse_bool(
             env, "UNIFIED_KV_RECORD_RUNTIME_METRICS", default=False
+        ),
+        worker_placement_fast_path=_parse_bool(
+            env, "UNIFIED_KV_WORKER_PLACEMENT_FAST_PATH", default=True
+        ),
+        full_cudagraph_decode=_parse_bool(
+            env, "UNIFIED_KV_FULL_CUDAGRAPH_DECODE", default=True
+        ),
+        conserve_pool=_parse_bool(env, "UNIFIED_KV_CONSERVE_POOL", default=False),
+        row_metadata_max_bytes=_parse_nonnegative_int(
+            env, "UNIFIED_KV_ROW_METADATA_MAX_BYTES", _DEFAULT_ROW_METADATA_MAX_BYTES
+        ),
+        writeback_descriptor_slots=_parse_positive_int(
+            env,
+            "UNIFIED_KV_WRITEBACK_DESCRIPTOR_SLOTS",
+            _DEFAULT_WRITEBACK_DESCRIPTOR_SLOTS,
+        ),
+        writeback_scratch_pages=_parse_positive_int(
+            env,
+            "UNIFIED_KV_WRITEBACK_SCRATCH_PAGES",
+            _DEFAULT_WRITEBACK_SCRATCH_PAGES,
+        ),
+        writeback_entries_per_desc=_parse_positive_int(
+            env,
+            "UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC",
+            _DEFAULT_WRITEBACK_ENTRIES_PER_DESC,
+        ),
+        warm_release_timeout_ms=_parse_positive_int(
+            env, "UNIFIED_KV_WARM_RELEASE_TIMEOUT_MS", 5000
         ),
     )

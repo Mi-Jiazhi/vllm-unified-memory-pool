@@ -27,6 +27,8 @@ docs/design/deepseek-v4-csa-page16-kernel-audit.md section 9.
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
@@ -34,6 +36,14 @@ from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 # Sentinel for "this selected slot is not resident locally". Matches the
 # block-table sentinel semantics in vllm/v1/unified_kv/residency.py.
 UNSELECTED_SLOT = -1
+
+# The disjoint/cover device assertions cost ~170us of host dispatch per layer
+# on the decode hot path (mask ops + two assert launches). They guard against
+# double-counting bugs that the detect kernel's parity tests already pin
+# down, so production runs skip them; re-enable for debugging.
+_ASSERT_DISJOINT_COVER = (
+    os.environ.get("UNIFIED_KV_ASSERT_DISJOINT_COVER", "0") == "1"
+)
 
 
 def split_selected_slots(
@@ -90,6 +100,81 @@ def compact_selected_slots(
     return compacted, lengths
 
 
+def mask_and_compact_selected_slots(
+    selected_slots: torch.Tensor,
+    slot_is_remote: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``where(is_remote, UNSELECTED, slots)`` + left compaction.
+
+    One triton launch replaces the masking ``where`` plus the
+    argsort/gather/sum/where chain of :func:`compact_selected_slots`, on the
+    per-layer decode hot path. Falls back to the eager composition on any
+    failure (``UNIFIED_KV_TRITON_COMPACT=0`` forces it).
+    """
+    squeeze = selected_slots.dim() == 3
+    flat = selected_slots.squeeze(1) if squeeze else selected_slots
+    mask_flat = (
+        slot_is_remote.squeeze(1) if slot_is_remote.dim() == 3 else slot_is_remote
+    )
+    if flat.dim() != 2 or mask_flat.shape != flat.shape:
+        raise ValueError(
+            "selected_slots/slot_is_remote must align as [num_tokens, width], "
+            f"got {tuple(selected_slots.shape)} and "
+            f"{tuple(slot_is_remote.shape)}."
+        )
+
+    def _eager() -> tuple[torch.Tensor, torch.Tensor]:
+        masked = torch.where(mask_flat, UNSELECTED_SLOT, flat)
+        return compact_selected_slots(masked)
+
+    from vllm.v1.unified_kv.split_triton_kernels import run_mask_compact
+
+    compacted, lengths = run_mask_compact(flat, mask_flat, _eager)
+    if squeeze:
+        compacted = compacted.unsqueeze(1)
+        lengths = lengths.unsqueeze(-1)
+    return compacted, lengths
+
+
+def mask_compact_and_resolve_global(
+    topk_indices: torch.Tensor,
+    slot_is_remote: torch.Tensor,
+    token_to_req: torch.Tensor,
+    block_table: torch.Tensor,
+    block_size: int,
+    is_valid_token: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """mask_and_compact + block-table global resolution in one triton launch.
+
+    Equivalent to ``mask_and_compact_selected_slots`` followed by
+    ``compute_global_topk_indices_and_lens``; the fused kernel drops one
+    launch, one intermediate tensor, and the jit dispatch between them.
+    Falls back to the two-call chain permanently on any failure.
+    """
+
+    def _eager() -> tuple[torch.Tensor, torch.Tensor]:
+        from vllm.models.deepseek_v4.common.ops import (
+            compute_global_topk_indices_and_lens,
+        )
+
+        local_topk, _ = mask_and_compact_selected_slots(topk_indices, slot_is_remote)
+        return compute_global_topk_indices_and_lens(
+            local_topk, token_to_req, block_table, block_size, is_valid_token
+        )
+
+    from vllm.v1.unified_kv.split_triton_kernels import run_mask_compact_global
+
+    return run_mask_compact_global(
+        topk_indices,
+        slot_is_remote,
+        token_to_req,
+        block_table,
+        block_size,
+        is_valid_token,
+        _eager,
+    )
+
+
 def assert_disjoint_cover(
     selected_slots: torch.Tensor,
     local_slots: torch.Tensor,
@@ -100,7 +185,12 @@ def assert_disjoint_cover(
     This is the invariant a double-counting bug violates, and a double-counted
     page produces plausible-looking output, so it must be checked rather than
     assumed. The assertions remain device-side on the success path.
+
+    Skipped unless UNIFIED_KV_ASSERT_DISJOINT_COVER=1: the check is a debug
+    guard, and its host dispatch is on the decode critical path.
     """
+    if not _ASSERT_DISJOINT_COVER:
+        return
     valid = selected_slots != UNSELECTED_SLOT
     local_valid = local_slots != UNSELECTED_SLOT
     remote_valid = remote_slots != UNSELECTED_SLOT
@@ -187,3 +277,31 @@ def apply_attn_sink(
         lse.permute(0, 2, 1).unsqueeze(-1).float() - attn_sink.view(1, 1, h, 1).float()
     )
     return (out.float() * scale).to(out.dtype)
+
+
+def fused_merge_and_sink(
+    local_out: torch.Tensor,
+    local_lse: torch.Tensor,
+    remote_out: torch.Tensor,
+    remote_lse: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+) -> torch.Tensor:
+    """merge_split_attention + apply_attn_sink as one triton launch.
+
+    The eager chain costs ~195us of host dispatch per layer (layout ops and
+    small elementwise kernels around a 12us merge); the fused kernel does the
+    whole thing in one launch and is bit-exact with the chain. Falls back to
+    the chain permanently on any failure.
+    """
+
+    def _eager() -> torch.Tensor:
+        merged, merged_lse = merge_split_attention(
+            local_out, local_lse, remote_out, remote_lse
+        )
+        return apply_attn_sink(merged, merged_lse, attn_sink)
+
+    from vllm.v1.unified_kv.split_triton_kernels import run_merge_sink
+
+    return run_merge_sink(
+        local_out, local_lse, remote_out, remote_lse, attn_sink, _eager
+    )

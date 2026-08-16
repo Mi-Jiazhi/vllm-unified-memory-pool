@@ -120,6 +120,20 @@ def require_mps_environment() -> None:
             "Unified KV peer fetch CUDA_MPS_PIPE_DIRECTORY does not exist: "
             f"{pipe_dir!r}."
         )
+    # Setting the env var is not enough: when no control daemon is listening,
+    # CUDA context creation silently falls back to a plain (non-MPS) context
+    # and the persistent engine time-slices against the prefill kernels,
+    # which shows up as multi-ms wait_completion spins. The daemon's presence
+    # is observable via the "control" socket it creates in the pipe dir.
+    control_socket = os.path.join(pipe_dir, "control")
+    if not os.path.exists(control_socket):
+        raise RuntimeError(
+            "Unified KV peer fetch found CUDA_MPS_PIPE_DIRECTORY but no MPS "
+            f"control socket at {control_socket!r}; the MPS control daemon is "
+            "not running, so this process would NOT become an MPS client. "
+            "Start it first, e.g.: CUDA_MPS_PIPE_DIRECTORY="
+            f"{pipe_dir} nvidia-cuda-mps-control -d"
+        )
 
 
 def check_prefill_capabilities(

@@ -12,6 +12,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+from vllm.models.deepseek_v4.common.eager_graph import EagerSegmentGraph
 from vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache import (
     compress_norm_rope_store_triton,
 )
@@ -308,6 +309,10 @@ class DeepseekCompressor(nn.Module):
             vllm_config.compilation_config.static_forward_context
         )
 
+        # Lazy CUDA-graph capture for the kernel section of forward: the two
+        # launches cost ~120us of host time per call eagerly.
+        self._eager_graph = EagerSegmentGraph(f"{prefix}.compressor")
+
         if self.head_dim == 512:
             assert not use_fp4_cache, (
                 "MXFP4 cache is only supported for indexer (head=128)"
@@ -337,12 +342,6 @@ class DeepseekCompressor(nn.Module):
         positions: torch.Tensor,
         rotary_emb,
     ) -> None:
-        # Each of shape [num_tokens, coff * self.head_dim]
-        # input bf16, output are fp32
-        kv, score = kv_score.split(
-            [self.coff * self.head_dim, self.coff * self.head_dim], dim=-1
-        )
-
         # Get the metadata and handle dummy profiling run.
         attn_metadata = get_forward_context().attn_metadata
         if not isinstance(attn_metadata, dict):
@@ -367,32 +366,6 @@ class DeepseekCompressor(nn.Module):
             else {"launch_pdl": False}
         )
 
-        # Store the KV and score (with fused APE addition) in the state.
-        # NOTE: PDL is disabled — both this kernel and the compress kernels
-        # below depend on preceding kernel outputs (kv/score from the cublas
-        # GEMM; state_cache from this kernel) but neither emits/waits on PDL
-        # grid dependency primitives, so launch_pdl=True caused a
-        # read-after-write race and non-deterministic output.
-        save_partial_states(
-            kv=kv,
-            score=score,
-            ape=self.ape,
-            positions=positions,
-            state_cache=state_cache,
-            slot_mapping=slot_mapping,
-            block_size=block_size,
-            state_width=state_width,
-            compress_ratio=self.compress_ratio,
-            pdl_kwargs=pdl_kwargs,
-        )
-
-        # Fused: compress → RMSNorm → RoPE → FP8 quant → KV cache write.
-        # RoPE requirements (kernel applies forward GPT-J style rotation):
-        # - is_neox_style=False (interleaved pairs, NOT split-half)
-        # - cos_sin_cache layout: [max_pos, rope_head_dim] with first half cos,
-        #   second half sin (per-pair, length rope_head_dim // 2 each)
-        # - applied to LAST rope_head_dim elements of head_dim
-        # - position used: (positions // compress_ratio) * compress_ratio
         cos_sin_cache = rotary_emb.cos_sin_cache
         k_cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
         k_cache_layer = self._static_forward_context[self.k_cache_prefix]
@@ -430,28 +403,91 @@ class DeepseekCompressor(nn.Module):
             compress_norm_rope_store_fn = compress_norm_rope_store_triton
             extra_kwargs = {}
 
-        compress_norm_rope_store_fn(
-            state_cache=state_cache,
-            num_actual=num_actual,
-            token_to_req_indices=token_to_req_indices,
-            positions=positions,
-            slot_mapping=slot_mapping,
-            block_table=block_table,
-            block_size=block_size,
-            state_width=state_width,
-            cos_sin_cache=cos_sin_cache,
-            kv_cache=kv_cache,
-            k_cache_metadata=k_cache_metadata,
-            pdl_kwargs=pdl_kwargs,
-            head_dim=self.head_dim,
-            rope_head_dim=self.rope_head_dim,
-            compress_ratio=self.compress_ratio,
-            overlap=self.overlap,
-            use_fp4_cache=self.use_fp4_cache,
-            rms_norm_weight=self.norm.weight,
-            rms_norm_eps=self.rms_norm_eps,
-            quant_block=self._quant_block,
-            token_stride=self._token_stride,
-            scale_dim=self._scale_dim,
-            **extra_kwargs,
+        def _run_kernels(
+            kv_score_: torch.Tensor,
+            positions_: torch.Tensor,
+            slot_mapping_: torch.Tensor,
+            block_table_: torch.Tensor,
+            token_to_req_: torch.Tensor,
+            state_cache_: torch.Tensor,
+            kv_cache_: torch.Tensor,
+            k_slot_mapping_: torch.Tensor,
+        ) -> None:
+            # k_slot_mapping_ is only address-verified by the grapher; the
+            # launchers read it through k_cache_metadata.
+            del k_slot_mapping_
+            # Each of shape [num_tokens, coff * self.head_dim]
+            # input bf16, output are fp32
+            kv, score = kv_score_.split(
+                [self.coff * self.head_dim, self.coff * self.head_dim], dim=-1
+            )
+
+            # Store the KV and score (with fused APE addition) in the state.
+            # NOTE: PDL is disabled — both this kernel and the compress kernels
+            # below depend on preceding kernel outputs (kv/score from the cublas
+            # GEMM; state_cache from this kernel) but neither emits/waits on PDL
+            # grid dependency primitives, so launch_pdl=True caused a
+            # read-after-write race and non-deterministic output.
+            save_partial_states(
+                kv=kv,
+                score=score,
+                ape=self.ape,
+                positions=positions_,
+                state_cache=state_cache_,
+                slot_mapping=slot_mapping_,
+                block_size=block_size,
+                state_width=state_width,
+                compress_ratio=self.compress_ratio,
+                pdl_kwargs=pdl_kwargs,
+            )
+
+            # Fused: compress → RMSNorm → RoPE → FP8 quant → KV cache write.
+            # RoPE requirements (kernel applies forward GPT-J style rotation):
+            # - is_neox_style=False (interleaved pairs, NOT split-half)
+            # - cos_sin_cache layout: [max_pos, rope_head_dim] with first half
+            #   cos, second half sin (per-pair, length rope_head_dim // 2 each)
+            # - applied to LAST rope_head_dim elements of head_dim
+            # - position used: (positions // compress_ratio) * compress_ratio
+            compress_norm_rope_store_fn(
+                state_cache=state_cache_,
+                num_actual=num_actual,
+                token_to_req_indices=token_to_req_,
+                positions=positions_,
+                slot_mapping=slot_mapping_,
+                block_table=block_table_,
+                block_size=block_size,
+                state_width=state_width,
+                cos_sin_cache=cos_sin_cache,
+                kv_cache=kv_cache_,
+                k_cache_metadata=k_cache_metadata,
+                pdl_kwargs=pdl_kwargs,
+                head_dim=self.head_dim,
+                rope_head_dim=self.rope_head_dim,
+                compress_ratio=self.compress_ratio,
+                overlap=self.overlap,
+                use_fp4_cache=self.use_fp4_cache,
+                rms_norm_weight=self.norm.weight,
+                rms_norm_eps=self.rms_norm_eps,
+                quant_block=self._quant_block,
+                token_stride=self._token_stride,
+                scale_dim=self._scale_dim,
+                **extra_kwargs,
+            )
+
+        self._eager_graph.run(
+            num_actual,
+            [
+                kv_score,
+                positions,
+                slot_mapping,
+                block_table,
+                token_to_req_indices,
+                state_cache,
+                kv_cache,
+                k_cache_metadata.slot_mapping,
+            ],
+            _run_kernels,
+            # Only kv_score is a fresh GEMM output; the rest are persistent
+            # runner/cache buffers verified by address.
+            staged=[True, False, False, False, False, False, False, False],
         )

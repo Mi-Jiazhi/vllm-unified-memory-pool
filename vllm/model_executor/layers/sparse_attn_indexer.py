@@ -795,11 +795,15 @@ def sparse_attn_indexer(
                 topk_indices
             )
 
-    _collect_dsv4_prefill_warm_metadata(
-        k_cache_prefix,
-        attn_metadata_narrowed,
-        topk_indices_buffer,
-    )
+    # Only a step containing prefills can hold a final-prefill chunk, so skip
+    # the collector entirely on decode-only steps: it would only perform
+    # bookkeeping writes that have no reader.
+    if has_prefill:
+        _collect_dsv4_prefill_warm_metadata(
+            k_cache_prefix,
+            attn_metadata_narrowed,
+            topk_indices_buffer,
+        )
     _trace_dsv4_topk_indices(
         k_cache_prefix,
         attn_metadata_narrowed,

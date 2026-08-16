@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +47,34 @@ from vllm.v1.unified_kv.staging_fetch import (
 )
 
 logger = init_logger(__name__)
+
+# Debug-only fetch telemetry: when UNIFIED_KV_FETCH_TRACE names a file, each
+# published fetch appends one JSONL record (page counts, layer, timestamp)
+# for offline copy-engine latency analysis. The D2H read it requires makes
+# this unsuitable for production runs.
+_fetch_trace_path = os.environ.get("UNIFIED_KV_FETCH_TRACE") or None
+
+
+def _record_fetch_trace(
+    *,
+    fetch_seq: int,
+    layer_name: str,
+    layer_index: int,
+    num_requests: int,
+    request_page_offsets: torch.Tensor,
+) -> None:
+    offsets = request_page_offsets[: num_requests + 1].cpu().tolist()
+    record = {
+        "ts": time.time(),
+        "fetch_seq": int(fetch_seq),
+        "layer_name": layer_name,
+        "layer_index": int(layer_index),
+        "num_requests": int(num_requests),
+        "request_page_offsets": offsets,
+        "total_pages": offsets[-1] if offsets else 0,
+    }
+    with open(_fetch_trace_path, "a", encoding="utf-8") as output:
+        output.write(json.dumps(record, separators=(",", ":")) + "\n")
 
 
 def _load_unified_kv_staging_op() -> None:
@@ -90,6 +121,12 @@ class PreparedStagingFetch:
     page_slot_resolver: Callable[[], tuple[tuple[ResidencyKey, int], ...]] | None = (
         field(default=None, repr=False)
     )
+    # Compact-layout marker: staged page i occupies arena slot i and the page
+    # list is the CSR-dense concatenation of each request's sorted distinct
+    # miss pages, so a host consumer can resolve pages to slots by position
+    # arithmetic instead of materializing the page-slot table. Unlike the
+    # resolver above, this flag survives table materialization.
+    compact_slots: bool = False
 
     # Existing call sites pass these straight to FlashMLA. The names differ only
     # in Python; the tensors and the interface are identical.
@@ -290,19 +327,25 @@ class _TokenIdentityCache:
     Every C4A layer in a step is handed the same per-step metadata tuples, so
     identity comparison hits without hashing them. Holding a reference to the
     keys keeps their identity meaningful for as long as the entry is live.
+    ``n_tokens`` is part of the key: the same metadata tuple appears under a
+    different padded width when the replayed batch shrinks.
     """
 
     def __init__(self) -> None:
-        self._keys: tuple[object, object] | None = None
+        self._keys: tuple[object, object, int] | None = None
         self._identity: _TokenIdentity | None = None
 
     def get(
-        self, token_to_request: object, token_to_generation: object
+        self, token_to_request: object, token_to_generation: object, n_tokens: int
     ) -> _TokenIdentity | None:
         keys = self._keys
         if keys is None:
             return None
-        if keys[0] is token_to_request and keys[1] is token_to_generation:
+        if (
+            keys[0] is token_to_request
+            and keys[1] is token_to_generation
+            and keys[2] == n_tokens
+        ):
             return self._identity
         return None
 
@@ -310,9 +353,10 @@ class _TokenIdentityCache:
         self,
         token_to_request: object,
         token_to_generation: object,
+        n_tokens: int,
         identity: _TokenIdentity,
     ) -> None:
-        self._keys = (token_to_request, token_to_generation)
+        self._keys = (token_to_request, token_to_generation, n_tokens)
         self._identity = identity
 
 
@@ -457,12 +501,66 @@ def _copy_staging_slot_to_persistent(
         copy_fn(staging_cache, target_cache, source_indices, target_indices)
 
 
+def copy_staging_slots_to_persistent(
+    staging_cache: torch.Tensor,
+    target_cache: torch.Tensor,
+    source_slots: Sequence[int],
+    target_block_ids: Sequence[int],
+) -> None:
+    """Copy explicitly indexed arena slots into persistent blocks, batched.
+
+    The compact peer-fetch layout stages compact position ``i`` into arena
+    slot ``i``, so admission resolves pages to slots arithmetically and the
+    whole layer's remaps copy in one indexed pass instead of one kernel
+    launch per page.
+    """
+    if len(source_slots) != len(target_block_ids):
+        raise ValueError(
+            "source_slots and target_block_ids must have equal lengths, got "
+            f"{len(source_slots)} and {len(target_block_ids)}."
+        )
+    if not source_slots:
+        return
+    if target_cache.ndim != 3 or target_cache.shape[-1] != 584:
+        raise ValueError(
+            "Persistent Unified KV cache must have shape [blocks, storage, 584]."
+        )
+    if staging_cache.shape[1:] != target_cache.shape[1:]:
+        raise ValueError(
+            f"Staging payload shape {tuple(staging_cache.shape[1:])} does not "
+            f"match persistent page shape {tuple(target_cache.shape[1:])}."
+        )
+    if min(source_slots) < 0 or max(source_slots) >= staging_cache.shape[0]:
+        raise ValueError("source_slots contain an out-of-range staging slot.")
+    if min(target_block_ids) < 0 or max(target_block_ids) >= target_cache.shape[0]:
+        raise ValueError("target_block_ids contain an out-of-range cache block.")
+    source_indices = torch.tensor(
+        list(source_slots), dtype=torch.long, device=staging_cache.device
+    )
+    target_indices = torch.tensor(
+        list(target_block_ids), dtype=torch.long, device=target_cache.device
+    )
+    copy_fn = getattr(current_platform, "insert_blocks_to_device", None)
+    if copy_fn is None:
+        target_cache[target_indices] = staging_cache[source_indices].to(
+            device=target_cache.device
+        )
+    else:
+        copy_fn(staging_cache, target_cache, source_indices, target_indices)
+
+
 class UnifiedKVStagingProvider:
     """Resolve one C4A layer's misses into a shared worker staging arena."""
 
     # Shared by every layer provider: the mapping it memoizes depends only on
     # the scheduler step, and the layers of one step run sequentially.
     _token_identity_cache = _TokenIdentityCache()
+    # Same reasoning for the upload buffers: the token->request ordinals are
+    # layer-invariant within a step, so one shared device buffer per
+    # (device, size) is uploaded once per step and read by every layer's
+    # publish kernel (stream-ordered).
+    _peer_fetch_token_buffers: dict = {}
+    _peer_fetch_token_sources: dict = {}
 
     def __init__(
         self,
@@ -543,9 +641,6 @@ class UnifiedKVStagingProvider:
         self._peer_fetch_request_ids: Callable[[Sequence[str | None]], Any] | None = (
             None
         )
-        self._peer_fetch_token_buffers: dict[
-            tuple[torch.device, int], torch.Tensor
-        ] = {}
 
     def set_peer_fetch(
         self,
@@ -824,6 +919,18 @@ class UnifiedKVStagingProvider:
     @property
     def arena(self) -> StagingArena | WorkerStagingWorkspace:
         return self._arena
+
+    def staging_cache_view(self) -> torch.Tensor | None:
+        """The arena's persistent staging tensor in the layout prepared
+        fetches carry, available before any fetch has run (used by the
+        startup synthetic capture of the remote-attention tail)."""
+        arena_buffer = self._arena.buffer
+        if arena_buffer is None:
+            return None
+        payload_elements = self._geometry.storage_block_size * 584
+        return arena_buffer[:, :payload_elements].view(
+            arena_buffer.shape[0], self._geometry.storage_block_size, 584
+        )
 
     @property
     def uses_exclusive_workspace(self) -> bool:
@@ -1107,23 +1214,38 @@ class UnifiedKVStagingProvider:
         ``req_ids`` back to the host.
         """
         if token_request_ids is not None:
-            if len(token_request_ids) != n_tokens:
+            if len(token_request_ids) > n_tokens:
                 raise ValueError("token_request_ids must align with req_ids.")
-            if (
-                token_request_generations is not None
-                and len(token_request_generations) != n_tokens
-            ):
+            if token_request_generations is not None and len(
+                token_request_generations
+            ) != len(token_request_ids):
                 raise ValueError("token_request_generations must align with req_ids.")
             cached = self._token_identity_cache.get(
-                token_request_ids, token_request_generations
+                token_request_ids, token_request_generations, n_tokens
             )
             if cached is not None:
                 return cached
             identity = _build_token_identity(
                 token_request_ids, token_request_generations
             )
+            shortfall = n_tokens - len(token_request_ids)
+            if shortfall > 0:
+                # Padded CUDA-graph replay: the metadata tuple covers actual
+                # tokens only. Pad with ordinal 0 — padded rows are
+                # is_valid == False and never own remote pages, so the fetch
+                # never reads their mapping.
+                identity = _TokenIdentity(
+                    ordinal_to_request=identity.ordinal_to_request,
+                    generation_by_ordinal=identity.generation_by_ordinal,
+                    token_request_ordinals=torch.cat(
+                        [
+                            identity.token_request_ordinals,
+                            torch.zeros(shortfall, dtype=torch.int64),
+                        ]
+                    ),
+                )
             self._token_identity_cache.put(
-                token_request_ids, token_request_generations, identity
+                token_request_ids, token_request_generations, n_tokens, identity
             )
             return identity
 
@@ -1155,7 +1277,15 @@ class UnifiedKVStagingProvider:
         if buffer is None:
             buffer = torch.empty(ordinals.numel(), dtype=torch.int32, device=device)
             self._peer_fetch_token_buffers[key] = buffer
-        buffer.copy_(ordinals.to(dtype=torch.int32), non_blocking=True)
+        # The identity object is memoized per scheduler step, so within a
+        # step every layer uploads the same content; holding the source
+        # reference keeps the identity meaningful and lets later layers
+        # skip the H2D copy entirely.
+        if self._peer_fetch_token_sources.get(key) is not ordinals:
+            # int64 -> int32 conversion happens once per step, on this memo
+            # miss; the staging-plan op consumes the int64 original.
+            buffer.copy_(ordinals.to(dtype=torch.int32), non_blocking=True)
+            self._peer_fetch_token_sources[key] = ordinals
         return buffer
 
     def _submit_peer_fetch(
@@ -1199,6 +1329,10 @@ class UnifiedKVStagingProvider:
                 num_requests=num_requests,
                 prefill_request_ids=prefill_request_ids,
                 max_miss_pages=miss_page_bound,
+                # resolve_request_ids already rejects non-positive producer
+                # ids on the host; skip the device readback, whose .item()
+                # sync would drain the GPU pipeline on the fetch hot path.
+                ids_host_validated=True,
             )
             if self._arena.capacity_pages < miss_page_bound:
                 raise PeerFetchUnavailable(
@@ -1215,7 +1349,8 @@ class UnifiedKVStagingProvider:
 
         token_to_request = self._peer_fetch_token_to_request(identity, device)
         topk_i32 = topk_indices.to(dtype=torch.int32)
-        remote_valid = is_remote & is_valid.unsqueeze(1)
+        # No is_remote & is_valid precompute: both peer-fetch kernels take
+        # the two masks separately and combine them in-kernel.
 
         arena = self._arena
         fetch_epoch = arena.begin_event(self._namespace_id)
@@ -1231,7 +1366,7 @@ class UnifiedKVStagingProvider:
                 fetch_seq,
             ) = session.publish(
                 topk_indices=topk_i32,
-                is_remote=remote_valid,
+                is_remote=is_remote,
                 is_valid=is_valid,
                 token_to_request=token_to_request,
                 prefill_request_ids=prefill_request_ids,
@@ -1242,7 +1377,7 @@ class UnifiedKVStagingProvider:
             staging_token_indices, staging_token_counts = (
                 session.map_staging_token_indices(
                     topk_indices=topk_i32,
-                    is_remote=remote_valid,
+                    is_remote=is_remote,
                     is_valid=is_valid,
                     token_to_request=token_to_request,
                     request_page_offsets=request_page_offsets,
@@ -1253,12 +1388,28 @@ class UnifiedKVStagingProvider:
             # ``wait()`` after the caller has issued local attention.
             session.enqueue_completion_wait(fetch_seq)
 
+            if _fetch_trace_path is not None:
+                # Debug-only fetch telemetry (UNIFIED_KV_FETCH_TRACE): one
+                # JSONL record per published fetch, for offline copy-engine
+                # latency analysis. The D2H read makes this unsuitable for
+                # production runs.
+                try:
+                    _record_fetch_trace(
+                        fetch_seq=fetch_seq,
+                        layer_name=self._layer_name,
+                        layer_index=layer_index,
+                        num_requests=num_requests,
+                        request_page_offsets=request_page_offsets,
+                    )
+                except Exception:
+                    logger.debug("fetch trace write failed", exc_info=True)
+
             arena_buffer = arena.buffer
             assert arena_buffer is not None
             payload_elements = storage_block_size * 584
             if payload_elements != self._geometry.payload_bytes:
                 raise RuntimeError(
-                    f"Unified KV FlashMLA payload {payload_elements} != configured "
+                    f"Unified KV 1 payload {payload_elements} != configured "
                     f"{self._geometry.payload_bytes}."
                 )
             staging_cache = arena_buffer[:, :payload_elements].view(
@@ -1283,6 +1434,7 @@ class UnifiedKVStagingProvider:
                     logical_page_ids=logical_page_ids,
                     total_pages=total_pages,
                 ),
+                compact_slots=True,
             )
         except Exception:
             # A failure after publication cannot be unwound, but the arena event
@@ -1617,6 +1769,45 @@ class UnifiedKVStagingProvider:
             finally:
                 raise
 
+    def copy_staging_slots_to_persistent(
+        self,
+        prepared: PreparedStagingFetch,
+        target_cache: torch.Tensor,
+        source_slots: Sequence[int],
+        target_block_ids: Sequence[int],
+    ) -> None:
+        """Batched slot copy for a compact-layout fetch (position == slot).
+
+        The caller resolves pages to arena slots by position arithmetic, so
+        no page-slot table is materialized; all of one layer's remaps copy in
+        a single indexed pass.
+        """
+        if not prepared.compact_slots:
+            raise ValueError(
+                "Slot-indexed copy requires a compact-layout staging fetch."
+            )
+        if prepared.released:
+            raise RuntimeError("Cannot copy a released Unified KV staging fetch.")
+        if prepared.layer_name and prepared.layer_name != self._layer_name:
+            raise ValueError(
+                f"Staged fetch belongs to layer {prepared.layer_name!r}, not "
+                f"{self._layer_name!r}."
+            )
+        try:
+            copy_staging_slots_to_persistent(
+                prepared.staging_cache,
+                target_cache,
+                source_slots,
+                target_block_ids,
+            )
+            self._record_copy()
+        except Exception:
+            self._record_rejected()
+            try:
+                self.abort(prepared)
+            finally:
+                raise
+
     def copy_retained_page_to_persistent(
         self,
         target_cache: torch.Tensor,
@@ -1763,6 +1954,23 @@ class UnifiedKVStagingProvider:
                 self.abort(prepared)
                 raise
         prepared.staged = True
+
+    def release_after_host_sync(self, prepared: PreparedStagingFetch) -> None:
+        """Release a fetch whose consumers are already known complete.
+
+        The async admission pipeline host-synchronizes the admission copies
+        before the next fetch claims the arena, so recording and syncing a
+        stream event here would only re-wait for work that is already done.
+        Non-workspace arenas keep the evented path.
+        """
+        if prepared.released:
+            return
+        arena = self._arena
+        if not isinstance(arena, WorkerStagingWorkspace):
+            self.release_after_current_stream(prepared)
+            return
+        arena.release_event(prepared.namespace_id, prepared.fetch_epoch)
+        prepared.released = True
 
     def release_after_current_stream(self, prepared: PreparedStagingFetch) -> None:
         if prepared.released:

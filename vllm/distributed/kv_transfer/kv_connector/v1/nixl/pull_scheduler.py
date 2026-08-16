@@ -282,6 +282,9 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
 
         handoff = None
         if is_p_node:
+            import logging
+            logging.getLogger(__name__).warning(
+                "UKV producer handoff: is_p_node=True req=%s", request.request_id)
             handoff = self._build_unified_kv_producer_handoff(
                 request, complete_remote_block_ids
             )

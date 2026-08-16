@@ -138,6 +138,7 @@ class DeepseekV4FlashMLAMetadata(AttentionMetadata):
     unified_kv_group_idx: int | None = None
     unified_kv_worker_row: object | None = None
     unified_kv_worker_patch: object | None = None
+    unified_kv_worker_patch_batch: object | None = None
 
     # Pre-computed C128A metadata (compress_ratio == 128 only).
     # Decode: global slot ids + valid-entry counts (fused from positions).
@@ -277,6 +278,7 @@ class DeepseekV4FlashMLAMetadataBuilder(
             unified_kv_group_idx=cm.unified_kv_group_idx,
             unified_kv_worker_row=cm.unified_kv_worker_row,
             unified_kv_worker_patch=cm.unified_kv_worker_patch,
+            unified_kv_worker_patch_batch=cm.unified_kv_worker_patch_batch,
             c128a_global_decode_topk_indices=c128a_fields.get(
                 "c128a_global_decode_topk_indices"
             ),

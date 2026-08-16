@@ -104,11 +104,15 @@ class CudaRTLibrary:
 
     def __init__(self, so_file: str | None = None):
         if so_file is None:
+            # The env var takes precedence over the maps scan: the scan picks
+            # the first "libcudart" match by address, which can be a stub
+            # (e.g. tilelang's libcudart_stub.so) when injected profilers
+            # change the load order. The stub has no real symbols.
             so_file = (
-                find_loaded_library(
+                envs.VLLM_CUDART_SO_PATH
+                or find_loaded_library(
                     "libamdhip64" if current_platform.is_rocm() else "libcudart"
                 )
-                or envs.VLLM_CUDART_SO_PATH  # fallback to env var
             )
             assert so_file is not None, (
                 "libcudart is not loaded in the current process, "

@@ -107,6 +107,14 @@ class PeerFetchNegotiator:
         # UKV_FAULT_UNKNOWN_REQUEST_ID; the shadow is replayed into every host
         # when its build completes. Guards _hosts/_ready_payloads too.
         self._page_table: dict[int, Any] = {}
+        # resolve_request_ids cache: the device tensor depends only on the
+        # int ids, so identical batches across the step's layers reuse it
+        # instead of paying a synchronous pageable H2D copy per layer.
+        self._resolved_ids_cache: dict[tuple[int, ...], torch.Tensor] = {}
+        # Ring of pinned staging buffers for async H2D uploads; rotating
+        # avoids rewriting a buffer a still-queued copy may be reading.
+        self._resolved_ids_pinned: list[torch.Tensor] | None = None
+        self._resolved_ids_ring_idx = 0
         self._hosts_lock = threading.Lock()
 
     # --- consumer role -------------------------------------------------- #
@@ -215,7 +223,36 @@ class PeerFetchNegotiator:
             ids.append(prefill_request_id)
         if not ids:
             return None
-        return torch.tensor(ids, dtype=torch.int64, device=session.staging_device)
+        key = tuple(ids)
+        cached = self._resolved_ids_cache.get(key)
+        if cached is not None:
+            return cached
+        # Stage through pinned memory and copy asynchronously: a direct
+        # torch.tensor(..., device=cuda) is a synchronous pageable H2D copy
+        # that stream-orders after the layer's queued kernels and blocks the
+        # host until the GPU drains them. The ids are pure host data, so the
+        # only ordering requirement is that the consumer kernel (queued later
+        # on this stream) reads after the copy, which the stream guarantees.
+        device = session.staging_device
+        if len(ids) <= 64:
+            if self._resolved_ids_pinned is None:
+                self._resolved_ids_pinned = [
+                    torch.empty(64, dtype=torch.int64, pin_memory=True)
+                    for _ in range(4)
+                ]
+            ring = self._resolved_ids_pinned
+            buf = ring[self._resolved_ids_ring_idx % len(ring)]
+            self._resolved_ids_ring_idx += 1
+            pinned = buf[: len(ids)]
+            pinned.copy_(torch.as_tensor(ids, dtype=torch.int64))
+            result = torch.empty(len(ids), dtype=torch.int64, device=device)
+            result.copy_(pinned, non_blocking=True)
+        else:
+            result = torch.tensor(ids, dtype=torch.int64, device=device)
+        if len(self._resolved_ids_cache) >= 32:
+            self._resolved_ids_cache.clear()
+        self._resolved_ids_cache[key] = result
+        return result
 
     def request_registration(self, engine_id: str, host: str, port: int, tp_size: int):
         """Ask ``engine_id`` to host a copy engine for this worker's session.

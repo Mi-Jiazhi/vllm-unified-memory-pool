@@ -22,6 +22,13 @@ from vllm.v1.unified_kv.split_attention import (
     assert_disjoint_cover,
 )
 
+
+@pytest.fixture(autouse=True)
+def _enable_disjoint_cover_assert(monkeypatch):
+    monkeypatch.setattr(
+        "vllm.v1.unified_kv.split_attention._ASSERT_DISJOINT_COVER", True
+    )
+
 pytestmark = pytest.mark.cpu_test
 
 BLOCK = 16  # compressed tokens per storage page
@@ -247,3 +254,4 @@ def test_guard_catches_every_offset_within_a_page(offset):
         pytest.skip("collides with the padding sentinel")
     with pytest.raises(RuntimeError):
         assert_no_unresolved_slots(slots)
+

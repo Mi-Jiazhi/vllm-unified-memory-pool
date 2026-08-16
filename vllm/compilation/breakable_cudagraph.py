@@ -56,7 +56,9 @@ def is_breakable_cudagraph_enabled() -> bool:
 F = TypeVar("F", bound=Callable[..., Any])
 
 
-def eager_break_during_capture(fn: F) -> F:
+def eager_break_during_capture(
+    fn: F | None = None, *, always: bool = False, attr: str | None = None
+):
     """Decorator that turns a custom-op Python kernel into a "break point"
     for the breakable cudagraph capture.
 
@@ -66,6 +68,17 @@ def eager_break_during_capture(fn: F) -> F:
     When invoked inside a capture context, it ends the current cudagraph
     segment, runs the function eagerly on the capture stream, records the
     callable for replay, and starts a fresh segment.
+
+    With ``always=True`` the break happens even when the runtime mode is
+    FULL — used for regions whose host-side work may never be recorded
+    (e.g. the Unified KV fetch/admission inside ``forward_mqa``), while the
+    surrounding decode forward is still captured as a full graph.
+
+    With ``attr`` set, the break only happens when ``getattr(args[0], attr)``
+    is truthy; other instances record into the graph. This lets per-layer
+    variants of one method keep only the layers that need the break eager
+    (e.g. only DSV4's CSA layers run the Unified KV fetch path; HCA and
+    ratio-0 layers stay in the graph, halving the segment count).
 
     **In-place output buffer required.** Decorated ops must write into a
     caller-provided output tensor; a fresh tensor returned by ``fn`` would
@@ -87,34 +100,45 @@ def eager_break_during_capture(fn: F) -> F:
         def unified_attention_with_output(...):
             ...
     """
-    if not is_breakable_cudagraph_enabled():
-        return fn
 
-    @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        capture = BreakableCUDAGraphCapture.current()
-        if capture is None:
-            return fn(*args, **kwargs)
-        if not capture._capturing:
-            return fn(*args, **kwargs)
-        if is_forward_context_available():
-            mode = get_forward_context().cudagraph_runtime_mode
-            if mode == CUDAGraphMode.FULL:
+    def decorate(fn: F) -> F:
+        if not is_breakable_cudagraph_enabled():
+            return fn
+
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            capture = BreakableCUDAGraphCapture.current()
+            if capture is None:
                 return fn(*args, **kwargs)
+            if not capture._capturing:
+                return fn(*args, **kwargs)
+            if attr is not None and not getattr(args[0], attr, False):
+                # Per-instance opt-out: this layer never touches the
+                # host-side machinery the break exists for, so its kernels
+                # record into the graph like any other op.
+                return fn(*args, **kwargs)
+            if not always and is_forward_context_available():
+                mode = get_forward_context().cudagraph_runtime_mode
+                if mode == CUDAGraphMode.FULL:
+                    return fn(*args, **kwargs)
 
-        # Weak-ref args: strong refs in the replay lambda pin cudagraph-pool
-        # slots across batch descriptors. cudagraph owns the slot, so the
-        # weak_ref is safe to deref on replay.
-        weak_args = tuple(
-            weak_ref_tensor(a) if isinstance(a, torch.Tensor) else a for a in args
-        )
-        weak_kwargs = {
-            k: weak_ref_tensor(v) if isinstance(v, torch.Tensor) else v
-            for k, v in kwargs.items()
-        }
-        return capture.add_eager(lambda: fn(*weak_args, **weak_kwargs))
+            # Weak-ref args: strong refs in the replay lambda pin cudagraph-pool
+            # slots across batch descriptors. cudagraph owns the slot, so the
+            # weak_ref is safe to deref on replay.
+            weak_args = tuple(
+                weak_ref_tensor(a) if isinstance(a, torch.Tensor) else a for a in args
+            )
+            weak_kwargs = {
+                k: weak_ref_tensor(v) if isinstance(v, torch.Tensor) else v
+                for k, v in kwargs.items()
+            }
+            return capture.add_eager(lambda: fn(*weak_args, **weak_kwargs))
 
-    return wrapper  # type: ignore[return-value]
+        return wrapper  # type: ignore[return-value]
+
+    if fn is None:
+        return decorate
+    return decorate(fn)
 
 
 # ---------------------------------------------------------------------------

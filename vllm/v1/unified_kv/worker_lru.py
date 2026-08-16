@@ -11,11 +11,63 @@ attention has consumed staging bytes.
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from threading import RLock
 
 REMOTE_PAGE_BLOCK_ID = -1
+
+
+def _load_cpp_worker_lru():
+    """Load the host C++ worker-LRU extension, or None when unavailable.
+
+    Set ``UNIFIED_KV_PLACEMENT_CPP=0`` to force the Python reference.
+    """
+    if os.environ.get("UNIFIED_KV_PLACEMENT_CPP", "1") == "0":
+        return None
+    for name in ("vllm._unified_kv_lru", "unified_kv_lru"):
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            continue
+    # In-place build inside the source tree (csrc/unified_kv_lru).
+    repo_root = Path(__file__).resolve().parents[3]
+    for so_path in sorted(
+        (repo_root / "csrc" / "unified_kv_lru").glob("unified_kv_lru*.so")
+    ):
+        try:
+            spec = importlib.util.spec_from_file_location("unified_kv_lru", so_path)
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+        except (ImportError, OSError):
+            continue
+    return None
+
+
+_CPP_WORKER_LRU = _load_cpp_worker_lru()
+
+
+def cpp_worker_lru_module():
+    """The loaded C++ worker-LRU module, or None (tests/diagnostics)."""
+    return _CPP_WORKER_LRU
+
+
+def make_worker_kv_lru(*, protected_sink_pages: int = 10):
+    """Create the worker-local LRU, preferring the C++ implementation.
+
+    Both implementations expose the same duck-typed surface (sync_row /
+    touch / plan / commit / clear_request / clear), so callers never branch.
+    """
+    if _CPP_WORKER_LRU is not None:
+        return _CPP_WORKER_LRU.WorkerLru(protected_sink_pages=protected_sink_pages)
+    return WorkerKVLRU(protected_sink_pages=protected_sink_pages)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +105,13 @@ class WorkerLRUState:
     prompt_logical_pages: int = 0
     logical_page_count: int = 0
     version: int = 0
+    # Snapshot of the sync_row inputs the resident mapping was derived from.
+    # ``row_snapshot`` is owned by this state (never the caller's list) and is
+    # maintained incrementally by ``commit`` so an unchanged row can skip the
+    # full reconciliation. None forces the next sync_row to rebuild.
+    row_snapshot: list[int] | None = None
+    synced_prompt_len: int = -1
+    synced_tokens_per_page: int = 0
 
     def resident_pages(self) -> frozenset[int]:
         """Return logical pages currently backed by a local block."""
@@ -110,15 +169,26 @@ class WorkerKVLRU:
             raise ValueError("tokens_per_page must be positive")
         key = self._key(request_id, request_generation, layer_name, group_idx)
         row = [int(block_id) for block_id in block_row]
+        prompt_len = int(prompt_len)
+        tokens_per_page = int(tokens_per_page)
         prompt_pages = min(
             len(row),
-            (max(0, int(prompt_len)) + tokens_per_page - 1) // tokens_per_page,
+            (max(0, prompt_len) + tokens_per_page - 1) // tokens_per_page,
         )
         with self._lock:
             state = self._states.get(key)
             if state is None:
                 state = WorkerLRUState(key=key)
                 self._states[key] = state
+            elif (
+                state.row_snapshot is not None
+                and state.row_snapshot == row
+                and state.synced_prompt_len == prompt_len
+                and state.synced_tokens_per_page == tokens_per_page
+            ):
+                # The row is a pure input to the resident mapping below; an
+                # identical snapshot means the mapping is already up to date.
+                return state
 
             state.prompt_logical_pages = prompt_pages
             state.logical_page_count = len(row)
@@ -140,6 +210,9 @@ class WorkerKVLRU:
                 if previous != block_id:
                     state.last_access_step.setdefault(page_id, int(access_step))
                     state.frequency.setdefault(page_id, 0)
+            state.row_snapshot = row
+            state.synced_prompt_len = prompt_len
+            state.synced_tokens_per_page = tokens_per_page
             return state
 
     def touch(
@@ -178,7 +251,19 @@ class WorkerKVLRU:
         access_step: int,
         pinned_page_ids: Sequence[int] = (),
     ) -> tuple[list[WorkerLRURemap], list[int]]:
-        """Choose victims without mutating the committed state.
+        """Choose victims without installing replacements.
+
+        Already-resident miss pages get their recency/frequency refreshed in
+        the committed state; non-resident misses are only *planned*, with the
+        installation deferred to :meth:`commit`.
+
+        Victim selection sorts the eligible resident pages once and pops from
+        the front per miss. The exclusion set (selected/protected/pinned) is
+        fixed at entry and freshly installed pages join ``selected`` right
+        away, so the candidate pool only shrinks over the call and a single
+        O(R log R) sort replaces the former O(M·R) per-miss rescans. The sort
+        key is the previous ``min`` key verbatim, so tie-breaking stays
+        deterministic and identical.
 
         Returns:
             A list of replacements and pages that must remain transient.
@@ -186,23 +271,42 @@ class WorkerKVLRU:
         key = self._key(request_id, request_generation, layer_name, group_idx)
         selected = {int(page_id) for page_id in selected_page_ids}
         pinned = {int(page_id) for page_id in pinned_page_ids}
+        step = int(access_step)
         with self._lock:
             state = self._states.get(key)
             if state is None:
                 return [], [int(page_id) for page_id in miss_page_ids]
 
-            logical_to_block = dict(state.logical_to_block)
-            last_access = dict(state.last_access_step)
-            frequency = dict(state.frequency)
-            protected = set(state.protected_pages)
+            logical_to_block = state.logical_to_block
+            last_access = state.last_access_step
+            frequency = state.frequency
+            protected = state.protected_pages
+
+            def _victim_key(candidate: int) -> tuple[int, int, int, int]:
+                return (
+                    last_access.get(candidate, 0),
+                    frequency.get(candidate, 0),
+                    candidate,
+                    logical_to_block[candidate],
+                )
+
+            candidates: list[int] | None = None
+            candidate_idx = 0
+            candidates_dirty = False
+            installed: set[int] = set()
+            evicted: set[int] = set()
             remaps: list[WorkerLRURemap] = []
             fallback: list[int] = []
-            used_victims: set[int] = set()
             for raw_page_id in miss_page_ids:
                 page_id = int(raw_page_id)
-                if page_id in logical_to_block:
-                    last_access[page_id] = int(access_step)
+                if page_id in installed:
+                    # A duplicate of a miss already planned above.
+                    continue
+                if page_id in logical_to_block and page_id not in evicted:
+                    last_access[page_id] = step
                     frequency[page_id] = frequency.get(page_id, 0) + 1
+                    # The refreshed recency feeds later victim picks.
+                    candidates_dirty = candidates is not None
                     continue
                 if (
                     page_id < 0
@@ -211,26 +315,29 @@ class WorkerKVLRU:
                 ):
                     fallback.append(page_id)
                     continue
-                candidates = [
-                    victim_page
-                    for victim_page in logical_to_block
-                    if victim_page not in selected
-                    and victim_page not in protected
-                    and victim_page not in pinned
-                    and victim_page not in used_victims
-                ]
-                if not candidates:
+                if candidates is None:
+                    candidates = sorted(
+                        (
+                            victim_page
+                            for victim_page in logical_to_block
+                            if victim_page not in selected
+                            and victim_page not in protected
+                            and victim_page not in pinned
+                        ),
+                        key=_victim_key,
+                    )
+                elif candidates_dirty:
+                    # Remaining candidates are still all eligible: exclusions
+                    # are static and consumed victims sit below candidate_idx.
+                    candidates[candidate_idx:] = sorted(
+                        candidates[candidate_idx:], key=_victim_key
+                    )
+                    candidates_dirty = False
+                if candidate_idx >= len(candidates):
                     fallback.append(page_id)
                     continue
-                victim_page = min(
-                    candidates,
-                    key=lambda candidate: (
-                        last_access.get(candidate, 0),
-                        frequency.get(candidate, 0),
-                        candidate,
-                        logical_to_block[candidate],
-                    ),
-                )
+                victim_page = candidates[candidate_idx]
+                candidate_idx += 1
                 target_block_id = logical_to_block[victim_page]
                 remaps.append(
                     WorkerLRURemap(
@@ -243,14 +350,9 @@ class WorkerKVLRU:
                         target_block_id=target_block_id,
                     )
                 )
-                used_victims.add(victim_page)
-                logical_to_block.pop(victim_page)
-                logical_to_block[page_id] = target_block_id
+                evicted.add(victim_page)
+                installed.add(page_id)
                 selected.add(page_id)
-                last_access.pop(victim_page, None)
-                frequency.pop(victim_page, None)
-                last_access[page_id] = int(access_step)
-                frequency[page_id] = 1
             return remaps, fallback
 
     def commit(self, remaps: Sequence[WorkerLRURemap], *, access_step: int) -> None:
@@ -275,6 +377,17 @@ class WorkerKVLRU:
                     state.frequency.get(remap.logical_page_id, 0) + 1
                 )
                 state.version += 1
+                snapshot = state.row_snapshot
+                if snapshot is not None:
+                    # Mirror the block-table patch into the snapshot so the
+                    # next sync_row can still skip the full reconciliation.
+                    if 0 <= remap.victim_logical_page_id < len(
+                        snapshot
+                    ) and 0 <= remap.logical_page_id < len(snapshot):
+                        snapshot[remap.victim_logical_page_id] = REMOTE_PAGE_BLOCK_ID
+                        snapshot[remap.logical_page_id] = remap.target_block_id
+                    else:
+                        state.row_snapshot = None
 
     def clear_request(
         self,

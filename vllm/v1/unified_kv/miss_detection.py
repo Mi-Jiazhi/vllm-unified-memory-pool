@@ -32,11 +32,11 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.v1.unified_kv.residency import REMOTE_PAGE_BLOCK_ID
-from vllm.v1.unified_kv.split_attention import (
-    UNSELECTED_SLOT,
-    split_selected_slots,
-)
+from vllm.v1.unified_kv.split_attention import UNSELECTED_SLOT
+
+logger = init_logger(__name__)
 
 
 @dataclass(kw_only=True)
@@ -82,6 +82,54 @@ def compressed_indices_to_page_ids(
     return torch.where(valid, page_ids, torch.full_like(page_ids, UNSELECTED_SLOT))
 
 
+def _detect_split_core(
+    flat: torch.Tensor,
+    block_table_row: torch.Tensor,
+    storage_block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Residency split: page reduction, table gather, local/remote cut.
+
+    Integer-only and allocation-free of host decisions, so it maps cleanly
+    onto a single fused kernel if the dispatch overhead ever justifies one.
+    """
+    valid = flat >= 0
+    page_ids = torch.div(flat, storage_block_size, rounding_mode="floor")
+    page_ids = torch.where(valid, page_ids, torch.full_like(page_ids, UNSELECTED_SLOT))
+    # Clamp so an upstream bug (page id beyond the table) reads garbage but
+    # never out of bounds; the caller's assert_async still fails closed with
+    # the precise error afterwards.
+    max_pages = block_table_row.shape[1]
+    gather_idx = torch.where(valid, page_ids, torch.zeros_like(page_ids))
+    gather_idx = gather_idx.clamp(0, max_pages - 1)
+    block_ids = torch.gather(block_table_row, 1, gather_idx.to(torch.int64))
+    is_remote = valid & (block_ids < 0)
+    sentinel = torch.full_like(page_ids, UNSELECTED_SLOT)
+    local_pages = torch.where(valid & ~is_remote, page_ids, sentinel)
+    remote_pages = torch.where(is_remote, page_ids, sentinel)
+    return page_ids, local_pages, remote_pages, is_remote
+
+
+def _run_detect_split(
+    flat: torch.Tensor,
+    block_table_row: torch.Tensor,
+    storage_block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # The triton kernel collapses the ~8 dispatches below into one launch.
+    # (A torch.compile variant was measured slower here: per-call dynamo
+    # guard + inductor dispatch exceeds the fusion savings at this call
+    # frequency.)
+    from vllm.v1.unified_kv.split_triton_kernels import run_detect_split
+
+    return run_detect_split(
+        flat,
+        block_table_row,
+        storage_block_size,
+        eager_fallback=lambda: _detect_split_core(
+            flat, block_table_row, storage_block_size
+        ),
+    )
+
+
 def detect_remote_pages(
     topk_indices: torch.Tensor,
     block_table_row: torch.Tensor,
@@ -122,8 +170,9 @@ def detect_remote_pages(
             f"topk_indices has {flat.shape[0]}; rows must be aligned per token."
         )
 
-    page_ids = compressed_indices_to_page_ids(flat, storage_block_size)
-    valid = page_ids != UNSELECTED_SLOT
+    page_ids, local_pages, remote_pages, is_remote = _run_detect_split(
+        flat, block_table_row, storage_block_size
+    )
 
     max_pages = block_table_row.shape[1]
     # A selected page beyond the table is a bug upstream, not a miss. Keep the
@@ -133,12 +182,6 @@ def detect_remote_pages(
         "Unified KV miss detection selected a logical page outside the "
         "block-table width.",
     )
-
-    gather_idx = torch.where(valid, page_ids, torch.zeros_like(page_ids))
-    block_ids = torch.gather(block_table_row, 1, gather_idx.to(torch.int64))
-    is_remote = valid & (block_ids < 0)
-
-    local_pages, remote_pages = split_selected_slots(page_ids, is_remote)
     if squeeze_dim:
         local_pages = local_pages.unsqueeze(1)
         remote_pages = remote_pages.unsqueeze(1)

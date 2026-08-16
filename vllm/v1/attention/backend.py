@@ -437,6 +437,9 @@ class CommonAttentionMetadata:
     unified_kv_group_idx: int | None = None
     unified_kv_worker_row: Any | None = None
     unified_kv_worker_patch: Any | None = None
+    unified_kv_worker_patch_batch: Any | None = None
+    """Batched variant of ``unified_kv_worker_patch`` taking a remap sequence.
+    When None, worker placement falls back to per-remap patching."""
 
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
@@ -606,6 +609,7 @@ class CommonAttentionMetadata:
             unified_kv_group_idx=self.unified_kv_group_idx,
             unified_kv_worker_row=self.unified_kv_worker_row,
             unified_kv_worker_patch=self.unified_kv_worker_patch,
+            unified_kv_worker_patch_batch=self.unified_kv_worker_patch_batch,
             causal=self.causal[:num_actual_reqs]
             if isinstance(self.causal, torch.Tensor)
             else self.causal,

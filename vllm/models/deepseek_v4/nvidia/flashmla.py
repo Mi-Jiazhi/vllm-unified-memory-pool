@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from typing import TYPE_CHECKING, cast
 
 import torch
 
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
+    eager_break_during_capture,
+)
 from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
@@ -29,21 +34,212 @@ from vllm.v1.attention.ops.flashmla import (
     get_mla_metadata,
 )
 from vllm.v1.unified_kv.config import get_unified_kv_config
-from vllm.v1.unified_kv.miss_detection import detect_remote_pages
+from vllm.v1.unified_kv.miss_detection import (
+    MissDetectionResult,
+    detect_remote_pages,
+)
 from vllm.v1.unified_kv.peer_fetch import (
     UKV_PEER_FETCH_FAULT_CTX_KEY,
     PeerFetchFault,
 )
 from vllm.v1.unified_kv.split_attention import (
-    apply_attn_sink,
     assert_disjoint_cover,
-    compact_selected_slots,
-    merge_split_attention,
+    fused_merge_and_sink,
+    mask_compact_and_resolve_global,
 )
+from vllm.v1.unified_kv.worker_placement import admit_worker_pages
 from vllm.v1.worker.workspace import current_workspace_manager
+
+# Debug-only device asserts on the decode hot path; see split_attention.py.
+_ASSERT_PAGE_RANGE = os.environ.get("UNIFIED_KV_ASSERT_PAGE_RANGE", "0") == "1"
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+
+
+def _detect_split_and_resolve_local(
+    topk_indices: torch.Tensor,
+    swa_metadata: "DeepseekSparseSWAMetadata",
+    attn_metadata: DeepseekV4FlashMLAMetadata,
+    num_decodes: int,
+    block_size: int,
+    is_valid: torch.Tensor,
+    detect_graph=None,
+):
+    """Detect remote pages and resolve the local set to global slots.
+
+    One fused triton launch covers miss detection, remote masking + stable
+    compaction, and the block-table global-slot resolution — the detect
+    gather and the slot resolution read the same block-table row at the same
+    pages, so the fusion drops a launch, a gather, and the Python-side row
+    collect. Falls back to the staged chain permanently on any failure.
+
+    Returns ``(miss, global_local, local_lens)``.
+    """
+    num_decode_tokens = topk_indices.shape[0]
+    token_to_req = swa_metadata.token_to_req_indices
+    num_actual = token_to_req.shape[0]
+    padded_replay = num_actual < num_decode_tokens
+    if padded_replay:
+        # Padded CUDA-graph replay: the runner pads num_decode_tokens to
+        # the captured batch size while token_to_req_indices only holds
+        # actual tokens. Pad with req 0 (the req_id_per_token zero-fill
+        # convention); the padded tokens have is_valid == False and are
+        # skipped by every downstream consumer.
+        token_to_req = torch.cat(
+            [
+                token_to_req,
+                token_to_req.new_zeros(num_decode_tokens - num_actual),
+            ]
+        )
+        # Stale indexer rows must stay out of detect: force the padding
+        # sentinel so page ids are in range and select nothing remote.
+        topk_indices = topk_indices.clone()
+        topk_indices[num_actual:] = -1
+    token_to_req = token_to_req[:num_decode_tokens]
+    # Decode tokens' req indices are in [0, num_decodes); prefill tokens
+    # occupy rows num_decodes: and are never present here.
+    block_table = attn_metadata.block_table[:num_decodes]
+
+    def _chained():
+        miss = detect_remote_pages(
+            topk_indices,
+            block_table[token_to_req],
+            storage_block_size=block_size,
+        )
+        global_local, local_lens = mask_compact_and_resolve_global(
+            topk_indices,
+            miss.is_remote,
+            token_to_req,
+            block_table,
+            block_size,
+            is_valid,
+        )
+        return (
+            miss.page_ids,
+            miss.local_pages,
+            miss.remote_pages,
+            miss.is_remote,
+            global_local,
+            local_lens,
+        )
+
+    if detect_graph is not None:
+        # Graphed path: the fused kernel is captured per bucket; its outputs
+        # are graph-pool tensors, consumed within the step (submit, and the
+        # admission worker's D2H, both drained before the next replay of
+        # this layer). All inputs are address-stable runner/builder buffers
+        # — a padded replay produces a fresh token_to_req and simply falls
+        # back to eager via the address check.
+        from vllm.v1.unified_kv.split_triton_kernels import (
+            detect_compact_global_triton,
+        )
+
+        (
+            page_ids,
+            local_pages,
+            remote_pages,
+            is_remote_mask,
+            global_local,
+            local_lens,
+        ) = detect_graph.run(
+            num_decode_tokens,
+            [topk_indices, block_table, token_to_req, is_valid],
+            lambda t, bt, t2r, iv: detect_compact_global_triton(
+                t, bt, t2r, iv, block_size
+            ),
+            staged=[False, False, False, False],
+        )
+    else:
+        from vllm.v1.unified_kv.split_triton_kernels import (
+            run_detect_compact_global,
+        )
+
+        (
+            page_ids,
+            local_pages,
+            remote_pages,
+            is_remote_mask,
+            global_local,
+            local_lens,
+        ) = run_detect_compact_global(
+            topk_indices,
+            block_table,
+            token_to_req,
+            is_valid,
+            block_size,
+            _chained,
+        )
+    # A selected page beyond the table is an upstream bug, not a miss.
+    # torch._assert_async costs ~100us of host dispatch per call, so the
+    # fail-closed range check is a debug guard like assert_disjoint_cover
+    # (the kernel clamps the gather, so an upstream bug cannot become an
+    # illegal access either way).
+    if _ASSERT_PAGE_RANGE:
+        torch._assert_async(
+            (page_ids < block_table.shape[1]).all(),
+            "Unified KV miss detection selected a logical page outside the "
+            "block-table width.",
+        )
+    miss = MissDetectionResult(
+        local_pages=local_pages,
+        remote_pages=remote_pages,
+        page_ids=page_ids,
+        is_remote=is_remote_mask,
+    )
+    if padded_replay:
+        # Keep padded rows out of the remote CSR so the attention-side
+        # compaction stays aligned with the provider's arena layout,
+        # which skips is_valid == False tokens.
+        miss.is_remote[num_actual:] = False
+    assert_disjoint_cover(miss.page_ids, miss.local_pages, miss.remote_pages)
+    return miss, global_local, local_lens
+
+
+# Shared local-pass output buffers, keyed by (device, heads). Layers run
+# strictly sequentially within a step, so one buffer per shape serves all
+# CSA layers: the local pass writes it via out= and the remote-tail segment
+# reads it as a verified stable input (no staging copy).
+_LOCAL_OUT_BUFS: dict = {}
+
+
+def _local_out_buf(device, heads: int, dtype) -> torch.Tensor:
+    from vllm.models.deepseek_v4.common.eager_graph import _max_capture_tokens
+
+    key = (device, heads, dtype)
+    buf = _LOCAL_OUT_BUFS.get(key)
+    if buf is None:
+        buf = torch.empty(
+            (_max_capture_tokens(), 1, heads, 512), dtype=dtype, device=device
+        )
+        _LOCAL_OUT_BUFS[key] = buf
+    return buf
+
+
+def _pad_request_sequences(swa_metadata, num_decodes):
+    """Pad per-request python sequences to the (padded) decode count.
+
+    Under padded CUDA-graph replay ``num_decodes`` is the captured batch size
+    while the metadata's per-request tuples only cover actual requests. Padded
+    tokens are ``is_valid == False`` and contribute no pages, so the None/0
+    entries are never dereferenced beyond the existing None-request skip.
+    """
+    request_ids = tuple(swa_metadata.unified_kv_request_ids or ())
+    request_generations = getattr(
+        swa_metadata, "unified_kv_request_generations", None
+    )
+    prompt_lens = getattr(swa_metadata, "unified_kv_prompt_lens", None)
+    seq_lens_cpu = getattr(swa_metadata, "unified_kv_seq_lens_cpu", None)
+    if len(request_ids) < num_decodes:
+        pad = num_decodes - len(request_ids)
+        request_ids = request_ids + (None,) * pad
+        if request_generations is not None:
+            request_generations = tuple(request_generations) + (0,) * pad
+        if prompt_lens is not None:
+            prompt_lens = tuple(prompt_lens) + (0,) * pad
+        if seq_lens_cpu is not None:
+            seq_lens_cpu = tuple(seq_lens_cpu) + (0,) * pad
+    return request_ids, request_generations, prompt_lens, seq_lens_cpu
 
 
 class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
@@ -59,6 +255,16 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # a provider.
         self._remote_staging_provider = None
         self._staging_provider_resolved = False
+        # Only CSA (compress_ratio == 4) layers run the Unified KV
+        # detect/fetch/admission path and must break out of the decode
+        # cudagraph; HCA (128) and ratio-0 layers record into the graph.
+        self._ukv_split_layer = self.compress_ratio == 4
+        # Remote-tail segment graph (remote flash_mla + merge + output
+        # write) and its persistent dummy inputs; created lazily.
+        self._remote_tail_graph = None
+        self._remote_tail_scratch = None
+        self._local_head_graph = None
+        self._detect_graph = None
 
     def _resolve_staging_provider(self) -> None:
         """Look up the provider from the build-time registry once.
@@ -69,7 +275,6 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         """
         if self._staging_provider_resolved:
             return
-        self._staging_provider_resolved = True
         if get_unified_kv_config().split_attention_enabled:
             from vllm.v1.unified_kv.staging_registry import (
                 get_staging_provider,
@@ -79,6 +284,12 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             layer_name = self.prefix
             if has_staging_provider(layer_name):
                 self._remote_staging_provider = get_staging_provider(layer_name)
+        # Only latch a successful resolution: startup passes can run before
+        # the registry is populated (profile_cudagraph_memory precedes
+        # registration), and a latched miss would disable the provider for
+        # the process's lifetime.
+        if self._remote_staging_provider is not None:
+            self._staging_provider_resolved = True
 
     def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         return deep_gemm_fp8_o_proj(
@@ -106,6 +317,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             )
         return 64 if num_heads <= 64 else 128
 
+    @eager_break_during_capture(always=True, attr="_ukv_split_layer")
     def forward_mqa(
         self,
         q: torch.Tensor,
@@ -124,7 +336,15 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
 
-        if attn_metadata is None:
+        # A capture-time execution of this eager segment (FULL decode capture
+        # runs with dict metadata but no live producer to fetch from) takes
+        # the same hollow path as a dummy run; the recorded callable replays
+        # the real work at runtime.
+        capturing = (
+            BreakableCUDAGraphCapture.current() is not None
+            and self._ukv_split_layer
+        )
+        if attn_metadata is None or capturing:
             # Warmup dummy run: no real metadata. Reserve the same bf16
             # gather workspace _forward_prefill would; the dequantize / topk
             # / sparse_fwd kernels are skipped this step.
@@ -140,6 +360,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 ((self.PREFILL_CHUNK_SIZE, M, q.shape[-1]), torch.bfloat16),
             )
             output.zero_()
+            if capturing:
+                self._maybe_capture_remote_tail(q, output)
             return
 
         assert isinstance(attn_metadata, dict)
@@ -198,6 +420,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         topk_indices = None
         topk_lens = None
         split_miss = None
+        global_local = None
+        local_lens = None
         if not swa_only:
             assert attn_metadata is not None
             assert swa_metadata.is_valid_token is not None
@@ -211,15 +435,37 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     if is_forward_context_available()
                     else False
                 )
-                if self._split_attention_enabled() and not is_profile:
+                # Startup passes (memory profile, capture-memory estimation,
+                # graph capture) run the model before the fetch path is armed
+                # and with dummy residency; the remote split must stay off
+                # there or it would demand a staging provider that does not
+                # exist yet.
+                in_startup_pass = is_profile
+                if not in_startup_pass:
+                    if BreakableCUDAGraphCapture.current() is not None:
+                        in_startup_pass = True
+                    else:
+                        from vllm.compilation import monitor
+
+                        # Pre-capture warmup dummy runs use NONE mode, so the
+                        # monitor flag (enabled across the capture phase) is
+                        # the only signal there. It defaults True in a fresh
+                        # process; unit tests pin it False via conftest.
+                        in_startup_pass = monitor.cudagraph_capturing_enabled
+                if self._split_attention_enabled() and not in_startup_pass:
                     self._resolve_staging_provider()
-                    split_miss = self._detect_and_split_remote_pages(
+                    (
+                        split_miss,
+                        global_local,
+                        local_lens,
+                    ) = _detect_split_and_resolve_local(
                         self.topk_indices_buffer[:num_decode_tokens],
                         swa_metadata,
                         attn_metadata,
                         num_decodes,
                         block_size,
                         is_valid,
+                        detect_graph=self._detect_graph_for(),
                     )
                     # Partial residency always uses the fixed split dataflow.
                     # Avoid reading a device-side remote count into Python:
@@ -309,6 +555,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 num_decode_tokens=num_decode_tokens,
                 block_size=block_size,
                 topk_indices=self.topk_indices_buffer[:num_decode_tokens],
+                global_local=global_local,
+                local_lens=local_lens,
                 tile_metadata=swa_metadata.tile_sched_c4a,
                 output=output,
             )
@@ -518,24 +766,303 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
     ):
         """Run miss detection on the raw per-layer top-k.
 
-        Must run before global resolution: ``compute_global_topk_indices_and_lens``
-        folds the block-table lookup into the slot id, so residency information
-        is gone afterwards. The block table is indexed by token so padding
-        tokens (``is_valid == 0``) resolve to a row whose page ids are skipped.
+        Thin wrapper over :func:`_detect_split_and_resolve_local` kept for
+        unit tests that bind this method directly.
         """
-        num_decode_tokens = topk_indices.shape[0]
-        token_to_req = swa_metadata.token_to_req_indices[:num_decode_tokens]
-        # [num_tokens, max_pages] rows aligned to topk_indices' token order.
-        # Decode tokens' req indices are in [0, num_decodes); prefill tokens
-        # occupy rows num_decodes: and are never present here.
-        block_rows = attn_metadata.block_table[:num_decodes][token_to_req]
-        miss = detect_remote_pages(
+        miss, _, _ = _detect_split_and_resolve_local(
             topk_indices,
-            block_rows,
-            storage_block_size=block_size,
+            swa_metadata,
+            attn_metadata,
+            num_decodes,
+            block_size,
+            is_valid,
         )
-        assert_disjoint_cover(miss.page_ids, miss.local_pages, miss.remote_pages)
         return miss
+
+    def _detect_graph_for(self):
+        if self._detect_graph is None:
+            from vllm.models.deepseek_v4.common.eager_graph import (
+                EagerSegmentGraph,
+            )
+
+            self._detect_graph = EagerSegmentGraph(f"ukv-detect:{self.prefix}")
+        return self._detect_graph
+
+    def _local_head(
+        self,
+        local_indices: torch.Tensor,
+        local_lens: torch.Tensor,
+        q: torch.Tensor,
+        swa_lens: torch.Tensor,
+        swa_indices: torch.Tensor,
+        kv_cache: torch.Tensor,
+        swa_cache: torch.Tensor,
+    ):
+        """Local pass of the split attention: pure device work, graphable.
+
+        Writes the shared local_out buffer via out= so the remote tail reads
+        it as a verified stable input; the plan tensors are graph-pool
+        allocations recomputed by the recorded planner at replay.
+        """
+        local_out = _local_out_buf(q.device, q.shape[2], q.dtype)[: q.shape[0]]
+        _, local_lse = flash_mla_with_kvcache(
+            q=q,
+            k_cache=swa_cache,
+            block_table=None,
+            head_dim_v=512,
+            tile_scheduler_metadata=get_mla_metadata()[0],
+            cache_seqlens=None,
+            is_fp8_kvcache=True,
+            indices=swa_indices,
+            topk_length=swa_lens,
+            softmax_scale=self.scale,
+            attn_sink=None,  # applied once after the merge, never per pass
+            extra_k_cache=kv_cache,
+            extra_indices_in_kvcache=local_indices,
+            extra_topk_length=local_lens,
+            out=local_out,
+        )
+        return local_lse
+
+    def _maybe_capture_local_head(self, q: torch.Tensor, bucket: int) -> None:
+        """Synthetic capture of the local head during the startup capture
+        phase, using the window metadata's persistent builder buffers for
+        the stable inputs so live replay passes the address checks."""
+        if self._local_head_graph is None:
+            from vllm.models.deepseek_v4.common.eager_graph import (
+                EagerSegmentGraph,
+            )
+
+            self._local_head_graph = EagerSegmentGraph(
+                f"ukv-local-head:{self.prefix}"
+            )
+        graph = self._local_head_graph
+        if graph.has_entry(bucket):
+            return
+        if os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "0":
+            return
+        forward_context = get_forward_context()
+        attn_metadata = getattr(forward_context, "attn_metadata", None)
+        if not isinstance(attn_metadata, dict):
+            return
+        swa_metadata = attn_metadata.get(self.swa_cache_layer.prefix)
+        flashmla_metadata = attn_metadata.get(self.prefix)
+        if swa_metadata is None or flashmla_metadata is None:
+            return
+        # Detect segment: every input is an address-stable runner/builder
+        # buffer, so the window metadata carries the live addresses.
+        detect_graph = self._detect_graph_for()
+        if not detect_graph.has_entry(bucket):
+            from vllm.v1.unified_kv.split_triton_kernels import (
+                detect_compact_global_triton,
+            )
+
+            block_size = flashmla_metadata.block_size // self.compress_ratio
+            detect_graph.run(
+                bucket,
+                [
+                    self.topk_indices_buffer[:bucket],
+                    flashmla_metadata.block_table[:bucket],
+                    swa_metadata.token_to_req_indices,
+                    swa_metadata.is_valid_token,
+                ],
+                lambda t, bt, t2r, iv: detect_compact_global_triton(
+                    t, bt, t2r, iv, block_size
+                ),
+                staged=[False, False, False, False],
+            )
+        if self.kv_cache is None or not self.kv_cache.numel():
+            return
+        topk_width = self.topk_indices_buffer.shape[-1]
+        local_indices = torch.zeros(
+            (bucket, 1, topk_width), dtype=torch.int32, device=q.device
+        )
+        local_lens = torch.zeros(bucket, dtype=torch.int32, device=q.device)
+        graph.run(
+            bucket,
+            [
+                local_indices,
+                local_lens,
+                q.unsqueeze(1),
+                swa_metadata.decode_swa_lens,
+                swa_metadata.decode_swa_indices,
+                self.kv_cache.unsqueeze(-2),
+                self.swa_cache_layer.kv_cache.unsqueeze(-2),
+            ],
+            self._local_head,
+            staged=[True, True, True, False, False, False, False],
+        )
+
+    def _remote_tail_scratch_for(self, device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Persistent dummy SWA inputs for the remote pass.
+
+        The remote pass suppresses SWA with topk_length == 0, so the indices
+        are never read; a self-owned zeros buffer is equivalent to the
+        builder's decode_swa_indices and, unlike it, is address-stable for
+        the segment graph at both synthetic capture and live replay.
+        """
+        if self._remote_tail_scratch is None:
+            from vllm.models.deepseek_v4.common.eager_graph import (
+                _max_capture_tokens,
+            )
+
+            # Bigger buckets never capture (the grapher's own gate), so the
+            # scratch only needs to cover capturable sizes.
+            cap = _max_capture_tokens()
+            zero_lens = torch.zeros(cap, dtype=torch.int32, device=device)
+            swa_indices = torch.zeros(
+                (cap, 1, self.window_size), dtype=torch.int32, device=device
+            )
+            out_buf = torch.empty(
+                (cap, self.padded_heads, 512),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            self._remote_tail_scratch = (zero_lens, swa_indices, out_buf)
+        return self._remote_tail_scratch
+
+    def _remote_tail(
+        self,
+        local_out: torch.Tensor,
+        local_lse: torch.Tensor,
+        remote_indices: torch.Tensor,
+        remote_lens: torch.Tensor,
+        q: torch.Tensor,
+        zero_lens: torch.Tensor,
+        swa_indices: torch.Tensor,
+        staging_cache: torch.Tensor,
+        swa_cache: torch.Tensor,
+        out_buf: torch.Tensor,
+        remote_out: torch.Tensor | None = None,
+        remote_lse: torch.Tensor | None = None,
+    ) -> None:
+        if remote_out is not None:
+            # merge-only segment: the remote pass ran eagerly outside.
+            merged = fused_merge_and_sink(
+                local_out, local_lse, remote_out, remote_lse, self.attn_sink
+            )
+            out_buf.unsqueeze(1).copy_(merged)
+            return
+        """Remote pass + LSE merge + output write: pure device work.
+
+        Captured per bucket by the EagerSegmentGraph; the tile-scheduler
+        plan tensors are graph-pool allocations made at capture and the
+        planner kernel recomputes them from the staged lengths at replay.
+        """
+        # SWA is suppressed via topk_length=0 (zero-width indices are
+        # rejected by the kernel, zero lengths are skipped).
+        remote_out, remote_lse = flash_mla_with_kvcache(
+            q=q,
+            k_cache=swa_cache,
+            block_table=None,
+            head_dim_v=512,
+            tile_scheduler_metadata=get_mla_metadata()[0],
+            cache_seqlens=None,
+            is_fp8_kvcache=True,
+            indices=swa_indices,
+            topk_length=zero_lens,
+            softmax_scale=self.scale,
+            attn_sink=None,
+            extra_k_cache=staging_cache.unsqueeze(-2),
+            extra_indices_in_kvcache=remote_indices,
+            extra_topk_length=remote_lens,
+        )
+        merged = fused_merge_and_sink(
+            local_out, local_lse, remote_out, remote_lse, self.attn_sink
+        )
+        # The caller's output buffer moves between the capture-phase window
+        # and live replay, so the segment writes a persistent buffer and the
+        # caller copies it out eagerly.
+        out_buf.unsqueeze(1).copy_(merged)
+
+    def _maybe_capture_remote_tail(
+        self, q: torch.Tensor, output: torch.Tensor
+    ) -> None:
+        """Synthetic capture of the remote tail during the startup capture
+        phase; the split path never runs there on its own."""
+        capture = BreakableCUDAGraphCapture.current()
+        if capture is None or capture._capturing:
+            # Only the capture-model eager windows are usable; other startup
+            # passes (e.g. profile_cudagraph_memory) run before the staging
+            # providers are registered.
+            return
+        if self._remote_staging_provider is None:
+            self._resolve_staging_provider()
+        provider = self._remote_staging_provider
+        staging_cache = (
+            provider.staging_cache_view() if provider is not None else None
+        )
+        if staging_cache is None:
+            return
+        if self._remote_tail_graph is None:
+            from vllm.models.deepseek_v4.common.eager_graph import (
+                EagerSegmentGraph,
+            )
+
+            self._remote_tail_graph = EagerSegmentGraph(
+                f"ukv-remote-tail:{self.prefix}"
+            )
+        graph = self._remote_tail_graph
+        bucket = q.shape[0]
+        self._maybe_capture_local_head(q, bucket)
+        if graph.has_entry(bucket):
+            return
+        mode = os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1")
+        if mode == "0":
+            return
+        zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(q.device)
+        if mode == "merge":
+            # Bisect mode: capture merge+copy only; the remote pass runs
+            # eagerly at live steps and its results arrive as staged inputs.
+            num_heads = q.shape[1]
+            local_out = torch.zeros(
+                (bucket, 1, num_heads, 512), dtype=q.dtype, device=q.device
+            )
+            local_lse = torch.zeros(
+                (bucket, num_heads, 1), dtype=torch.float32, device=q.device
+            )
+            remote_out = torch.zeros_like(local_out)
+            remote_lse = torch.zeros_like(local_lse)
+            graph.run(
+                bucket,
+                [local_out, local_lse, remote_out, remote_lse, out_buf[:bucket]],
+                lambda lo, ll, ro, rl, ob: self._remote_tail(
+                    lo, ll, None, None, None, None, None, None, None, ob, ro, rl
+                ),
+                staged=[True, True, True, True, False],
+            )
+            return
+        num_heads = q.shape[1]
+        # Same shared buffer the live local pass writes via out=, so the
+        # stable-input address check passes at replay.
+        local_out = _local_out_buf(q.device, num_heads, q.dtype)[:bucket]
+        local_lse = torch.zeros(
+            (bucket, num_heads, 1), dtype=torch.float32, device=q.device
+        )
+        topk_width = self.topk_indices_buffer.shape[-1]
+        remote_indices = torch.zeros(
+            (bucket, 1, topk_width), dtype=torch.int32, device=q.device
+        )
+        # One remote page per token keeps the captured pass non-degenerate;
+        # slot 0 of the arena always exists.
+        remote_lens = torch.ones(bucket, dtype=torch.int32, device=q.device)
+        graph.run(
+            bucket,
+            [
+                local_out,
+                local_lse,
+                remote_indices,
+                remote_lens,
+                q.unsqueeze(1),
+                zero_lens[:bucket],
+                swa_indices[:bucket],
+                staging_cache,
+                self.swa_cache_layer.kv_cache.unsqueeze(-2),
+                out_buf[:bucket],
+            ],
+            self._remote_tail,
+            staged=[False, True, True, True, True, False, False, False, False, False],
+        )
 
     def _forward_decode_split(
         self,
@@ -551,6 +1078,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         num_decode_tokens: int,
         block_size: int,
         topk_indices: torch.Tensor,
+        global_local: torch.Tensor,
+        local_lens: torch.Tensor,
         tile_metadata,
         output: torch.Tensor,
     ) -> None:
@@ -560,7 +1089,6 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         fetch path is injected through ``_remote_staging_provider``; while it is
         None the remote pass fails closed rather than reading garbage.
         """
-        from vllm.v1.unified_kv.split_attention import UNSELECTED_SLOT
 
         assert self._remote_staging_provider is not None, (
             "Unified KV split attention reached a non-empty remote set but no "
@@ -575,7 +1103,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # untouched rather than risk retriggering the terminal fault.
             return
 
-        worker_placement = get_unified_kv_config().worker_page_placement
+        unified_kv_config = get_unified_kv_config()
+        worker_placement = unified_kv_config.worker_page_placement
         worker_lru = getattr(attn_metadata, "unified_kv_worker_lru", None)
         worker_row = getattr(attn_metadata, "unified_kv_worker_row", None)
         worker_patch = getattr(attn_metadata, "unified_kv_worker_patch", None)
@@ -599,29 +1128,51 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     + ", ".join(missing)
                 )
 
-        token_to_req = swa_metadata.token_to_req_indices[:num_decode_tokens]
+        token_to_req = swa_metadata.token_to_req_indices
+        if token_to_req.shape[0] < num_decode_tokens:
+            # Padded CUDA-graph replay: pad with req 0 (the req_id_per_token
+            # zero-fill convention); padded tokens are is_valid == False and
+            # are skipped by detect, the fetch, and admission.
+            token_to_req = torch.cat(
+                [
+                    token_to_req,
+                    token_to_req.new_zeros(
+                        num_decode_tokens - token_to_req.shape[0]
+                    ),
+                ]
+            )
+        token_to_req = token_to_req[:num_decode_tokens]
         is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
         req_ids = attn_metadata.req_id_per_token[:num_decode_tokens]
+        (
+            request_ids,
+            request_generations,
+            prompt_lens,
+            seq_lens_cpu,
+        ) = _pad_request_sequences(swa_metadata, num_decodes)
 
-        # Local pass: mask remote pages to the padding sentinel before global
-        # resolution. compute_global_topk_indices_and_lens expects compressed-
-        # token indices (it divides by block_size internally), so the remote
-        # positions must be -1 here or their sentinel becomes a slot id.
-        local_topk = torch.where(split_miss.is_remote, UNSELECTED_SLOT, topk_indices)
-        local_topk, _ = compact_selected_slots(local_topk)
-        global_local, local_lens = compute_global_topk_indices_and_lens(
-            local_topk,
-            token_to_req,
-            attn_metadata.block_table[:num_decodes],
-            block_size,
-            is_valid,
-        )
+        # Local pass inputs: remote-masked, compacted, and globally resolved
+        # by the fused detect launch in _forward_decode.
         local_indices = global_local.view(num_decode_tokens, 1, -1)
 
         # Submit the remote READ before local attention. Correctness-first NIXL
         # completion is host-polled after the local pass; a CUDA-native
         # completion bridge can later remove that host wait without changing
         # this provider boundary.
+        #
+        # The previous layer's deferred admission must finish before this
+        # fetch claims the staging arena: drain waits for its copies, patches
+        # the block table, and releases the arena.
+        admission_pipeline = None
+        fast_path = getattr(unified_kv_config, "worker_placement_fast_path", False)
+        if worker_placement and fast_path:
+            from vllm.v1.unified_kv.worker_placement import (
+                get_admission_pipeline,
+            )
+
+            admission_pipeline = get_admission_pipeline(worker_lru)
+        if admission_pipeline is not None:
+            admission_pipeline.drain()
         submit_kwargs = dict(
             req_ids=req_ids,
             is_valid=is_valid,
@@ -657,70 +1208,230 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         if page_fetch_epoch_map is None:
             page_fetch_epoch_map = {}
 
+        # Hand this layer's admission to the worker thread as early as
+        # possible: grouping and planning then overlap the attention below.
+        # Only the compact layout carries the slot contract the worker needs.
+        async_admission = (
+            admission_pipeline is not None
+            and persistent_kv_cache is not None
+            and getattr(prepared, "compact_slots", False)
+        )
+        if async_admission:
+            rows_by_req = []
+            for req_idx in range(num_decodes):
+                request_id = request_ids[req_idx]
+                if request_id is None:
+                    rows_by_req.append(())
+                    continue
+                generation = (
+                    request_generations[req_idx]
+                    if request_generations is not None
+                    else 0
+                )
+                rows_by_req.append(worker_row(request_id, generation, worker_group_idx))
+            admission_pipeline.submit(
+                prepared=prepared,
+                provider=self._remote_staging_provider,
+                worker_patch=worker_patch,
+                worker_patch_batch=getattr(
+                    attn_metadata, "unified_kv_worker_patch_batch", None
+                ),
+                page_ids=split_miss.page_ids,
+                remote_pages=split_miss.remote_pages,
+                token_to_req=token_to_req,
+                is_valid=is_valid,
+                persistent_kv_cache=persistent_kv_cache,
+                layer_name=self.prefix,
+                group_idx=worker_group_idx,
+                num_requests=num_decodes,
+                request_ids=request_ids,
+                request_generations=request_generations,
+                prompt_lens=prompt_lens,
+                access_steps=(
+                    list(seq_lens_cpu)
+                    if seq_lens_cpu is not None
+                    else swa_metadata.seq_lens[:num_decodes].tolist()
+                ),
+                rows_by_req=rows_by_req,
+                tokens_per_page=block_size,
+            )
+
         # The local/remote counts depend on this layer's sparse selection and
         # residency. FlashMLA plans may only be reused when those lengths are
-        # identical, so split passes use fresh per-layer plan holders.
-        local_tile_metadata = get_mla_metadata()[0]
-        remote_meta = get_mla_metadata()[0]
+        # identical, so split passes plan through fresh per-call holders
+        # inside the captured segments.
+        local_out = _local_out_buf(q.device, q.shape[2], q.dtype)[
+            :num_decode_tokens
+        ]
+        if self._local_head_graph is None:
+            from vllm.models.deepseek_v4.common.eager_graph import (
+                EagerSegmentGraph,
+            )
 
+            self._local_head_graph = EagerSegmentGraph(
+                f"ukv-local-head:{self.prefix}"
+            )
         try:
-            local_out, local_lse = flash_mla_with_kvcache(
-                q=q,
-                k_cache=swa_cache,
-                block_table=None,
-                head_dim_v=512,
-                tile_scheduler_metadata=local_tile_metadata,
-                cache_seqlens=None,
-                is_fp8_kvcache=True,
-                indices=swa_metadata.decode_swa_indices,
-                topk_length=swa_metadata.decode_swa_lens,
-                softmax_scale=self.scale,
-                attn_sink=None,  # applied once after the merge, never per pass
-                extra_k_cache=kv_cache,
-                extra_indices_in_kvcache=local_indices,
-                extra_topk_length=local_lens,
+            local_lse = self._local_head_graph.run(
+                num_decode_tokens,
+                [
+                    local_indices,
+                    local_lens,
+                    q,
+                    swa_metadata.decode_swa_lens,
+                    swa_metadata.decode_swa_indices,
+                    kv_cache,
+                    swa_cache,
+                ],
+                self._local_head,
+                staged=[True, True, True, False, False, False, False],
             )
             self._remote_staging_provider.wait(prepared)
 
-            # Remote pass: compressed KV only; SWA is suppressed via
-            # topk_length=0 (zero-width indices are rejected by the kernel).
-            zero_swa = torch.zeros_like(swa_metadata.decode_swa_lens)
-            remote_out, remote_lse = flash_mla_with_kvcache(
-                q=q,
-                k_cache=swa_cache,
-                block_table=None,
-                head_dim_v=512,
-                tile_scheduler_metadata=remote_meta,
-                cache_seqlens=None,
-                is_fp8_kvcache=True,
-                indices=swa_metadata.decode_swa_indices,
-                topk_length=zero_swa,
-                softmax_scale=self.scale,
-                attn_sink=None,
-                extra_k_cache=prepared.staging_cache.unsqueeze(-2),
-                extra_indices_in_kvcache=prepared.remote_indices,
-                extra_topk_length=prepared.remote_lens,
-            )
+            # Remote pass + merge + output write as one captured segment.
+            # Fresh per-call tensors (local results, the provider's staging
+            # indices) are staged through persistent buffers; everything
+            # else is verified stable by address. Buckets never seen during
+            # the startup capture phase run eagerly.
+            if self._remote_tail_graph is None:
+                from vllm.models.deepseek_v4.common.eager_graph import (
+                    EagerSegmentGraph,
+                )
 
-            merged, merged_lse = merge_split_attention(
-                local_out, local_lse, remote_out, remote_lse
+                self._remote_tail_graph = EagerSegmentGraph(
+                    f"ukv-remote-tail:{self.prefix}"
+                )
+            zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(
+                q.device
             )
-            merged = apply_attn_sink(merged, merged_lse, self.attn_sink)
-            output.unsqueeze(1).copy_(merged)
+            if os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "merge":
+                # Bisect mode: remote pass eager, only merge+copy captured.
+                remote_out, remote_lse = flash_mla_with_kvcache(
+                    q=q,
+                    k_cache=swa_cache,
+                    block_table=None,
+                    head_dim_v=512,
+                    tile_scheduler_metadata=get_mla_metadata()[0],
+                    cache_seqlens=None,
+                    is_fp8_kvcache=True,
+                    indices=swa_indices[:num_decode_tokens],
+                    topk_length=zero_lens[:num_decode_tokens],
+                    softmax_scale=self.scale,
+                    attn_sink=None,
+                    extra_k_cache=prepared.staging_cache.unsqueeze(-2),
+                    extra_indices_in_kvcache=prepared.remote_indices,
+                    extra_topk_length=prepared.remote_lens,
+                )
+                self._remote_tail_graph.run(
+                    num_decode_tokens,
+                    [
+                        local_out,
+                        local_lse,
+                        remote_out,
+                        remote_lse,
+                        out_buf[:num_decode_tokens],
+                    ],
+                    lambda lo, ll, ro, rl, ob: self._remote_tail(
+                        lo, ll, None, None, None, None, None, None, None, ob, ro, rl
+                    ),
+                    staged=[True, True, True, True, False],
+                )
+                output.copy_(out_buf[:num_decode_tokens])
+            elif os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "0":
+                # Kill switch: run the tail eagerly, writing output directly.
+                self._remote_tail(
+                    local_out,
+                    local_lse,
+                    prepared.remote_indices,
+                    prepared.remote_lens,
+                    q,
+                    zero_lens[:num_decode_tokens],
+                    swa_indices[:num_decode_tokens],
+                    prepared.staging_cache,
+                    swa_cache,
+                    output,
+                )
+            elif num_decode_tokens > zero_lens.shape[0]:
+                # Beyond the capture cap the grapher stays eager anyway;
+                # write the caller's output directly instead of the buffer.
+                self._remote_tail(
+                    local_out,
+                    local_lse,
+                    prepared.remote_indices,
+                    prepared.remote_lens,
+                    q,
+                    zero_lens[:num_decode_tokens],
+                    swa_indices[:num_decode_tokens],
+                    prepared.staging_cache,
+                    swa_cache,
+                    output,
+                )
+                # fall through to admission below
+            else:
+                self._remote_tail_graph.run(
+                    num_decode_tokens,
+                    [
+                        local_out,
+                        local_lse,
+                        prepared.remote_indices,
+                        prepared.remote_lens,
+                        q,
+                        zero_lens[:num_decode_tokens],
+                        swa_indices[:num_decode_tokens],
+                        prepared.staging_cache,
+                        swa_cache,
+                        out_buf[:num_decode_tokens],
+                    ],
+                    self._remote_tail,
+                    staged=[
+                        False,
+                        True,
+                        True,
+                        True,
+                        True,
+                        False,
+                        False,
+                        False,
+                        False,
+                        False,
+                    ],
+                )
+                output.copy_(out_buf[:num_decode_tokens])
 
             # Admission is ordered after attention consumed the staging bytes.
             if worker_placement:
-                for req_idx in range(num_decodes):
-                    request_id = (
-                        swa_metadata.unified_kv_request_ids[req_idx]
-                        if swa_metadata.unified_kv_request_ids is not None
-                        else None
+                if getattr(unified_kv_config, "worker_placement_fast_path", False):
+                    if async_admission:
+                        # The worker thread owns grouping, planning, copies,
+                        # and commit; the block-table patch and arena release
+                        # happen at the next drain point. Signal that the
+                        # consuming kernels are queued so its copies may run.
+                        admission_pipeline.signal_consumed()
+                        return
+                    self._admit_worker_pages_fast(
+                        prepared=prepared,
+                        persistent_kv_cache=persistent_kv_cache,
+                        swa_metadata=swa_metadata,
+                        attn_metadata=attn_metadata,
+                        split_miss=split_miss,
+                        num_decodes=num_decodes,
+                        block_size=block_size,
+                        token_to_req=token_to_req,
+                        is_valid=is_valid,
+                        worker_lru=worker_lru,
+                        worker_row=worker_row,
+                        worker_patch=worker_patch,
+                        worker_group_idx=worker_group_idx,
                     )
+                    self._remote_staging_provider.release_after_current_stream(prepared)
+                    return
+                for req_idx in range(num_decodes):
+                    request_id = request_ids[req_idx]
                     if request_id is None:
                         continue
                     generation = (
-                        swa_metadata.unified_kv_request_generations[req_idx]
-                        if swa_metadata.unified_kv_request_generations is not None
+                        request_generations[req_idx]
+                        if request_generations is not None
                         else 0
                     )
                     selected = split_miss.page_ids[token_to_req == req_idx].reshape(-1)
@@ -734,8 +1445,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         {int(page) for page in miss_pages.tolist() if int(page) >= 0}
                     )
                     prompt_len = (
-                        swa_metadata.unified_kv_prompt_lens[req_idx]
-                        if swa_metadata.unified_kv_prompt_lens is not None
+                        prompt_lens[req_idx]
+                        if prompt_lens is not None
                         else len(worker_row(request_id, generation, worker_group_idx))
                         * block_size
                     )
@@ -747,7 +1458,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         block_row=worker_row(request_id, generation, worker_group_idx),
                         prompt_len=int(prompt_len),
                         tokens_per_page=block_size,
-                        access_step=int(swa_metadata.seq_lens[req_idx].item()),
+                        access_step=(
+                            int(seq_lens_cpu[req_idx])
+                            if seq_lens_cpu is not None
+                            else int(swa_metadata.seq_lens[req_idx].item())
+                        ),
                     )
                     worker_lru.touch(
                         request_id=request_id,
@@ -755,7 +1470,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         layer_name=self.prefix,
                         group_idx=worker_group_idx,
                         logical_page_ids=selected_pages,
-                        access_step=int(swa_metadata.seq_lens[req_idx].item()),
+                        access_step=(
+                            int(seq_lens_cpu[req_idx])
+                            if seq_lens_cpu is not None
+                            else int(swa_metadata.seq_lens[req_idx].item())
+                        ),
                     )
                     remaps, _ = worker_lru.plan(
                         request_id=request_id,
@@ -764,7 +1483,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         group_idx=worker_group_idx,
                         miss_page_ids=miss_pages,
                         selected_page_ids=selected_pages,
-                        access_step=int(swa_metadata.seq_lens[req_idx].item()),
+                        access_step=(
+                            int(seq_lens_cpu[req_idx])
+                            if seq_lens_cpu is not None
+                            else int(swa_metadata.seq_lens[req_idx].item())
+                        ),
                     )
                     for remap in remaps:
                         page_key = next(
@@ -787,7 +1510,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         worker_patch(remap)
                     worker_lru.commit(
                         remaps,
-                        access_step=int(swa_metadata.seq_lens[req_idx].item()),
+                        access_step=(
+                            int(seq_lens_cpu[req_idx])
+                            if seq_lens_cpu is not None
+                            else int(swa_metadata.seq_lens[req_idx].item())
+                        ),
                     )
                 self._remote_staging_provider.release_after_current_stream(prepared)
                 return
@@ -889,6 +1616,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # record it and return normally so every rank stays in lockstep;
             # gpu_model_runner checks this after the full forward pass and
             # raises on every rank together.
+            if async_admission:
+                # Unblock the worker thread; its result is discarded with the
+                # doomed step, and the abort below releases the arena.
+                admission_pipeline.discard()
             torch.accelerator.synchronize()
             self._remote_staging_provider.abort(prepared)
             get_forward_context().additional_kwargs[UKV_PEER_FETCH_FAULT_CTX_KEY] = (
@@ -898,9 +1629,104 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         except Exception:
             # Error paths are rare; synchronize before recycling slots in case
             # a CUDA launch succeeded before a later host-side exception.
+            if async_admission:
+                admission_pipeline.discard()
             torch.accelerator.synchronize()
             self._remote_staging_provider.abort(prepared)
             raise
+
+    def _admit_worker_pages_fast(
+        self,
+        *,
+        prepared,
+        persistent_kv_cache: torch.Tensor | None,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+        attn_metadata: DeepseekV4FlashMLAMetadata,
+        split_miss,
+        num_decodes: int,
+        block_size: int,
+        token_to_req: torch.Tensor,
+        is_valid: torch.Tensor,
+        worker_lru,
+        worker_row,
+        worker_patch,
+        worker_group_idx: int,
+    ) -> None:
+        """Batched worker-placement admission for one split-attention layer.
+
+        Thin adapter over ``admit_worker_pages``: materializes the per-request
+        access steps in one transfer and defers staged-page identity
+        resolution until a remap actually needs it.
+        """
+
+        def resolve_page_keys():
+            mapping = {}
+            for key, _ in self._resolve_page_slots(prepared):
+                # First match wins, matching the previous linear scan.
+                mapping.setdefault((key.request_id, key.logical_page_id), key)
+            return mapping
+
+        def copy_staged_page(page_key, target_block_id) -> None:
+            self._remote_staging_provider.copy_staged_page_to_persistent(
+                prepared,
+                persistent_kv_cache,
+                target_block_id,
+                page_key=page_key,
+            )
+
+        # The compact peer-fetch layout stages compact position i into arena
+        # slot i with the page list CSR-dense over the batch, so admission
+        # resolves remaps to slots arithmetically and copies the whole layer
+        # in one pass; neither the page-slot table nor the page-key map is
+        # ever materialized on this path.
+        compact_slot_copy = None
+        if getattr(prepared, "compact_slots", False) and (
+            persistent_kv_cache is not None
+        ):
+            provider = self._remote_staging_provider
+
+            def compact_slot_copy(source_slots, target_block_ids) -> None:
+                provider.copy_staging_slots_to_persistent(
+                    prepared,
+                    persistent_kv_cache,
+                    source_slots,
+                    target_block_ids,
+                )
+
+        assert swa_metadata.seq_lens is not None
+        (
+            request_ids,
+            request_generations,
+            prompt_lens,
+            seq_lens_cpu,
+        ) = _pad_request_sequences(swa_metadata, num_decodes)
+        admit_worker_pages(
+            layer_name=self.prefix,
+            num_requests=num_decodes,
+            request_ids=request_ids,
+            request_generations=request_generations,
+            prompt_lens=prompt_lens,
+            access_steps=(
+                    list(seq_lens_cpu)
+                    if seq_lens_cpu is not None
+                    else swa_metadata.seq_lens[:num_decodes].tolist()
+                ),
+            page_ids=split_miss.page_ids,
+            remote_pages=split_miss.remote_pages,
+            token_to_req=token_to_req,
+            is_valid=is_valid,
+            tokens_per_page=block_size,
+            worker_lru=worker_lru,
+            worker_row=worker_row,
+            worker_patch=worker_patch,
+            worker_patch_batch=getattr(
+                attn_metadata, "unified_kv_worker_patch_batch", None
+            ),
+            group_idx=worker_group_idx,
+            resolve_page_keys=resolve_page_keys,
+            copy_staged_page=copy_staged_page,
+            compact_slot_copy=compact_slot_copy,
+        )
 
     def _forward_prefill(
         self,

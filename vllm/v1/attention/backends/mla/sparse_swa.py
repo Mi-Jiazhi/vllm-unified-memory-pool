@@ -174,6 +174,10 @@ class DeepseekSparseSWAMetadata:
     unified_kv_request_ids: tuple[str | None, ...] | None = None
     unified_kv_request_generations: tuple[int, ...] | None = None
     unified_kv_prompt_lens: tuple[int, ...] | None = None
+    # Host-side copy of seq_lens for the Unified KV admission clock. The
+    # builder already holds these values on the host; carrying them here
+    # avoids a per-layer seq_lens.tolist() D2H sync on the decode hot path.
+    unified_kv_seq_lens_cpu: tuple[int, ...] | None = None
     # CPU-side token identity is built once per scheduler step and reused by
     # every C4A layer.  Recomputing req_ids.detach().cpu().tolist() in each
     # layer otherwise repeats the same synchronization and Python mapping work.
@@ -488,6 +492,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         )
         unified_kv_token_request_ids = None
         unified_kv_token_request_generations = None
+        unified_kv_seq_lens_cpu = None
         if (
             common_attn_metadata.unified_kv_request_ids is not None
             and len(common_attn_metadata.unified_kv_request_ids) == num_reqs
@@ -506,6 +511,9 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 )
             unified_kv_token_request_ids = tuple(token_request_ids_list)
             unified_kv_token_request_generations = tuple(token_request_generations_list)
+            unified_kv_seq_lens_cpu = tuple(
+                int(v) for v in common_attn_metadata.seq_lens_cpu[:num_reqs].tolist()
+            )
 
         # Per-layer-type tile-scheduler plan holders. Empty FlashMLASchedMeta
         # per present DeepseekV4 layer type; the first flash_mla_with_kvcache call of
@@ -526,6 +534,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 common_attn_metadata.unified_kv_request_generations
             ),
             unified_kv_prompt_lens=common_attn_metadata.unified_kv_prompt_lens,
+            unified_kv_seq_lens_cpu=unified_kv_seq_lens_cpu,
             unified_kv_token_request_ids=unified_kv_token_request_ids,
             unified_kv_token_request_generations=(unified_kv_token_request_generations),
             decode_swa_indices=self.decode_swa_indices[:num_decode_tokens],

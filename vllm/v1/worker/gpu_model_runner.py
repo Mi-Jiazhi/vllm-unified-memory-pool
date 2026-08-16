@@ -1118,9 +1118,9 @@ class GPUModelRunner(
     def _get_unified_kv_worker_lru(self):
         """Return the lazily created worker-side Unified KV LRU manager."""
         if self._unified_kv_worker_lru is None:
-            from vllm.v1.unified_kv.worker_lru import WorkerKVLRU
+            from vllm.v1.unified_kv.worker_lru import make_worker_kv_lru
 
-            self._unified_kv_worker_lru = WorkerKVLRU()
+            self._unified_kv_worker_lru = make_worker_kv_lru()
         return self._unified_kv_worker_lru
 
     # Note: used for model runner override.
@@ -2376,6 +2376,32 @@ class GPUModelRunner(
                 [-1, remap.target_block_id],
             )
 
+        def _worker_patch_batch(remaps):
+            # Merge one request's remaps into a single block-table patch.
+            # Remaps arrive grouped per request from the worker placement
+            # driver, but bucket defensively in case callers interleave.
+            by_request: dict[tuple[str, int], list] = {}
+            for remap in remaps:
+                key = (remap.request_id, remap.group_idx)
+                by_request.setdefault(key, []).append(remap)
+            for (request_id, group_idx), group in by_request.items():
+                request = self.requests.get(request_id)
+                if request is None:
+                    continue
+                cols: list[int] = []
+                block_ids: list[int] = []
+                for remap in group:
+                    cols.append(remap.victim_logical_page_id)
+                    block_ids.append(-1)
+                    cols.append(remap.logical_page_id)
+                    block_ids.append(remap.target_block_id)
+                self.input_batch.patch_block_table_entries(
+                    request,
+                    group_idx,
+                    cols,
+                    block_ids,
+                )
+
         cm_base = CommonAttentionMetadata(
             query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
             query_start_loc_cpu=self.query_start_loc.cpu[: num_reqs_padded + 1],
@@ -2394,14 +2420,23 @@ class GPUModelRunner(
             positions=self.positions[:num_tokens_padded],
             mm_req_doc_ranges=req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
-            unified_kv_request_ids=tuple(self.input_batch.req_ids[:num_reqs]),
+            # Padded replay: num_reqs is the padded count, so the per-request
+            # tuples are padded too (None/0 entries never own tokens — padded
+            # query lens are 0). This keeps the sparse-SWA builder's
+            # len == num_reqs gate open under replay; without it the per-token
+            # identity tuples are dropped and every layer's staging submit
+            # pays a req_ids.cpu() host sync.
+            unified_kv_request_ids=tuple(self.input_batch.req_ids[:num_reqs])
+            + (None,) * (num_reqs_padded - num_reqs),
             unified_kv_request_generations=tuple(
                 self.requests[req_id].request_generation
                 for req_id in self.input_batch.req_ids[:num_reqs]
-            ),
+            )
+            + (0,) * (num_reqs_padded - num_reqs),
             unified_kv_prompt_lens=tuple(
                 int(value) for value in self.input_batch.num_prompt_tokens[:num_reqs]
-            ),
+            )
+            + (0,) * (num_reqs_padded - num_reqs),
             unified_kv_computed_starts=tuple(
                 int(value)
                 for value in self.input_batch.num_computed_tokens_cpu[:num_reqs]
@@ -2410,6 +2445,7 @@ class GPUModelRunner(
             unified_kv_group_idx=0,
             unified_kv_worker_row=_worker_row,
             unified_kv_worker_patch=_worker_patch,
+            unified_kv_worker_patch_batch=_worker_patch_batch,
         )
 
         if self.dcp_world_size > 1:
@@ -4422,6 +4458,26 @@ class GPUModelRunner(
 
             from vllm.v1.unified_kv.config import get_unified_kv_config
             from vllm.v1.unified_kv.peer_fetch import UKV_PEER_FETCH_FAULT_CTX_KEY
+            from vllm.v1.unified_kv.worker_placement import (
+                drain_admission_pipeline,
+            )
+
+            # The async admission pipeline defers the trailing layer's work
+            # to here: patch the block table and release the staging arena.
+            # A worker error is funneled into the peer-fetch fault channel so
+            # all TP ranks raise together below instead of diverging.
+            try:
+                drain_admission_pipeline()
+            except Exception as admission_error:
+                if (
+                    get_unified_kv_config().split_attention_enabled
+                    and self.parallel_config.tensor_parallel_size > 1
+                ):
+                    get_forward_context().additional_kwargs[
+                        UKV_PEER_FETCH_FAULT_CTX_KEY
+                    ] = ("admission", str(admission_error))
+                else:
+                    raise
 
             if (
                 get_unified_kv_config().split_attention_enabled

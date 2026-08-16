@@ -445,6 +445,10 @@ class NixlBaseConnectorScheduler:
         logical page, which is exactly what a consumer request names.
         """
         if not self._unified_kv_peer_fetch_enabled or prefill_request_id <= 0:
+            import logging
+            logging.getLogger(__name__).warning(
+                "UKV install SKIPPED: peer_fetch_enabled=%s prefill_request_id=%s",
+                self._unified_kv_peer_fetch_enabled, prefill_request_id)
             return
         rows = tuple(tuple(int(block) for block in group) for group in block_ids)
         if not rows or not rows[0]:

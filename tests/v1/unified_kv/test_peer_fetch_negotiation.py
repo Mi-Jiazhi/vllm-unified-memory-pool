@@ -549,6 +549,9 @@ def test_resolve_request_ids_refuses_a_batch_it_cannot_describe(ext):
         assert ids is not None
         assert ids.tolist() == [11, 12]
         assert ids.dtype == torch.int64 and ids.is_cuda
+        # Identical batches reuse the cached device tensor instead of paying
+        # another host-to-device upload per layer.
+        assert negotiator.resolve_request_ids(("ra", "rb")) is ids
         # A missing ordinal, an unknown request, another producer, and a handoff
         # that never carried an id are all fallbacks rather than errors.
         assert negotiator.resolve_request_ids(("ra", None)) is None
@@ -556,6 +559,10 @@ def test_resolve_request_ids_refuses_a_batch_it_cannot_describe(ext):
         assert negotiator.resolve_request_ids(("ra", "rc")) is None
         assert negotiator.resolve_request_ids(("ra", "rd")) is None
         assert negotiator.resolve_request_ids(()) is None
+        # A different batch resolves to a fresh tensor with its own contents.
+        ids_b = negotiator.resolve_request_ids(("rb",))
+        assert ids_b is not None and ids_b is not ids
+        assert ids_b.tolist() == [12]
     finally:
         negotiator.shutdown()
 

@@ -796,6 +796,21 @@ class VllmConfig:
         )
         self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
+    def _validate_unified_kv_conservation(self) -> None:
+        """Fail closed on deployment facts required by pool conservation."""
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        config = get_unified_kv_config()
+        if not config.conserve_pool:
+            return
+        config.validate_conservation_runtime(
+            producer_prefix_caching=(
+                self.cache_config.enable_prefix_caching
+                if config.role == "producer"
+                else None
+            ),
+        )
+
     def _post_init_kv_transfer_config(self) -> None:
         """Update KVTransferConfig based on top-level configs in VllmConfig.
 
@@ -1193,6 +1208,7 @@ class VllmConfig:
 
         self._maybe_override_unified_kv_cudagraph_mode()
         self._maybe_override_dynamic_sd_cudagraph_mode()
+        self._validate_unified_kv_conservation()
 
         if (
             self.compilation_config.cudagraph_mode.requires_piecewise_compilation()

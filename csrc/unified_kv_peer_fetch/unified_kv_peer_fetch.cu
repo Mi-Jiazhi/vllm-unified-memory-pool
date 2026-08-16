@@ -29,7 +29,9 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <map>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -39,11 +41,11 @@
 
 namespace py = pybind11;
 
-#define CHECK_CUDA(call)                                             \
-  do {                                                               \
-    cudaError_t _e = (call);                                         \
-    TORCH_CHECK(_e == cudaSuccess, "CUDA error at ", __FILE__, ":",   \
-                __LINE__, ": ", cudaGetErrorString(_e));             \
+#define CHECK_CUDA(call)                                                      \
+  do {                                                                        \
+    cudaError_t _e = (call);                                                  \
+    TORCH_CHECK(_e == cudaSuccess, "CUDA error at ", __FILE__, ":", __LINE__, \
+                ": ", cudaGetErrorString(_e));                                \
   } while (0)
 
 #define CHECK_CU(call)                                                     \
@@ -52,7 +54,7 @@ namespace py = pybind11;
     if (_e != CUDA_SUCCESS) {                                              \
       const char* _msg = "unknown";                                        \
       cuGetErrorString(_e, &_msg);                                         \
-      TORCH_CHECK(false, "CUDA driver error at ", __FILE__, ":", __LINE__,  \
+      TORCH_CHECK(false, "CUDA driver error at ", __FILE__, ":", __LINE__, \
                   ": ", _msg);                                             \
     }                                                                      \
   } while (0)
@@ -71,6 +73,11 @@ constexpr int UKV_PERSISTENT_CTAS = 4;
 constexpr int UKV_PERSISTENT_THREADS = 128;
 constexpr uint32_t UKV_TMA_MAX_BOX_ROWS = 256;
 constexpr int32_t UKV_UNSELECTED_SLOT = -1;
+// How long the copy engine waits for an in-flight install before declaring
+// UKV_FAULT_UNKNOWN_REQUEST_ID. The eager install flush lands when the
+// producer's current step ends, so the bound must cover one long prefill
+// step; the consumer's completion-wait bound (~12.8s) stays far above it.
+constexpr uint64_t UKV_UNKNOWN_ID_RETRY_NS = 12800000000ull;  // ~12.8s, covers one long prefill step
 
 // Fault codes. Any non-zero value after a request has been published is
 // terminal: the fast path is already committed, so no correct fallback exists.
@@ -106,7 +113,8 @@ struct alignas(128) FetchRequest {
 };
 
 // One slot, one producer, one consumer. ``request_ready == 1`` is backpressure,
-// not an error: it only says the shared slot is still owned by the Prefill side.
+// not an error: it only says the shared slot is still owned by the Prefill
+// side.
 struct alignas(128) FetchControl {
   uint32_t request_ready;
   uint32_t completion_seq;
@@ -126,8 +134,8 @@ struct UkvRequestSlot {
 // Device helpers
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ uint32_t ukv_acquire_load_u32(
-    const uint32_t* address) {
+__device__ __forceinline__ uint32_t
+ukv_acquire_load_u32(const uint32_t* address) {
   uint32_t value;
   asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
                : "=r"(value)
@@ -142,14 +150,35 @@ __device__ __forceinline__ void ukv_release_store_u32(uint32_t* address,
                : "memory");
 }
 
+__device__ __forceinline__ void ukv_debug_add(uint64_t* address,
+                                              uint64_t value) {
+  atomicAdd(reinterpret_cast<unsigned long long*>(address),
+            static_cast<unsigned long long>(value));
+}
+
+__device__ __forceinline__ uint64_t ukv_globaltimer() {
+  uint64_t value;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(value));
+  return value;
+}
+
+// Write a cross-GPU timestamp when debug timing is armed. Slots 9..13 of the
+// debug buffer hold the per-round globaltimer stamps (ns): publish flag
+// write, leader grab, completion flag write, spin start, spin observed.
+__device__ __forceinline__ void ukv_debug_stamp(uint64_t* base, int slot) {
+  if (base != nullptr) {
+    base[slot] = ukv_globaltimer();
+  }
+}
+
 // The request table is host-mutated (cudaMemcpy) while this persistent kernel
 // keeps running, so nothing here is a fresh device-side write the compiler can
 // see. Without acquire semantics it is free to treat a slot's fields as
 // loop-invariant and cache them for the kernel's entire lifetime, which reads
 // as a permanently-stale table instead of the plain hazard the host-side
 // ordering comments already account for.
-__device__ __forceinline__ uint64_t ukv_acquire_load_u64(
-    const uint64_t* address) {
+__device__ __forceinline__ uint64_t
+ukv_acquire_load_u64(const uint64_t* address) {
   uint64_t value;
   asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
                : "=l"(value)
@@ -169,8 +198,8 @@ __device__ __forceinline__ void ukv_raise_fault(FetchControl* control,
 }
 
 // splitmix64 finalizer: cheap and well mixed for near-sequential request ids.
-__device__ __host__ __forceinline__ uint64_t ukv_hash_request_id(
-    uint64_t request_id) {
+__device__ __host__ __forceinline__ uint64_t
+ukv_hash_request_id(uint64_t request_id) {
   uint64_t x = request_id;
   x ^= x >> 30;
   x *= 0xbf58476d1ce4e5b9ull;
@@ -240,10 +269,10 @@ __global__ void ukv_mark_miss_pages_kernel(
       ukv_raise_fault(control, UKV_FAULT_CAPACITY_OVERFLOW, logical_page);
       continue;
     }
-    uint32_t* word = page_bitmap +
-                     static_cast<int64_t>(request_index) *
-                         UKV_BITMAP_WORDS_PER_REQUEST +
-                     (logical_page >> 5);
+    uint32_t* word =
+        page_bitmap +
+        static_cast<int64_t>(request_index) * UKV_BITMAP_WORDS_PER_REQUEST +
+        (logical_page >> 5);
     atomicOr(word, 1u << (logical_page & 31));
   }
 }
@@ -284,7 +313,7 @@ __global__ void ukv_publish_miss_pages_kernel(
     int32_t* __restrict__ offsets_out,   // [num_requests + 1], decode-local
     int32_t* __restrict__ page_ids_out,  // [max_miss_pages], decode-local
     int32_t* __restrict__ total_out, int max_miss_pages, int slot_wait_iters,
-    int publish) {
+    int publish, uint64_t* debug_ts) {
   __shared__ int32_t s_offsets[UKV_MAX_BATCH_REQUESTS + 1];
   // A fault here means "this round produces nothing usable" rather than a
   // trap: trapping would tear down the whole CUDA context for a condition
@@ -367,6 +396,7 @@ __global__ void ukv_publish_miss_pages_kernel(
     // Publish only once the whole payload is visible system-wide.
     __threadfence_system();
     ukv_release_store_u32(&control->request_ready, 1u);
+    ukv_debug_stamp(debug_ts, 9);
   }
 }
 
@@ -469,7 +499,18 @@ __global__ void ukv_wait_request_slot_kernel(FetchControl* __restrict__ control,
 
 __global__ void ukv_wait_completion_kernel(FetchControl* __restrict__ control,
                                            uint32_t fetch_seq,
-                                           int timeout_iters) {
+                                           int timeout_iters,
+                                           uint64_t* debug_ts) {
+  ukv_debug_stamp(debug_ts, 12);
+  // Slot 14: first moment this consumer sees the producer claim the slot
+  // (request_ready flipped to 0). Splits wake+flight from producer work.
+  if (debug_ts != nullptr) {
+    while (ukv_acquire_load_u32(&control->request_ready) != 0u &&
+           control->fault_code == UKV_FAULT_NONE) {
+      __nanosleep(64);
+    }
+    ukv_debug_stamp(debug_ts, 14);
+  }
   // A fault observed here was raised by the *other* process (producer or
   // decode) sharing this control block over CUDA IPC. Returning lets that
   // fault propagate through the ordinary Python-level raise_on_fault() path
@@ -480,6 +521,7 @@ __global__ void ukv_wait_completion_kernel(FetchControl* __restrict__ control,
       return;
     }
     if (ukv_acquire_load_u32(&control->completion_seq) == fetch_seq) {
+      ukv_debug_stamp(debug_ts, 13);
       return;
     }
     if (timeout_iters > 0 && ++iters > timeout_iters) {
@@ -597,6 +639,10 @@ struct UkvPersistentArgs {
   uint32_t* done_count;
   int use_tma;
   uint32_t tma_tile_columns;
+  // Optional per-stage cycle counters (UKV_DEBUG_TIMING); nullptr in
+  // production. Slots: 0 leader wake, 1 snapshot, 2 steal+sync, 3 lookup,
+  // 4 copy, 5 completion tail, 6 rounds, 7 pages.
+  uint64_t* debug_times;
 #if defined(UKV_ENABLE_TMA)
   const CUtensorMap* source_descriptors;  // [num_layers]
   const CUtensorMap* staging_descriptor;
@@ -607,8 +653,9 @@ struct UkvPersistentArgs {
 // touches the shared slot, because it releases the slot early — right after
 // snapshotting — so the other CTAs must wake on a separate, monotonically
 // increasing signal instead of on the slot itself.
-__global__ __launch_bounds__(UKV_PERSISTENT_THREADS) void
-ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
+__global__
+__launch_bounds__(UKV_PERSISTENT_THREADS) void ukv_peer_fetch_persistent_kernel(
+    UkvPersistentArgs args) {
   extern __shared__ __align__(128) uint8_t ukv_smem[];
   __shared__ uint32_t s_state;
   __shared__ uint32_t s_page;
@@ -623,6 +670,8 @@ ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
   while (true) {
     if (leader) {
       if (threadIdx.x == 0) {
+        ukv_debug_stamp(args.debug_times, 15);
+        uint64_t dbg_t0 = args.debug_times ? clock64() : 0;
         while (true) {
           if (atomicAdd(args.stop_flag, 0) != 0) {
             s_state = 1u;
@@ -630,9 +679,14 @@ ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
           }
           if (ukv_acquire_load_u32(&control->request_ready) != 0u) {
             s_state = 2u;
+            ukv_debug_stamp(args.debug_times, 10);
             break;
           }
           __nanosleep(512);
+        }
+        if (args.debug_times) {
+          ukv_debug_add(&args.debug_times[0], clock64() - dbg_t0);
+          ukv_debug_add(&args.debug_times[6], 1ull);
         }
       }
       __syncthreads();
@@ -645,6 +699,7 @@ ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
       }
 
       if (threadIdx.x == 0) {
+        uint64_t dbg_t1 = args.debug_times ? clock64() : 0;
         uint32_t request_count = args.request->request_count;
         if (request_count > UKV_MAX_BATCH_REQUESTS) {
           // A fault here degrades this round to an empty one instead of
@@ -658,6 +713,9 @@ ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
         snapshot->fetch_seq = args.request->fetch_seq;
         snapshot->layer_index = args.request->layer_index;
         snapshot->request_count = request_count;
+        if (args.debug_times) {
+          ukv_debug_add(&args.debug_times[1], clock64() - dbg_t1);
+        }
       }
       __syncthreads();
       const uint32_t request_count = snapshot->request_count;
@@ -671,13 +729,14 @@ ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
       __syncthreads();
       if (threadIdx.x == 0 &&
           snapshot->request_page_offsets[request_count] > UKV_MAX_MISS_PAGES) {
-        ukv_raise_fault(
-            control, UKV_FAULT_BAD_PAGE_COUNT,
-            static_cast<int32_t>(snapshot->request_page_offsets[request_count]));
+        ukv_raise_fault(control, UKV_FAULT_BAD_PAGE_COUNT,
+                        static_cast<int32_t>(
+                            snapshot->request_page_offsets[request_count]));
         snapshot->request_page_offsets[request_count] = 0u;
       }
       __syncthreads();
-      const uint32_t total_pages = snapshot->request_page_offsets[request_count];
+      const uint32_t total_pages =
+          snapshot->request_page_offsets[request_count];
       for (uint32_t i = threadIdx.x; i < total_pages; i += blockDim.x) {
         snapshot->logical_page_ids[i] = args.request->logical_page_ids[i];
       }
@@ -730,16 +789,28 @@ ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
 
       // Work-stealing over pages: per-request page counts are uneven, so a
       // shared counter balances better than a static per-CTA split.
+      uint64_t dbg_loop =
+          (args.debug_times && threadIdx.x == 0) ? clock64() : 0;
       while (true) {
+        const uint64_t dbg_page =
+            (args.debug_times && threadIdx.x == 0) ? clock64() : 0;
+        uint64_t dbg_t2 = (args.debug_times && threadIdx.x == 0) ? clock64() : 0;
         if (threadIdx.x == 0) {
           s_page = atomicAdd(args.next_page_index, 1u);
         }
         __syncthreads();
+        if (args.debug_times && threadIdx.x == 0) {
+          const uint64_t d = clock64() - dbg_t2;
+          ukv_debug_add(&args.debug_times[2], d);
+          atomicMax(reinterpret_cast<unsigned long long*>(&args.debug_times[22]),
+                    static_cast<unsigned long long>(d));
+        }
         const uint32_t page_index = s_page;
         if (page_index >= total_pages) {
           break;
         }
 
+        uint64_t dbg_t3 = (args.debug_times && threadIdx.x == 0) ? clock64() : 0;
         // Owning request of this page: upper_bound - 1 over the CSR offsets.
         int32_t lo = 0;
         int32_t hi = static_cast<int32_t>(request_count);
@@ -763,14 +834,30 @@ ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
             snapshot->prefill_request_ids[request_index];
         const uint32_t logical_page_id = snapshot->logical_page_ids[page_index];
 
-        const int slot =
-            ukv_lookup_request_slot(args.slots, prefill_request_id);
+        int slot = ukv_lookup_request_slot(args.slots, prefill_request_id);
         if (slot < 0) {
-          if (threadIdx.x == 0) {
-            ukv_raise_fault(control, UKV_FAULT_UNKNOWN_REQUEST_ID,
-                            static_cast<int32_t>(prefill_request_id));
+          // A freshly handed-off request's install can still be in flight:
+          // the eager flush RPC is applied when the producer's current step
+          // ends, and a consumer that started on the warm subset publishes
+          // its first fetch immediately. That timing race is not an error,
+          // so wait for the install within a bounded window; a genuinely
+          // unknown id still faults, one bound later.
+          const uint64_t deadline =
+              ukv_globaltimer() + UKV_UNKNOWN_ID_RETRY_NS;
+          if (args.debug_times && threadIdx.x == 0) {
+            ukv_debug_add(&args.debug_times[25], 1);
           }
-          continue;
+          do {
+            __nanosleep(1000);
+            slot = ukv_lookup_request_slot(args.slots, prefill_request_id);
+          } while (slot < 0 && ukv_globaltimer() < deadline);
+          if (slot < 0) {
+            if (threadIdx.x == 0) {
+              ukv_raise_fault(control, UKV_FAULT_UNKNOWN_REQUEST_ID,
+                              static_cast<int32_t>(prefill_request_id));
+            }
+            continue;
+          }
         }
         const uint32_t slot_num_pages = ukv_acquire_load_u32(
             reinterpret_cast<const uint32_t*>(&args.slots[slot].num_pages));
@@ -781,9 +868,9 @@ ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
           }
           continue;
         }
-        const int32_t slot_row_offset =
-            static_cast<int32_t>(ukv_acquire_load_u32(
-                reinterpret_cast<const uint32_t*>(&args.slots[slot].row_offset)));
+        const int32_t slot_row_offset = static_cast<int32_t>(
+            ukv_acquire_load_u32(reinterpret_cast<const uint32_t*>(
+                &args.slots[slot].row_offset)));
         const int64_t row = static_cast<int64_t>(slot_row_offset) +
                             static_cast<int64_t>(logical_page_id);
         if (row < 0 || row >= args.block_row_capacity) {
@@ -815,6 +902,14 @@ ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
           }
           continue;
         }
+        if (args.debug_times && threadIdx.x == 0) {
+          const uint64_t d = clock64() - dbg_t3;
+          ukv_debug_add(&args.debug_times[3], d);
+          ukv_debug_add(&args.debug_times[7], 1ull);
+          atomicMax(reinterpret_cast<unsigned long long*>(&args.debug_times[23]),
+                    static_cast<unsigned long long>(d));
+        }
+        uint64_t dbg_t4 = (args.debug_times && threadIdx.x == 0) ? clock64() : 0;
 
 #if defined(UKV_ENABLE_TMA)
         if (args.use_tma != 0) {
@@ -835,14 +930,35 @@ ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
             ukv_mbarrier_arrive_expect_tx(mbar, args.payload_bytes);
             ukv_tma_load_2d(ukv_smem, &args.source_descriptors[layer_index], 0,
                             source_row, mbar);
+            uint64_t dbg_tw = args.debug_times ? clock64() : 0;
             while (!ukv_mbarrier_try_wait(mbar, 0u)) {
               __nanosleep(8);
             }
+            if (args.debug_times) {
+              ukv_debug_add(&args.debug_times[18], clock64() - dbg_tw);
+            }
+            dbg_tw = args.debug_times ? clock64() : 0;
             ukv_tma_store_2d(args.staging_descriptor, ukv_smem, 0,
                              destination_row);
             ukv_tma_store_commit_wait();
+            if (args.debug_times) {
+              ukv_debug_add(&args.debug_times[19], clock64() - dbg_tw);
+              const uint64_t d = clock64() - dbg_t4;
+              ukv_debug_add(&args.debug_times[4], d);
+              atomicMax(reinterpret_cast<unsigned long long*>(&args.debug_times[24]),
+                        static_cast<unsigned long long>(d));
+            }
           }
           __syncthreads();
+          if (args.debug_times && threadIdx.x == 0) {
+            const uint64_t page_wall = clock64() - dbg_page;
+            atomicMax(
+                reinterpret_cast<unsigned long long*>(&args.debug_times[20]),
+                static_cast<unsigned long long>(page_wall));
+            if (page_wall > 99000ull) {
+              ukv_debug_add(&args.debug_times[21], 1ull);
+            }
+          }
           continue;
         }
 #endif
@@ -850,17 +966,38 @@ ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
                              args.staging_base + destination_offset,
                              args.payload_bytes);
         __syncthreads();
+        if (args.debug_times && threadIdx.x == 0) {
+          ukv_debug_add(&args.debug_times[4], clock64() - dbg_t4);
+          const uint64_t page_wall = clock64() - dbg_page;
+          atomicMax(
+              reinterpret_cast<unsigned long long*>(&args.debug_times[20]),
+              static_cast<unsigned long long>(page_wall));
+          if (page_wall > 99000ull) {  // >50us at 1.98GHz
+            ukv_debug_add(&args.debug_times[21], 1ull);
+          }
+        }
+      }
+      if (args.debug_times && threadIdx.x == 0) {
+        const uint64_t wall = clock64() - dbg_loop;
+        ukv_debug_add(&args.debug_times[8], wall);
+        atomicMax(reinterpret_cast<unsigned long long*>(&args.debug_times[16]),
+                  static_cast<unsigned long long>(wall));
+        if (wall > 1980000ull) {  // >1ms at 1.98GHz
+          ukv_debug_add(&args.debug_times[17], 1ull);
+        }
       }
     }
 
     // Grid-wide completion. The counter is monotonic and never reset, so a CTA
     // racing ahead into the next round cannot corrupt this round's tally.
     if (threadIdx.x == 0) {
+      uint64_t dbg_t5 = args.debug_times ? clock64() : 0;
       __threadfence_system();
       const uint32_t arrived = atomicAdd(args.done_count, 1u) + 1u;
       if (arrived == round * num_ctas) {
         __threadfence_system();
         ukv_release_store_u32(&control->completion_seq, fetch_seq);
+        ukv_debug_stamp(args.debug_times, 11);
       }
       if (leader) {
         // The leader must not reset next_page_index for the next round until
@@ -868,6 +1005,9 @@ ukv_peer_fetch_persistent_kernel(UkvPersistentArgs args) {
         while (atomicAdd(args.done_count, 0u) < round * num_ctas) {
           __nanosleep(32);
         }
+      }
+      if (args.debug_times) {
+        ukv_debug_add(&args.debug_times[5], clock64() - dbg_t5);
       }
     }
     __syncthreads();
@@ -1003,7 +1143,7 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
                            int64_t num_requests, int64_t storage_block_size,
                            int64_t fetch_seq, int64_t layer_index,
                            int64_t control_ptr, int64_t request_ptr,
-                           int64_t slot_wait_iters) {
+                           int64_t slot_wait_iters, int64_t debug_ptr) {
   ukv_check_int32(topk_indices, "topk_indices");
   ukv_check_int32(token_to_request, "token_to_request");
   TORCH_CHECK(topk_indices.dim() == 2, "topk_indices must be 2D");
@@ -1013,8 +1153,8 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
               "is_remote must have dtype bool");
   TORCH_CHECK(is_remote.is_contiguous(), "is_remote must be contiguous");
   TORCH_CHECK(num_requests > 0 && num_requests <= UKV_MAX_BATCH_REQUESTS,
-              "num_requests must be in (0, ", UKV_MAX_BATCH_REQUESTS,
-              "], got ", num_requests);
+              "num_requests must be in (0, ", UKV_MAX_BATCH_REQUESTS, "], got ",
+              num_requests);
   TORCH_CHECK(storage_block_size > 0, "storage_block_size must be positive");
   TORCH_CHECK(prefill_request_ids.scalar_type() == torch::kUInt64 ||
                   prefill_request_ids.scalar_type() == torch::kInt64,
@@ -1033,12 +1173,45 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
 
   const auto options =
       torch::TensorOptions().dtype(torch::kInt32).device(topk_indices.device());
-  auto page_bitmap =
-      torch::zeros({num_requests, UKV_BITMAP_WORDS_PER_REQUEST}, options);
-  auto request_counts = torch::empty({num_requests}, options);
-  auto request_page_offsets = torch::empty({num_requests + 1}, options);
-  auto logical_page_ids = torch::empty({UKV_MAX_MISS_PAGES}, options);
-  auto total_pages = torch::zeros({1}, options);
+  // Reused per-(num_requests) output sets in a small ring. The publish
+  // outputs are consumed only on the calling stream (map_staging) or read
+  // by the host after the admission drain for a later layer, so four sets
+  // of depth give every consumer several layers of slack before a set is
+  // rewritten. The tensors are big enough (UKV_MAX_MISS_PAGES) that
+  // allocating them per layer showed up in profiles.
+  struct PublishBuffers {
+    torch::Tensor page_bitmap;
+    torch::Tensor request_counts;
+    torch::Tensor request_page_offsets;
+    torch::Tensor logical_page_ids;
+    torch::Tensor total_pages;
+  };
+  static std::map<int64_t, std::pair<int, std::array<PublishBuffers, 4>>>
+      rings;
+  auto& ring = rings[num_requests];
+  PublishBuffers* buffers;
+  if (ring.second[0].page_bitmap.defined()) {
+    buffers = &ring.second[ring.first];
+    ring.first = (ring.first + 1) % 4;
+    buffers->page_bitmap.zero_();
+    buffers->total_pages.zero_();
+  } else {
+    for (auto& set : ring.second) {
+      set.page_bitmap = torch::zeros(
+          {num_requests, UKV_BITMAP_WORDS_PER_REQUEST}, options);
+      set.request_counts = torch::empty({num_requests}, options);
+      set.request_page_offsets = torch::empty({num_requests + 1}, options);
+      set.logical_page_ids = torch::empty({UKV_MAX_MISS_PAGES}, options);
+      set.total_pages = torch::zeros({1}, options);
+    }
+    buffers = &ring.second[ring.first];
+    ring.first = (ring.first + 1) % 4;
+  }
+  auto& page_bitmap = buffers->page_bitmap;
+  auto& request_counts = buffers->request_counts;
+  auto& request_page_offsets = buffers->request_page_offsets;
+  auto& logical_page_ids = buffers->logical_page_ids;
+  auto& total_pages = buffers->total_pages;
 
   auto* control = reinterpret_cast<FetchControl*>(control_ptr);
   auto* request = reinterpret_cast<FetchRequest*>(request_ptr);
@@ -1069,7 +1242,8 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
       static_cast<uint32_t>(layer_index), request, control,
       request_page_offsets.data_ptr<int32_t>(),
       logical_page_ids.data_ptr<int32_t>(), total_pages.data_ptr<int32_t>(),
-      UKV_MAX_MISS_PAGES, static_cast<int>(slot_wait_iters), publish);
+      UKV_MAX_MISS_PAGES, static_cast<int>(slot_wait_iters), publish,
+      reinterpret_cast<uint64_t*>(debug_ptr));
   CHECK_CUDA(cudaGetLastError());
   return {request_page_offsets, logical_page_ids, total_pages};
 }
@@ -1130,13 +1304,92 @@ void ukv_wait_request_slot(int64_t control_ptr, int64_t timeout_iters) {
   CHECK_CUDA(cudaGetLastError());
 }
 
+// The whole slot-wait choreography as one host call: order the side stream
+// behind the main stream's queued work, spin there, then order the main
+// stream behind the spin. Doing this from Python costs six stream/event API
+// crossings (~80us host time per layer); here it is one pybind call and the
+// host never blocks. The events live here because torch.cuda.Event handles
+// are lazily created and cannot be shared before their first record. The
+// decode worker is single-device, so a process-static pair is safe; enqueues
+// are host-serialized, so re-recording across calls keeps generation order.
+void ukv_wait_request_slot_ordered(int64_t control_ptr, int64_t main_stream,
+                                   int64_t side_stream, int64_t timeout_iters) {
+  TORCH_CHECK(control_ptr != 0, "control_ptr must be non-zero");
+  static cudaEvent_t join_event = nullptr;
+  static cudaEvent_t ready_event = nullptr;
+  if (join_event == nullptr) {
+    CHECK_CUDA(cudaEventCreateWithFlags(&join_event, cudaEventDisableTiming));
+    CHECK_CUDA(cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming));
+  }
+  cudaStream_t main_s = reinterpret_cast<cudaStream_t>(main_stream);
+  cudaStream_t side_s = reinterpret_cast<cudaStream_t>(side_stream);
+  CHECK_CUDA(cudaEventRecord(join_event, main_s));
+  CHECK_CUDA(cudaStreamWaitEvent(side_s, join_event, 0));
+  ukv_wait_request_slot_kernel<<<1, 1, 0, side_s>>>(
+      reinterpret_cast<FetchControl*>(control_ptr),
+      static_cast<int>(timeout_iters));
+  CHECK_CUDA(cudaGetLastError());
+  CHECK_CUDA(cudaEventRecord(ready_event, side_s));
+  CHECK_CUDA(cudaStreamWaitEvent(main_s, ready_event, 0));
+}
+
 void ukv_wait_completion(int64_t control_ptr, int64_t fetch_seq,
-                         int64_t timeout_iters) {
+                         int64_t timeout_iters, int64_t debug_ptr) {
   TORCH_CHECK(control_ptr != 0, "control_ptr must be non-zero");
   ukv_wait_completion_kernel<<<1, 1, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<FetchControl*>(control_ptr),
-      static_cast<uint32_t>(fetch_seq), static_cast<int>(timeout_iters));
+      static_cast<uint32_t>(fetch_seq), static_cast<int>(timeout_iters),
+      reinterpret_cast<uint64_t*>(debug_ptr));
   CHECK_CUDA(cudaGetLastError());
+}
+
+// Process-static events for the publish -> completion-wait -> fetch-done
+// chain. torch.cuda.Event handles are lazily created and cannot be shared
+// with C++ before their first record, so the chain's events live here; the
+// decode worker is single-session, and enqueues are host-serialized, so
+// re-recording across fetches keeps generation order.
+static cudaEvent_t ukv_published_event() {
+  static cudaEvent_t event = nullptr;
+  if (event == nullptr) {
+    CHECK_CUDA(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+  }
+  return event;
+}
+
+static cudaEvent_t ukv_fetch_done_event() {
+  static cudaEvent_t event = nullptr;
+  if (event == nullptr) {
+    CHECK_CUDA(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+  }
+  return event;
+}
+
+void ukv_record_published(int64_t main_stream) {
+  CHECK_CUDA(cudaEventRecord(ukv_published_event(),
+                             reinterpret_cast<cudaStream_t>(main_stream)));
+}
+
+// The whole completion-wait choreography as one host call: the side stream
+// waits for the publish event, spins on completion_seq there, and records
+// the done event the main stream later orders remote attention behind.
+// Replaces five Python-level stream/event crossings (~64us per layer).
+void ukv_wait_completion_ordered(int64_t control_ptr, int64_t side_stream,
+                                 int64_t fetch_seq, int64_t timeout_iters,
+                                 int64_t debug_ptr) {
+  TORCH_CHECK(control_ptr != 0, "control_ptr must be non-zero");
+  cudaStream_t side_s = reinterpret_cast<cudaStream_t>(side_stream);
+  CHECK_CUDA(cudaStreamWaitEvent(side_s, ukv_published_event(), 0));
+  ukv_wait_completion_kernel<<<1, 1, 0, side_s>>>(
+      reinterpret_cast<FetchControl*>(control_ptr),
+      static_cast<uint32_t>(fetch_seq), static_cast<int>(timeout_iters),
+      reinterpret_cast<uint64_t*>(debug_ptr));
+  CHECK_CUDA(cudaGetLastError());
+  CHECK_CUDA(cudaEventRecord(ukv_fetch_done_event(), side_s));
+}
+
+void ukv_wait_fetch_done(int64_t main_stream) {
+  CHECK_CUDA(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(main_stream),
+                                 ukv_fetch_done_event(), 0));
 }
 
 std::vector<int64_t> ukv_read_control(int64_t control_ptr) {
@@ -1177,6 +1430,8 @@ struct UkvWorker {
   uint32_t* next_page_index = nullptr;
   uint32_t* snapshot_seq = nullptr;
   uint32_t* done_count = nullptr;
+  uint64_t* debug_times = nullptr;  // UKV_DEBUG_TIMING cycle counters (prefill-local)
+  uint64_t* debug_consumer = nullptr;  // cross-GPU stamps (decode-local)
 
   const uint8_t* packed_base = nullptr;
   uint64_t packed_bytes = 0;
@@ -1279,8 +1534,7 @@ bool ukv_remove_request_locked(uint64_t request_id) {
 }
 
 int32_t ukv_find_free_slot(uint64_t request_id) {
-  uint64_t index =
-      ukv_hash_request_id(request_id) % UKV_REQUEST_TABLE_SLOTS;
+  uint64_t index = ukv_hash_request_id(request_id) % UKV_REQUEST_TABLE_SLOTS;
   for (int probe = 0; probe < UKV_REQUEST_TABLE_SLOTS; ++probe) {
     if (g_worker.slot_ids[index] == UKV_EMPTY_REQUEST_ID) {
       return static_cast<int32_t>(index);
@@ -1297,8 +1551,7 @@ void ukv_prefill_start_worker(int64_t prefill_device, int64_t decode_device,
                               int64_t staging_ptr, int64_t staging_bytes,
                               int64_t packed_ptr, int64_t packed_bytes,
                               const std::vector<int64_t>& layer_offsets,
-                              int64_t frame_stride_bytes,
-                              int64_t payload_bytes,
+                              int64_t frame_stride_bytes, int64_t payload_bytes,
                               int64_t destination_slot_bytes,
                               int64_t max_requests,
                               int64_t max_pages_per_request, bool use_tma) {
@@ -1392,6 +1645,20 @@ void ukv_prefill_start_worker(int64_t prefill_device, int64_t decode_device,
   CHECK_CUDA(cudaMemset(g_worker.snapshot_seq, 0, sizeof(uint32_t)));
   CHECK_CUDA(cudaMalloc(&g_worker.done_count, sizeof(uint32_t)));
   CHECK_CUDA(cudaMemset(g_worker.done_count, 0, sizeof(uint32_t)));
+  if (getenv("UKV_DEBUG_TIMING") != nullptr) {
+    // Per-page counters are written by the persistent kernel (prefill side),
+    // the stamps by the publish/spin kernels (decode side); each buffer is
+    // local to its writer — remote debug atomics would poison the measurement.
+    CHECK_CUDA(cudaMalloc(&g_worker.debug_times, 32 * sizeof(uint64_t)));
+    CHECK_CUDA(cudaMemset(g_worker.debug_times, 0, 32 * sizeof(uint64_t)));
+    {
+      const at::cuda::CUDAGuard debug_guard(
+          static_cast<c10::DeviceIndex>(
+              decode_device >= 0 ? decode_device : prefill_device));
+      CHECK_CUDA(cudaMalloc(&g_worker.debug_consumer, 32 * sizeof(uint64_t)));
+      CHECK_CUDA(cudaMemset(g_worker.debug_consumer, 0, 32 * sizeof(uint64_t)));
+    }
+  }
 
   g_worker.slot_ids.assign(UKV_REQUEST_TABLE_SLOTS, UKV_EMPTY_REQUEST_ID);
   g_worker.slot_stamps.assign(UKV_REQUEST_TABLE_SLOTS, 0);
@@ -1474,6 +1741,7 @@ void ukv_prefill_start_worker(int64_t prefill_device, int64_t decode_device,
   args.next_page_index = g_worker.next_page_index;
   args.snapshot_seq = g_worker.snapshot_seq;
   args.done_count = g_worker.done_count;
+  args.debug_times = g_worker.debug_times;
   args.use_tma = g_worker.use_tma;
   args.tma_tile_columns = g_worker.tma_tile_columns;
 #if defined(UKV_ENABLE_TMA)
@@ -1603,15 +1871,32 @@ int64_t ukv_prefill_installed_count() {
   return static_cast<int64_t>(g_worker.installed.size());
 }
 
+// Debug counters (UKV_DEBUG_TIMING): 8 int64 cycle/count slots.
+torch::Tensor ukv_debug_times() {
+  auto out = torch::zeros({32}, torch::TensorOptions().dtype(torch::kInt64));
+  if (g_worker.debug_times != nullptr) {
+    CHECK_CUDA(cudaMemcpy(out.data_ptr(), g_worker.debug_times,
+                          9 * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(out.data_ptr<int64_t>() + 16,
+                          g_worker.debug_times + 16, 9 * sizeof(uint64_t),
+                          cudaMemcpyDeviceToHost));
+  }
+  if (g_worker.debug_consumer != nullptr) {
+    CHECK_CUDA(cudaMemcpy(out.data_ptr<int64_t>() + 9, g_worker.debug_consumer,
+                          7 * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+  }
+  return out;
+}
+
 int64_t ukv_tma_tile_columns_for(int64_t payload_bytes,
                                  int64_t frame_stride_bytes,
                                  int64_t destination_slot_bytes,
                                  int64_t layer_offset_gcd) {
-  return static_cast<int64_t>(ukv_pick_tma_tile_columns(
-      static_cast<uint64_t>(payload_bytes),
-      static_cast<uint64_t>(frame_stride_bytes),
-      static_cast<uint64_t>(destination_slot_bytes),
-      static_cast<uint64_t>(layer_offset_gcd)));
+  return static_cast<int64_t>(
+      ukv_pick_tma_tile_columns(static_cast<uint64_t>(payload_bytes),
+                                static_cast<uint64_t>(frame_stride_bytes),
+                                static_cast<uint64_t>(destination_slot_bytes),
+                                static_cast<uint64_t>(layer_offset_gcd)));
 }
 
 bool ukv_has_tma() {
@@ -1655,7 +1940,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("num_requests"), py::arg("storage_block_size"),
         py::arg("fetch_seq"), py::arg("layer_index"),
         py::arg("control_ptr") = 0, py::arg("request_ptr") = 0,
-        py::arg("slot_wait_iters") = 0);
+        py::arg("slot_wait_iters") = 0, py::arg("debug_ptr") = 0);
   m.def("map_staging_token_indices", &ukv_map_staging_token_indices,
         py::arg("topk_indices"), py::arg("is_remote"), py::arg("is_valid"),
         py::arg("token_to_request"), py::arg("request_page_offsets"),
@@ -1663,8 +1948,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("control_ptr") = 0);
   m.def("wait_request_slot", &ukv_wait_request_slot, py::arg("control_ptr"),
         py::arg("timeout_iters") = 0);
+  m.def("wait_request_slot_ordered", &ukv_wait_request_slot_ordered,
+        py::arg("control_ptr"), py::arg("main_stream"), py::arg("side_stream"),
+        py::arg("timeout_iters") = 0);
   m.def("wait_completion", &ukv_wait_completion, py::arg("control_ptr"),
-        py::arg("fetch_seq"), py::arg("timeout_iters") = 0);
+        py::arg("fetch_seq"), py::arg("timeout_iters") = 0,
+        py::arg("debug_ptr") = 0);
+  m.def("record_published", &ukv_record_published, py::arg("main_stream"));
+  m.def("wait_completion_ordered", &ukv_wait_completion_ordered,
+        py::arg("control_ptr"), py::arg("side_stream"), py::arg("fetch_seq"),
+        py::arg("timeout_iters") = 0, py::arg("debug_ptr") = 0);
+  m.def("wait_fetch_done", &ukv_wait_fetch_done, py::arg("main_stream"));
   m.def("read_control", &ukv_read_control, py::arg("control_ptr"));
 
   m.def("prefill_start_worker", &ukv_prefill_start_worker,
@@ -1682,4 +1976,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("prefill_stop_worker", &ukv_prefill_stop_worker);
   m.def("prefill_worker_running", &ukv_prefill_worker_running);
   m.def("prefill_installed_count", &ukv_prefill_installed_count);
+  m.def("debug_times", &ukv_debug_times);
+  m.def("debug_times_ptr", []() {
+    return reinterpret_cast<int64_t>(g_worker.debug_consumer);
+  });
 }

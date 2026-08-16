@@ -87,6 +87,10 @@ def _make_attention(device: str) -> SimpleNamespace:
         prefix="swa",
     )
     obj = SimpleNamespace(
+        _remote_tail_graph=None,
+        _remote_tail_scratch=None,
+        _local_head_graph=None,
+        _detect_graph=None,
         compress_ratio=4,
         scale=float(scale),
         attn_sink=attn_sink,
@@ -114,6 +118,10 @@ def _make_attention(device: str) -> SimpleNamespace:
         "_lookup_admission_command",
         "_record_install_result",
         "_emit_staged_candidate",
+        "_remote_tail",
+        "_remote_tail_scratch_for",
+        "_local_head",
+        "_detect_graph_for",
     ):
         method = getattr(DeepseekV4FlashMLAAttention, name)
         setattr(obj, name, method.__get__(obj, type(obj)))
@@ -432,6 +440,17 @@ def _real_provider_from_pool(
     )
 
 
+@pytest.fixture(autouse=True)
+def _not_capturing_cudagraph(monkeypatch):
+    # monitor.cudagraph_capturing_enabled defaults True in a fresh process,
+    # and the Unified KV split gate reads it as a startup-pass signal. These
+    # tests never capture, so pin it False or the split path stays off and
+    # all-remote block tables reach kernels that reject them.
+    monkeypatch.setattr(
+        "vllm.compilation.monitor.cudagraph_capturing_enabled", False
+    )
+
+
 @pytest.fixture
 def env():
     torch.manual_seed(0)
@@ -679,6 +698,9 @@ def test_peer_fetch_fault_is_deferred_and_stays_sticky(env):
             num_decode_tokens=b,
             block_size=block_size,
             topk_indices=attn.topk_indices_buffer,
+            # Fault short-circuits before the local pass reads these.
+            global_local=None,
+            local_lens=None,
             tile_metadata=None,
             output=output,
         )
@@ -828,6 +850,9 @@ def test_worker_placement_missing_metadata_fails_closed(env):
             num_decode_tokens=1,
             block_size=16,
             topk_indices=None,
+            # The metadata check fires before the local pass reads these.
+            global_local=None,
+            local_lens=None,
             tile_metadata=None,
             output=None,
         )

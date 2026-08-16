@@ -44,9 +44,8 @@ COMMON_ARGS=(
   --kv-cache-dtype fp8
   --tensor-parallel-size 4
   --enable-expert-parallel
-  --gpu-memory-utilization 0.9
   --no-enable-prefix-caching
-  --max-model-len 16384
+  --max-model-len ${UNIFIED_KV_PD_MAX_MODEL_LEN:-16384}
   --dynamic-sparse-token-budget 0
 )
 
@@ -71,12 +70,61 @@ trap cleanup EXIT INT TERM
 # both sides is required for that lookup to ever succeed.
 ALL_GPUS="0,1,2,3,4,5,6,7"
 
+# The peer-fetch persistent engine only shares the prefill GPUs (instead of
+# time-slicing against prefill kernels) when every client is a real MPS
+# client. Setting CUDA_MPS_PIPE_DIRECTORY alone is not sufficient: without a
+# listening control daemon, CUDA silently falls back to plain contexts.
+# Start the daemon up front so the run fails loudly here rather than
+# degrading into multi-ms wait_completion spins.
+MPS_PIPE_DIR="${UNIFIED_KV_PD_MPS_PIPE_DIRECTORY:-/tmp/ukv-mps/pipe}"
+MPS_LOG_DIR="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}"
+mkdir -p "$MPS_PIPE_DIR" "$MPS_LOG_DIR"
+# Dead MPS clients leave their allocations in the server after force-killed
+# runs (nvidia-smi shows the memory with no owning process). Reap leftovers
+# from prior runs, wait for their memory to drain, and bounce the daemon if
+# it is still holding dead clients' memory afterwards.
+pkill -f "vllm serve" 2>/dev/null || true
+pkill -f "toy_proxy_server" 2>/dev/null || true
+for _ in $(seq 1 9); do
+  max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
+  [ "${max_used:-0}" -lt 5000 ] && break
+  sleep 10
+done
+max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
+if [ "${max_used:-0}" -gt 5000 ] && ! pgrep -f "vllm serve" >/dev/null 2>&1; then
+  echo "preflight: ${max_used} MiB held by dead MPS clients; bouncing daemon" >&2
+  echo quit | CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
+    nvidia-cuda-mps-control >/dev/null 2>&1 || true
+  sleep 3
+  rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
+  CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
+    nvidia-cuda-mps-control -d
+  # The release is not instantaneous; wait for the stale contexts to go.
+  for _ in $(seq 1 9); do
+    max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
+    [ "${max_used:-0}" -lt 5000 ] && break
+    sleep 10
+  done
+fi
+
+if [ ! -S "$MPS_PIPE_DIR/control" ]; then
+  CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
+    nvidia-cuda-mps-control -d
+fi
+if [ ! -S "$MPS_PIPE_DIR/control" ]; then
+  echo "FATAL: MPS control daemon failed to start ($MPS_PIPE_DIR/control missing)" >&2
+  exit 1
+fi
+
+
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 UNIFIED_KV_ROLE=producer \
+UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}" \
 VLLM_NIXL_SIDE_CHANNEL_PORT=5559 \
 CUDA_MPS_PIPE_DIRECTORY="${UNIFIED_KV_PD_MPS_PIPE_DIRECTORY:-/tmp/ukv-mps/pipe}" \
 CUDA_MPS_LOG_DIRECTORY="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}" \
   "$VLLM" serve "$MODEL" --port "$P_PORT" "${COMMON_ARGS[@]}" \
+  --gpu-memory-utilization "${UNIFIED_KV_PD_PREFILL_GPU_MEM_UTIL:-0.9}" \
   --device-ids "${UNIFIED_KV_PD_PREFILL_GPUS:-0,1,2,3}" \
   --enforce-eager \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}' \
@@ -94,10 +142,13 @@ UNIFIED_KV_ROLE=consumer \
 UNIFIED_KV_PAGE_PLACEMENT=worker \
 VLLM_NIXL_SIDE_CHANNEL_PORT=5659 \
   "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
+  --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.9}" \
+  --compilation-config "${UNIFIED_KV_PD_DECODE_COMPILATION_CONFIG:-{\}}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' \
   --profiler-config.profiler torch \
   --profiler-config.torch_profiler_dir "$PROFILE_DIR" \
+  --profiler-config.torch_profiler_with_stack=true \
   >"${UNIFIED_KV_PD_DECODE_LOG:-/tmp/unified_kv_pd_decode.log}" 2>&1 &
 D_PID=$!
 

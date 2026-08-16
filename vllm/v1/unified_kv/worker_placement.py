@@ -1,0 +1,526 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Batched control-plane driver for worker-owned Unified KV page placement.
+
+The admission decision lives on the host while its inputs live on the GPU, so
+the naive per-request shape of this path pays one host synchronization per
+request per layer and rescans shared tables per remap. This module restructures
+the flow without changing its semantics:
+
+* page selections are moved to the host with a constant number of transfers
+  per layer and grouped by request on the CPU (the GPU packs ``(request,
+  page)`` pairs into sortable keys so Python only walks distinct pages);
+* on the compact peer-fetch layout the staged page list is the CSR-dense
+  concatenation of each request's sorted distinct miss pages and compact
+  position ``i`` occupies arena slot ``i``, so a remap resolves to a slot by
+  prefix sum plus binary search on data already on the host, and the whole
+  layer's copies batch into one indexed pass;
+* off the compact layout, staged-page identity lookup uses one prebuilt map
+  instead of a linear scan per remap;
+* block-table patches for one request are merged into a single call, with a
+  per-remap fallback when the batch patch callable is not wired.
+"""
+
+from __future__ import annotations
+
+import os
+from bisect import bisect_left
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+import torch
+
+from vllm.v1.unified_kv.worker_lru import (
+    WorkerKVLRU,
+    WorkerLRURemap,
+    cpp_worker_lru_module,
+)
+
+# Request/page packing stride for the GPU-side unique: logical page ids are
+# int32, so 2**32 keys per request keep the packed key injective in int64.
+_REQ_KEY_STRIDE = 1 << 32
+
+
+class AdmissionPipeline:
+    """Per-worker coordinator that runs admission on the C++ worker thread.
+
+    One layer's admission (page grouping, LRU plan, staged copies, commit)
+    overlaps the same layer's attention on the GPU and the next layer's host
+    work. The single synchronization point is :meth:`drain`, invoked before
+    the next layer's fetch claims the staging arena and once at the end of
+    the step for the trailing layer.
+    """
+
+    def __init__(self, worker_lru) -> None:
+        module = cpp_worker_lru_module()
+        if module is None or not hasattr(module, "AdmissionWorker"):
+            raise RuntimeError("AdmissionWorker extension is not available")
+        self.worker_lru = worker_lru
+        self._worker = module.AdmissionWorker(worker_lru)
+        self._tag = 0
+        self._pending: tuple | None = None
+
+    @property
+    def has_pending(self) -> bool:
+        return self._pending is not None
+
+    def submit(
+        self,
+        *,
+        prepared,
+        provider,
+        worker_patch,
+        worker_patch_batch,
+        page_ids: torch.Tensor,
+        remote_pages: torch.Tensor,
+        token_to_req: torch.Tensor,
+        is_valid: torch.Tensor,
+        persistent_kv_cache: torch.Tensor,
+        layer_name: str,
+        group_idx: int,
+        num_requests: int,
+        request_ids: Sequence[str | None],
+        request_generations: Sequence[int] | None,
+        prompt_lens: Sequence[int] | None,
+        access_steps: Sequence[int],
+        rows_by_req: Sequence[Sequence[int]],
+        tokens_per_page: int,
+    ) -> None:
+        """Hand one layer's admission to the worker thread.
+
+        Must be called before the staging-consuming attention kernels are
+        queued; call :meth:`signal_consumed` once they are.
+        """
+        if self._pending is not None:
+            raise RuntimeError("admission pipeline already has a pending layer")
+        self._tag += 1
+        self._worker.submit(
+            self._tag,
+            page_ids,
+            remote_pages,
+            token_to_req,
+            is_valid,
+            prepared.staging_cache,
+            persistent_kv_cache,
+            layer_name,
+            group_idx,
+            list(request_ids),
+            (
+                [int(g) for g in request_generations]
+                if request_generations is not None
+                else None
+            ),
+            [int(p) for p in prompt_lens] if prompt_lens is not None else None,
+            [int(s) for s in access_steps],
+            [list(row) for row in rows_by_req],
+            tokens_per_page,
+            num_requests,
+        )
+        self._pending = (
+            self._tag,
+            prepared,
+            provider,
+            worker_patch,
+            worker_patch_batch,
+        )
+
+    def signal_consumed(self) -> None:
+        """Report that this layer's staging-consuming kernels are queued."""
+        if self._pending is not None:
+            self._worker.signal_consumed(self._pending[0])
+
+    def drain(self) -> None:
+        """Finish the pending layer: patch the block table, release the arena.
+
+        Blocks only while the worker thread genuinely lags; in steady state
+        the layer's own attention covered the admission latency.
+        """
+        if self._pending is None:
+            return
+        tag, prepared, provider, worker_patch, worker_patch_batch = self._pending
+        self._pending = None
+        remaps = self._worker.wait_result(tag)
+        if remaps:
+            if worker_patch_batch is not None:
+                worker_patch_batch(remaps)
+            else:
+                for remap in remaps:
+                    worker_patch(remap)
+        provider.release_after_host_sync(prepared)
+
+    def discard(self) -> None:
+        """Fault path: let the worker finish, but skip patch and release.
+
+        The caller is aborting the prepared fetch (which releases the arena);
+        the wait here only keeps the worker's copies from racing a later
+        fetch that reuses the arena.
+        """
+        if self._pending is None:
+            return
+        tag = self._pending[0]
+        self._pending = None
+        self._worker.signal_consumed(tag)
+        self._worker.wait_result(tag)
+
+
+_ADMISSION_PIPELINE: AdmissionPipeline | None = None
+_ADMISSION_PIPELINE_LRU = None
+
+
+def get_admission_pipeline(worker_lru) -> AdmissionPipeline | None:
+    """Return the per-process async admission pipeline, or None when disabled.
+
+    Requires the C++ extension (``AdmissionWorker``) and the async layout;
+    set ``UNIFIED_KV_ADMISSION_ASYNC=0`` to force the synchronous driver.
+    """
+    global _ADMISSION_PIPELINE, _ADMISSION_PIPELINE_LRU
+    if os.environ.get("UNIFIED_KV_ADMISSION_ASYNC", "1") == "0":
+        return None
+    module = cpp_worker_lru_module()
+    if module is None or not hasattr(module, "AdmissionWorker"):
+        return None
+    if _ADMISSION_PIPELINE is None:
+        _ADMISSION_PIPELINE = AdmissionPipeline(worker_lru)
+        _ADMISSION_PIPELINE_LRU = worker_lru
+    elif _ADMISSION_PIPELINE_LRU is not worker_lru:
+        raise RuntimeError("admission pipeline is bound to a different LRU")
+    return _ADMISSION_PIPELINE
+
+
+def drain_admission_pipeline() -> None:
+    """End-of-step hook: finish any trailing layer's deferred admission."""
+    if _ADMISSION_PIPELINE is not None:
+        _ADMISSION_PIPELINE.drain()
+
+
+def _unique_pages_by_request(
+    pages: torch.Tensor,
+    token_to_req: torch.Tensor,
+    keep_token: torch.Tensor,
+    num_requests: int,
+) -> list[list[int]]:
+    """Group distinct non-negative page ids by owning request.
+
+    Args:
+        pages: ``[num_tokens, width]`` page ids; negative entries are
+            sentinels and dropped.
+        token_to_req: ``[num_tokens]`` request index per token.
+        keep_token: ``[num_tokens]`` validity mask; padding tokens are
+            excluded so stale selections never enter the LRU.
+        num_requests: Number of decode requests; out-of-range request
+            indices are dropped defensively.
+
+    Returns:
+        ``num_requests`` sorted lists of distinct page ids.
+    """
+    num_tokens, width = pages.shape
+    req = token_to_req.to(torch.int64).unsqueeze(1).expand(num_tokens, width)
+    page = pages.to(torch.int64)
+    mask = keep_token.unsqueeze(1) & (page >= 0) & (req >= 0) & (req < num_requests)
+    # ``unique`` sorts by key, i.e. by (request, page), so one host transfer
+    # plus C-speed span slicing replaces a per-element Python grouping loop.
+    keys = torch.unique((req * _REQ_KEY_STRIDE + page)[mask]).cpu()
+    if keys.numel() == 0:
+        return [[] for _ in range(num_requests)]
+    key_reqs = torch.div(keys, _REQ_KEY_STRIDE, rounding_mode="floor")
+    flat_pages = (keys - key_reqs * _REQ_KEY_STRIDE).tolist()
+    counts = torch.bincount(key_reqs, minlength=num_requests).tolist()
+    grouped: list[list[int]] = []
+    offset = 0
+    for count in counts:
+        grouped.append(flat_pages[offset : offset + count])
+        offset += count
+    return grouped
+
+
+def group_pages_by_request(
+    *,
+    page_ids: torch.Tensor,
+    remote_pages: torch.Tensor,
+    token_to_req: torch.Tensor,
+    is_valid: torch.Tensor,
+    num_requests: int,
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Aggregate selected and miss pages per request with one device pass.
+
+    Replaces the per-request GPU masked gather plus ``tolist`` (one host
+    synchronization each) with a constant number of transfers per layer.
+    When the C++ extension is loaded the raw page tensors are copied into
+    one pinned staging buffer behind a single stream synchronization and
+    the dedup/sort runs on plain integers instead of device-side uniques.
+    """
+    cpp = cpp_worker_lru_module()
+    if cpp is not None:
+        selected, missed = cpp.group_pages_by_request(
+            page_ids, remote_pages, token_to_req, is_valid, num_requests
+        )
+        return selected, missed
+    num_tokens = token_to_req.shape[0]
+    keep = is_valid.to(torch.bool) & (token_to_req >= 0) & (token_to_req < num_requests)
+    req = token_to_req.to(torch.int64)
+    selected = _unique_pages_by_request(
+        page_ids.reshape(num_tokens, -1), req, keep, num_requests
+    )
+    missed = _unique_pages_by_request(
+        remote_pages.reshape(num_tokens, -1), req, keep, num_requests
+    )
+    return selected, missed
+
+
+def admit_worker_pages(
+    *,
+    layer_name: str,
+    num_requests: int,
+    request_ids: Sequence[str | None],
+    request_generations: Sequence[int] | None,
+    prompt_lens: Sequence[int] | None,
+    access_steps: Sequence[int],
+    page_ids: torch.Tensor,
+    remote_pages: torch.Tensor,
+    token_to_req: torch.Tensor,
+    is_valid: torch.Tensor,
+    tokens_per_page: int,
+    worker_lru: WorkerKVLRU,
+    worker_row: Callable[[str, int, int], Sequence[int]],
+    worker_patch: Callable[[WorkerLRURemap], None],
+    worker_patch_batch: Callable[[Sequence[WorkerLRURemap]], None] | None,
+    group_idx: int,
+    resolve_page_keys: Callable[[], Mapping[tuple[str, int], Any]],
+    copy_staged_page: Callable[[Any, int], None],
+    compact_slot_copy: Callable[[Sequence[int], Sequence[int]], None] | None = None,
+) -> None:
+    """Run worker-local LRU admission for one layer's split-attention step.
+
+    Args:
+        layer_name: Attention layer name; part of the LRU namespace key.
+        num_requests: Number of decode requests in this step.
+        request_ids: Request id per decode slot; ``None`` slots are skipped.
+        request_generations: Generation per decode slot, or None for 0.
+        prompt_lens: Prompt length per decode slot; when None it is derived
+            from the block-row length.
+        access_steps: Pre-materialized per-request access steps (seq lens).
+        page_ids: ``[num_tokens, ...]`` selected logical page ids (negative
+            entries are sentinels).
+        remote_pages: Same layout as ``page_ids``; the remote subset.
+        token_to_req: ``[num_tokens]`` decode-request index per token.
+        is_valid: ``[num_tokens]`` real-token mask (padding excluded).
+        tokens_per_page: Compressed tokens per storage page.
+        worker_lru: Worker-local LRU owner of residency state.
+        worker_row: Block-row mirror lookup ``(request_id, generation,
+            group_idx) -> row``.
+        worker_patch: Single-remap block-table patch (fallback path).
+        worker_patch_batch: Batched block-table patch; when None each remap
+            is patched through ``worker_patch`` individually.
+        group_idx: KV-cache group index of the bound namespace.
+        resolve_page_keys: Lazily builds the ``(request_id, logical_page_id)
+            -> staged page key`` map; called at most once and only when a
+            remap actually needs it.
+        copy_staged_page: Copies one staged page into the persistent cache:
+            ``(page_key, target_block_id)``.
+        compact_slot_copy: Batched slot copy for the compact peer-fetch
+            layout: ``(source_slots, target_block_ids)``. When provided, the
+            staged page list is by contract the CSR-dense concatenation of
+            each request's sorted distinct miss pages and compact position
+            ``i`` occupies arena slot ``i``, so remaps resolve to slots by
+            prefix sum plus binary search, ``resolve_page_keys`` is never
+            called, and all of the layer's copies issue as one call. When
+            None, remaps resolve through ``resolve_page_keys``/``copy_staged_page``
+            per request instead.
+    """
+    selected_by_req, miss_by_req = group_pages_by_request(
+        page_ids=page_ids,
+        remote_pages=remote_pages,
+        token_to_req=token_to_req,
+        is_valid=is_valid,
+        num_requests=num_requests,
+    )
+    batched_plan = getattr(worker_lru, "admit_plan", None)
+    if batched_plan is not None:
+        # C++ LRU: the whole per-request sync/touch/plan loop crosses the
+        # language boundary once, and the commit crosses once more after the
+        # Python-side copies and patches. Namespaces are independent per
+        # request, so this is identical to the sequential loop below.
+        rows_by_req: list[Sequence[int]] = []
+        for req_idx in range(num_requests):
+            request_id = request_ids[req_idx]
+            if request_id is None:
+                rows_by_req.append(())
+                continue
+            generation = (
+                int(request_generations[req_idx])
+                if request_generations is not None
+                else 0
+            )
+            rows_by_req.append(worker_row(request_id, generation, group_idx))
+        results = batched_plan(
+            layer_name=layer_name,
+            group_idx=group_idx,
+            request_ids=list(request_ids),
+            request_generations=(
+                [int(g) for g in request_generations]
+                if request_generations is not None
+                else None
+            ),
+            prompt_lens=(
+                [int(p) for p in prompt_lens] if prompt_lens is not None else None
+            ),
+            access_steps=[int(s) for s in access_steps],
+            block_rows=rows_by_req,
+            selected_by_req=selected_by_req,
+            miss_by_req=miss_by_req,
+            tokens_per_page=tokens_per_page,
+        )
+        page_key_map: Mapping[tuple[str, int], Any] | None = None
+        staged_slots: list[int] = []
+        staged_blocks: list[int] = []
+        applied_groups: list[tuple[list, int]] = []
+        for result in results:
+            if not result.remaps:
+                continue
+            if compact_slot_copy is not None:
+                applied = []
+                for remap in result.remaps:
+                    if remap.compact_slot < 0:
+                        # Defensive: plan only emits pages from the miss list.
+                        continue
+                    staged_slots.append(remap.compact_slot)
+                    staged_blocks.append(remap.target_block_id)
+                    applied.append(remap)
+            else:
+                if page_key_map is None:
+                    page_key_map = resolve_page_keys()
+                applied = []
+                for remap in result.remaps:
+                    page_key = page_key_map.get(
+                        (remap.request_id, remap.logical_page_id)
+                    )
+                    if page_key is None:
+                        # Tolerant semantics: never staged -> skip, no commit.
+                        continue
+                    copy_staged_page(page_key, remap.target_block_id)
+                    applied.append(remap)
+            if applied:
+                applied_groups.append((applied, result.access_step))
+        if compact_slot_copy is not None and staged_slots:
+            compact_slot_copy(staged_slots, staged_blocks)
+        all_applied: list = []
+        all_steps: list[int] = []
+        for applied, access_step in applied_groups:
+            if worker_patch_batch is not None:
+                worker_patch_batch(applied)
+            else:
+                for remap in applied:
+                    worker_patch(remap)
+            all_applied.extend(applied)
+            all_steps.extend([access_step] * len(applied))
+        if all_applied:
+            worker_lru.commit_batch(all_applied, all_steps)
+        return
+    if compact_slot_copy is not None:
+        # CSR-dense base per request: the staged pages of requests 0..r-1
+        # precede request r's pages in the compact array. Both sides derive
+        # from the same sorted distinct miss pages, so the bases are pure
+        # host-side prefix sums.
+        slot_bases: list[int] = []
+        running = 0
+        for missed in miss_by_req:
+            slot_bases.append(running)
+            running += len(missed)
+
+    def _patch_and_commit(applied: Sequence[WorkerLRURemap], access_step: int) -> None:
+        if worker_patch_batch is not None:
+            worker_patch_batch(applied)
+        else:
+            for remap in applied:
+                worker_patch(remap)
+        worker_lru.commit(applied, access_step=access_step)
+
+    page_key_map: Mapping[tuple[str, int], Any] | None = None
+    staged_slots: list[int] = []
+    staged_blocks: list[int] = []
+    pending: list[tuple[list[WorkerLRURemap], int]] = []
+    for req_idx in range(num_requests):
+        request_id = request_ids[req_idx]
+        if request_id is None:
+            continue
+        generation = (
+            int(request_generations[req_idx]) if request_generations is not None else 0
+        )
+        access_step = int(access_steps[req_idx])
+        row = worker_row(request_id, generation, group_idx)
+        if prompt_lens is not None:
+            prompt_len = int(prompt_lens[req_idx])
+        else:
+            prompt_len = len(row) * tokens_per_page
+        worker_lru.sync_row(
+            request_id=request_id,
+            request_generation=generation,
+            layer_name=layer_name,
+            group_idx=group_idx,
+            block_row=row,
+            prompt_len=prompt_len,
+            tokens_per_page=tokens_per_page,
+            access_step=access_step,
+        )
+        selected_pages = selected_by_req[req_idx]
+        miss_pages = miss_by_req[req_idx]
+        worker_lru.touch(
+            request_id=request_id,
+            request_generation=generation,
+            layer_name=layer_name,
+            group_idx=group_idx,
+            logical_page_ids=selected_pages,
+            access_step=access_step,
+        )
+        remaps, _transient = worker_lru.plan(
+            request_id=request_id,
+            request_generation=generation,
+            layer_name=layer_name,
+            group_idx=group_idx,
+            miss_page_ids=miss_pages,
+            selected_page_ids=selected_pages,
+            access_step=access_step,
+        )
+        if not remaps:
+            continue
+        if compact_slot_copy is not None:
+            base = slot_bases[req_idx]
+            applied = []
+            for remap in remaps:
+                position = bisect_left(miss_pages, remap.logical_page_id)
+                if (
+                    position >= len(miss_pages)
+                    or miss_pages[position] != remap.logical_page_id
+                ):
+                    # Same tolerant semantics as a missing page key: plan
+                    # only emits pages from miss_pages, so this is defensive.
+                    continue
+                staged_slots.append(base + position)
+                staged_blocks.append(remap.target_block_id)
+                applied.append(remap)
+            if applied:
+                pending.append((applied, access_step))
+            continue
+        if page_key_map is None:
+            page_key_map = resolve_page_keys()
+        applied = []
+        for remap in remaps:
+            page_key = page_key_map.get((remap.request_id, remap.logical_page_id))
+            if page_key is None:
+                # Tolerant semantics: a remap whose staged page never
+                # materialized is skipped rather than mis-installed, and is
+                # left out of the commit so LRU state, block table, and
+                # persistent cache stay mutually consistent.
+                continue
+            copy_staged_page(page_key, remap.target_block_id)
+            applied.append(remap)
+        if not applied:
+            continue
+        _patch_and_commit(applied, access_step)
+    if compact_slot_copy is None:
+        return
+    if staged_slots:
+        compact_slot_copy(staged_slots, staged_blocks)
+    for applied, access_step in pending:
+        _patch_and_commit(applied, access_step)

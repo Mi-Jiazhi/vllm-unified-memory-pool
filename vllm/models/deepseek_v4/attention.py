@@ -45,6 +45,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.models.deepseek_v4.accuracy_trace import capture_dsv4_tensor
+from vllm.models.deepseek_v4.common.eager_graph import EagerSegmentGraph
 from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope
 from vllm.models.deepseek_v4.compressor import DeepseekCompressor
 from vllm.utils.multi_stream_utils import (
@@ -726,6 +727,10 @@ class DeepseekV4Indexer(nn.Module):
             vllm_config.model_config.max_model_len // self.compress_ratio
         )
         self.prefix = prefix
+        # Lazy CUDA-graph capture for wq_b_and_q_quant: the FP8 quant wrapper,
+        # block-scaled GEMM, and rope/quant triton launch together cost ~300us
+        # of host time per call eagerly.
+        self._eager_graph = EagerSegmentGraph(f"{prefix}.wq_b_q_quant")
 
         self.max_total_seq_len = (
             get_max_prefill_buffer_size(vllm_config) // self.compress_ratio
@@ -787,17 +792,26 @@ class DeepseekV4Indexer(nn.Module):
         compressor = self.compressor
 
         def wq_b_and_q_quant():
-            # ReplicatedLinear returns (output, bias); bias is None.
-            q, _ = self.wq_b(qr)
-            q = q.view(-1, self.n_head, self.head_dim)
-            return fused_indexer_q_rope_quant(
-                positions,
-                q,
-                rotary_emb.cos_sin_cache,
-                indexer_weights,
-                self.softmax_scale,
-                self.n_head**-0.5,
-                use_fp4=self.use_fp4_kv,
+            def _impl(qr_, positions_, indexer_weights_, cos_sin_cache_):
+                # ReplicatedLinear returns (output, bias); bias is None.
+                q, _ = self.wq_b(qr_)
+                q = q.view(-1, self.n_head, self.head_dim)
+                return fused_indexer_q_rope_quant(
+                    positions_,
+                    q,
+                    cos_sin_cache_,
+                    indexer_weights_,
+                    self.softmax_scale,
+                    self.n_head**-0.5,
+                    use_fp4=self.use_fp4_kv,
+                )
+
+            return self._eager_graph.run(
+                (tuple(qr.shape), tuple(indexer_weights.shape)),
+                [qr, positions, indexer_weights, rotary_emb.cos_sin_cache],
+                _impl,
+                # qr and indexer_weights are fresh GEMM outputs each step.
+                staged=[True, False, True, False],
             )
 
         # compressor returns None and writes K to the indexer KV cache; the

@@ -50,6 +50,22 @@ def test_parse_enabled_consumer_dry_run_config():
     assert config.require_handoff
     assert config.csa_storage_page_size == 64
     assert config.uses_partial_warm_policy
+    # forward_mqa carries an unconditional eager break by default, so decode
+    # keeps FULL_AND_PIECEWISE capture.
+    assert not config.requires_piecewise_cudagraph
+
+
+def test_parse_full_cudagraph_decode_opt_out():
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_WARM_POLICY": "recent",
+            "UNIFIED_KV_FULL_CUDAGRAPH_DECODE": "0",
+        }
+    )
+
+    assert config.uses_partial_warm_policy
+    assert not config.full_cudagraph_decode
     assert config.requires_piecewise_cudagraph
 
 
@@ -128,6 +144,54 @@ def test_replacement_is_disabled_by_default():
 
     assert not config.replacement_enabled
     assert config.replacement_scratch_pages == 0
+
+
+def test_conservation_requires_explicit_runtime_role_and_peer_fetch():
+    with pytest.raises(ValueError, match="explicit producer or consumer role"):
+        get_unified_kv_config(
+            {
+                "UNIFIED_KV": "1",
+                "UNIFIED_KV_CONSERVE_POOL": "1",
+            }
+        )
+
+    with pytest.raises(ValueError, match="UNIFIED_KV_PEER_FETCH"):
+        get_unified_kv_config(
+            {
+                "UNIFIED_KV": "1",
+                "UNIFIED_KV_ROLE": "consumer",
+                "UNIFIED_KV_CONSERVE_POOL": "1",
+                "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": "16",
+                "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+            }
+        )
+
+
+def test_conservation_rejects_default_page_geometry_and_bad_capacity():
+    with pytest.raises(ValueError, match="non-default per-layer"):
+        get_unified_kv_config(
+            {
+                "UNIFIED_KV": "1",
+                "UNIFIED_KV_ROLE": "producer",
+                "UNIFIED_KV_PEER_FETCH": "1",
+                "UNIFIED_KV_CONSERVE_POOL": "1",
+                "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+            }
+        )
+
+    with pytest.raises(ValueError, match="entries_per_desc"):
+        get_unified_kv_config(
+            {
+                "UNIFIED_KV": "1",
+                "UNIFIED_KV_ROLE": "producer",
+                "UNIFIED_KV_PEER_FETCH": "1",
+                "UNIFIED_KV_CONSERVE_POOL": "1",
+                "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": "16",
+                "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+                "UNIFIED_KV_WRITEBACK_SCRATCH_PAGES": "1",
+                "UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC": "2",
+            }
+        )
 
 
 def test_replacement_requires_scratch_pages():
@@ -330,11 +394,31 @@ def test_all_policy_never_requires_remote_block_guard():
     config.validate_runtime_safety()
 
 
-def test_partial_policy_defaults_vllm_config_to_piecewise_cudagraph(
+def test_partial_policy_keeps_full_cudagraph_with_forward_mqa_break(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # With the unconditional eager break at forward_mqa, the unified-KV host
+    # work never enters a graph, so the decode mode needs no downgrade.
+    monkeypatch.setenv("UNIFIED_KV", "1")
+    monkeypatch.setenv("UNIFIED_KV_WARM_POLICY", "score_topk")
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        compilation_config=CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE
+        ),
+    )
+    VllmConfig._maybe_override_unified_kv_cudagraph_mode(config)
+
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE
+
+
+def test_partial_policy_downgrades_when_full_cudagraph_decode_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("UNIFIED_KV", "1")
     monkeypatch.setenv("UNIFIED_KV_WARM_POLICY", "score_topk")
+    monkeypatch.setenv("UNIFIED_KV_FULL_CUDAGRAPH_DECODE", "0")
 
     config = SimpleNamespace(
         model_config=SimpleNamespace(enforce_eager=False),

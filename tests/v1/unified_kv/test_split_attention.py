@@ -22,6 +22,13 @@ from vllm.v1.unified_kv.split_attention import (
     split_selected_slots,
 )
 
+
+@pytest.fixture(autouse=True)
+def _enable_disjoint_cover_assert(monkeypatch):
+    monkeypatch.setattr(
+        "vllm.v1.unified_kv.split_attention._ASSERT_DISJOINT_COVER", True
+    )
+
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
