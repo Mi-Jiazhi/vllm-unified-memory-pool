@@ -1004,6 +1004,16 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             )
         graph = self._remote_tail_graph
         bucket = q.shape[0]
+        from vllm.models.deepseek_v4.common.eager_graph import (
+            _max_capture_tokens,
+        )
+
+        if bucket > _max_capture_tokens():
+            # Buckets beyond the capture cap stay eager by design; the
+            # synthetic scratch (local_out, remote-tail zeros) is only sized
+            # for capturable buckets, so there is no entry to synthesize for
+            # larger ones and the kernel would reject the clamped shapes.
+            return
         self._maybe_capture_local_head(q, bucket)
         if graph.has_entry(bucket):
             return
