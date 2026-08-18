@@ -234,7 +234,12 @@ class PeerFetchSession:
         self._request_ptr = int(
             self._ext.alloc_device(self._ext.request_bytes(), self._device)
         )
-        self._use_tma = bool(self._ext.has_tma()) if use_tma is None else bool(use_tma)
+        # TMA is the default copy path: requested unless explicitly disabled
+        # (use_tma=False), and only when the extension was built with TMA
+        # support (sm_90+). A non-TMA build degrades to the scalar in-kernel
+        # copy path rather than failing the negotiation.
+        requested_tma = True if use_tma is None else bool(use_tma)
+        self._use_tma = requested_tma and bool(self._ext.has_tma())
 
         # §13: the completion wait runs on a side stream so the main stream can
         # keep issuing local attention while the producer copies.

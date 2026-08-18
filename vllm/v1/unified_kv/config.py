@@ -50,11 +50,13 @@ def _parse_bool(env: Mapping[str, str], name: str, default: bool = False) -> boo
     )
 
 
-def _parse_optional_bool(env: Mapping[str, str], name: str) -> bool | None:
-    """Parse a tri-state boolean: unset -> None, else a strict bool."""
+def _parse_optional_bool(
+    env: Mapping[str, str], name: str, default: bool | None = None
+) -> bool | None:
+    """Parse a tri-state boolean: unset -> default, else a strict bool."""
     raw = env.get(name, "").strip().lower()
     if raw == "":
-        return None
+        return default
     if raw in _TRUE_VALUES:
         return True
     if raw in _FALSE_VALUES:
@@ -172,7 +174,7 @@ class UnifiedKVConfig:
     replacement_enabled: bool = _DEFAULT_REPLACEMENT_ENABLED
     replacement_scratch_pages: int = _DEFAULT_REPLACEMENT_SCRATCH_PAGES
     peer_fetch_enabled: bool = False
-    peer_fetch_use_tma: bool | None = None
+    peer_fetch_use_tma: bool | None = True
     record_runtime_metrics: bool = False
     worker_placement_fast_path: bool = True
     # When true, the unified-KV host work lives behind an unconditional
@@ -519,7 +521,9 @@ def _parse_unified_kv_config(
             _DEFAULT_REPLACEMENT_SCRATCH_PAGES,
         ),
         peer_fetch_enabled=_parse_bool(env, "UNIFIED_KV_PEER_FETCH", default=False),
-        peer_fetch_use_tma=_parse_optional_bool(env, "UNIFIED_KV_PEER_FETCH_USE_TMA"),
+        peer_fetch_use_tma=_parse_optional_bool(
+            env, "UNIFIED_KV_PEER_FETCH_USE_TMA", default=True
+        ),
         record_runtime_metrics=_parse_bool(
             env, "UNIFIED_KV_RECORD_RUNTIME_METRICS", default=False
         ),
