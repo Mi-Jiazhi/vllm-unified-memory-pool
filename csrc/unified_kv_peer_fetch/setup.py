@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Build script for the Unified KV compact miss-page peer fetch extension.
 
 The TMA path is compiled only for sm_90+, so ``UKV_ENABLE_TMA`` is defined only
@@ -83,9 +85,7 @@ def target_architectures() -> set[str]:
 architectures = target_architectures()
 cuda_version = nvcc_version(CUDA_HOME)
 if cuda_version < Version("12.0"):
-    raise RuntimeError(
-        f"CUDA 12.0 or newer is required, found nvcc {cuda_version}."
-    )
+    raise RuntimeError(f"CUDA 12.0 or newer is required, found nvcc {cuda_version}.")
 
 for capability in sorted(architectures):
     base = capability.removesuffix("+PTX")

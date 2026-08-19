@@ -41,9 +41,7 @@ UNSELECTED_SLOT = -1
 # on the decode hot path (mask ops + two assert launches). They guard against
 # double-counting bugs that the detect kernel's parity tests already pin
 # down, so production runs skip them; re-enable for debugging.
-_ASSERT_DISJOINT_COVER = (
-    os.environ.get("UNIFIED_KV_ASSERT_DISJOINT_COVER", "0") == "1"
-)
+_ASSERT_DISJOINT_COVER = os.environ.get("UNIFIED_KV_ASSERT_DISJOINT_COVER", "0") == "1"
 
 
 def split_selected_slots(

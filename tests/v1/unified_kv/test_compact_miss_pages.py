@@ -15,9 +15,6 @@ that absence instead of tolerating it.
 """
 
 import random
-import subprocess
-import sys
-import textwrap
 
 import pytest
 import torch
@@ -548,67 +545,58 @@ def test_published_request_carries_ids_offsets_and_pages(ext, device):
         ext.free_device(control_ptr)
 
 
-_OVERFLOW_SCRIPT = """
-import torch
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl import unified_kv_mps_worker
-
-ext = unified_kv_mps_worker.load_extension()
-device = torch.device("cuda:0")
-torch.accelerator.set_device_index(device)
-
-block = 16
-capacity = ext.max_miss_pages()
-# Two requests, each missing more than half the capacity, so the total overflows
-# the request buffer while every individual page id stays in range.
-per_request = capacity // 2 + 100
-width = 64
-rows_per_request = (per_request + width - 1) // width
-num_tokens = 2 * rows_per_request
-
-topk = torch.full((num_tokens, width), -1, dtype=torch.int32)
-ordinals = torch.zeros(num_tokens, dtype=torch.int32)
-for request in range(2):
-    for row in range(rows_per_request):
-        token_row = request * rows_per_request + row
-        ordinals[token_row] = request
-        for col in range(width):
-            page = row * width + col
-            if page < per_request:
-                topk[token_row, col] = page * block
-is_remote = topk >= 0
-is_valid = torch.ones(num_tokens, dtype=torch.bool)
-
-ext.build_and_publish_plan(
-    topk.to(device),
-    is_remote.to(device),
-    is_valid.to(device),
-    ordinals.to(device),
-    torch.tensor([1, 2], dtype=torch.int64, device=device),
-    2,
-    block,
-    1,
-    0,
-)
-try:
-    torch.accelerator.synchronize(device)
-except RuntimeError:
-    print("CAPACITY_OVERFLOW_TRAPPED")
-    raise SystemExit(0)
-raise SystemExit("the capacity overflow was not detected")
-"""
-
-
 def test_capacity_overflow_faults(ext, device):
     """More miss pages than the request buffer holds must fault, not truncate.
 
-    The fault path ends in a device-side trap, which destroys the CUDA context,
-    so it can only be observed from a separate process.
+    The kernel records UKV_FAULT_CAPACITY_OVERFLOW in the control block and
+    suppresses publication instead of trapping: a trap would tear down the
+    whole CUDA context for a condition local to one decode step's batch.
     """
-    result = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(_OVERFLOW_SCRIPT)],
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "CAPACITY_OVERFLOW_TRAPPED" in result.stdout
+    block = 16
+    capacity = ext.max_miss_pages()
+    # Two requests, each missing more than half the capacity, so the total
+    # overflows the request buffer while every individual page id stays in
+    # range.
+    per_request = capacity // 2 + 100
+    width = 64
+    rows_per_request = (per_request + width - 1) // width
+    num_tokens = 2 * rows_per_request
+
+    topk = torch.full((num_tokens, width), -1, dtype=torch.int32)
+    ordinals = torch.zeros(num_tokens, dtype=torch.int32)
+    for request in range(2):
+        for row in range(rows_per_request):
+            token_row = request * rows_per_request + row
+            ordinals[token_row] = request
+            for col in range(width):
+                page = row * width + col
+                if page < per_request:
+                    topk[token_row, col] = page * block
+    is_remote = topk >= 0
+    is_valid = torch.ones(num_tokens, dtype=torch.bool)
+
+    control_ptr = ext.alloc_device(ext.control_bytes(), device.index)
+    request_ptr = ext.alloc_device(ext.request_bytes(), device.index)
+    try:
+        ext.build_and_publish_plan(
+            topk.to(device),
+            is_remote.to(device),
+            is_valid.to(device),
+            ordinals.to(device),
+            torch.tensor([1, 2], dtype=torch.int64, device=device),
+            2,
+            block,
+            1,
+            0,
+            control_ptr,
+            request_ptr,
+            0,
+        )
+        torch.accelerator.synchronize(device)
+        ready, _, fault_code, _ = ext.read_control(control_ptr)
+        # UKV_FAULT_CAPACITY_OVERFLOW == 11; nothing may be published.
+        assert fault_code == 11
+        assert ready == 0
+    finally:
+        ext.free_device(request_ptr)
+        ext.free_device(control_ptr)

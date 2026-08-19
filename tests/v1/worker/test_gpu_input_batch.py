@@ -477,3 +477,41 @@ def test_pooling_metadata_token_id_buffers(
         assert metadata.get_prompt_token_ids_cpu()[0].tolist() == req.prompt_token_ids
     else:
         assert metadata.prompt_token_ids_cpu is None
+
+
+def test_patch_block_table_entries_noops_for_departed_request():
+    # A unified-KV writeback can complete after its request left the batch;
+    # the persistent-table patch must be dropped (the row may already belong
+    # to another request) instead of raising.
+    input_batch = InputBatch(
+        max_num_reqs=2,
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        device=torch.device("cpu"),
+        vocab_size=VOCAB_SIZE,
+        block_sizes=[16],
+        kernel_block_sizes=[16],
+    )
+    req = CachedRequestState(
+        req_id="req_id_departed",
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=_create_sampling_params(),
+        pooling_params=None,
+        mm_features=[],
+        block_ids=([10, 11, 12, 13],),
+        generator=None,
+        num_computed_tokens=3,
+        output_token_ids=[4],
+    )
+    input_batch.add_request(req)
+    input_batch.patch_block_table_entries(req, 0, [1], [99])
+    assert req.block_ids[0][1] == 99
+
+    input_batch.remove_request(req.req_id)
+    assert req.req_id not in input_batch.req_id_to_index
+
+    # Must not raise, and the persistent table must stay untouched.
+    input_batch.patch_block_table_entries(req, 0, [2], [77])
+    assert req.block_ids[0][2] == 77
+    row = input_batch.block_table[0].block_table.np[0]
+    assert 77 not in row

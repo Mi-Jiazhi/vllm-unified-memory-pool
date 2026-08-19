@@ -245,9 +245,10 @@ def run_mask_compact_global(
 ):
     """Triton mask-compact-global with permanent eager fallback on failure."""
     global _TRITON_MASK_GLOBAL_FAILED
-    if _TRITON_MASK_GLOBAL_FAILED or os.environ.get(
-        "UNIFIED_KV_TRITON_MASK_GLOBAL", "1"
-    ) == "0":
+    if (
+        _TRITON_MASK_GLOBAL_FAILED
+        or os.environ.get("UNIFIED_KV_TRITON_MASK_GLOBAL", "1") == "0"
+    ):
         return eager_fallback()
     try:
         return mask_compact_global_triton(
@@ -260,8 +261,7 @@ def run_mask_compact_global(
         )
     except Exception:
         logger.warning(
-            "Unified KV triton mask-compact-global kernel failed; using the "
-            "eager path",
+            "Unified KV triton mask-compact-global kernel failed; using the eager path",
             exc_info=True,
         )
         _TRITON_MASK_GLOBAL_FAILED = True
@@ -322,11 +322,7 @@ def _merge_sink_kernel(
     cols = tl.arange(0, BLOCK_D)
     dmask = cols < D
     lo = tl.load(
-        local_out_ptr
-        + b * lo_b_stride
-        + sq * lo_sq_stride
-        + head * lo_h_stride
-        + cols,
+        local_out_ptr + b * lo_b_stride + sq * lo_sq_stride + head * lo_h_stride + cols,
         mask=dmask,
         other=0.0,
     ).to(tl.float32)
@@ -550,9 +546,10 @@ def run_detect_compact_global(
 ):
     """Triton detect-compact-global with permanent eager fallback."""
     global _TRITON_DETECT_GLOBAL_FAILED
-    if _TRITON_DETECT_GLOBAL_FAILED or os.environ.get(
-        "UNIFIED_KV_TRITON_DETECT_GLOBAL", "1"
-    ) == "0":
+    if (
+        _TRITON_DETECT_GLOBAL_FAILED
+        or os.environ.get("UNIFIED_KV_TRITON_DETECT_GLOBAL", "1") == "0"
+    ):
         return eager_fallback()
     try:
         return detect_compact_global_triton(

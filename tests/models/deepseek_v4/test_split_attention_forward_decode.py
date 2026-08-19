@@ -446,9 +446,7 @@ def _not_capturing_cudagraph(monkeypatch):
     # and the Unified KV split gate reads it as a startup-pass signal. These
     # tests never capture, so pin it False or the split path stays off and
     # all-remote block tables reach kernels that reject them.
-    monkeypatch.setattr(
-        "vllm.compilation.monitor.cudagraph_capturing_enabled", False
-    )
+    monkeypatch.setattr("vllm.compilation.monitor.cudagraph_capturing_enabled", False)
 
 
 @pytest.fixture

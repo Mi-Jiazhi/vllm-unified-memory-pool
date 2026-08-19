@@ -108,11 +108,23 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
     """Worker metadata carrying final-prefill candidates across TP workers."""
 
     candidates: dict[str, dict[str, UnifiedKVWarmPageCandidateWire]]
+    releases: tuple[UnifiedKVWarmRelease, ...] = ()
+    worker_ranks: tuple[int, ...] = (0,)
+    expected_workers: int = 1
+    # Parallel to ``releases``: the worker ranks that reported each release.
+    # The ``worker_ranks`` union cannot answer this — a rank whose metadata
+    # carried only candidates still joins the union, so counting it would
+    # record a release that rank never validated.
+    release_ranks: tuple[tuple[int, ...], ...] = ()
 
     @classmethod
     def from_candidates(
         cls,
         candidates: dict[str, dict[str, UnifiedKVWarmPageCandidate]],
+        *,
+        releases: tuple[UnifiedKVWarmRelease, ...] = (),
+        worker_ranks: tuple[int, ...] = (0,),
+        expected_workers: int = 1,
     ) -> UnifiedKVWarmPageWorkerMetadata:
         return cls(
             candidates={
@@ -121,8 +133,26 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
                     for layer_name, candidate in request_candidates.items()
                 }
                 for request_id, request_candidates in candidates.items()
-            }
+            },
+            releases=releases,
+            worker_ranks=worker_ranks,
+            expected_workers=expected_workers,
+            release_ranks=tuple(tuple(worker_ranks) for _ in releases),
         )
+
+    def release_rank_sets(self) -> dict[tuple, frozenset[int]]:
+        """Map each release identity to the ranks that reported it."""
+        if not self.release_ranks:
+            return {
+                release.identity: frozenset(self.worker_ranks)
+                for release in self.releases
+            }
+        return {
+            release.identity: frozenset(ranks)
+            for release, ranks in zip(
+                self.releases, self.release_ranks, strict=True
+            )
+        }
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
@@ -162,7 +192,43 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
                     storage_page_size=existing.storage_page_size,
                     prompt_logical_pages=existing.prompt_logical_pages,
                 )
-        return UnifiedKVWarmPageWorkerMetadata(merged)
+        release_map: dict[tuple, UnifiedKVWarmRelease] = {}
+        rank_map: dict[tuple, set[int]] = {}
+        for source in (self, other):
+            source_ranks = source.release_rank_sets()
+            for release in source.releases:
+                existing = release_map.get(release.identity)
+                if existing is not None:
+                    if (
+                        existing.request_id != release.request_id
+                        or existing.prefill_request_id != release.prefill_request_id
+                        or existing.request_generation != release.request_generation
+                        or existing.handoff_epoch != release.handoff_epoch
+                        or existing.consumer_engine_id != release.consumer_engine_id
+                        or existing.expected_tp_size != release.expected_tp_size
+                        or existing.pages_by_group != release.pages_by_group
+                    ):
+                        raise ValueError(
+                            "Conflicting Unified KV warm release for "
+                            f"{release.identity!r}."
+                        )
+                else:
+                    release_map[release.identity] = release
+                rank_map.setdefault(release.identity, set()).update(
+                    source_ranks.get(release.identity, source.worker_ranks)
+                )
+        ordered = sorted(release_map.values(), key=lambda item: item.identity)
+        return UnifiedKVWarmPageWorkerMetadata(
+            merged,
+            releases=tuple(ordered),
+            worker_ranks=tuple(
+                sorted(set(self.worker_ranks) | set(other.worker_ranks))
+            ),
+            expected_workers=max(self.expected_workers, other.expected_workers),
+            release_ranks=tuple(
+                tuple(sorted(rank_map[release.identity])) for release in ordered
+            ),
+        )
 
     def to_candidates(
         self,
@@ -174,6 +240,91 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
             }
             for request_id, request_candidates in self.candidates.items()
         }
+
+
+@dataclass(frozen=True)
+class UnifiedKVWarmRelease:
+    """One validated warm ownership transfer reported by a worker."""
+
+    request_id: str
+    prefill_request_id: int
+    request_generation: int
+    handoff_epoch: int
+    consumer_engine_id: str
+    consumer_tp_rank: int
+    expected_tp_size: int
+    pages_by_group: dict[int, tuple[int, ...]]
+
+    def __post_init__(self) -> None:
+        if not self.request_id:
+            raise ValueError("request_id must be non-empty")
+        if self.prefill_request_id <= 0:
+            raise ValueError("prefill_request_id must be positive")
+        if self.request_generation < 0 or self.handoff_epoch < 0:
+            raise ValueError("generation and epoch must be non-negative")
+        if not self.consumer_engine_id:
+            raise ValueError("consumer_engine_id must be non-empty")
+        if self.consumer_tp_rank < -1 or self.expected_tp_size <= 0:
+            raise ValueError("invalid consumer TP identity")
+        for group_id, page_ids in self.pages_by_group.items():
+            if group_id < 0:
+                raise ValueError("group ids must be non-negative")
+            if tuple(sorted(set(page_ids))) != tuple(page_ids):
+                raise ValueError("warm page ids must be sorted and unique")
+            if any(page_id < 0 for page_id in page_ids):
+                raise ValueError("warm page ids must be non-negative")
+
+    @property
+    def identity(self) -> tuple[str, int, int, int]:
+        return (
+            self.request_id,
+            self.prefill_request_id,
+            self.request_generation,
+            self.handoff_epoch,
+        )
+
+
+@dataclass(frozen=True)
+class UnifiedKVWarmReleaseWorkerMetadata(KVConnectorWorkerMetadata):
+    """TP-aggregated acknowledgements that warm pages are decode-owned."""
+
+    releases: tuple[UnifiedKVWarmRelease, ...]
+    worker_ranks: tuple[int, ...] = (0,)
+    expected_workers: int = 1
+
+    def __post_init__(self) -> None:
+        if self.expected_workers <= 0:
+            raise ValueError("expected_workers must be positive")
+        if len(set(self.worker_ranks)) != len(self.worker_ranks):
+            raise ValueError("worker_ranks must be unique")
+        if any(rank < 0 for rank in self.worker_ranks):
+            raise ValueError("worker_ranks must be non-negative")
+
+    def aggregate(
+        self, other: KVConnectorWorkerMetadata
+    ) -> UnifiedKVWarmReleaseWorkerMetadata:
+        if not isinstance(other, UnifiedKVWarmReleaseWorkerMetadata):
+            raise TypeError(
+                "Cannot aggregate Unified KV warm release metadata with "
+                f"{type(other).__name__}."
+            )
+        merged: dict[tuple[str, int, int, int], UnifiedKVWarmRelease] = {
+            release.identity: release for release in self.releases
+        }
+        for release in other.releases:
+            existing = merged.get(release.identity)
+            if existing is not None and existing != release:
+                raise ValueError(
+                    f"Conflicting Unified KV warm release for {release.identity!r}."
+                )
+            merged[release.identity] = release
+        return UnifiedKVWarmReleaseWorkerMetadata(
+            releases=tuple(sorted(merged.values(), key=lambda item: item.identity)),
+            worker_ranks=tuple(
+                sorted(set(self.worker_ranks) | set(other.worker_ranks))
+            ),
+            expected_workers=max(self.expected_workers, other.expected_workers),
+        )
 
 
 def build_prefill_chunk_metadata(

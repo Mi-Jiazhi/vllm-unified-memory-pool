@@ -34,9 +34,15 @@ import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.unified_kv_mps_worker import (
     UKV_GPU_FAULT,
+    UKV_GPU_OWNER_BIND,
+    UKV_GPU_OWNER_BOUND,
+    UKV_GPU_OWNER_REJECT,
     UKV_GPU_READY,
     UKV_GPU_REGISTER,
     UKV_GPU_REJECT,
+    UKV_WARM_ACK,
+    UKV_WARM_DONE,
+    UKV_WARM_REJECT,
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -107,6 +113,17 @@ class PeerFetchNegotiator:
         # UKV_FAULT_UNKNOWN_REQUEST_ID; the shadow is replayed into every host
         # when its build completes. Guards _hosts/_ready_payloads too.
         self._page_table: dict[int, Any] = {}
+        # A request id is mutable in exactly one consumer host. Installs can
+        # arrive before this binding exists; they remain in the shadow table
+        # until the owner session is READY and has claimed the request.
+        self._request_owners: dict[int, tuple[str, int, int]] = {}
+        self._request_generations: dict[int, int] = {}
+        self._owner_bind_sent: set[int] = set()
+        self._owner_bound: set[int] = set()
+        self._warm_done_seen: set[tuple[str, int, int, int]] = set()
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        self._conserve_pool = get_unified_kv_config().conserve_pool
         # resolve_request_ids cache: the device tensor depends only on the
         # int ids, so identical batches across the step's layers reuse it
         # instead of paying a synchronous pageable H2D copy per layer.
@@ -174,6 +191,21 @@ class PeerFetchNegotiator:
             return None
 
         try:
+            # Size the producer's per-request row chunk from the model's real
+            # page count, not the kernel's hard upper bound: the row arena's
+            # chunk count is the conservation concurrency ceiling, and the
+            # 8192-page default wastes it ~32x for a 16k-token model.
+            max_pages = None
+            try:
+                spec = self._worker.kv_cache_config.kv_cache_groups[
+                    namespace_id
+                ].kv_cache_spec
+                max_model_len = int(
+                    self._worker.vllm_config.model_config.max_model_len
+                )
+                max_pages = -(-max_model_len // int(spec.block_size))
+            except Exception:
+                max_pages = None
             session = PeerFetchSession(
                 device=device,
                 staging_buffer=staging_buffer,
@@ -184,6 +216,7 @@ class PeerFetchNegotiator:
                 ),
                 namespace_id=int(namespace_id),
                 use_tma=get_unified_kv_config().peer_fetch_use_tma,
+                max_pages_per_request=max_pages,
             )
         except Exception:
             logger.warning(
@@ -207,7 +240,7 @@ class PeerFetchNegotiator:
         if session is None or not session.ready:
             return None
         engine_id = self._session_engine_id
-        requests = self._worker._demand_fetch_requests
+        requests = getattr(self._worker, "_demand_fetch_requests", {})
         ids: list[int] = []
         for request_id in request_ids:
             if request_id is None:
@@ -222,6 +255,8 @@ class PeerFetchNegotiator:
                 return None
             ids.append(prefill_request_id)
         if not ids:
+            return None
+        if self._conserve_pool and not self._ensure_owner_bindings(ids):
             return None
         key = tuple(ids)
         cached = self._resolved_ids_cache.get(key)
@@ -253,6 +288,82 @@ class PeerFetchNegotiator:
             self._resolved_ids_cache.clear()
         self._resolved_ids_cache[key] = result
         return result
+
+    def _ensure_owner_bindings(self, prefill_request_ids: Sequence[int]) -> bool:
+        """Bind requests to this consumer before publishing any fetch."""
+        if not self._conserve_pool:
+            return True
+        session = self._session
+        engine_id = self._session_engine_id
+        if session is None or not session.ready or engine_id is None:
+            return False
+        requests = self._worker._demand_fetch_requests
+        to_bind: list[tuple[int, int]] = []
+        for request_id in prefill_request_ids:
+            if request_id in self._owner_bound:
+                continue
+            meta = next(
+                (
+                    candidate
+                    for candidate in requests.values()
+                    if candidate.remote is not None
+                    and candidate.remote.prefill_request_id == request_id
+                ),
+                None,
+            )
+            if meta is None or meta.remote is None:
+                continue
+            to_bind.append((request_id, int(meta.remote.request_generation)))
+        if not to_bind:
+            return all(
+                request_id in self._owner_bound for request_id in prefill_request_ids
+            )
+        agents = self._worker._remote_agents.get(engine_id) or {}
+        agent_name = agents.get(self._worker.tp_rank)
+        if agent_name is None:
+            raise RuntimeError(
+                f"producer {engine_id!r} has no rank {self._worker.tp_rank} agent"
+            )
+        payload = {
+            "consumer_engine_id": self._worker.engine_id,
+            "consumer_tp_rank": self._worker.tp_rank,
+            "consumer_tp_size": self._worker.world_size,
+            "bindings": [
+                {
+                    "prefill_request_id": request_id,
+                    "request_generation": generation,
+                }
+                for request_id, generation in to_bind
+            ],
+        }
+        self._send(agent_name, UKV_GPU_OWNER_BIND, payload)
+        self._owner_bind_sent.update(request_id for request_id, _ in to_bind)
+        return False
+
+    def resolve_request_id_host(self, request_id: str) -> int | None:
+        """Host-side producer id for one consumer request, or None.
+
+        The fetch path resolves a whole batch into a device tensor; per-remap
+        writeback bookkeeping must not pay a GPU sync for the same fact.
+        """
+        session = self._session
+        if session is None or not session.ready:
+            return None
+        requests = getattr(self._worker, "_demand_fetch_requests", {})
+        meta = requests.get(request_id)
+        if meta is None or meta.remote is None:
+            return None
+        if meta.remote.engine_id != self._session_engine_id:
+            return None
+        prefill_request_id = int(meta.remote.prefill_request_id)
+        return prefill_request_id if prefill_request_id > 0 else None
+
+    def ensure_owner_binding(self, prefill_request_id: int) -> bool:
+        """Return whether one request has an acknowledged owner binding."""
+        request_id = int(prefill_request_id)
+        if request_id in self._owner_bound:
+            return True
+        return self._ensure_owner_bindings((request_id,))
 
     def request_registration(self, engine_id: str, host: str, port: int, tp_size: int):
         """Ask ``engine_id`` to host a copy engine for this worker's session.
@@ -363,6 +474,48 @@ class PeerFetchNegotiator:
             self._session_engine_id = None
         if self._session is not None:
             self._session.mark_rejected(reason)
+
+    def _handle_owner_bound(self, notif: bytes) -> None:
+        payload = _decode(UKV_GPU_OWNER_BOUND, notif)
+        for item in payload.get("bindings") or ():
+            request_id = int(item["prefill_request_id"])
+            self._owner_bind_sent.add(request_id)
+            self._owner_bound.add(request_id)
+
+    def _handle_owner_reject(self, notif: bytes) -> None:
+        payload = _decode(UKV_GPU_OWNER_REJECT, notif)
+        reason = str(payload.get("reason", "request owner binding rejected"))
+        if self._session is not None and not self._session.ready:
+            self._session.mark_rejected(reason)
+            return
+        raise RuntimeError(f"Unified KV request owner binding failed: {reason}")
+
+    def send_warm_done(self, payload: dict[str, Any]) -> None:
+        """Notify the producer that its static warm pages were consumed."""
+        engine_id = str(payload["producer_engine_id"])
+        agents = self._worker._remote_agents.get(engine_id) or {}
+        agent_name = agents.get(self._worker.tp_rank)
+        if agent_name is None:
+            raise RuntimeError(
+                f"producer {engine_id!r} has no rank {self._worker.tp_rank} agent"
+            )
+        self._send(agent_name, UKV_WARM_DONE, payload)
+
+    def _handle_warm_ack(self, notif: bytes) -> None:
+        payload = _decode(UKV_WARM_ACK, notif)
+        on_ack = getattr(self._worker, "on_unified_kv_warm_ack", None)
+        if on_ack is not None:
+            on_ack(
+                prefill_request_id=int(payload.get("prefill_request_id", 0)),
+                producer_request_id=str(payload.get("producer_request_id", "")),
+            )
+
+    def _handle_warm_reject(self, notif: bytes) -> None:
+        payload = _decode(UKV_WARM_REJECT, notif)
+        raise RuntimeError(
+            "Unified KV warm ownership transfer failed: "
+            f"{payload.get('reason', 'unspecified')}"
+        )
 
     def _handle_fault(self, notif: bytes) -> None:
         payload = _decode(UKV_GPU_FAULT, notif)
@@ -497,10 +650,325 @@ class PeerFetchNegotiator:
             # without the shadow the engine would fault on the first fetch
             # naming such a request (UKV_FAULT_UNKNOWN_REQUEST_ID).
             for prefill_request_id, block_ids in self._page_table.items():
-                host.install_request(int(prefill_request_id), block_ids)
+                owner = self._request_owners.get(prefill_request_id)
+                if self._conserve_pool and (
+                    owner is None or owner[0] != consumer_engine_id
+                ):
+                    continue
+                self._install_rows(
+                    host,
+                    int(prefill_request_id),
+                    block_ids,
+                    self._request_generations.get(int(prefill_request_id), 0),
+                )
             self._hosts[consumer_engine_id] = host
             self._ready_payloads[consumer_engine_id] = ready_payload
         self._send(agent_name, UKV_GPU_READY, ready_payload)
+
+    def _handle_owner_bind(self, notif: bytes) -> None:
+        payload = _decode(UKV_GPU_OWNER_BIND, notif)
+        consumer_engine_id = str(payload.get("consumer_engine_id", ""))
+        consumer_rank = int(payload.get("consumer_tp_rank", -1))
+        consumer_tp_size = int(payload.get("consumer_tp_size", -1))
+        agent_name = self._consumer_agent(payload)
+        if agent_name is None:
+            return
+        with self._hosts_lock:
+            host = self._hosts.get(consumer_engine_id)
+            if host is None or not host.ready:
+                self._send(
+                    agent_name,
+                    UKV_GPU_OWNER_REJECT,
+                    {
+                        "producer_engine_id": self._worker.engine_id,
+                        "reason": "consumer owner host is not READY",
+                    },
+                )
+                return
+            if consumer_rank != self._worker.tp_rank or (
+                consumer_tp_size != self._worker.world_size
+            ):
+                self._send(
+                    agent_name,
+                    UKV_GPU_OWNER_REJECT,
+                    {
+                        "producer_engine_id": self._worker.engine_id,
+                        "reason": "consumer TP identity does not match producer",
+                    },
+                )
+                return
+            accepted: list[dict[str, int]] = []
+            for item in payload.get("bindings") or ():
+                request_id = int(item["prefill_request_id"])
+                generation = int(item.get("request_generation", 0))
+                existing = self._request_owners.get(request_id)
+                if existing is not None and existing != (
+                    consumer_engine_id,
+                    consumer_rank,
+                    generation,
+                ):
+                    self._send(
+                        agent_name,
+                        UKV_GPU_OWNER_REJECT,
+                        {
+                            "producer_engine_id": self._worker.engine_id,
+                            "reason": (
+                                f"request {request_id} is already owned by "
+                                f"{existing[0]!r}"
+                            ),
+                        },
+                    )
+                    return
+                previous_generation = self._request_generations.get(request_id)
+                if (
+                    previous_generation is not None
+                    and previous_generation != generation
+                ):
+                    self._send(
+                        agent_name,
+                        UKV_GPU_OWNER_REJECT,
+                        {
+                            "producer_engine_id": self._worker.engine_id,
+                            "reason": f"request {request_id} generation mismatch",
+                        },
+                    )
+                    return
+                rows = self._page_table.get(request_id)
+                if rows is None and existing is None:
+                    # The scheduler's page-table update has not landed yet.
+                    # ACKing now would let the consumer publish fetches the
+                    # kernel cannot resolve (UKV_FAULT_UNKNOWN_REQUEST_ID
+                    # after its retry budget); leaving the id unbound makes
+                    # the consumer stay on the host path and retry next step.
+                    continue
+                self._request_owners[request_id] = (
+                    consumer_engine_id,
+                    consumer_rank,
+                    generation,
+                )
+                self._request_generations[request_id] = generation
+                if rows is not None:
+                    self._install_rows(host, request_id, rows, generation)
+                accepted.append(
+                    {
+                        "prefill_request_id": request_id,
+                        "request_generation": generation,
+                    }
+                )
+        self._send(
+            agent_name,
+            UKV_GPU_OWNER_BOUND,
+            {
+                "producer_engine_id": self._worker.engine_id,
+                "bindings": accepted,
+            },
+        )
+
+    def _install_rows(
+        self,
+        host: Any,
+        prefill_request_id: int,
+        block_ids: Any,
+        request_generation: int,
+    ) -> int:
+        """Install one request's rows, per layer under conservation.
+
+        Per-layer warm releases make the layer namespaces diverge across
+        requests, so a conserved install must carry each layer's own row;
+        replicating one representative namespace would alias distinct blocks.
+        """
+        layer_rows = None
+        if self._conserve_pool:
+            layout = self.packed_layout()
+            groups = self._worker.kv_cache_config.kv_cache_groups
+            layer_rows_list: list[list[int] | None] = [None] * len(
+                layout.layer_index_by_name
+            )
+            for group_id, group in enumerate(groups):
+                if group_id >= len(block_ids):
+                    break
+                for layer_name in group.layer_names:
+                    ordinal = layout.layer_index_by_name.get(layer_name)
+                    if ordinal is None:
+                        continue
+                    layer_rows_list[ordinal] = [int(row) for row in block_ids[group_id]]
+            missing = [
+                ordinal for ordinal, rows in enumerate(layer_rows_list) if rows is None
+            ]
+            if missing:
+                raise RuntimeError(
+                    f"conserved layer ordinals {missing} have no installed "
+                    f"rows for request {prefill_request_id}"
+                )
+            if len({len(rows) for rows in layer_rows_list if rows is not None}) != 1:
+                raise RuntimeError(
+                    "conserved layer rows disagree on page count for request "
+                    f"{prefill_request_id}"
+                )
+            layer_rows = [rows for rows in layer_rows_list if rows is not None]
+        return host.install_request(
+            int(prefill_request_id), block_ids, request_generation, layer_rows
+        )
+
+    def _layer_marks(
+        self, pages_by_group: dict[int, tuple[int, ...]]
+    ) -> tuple[tuple[int, tuple[int, ...]], ...] | str:
+        """Map consumer-reported KV groups to conserved layer ordinals.
+
+        Returns one (layer_ordinal, pages) pair per conserved layer, or a
+        rejection reason. Consumer group ids index this worker's own
+        ``kv_cache_config.kv_cache_groups``; a group whose layers are not in
+        the peer-fetch layer set would mark rows in one layer while the
+        scheduler frees blocks in another, so it is rejected outright.
+        """
+        layout = self.packed_layout()
+        groups = self._worker.kv_cache_config.kv_cache_groups
+        marks: list[tuple[int, tuple[int, ...]]] = []
+        for group_id, pages in sorted(pages_by_group.items()):
+            if group_id < 0 or group_id >= len(groups):
+                return f"warm completion names unknown KV group {group_id}"
+            for layer_name in groups[group_id].layer_names:
+                ordinal = layout.layer_index_by_name.get(layer_name)
+                if ordinal is None:
+                    return (
+                        f"warm completion group {group_id} layer {layer_name!r} "
+                        "is not in the conserved layer set"
+                    )
+                marks.append((ordinal, pages))
+        return tuple(marks)
+
+    def _handle_warm_done(self, notif: bytes) -> None:
+        payload = _decode(UKV_WARM_DONE, notif)
+        consumer_engine_id = str(payload.get("consumer_engine_id", ""))
+        consumer_rank = int(payload.get("consumer_tp_rank", -1))
+        expected_tp_size = int(payload.get("expected_tp_size", -1))
+        prefill_request_id = int(payload.get("prefill_request_id", 0))
+        generation = int(payload.get("request_generation", -1))
+        epoch = int(payload.get("handoff_epoch", -1))
+        request_id = str(payload.get("producer_request_id", ""))
+        agent_name = self._consumer_agent(payload)
+        if agent_name is None:
+            return
+        identity = (request_id, prefill_request_id, generation, epoch)
+        with self._hosts_lock:
+            owner = self._request_owners.get(prefill_request_id)
+            if owner != (consumer_engine_id, consumer_rank, generation):
+                self._send(
+                    agent_name,
+                    UKV_WARM_REJECT,
+                    {
+                        "producer_engine_id": self._worker.engine_id,
+                        "reason": "warm completion owner identity mismatch",
+                    },
+                )
+                return
+            if expected_tp_size != self._worker.world_size:
+                self._send(
+                    agent_name,
+                    UKV_WARM_REJECT,
+                    {
+                        "producer_engine_id": self._worker.engine_id,
+                        "reason": "warm completion TP size mismatch",
+                    },
+                )
+                return
+            if identity not in self._warm_done_seen:
+                pages_by_group = {
+                    int(group_id): tuple(sorted(set(int(page) for page in pages)))
+                    for group_id, pages in (payload.get("pages_by_group") or {}).items()
+                }
+                host = self._hosts.get(consumer_engine_id)
+                if host is None or not host.ready:
+                    self._send(
+                        agent_name,
+                        UKV_WARM_REJECT,
+                        {
+                            "producer_engine_id": self._worker.engine_id,
+                            "reason": "warm completion owner host is not READY",
+                        },
+                    )
+                    return
+                if not self._conserve_pool:
+                    namespace_id = host._namespace_id
+                    if set(pages_by_group) != {namespace_id}:
+                        self._send(
+                            agent_name,
+                            UKV_WARM_REJECT,
+                            {
+                                "producer_engine_id": self._worker.engine_id,
+                                "reason": (
+                                    "warm completion spans multiple namespaces, "
+                                    "but this peer-fetch host owns one namespace"
+                                ),
+                            },
+                        )
+                        return
+                    marks = ((-1, pages_by_group.get(namespace_id, ())),)
+                else:
+                    marks_or_reason = self._layer_marks(pages_by_group)
+                    if isinstance(marks_or_reason, str):
+                        self._send(
+                            agent_name,
+                            UKV_WARM_REJECT,
+                            {
+                                "producer_engine_id": self._worker.engine_id,
+                                "reason": marks_or_reason,
+                            },
+                        )
+                        return
+                    marks = marks_or_reason
+                # A short timeout bounds this synchronous pipe command: the
+                # child can serialize it behind an in-progress engine build,
+                # and expiry must surface as a release failure that leaves
+                # ownership with the producer, not as a multi-minute stall of
+                # the notification path.
+                from vllm.v1.unified_kv.config import get_unified_kv_config
+
+                timeout = get_unified_kv_config().warm_release_timeout_ms / 1000.0
+                import os as _os
+
+                if _os.environ.get("UNIFIED_KV_MARK_TRACE"):
+                    logger.info(
+                        "UKV warm mark: req=%s id=%s marks=%s",
+                        request_id,
+                        prefill_request_id,
+                        [(layer, tuple(pages)) for layer, pages in marks],
+                    )
+                for layer_index, pages in marks:
+                    if pages:
+                        host.mark_pages_decode(
+                            prefill_request_id,
+                            pages,
+                            layer_index=layer_index,
+                            timeout=timeout,
+                        )
+                self._warm_done_seen.add(identity)
+                record = getattr(self._worker, "record_unified_kv_warm_release", None)
+                if record is None:
+                    raise RuntimeError(
+                        "producer worker cannot record Unified KV warm release"
+                    )
+                record(
+                    request_id=request_id,
+                    prefill_request_id=prefill_request_id,
+                    request_generation=generation,
+                    handoff_epoch=epoch,
+                    consumer_engine_id=consumer_engine_id,
+                    consumer_tp_rank=consumer_rank,
+                    expected_tp_size=expected_tp_size,
+                    pages_by_group=pages_by_group,
+                )
+        self._send(
+            agent_name,
+            UKV_WARM_ACK,
+            {
+                "producer_engine_id": self._worker.engine_id,
+                "producer_request_id": request_id,
+                "prefill_request_id": prefill_request_id,
+                "request_generation": generation,
+                "handoff_epoch": epoch,
+            },
+        )
 
     def packed_layout(self) -> PeerFetchPackedLayout:
         """Describe this worker's packed KV pool for the copy engine.
@@ -590,13 +1058,51 @@ class PeerFetchNegotiator:
                 self._page_table[int(prefill_request_id)] = block_ids
             for prefill_request_id in removals:
                 self._page_table.pop(int(prefill_request_id), None)
+                self._request_owners.pop(int(prefill_request_id), None)
+                self._request_generations.pop(int(prefill_request_id), None)
+                self._owner_bind_sent.discard(int(prefill_request_id))
+                self._owner_bound.discard(int(prefill_request_id))
             for host in list(self._hosts.values()):
                 if not host.ready:
                     continue
                 for prefill_request_id, block_ids in installs.items():
-                    host.install_request(int(prefill_request_id), block_ids)
+                    owner = self._request_owners.get(int(prefill_request_id))
+                    if self._conserve_pool and (
+                        owner is None or owner[0] != host.consumer_engine_id
+                    ):
+                        continue
+                    self._install_rows(
+                        host,
+                        int(prefill_request_id),
+                        block_ids,
+                        self._request_generations.get(int(prefill_request_id), 0),
+                    )
                 for prefill_request_id in removals:
                     host.remove_request(int(prefill_request_id))
+
+    def mark_request_pages_decode(
+        self,
+        prefill_request_id: int,
+        logical_page_ids: Sequence[int],
+        layer_index: int = -1,
+    ) -> int:
+        """Mark producer rows decode-owned on the one bound consumer host."""
+        if not self._conserve_pool:
+            raise RuntimeError("request ownership transfer requires conservation")
+        binding = self._request_owners.get(int(prefill_request_id))
+        if binding is None:
+            raise RuntimeError(
+                f"request {prefill_request_id} has no consumer owner binding"
+            )
+        host = self._hosts.get(binding[0])
+        if host is None or not host.ready:
+            raise RuntimeError(
+                f"owner host {binding[0]!r} is not READY for request "
+                f"{prefill_request_id}"
+            )
+        return host.mark_pages_decode(
+            prefill_request_id, logical_page_ids, layer_index=layer_index
+        )
 
     def check_alive(self) -> None:
         for host in list(self._hosts.values()):
@@ -608,10 +1114,22 @@ class PeerFetchNegotiator:
         """Consume one NIXL notification. Returns True if it was ours."""
         if notif.startswith(UKV_GPU_REGISTER):
             self._handle_register(notif)
+        elif notif.startswith(UKV_GPU_OWNER_BIND):
+            self._handle_owner_bind(notif)
         elif notif.startswith(UKV_GPU_READY):
             self._handle_ready(notif)
+        elif notif.startswith(UKV_GPU_OWNER_BOUND):
+            self._handle_owner_bound(notif)
         elif notif.startswith(UKV_GPU_REJECT):
             self._handle_reject(notif)
+        elif notif.startswith(UKV_GPU_OWNER_REJECT):
+            self._handle_owner_reject(notif)
+        elif notif.startswith(UKV_WARM_DONE):
+            self._handle_warm_done(notif)
+        elif notif.startswith(UKV_WARM_ACK):
+            self._handle_warm_ack(notif)
+        elif notif.startswith(UKV_WARM_REJECT):
+            self._handle_warm_reject(notif)
         elif notif.startswith(UKV_GPU_FAULT):
             self._handle_fault(notif)
         else:
@@ -624,6 +1142,11 @@ class PeerFetchNegotiator:
             self._hosts.clear()
             self._ready_payloads.clear()
             self._page_table.clear()
+            self._request_owners.clear()
+            self._request_generations.clear()
+            self._owner_bind_sent.clear()
+            self._owner_bound.clear()
+            self._warm_done_seen.clear()
         for host in hosts:
             try:
                 host.close()
@@ -632,6 +1155,11 @@ class PeerFetchNegotiator:
         if self._session is not None:
             self._session.close()
             self._session = None
+
+    def retire_request_owner(self, prefill_request_id: int) -> None:
+        """Forget the consumer-side binding after terminal request cleanup."""
+        self._owner_bind_sent.discard(int(prefill_request_id))
+        self._owner_bound.discard(int(prefill_request_id))
 
     def _consumer_agent(self, payload: dict[str, Any]) -> str | None:
         engine_id = str(payload.get("consumer_engine_id", ""))

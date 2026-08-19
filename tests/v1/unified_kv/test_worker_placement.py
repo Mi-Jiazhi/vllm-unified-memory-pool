@@ -216,6 +216,113 @@ def test_admit_worker_pages_skips_remap_with_missing_page_key():
     assert state.version == 0
 
 
+def test_admit_worker_pages_host_path_routes_remaps_to_pending_handler():
+    """Non-compact (host-mediated) admissions must still publish writebacks.
+
+    A direct copy+patch on the fallback fetch path would drop a decode-owned
+    victim without returning its ownership to the producer.
+    """
+    rows = {("req-a", 0, 0): [10, -1, 12, 13]}
+    hooks = _RecordingHooks(rows, {("req-a", 1): "key-a1"})
+    lru = WorkerKVLRU(protected_sink_pages=1)
+    handled: list[tuple[object, int, int]] = []
+
+    def pending_remap_handler(remap, source_slot, access_step) -> bool:
+        handled.append((remap, source_slot, access_step))
+        return True
+
+    def resolve_page_slot_map():
+        return {("req-a", 1): 7}
+
+    num_tokens = 1
+    admit_worker_pages(
+        layer_name="layer.0",
+        num_requests=1,
+        request_ids=("req-a",),
+        request_generations=(0,),
+        prompt_lens=(64,),
+        access_steps=(100,),
+        page_ids=torch.tensor([[0, 3, -1, -1]], dtype=torch.int32),
+        remote_pages=torch.tensor([[-1, 1, -1, -1]], dtype=torch.int32),
+        token_to_req=torch.zeros(num_tokens, dtype=torch.int32),
+        is_valid=torch.ones(num_tokens, dtype=torch.bool),
+        tokens_per_page=16,
+        worker_lru=lru,
+        worker_row=hooks.worker_row,
+        worker_patch=hooks.worker_patch,
+        worker_patch_batch=hooks.worker_patch_batch,
+        group_idx=0,
+        resolve_page_keys=hooks.resolve_page_keys,
+        copy_staged_page=hooks.copy_staged_page,
+        compact_slot_copy=None,
+        pending_remap_handler=pending_remap_handler,
+        resolve_page_slot_map=resolve_page_slot_map,
+    )
+
+    # The remap went to the handler with the resolved arena slot; nothing was
+    # copied or patched directly.
+    assert len(handled) == 1
+    remap, slot, step = handled[0]
+    assert (remap.victim_logical_page_id, remap.logical_page_id) == (2, 1)
+    assert remap.target_block_id == 12
+    assert (slot, step) == (7, 100)
+    assert hooks.copies == []
+    assert hooks.patch_calls == []
+    assert rows[("req-a", 0, 0)] == [10, -1, 12, 13]
+
+
+def test_admit_worker_pages_pins_pending_victims():
+    rows = {("req-a", 0, 0): [10, -1, 12, 13]}
+    hooks = _RecordingHooks(rows, {("req-a", 1): "key-a1"})
+    lru = WorkerKVLRU(protected_sink_pages=1)
+
+    _run_admission(
+        hooks,
+        lru,
+        remote_pages=torch.tensor([[-1, -1, -1, -1]], dtype=torch.int32),
+    )
+    hooks.copies.clear()
+    hooks.patch_calls.clear()
+
+    _run_admission(
+        hooks,
+        lru,
+        # Page 2 is the only otherwise eligible victim. A pending remap must
+        # reserve it, so this miss remains transient and emits no copy/patch.
+        remote_pages=torch.tensor([[1, -1, -1, -1]], dtype=torch.int32),
+        # The helper's default path has no pending set; use the explicit call
+        # below to exercise the reservation.
+    )
+    assert hooks.copies == [("key-a1", 12)]
+    assert hooks.patch_calls == [[(2, 1, 12)]]
+    rows[("req-a", 0, 0)] = [10, -1, 12, 13]
+    hooks.copies.clear()
+    hooks.patch_calls.clear()
+    admit_worker_pages(
+        layer_name="layer.0",
+        num_requests=1,
+        request_ids=("req-a",),
+        request_generations=(0,),
+        prompt_lens=(64,),
+        access_steps=(100,),
+        page_ids=torch.tensor([[0, 3, -1, -1]], dtype=torch.int32),
+        remote_pages=torch.tensor([[1, -1, -1, -1]], dtype=torch.int32),
+        token_to_req=torch.zeros(1, dtype=torch.int32),
+        is_valid=torch.ones(1, dtype=torch.bool),
+        tokens_per_page=16,
+        worker_lru=lru,
+        worker_row=hooks.worker_row,
+        worker_patch=hooks.worker_patch,
+        worker_patch_batch=hooks.worker_patch_batch,
+        group_idx=0,
+        resolve_page_keys=hooks.resolve_page_keys,
+        copy_staged_page=hooks.copy_staged_page,
+        pending_remap_keys={("req-a", 0, "layer.0", 0, 2)},
+    )
+    assert hooks.copies == []
+    assert hooks.patch_calls == []
+
+
 def test_admit_worker_pages_resolves_page_slots_lazily():
     rows = {("req-a", 0, 0): [10, -1, 12, 13]}
     hooks = _RecordingHooks(rows, {})

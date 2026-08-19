@@ -583,6 +583,10 @@ class KVConnectorBase_V1(ABC):
         """Release retained Unified KV staging pages for finished requests."""
         del finished_req_ids
 
+    def take_unified_kv_warm_releases(self) -> tuple[object, ...]:
+        """Take producer-side warm ownership acknowledgements."""
+        return ()
+
     # ==============================
     # Scheduler-side methods
     # ==============================

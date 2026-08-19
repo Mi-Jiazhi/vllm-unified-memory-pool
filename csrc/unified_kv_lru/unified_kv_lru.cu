@@ -40,9 +40,9 @@
 #include <vector>
 
 #ifdef USE_CUDA
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDAStream.h>
-#include <cuda_runtime_api.h>
+  #include <c10/cuda/CUDAGuard.h>
+  #include <c10/cuda/CUDAStream.h>
+  #include <cuda_runtime_api.h>
 #endif
 
 namespace py = pybind11;
@@ -85,8 +85,7 @@ std::pair<PageLists, PageLists> group_pages_by_request(
     // copies are stream-ordered after the kernels that produced the inputs.
     c10::cuda::CUDAGuard guard(pages.device());
     const auto iopts = at::TensorOptions().dtype(at::kInt).pinned_memory(true);
-    const auto bopts =
-        at::TensorOptions().dtype(at::kBool).pinned_memory(true);
+    const auto bopts = at::TensorOptions().dtype(at::kBool).pinned_memory(true);
     host_pages = at::empty({2 * total}, iopts);
     host_reqs = at::empty({num_tokens}, iopts);
     host_valid = at::empty({num_tokens}, bopts);
@@ -244,11 +243,9 @@ class WorkerLru {
       throw std::invalid_argument("tokens_per_page must be positive");
     }
     const int64_t row_len = static_cast<int64_t>(block_row.size());
-    const int64_t prompt_pages =
-        std::min<int64_t>(
-            row_len,
-            (std::max<int64_t>(0, prompt_len) + tokens_per_page - 1) /
-                tokens_per_page);
+    const int64_t prompt_pages = std::min<int64_t>(
+        row_len, (std::max<int64_t>(0, prompt_len) + tokens_per_page - 1) /
+                     tokens_per_page);
     NsState& state =
         states_[NsKey{request_id, request_generation, layer_name, group_idx}];
     if (state.has_snapshot && state.row_snapshot == block_row &&
@@ -390,6 +387,15 @@ class WorkerLru {
         candidates_dirty = candidates_built;
         continue;
       }
+      if (pinned.count(page)) {
+        // Non-resident page with an uncommitted transaction: it may be
+        // planned neither as an incoming page nor as a victim, matching the
+        // Python reference. It stays transient until the transaction
+        // resolves.
+        fallback.push_back(page);
+        installed.insert(page);
+        continue;
+      }
       if (page < 0 || page >= state.prompt_logical_pages ||
           state.protected_pages.count(page)) {
         fallback.push_back(page);
@@ -397,9 +403,13 @@ class WorkerLru {
       }
       if (!candidates_built) {
         for (const auto& [victim_page, _] : state.pages) {
+          // Decode-growth pages (>= prompt_logical_pages) exist only on the
+          // decode side and can never be written back; they are never
+          // eligible victims. Matches the Python reference.
           if (!selected.count(victim_page) &&
               !state.protected_pages.count(victim_page) &&
-              !pinned.count(victim_page)) {
+              !pinned.count(victim_page) &&
+              victim_page < state.prompt_logical_pages) {
             candidates.push_back(victim_page);
           }
         }
@@ -468,9 +478,9 @@ class WorkerLru {
     TORCH_CHECK(access_steps.size() == n && block_rows.size() == n &&
                     selected_by_req.size() == n && miss_by_req.size() == n,
                 "per-request inputs must match request_ids length");
-    TORCH_CHECK(!request_generations.has_value() ||
-                    request_generations->size() == n,
-                "request_generations must match request_ids length");
+    TORCH_CHECK(
+        !request_generations.has_value() || request_generations->size() == n,
+        "request_generations must match request_ids length");
     TORCH_CHECK(!prompt_lens.has_value() || prompt_lens->size() == n,
                 "prompt_lens must match request_ids length");
 
@@ -524,10 +534,8 @@ class WorkerLru {
   void commit_locked(const std::vector<RemapEntry>& remaps,
                      int64_t access_step) {
     for (const RemapEntry& remap : remaps) {
-      auto it = states_.find(NsKey{remap.request_id,
-                                   remap.request_generation,
-                                   remap.layer_name,
-                                   remap.group_idx});
+      auto it = states_.find(NsKey{remap.request_id, remap.request_generation,
+                                   remap.layer_name, remap.group_idx});
       if (it == states_.end()) {
         continue;
       }
@@ -544,10 +552,9 @@ class WorkerLru {
         // Mirror the block-table patch into the snapshot so the next
         // sync_row can still skip the full reconciliation.
         if (0 <= remap.victim_logical_page_id &&
-            remap.victim_logical_page_id < len &&
-            0 <= remap.logical_page_id && remap.logical_page_id < len) {
-          state.row_snapshot[remap.victim_logical_page_id] =
-              kRemotePageBlockId;
+            remap.victim_logical_page_id < len && 0 <= remap.logical_page_id &&
+            remap.logical_page_id < len) {
+          state.row_snapshot[remap.victim_logical_page_id] = kRemotePageBlockId;
           state.row_snapshot[remap.logical_page_id] = remap.target_block_id;
         } else {
           state.has_snapshot = false;
@@ -683,8 +690,7 @@ class AdmissionWorker {
               std::vector<int64_t> access_steps,
               std::vector<std::vector<int64_t>> block_rows,
               int64_t tokens_per_page, int64_t num_requests) {
-    TORCH_CHECK(persistent_cache.dim() == 3 &&
-                    persistent_cache.size(-1) == 584,
+    TORCH_CHECK(persistent_cache.dim() == 3 && persistent_cache.size(-1) == 584,
                 "persistent cache must have shape [blocks, storage, 584]");
     TORCH_CHECK(staging_cache.sizes().slice(1).vec() ==
                     persistent_cache.sizes().slice(1).vec(),
@@ -841,10 +847,9 @@ class AdmissionWorker {
         cudaStreamWaitEvent(worker_stream.stream(), task.inputs_ready, 0));
     cudaEventDestroy(task.inputs_ready);
     task.inputs_ready = nullptr;
-    auto [selected32, missed32] =
-        group_pages_by_request(task.page_ids, task.remote_pages,
-                               task.token_to_req, task.is_valid,
-                               task.num_requests);
+    auto [selected32, missed32] = group_pages_by_request(
+        task.page_ids, task.remote_pages, task.token_to_req, task.is_valid,
+        task.num_requests);
     const auto widen = [](const PageLists& lists) {
       std::vector<std::vector<int64_t>> out;
       out.reserve(lists.size());
@@ -853,11 +858,11 @@ class AdmissionWorker {
       }
       return out;
     };
-    auto results = lru_->admit_plan(
-        task.layer_name, task.group_idx, task.request_ids,
-        task.request_generations, task.prompt_lens, task.access_steps,
-        task.block_rows, widen(selected32), widen(missed32),
-        task.tokens_per_page);
+    auto results =
+        lru_->admit_plan(task.layer_name, task.group_idx, task.request_ids,
+                         task.request_generations, task.prompt_lens,
+                         task.access_steps, task.block_rows, widen(selected32),
+                         widen(missed32), task.tokens_per_page);
 
     std::vector<int64_t> slots;
     std::vector<int64_t> blocks;
@@ -880,13 +885,11 @@ class AdmissionWorker {
       // device-side assert and poison the whole CUDA context.
       const auto [min_slot, max_slot] =
           std::minmax_element(slots.begin(), slots.end());
-      TORCH_CHECK(*min_slot >= 0 &&
-                      *max_slot < task.staging_cache.size(0),
+      TORCH_CHECK(*min_slot >= 0 && *max_slot < task.staging_cache.size(0),
                   "compact slot out of staging range");
       const auto [min_block, max_block] =
           std::minmax_element(blocks.begin(), blocks.end());
-      TORCH_CHECK(*min_block >= 0 &&
-                      *max_block < task.persistent_cache.size(0),
+      TORCH_CHECK(*min_block >= 0 && *max_block < task.persistent_cache.size(0),
                   "target block out of persistent cache range");
       // The staging bytes are consumed by attention first; wait for the main
       // thread to report those kernels queued before reading the slots.
@@ -936,10 +939,9 @@ class AdmissionWorker {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "Unified KV worker placement hot path (host C++)";
 
-  m.def("group_pages_by_request", &group_pages_by_request,
-        py::arg("page_ids"), py::arg("remote_pages"), py::arg("token_to_req"),
-        py::arg("is_valid"), py::arg("num_requests"),
-        py::call_guard<py::gil_scoped_release>());
+  m.def("group_pages_by_request", &group_pages_by_request, py::arg("page_ids"),
+        py::arg("remote_pages"), py::arg("token_to_req"), py::arg("is_valid"),
+        py::arg("num_requests"), py::call_guard<py::gil_scoped_release>());
 
   py::class_<RemapEntry>(m, "WorkerLRURemapEntry")
       .def(py::init<>())
@@ -977,8 +979,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("touch", &WorkerLru::touch, py::arg("request_id"),
            py::arg("request_generation"), py::arg("layer_name"),
            py::arg("group_idx"), py::arg("logical_page_ids"),
-           py::arg("access_step"),
-           py::call_guard<py::gil_scoped_release>())
+           py::arg("access_step"), py::call_guard<py::gil_scoped_release>())
       .def("plan", &WorkerLru::plan, py::arg("request_id"),
            py::arg("request_generation"), py::arg("layer_name"),
            py::arg("group_idx"), py::arg("miss_page_ids"),
@@ -986,23 +987,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("pinned_page_ids") = std::vector<int64_t>{},
            py::call_guard<py::gil_scoped_release>())
       .def("commit", &WorkerLru::commit, py::arg("remaps"),
-           py::arg("access_step"),
-           py::call_guard<py::gil_scoped_release>())
+           py::arg("access_step"), py::call_guard<py::gil_scoped_release>())
       .def("commit_batch", &WorkerLru::commit_batch, py::arg("remaps"),
-           py::arg("access_steps"),
-           py::call_guard<py::gil_scoped_release>())
+           py::arg("access_steps"), py::call_guard<py::gil_scoped_release>())
       .def("admit_plan", &WorkerLru::admit_plan, py::arg("layer_name"),
            py::arg("group_idx"), py::arg("request_ids"),
            py::arg("request_generations"), py::arg("prompt_lens"),
            py::arg("access_steps"), py::arg("block_rows"),
            py::arg("selected_by_req"), py::arg("miss_by_req"),
-           py::arg("tokens_per_page"),
-           py::call_guard<py::gil_scoped_release>())
+           py::arg("tokens_per_page"), py::call_guard<py::gil_scoped_release>())
       .def("clear_request", &WorkerLru::clear_request, py::arg("request_id"),
            py::arg("request_generation") = std::nullopt,
            py::call_guard<py::gil_scoped_release>())
-      .def("clear", &WorkerLru::clear,
-           py::call_guard<py::gil_scoped_release>())
+      .def("clear", &WorkerLru::clear, py::call_guard<py::gil_scoped_release>())
       .def("num_states", &WorkerLru::num_states)
       .def("debug_state", &WorkerLru::debug_state, py::arg("request_id"),
            py::arg("request_generation"), py::arg("layer_name"),
@@ -1015,13 +1012,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("page_ids"), py::arg("remote_pages"),
            py::arg("token_to_req"), py::arg("is_valid"),
            py::arg("staging_cache"), py::arg("persistent_cache"),
-           py::arg("layer_name"), py::arg("group_idx"),
-           py::arg("request_ids"), py::arg("request_generations"),
-           py::arg("prompt_lens"), py::arg("access_steps"),
-           py::arg("block_rows"), py::arg("tokens_per_page"),
-           py::arg("num_requests"))
-      .def("signal_consumed", &AdmissionWorker::signal_consumed,
-           py::arg("tag"))
+           py::arg("layer_name"), py::arg("group_idx"), py::arg("request_ids"),
+           py::arg("request_generations"), py::arg("prompt_lens"),
+           py::arg("access_steps"), py::arg("block_rows"),
+           py::arg("tokens_per_page"), py::arg("num_requests"))
+      .def("signal_consumed", &AdmissionWorker::signal_consumed, py::arg("tag"))
       .def("wait_result", &AdmissionWorker::wait_result, py::arg("tag"),
            py::call_guard<py::gil_scoped_release>());
 #endif

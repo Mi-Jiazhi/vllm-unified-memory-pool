@@ -1333,6 +1333,10 @@ class Scheduler(SchedulerInterface):
                 "retained_release",
                 "retained_occupancy",
                 "retained_peak",
+                "writeback_committed",
+                "writeback_transient_fallbacks",
+                "writeback_bounded_wait_count",
+                "writeback_bounded_wait_time_ns",
             ):
                 value = interval.get(name, 0)
                 if isinstance(value, int) and not isinstance(value, bool):
@@ -1344,6 +1348,10 @@ class Scheduler(SchedulerInterface):
                         self._unified_kv_admission_runtime[name] = value
                     else:
                         self._record_unified_kv_admission_runtime(name, value)
+            # Point-in-time count, not an additive interval value.
+            pending = interval.get("writeback_pending", 0)
+            if isinstance(pending, int) and not isinstance(pending, bool):
+                self._unified_kv_admission_runtime["writeback_pending"] = pending
 
     def get_unified_kv_admission_runtime(self) -> dict[str, int]:
         """Return a JSON-safe snapshot of Unified KV admission counters."""
@@ -1395,6 +1403,17 @@ class Scheduler(SchedulerInterface):
             ),
             "install_validate_reject": int(counters.get("install_validate_reject", 0)),
             "install_commit_reject": int(counters.get("install_commit_reject", 0)),
+            "writeback_committed": int(counters.get("writeback_committed", 0)),
+            "writeback_pending": int(counters.get("writeback_pending", 0)),
+            "writeback_transient_fallbacks": int(
+                counters.get("writeback_transient_fallbacks", 0)
+            ),
+            "writeback_bounded_wait_count": int(
+                counters.get("writeback_bounded_wait_count", 0)
+            ),
+            "writeback_bounded_wait_time_ns": int(
+                counters.get("writeback_bounded_wait_time_ns", 0)
+            ),
         }
         reconcile_reasons = (
             "invalid_result",
@@ -2258,6 +2277,7 @@ class Scheduler(SchedulerInterface):
             self._consume_admission_worker_meta(worker_meta)
             if self.connector is not None:
                 self.connector.update_connector_worker_meta(worker_meta)
+                self._apply_unified_kv_warm_releases()
 
         # Persist per-step routed experts into the scheduler-side slot
         # buffer (CPU->CPU fancy-index assign; ~few MB per step).
@@ -3287,6 +3307,59 @@ class Scheduler(SchedulerInterface):
             logger.debug("Finished sending KV transfer for request %s", req_id)
             assert req_id in self.requests
             self._free_blocks(self.requests[req_id])
+
+    def _apply_unified_kv_warm_releases(self) -> None:
+        """Release producer warm blocks only after row publication ACKs."""
+        if self.connector is None:
+            return
+        take = getattr(self.connector, "take_unified_kv_warm_releases", None)
+        if take is None:
+            return
+        for release in take():
+            request = self.requests.get(release.request_id)
+            if request is None or (
+                request.request_generation != release.request_generation
+            ):
+                self._record_unified_kv_admission_rejection("stale_generation")
+                continue
+            handoff = get_unified_kv_request_handoff(
+                request.kv_transfer_params,
+                request_id=request.request_id,
+            )
+            if handoff is None or handoff.handoff_epoch != release.handoff_epoch:
+                self._record_unified_kv_admission_rejection("stale_generation")
+                continue
+            pages_by_group = {
+                int(group_id): tuple(page_ids)
+                for group_id, page_ids in release.pages_by_group.items()
+            }
+            # The row marks are already published, so a release naming pages
+            # outside the negotiated warm set would free blocks the consumer
+            # never proved it owns. Cross-check against the preserved handoff
+            # before touching the allocator.
+            groups = self.kv_cache_config.kv_cache_groups
+            warm_ok = True
+            for group_id, page_ids in pages_by_group.items():
+                if group_id < 0 or group_id >= len(groups):
+                    warm_ok = False
+                    break
+                warm_pages: set[int] = set()
+                for layer_name in groups[group_id].layer_names:
+                    layer_warm = handoff.warm_pages_by_layer.get(layer_name)
+                    if layer_warm is None:
+                        warm_ok = False
+                        break
+                    warm_pages.update(layer_warm)
+                if not warm_ok or not set(page_ids) <= warm_pages:
+                    warm_ok = False
+                    break
+            if not warm_ok:
+                self._record_unified_kv_admission_rejection("warm_set_mismatch")
+                continue
+            self.kv_cache_manager.release_unified_kv_pages(
+                request.request_id,
+                pages_by_group,
+            )
 
     def _update_requests_with_invalid_blocks(
         self,

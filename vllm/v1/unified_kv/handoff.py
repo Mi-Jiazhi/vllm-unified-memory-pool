@@ -30,6 +30,8 @@ class UnifiedKVRequestHandoff(
     storage_page_size_by_layer: dict[str, int]
     remote_owner_by_layer: dict[str, str | None]
     transfer_mode_by_layer: dict[str, str]
+    request_generation: int = 0
+    handoff_epoch: int = 0
 
 
 def coerce_unified_kv_request_handoff(
@@ -85,6 +87,8 @@ def build_unified_kv_request_handoff(
     logical_page_count_by_layer: Mapping[str, int],
     storage_page_size_by_layer: Mapping[str, int],
     remote_owner_by_layer: Mapping[str, str | None] | None = None,
+    request_generation: int = 0,
+    handoff_epoch: int = 0,
 ) -> UnifiedKVRequestHandoff:
     """Build one connector-neutral request handoff."""
     layer_names = set(layer_policies)
@@ -130,4 +134,6 @@ def build_unified_kv_request_handoff(
         storage_page_size_by_layer=dict(storage_page_size_by_layer),
         remote_owner_by_layer=owners,
         transfer_mode_by_layer=transfer_mode_by_layer,
+        request_generation=request_generation,
+        handoff_epoch=handoff_epoch,
     )

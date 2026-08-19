@@ -13,6 +13,8 @@ from vllm.v1.unified_kv.warm_metadata import (
     UnifiedKVWarmPageCandidate,
     UnifiedKVWarmPageCollector,
     UnifiedKVWarmPageWorkerMetadata,
+    UnifiedKVWarmRelease,
+    UnifiedKVWarmReleaseWorkerMetadata,
     build_prefill_chunk_metadata,
     get_unified_kv_warm_page_collector,
 )
@@ -189,6 +191,64 @@ def test_worker_metadata_aggregate_unions_tp_candidates():
         1,
         3,
     ]
+
+
+def _warm_release(*, rank: int) -> UnifiedKVWarmRelease:
+    return UnifiedKVWarmRelease(
+        request_id="req",
+        prefill_request_id=17,
+        request_generation=3,
+        handoff_epoch=9,
+        consumer_engine_id="decode",
+        consumer_tp_rank=rank,
+        expected_tp_size=2,
+        pages_by_group={0: (1, 4), 1: (2,)},
+    )
+
+
+def test_warm_release_metadata_aggregates_tp_ranks_idempotently():
+    first = UnifiedKVWarmReleaseWorkerMetadata(
+        releases=(_warm_release(rank=0),),
+        worker_ranks=(0,),
+        expected_workers=2,
+    )
+    second = UnifiedKVWarmReleaseWorkerMetadata(
+        releases=(_warm_release(rank=0),),
+        worker_ranks=(1,),
+        expected_workers=2,
+    )
+
+    merged = first.aggregate(second)
+
+    assert merged.releases == first.releases
+    assert merged.worker_ranks == (0, 1)
+    assert merged.expected_workers == 2
+
+
+def test_warm_release_metadata_rejects_conflicting_payloads():
+    first = UnifiedKVWarmReleaseWorkerMetadata(
+        releases=(_warm_release(rank=0),),
+        worker_ranks=(0,),
+        expected_workers=2,
+    )
+    conflicting = UnifiedKVWarmRelease(
+        request_id="req",
+        prefill_request_id=17,
+        request_generation=3,
+        handoff_epoch=9,
+        consumer_engine_id="decode",
+        consumer_tp_rank=0,
+        expected_tp_size=2,
+        pages_by_group={0: (1, 5)},
+    )
+    second = UnifiedKVWarmReleaseWorkerMetadata(
+        releases=(conflicting,),
+        worker_ranks=(1,),
+        expected_workers=2,
+    )
+
+    with pytest.raises(ValueError, match="Conflicting Unified KV warm release"):
+        first.aggregate(second)
 
 
 def test_indexer_hook_uses_main_layer_name_with_trace_disabled(

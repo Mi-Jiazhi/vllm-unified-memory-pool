@@ -289,6 +289,9 @@ def admit_worker_pages(
     resolve_page_keys: Callable[[], Mapping[tuple[str, int], Any]],
     copy_staged_page: Callable[[Any, int], None],
     compact_slot_copy: Callable[[Sequence[int], Sequence[int]], None] | None = None,
+    pending_remap_keys: set[tuple[str, int, str, int, int]] | None = None,
+    pending_remap_handler: Callable[[WorkerLRURemap, int, int], bool] | None = None,
+    resolve_page_slot_map: Callable[[], Mapping[tuple[str, int], int]] | None = None,
 ) -> None:
     """Run worker-local LRU admission for one layer's split-attention step.
 
@@ -327,6 +330,18 @@ def admit_worker_pages(
             called, and all of the layer's copies issue as one call. When
             None, remaps resolve through ``resolve_page_keys``/``copy_staged_page``
             per request instead.
+        pending_remap_keys: Optional reservation set for remaps that have
+            already overwritten their decode block but are waiting for producer
+            writeback completion. Reserved victims are excluded from future
+            LRU plans until the caller retires them.
+        pending_remap_handler: Optional callback for conservation-mode remaps.
+            It receives ``(remap, source_slot, access_step)`` and returns
+            whether the remap was reserved as pending.
+        resolve_page_slot_map: Lazily builds the ``(request_id, logical_page_id)
+            -> arena slot`` map for the host-mediated (non-compact) fetch
+            layout; consulted only when ``pending_remap_handler`` is set and
+            ``compact_slot_copy`` is None, so conservation writebacks keep
+            working on the fallback fetch path.
     """
     selected_by_req, miss_by_req = group_pages_by_request(
         page_ids=page_ids,
@@ -336,7 +351,11 @@ def admit_worker_pages(
         num_requests=num_requests,
     )
     batched_plan = getattr(worker_lru, "admit_plan", None)
-    if batched_plan is not None:
+    if (
+        batched_plan is not None
+        and not pending_remap_keys
+        and (pending_remap_handler is None)
+    ):
         # C++ LRU: the whole per-request sync/touch/plan loop crosses the
         # language boundary once, and the commit crosses once more after the
         # Python-side copies and patches. Namespaces are independent per
@@ -437,6 +456,7 @@ def admit_worker_pages(
         worker_lru.commit(applied, access_step=access_step)
 
     page_key_map: Mapping[tuple[str, int], Any] | None = None
+    page_slot_map: Mapping[tuple[str, int], int] | None = None
     staged_slots: list[int] = []
     staged_blocks: list[int] = []
     pending: list[tuple[list[WorkerLRURemap], int]] = []
@@ -473,6 +493,26 @@ def admit_worker_pages(
             logical_page_ids=selected_pages,
             access_step=access_step,
         )
+        pinned_pages = (
+            [
+                pending_victim
+                for (
+                    pending_request_id,
+                    pending_generation,
+                    pending_layer_name,
+                    pending_group_idx,
+                    pending_victim,
+                ) in pending_remap_keys
+                if (
+                    pending_request_id == request_id
+                    and pending_generation == generation
+                    and pending_layer_name == layer_name
+                    and pending_group_idx == group_idx
+                )
+            ]
+            if pending_remap_keys
+            else []
+        )
         remaps, _transient = worker_lru.plan(
             request_id=request_id,
             request_generation=generation,
@@ -481,6 +521,7 @@ def admit_worker_pages(
             miss_page_ids=miss_pages,
             selected_page_ids=selected_pages,
             access_step=access_step,
+            pinned_page_ids=pinned_pages,
         )
         if not remaps:
             continue
@@ -496,6 +537,13 @@ def admit_worker_pages(
                     # Same tolerant semantics as a missing page key: plan
                     # only emits pages from miss_pages, so this is defensive.
                     continue
+                if pending_remap_handler is not None:
+                    pending_remap_handler(
+                        remap,
+                        base + position,
+                        access_step,
+                    )
+                    continue
                 staged_slots.append(base + position)
                 staged_blocks.append(remap.target_block_id)
                 applied.append(remap)
@@ -509,9 +557,26 @@ def admit_worker_pages(
             page_key = page_key_map.get((remap.request_id, remap.logical_page_id))
             if page_key is None:
                 # Tolerant semantics: a remap whose staged page never
-                # materialized is skipped rather than mis-installed, and is
-                # left out of the commit so LRU state, block table, and
+                # materialized is skipped rather than installed incorrectly,
+                # and is left out of the commit so LRU state, block table, and
                 # persistent cache stay mutually consistent.
+                continue
+            if pending_remap_handler is not None:
+                # Conservation: even the host-mediated fetch path must route
+                # evictions through the writeback handler — a direct patch
+                # would drop a decode-owned (row -2) victim without returning
+                # its ownership, and the next fetch of that page faults
+                # UKV_FAULT_ROW_OWNED_BY_DECODE on the producer.
+                if page_slot_map is None:
+                    page_slot_map = (
+                        resolve_page_slot_map()
+                        if resolve_page_slot_map is not None
+                        else {}
+                    )
+                slot = page_slot_map.get((remap.request_id, remap.logical_page_id))
+                if slot is None:
+                    continue
+                pending_remap_handler(remap, slot, access_step)
                 continue
             copy_staged_page(page_key, remap.target_block_id)
             applied.append(remap)
@@ -519,6 +584,8 @@ def admit_worker_pages(
             continue
         _patch_and_commit(applied, access_step)
     if compact_slot_copy is None:
+        return
+    if pending_remap_handler is not None:
         return
     if staged_slots:
         compact_slot_copy(staged_slots, staged_blocks)

@@ -179,6 +179,7 @@ class RemoteMeta:
     # never reused. The consumer only stores it and hands it back, so it does
     # not need to know which physical blocks it stands for.
     prefill_request_id: int = 0
+    request_generation: int = 0
 
 
 @dataclass
@@ -194,6 +195,8 @@ class ReqMeta:
     # Initial static residency is only a filtered view. ``remote.block_ids``
     # remains the complete producer directory for later demand fetches.
     initial_remote_block_ids: tuple[tuple[int, ...], ...] | None = None
+    request_generation: int = 0
+    handoff_epoch: int = 0
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -269,5 +272,13 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             host=kv_transfer_params["remote_host"],
             port=kv_transfer_params["remote_port"],
             prefill_request_id=int(kv_transfer_params.get("prefill_request_id") or 0),
+            request_generation=int(kv_transfer_params.get("request_generation") or 0),
+        )
+        handoff = kv_transfer_params.get("unified_kv_handoff")
+        if isinstance(handoff, dict):
+            req.handoff_epoch = int(handoff.get("handoff_epoch") or 0)
+        req.request_generation = int(
+            kv_transfer_params.get("request_generation")
+            or getattr(req.remote, "request_generation", 0)
         )
         self.reqs_to_recv[request_id] = req

@@ -11,6 +11,7 @@ reported separately from the unique prompt-page owner.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from threading import RLock
@@ -110,6 +111,212 @@ class PoolAccountingSnapshot:
     @property
     def transport_pages_in_use(self) -> int:
         return self.staging_pages_in_use + self.scratch_pages_in_use
+
+
+UKV_ROW_OWNED_BY_DECODE = -2
+
+
+@dataclass(frozen=True, slots=True)
+class RowSwapResult:
+    """Result of one producer-side logical row swap."""
+
+    request_id: str
+    request_generation: int
+    layer_index: int
+    incoming_page_id: int
+    victim_page_id: int
+    p_block_id: int
+
+
+class ConservedRowTable:
+    """Layer-qualified producer rows with atomic two-page publication.
+
+    This is a host-side reference model for the producer CTA protocol. The
+    payload callback is invoked before either logical row changes, while the
+    per-request/layer lock prevents overlapping swaps from publishing a torn
+    pair. The CUDA implementation can use the same expected-old validation and
+    epoch protocol without sharing this Python state.
+    """
+
+    def __init__(self) -> None:
+        self._rows: dict[tuple[str, int, int], list[int]] = {}
+        self._generations: dict[str, int] = {}
+        self._epochs: dict[tuple[str, int], int] = {}
+        self._locks: dict[tuple[str, int], RLock] = {}
+        self._payloads: dict[tuple[str, int, int], bytes] = {}
+        self._lock = RLock()
+
+    def install_request(
+        self,
+        request_id: str,
+        *,
+        request_generation: int,
+        rows_by_layer: dict[int, list[int] | tuple[int, ...]],
+        payloads_by_layer_block: dict[tuple[int, int], bytes] | None = None,
+    ) -> None:
+        """Install all layer rows before the request becomes fetchable."""
+        if not request_id:
+            raise ValueError("request_id must be non-empty")
+        if request_generation < 0:
+            raise ValueError("request_generation must be non-negative")
+        with self._lock:
+            if any(key[0] == request_id for key in self._rows):
+                raise ValueError(f"request {request_id!r} is already installed")
+            self._generations[request_id] = request_generation
+            for layer_index, row in rows_by_layer.items():
+                if layer_index < 0 or not row:
+                    raise ValueError("layer rows must be non-empty")
+                values = [int(block_id) for block_id in row]
+                if any(block_id < -1 for block_id in values):
+                    raise ValueError("initial rows may only contain block ids or -1")
+                key = (request_id, request_generation, layer_index)
+                self._rows[key] = values
+                self._epochs[(request_id, layer_index)] = 0
+                self._locks[(request_id, layer_index)] = RLock()
+                if payloads_by_layer_block is not None:
+                    for block_id in set(values):
+                        payload = payloads_by_layer_block.get((layer_index, block_id))
+                        if payload is not None:
+                            self._payloads[(request_id, layer_index, block_id)] = (
+                                payload
+                            )
+
+    def read_row(
+        self,
+        request_id: str,
+        *,
+        request_generation: int,
+        layer_index: int,
+        logical_page_id: int,
+    ) -> int:
+        """Read a row only when its epoch is stable and even."""
+        key = self._row_key(
+            request_id, request_generation, layer_index, logical_page_id
+        )
+        lock = self._locks[(request_id, layer_index)]
+        with lock:
+            epoch_before = self._epochs[(request_id, layer_index)]
+            if epoch_before % 2:
+                raise RuntimeError("row epoch is unstable")
+            value = self._rows[key][logical_page_id]
+            epoch_after = self._epochs[(request_id, layer_index)]
+            if epoch_before != epoch_after or epoch_after % 2:
+                raise RuntimeError("row epoch changed during read")
+            return value
+
+    def mark_decode_owned(
+        self,
+        request_id: str,
+        *,
+        request_generation: int,
+        layer_index: int,
+        logical_page_ids: Sequence[int],
+    ) -> None:
+        """Publish warm ownership without changing the physical payload."""
+        row, lock = self._get_row(request_id, request_generation, layer_index)
+        pages = tuple(int(page_id) for page_id in logical_page_ids)
+        with lock:
+            self._validate_pages(row, pages)
+            for page_id in pages:
+                if row[page_id] < 0:
+                    raise RuntimeError("warm page is not producer-owned")
+            self._epochs[(request_id, layer_index)] += 1
+            for page_id in pages:
+                row[page_id] = UKV_ROW_OWNED_BY_DECODE
+            self._epochs[(request_id, layer_index)] += 1
+
+    def publish_swap(
+        self,
+        request_id: str,
+        *,
+        request_generation: int,
+        layer_index: int,
+        incoming_page_id: int,
+        victim_page_id: int,
+        expected_incoming_block: int,
+        expected_victim_block: int = UKV_ROW_OWNED_BY_DECODE,
+        victim_payload: bytes,
+        payload_writer: Callable[[str, int, int, bytes], None],
+    ) -> RowSwapResult:
+        """Copy victim bytes, then atomically publish the two-row transition."""
+        row, lock = self._get_row(request_id, request_generation, layer_index)
+        with lock:
+            self._validate_pages(row, (incoming_page_id, victim_page_id))
+            if incoming_page_id == victim_page_id:
+                raise ValueError("incoming and victim pages must differ")
+            if row[incoming_page_id] != expected_incoming_block:
+                raise RuntimeError("incoming row expected-old validation failed")
+            if row[victim_page_id] != expected_victim_block:
+                raise RuntimeError("victim row expected-old validation failed")
+            p_block_id = row[incoming_page_id]
+            payload_writer(
+                request_id,
+                layer_index,
+                p_block_id,
+                victim_payload,
+            )
+            self._payloads[(request_id, layer_index, p_block_id)] = victim_payload
+            self._epochs[(request_id, layer_index)] += 1
+            row[victim_page_id] = p_block_id
+            row[incoming_page_id] = UKV_ROW_OWNED_BY_DECODE
+            self._epochs[(request_id, layer_index)] += 1
+            return RowSwapResult(
+                request_id=request_id,
+                request_generation=request_generation,
+                layer_index=layer_index,
+                incoming_page_id=incoming_page_id,
+                victim_page_id=victim_page_id,
+                p_block_id=p_block_id,
+            )
+
+    def payload(
+        self,
+        request_id: str,
+        *,
+        request_generation: int,
+        layer_index: int,
+        block_id: int,
+    ) -> bytes | None:
+        """Return the latest payload written to a producer block."""
+        self._require_generation(request_id, request_generation)
+        return self._payloads.get((request_id, layer_index, block_id))
+
+    def epoch(self, request_id: str, *, layer_index: int) -> int:
+        """Return the current even row epoch."""
+        return self._epochs[(request_id, layer_index)]
+
+    def _row_key(
+        self,
+        request_id: str,
+        request_generation: int,
+        layer_index: int,
+        logical_page_id: int,
+    ) -> tuple[str, int, int]:
+        row, _ = self._get_row(request_id, request_generation, layer_index)
+        self._validate_pages(row, (logical_page_id,))
+        return request_id, request_generation, layer_index
+
+    def _get_row(
+        self,
+        request_id: str,
+        request_generation: int,
+        layer_index: int,
+    ) -> tuple[list[int], RLock]:
+        self._require_generation(request_id, request_generation)
+        key = (request_id, request_generation, layer_index)
+        try:
+            return self._rows[key], self._locks[(request_id, layer_index)]
+        except KeyError as exc:
+            raise KeyError(f"unknown conserved row {key!r}") from exc
+
+    def _require_generation(self, request_id: str, request_generation: int) -> None:
+        if self._generations.get(request_id) != request_generation:
+            raise RuntimeError("request generation mismatch")
+
+    @staticmethod
+    def _validate_pages(row: list[int], pages: Sequence[int]) -> None:
+        if any(page_id < 0 or page_id >= len(row) for page_id in pages):
+            raise IndexError("logical page is outside the row")
 
 
 class UnifiedKVPoolAccounting:

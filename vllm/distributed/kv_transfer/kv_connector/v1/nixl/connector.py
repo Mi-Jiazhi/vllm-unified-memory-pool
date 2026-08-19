@@ -211,6 +211,11 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is not None:
             self.connector_scheduler.update_connector_worker_meta(worker_meta)
 
+    def take_unified_kv_warm_releases(self) -> tuple[object, ...]:
+        if self.connector_scheduler is None:
+            return ()
+        return self.connector_scheduler.take_unified_kv_warm_releases()
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)

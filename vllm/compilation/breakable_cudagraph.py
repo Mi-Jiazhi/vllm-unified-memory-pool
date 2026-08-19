@@ -265,6 +265,9 @@ class _BreakableEntry:
     capture: BreakableCUDAGraphCapture | None = None
     output: Any = None
     input_addresses: list[int] | None = None
+    # Set when capture failed (e.g. capture-memory exhaustion invalidating a
+    # segment mid-session): replay nothing, run the callable eagerly forever.
+    capture_failed: bool = False
 
 
 class BreakableCUDAGraphWrapper:
@@ -352,6 +355,8 @@ class BreakableCUDAGraphWrapper:
             entry = _BreakableEntry(batch_descriptor=batch_descriptor)
             self.entries[batch_descriptor] = entry
 
+        if entry.capture_failed:
+            return self.runnable(*args, **kwargs)
         if entry.capture is None:
             return self._capture(entry, args, kwargs)
         return self._replay(entry, args, kwargs)
@@ -403,17 +408,33 @@ class BreakableCUDAGraphWrapper:
         get_offloader().sync_prev_onload()
 
         capture = BreakableCUDAGraphCapture(pool=self.graph_pool)
-        with capture:
-            output = self.runnable(*args, **kwargs)
-            # Join the offloader's copy stream while we still hold the last
-            # segment open, so the join is captured into the graph (otherwise
-            # we get an "unjoined stream" error on subsequent forwards).
-            get_offloader().join_after_forward()
-            # Convert output to a weak ref *inside* the capture context so the
-            # strong ref is dropped before the last segment closes, letting
-            # the cudagraph pool reclaim/reuse that memory immediately for
-            # the next batch descriptor's capture.
-            output = weak_ref_tensors(output)
+        try:
+            with capture:
+                output = self.runnable(*args, **kwargs)
+                # Join the offloader's copy stream while we still hold the last
+                # segment open, so the join is captured into the graph (otherwise
+                # we get an "unjoined stream" error on subsequent forwards).
+                get_offloader().join_after_forward()
+                # Convert output to a weak ref *inside* the capture context so the
+                # strong ref is dropped before the last segment closes, letting
+                # the cudagraph pool reclaim/reuse that memory immediately for
+                # the next batch descriptor's capture.
+                output = weak_ref_tensors(output)
+        except Exception:
+            # A capture that dies mid-session (typically a segment invalidated
+            # by an allocation under memory pressure) must not kill the engine:
+            # this batch descriptor simply runs eagerly. This is a startup-only
+            # path (capture_model), so re-running the callable eagerly here is
+            # the same dummy execution the warmup iterations already performed.
+            logger.warning(
+                "Breakable cudagraph capture failed for %s; "
+                "falling back to eager for this batch descriptor",
+                entry.batch_descriptor,
+                exc_info=True,
+            )
+            entry.capture = None
+            entry.capture_failed = True
+            return self.runnable(*args, **kwargs)
 
         entry.capture = capture
         entry.output = weak_ref_tensors(output)

@@ -14,6 +14,7 @@ from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
 )
+from vllm.logger import init_logger
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4.common.ops import (
     combine_topk_swa_indices,
@@ -39,9 +40,11 @@ from vllm.v1.unified_kv.miss_detection import (
     detect_remote_pages,
 )
 from vllm.v1.unified_kv.peer_fetch import (
+    UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT,
     UKV_PEER_FETCH_FAULT_CTX_KEY,
     PeerFetchFault,
 )
+from vllm.v1.unified_kv.replacement import PendingRemapKey
 from vllm.v1.unified_kv.split_attention import (
     assert_disjoint_cover,
     fused_merge_and_sink,
@@ -49,6 +52,8 @@ from vllm.v1.unified_kv.split_attention import (
 )
 from vllm.v1.unified_kv.worker_placement import admit_worker_pages
 from vllm.v1.worker.workspace import current_workspace_manager
+
+logger = init_logger(__name__)
 
 # Debug-only device asserts on the decode hot path; see split_attention.py.
 _ASSERT_PAGE_RANGE = os.environ.get("UNIFIED_KV_ASSERT_PAGE_RANGE", "0") == "1"
@@ -225,9 +230,7 @@ def _pad_request_sequences(swa_metadata, num_decodes):
     entries are never dereferenced beyond the existing None-request skip.
     """
     request_ids = tuple(swa_metadata.unified_kv_request_ids or ())
-    request_generations = getattr(
-        swa_metadata, "unified_kv_request_generations", None
-    )
+    request_generations = getattr(swa_metadata, "unified_kv_request_generations", None)
     prompt_lens = getattr(swa_metadata, "unified_kv_prompt_lens", None)
     seq_lens_cpu = getattr(swa_metadata, "unified_kv_seq_lens_cpu", None)
     if len(request_ids) < num_decodes:
@@ -341,8 +344,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # the same hollow path as a dummy run; the recorded callable replays
         # the real work at runtime.
         capturing = (
-            BreakableCUDAGraphCapture.current() is not None
-            and self._ukv_split_layer
+            BreakableCUDAGraphCapture.current() is not None and self._ukv_split_layer
         )
         if attn_metadata is None or capturing:
             # Warmup dummy run: no real metadata. Reserve the same bf16
@@ -442,18 +444,98 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 # exist yet.
                 in_startup_pass = is_profile
                 if not in_startup_pass:
-                    if BreakableCUDAGraphCapture.current() is not None:
-                        in_startup_pass = True
-                    else:
-                        from vllm.compilation import monitor
-
-                        # Pre-capture warmup dummy runs use NONE mode, so the
-                        # monitor flag (enabled across the capture phase) is
-                        # the only signal there. It defaults True in a fresh
-                        # process; unit tests pin it False via conftest.
-                        in_startup_pass = monitor.cudagraph_capturing_enabled
+                    # A live decode step has real attention metadata and must
+                    # take the split path whenever partial residency is
+                    # enabled. The global cudagraph monitor flag is not a
+                    # reliable startup discriminator: it can remain enabled
+                    # while the first request is already being executed,
+                    # which would send remote block-table sentinels through
+                    # the ordinary FlashMLA path and cause an illegal access.
+                    in_startup_pass = BreakableCUDAGraphCapture.current() is not None
                 if self._split_attention_enabled() and not in_startup_pass:
                     self._resolve_staging_provider()
+                    if (
+                        is_forward_context_available()
+                        and get_forward_context().additional_kwargs.get(
+                            UKV_PEER_FETCH_FAULT_CTX_KEY
+                        )
+                    ):
+                        # A prior layer already deferred a fault this step.
+                        # Skip this layer's drain too: the bounded wait would
+                        # re-spend the full timeout per remaining layer while
+                        # the step is already doomed, turning one producer
+                        # stall into a multi-minute silent hang.
+                        return
+                    # Retire pending writebacks BEFORE the miss detect runs:
+                    # detect marks pages by current D residency, so a page
+                    # whose swap is still in flight reads as remote; a fetch
+                    # issued from that stale view names a row the producer
+                    # already released to us (UKV_FAULT_ROW_OWNED_BY_DECODE).
+                    # Committing first makes the detect input truthful.
+                    pending_coordinator = getattr(
+                        self._remote_staging_provider,
+                        "pending_remap_coordinator",
+                        lambda: None,
+                    )()
+                    if pending_coordinator is not None:
+                        try:
+                            self._remote_staging_provider.drain_pending_remaps(
+                                wait=True
+                            )
+                        except Exception as error:
+                            # A writeback fault or an expired bounded wait
+                            # leaves victims overwritten but uncommitted;
+                            # decode must not continue with those stale
+                            # mappings. Defer the abort exactly like a fetch
+                            # fault: record it, skip this layer, and let
+                            # gpu_model_runner raise on every rank together
+                            # after the forward pass.
+                            logger.exception(
+                                "UKV writeback drain failed on %s",
+                                self.prefix,
+                            )
+                            fault_code = getattr(
+                                error,
+                                "fault_code",
+                                UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT,
+                            )
+                            fault_detail = getattr(error, "fault_detail", 0)
+                            get_forward_context().additional_kwargs[
+                                UKV_PEER_FETCH_FAULT_CTX_KEY
+                            ] = (
+                                fault_code,
+                                fault_detail,
+                            )
+                            return
+                    if os.environ.get("UNIFIED_KV_DETECT_TRACE"):
+                        # Layer 2 faults dominate, so trace it every step;
+                        # other layers only on their first few detects.
+                        count = getattr(self, "_detect_trace_count", 0)
+                        if self.prefix == "model.layers.2.attn" or count < 4:
+                            self._detect_trace_count = count + 1
+                            bt_rows = attn_metadata.block_table[:num_decodes].cpu()
+                            req_ids = getattr(
+                                swa_metadata, "unified_kv_request_ids", None
+                            )
+                            dump = []
+                            for pos in range(bt_rows.shape[0]):
+                                nn = (bt_rows[pos] >= 0).nonzero().flatten().tolist()
+                                rid = (
+                                    req_ids[pos]
+                                    if req_ids is not None and pos < len(req_ids)
+                                    else None
+                                )
+                                dump.append(
+                                    (
+                                        pos,
+                                        rid[-8:] if rid else None,
+                                        nn[:48],
+                                        len(nn),
+                                    )
+                                )
+                            logger.warning(
+                                "UKV detect trace %s: resident=%s", self.prefix, dump
+                            )
                     (
                         split_miss,
                         global_local,
@@ -805,23 +887,36 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         allocations recomputed by the recorded planner at replay.
         """
         local_out = _local_out_buf(q.device, q.shape[2], q.dtype)[: q.shape[0]]
-        _, local_lse = flash_mla_with_kvcache(
-            q=q,
-            k_cache=swa_cache,
-            block_table=None,
-            head_dim_v=512,
-            tile_scheduler_metadata=get_mla_metadata()[0],
-            cache_seqlens=None,
-            is_fp8_kvcache=True,
-            indices=swa_indices,
-            topk_length=swa_lens,
-            softmax_scale=self.scale,
-            attn_sink=None,  # applied once after the merge, never per pass
-            extra_k_cache=kv_cache,
-            extra_indices_in_kvcache=local_indices,
-            extra_topk_length=local_lens,
-            out=local_out,
-        )
+        try:
+            _, local_lse = flash_mla_with_kvcache(
+                q=q,
+                k_cache=swa_cache,
+                block_table=None,
+                head_dim_v=512,
+                tile_scheduler_metadata=get_mla_metadata()[0],
+                cache_seqlens=None,
+                is_fp8_kvcache=True,
+                indices=swa_indices,
+                topk_length=swa_lens,
+                softmax_scale=self.scale,
+                attn_sink=None,  # applied once after the merge, never per pass
+                extra_k_cache=kv_cache,
+                extra_indices_in_kvcache=local_indices,
+                extra_topk_length=local_lens,
+                out=local_out,
+            )
+        except Exception:
+            if os.environ.get("UNIFIED_KV_FLASH_SHAPE_DEBUG") == "1":
+                logger.warning(
+                    "UKV local-head flash shape dump: q=%s indices=%s "
+                    "swa_lens=%s local_indices=%s local_lens=%s",
+                    tuple(q.shape),
+                    tuple(swa_indices.shape),
+                    tuple(swa_lens.shape),
+                    tuple(local_indices.shape),
+                    tuple(local_lens.shape),
+                )
+            raise
         return local_lse
 
     def _maybe_capture_local_head(self, q: torch.Tensor, bucket: int) -> None:
@@ -833,9 +928,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 EagerSegmentGraph,
             )
 
-            self._local_head_graph = EagerSegmentGraph(
-                f"ukv-local-head:{self.prefix}"
-            )
+            self._local_head_graph = EagerSegmentGraph(f"ukv-local-head:{self.prefix}")
         graph = self._local_head_graph
         if graph.has_entry(bucket):
             return
@@ -951,22 +1044,35 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         """
         # SWA is suppressed via topk_length=0 (zero-width indices are
         # rejected by the kernel, zero lengths are skipped).
-        remote_out, remote_lse = flash_mla_with_kvcache(
-            q=q,
-            k_cache=swa_cache,
-            block_table=None,
-            head_dim_v=512,
-            tile_scheduler_metadata=get_mla_metadata()[0],
-            cache_seqlens=None,
-            is_fp8_kvcache=True,
-            indices=swa_indices,
-            topk_length=zero_lens,
-            softmax_scale=self.scale,
-            attn_sink=None,
-            extra_k_cache=staging_cache.unsqueeze(-2),
-            extra_indices_in_kvcache=remote_indices,
-            extra_topk_length=remote_lens,
-        )
+        try:
+            remote_out, remote_lse = flash_mla_with_kvcache(
+                q=q,
+                k_cache=swa_cache,
+                block_table=None,
+                head_dim_v=512,
+                tile_scheduler_metadata=get_mla_metadata()[0],
+                cache_seqlens=None,
+                is_fp8_kvcache=True,
+                indices=swa_indices,
+                topk_length=zero_lens,
+                softmax_scale=self.scale,
+                attn_sink=None,
+                extra_k_cache=staging_cache.unsqueeze(-2),
+                extra_indices_in_kvcache=remote_indices,
+                extra_topk_length=remote_lens,
+            )
+        except Exception:
+            if os.environ.get("UNIFIED_KV_FLASH_SHAPE_DEBUG") == "1":
+                logger.warning(
+                    "UKV remote-tail flash shape dump: q=%s swa_indices=%s "
+                    "zero_lens=%s remote_indices=%s remote_lens=%s",
+                    tuple(q.shape),
+                    tuple(swa_indices.shape),
+                    tuple(zero_lens.shape),
+                    tuple(remote_indices.shape),
+                    tuple(remote_lens.shape),
+                )
+            raise
         merged = fused_merge_and_sink(
             local_out, local_lse, remote_out, remote_lse, self.attn_sink
         )
@@ -975,9 +1081,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # caller copies it out eagerly.
         out_buf.unsqueeze(1).copy_(merged)
 
-    def _maybe_capture_remote_tail(
-        self, q: torch.Tensor, output: torch.Tensor
-    ) -> None:
+    def _maybe_capture_remote_tail(self, q: torch.Tensor, output: torch.Tensor) -> None:
         """Synthetic capture of the remote tail during the startup capture
         phase; the split path never runs there on its own."""
         capture = BreakableCUDAGraphCapture.current()
@@ -989,9 +1093,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         if self._remote_staging_provider is None:
             self._resolve_staging_provider()
         provider = self._remote_staging_provider
-        staging_cache = (
-            provider.staging_cache_view() if provider is not None else None
-        )
+        staging_cache = provider.staging_cache_view() if provider is not None else None
         if staging_cache is None:
             return
         if self._remote_tail_graph is None:
@@ -1011,6 +1113,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         if mode == "0":
             return
         zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(q.device)
+        if bucket > zero_lens.shape[0]:
+            # The scratch is sized to the capture cap. graph.run would gate
+            # this bucket to its eager fallback, but that fallback still runs
+            # fn with the scratch slices clamped to the cap, mismatching q.
+            return
         if mode == "merge":
             # Bisect mode: capture merge+copy only; the remote pass runs
             # eagerly at live steps and its results arrive as staged inputs.
@@ -1136,9 +1243,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             token_to_req = torch.cat(
                 [
                     token_to_req,
-                    token_to_req.new_zeros(
-                        num_decode_tokens - token_to_req.shape[0]
-                    ),
+                    token_to_req.new_zeros(num_decode_tokens - token_to_req.shape[0]),
                 ]
             )
         token_to_req = token_to_req[:num_decode_tokens]
@@ -1150,6 +1255,16 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             prompt_lens,
             seq_lens_cpu,
         ) = _pad_request_sequences(swa_metadata, num_decodes)
+        if prompt_lens is not None:
+            # The worker LRU's page grid is in compressed tokens (its
+            # tokens_per_page is the compressed storage page); raw prompt
+            # token counts would push the prompt-page boundary past the
+            # prompt and let the LRU evict decode-only pages, which no
+            # producer row table can ever write back.
+            prompt_lens = tuple(
+                (int(p) + self.compress_ratio - 1) // self.compress_ratio
+                for p in prompt_lens
+            )
 
         # Local pass inputs: remote-masked, compacted, and globally resolved
         # by the fused detect launch in _forward_decode.
@@ -1164,8 +1279,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # fetch claims the staging arena: drain waits for its copies, patches
         # the block table, and releases the arena.
         admission_pipeline = None
-        fast_path = getattr(unified_kv_config, "worker_placement_fast_path", False)
-        if worker_placement and fast_path:
+        fast_path = getattr(
+            unified_kv_config, "worker_placement_fast_path", False
+        ) or getattr(unified_kv_config, "conserve_pool", False)
+        if worker_placement and fast_path and not unified_kv_config.conserve_pool:
             from vllm.v1.unified_kv.worker_placement import (
                 get_admission_pipeline,
             )
@@ -1260,17 +1377,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # residency. FlashMLA plans may only be reused when those lengths are
         # identical, so split passes plan through fresh per-call holders
         # inside the captured segments.
-        local_out = _local_out_buf(q.device, q.shape[2], q.dtype)[
-            :num_decode_tokens
-        ]
+        local_out = _local_out_buf(q.device, q.shape[2], q.dtype)[:num_decode_tokens]
         if self._local_head_graph is None:
             from vllm.models.deepseek_v4.common.eager_graph import (
                 EagerSegmentGraph,
             )
 
-            self._local_head_graph = EagerSegmentGraph(
-                f"ukv-local-head:{self.prefix}"
-            )
+            self._local_head_graph = EagerSegmentGraph(f"ukv-local-head:{self.prefix}")
         try:
             local_lse = self._local_head_graph.run(
                 num_decode_tokens,
@@ -1301,9 +1414,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 self._remote_tail_graph = EagerSegmentGraph(
                     f"ukv-remote-tail:{self.prefix}"
                 )
-            zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(
-                q.device
-            )
+            zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(q.device)
             if os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "merge":
                 # Bisect mode: remote pass eager, only merge+copy captured.
                 remote_out, remote_lse = flash_mla_with_kvcache(
@@ -1354,14 +1465,18 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             elif num_decode_tokens > zero_lens.shape[0]:
                 # Beyond the capture cap the grapher stays eager anyway;
                 # write the caller's output directly instead of the buffer.
+                # The scratch is cap-sized, so slicing it would clamp and
+                # mismatch q; the eager path can use the builder's real
+                # SWA index buffer instead (its contents are never read:
+                # topk_length is all zeros) plus an exact-size zero lens.
                 self._remote_tail(
                     local_out,
                     local_lse,
                     prepared.remote_indices,
                     prepared.remote_lens,
                     q,
-                    zero_lens[:num_decode_tokens],
-                    swa_indices[:num_decode_tokens],
+                    torch.zeros(num_decode_tokens, dtype=torch.int32, device=q.device),
+                    swa_metadata.decode_swa_indices[:num_decode_tokens],
                     prepared.staging_cache,
                     swa_cache,
                     output,
@@ -1660,10 +1775,18 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         """
 
         def resolve_page_keys():
-            mapping = {}
+            mapping: dict[tuple[str, int], object] = {}
             for key, _ in self._resolve_page_slots(prepared):
                 # First match wins, matching the previous linear scan.
                 mapping.setdefault((key.request_id, key.logical_page_id), key)
+            return mapping
+
+        def resolve_page_slot_map():
+            # (request, page) -> arena slot, for writeback reservations on the
+            # host-mediated fetch path (no compact position arithmetic there).
+            mapping: dict[tuple[str, int], int] = {}
+            for key, slot in self._resolve_page_slots(prepared):
+                mapping.setdefault((key.request_id, key.logical_page_id), slot)
             return mapping
 
         def copy_staged_page(page_key, target_block_id) -> None:
@@ -1693,6 +1816,140 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     target_block_ids,
                 )
 
+        pending_handler = None
+        pending = getattr(
+            self._remote_staging_provider, "pending_remap_coordinator", lambda: None
+        )()
+        if (
+            pending is None
+            and get_unified_kv_config().conserve_pool
+            and not getattr(self, "_missing_coordinator_warned", False)
+        ):
+            self._missing_coordinator_warned = True
+            cfg = get_unified_kv_config()
+            logger.warning(
+                "UKV conserve admission WITHOUT pending coordinator: "
+                "layer=%s provider=%s conserve=%s placement=%s "
+                "fast_path=%s — evictions will bypass writeback!",
+                self.prefix,
+                type(self._remote_staging_provider).__name__,
+                cfg.conserve_pool,
+                cfg.page_placement,
+                getattr(cfg, "worker_placement_fast_path", None),
+            )
+        if pending is not None:
+            session = getattr(self._remote_staging_provider, "_peer_fetch", None)
+            if session is None:
+                raise RuntimeError("conserved admission requires peer-fetch session")
+            source_cache = prepared.staging_cache
+
+            def pending_handler(remap, source_slot, access_step):
+                request_id = remap.request_id
+                producer_id = self._remote_staging_provider.peer_fetch_request_id(
+                    request_id
+                )
+                reserved = session.reserve_writeback_descriptor()
+                if reserved is None:
+                    # Ring saturation loses this admission opportunity: the
+                    # remap stays transient, B_D keeps Y, and no writeback is
+                    # generated. It must never be an error.
+                    return False
+                descriptor_slot, writeback_seq = reserved
+                key = PendingRemapKey(
+                    request_id=request_id,
+                    request_generation=remap.request_generation,
+                    layer_name=self.prefix,
+                    group_idx=worker_group_idx,
+                    incoming_page_id=remap.logical_page_id,
+                    victim_page_id=remap.victim_logical_page_id,
+                    target_block_id=remap.target_block_id,
+                )
+                try:
+                    item = pending.reserve_and_overwrite(
+                        key,
+                        source_cache=source_cache,
+                        source_slot=source_slot,
+                        persistent_cache=persistent_kv_cache,
+                        required_fetch_seq=int(prepared.fetch_seq or 0),
+                        writeback_seq=writeback_seq,
+                        on_commit=lambda _: (
+                            worker_patch(remap),
+                            worker_lru.commit((remap,), access_step=access_step),
+                        ),
+                    )
+                    if item is None:
+                        session.cancel_writeback_descriptor(
+                            descriptor_slot, writeback_seq
+                        )
+                        return False
+                    session.publish_reserved_writeback(
+                        descriptor_slot=descriptor_slot,
+                        layer_index=session.layer_index(self.prefix),
+                        required_fetch_seq=int(prepared.fetch_seq or 0),
+                        writeback_seq=writeback_seq,
+                        entries=(
+                            (
+                                producer_id,
+                                remap.request_generation,
+                                remap.victim_logical_page_id,
+                                remap.logical_page_id,
+                                item.scratch_slot,
+                            ),
+                        ),
+                    )
+                    import os as _os
+
+                    _wb_trace = _os.environ.get("UNIFIED_KV_WB_TRACE")
+                    if _wb_trace:
+                        import json as _json
+                        import time as _time
+
+                        with open(_wb_trace, "a", encoding="utf-8") as _out:
+                            _out.write(
+                                _json.dumps(
+                                    {
+                                        "ts": _time.time(),
+                                        "kind": "publish",
+                                        "pid": _os.getpid(),
+                                        "layer": self.prefix,
+                                        "slot": descriptor_slot,
+                                        "seq": writeback_seq,
+                                        "req": request_id,
+                                        "producer_id": producer_id,
+                                        "gen": remap.request_generation,
+                                        "victim": remap.victim_logical_page_id,
+                                        "incoming": remap.logical_page_id,
+                                        "scratch": item.scratch_slot,
+                                    },
+                                    separators=(",", ":"),
+                                )
+                                + "\n"
+                            )
+                    self._remote_staging_provider.register_pending_descriptor(
+                        descriptor_slot,
+                        writeback_seq,
+                        (key,),
+                    )
+                    return True
+                except Exception:
+                    session.cancel_writeback_descriptor(descriptor_slot, writeback_seq)
+                    raise
+
+        pending_remap_keys = (
+            set(pending.pinned_page_keys) if pending is not None else set()
+        )
+        if get_unified_kv_config().conserve_pool:
+            # Static warm pages stay put until the producer ACKs the release;
+            # evicting one early would void the ownership claim behind the
+            # producer's scatter release.
+            from vllm.v1.unified_kv.warm_pins import warm_pin_keys
+
+            pending_remap_keys |= warm_pin_keys(
+                layer_name=self.prefix, group_idx=worker_group_idx
+            )
+        admit_kwargs = dict(
+            pending_remap_keys=pending_remap_keys or None,
+        )
         assert swa_metadata.seq_lens is not None
         (
             request_ids,
@@ -1700,6 +1957,17 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             prompt_lens,
             seq_lens_cpu,
         ) = _pad_request_sequences(swa_metadata, num_decodes)
+        if prompt_lens is not None:
+            # The worker LRU's page grid uses compressed tokens (its
+            # tokens_per_page is the compressed storage page), so raw prompt
+            # token counts must be converted first; otherwise the computed
+            # prompt-page boundary overruns into decode-growth pages and the
+            # LRU can pick a decode-only page as a swap victim, which the
+            # producer's prompt-only row table must reject.
+            prompt_lens = tuple(
+                (int(p) + self.compress_ratio - 1) // self.compress_ratio
+                for p in prompt_lens
+            )
         admit_worker_pages(
             layer_name=self.prefix,
             num_requests=num_decodes,
@@ -1707,10 +1975,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             request_generations=request_generations,
             prompt_lens=prompt_lens,
             access_steps=(
-                    list(seq_lens_cpu)
-                    if seq_lens_cpu is not None
-                    else swa_metadata.seq_lens[:num_decodes].tolist()
-                ),
+                list(seq_lens_cpu)
+                if seq_lens_cpu is not None
+                else swa_metadata.seq_lens[:num_decodes].tolist()
+            ),
             page_ids=split_miss.page_ids,
             remote_pages=split_miss.remote_pages,
             token_to_req=token_to_req,
@@ -1726,6 +1994,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             resolve_page_keys=resolve_page_keys,
             copy_staged_page=copy_staged_page,
             compact_slot_copy=compact_slot_copy,
+            pending_remap_handler=pending_handler,
+            resolve_page_slot_map=resolve_page_slot_map,
+            **admit_kwargs,
         )
 
     def _forward_prefill(

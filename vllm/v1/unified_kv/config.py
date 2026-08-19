@@ -185,6 +185,11 @@ class UnifiedKVConfig:
     writeback_scratch_pages: int = _DEFAULT_WRITEBACK_SCRATCH_PAGES
     writeback_entries_per_desc: int = _DEFAULT_WRITEBACK_ENTRIES_PER_DESC
     warm_release_timeout_ms: int = 5000
+    writeback_drain_timeout_ms: int = 2000
+    # Decode rows the staging arena must cover in one layer event. Sized from
+    # the largest decode batch the scheduler may admit; a batch bigger than
+    # this fails closed with StagingOverflowError naming the required bytes.
+    staging_max_decode_rows: int = 16
 
     def __post_init__(self) -> None:
         if self.page_placement not in _PAGE_PLACEMENTS:
@@ -241,14 +246,22 @@ class UnifiedKVConfig:
                 raise ValueError(
                     "pool conservation requires non-default per-layer storage pages"
                 )
-            if self.page_placement != "worker":
+            if self.role == "consumer" and self.page_placement != "worker":
                 raise ValueError("pool conservation requires worker page placement")
+            if self.role == "consumer" and not self.worker_placement_fast_path:
+                raise ValueError(
+                    "pool conservation requires the worker placement fast path: "
+                    "without it the remap path has no writeback transport and "
+                    "ownership would silently diverge"
+                )
         for name in (
             "row_metadata_max_bytes",
             "writeback_descriptor_slots",
             "writeback_scratch_pages",
             "writeback_entries_per_desc",
             "warm_release_timeout_ms",
+            "writeback_drain_timeout_ms",
+            "staging_max_decode_rows",
         ):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be non-negative")
@@ -550,5 +563,11 @@ def _parse_unified_kv_config(
         ),
         warm_release_timeout_ms=_parse_positive_int(
             env, "UNIFIED_KV_WARM_RELEASE_TIMEOUT_MS", 5000
+        ),
+        writeback_drain_timeout_ms=_parse_positive_int(
+            env, "UNIFIED_KV_WRITEBACK_DRAIN_TIMEOUT_MS", 2000
+        ),
+        staging_max_decode_rows=_parse_positive_int(
+            env, "UNIFIED_KV_STAGING_MAX_DECODE_ROWS", 16
         ),
     )

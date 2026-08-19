@@ -152,6 +152,7 @@ def configure_mode_environment(
         return
 
     env["UNIFIED_KV_ROLE"] = "consumer"
+    env["UNIFIED_KV_PAGE_PLACEMENT"] = "worker"
     env["UNIFIED_KV_WARM_POLICY"] = "score_topk"
     env["UNIFIED_KV_WARM_PAGE_BUDGET"] = env.get("UNIFIED_KV_WARM_PAGE_BUDGET", "32")
     env["UNIFIED_KV_REQUIRE_HANDOFF"] = "1"
@@ -404,6 +405,10 @@ def _run_pd_regression(
     batch_size = int(os.environ.get("DSV4_REGRESSION_BATCH_SIZE", "1"))
     if batch_size <= 0:
         raise ValueError("DSV4_REGRESSION_BATCH_SIZE must be positive")
+    # DSV4_REGRESSION_THINKING=1 turns on DeepSeek V4 thinking mode (long
+    # reasoning chains before the answer) — a load knob for concurrency/capacity
+    # probes; fixture exact-match does not apply with it on.
+    thinking = os.environ.get("DSV4_REGRESSION_THINKING", "0") == "1"
     batches = [
         tuple(sample_ids[index : index + batch_size])
         for index in range(0, len(sample_ids), batch_size)
@@ -429,6 +434,11 @@ def _run_pd_regression(
                             "max_tokens": max_tokens,
                             "stream": False,
                             "return_token_ids": True,
+                            **(
+                                {"chat_template_kwargs": {"thinking": True}}
+                                if thinking
+                                else {}
+                            ),
                         },
                     )
                 )

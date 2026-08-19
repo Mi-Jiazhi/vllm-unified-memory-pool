@@ -523,6 +523,18 @@ def make_nixl_scheduler(
         sched.side_channel_port = 5555
         sched.blocks_per_sw = []
         sched.is_bidirectional_kv_xfer_enabled = False
+        # Unified KV fields touched by on_new_request / request_finished.
+        sched._unified_kv_demand_enabled = False
+        sched._unified_kv_partial_reqs = set()
+        sched._unified_kv_warm_candidates = {}
+        sched._unified_kv_peer_fetch_enabled = False
+        sched._pending_peer_fetch_installs = {}
+        sched._pending_peer_fetch_removals = set()
+        sched._peer_fetch_ids_by_request = {}
+        sched._last_worker_meta = None
+        sched._pending_unified_kv_admission_commands = {}
+        sched._pending_unified_kv_warm_releases = {}
+        sched._unified_kv_warm_release_ranks = {}
     return sched
 
 

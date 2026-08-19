@@ -32,6 +32,13 @@ def _device():
     torch.accelerator.set_device_index(0)
 
 
+@pytest.fixture(autouse=True)
+def _capture_phase(monkeypatch):
+    # Tests simulate the startup capture phase; production only sets this flag
+    # around capture_model windows, so it defaults to False outside them.
+    monkeypatch.setattr(monitor, "cudagraph_capturing_enabled", True)
+
+
 def _run(grapher, key, inputs, fn, staged=(True, False, False)):
     with set_forward_context({}, _FAKE_CONFIG):
         return grapher.run(key, inputs, fn, list(staged))
@@ -56,7 +63,7 @@ def test_replay_matches_eager_with_fresh_inputs_each_call():
     for step in range(6):
         x = torch.randn(16, 64, device="cuda")  # fresh allocation each call
         out = _run(grapher, "bucket", [x, weight, target], _make_fn(target))
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         expected = torch.nn.functional.relu(x @ weight)
         # The returned tensor must track the fresh input on every call,
         # whether it came from the eager first call or a graph replay.
@@ -82,7 +89,7 @@ def test_stable_input_address_move_falls_back_to_eager():
     for _ in range(4):
         weight = torch.randn(8, 8, device="cuda")
         out = _run(grapher, "bucket", [x, weight, target], _make_fn(target))
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         assert torch.equal(out, torch.nn.functional.relu(x @ weight))
     assert entry.state == "failed"
 
@@ -98,7 +105,7 @@ def test_distinct_buckets_capture_independently():
     x = torch.randn(4, 8, device="cuda")
     target = torch.zeros(4, 8, device="cuda")
     out = _run(grapher, 4, [x, weight, target], _make_fn(target))
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert torch.equal(out, torch.nn.functional.relu(x @ weight))
 
 

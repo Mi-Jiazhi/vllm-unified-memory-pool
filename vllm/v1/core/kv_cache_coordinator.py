@@ -461,6 +461,40 @@ class KVCacheCoordinator(ABC):
         for manager in self.single_type_managers:
             manager.free(request_id)
 
+    def release_unified_kv_pages(
+        self,
+        request_id: str,
+        logical_page_ids_by_group: dict[int, Sequence[int]],
+    ) -> dict[int, list[KVCacheBlock]]:
+        """Scatter-release selected pages from the requested KV groups."""
+        normalized: dict[int, tuple[int, ...]] = {}
+        for group_id, page_ids in logical_page_ids_by_group.items():
+            if group_id < 0 or group_id >= len(self.single_type_managers):
+                raise IndexError(f"unknown KV cache group {group_id}")
+            normalized[group_id] = tuple(page_ids)
+
+        # Validate every group before mutating any one manager. This makes a
+        # scatter-release fail closed instead of partially transferring
+        # ownership when one layer/group has invalid metadata.
+        for group_id, page_ids in normalized.items():
+            if not page_ids:
+                continue
+            manager = self.single_type_managers[group_id]
+            validate = getattr(manager, "validate_logical_page_release", None)
+            if validate is None:
+                raise TypeError(
+                    f"KV cache group {group_id} does not support logical page release"
+                )
+            validate(request_id, page_ids)
+
+        released: dict[int, list[KVCacheBlock]] = {}
+        for group_id, page_ids in normalized.items():
+            if not page_ids:
+                continue
+            manager = self.single_type_managers[group_id]
+            released[group_id] = manager.release_logical_pages(request_id, page_ids)
+        return released
+
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         """
         Pop the request's bookkeeping from all single-type managers and

@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from vllm.config.reasoning import ReasoningConfig
+from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.pooling_params import PoolingParams
@@ -30,6 +31,8 @@ from vllm.v1.sample.thinking_budget_state import (
 )
 from vllm.v1.utils import copy_slice
 from vllm.v1.worker.block_table import MultiGroupBlockTable
+
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -503,11 +506,40 @@ class InputBatch:
                 f"got {normalized_cols}"
             )
         normalized_block_ids = [int(block_id) for block_id in block_ids]
+        import os as _os
+
+        if _os.environ.get("UNIFIED_KV_BT_PATCH_TRACE"):
+            import traceback as _tb
+
+            caller = next(
+                (
+                    frame.name
+                    for frame in _tb.extract_stack()[-4:-1]
+                    if "patch" in frame.name or "commit" in frame.name
+                ),
+                "?",
+            )
+            logger.warning(
+                "UKV bt patch: req=%s group=%d caller=%s cols=%s ids=%s",
+                request.req_id[-8:],
+                group_idx,
+                caller,
+                normalized_cols,
+                normalized_block_ids,
+            )
         for col, block_id in zip(normalized_cols, normalized_block_ids, strict=True):
             row[col] = block_id
         req_index = self.req_id_to_index.get(request.req_id)
         if req_index is None:
-            raise KeyError(f"request {request.req_id!r} is not in the input batch")
+            # The request left the batch while its writeback was in flight.
+            # Its batch row may already serve another request, so the
+            # persistent-table patch must be dropped, not applied: only the
+            # Python mirror of the (now dead) request is updated above.
+            logger.debug(
+                "UKV bt patch dropped for departed request %s",
+                request.req_id,
+            )
+            return
         self.block_table[group_idx].set_entries(
             req_index,
             normalized_cols,

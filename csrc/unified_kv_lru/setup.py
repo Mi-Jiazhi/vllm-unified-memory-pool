@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Build script for the Unified KV worker placement host extension.
 
 The sources are host-only C++ (no device kernels); the file carries a .cu

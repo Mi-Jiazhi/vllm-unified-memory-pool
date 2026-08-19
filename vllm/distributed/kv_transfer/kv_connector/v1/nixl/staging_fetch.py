@@ -181,6 +181,13 @@ class NixlUnifiedKVStagingFetchBackend:
             return None
         return negotiator.resolve_request_ids(request_ids)
 
+    def peer_fetch_request_id_host(self, request_id):
+        """One producer request id, resolved on the host (no device sync)."""
+        negotiator = self._worker._peer_fetch_negotiator
+        if negotiator is None:
+            return None
+        return negotiator.resolve_request_id_host(request_id)
+
     def submit_batch(
         self, pages: Sequence[StagingPageRequest]
     ) -> NixlStagingFetchTicket:

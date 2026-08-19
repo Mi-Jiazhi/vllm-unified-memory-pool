@@ -271,6 +271,9 @@ class TestCudagraphDispatcher:
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Skip if not cuda")
 class TestCUDAGraphWrapper:
     def setup_method(self):
+        # Captures in these tests run without a capture_model window; the
+        # monitor flag defaults to False outside those windows, so opt in.
+        set_cudagraph_capturing_enabled(True)
         self.vllm_config = _create_vllm_config(CompilationConfig())
         self.model = SimpleMLP().to(DEVICE_TYPE)
         self.persistent_input_buffer = torch.zeros(1, 10, device=DEVICE_TYPE)
@@ -418,6 +421,8 @@ def _run_and_monitor_call(
 @create_new_process_for_each_test("spawn")
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Skip if not cuda")
 def test_capture_replay_bypass_logic():
+    # Captures here run without a capture_model window; opt in explicitly.
+    set_cudagraph_capturing_enabled(True)
     comp_config = CompilationConfig(
         mode=CompilationMode.VLLM_COMPILE,
         cudagraph_mode="FULL",
@@ -488,6 +493,8 @@ def test_capture_replay_bypass_logic():
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Skip if not cuda")
 def test_nested_wrappers():
     """Tests a scenario with a PIECEWISE wrapper inside a FULL one."""
+    # Captures here run without a capture_model window; opt in explicitly.
+    set_cudagraph_capturing_enabled(True)
     comp_config = CompilationConfig(
         mode=CompilationMode.VLLM_COMPILE,
         cudagraph_mode="FULL",

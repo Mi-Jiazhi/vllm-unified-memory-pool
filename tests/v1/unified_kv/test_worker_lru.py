@@ -224,6 +224,37 @@ def test_plan_keeps_out_of_range_and_protected_misses_transient():
     assert fallback == [-1, 0, 7]
 
 
+def test_plan_never_victimizes_decode_growth_pages():
+    # prompt_len=80 -> five prompt pages (0-4); pages 5-6 are decode growth.
+    lru = WorkerKVLRU(protected_sink_pages=0)
+    lru.sync_row(
+        request_id="r0",
+        request_generation=3,
+        layer_name="layer.0",
+        group_idx=2,
+        block_row=[10, -1, -1, 12, 13, 14, 15],
+        prompt_len=80,
+        tokens_per_page=16,
+        access_step=1,
+    )
+
+    remaps, fallback = lru.plan(
+        request_id="r0",
+        request_generation=3,
+        layer_name="layer.0",
+        group_idx=2,
+        miss_page_ids=[1, 2],
+        selected_page_ids=[0],
+        access_step=10,
+    )
+
+    # Page 3 is the only eligible victim: page 0 is selected, page 4 is
+    # protected as the newest prompt page, pages 5/6 are decode-only and must
+    # never be victimized. The second miss stays transient instead.
+    assert [(r.victim_logical_page_id, r.logical_page_id) for r in remaps] == [(3, 1)]
+    assert fallback == [2]
+
+
 def test_sync_row_skips_reconciliation_when_row_is_unchanged():
     lru = _lru()
     _sync(lru, [10, -1, 12, 13])
@@ -367,6 +398,11 @@ def _reference_plan(
         if page_id in logical_to_block:
             last_access[page_id] = access_step
             frequency[page_id] = frequency.get(page_id, 0) + 1
+            continue
+        if page_id in pinned:
+            # Pending-transaction pages are never re-planned as incoming.
+            if page_id not in fallback:
+                fallback.append(page_id)
             continue
         if page_id < 0 or page_id >= prompt_pages or page_id in protected:
             fallback.append(page_id)
