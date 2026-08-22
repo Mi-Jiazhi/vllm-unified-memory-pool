@@ -735,14 +735,31 @@ class UnifiedKVStagingProvider:
             raise RuntimeError(f"request {request_id!r} has no producer id")
         return int(values[0].item())
 
-    def drain_pending_remaps(self, *, wait: bool = False) -> None:
-        """Retire completed producer writebacks at a layer reuse boundary."""
+    def drain_pending_remaps(
+        self, *, wait: bool = False, layer_name: str | None = None
+    ) -> None:
+        """Retire completed producer writebacks at a layer reuse boundary.
+
+        ``layer_name`` narrows the bounded wait to that layer's pending
+        remaps (the per-layer barrier); completions of other layers are
+        still retired opportunistically. The background copy worker is
+        joined first so the barrier also covers the deferred backup /
+        overwrite / publish thunks.
+        """
         coordinator = self._pending_remap_coordinator
         if coordinator is None:
             return
         session = self._peer_fetch
         if session is None:
             raise RuntimeError("pending remaps require a peer-fetch session")
+        if wait:
+            from vllm.v1.unified_kv.writeback_worker import (
+                get_bg_copy_worker,
+            )
+
+            worker = get_bg_copy_worker()
+            if worker is not None:
+                worker.drain()
 
         def poll():
             completed = session.poll_writeback_completions()
@@ -779,6 +796,7 @@ class UnifiedKVStagingProvider:
                 poll=poll,
                 wait=bounded_wait if wait else None,
                 timeout_s=get_unified_kv_config().writeback_drain_timeout_ms / 1000.0,
+                layer_name=layer_name,
             )
         except PeerFetchFault:
             raise

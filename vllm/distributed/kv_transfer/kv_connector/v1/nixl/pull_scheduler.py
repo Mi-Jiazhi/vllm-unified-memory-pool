@@ -28,6 +28,13 @@ logger = init_logger(__name__)
 class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
     """Pull-specific scheduler logic (READ-based KV transfer)."""
 
+    @staticmethod
+    def _unified_kv_conserve_pool() -> bool:
+        """Whether pool conservation owns this deployment's handoff flow."""
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        return get_unified_kv_config().conserve_pool
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -259,6 +266,16 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         if delay_free_blocks:
             # Prefill request on remote. It will be read from D upon completion
             request_kv_blocks_ttl = self._kv_lease_duration
+            if is_p_node and self._unified_kv_conserve_pool():
+                # Conservation hands the request's rows to the consumer; the
+                # consumer's terminal notification (held while writebacks
+                # retire) drives retirement, and this lease is only the
+                # dead-peer backstop. 30s could retire a request whose
+                # WARM_DONE / writebacks were still queued behind an
+                # admission-burst bind retry, producing an owner-identity
+                # mismatch on the straggler; 3 minutes outlives any
+                # alive-but-slow consumer.
+                request_kv_blocks_ttl = max(request_kv_blocks_ttl, 180)
             if is_d_node:
                 # For blocks pinned on D, use a simpler timeout for now instead of a
                 # lease mechanism as turn2 request is client-driven.

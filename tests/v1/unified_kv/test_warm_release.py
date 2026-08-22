@@ -267,6 +267,74 @@ def test_warm_done_generation_mismatch_is_rejected(conserve_env):
     assert [prefix for _, prefix, _ in worker.nixl_wrapper.sent] == [UKV_WARM_REJECT]
 
 
+def test_warm_done_straggler_for_retired_request_is_acked(conserve_env):
+    """No owner binding AND no page-table rows: the request was retired.
+
+    The warm completion is a straggler racing the retirement (terminal
+    notification or the dead-peer lease); it must be ACKed for the
+    consumer's pin cleanup, never rejected.
+    """
+    worker = _FakeWorker()
+    negotiator = _negotiator(worker)
+    host = _FakeHost()
+    # Routing only: no owner binding, no page-table entry for request 7.
+    negotiator._hosts[CONSUMER] = host
+
+    negotiator._handle_warm_done(_warm_done())
+
+    assert host.marks == []
+    assert host.installs == []
+    assert worker.releases == []
+    assert [prefix for _, prefix, _ in worker.nixl_wrapper.sent] == [UKV_WARM_ACK]
+
+
+def test_warm_done_self_heals_missing_owner_binding(conserve_env):
+    """No owner binding but rows exist: the bind retry raced the release.
+
+    The notification carries the full binding identity, so the producer
+    registers it, installs the rows, and proceeds with the marking.
+    """
+    worker = _FakeWorker()
+    negotiator = _negotiator(worker)
+    host = _FakeHost()
+    negotiator._hosts[CONSUMER] = host
+    negotiator._page_table[7] = ((10, 11), (12, 13))
+
+    negotiator._handle_warm_done(_warm_done())
+
+    assert negotiator._request_owners[7] == (CONSUMER, 0, 5)
+    assert negotiator._request_generations[7] == 5
+    assert len(host.installs) == 1
+    assert host.installs[0][0] == 7
+    assert host.marks == [
+        (7, (1, 2), 0, 5.0),
+        (7, (2,), 1, 5.0),
+    ]
+    assert len(worker.releases) == 1
+    assert [prefix for _, prefix, _ in worker.nixl_wrapper.sent] == [UKV_WARM_ACK]
+
+
+def test_warm_done_self_healed_binding_survives_generation_fence(conserve_env):
+    """After a self-healed binding, a WRONG identity still rejects.
+
+    The fence must survive the new tolerant paths: only the genuinely
+    conflicting case (a registered, different identity) is fatal.
+    """
+    worker = _FakeWorker()
+    negotiator = _negotiator(worker)
+    host = _FakeHost()
+    negotiator._hosts[CONSUMER] = host
+    negotiator._page_table[7] = ((10, 11), (12, 13))
+
+    negotiator._handle_warm_done(_warm_done())
+    negotiator._handle_warm_done(_warm_done(request_generation=6))
+
+    assert [prefix for _, prefix, _ in worker.nixl_wrapper.sent] == [
+        UKV_WARM_ACK,
+        UKV_WARM_REJECT,
+    ]
+
+
 def test_warm_done_tp_size_mismatch_is_rejected(conserve_env):
     worker = _FakeWorker(world_size=2)
     negotiator = _negotiator(worker)
@@ -466,6 +534,4 @@ def test_owner_bind_waits_for_page_table_rows(conserve_env):
     assert 7 in negotiator._request_owners
     assert host.installs == [(7, [[10, 11], [20, 21]], 5, [[10, 11], [20, 21]])]
     payload = _msgspec.msgpack.decode(prefixes[1][2][len(UKV_GPU_OWNER_BOUND) :])
-    assert payload["bindings"] == [
-        {"prefill_request_id": 7, "request_generation": 5}
-    ]
+    assert payload["bindings"] == [{"prefill_request_id": 7, "request_generation": 5}]

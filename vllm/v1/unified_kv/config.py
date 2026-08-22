@@ -28,9 +28,14 @@ _DEFAULT_RETAINED_PAGE_BUDGET = 0
 _DEFAULT_RETAINED_TTL_EVENTS = 0
 _DEFAULT_REPLACEMENT_ENABLED = False
 _DEFAULT_REPLACEMENT_SCRATCH_PAGES = 0
-_DEFAULT_WRITEBACK_DESCRIPTOR_SLOTS = 8
-_DEFAULT_WRITEBACK_SCRATCH_PAGES = 256
 _DEFAULT_WRITEBACK_ENTRIES_PER_DESC = 32
+# Writeback defaults follow per-layer slot semantics: one descriptor slot
+# per CSA layer (negotiated ordinals are 0..20 for DSV4's 21 CSA layers; 24
+# leaves margin), with the per-layer drain barrier bounding each layer to at
+# most one in-flight batch of `entries_per_desc` pages — hence the scratch
+# sizing of slots * entries.
+_DEFAULT_WRITEBACK_DESCRIPTOR_SLOTS = 24
+_DEFAULT_WRITEBACK_SCRATCH_PAGES = 24 * _DEFAULT_WRITEBACK_ENTRIES_PER_DESC
 _DEFAULT_ROW_METADATA_MAX_BYTES = 64 * 1024 * 1024
 
 

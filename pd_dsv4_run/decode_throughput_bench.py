@@ -52,8 +52,10 @@ from run_unified_kv_longbench_v2_regression import (  # noqa: E402
 # MAX_PROMPT_TOKENS tokens, matching the ~10.5-12k token e2e lengths. Char
 # length is not a safe proxy (chars/token varies 4-5.5x across items), so
 # token counts are computed once with the model tokenizer and cached. Only
-# 12 LongBench v2 items fit this budget, so the default pool cycles 12.
-MAX_PROMPT_TOKENS = 13_000
+# 12 LongBench v2 items fit the 13k default budget; UKV_THROUGHPUT_MAX_PROMPT_
+# TOKENS widens it (with a smaller max_tokens) so the pool can hold 16+
+# distinct items.
+MAX_PROMPT_TOKENS = int(os.environ.get("UKV_THROUGHPUT_MAX_PROMPT_TOKENS", "13000"))
 TOKEN_COUNT_CACHE = Path(__file__).parent / "longbench_v2_prompt_tokens.json"
 METRICS_POLL_SECONDS = 1.0
 PEAK_RATE_WINDOW_SECONDS = 10.0
@@ -112,9 +114,7 @@ def _pick_prompts(pool_size: int) -> list[dict[str, Any]]:
     dataset_path, model_path = resolve_paths()
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
     counts = _prompt_token_counts(dataset, model_path)
-    eligible = [
-        item for item in dataset if counts[item["_id"]] <= MAX_PROMPT_TOKENS
-    ]
+    eligible = [item for item in dataset if counts[item["_id"]] <= MAX_PROMPT_TOKENS]
     eligible.sort(key=lambda item: counts[item["_id"]])
     if len(eligible) < pool_size:
         raise RuntimeError(
@@ -173,9 +173,7 @@ def _run_request(
         if result.completion_tokens == 0:
             choices = body.get("choices") or []
             if choices:
-                result.completion_tokens = len(
-                    choices[0].get("token_ids") or []
-                )
+                result.completion_tokens = len(choices[0].get("token_ids") or [])
     except Exception as exc:  # noqa: BLE001 - report, then abort the level
         result.error = f"{type(exc).__name__}: {exc}"
     result.finish_time = time.monotonic()
@@ -268,9 +266,7 @@ def run_level(
 ) -> dict[str, Any]:
     """Run one concurrency level and compute decode throughput."""
     proxy_url = os.environ.get("UNIFIED_KV_PD_PROXY_URL", "http://127.0.0.1:8192")
-    decode_url = os.environ.get(
-        "UNIFIED_KV_PD_DECODE_URL", "http://127.0.0.1:8200"
-    )
+    decode_url = os.environ.get("UNIFIED_KV_PD_DECODE_URL", "http://127.0.0.1:8200")
     samples: list[MetricSample] = []
     stop = threading.Event()
     poller = threading.Thread(
@@ -279,8 +275,10 @@ def run_level(
     poller.start()
     wall_start = time.monotonic()
     try:
-        with httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS) as client:
-            with ThreadPoolExecutor(max_workers=concurrency) as executor:
+        with (
+            httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS) as client,
+            ThreadPoolExecutor(max_workers=concurrency) as executor,
+        ):
                 futures = [
                     executor.submit(
                         _run_request,
@@ -306,9 +304,7 @@ def run_level(
             f"level concurrency={concurrency}: every request failed: "
             f"{[r.error for r in errors][:3]}"
         )
-    steady_rate, window_seconds, max_running = _steady_window_rate(
-        samples, concurrency
-    )
+    steady_rate, window_seconds, max_running = _steady_window_rate(samples, concurrency)
     total_tokens = sum(r.completion_tokens for r in ok)
     latencies = [r.finish_time - r.submit_time for r in ok]
     summary = {
@@ -330,8 +326,11 @@ def run_level(
         "per_request_tokens": [r.completion_tokens for r in ok],
         # 1s scrape time series for regime analysis (rate-over-time).
         "metric_samples": [
-            {"t": round(s.time - wall_start, 2), "running": s.running,
-             "generation_tokens": s.generation_tokens}
+            {
+                "t": round(s.time - wall_start, 2),
+                "running": s.running,
+                "generation_tokens": s.generation_tokens,
+            }
             for s in samples
         ],
     }

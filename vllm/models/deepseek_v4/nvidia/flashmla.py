@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import os
 from typing import TYPE_CHECKING, cast
 
@@ -57,6 +58,80 @@ logger = init_logger(__name__)
 
 # Debug-only device asserts on the decode hot path; see split_attention.py.
 _ASSERT_PAGE_RANGE = os.environ.get("UNIFIED_KV_ASSERT_PAGE_RANGE", "0") == "1"
+
+# Debug-only decode miss trace: when UNIFIED_KV_MISS_TRACE names a JSONL path,
+# every live CSA decode step appends the layer's selected top-k token indices
+# plus the detect's remote mask to a binary sidecar. Inert (one import-time
+# env read) when unset; see _trace_decode_miss.
+_MISS_TRACE_PATH = os.environ.get("UNIFIED_KV_MISS_TRACE") or None
+_MISS_TRACE_STEPS: dict[str, int] = {}
+_MISS_TRACE_FAILED = False
+
+
+def _trace_decode_miss(
+    layer_prefix: str,
+    topk_indices: torch.Tensor,
+    split_miss: "MissDetectionResult",
+    swa_metadata: "DeepseekSparseSWAMetadata",
+    num_decodes: int,
+    block_size: int,
+) -> None:
+    """Append one layer's decode top-k selection and remote mask to the trace.
+
+    Debug-only (UNIFIED_KV_MISS_TRACE). The selector's token-granular indices
+    and the residency test's per-entry remote flag are the only two artifacts
+    from which "selected token index" and "miss token index" are recoverable
+    (global resolution downstream destroys the distinction), so both are
+    snapshotted here: int32 indices and a uint8 mask land in the ``.bin``
+    sidecar, the JSONL record carries offsets and row identity.
+    """
+    global _MISS_TRACE_FAILED
+    if _MISS_TRACE_FAILED:
+        return
+    try:
+        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+            return
+        step = _MISS_TRACE_STEPS.get(layer_prefix, 0)
+        _MISS_TRACE_STEPS[layer_prefix] = step + 1
+        trace_file = os.path.abspath(_MISS_TRACE_PATH)
+        raw_file = trace_file + ".bin"
+        os.makedirs(os.path.dirname(trace_file), exist_ok=True)
+        indices = topk_indices.detach().to("cpu").contiguous().to(torch.int32)
+        remote = split_miss.is_remote.detach().to("cpu").contiguous().to(torch.uint8)
+        token_to_req = swa_metadata.token_to_req_indices
+        if token_to_req is not None:
+            ttr = token_to_req.detach().to("cpu").to(torch.int32).reshape(-1).tolist()
+        else:
+            ttr = list(range(indices.shape[0]))
+        req_ids = list(getattr(swa_metadata, "unified_kv_request_ids", None) or [])
+        indices_bytes = indices.numpy().tobytes(order="C")
+        mask_bytes = remote.numpy().tobytes(order="C")
+        with open(raw_file, "ab") as output:
+            indices_offset = output.tell()
+            output.write(indices_bytes)
+            mask_offset = output.tell()
+            output.write(mask_bytes)
+        record = {
+            "kind": "decode_miss",
+            "layer_name": layer_prefix,
+            "token_step": step,
+            "num_decodes": int(num_decodes),
+            "num_actual_tokens": len(ttr),
+            "token_to_req": ttr,
+            "request_ids": [str(r) for r in req_ids],
+            "storage_block_size": int(block_size),
+            "shape": list(indices.shape),
+            "indices_offset_bytes": indices_offset,
+            "mask_offset_bytes": mask_offset,
+            "indices_nbytes": len(indices_bytes),
+        }
+        with open(trace_file, "a", encoding="utf-8") as output:
+            output.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except Exception:  # noqa: BLE001 - a debug trace must never kill decode
+        _MISS_TRACE_FAILED = True
+        logger.exception(
+            "UKV miss trace write failed for %s; trace disabled", layer_prefix
+        )
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -479,8 +554,15 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     )()
                     if pending_coordinator is not None:
                         try:
+                            # Per-layer barrier: this layer's previous-step
+                            # writeback must have landed on the producer
+                            # (and its background backup/overwrite/publish
+                            # thunks finished) before this step's detect
+                            # reads the block table. Other layers' pending
+                            # writebacks do not block — page namespaces are
+                            # per-layer.
                             self._remote_staging_provider.drain_pending_remaps(
-                                wait=True
+                                wait=True, layer_name=self.prefix
                             )
                         except Exception as error:
                             # A writeback fault or an expired bounded wait
@@ -549,6 +631,15 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         is_valid,
                         detect_graph=self._detect_graph_for(),
                     )
+                    if _MISS_TRACE_PATH is not None:
+                        _trace_decode_miss(
+                            self.prefix,
+                            self.topk_indices_buffer[:num_decode_tokens],
+                            split_miss,
+                            swa_metadata,
+                            num_decodes,
+                            block_size,
+                        )
                     # Partial residency always uses the fixed split dataflow.
                     # Avoid reading a device-side remote count into Python:
                     # zero-remote events naturally produce zero remote lengths.
@@ -1290,6 +1381,14 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             admission_pipeline = get_admission_pipeline(worker_lru)
         if admission_pipeline is not None:
             admission_pipeline.drain()
+        # The background writeback-copy worker's deferred overwrite may still
+        # read a staged source slot; order the main stream after its newest
+        # finished job before this fetch claims (and overwrites) the arena.
+        from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
+
+        _bg_copy_worker = get_bg_copy_worker()
+        if _bg_copy_worker is not None:
+            _bg_copy_worker.wait_event_on_current_stream()
         submit_kwargs = dict(
             req_ids=req_ids,
             is_valid=is_valid,
@@ -1842,19 +1941,47 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             if session is None:
                 raise RuntimeError("conserved admission requires peer-fetch session")
             source_cache = prepared.staging_cache
+            # One writeback batch per layer admission: the slot is the
+            # layer's own descriptor slot, entries/thunks/keys accumulate
+            # per remap, and pending_flush publishes them together. The
+            # layer index resolves lazily on the first remap — the session's
+            # negotiated table can be empty during the pre-READY warmup, and
+            # a light warmup produces no remaps at all.
+            batch = {
+                "layer": None,
+                "slot": None,
+                "seq": None,
+                "entries": [],
+                "thunks": [],
+                "keys": [],
+            }
 
             def pending_handler(remap, source_slot, access_step):
+                # Batched per-layer writeback: this layer's admission round
+                # accumulates remaps into ONE descriptor (one slot, one
+                # writeback_seq, up to entries_per_desc entries), published
+                # by pending_flush() after the planner loop. One descriptor
+                # per layer per step is exactly the per-layer barrier's
+                # in-flight bound.
                 request_id = remap.request_id
                 producer_id = self._remote_staging_provider.peer_fetch_request_id(
                     request_id
                 )
-                reserved = session.reserve_writeback_descriptor()
-                if reserved is None:
-                    # Ring saturation loses this admission opportunity: the
-                    # remap stays transient, B_D keeps Y, and no writeback is
-                    # generated. It must never be an error.
+                if batch["layer"] is None:
+                    batch["layer"] = session.layer_index(self.prefix)
+                if batch["slot"] is None:
+                    reserved = session.reserve_writeback_descriptor(batch["layer"])
+                    if reserved is None:
+                        # Slot occupancy loses this admission opportunity:
+                        # the remap stays transient, B_D keeps Y, and no
+                        # writeback is generated. Never an error.
+                        return False
+                    batch["slot"], batch["seq"] = reserved
+                if len(batch["entries"]) >= session.writeback_entries_per_desc:
+                    # This round's descriptor is full; the remap stays
+                    # transient and retries at the next admission.
                     return False
-                descriptor_slot, writeback_seq = reserved
+                descriptor_slot, writeback_seq = batch["slot"], batch["seq"]
                 key = PendingRemapKey(
                     request_id=request_id,
                     request_generation=remap.request_generation,
@@ -1864,38 +1991,72 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     victim_page_id=remap.victim_logical_page_id,
                     target_block_id=remap.target_block_id,
                 )
-                try:
-                    item = pending.reserve_and_overwrite(
-                        key,
-                        source_cache=source_cache,
-                        source_slot=source_slot,
-                        persistent_cache=persistent_kv_cache,
-                        required_fetch_seq=int(prepared.fetch_seq or 0),
-                        writeback_seq=writeback_seq,
-                        on_commit=lambda _: (
-                            worker_patch(remap),
-                            worker_lru.commit((remap,), access_step=access_step),
-                        ),
-                    )
-                    if item is None:
+                item = pending.reserve(
+                    key,
+                    required_fetch_seq=int(prepared.fetch_seq or 0),
+                    writeback_seq=writeback_seq,
+                    on_commit=lambda _: (
+                        worker_patch(remap),
+                        worker_lru.commit((remap,), access_step=access_step),
+                    ),
+                )
+                if item is None:
+                    if not batch["entries"]:
                         session.cancel_writeback_descriptor(
                             descriptor_slot, writeback_seq
                         )
-                        return False
+                        batch["slot"] = None
+                    return False
+                backup_victim, overwrite_victim = pending.bind_pending_source(
+                    key,
+                    source_cache=source_cache,
+                    source_slot=source_slot,
+                    persistent_cache=persistent_kv_cache,
+                )
+                batch["entries"].append(
+                    (
+                        producer_id,
+                        remap.request_generation,
+                        remap.victim_logical_page_id,
+                        remap.logical_page_id,
+                        item.scratch_slot,
+                    )
+                )
+                batch["thunks"].append((backup_victim, overwrite_victim))
+                batch["keys"].append(key)
+                return True
+
+            def pending_flush() -> None:
+                """Publish the layer's accumulated writeback batch."""
+                if batch["slot"] is None:
+                    return
+                slot, seq = batch["slot"], batch["seq"]
+                entries = tuple(batch["entries"])
+                keys = tuple(batch["keys"])
+                thunks = list(batch["thunks"])
+                batch["slot"] = None
+                if not entries:
+                    session.cancel_writeback_descriptor(slot, seq)
+                    return
+                self._remote_staging_provider.register_pending_descriptor(
+                    slot,
+                    seq,
+                    keys,
+                )
+
+                def publish_job() -> None:
+                    # Runs either inline or on the background copy worker's
+                    # stream: each remap's backup before its overwrite (same
+                    # block), publish strictly after all of them.
+                    for backup_victim, overwrite_victim in thunks:
+                        backup_victim()
+                        overwrite_victim()
                     session.publish_reserved_writeback(
-                        descriptor_slot=descriptor_slot,
-                        layer_index=session.layer_index(self.prefix),
+                        descriptor_slot=slot,
+                        layer_index=batch["layer"],
                         required_fetch_seq=int(prepared.fetch_seq or 0),
-                        writeback_seq=writeback_seq,
-                        entries=(
-                            (
-                                producer_id,
-                                remap.request_generation,
-                                remap.victim_logical_page_id,
-                                remap.logical_page_id,
-                                item.scratch_slot,
-                            ),
-                        ),
+                        writeback_seq=seq,
+                        entries=entries,
                     )
                     import os as _os
 
@@ -1905,35 +2066,39 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         import time as _time
 
                         with open(_wb_trace, "a", encoding="utf-8") as _out:
-                            _out.write(
-                                _json.dumps(
-                                    {
-                                        "ts": _time.time(),
-                                        "kind": "publish",
-                                        "pid": _os.getpid(),
-                                        "layer": self.prefix,
-                                        "slot": descriptor_slot,
-                                        "seq": writeback_seq,
-                                        "req": request_id,
-                                        "producer_id": producer_id,
-                                        "gen": remap.request_generation,
-                                        "victim": remap.victim_logical_page_id,
-                                        "incoming": remap.logical_page_id,
-                                        "scratch": item.scratch_slot,
-                                    },
-                                    separators=(",", ":"),
+                            for entry, key in zip(entries, keys, strict=True):
+                                _out.write(
+                                    _json.dumps(
+                                        {
+                                            "ts": _time.time(),
+                                            "kind": "publish",
+                                            "pid": _os.getpid(),
+                                            "layer": self.prefix,
+                                            "slot": slot,
+                                            "seq": seq,
+                                            "req": key.request_id,
+                                            "producer_id": entry[0],
+                                            "gen": entry[1],
+                                            "victim": entry[2],
+                                            "incoming": entry[3],
+                                        },
+                                        separators=(",", ":"),
+                                    )
+                                    + "\n"
                                 )
-                                + "\n"
-                            )
-                    self._remote_staging_provider.register_pending_descriptor(
-                        descriptor_slot,
-                        writeback_seq,
-                        (key,),
-                    )
-                    return True
-                except Exception:
-                    session.cancel_writeback_descriptor(descriptor_slot, writeback_seq)
-                    raise
+
+                from vllm.v1.unified_kv.writeback_worker import (
+                    get_bg_copy_worker,
+                )
+
+                bg_worker = get_bg_copy_worker()
+                if bg_worker is not None:
+                    # The victim->scratch copies and the publish leave the
+                    # decode main thread; the per-layer barrier (drain)
+                    # rejoins them before this layer runs again.
+                    bg_worker.submit(publish_job)
+                else:
+                    publish_job()
 
         pending_remap_keys = (
             set(pending.pinned_page_keys) if pending is not None else set()
@@ -1968,36 +2133,43 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 (int(p) + self.compress_ratio - 1) // self.compress_ratio
                 for p in prompt_lens
             )
-        admit_worker_pages(
-            layer_name=self.prefix,
-            num_requests=num_decodes,
-            request_ids=request_ids,
-            request_generations=request_generations,
-            prompt_lens=prompt_lens,
-            access_steps=(
-                list(seq_lens_cpu)
-                if seq_lens_cpu is not None
-                else swa_metadata.seq_lens[:num_decodes].tolist()
-            ),
-            page_ids=split_miss.page_ids,
-            remote_pages=split_miss.remote_pages,
-            token_to_req=token_to_req,
-            is_valid=is_valid,
-            tokens_per_page=block_size,
-            worker_lru=worker_lru,
-            worker_row=worker_row,
-            worker_patch=worker_patch,
-            worker_patch_batch=getattr(
-                attn_metadata, "unified_kv_worker_patch_batch", None
-            ),
-            group_idx=worker_group_idx,
-            resolve_page_keys=resolve_page_keys,
-            copy_staged_page=copy_staged_page,
-            compact_slot_copy=compact_slot_copy,
-            pending_remap_handler=pending_handler,
-            resolve_page_slot_map=resolve_page_slot_map,
-            **admit_kwargs,
-        )
+        try:
+            admit_worker_pages(
+                layer_name=self.prefix,
+                num_requests=num_decodes,
+                request_ids=request_ids,
+                request_generations=request_generations,
+                prompt_lens=prompt_lens,
+                access_steps=(
+                    list(seq_lens_cpu)
+                    if seq_lens_cpu is not None
+                    else swa_metadata.seq_lens[:num_decodes].tolist()
+                ),
+                page_ids=split_miss.page_ids,
+                remote_pages=split_miss.remote_pages,
+                token_to_req=token_to_req,
+                is_valid=is_valid,
+                tokens_per_page=block_size,
+                worker_lru=worker_lru,
+                worker_row=worker_row,
+                worker_patch=worker_patch,
+                worker_patch_batch=getattr(
+                    attn_metadata, "unified_kv_worker_patch_batch", None
+                ),
+                group_idx=worker_group_idx,
+                resolve_page_keys=resolve_page_keys,
+                copy_staged_page=copy_staged_page,
+                compact_slot_copy=compact_slot_copy,
+                pending_remap_handler=pending_handler,
+                resolve_page_slot_map=resolve_page_slot_map,
+                **admit_kwargs,
+            )
+        finally:
+            # Publish whatever the planner accumulated, even on failure:
+            # reserved-but-unpublished slots would stall the next layer
+            # barrier, and already-reserved remaps need their completion.
+            if pending is not None:
+                pending_flush()
 
     def _forward_prefill(
         self,

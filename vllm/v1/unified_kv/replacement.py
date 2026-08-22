@@ -192,33 +192,30 @@ class PendingRemapCoordinator:
         """Registered (slot, writeback_seq) -> key count, for stall dumps."""
         with self._lock:
             return {
-                identity: len(keys)
-                for identity, keys in self._descriptor_keys.items()
+                identity: len(keys) for identity, keys in self._descriptor_keys.items()
             }
 
-    def reserve_and_overwrite(
+    def reserve(
         self,
         key: PendingRemapKey,
         *,
-        source_cache: torch.Tensor,
-        source_slot: int,
-        persistent_cache: torch.Tensor,
         required_fetch_seq: int,
         writeback_seq: int,
         on_commit: Callable[[PendingRemap], None],
         on_abort: Callable[[PendingRemap], None] | None = None,
     ) -> PendingRemap | None:
-        """Capture Y, overwrite B_D with X, and reserve the remap.
+        """Book one pending remap without enqueueing any device copy.
+
+        Host-only. The caller must subsequently call
+        :meth:`bind_pending_source` to obtain the deferred copy thunks and
+        run them (backup first, then overwrite — they touch the same block)
+        before publishing the descriptor. Returning None is the designed
+        transient fallback (too many pending remaps).
 
         ``on_commit`` must patch the D block table and commit the worker LRU.
         It is intentionally not called until :meth:`complete` receives the
         producer completion for this remap.
         """
-        # The two sequences are different clocks: writeback_seq orders this
-        # session's descriptors for completion matching, while
-        # required_fetch_seq names the fetch round the producer must retire
-        # before touching the blocks. Comparing them is meaningless — only
-        # their individual validity may be checked.
         if required_fetch_seq < 0 or writeback_seq < 0:
             raise ValueError("writeback sequences must be non-negative")
         with self._lock:
@@ -250,30 +247,13 @@ class PendingRemapCoordinator:
             )
             transaction.prepare()
             backup = self.scratch.reserve(transaction, layer_name=key.layer_name)
-            try:
-                self.scratch.backup(
-                    transaction,
-                    backup,
-                    persistent_cache,
-                    layer_name=key.layer_name,
-                )
-                self._validate_source(source_cache, source_slot)
-                persistent_cache[key.target_block_id].copy_(
-                    source_cache[source_slot],
-                    non_blocking=True,
-                )
-                transaction.mark_copied()
-            except Exception:
-                transaction.abort("pending remap overwrite failed")
-                self.scratch.release(transaction, backup)
-                raise
             item = PendingRemap(
                 key=key,
                 scratch_slot=backup.scratch_slot,
                 required_fetch_seq=required_fetch_seq,
                 writeback_seq=writeback_seq,
                 phase=PendingRemapPhase.OVERWRITTEN,
-                persistent_cache=persistent_cache,
+                persistent_cache=None,
             )
             self._pending[key] = item
             self._backups[key] = backup
@@ -281,6 +261,107 @@ class PendingRemapCoordinator:
             item.on_commit = on_commit
             item.on_abort = on_abort
             return item
+
+    def bind_pending_source(
+        self,
+        key: PendingRemapKey,
+        *,
+        source_cache: torch.Tensor,
+        source_slot: int,
+        persistent_cache: torch.Tensor,
+    ) -> tuple[Callable[[], None], Callable[[], None]]:
+        """Attach the staged source to a reserved remap.
+
+        Returns the deferred ``(backup_victim, overwrite)`` thunks with the
+        overwrite actually enqueued; the caller runs them (in order) either
+        inline or on the background copy worker before publishing.
+        """
+        with self._lock:
+            item = self._pending.get(key)
+            if item is None:
+                raise KeyError(f"unknown pending remap {key!r}")
+            if item.persistent_cache is not None:
+                raise RuntimeError("pending remap source is already bound")
+            self._validate_source(source_cache, source_slot)
+            item.persistent_cache = persistent_cache
+            transaction = self._transactions[key]
+            backup = self._backups[key]
+
+            def backup_victim() -> None:
+                self.scratch.backup(
+                    transaction,
+                    backup,
+                    persistent_cache,
+                    layer_name=key.layer_name,
+                )
+
+            def overwrite_victim() -> None:
+                persistent_cache[key.target_block_id].copy_(
+                    source_cache[source_slot],
+                    non_blocking=True,
+                )
+                transaction.mark_copied()
+
+            return backup_victim, overwrite_victim
+
+    def reserve_and_overwrite(
+        self,
+        key: PendingRemapKey,
+        *,
+        source_cache: torch.Tensor,
+        source_slot: int,
+        persistent_cache: torch.Tensor,
+        required_fetch_seq: int,
+        writeback_seq: int,
+        on_commit: Callable[[PendingRemap], None],
+        on_abort: Callable[[PendingRemap], None] | None = None,
+    ) -> PendingRemap | None:
+        """Capture Y, overwrite B_D with X, and reserve the remap.
+
+        Synchronous composition of :meth:`reserve` + :meth:`bind_pending_source`
+        with inline copy execution — the historical behaviour, kept for the
+        synchronous (non-background) path and for tests.
+
+        ``on_commit`` must patch the D block table and commit the worker LRU.
+        It is intentionally not called until :meth:`complete` receives the
+        producer completion for this remap.
+        """
+        reserved = self.reserve(
+            key,
+            required_fetch_seq=required_fetch_seq,
+            writeback_seq=writeback_seq,
+            on_commit=on_commit,
+            on_abort=on_abort,
+        )
+        if reserved is None:
+            return None
+        item = reserved
+        try:
+            backup_victim, overwrite_victim = self.bind_pending_source(
+                key,
+                source_cache=source_cache,
+                source_slot=source_slot,
+                persistent_cache=persistent_cache,
+            )
+            backup_victim()
+            overwrite_victim()
+        except Exception:
+            transaction = self._transactions.get(key)
+            if transaction is not None:
+                transaction.abort("pending remap overwrite failed")
+                backup = self._backups.get(key)
+                if backup is not None:
+                    self.scratch.release(transaction, backup)
+            self._discard(key)
+            raise
+        return item
+
+    def _discard(self, key: PendingRemapKey) -> None:
+        """Drop one pending remap's bookkeeping (lock-taking)."""
+        with self._lock:
+            self._pending.pop(key, None)
+            self._backups.pop(key, None)
+            self._transactions.pop(key, None)
 
     def complete(self, key: PendingRemapKey, *, success: bool = True) -> None:
         """Apply or abort one producer completion, idempotently."""
@@ -361,19 +442,36 @@ class PendingRemapCoordinator:
         poll: Callable[[], Sequence[tuple[PendingRemapKey, bool]]],
         wait: Callable[[], None] | None = None,
         timeout_s: float = 2.0,
+        layer_name: str | None = None,
     ) -> None:
-        """Retire all completed remaps, optionally using one bounded wait.
+        """Retire completed remaps, optionally bounded-waiting on one layer.
 
         A layer with unresolved remaps must not be planned or executed again:
         its block table still maps the victim while the block already holds
         the incoming page. The bounded wait is expected to be zero-duration in
         steady state; expiry is a terminal writeback fault, not a reason to
         continue with stale mappings.
+
+        With ``layer_name`` the wait applies only to that layer's pending
+        remaps — the per-layer barrier. Pages are per-layer namespaces, so a
+        pending remap of layer k never blocks layer j's detect or attention;
+        completed remaps of ANY layer are still retired opportunistically.
+        Without it, the wait covers every pending remap (the historical
+        global barrier).
         """
+
+        def _blocked() -> bool:
+            with self._lock:
+                if layer_name is None:
+                    return bool(self._pending)
+                return any(
+                    key.layer_name == layer_name for key in self._pending
+                )
+
         completed = tuple(poll())
         for key, success in completed:
             self.complete(key, success=bool(success))
-        if not self._pending:
+        if not _blocked():
             return
         if wait is None:
             return
@@ -381,17 +479,25 @@ class PendingRemapCoordinator:
         self.bounded_wait_count += 1
         deadline = start + int(timeout_s * 1e9)
         try:
-            while self._pending:
+            while _blocked():
                 wait()
                 for key, success in tuple(poll()):
                     self.complete(key, success=bool(success))
-                if not self._pending:
+                if not _blocked():
                     break
                 if time.monotonic_ns() >= deadline:
+                    with self._lock:
+                        stuck = [
+                            key
+                            for key in self._pending
+                            if layer_name is None
+                            or key.layer_name == layer_name
+                        ]
                     raise RuntimeError(
                         "Unified KV writebacks did not complete within the "
                         f"bounded wait ({timeout_s}s); "
-                        f"{len(self._pending)} remap(s) still pending"
+                        f"{len(stuck)} remap(s) still pending for "
+                        f"layer={layer_name!r}"
                     )
                 time.sleep(0)
         finally:
@@ -807,8 +913,12 @@ class ReplacementScratchArena:
             )
         )
         self._free_slots = list(range(num_slots))
-        self._backups: dict[ReplacementTransactionKey, ScratchBackup] = {}
-        self._slot_to_key: dict[int, ReplacementTransactionKey] = {}
+        # Keyed by (transaction key, layer name): the same logical page can
+        # be remapped concurrently in several layers under the per-layer
+        # drain barrier (page namespaces are per-layer), and each layer's
+        # backup is an independent scratch slot.
+        self._backups: dict[tuple[ReplacementTransactionKey, str], ScratchBackup] = {}
+        self._slot_to_key: dict[int, tuple[ReplacementTransactionKey, str]] = {}
         self._lock = RLock()
 
     @property
@@ -853,17 +963,15 @@ class ReplacementScratchArena:
                 "scratch backup requires a PREPARED transaction, got "
                 f"{transaction.phase.name}"
             )
-        key = transaction.key
+        key = (transaction.key, layer_name)
         with self._lock:
             existing = self._backups.get(key)
             if existing is not None:
-                if existing.layer_name != layer_name:
-                    raise ValueError("transaction is reserved for another layer")
                 return existing
             if not self._free_slots:
                 raise RuntimeError("replacement scratch arena is exhausted")
             slot = self._free_slots.pop(0)
-            backup = ScratchBackup(key, layer_name, slot)
+            backup = ScratchBackup(transaction.key, layer_name, slot)
             self._backups[key] = backup
             self._slot_to_key[slot] = key
             return backup
@@ -882,7 +990,7 @@ class ReplacementScratchArena:
                 f"scratch backup belongs to layer {backup.layer_name!r}, "
                 f"not {layer_name!r}"
             )
-        if self._backups.get(transaction.key) != backup:
+        if self._backups.get((transaction.key, layer_name)) != backup:
             raise RuntimeError("scratch backup is not actively reserved")
         if self.buffer is None:
             raise RuntimeError("scratch arena has no backing buffer")
@@ -942,7 +1050,7 @@ class ReplacementScratchArena:
                 f"transaction phase, got {transaction.phase.name}"
             )
         with self._lock:
-            self._backups.pop(transaction.key, None)
+            self._backups.pop((transaction.key, backup.layer_name), None)
             self._slot_to_key.pop(backup.scratch_slot, None)
             self._free_slots.append(backup.scratch_slot)
             self._free_slots.sort()

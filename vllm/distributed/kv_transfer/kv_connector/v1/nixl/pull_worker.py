@@ -733,6 +733,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             deadline = time.monotonic() + self._demand_terminal_timeout_s
             for req_id in newly_finished:
                 self._demand_terminal_deadlines.setdefault(req_id, deadline)
+                # A finished request takes no more decode steps, so its warm
+                # pages can never be evicted and the queued warm release is
+                # moot. Dropping it here avoids a straggler WARM_DONE racing
+                # the producer's retirement of the same request.
+                self._pending_warm_releases.pop(req_id, None)
         self._send_demand_terminal_notifications()
         return done_sending, done_recving
 
@@ -744,6 +749,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             if req_id in self._warm_release_sent:
                 continue
             if req_id in self._recving_transfers:
+                continue
+            if req_id in self._demand_terminal_pending:
+                # The request already finished: its terminal notification is
+                # queued, the producer will retire the request on it, and a
+                # warm completion sent now would race that retirement as a
+                # straggler. The warm pins are released by the terminal path.
                 continue
             prefill_request_id = int(payload["prefill_request_id"])
             if not negotiator.ensure_owner_binding(prefill_request_id):

@@ -200,9 +200,7 @@ class PeerFetchNegotiator:
                 spec = self._worker.kv_cache_config.kv_cache_groups[
                     namespace_id
                 ].kv_cache_spec
-                max_model_len = int(
-                    self._worker.vllm_config.model_config.max_model_len
-                )
+                max_model_len = int(self._worker.vllm_config.model_config.max_model_len)
                 max_pages = -(-max_model_len // int(spec.block_size))
             except Exception:
                 max_pages = None
@@ -852,7 +850,57 @@ class PeerFetchNegotiator:
         identity = (request_id, prefill_request_id, generation, epoch)
         with self._hosts_lock:
             owner = self._request_owners.get(prefill_request_id)
-            if owner != (consumer_engine_id, consumer_rank, generation):
+            if owner is None:
+                rows = self._page_table.get(prefill_request_id)
+                if rows is None:
+                    # Benign straggler: the request was retired (terminal
+                    # notification or the dead-peer lease) while this warm
+                    # completion was in flight or queued behind its bind
+                    # retry. Its rows and pages are gone — there is nothing
+                    # to mark or release. ACK so the consumer drops its warm
+                    # pins; rejecting would kill a healthy engine over a
+                    # notification for a request that no longer exists.
+                    logger.info(
+                        "UKV warm completion for retired request %d "
+                        "(generation %d) ignored as a straggler",
+                        prefill_request_id,
+                        generation,
+                    )
+                    self._send(
+                        agent_name,
+                        UKV_WARM_ACK,
+                        {
+                            "producer_engine_id": self._worker.engine_id,
+                            "producer_request_id": request_id,
+                            "prefill_request_id": prefill_request_id,
+                            "request_generation": generation,
+                            "handoff_epoch": epoch,
+                        },
+                    )
+                    return
+                # Rows landed but no owner binding: the bind was silently
+                # skipped (binds wait for the page table) and the consumer's
+                # warm release raced its bind retry. The notification carries
+                # the complete binding identity and the consumer only sends
+                # it after its own bind gate, so self-heal the registration
+                # and install the rows; the bind's own retry re-registers
+                # idempotently.
+                logger.info(
+                    "UKV warm completion self-healed the missing owner "
+                    "binding for request %d (generation %d)",
+                    prefill_request_id,
+                    generation,
+                )
+                self._request_owners[prefill_request_id] = (
+                    consumer_engine_id,
+                    consumer_rank,
+                    generation,
+                )
+                self._request_generations[prefill_request_id] = generation
+                host = self._hosts.get(consumer_engine_id)
+                if host is not None and host.ready:
+                    self._install_rows(host, prefill_request_id, rows, generation)
+            elif owner != (consumer_engine_id, consumer_rank, generation):
                 self._send(
                     agent_name,
                     UKV_WARM_REJECT,
@@ -1057,6 +1105,19 @@ class PeerFetchNegotiator:
             for prefill_request_id, block_ids in installs.items():
                 self._page_table[int(prefill_request_id)] = block_ids
             for prefill_request_id in removals:
+                if self._conserve_pool and int(prefill_request_id) in (
+                    self._request_owners
+                ):
+                    # Retirement while a consumer still owns the binding:
+                    # normally the terminal notification retires first, so
+                    # this is the dead-peer lease firing with a silent (but
+                    # possibly alive) consumer — worth seeing in the logs.
+                    logger.warning(
+                        "UKV retiring request %d while it still has a live "
+                        "consumer owner binding (lease expiry with a silent "
+                        "consumer?)",
+                        prefill_request_id,
+                    )
                 self._page_table.pop(int(prefill_request_id), None)
                 self._request_owners.pop(int(prefill_request_id), None)
                 self._request_generations.pop(int(prefill_request_id), None)

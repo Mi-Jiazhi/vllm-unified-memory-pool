@@ -203,9 +203,7 @@ class PeerFetchSession:
         self._device = int(device)
         self._geometry = geometry
         self._max_pages_per_request = (
-            int(max_pages_per_request)
-            if max_pages_per_request is not None
-            else None
+            int(max_pages_per_request) if max_pages_per_request is not None else None
         )
         # The engine keeps one row slab per request, so it must be told which KV
         # group the consumer's logical page ids index into; the consumer's own
@@ -722,6 +720,10 @@ class PeerFetchSession:
     def writeback_scratch_pages(self) -> int:
         return self._writeback_scratch_pages
 
+    @property
+    def writeback_entries_per_desc(self) -> int:
+        return self._writeback_entries_per_desc
+
     def writeback_scratch_cache(self) -> torch.Tensor:
         """Return the D-owned scratch region in page-cache shape."""
         if not self._writeback_enabled:
@@ -770,7 +772,7 @@ class PeerFetchSession:
             raise ValueError("writeback descriptor must contain entries")
         if len(entries) > self._writeback_entries_per_desc:
             raise ValueError("writeback descriptor has too many entries")
-        reserved = self.reserve_writeback_descriptor()
+        reserved = self.reserve_writeback_descriptor(layer_index)
         if reserved is None:
             return None
         slot, writeback_seq = reserved
@@ -784,8 +786,19 @@ class PeerFetchSession:
         self._writeback_inflight[slot] = writeback_seq
         return slot, writeback_seq
 
-    def reserve_writeback_descriptor(self) -> tuple[int, int] | None:
+    def reserve_writeback_descriptor(
+        self, layer_index: int | None = None
+    ) -> tuple[int, int] | None:
         """Reserve one descriptor slot without publishing it.
+
+        With ``layer_index`` (the negotiated producer layer ordinal) the
+        slot is that layer's own: one slot per layer plus the per-layer
+        drain barrier means at most one descriptor per layer is in flight,
+        so a layer's reservation never contends with another layer's. The
+        per-layer barrier runs before each layer's admission, so an
+        occupied own slot is unexpected — it maps to the designed transient
+        fallback rather than an error. Without ``layer_index`` any free slot
+        is taken (the historical shared-ring behaviour, used by tests).
 
         Slot liveness is tracked host-side: this session is the ring's only
         publisher, and a slot leaves ``_writeback_inflight`` only after its
@@ -795,16 +808,21 @@ class PeerFetchSession:
         """
         if not self._writeback_enabled:
             raise RuntimeError("Unified KV writeback is not enabled")
-        slot = next(
-            (
-                index
-                for index in range(self._writeback_descriptor_slots)
-                if index not in self._writeback_inflight
-            ),
-            None,
-        )
-        if slot is None:
-            return None
+        if layer_index is not None:
+            slot = layer_index % self._writeback_descriptor_slots
+            if slot in self._writeback_inflight:
+                return None
+        else:
+            slot = next(
+                (
+                    index
+                    for index in range(self._writeback_descriptor_slots)
+                    if index not in self._writeback_inflight
+                ),
+                None,
+            )
+            if slot is None:
+                return None
         self._writeback_next_seq += 1
         writeback_seq = self._writeback_next_seq
         self._writeback_inflight[slot] = writeback_seq
@@ -865,6 +883,14 @@ class PeerFetchSession:
     def close(self) -> None:
         if self._closed:
             return
+        # Deferred writeback copies still target this session's scratch and
+        # descriptor memory; finish them before the memory is freed.
+        if self._writeback_enabled:
+            from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
+
+            worker = get_bg_copy_worker()
+            if worker is not None:
+                worker.drain()
         self._closed = True
         self._ready = False
         for pointer in (self._control_ptr, self._request_ptr):
