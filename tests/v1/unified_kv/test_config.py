@@ -19,7 +19,7 @@ def test_default_config_disables_unified_kv():
     assert not config.enabled
     assert config.warm_policy == "all"
     assert config.page_placement == "scheduler"
-    assert config.resident_page_ratio == 0.5
+    assert config.resident_page_ratio == 0.4
     assert config.csa_storage_page_size == 64
     assert config.csa_main_block_size == 256
     assert not config.require_handoff
@@ -83,10 +83,31 @@ def test_parse_worker_page_placement_and_resident_ratio():
     assert config.resident_pages(10) == 3
 
 
-@pytest.mark.parametrize("value", ["0", "-0.1", "1.1", "nan", "invalid"])
+@pytest.mark.parametrize("value", ["0", "-0.1", "1.1", "-2", "nan", "invalid"])
 def test_invalid_resident_page_ratio_raises(value: str):
     with pytest.raises(ValueError, match="UNIFIED_KV_RESIDENT_PAGE_RATIO"):
         get_unified_kv_config({"UNIFIED_KV_RESIDENT_PAGE_RATIO": value})
+
+
+def test_minus_one_ratio_selects_legacy_fixed_budget():
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_WARM_POLICY": "recent",
+            "UNIFIED_KV_RESIDENT_PAGE_RATIO": "-1",
+            "UNIFIED_KV_WARM_PAGE_BUDGET": "3",
+        }
+    )
+    assert config.resident_pages(10) == 3
+
+    unlimited = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_WARM_POLICY": "recent",
+            "UNIFIED_KV_RESIDENT_PAGE_RATIO": "-1",
+        }
+    )
+    assert unlimited.resident_pages(10) == 10
 
 
 def test_worker_page_placement_rejects_retention():
@@ -110,7 +131,7 @@ def test_resident_page_ratio_is_bypassed_by_all_policy():
     assert config.resident_pages(11) == 11
 
 
-def test_resident_page_budget_caps_ratio_result():
+def test_resident_page_ratio_overrides_fixed_budget():
     config = get_unified_kv_config(
         {
             "UNIFIED_KV": "1",
@@ -119,7 +140,7 @@ def test_resident_page_budget_caps_ratio_result():
             "UNIFIED_KV_WARM_PAGE_BUDGET": "3",
         }
     )
-    assert config.resident_pages(10) == 3
+    assert config.resident_pages(10) == 5
 
 
 def test_parse_retained_budget_and_ttl():

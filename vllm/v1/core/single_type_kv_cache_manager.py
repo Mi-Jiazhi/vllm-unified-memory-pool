@@ -1159,6 +1159,7 @@ class PartialResidencyManager(FullAttentionManager):
             num_pages,
             policy=self.unified_kv_policy.warm_policy,
             page_budget=self.unified_kv_policy.local_page_budget,
+            page_ratio=self.unified_kv_policy.local_page_ratio,
             stride=self.unified_kv_policy.stride,
         )
 

@@ -62,6 +62,7 @@ class UnifiedKVLayerPolicy:
     allocator_mode: UnifiedKVAllocatorMode = "shared"
     warm_policy: UnifiedKVWarmPolicy = "all"
     local_page_budget: int = 0
+    local_page_ratio: float | None = None
     stride: int = 1
     dry_run: bool = False
     allow_remote_blocks: bool = False
@@ -70,6 +71,13 @@ class UnifiedKVLayerPolicy:
     def __post_init__(self) -> None:
         if self.local_page_budget < 0:
             raise ValueError("local_page_budget must be non-negative.")
+        if self.local_page_ratio is not None and not (
+            0.0 < self.local_page_ratio <= 1.0
+        ):
+            raise ValueError(
+                "local_page_ratio must be in (0, 1] or None, got "
+                f"{self.local_page_ratio}."
+            )
         if self.stride <= 0:
             raise ValueError("stride must be positive.")
 
@@ -98,6 +106,9 @@ class UnifiedKVLayerPolicy:
             ),
             warm_policy=config.warm_policy,
             local_page_budget=config.warm_page_budget,
+            local_page_ratio=(
+                None if config.resident_page_ratio == -1 else config.resident_page_ratio
+            ),
             stride=config.stride,
             dry_run=config.dry_run,
             allow_remote_blocks=config.allow_remote_blocks,
@@ -116,6 +127,7 @@ class UnifiedKVGroupPolicy:
     allocator_mode: UnifiedKVAllocatorMode = "shared"
     warm_policy: UnifiedKVWarmPolicy = "all"
     local_page_budget: int = 0
+    local_page_ratio: float | None = None
     stride: int = 1
     dry_run: bool = False
     allow_remote_blocks: bool = False
@@ -124,6 +136,13 @@ class UnifiedKVGroupPolicy:
     def __post_init__(self) -> None:
         if self.local_page_budget < 0:
             raise ValueError("local_page_budget must be non-negative.")
+        if self.local_page_ratio is not None and not (
+            0.0 < self.local_page_ratio <= 1.0
+        ):
+            raise ValueError(
+                "local_page_ratio must be in (0, 1] or None, got "
+                f"{self.local_page_ratio}."
+            )
         if self.stride <= 0:
             raise ValueError("stride must be positive.")
         if not set(self.enabled_layer_names).issubset(self.layer_names):
@@ -153,6 +172,7 @@ class UnifiedKVGroupPolicy:
             "allocator_mode",
             "warm_policy",
             "local_page_budget",
+            "local_page_ratio",
             "stride",
             "dry_run",
             "allow_remote_blocks",
@@ -176,6 +196,7 @@ class UnifiedKVGroupPolicy:
             allocator_mode=first.allocator_mode,
             warm_policy=first.warm_policy,
             local_page_budget=first.local_page_budget,
+            local_page_ratio=first.local_page_ratio,
             stride=first.stride,
             dry_run=first.dry_run,
             allow_remote_blocks=first.allow_remote_blocks,

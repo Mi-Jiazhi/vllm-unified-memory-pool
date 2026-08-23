@@ -33,7 +33,8 @@ export VLLM_SERVER_DEV_MODE=1
 export UNIFIED_KV=1
 export UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16
 export UNIFIED_KV_WARM_POLICY=score_topk
-export UNIFIED_KV_WARM_PAGE_BUDGET="${UNIFIED_KV_WARM_PAGE_BUDGET:-32}"
+export UNIFIED_KV_WARM_PAGE_BUDGET="${UNIFIED_KV_WARM_PAGE_BUDGET:-0}"
+export UNIFIED_KV_RESIDENT_PAGE_RATIO="${UNIFIED_KV_RESIDENT_PAGE_RATIO:-0.4}"
 export UNIFIED_KV_REQUIRE_HANDOFF=1
 # Pool conservation (warm handoff ownership transfer + decode writeback).
 # Default off; flip to 1 only with matching producer/consumer builds.

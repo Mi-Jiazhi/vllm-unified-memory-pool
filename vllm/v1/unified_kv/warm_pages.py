@@ -26,8 +26,19 @@ def _positive_stride(stride: int | None) -> int:
     return max(1, stride)
 
 
-def _default_score_budget(num_pages: int) -> int:
-    return max(1, math.ceil(max(1, num_pages) / 3))
+def proportional_page_budget(
+    num_pages: int,
+    page_ratio: float | None,
+) -> int | None:
+    """Return the ratio-derived warm budget, or None in legacy budget mode.
+
+    ``page_ratio is None`` means legacy mode: the caller falls back to the
+    fixed ``page_budget``. Otherwise the budget is proportional to the
+    request's logical page count, clamped to [1, num_pages].
+    """
+    if page_ratio is None:
+        return None
+    return max(1, min(num_pages, math.ceil(num_pages * page_ratio)))
 
 
 def _recent_pages(num_pages: int, page_budget: int) -> list[int]:
@@ -88,6 +99,7 @@ def select_candidate_warm_pages(
         candidate.prompt_logical_pages,
         policy=policy.warm_policy,
         page_budget=policy.local_page_budget,
+        page_ratio=policy.local_page_ratio,
         stride=policy.stride,
         scores=scores,
     )
@@ -115,18 +127,27 @@ def select_warm_pages(
     page_budget: int = 0,
     stride: int | None = None,
     scores: Sequence[float] | None = None,
+    page_ratio: float | None = None,
 ) -> list[int]:
     """Select logical KV pages that should be local after initial handoff.
 
     The selector is deterministic so producer and consumer can independently
     derive the same warm set from the request length and policy inputs.
+
+    When ``page_ratio`` is set (a float in (0, 1]) the warm budget is
+    proportional to the request's page count —
+    ``clamp(ceil(num_pages * page_ratio), 1, num_pages)`` — and ``page_budget``
+    is ignored. ``page_ratio=None`` keeps the legacy fixed budget, where a
+    ``page_budget`` of 0 under ``score_topk`` selects every page.
     """
     if num_pages <= 0:
         return []
 
-    page_budget = max(0, page_budget)
     if policy == "all":
         return list(range(num_pages))
+
+    ratio_budget = proportional_page_budget(num_pages, page_ratio)
+    page_budget = max(0, page_budget if ratio_budget is None else ratio_budget)
 
     if policy == "recent":
         return _recent_pages(num_pages, page_budget)
@@ -144,11 +165,10 @@ def select_warm_pages(
         return _dedupe_sorted(selected, num_pages)
 
     if policy == "score_topk":
-        effective_budget = page_budget or _default_score_budget(num_pages)
         if page_budget == 0:
             return list(range(num_pages))
         if not scores:
-            return _recent_pages(num_pages, effective_budget)
+            return _recent_pages(num_pages, page_budget)
         score_count = min(num_pages, len(scores))
         scored_candidates = [
             page_id for page_id in range(score_count) if scores[page_id] > 0
@@ -157,12 +177,12 @@ def select_warm_pages(
             scored_candidates,
             key=lambda idx: (scores[idx], -idx),
             reverse=True,
-        )[:effective_budget]
-        if len(selected) < effective_budget:
+        )[:page_budget]
+        if len(selected) < page_budget:
             for page_id in range(num_pages - 1, -1, -1):
                 if page_id not in selected:
                     selected.append(page_id)
-                if len(selected) == effective_budget:
+                if len(selected) == page_budget:
                     break
         return _dedupe_sorted(selected, num_pages)
 

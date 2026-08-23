@@ -26,7 +26,7 @@
 ### 1. Unified KV 部分驻留(partial residency)
 
 - 以 **page(16 个压缩 token / 页,`UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16`)** 为粒度管理 KV 驻留;block table 中未驻留页标记为哨兵 `REMOTE_PAGE_BLOCK_ID = -1`。
-- warm page 选择策略(`UNIFIED_KV_WARM_POLICY`,如 `score_topk` + `UNIFIED_KV_WARM_PAGE_BUDGET`)决定每个请求保留哪些页。
+- warm page 选择策略(`UNIFIED_KV_WARM_POLICY`,如 `score_topk`)决定每个请求保留哪些页;默认按 prompt 页数比例预热(`UNIFIED_KV_RESIDENT_PAGE_RATIO=0.4`),也可用固定预算(`-1` + `UNIFIED_KV_WARM_PAGE_BUDGET`)。
 - Worker 侧 LRU(`worker_lru.py` + C++ 扩展)负责页的替换/驱逐;支持 **per-layer paging** 和 **per-layer worker placement**。
 
 ### 2. Miss detection(未命中检测)
@@ -226,10 +226,10 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `UNIFIED_KV_ROLE` | — | `producer`(prefill)/ `consumer`(decode) |
 | `UNIFIED_KV_CSA_STORAGE_PAGE_SIZE` | 16(脚本) | CSA 存储页大小(压缩 token/页) |
 | `UNIFIED_KV_WARM_POLICY` | `score_topk`(脚本) | warm 页选择策略 |
-| `UNIFIED_KV_WARM_PAGE_BUDGET` | 32(脚本) | 每请求 warm 页预算 |
+| `UNIFIED_KV_RESIDENT_PAGE_RATIO` | 0.4(脚本同) | warm 页按 prompt 页数比例:`ceil(页数×比例)`;设置后忽略固定预算。`-1` 回退到固定预算模式 |
+| `UNIFIED_KV_WARM_PAGE_BUDGET` | 0(脚本) | 每请求固定 warm 页预算,仅在 `UNIFIED_KV_RESIDENT_PAGE_RATIO=-1` 时生效(0=全选) |
 | `UNIFIED_KV_REQUIRE_HANDOFF` | 1(脚本) | 要求显式 P/D handoff |
 | `UNIFIED_KV_PAGE_PLACEMENT` | — | `worker` 启用 worker 侧页放置 |
-| `UNIFIED_KV_RESIDENT_PAGE_RATIO` | — | 驻留页比例上限 |
 | `UNIFIED_KV_RETAINED_PAGE_BUDGET` / `UNIFIED_KV_RETAINED_TTL_EVENTS` | — | 跨请求保留页的预算/TTL |
 | `UNIFIED_KV_REPLACEMENT_ENABLED` / `UNIFIED_KV_REPLACEMENT_SCRATCH_PAGES` | — | victim 替换与 scratch 页数 |
 | `UNIFIED_KV_CONSERVE_POOL` | — | 守恒池模式(P/D 单一 prompt-KV 池 + writeback;详见[守恒池文档](docs/design/unified-kv-conserve-pool-writeback.md)) |

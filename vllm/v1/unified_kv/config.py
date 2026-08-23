@@ -5,13 +5,15 @@
 
 from __future__ import annotations
 
-import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, cast
 
-from vllm.v1.unified_kv.warm_pages import UnifiedKVWarmPolicy
+from vllm.v1.unified_kv.warm_pages import (
+    UnifiedKVWarmPolicy,
+    proportional_page_budget,
+)
 
 UnifiedKVRole = Literal["auto", "producer", "consumer"]
 UnifiedKVPagePlacement = Literal["scheduler", "worker"]
@@ -126,16 +128,18 @@ def _parse_page_placement(env: Mapping[str, str]) -> UnifiedKVPagePlacement:
 
 
 def _parse_ratio(env: Mapping[str, str]) -> float:
-    raw = _get(env, "UNIFIED_KV_RESIDENT_PAGE_RATIO", "0.5")
+    """Parse the warm-page ratio; -1 selects the legacy fixed budget."""
+    raw = _get(env, "UNIFIED_KV_RESIDENT_PAGE_RATIO", "0.4")
     try:
         value = float(raw)
     except ValueError as exc:
         raise ValueError(
             f"Invalid floating-point value for UNIFIED_KV_RESIDENT_PAGE_RATIO: {raw!r}."
         ) from exc
-    if not 0.0 < value <= 1.0:
+    if value != -1 and not 0.0 < value <= 1.0:
         raise ValueError(
-            f"UNIFIED_KV_RESIDENT_PAGE_RATIO must be in (0, 1], got {value}."
+            "UNIFIED_KV_RESIDENT_PAGE_RATIO must be in (0, 1], or -1 for the "
+            f"legacy fixed page budget, got {value}."
         )
     return value
 
@@ -163,7 +167,7 @@ class UnifiedKVConfig:
     enabled: bool = False
     role: UnifiedKVRole = "auto"
     page_placement: UnifiedKVPagePlacement = "scheduler"
-    resident_page_ratio: float = 0.5
+    resident_page_ratio: float = 0.4
     warm_policy: UnifiedKVWarmPolicy = "all"
     warm_page_budget: int = 0
     stride: int = 1
@@ -202,9 +206,12 @@ class UnifiedKVConfig:
                 "page_placement must be scheduler or worker, got "
                 f"{self.page_placement!r}."
             )
-        if not 0.0 < self.resident_page_ratio <= 1.0:
+        if self.resident_page_ratio != -1 and not (
+            0.0 < self.resident_page_ratio <= 1.0
+        ):
             raise ValueError(
-                "resident_page_ratio must be in (0, 1], got "
+                "resident_page_ratio must be in (0, 1], or -1 for the legacy "
+                "fixed page budget, got "
                 f"{self.resident_page_ratio}."
             )
         if self.staging_max_bytes <= 0:
@@ -331,16 +338,26 @@ class UnifiedKVConfig:
         return self.enabled and self.page_placement == "worker"
 
     def resident_pages(self, logical_pages: int) -> int:
-        """Return the initial resident-page count for one request/layer."""
+        """Return the initial resident-page count for one request/layer.
+
+        A ratio in (0, 1] makes the count proportional to the logical page
+        count and ignores ``warm_page_budget``; ``-1`` keeps the legacy fixed
+        budget (capped by ``warm_page_budget`` when it is positive).
+        """
         logical_pages = max(0, int(logical_pages))
         if logical_pages == 0:
             return 0
         if self.warm_policy == "all":
             return logical_pages
-        pages = max(1, math.ceil(logical_pages * self.resident_page_ratio))
+        ratio_budget = proportional_page_budget(
+            logical_pages,
+            None if self.resident_page_ratio == -1 else self.resident_page_ratio,
+        )
+        if ratio_budget is not None:
+            return ratio_budget
         if self.warm_page_budget > 0:
-            pages = min(pages, self.warm_page_budget)
-        return min(logical_pages, pages)
+            return min(logical_pages, self.warm_page_budget)
+        return logical_pages
 
     @property
     def split_attention_enabled(self) -> bool:

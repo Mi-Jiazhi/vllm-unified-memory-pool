@@ -133,3 +133,44 @@ def test_select_candidate_uses_layer_policy():
     )
 
     assert select_candidate_warm_pages(candidate, policy=policy) == [0, 1]
+
+
+def test_select_candidate_ratio_overrides_layer_budget():
+    candidate = make_candidate("layer.2", [0, 16, 32, 48])
+    policy = UnifiedKVLayerPolicy(
+        layer_name="layer.2",
+        enabled=True,
+        warm_policy="score_topk",
+        local_page_budget=2,
+        local_page_ratio=0.5,
+    )
+
+    # ceil(8 * 0.5) == 4 pages, ignoring the fixed budget of 2.
+    assert select_candidate_warm_pages(candidate, policy=policy) == [0, 1, 2, 3]
+
+
+def test_per_layer_ratio_selection():
+    candidates = {
+        "layer.2": make_candidate("layer.2", [0, 16, 32, 48]),
+        "layer.4": make_candidate("layer.4", [112, 96, 80, 64]),
+    }
+    policies = {
+        "layer.2": UnifiedKVLayerPolicy(
+            layer_name="layer.2",
+            enabled=True,
+            warm_policy="score_topk",
+            local_page_ratio=0.25,
+        ),
+        "layer.4": UnifiedKVLayerPolicy(
+            layer_name="layer.4",
+            enabled=True,
+            warm_policy="score_topk",
+            local_page_budget=3,
+        ),
+    }
+
+    selected = select_warm_pages_by_layer(candidates, policies)
+
+    # ceil(8 * 0.25) == 2 top-scored pages.
+    assert selected["layer.2"] == [0, 1]
+    assert selected["layer.4"] == [5, 6, 7]

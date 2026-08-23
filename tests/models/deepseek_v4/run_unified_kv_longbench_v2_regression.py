@@ -154,7 +154,10 @@ def configure_mode_environment(
     env["UNIFIED_KV_ROLE"] = "consumer"
     env["UNIFIED_KV_PAGE_PLACEMENT"] = "worker"
     env["UNIFIED_KV_WARM_POLICY"] = "score_topk"
-    env["UNIFIED_KV_WARM_PAGE_BUDGET"] = env.get("UNIFIED_KV_WARM_PAGE_BUDGET", "32")
+    env["UNIFIED_KV_RESIDENT_PAGE_RATIO"] = env.get(
+        "UNIFIED_KV_RESIDENT_PAGE_RATIO", "0.4"
+    )
+    env["UNIFIED_KV_WARM_PAGE_BUDGET"] = env.get("UNIFIED_KV_WARM_PAGE_BUDGET", "0")
     env["UNIFIED_KV_REQUIRE_HANDOFF"] = "1"
 
 
