@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import os
+import re
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -14,6 +16,7 @@ from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
 )
+from vllm.logger import init_logger
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4.common.ops import (
     combine_topk_swa_indices,
@@ -34,6 +37,7 @@ from vllm.v1.attention.ops.flashmla import (
     get_mla_metadata,
 )
 from vllm.v1.unified_kv.config import get_unified_kv_config
+from vllm.v1.unified_kv.detect_kernel import detect_kernel_module
 from vllm.v1.unified_kv.miss_detection import (
     MissDetectionResult,
     detect_remote_pages,
@@ -53,6 +57,106 @@ from vllm.v1.worker.workspace import current_workspace_manager
 # Debug-only device asserts on the decode hot path; see split_attention.py.
 _ASSERT_PAGE_RANGE = os.environ.get("UNIFIED_KV_ASSERT_PAGE_RANGE", "0") == "1"
 
+# Debug-only steady-state miss trace. At configured decode steps of a full
+# batch, each traced CSA layer records its per-request miss token ids (raw
+# selector coordinates), miss logical page ids, and the GPU time of the local
+# attention segment (CUDA events around the local-head run) into a JSONL file.
+# Off unless UNIFIED_KV_MISS_TRACE=1; the .tolist() dumps synchronize the
+# stream, so it is only for offline diagnosis, never for benchmarking.
+_MISS_TRACE_ENABLED = os.environ.get("UNIFIED_KV_MISS_TRACE", "0") == "1"
+_MISS_TRACE_STEPS_RAW = os.environ.get("UNIFIED_KV_MISS_TRACE_STEPS", "5").strip()
+_MISS_TRACE_STEPS = (
+    None
+    if _MISS_TRACE_STEPS_RAW == "*"
+    else frozenset(
+        int(part) for part in _MISS_TRACE_STEPS_RAW.split(",") if part.strip()
+    )
+)
+_MISS_TRACE_LAYERS = frozenset(
+    int(part)
+    for part in os.environ.get("UNIFIED_KV_MISS_TRACE_LAYERS", "16").split(",")
+    if part.strip()
+)
+# Minimum decode batch size to trace; skips the bs=1 peer-fetch warmup
+# traffic so the step counter tracks the measured batch's decode steps.
+_MISS_TRACE_MIN_BS = int(os.environ.get("UNIFIED_KV_MISS_TRACE_MIN_BS", "2"))
+_MISS_TRACE_FILE = os.environ.get(
+    "UNIFIED_KV_MISS_TRACE_FILE", "/tmp/ukv_miss_trace.jsonl"
+)
+_LAYER_ID_RE = re.compile(r"layers\.(\d+)\.")
+
+logger = init_logger(__name__)
+
+# One-time-per-process observability for the fused split path. The single
+# fused CUDA graph (local attention + in-graph completion wait + remote
+# attention + control snapshot) is the default decode path; these latches
+# make its activation (or silent degradation to the split two-graph path)
+# visible in the engine log without per-step overhead.
+_fused_split_path_state = {"active": False, "degraded": False}
+
+
+def _log_fused_split_default_path(
+    module: "DeepseekV4FlashMLAAttention",
+    fused: bool,
+    ticket,
+    miss_trace,
+    bucket: int,
+) -> None:
+    if fused:
+        if not _fused_split_path_state["active"]:
+            _fused_split_path_state["active"] = True
+            logger.info(
+                "Unified KV fused split single-graph path active "
+                "(prefix=%s, bucket=%d): local attention, in-graph "
+                "completion wait, and remote attention replay as one "
+                "CUDA graph; the fault read is deferred past the remote "
+                "pass.",
+                module.prefix,
+                bucket,
+            )
+        return
+    if _fused_split_path_state["degraded"] or miss_trace is not None:
+        return
+    if os.environ.get("UNIFIED_KV_FUSED_SPLIT_GRAPH", "1") != "1" or (
+        os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") != "1"
+    ):
+        return  # explicitly disabled; not a degradation
+    if not getattr(ticket, "supports_in_graph_wait", False):
+        return  # old extension: expected capability fallback
+    graph = getattr(module, "_fused_split_graph", None)
+    if graph is None:
+        reason = (
+            "the fused segment was never captured (peer-fetch session "
+            "absent during the startup capture phase)"
+        )
+    elif getattr(ticket, "session", None) is not getattr(
+        module, "_fused_session", None
+    ):
+        reason = "the ticket's session differs from the captured session"
+    else:
+        return  # oversized bucket: by-design eager fallback
+    _fused_split_path_state["degraded"] = True
+    logger.warning(
+        "Unified KV fused split single-graph path (default) unavailable: "
+        "%s; falling back to split graphs for prefix=%s.",
+        reason,
+        module.prefix,
+    )
+
+
+def _miss_trace_layer_id(prefix: str) -> int | None:
+    match = _LAYER_ID_RE.search(prefix)
+    return int(match.group(1)) if match else None
+
+
+def _append_miss_trace(record: dict) -> None:
+    record["pid"] = os.getpid()
+    try:
+        with open(_MISS_TRACE_FILE, "a") as fh:
+            fh.write(json.dumps(record) + "\n")
+    except OSError:
+        pass
+
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
@@ -65,6 +169,7 @@ def _detect_split_and_resolve_local(
     block_size: int,
     is_valid: torch.Tensor,
     detect_graph=None,
+    detect_workspace: dict | None = None,
 ):
     """Detect remote pages and resolve the local set to global slots.
 
@@ -79,6 +184,58 @@ def _detect_split_and_resolve_local(
     num_decode_tokens = topk_indices.shape[0]
     token_to_req = swa_metadata.token_to_req_indices
     num_actual = token_to_req.shape[0]
+
+    detect_ext = detect_kernel_module()
+    if (
+        detect_ext is not None
+        and detect_workspace is not None
+        and topk_indices.is_cuda
+    ):
+        # Single fused CUDA kernel: padding rows are masked by is_valid
+        # in-kernel and token_to_req stays actual-sized, so the padded-replay
+        # preprocessing below is unnecessary on this path — no cat, no clone,
+        # and every call is one launch regardless of bucket or padding.
+        width = topk_indices.shape[1]
+        ws_key = (num_decode_tokens, width, topk_indices.device.index)
+        bufs = detect_workspace.get(ws_key)
+        if bufs is None:
+            i32 = dict(dtype=torch.int32, device=topk_indices.device)
+            bufs = (
+                torch.empty((num_decode_tokens, width), **i32),  # page_ids
+                torch.empty((num_decode_tokens, width), **i32),  # local_pages
+                torch.empty((num_decode_tokens, width), **i32),  # remote_pages
+                torch.empty(
+                    (num_decode_tokens, width),
+                    dtype=torch.uint8,
+                    device=topk_indices.device,
+                ),  # is_remote
+                torch.empty((num_decode_tokens, width), **i32),  # global_local
+                torch.empty(num_decode_tokens, **i32),  # local_lens
+            )
+            detect_workspace[ws_key] = bufs
+        page_ids, local_pages, remote_pages, is_remote_u8, glo, lens = bufs
+        detect_ext.detect_compact_global(
+            topk_indices,
+            attn_metadata.block_table[:num_decodes],
+            token_to_req,
+            is_valid,
+            page_ids,
+            local_pages,
+            remote_pages,
+            is_remote_u8,
+            glo,
+            lens,
+            block_size,
+        )
+        miss = MissDetectionResult(
+            local_pages=local_pages,
+            remote_pages=remote_pages,
+            page_ids=page_ids,
+            is_remote=is_remote_u8.view(torch.bool),
+        )
+        assert_disjoint_cover(miss.page_ids, miss.local_pages, miss.remote_pages)
+        return miss, glo, lens
+
     padded_replay = num_actual < num_decode_tokens
     if padded_replay:
         # Padded CUDA-graph replay: the runner pads num_decode_tokens to
@@ -265,6 +422,19 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         self._remote_tail_scratch = None
         self._local_head_graph = None
         self._detect_graph = None
+        # Fused one-graph split segment (local head + completion spin +
+        # remote tail + control snapshot). The spin/snapshot launches bake
+        # one session's raw protocol pointers at capture, so the segment is
+        # bound to that session and only replays for its fetches.
+        self._fused_split_graph = None
+        self._fused_split_fn = None
+        self._fused_session = None
+        # Per-(tokens, width) output workspaces for the fused detect kernel;
+        # per-module so one layer's buffers are never shared with another.
+        self._detect_ws: dict = {}
+        # Debug miss-trace step counter (full-batch decode steps only).
+        self._miss_trace_step = 0
+        self._miss_trace_armed = False
 
     def _resolve_staging_provider(self) -> None:
         """Look up the provider from the build-time registry once.
@@ -362,6 +532,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             output.zero_()
             if capturing:
                 self._maybe_capture_remote_tail(q, output)
+                self._maybe_capture_fused_split(q)
             return
 
         assert isinstance(attn_metadata, dict)
@@ -466,6 +637,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         block_size,
                         is_valid,
                         detect_graph=self._detect_graph_for(),
+                        detect_workspace=self._detect_ws,
                     )
                     # Partial residency always uses the fixed split dataflow.
                     # Avoid reading a device-side remote count into Python:
@@ -1074,6 +1246,264 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             staged=[False, True, True, True, True, False, False, False, False, False],
         )
 
+    def _fused_split_segment_factory(self, session):
+        """Build the one-graph split segment bound to one peer-fetch session.
+
+        The completion spin and control snapshot are extension launches whose
+        raw pointers (control/request/pinned) are baked into the graph at
+        capture; replay correctness relies on the session outliving the
+        graphs, which callers guard by identity-checking ``_fused_session``
+        against the live ticket's session. Fusing also removes the staging
+        copies of the local results: they become graph-internal tensors.
+        """
+        wait_in_stream = session.wait_completion_in_stream
+        snapshot_in_stream = session.snapshot_control_in_stream
+
+        def segment(
+            local_indices,
+            local_lens,
+            q,
+            swa_lens,
+            swa_indices,
+            kv_cache,
+            swa_cache,
+            remote_indices,
+            remote_lens,
+            zero_lens,
+            swa_scratch,
+            staging_cache,
+            out_buf,
+        ):
+            local_lse = self._local_head(
+                local_indices,
+                local_lens,
+                q,
+                swa_lens,
+                swa_indices,
+                kv_cache,
+                swa_cache,
+            )
+            # Device-side wait for this fetch; the request block names it.
+            wait_in_stream()
+            self._remote_tail(
+                _local_out_buf(q.device, q.shape[2], q.dtype)[: q.shape[0]],
+                local_lse,
+                remote_indices,
+                remote_lens,
+                q,
+                zero_lens,
+                swa_scratch,
+                staging_cache,
+                swa_cache,
+                out_buf,
+            )
+            # Tail memcpy node: pinned control snapshot for the host's
+            # fault read, stream-ordered behind the spin above.
+            snapshot_in_stream()
+
+        return segment
+
+    def _maybe_capture_fused_split(self, q: torch.Tensor) -> None:
+        """Synthetic capture of the fused split segment during the startup
+        capture phase; requires a live peer-fetch session whose pointers can
+        be baked into the graph."""
+        capture = BreakableCUDAGraphCapture.current()
+        if capture is None or capture._capturing:
+            return
+        if os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") != "1":
+            return
+        if os.environ.get("UNIFIED_KV_FUSED_SPLIT_GRAPH", "1") != "1":
+            return
+        if self._remote_staging_provider is None:
+            self._resolve_staging_provider()
+        provider = self._remote_staging_provider
+        if provider is None:
+            return
+        session = getattr(provider, "peer_fetch_session", None)
+        if session is None or not getattr(
+            session, "supports_in_stream_completion", False
+        ):
+            return
+        if self._fused_session is not None and self._fused_session is not session:
+            # A different session's pointers are already baked; graphs cannot
+            # rebind, so the fused path stays off.
+            return
+        forward_context = get_forward_context()
+        attn_metadata = getattr(forward_context, "attn_metadata", None)
+        if not isinstance(attn_metadata, dict):
+            return
+        swa_metadata = attn_metadata.get(self.swa_cache_layer.prefix)
+        if swa_metadata is None:
+            return
+        if self.kv_cache is None or not self.kv_cache.numel():
+            return
+        staging_cache = provider.staging_cache_view()
+        if staging_cache is None:
+            return
+        from vllm.models.deepseek_v4.common.eager_graph import (
+            EagerSegmentGraph,
+            _max_capture_tokens,
+        )
+
+        bucket = q.shape[0]
+        if bucket > _max_capture_tokens():
+            return
+        if self._fused_split_graph is None:
+            self._fused_split_graph = EagerSegmentGraph(
+                f"ukv-fused-split:{self.prefix}"
+            )
+        if self._fused_split_graph.has_entry(bucket):
+            return
+        if self._fused_split_fn is None:
+            self._fused_split_fn = self._fused_split_segment_factory(session)
+            self._fused_session = session
+        zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(q.device)
+        topk_width = self.topk_indices_buffer.shape[-1]
+        local_indices = torch.zeros(
+            (bucket, 1, topk_width), dtype=torch.int32, device=q.device
+        )
+        local_lens = torch.zeros(bucket, dtype=torch.int32, device=q.device)
+        remote_indices = torch.zeros(
+            (bucket, 1, topk_width), dtype=torch.int32, device=q.device
+        )
+        # One remote page per token keeps the captured pass non-degenerate.
+        remote_lens = torch.ones(bucket, dtype=torch.int32, device=q.device)
+        # The completion spin passes trivially here: the session has not
+        # published anything during startup, so the request block's sequence
+        # still equals the zero-initialized completion sequence.
+        self._fused_split_graph.run(
+            bucket,
+            [
+                local_indices,
+                local_lens,
+                q.unsqueeze(1),
+                swa_metadata.decode_swa_lens,
+                swa_metadata.decode_swa_indices,
+                self.kv_cache.unsqueeze(-2),
+                self.swa_cache_layer.kv_cache.unsqueeze(-2),
+                remote_indices,
+                remote_lens,
+                zero_lens[:bucket],
+                swa_indices[:bucket],
+                staging_cache,
+                out_buf[:bucket],
+            ],
+            self._fused_split_fn,
+            staged=[
+                True,
+                True,
+                True,
+                False,
+                False,
+                False,
+                False,
+                True,
+                True,
+                False,
+                False,
+                False,
+                False,
+            ],
+        )
+
+    def _collect_miss_trace(
+        self,
+        *,
+        split_miss,
+        topk_indices: torch.Tensor,
+        token_to_req: torch.Tensor,
+        is_valid: torch.Tensor,
+        request_ids,
+        request_generations,
+        prompt_lens,
+        seq_lens_cpu,
+        num_decodes: int,
+        num_decode_tokens: int,
+        block_size: int,
+    ) -> dict:
+        """Snapshot one layer's detect output as a JSON-safe record.
+
+        ``miss_token_ids`` are raw selector coordinates (compressed-token
+        indices within the request); the token position is that value times
+        the compress ratio. Pages are logical page ids (compressed index //
+        storage block size).
+        """
+        toks = topk_indices[:num_decode_tokens].tolist()
+        pages = split_miss.page_ids[:num_decode_tokens].tolist()
+        remote = split_miss.is_remote[:num_decode_tokens].tolist()
+        t2r = token_to_req[:num_decode_tokens].tolist()
+        valid = is_valid[:num_decode_tokens].tolist()
+        per_request: dict[str, dict] = {}
+        for row in range(num_decode_tokens):
+            if not valid[row]:
+                continue
+            req_idx = t2r[row]
+            if req_idx >= num_decodes or request_ids[req_idx] is None:
+                continue
+            entry = per_request.setdefault(
+                request_ids[req_idx],
+                {
+                    "selected_token_ids": set(),
+                    "miss_token_ids": set(),
+                    "miss_page_ids": set(),
+                },
+            )
+            for tok, page, is_rem in zip(
+                toks[row], pages[row], remote[row], strict=True
+            ):
+                if tok < 0:
+                    continue
+                entry["selected_token_ids"].add(tok)
+                if is_rem:
+                    entry["miss_token_ids"].add(tok)
+                    entry["miss_page_ids"].add(page)
+        requests_out = []
+        for req_idx in range(num_decodes):
+            request_id = request_ids[req_idx]
+            if request_id is None:
+                continue
+            entry = per_request.get(
+                request_id,
+                {
+                    "selected_token_ids": set(),
+                    "miss_token_ids": set(),
+                    "miss_page_ids": set(),
+                },
+            )
+            seq_len = (
+                int(seq_lens_cpu[req_idx])
+                if seq_lens_cpu is not None
+                else None
+            )
+            requests_out.append(
+                {
+                    "request_id": request_id,
+                    "generation": (
+                        int(request_generations[req_idx])
+                        if request_generations is not None
+                        else 0
+                    ),
+                    "seq_len": seq_len,
+                    "prompt_len": (
+                        int(prompt_lens[req_idx]) if prompt_lens is not None else None
+                    ),
+                    "num_selected_token_ids": len(entry["selected_token_ids"]),
+                    "miss_token_ids": sorted(entry["miss_token_ids"]),
+                    "miss_page_ids": sorted(entry["miss_page_ids"]),
+                }
+            )
+        return {
+            "layer": self.prefix,
+            "layer_id": _miss_trace_layer_id(self.prefix),
+            "step": self._miss_trace_step,
+            "num_decodes": num_decodes,
+            "num_decode_tokens": num_decode_tokens,
+            "block_size": block_size,
+            "topk_width": topk_indices.shape[-1],
+            "device": topk_indices.device.index,
+            "requests": requests_out,
+        }
+
     def _forward_decode_split(
         self,
         *,
@@ -1097,7 +1527,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
         The remote pass needs staging bytes that only exist after a fetch. The
         fetch path is injected through ``_remote_staging_provider``; while it is
-        None the remote pass fails closed rather than reading garbage.
+        None the remote pass fails closed rather than reading garbage. The wait
+        is split: the stream is ordered behind the fetch before the remote pass
+        is enqueued, and the host-blocking fault observation runs after it.
         """
 
         assert self._remote_staging_provider is not None, (
@@ -1165,10 +1597,48 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # by the fused detect launch in _forward_decode.
         local_indices = global_local.view(num_decode_tokens, 1, -1)
 
-        # Submit the remote READ before local attention. Correctness-first NIXL
-        # completion is host-polled after the local pass; a CUDA-native
-        # completion bridge can later remove that host wait without changing
-        # this provider boundary.
+        miss_trace = None
+        if (
+            _MISS_TRACE_ENABLED
+            and num_decodes >= _MISS_TRACE_MIN_BS
+            and _miss_trace_layer_id(self.prefix) in _MISS_TRACE_LAYERS
+        ):
+            self._miss_trace_step += 1
+            if not self._miss_trace_armed:
+                self._miss_trace_armed = True
+                _append_miss_trace(
+                    {
+                        "event": "armed",
+                        "layer": self.prefix,
+                        "device": topk_indices.device.index,
+                    }
+                )
+            if _MISS_TRACE_STEPS is None or self._miss_trace_step in _MISS_TRACE_STEPS:
+                miss_trace = self._collect_miss_trace(
+                    split_miss=split_miss,
+                    topk_indices=topk_indices,
+                    token_to_req=token_to_req,
+                    is_valid=is_valid,
+                    request_ids=request_ids,
+                    request_generations=request_generations,
+                    prompt_lens=prompt_lens,
+                    seq_lens_cpu=seq_lens_cpu,
+                    num_decodes=num_decodes,
+                    num_decode_tokens=num_decode_tokens,
+                    block_size=block_size,
+                )
+                miss_trace["local_attn_ms"] = None
+                miss_trace["events"] = (
+                    torch.cuda.Event(enable_timing=True),
+                    torch.cuda.Event(enable_timing=True),
+                )
+
+        # Submit the remote READ before local attention. Completion is a
+        # device event: the stream is ordered behind it (wait_stream) before
+        # the remote pass is enqueued, while the host-blocking fault read
+        # (wait_host) is deferred past that launch — the stream ordering
+        # alone protects the reader, and the fault still precedes delivery
+        # of the step's output.
         #
         # The previous layer's deferred admission must finish before this
         # fetch claims the staging arena: drain waits for its copies, patches
@@ -1182,7 +1652,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
             admission_pipeline = get_admission_pipeline(worker_lru)
         if admission_pipeline is not None:
-            admission_pipeline.drain()
+            # With a double-buffered workspace this layer's fetch claims the
+            # partition last used two layers back, so the drain only waits
+            # for that older admission, not the previous layer's.
+            arena = getattr(self._remote_staging_provider, "arena", None)
+            admission_pipeline.drain(getattr(arena, "next_partition", 0))
         submit_kwargs = dict(
             req_ids=req_ids,
             is_valid=is_valid,
@@ -1264,123 +1738,182 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 ),
                 rows_by_req=rows_by_req,
                 tokens_per_page=block_size,
+                staging_slot_base=getattr(prepared, "staging_slot_base", 0),
+                staging_partition=getattr(prepared, "staging_partition", 0),
             )
 
         # The local/remote counts depend on this layer's sparse selection and
         # residency. FlashMLA plans may only be reused when those lengths are
         # identical, so split passes plan through fresh per-call holders
         # inside the captured segments.
-        local_out = _local_out_buf(q.device, q.shape[2], q.dtype)[
-            :num_decode_tokens
-        ]
-        if self._local_head_graph is None:
-            from vllm.models.deepseek_v4.common.eager_graph import (
-                EagerSegmentGraph,
-            )
+        if miss_trace is not None:
+            miss_trace["events"][0].record(torch.cuda.current_stream())
 
-            self._local_head_graph = EagerSegmentGraph(
-                f"ukv-local-head:{self.prefix}"
-            )
+        # One-graph fast path: local head + completion spin + remote tail +
+        # control snapshot in a single captured segment. Only valid for
+        # peer-fetch tickets from the session whose protocol pointers the
+        # fused graph baked at capture.
+        from vllm.models.deepseek_v4.common.eager_graph import (
+            _max_capture_tokens,
+        )
+
+        fused_ticket = getattr(prepared, "ticket", None)
+        fused = (
+            miss_trace is None
+            and os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "1"
+            and os.environ.get("UNIFIED_KV_FUSED_SPLIT_GRAPH", "1") == "1"
+            and num_decode_tokens <= _max_capture_tokens()
+            and getattr(self, "_fused_split_graph", None) is not None
+            and getattr(fused_ticket, "session", None) is self._fused_session
+            and getattr(fused_ticket, "supports_in_graph_wait", False)
+        )
+        _log_fused_split_default_path(
+            self, fused, fused_ticket, miss_trace, num_decode_tokens
+        )
         try:
-            local_lse = self._local_head_graph.run(
-                num_decode_tokens,
-                [
-                    local_indices,
-                    local_lens,
-                    q,
-                    swa_metadata.decode_swa_lens,
-                    swa_metadata.decode_swa_indices,
-                    kv_cache,
-                    swa_cache,
-                ],
-                self._local_head,
-                staged=[True, True, True, False, False, False, False],
-            )
-            self._remote_staging_provider.wait(prepared)
-
-            # Remote pass + merge + output write as one captured segment.
-            # Fresh per-call tensors (local results, the provider's staging
-            # indices) are staged through persistent buffers; everything
-            # else is verified stable by address. Buckets never seen during
-            # the startup capture phase run eagerly.
-            if self._remote_tail_graph is None:
-                from vllm.models.deepseek_v4.common.eager_graph import (
-                    EagerSegmentGraph,
+            if fused:
+                # Replay (or first eager run) of the fused segment: the
+                # in-graph spin node orders the remote pass behind the fetch,
+                # and the tail memcpy node queues the pinned control snapshot
+                # the fault read below consumes.
+                zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(
+                    q.device
                 )
-
-                self._remote_tail_graph = EagerSegmentGraph(
-                    f"ukv-remote-tail:{self.prefix}"
-                )
-            zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(
-                q.device
-            )
-            if os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "merge":
-                # Bisect mode: remote pass eager, only merge+copy captured.
-                remote_out, remote_lse = flash_mla_with_kvcache(
-                    q=q,
-                    k_cache=swa_cache,
-                    block_table=None,
-                    head_dim_v=512,
-                    tile_scheduler_metadata=get_mla_metadata()[0],
-                    cache_seqlens=None,
-                    is_fp8_kvcache=True,
-                    indices=swa_indices[:num_decode_tokens],
-                    topk_length=zero_lens[:num_decode_tokens],
-                    softmax_scale=self.scale,
-                    attn_sink=None,
-                    extra_k_cache=prepared.staging_cache.unsqueeze(-2),
-                    extra_indices_in_kvcache=prepared.remote_indices,
-                    extra_topk_length=prepared.remote_lens,
-                )
-                self._remote_tail_graph.run(
+                self._fused_split_graph.run(
                     num_decode_tokens,
                     [
-                        local_out,
-                        local_lse,
-                        remote_out,
-                        remote_lse,
+                        local_indices,
+                        local_lens,
+                        q,
+                        swa_metadata.decode_swa_lens,
+                        swa_metadata.decode_swa_indices,
+                        kv_cache,
+                        swa_cache,
+                        prepared.remote_indices,
+                        prepared.remote_lens,
+                        zero_lens[:num_decode_tokens],
+                        swa_indices[:num_decode_tokens],
+                        prepared.staging_cache,
                         out_buf[:num_decode_tokens],
                     ],
-                    lambda lo, ll, ro, rl, ob: self._remote_tail(
-                        lo, ll, None, None, None, None, None, None, None, ob, ro, rl
-                    ),
-                    staged=[True, True, True, True, False],
+                    self._fused_split_fn,
+                    staged=[
+                        True,
+                        True,
+                        True,
+                        False,
+                        False,
+                        False,
+                        False,
+                        True,
+                        True,
+                        False,
+                        False,
+                        False,
+                        False,
+                    ],
                 )
+                fused_ticket.mark_ordered_in_graph()
+                fused_ticket.arm_snapshot()
                 output.copy_(out_buf[:num_decode_tokens])
-            elif os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "0":
-                # Kill switch: run the tail eagerly, writing output directly.
-                self._remote_tail(
-                    local_out,
-                    local_lse,
-                    prepared.remote_indices,
-                    prepared.remote_lens,
-                    q,
-                    zero_lens[:num_decode_tokens],
-                    swa_indices[:num_decode_tokens],
-                    prepared.staging_cache,
-                    swa_cache,
-                    output,
-                )
-            elif num_decode_tokens > zero_lens.shape[0]:
-                # Beyond the capture cap the grapher stays eager anyway;
-                # write the caller's output directly instead of the buffer.
-                self._remote_tail(
-                    local_out,
-                    local_lse,
-                    prepared.remote_indices,
-                    prepared.remote_lens,
-                    q,
-                    zero_lens[:num_decode_tokens],
-                    swa_indices[:num_decode_tokens],
-                    prepared.staging_cache,
-                    swa_cache,
-                    output,
-                )
-                # fall through to admission below
             else:
-                self._remote_tail_graph.run(
+                local_out = _local_out_buf(q.device, q.shape[2], q.dtype)[
+                    :num_decode_tokens
+                ]
+                if self._local_head_graph is None:
+                    from vllm.models.deepseek_v4.common.eager_graph import (
+                        EagerSegmentGraph,
+                    )
+
+                    self._local_head_graph = EagerSegmentGraph(
+                        f"ukv-local-head:{self.prefix}"
+                    )
+                local_lse = self._local_head_graph.run(
                     num_decode_tokens,
                     [
+                        local_indices,
+                        local_lens,
+                        q,
+                        swa_metadata.decode_swa_lens,
+                        swa_metadata.decode_swa_indices,
+                        kv_cache,
+                        swa_cache,
+                    ],
+                    self._local_head,
+                    staged=[True, True, True, False, False, False, False],
+                )
+                if miss_trace is not None:
+                    start_ev, end_ev = miss_trace.pop("events")
+                    end_ev.record(torch.cuda.current_stream())
+                    end_ev.synchronize()
+                    miss_trace["local_attn_ms"] = start_ev.elapsed_time(end_ev)
+                    _append_miss_trace(miss_trace)
+                # Order the stream behind the fetch before enqueueing the
+                # remote pass. The host-blocking fault observation and
+                # residency bookkeeping are deferred to wait_host below,
+                # past the launch: a faulted fetch surfaces after the remote
+                # pass — still inside this try — and the doomed step's output
+                # is discarded anyway.
+                wait_stream = getattr(
+                    self._remote_staging_provider, "wait_stream", None
+                )
+                if wait_stream is not None:
+                    wait_stream(prepared)
+                else:
+                    self._remote_staging_provider.wait(prepared)
+
+                # Remote pass + merge + output write as one captured segment.
+                # Fresh per-call tensors (local results, the provider's staging
+                # indices) are staged through persistent buffers; everything
+                # else is verified stable by address. Buckets never seen during
+                # the startup capture phase run eagerly.
+                if self._remote_tail_graph is None:
+                    from vllm.models.deepseek_v4.common.eager_graph import (
+                        EagerSegmentGraph,
+                    )
+
+                    self._remote_tail_graph = EagerSegmentGraph(
+                        f"ukv-remote-tail:{self.prefix}"
+                    )
+                zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(
+                    q.device
+                )
+                if os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "merge":
+                    # Bisect mode: remote pass eager, only merge+copy captured.
+                    remote_out, remote_lse = flash_mla_with_kvcache(
+                        q=q,
+                        k_cache=swa_cache,
+                        block_table=None,
+                        head_dim_v=512,
+                        tile_scheduler_metadata=get_mla_metadata()[0],
+                        cache_seqlens=None,
+                        is_fp8_kvcache=True,
+                        indices=swa_indices[:num_decode_tokens],
+                        topk_length=zero_lens[:num_decode_tokens],
+                        softmax_scale=self.scale,
+                        attn_sink=None,
+                        extra_k_cache=prepared.staging_cache.unsqueeze(-2),
+                        extra_indices_in_kvcache=prepared.remote_indices,
+                        extra_topk_length=prepared.remote_lens,
+                    )
+                    self._remote_tail_graph.run(
+                        num_decode_tokens,
+                        [
+                            local_out,
+                            local_lse,
+                            remote_out,
+                            remote_lse,
+                            out_buf[:num_decode_tokens],
+                        ],
+                        lambda lo, ll, ro, rl, ob: self._remote_tail(
+                            lo, ll, None, None, None, None, None, None, None, ob, ro, rl
+                        ),
+                        staged=[True, True, True, True, False],
+                    )
+                    output.copy_(out_buf[:num_decode_tokens])
+                elif os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "0":
+                    # Kill switch: run the tail eagerly, writing output directly.
+                    self._remote_tail(
                         local_out,
                         local_lse,
                         prepared.remote_indices,
@@ -1390,23 +1923,70 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         swa_indices[:num_decode_tokens],
                         prepared.staging_cache,
                         swa_cache,
-                        out_buf[:num_decode_tokens],
-                    ],
-                    self._remote_tail,
-                    staged=[
-                        False,
-                        True,
-                        True,
-                        True,
-                        True,
-                        False,
-                        False,
-                        False,
-                        False,
-                        False,
-                    ],
-                )
-                output.copy_(out_buf[:num_decode_tokens])
+                        output,
+                    )
+                elif num_decode_tokens > zero_lens.shape[0]:
+                    # Beyond the capture cap the grapher stays eager anyway;
+                    # write the caller's output directly instead of the buffer.
+                    self._remote_tail(
+                        local_out,
+                        local_lse,
+                        prepared.remote_indices,
+                        prepared.remote_lens,
+                        q,
+                        zero_lens[:num_decode_tokens],
+                        swa_indices[:num_decode_tokens],
+                        prepared.staging_cache,
+                        swa_cache,
+                        output,
+                    )
+                    # fall through to admission below
+                else:
+                    self._remote_tail_graph.run(
+                        num_decode_tokens,
+                        [
+                            local_out,
+                            local_lse,
+                            prepared.remote_indices,
+                            prepared.remote_lens,
+                            q,
+                            zero_lens[:num_decode_tokens],
+                            swa_indices[:num_decode_tokens],
+                            prepared.staging_cache,
+                            swa_cache,
+                            out_buf[:num_decode_tokens],
+                        ],
+                        self._remote_tail,
+                        staged=[
+                            False,
+                            True,
+                            True,
+                            True,
+                            True,
+                            False,
+                            False,
+                            False,
+                            False,
+                            False,
+                        ],
+                    )
+                    output.copy_(out_buf[:num_decode_tokens])
+
+            # Host half of the wait, deferred past the remote-pass launch:
+            # observe terminal faults and install the STAGED residency state
+            # before any admission/release below. The D2H read completes only
+            # after the fetch, so the consumer kernels queued above are never
+            # gated on it.
+            if async_admission:
+                # Signal before the host blocks: the worker's grouping and
+                # planning then overlap the fault read, and its copies are
+                # ordered behind the consumed event either way.
+                admission_pipeline.signal_consumed()
+            wait_host = getattr(self._remote_staging_provider, "wait_host", None)
+            if wait_host is not None:
+                wait_host(prepared)
+            else:
+                self._remote_staging_provider.wait(prepared)
 
             # Admission is ordered after attention consumed the staging bytes.
             if worker_placement:
@@ -1414,9 +1994,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     if async_admission:
                         # The worker thread owns grouping, planning, copies,
                         # and commit; the block-table patch and arena release
-                        # happen at the next drain point. Signal that the
-                        # consuming kernels are queued so its copies may run.
-                        admission_pipeline.signal_consumed()
+                        # happen at the next drain point. Consuming kernels
+                        # were already signaled above, so its copies may run.
                         return
                     self._admit_worker_pages_fast(
                         prepared=prepared,

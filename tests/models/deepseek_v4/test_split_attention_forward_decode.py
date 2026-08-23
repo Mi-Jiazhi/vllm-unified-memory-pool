@@ -91,6 +91,7 @@ def _make_attention(device: str) -> SimpleNamespace:
         _remote_tail_scratch=None,
         _local_head_graph=None,
         _detect_graph=None,
+        _detect_ws={},
         compress_ratio=4,
         scale=float(scale),
         attn_sink=attn_sink,
@@ -328,6 +329,12 @@ def _staging_provider_copy_from_pool(
 
         def wait(self, prepared):
             self.events.append("wait")
+
+        def wait_stream(self, prepared):
+            self.events.append("wait_stream")
+
+        def wait_host(self, prepared):
+            self.events.append("wait_host")
 
         def lookup_admission_command(self, identity):
             if (
@@ -601,7 +608,7 @@ def test_split_merge_equals_single_pass_when_staged(env):
     assert torch.isfinite(output).all()
     diff = (output.float() - out_single.float()).abs().max().item()
     assert diff < 1e-2, f"split+merge diverged from single pass: max|diff|={diff}"
-    assert provider.events[:2] == ["submit", "wait"]
+    assert provider.events[:2] == ["submit", "wait_stream"]
     assert provider.events[-1] == "release"
     assert provider.events.count("retain") == 63
     assert provider.copy_page_keys == [ResidencyKey(0, "r0", 0)]
@@ -643,10 +650,10 @@ def test_peer_fetch_fault_is_deferred_and_stays_sticky(env):
     )
 
     def _wait_raises_fault(prepared):
-        provider.events.append("wait")
+        provider.events.append("wait_host")
         raise PeerFetchFault(4, 123)
 
-    provider.wait = _wait_raises_fault
+    provider.wait_host = _wait_raises_fault
     attn._remote_staging_provider = provider
 
     swa_meta, attn_meta = _make_metadata(
@@ -680,7 +687,7 @@ def test_peer_fetch_fault_is_deferred_and_stays_sticky(env):
         )
         torch.accelerator.synchronize()
         assert ctx.additional_kwargs[UKV_PEER_FETCH_FAULT_CTX_KEY] == (4, 123)
-        assert provider.events == ["submit", "wait", "abort"]
+        assert provider.events == ["submit", "wait_stream", "wait_host", "abort"]
 
         # A second layer in the same step must see the sticky flag and skip
         # the fetch entirely rather than risk retriggering the fault.
@@ -810,7 +817,7 @@ def test_worker_placement_releases_without_scheduler_admission(env):
     torch.accelerator.synchronize()
 
     assert torch.isfinite(output).all()
-    assert provider.events == ["submit", "wait", "copy", "release"]
+    assert provider.events == ["submit", "wait_stream", "wait_host", "copy", "release"]
     assert [event[0] for event in worker_lru.events[:4]] == [
         "sync",
         "touch",
