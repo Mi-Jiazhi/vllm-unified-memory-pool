@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek-V4 FlashMLA sparse backend, metadata, and metadata builder."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
 import numpy as np
@@ -23,7 +23,10 @@ from vllm.v1.attention.backend import (
     MultipleOf,
     assert_no_unhandled_remote_pages,
 )
-from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.mla.compressor_utils import (
+    get_compressed_slot_mapping,
+    get_compressed_slot_mapping_grouped,
+)
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -148,10 +151,65 @@ class DeepseekV4FlashMLAMetadata(AttentionMetadata):
     c128a_prefill_topk_indices: torch.Tensor | None = None
 
 
+class _StackedCompressedSlotState:
+    """Per-device shared state for the stacked compressed slot mapping.
+
+    Holds the family-wide ``[family_size, max_num_batched_tokens]`` buffer and
+    the identity of the objects it was last computed from, so sibling
+    per-layer builders within one step launch the grouped kernel exactly once.
+    """
+
+    def __init__(
+        self,
+        family_size: int,
+        max_num_batched_tokens: int,
+        compress_ratio: int,
+        storage_block_size: int,
+        device: torch.device,
+    ) -> None:
+        self.family_size = family_size
+        self.compress_ratio = compress_ratio
+        self.storage_block_size = storage_block_size
+        self.buffer = torch.empty(
+            (family_size, max_num_batched_tokens),
+            dtype=torch.int64,
+            device=device,
+        )
+        self.key_query_start_loc_cpu: torch.Tensor | None = None
+        self.key_block_table: torch.Tensor | None = None
+        self.num_tokens = -1
+
+
 class DeepseekV4FlashMLAMetadataBuilder(
     AttentionMetadataBuilder[DeepseekV4FlashMLAMetadata]
 ):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    # Declares to the model runner that sibling groups of a stacked C4A
+    # family can share one full build and receive lightweight per-layer
+    # views (``build_stacked_view``).
+    supports_stacked_family_build: ClassVar[bool] = True
+
+    # One req_id_per_token buffer per device shared by every per-layer group
+    # builder of this class. With Unified KV per-layer block tables, ~21 C4A
+    # groups build metadata per step and the req_id_per_token content is
+    # identical across all of them (same CommonAttentionMetadata), so the
+    # numpy computation, pinned transfer, and GPU fill are done once per step
+    # instead of once per group. The shared buffer's address is stable, which
+    # keeps CUDA-graph capture working exactly like the per-builder buffers.
+    _shared_req_id_buffers: ClassVar[dict[int, torch.Tensor]] = {}
+    # Strong reference to the CommonAttentionMetadata.query_start_loc_cpu
+    # object the shared buffer was last filled from. Holding the object (not
+    # its id) makes identity comparison safe: the object cannot be garbage
+    # collected while referenced, so its address cannot be recycled by a
+    # later, different tensor.
+    _req_id_cache_key: ClassVar[torch.Tensor | None] = None
+    # Stacked C4A family compressed slot mapping: one shared buffer per
+    # device, filled by a single grouped kernel launch per step for all
+    # sibling per-layer groups (P1 group stacking). See
+    # ``_stacked_compressed_slot_mapping``.
+    _shared_stacked_compressed_state: ClassVar[
+        dict[int, _StackedCompressedSlotState]
+    ] = {}
 
     def __init__(
         self,
@@ -232,29 +290,11 @@ class DeepseekV4FlashMLAMetadataBuilder(
             backend_name=DeepseekV4FlashMLABackend.get_name(),
         )
         num_tokens = cm.num_actual_tokens
-        starts = np.asarray(cm.query_start_loc_cpu, dtype=np.int32)
-        seg_lengths = np.diff(starts)
-        req_id_per_token = np.repeat(
-            np.arange(seg_lengths.shape[0], dtype=np.int32), seg_lengths
-        )
-        # Zero-fill for cudagraphs
-        self.req_id_per_token_buffer.fill_(0)
-        self.req_id_per_token_buffer[: req_id_per_token.shape[0]].copy_(
-            np_to_pinned_tensor(req_id_per_token), non_blocking=True
-        )
-        req_id_per_token = self.req_id_per_token_buffer[:num_tokens]
+        req_id_per_token = self._shared_req_id_per_token(cm, num_tokens)
 
         slot_mapping = cm.slot_mapping
         if self.compress_ratio > 1:
-            slot_mapping = get_compressed_slot_mapping(
-                cm.num_actual_tokens,
-                cm.query_start_loc,
-                cm.seq_lens,
-                cm.block_table_tensor.clamp(min=0),
-                int(self.kv_cache_spec.storage_block_size),
-                self.compress_ratio,
-                out=self.compressed_slot_mapping_buffer,
-            )
+            slot_mapping = self._compressed_slot_mapping(cm, num_tokens)
 
         c128a_fields: dict[str, torch.Tensor | None] = {}
         if self.compress_ratio == 128:
@@ -284,6 +324,149 @@ class DeepseekV4FlashMLAMetadataBuilder(
             ),
             c128a_decode_topk_lens=c128a_fields.get("c128a_decode_topk_lens"),
             c128a_prefill_topk_indices=c128a_fields.get("c128a_prefill_topk_indices"),
+        )
+
+    def _shared_req_id_per_token(
+        self,
+        cm: CommonAttentionMetadata,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        """req_id_per_token from the class-shared buffer, filled once per step.
+
+        All per-layer groups in one step build from shallow copies of the
+        same CommonAttentionMetadata, so ``cm.query_start_loc_cpu`` is the
+        same object for every group; identity of that object is the step key.
+        """
+        cls = type(self)
+        buffer = cls._shared_req_id_buffers.get(self.device.index)
+        if buffer is None:
+            buffer = torch.empty(
+                self.req_id_per_token_buffer.shape,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            cls._shared_req_id_buffers[self.device.index] = buffer
+        if cls._req_id_cache_key is not cm.query_start_loc_cpu:
+            starts = np.asarray(cm.query_start_loc_cpu, dtype=np.int32)
+            seg_lengths = np.diff(starts)
+            req_id_per_token = np.repeat(
+                np.arange(seg_lengths.shape[0], dtype=np.int32), seg_lengths
+            )
+            # Zero-fill for cudagraphs
+            buffer.fill_(0)
+            buffer[: req_id_per_token.shape[0]].copy_(
+                np_to_pinned_tensor(req_id_per_token), non_blocking=True
+            )
+            cls._req_id_cache_key = cm.query_start_loc_cpu
+        return buffer[:num_tokens]
+
+    def _compressed_slot_mapping(
+        self,
+        cm: CommonAttentionMetadata,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        stacked = self._stacked_compressed_slot_mapping(cm, num_tokens)
+        if stacked is not None:
+            return stacked
+        return get_compressed_slot_mapping(
+            cm.num_actual_tokens,
+            cm.query_start_loc,
+            cm.seq_lens,
+            cm.block_table_tensor.clamp(min=0),
+            int(self.kv_cache_spec.storage_block_size),
+            self.compress_ratio,
+            out=self.compressed_slot_mapping_buffer,
+        )
+
+    def _stacked_compressed_slot_mapping(
+        self,
+        cm: CommonAttentionMetadata,
+        num_tokens: int,
+    ) -> torch.Tensor | None:
+        """Compressed slot mapping shared across a stacked C4A family.
+
+        The runner tags every sibling group's CommonAttentionMetadata with the
+        same stacked block-table view (same tensor object) plus its family
+        position. The first builder of the step launches one grouped kernel
+        covering the whole family; its siblings then just slice their row from
+        the shared buffer. Object identity of the stacked view is the per-step
+        cache key, mirroring ``_shared_req_id_per_token``.
+        """
+        cls = type(self)
+        stacked_bt = cm.unified_kv_stacked_block_table
+        family_size = cm.unified_kv_stacked_family_size
+        group_idx = cm.unified_kv_stacked_group_idx
+        if (
+            stacked_bt is None
+            or family_size is None
+            or group_idx is None
+            or family_size < 2
+        ):
+            return None
+        storage_block_size = int(self.kv_cache_spec.storage_block_size)
+        state = cls._shared_stacked_compressed_state.get(self.device.index)
+        if state is None:
+            state = _StackedCompressedSlotState(
+                family_size=family_size,
+                max_num_batched_tokens=self.compressed_slot_mapping_buffer.shape[0],
+                compress_ratio=self.compress_ratio,
+                storage_block_size=storage_block_size,
+                device=self.device,
+            )
+            cls._shared_stacked_compressed_state[self.device.index] = state
+        elif (
+            state.family_size != family_size
+            or state.compress_ratio != self.compress_ratio
+            or state.storage_block_size != storage_block_size
+        ):
+            # A differently-shaped family owns the shared buffer; fall back
+            # to the per-group path for this builder.
+            return None
+        if (
+            state.key_query_start_loc_cpu is not cm.query_start_loc_cpu
+            or state.key_block_table is not stacked_bt
+            or state.num_tokens != num_tokens
+        ):
+            get_compressed_slot_mapping_grouped(
+                family_size,
+                num_tokens,
+                cm.query_start_loc,
+                cm.seq_lens,
+                stacked_bt,
+                storage_block_size,
+                self.compress_ratio,
+                out=state.buffer,
+            )
+            state.key_query_start_loc_cpu = cm.query_start_loc_cpu
+            state.key_block_table = stacked_bt
+            state.num_tokens = num_tokens
+        return state.buffer[group_idx][:num_tokens]
+
+    def build_stacked_view(
+        self,
+        template: DeepseekV4FlashMLAMetadata,
+        common_attn_metadata: CommonAttentionMetadata,
+    ) -> DeepseekV4FlashMLAMetadata:
+        """Per-layer view of a family template, sharing every common field.
+
+        The runner does one full ``build`` for the representative group of a
+        stacked C4A family, then calls this for each sibling: only the block
+        table, compressed slot mapping, and group index are per-layer. The
+        compressed slot mapping slice is a cache hit (the representative's
+        build already launched the grouped kernel for the whole family).
+        """
+        cm = common_attn_metadata
+        if self.compress_ratio > 1:
+            slot_mapping = self._compressed_slot_mapping(
+                cm, cm.num_actual_tokens
+            )
+        else:
+            slot_mapping = cm.slot_mapping
+        return replace(
+            template,
+            block_table=cm.block_table_tensor,
+            slot_mapping=slot_mapping,
+            unified_kv_group_idx=cm.unified_kv_group_idx,
         )
 
     def _build_c128a_metadata(

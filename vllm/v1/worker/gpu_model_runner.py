@@ -151,6 +151,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheSpec,
+    MLAAttentionSpec,
     MambaSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
@@ -2292,6 +2293,80 @@ class GPUModelRunner(
         block_table_gid_0 = _get_block_table(0)
         slot_mapping_gid_0 = slot_mappings[0]
 
+        # Views over each stacked C4A family's shared block table, so sibling
+        # per-layer builders can batch their compressed slot-mapping kernel.
+        # One slice object per family: object identity is the per-step cache
+        # key used by the DeepSeek V4 builder.
+        stacked_block_table_views: dict[int, tuple[torch.Tensor, int, int]] = {}
+        for family in self.input_batch.block_table.stacked_families:
+            assert family.block_buffer is not None
+            family_view = family.block_buffer.gpu[:, :num_reqs_padded]
+            family_size = len(family.group_indices)
+            for member_idx, gid in enumerate(family.group_indices):
+                stacked_block_table_views[gid] = (family_view, member_idx, family_size)
+
+        # P2 C4A group stacking: build once per family and hand the sibling
+        # groups lightweight views of the template metadata. Only when every
+        # member is a single attention group whose builder supports stacked
+        # views, and no per-group feature (spec decode, ubatching, cascade
+        # attention) needs an individual build.
+        stacked_family_members: dict[int, list[int]] = {}
+        stacked_family_skip: set[int] = set()
+        if ubatch_slices is None and self.speculative_config is None:
+            for family in self.input_batch.block_table.stacked_families:
+                indices = family.group_indices
+                if len(indices) < 2:
+                    continue
+                if any(len(self.attn_groups[g]) != 1 for g in indices):
+                    continue
+                builders = [
+                    self.attn_groups[g][0].get_metadata_builder(0) for g in indices
+                ]
+                if len({type(builder) for builder in builders}) != 1 or not all(
+                    getattr(builder, "supports_stacked_family_build", False)
+                    for builder in builders
+                ):
+                    continue
+                if cascade_attn_prefix_lens and any(
+                    cascade_attn_prefix_lens[g][0] for g in indices
+                ):
+                    continue
+                stacked_family_members[indices[0]] = indices
+                stacked_family_skip.update(indices[1:])
+
+        def _fan_out_stacked_family(
+            members: list[int],
+            rep_cm: CommonAttentionMetadata,
+            template: AttentionMetadata,
+        ) -> None:
+            """Per-layer views of one family build for the sibling groups."""
+            assert isinstance(attn_metadata, dict)
+            family_view = stacked_block_table_views.get(members[0])
+            if family_view is not None and num_reqs_padded > num_reqs:
+                # One fill for every member's cudagraph padding rows.
+                family_view[0][:, num_reqs:].fill_(NULL_BLOCK_ID)
+            builder = self.attn_groups[members[0]][0].get_metadata_builder(0)
+            for member in members[1:]:
+                cm_m = copy(rep_cm)
+                cm_m.block_table_tensor = self.input_batch.block_table[
+                    member
+                ].get_device_tensor(num_reqs_padded)
+                cm_m.slot_mapping = slot_mappings[member]
+                cm_m.unified_kv_group_idx = member
+                stacked_view = stacked_block_table_views.get(member)
+                cm_m.unified_kv_stacked_block_table = (
+                    stacked_view[0] if stacked_view is not None else None
+                )
+                cm_m.unified_kv_stacked_group_idx = (
+                    stacked_view[1] if stacked_view is not None else None
+                )
+                cm_m.unified_kv_stacked_family_size = (
+                    stacked_view[2] if stacked_view is not None else None
+                )
+                view = builder.build_stacked_view(template, cm_m)
+                for layer_name in self.attn_groups[member][0].layer_names:
+                    attn_metadata[layer_name] = view
+
         if self.routed_experts_initialized:
             # Copy this step's attention slot_mapping into our private
             # device buffer. The shared ``slot_mappings[attn_gid]`` is
@@ -2483,7 +2558,7 @@ class GPUModelRunner(
             attn_gid: int,
             common_attn_metadata: CommonAttentionMetadata,
             ubid: int | None = None,
-        ) -> None:
+        ) -> AttentionMetadata:
             attn_group = self.attn_groups[kv_cache_gid][attn_gid]
             builder = attn_group.get_metadata_builder(ubid or 0)
             kv_cache_spec = kv_cache_groups[kv_cache_gid].kv_cache_spec
@@ -2547,11 +2622,16 @@ class GPUModelRunner(
 
             for layer_name in attn_group.layer_names:
                 attn_metadata_dict[layer_name] = attn_metadata_i
+            return attn_metadata_i
 
         # Prepare the attention metadata for each KV cache group and make layers
         # in the same group share the same metadata.
         spec_decode_common_attn_metadata = None
         for kv_cache_gid, kv_cache_group in enumerate(kv_cache_groups):
+            if kv_cache_gid in stacked_family_skip:
+                # Sibling of a stacked C4A family: handled by the
+                # representative's build + view fan-out.
+                continue
             cm = copy(cm_base)  # shallow copy
 
             # Basically only the encoder seq_lens, block_table and slot_mapping change
@@ -2566,6 +2646,16 @@ class GPUModelRunner(
                 cm.block_table_tensor = _get_block_table(kv_cache_gid)
                 cm.slot_mapping = slot_mappings[kv_cache_gid]
             cm.unified_kv_group_idx = kv_cache_gid
+            stacked_view = stacked_block_table_views.get(kv_cache_gid)
+            cm.unified_kv_stacked_block_table = (
+                stacked_view[0] if stacked_view is not None else None
+            )
+            cm.unified_kv_stacked_group_idx = (
+                stacked_view[1] if stacked_view is not None else None
+            )
+            cm.unified_kv_stacked_family_size = (
+                stacked_view[2] if stacked_view is not None else None
+            )
 
             if self.speculative_config and spec_decode_common_attn_metadata is None:
                 if isinstance(
@@ -2597,7 +2687,10 @@ class GPUModelRunner(
                         _build_attn_group_metadata(kv_cache_gid, attn_gid, _cm, ubid)
 
                 else:
-                    _build_attn_group_metadata(kv_cache_gid, attn_gid, cm)
+                    template = _build_attn_group_metadata(kv_cache_gid, attn_gid, cm)
+                    members = stacked_family_members.get(kv_cache_gid)
+                    if members is not None:
+                        _fan_out_stacked_family(members, cm, template)
 
         if spec_decode_common_attn_metadata is not None and (
             num_reqs != num_reqs_padded or num_tokens != num_tokens_padded
@@ -7140,6 +7233,61 @@ class GPUModelRunner(
             return
         self.reorder_batch_threshold = reduce(min_none_high, reorder_batch_thresholds)  # type: ignore[assignment]
 
+    @staticmethod
+    def _compute_stacked_block_table_families(
+        kv_cache_config: KVCacheConfig,
+        block_sizes: list[int],
+        kernel_block_sizes: list[int],
+        max_num_blocks: list[int],
+    ) -> list[list[int]]:
+        """Group consecutive per-layer C4A groups into stacked families.
+
+        Unified KV's per-layer residency split gives every C4A layer its own
+        KV cache group and block table. Consecutive groups with identical
+        geometry share one backing buffer so the slot-mapping kernel and the
+        block-table commit can run once per family. Only single-layer
+        partial-transfer (C4A) groups are eligible; the full-attention and
+        SWA groups keep standalone storage.
+        """
+        from vllm.v1.unified_kv.policy import transfer_mode_for_kv_cache_spec
+
+        families: list[list[int]] = []
+        run: list[int] = []
+        run_key: tuple | None = None
+        for gid, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
+            spec = kv_cache_group.kv_cache_spec
+            layer_spec = None
+            if isinstance(spec, UniformTypeKVCacheSpecs) and len(
+                spec.kv_cache_specs
+            ) == 1:
+                layer_spec = next(iter(spec.kv_cache_specs.values()))
+            eligible = (
+                isinstance(layer_spec, MLAAttentionSpec)
+                and transfer_mode_for_kv_cache_spec(spec) == "partial"
+                and gid < len(block_sizes)
+            )
+            if not eligible:
+                if len(run) > 1:
+                    families.append(run)
+                run, run_key = [], None
+                continue
+            key = (
+                block_sizes[gid],
+                kernel_block_sizes[gid],
+                max_num_blocks[gid],
+                layer_spec.compress_ratio,
+                layer_spec.storage_block_size,
+            )
+            if run and key != run_key:
+                if len(run) > 1:
+                    families.append(run)
+                run, run_key = [], None
+            run.append(gid)
+            run_key = key
+        if len(run) > 1:
+            families.append(run)
+        return families
+
     def may_reinitialize_input_batch(
         self, kv_cache_config: KVCacheConfig, kernel_block_sizes: list[int]
     ) -> None:
@@ -7173,12 +7321,17 @@ class GPUModelRunner(
                 ) + kv_cache_group.kv_cache_spec.num_speculative_blocks
             max_num_blocks.append(max_num_blocks_per_req)
 
+        stacked_families = self._compute_stacked_block_table_families(
+            kv_cache_config, block_sizes, kernel_block_sizes, max_num_blocks
+        )
         if (
             block_sizes != self._init_block_sizes
             or kernel_block_sizes != self._init_kernel_block_sizes
+            or stacked_families != getattr(self, "_init_stacked_families", None)
         ):
             self._init_block_sizes = block_sizes
             self._init_kernel_block_sizes = kernel_block_sizes
+            self._init_stacked_families = stacked_families
             self.input_batch = InputBatch(
                 max_num_reqs=self.max_num_reqs,
                 max_model_len=max_model_len,
@@ -7193,6 +7346,7 @@ class GPUModelRunner(
                 logitsprocs_need_output_token_ids=self.input_batch.logitsprocs_need_output_token_ids,
                 is_pooling_model=self.is_pooling_model,
                 reasoning_config=self.vllm_config.reasoning_config,
+                stacked_group_families=stacked_families,
             )
 
         assert self._init_block_sizes == block_sizes, (

@@ -435,6 +435,13 @@ class CommonAttentionMetadata:
     unified_kv_worker_lru: Any | None = None
     """Worker-local LRU adapter used by split-attention consumers."""
     unified_kv_group_idx: int | None = None
+    unified_kv_stacked_block_table: torch.Tensor | None = None
+    """Full stacked-family block table ``[family_size, num_reqs, max_pages]``
+    shared by sibling per-layer groups (Unified KV C4A stacking). None for
+    groups with standalone storage."""
+    unified_kv_stacked_group_idx: int | None = None
+    """This group's row in ``unified_kv_stacked_block_table``."""
+    unified_kv_stacked_family_size: int | None = None
     unified_kv_worker_row: Any | None = None
     unified_kv_worker_patch: Any | None = None
     unified_kv_worker_patch_batch: Any | None = None

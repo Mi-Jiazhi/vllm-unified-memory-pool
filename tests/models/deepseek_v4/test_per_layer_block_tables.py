@@ -66,6 +66,7 @@ def make_csa_builder(layer_name: str) -> DeepseekV4FlashMLAMetadataBuilder:
     builder.topk_tokens = 1
     builder.req_id_per_token_buffer = torch.empty(1, dtype=torch.int32)
     builder.compressed_slot_mapping_buffer = torch.empty(1, dtype=torch.int64)
+    builder.device = torch.device("cpu")
     return builder
 
 

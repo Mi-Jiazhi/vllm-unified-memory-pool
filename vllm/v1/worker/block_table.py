@@ -23,6 +23,54 @@ def _lserve_hang_diag_enabled() -> bool:
     return value.lower() in {"1", "true", "yes", "on"}
 
 
+class _StackedFamily:
+    """Shared storage for a run of same-geometry per-layer block tables.
+
+    Unified KV splits the C4A layers into one KV cache group per layer, each
+    owning an independent ``BlockTable``. Backing those tables with one
+    contiguous ``[num_groups, ...]`` buffer lets the slot-mapping kernel and
+    the CPU→GPU commit run once per family instead of once per layer, while
+    every per-layer ``BlockTable`` keeps its own scheduler-visible state.
+    """
+
+    def __init__(self, group_indices: list[int]) -> None:
+        self.group_indices = group_indices
+        # [num_groups, max_num_reqs, max_num_blocks_per_req], int32
+        self.block_buffer: CpuGpuBuffer | None = None
+        # [num_groups, max_num_batched_tokens], int64 (GPU side only)
+        self.slot_buffer: torch.Tensor | None = None
+
+
+class _StackedBufferView:
+    """One group's slice of a buffer shared across a stacked family.
+
+    Mirrors the ``CpuGpuBuffer`` surface ``BlockTable`` relies on
+    (``.cpu``/``.gpu``/``.np``, ``copy_to_gpu``/``copy_to_cpu``). For slot
+    mappings the backing tensor is GPU-only, so the CPU accessors are absent.
+    """
+
+    def __init__(self, buffer: CpuGpuBuffer | torch.Tensor, group_idx: int) -> None:
+        self._buffer = buffer
+        self._group_idx = group_idx
+        if isinstance(buffer, CpuGpuBuffer):
+            self.gpu = buffer.gpu[group_idx]
+            self.cpu = buffer.cpu[group_idx]
+            self.np = buffer.np[group_idx]
+        else:
+            # Plain GPU tensor (slot mappings never touch the CPU side).
+            self.gpu = buffer[group_idx]
+
+    def copy_to_gpu(self, n: int | None = None) -> torch.Tensor:
+        if n is None:
+            return self.gpu.copy_(self.cpu, non_blocking=True)
+        return self.gpu[:n].copy_(self.cpu[:n], non_blocking=True)
+
+    def copy_to_cpu(self, n: int | None = None) -> torch.Tensor:
+        if n is None:
+            return self.cpu.copy_(self.gpu, non_blocking=True)
+        return self.cpu[:n].copy_(self.gpu[:n], non_blocking=True)
+
+
 class BlockTable:
     def __init__(
         self,
@@ -34,6 +82,8 @@ class BlockTable:
         device: torch.device,
         kernel_block_size: int,
         cp_kv_cache_interleave_size: int,
+        stack_family: _StackedFamily | None = None,
+        stack_group_idx: int | None = None,
     ):
         """
         Args:
@@ -75,14 +125,37 @@ class BlockTable:
 
         self.max_num_blocks_per_req = max_num_blocks_per_req * self.blocks_per_kv_block
 
-        self.block_table = self._make_buffer(
-            self.max_num_reqs, self.max_num_blocks_per_req, dtype=torch.int32
-        )
+        self.stack_family = stack_family
+        self.stack_group_idx = stack_group_idx
+        if stack_family is not None and stack_group_idx is not None:
+            # First member of the family allocates the shared buffers sized
+            # from its (identical) geometry; later members reuse them.
+            if stack_family.block_buffer is None:
+                stack_family.block_buffer = self._make_buffer(
+                    len(stack_family.group_indices),
+                    self.max_num_reqs,
+                    self.max_num_blocks_per_req,
+                    dtype=torch.int32,
+                )
+                stack_family.slot_buffer = torch.zeros(
+                    (len(stack_family.group_indices), self.max_num_batched_tokens),
+                    dtype=torch.int64,
+                    device=device,
+                )
+            self.block_table = _StackedBufferView(
+                stack_family.block_buffer, stack_group_idx
+            )
+            self.slot_mapping = _StackedBufferView(
+                stack_family.slot_buffer, stack_group_idx
+            )
+        else:
+            self.block_table = self._make_buffer(
+                self.max_num_reqs, self.max_num_blocks_per_req, dtype=torch.int32
+            )
+            self.slot_mapping = self._make_buffer(
+                self.max_num_batched_tokens, dtype=torch.int64
+            )
         self.num_blocks_per_row = np.zeros(max_num_reqs, dtype=np.int32)
-
-        self.slot_mapping = self._make_buffer(
-            self.max_num_batched_tokens, dtype=torch.int64
-        )
 
         if self.use_hybrid_blocks:
             self._kernel_block_arange = np.arange(0, self.blocks_per_kv_block).reshape(
@@ -329,6 +402,7 @@ class MultiGroupBlockTable:
         kernel_block_sizes: list[int],
         max_num_blocks: list[int] | None = None,
         cp_kv_cache_interleave_size: int = 1,
+        stacked_group_families: list[list[int]] | None = None,
     ) -> None:
         if len(kernel_block_sizes) != len(block_sizes):
             raise ValueError(
@@ -359,21 +433,51 @@ class MultiGroupBlockTable:
             for n, bs in zip(max_num_blocks, block_sizes)
         ]
 
-        self.block_tables = [
-            BlockTable(
-                block_size,
-                max_num_reqs,
-                max_num_blocks_per_req,
-                max_num_batched_tokens,
-                pin_memory,
-                device,
-                kernel_block_size,
-                cp_kv_cache_interleave_size,
+        self.stacked_families: list[_StackedFamily] = []
+        stack_entry_by_group: dict[int, tuple[_StackedFamily, int]] = {}
+        for group_indices in stacked_group_families or []:
+            if len(group_indices) < 2:
+                continue
+            if group_indices != list(
+                range(group_indices[0], group_indices[0] + len(group_indices))
+            ):
+                raise ValueError(
+                    f"Stacked block-table families must be contiguous group "
+                    f"indices, got {group_indices}."
+                )
+            geometries = {
+                (block_sizes[i], kernel_block_sizes[i], max_num_blocks[i])
+                for i in group_indices
+            }
+            if len(geometries) != 1:
+                raise ValueError(
+                    f"Stacked block-table family {group_indices} mixes group "
+                    f"geometries: {geometries}."
+                )
+            family = _StackedFamily(list(group_indices))
+            self.stacked_families.append(family)
+            for member_idx, group_idx in enumerate(group_indices):
+                stack_entry_by_group[group_idx] = (family, member_idx)
+
+        self.block_tables = []
+        for i, (block_size, kernel_block_size, max_num_blocks_per_req) in enumerate(
+            zip(block_sizes, kernel_block_sizes, max_num_blocks, strict=True)
+        ):
+            stack_entry = stack_entry_by_group.get(i)
+            self.block_tables.append(
+                BlockTable(
+                    block_size,
+                    max_num_reqs,
+                    max_num_blocks_per_req,
+                    max_num_batched_tokens,
+                    pin_memory,
+                    device,
+                    kernel_block_size,
+                    cp_kv_cache_interleave_size,
+                    stack_family=stack_entry[0] if stack_entry else None,
+                    stack_group_idx=stack_entry[1] if stack_entry else None,
+                )
             )
-            for block_size, kernel_block_size, max_num_blocks_per_req in zip(
-                block_sizes, kernel_block_sizes, max_num_blocks
-            )
-        ]
 
     def append_row(self, block_ids: tuple[list[int], ...], row_idx: int) -> None:
         for i, block_table in enumerate(self.block_tables):
@@ -421,7 +525,15 @@ class MultiGroupBlockTable:
         query_start_loc_cpu: np.ndarray | None = None,
         positions_cpu: np.ndarray | None = None,
     ) -> None:
+        stacked_groups: set[int] = set()
+        for family in self.stacked_families:
+            self._compute_stacked_slot_mapping(
+                family, num_reqs, query_start_loc, positions
+            )
+            stacked_groups.update(family.group_indices)
         for group_idx, block_table in enumerate(self.block_tables):
+            if group_idx in stacked_groups:
+                continue
             if _lserve_hang_diag_enabled():
                 logger.warning(
                     "[LSERVE_HANG_DIAG] MultiGroupBlockTable compute_slot_mapping "
@@ -443,8 +555,58 @@ class MultiGroupBlockTable:
                     group_idx,
                 )
 
+    def _compute_stacked_slot_mapping(
+        self,
+        family: _StackedFamily,
+        num_reqs: int,
+        query_start_loc: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> None:
+        """One grouped kernel launch for every block table in the family."""
+        assert family.block_buffer is not None and family.slot_buffer is not None
+        num_tokens = positions.shape[0]
+        head = self.block_tables[family.group_indices[0]]
+        num_groups = len(family.group_indices)
+        if _lserve_hang_diag_enabled():
+            logger.warning(
+                "[LSERVE_HANG_DIAG] MultiGroupBlockTable compute_slot_mapping "
+                "stacked family begin num_groups=%d num_reqs=%d num_tokens=%d",
+                num_groups,
+                num_reqs,
+                num_tokens,
+            )
+        _compute_slot_mapping_grouped_kernel[(num_reqs + 1, num_groups)](
+            num_tokens,
+            head.max_num_batched_tokens,
+            query_start_loc,
+            positions,
+            family.block_buffer.gpu,
+            family.block_buffer.gpu.stride(0),
+            family.block_buffer.gpu.stride(1),
+            head.block_size,
+            family.slot_buffer,
+            family.slot_buffer.stride(0),
+            TOTAL_CP_WORLD_SIZE=head.pcp_world_size * head.dcp_world_size,
+            TOTAL_CP_RANK=head.pcp_rank * head.dcp_world_size + head.dcp_rank,
+            CP_KV_CACHE_INTERLEAVE_SIZE=head.cp_kv_cache_interleave_size,
+            PAD_ID=PAD_SLOT_ID,
+            BLOCK_SIZE=1024,
+        )
+        if _lserve_hang_diag_enabled():
+            logger.warning(
+                "[LSERVE_HANG_DIAG] MultiGroupBlockTable compute_slot_mapping "
+                "stacked family done num_groups=%d",
+                num_groups,
+            )
+
     def prewarm_compute_slot_mapping(self) -> None:
+        stacked_groups: set[int] = set()
+        for family in self.stacked_families:
+            self._prewarm_stacked_slot_mapping(family)
+            stacked_groups.update(family.group_indices)
         for group_idx, block_table in enumerate(self.block_tables):
+            if group_idx in stacked_groups:
+                continue
             if _lserve_hang_diag_enabled():
                 logger.warning(
                     "[LSERVE_HANG_DIAG] MultiGroupBlockTable prewarm "
@@ -460,9 +622,53 @@ class MultiGroupBlockTable:
                     group_idx,
                 )
 
+    def _prewarm_stacked_slot_mapping(self, family: _StackedFamily) -> None:
+        """Preload the grouped slot-mapping kernel before service kernels run."""
+        assert family.block_buffer is not None and family.slot_buffer is not None
+        head = self.block_tables[family.group_indices[0]]
+        device = head.device
+        query_start_loc = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        positions = torch.zeros(1, dtype=torch.int64, device=device)
+        num_groups = len(family.group_indices)
+        _compute_slot_mapping_grouped_kernel[(2, num_groups)](
+            1,
+            1,
+            query_start_loc,
+            positions,
+            family.block_buffer.gpu,
+            family.block_buffer.gpu.stride(0),
+            family.block_buffer.gpu.stride(1),
+            head.block_size,
+            family.slot_buffer,
+            family.slot_buffer.stride(0),
+            TOTAL_CP_WORLD_SIZE=head.pcp_world_size * head.dcp_world_size,
+            TOTAL_CP_RANK=head.pcp_rank * head.dcp_world_size + head.dcp_rank,
+            CP_KV_CACHE_INTERLEAVE_SIZE=head.cp_kv_cache_interleave_size,
+            PAD_ID=PAD_SLOT_ID,
+            BLOCK_SIZE=1024,
+        )
+        torch.cuda.current_stream(device).synchronize()
+
     def commit_block_table(self, num_reqs: int) -> None:
-        for block_table in self.block_tables:
+        stacked_groups: set[int] = set()
+        for family in self.stacked_families:
+            # One bulk copy per family instead of one per member group.
+            assert family.block_buffer is not None
+            family.block_buffer.gpu[:, :num_reqs].copy_(
+                family.block_buffer.cpu[:, :num_reqs], non_blocking=True
+            )
+            stacked_groups.update(family.group_indices)
+        for group_idx, block_table in enumerate(self.block_tables):
+            if group_idx in stacked_groups:
+                continue
             block_table.commit_block_table(num_reqs)
+
+    def stacked_family_for(self, group_idx: int) -> _StackedFamily | None:
+        """The stacked family owning ``group_idx``, if any."""
+        for family in self.stacked_families:
+            if group_idx in family.group_indices:
+                return family
+        return None
 
     def clear(self) -> None:
         for block_table in self.block_tables:
@@ -529,3 +735,69 @@ def _compute_slot_mapping_kernel(
         slot_ids = block_numbers * block_size + local_block_offsets
         slot_ids = tl.where(is_local, slot_ids, PAD_ID)
         tl.store(slot_mapping_ptr + offsets, slot_ids, mask=mask)
+
+
+@triton.jit(do_not_specialize=["num_tokens", "max_num_tokens"])
+def _compute_slot_mapping_grouped_kernel(
+    num_tokens,
+    max_num_tokens,
+    query_start_loc_ptr,  # [num_reqs + 1], int32
+    positions_ptr,  # [num_tokens], int64
+    block_table_ptr,  # [num_groups, max_num_reqs, max_num_blocks_per_req], int32
+    block_table_group_stride,  # max_num_reqs * max_num_blocks_per_req
+    block_table_stride,  # max_num_blocks_per_req
+    block_size,
+    slot_mapping_ptr,  # [num_groups, max_num_tokens], int64
+    slot_mapping_group_stride,  # max_num_tokens
+    TOTAL_CP_WORLD_SIZE: tl.constexpr,
+    TOTAL_CP_RANK: tl.constexpr,
+    CP_KV_CACHE_INTERLEAVE_SIZE: tl.constexpr,
+    PAD_ID: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    # Same slot-mapping computation as _compute_slot_mapping_kernel, with a
+    # group dimension so one launch covers every per-layer block table that
+    # backs a stacked family (Unified KV C4A per-layer groups).
+    req_idx = tl.program_id(0)
+    group_idx = tl.program_id(1)
+    group_block_table_ptr = block_table_ptr + group_idx * block_table_group_stride
+    group_slot_mapping_ptr = slot_mapping_ptr + group_idx * slot_mapping_group_stride
+
+    if req_idx == tl.num_programs(0) - 1:
+        # Pad remaining slots for CUDA graph compatibility.
+        for i in range(num_tokens, max_num_tokens, BLOCK_SIZE):
+            offsets = i + tl.arange(0, BLOCK_SIZE)
+            tl.store(
+                group_slot_mapping_ptr + offsets,
+                PAD_ID,
+                mask=offsets < max_num_tokens,
+            )
+        return
+
+    start_idx = tl.load(query_start_loc_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(query_start_loc_ptr + req_idx + 1).to(tl.int64)
+
+    virtual_block_size = block_size * TOTAL_CP_WORLD_SIZE
+    row_offset = req_idx * block_table_stride
+    for i in range(start_idx, end_idx, BLOCK_SIZE):
+        offsets = i + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < end_idx
+        pos = tl.load(positions_ptr + offsets, mask=mask, other=0)
+        block_indices = pos // virtual_block_size
+        block_numbers = tl.load(
+            group_block_table_ptr + row_offset + block_indices
+        ).to(tl.int64)
+
+        virtual_block_offsets = pos - block_indices * virtual_block_size
+        is_local = (
+            virtual_block_offsets // CP_KV_CACHE_INTERLEAVE_SIZE
+        ) % TOTAL_CP_WORLD_SIZE == TOTAL_CP_RANK
+        local_block_offsets = (
+            virtual_block_offsets // (TOTAL_CP_WORLD_SIZE * CP_KV_CACHE_INTERLEAVE_SIZE)
+        ) * CP_KV_CACHE_INTERLEAVE_SIZE + (
+            virtual_block_offsets % CP_KV_CACHE_INTERLEAVE_SIZE
+        )
+
+        slot_ids = block_numbers * block_size + local_block_offsets
+        slot_ids = tl.where(is_local, slot_ids, PAD_ID)
+        tl.store(group_slot_mapping_ptr + offsets, slot_ids, mask=mask)

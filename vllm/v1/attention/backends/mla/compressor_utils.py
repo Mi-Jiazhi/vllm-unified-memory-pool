@@ -50,6 +50,63 @@ def _compressed_slot_mapping_kernel(
         tl.store(slot_mapping_ptr + query_start + offset, slot_ids, mask=mask)
 
 
+@triton.jit
+def _compressed_slot_mapping_grouped_kernel(
+    # [num_groups, max_num_tokens]
+    slot_mapping_ptr,
+    slot_mapping_group_stride,
+    # [num_reqs + 1]
+    query_start_loc_ptr,
+    # [num_reqs]
+    seq_lens_ptr,
+    # [num_groups, num_reqs, max_num_blocks]
+    block_table_ptr,
+    block_table_group_stride,
+    block_table_stride,
+    block_size,
+    COMPRESS_RATIO: tl.constexpr,
+    PAD_ID: tl.constexpr,
+    TRITON_BLOCK_SIZE: tl.constexpr,
+):
+    # Same computation as _compressed_slot_mapping_kernel with a group
+    # dimension, so one launch covers every per-layer block table of a
+    # stacked family (Unified KV C4A per-layer groups). Negative block-table
+    # entries (remote-page sentinels) clamp to 0 in-kernel, matching the
+    # host-side ``block_table.clamp(min=0)`` of the per-group path.
+    batch_idx = tl.program_id(0)
+    group_idx = tl.program_id(1)
+
+    query_start = tl.load(query_start_loc_ptr + batch_idx)
+    query_end = tl.load(query_start_loc_ptr + batch_idx + 1)
+    query_len = query_end - query_start
+
+    seq_len = tl.load(seq_lens_ptr + batch_idx)
+    start_pos = seq_len - query_len
+
+    group_slot_mapping_ptr = slot_mapping_ptr + group_idx * slot_mapping_group_stride
+    group_block_table_ptr = block_table_ptr + group_idx * block_table_group_stride
+
+    for i in range(0, query_len, TRITON_BLOCK_SIZE):
+        offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
+        mask = offset < query_len
+
+        pos = start_pos + i + tl.arange(0, TRITON_BLOCK_SIZE)
+        is_valid = (pos + 1) % COMPRESS_RATIO == 0
+        pos_after_compress = pos // COMPRESS_RATIO
+
+        block_ids = pos_after_compress // block_size
+        block_numbers = tl.load(
+            group_block_table_ptr + batch_idx * block_table_stride + block_ids,
+            mask=mask & is_valid,
+        )
+        block_numbers = tl.maximum(block_numbers, 0)
+        slot_ids = block_numbers * block_size + pos_after_compress % block_size
+
+        # NOTE
+        slot_ids = tl.where(is_valid, slot_ids, PAD_ID)
+        tl.store(group_slot_mapping_ptr + query_start + offset, slot_ids, mask=mask)
+
+
 def get_compressed_slot_mapping(
     num_tokens: int,
     query_start_loc: torch.Tensor,
@@ -84,3 +141,40 @@ def get_compressed_slot_mapping(
         TRITON_BLOCK_SIZE=1024,
     )
     return slot_mapping
+
+
+def get_compressed_slot_mapping_grouped(
+    num_groups: int,
+    num_tokens: int,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    stacked_block_table: torch.Tensor,
+    block_size: int,
+    compress_ratio: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Compressed slot mapping for every group of a stacked family at once.
+
+    ``stacked_block_table`` is ``[num_groups, num_reqs, max_num_blocks]`` and
+    ``out`` is ``[num_groups, max_num_tokens]``; the whole ``out`` buffer is
+    reset to -1 (one fill) and filled by a single kernel launch.
+
+    Returns:
+        ``out`` (each group consumes its own row).
+    """
+    out.fill_(-1)
+    num_reqs = stacked_block_table.shape[1]
+    _compressed_slot_mapping_grouped_kernel[(num_reqs, num_groups)](
+        out,
+        out.stride(0),
+        query_start_loc,
+        seq_lens,
+        stacked_block_table,
+        stacked_block_table.stride(0),
+        stacked_block_table.stride(1),
+        block_size,
+        compress_ratio,
+        PAD_ID=-1,
+        TRITON_BLOCK_SIZE=1024,
+    )
+    return out
