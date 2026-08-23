@@ -151,6 +151,11 @@ class EagerSegmentGraph:
         self.name = name
         self._entries: dict[Any, _Entry] = {}
         self._debug_seen: set[Any] = set()
+        # One pool per callsite, shared by its bucket graphs: per-entry
+        # private pools reserve an arena each and the layer×bucket aggregate
+        # exhausts the decode capture budget, while the platform-global pool
+        # asserts on capture_begin once any graph that used it was freed.
+        self._pool = None
 
     def run(
         self,
@@ -292,7 +297,12 @@ class EagerSegmentGraph:
         begun = False
         with torch.cuda.stream(stream):
             try:
-                graph.capture_begin(capture_error_mode="thread_local")
+                if self._pool is None:
+                    self._pool = torch.cuda.graph_pool_handle()
+                graph.capture_begin(
+                    pool=self._pool,
+                    capture_error_mode="thread_local",
+                )
                 begun = True
                 entry.static_outputs = fn(*entry.static_inputs)
                 graph.capture_end()

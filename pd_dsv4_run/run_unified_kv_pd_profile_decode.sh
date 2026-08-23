@@ -33,8 +33,12 @@ export VLLM_SERVER_DEV_MODE=1
 export UNIFIED_KV=1
 export UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16
 export UNIFIED_KV_WARM_POLICY=score_topk
-export UNIFIED_KV_WARM_PAGE_BUDGET="${UNIFIED_KV_WARM_PAGE_BUDGET:-32}"
+export UNIFIED_KV_WARM_PAGE_BUDGET="${UNIFIED_KV_WARM_PAGE_BUDGET:-0}"
+export UNIFIED_KV_RESIDENT_PAGE_RATIO="${UNIFIED_KV_RESIDENT_PAGE_RATIO:-0.4}"
 export UNIFIED_KV_REQUIRE_HANDOFF=1
+# Pool conservation (warm handoff ownership transfer + decode writeback).
+# Default off; flip to 1 only with matching producer/consumer builds.
+export UNIFIED_KV_CONSERVE_POOL="${UNIFIED_KV_CONSERVE_POOL:-0}"
 
 COMMON_ARGS=(
   --trust-remote-code
@@ -233,7 +237,29 @@ fi
 
 BATCH_SIZES="${UNIFIED_KV_PD_BATCH_SIZES:-1}"
 status=0
-curl --noproxy '*' -fsS -X POST "http://127.0.0.1:${D_PORT}/start_profile" >/dev/null
+# Optional delayed profiling window: UNIFIED_KV_PD_PROFILE_START_DELAY_SECS
+# postpones /start_profile into the workload (default 0 = profile from the
+# first request, the historical behavior). The admission burst — many
+# handoffs racing the first writebacks — is the fragile phase for the
+# CUPTI+MPS+peer-writeback combination; starting in steady-state decode
+# avoids it. UNIFIED_KV_PD_PROFILE_DURATION_SECS stops the profiler after a
+# fixed window (default 0 = record until the workload ends).
+PROFILE_START_DELAY="${UNIFIED_KV_PD_PROFILE_START_DELAY_SECS:-0}"
+PROFILE_DURATION="${UNIFIED_KV_PD_PROFILE_DURATION_SECS:-0}"
+PROFILE_TIMER_PID=""
+if (( PROFILE_START_DELAY > 0 )); then
+  (
+    sleep "$PROFILE_START_DELAY"
+    curl --noproxy '*' -fsS -X POST \
+      "http://127.0.0.1:${D_PORT}/start_profile" >/dev/null 2>&1 || true
+    if (( PROFILE_DURATION > 0 )); then
+      sleep "$PROFILE_DURATION"
+      curl --noproxy '*' -fsS -X POST \
+        "http://127.0.0.1:${D_PORT}/stop_profile" >/dev/null 2>&1 || true
+    fi
+  ) &
+  PROFILE_TIMER_PID=$!
+fi
 for bs in $BATCH_SIZES; do
   echo "=== P/D regression: batch_size=${bs} ==="
   DSV4_REGRESSION_BATCH_SIZE="$bs" \
@@ -241,6 +267,12 @@ for bs in $BATCH_SIZES; do
   UNIFIED_KV_PD_DECODE_URL="http://127.0.0.1:${D_PORT}" \
     "$PY" tests/models/deepseek_v4/run_unified_kv_longbench_v2_regression.py "$@" || status=$?
 done
+# A delayed profiling window may still be mid-flight when the workload ends;
+# the EXIT trap must not kill the servers before it finishes and the worker
+# traces export.
+if [[ -n "$PROFILE_TIMER_PID" ]]; then
+  wait "$PROFILE_TIMER_PID" || true
+fi
 curl --noproxy '*' -fsS -X POST "http://127.0.0.1:${D_PORT}/stop_profile" >/dev/null || true
 
 # torch.profiler's tensorboard_trace_handler writes each worker trace on an

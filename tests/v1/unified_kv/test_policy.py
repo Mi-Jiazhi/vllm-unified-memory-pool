@@ -3,6 +3,7 @@
 
 import copy
 
+import pytest
 import torch
 
 from vllm.v1.kv_cache_interface import (
@@ -12,6 +13,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.unified_kv.config import UnifiedKVConfig
 from vllm.v1.unified_kv.policy import (
+    UnifiedKVGroupPolicy,
+    UnifiedKVLayerPolicy,
     UnifiedKVPolicyMap,
     policy_for_group,
     policy_for_layer,
@@ -52,12 +55,58 @@ def test_global_config_generates_per_layer_and_group_policy():
     assert layer_policy.enabled
     assert layer_policy.warm_policy == "recent"
     assert layer_policy.local_page_budget == 2
+    assert layer_policy.local_page_ratio == 0.4
     assert layer_policy.stride == 3
     assert layer_policy.dry_run
     assert layer_policy.supports_remote_fetch
     assert group_policy.enabled
     assert group_policy.enabled_layer_names == (MAIN_ATTN, INDEXER_CACHE)
     assert group_policy.supports_remote_fetch
+
+
+def test_legacy_ratio_config_propagates_none():
+    policy_map = UnifiedKVPolicyMap.from_config(
+        UnifiedKVConfig(
+            enabled=True,
+            resident_page_ratio=-1,
+            warm_policy="recent",
+            dry_run=True,
+        ),
+        layer_names=[MAIN_ATTN],
+    )
+
+    assert policy_for_layer(policy_map, MAIN_ATTN).local_page_ratio is None
+
+
+def test_invalid_layer_policy_ratio_raises():
+    with pytest.raises(ValueError, match="local_page_ratio"):
+        UnifiedKVLayerPolicy(
+            layer_name=MAIN_ATTN,
+            enabled=True,
+            local_page_ratio=1.5,
+        )
+
+
+def test_group_policy_rejects_mismatched_ratios():
+    policies = {
+        MAIN_ATTN: UnifiedKVLayerPolicy(
+            layer_name=MAIN_ATTN,
+            enabled=True,
+            local_page_ratio=0.4,
+        ),
+        INDEXER_CACHE: UnifiedKVLayerPolicy(
+            layer_name=INDEXER_CACHE,
+            enabled=True,
+            local_page_ratio=0.5,
+        ),
+    }
+
+    with pytest.raises(ValueError, match="compatible policies"):
+        UnifiedKVGroupPolicy.from_layer_policies(
+            0,
+            [MAIN_ATTN, INDEXER_CACHE],
+            policies,
+        )
 
 
 def test_policy_selects_main_attention_and_excludes_indexer_cache():

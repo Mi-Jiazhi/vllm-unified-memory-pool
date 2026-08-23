@@ -30,14 +30,22 @@ UKV_GPU_REGISTER = b"UKV_GPU_REGISTER:"
 UKV_GPU_READY = b"UKV_GPU_READY:"
 UKV_GPU_REJECT = b"UKV_GPU_REJECT:"
 UKV_GPU_FAULT = b"UKV_GPU_FAULT:"
+UKV_GPU_OWNER_BIND = b"UKV_GPU_OWNER_BIND:"
+UKV_GPU_OWNER_BOUND = b"UKV_GPU_OWNER_BOUND:"
+UKV_GPU_OWNER_REJECT = b"UKV_GPU_OWNER_REJECT:"
+UKV_WARM_DONE = b"UKV_WARM_DONE:"
+UKV_WARM_ACK = b"UKV_WARM_ACK:"
+UKV_WARM_REJECT = b"UKV_WARM_REJECT:"
 
 # Bumped whenever the shared FetchRequest/FetchControl layout or the geometry
 # contract changes. Both sides compare it during registration, so a mismatched
 # build is rejected before any handle is opened.
 # 2: FetchRequest.reserved became staging_slot_base (double-buffered staging).
-UKV_PEER_FETCH_ABI_VERSION = 2
+# 3: conservation writeback engine args and payload fields.
+UKV_PEER_FETCH_ABI_VERSION = 3
 
 _extension = None
+_launch_info: dict[str, Any] = {}
 
 
 def load_extension():
@@ -85,6 +93,9 @@ def _validate_extension_abi(ext) -> None:
         "close_region",
         "control_bytes",
         "request_bytes",
+        "writeback_descriptor_bytes",
+        "writeback_entry_bytes",
+        "writeback_max_entries",
         "max_batch_requests",
         "max_miss_pages",
         "has_tma",
@@ -93,11 +104,15 @@ def _validate_extension_abi(ext) -> None:
         "wait_request_slot",
         "wait_completion",
         "read_control",
+        "publish_writeback_descriptor",
+        "read_writeback_descriptors",
         "prefill_start_worker",
         "prefill_install_request",
         "prefill_remove_request",
+        "prefill_mark_pages_decode",
         "prefill_stop_worker",
         "prefill_worker_running",
+        "row_metadata_stats",
     )
     missing = [name for name in required if not hasattr(ext, name)]
     if missing:
@@ -210,6 +225,15 @@ def _nvlink_between(prefill_device: int, decode_device: int) -> bool:
 
 
 def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
+    global _launch_info
+    _launch_info = {
+        "conserve_pool": bool(payload.get("conserve_pool", False)),
+        "writeback_enabled": bool(payload.get("writeback_enabled", False)),
+        "writeback_descriptor_slots": int(payload.get("writeback_descriptor_slots", 0)),
+        "writeback_entries_per_desc": int(payload.get("writeback_entries_per_desc", 0)),
+        "writeback_scratch_pages": int(payload.get("writeback_scratch_pages", 0)),
+        "row_metadata_max_bytes": int(payload.get("row_metadata_max_bytes", 0)),
+    }
     """Open the shared regions, launch the engine, and report readiness.
 
     Returns the opened allocation bases so shutdown can close exactly what it
@@ -241,6 +265,26 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
             "FetchRequest size disagrees between parent and child: "
             f"{payload['request_bytes']} vs {ext.request_bytes()}."
         )
+    for name in (
+        "writeback_descriptor_bytes",
+        "writeback_entry_bytes",
+        "writeback_max_entries",
+    ):
+        if int(getattr(ext, name)()) != int(payload[name]):
+            raise RuntimeError(
+                f"peer-fetch {name} disagrees between parent and child: "
+                f"{payload[name]} vs {getattr(ext, name)()}."
+            )
+    if bool(payload.get("writeback_enabled", False)):
+        for name in (
+            "writeback_descriptor",
+            "writeback_scratch",
+            "writeback_descriptor_bytes_total",
+            "writeback_scratch_bytes_total",
+        ):
+            if name not in payload:
+                raise RuntimeError(f"writeback-enabled peer fetch is missing {name}")
+    conserve_pool = bool(payload.get("conserve_pool", False))
     if use_tma and not ext.has_tma():
         raise RuntimeError(
             "TMA was requested but this extension was built without it; "
@@ -263,6 +307,13 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
     request_ptr = resolve(payload["request"])
     staging_ptr = resolve(payload["staging"])
     packed_ptr = resolve(payload["packed"])
+    if bool(payload.get("writeback_enabled", False)):
+        resolve(payload["writeback_descriptor"])
+        resolve(payload["writeback_scratch"])
+        if int(payload["writeback_descriptor_bytes_total"]) <= 0:
+            raise RuntimeError("writeback descriptor region must be non-empty")
+        if int(payload["writeback_scratch_bytes_total"]) <= 0:
+            raise RuntimeError("writeback scratch region must be non-empty")
 
     ext.prefill_start_worker(
         prefill_device=prefill_device,
@@ -283,6 +334,26 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
         # Pipelined copy modes are TMA-only; a non-sm90 pairing falls back
         # to the legacy synchronous loop rather than faulting at start.
         copy_mode=int(payload.get("copy_mode", 0)) if use_tma else 0,
+        conserve_pool=conserve_pool,
+        writeback_descriptor_ptr=(
+            int(resolve(payload["writeback_descriptor"]))
+            if bool(payload.get("writeback_enabled", False))
+            else 0
+        ),
+        writeback_descriptor_bytes=(
+            int(payload.get("writeback_descriptor_bytes_total", 0))
+        ),
+        writeback_descriptor_slots=int(payload.get("writeback_descriptor_slots", 0)),
+        writeback_entries_per_descriptor=int(
+            payload.get("writeback_entries_per_desc", 0)
+        ),
+        writeback_scratch_ptr=(
+            int(resolve(payload["writeback_scratch"]))
+            if bool(payload.get("writeback_enabled", False))
+            else 0
+        ),
+        writeback_scratch_bytes=int(payload.get("writeback_scratch_bytes_total", 0)),
+        row_metadata_max_bytes=int(payload.get("row_metadata_max_bytes", 0)),
     )
     conn.send(
         {
@@ -292,14 +363,38 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
             "opened_allocations": len(opened),
             "persistent_ctas": int(ext.persistent_ctas()),
             "capabilities": capabilities,
+            "launch": dict(_launch_info),
         }
     )
     return opened
 
 
 def _install_request(ext, msg: dict[str, Any]) -> int:
-    rows = torch.tensor(msg["block_rows"], dtype=torch.int32, device="cpu")
-    return int(ext.prefill_install_request(int(msg["prefill_request_id"]), rows))
+    # Conservation installs one row per peer-fetch layer; the legacy path
+    # carries a single representative row.
+    by_layer = msg.get("block_rows_by_layer")
+    if by_layer is not None:
+        rows = torch.tensor(by_layer, dtype=torch.int32, device="cpu")
+    else:
+        rows = torch.tensor(msg["block_rows"], dtype=torch.int32, device="cpu")
+    return int(
+        ext.prefill_install_request(
+            int(msg["prefill_request_id"]),
+            rows,
+            int(msg.get("request_generation", 0)),
+        )
+    )
+
+
+def _mark_pages_decode(ext, msg: dict[str, Any]) -> int:
+    pages = torch.tensor(msg["logical_page_ids"], dtype=torch.int32, device="cpu")
+    return int(
+        ext.prefill_mark_pages_decode(
+            int(msg["prefill_request_id"]),
+            pages,
+            int(msg.get("layer_index", -1)),
+        )
+    )
 
 
 def run_mps_worker_main(conn: Connection) -> None:
@@ -330,12 +425,17 @@ def run_mps_worker_main(conn: Connection) -> None:
                     ext.prefill_remove_request(int(msg["prefill_request_id"]))
                 )
                 conn.send({"type": "ack", "cmd": cmd, "removed": removed})
+            elif cmd == "mark_pages_decode":
+                marked = _mark_pages_decode(ext, msg)
+                conn.send({"type": "ack", "cmd": cmd, "marked": marked})
             elif cmd == "health":
                 conn.send(
                     {
                         "type": "health",
                         "ok": bool(ext.prefill_worker_running()),
                         "installed": int(ext.prefill_installed_count()),
+                        "launch": dict(_launch_info),
+                        "row_stats": [int(v) for v in ext.row_metadata_stats()],
                     }
                 )
             elif cmd == "read_control":

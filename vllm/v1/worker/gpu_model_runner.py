@@ -4,6 +4,7 @@
 import functools
 import gc
 import itertools
+import os
 import threading
 import time
 from collections import defaultdict
@@ -2444,6 +2445,24 @@ class GPUModelRunner(
             request = self.requests.get(remap.request_id)
             if request is None:
                 return
+            if os.environ.get("UNIFIED_KV_PATCH_TRACE"):
+                row = request.block_ids[remap.group_idx]
+                logger.info(
+                    "UKV patch: req=%s group=%d victim=%d incoming=%d target=%d "
+                    "len(row)=%d before[v]=%d before[i]=%d",
+                    remap.request_id,
+                    remap.group_idx,
+                    remap.victim_logical_page_id,
+                    remap.logical_page_id,
+                    remap.target_block_id,
+                    len(row),
+                    row[remap.victim_logical_page_id]
+                    if remap.victim_logical_page_id < len(row)
+                    else -999,
+                    row[remap.logical_page_id]
+                    if remap.logical_page_id < len(row)
+                    else -999,
+                )
             self.input_batch.patch_block_table_entries(
                 request,
                 remap.group_idx,
@@ -6952,6 +6971,11 @@ class GPUModelRunner(
                 skip_eplb=True,
                 remove_lora=False,
                 num_active_loras=desc.num_active_loras,
+                # A warmup dummy has no real Unified KV state, so partial
+                # residency layers must see it as a startup pass and keep the
+                # remote split off; mode NONE already forces eager, so this
+                # marker changes nothing else.
+                is_profile=True,
                 profile_seq_lens=profile_seq_lens,
             )
         self._dummy_run(
@@ -7741,7 +7765,7 @@ class GPUModelRunner(
             max_model_len=self.max_model_len,
             index_topk=index_topk,
             staging_max_bytes=unified_config.staging_max_bytes,
-            max_decode_rows=16,
+            max_decode_rows=unified_config.staging_max_decode_rows,
             retained_page_budget=unified_config.retained_page_budget,
             retained_ttl_events=unified_config.retained_ttl_events,
             replacement_enabled=unified_config.replacement_enabled,

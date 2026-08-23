@@ -267,6 +267,7 @@ class NixlBaseConnectorWorker:
         self._unified_kv_worker_step = 0
         self._unified_kv_active_generations = {}
         self._unified_kv_retired_generations = {}
+        self._unified_kv_warm_releases = {}
 
         self.nixl_backends = vllm_config.kv_transfer_config.get_from_extra_config(
             "backends", ["UCX"]
@@ -2869,9 +2870,30 @@ class NixlBaseConnectorWorker:
         if not config.enabled or config.role != "producer":
             return None
         candidates = get_unified_kv_warm_page_collector().take_all()
-        if not candidates:
+        releases = tuple(
+            self._unified_kv_warm_releases.pop(identity)
+            for identity in sorted(self._unified_kv_warm_releases)
+        )
+        if not candidates and not releases:
             return None
-        return UnifiedKVWarmPageWorkerMetadata.from_candidates(candidates)
+        return UnifiedKVWarmPageWorkerMetadata.from_candidates(
+            candidates,
+            releases=releases,
+            worker_ranks=(self.tp_rank,),
+            expected_workers=self.world_size,
+        )
+
+    def record_unified_kv_warm_release(self, **kwargs: Any) -> None:
+        """Retain an idempotent producer-side warm ownership acknowledgement."""
+        from vllm.v1.unified_kv.warm_metadata import UnifiedKVWarmRelease
+
+        release = UnifiedKVWarmRelease(**kwargs)
+        existing = self._unified_kv_warm_releases.get(release.identity)
+        if existing is not None and existing != release:
+            raise RuntimeError(
+                f"Conflicting Unified KV warm release {release.identity!r}."
+            )
+        self._unified_kv_warm_releases[release.identity] = release
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         """
@@ -2879,8 +2901,34 @@ class NixlBaseConnectorWorker:
         """
         # Clear stats for next iteration
         if not self.xfer_stats.is_empty():
-            return self.xfer_stats.clone_and_reset()
+            stats = self.xfer_stats.clone_and_reset()
+            self._merge_writeback_interval(stats)
+            return stats
         return None
+
+    def _merge_writeback_interval(self, stats: KVConnectorStats) -> None:
+        """Attach conservation writeback counters as an admission interval.
+
+        Coordinator counters are cumulative, so the interval reports deltas;
+        the in-flight count is point-in-time and reported as-is.
+        """
+        from vllm.v1.unified_kv.replacement import pending_writeback_metrics
+
+        totals = pending_writeback_metrics()
+        last = getattr(self, "_writeback_metrics_last", None) or {}
+        interval = {
+            "writeback_committed": totals["committed"] - last.get("committed", 0),
+            "writeback_pending": totals["pending"],
+            "writeback_transient_fallbacks": totals["transient_fallbacks"]
+            - last.get("transient_fallbacks", 0),
+            "writeback_bounded_wait_count": totals["bounded_wait_count"]
+            - last.get("bounded_wait_count", 0),
+            "writeback_bounded_wait_time_ns": totals["bounded_wait_time_ns"]
+            - last.get("bounded_wait_time_ns", 0),
+        }
+        self._writeback_metrics_last = dict(totals)
+        if any(interval.values()):
+            stats.data.setdefault("admission_intervals", []).append(interval)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """

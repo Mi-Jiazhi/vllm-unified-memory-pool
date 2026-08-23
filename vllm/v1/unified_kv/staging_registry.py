@@ -12,8 +12,10 @@ from dataclasses import replace
 from typing import Any, Protocol
 
 from vllm.v1.unified_kv.replacement import (
+    PendingRemapCoordinator,
     ReplacementScratchArena,
     ReplacementWorkerExecutor,
+    register_pending_coordinator,
 )
 from vllm.v1.unified_kv.residency import ResidencyStateStore
 from vllm.v1.unified_kv.staging import (
@@ -436,6 +438,7 @@ def register_csa_staging_providers(
         scratch = _registered_scratch
     else:
         scratch = None
+    pending_remap_coordinator = None
     layer_residency_stores = (
         {}
         if worker_page_placement
@@ -496,6 +499,22 @@ def register_csa_staging_providers(
         peer_fetch_session = session_factory(namespace_id=representative_ns)
         if peer_fetch_session is not None:
             peer_fetch_request_ids = fetch_backend.peer_fetch_request_ids
+    if get_unified_kv_config().conserve_pool and worker_page_placement:
+        if peer_fetch_session is None:
+            raise RuntimeError(
+                "Unified KV conservation requires a peer-fetch session before "
+                "registering worker placement."
+            )
+        pending_scratch = ReplacementScratchArena(
+            num_slots=peer_fetch_session.writeback_scratch_pages,
+            storage_block_size=storage_block_size,
+            device=first_pool.device,
+            buffer=peer_fetch_session.writeback_scratch_cache(),
+        )
+        pending_remap_coordinator = PendingRemapCoordinator(pending_scratch)
+        # The connector holds a request's terminal notification until its
+        # writebacks retire, so the registry must see every coordinator.
+        register_pending_coordinator(pending_remap_coordinator)
     for group, layer_name, _ in layer_specs:
         provider = UnifiedKVStagingProvider(
             arena=arena,
@@ -521,6 +540,7 @@ def register_csa_staging_providers(
                 if scratch is not None and not worker_page_placement
                 else None
             ),
+            pending_remap_coordinator=pending_remap_coordinator,
             retention_enabled=retention_enabled,
         )
         if not worker_page_placement:
@@ -541,6 +561,9 @@ def register_csa_staging_providers(
             provider.set_peer_fetch(
                 peer_fetch_session,
                 request_id_lookup=peer_fetch_request_ids,
+                host_request_id_lookup=getattr(
+                    fetch_backend, "peer_fetch_request_id_host", None
+                ),
             )
         register_staging_provider(layer_name, provider)
         registered += 1

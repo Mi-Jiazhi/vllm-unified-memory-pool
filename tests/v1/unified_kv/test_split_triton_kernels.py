@@ -82,9 +82,7 @@ def test_mask_compact_triton_matches_eager():
     for _ in range(50):
         num_tokens = rng.randint(1, 16)
         width = rng.choice([1, 4, 8, 32, 100, 1024, 2048])
-        topk = torch.randint(
-            -1, 5000, (num_tokens, width), dtype=torch.int32
-        ).cuda()
+        topk = torch.randint(-1, 5000, (num_tokens, width), dtype=torch.int32).cuda()
         is_remote = torch.rand(num_tokens, width).cuda() < 0.5
         expected, expected_lens = _eager_mask_compact(topk, is_remote)
         actual, actual_lens = mask_compact_triton(topk, is_remote)

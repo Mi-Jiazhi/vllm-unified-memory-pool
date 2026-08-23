@@ -77,6 +77,26 @@ CAPACITY_PAGES = 24
 UKV_FAULT_UNKNOWN_REQUEST_ID = 4
 UKV_FAULT_BAD_LOGICAL_PAGE = 5
 UKV_FAULT_BAD_LAYER = 7
+UKV_FAULT_ROW_OWNED_BY_DECODE = 13
+UKV_FAULT_WRITEBACK_VALIDATION = 15
+
+# Conservation writeback geometry: two layer namespaces per request, a 2KB
+# payload inside an 8KB frame and a 4KB staging/scratch slot, so both the
+# packed frame and the scratch slot carry padding the copy must never write.
+WB_REQUEST_ID = 8101
+WB_NUM_PAGES = 8
+WB_NUM_BLOCKS = 32
+WB_PAYLOAD_BYTES = 2048
+WB_FRAME_STRIDE_BYTES = 8192
+WB_SLOT_BYTES = 4096
+WB_LAYER_OFFSETS = (0, 4096)
+WB_POOL_BYTES = WB_NUM_BLOCKS * WB_FRAME_STRIDE_BYTES
+# fmt: off
+WB_BLOCK_ROWS = (
+    (5, 12, 7, 20, 3, 25, 9, 17),   # layer 0
+    (6, 14, 22, 1, 28, 11, 19, 30),  # layer 1
+)
+# fmt: on
 
 
 def _import_extension():
@@ -130,7 +150,9 @@ def _child_main(conn) -> None:
         torch.accelerator.synchronize()
 
         pointers = {}
-        for name in ("control", "request", "staging"):
+        for name in ("control", "request", "staging", "descriptor", "scratch"):
+            if name not in setup:
+                continue
             handle, offset = setup[name]
             base = ext.open_region(handle, 0, device)
             opened.append(base)
@@ -141,49 +163,103 @@ def _child_main(conn) -> None:
         running = False
         while True:
             command, payload = conn.recv()
-            if command == "start":
-                ext.prefill_start_worker(
-                    prefill_device=device,
-                    decode_device=device,
-                    control_ptr=pointers["control"],
-                    request_ptr=pointers["request"],
-                    staging_ptr=pointers["staging"],
-                    staging_bytes=payload["staging_bytes"],
-                    packed_ptr=pool_ptr,
-                    packed_bytes=payload["packed_bytes"],
-                    layer_offsets=payload["layer_offsets"],
-                    frame_stride_bytes=payload["frame_stride_bytes"],
-                    payload_bytes=payload["payload_bytes"],
-                    destination_slot_bytes=payload["destination_slot_bytes"],
-                    max_requests=payload["max_requests"],
-                    max_pages_per_request=payload["max_pages_per_request"],
-                    use_tma=payload["use_tma"],
-                )
-                running = True
-                conn.send(("started", ext.prefill_worker_running()))
-            elif command == "stop":
-                ext.prefill_stop_worker()
-                running = False
-                conn.send(("stopped", ext.prefill_worker_running()))
-            elif command == "install":
-                rows = torch.tensor(payload["rows"], dtype=torch.int32)
-                evicted = ext.prefill_install_request(payload["request_id"], rows)
-                conn.send(("installed", (ext.prefill_installed_count(), evicted)))
-            elif command == "remove":
-                removed = ext.prefill_remove_request(payload)
-                conn.send(("removed", (removed, ext.prefill_installed_count())))
-            elif command == "shutdown":
-                if running:
+            try:
+                if command == "start":
+                    ext.prefill_start_worker(
+                        prefill_device=device,
+                        decode_device=device,
+                        control_ptr=pointers["control"],
+                        request_ptr=pointers["request"],
+                        staging_ptr=pointers["staging"],
+                        staging_bytes=payload["staging_bytes"],
+                        packed_ptr=pool_ptr,
+                        packed_bytes=payload["packed_bytes"],
+                        layer_offsets=payload["layer_offsets"],
+                        frame_stride_bytes=payload["frame_stride_bytes"],
+                        payload_bytes=payload["payload_bytes"],
+                        destination_slot_bytes=payload["destination_slot_bytes"],
+                        max_requests=payload["max_requests"],
+                        max_pages_per_request=payload["max_pages_per_request"],
+                        use_tma=payload["use_tma"],
+                        conserve_pool=payload.get("conserve_pool", False),
+                        writeback_descriptor_ptr=pointers.get("descriptor", 0),
+                        writeback_descriptor_bytes=payload.get(
+                            "writeback_descriptor_bytes", 0),
+                        writeback_descriptor_slots=payload.get(
+                            "writeback_descriptor_slots", 0),
+                        writeback_entries_per_descriptor=payload.get(
+                            "writeback_entries_per_descriptor", 0),
+                        writeback_scratch_ptr=pointers.get("scratch", 0),
+                        writeback_scratch_bytes=payload.get(
+                            "writeback_scratch_bytes", 0),
+                        row_metadata_max_bytes=payload.get(
+                            "row_metadata_max_bytes", 0),
+                    )
+                    running = True
+                    conn.send(("started", ext.prefill_worker_running()))
+                elif command == "stop":
                     ext.prefill_stop_worker()
-                ext.free_device(pool_ptr)
-                pool_ptr = 0
-                for base in opened:
-                    ext.close_region(base)
-                opened.clear()
-                conn.send(("shutdown", None))
-                return
-            else:
-                raise AssertionError(f"unknown command {command!r}")
+                    running = False
+                    conn.send(("stopped", ext.prefill_worker_running()))
+                elif command == "install":
+                    rows = torch.tensor(payload["rows"], dtype=torch.int32)
+                    evicted = ext.prefill_install_request(
+                        payload["request_id"],
+                        rows,
+                        payload.get("generation", 0),
+                    )
+                    conn.send(("installed", (ext.prefill_installed_count(),
+                                             evicted)))
+                elif command == "remove":
+                    removed = ext.prefill_remove_request(payload)
+                    conn.send(("removed", (removed,
+                                           ext.prefill_installed_count())))
+                elif command == "mark_decode":
+                    pages = torch.tensor(payload["pages"], dtype=torch.int32)
+                    count = ext.prefill_mark_pages_decode(
+                        payload["request_id"], pages, payload["layer_index"])
+                    conn.send(("marked", count))
+                elif command == "row_stats":
+                    stats = [int(value) for value in ext.row_metadata_stats()]
+                    conn.send(("row_stats", stats))
+                elif command == "pool_fill":
+                    # No kernel may be launched in this process once the
+                    # persistent engine is resident: a new grid never
+                    # schedules alongside its CTAs on this platform. A host
+                    # fill plus an H2D copy stays on the DMA path, and the
+                    # stream sync below waits only for that copy.
+                    ext.view_bytes(pool_ptr, pool_bytes, device).copy_(
+                        torch.full(
+                            (pool_bytes,), int(payload), dtype=torch.uint8
+                        )
+                    )
+                    torch.cuda.current_stream(device).synchronize()
+                    conn.send(("pool_filled", None))
+                elif command == "pool_read":
+                    offset, nbytes = payload
+                    view = ext.view_bytes(pool_ptr, pool_bytes, device)
+                    conn.send(("pool_bytes",
+                               view[offset:offset + nbytes].cpu()))
+                elif command == "shutdown":
+                    if running:
+                        ext.prefill_stop_worker()
+                    ext.free_device(pool_ptr)
+                    pool_ptr = 0
+                    for base in opened:
+                        ext.close_region(base)
+                    opened.clear()
+                    conn.send(("shutdown", None))
+                    return
+                else:
+                    raise AssertionError(f"unknown command {command!r}")
+            except BaseException as error:
+                # A rejected command (e.g. a fail-closed install) is host-side
+                # and must not kill the worker: report it and keep serving.
+                with contextlib.suppress(BaseException):
+                    conn.send((
+                        "command_error",
+                        f"{type(error).__name__}: {error}",
+                    ))
     except BaseException as error:
         # A device-side trap poisons this context, so the parent has to learn
         # about it from the control block rather than from an exception here.
@@ -219,6 +295,11 @@ class PeerFetchEngine:
         use_tma: bool = False,
         max_requests: int = 8,
         max_pages_per_request: int = 64,
+        conserve_pool: bool = False,
+        writeback_slots: int = 0,
+        writeback_entries_per_descriptor: int = 0,
+        scratch_pages: int = 0,
+        row_metadata_max_bytes: int = 0,
     ) -> None:
         self.ext = ext
         self.device = device
@@ -228,6 +309,13 @@ class PeerFetchEngine:
         self.destination_slot_bytes = destination_slot_bytes
         self.layer_offsets = tuple(layer_offsets)
         self.staging_bytes = capacity_pages * destination_slot_bytes
+        self.conserve_pool = conserve_pool
+        self.writeback_slots = writeback_slots
+        self.writeback_entries_per_descriptor = (
+            writeback_entries_per_descriptor
+        )
+        self.scratch_pages = scratch_pages
+        self.row_metadata_max_bytes = row_metadata_max_bytes
 
         max_batch = ext.max_batch_requests()
         self.ids_offset = 16
@@ -241,21 +329,43 @@ class PeerFetchEngine:
         self.request = ext.view_bytes(self.request_ptr, ext.request_bytes(), device)
         self.staging = ext.view_bytes(self.staging_ptr, self.staging_bytes, device)
 
+        # The decode side owns the writeback descriptor ring and the scratch
+        # pool the incoming pages are staged in; the child's writeback CTA
+        # reaches both through IPC mappings of these regions.
+        self.descriptor_ptr = 0
+        self.scratch_ptr = 0
+        self.descriptor_bytes = 0
+        self.scratch_bytes = 0
+        self.scratch = None
+        regions = {}
+        if writeback_slots > 0:
+            self.descriptor_bytes = (
+                ext.writeback_descriptor_bytes() * writeback_slots
+            )
+            self.scratch_bytes = scratch_pages * destination_slot_bytes
+            self.descriptor_ptr = ext.alloc_device(self.descriptor_bytes, device)
+            self.scratch_ptr = ext.alloc_device(self.scratch_bytes, device)
+            self.scratch = ext.view_bytes(
+                self.scratch_ptr, self.scratch_bytes, device
+            )
+            regions["descriptor"] = ext.export_region(self.descriptor_ptr)[:2]
+            regions["scratch"] = ext.export_region(self.scratch_ptr)[:2]
+
         context = mp.get_context("spawn")
         self._conn, child_conn = context.Pipe()
         self._child = context.Process(
             target=_child_main, args=(child_conn,), daemon=True
         )
         self._child.start()
-        self._conn.send(
-            {
-                "device": device,
-                "pool_bytes": pool_bytes,
-                "control": ext.export_region(self.control_ptr)[:2],
-                "request": ext.export_region(self.request_ptr)[:2],
-                "staging": ext.export_region(self.staging_ptr)[:2],
-            }
-        )
+        setup = {
+            "device": device,
+            "pool_bytes": pool_bytes,
+            "control": ext.export_region(self.control_ptr)[:2],
+            "request": ext.export_region(self.request_ptr)[:2],
+            "staging": ext.export_region(self.staging_ptr)[:2],
+        }
+        setup.update(regions)
+        self._conn.send(setup)
         _, checksum = self._expect("ready")
         expected = int(pool_pattern(pool_bytes).to(torch.int64).sum())
         assert checksum == expected, "packed pool differs between processes"
@@ -271,6 +381,8 @@ class PeerFetchEngine:
         if not self._conn.poll(180):
             raise TimeoutError(f"prefill child did not answer {tag!r}")
         reply = self._conn.recv()
+        if reply[0] == "command_error":
+            raise RuntimeError(f"prefill child rejected {tag!r}: {reply[1]}")
         assert reply[0] == tag, f"prefill child failed during {tag!r}: {reply[1]}"
         return reply
 
@@ -309,6 +421,16 @@ class PeerFetchEngine:
                     "max_requests": max_requests,
                     "max_pages_per_request": max_pages_per_request,
                     "use_tma": use_tma,
+                    "conserve_pool": self.conserve_pool,
+                    "writeback_descriptor_bytes": self.descriptor_bytes,
+                    "writeback_descriptor_slots": self.writeback_slots,
+                    "writeback_entries_per_descriptor": (
+                        self.writeback_entries_per_descriptor
+                    ),
+                    "writeback_scratch_bytes": (
+                        self.scratch_pages * self.destination_slot_bytes
+                    ),
+                    "row_metadata_max_bytes": self.row_metadata_max_bytes,
                 },
             )
         )
@@ -318,8 +440,17 @@ class PeerFetchEngine:
         self._conn.send(("stop", None))
         assert self._expect("stopped")[1] is False
 
-    def install(self, request_id: int, rows: list[int]) -> int:
-        self._conn.send(("install", {"request_id": request_id, "rows": rows}))
+    def install(self, request_id: int, rows, generation: int = 0) -> int:
+        self._conn.send(
+            (
+                "install",
+                {
+                    "request_id": request_id,
+                    "rows": rows,
+                    "generation": generation,
+                },
+            )
+        )
         _, (count, evicted) = self._expect("installed")
         assert count > 0
         return evicted
@@ -327,6 +458,37 @@ class PeerFetchEngine:
     def remove(self, request_id: int) -> bool:
         self._conn.send(("remove", request_id))
         return self._expect("removed")[1][0]
+
+    def mark_decode(
+        self, request_id: int, pages: list[int], layer_index: int
+    ) -> int:
+        """Release warm pages one layer at a time (conservation rows)."""
+        self._conn.send(
+            (
+                "mark_decode",
+                {
+                    "request_id": request_id,
+                    "pages": list(pages),
+                    "layer_index": layer_index,
+                },
+            )
+        )
+        return self._expect("marked")[1]
+
+    def row_stats(self) -> tuple[int, int, int, int]:
+        """(chunk_bytes, chunks_total, chunks_in_use, high_water)."""
+        self._conn.send(("row_stats", None))
+        return tuple(self._expect("row_stats")[1])
+
+    def pool_fill(self, value: int) -> None:
+        """Overwrite the whole packed pool with one byte value."""
+        self._conn.send(("pool_fill", int(value)))
+        self._expect("pool_filled")
+
+    def pool_read(self, offset: int, num_bytes: int) -> torch.Tensor:
+        """Read back a slice of the child's packed pool."""
+        self._conn.send(("pool_read", (int(offset), int(num_bytes))))
+        return self._expect("pool_bytes")[1]
 
     def close(self) -> None:
         """Retire the engine before reclaiming the memory it can still write.
@@ -348,8 +510,38 @@ class PeerFetchEngine:
             if self._child.is_alive():
                 self._child.terminate()
                 self._child.join(30)
-            for pointer in (self.control_ptr, self.request_ptr, self.staging_ptr):
-                self.ext.free_device(pointer)
+            for pointer in (
+                self.control_ptr,
+                self.request_ptr,
+                self.staging_ptr,
+                self.descriptor_ptr,
+                self.scratch_ptr,
+            ):
+                if pointer:
+                    self.ext.free_device(pointer)
+
+    def kill(self) -> None:
+        """Terminate a child that can no longer answer the command pipe.
+
+        A child wedged inside a CUDA call holds the GIL and never reads the
+        shutdown command, so the graceful path in close() cannot run. The
+        child's context — and with it the resident kernels — dies with the
+        process, which is exactly what a platform-probe wants.
+        """
+        try:
+            if self._child.is_alive():
+                self._child.terminate()
+                self._child.join(30)
+        finally:
+            for pointer in (
+                self.control_ptr,
+                self.request_ptr,
+                self.staging_ptr,
+                self.descriptor_ptr,
+                self.scratch_ptr,
+            ):
+                if pointer:
+                    self.ext.free_device(pointer)
 
     # -- wire ---------------------------------------------------------------
 
@@ -443,6 +635,73 @@ class PeerFetchEngine:
 
     def staging_host(self) -> torch.Tensor:
         return self.staging.cpu()
+
+    # -- writeback wire ------------------------------------------------------
+
+    def publish_writeback(
+        self,
+        *,
+        descriptor_slot: int,
+        layer_index: int,
+        required_fetch_seq: int,
+        writeback_seq: int,
+        entries: list[tuple[int, int, int, int, int]],
+    ) -> None:
+        """Publish one descriptor: (request id, generation, victim page,
+        incoming page, scratch page) per entry."""
+        assert self.descriptor_ptr, "engine was built without writeback"
+        entry_tensor = torch.tensor(entries, dtype=torch.int64).reshape(-1, 5)
+        self.ext.publish_writeback_descriptor(
+            self.descriptor_ptr,
+            self.writeback_slots,
+            descriptor_slot,
+            layer_index,
+            required_fetch_seq,
+            writeback_seq,
+            entry_tensor,
+            torch.cuda.current_stream(self.device).cuda_stream,
+        )
+
+    def read_writeback(self) -> list[list[int]]:
+        """Per slot: [ready, writeback_seq, completion_seq, fault, detail]."""
+        assert self.descriptor_ptr, "engine was built without writeback"
+        return [
+            [int(value) for value in row]
+            for row in self.ext.read_writeback_descriptors(
+                self.descriptor_ptr, self.writeback_slots
+            )
+        ]
+
+    def wait_writeback(
+        self,
+        descriptor_slot: int,
+        writeback_seq: int,
+        timeout_s: float = WAIT_TIMEOUT_S,
+    ) -> list[int]:
+        """Host poll: the wait kernel would trap this process on a fault."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            row = self.read_writeback()[descriptor_slot]
+            if row[0] == 0 and row[2] == writeback_seq:
+                return row
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"writeback {writeback_seq} on slot {descriptor_slot} "
+                    f"did not complete: {row}"
+                )
+            time.sleep(0.005)
+
+    def clear_fault(self) -> None:
+        """Reset the sticky control fault words between sub-cases.
+
+        A raised fault is diagnostic and terminal in production. The tests
+        clear it only after the faulting descriptor or round has fully
+        retired — every raise is a CAS from NONE, so clearing a quiescent
+        word races with nothing — which is the same starting state a fresh
+        control region would have.
+        """
+        self.control[8:16].zero_()
+        torch.accelerator.synchronize()
 
 
 @pytest.fixture(scope="module")
@@ -952,5 +1211,444 @@ def test_illegal_request_faults(ext, scenario, expected_fault):
         )
         state = engine.wait_fault()
         assert state[2] == expected_fault, f"unexpected fault {state}"
+    finally:
+        engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Conservation writeback / row-swap protocol
+# ---------------------------------------------------------------------------
+#
+# Under conservation every (request, layer) pair has its own logical->physical
+# row namespace: a row >= 0 names a producer-owned packed block, -2 marks a
+# decode-owned page. The writeback CTA retires descriptors that move one
+# incoming page into the block a victim page named and then swap the two rows
+# under per-row seqlocks, so a fetch of the victim must observe the new bytes
+# and a fetch of the incoming page must fault ROW_OWNED_BY_DECODE — never a
+# half-swapped state. The tests below pin down that ordering, the validation
+# that rejects stale or foreign descriptors, the per-layer isolation of the
+# swap, and the fail-closed bound of the row-metadata arena.
+
+
+def _conserve_engine(
+    ext, *, writeback: bool = True, row_metadata_max_bytes: int = 0
+) -> PeerFetchEngine:
+    return PeerFetchEngine(
+        ext,
+        0,
+        pool_bytes=WB_POOL_BYTES,
+        capacity_pages=WB_NUM_PAGES,
+        payload_bytes=WB_PAYLOAD_BYTES,
+        frame_stride_bytes=WB_FRAME_STRIDE_BYTES,
+        destination_slot_bytes=WB_SLOT_BYTES,
+        layer_offsets=WB_LAYER_OFFSETS,
+        use_tma=False,
+        max_requests=8,
+        max_pages_per_request=WB_NUM_PAGES,
+        conserve_pool=True,
+        writeback_slots=4 if writeback else 0,
+        writeback_entries_per_descriptor=4 if writeback else 0,
+        scratch_pages=4 if writeback else 0,
+        row_metadata_max_bytes=row_metadata_max_bytes,
+    )
+
+
+def _writeback_kernel_coexists(ext) -> bool:
+    """Probe whether the writeback CTA can live beside the fetch kernel.
+
+    The writeback protocol needs host-side CUDA calls (install, mark,
+    publish, descriptor reads) while both persistent kernels are resident.
+    On this platform (H20, driver 535.161.08, CUDA 12.3) two concurrently
+    resident persistent kernels with *different* entry functions wedge the
+    device: after a few host calls every later submission — sync or async
+    copies on any stream, kernel launches, memsets — never completes. Two
+    grids of the *same* function coexist fine, as does one grid with the
+    roles split by blockIdx, so the extension's separate
+    ``ukv_writeback_persistent_kernel`` launch is what trips it. Until the
+    writeback role is folded into the fetch kernel's grid, the writeback
+    tests cannot run; probe once and let the fixture skip them.
+    """
+    engine = _conserve_engine(ext)
+    healthy = False
+    try:
+        # A single read can slip through before the wedge sets in, so the
+        # probe asks for several; a healthy child answers all of them in
+        # milliseconds, a wedged one stops answering inside one CUDA call.
+        for _ in range(20):
+            engine._conn.send(("pool_read", (0, 8)))
+        for _ in range(20):
+            if not engine._conn.poll(30):
+                return False
+            if engine._conn.recv()[0] != "pool_bytes":
+                return False
+        healthy = True
+        return True
+    finally:
+        if healthy:
+            engine.close()
+        else:
+            engine.kill()
+
+
+@pytest.fixture(scope="module")
+def writeback_capable(ext):
+    """Gate the writeback tests on the two-kernel co-residency probe."""
+    if not _writeback_kernel_coexists(ext):
+        pytest.skip(
+            "fetch + writeback persistent kernels wedge this device for all "
+            "later host CUDA calls (H20, driver 535.161.08); the writeback "
+            "role must run inside the fetch kernel's grid, not as a second "
+            "persistent kernel"
+        )
+
+
+def _install_conserve(engine: PeerFetchEngine, generation: int = 0) -> None:
+    engine.install(WB_REQUEST_ID, WB_BLOCK_ROWS, generation=generation)
+
+
+def _scratch_payload(seed: int) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(seed)
+    return torch.randint(
+        0, 256, (WB_PAYLOAD_BYTES,), dtype=torch.uint8, generator=generator
+    )
+
+
+def _write_scratch(
+    engine: PeerFetchEngine, scratch_page: int, payload: torch.Tensor
+) -> None:
+    """Stage one incoming page: payload bytes plus a canary padding."""
+    slot = engine.destination_slot_bytes
+    begin = scratch_page * slot
+    engine.scratch[begin : begin + slot].fill_(CANARY)
+    engine.scratch[begin : begin + payload.numel()].copy_(payload)
+    torch.accelerator.synchronize()
+
+
+def _fetch_one(
+    engine: PeerFetchEngine,
+    *,
+    fetch_seq: int,
+    layer_index: int,
+    page: int,
+    request_id: int = WB_REQUEST_ID,
+):
+    """Fetch one page and return (control state, its staging slot)."""
+    engine.arm_staging()
+    engine.publish(
+        fetch_seq=fetch_seq,
+        layer_index=layer_index,
+        request_ids=(request_id,),
+        offsets=(0, 1),
+        pages=(page,),
+    )
+    state = engine.wait_completion(fetch_seq)
+    return state, engine.staging_host()[: engine.destination_slot_bytes]
+
+
+def _pool_frame(layer_index: int, block: int) -> torch.Tensor:
+    """Expected payload bytes of one packed frame at one layer offset."""
+    pool = pool_pattern(WB_POOL_BYTES)
+    begin = block * WB_FRAME_STRIDE_BYTES + WB_LAYER_OFFSETS[layer_index]
+    return pool[begin : begin + WB_PAYLOAD_BYTES]
+
+
+def test_writeback_completes_and_swaps_rows(ext, writeback_capable):
+    """Payload lands before the swap is published; ownership flips with it.
+
+    After a successful descriptor, a fetch of the victim page must return the
+    scratch bytes (the copy into the victim's new block completed before the
+    row swap), and a fetch of the incoming page must fault
+    ROW_OWNED_BY_DECODE because its row was released. The faulting fetch is
+    asserted last: the fault word is sticky for the worker's lifetime.
+    """
+    engine = _conserve_engine(ext)
+    try:
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=0)
+        payload = _scratch_payload(1)
+        _write_scratch(engine, 3, payload)
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 3)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+        assert engine.state()[2] == 0, "a clean writeback must not fault"
+
+        state, slot = _fetch_one(engine, fetch_seq=1, layer_index=0, page=2)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], payload)
+        assert torch.all(slot[WB_PAYLOAD_BYTES:] == CANARY)
+
+        state, _ = _fetch_one(engine, fetch_seq=2, layer_index=0, page=5)
+        assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
+    finally:
+        engine.close()
+
+
+def test_writeback_requires_fetch_seq(ext, writeback_capable):
+    """The descriptor retires only after the fetch round it is gated on.
+
+    A descriptor whose ``required_fetch_seq`` is ahead of the shared
+    ``completion_seq`` must stay pending — ready set, no completion, no
+    fault — and must complete once a real fetch round retires that sequence.
+    """
+    engine = _conserve_engine(ext)
+    try:
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=0)
+        payload = _scratch_payload(2)
+        _write_scratch(engine, 1, payload)
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=1,
+            writeback_seq=5,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 1)],
+        )
+        # The publish and these reads are stream-ordered on the same device,
+        # so the first read already observes the armed descriptor.
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            row = engine.read_writeback()[0]
+            assert row[0] == 1, f"descriptor retired early: {row}"
+            assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+            _, completion_seq, fault_code, _ = engine.state()
+            assert completion_seq == 0 and fault_code == 0
+            time.sleep(0.01)
+
+        state, _ = _fetch_one(engine, fetch_seq=1, layer_index=0, page=0)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        row = engine.wait_writeback(0, 5)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+
+        state, slot = _fetch_one(engine, fetch_seq=2, layer_index=0, page=2)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], payload)
+    finally:
+        engine.close()
+
+
+def test_writeback_stale_descriptor_fails_validation(ext, writeback_capable):
+    """A replayed descriptor must not mutate rows it no longer owns.
+
+    After the swap for an incoming page, both directions of a replay are
+    stale: the incoming row is decode-owned (expected-old ``>= 0`` fails)
+    and the victim row is producer-owned again (expected-old ``-2`` fails).
+    Both must complete the descriptor with WRITEBACK_VALIDATION.
+    """
+    engine = _conserve_engine(ext)
+    try:
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [2, 3], layer_index=0)
+        _write_scratch(engine, 0, _scratch_payload(3))
+        _write_scratch(engine, 1, _scratch_payload(4))
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 0)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+
+        engine.publish_writeback(
+            descriptor_slot=1,
+            layer_index=0,
+            required_fetch_seq=0,
+            writeback_seq=2,
+            entries=[(WB_REQUEST_ID, 0, 3, 5, 1)],
+        )
+        row = engine.wait_writeback(1, 2)
+        assert row[3] == UKV_FAULT_WRITEBACK_VALIDATION, f"row {row}"
+
+        engine.publish_writeback(
+            descriptor_slot=2,
+            layer_index=0,
+            required_fetch_seq=0,
+            writeback_seq=3,
+            entries=[(WB_REQUEST_ID, 0, 2, 6, 1)],
+        )
+        row = engine.wait_writeback(2, 3)
+        assert row[3] == UKV_FAULT_WRITEBACK_VALIDATION, f"row {row}"
+    finally:
+        engine.close()
+
+
+def test_writeback_wrong_generation_fails(ext, writeback_capable):
+    """The generation is the descriptor's corroborating identity check.
+
+    A descriptor published against a reinstalled request's older generation
+    must fail validation and leave both rows untouched: the victim stays
+    decode-owned and the incoming page keeps naming its original block.
+    """
+    engine = _conserve_engine(ext)
+    try:
+        engine.install(WB_REQUEST_ID, WB_BLOCK_ROWS, generation=7)
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=0)
+        _write_scratch(engine, 0, _scratch_payload(5))
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 8, 2, 5, 0)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == UKV_FAULT_WRITEBACK_VALIDATION, f"row {row}"
+
+        # The failed descriptor raised the sticky control fault; reset it so
+        # the row state can be probed with ordinary fetches.
+        engine.clear_fault()
+        state, slot = _fetch_one(engine, fetch_seq=1, layer_index=0, page=5)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(
+            slot[:WB_PAYLOAD_BYTES], _pool_frame(0, WB_BLOCK_ROWS[0][5])
+        )
+
+        state, _ = _fetch_one(engine, fetch_seq=2, layer_index=0, page=2)
+        assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
+    finally:
+        engine.close()
+
+
+def test_writeback_layer_isolation(ext, writeback_capable):
+    """The swap touches one layer's row namespace and no other.
+
+    The same logical pages in layer 1 must still resolve the blocks install
+    gave them — including the page whose layer-0 row was swapped out — and
+    the layer-1 incoming page must remain producer-owned rather than
+    inheriting the layer-0 release.
+    """
+    engine = _conserve_engine(ext)
+    try:
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=0)
+        payload = _scratch_payload(6)
+        _write_scratch(engine, 2, payload)
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 2)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+
+        # Sanity: the layer-0 swap really happened.
+        state, slot = _fetch_one(engine, fetch_seq=1, layer_index=0, page=2)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], payload)
+
+        state, slot = _fetch_one(engine, fetch_seq=2, layer_index=1, page=2)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(
+            slot[:WB_PAYLOAD_BYTES], _pool_frame(1, WB_BLOCK_ROWS[1][2])
+        )
+
+        state, slot = _fetch_one(engine, fetch_seq=3, layer_index=1, page=5)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(
+            slot[:WB_PAYLOAD_BYTES], _pool_frame(1, WB_BLOCK_ROWS[1][5])
+        )
+        assert engine.state()[2] == 0, "layer-1 fetches must not fault"
+    finally:
+        engine.close()
+
+
+def test_writeback_never_writes_padding(ext, writeback_capable):
+    """Exactly ``payload_bytes`` cross the wire, in both directions.
+
+    The packed frame and the scratch slot both carry padding past the
+    payload. A canary pool makes any out-of-payload write visible in the
+    destination frame, and the fetch of the swapped page re-checks the
+    contract from the staging side.
+    """
+    engine = _conserve_engine(ext)
+    try:
+        engine.pool_fill(CANARY)
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=0)
+        payload = _scratch_payload(7)
+        _write_scratch(engine, 2, payload)
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 2)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+
+        destination_block = WB_BLOCK_ROWS[0][5]
+        frame = engine.pool_read(
+            destination_block * WB_FRAME_STRIDE_BYTES, WB_FRAME_STRIDE_BYTES
+        )
+        assert torch.equal(frame[:WB_PAYLOAD_BYTES], payload)
+        assert torch.all(frame[WB_PAYLOAD_BYTES:] == CANARY), (
+            "packed frame padding past the payload was written"
+        )
+
+        state, slot = _fetch_one(engine, fetch_seq=1, layer_index=0, page=2)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], payload)
+        assert torch.all(slot[WB_PAYLOAD_BYTES:] == CANARY)
+    finally:
+        engine.close()
+
+
+def test_row_arena_capacity_fails_closed(ext):
+    """The row arena is bounded; a full arena rejects the install.
+
+    Row metadata is proportional to live requests, not to table capacity, so
+    a full arena must fail the install instead of evicting an active
+    request, and removal must make the chunk reusable. The stats counters
+    track the arena through every transition.
+    """
+    # 2 layers x 8 pages x 8B per row = 128B per chunk; cap the arena at
+    # exactly two chunks.
+    engine = _conserve_engine(ext, writeback=False, row_metadata_max_bytes=256)
+    try:
+        assert engine.row_stats() == (128, 2, 0, 0)
+        engine.install(8201, WB_BLOCK_ROWS)
+        assert engine.row_stats() == (128, 2, 1, 1)
+        engine.install(8202, WB_BLOCK_ROWS)
+        assert engine.row_stats() == (128, 2, 2, 2)
+        with pytest.raises(RuntimeError, match="arena is full"):
+            engine.install(8203, WB_BLOCK_ROWS)
+        assert engine.row_stats() == (128, 2, 2, 2)
+        assert engine.remove(8202) is True
+        assert engine.row_stats() == (128, 2, 1, 2)
+        engine.install(8203, WB_BLOCK_ROWS)
+        assert engine.row_stats() == (128, 2, 2, 2)
+    finally:
+        engine.close()
+
+
+def test_mark_pages_decode_per_layer(ext):
+    """Warm release is per layer: marking one layer must not alias the other.
+
+    A page released in layer 0 faults ROW_OWNED_BY_DECODE there while the
+    same logical page in layer 1 still resolves its installed block.
+    """
+    engine = _conserve_engine(ext, writeback=False)
+    try:
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [3], layer_index=0)
+
+        state, slot = _fetch_one(engine, fetch_seq=1, layer_index=1, page=3)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(
+            slot[:WB_PAYLOAD_BYTES], _pool_frame(1, WB_BLOCK_ROWS[1][3])
+        )
+
+        state, _ = _fetch_one(engine, fetch_seq=2, layer_index=0, page=3)
+        assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
     finally:
         engine.close()

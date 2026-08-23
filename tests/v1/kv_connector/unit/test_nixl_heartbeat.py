@@ -70,6 +70,33 @@ def test_on_new_request_ignores_non_prefill(make_req):
     assert len(s._heartbeat_by_engine) == 0
 
 
+def _req_with_handoff(request_id: int, handoff_request_id: str):
+    req = create_request(request_id=request_id, do_remote_prefill=True)
+    req.kv_transfer_params["unified_kv_handoff"] = {
+        "request_id": handoff_request_id,
+        "warm_pages_by_layer": {},
+        "logical_page_count_by_layer": {},
+        "storage_page_size_by_layer": {},
+        "remote_owner_by_layer": {},
+        "transfer_mode_by_layer": {},
+    }
+    return req
+
+
+def test_on_new_request_skips_handoff_id_check_for_abort_immediately():
+    # A rejected-request cleanup notification carries the serving-layer body
+    # id, not the engine id the handoff was issued to; it never runs, so the
+    # ownership check must not fire (it previously killed the engine).
+    s = _sched()
+    cleanup = _req_with_handoff(1, "chatcmpl-issued-to-another-id")
+    cleanup.abort_immediately = True
+    s.on_new_request(cleanup)
+
+    live = _req_with_handoff(2, "chatcmpl-issued-to-another-id")
+    with pytest.raises(ValueError, match="request id mismatch"):
+        s.on_new_request(live)
+
+
 # ===================================================================
 # Scheduler: _stop_heartbeat
 # ===================================================================

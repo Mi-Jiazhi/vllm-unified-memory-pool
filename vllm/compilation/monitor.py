@@ -84,7 +84,12 @@ def monitor_profiling_run() -> Generator[None, None, None]:
     )
 
 
-cudagraph_capturing_enabled: bool = True
+# Default False: the capture windows in gpu_model_runner set this True on
+# entry and False on exit, so it is only ever True during startup capture.
+# A True default would leak "capture phase active" into enforce-eager serving
+# (capture_model never runs there), letting EagerSegmentGraph allocate
+# staging buffers and capture graphs mid-serving.
+cudagraph_capturing_enabled: bool = False
 
 
 def validate_cudagraph_capturing_enabled() -> None:

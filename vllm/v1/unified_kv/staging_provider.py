@@ -19,6 +19,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.unified_kv.peer_fetch import PeerFetchUnavailable
 from vllm.v1.unified_kv.replacement import (
+    PendingRemapCoordinator,
     ReplacementTransaction,
     ReplacementTransactionKey,
     ReplacementWorkerExecutor,
@@ -62,10 +63,13 @@ def _record_fetch_trace(
     layer_index: int,
     num_requests: int,
     request_page_offsets: torch.Tensor,
+    logical_page_ids: torch.Tensor | None = None,
+    prefill_request_ids: torch.Tensor | None = None,
 ) -> None:
     offsets = request_page_offsets[: num_requests + 1].cpu().tolist()
     record = {
         "ts": time.time(),
+        "pid": os.getpid(),
         "fetch_seq": int(fetch_seq),
         "layer_name": layer_name,
         "layer_index": int(layer_index),
@@ -73,6 +77,14 @@ def _record_fetch_trace(
         "request_page_offsets": offsets,
         "total_pages": offsets[-1] if offsets else 0,
     }
+    if logical_page_ids is not None:
+        record["logical_page_ids"] = (
+            logical_page_ids[: offsets[-1]].cpu().tolist() if offsets else []
+        )
+    if prefill_request_ids is not None:
+        record["prefill_request_ids"] = (
+            prefill_request_ids[:num_requests].cpu().tolist()
+        )
     with open(_fetch_trace_path, "a", encoding="utf-8") as output:
         output.write(json.dumps(record, separators=(",", ":")) + "\n")
 
@@ -134,6 +146,11 @@ class PreparedStagingFetch:
     # Which workspace partition this event claimed (0 for single-partition
     # arenas); the admission pipeline keys its pending slot on it.
     staging_partition: int = 0
+
+    @property
+    def fetch_seq(self) -> int | None:
+        """Return the peer-fetch sequence when this fetch used the fast path."""
+        return getattr(self.ticket, "_fetch_seq", None)
 
     # Existing call sites pass these straight to FlashMLA. The names differ only
     # in Python; the tensors and the interface are identical.
@@ -634,6 +651,7 @@ class UnifiedKVStagingProvider:
         retained_release_sink: Callable[[int], None] | None = None,
         backend_duplicate_sink: Callable[[int], None] | None = None,
         replacement_executor: ReplacementWorkerExecutor | None = None,
+        pending_remap_coordinator: PendingRemapCoordinator | None = None,
         retention_enabled: bool = True,
     ) -> None:
         self._uses_exclusive_workspace = isinstance(arena, WorkerStagingWorkspace)
@@ -672,6 +690,8 @@ class UnifiedKVStagingProvider:
         self._replacement_executor = replacement_executor
         self._replacement_transactions: dict[tuple, object] = {}
         self._replacement_caches: dict[tuple, torch.Tensor] = {}
+        self._pending_remap_coordinator = pending_remap_coordinator
+        self._pending_descriptor_keys: dict[tuple[int, int], list[object]] = {}
         self._slot_id_buffers: dict[
             tuple[torch.device, torch.dtype, tuple[int, ...]], torch.Tensor
         ] = {}
@@ -694,6 +714,7 @@ class UnifiedKVStagingProvider:
         session,
         *,
         request_id_lookup: Callable[[Sequence[str | None]], Any],
+        host_request_id_lookup: Callable[[str], Any] | None = None,
     ) -> None:
         """Install the compact miss-page peer fetch for this layer.
 
@@ -714,6 +735,146 @@ class UnifiedKVStagingProvider:
             )
         self._peer_fetch = session
         self._peer_fetch_request_ids = request_id_lookup
+        self._peer_fetch_request_id_host = host_request_id_lookup
+
+    def set_pending_remap_coordinator(
+        self,
+        coordinator: PendingRemapCoordinator | None,
+    ) -> None:
+        """Attach the shared conservation-mode remap coordinator."""
+        self._pending_remap_coordinator = coordinator
+
+    def pending_remap_coordinator(self) -> PendingRemapCoordinator | None:
+        """Return the shared coordinator used by the worker placement path."""
+        return self._pending_remap_coordinator
+
+    def register_pending_descriptor(
+        self,
+        descriptor_slot: int,
+        writeback_seq: int,
+        keys: Sequence[object],
+    ) -> None:
+        """Associate producer completion with pending remap identities."""
+        coordinator = self._pending_remap_coordinator
+        if coordinator is not None:
+            # Registration lives on the shared coordinator so that any layer's
+            # drain can retire any layer's completions; a per-provider map
+            # would drop completions a neighbour layer happened to observe.
+            coordinator.register_descriptor(descriptor_slot, writeback_seq, keys)
+            return
+        self._pending_descriptor_keys[(int(descriptor_slot), int(writeback_seq))] = (
+            list(keys)
+        )
+
+    def peer_fetch_request_id(self, request_id: str) -> int:
+        """Resolve one consumer request to its producer request id."""
+        host_lookup = getattr(self, "_peer_fetch_request_id_host", None)
+        if host_lookup is not None:
+            value = host_lookup(request_id)
+            if value is None:
+                raise RuntimeError(f"request {request_id!r} has no producer id")
+            return int(value)
+        lookup = self._peer_fetch_request_ids
+        if lookup is None:
+            raise RuntimeError("peer-fetch request-id lookup is not configured")
+        values = lookup((request_id,))
+        if values is None:
+            raise RuntimeError(f"request {request_id!r} has no producer id")
+        return int(values[0].item())
+
+    def drain_pending_remaps(
+        self, *, wait: bool = False, layer_name: str | None = None
+    ) -> None:
+        """Retire completed producer writebacks at a layer reuse boundary.
+
+        ``layer_name`` narrows the bounded wait to that layer's pending
+        remaps (the per-layer barrier); completions of other layers are
+        still retired opportunistically. The background copy worker is
+        joined first so the barrier also covers the deferred backup /
+        overwrite / publish thunks.
+        """
+        coordinator = self._pending_remap_coordinator
+        if coordinator is None:
+            return
+        session = self._peer_fetch
+        if session is None:
+            raise RuntimeError("pending remaps require a peer-fetch session")
+        if wait:
+            from vllm.v1.unified_kv.writeback_worker import (
+                get_bg_copy_worker,
+            )
+
+            worker = get_bg_copy_worker()
+            if worker is not None:
+                worker.drain()
+
+        def poll():
+            completed = session.poll_writeback_completions()
+            ready = []
+            for slot, completion_seq, fault_code, fault_detail in completed:
+                keys = coordinator.take_descriptor_keys(slot, completion_seq)
+                if not keys:
+                    keys = tuple(
+                        self._pending_descriptor_keys.pop((slot, completion_seq), ())
+                    )
+                for key in keys:
+                    ready.append((key, fault_code == 0))
+                if fault_code:
+                    from vllm.v1.unified_kv.peer_fetch import PeerFetchFault
+
+                    raise PeerFetchFault(fault_code, fault_detail)
+            return ready
+
+        def bounded_wait():
+            # A stream sync here is unsafe: the stream may hold a fetch
+            # completion event from a producer that has stalled, and waiting
+            # on it would hang the drain past its own deadline. Sleeping and
+            # re-polling bounds the wait regardless of producer state.
+            time.sleep(0.001)
+
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.peer_fetch import (
+            UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT,
+            PeerFetchFault,
+        )
+
+        try:
+            coordinator.drain(
+                poll=poll,
+                wait=bounded_wait if wait else None,
+                timeout_s=get_unified_kv_config().writeback_drain_timeout_ms / 1000.0,
+                layer_name=layer_name,
+            )
+        except PeerFetchFault:
+            raise
+        except RuntimeError as error:
+            # An expired bounded wait leaves overwritten victims uncommitted;
+            # continuing with those stale mappings is forbidden, so surface it
+            # through the same terminal channel as a device-side fault.
+            from vllm.v1.unified_kv.replacement import pending_writeback_metrics
+
+            metrics = pending_writeback_metrics()
+            try:
+                # Dump the producer ring and the coordinator's registrations:
+                # a slot stuck ready=1 means the producer kernel stopped
+                # retiring; a registered slot absent from the ring means the
+                # publish itself was lost; a retired slot whose seq differs
+                # from the registration means the completion was dropped.
+                ring = session.read_writeback_descriptors()
+                control = session.read_control()
+                logger.error(
+                    "UKV writeback drain timeout: pending=%d "
+                    "registered_descriptors=%s ring=%s control=%s",
+                    metrics["pending"],
+                    coordinator.descriptor_snapshot(),
+                    ring,
+                    control,
+                )
+            except Exception:
+                logger.exception("UKV writeback drain dump failed")
+            raise PeerFetchFault(
+                UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT, metrics["pending"]
+            ) from error
 
     @property
     def peer_fetch_session(self):
@@ -1472,6 +1633,8 @@ class UnifiedKVStagingProvider:
                         layer_index=layer_index,
                         num_requests=num_requests,
                         request_page_offsets=request_page_offsets,
+                        logical_page_ids=logical_page_ids,
+                        prefill_request_ids=prefill_request_ids,
                     )
                 except Exception:
                     logger.debug("fetch trace write failed", exc_info=True)

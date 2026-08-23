@@ -308,6 +308,15 @@ class WorkerKVLRU:
                     # The refreshed recency feeds later victim picks.
                     candidates_dirty = candidates is not None
                     continue
+                if page_id in pinned:
+                    # Non-resident page with an uncommitted transaction: it may
+                    # be planned neither as an incoming page (a second
+                    # descriptor would fail the producer's expected-old check)
+                    # nor as a victim. It stays transient until the pending
+                    # transaction resolves.
+                    fallback.append(page_id)
+                    installed.add(page_id)
+                    continue
                 if (
                     page_id < 0
                     or page_id >= state.prompt_logical_pages
@@ -323,6 +332,11 @@ class WorkerKVLRU:
                             if victim_page not in selected
                             and victim_page not in protected
                             and victim_page not in pinned
+                            # Decode-growth pages live only on the decode side:
+                            # the producer's row table covers prompt pages
+                            # only, so evicting one could never be written
+                            # back (and its data would be unrecoverable).
+                            and victim_page < state.prompt_logical_pages
                         ),
                         key=_victim_key,
                     )

@@ -29,6 +29,7 @@ import contextlib
 import multiprocessing as mp
 import os
 import socket
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -43,6 +44,11 @@ logger = init_logger(__name__)
 # until every TP rank can reach consensus and raise together (see
 # gpu_model_runner.py's post-forward check and flashmla.py's decode-split path).
 UKV_PEER_FETCH_FAULT_CTX_KEY = "ukv_peer_fetch_fault"
+
+# Host-side synthetic fault code for a writeback that never completed within
+# the bounded drain wait. Synthetic host codes start at 1000 so they can never
+# collide with the device-side UkvFault enum, which is append-only.
+UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT = 1001
 
 
 class PeerFetchFault(RuntimeError):
@@ -189,12 +195,16 @@ class PeerFetchSession:
         geometry: PeerFetchGeometry,
         namespace_id: int,
         use_tma: bool | None = None,
+        max_pages_per_request: int | None = None,
     ) -> None:
         worker = _worker_module()
         self._worker = worker
         self._ext = worker.load_extension()
         self._device = int(device)
         self._geometry = geometry
+        self._max_pages_per_request = (
+            int(max_pages_per_request) if max_pages_per_request is not None else None
+        )
         # The engine keeps one row slab per request, so it must be told which KV
         # group the consumer's logical page ids index into; the consumer's own
         # group numbering is the only place that is known.
@@ -234,6 +244,46 @@ class PeerFetchSession:
         self._request_ptr = int(
             self._ext.alloc_device(self._ext.request_bytes(), self._device)
         )
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        config = get_unified_kv_config()
+        self._writeback_enabled = bool(config.conserve_pool)
+        self._writeback_descriptor_slots = (
+            int(config.writeback_descriptor_slots) if self._writeback_enabled else 0
+        )
+        self._writeback_scratch_pages = (
+            int(config.writeback_scratch_pages) if self._writeback_enabled else 0
+        )
+        self._writeback_entries_per_desc = (
+            int(config.writeback_entries_per_desc) if self._writeback_enabled else 0
+        )
+        self._writeback_descriptor_ptr = 0
+        self._writeback_scratch_ptr = 0
+        self._conserve_pool = bool(config.conserve_pool)
+        self._writeback_next_seq = 0
+        self._writeback_inflight: dict[int, int] = {}
+        try:
+            if self._writeback_enabled:
+                descriptor_bytes = self._writeback_descriptor_slots * int(
+                    self._ext.writeback_descriptor_bytes()
+                )
+                scratch_bytes = self._writeback_scratch_pages * int(
+                    self._geometry.destination_slot_bytes
+                )
+                self._writeback_descriptor_ptr = int(
+                    self._ext.alloc_device(descriptor_bytes, self._device)
+                )
+                self._writeback_scratch_ptr = int(
+                    self._ext.alloc_device(scratch_bytes, self._device)
+                )
+        except Exception:
+            if self._writeback_descriptor_ptr:
+                self._ext.free_device(self._writeback_descriptor_ptr)
+            if self._writeback_scratch_ptr:
+                self._ext.free_device(self._writeback_scratch_ptr)
+            self._ext.free_device(self._request_ptr)
+            self._ext.free_device(self._control_ptr)
+            raise
         # TMA is the default copy path: requested unless explicitly disabled
         # (use_tma=False), and only when the extension was built with TMA
         # support (sm_90+). A non-TMA build degrades to the scalar in-kernel
@@ -294,6 +344,12 @@ class PeerFetchSession:
 
     @property
     def max_pages_per_request(self) -> int:
+        # An explicit model-derived value wins: the kernel default
+        # (UKV_MAX_PAGES_PER_REQUEST=8192) sizes the producer's per-request row
+        # chunk for 32x more pages than this model can ever have, and the row
+        # arena's live-chunk count is the conservation concurrency ceiling.
+        if self._max_pages_per_request is not None:
+            return self._max_pages_per_request
         return int(self._ext.max_pages_per_request())
 
     @property
@@ -391,13 +447,21 @@ class PeerFetchSession:
             handle, offset, _ = self._ext.export_region(int(pointer))
             return {"handle": handle, "offset": int(offset)}
 
-        return {
+        payload = {
             "abi_version": int(self._worker.UKV_PEER_FETCH_ABI_VERSION),
             "host_identity": local_host_identity(),
             "decode_gpu_uuid": device_uuid(self._device),
             "use_tma": self._use_tma,
             "control_bytes": int(self._ext.control_bytes()),
             "request_bytes": int(self._ext.request_bytes()),
+            "writeback_descriptor_bytes": int(self._ext.writeback_descriptor_bytes()),
+            "writeback_entry_bytes": int(self._ext.writeback_entry_bytes()),
+            "writeback_max_entries": int(self._ext.writeback_max_entries()),
+            "writeback_enabled": self._writeback_enabled,
+            "writeback_descriptor_slots": self._writeback_descriptor_slots,
+            "writeback_scratch_pages": self._writeback_scratch_pages,
+            "writeback_entries_per_desc": self._writeback_entries_per_desc,
+            "conserve_pool": self._conserve_pool,
             "control": region(self._control_ptr),
             "request": region(self._request_ptr),
             "staging": region(self._staging.data_ptr()),
@@ -409,6 +473,18 @@ class PeerFetchSession:
             "max_requests": self.max_batch_requests,
             "max_pages_per_request": self.max_pages_per_request,
         }
+        if self._writeback_enabled:
+            payload["writeback_descriptor"] = region(self._writeback_descriptor_ptr)
+            payload["writeback_scratch"] = region(self._writeback_scratch_ptr)
+            payload["writeback_descriptor_bytes_total"] = (
+                self._writeback_descriptor_slots
+                * int(self._ext.writeback_descriptor_bytes())
+            )
+            payload["writeback_scratch_bytes_total"] = (
+                self._writeback_scratch_pages
+                * int(self._geometry.destination_slot_bytes)
+            )
+        return payload
 
     def mark_ready(
         self,
@@ -431,6 +507,60 @@ class PeerFetchSession:
             len(self._layer_index_by_name),
             self._capabilities,
         )
+        self._maybe_start_writeback_watchdog()
+
+    def _maybe_start_writeback_watchdog(self) -> None:
+        """Debug watchdog (UNIFIED_KV_WB_WATCHDOG=1): log stalled descriptors.
+
+        A descriptor that stays ready=1 without completing means the
+        producer's writeback worker stopped retiring work without faulting.
+        Logging its required_fetch_seq against the control block's
+        completion_seq distinguishes "gate never satisfied" from "kernel
+        wedged with the gate satisfied".
+        """
+        if os.environ.get("UNIFIED_KV_WB_WATCHDOG") != "1":
+            return
+        if not self._writeback_enabled:
+            return
+        import threading
+
+        def _watch() -> None:
+            first_seen: dict[int, float] = {}
+            while self._ready and not self._closed:
+                try:
+                    states = self.read_writeback_descriptors()
+                    _, completion_seq, fault_code, _ = self.read_control()
+                    now = time.monotonic()
+                    live = set()
+                    for slot, state in enumerate(states):
+                        ready, wb_seq = state[0], state[1]
+                        if ready == 0:
+                            continue
+                        live.add(slot)
+                        first_seen.setdefault(slot, now)
+                        age = now - first_seen[slot]
+                        if age > 10.0:
+                            logger.warning(
+                                "UKV wb watchdog: descriptor slot=%d ready "
+                                "for %.1fs (writeback_seq=%d, "
+                                "required_fetch_seq=%d, layer_index=%d); "
+                                "control completion_seq=%d fault=%d",
+                                slot,
+                                age,
+                                wb_seq,
+                                state[5],
+                                state[6],
+                                completion_seq,
+                                fault_code,
+                            )
+                    for slot in list(first_seen):
+                        if slot not in live:
+                            del first_seen[slot]
+                except Exception:
+                    logger.exception("UKV wb watchdog poll failed")
+                time.sleep(5.0)
+
+        threading.Thread(target=_watch, name="ukv-wb-watchdog", daemon=True).start()
 
     def mark_rejected(self, reason: str) -> None:
         """Record ``UKV_GPU_REJECT``: this pairing stays on the NIXL path."""
@@ -621,18 +751,240 @@ class PeerFetchSession:
         if fault_code:
             raise PeerFetchFault(fault_code, fault_detail)
 
+    def publish_writeback(
+        self,
+        *,
+        descriptor_slot: int,
+        layer_index: int,
+        required_fetch_seq: int,
+        writeback_seq: int,
+        entries: Sequence[Sequence[int]],
+    ) -> None:
+        """Publish one writeback descriptor into the mapped consumer region."""
+        if not self._writeback_enabled:
+            raise RuntimeError("Unified KV writeback is not enabled")
+        if not entries:
+            raise ValueError("writeback descriptor must contain entries")
+        entry_tensor = torch.tensor(entries, dtype=torch.int64, device="cpu")
+        self._ext.publish_writeback_descriptor(
+            self._writeback_descriptor_ptr,
+            self._writeback_descriptor_slots,
+            int(descriptor_slot),
+            int(layer_index),
+            int(required_fetch_seq),
+            int(writeback_seq),
+            entry_tensor,
+            int(torch.cuda.current_stream(self._device).cuda_stream),
+        )
+
+    def read_writeback_descriptors(self) -> tuple[tuple[int, ...], ...]:
+        """Read writeback completion state for diagnostics and retirement."""
+        if not self._writeback_enabled:
+            return ()
+        values = self._ext.read_writeback_descriptors(
+            self._writeback_descriptor_ptr,
+            self._writeback_descriptor_slots,
+        )
+        return tuple(tuple(int(value) for value in row) for row in values)
+
+    @property
+    def writeback_enabled(self) -> bool:
+        return self._writeback_enabled
+
+    @property
+    def writeback_descriptor_slots(self) -> int:
+        return self._writeback_descriptor_slots
+
+    @property
+    def writeback_scratch_pages(self) -> int:
+        return self._writeback_scratch_pages
+
+    @property
+    def writeback_entries_per_desc(self) -> int:
+        return self._writeback_entries_per_desc
+
+    def writeback_scratch_cache(self) -> torch.Tensor:
+        """Return the D-owned scratch region in page-cache shape."""
+        if not self._writeback_enabled:
+            raise RuntimeError("Unified KV writeback is not enabled")
+        raw = self._ext.view_bytes(
+            self._writeback_scratch_ptr,
+            self._writeback_scratch_pages * self._geometry.destination_slot_bytes,
+            self._device,
+        )
+        return torch.as_strided(
+            raw,
+            (
+                self._writeback_scratch_pages,
+                self._geometry.destination_slot_bytes,
+            ),
+            (self._geometry.destination_slot_bytes, 1),
+            storage_offset=0,
+        ).as_strided(
+            (
+                self._writeback_scratch_pages,
+                self._geometry.storage_block_size,
+                584,
+            ),
+            (
+                self._geometry.destination_slot_bytes,
+                584,
+                1,
+            ),
+        )
+
+    def publish_writeback_entries(
+        self,
+        *,
+        layer_index: int,
+        required_fetch_seq: int,
+        entries: Sequence[Sequence[int]],
+    ) -> tuple[int, int] | None:
+        """Reserve a descriptor slot and publish one writeback batch.
+
+        Returns None when the ring is saturated; the caller must convert the
+        remap to a transient fallback rather than overwrite the victim.
+        """
+        if not self._writeback_enabled:
+            raise RuntimeError("Unified KV writeback is not enabled")
+        if not entries:
+            raise ValueError("writeback descriptor must contain entries")
+        if len(entries) > self._writeback_entries_per_desc:
+            raise ValueError("writeback descriptor has too many entries")
+        reserved = self.reserve_writeback_descriptor(layer_index)
+        if reserved is None:
+            return None
+        slot, writeback_seq = reserved
+        self.publish_writeback(
+            descriptor_slot=slot,
+            layer_index=layer_index,
+            required_fetch_seq=required_fetch_seq,
+            writeback_seq=writeback_seq,
+            entries=entries,
+        )
+        self._writeback_inflight[slot] = writeback_seq
+        return slot, writeback_seq
+
+    def reserve_writeback_descriptor(
+        self, layer_index: int | None = None
+    ) -> tuple[int, int] | None:
+        """Reserve one descriptor slot without publishing it.
+
+        With ``layer_index`` (the negotiated producer layer ordinal) the
+        slot is that layer's own: one slot per layer plus the per-layer
+        drain barrier means at most one descriptor per layer is in flight,
+        so a layer's reservation never contends with another layer's. The
+        per-layer barrier runs before each layer's admission, so an
+        occupied own slot is unexpected — it maps to the designed transient
+        fallback rather than an error. Without ``layer_index`` any free slot
+        is taken (the historical shared-ring behaviour, used by tests).
+
+        Slot liveness is tracked host-side: this session is the ring's only
+        publisher, and a slot leaves ``_writeback_inflight`` only after its
+        completion has been observed, so an untracked slot is known-free
+        without a device readback. Returns None on saturation — losing an
+        admission opportunity is the designed fallback, not an error.
+        """
+        if not self._writeback_enabled:
+            raise RuntimeError("Unified KV writeback is not enabled")
+        if layer_index is not None:
+            slot = layer_index % self._writeback_descriptor_slots
+            if slot in self._writeback_inflight:
+                return None
+        else:
+            slot = next(
+                (
+                    index
+                    for index in range(self._writeback_descriptor_slots)
+                    if index not in self._writeback_inflight
+                ),
+                None,
+            )
+            if slot is None:
+                return None
+        self._writeback_next_seq += 1
+        writeback_seq = self._writeback_next_seq
+        self._writeback_inflight[slot] = writeback_seq
+        return slot, writeback_seq
+
+    def cancel_writeback_descriptor(
+        self, descriptor_slot: int, writeback_seq: int
+    ) -> None:
+        """Cancel a reserved-but-not-published descriptor slot."""
+        if self._writeback_inflight.get(descriptor_slot) != writeback_seq:
+            return
+        self._writeback_inflight.pop(descriptor_slot, None)
+
+    def publish_reserved_writeback(
+        self,
+        *,
+        descriptor_slot: int,
+        layer_index: int,
+        required_fetch_seq: int,
+        writeback_seq: int,
+        entries: Sequence[Sequence[int]],
+    ) -> None:
+        """Publish a descriptor previously reserved by the admission worker."""
+        if self._writeback_inflight.get(descriptor_slot) != writeback_seq:
+            raise RuntimeError("writeback descriptor reservation is not active")
+        self.publish_writeback(
+            descriptor_slot=descriptor_slot,
+            layer_index=layer_index,
+            required_fetch_seq=required_fetch_seq,
+            writeback_seq=writeback_seq,
+            entries=entries,
+        )
+
+    def poll_writeback_completions(
+        self,
+    ) -> tuple[tuple[int, int, int, int], ...]:
+        """Return and retire completed descriptor statuses."""
+        if not self._writeback_enabled:
+            return ()
+        states = self.read_writeback_descriptors()
+        completed: list[tuple[int, int, int, int]] = []
+        for slot, writeback_seq in tuple(self._writeback_inflight.items()):
+            state = states[slot]
+            ready, completion_seq, fault_code, fault_detail = (
+                state[0],
+                state[2],
+                state[3],
+                state[4],
+            )
+            if ready != 0 or completion_seq < writeback_seq:
+                continue
+            completed.append((slot, completion_seq, fault_code, fault_detail))
+            self._writeback_inflight.pop(slot, None)
+        return tuple(completed)
+
     # --- teardown ------------------------------------------------------ #
 
     def close(self) -> None:
         if self._closed:
             return
+        # Deferred writeback copies still target this session's scratch and
+        # descriptor memory; finish them before the memory is freed.
+        if self._writeback_enabled:
+            from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
+
+            worker = get_bg_copy_worker()
+            if worker is not None:
+                worker.drain()
         self._closed = True
         self._ready = False
         for pointer in (self._control_ptr, self._request_ptr):
             if pointer:
                 self._ext.free_device(pointer)
+        for pointer in (
+            self._writeback_descriptor_ptr,
+            self._writeback_scratch_ptr,
+        ):
+            if pointer:
+                self._ext.free_device(pointer)
         self._control_ptr = 0
         self._request_ptr = 0
+        self._writeback_descriptor_ptr = 0
+        self._writeback_scratch_ptr = 0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -806,6 +1158,8 @@ class PeerFetchProducerHost:
         # The child is a separate process, so the producer's own pool has to be
         # exported like any other region; the pointer only means something here.
         packed_handle, packed_offset, _ = self._ext.export_region(int(layout.pointer))
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
         payload = {
             "abi_version": int(self._worker.UKV_PEER_FETCH_ABI_VERSION),
             "prefill_device": self._prefill_device,
@@ -821,6 +1175,22 @@ class PeerFetchProducerHost:
             ),
             "control_bytes": int(registration["control_bytes"]),
             "request_bytes": int(registration["request_bytes"]),
+            "writeback_descriptor_bytes": int(
+                registration["writeback_descriptor_bytes"]
+            ),
+            "writeback_entry_bytes": int(registration["writeback_entry_bytes"]),
+            "writeback_max_entries": int(registration["writeback_max_entries"]),
+            "writeback_enabled": bool(registration.get("writeback_enabled", False)),
+            "writeback_descriptor_slots": int(
+                registration.get("writeback_descriptor_slots", 0)
+            ),
+            "writeback_scratch_pages": int(
+                registration.get("writeback_scratch_pages", 0)
+            ),
+            "writeback_entries_per_desc": int(
+                registration.get("writeback_entries_per_desc", 0)
+            ),
+            "conserve_pool": bool(registration.get("conserve_pool", False)),
             "control": registration["control"],
             "request": registration["request"],
             "staging": registration["staging"],
@@ -833,7 +1203,23 @@ class PeerFetchProducerHost:
             "destination_slot_bytes": int(registration["destination_slot_bytes"]),
             "max_requests": int(registration["max_requests"]),
             "max_pages_per_request": int(registration["max_pages_per_request"]),
+            # The row arena is producer-side state, so its cap comes from this
+            # process's own configuration rather than the consumer's payload.
+            "row_metadata_max_bytes": (
+                int(get_unified_kv_config().row_metadata_max_bytes)
+                if bool(registration.get("conserve_pool", False))
+                else 0
+            ),
         }
+        if registration.get("writeback_enabled", False):
+            payload["writeback_descriptor"] = registration["writeback_descriptor"]
+            payload["writeback_scratch"] = registration["writeback_scratch"]
+            payload["writeback_descriptor_bytes_total"] = int(
+                registration["writeback_descriptor_bytes_total"]
+            )
+            payload["writeback_scratch_bytes_total"] = int(
+                registration["writeback_scratch_bytes_total"]
+            )
         context = mp.get_context("spawn")
         parent_conn, child_conn = context.Pipe()
         process = context.Process(
@@ -863,10 +1249,19 @@ class PeerFetchProducerHost:
             ready.get("use_tma"),
             dict(capabilities),
         )
+        if ready.get("launch"):
+            logger.info(
+                "Unified KV peer fetch engine launch config: %s",
+                ready.get("launch"),
+            )
         return ready
 
     def install_request(
-        self, prefill_request_id: int, block_ids: Sequence[Sequence[int]]
+        self,
+        prefill_request_id: int,
+        block_ids: Sequence[Sequence[int]],
+        request_generation: int = 0,
+        layer_block_ids: Sequence[Sequence[int]] | None = None,
     ) -> int:
         """Publish one producer request's logical-to-physical page rows.
 
@@ -874,7 +1269,13 @@ class PeerFetchProducerHost:
         the request and a logical page, so retiring an id is enough to make a
         stale consumer request fault instead of reading recycled blocks. Only the
         negotiated KV group's rows are installed, because that is the group the
-        consumer's logical page ids index into.
+        consumer's logical page ids index into. The generation corroborates the
+        request's identity: the engine rejects writeback descriptors whose
+        generation does not match the installed one.
+
+        Conservation passes ``layer_block_ids`` with one row per peer-fetch
+        layer: per-layer warm releases make the layer namespaces diverge, so
+        replicating one representative row would alias distinct blocks.
         """
         namespace_id = self._namespace_id
         if namespace_id is None:
@@ -887,13 +1288,17 @@ class PeerFetchProducerHost:
         rows = [int(row) for row in block_ids[namespace_id]]
         if not rows:
             return 0
-        message = self._send_and_wait(
-            {
-                "cmd": "install_request",
-                "prefill_request_id": int(prefill_request_id),
-                "block_rows": rows,
-            }
-        )
+        message: dict[str, Any] = {
+            "cmd": "install_request",
+            "prefill_request_id": int(prefill_request_id),
+            "block_rows": rows,
+            "request_generation": int(request_generation),
+        }
+        if layer_block_ids is not None:
+            message["block_rows_by_layer"] = [
+                [int(row) for row in layer_rows] for layer_rows in layer_block_ids
+            ]
+        message = self._send_and_wait(message)
         evicted = int(message.get("evicted", 0))
         self._installed[int(prefill_request_id)] = len(rows)
         if evicted:
@@ -911,6 +1316,44 @@ class PeerFetchProducerHost:
         )
         self._installed.pop(int(prefill_request_id), None)
         return bool(message.get("removed", False))
+
+    def mark_pages_decode(
+        self,
+        prefill_request_id: int,
+        logical_page_ids: Sequence[int],
+        layer_index: int = -1,
+        timeout: float | None = None,
+    ) -> int:
+        """Publish decode ownership before producer blocks are released.
+
+        Conservation marks one layer row at a time because warm sets may
+        differ per layer; the legacy whole-request mark keeps layer_index=-1.
+        The command ACKs synchronously, so the timeout must stay short: the
+        child can serialize this behind an in-progress engine build, and a
+        warm release may not park the notification path for minutes. Expiry
+        raises before any release is recorded, leaving ownership with the
+        producer.
+        """
+        if not self.ready:
+            raise RuntimeError("peer fetch producer host is not READY")
+        pages = tuple(int(page_id) for page_id in logical_page_ids)
+        if not pages:
+            return 0
+        message = self._send_and_wait(
+            {
+                "cmd": "mark_pages_decode",
+                "prefill_request_id": int(prefill_request_id),
+                "logical_page_ids": list(pages),
+                "layer_index": int(layer_index),
+            },
+            timeout=timeout,
+        )
+        marked = int(message.get("marked", 0))
+        if marked != len(pages):
+            raise RuntimeError(
+                "peer fetch host marked an unexpected number of decode-owned pages"
+            )
+        return marked
 
     def installed_request_ids(self) -> frozenset[int]:
         return frozenset(self._installed)
@@ -975,7 +1418,9 @@ class PeerFetchProducerHost:
             raise RuntimeError(f"expected {expected!r} from worker, got {message!r}")
         return message
 
-    def _send_and_wait(self, message: dict[str, Any]) -> dict[str, Any]:
+    def _send_and_wait(
+        self, message: dict[str, Any], timeout: float | None = None
+    ) -> dict[str, Any]:
         if not self.ready:
             raise RuntimeError("peer fetch producer host is not ready")
         conn = self._conn
@@ -983,4 +1428,4 @@ class PeerFetchProducerHost:
             raise RuntimeError("peer fetch producer host has no worker connection")
         self.check_alive()
         conn.send(message)
-        return self._recv("ack")
+        return self._recv("ack", timeout if timeout is not None else 300.0)

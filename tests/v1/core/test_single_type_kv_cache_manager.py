@@ -62,6 +62,7 @@ def get_partial_residency_manager(
     *,
     warm_policy="all",
     local_page_budget=0,
+    local_page_ratio=None,
     group_id=0,
 ):
     policy = UnifiedKVGroupPolicy(
@@ -70,6 +71,7 @@ def get_partial_residency_manager(
         enabled_layer_names=(MAIN_ATTN,),
         warm_policy=warm_policy,
         local_page_budget=local_page_budget,
+        local_page_ratio=local_page_ratio,
         dry_run=True,
     )
     namespace_pool = block_pool.get_or_create_namespace(group_id)
@@ -704,6 +706,31 @@ def test_partial_residency_recent_policy_allocates_only_warm_pages(spec_factory)
         PageResidencyState.LOCAL_READY,
         PageResidencyState.LOCAL_READY,
     ]
+
+
+def test_partial_residency_ratio_overrides_larger_fixed_budget():
+    spec = make_full_attention_spec()
+    block_pool = BlockPool(
+        num_gpu_blocks=20,
+        enable_caching=True,
+        hash_block_size=spec.block_size,
+    )
+    manager = get_partial_residency_manager(
+        spec,
+        block_pool,
+        warm_policy="recent",
+        local_page_budget=4,
+        local_page_ratio=0.4,
+    )
+
+    # Fixed budget 4 would warm 4 pages; the ratio limits it to
+    # ceil(5 * 0.4) == 2.
+    predicted = allocate_external_prompt(manager, "req", num_pages=5)
+    block_ids = [block.block_id for block in manager.req_to_blocks["req"]]
+
+    assert predicted == 2
+    assert block_ids[:3] == [REMOTE_PAGE_BLOCK_ID] * 3
+    assert all(block_id >= 0 for block_id in block_ids[3:])
 
 
 def test_partial_residency_uses_exact_static_per_layer_warm_set():

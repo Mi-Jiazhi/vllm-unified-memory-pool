@@ -5,13 +5,15 @@
 
 from __future__ import annotations
 
-import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, cast
 
-from vllm.v1.unified_kv.warm_pages import UnifiedKVWarmPolicy
+from vllm.v1.unified_kv.warm_pages import (
+    UnifiedKVWarmPolicy,
+    proportional_page_budget,
+)
 
 UnifiedKVRole = Literal["auto", "producer", "consumer"]
 UnifiedKVPagePlacement = Literal["scheduler", "worker"]
@@ -28,9 +30,14 @@ _DEFAULT_RETAINED_PAGE_BUDGET = 0
 _DEFAULT_RETAINED_TTL_EVENTS = 0
 _DEFAULT_REPLACEMENT_ENABLED = False
 _DEFAULT_REPLACEMENT_SCRATCH_PAGES = 0
-_DEFAULT_WRITEBACK_DESCRIPTOR_SLOTS = 8
-_DEFAULT_WRITEBACK_SCRATCH_PAGES = 256
 _DEFAULT_WRITEBACK_ENTRIES_PER_DESC = 32
+# Writeback defaults follow per-layer slot semantics: one descriptor slot
+# per CSA layer (negotiated ordinals are 0..20 for DSV4's 21 CSA layers; 24
+# leaves margin), with the per-layer drain barrier bounding each layer to at
+# most one in-flight batch of `entries_per_desc` pages — hence the scratch
+# sizing of slots * entries.
+_DEFAULT_WRITEBACK_DESCRIPTOR_SLOTS = 24
+_DEFAULT_WRITEBACK_SCRATCH_PAGES = 24 * _DEFAULT_WRITEBACK_ENTRIES_PER_DESC
 _DEFAULT_ROW_METADATA_MAX_BYTES = 64 * 1024 * 1024
 
 
@@ -123,16 +130,18 @@ def _parse_page_placement(env: Mapping[str, str]) -> UnifiedKVPagePlacement:
 
 
 def _parse_ratio(env: Mapping[str, str]) -> float:
-    raw = _get(env, "UNIFIED_KV_RESIDENT_PAGE_RATIO", "0.5")
+    """Parse the warm-page ratio; -1 selects the legacy fixed budget."""
+    raw = _get(env, "UNIFIED_KV_RESIDENT_PAGE_RATIO", "0.4")
     try:
         value = float(raw)
     except ValueError as exc:
         raise ValueError(
             f"Invalid floating-point value for UNIFIED_KV_RESIDENT_PAGE_RATIO: {raw!r}."
         ) from exc
-    if not 0.0 < value <= 1.0:
+    if value != -1 and not 0.0 < value <= 1.0:
         raise ValueError(
-            f"UNIFIED_KV_RESIDENT_PAGE_RATIO must be in (0, 1], got {value}."
+            "UNIFIED_KV_RESIDENT_PAGE_RATIO must be in (0, 1], or -1 for the "
+            f"legacy fixed page budget, got {value}."
         )
     return value
 
@@ -160,7 +169,7 @@ class UnifiedKVConfig:
     enabled: bool = False
     role: UnifiedKVRole = "auto"
     page_placement: UnifiedKVPagePlacement = "scheduler"
-    resident_page_ratio: float = 0.5
+    resident_page_ratio: float = 0.4
     warm_policy: UnifiedKVWarmPolicy = "all"
     warm_page_budget: int = 0
     stride: int = 1
@@ -187,6 +196,11 @@ class UnifiedKVConfig:
     writeback_scratch_pages: int = _DEFAULT_WRITEBACK_SCRATCH_PAGES
     writeback_entries_per_desc: int = _DEFAULT_WRITEBACK_ENTRIES_PER_DESC
     warm_release_timeout_ms: int = 5000
+    writeback_drain_timeout_ms: int = 2000
+    # Decode rows the staging arena must cover in one layer event. Sized from
+    # the largest decode batch the scheduler may admit; a batch bigger than
+    # this fails closed with StagingOverflowError naming the required bytes.
+    staging_max_decode_rows: int = 16
 
     def __post_init__(self) -> None:
         if self.page_placement not in _PAGE_PLACEMENTS:
@@ -194,9 +208,12 @@ class UnifiedKVConfig:
                 "page_placement must be scheduler or worker, got "
                 f"{self.page_placement!r}."
             )
-        if not 0.0 < self.resident_page_ratio <= 1.0:
+        if self.resident_page_ratio != -1 and not (
+            0.0 < self.resident_page_ratio <= 1.0
+        ):
             raise ValueError(
-                "resident_page_ratio must be in (0, 1], got "
+                "resident_page_ratio must be in (0, 1], or -1 for the legacy "
+                "fixed page budget, got "
                 f"{self.resident_page_ratio}."
             )
         if self.staging_max_bytes <= 0:
@@ -243,14 +260,22 @@ class UnifiedKVConfig:
                 raise ValueError(
                     "pool conservation requires non-default per-layer storage pages"
                 )
-            if self.page_placement != "worker":
+            if self.role == "consumer" and self.page_placement != "worker":
                 raise ValueError("pool conservation requires worker page placement")
+            if self.role == "consumer" and not self.worker_placement_fast_path:
+                raise ValueError(
+                    "pool conservation requires the worker placement fast path: "
+                    "without it the remap path has no writeback transport and "
+                    "ownership would silently diverge"
+                )
         for name in (
             "row_metadata_max_bytes",
             "writeback_descriptor_slots",
             "writeback_scratch_pages",
             "writeback_entries_per_desc",
             "warm_release_timeout_ms",
+            "writeback_drain_timeout_ms",
+            "staging_max_decode_rows",
         ):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be non-negative")
@@ -315,16 +340,26 @@ class UnifiedKVConfig:
         return self.enabled and self.page_placement == "worker"
 
     def resident_pages(self, logical_pages: int) -> int:
-        """Return the initial resident-page count for one request/layer."""
+        """Return the initial resident-page count for one request/layer.
+
+        A ratio in (0, 1] makes the count proportional to the logical page
+        count and ignores ``warm_page_budget``; ``-1`` keeps the legacy fixed
+        budget (capped by ``warm_page_budget`` when it is positive).
+        """
         logical_pages = max(0, int(logical_pages))
         if logical_pages == 0:
             return 0
         if self.warm_policy == "all":
             return logical_pages
-        pages = max(1, math.ceil(logical_pages * self.resident_page_ratio))
+        ratio_budget = proportional_page_budget(
+            logical_pages,
+            None if self.resident_page_ratio == -1 else self.resident_page_ratio,
+        )
+        if ratio_budget is not None:
+            return ratio_budget
         if self.warm_page_budget > 0:
-            pages = min(pages, self.warm_page_budget)
-        return min(logical_pages, pages)
+            return min(logical_pages, self.warm_page_budget)
+        return logical_pages
 
     @property
     def split_attention_enabled(self) -> bool:
@@ -554,5 +589,11 @@ def _parse_unified_kv_config(
         ),
         warm_release_timeout_ms=_parse_positive_int(
             env, "UNIFIED_KV_WARM_RELEASE_TIMEOUT_MS", 5000
+        ),
+        writeback_drain_timeout_ms=_parse_positive_int(
+            env, "UNIFIED_KV_WRITEBACK_DRAIN_TIMEOUT_MS", 2000
+        ),
+        staging_max_decode_rows=_parse_positive_int(
+            env, "UNIFIED_KV_STAGING_MAX_DECODE_ROWS", 16
         ),
     )

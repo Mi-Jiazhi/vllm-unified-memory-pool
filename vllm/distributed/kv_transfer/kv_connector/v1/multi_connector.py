@@ -628,6 +628,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for connector in self._connectors:
             connector.update_connector_worker_meta(worker_meta)
 
+    def take_unified_kv_warm_releases(self) -> tuple[object, ...]:
+        releases: list[object] = []
+        for connector in self._connectors:
+            take = getattr(connector, "take_unified_kv_warm_releases", None)
+            if take is not None:
+                releases.extend(take())
+        return tuple(releases)
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         multi_connector_worker_meta: MultiKVConnectorWorkerMetadata | None = None
         if connector_output.kv_connector_worker_meta is not None:

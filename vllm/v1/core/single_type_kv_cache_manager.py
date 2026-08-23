@@ -435,6 +435,46 @@ class SingleTypeKVCacheManager(ABC):
         # Free blocks in reverse order so that the tail blocks are freed first.
         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
 
+    def release_logical_pages(
+        self,
+        request_id: str,
+        logical_page_ids: Sequence[int],
+    ) -> list[KVCacheBlock]:
+        """Release selected physical blocks while retaining the request.
+
+        This operation is intentionally separate from ``free``: the scheduler
+        still owns the request and every unreleased logical page, but selected
+        pages are no longer part of this manager's physical lease.
+        """
+        page_ids = self.validate_logical_page_release(request_id, logical_page_ids)
+        blocks = self.req_to_blocks[request_id]
+
+        released: list[KVCacheBlock] = []
+        for page_id in page_ids:
+            block = blocks[page_id]
+            released.append(block)
+            blocks[page_id] = self._null_block
+        self.block_pool.free_blocks(reversed(released))
+        return released
+
+    def validate_logical_page_release(
+        self,
+        request_id: str,
+        logical_page_ids: Sequence[int],
+    ) -> tuple[int, ...]:
+        """Validate a logical-page release without changing manager state."""
+        if request_id not in self.req_to_blocks:
+            raise KeyError(f"unknown request {request_id!r}")
+        page_ids = tuple(int(page_id) for page_id in logical_page_ids)
+        if len(set(page_ids)) != len(page_ids):
+            raise ValueError("logical page ids must be unique")
+        blocks = self.req_to_blocks[request_id]
+        if any(page_id < 0 or page_id >= len(blocks) for page_id in page_ids):
+            raise IndexError("logical page id is outside the request block table")
+        if any(blocks[page_id].is_null for page_id in page_ids):
+            raise ValueError("logical page is already released or null")
+        return page_ids
+
     @abstractmethod
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
         """
@@ -1119,6 +1159,7 @@ class PartialResidencyManager(FullAttentionManager):
             num_pages,
             policy=self.unified_kv_policy.warm_policy,
             page_budget=self.unified_kv_policy.local_page_budget,
+            page_ratio=self.unified_kv_policy.local_page_ratio,
             stride=self.unified_kv_policy.stride,
         )
 
@@ -1252,6 +1293,53 @@ class PartialResidencyManager(FullAttentionManager):
             )
             if block.block_id != REMOTE_PAGE_BLOCK_ID
         }
+
+    def release_logical_pages(
+        self,
+        request_id: str,
+        logical_page_ids: Sequence[int],
+    ) -> list[KVCacheBlock]:
+        """Release producer-owned warm pages and keep remote sentinels valid."""
+        page_ids = self.validate_logical_page_release(request_id, logical_page_ids)
+        blocks = self.req_to_blocks[request_id]
+
+        released: list[KVCacheBlock] = []
+        for page_id in page_ids:
+            block = blocks[page_id]
+            released.append(block)
+            blocks[page_id] = self._remote_block
+            self.req_to_protected_pages.get(request_id, set()).discard(page_id)
+            self.req_to_probationary_pages.get(request_id, set()).discard(page_id)
+            key = self._residency_key(request_id, page_id)
+            self.residency_store.transition(
+                key,
+                PageResidencyState.LOCAL_READY,
+                PageResidencyState.EVICTING,
+                local_block_id=block.block_id,
+                reason="warm_release_prepare",
+            )
+            self.residency_store.transition(
+                key,
+                PageResidencyState.EVICTING,
+                PageResidencyState.REMOTE,
+                reason="warm_release",
+            )
+        self.block_pool.free_blocks(reversed(released))
+        return released
+
+    def validate_logical_page_release(
+        self,
+        request_id: str,
+        logical_page_ids: Sequence[int],
+    ) -> tuple[int, ...]:
+        """Validate a producer warm-page release without changing state."""
+        page_ids = super().validate_logical_page_release(request_id, logical_page_ids)
+        blocks = self.req_to_blocks[request_id]
+        if any(
+            blocks[page_id].block_id == REMOTE_PAGE_BLOCK_ID for page_id in page_ids
+        ):
+            raise ValueError("logical page is already released or null")
+        return page_ids
 
     def get_protected_pages(self, request_id: str) -> frozenset[int]:
         """Return pages that static allocation must not evict."""

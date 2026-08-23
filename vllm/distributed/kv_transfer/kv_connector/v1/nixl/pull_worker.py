@@ -52,10 +52,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 "unified_kv_terminal_timeout_s", 30.0
             )
         )
+        self._pending_warm_releases: dict[str, dict[str, object]] = {}
+        self._warm_release_sent: set[str] = set()
         from vllm.v1.unified_kv.config import get_unified_kv_config
 
         unified_kv_config = get_unified_kv_config()
         self._unified_kv_demand_enabled = unified_kv_config.split_attention_enabled
+        self._unified_kv_conserve_pool = unified_kv_config.conserve_pool
         self._active_demand_fetch_handles: set[int] = set()
         # §9: the GPU-driven miss-page path needs a negotiation before it can be
         # used at all, and this worker may play either side of it. Hosting a copy
@@ -266,6 +269,43 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         )
         self.nixl_wrapper.transfer(handle)
         self._recving_transfers[req_id].append(handle)
+        # Conservation is opt-in: without it the producer keeps its lease for
+        # the whole decode and there is no warm-release protocol to drive.
+        if self._unified_kv_conserve_pool and meta.remote.prefill_request_id > 0:
+            pages_by_group: dict[int, set[int]] = {}
+            for transfer in meta.static_warm_transfers:
+                if transfer.transfer_mode != "partial":
+                    continue
+                pages_by_group.setdefault(transfer.namespace_id, set()).update(
+                    transfer.logical_page_ids
+                )
+            self._pending_warm_releases[req_id] = {
+                "producer_engine_id": engine_id,
+                "producer_request_id": meta.remote.request_id,
+                "prefill_request_id": meta.remote.prefill_request_id,
+                "request_generation": meta.request_generation,
+                "handoff_epoch": meta.handoff_epoch,
+                "consumer_engine_id": self.engine_id,
+                "consumer_tp_rank": self.tp_rank,
+                "expected_tp_size": self.world_size,
+                "pages_by_group": {
+                    group_id: tuple(sorted(page_ids))
+                    for group_id, page_ids in pages_by_group.items()
+                },
+            }
+            # The ownership claim above is only truthful while the pages stay
+            # resident here: an evicted warm page would let the producer free
+            # the last copy. Pin the set until the release ACKs.
+            from vllm.v1.unified_kv.warm_pins import register_warm_pins
+
+            register_warm_pins(
+                req_id,
+                int(meta.request_generation),
+                {
+                    int(group_id): tuple(sorted(page_ids))
+                    for group_id, page_ids in pages_by_group.items()
+                },
+            )
 
     def _read_blocks_for_req(self, req_id: str, meta: ReqMeta):
         assert meta.remote is not None and self.transfer_topo is not None
@@ -582,6 +622,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     "dropping consumer state and relying on producer lease TTL.",
                     req_id,
                 )
+                self._retire_request_binding(req_id)
                 self._demand_terminal_pending.discard(req_id)
                 self._demand_terminal_notified.pop(req_id, None)
                 self._demand_terminal_deadlines.pop(req_id, None)
@@ -593,6 +634,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             meta = self._demand_fetch_requests.get(req_id)
             if meta is None or meta.remote is None:
                 self._demand_terminal_pending.discard(req_id)
+                continue
+            # A request with a writeback still in flight must not let the
+            # producer tear down its rows; the pending swap resolves against
+            # them. Retried on the next step; the deadline above bounds the
+            # hold.
+            from vllm.v1.unified_kv.replacement import (
+                pending_writeback_request_ids,
+            )
+
+            if req_id in pending_writeback_request_ids():
                 continue
             engine_id = meta.remote.engine_id
             plan = self.tp_mappings.get(engine_id)
@@ -622,10 +673,46 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 notified.add(remote_rank)
             required = set(plan.all_source_ranks)
             if notified == required:
+                self._retire_request_binding(req_id)
                 self._demand_terminal_pending.discard(req_id)
                 self._demand_terminal_notified.pop(req_id, None)
                 self._demand_terminal_deadlines.pop(req_id, None)
                 self._demand_fetch_requests.pop(req_id, None)
+
+    def on_unified_kv_warm_ack(
+        self, *, prefill_request_id: int, producer_request_id: str
+    ) -> None:
+        """Drop the warm-release state and pins once the producer has marked.
+
+        The rows are decode-owned from this point, so further evictions must
+        (and can) go through writeback; the pin's job is done.
+        """
+        from vllm.v1.unified_kv.warm_pins import release_warm_pins
+
+        for req_id, payload in list(self._pending_warm_releases.items()):
+            if int(payload["prefill_request_id"]) == int(prefill_request_id):
+                self._pending_warm_releases.pop(req_id, None)
+                self._warm_release_sent.discard(req_id)
+                release_warm_pins(req_id)
+
+    def _retire_request_binding(self, req_id: str) -> None:
+        """Drop the owner binding and any unsent warm release for a request.
+
+        The binding exists so that only this consumer can fetch or write back
+        the request's rows; once the terminal notification has gone out (or
+        timed out), no new fetch can legitimately name it.
+        """
+        negotiator = self._peer_fetch_negotiator
+        meta = self._demand_fetch_requests.get(req_id)
+        if negotiator is not None and meta is not None and meta.remote is not None:
+            prefill_request_id = int(getattr(meta.remote, "prefill_request_id", 0))
+            if prefill_request_id > 0:
+                negotiator.retire_request_owner(prefill_request_id)
+        self._pending_warm_releases.pop(req_id, None)
+        self._warm_release_sent.discard(req_id)
+        from vllm.v1.unified_kv.warm_pins import release_warm_pins
+
+        release_warm_pins(req_id)
 
     def shutdown(self):
         # The copy engine outlives this process's streams, so it must be told to
@@ -639,11 +726,38 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self, finished_req_ids: set[str] | None = None
     ) -> tuple[set[str], set[str]]:
         done_sending, done_recving = super().get_finished(finished_req_ids)
+        self._send_pending_warm_releases()
         if finished_req_ids:
             newly_finished = finished_req_ids & self._demand_fetch_requests.keys()
             self._demand_terminal_pending.update(newly_finished)
             deadline = time.monotonic() + self._demand_terminal_timeout_s
             for req_id in newly_finished:
                 self._demand_terminal_deadlines.setdefault(req_id, deadline)
+                # A finished request takes no more decode steps, so its warm
+                # pages can never be evicted and the queued warm release is
+                # moot. Dropping it here avoids a straggler WARM_DONE racing
+                # the producer's retirement of the same request.
+                self._pending_warm_releases.pop(req_id, None)
         self._send_demand_terminal_notifications()
         return done_sending, done_recving
+
+    def _send_pending_warm_releases(self) -> None:
+        negotiator = self._peer_fetch_negotiator
+        if negotiator is None:
+            return
+        for req_id, payload in list(self._pending_warm_releases.items()):
+            if req_id in self._warm_release_sent:
+                continue
+            if req_id in self._recving_transfers:
+                continue
+            if req_id in self._demand_terminal_pending:
+                # The request already finished: its terminal notification is
+                # queued, the producer will retire the request on it, and a
+                # warm completion sent now would race that retirement as a
+                # straggler. The warm pins are released by the terminal path.
+                continue
+            prefill_request_id = int(payload["prefill_request_id"])
+            if not negotiator.ensure_owner_binding(prefill_request_id):
+                continue
+            negotiator.send_warm_done(payload)
+            self._warm_release_sent.add(req_id)

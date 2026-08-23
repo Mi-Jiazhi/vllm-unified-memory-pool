@@ -29,6 +29,7 @@ def _enable_disjoint_cover_assert(monkeypatch):
         "vllm.v1.unified_kv.split_attention._ASSERT_DISJOINT_COVER", True
     )
 
+
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 

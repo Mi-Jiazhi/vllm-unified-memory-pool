@@ -189,6 +189,14 @@ async def send_request_to_service(
     response = await client_info["client"].post(
         endpoint, json=req_data, headers=headers
     )
+    if response.status_code >= 400:
+        await response.aread()
+        logger.error(
+            "Prefill rejected request %s with %s: %s",
+            request_id,
+            response.status_code,
+            response.text[:400],
+        )
     response.raise_for_status()
 
     # read/consume the response body to release the connection
@@ -216,6 +224,14 @@ async def stream_service_response(
     async with client_info["client"].stream(
         "POST", endpoint, json=req_data, headers=headers
     ) as response:
+        if response.status_code >= 400:
+            await response.aread()
+            logger.error(
+                "Decode rejected request %s with %s: %s",
+                request_id,
+                response.status_code,
+                response.text[:400],
+            )
         response.raise_for_status()
         async for chunk in response.aiter_bytes():
             yield chunk
@@ -225,6 +241,9 @@ async def _handle_completions(api: str, request: Request):
     try:
         req_data = await request.json()
         request_id = str(uuid.uuid4())
+        # The handoff prefill leg must be non-streaming, but the decode leg
+        # should honor the client's original stream choice; restore it below.
+        original_stream = req_data.get("stream", False)
         if global_args.require_unified_kv_handoff:
             req_data["stream"] = False
 
@@ -258,6 +277,7 @@ async def _handle_completions(api: str, request: Request):
                 )
         if kv_transfer_params:
             req_data["kv_transfer_params"] = kv_transfer_params
+        req_data["stream"] = original_stream
 
         # Get the next decode client in round-robin fashion
         decode_client_info = get_next_client(request.app, "decode")
@@ -266,6 +286,7 @@ async def _handle_completions(api: str, request: Request):
 
         # Stream response from decode service
         async def generate_stream():
+            logger.info("Forwarding request %s to decode", request_id)
             async for chunk in stream_service_response(
                 decode_client_info, api, req_data, request_id=request_id
             ):

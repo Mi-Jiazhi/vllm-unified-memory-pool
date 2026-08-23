@@ -26,7 +26,7 @@
 ### 1. Unified KV 部分驻留(partial residency)
 
 - 以 **page(16 个压缩 token / 页,`UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16`)** 为粒度管理 KV 驻留;block table 中未驻留页标记为哨兵 `REMOTE_PAGE_BLOCK_ID = -1`。
-- warm page 选择策略(`UNIFIED_KV_WARM_POLICY`,如 `score_topk` + `UNIFIED_KV_WARM_PAGE_BUDGET`)决定每个请求保留哪些页。
+- warm page 选择策略(`UNIFIED_KV_WARM_POLICY`,如 `score_topk`)决定每个请求保留哪些页;默认按 prompt 页数比例预热(`UNIFIED_KV_RESIDENT_PAGE_RATIO=0.4`),也可用固定预算(`-1` + `UNIFIED_KV_WARM_PAGE_BUDGET`)。
 - Worker 侧 LRU(`worker_lru.py` + C++ 扩展)负责页的替换/驱逐;支持 **per-layer paging** 和 **per-layer worker placement**。
 
 ### 2. Miss detection(未命中检测)
@@ -60,6 +60,13 @@
 
 - `breakable_cudagraph.py`:**可断点的 CUDA graph**——`forward_mqa` 用 `@eager_break_during_capture(always=True)` 标记,在 FULL 模式下也以 eager 段运行,使含动态 fetch 的 decode 路径恢复 FULL graph 捕获。
 - `eager_graph.py`(EagerSegmentGraph):对纯 eager 片段(如 compressor、`wq_b_and_q_quant`)按 bucket 惰性录制子图,仅在 startup capture 窗口录制(硬约束:decode forward 中禁止 device-wide sync、live step 禁止新分配)。
+
+### 7. 守恒池与 writeback(`UNIFIED_KV_CONSERVE_POOL`,可选)
+
+- 把 P/D 当作**一个分布式 prompt-KV 池**:每个 prompt 逻辑页恰好有一个属主(`P-owned + D-owned == prompt pages`,逐层成立)。producer 行表三态(`>=0` P 所有 / `-1` 无效 / `-2` D 所有)是所有权的权威令牌。
+- **Warm handoff**:D 读完 warm 页后,P 先把行标记为 D 所有、再 scatter-release 物理块——P 侧可准入块数精确增加 warm 数量(约 19%,e2e 长度下 P 侧容量 ~60 → ~75-77 个完整 prompt)。
+- **Decode swap / writeback**:D 取 P 页 X、驱逐 D 页 Y 时,P 把 Y 写回 X 的旧块再原子发布行交换(per-request/layer seqlock + 六点校验,fault detail 带校验点标签)。reserve-before-overwrite:无 scratch/描述符容量的 remap 转 transient 回退,绝不产生过期映射。
+- 详细设计、协议步骤、故障语义、验证数据与参数见 **[docs/design/unified-kv-conserve-pool-writeback.md](docs/design/unified-kv-conserve-pool-writeback.md)**。
 
 ---
 
@@ -225,13 +232,13 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `UNIFIED_KV_ROLE` | — | `producer`(prefill)/ `consumer`(decode) |
 | `UNIFIED_KV_CSA_STORAGE_PAGE_SIZE` | 16(脚本) | CSA 存储页大小(压缩 token/页) |
 | `UNIFIED_KV_WARM_POLICY` | `score_topk`(脚本) | warm 页选择策略 |
-| `UNIFIED_KV_WARM_PAGE_BUDGET` | 32(脚本) | 每请求 warm 页预算 |
+| `UNIFIED_KV_RESIDENT_PAGE_RATIO` | 0.4(脚本同) | warm 页按 prompt 页数比例:`ceil(页数×比例)`;设置后忽略固定预算。`-1` 回退到固定预算模式 |
+| `UNIFIED_KV_WARM_PAGE_BUDGET` | 0(脚本) | 每请求固定 warm 页预算,仅在 `UNIFIED_KV_RESIDENT_PAGE_RATIO=-1` 时生效(0=全选) |
 | `UNIFIED_KV_REQUIRE_HANDOFF` | 1(脚本) | 要求显式 P/D handoff |
 | `UNIFIED_KV_PAGE_PLACEMENT` | — | `worker` 启用 worker 侧页放置 |
-| `UNIFIED_KV_RESIDENT_PAGE_RATIO` | — | 驻留页比例上限 |
 | `UNIFIED_KV_RETAINED_PAGE_BUDGET` / `UNIFIED_KV_RETAINED_TTL_EVENTS` | — | 跨请求保留页的预算/TTL |
 | `UNIFIED_KV_REPLACEMENT_ENABLED` / `UNIFIED_KV_REPLACEMENT_SCRATCH_PAGES` | — | victim 替换与 scratch 页数 |
-| `UNIFIED_KV_CONSERVE_POOL` | — | 守恒池模式 |
+| `UNIFIED_KV_CONSERVE_POOL` | — | 守恒池模式(P/D 单一 prompt-KV 池 + writeback;详见[守恒池文档](docs/design/unified-kv-conserve-pool-writeback.md)) |
 | `UNIFIED_KV_DRY_RUN` | — | 干跑(不真正迁移页,用于验证控制面) |
 | `UNIFIED_KV_ALLOW_REMOTE_BLOCKS` | — | 允许 block table 出现远端哨兵 |
 | `UNIFIED_KV_PEER_FETCH` / `UNIFIED_KV_PEER_FETCH_USE_TMA` | — | peer fetch 快路径 / TMA 拷贝 |
@@ -240,7 +247,8 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `UNIFIED_KV_STAGING_MAX_BYTES` / `UNIFIED_KV_ROW_METADATA_MAX_BYTES` | — | staging arena / 行元数据容量 |
 | `UNIFIED_KV_STRIDE` | — | 布局 stride |
 | `UNIFIED_KV_WARM_RELEASE_TIMEOUT_MS` | — | warm pin 释放超时 |
-| `UNIFIED_KV_WRITEBACK_*`(4 个) | — | shadow writeback:descriptor 槽数、每描述符条目、scratch 页、drain 超时 |
+| `UNIFIED_KV_WRITEBACK_*`(4 个) | 8/256/32/2000ms | 守恒 writeback:descriptor 槽数、scratch 页、每描述符条目、drain 超时 |
+| `UNIFIED_KV_STAGING_MAX_DECODE_ROWS` | 16 | staging arena 单层事件覆盖的 decode 行数;高并发(>~40)调大到 64/128 |
 | `UNIFIED_KV_HANDOFF_PARAM` | — | handoff 参数覆盖 |
 
 ### 性能/调试开关(本 fork 优化历程引入)
@@ -255,6 +263,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `UNIFIED_KV_ASSERT_PAGE_RANGE` | 0 | 页范围断言 |
 | `UNIFIED_KV_REMOTE_TAIL_GRAPH` | — | remote-tail 段的 eager graph 开关 |
 | `UNIFIED_KV_FETCH_TRACE` / `UNIFIED_KV_PATCH_TRACE` / `UNIFIED_KV_WB_TRACE` | — | 设为非空路径时,把 fetch/patch/writeback 事件记为 JSONL 供离线分析 |
+| `UNIFIED_KV_WB_WATCHDOG` / `UNIFIED_KV_BT_PATCH_TRACE` / `UNIFIED_KV_DETECT_TRACE` | — | writeback 描述符停滞看门狗 / 块表 patch 追踪 / miss detect 追踪(守恒调试,见[守恒池文档](docs/design/unified-kv-conserve-pool-writeback.md) §6.2) |
 | `UNIFIED_KV_RECORD_RUNTIME_METRICS` | — | 记录 runtime summary(regression 末尾打印) |
 
 ### 脚本变量(`UNIFIED_KV_PD_*`)
@@ -358,6 +367,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | 文档 | 内容 |
 |---|---|
 | `docs/design/lserve_unified_kv_plan.md` | Unified KV 总体规划(§9 协商、§12-15 fetch 协议编号出处) |
+| `docs/design/unified-kv-conserve-pool-writeback.md` | **守恒池 / writeback**:动机、所有权协议、实现细节、故障语义、验证数据与参数 |
 | `docs/design/generic-unified-kv.md` | 后端无关化设计 |
 | `docs/design/unified-kv-full-cudagraph-decode.md` | FULL decode graph 恢复:动机、测量、4 条 capture 约束、forward_mqa 断点方案 |
 | `docs/design/unified-kv-staging-workspace.md` | staging arena 工作区契约 |

@@ -33,8 +33,13 @@ export VLLM_SERVER_DEV_MODE=1
 export UNIFIED_KV=1
 export UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16
 export UNIFIED_KV_WARM_POLICY=score_topk
-export UNIFIED_KV_WARM_PAGE_BUDGET="${UNIFIED_KV_WARM_PAGE_BUDGET:-32}"
+export UNIFIED_KV_WARM_PAGE_BUDGET="${UNIFIED_KV_WARM_PAGE_BUDGET:-0}"
+export UNIFIED_KV_RESIDENT_PAGE_RATIO="${UNIFIED_KV_RESIDENT_PAGE_RATIO:-0.4}"
 export UNIFIED_KV_REQUIRE_HANDOFF=1
+# Pool conservation (warm handoff ownership transfer + decode writeback).
+# Default off; flip to 1 only with matching producer/consumer builds.
+export UNIFIED_KV_CONSERVE_POOL="${UNIFIED_KV_CONSERVE_POOL:-0}"
+export UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}"
 
 COMMON_ARGS=(
   --trust-remote-code
@@ -61,6 +66,10 @@ cleanup() {
       wait "$pid" 2>/dev/null || true
     fi
   done
+  # API-server death does not stop engines mid-model-load; without this they
+  # finish loading ~94 GiB per GPU as orphans and poison the next run.
+  pkill -f "VLLM::EngineCore" 2>/dev/null || true
+  pkill -f "VLLM::Worker" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
@@ -86,6 +95,19 @@ mkdir -p "$MPS_PIPE_DIR" "$MPS_LOG_DIR"
 # it is still holding dead clients' memory afterwards.
 pkill -f "vllm serve" 2>/dev/null || true
 pkill -f "toy_proxy_server" 2>/dev/null || true
+# Orphaned engines/workers do not match "vllm serve" (distinct proctitles)
+# and keep loading the model for minutes after their API server dies, then
+# linger as dead MPS clients. Kill them directly so the drain wait below
+# actually bounds the preflight.
+pkill -f "VLLM::EngineCore" 2>/dev/null || true
+pkill -f "VLLM::Worker" 2>/dev/null || true
+# SIGKILLed MPS clients leave dirty slots in the daemon even after their
+# memory reads as freed; new clients then fail with cudaErrorDevicesUnavailable.
+# Bounce the daemon unconditionally — it is cheap and always safe here.
+echo quit | CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
+  nvidia-cuda-mps-control >/dev/null 2>&1 || true
+sleep 3
+rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
 for _ in $(seq 1 9); do
   max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
   [ "${max_used:-0}" -lt 5000 ] && break
@@ -131,25 +153,33 @@ fi
 
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 UNIFIED_KV_ROLE=producer \
-UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}" \
 VLLM_NIXL_SIDE_CHANNEL_PORT=5559 \
 CUDA_MPS_PIPE_DIRECTORY="${UNIFIED_KV_PD_MPS_PIPE_DIRECTORY:-/tmp/ukv-mps/pipe}" \
 CUDA_MPS_LOG_DIRECTORY="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}" \
   "$VLLM" serve "$MODEL" --port "$P_PORT" "${COMMON_ARGS[@]}" \
   --device-ids "${UNIFIED_KV_PD_PREFILL_GPUS:-0,1,2,3}" \
   --enforce-eager \
+  ${UNIFIED_KV_PD_PREFILL_EXTRA_ARGS:-} \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}' \
   >"${UNIFIED_KV_PD_PREFILL_LOG:-/tmp/unified_kv_pd_prefill.log}" 2>&1 &
 P_PID=$!
 
+# Decode runs the breakable-cudagraph path: PIECEWISE only (the FULL decode
+# capture triggers a DeepGEMM JIT load mid-capture, which is illegal), and the
+# capture list is capped at 64 tokens because the 51-size default blows the
+# 0.9-utilization budget (~16 GiB of per-bucket graphs). The memory estimate
+# over-reports the same way, so it is disabled for this role.
+DECODE_CC_DEFAULT='--compilation-config {"max_cudagraph_capture_size":64,"cudagraph_mode":"PIECEWISE"}'
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 UNIFIED_KV_ROLE=consumer \
 UNIFIED_KV_PAGE_PLACEMENT=worker \
 UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}" \
 VLLM_NIXL_SIDE_CHANNEL_PORT=5659 \
+VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 \
   "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.9}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \
+  ${UNIFIED_KV_PD_DECODE_EXTRA_ARGS:-$DECODE_CC_DEFAULT} \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' \
   >"${UNIFIED_KV_PD_DECODE_LOG:-/tmp/unified_kv_pd_decode.log}" 2>&1 &
 D_PID=$!
@@ -219,12 +249,19 @@ if [[ "${UNIFIED_KV_PEER_FETCH:-1}" == "1" ]]; then
 fi
 
 BATCH_SIZES="${UNIFIED_KV_PD_BATCH_SIZES:-1}"
+# UNIFIED_KV_PD_THROUGHPUT=1 swaps the exact-match regression for the
+# streaming decode-throughput bench (thinking mode, steady-window tok/s).
+if [[ "${UNIFIED_KV_PD_THROUGHPUT:-0}" == "1" ]]; then
+  DRIVER="$REPO_ROOT/pd_dsv4_run/decode_throughput_bench.py"
+else
+  DRIVER="$REPO_ROOT/tests/models/deepseek_v4/run_unified_kv_longbench_v2_regression.py"
+fi
 status=0
 for bs in $BATCH_SIZES; do
   echo "=== P/D regression: batch_size=${bs} ==="
   DSV4_REGRESSION_BATCH_SIZE="$bs" \
   UNIFIED_KV_PD_PROXY_URL="http://127.0.0.1:${PROXY_PORT}" \
   UNIFIED_KV_PD_DECODE_URL="http://127.0.0.1:${D_PORT}" \
-    "$PY" tests/models/deepseek_v4/run_unified_kv_longbench_v2_regression.py "$@" || status=$?
+    "$PY" "$DRIVER" "$@" || status=$?
 done
 exit "$status"

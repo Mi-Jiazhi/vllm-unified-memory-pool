@@ -235,6 +235,16 @@ class BlockTable:
         self.block_table.np[row_idx, normalized_cols] = np.asarray(
             block_ids, dtype=np.int32
         )
+        # Keep the device side coherent immediately: the Unified KV
+        # pending-remap drain patches rows mid-forward, after this step's
+        # commit_block_table, and the same step's miss detect reads .gpu.
+        # Without this the detect sees the pre-patch (remote) view and
+        # fetches a page whose producer row is already decode-owned.
+        self.block_table.gpu[row_idx, normalized_cols] = torch.as_tensor(
+            np.asarray(block_ids, dtype=np.int32),
+            dtype=torch.int32,
+            device=self.block_table.gpu.device,
+        )
 
     def clear_row(self, row_idx: int) -> None:
         num_blocks = self.num_blocks_per_row[row_idx]

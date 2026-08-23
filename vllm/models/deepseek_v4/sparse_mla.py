@@ -339,13 +339,17 @@ class DeepseekV4FlashMLAMetadataBuilder(
         """
         cls = type(self)
         buffer = cls._shared_req_id_buffers.get(self.device.index)
-        if buffer is None:
+        needed = self.req_id_per_token_buffer.shape
+        if buffer is None or buffer.shape[0] < needed[0]:
+            # Grow on demand: the first instance to allocate must not pin the
+            # size for every later (possibly larger) builder on this device.
             buffer = torch.empty(
-                self.req_id_per_token_buffer.shape,
+                needed,
                 dtype=torch.int32,
                 device=self.device,
             )
             cls._shared_req_id_buffers[self.device.index] = buffer
+            cls._req_id_cache_key = None  # realloc invalidated the contents
         if cls._req_id_cache_key is not cm.query_start_loc_cpu:
             starts = np.asarray(cm.query_start_loc_cpu, dtype=np.int32)
             seg_lengths = np.diff(starts)

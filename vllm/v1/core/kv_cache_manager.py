@@ -714,6 +714,17 @@ class KVCacheManager:
                 logical_page_count=handoff.logical_page_count_by_layer[layer_name],
             )
 
+    def release_unified_kv_pages(
+        self,
+        request_id: str,
+        logical_page_ids_by_group: dict[int, Sequence[int]],
+    ) -> dict[int, list[KVCacheBlock]]:
+        """Release selected producer pages without finishing the request."""
+        return self.coordinator.release_unified_kv_pages(
+            request_id,
+            logical_page_ids_by_group,
+        )
+
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""
         return self.get_blocks(request_id).get_block_ids()

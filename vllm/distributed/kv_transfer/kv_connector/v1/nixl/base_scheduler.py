@@ -144,6 +144,10 @@ class NixlBaseConnectorScheduler:
         self._peer_fetch_ids_by_request: dict[ReqId, int] = {}
         self._last_worker_meta: object | None = None
         self._pending_unified_kv_admission_commands = {}
+        self._pending_unified_kv_warm_releases: dict[tuple, Any] = {}
+        # Ranks that have reported each not-yet-complete release, accumulated
+        # across steps until the expected worker count is reached.
+        self._unified_kv_warm_release_ranks: dict[tuple, set[int]] = {}
         self._last_heartbeat_time: float = 0.0
 
         # Gather Sliding Window sizes for each kv cache group (if any) in number of
@@ -205,7 +209,18 @@ class NixlBaseConnectorScheduler:
         # effectively disabled for Bidirectional KV transfer.
         if params is None or not params.get("do_remote_prefill"):
             return
-        handoff = get_unified_kv_request_handoff(params, request_id=request.request_id)
+        if request.abort_immediately:
+            # Synthetic cleanup notification for a request the API server
+            # rejected before admission: it carries the serving-layer body id,
+            # not the engine id the handoff was issued to, so the ownership
+            # check would spuriously fail and kill the engine. The request
+            # never runs; the free path in request_finished keys off the
+            # remote ids inside params, not the local request id.
+            handoff = get_unified_kv_request_handoff(params)
+        else:
+            handoff = get_unified_kv_request_handoff(
+                params, request_id=request.request_id
+            )
         if self._unified_kv_demand_enabled or (
             handoff is not None and "partial" in handoff.transfer_mode_by_layer.values()
         ):
@@ -446,9 +461,12 @@ class NixlBaseConnectorScheduler:
         """
         if not self._unified_kv_peer_fetch_enabled or prefill_request_id <= 0:
             import logging
+
             logging.getLogger(__name__).warning(
                 "UKV install SKIPPED: peer_fetch_enabled=%s prefill_request_id=%s",
-                self._unified_kv_peer_fetch_enabled, prefill_request_id)
+                self._unified_kv_peer_fetch_enabled,
+                prefill_request_id,
+            )
             return
         rows = tuple(tuple(int(block) for block in group) for group in block_ids)
         if not rows or not rows[0]:
@@ -506,8 +524,10 @@ class NixlBaseConnectorScheduler:
         config = get_unified_kv_config()
         if not config.enabled or config.role != "producer":
             return None
-        # Handoff policies describe the destination, not the producer.
-        target_config = replace(config, role="consumer")
+        # Handoff policies describe the destination, not the producer. The
+        # consumer view must also carry the placement conservation validates
+        # for, which is a property of the real consumer's own config.
+        target_config = replace(config, role="consumer", page_placement="worker")
         policy_map = UnifiedKVPolicyMap.from_kv_cache_config(
             target_config, self.kv_cache_config
         )
@@ -563,6 +583,8 @@ class NixlBaseConnectorScheduler:
             remote_owner_by_layer={
                 layer_name: self.engine_id for layer_name in partial_layers
             },
+            request_generation=request.request_generation,
+            handoff_epoch=request.request_generation,
         )
 
     def queue_unified_kv_admission_commands(self, metadata: object | None) -> None:
@@ -696,6 +718,36 @@ class NixlBaseConnectorScheduler:
             return
         if not isinstance(worker_meta, UnifiedKVWarmPageWorkerMetadata):
             return
+        for release in worker_meta.releases:
+            expected_workers = max(
+                1,
+                int(getattr(release, "expected_tp_size", 1)),
+            )
+            if worker_meta.expected_workers < expected_workers:
+                raise ValueError(
+                    "Unified KV warm release metadata expects more workers than "
+                    "the aggregated connector output."
+                )
+            existing = self._pending_unified_kv_warm_releases.get(release.identity)
+            if existing is not None and existing != release:
+                raise ValueError(
+                    f"Conflicting Unified KV warm release {release.identity!r}."
+                )
+            if existing is not None:
+                continue
+            # Each worker drains its release exactly once, so ranks must be
+            # accumulated across steps: different producer ranks can process
+            # their paired consumer's notification on different steps, and a
+            # rank set covering only the current step would drop the release.
+            rank_sets = worker_meta.release_rank_sets()
+            ranks = self._unified_kv_warm_release_ranks.setdefault(
+                release.identity, set()
+            )
+            ranks.update(rank_sets.get(release.identity, ()))
+            if len(ranks) < expected_workers:
+                continue
+            self._unified_kv_warm_release_ranks.pop(release.identity, None)
+            self._pending_unified_kv_warm_releases[release.identity] = release
         for request_id, candidates in worker_meta.to_candidates().items():
             existing = self._unified_kv_warm_candidates.get(request_id)
             if existing is None:
@@ -717,6 +769,12 @@ class NixlBaseConnectorScheduler:
                             f"{request_id!r}/{layer_name!r}."
                         )
                     existing[layer_name] = candidate
+
+    def take_unified_kv_warm_releases(self) -> tuple[Any, ...]:
+        """Take releases that have acknowledgements from every producer rank."""
+        releases = tuple(self._pending_unified_kv_warm_releases.values())
+        self._pending_unified_kv_warm_releases.clear()
+        return releases
 
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
         """Consume worker metadata and stop heartbeating completed requests."""

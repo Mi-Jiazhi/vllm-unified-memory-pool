@@ -108,11 +108,8 @@ class CudaRTLibrary:
             # the first "libcudart" match by address, which can be a stub
             # (e.g. tilelang's libcudart_stub.so) when injected profilers
             # change the load order. The stub has no real symbols.
-            so_file = (
-                envs.VLLM_CUDART_SO_PATH
-                or find_loaded_library(
-                    "libamdhip64" if current_platform.is_rocm() else "libcudart"
-                )
+            so_file = envs.VLLM_CUDART_SO_PATH or find_loaded_library(
+                "libamdhip64" if current_platform.is_rocm() else "libcudart"
             )
             assert so_file is not None, (
                 "libcudart is not loaded in the current process, "

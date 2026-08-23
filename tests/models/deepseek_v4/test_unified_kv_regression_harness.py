@@ -81,7 +81,8 @@ def test_pd_mode_forces_partial_page16_configuration():
     assert env["UNIFIED_KV"] == "1"
     assert env["UNIFIED_KV_ROLE"] == "consumer"
     assert env["UNIFIED_KV_WARM_POLICY"] == "score_topk"
-    assert env["UNIFIED_KV_WARM_PAGE_BUDGET"] == "32"
+    assert env["UNIFIED_KV_RESIDENT_PAGE_RATIO"] == "0.4"
+    assert env["UNIFIED_KV_WARM_PAGE_BUDGET"] == "0"
     assert env["UNIFIED_KV_CSA_STORAGE_PAGE_SIZE"] == "16"
     assert env["UNIFIED_KV_REQUIRE_HANDOFF"] == "1"
 
