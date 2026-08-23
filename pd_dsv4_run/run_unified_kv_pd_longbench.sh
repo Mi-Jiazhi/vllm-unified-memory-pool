@@ -164,12 +164,15 @@ CUDA_MPS_LOG_DIRECTORY="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}" \
   >"${UNIFIED_KV_PD_PREFILL_LOG:-/tmp/unified_kv_pd_prefill.log}" 2>&1 &
 P_PID=$!
 
-# Decode runs the breakable-cudagraph path: PIECEWISE only (the FULL decode
-# capture triggers a DeepGEMM JIT load mid-capture, which is illegal), and the
-# capture list is capped at 64 tokens because the 51-size default blows the
-# 0.9-utilization budget (~16 GiB of per-bucket graphs). The memory estimate
-# over-reports the same way, so it is disabled for this role.
-DECODE_CC_DEFAULT='--compilation-config {"max_cudagraph_capture_size":64,"cudagraph_mode":"PIECEWISE"}'
+# Decode keeps the default FULL_AND_PIECEWISE capture: the FULL decode pass is
+# what gives capture-time dummy runs real attention metadata, which the fused
+# single-graph split path (local + in-graph wait + remote in one CUDA graph)
+# requires — pinning PIECEWISE-only silently degrades it to the split
+# two-graph fallback. DeepGEMM is disabled via env in this script, so the
+# mid-capture JIT load that motivated the old PIECEWISE pin does not occur.
+# The 51-bucket FULL graph set needs ~16 GiB, so the decode memory-utilization
+# default is 0.85 (0.9 OOMs during capture, verified 2026-08-23).
+DECODE_CC_DEFAULT='--compilation-config {"max_cudagraph_capture_size":512,"cudagraph_mode":"FULL_AND_PIECEWISE"}'
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 UNIFIED_KV_ROLE=consumer \
 UNIFIED_KV_PAGE_PLACEMENT=worker \
@@ -177,7 +180,7 @@ UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}" \
 VLLM_NIXL_SIDE_CHANNEL_PORT=5659 \
 VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 \
   "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
-  --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.9}" \
+  --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.85}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \
   ${UNIFIED_KV_PD_DECODE_EXTRA_ARGS:-$DECODE_CC_DEFAULT} \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' \
