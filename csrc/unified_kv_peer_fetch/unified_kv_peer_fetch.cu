@@ -65,7 +65,15 @@ namespace py = pybind11;
 // ---------------------------------------------------------------------------
 
 constexpr int UKV_MAX_BATCH_REQUESTS = 256;
-constexpr int UKV_MAX_MISS_PAGES = 8192;
+// Static per-event miss-page bound. The pre-submit eligibility check charges
+// num_tokens * topk_width distinct pages (the worst case where every top-k
+// selection of every row is a distinct remote page), so this constant caps
+// the batch size the peer-fetch fast path serves: with a decode top-k width
+// of 512 it must cover bs * 512 or the submit falls back to the host-mediated
+// path (~30x TPOT). The compact plan dedups to roughly a quarter of the
+// bound in practice; 32768 covers bs=64 at width 512 and costs 128 KiB in
+// the FetchRequest block.
+constexpr int UKV_MAX_MISS_PAGES = 32768;
 constexpr int UKV_MAX_PAGES_PER_REQUEST = 8192;
 constexpr int UKV_BITMAP_WORDS_PER_REQUEST = UKV_MAX_PAGES_PER_REQUEST / 32;
 constexpr int UKV_REQUEST_TABLE_SLOTS = 2048;

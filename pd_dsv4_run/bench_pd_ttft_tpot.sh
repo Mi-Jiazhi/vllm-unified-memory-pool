@@ -148,13 +148,15 @@ P_PID=$!
 
 # Optional torch profiler on the decode role: set BENCH_PROFILE_DIR to record
 # traces around the measured workload (start/stop profile bracket the bench).
+# with_stack defaults off: python-stack recording multiplies trace size and
+# worker export time; enable via BENCH_PROFILE_WITH_STACK=1 when needed.
 PROFILE_ARGS=()
 if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
   mkdir -p "$BENCH_PROFILE_DIR"
   PROFILE_ARGS=(
     --profiler-config.profiler torch
     --profiler-config.torch_profiler_dir "$BENCH_PROFILE_DIR"
-    --profiler-config.torch_profiler_with_stack=true
+    --profiler-config.torch_profiler_with_stack="${BENCH_PROFILE_WITH_STACK:-false}"
   )
 fi
 
