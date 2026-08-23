@@ -197,9 +197,18 @@ class _NamespaceState:
 class WorkerStagingWorkspace:
     """Cursor allocator for one worker's sequential staging events.
 
-    The backing tensor is stable for the workspace lifetime. One event owns the
-    whole arena at a time, so reservations need only advance a cursor and event
-    release resets that cursor in constant time.
+    The backing tensor is stable for the workspace lifetime. With the default
+    single partition one event owns the whole arena at a time, so reservations
+    need only advance a cursor and event release resets that cursor in
+    constant time.
+
+    With ``partitions=N`` (N >= 2) the buffer is multi-buffered: events rotate
+    through the N partitions, each with its own owner and cursor, and a new
+    event only waits for the event N layers back (the previous user of the
+    same partition) instead of the immediately preceding layer. Slot ids stay
+    absolute over the whole buffer, so registered regions (NIXL descriptors,
+    the peer-fetch IPC region) and every consumer of ``buffer`` keep working
+    unchanged; only the producer's write base moves per event.
     """
 
     def __init__(
@@ -209,11 +218,24 @@ class WorkerStagingWorkspace:
         device: torch.device | str | None = None,
         dtype: torch.dtype = torch.uint8,
         allocate: bool = True,
+        partitions: int = 1,
     ):
+        if partitions < 1:
+            raise ValueError(f"partitions must be positive, got {partitions}.")
+        if geometry.capacity_pages % partitions != 0:
+            raise ValueError(
+                f"capacity_pages {geometry.capacity_pages} is not divisible "
+                f"by partitions {partitions}."
+            )
         self.geometry = geometry
+        self.partitions = partitions
         self._epochs: dict[int, int] = {}
-        self._active_owner: tuple[int, int] | None = None
-        self._cursor = 0
+        self._active_owners: list[tuple[int, int] | None] = [None] * partitions
+        self._cursors: list[int] = [0] * partitions
+        self._next_partition = 0
+        # Partition of the most recent begin_event; the fetch publisher reads
+        # it to derive the producer's staging slot base for the event.
+        self.current_partition = 0
         self.buffer: torch.Tensor | None = None
         if allocate:
             self.buffer = torch.zeros(
@@ -227,24 +249,44 @@ class WorkerStagingWorkspace:
         return self.geometry.capacity_pages
 
     @property
+    def event_capacity_pages(self) -> int:
+        """Slots one event may occupy: the whole buffer per partition."""
+        return self.geometry.capacity_pages // self.partitions
+
+    @property
     def total_bytes(self) -> int:
         return self.geometry.total_bytes
 
     @property
+    def next_partition(self) -> int:
+        """Partition the next begin_event will claim (peek, no side effect)."""
+        return self._next_partition
+
+    def partition_slot_base(self, partition: int) -> int:
+        return partition * self.event_capacity_pages
+
+    @property
     def free_pages(self) -> int:
-        return self.capacity_pages - self._cursor
+        """Free slots in partition 0 (the only partition unless doubled)."""
+        partition = 0
+        base = self.partition_slot_base(partition)
+        return self.event_capacity_pages - (self._cursors[partition] - base)
 
     def begin_event(self, namespace_id: int) -> int:
-        """Claim the arena for a new event and return its namespace epoch."""
-        if self._active_owner is not None:
+        """Claim the next partition for a new event; return its epoch."""
+        partition = self._next_partition
+        if self.partitions > 1:
+            self._next_partition = (self._next_partition + 1) % self.partitions
+        if self._active_owners[partition] is not None:
             raise RuntimeError(
-                "Unified KV worker staging workspace is already owned by "
-                f"event {self._active_owner}."
+                f"Unified KV worker staging workspace partition {partition} "
+                f"is already owned by event {self._active_owners[partition]}."
             )
         epoch = self._epochs.get(namespace_id, 0) + 1
         self._epochs[namespace_id] = epoch
-        self._active_owner = (namespace_id, epoch)
-        self._cursor = 0
+        self._active_owners[partition] = (namespace_id, epoch)
+        self._cursors[partition] = self.partition_slot_base(partition)
+        self.current_partition = partition
         return epoch
 
     def reserve(self, namespace_id: int, fetch_epoch: int, page_count: int) -> range:
@@ -252,20 +294,23 @@ class WorkerStagingWorkspace:
         if page_count < 0:
             raise ValueError(f"page_count must be non-negative, got {page_count}.")
         owner = (namespace_id, fetch_epoch)
-        if self._active_owner != owner:
+        matches = [p for p in range(self.partitions)
+                   if self._active_owners[p] == owner]
+        if not matches:
             raise RuntimeError(
                 "Unified KV worker staging reservation does not own the arena: "
-                f"expected {self._active_owner}, got {owner}."
+                f"expected owner {owner}."
             )
-        stop = self._cursor + page_count
-        if stop > self.capacity_pages:
+        partition = matches[0]
+        stop = self._cursors[partition] + page_count
+        if stop > self.partition_slot_base(partition) + self.event_capacity_pages:
             raise StagingOverflowError(
                 required_pages=stop,
                 capacity_pages=self.capacity_pages,
                 page_bytes=self.geometry.page_bytes,
             )
-        slots = range(self._cursor, stop)
-        self._cursor = stop
+        slots = range(self._cursors[partition], stop)
+        self._cursors[partition] = stop
         return slots
 
     def is_stale(self, namespace_id: int, epoch: int) -> bool:
@@ -275,14 +320,17 @@ class WorkerStagingWorkspace:
     def release_event(self, namespace_id: int, epoch: int) -> int:
         """Reset the active event in constant time if its owner token matches."""
         owner = (namespace_id, epoch)
-        if self._active_owner != owner:
+        matches = [p for p in range(self.partitions)
+                   if self._active_owners[p] == owner]
+        if not matches:
             raise RuntimeError(
                 "Unified KV worker staging release does not own the arena: "
-                f"expected {self._active_owner}, got {owner}."
+                f"expected owner {owner}."
             )
-        released = self._cursor
-        self._cursor = 0
-        self._active_owner = None
+        partition = matches[0]
+        released = self._cursors[partition]
+        self._cursors[partition] = self.partition_slot_base(partition)
+        self._active_owners[partition] = None
         return released
 
     def release_after_event(

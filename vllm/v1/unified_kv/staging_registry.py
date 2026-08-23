@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any, Protocol
 
 from vllm.v1.unified_kv.replacement import (
@@ -28,6 +30,10 @@ class StagingProviderProtocol(Protocol):
     def submit(self, **kwargs): ...
 
     def wait(self, prepared) -> None: ...
+
+    def wait_stream(self, prepared) -> None: ...
+
+    def wait_host(self, prepared) -> None: ...
 
     def copy_staged_page_to_persistent(
         self,
@@ -395,9 +401,22 @@ def register_csa_staging_providers(
                 "switching modes."
             )
     elif worker_page_placement:
+        # Multi-buffer the workspace: the buffer holds N per-event partitions
+        # so layer i's fetch only waits for layer i-N's admission copies, not
+        # layer i-1's. Slot ids stay absolute over the whole buffer, keeping
+        # NIXL descriptors and the peer-fetch IPC region unchanged.
+        partitions = int(os.environ.get("UNIFIED_KV_STAGING_PARTITIONS", "2"))
+        if partitions < 1:
+            raise ValueError(
+                f"UNIFIED_KV_STAGING_PARTITIONS must be positive, got {partitions}."
+            )
+        workspace_geometry = replace(
+            geometry, capacity_pages=geometry.capacity_pages * partitions
+        )
         _registered_arena = WorkerStagingWorkspace(
-            geometry,
+            workspace_geometry,
             device=first_pool.device,
+            partitions=partitions,
         )
     else:
         _registered_arena = StagingArena(

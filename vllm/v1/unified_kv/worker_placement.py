@@ -25,6 +25,7 @@ the flow without changing its semantics:
 from __future__ import annotations
 
 import os
+import time
 from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -41,6 +42,27 @@ from vllm.v1.unified_kv.worker_lru import (
 # int32, so 2**32 keys per request keep the packed key injective in int64.
 _REQ_KEY_STRIDE = 1 << 32
 
+_DRAIN_TIMING = os.environ.get("UNIFIED_KV_ADMISSION_DRAIN_TIMING") == "1"
+_drain_stats = {"count": 0, "wait_ns": 0, "total_ns": 0, "max_ns": 0}
+_DRAIN_LOG_EVERY = 500
+
+
+def _record_drain_timing(wait_ns: int, total_ns: int) -> None:
+    s = _drain_stats
+    s["count"] += 1
+    s["wait_ns"] += wait_ns
+    s["total_ns"] += total_ns
+    s["max_ns"] = max(s["max_ns"], total_ns)
+    if s["count"] % _DRAIN_LOG_EVERY == 0:
+        n = s["count"]
+        print(
+            f"ukv-admission drain timing: n={n} "
+            f"avg_wait={s['wait_ns'] / n / 1e3:.1f}us "
+            f"avg_total={s['total_ns'] / n / 1e3:.1f}us "
+            f"max_total={s['max_ns'] / 1e3:.1f}us",
+            flush=True,
+        )
+
 
 class AdmissionPipeline:
     """Per-worker coordinator that runs admission on the C++ worker thread.
@@ -48,8 +70,13 @@ class AdmissionPipeline:
     One layer's admission (page grouping, LRU plan, staged copies, commit)
     overlaps the same layer's attention on the GPU and the next layer's host
     work. The single synchronization point is :meth:`drain`, invoked before
-    the next layer's fetch claims the staging arena and once at the end of
-    the step for the trailing layer.
+    the next fetch claims the same staging partition and once at the end of
+    the step for the trailing layers.
+
+    With a multi-buffered workspace, events rotate through N staging
+    partitions and each partition has its own pending slot: the drain before
+    layer i's fetch only waits for layer i-N's admission (the previous user
+    of that partition), giving the copies N-1 extra layers of cover.
     """
 
     def __init__(self, worker_lru) -> None:
@@ -59,11 +86,12 @@ class AdmissionPipeline:
         self.worker_lru = worker_lru
         self._worker = module.AdmissionWorker(worker_lru)
         self._tag = 0
-        self._pending: tuple | None = None
+        self._pending: dict[int, tuple] = {}
+        self._last_submit_partition = 0
 
     @property
     def has_pending(self) -> bool:
-        return self._pending is not None
+        return bool(self._pending)
 
     def submit(
         self,
@@ -86,13 +114,20 @@ class AdmissionPipeline:
         access_steps: Sequence[int],
         rows_by_req: Sequence[Sequence[int]],
         tokens_per_page: int,
+        staging_slot_base: int = 0,
+        staging_partition: int = 0,
     ) -> None:
         """Hand one layer's admission to the worker thread.
 
         Must be called before the staging-consuming attention kernels are
         queued; call :meth:`signal_consumed` once they are.
+        ``staging_slot_base`` shifts the compact copy slots into this event's
+        arena partition; ``staging_partition`` selects the pending slot.
         """
-        if self._pending is not None:
+        partition = int(staging_partition)
+        if partition < 0:
+            raise ValueError(f"invalid staging partition {partition}")
+        if partition in self._pending:
             raise RuntimeError("admission pipeline already has a pending layer")
         self._tag += 1
         self._worker.submit(
@@ -116,31 +151,36 @@ class AdmissionPipeline:
             [list(row) for row in rows_by_req],
             tokens_per_page,
             num_requests,
+            staging_slot_base,
         )
-        self._pending = (
+        self._pending[partition] = (
             self._tag,
             prepared,
             provider,
             worker_patch,
             worker_patch_batch,
         )
+        self._last_submit_partition = partition
 
     def signal_consumed(self) -> None:
         """Report that this layer's staging-consuming kernels are queued."""
-        if self._pending is not None:
-            self._worker.signal_consumed(self._pending[0])
+        pending = self._pending.get(self._last_submit_partition)
+        if pending is not None:
+            self._worker.signal_consumed(pending[0])
 
-    def drain(self) -> None:
-        """Finish the pending layer: patch the block table, release the arena.
+    def drain(self, partition: int = 0) -> None:
+        """Finish the partition's pending layer: patch, release the arena half.
 
         Blocks only while the worker thread genuinely lags; in steady state
-        the layer's own attention covered the admission latency.
+        one full extra layer of work covered the admission latency.
         """
-        if self._pending is None:
+        pending = self._pending.pop(partition, None)
+        if pending is None:
             return
-        tag, prepared, provider, worker_patch, worker_patch_batch = self._pending
-        self._pending = None
+        tag, prepared, provider, worker_patch, worker_patch_batch = pending
+        t0 = time.perf_counter_ns() if _DRAIN_TIMING else 0
         remaps = self._worker.wait_result(tag)
+        t1 = time.perf_counter_ns() if _DRAIN_TIMING else 0
         if remaps:
             if worker_patch_batch is not None:
                 worker_patch_batch(remaps)
@@ -148,6 +188,8 @@ class AdmissionPipeline:
                 for remap in remaps:
                     worker_patch(remap)
         provider.release_after_host_sync(prepared)
+        if _DRAIN_TIMING:
+            _record_drain_timing(t1 - t0, time.perf_counter_ns() - t0)
 
     def discard(self) -> None:
         """Fault path: let the worker finish, but skip patch and release.
@@ -156,10 +198,10 @@ class AdmissionPipeline:
         the wait here only keeps the worker's copies from racing a later
         fetch that reuses the arena.
         """
-        if self._pending is None:
+        pending = self._pending.pop(self._last_submit_partition, None)
+        if pending is None:
             return
-        tag = self._pending[0]
-        self._pending = None
+        tag = pending[0]
         self._worker.signal_consumed(tag)
         self._worker.wait_result(tag)
 
@@ -189,9 +231,10 @@ def get_admission_pipeline(worker_lru) -> AdmissionPipeline | None:
 
 
 def drain_admission_pipeline() -> None:
-    """End-of-step hook: finish any trailing layer's deferred admission."""
+    """End-of-step hook: finish any trailing layers' deferred admissions."""
     if _ADMISSION_PIPELINE is not None:
-        _ADMISSION_PIPELINE.drain()
+        for partition in list(_ADMISSION_PIPELINE._pending):
+            _ADMISSION_PIPELINE.drain(partition)
 
 
 def _unique_pages_by_request(

@@ -62,7 +62,16 @@ class StagingPageRequest:
 
 
 class StagingFetchTicket(Protocol):
-    """One submitted page batch whose completion can be waited and released."""
+    """One submitted page batch whose completion can be waited and released.
+
+    ``order_stream``/``check_fault`` split ``wait`` so latency-critical
+    callers can enqueue consumers before the host observes completion;
+    tickets that only implement ``wait`` are still accepted (full wait).
+    """
+
+    def order_stream(self) -> None: ...
+
+    def check_fault(self) -> None: ...
 
     def wait(self, timeout_s: float | None = None) -> None: ...
 

@@ -127,6 +127,13 @@ class PreparedStagingFetch:
     # arithmetic instead of materializing the page-slot table. Unlike the
     # resolver above, this flag survives table materialization.
     compact_slots: bool = False
+    # First arena slot of this event's partition in a double-buffered
+    # workspace; zero for a single-partition arena. Compact position i is
+    # staged at absolute slot (staging_slot_base + i).
+    staging_slot_base: int = 0
+    # Which workspace partition this event claimed (0 for single-partition
+    # arenas); the admission pipeline keys its pending slot on it.
+    staging_partition: int = 0
 
     # Existing call sites pass these straight to FlashMLA. The names differ only
     # in Python; the tensors and the interface are identical.
@@ -152,6 +159,12 @@ class PreparedStagingFetch:
 class _CompletedStagingFetchTicket:
     """No-op ticket for a fetch satisfied entirely by retained pages."""
 
+    def order_stream(self) -> None:
+        pass
+
+    def check_fault(self) -> None:
+        pass
+
     def wait(self, timeout_s=None) -> None:
         del timeout_s
 
@@ -162,10 +175,12 @@ class _CompletedStagingFetchTicket:
 class _PeerFetchStagingTicket:
     """Ticket whose completion is a device event, not a host poll (§13).
 
-    ``wait`` only orders the main stream behind the copy; the bytes are ready to
-    the consuming kernels without the host ever observing completion. A fault
-    raised by the producer is checked here because this is the first point where
-    reporting it can still precede the reader.
+    ``order_stream`` only orders the main stream behind the copy; the bytes
+    are ready to the consuming kernels without the host ever observing
+    completion. ``check_fault`` is the host-side observation point for a
+    terminal producer fault: it must run before the step's output is
+    delivered, but not before the consuming kernels are enqueued — the
+    stream ordering alone protects the reader.
     """
 
     __slots__ = ("_session", "_fetch_seq", "_joined")
@@ -175,13 +190,44 @@ class _PeerFetchStagingTicket:
         self._fetch_seq = fetch_seq
         self._joined = False
 
-    def wait(self, timeout_s=None) -> None:
-        del timeout_s
+    def order_stream(self) -> None:
+        """Order the current stream behind the copy (host returns at once)."""
         if self._joined:
             return
         self._joined = True
-        self._session.wait_fetch_done()
+        if getattr(self._session, "supports_in_stream_completion", False):
+            # In-stream spin: same ordering as the event join, and the very
+            # launch a fused segment graph records as its wait node.
+            self._session.wait_completion_in_stream()
+        else:
+            self._session.wait_fetch_done()
+
+    def check_fault(self) -> None:
+        """Observe a terminal fault; blocking read of the control block."""
         self._session.raise_on_fault()
+
+    @property
+    def session(self):
+        """The peer-fetch session that owns this fetch's protocol blocks."""
+        return self._session
+
+    @property
+    def supports_in_graph_wait(self) -> bool:
+        """This fetch can be waited out inside a captured CUDA graph."""
+        return getattr(self._session, "supports_in_stream_completion", False)
+
+    def mark_ordered_in_graph(self) -> None:
+        """Record that a captured graph node already ordered the stream."""
+        self._joined = True
+
+    def arm_snapshot(self) -> None:
+        """Arm the pinned control snapshot after the consuming launch."""
+        self._session.arm_snapshot()
+
+    def wait(self, timeout_s=None) -> None:
+        del timeout_s
+        self.order_stream()
+        self.check_fault()
 
     def close(self) -> None:
         # The producer owns the published request; abandoning the wait would let
@@ -205,6 +251,7 @@ class _PeerFetchPageSlots:
     request_page_offsets: torch.Tensor
     logical_page_ids: torch.Tensor
     total_pages: torch.Tensor
+    staging_slot_base: int = 0
 
     def __call__(self) -> tuple[tuple[ResidencyKey, int], ...]:
         offsets = self.request_page_offsets.cpu().tolist()
@@ -224,7 +271,7 @@ class _PeerFetchPageSlots:
                             logical_page_id=pages[slot],
                             request_generation=generation,
                         ),
-                        slot,
+                        self.staging_slot_base + slot,
                     )
                 )
         return tuple(table)
@@ -667,6 +714,11 @@ class UnifiedKVStagingProvider:
             )
         self._peer_fetch = session
         self._peer_fetch_request_ids = request_id_lookup
+
+    @property
+    def peer_fetch_session(self):
+        """The negotiated peer-fetch session, when one is installed."""
+        return self._peer_fetch
 
     def lookup_admission_command(self, identity):
         """Resolve the command currently bound by the connector worker."""
@@ -1334,7 +1386,10 @@ class UnifiedKVStagingProvider:
                 # sync would drain the GPU pipeline on the fetch hot path.
                 ids_host_validated=True,
             )
-            if self._arena.capacity_pages < miss_page_bound:
+            event_capacity = getattr(
+                self._arena, "event_capacity_pages", self._arena.capacity_pages
+            )
+            if event_capacity < miss_page_bound:
                 raise PeerFetchUnavailable(
                     "staging workspace cannot cover this step's static "
                     "miss-page upper bound"
@@ -1354,6 +1409,18 @@ class UnifiedKVStagingProvider:
 
         arena = self._arena
         fetch_epoch = arena.begin_event(self._namespace_id)
+        # Double-buffered workspaces alternate the half an event writes; the
+        # producer needs the absolute slot base to address the right half.
+        slot_base = (
+            arena.partition_slot_base(arena.current_partition)
+            if isinstance(arena, WorkerStagingWorkspace)
+            else 0
+        )
+        partition = (
+            arena.current_partition
+            if isinstance(arena, WorkerStagingWorkspace)
+            else 0
+        )
         try:
             # Step 1-2: the slot must be writable before the request is written.
             session.wait_request_slot()
@@ -1372,6 +1439,7 @@ class UnifiedKVStagingProvider:
                 prefill_request_ids=prefill_request_ids,
                 num_requests=num_requests,
                 layer_index=layer_index,
+                staging_slot_base=slot_base,
             )
             # Step 4: the same compact positions become staging token indices.
             staging_token_indices, staging_token_counts = (
@@ -1382,11 +1450,15 @@ class UnifiedKVStagingProvider:
                     token_to_request=token_to_request,
                     request_page_offsets=request_page_offsets,
                     logical_page_ids=logical_page_ids,
+                    staging_slot_base=slot_base,
                 )
             )
-            # Steps 5-8: the completion spin is queued now and joined by
-            # ``wait()`` after the caller has issued local attention.
-            session.enqueue_completion_wait(fetch_seq)
+            # Steps 5-8, legacy path: the side-stream completion spin is
+            # queued now and joined by ``wait()`` after local attention. The
+            # in-stream path skips it — the spin runs on the calling stream
+            # (or inside the fused segment graph) instead.
+            if not getattr(session, "supports_in_stream_completion", False):
+                session.enqueue_completion_wait(fetch_seq)
 
             if _fetch_trace_path is not None:
                 # Debug-only fetch telemetry (UNIFIED_KV_FETCH_TRACE): one
@@ -1433,8 +1505,11 @@ class UnifiedKVStagingProvider:
                     request_page_offsets=request_page_offsets,
                     logical_page_ids=logical_page_ids,
                     total_pages=total_pages,
+                    staging_slot_base=slot_base,
                 ),
                 compact_slots=True,
+                staging_slot_base=slot_base,
+                staging_partition=partition,
             )
         except Exception:
             # A failure after publication cannot be unwound, but the arena event
@@ -1797,7 +1872,7 @@ class UnifiedKVStagingProvider:
             copy_staging_slots_to_persistent(
                 prepared.staging_cache,
                 target_cache,
-                source_slots,
+                [slot + prepared.staging_slot_base for slot in source_slots],
                 target_block_ids,
             )
             self._record_copy()
@@ -1922,22 +1997,51 @@ class UnifiedKVStagingProvider:
             self._replacement_transactions.pop(key, None)
             self._replacement_caches.pop(key, None)
 
-    def wait(self, prepared: PreparedStagingFetch) -> None:
+    def wait_stream(self, prepared: PreparedStagingFetch) -> None:
+        """Order the current stream behind the fetch; the host returns at once.
+
+        Split from :meth:`wait` so consuming kernels can be enqueued without
+        the host first observing fetch completion: the device-side event
+        ordering alone protects the reader. Tickets without the split
+        interface (test doubles) fall back to a full wait.
+        """
         if prepared.released or prepared.staged:
             return
+        order_stream = getattr(prepared.ticket, "order_stream", None)
         try:
-            prepared.ticket.wait()
+            if order_stream is None:
+                prepared.ticket.wait()
+            else:
+                order_stream()
         except Exception:
             self.abort(prepared)
             raise
-        if self._arena.is_stale(prepared.namespace_id, prepared.fetch_epoch):
-            self.abort(prepared)
-            raise RuntimeError(
-                f"Unified KV staging completion for layer {self._layer_name!r} "
-                f"has stale epoch {prepared.fetch_epoch}."
-            )
-        if self._residency_store is not None and prepared.fetched_page_keys:
-            try:
+
+    def wait_host(self, prepared: PreparedStagingFetch) -> None:
+        """Observe fetch faults and finish staging bookkeeping (host-blocking).
+
+        The terminal-fault D2H read completes only after the fetch, so callers
+        enqueue their consuming kernels first (:meth:`wait_stream`) and defer
+        this half past the launch; the check still precedes delivery of the
+        step's output. Must run before the arena is released: the residency
+        transitions expect the STAGED state it installs.
+        """
+        if prepared.released or prepared.staged:
+            return
+        try:
+            check_fault = getattr(prepared.ticket, "check_fault", None)
+            if check_fault is None:
+                prepared.ticket.wait()
+            else:
+                prepared.ticket.order_stream()
+                check_fault()
+            if self._arena.is_stale(prepared.namespace_id, prepared.fetch_epoch):
+                self.abort(prepared)
+                raise RuntimeError(
+                    f"Unified KV staging completion for layer {self._layer_name!r} "
+                    f"has stale epoch {prepared.fetch_epoch}."
+                )
+            if self._residency_store is not None and prepared.fetched_page_keys:
                 self._residency_store.transition_many(
                     [
                         {
@@ -1950,10 +2054,14 @@ class UnifiedKVStagingProvider:
                         for key in prepared.fetched_page_keys
                     ]
                 )
-            except Exception:
-                self.abort(prepared)
-                raise
+        except Exception:
+            self.abort(prepared)
+            raise
         prepared.staged = True
+
+    def wait(self, prepared: PreparedStagingFetch) -> None:
+        self.wait_stream(prepared)
+        self.wait_host(prepared)
 
     def release_after_host_sync(self, prepared: PreparedStagingFetch) -> None:
         """Release a fetch whose consumers are already known complete.

@@ -458,6 +458,7 @@ def test_compact_position_is_the_only_page_to_staging_map(ext, device):
         "request_page_offsets",
         "logical_page_ids",
         "total_pages",
+        "staging_slot_base",
     }
 
 

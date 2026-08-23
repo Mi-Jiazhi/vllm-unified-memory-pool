@@ -682,7 +682,8 @@ class AdmissionWorker {
               std::optional<std::vector<int64_t>> prompt_lens,
               std::vector<int64_t> access_steps,
               std::vector<std::vector<int64_t>> block_rows,
-              int64_t tokens_per_page, int64_t num_requests) {
+              int64_t tokens_per_page, int64_t num_requests,
+              int64_t staging_slot_base) {
     TORCH_CHECK(persistent_cache.dim() == 3 &&
                     persistent_cache.size(-1) == 584,
                 "persistent cache must have shape [blocks, storage, 584]");
@@ -708,6 +709,7 @@ class AdmissionWorker {
     task->block_rows = std::move(block_rows);
     task->tokens_per_page = tokens_per_page;
     task->num_requests = num_requests;
+    task->staging_slot_base = staging_slot_base;
     task->inputs_ready = make_event();
     {
       const c10::cuda::CUDAGuard guard(task->page_ids.device());
@@ -771,6 +773,7 @@ class AdmissionWorker {
     std::vector<std::vector<int64_t>> block_rows;
     int64_t tokens_per_page = 0;
     int64_t num_requests = 0;
+    int64_t staging_slot_base = 0;
     cudaEvent_t inputs_ready = nullptr;
     cudaEvent_t consumed = nullptr;
     bool consumed_set = false;
@@ -868,7 +871,10 @@ class AdmissionWorker {
         if (remap.compact_slot < 0) {
           continue;  // defensive; plan only emits pages from the miss list
         }
-        slots.push_back(remap.compact_slot);
+        // Compact positions are event-relative; shift them into this event's
+        // arena partition before indexing the (possibly double-buffered)
+        // staging view.
+        slots.push_back(task.staging_slot_base + remap.compact_slot);
         blocks.push_back(remap.target_block_id);
         steps.push_back(result.access_step);
         done.applied.push_back(remap);
@@ -1019,7 +1025,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("request_ids"), py::arg("request_generations"),
            py::arg("prompt_lens"), py::arg("access_steps"),
            py::arg("block_rows"), py::arg("tokens_per_page"),
-           py::arg("num_requests"))
+           py::arg("num_requests"), py::arg("staging_slot_base") = 0)
       .def("signal_consumed", &AdmissionWorker::signal_consumed,
            py::arg("tag"))
       .def("wait_result", &AdmissionWorker::wait_result, py::arg("tag"),
