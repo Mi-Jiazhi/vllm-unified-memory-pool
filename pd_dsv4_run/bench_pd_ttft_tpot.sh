@@ -158,9 +158,12 @@ if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
   )
 fi
 
+# Decode memory util defaults to 0.85, not 0.9: the default
+# FULL_AND_PIECEWISE capture set (51 buckets, ~16 GiB of graphs) OOMs at 0.9
+# during capture (verified 2026-08-23).
 env "${D_ENV[@]}" \
   "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
-  --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.9}" \
+  --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.85}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' \
   "${PROFILE_ARGS[@]}" \
@@ -236,15 +239,21 @@ if [[ -n "${BENCH_OUTPUT_FILE:-}" ]]; then
   OUTPUT_ARGS=(--output-file "$BENCH_OUTPUT_FILE")
 fi
 
-"$PY" pd_dsv4_run/bench_pd_ttft_tpot.py \
-  --proxy-url "http://127.0.0.1:${PROXY_PORT}" \
-  --decode-url "http://127.0.0.1:${D_PORT}" \
-  --model "$MODEL" \
-  --num-requests "${BENCH_NUM_REQUESTS:-16}" \
-  --max-tokens "${BENCH_MAX_TOKENS:-128}" \
-  --label "$MODE" \
-  "${OUTPUT_ARGS[@]}"
-status=$?
+# One bench invocation per batch size against the same server session; a
+# space-separated BENCH_NUM_REQUESTS sweeps several concurrency levels without
+# paying the engine startup cost per point.
+status=0
+for bs in ${BENCH_NUM_REQUESTS:-16}; do
+  echo "=== TTFT/TPOT bench: mode=${MODE} bs=${bs} max_tokens=${BENCH_MAX_TOKENS:-128} ==="
+  "$PY" pd_dsv4_run/bench_pd_ttft_tpot.py \
+    --proxy-url "http://127.0.0.1:${PROXY_PORT}" \
+    --decode-url "http://127.0.0.1:${D_PORT}" \
+    --model "$MODEL" \
+    --num-requests "$bs" \
+    --max-tokens "${BENCH_MAX_TOKENS:-128}" \
+    --label "${MODE}_bs${bs}" \
+    "${OUTPUT_ARGS[@]}" || status=$?
+done
 
 if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
   curl --noproxy '*' -fsS -X POST "http://127.0.0.1:${D_PORT}/stop_profile" >/dev/null || true
