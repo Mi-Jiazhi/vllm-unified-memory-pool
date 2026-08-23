@@ -258,6 +258,29 @@ class PeerFetchSession:
                 "wait_fetch_done",
             )
         )
+        # In-stream completion wait (CUDA-graph capturable): the spin kernel
+        # reads this fetch's sequence from the request block, so one launch
+        # serves both the eager path and a captured graph node. The pinned
+        # snapshot buffer receives the control block through an async D2H
+        # copy ordered behind the spin, so the host observes terminal faults
+        # from pinned memory rather than a blocking null-stream memcpy.
+        self._in_stream_completion = all(
+            hasattr(self._ext, name)
+            for name in ("wait_completion_stream", "snapshot_control")
+        )
+        self._control_snapshot: torch.Tensor | None = None
+        self._snapshot_event: torch.cuda.Event | None = None
+        self._snapshot_armed = False
+        if self._in_stream_completion:
+            # FetchControl is alignas(128), so the snapshot copy moves the
+            # whole control_bytes() block; the four protocol words live in
+            # the leading 16 bytes.
+            self._control_snapshot = torch.empty(
+                int(self._ext.control_bytes()) // 4,
+                dtype=torch.int32,
+                pin_memory=True,
+            )
+            self._snapshot_event = torch.cuda.Event()
 
     # --- capacity and eligibility ------------------------------------- #
 
@@ -276,6 +299,11 @@ class PeerFetchSession:
     @property
     def ready(self) -> bool:
         return self._ready and not self._closed
+
+    @property
+    def supports_in_stream_completion(self) -> bool:
+        """The extension can spin and snapshot on the calling stream."""
+        return self._in_stream_completion
 
     @property
     def rejected(self) -> str | None:
@@ -451,6 +479,7 @@ class PeerFetchSession:
         prefill_request_ids: torch.Tensor,
         num_requests: int,
         layer_index: int,
+        staging_slot_base: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         """Step 3: build the compact plan and release-store ``request_ready=1``.
 
@@ -473,6 +502,8 @@ class PeerFetchSession:
             self._control_ptr,
             self._request_ptr,
             _SLOT_WAIT_ITERS,
+            0,
+            int(staging_slot_base),
         )
         # Step 5: the side stream may only start waiting for completion after
         # the request is visible, so it waits on an event recorded here.
@@ -493,6 +524,7 @@ class PeerFetchSession:
         token_to_request: torch.Tensor,
         request_page_offsets: torch.Tensor,
         logical_page_ids: torch.Tensor,
+        staging_slot_base: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Step 4: translate token positions into staging token positions."""
         return self._ext.map_staging_token_indices(
@@ -504,6 +536,7 @@ class PeerFetchSession:
             logical_page_ids,
             self._geometry.storage_block_size,
             self._control_ptr,
+            int(staging_slot_base),
         )
 
     def enqueue_completion_wait(self, fetch_seq: int) -> None:
@@ -537,13 +570,54 @@ class PeerFetchSession:
             return
         torch.cuda.current_stream(self._device).wait_event(self._fetch_done)
 
+    def wait_completion_in_stream(self) -> None:
+        """Order the current stream behind the fetch with an in-stream spin.
+
+        Capture-stable: the kernel reads the fetch sequence from the request
+        block (rewritten by each layer's publish, stream-ordered before this
+        node and rewritten again only after it), so a CUDA-graph replay waits
+        on whichever fetch is current. Also the launch a fused segment graph
+        records as its wait node.
+        """
+        self._ext.wait_completion_stream(
+            self._control_ptr, self._request_ptr, _COMPLETION_WAIT_ITERS
+        )
+
+    def snapshot_control_in_stream(self) -> None:
+        """Async D2H copy of the control block into the pinned snapshot."""
+        self._ext.snapshot_control(
+            self._control_ptr, int(self._control_snapshot.data_ptr())
+        )
+
+    def arm_snapshot(self) -> None:
+        """Record the snapshot-ready event on the current stream.
+
+        Call right after the work that queues the copy (a fused graph replay
+        containing the memcpy node, or an eager segment run).
+        """
+        self._snapshot_event.record(torch.cuda.current_stream(self._device))
+        self._snapshot_armed = True
+
     def read_control(self) -> tuple[int, int, int, int]:
         """(request_ready, completion_seq, fault_code, fault_detail)."""
         state = self._ext.read_control(self._control_ptr)
         return (int(state[0]), int(state[1]), int(state[2]), int(state[3]))
 
     def raise_on_fault(self) -> None:
-        _, _, fault_code, fault_detail = self.read_control()
+        """Observe terminal faults from the pinned snapshot (or a blocking
+        read on extension builds without it)."""
+        if self._in_stream_completion:
+            if not self._snapshot_armed:
+                # Eager path: nothing queued the copy yet; issue it now so
+                # the event below orders behind a fresh snapshot.
+                self.snapshot_control_in_stream()
+                self.arm_snapshot()
+            self._snapshot_event.synchronize()
+            self._snapshot_armed = False
+            fault_code = int(self._control_snapshot[2])
+            fault_detail = int(self._control_snapshot[3])
+        else:
+            _, _, fault_code, fault_detail = self.read_control()
         if fault_code:
             raise PeerFetchFault(fault_code, fault_detail)
 
@@ -737,6 +811,14 @@ class PeerFetchProducerHost:
             "prefill_device": self._prefill_device,
             "decode_device": int(decode_device),
             "use_tma": bool(registration.get("use_tma")),
+            # Copy-engine variant for the persistent kernel's page loop:
+            # 5 = warp-specialized pipelined 1D bulk (default; 119 GB/s at
+            # 4 CTAs vs legacy's 13 GB/s, byte-verified through the exact
+            # P/D regression), 0 = legacy synchronous per-page copy. Set
+            # UNIFIED_KV_PEER_FETCH_COPY_MODE=0 to fall back.
+            "copy_mode": int(
+                os.environ.get("UNIFIED_KV_PEER_FETCH_COPY_MODE", "5")
+            ),
             "control_bytes": int(registration["control_bytes"]),
             "request_bytes": int(registration["request_bytes"]),
             "control": registration["control"],

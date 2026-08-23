@@ -34,7 +34,8 @@ UKV_GPU_FAULT = b"UKV_GPU_FAULT:"
 # Bumped whenever the shared FetchRequest/FetchControl layout or the geometry
 # contract changes. Both sides compare it during registration, so a mismatched
 # build is rejected before any handle is opened.
-UKV_PEER_FETCH_ABI_VERSION = 1
+# 2: FetchRequest.reserved became staging_slot_base (double-buffered staging).
+UKV_PEER_FETCH_ABI_VERSION = 2
 
 _extension = None
 
@@ -279,6 +280,9 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
         max_requests=int(payload["max_requests"]),
         max_pages_per_request=int(payload["max_pages_per_request"]),
         use_tma=use_tma,
+        # Pipelined copy modes are TMA-only; a non-sm90 pairing falls back
+        # to the legacy synchronous loop rather than faulting at start.
+        copy_mode=int(payload.get("copy_mode", 0)) if use_tma else 0,
     )
     conn.send(
         {
