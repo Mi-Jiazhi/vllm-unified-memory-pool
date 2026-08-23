@@ -98,6 +98,7 @@ if [ "${max_used:-0}" -gt 5000 ] && ! pgrep -f "vllm serve" >/dev/null 2>&1; the
     nvidia-cuda-mps-control >/dev/null 2>&1 || true
   sleep 3
   rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
+  CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
   CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
     nvidia-cuda-mps-control -d
   # The release is not instantaneous; wait for the stale contexts to go.
@@ -108,11 +109,21 @@ if [ "${max_used:-0}" -gt 5000 ] && ! pgrep -f "vllm serve" >/dev/null 2>&1; the
   done
 fi
 
-if [ ! -S "$MPS_PIPE_DIR/control" ]; then
+if [ ! -S "$MPS_PIPE_DIR/control" ] || ! pgrep -f nvidia-cuda-mps-control >/dev/null 2>&1; then
+  # The daemon caps clients at the device set it was started with; the outer
+  # regression wrapper exports CUDA_VISIBLE_DEVICES=0,1,2,3, so start it with
+  # the full set explicitly or decode-side (>=4) devices become invisible.
+  rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
+  CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
   CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
     nvidia-cuda-mps-control -d
+  # -d returns before the daemon creates the socket; wait for it.
+  for _ in $(seq 1 10); do
+    [ -S "$MPS_PIPE_DIR/control" ] && break
+    sleep 1
+  done
 fi
-if [ ! -S "$MPS_PIPE_DIR/control" ]; then
+if [ ! -S "$MPS_PIPE_DIR/control" ] || ! pgrep -f nvidia-cuda-mps-control >/dev/null 2>&1; then
   echo "FATAL: MPS control daemon failed to start ($MPS_PIPE_DIR/control missing)" >&2
   exit 1
 fi
@@ -134,8 +145,10 @@ P_PID=$!
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 UNIFIED_KV_ROLE=consumer \
 UNIFIED_KV_PAGE_PLACEMENT=worker \
+UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}" \
 VLLM_NIXL_SIDE_CHANNEL_PORT=5659 \
   "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
+  --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.9}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' \
   >"${UNIFIED_KV_PD_DECODE_LOG:-/tmp/unified_kv_pd_decode.log}" 2>&1 &
@@ -174,6 +187,36 @@ until curl --noproxy '*' -fsS "http://127.0.0.1:${PROXY_PORT}/healthcheck" >/dev
   fi
   sleep 1
 done
+
+if [[ "${UNIFIED_KV_PEER_FETCH:-1}" == "1" ]]; then
+  # The peer-fetch session negotiates while requests flow; a bare bs=1
+  # regression finishes before the producer can answer the registration.
+  # Send warmup traffic until every decode rank reports READY, mirroring
+  # bench_pd_ttft_tpot.sh.
+  DECODE_LOG="${UNIFIED_KV_PD_DECODE_LOG:-/tmp/unified_kv_pd_decode.log}"
+  warmup_deadline=$((SECONDS + ${UNIFIED_KV_PD_PEER_FETCH_WARMUP_TIMEOUT:-300}))
+  expected_ready="${UNIFIED_KV_PD_PEER_FETCH_WARMUP_READY:-4}"
+  echo "=== Peer-fetch warmup: negotiating until ${expected_ready} ranks READY ==="
+  while true; do
+    ready_count=$(grep -c "peer fetch READY" "$DECODE_LOG" 2>/dev/null || true)
+    ready_count=${ready_count:-0}
+    if (( ready_count >= expected_ready )); then
+      echo "Peer fetch READY on ${ready_count} rank(s); starting regression."
+      break
+    fi
+    if (( SECONDS >= warmup_deadline )); then
+      echo "WARNING: peer fetch negotiation did not converge in time " \
+        "(${ready_count}/${expected_ready} READY)" >&2
+      break
+    fi
+    curl --noproxy '*' -fsS -X POST \
+      "http://127.0.0.1:${PROXY_PORT}/v1/completions" \
+      -H 'Content-Type: application/json' \
+      -d "{\"model\": \"$MODEL\", \"prompt\": \"Unified KV peer fetch warmup.\", \"max_tokens\": 16, \"temperature\": 0}" \
+      >/dev/null || true
+    sleep 2
+  done
+fi
 
 BATCH_SIZES="${UNIFIED_KV_PD_BATCH_SIZES:-1}"
 status=0

@@ -97,6 +97,7 @@ if [ "${max_used:-0}" -gt 5000 ] && ! pgrep -f "vllm serve" >/dev/null 2>&1; the
     nvidia-cuda-mps-control >/dev/null 2>&1 || true
   sleep 3
   rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
+  CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
   CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
     nvidia-cuda-mps-control -d
   # The release is not instantaneous; wait for the stale contexts to go.
@@ -107,11 +108,21 @@ if [ "${max_used:-0}" -gt 5000 ] && ! pgrep -f "vllm serve" >/dev/null 2>&1; the
   done
 fi
 
-if [ ! -S "$MPS_PIPE_DIR/control" ]; then
+if [ ! -S "$MPS_PIPE_DIR/control" ] || ! pgrep -f nvidia-cuda-mps-control >/dev/null 2>&1; then
+  # The daemon caps clients at the device set it was started with; the outer
+  # regression wrapper exports CUDA_VISIBLE_DEVICES=0,1,2,3, so start it with
+  # the full set explicitly or decode-side (>=4) devices become invisible.
+  rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
+  CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
   CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
     nvidia-cuda-mps-control -d
+  # -d returns before the daemon creates the socket; wait for it.
+  for _ in $(seq 1 10); do
+    [ -S "$MPS_PIPE_DIR/control" ] && break
+    sleep 1
+  done
 fi
-if [ ! -S "$MPS_PIPE_DIR/control" ]; then
+if [ ! -S "$MPS_PIPE_DIR/control" ] || ! pgrep -f nvidia-cuda-mps-control >/dev/null 2>&1; then
   echo "FATAL: MPS control daemon failed to start ($MPS_PIPE_DIR/control missing)" >&2
   exit 1
 fi
@@ -140,6 +151,7 @@ mkdir -p "$PROFILE_DIR"
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 UNIFIED_KV_ROLE=consumer \
 UNIFIED_KV_PAGE_PLACEMENT=worker \
+UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}" \
 VLLM_NIXL_SIDE_CHANNEL_PORT=5659 \
   "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.9}" \
