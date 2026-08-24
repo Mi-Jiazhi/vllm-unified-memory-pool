@@ -72,6 +72,7 @@ async def one_request(
     prompt: str,
     max_tokens: int,
     index: int,
+    progress: dict | None = None,
 ) -> dict:
     payload = {
         "model": model,
@@ -109,6 +110,8 @@ async def one_request(
                 if delta.get("content"):
                     token_times.append(time.perf_counter())
                     text_parts.append(delta["content"])
+                    if progress is not None:
+                        progress["counts"][index] = len(token_times)
     t_end = time.perf_counter()
     n = len(token_times)
     return {
@@ -121,11 +124,45 @@ async def one_request(
     }
 
 
-async def one_request_guarded(*args) -> dict | Exception:
+async def one_request_guarded(*args, **kwargs) -> dict | Exception:
     try:
-        return await one_request(*args)
+        return await one_request(*args, **kwargs)
     except Exception as exc:  # keep the run's partial data on engine faults
         return exc
+
+
+async def profile_controller(
+    session: aiohttp.ClientSession,
+    decode_profile_url: str,
+    steps: int,
+    progress: dict,
+    num_requests: int,
+) -> None:
+    """Record a bounded mid-flight window of decode steps.
+
+    Waits until every request has produced at least one token (steady-state
+    decode for the whole batch), starts the profiler, and stops it once the
+    slowest request has advanced ``steps`` more tokens. Idle and prefill
+    steps are never recorded, so with_stack traces stay small regardless of
+    the bench length.
+    """
+    counts = progress["counts"]
+    try:
+        while any(c == 0 for c in counts):
+            await asyncio.sleep(0.005)
+        async with session.post(f"{decode_profile_url}/start_profile"):
+            pass
+        progress["profile_started"] = time.perf_counter()
+        start_counts = list(counts)
+        while min(counts[i] - start_counts[i] for i in range(num_requests)) < steps:
+            if all(c >= progress["max_tokens"] for c in counts):
+                break  # generation finished early; keep whatever was recorded
+            await asyncio.sleep(0.005)
+        async with session.post(f"{decode_profile_url}/stop_profile"):
+            pass
+        progress["profile_stopped"] = time.perf_counter()
+    except Exception as exc:
+        print(f"profile controller failed: {exc!r}")
 
 
 async def poll_metrics(
@@ -170,22 +207,50 @@ async def main() -> None:
         default=None,
         help="Write per-request generated text here for cross-run diffing.",
     )
+    parser.add_argument(
+        "--profile-steps",
+        type=int,
+        default=0,
+        help="Start the decode engine's profiler once every request is in "
+        "steady-state decode, and stop it after this many further tokens on "
+        "the slowest request. Requires --decode-profile-url.",
+    )
+    parser.add_argument(
+        "--decode-profile-url",
+        default=None,
+        help="Base URL of the decode engine for /start_profile & /stop_profile.",
+    )
     args = parser.parse_args()
 
     prompts = load_prompts(args.num_requests)
     stop = asyncio.Event()
     samples: list[tuple[float, int, int]] = []
+    progress = {
+        "counts": [0] * args.num_requests,
+        "max_tokens": args.max_tokens,
+    }
     timeout = aiohttp.ClientTimeout(total=3600)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         poller = asyncio.create_task(
             poll_metrics(session, args.decode_url, stop, samples)
         )
+        profiler_task = None
+        if args.profile_steps > 0 and args.decode_profile_url:
+            profiler_task = asyncio.create_task(
+                profile_controller(
+                    session,
+                    args.decode_profile_url,
+                    args.profile_steps,
+                    progress,
+                    args.num_requests,
+                )
+            )
         t0 = time.perf_counter()
         gathered = await asyncio.gather(
             *(
                 one_request_guarded(
                     session, args.proxy_url, args.model, prompt,
-                    args.max_tokens, i,
+                    args.max_tokens, i, progress,
                 )
                 for i, prompt in enumerate(prompts)
             )
@@ -193,6 +258,8 @@ async def main() -> None:
         wall = time.perf_counter() - t0
         stop.set()
         await poller
+        if profiler_task is not None:
+            await profiler_task
 
     results = [r for r in gathered if isinstance(r, dict)]
     failures = [r for r in gathered if not isinstance(r, dict)]

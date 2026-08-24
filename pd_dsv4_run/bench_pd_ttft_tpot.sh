@@ -232,7 +232,18 @@ if [[ "$MODE" == "unified" && "${UNIFIED_KV_PEER_FETCH:-1}" == "1" ]]; then
 fi
 
 echo "=== TTFT/TPOT bench: mode=${MODE} bs=${BENCH_NUM_REQUESTS:-16} max_tokens=${BENCH_MAX_TOKENS:-128} ==="
-if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
+# BENCH_PROFILE_STEPS: let the driver bracket the profiling window around
+# steady-state decode (start once every request has its first token, stop
+# after N further tokens on the slowest request). Idle/prefill steps are
+# never recorded, which keeps with_stack traces small. When unset, keep the
+# legacy whole-bench bracketing.
+PROFILE_TRIGGER_ARGS=()
+if [[ -n "${BENCH_PROFILE_DIR:-}" && -n "${BENCH_PROFILE_STEPS:-}" ]]; then
+  PROFILE_TRIGGER_ARGS=(
+    --profile-steps "$BENCH_PROFILE_STEPS"
+    --decode-profile-url "http://127.0.0.1:${D_PORT}"
+  )
+elif [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
   curl --noproxy '*' -fsS -X POST "http://127.0.0.1:${D_PORT}/start_profile" >/dev/null
 fi
 
@@ -254,11 +265,14 @@ for bs in ${BENCH_NUM_REQUESTS:-16}; do
     --num-requests "$bs" \
     --max-tokens "${BENCH_MAX_TOKENS:-128}" \
     --label "${MODE}_bs${bs}" \
-    "${OUTPUT_ARGS[@]}" || status=$?
+    "${OUTPUT_ARGS[@]}" \
+    "${PROFILE_TRIGGER_ARGS[@]}" || status=$?
 done
 
-if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
+if [[ -n "${BENCH_PROFILE_DIR:-}" && -z "${BENCH_PROFILE_STEPS:-}" ]]; then
   curl --noproxy '*' -fsS -X POST "http://127.0.0.1:${D_PORT}/stop_profile" >/dev/null || true
+fi
+if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
   # Trace export runs on async threads after /stop_profile; the EXIT trap
   # kills the servers, so verify each trace's gzip stream completes first.
   deadline=$((SECONDS + ${BENCH_PROFILE_EXPORT_TIMEOUT:-600}))
