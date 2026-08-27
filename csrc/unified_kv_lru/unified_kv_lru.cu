@@ -27,6 +27,11 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -50,6 +55,42 @@ namespace py = pybind11;
 namespace {
 
 constexpr int64_t kRemotePageBlockId = -1;
+
+// ---------------------------------------------------------------------------
+// Admission stall attribution (UNIFIED_KV_ADMISSION_TRACE=1)
+// ---------------------------------------------------------------------------
+
+constexpr int64_t kTraceEvery = 100;
+
+int64_t now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool admission_trace_enabled() {
+  static const bool enabled =
+      std::getenv("UNIFIED_KV_ADMISSION_TRACE") != nullptr;
+  return enabled;
+}
+
+struct PhaseStats {
+  int64_t count = 0;
+  int64_t total_ns = 0;
+  int64_t max_ns = 0;
+
+  void add(int64_t ns) {
+    ++count;
+    total_ns += ns;
+    if (ns > max_ns) {
+      max_ns = ns;
+    }
+  }
+  double mean_ms() const {
+    return count > 0 ? static_cast<double>(total_ns) / 1e6 / count : 0.0;
+  }
+  double max_ms() const { return static_cast<double>(max_ns) / 1e6; }
+};
 
 // ---------------------------------------------------------------------------
 // group_pages_by_request
@@ -79,6 +120,7 @@ std::pair<PageLists, PageLists> group_pages_by_request(
   at::Tensor host_pages;
   at::Tensor host_reqs;
   at::Tensor host_valid;
+  int64_t dbg_allocs = 0, dbg_copies = 0, dbg_sync = 0, dbg_group = 0;
 #ifdef USE_CUDA
   if (pages.is_cuda()) {
     // One pinned staging area, four async copies, one synchronization. The
@@ -86,14 +128,26 @@ std::pair<PageLists, PageLists> group_pages_by_request(
     c10::cuda::CUDAGuard guard(pages.device());
     const auto iopts = at::TensorOptions().dtype(at::kInt).pinned_memory(true);
     const auto bopts = at::TensorOptions().dtype(at::kBool).pinned_memory(true);
-    host_pages = at::empty({2 * total}, iopts);
-    host_reqs = at::empty({num_tokens}, iopts);
-    host_valid = at::empty({num_tokens}, bopts);
-    host_reqs.copy_(reqs, /*non_blocking=*/true);
-    host_valid.copy_(valid, /*non_blocking=*/true);
-    host_pages.narrow(0, 0, total).copy_(pages, /*non_blocking=*/true);
-    host_pages.narrow(0, total, total).copy_(remote, /*non_blocking=*/true);
-    c10::cuda::getCurrentCUDAStream().synchronize();
+    {
+      const auto t0 = now_ns();
+      host_pages = at::empty({2 * total}, iopts);
+      host_reqs = at::empty({num_tokens}, iopts);
+      host_valid = at::empty({num_tokens}, bopts);
+      dbg_allocs = now_ns() - t0;
+    }
+    {
+      const auto t0 = now_ns();
+      host_reqs.copy_(reqs, /*non_blocking=*/true);
+      host_valid.copy_(valid, /*non_blocking=*/true);
+      host_pages.narrow(0, 0, total).copy_(pages, /*non_blocking=*/true);
+      host_pages.narrow(0, total, total).copy_(remote, /*non_blocking=*/true);
+      dbg_copies = now_ns() - t0;
+    }
+    {
+      const auto t0 = now_ns();
+      c10::cuda::getCurrentCUDAStream().synchronize();
+      dbg_sync = now_ns() - t0;
+    }
   } else
 #endif
   {
@@ -109,31 +163,83 @@ std::pair<PageLists, PageLists> group_pages_by_request(
 
   PageLists selected(num_requests);
   PageLists missed(num_requests);
-  for (int64_t t = 0; t < num_tokens; ++t) {
-    if (!valid_src[t]) {
-      continue;
-    }
-    const int32_t req = req_src[t];
-    if (req < 0 || req >= num_requests) {
-      continue;
-    }
-    const int32_t* const sel_row = sel_src + t * width;
-    const int32_t* const rem_row = rem_src + t * width;
-    auto& sel_out = selected[req];
-    auto& mis_out = missed[req];
-    for (int64_t w = 0; w < width; ++w) {
-      if (sel_row[w] >= 0) {
-        sel_out.push_back(sel_row[w]);
+  {
+    const auto t0 = now_ns();
+    // Bitmap grouping (same algorithm as ukv_mark_miss_pages_kernel on GPU):
+    // one pass to set bits — no per-element push_back, no vector growth —
+    // then one ordered scan per request emits sorted, unique page ids.
+    constexpr int32_t kMaxPages = 8192;  // matches UKV_MAX_PAGES_PER_REQUEST
+    constexpr int64_t kWords = (kMaxPages + 31) / 32;
+    std::vector<uint32_t> sel_bits(num_requests * kWords, 0);
+    std::vector<uint32_t> mis_bits(num_requests * kWords, 0);
+    for (int64_t t = 0; t < num_tokens; ++t) {
+      if (!valid_src[t]) {
+        continue;
       }
-      if (rem_row[w] >= 0) {
-        mis_out.push_back(rem_row[w]);
+      const int32_t req = req_src[t];
+      if (req < 0 || req >= num_requests) {
+        continue;
+      }
+      const int32_t* const sel_row = sel_src + t * width;
+      const int32_t* const rem_row = rem_src + t * width;
+      uint32_t* const sel_bmp = sel_bits.data() +
+          static_cast<int64_t>(req) * kWords;
+      uint32_t* const mis_bmp = mis_bits.data() +
+          static_cast<int64_t>(req) * kWords;
+      for (int64_t w = 0; w < width; ++w) {
+        const int32_t p = sel_row[w];
+        if (p >= 0 && p < kMaxPages) {
+          sel_bmp[p >> 5] |= 1u << (p & 31);
+        }
+        const int32_t m = rem_row[w];
+        if (m >= 0 && m < kMaxPages) {
+          mis_bmp[m >> 5] |= 1u << (m & 31);
+        }
       }
     }
+    // Emit sorted unique pages from the bitmaps.
+    for (int64_t r = 0; r < num_requests; ++r) {
+      const uint32_t* const sel_bmp = sel_bits.data() + r * kWords;
+      const uint32_t* const mis_bmp = mis_bits.data() + r * kWords;
+      auto& sel_out = selected[r];
+      auto& mis_out = missed[r];
+      int64_t sel_count = 0, mis_count = 0;
+      for (int64_t w = 0; w < kWords; ++w) {
+        sel_count += __builtin_popcount(sel_bmp[w]);
+        mis_count += __builtin_popcount(mis_bmp[w]);
+      }
+      sel_out.reserve(sel_count);
+      mis_out.reserve(mis_count);
+      for (int64_t w = 0; w < kWords; ++w) {
+        uint32_t bits = sel_bmp[w];
+        while (bits != 0u) {
+          const int bit = __builtin_ctz(bits);
+          sel_out.push_back(static_cast<int32_t>(w * 32 + bit));
+          bits &= bits - 1u;
+        }
+        bits = mis_bmp[w];
+        while (bits != 0u) {
+          const int bit = __builtin_ctz(bits);
+          mis_out.push_back(static_cast<int32_t>(w * 32 + bit));
+          bits &= bits - 1u;
+        }
+      }
+    }
+    dbg_group = now_ns() - t0;
   }
-  for (int64_t r = 0; r < num_requests; ++r) {
-    for (auto* list : {&selected[r], &missed[r]}) {
-      std::sort(list->begin(), list->end());
-      list->erase(std::unique(list->begin(), list->end()), list->end());
+  // Report sub-phase breakdown alongside the existing self-timer.
+  {
+    static PhaseStats s_allocs, s_copies, s_sync, s_group;
+    s_allocs.add(dbg_allocs);
+    s_copies.add(dbg_copies);
+    s_sync.add(dbg_sync);
+    s_group.add(dbg_group);
+    if (s_allocs.count % kTraceEvery == 0) {
+      std::fprintf(stderr,
+                   "ukv-admission d2h sub: n=%lld allocs=%.3fms copies=%.3fms "
+                   "sync=%.3fms group_cpu=%.3fms\n",
+                   static_cast<long long>(s_allocs.count), s_allocs.mean_ms(),
+                   s_copies.mean_ms(), s_sync.mean_ms(), s_group.mean_ms());
     }
   }
   return {std::move(selected), std::move(missed)};
@@ -643,6 +749,25 @@ class WorkerLru {
 // been queued, which also implies the fetch bytes are valid). The main
 // thread's single synchronization point is wait_result, called when the next
 // layer's fetch needs the staging arena handed over.
+// NVTX range annotations for the admission worker thread. Weak symbols:
+// resolve to null when libnvtx isn't loaded (no profiler attached), and to
+// the real functions when it is (CUDA runtime or profiler loads libnvtx).
+// The null check makes this safe and near-zero-cost without a profiler.
+extern "C" {
+__attribute__((weak)) unsigned int nvtxRangePushA(const char*);
+__attribute__((weak)) unsigned int nvtxRangePop(void);
+}
+
+static inline void ukv_nvtx_push(const char* name) {
+  if (nvtxRangePushA != nullptr) nvtxRangePushA(name);
+}
+static inline void ukv_nvtx_pop() {
+  if (nvtxRangePop != nullptr) nvtxRangePop();
+}
+
+#define UKV_NVTX_PUSH(name) ukv_nvtx_push(name)
+#define UKV_NVTX_POP() ukv_nvtx_pop()
+
 class AdmissionWorker {
  public:
   explicit AdmissionWorker(WorkerLru* lru) : lru_(lru) {
@@ -688,9 +813,10 @@ class AdmissionWorker {
               std::optional<std::vector<int64_t>> request_generations,
               std::optional<std::vector<int64_t>> prompt_lens,
               std::vector<int64_t> access_steps,
-              std::vector<std::vector<int64_t>> block_rows,
               int64_t tokens_per_page, int64_t num_requests,
-              int64_t staging_slot_base) {
+              int64_t staging_slot_base, at::Tensor block_table_cpu,
+              at::Tensor block_table_gpu, at::Tensor block_table_row_lens,
+              py::object row_index_map, py::object mirror_requests) {
     TORCH_CHECK(persistent_cache.dim() == 3 &&
                     persistent_cache.size(-1) == 584,
                 "persistent cache must have shape [blocks, storage, 584]");
@@ -713,10 +839,30 @@ class AdmissionWorker {
     task->request_generations = std::move(request_generations);
     task->prompt_lens = std::move(prompt_lens);
     task->access_steps = std::move(access_steps);
-    task->block_rows = std::move(block_rows);
     task->tokens_per_page = tokens_per_page;
     task->num_requests = num_requests;
     task->staging_slot_base = staging_slot_base;
+    task->block_table_cpu = std::move(block_table_cpu);
+    task->block_table_gpu = std::move(block_table_gpu);
+    task->block_table_row_lens = std::move(block_table_row_lens);
+    // Resolve row indices under the GIL: the dict maps request_id -> row.
+    if (!row_index_map.is_none()) {
+      task->row_indices.reserve(request_ids.size());
+      for (const auto& rid : task->request_ids) {
+        if (rid.has_value()) {
+          py::object row = row_index_map.attr("__getitem__")(*rid);
+          task->row_indices.push_back(row.cast<int64_t>());
+        } else {
+          task->row_indices.push_back(-1);
+        }
+      }
+    } else {
+      task->row_indices.assign(request_ids.size(), -1);
+    }
+    // Steal the pybind reference (submit runs with the GIL held).
+    if (!mirror_requests.is_none()) {
+      task->mirror_requests = mirror_requests.release().ptr();
+    }
     task->inputs_ready = make_event();
     {
       const c10::cuda::CUDAGuard guard(task->page_ids.device());
@@ -766,6 +912,25 @@ class AdmissionWorker {
     return std::move(done.applied);
   }
 
+  // Same wait, but discards the remaps: used when the block table was
+  // already patched and the Python mirror replayed on the worker thread.
+  void wait_result_discard(int64_t tag) {
+    Done done;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      cv_.wait(lock, [&] { return done_.count(tag) > 0; });
+      done = std::move(done_[tag]);
+      done_.erase(tag);
+    }
+    if (done.error != nullptr) {
+      std::rethrow_exception(done.error);
+    }
+    if (done.copies_done != nullptr) {
+      cudaEventSynchronize(done.copies_done);
+      cudaEventDestroy(done.copies_done);
+    }
+  }
+
  private:
   struct AdmissionTask {
     int64_t tag = 0;
@@ -784,6 +949,14 @@ class AdmissionWorker {
     cudaEvent_t inputs_ready = nullptr;
     cudaEvent_t consumed = nullptr;
     bool consumed_set = false;
+    // Block-table patch inputs: the authoritative CPU table, its GPU mirror,
+    // per-row valid lengths, per-request row indices, and the optional Python
+    // block-id mirror dict for on-thread replay.
+    at::Tensor block_table_cpu;
+    at::Tensor block_table_gpu;
+    at::Tensor block_table_row_lens;
+    std::vector<int64_t> row_indices;
+    PyObject* mirror_requests = nullptr;  // stolen reference
   };
 
   struct Done {
@@ -807,6 +980,50 @@ class AdmissionWorker {
     // Name the thread so /proc sampling and py-spy can distinguish it from
     // the python main thread when checking CPU-core placement.
     pthread_setname_np(pthread_self(), "ukv-admission");
+    // Pin to the core the Python topology-aware selector chose. "off"
+    // disables; an unset variable auto-selects by PID hash so sibling
+    // workers spread across the allowed set.
+    {
+      const char* core_env = std::getenv("UNIFIED_KV_ADMISSION_CORE");
+      int target = -1;
+      if (core_env != nullptr && std::string(core_env) == "off") {
+        target = -1;  // explicitly disabled
+      } else if (core_env != nullptr) {
+        try {
+          target = std::stoi(core_env);
+        } catch (const std::exception&) {
+          target = -1;
+        }
+      } else {
+        // Auto-select: hash PID to a core within the allowed set.
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+          int count = CPU_COUNT(&allowed);
+          if (count > 1) {
+            target = static_cast<int>(static_cast<uint64_t>(getpid()) %
+                                      static_cast<uint64_t>(count));
+            // Map the hash to the nth allowed core.
+            int seen = 0;
+            for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+              if (CPU_ISSET(cpu, &allowed)) {
+                if (seen == target) {
+                  target = cpu;
+                  break;
+                }
+                ++seen;
+              }
+            }
+          }
+        }
+      }
+      if (target >= 0) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(target, &mask);
+        sched_setaffinity(0, sizeof(mask), &mask);
+      }
+    }
     while (true) {
       std::shared_ptr<AdmissionTask> task;
       {
@@ -824,6 +1041,14 @@ class AdmissionWorker {
       } catch (...) {
         done.error = std::current_exception();
       }
+      // Release the mirror reference if process() didn't consume it.
+      if (task->mirror_requests != nullptr) {
+        // The GIL might not be held here; use the destructor's semantics
+        // (Py_DECREF is safe without the GIL for the final reference when
+        // the object was stolen under the GIL in submit).
+        Py_DECREF(task->mirror_requests);
+        task->mirror_requests = nullptr;
+      }
       // A consumed event that arrived after process() stopped needing it is
       // still owned by this task; destroy it here.
       if (task->consumed_set && task->consumed != nullptr) {
@@ -840,10 +1065,19 @@ class AdmissionWorker {
   }
 
   Done process(AdmissionTask& task) {
+    UKV_NVTX_PUSH("ukv/admission_process");
     const c10::cuda::CUDAGuard device_guard(task.page_ids.device());
     const auto worker_stream =
         c10::cuda::getStreamFromPool(false, task.page_ids.device().index());
     const c10::cuda::CUDAStreamGuard stream_guard(worker_stream);
+    // Phase split for UNIFIED_KV_ADMISSION_TRACE.
+    const bool trace = admission_trace_enabled();
+    const int64_t t_start = trace ? now_ns() : 0;
+    int64_t t_after_group = t_start;
+    int64_t t_after_plan = t_start;
+    int64_t t_after_wait = t_start;
+    int64_t t_after_enqueue = t_start;
+    int64_t t_after_commit = t_start;
 
     // Order the worker stream behind the selection kernels, then group and
     // plan while the main thread is still launching this layer's attention.
@@ -851,9 +1085,14 @@ class AdmissionWorker {
         cudaStreamWaitEvent(worker_stream.stream(), task.inputs_ready, 0));
     cudaEventDestroy(task.inputs_ready);
     task.inputs_ready = nullptr;
+    UKV_NVTX_PUSH("ukv/d2h");
     auto [selected32, missed32] = group_pages_by_request(
         task.page_ids, task.remote_pages, task.token_to_req, task.is_valid,
         task.num_requests);
+    UKV_NVTX_POP();
+    if (trace) {
+      t_after_group = now_ns();
+    }
     const auto widen = [](const PageLists& lists) {
       std::vector<std::vector<int64_t>> out;
       out.reserve(lists.size());
@@ -862,11 +1101,47 @@ class AdmissionWorker {
       }
       return out;
     };
+    // Block-table row reading: skip entirely when no table was provided.
+    const bool has_block_table = task.block_table_cpu.defined() &&
+                                 task.block_table_cpu.size(0) > 0;
+    int32_t* const table = has_block_table
+                               ? task.block_table_cpu.data_ptr<int32_t>()
+                               : nullptr;
+    const int32_t* const row_lens =
+        has_block_table ? task.block_table_row_lens.data_ptr<int32_t>()
+                        : nullptr;
+    const int64_t table_width =
+        has_block_table ? task.block_table_cpu.size(1) : 0;
+    std::vector<std::vector<int64_t>> block_rows;
+    block_rows.reserve(task.request_ids.size());
+    for (size_t i = 0; i < task.request_ids.size(); ++i) {
+      std::vector<int64_t> row;
+      const int64_t row_idx =
+          static_cast<size_t>(i) < task.row_indices.size()
+              ? task.row_indices[i]
+              : -1;
+      if (row_idx >= 0 && row_idx < task.block_table_cpu.size(0)) {
+        const int64_t row_len =
+            row_idx < task.block_table_row_lens.size(0)
+                ? static_cast<int64_t>(row_lens[row_idx])
+                : table_width;
+        for (int64_t j = 0; j < row_len && j < table_width; ++j) {
+          row.push_back(static_cast<int64_t>(
+              table[row_idx * table_width + j]));
+        }
+      }
+      block_rows.push_back(std::move(row));
+    }
+    UKV_NVTX_PUSH("ukv/plan");
     auto results =
         lru_->admit_plan(task.layer_name, task.group_idx, task.request_ids,
                          task.request_generations, task.prompt_lens,
-                         task.access_steps, task.block_rows, widen(selected32),
+                         task.access_steps, block_rows, widen(selected32),
                          widen(missed32), task.tokens_per_page);
+    UKV_NVTX_POP();
+    if (trace) {
+      t_after_plan = now_ns();
+    }
 
     std::vector<int64_t> slots;
     std::vector<int64_t> blocks;
@@ -902,20 +1177,79 @@ class AdmissionWorker {
       // thread to report those kernels queued before reading the slots.
       cudaEvent_t consumed;
       {
+        UKV_NVTX_PUSH("ukv/wait_consumed");
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [&] { return stop_ || task.consumed_set; });
+        UKV_NVTX_POP();
         if (stop_) {
           throw std::runtime_error("admission worker stopped mid-task");
         }
         consumed = task.consumed;
       }
+      if (trace) {
+        t_after_wait = now_ns();
+      }
       C10_CUDA_CHECK(cudaStreamWaitEvent(worker_stream.stream(), consumed, 0));
+      UKV_NVTX_PUSH("ukv/enqueue");
       const auto index_opts =
           at::TensorOptions().dtype(at::kLong).device(worker_stream.device());
       at::Tensor src = at::tensor(slots, index_opts);
       at::Tensor dst = at::tensor(blocks, index_opts);
       task.persistent_cache.index_copy_(
           0, dst, task.staging_cache.index_select(0, src));
+      UKV_NVTX_POP();
+    }
+    // Block-table patch: victims go remote, admitted pages point at their
+    // target blocks. Each remap names its owning request; resolve the block
+    // table row by request id (not by remap index — one request may have
+    // several remaps).
+    std::vector<int64_t> patch_pos;
+    std::vector<int64_t> patch_val;
+    if (!done.applied.empty() && table != nullptr) {
+      auto row_for = [&](const std::string& rid) -> int64_t {
+        for (size_t i = 0; i < task.request_ids.size(); ++i) {
+          const auto& cand = task.request_ids[i];
+          if (cand.has_value() && *cand == rid) {
+            return i < task.row_indices.size() ? task.row_indices[i] : -1;
+          }
+        }
+        return -1;
+      };
+      for (const auto& remap : done.applied) {
+        const int64_t row_idx = row_for(remap.request_id);
+        if (row_idx < 0 || row_idx >= task.block_table_cpu.size(0)) {
+          continue;
+        }
+        if (remap.victim_logical_page_id >= 0 &&
+            remap.victim_logical_page_id < table_width) {
+          patch_pos.push_back(row_idx * table_width +
+                              remap.victim_logical_page_id);
+          patch_val.push_back(kRemotePageBlockId);
+        }
+        if (remap.logical_page_id >= 0 && remap.logical_page_id < table_width) {
+          patch_pos.push_back(row_idx * table_width + remap.logical_page_id);
+          patch_val.push_back(remap.target_block_id);
+        }
+      }
+    }
+    if (!patch_pos.empty()) {
+      UKV_NVTX_PUSH("ukv/patch_table");
+      // Host mirror-of-record table first; mid-forward nothing on the main
+      // thread reads it (only step-boundary commit/condense do).
+      for (size_t k = 0; k < patch_pos.size(); ++k) {
+        table[patch_pos[k]] = static_cast<int32_t>(patch_val[k]);
+      }
+      // GPU table: one scatter on this worker stream, strictly after the
+      // persistent copies above so an entry never points at a block before
+      // its KV payload landed. copies_done is recorded below, after this
+      // write, so wait_result's host sync publishes the whole patch.
+      const auto index_opts =
+          at::TensorOptions().dtype(at::kLong).device(worker_stream.device());
+      at::Tensor pos = at::tensor(patch_pos, index_opts);
+      at::Tensor val =
+          at::tensor(patch_val, index_opts).to(at::kInt);
+      task.block_table_gpu.view(-1).index_copy_(0, pos, val);
+      UKV_NVTX_POP();
     }
     if (task.consumed_set && task.consumed != nullptr) {
       cudaEventDestroy(task.consumed);
@@ -923,9 +1257,89 @@ class AdmissionWorker {
     }
     done.copies_done = make_event();
     C10_CUDA_CHECK(cudaEventRecord(done.copies_done, worker_stream.stream()));
-    if (!done.applied.empty()) {
-      lru_->commit_batch(done.applied, steps);
+    if (trace) {
+      t_after_enqueue = now_ns();
     }
+    if (!done.applied.empty()) {
+      UKV_NVTX_PUSH("ukv/commit");
+      lru_->commit_batch(done.applied, steps);
+      UKV_NVTX_POP();
+    }
+    if (trace) {
+      t_after_commit = now_ns();
+    }
+    if (task.mirror_requests != nullptr && !done.applied.empty()) {
+      UKV_NVTX_PUSH("ukv/gil_replay");
+      // Replay the same patch into the Python block-id mirror right here:
+      // the target is a Python list, so this brief section needs the GIL,
+      // but it costs the main thread neither the remap conversion at
+      // wait_result nor a mirror loop at the drain. No internal mutex_ is
+      // held here and wait_result releases the GIL, so the acquire cannot
+      // deadlock against the main thread. Python exceptions are translated
+      // to std::runtime_error to keep the worker thread alive.
+      try {
+        py::gil_scoped_acquire acquire;
+        py::object mirror =
+            py::reinterpret_steal<py::object>(task.mirror_requests);
+        task.mirror_requests = nullptr;
+        auto row_for = [&](const std::string& rid) -> int64_t {
+          for (size_t i = 0; i < task.request_ids.size(); ++i) {
+            const auto& cand = task.request_ids[i];
+            if (cand.has_value() && *cand == rid) {
+              return i < task.row_indices.size() ? task.row_indices[i] : -1;
+            }
+          }
+          return -1;
+        };
+        for (const auto& remap : done.applied) {
+          const int64_t row_idx = row_for(remap.request_id);
+          if (row_idx < 0) continue;
+          py::object entry = mirror.attr("__getitem__")(remap.request_id);
+          py::object block_ids = entry.attr("block_ids");
+          py::object row = block_ids.attr("__getitem__")(remap.group_idx);
+          const int64_t row_len = static_cast<int64_t>(py::len(row));
+          if (remap.victim_logical_page_id >= 0 &&
+              remap.victim_logical_page_id < row_len) {
+            row.attr("__setitem__")(
+                static_cast<ssize_t>(remap.victim_logical_page_id),
+                py::int_(kRemotePageBlockId));
+          }
+          if (remap.logical_page_id >= 0 &&
+              remap.logical_page_id < row_len) {
+            row.attr("__setitem__")(
+                static_cast<ssize_t>(remap.logical_page_id),
+                py::int_(remap.target_block_id));
+          }
+        }
+      } catch (const py::error_already_set& error) {
+        throw std::runtime_error(
+            std::string("Unified KV python mirror update failed: ") +
+            error.what());
+      }
+    }
+    if (trace) {
+      // Single writer: this method runs only on the admission thread.
+      static PhaseStats d2h, plan, wait, enqueue, commit, replay, total;
+      const int64_t t_end = now_ns();
+      d2h.add(t_after_group - t_start);
+      plan.add(t_after_plan - t_after_group);
+      wait.add(t_after_wait - t_after_plan);
+      enqueue.add(t_after_enqueue - t_after_wait);
+      commit.add(t_after_commit - t_after_enqueue);
+      replay.add(t_end - t_after_commit);
+      total.add(t_end - t_start);
+      if (total.count % kTraceEvery == 0) {
+        std::fprintf(
+            stderr,
+            "ukv-admission process: n=%lld total=%.3fms (max %.3f) "
+            "d2h=%.3f plan=%.3f wait_consumed=%.3f enqueue=%.3f "
+            "commit=%.3f gil_replay=%.3f\n",
+            static_cast<long long>(total.count), total.mean_ms(),
+            total.max_ms(), d2h.mean_ms(), plan.mean_ms(), wait.mean_ms(),
+            enqueue.mean_ms(), commit.mean_ms(), replay.mean_ms());
+      }
+    }
+    UKV_NVTX_POP();  // ukv/admission_process
     return done;
   }
 
@@ -1022,11 +1436,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("layer_name"), py::arg("group_idx"),
            py::arg("request_ids"), py::arg("request_generations"),
            py::arg("prompt_lens"), py::arg("access_steps"),
-           py::arg("block_rows"), py::arg("tokens_per_page"),
-           py::arg("num_requests"), py::arg("staging_slot_base") = 0)
+           py::arg("tokens_per_page"), py::arg("num_requests"),
+           py::arg("staging_slot_base") = 0,
+           py::arg("block_table_cpu") = py::none(),
+           py::arg("block_table_gpu") = py::none(),
+           py::arg("block_table_row_lens") = py::none(),
+           py::arg("row_index_map") = py::none(),
+           py::arg("mirror_requests") = py::none())
       .def("signal_consumed", &AdmissionWorker::signal_consumed,
            py::arg("tag"))
       .def("wait_result", &AdmissionWorker::wait_result, py::arg("tag"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("wait_result_discard", &AdmissionWorker::wait_result_discard,
+           py::arg("tag"),
            py::call_guard<py::gil_scoped_release>());
 #endif
 }

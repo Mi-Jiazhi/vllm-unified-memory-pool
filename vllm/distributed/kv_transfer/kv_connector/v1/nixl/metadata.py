@@ -223,6 +223,12 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # physical identity of its pages exists.
         self.unified_kv_peer_fetch_installs: dict[int, BlockIds] = {}
         self.unified_kv_peer_fetch_removals: tuple[int, ...] = ()
+        # Producer side: request ids whose peer-fetch binding is still live.
+        # Their KV blocks back on-demand fetches for the whole decode, so the
+        # NIXL lease must not reclaim them mid-decode (see base_worker's
+        # expiry loop); the consumer's terminal notification ends the
+        # transfer instead.
+        self.unified_kv_lease_exempt: tuple[ReqId, ...] = ()
 
     def _add_new_req(
         self,

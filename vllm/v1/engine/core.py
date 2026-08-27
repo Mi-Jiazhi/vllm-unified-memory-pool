@@ -101,6 +101,30 @@ HANDSHAKE_TIMEOUT_MINS = 5
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
+def _engine_core_profiler_state() -> dict | None:
+    """Debug-only CPU profiling of the EngineCore scheduler loop.
+
+    Set ``VLLM_ENGINE_CORE_PROFILE_DIR`` to enable: after
+    ``VLLM_ENGINE_CORE_PROFILE_WARMUP`` (default 400) executed model steps,
+    record the next ``VLLM_ENGINE_CORE_PROFILE_STEPS`` (default 8) steps with
+    python stacks and export a chrome trace named ``engine_core_<pid>``.
+    Only steps whose model pass executed advance the counter, so idle
+    polling in the busy loop does not consume the warmup budget; the window
+    therefore lands inside steady decode for typical benches.
+    """
+    out_dir = os.environ.get("VLLM_ENGINE_CORE_PROFILE_DIR")
+    if not out_dir:
+        return None
+    return {
+        "dir": out_dir,
+        "warmup": int(os.environ.get("VLLM_ENGINE_CORE_PROFILE_WARMUP", "400")),
+        "steps": int(os.environ.get("VLLM_ENGINE_CORE_PROFILE_STEPS", "8")),
+        "count": 0,
+        "prof": None,
+        "done": False,
+    }
+
+
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
@@ -126,6 +150,8 @@ class EngineCore:
             )
 
         self.log_stats = log_stats
+        # Debug-only CPU profiler for this process's scheduler loop.
+        self._ec_profile = _engine_core_profiler_state()
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -749,6 +775,32 @@ class EngineCore:
         # before it exits and release cached memory.
         cleanup_dist_env_and_memory()
         logger.debug_once("[shutdown] EngineCore: local resource teardown complete")
+
+    def _advance_engine_core_profiler(self) -> None:
+        """Advance the env-gated EngineCore CPU profiler by one executed step."""
+        st = getattr(self, "_ec_profile", None)
+        if st is None or st["done"]:
+            return
+        st["count"] += 1
+        if st["count"] == st["warmup"]:
+            from torch.profiler import ProfilerActivity, profile
+
+            os.makedirs(st["dir"], exist_ok=True)
+            st["prof"] = profile(
+                activities=[ProfilerActivity.CPU], with_stack=True
+            )
+            st["prof"].start()
+            logger.info(
+                "EngineCore CPU profiler started at executed step %d", st["count"]
+            )
+        elif st["count"] == st["warmup"] + st["steps"]:
+            st["prof"].stop()
+            path = os.path.join(
+                st["dir"], f"engine_core_{os.getpid()}.trace.json.gz"
+            )
+            st["prof"].export_chrome_trace(path)
+            st["done"] = True
+            logger.info("EngineCore CPU profiler exported %s", path)
 
     def profile(self, is_start: bool = True, profile_prefix: str | None = None):
         self.model_executor.profile(is_start, profile_prefix)
@@ -1393,6 +1445,8 @@ class EngineCoreProc(EngineCore):
 
         # Step the engine core.
         outputs, model_executed = self.step_fn()
+        if model_executed:
+            self._advance_engine_core_profiler()
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)

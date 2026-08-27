@@ -38,12 +38,14 @@
 
 - **Producer(prefill 侧)常驻拷贝引擎**:4 个持久 CTA 组成的 persistent kernel(CTA 数可配),运行在独立的 **MPS client 进程**中(与 prefill 计算 kernel 真正并发共享 SM)。
 - **协议**:consumer 把 compact 的 miss-page 计划(CSR-dense:每请求排序去重后的 miss 页列表)发布到 producer 可见的共享内存;producer 按页拷贝读取→写入 consumer 的 staging arena,通过 release/acquire 标志位同步;consumer 的完成等待是 side stream 上的微小自旋 kernel(`ukv_wait_completion_kernel`),不阻塞主机。
-- **拷贝引擎 copy_mode(2026-08-21)**:`prefill_start_worker` 的 `copy_mode` 参数(生产经 env `UNIFIED_KV_PEER_FETCH_COPY_MODE` 透传,**默认 5**;设 `=0` 回退 legacy 同步逐页 TMA,非 sm90 自动回退):
-  - `mode 5`(推荐):**warp-specialized 1D bulk 流水**——每 CTA 4 个 worker(各 warp lane 0)各认领 6 个 smem 槽位独立跑 load→mbarrier→`cp.async.bulk` store 流水;24 线程批量并行 resolve 把每页 ~1.6µs 的页表依赖读链摊薄到 ~0.09µs;批间不排空 + resolve 窗口内 worker 继续排 store(跨批流水)。
-  - 实测(8×H20,GPU0→GPU4,t5 miss 页集,逐字节校验):4 CTAs 下 13.1 → **119 GB/s(9.1×)**,single fetch 0.101 → 0.046ms;`persistent_ctas=8/16` 可达 198/226 GB/s(NV18 单向理论 450,纯写聚合实测上限 373 GB/s@≥16 CTAs)。mode 1-4 为实验档位(tensor 流水 50.5 / hybrid 26 / 1D bulk 流水 64.8 GB/s)。
+- **拷贝引擎 copy_mode(2026-08-21 起,2026-08-23 默认切 6)**:`prefill_start_worker` 的 `copy_mode` 参数(生产经 env `UNIFIED_KV_PEER_FETCH_COPY_MODE` 透传,**默认 6**;设 `=0` 回退 legacy 同步逐页 TMA,非 sm90 自动回退):
+  - `mode 6`(默认):**producer/consumer 分离**——warp 0 全部 32 lane 专职并行 resolve(双缓冲,批 n+1 的元数据与批 n 的拷贝完全重叠),warps 1..N-1 为拷贝消费者(各认领私有槽环,永不停拍);4 CTAs 118/127 GB/s、single fetch 0.035ms。`mode 5`(warp-specialized 对称版)在 ≥16 CTAs 时更优(251 GB/s)。
+  - 实测(8×H20,GPU0→GPU4,t5 miss 页集,逐字节校验):4 CTAs 下 13.1 → **127 GB/s(9.7×)**,single fetch 0.101 → 0.035ms;`persistent_ctas=8/16` + mode 5 可达 221/251 GB/s(NV18 单向理论 450,纯写聚合实测上限 373 GB/s@≥16 CTAs)。mode 1-4/7 为实验档位(详见 `pd_dsv4_run/REPORT_peer_fetch_engine_optimization.md` §3 八档详解)。
+  - **单 SM 顶棚与剩余空间**(2026-08-26 复测):copy-loop 微基准(load+store 成对,与引擎同形)单 CTA 42 GB/s 且**在途深度 4 之后即饱和**;mode 6 的 32 GB/s/CTA 已达其 76%,剩余 24% 归因于 **round 协议**(leader 11KB 快照、`done_count` 栅栏、`next_page_index` 原子争用)。目的地地址模式(连续分区 vs 共享环交织)同配置 A/B 差异仅 2%,**不是瓶颈**——引擎的 staging 偏移 `(slot_base + page_index) × 9792` 本来就连续,多 CTA 只是把它按 work-stealing 切成交错子序列,9792B 步长远大于缓存行故无伪共享。
+  - `mode 7`(split load/store 发射,**已否决**):warp 1 只发 load、warps 2.. 只发 store + 跨 warp credit 握手,实测 4 CTAs 109/116 GB/s < mode 6。原因是深度早已饱和(见上),而该结构把发射簿记从 7 条 warp 流收窄到 1 条——异步代理下稀缺资源是**发射指令吞吐**,分片必须按页而非按 op 类型。
   - 基准脚本:`pd_dsv4_run/bench_peer_fetch_bandwidth.py --copy-mode N --ctas M`;通路隔离微基准 `pd_dsv4_run/bench_bulk_store_microbench.py`。
   - **与 handoff 的链路争用**(2026-08-22,`pd_dsv4_run/REPORT_peer_fetch_link_contention.md`):CE 大块流(真实 handoff 路径)并发时 fetch 单次延迟 5.8×(0.045→0.262ms)、batch 带宽 −47%,handoff 自身仅损 3-8%;SM 并发(双进程挂 MPS)干扰温和(+58%/−15%)。handoff 突发窗口内的 fetch 延迟膨胀是 decode TPOT 的主要风险项。
-  - 正确性:bs=1/bs=4 P/D 精确回归通过(mode 0 与 mode 5 各一轮),bs=16 仅已知 argmax 平局噪声。
+  - 正确性:bs=1/bs=4 P/D 精确回归通过(mode 0/5/6),bs=16 仅已知 argmax 平局噪声;全部档位基准逐字节校验通过。
 - 关键事实:**MPS 是硬需求**。只设 `CUDA_MPS_PIPE_DIRECTORY` 而不启动 daemon 时 CUDA 会**静默回退**为普通 context,persistent kernel 与 prefill kernel 被硬件时间片切分(fetch 延迟从 ~100µs 恶化到 ~2.1ms)。启动脚本会自动拉起 daemon 并硬检查。
 
 ### 4. Split attention(分裂注意力)
@@ -112,7 +114,7 @@
 | `split_attention.py` | split attention 的控制路径:掩码/压缩、 disjoint-cover 断言、`fused_merge_and_sink` |
 | `split_triton_kernels.py` | 全部融合 triton kernel:`detect_split`、`mask_compact`、`mask_compact_global`、`merge_sink`(均带 eager 永久回退) |
 | `staging.py` / `staging_provider.py` / `staging_registry.py` / `staging_fetch.py` | staging arena 的所有权、分配、fetch 提交/等待/释放;per-layer provider 注册表 |
-| `peer_fetch.py` | peer fetch 协议的 consumer/producer 双侧驱动(`check_eligible`、`publish`、`wait_request_slot`、`enqueue_completion_wait`) |
+| `peer_fetch.py` | peer fetch 协议的 consumer/producer 双侧驱动(`check_eligible`、`publish`、`enqueue_completion_wait`;slot 等待由 publish kernel 内部 spin 承载) |
 | `worker_placement.py` | 准入控制面:`admit_worker_pages`、`AdmissionPipeline`(异步提交/drain) |
 | `worker_lru.py` | worker 侧 LRU;`make_worker_kv_lru` 工厂,优先加载 C++ 扩展 |
 | `warm_pages.py` / `warm_metadata.py` / `warm_pins.py` | warm 页选择策略、prefill 元数据、静态 warm pin 管理 |
@@ -134,7 +136,7 @@
 | 扩展 | 构建 | 内容 |
 |---|---|---|
 | `csrc/unified_kv_lru/` | `cd csrc/unified_kv_lru && ../../.vllm/bin/python setup.py install` | `group_pages_by_request`(一次 pinned D2H + host 去重排序)、`WorkerLru`、`admit_plan`/`commit_batch`、`AdmissionWorker` 后台线程(event 排序: `inputs_ready`/`consumed`) |
-| `csrc/unified_kv_peer_fetch/` | 同上目录替换 | persistent producer 引擎(`persistent_ctas` CTA、`copy_mode` 0-5 拷贝路径:legacy TMA / warp-specialized 1D bulk 流水等)、`build_and_publish_plan`、`wait_request_slot(_ordered)`、`wait_completion`、debug 计时 buffer |
+| `csrc/unified_kv_peer_fetch/` | 同上目录替换 | persistent producer 引擎(`persistent_ctas` CTA、`persistent_threads` 线程、`copy_mode` 0-7 拷贝路径:legacy TMA / warp-specialized / producer-consumer 1D bulk 流水等)、`build_and_publish_plan`、`wait_request_slot(_ordered)`、`wait_completion`、debug 计时 buffer |
 
 ### 编译系统
 
@@ -242,7 +244,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `UNIFIED_KV_DRY_RUN` | — | 干跑(不真正迁移页,用于验证控制面) |
 | `UNIFIED_KV_ALLOW_REMOTE_BLOCKS` | — | 允许 block table 出现远端哨兵 |
 | `UNIFIED_KV_PEER_FETCH` / `UNIFIED_KV_PEER_FETCH_USE_TMA` | — | peer fetch 快路径 / TMA 拷贝 |
-| `UNIFIED_KV_PEER_FETCH_COPY_MODE` | 5 | persistent 引擎拷贝路径:5=warp-specialized 1D bulk 流水(119 GB/s@4CTAs,legacy 的 9.1×),0=legacy 同步逐页(回退开关);非 sm90 无 TMA 时自动回退 0 |
+| `UNIFIED_KV_PEER_FETCH_COPY_MODE` | 6 | persistent 引擎拷贝路径:6=producer/consumer 分离(127 GB/s@4CTAs,legacy 的 9.7×;≥16 CTAs 极限场景可设 5),0=legacy 同步逐页(回退开关);1-4/7 为实验档;非 sm90 无 TMA 时自动回退 0 |
 | `UNIFIED_KV_FULL_CUDAGRAPH_DECODE` | 1 | 0 则退回 PIECEWISE 降级 |
 | `UNIFIED_KV_STAGING_MAX_BYTES` / `UNIFIED_KV_ROW_METADATA_MAX_BYTES` | — | staging arena / 行元数据容量 |
 | `UNIFIED_KV_STRIDE` | — | 布局 stride |
@@ -346,7 +348,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `wait_request_slot` 编排 C++ 化(单次扩展调用) | 80µs → 22µs/层(生产) |
 | `seq_lens` 主机侧透传(免 `.tolist()` D2H) | 消除每层每步的 D2H 同步 |
 | `assert_disjoint_cover` 生产关闭 | 省 ~170µs/层 |
-| peer fetch 引擎 copy_mode 5(warp-specialized 流水 + 批量并行 resolve + 跨批流水) | 拷贝带宽 13.1 → 119 GB/s@4 CTAs(9.1×);single fetch 0.101 → 0.046ms |
+| peer fetch 引擎 copy_mode 6(producer/consumer 分离 + 批量并行 resolve + 跨批流水) | 拷贝带宽 13.1 → 127 GB/s@4 CTAs(9.7×);single fetch 0.101 → 0.035ms |
 
 **allreduce 长尾的机制结论**:`cross_device_reduce_1stage` 的时长 = rank 间到达时间差;本系统中它放大的不是算力不均,而是**主机程序顺序差距**(eager 段主机路径长 → host-bound → 集合通信只同步 GPU 流不同步主机 → 差距被逐层保持)。持续压缩 eager 主机路径(回到 GPU-bound)是根治方向。
 
@@ -375,6 +377,8 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `docs/design/deepseek-v4-csa-page16-kernel-audit.md` | DSV4 CSA page16 kernel 审计(§9 为 split attention 契约) |
 | `docs/design/lserve_unified_kv_accuracy_progress.md` | 精度验证进展 |
 | `docs/getting_started/lserve_unified_kv_build.md` | 完整构建指引(含 OmniServe/Duo-Attention 内核) |
+| `pd_dsv4_run/REPORT_peer_fetch_engine_optimization.md` | persistent 引擎带宽调优全程(13→119 GB/s,方案对比/误判记录/方法论) |
+| `pd_dsv4_run/REPORT_peer_fetch_link_contention.md` | handoff 与 fetch 的 NVLink 争用实验(CE 争用下 fetch 延迟 5.8×) |
 
 ---
 

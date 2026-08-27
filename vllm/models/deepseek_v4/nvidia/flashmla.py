@@ -23,6 +23,7 @@ from vllm.models.deepseek_v4.common.ops import (
     compute_global_topk_indices_and_lens,
     dequantize_and_gather_k_cache,
 )
+from vllm.models.deepseek_v4.common.eager_graph import _max_capture_tokens
 from vllm.models.deepseek_v4.nvidia.ops.o_proj import (
     compute_fp8_einsum_recipe,
     deep_gemm_fp8_o_proj,
@@ -93,6 +94,18 @@ _MISS_TRACE_FILE = os.environ.get(
 )
 _LAYER_ID_RE = re.compile(r"layers\.(\d+)\.")
 
+# Startup-time graph-path switches, latched at import like the trace knobs
+# above: these are launch-time env vars, and re-reading them on every decode
+# step costs several microseconds of host time on the host-bound fused path.
+_FUSED_SPLIT_GRAPH_ENABLED = (
+    os.environ.get("UNIFIED_KV_FUSED_SPLIT_GRAPH", "1") == "1"
+)
+_REMOTE_TAIL_GRAPH_MODE = os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1")
+
+# The fused segment's 13 inputs are all address-verified persistent buffers;
+# the staged-flags list is constant, so build it once.
+_FUSED_STAGED = (False,) * 13
+
 # One-time-per-process observability for the fused split path. The single
 # fused CUDA graph (local attention + in-graph completion wait + remote
 # attention + control snapshot) is the default decode path; these latches
@@ -123,8 +136,8 @@ def _log_fused_split_default_path(
         return
     if _fused_split_path_state["degraded"] or miss_trace is not None:
         return
-    if os.environ.get("UNIFIED_KV_FUSED_SPLIT_GRAPH", "1") != "1" or (
-        os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") != "1"
+    if _FUSED_SPLIT_GRAPH_ENABLED is False or (
+        _REMOTE_TAIL_GRAPH_MODE != "1"
     ):
         return  # explicitly disabled; not a degradation
     if not getattr(ticket, "supports_in_graph_wait", False):
@@ -442,8 +455,6 @@ _LOCAL_OUT_BUFS: dict = {}
 
 
 def _local_out_buf(device, heads: int, dtype) -> torch.Tensor:
-    from vllm.models.deepseek_v4.common.eager_graph import _max_capture_tokens
-
     key = (device, heads, dtype)
     buf = _LOCAL_OUT_BUFS.get(key)
     if buf is None:
@@ -499,6 +510,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # write) and its persistent dummy inputs; created lazily.
         self._remote_tail_graph = None
         self._remote_tail_scratch = None
+        # Per-bucket slices of the persistent scratch (address-stable views;
+        # building them per call costs ~4us of host time on the fused path).
+        self._scratch_slices: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._local_head_graph = None
         self._detect_graph = None
         # Fused one-graph split segment (local head + completion spin +
@@ -610,7 +624,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             output.zero_()
             if capturing:
                 self._maybe_capture_remote_tail(q, output)
-                self._maybe_capture_fused_split(q)
+                self._maybe_capture_fused_split(q, output)
             return
 
         assert isinstance(attn_metadata, dict)
@@ -701,6 +715,14 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     in_startup_pass = BreakableCUDAGraphCapture.current() is not None
                 if self._split_attention_enabled() and not in_startup_pass:
                     self._resolve_staging_provider()
+                    # Barrier for the background block-table patch worker:
+                    # patches deferred by earlier layers' admissions must be
+                    # applied — Python mirror, numpy row, and the GPU write
+                    # enqueued on this stream — before this layer's miss
+                    # detect reads the block table.
+                    from vllm.v1.unified_kv.patch_worker import flush_patches
+
+                    flush_patches()
                     if (
                         is_forward_context_available()
                         and get_forward_context().additional_kwargs.get(
@@ -1196,7 +1218,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         graph = self._local_head_graph
         if graph.has_entry(bucket):
             return
-        if os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "0":
+        if _REMOTE_TAIL_GRAPH_MODE == "0":
             return
         forward_context = get_forward_context()
         attn_metadata = getattr(forward_context, "attn_metadata", None)
@@ -1259,10 +1281,6 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         the segment graph at both synthetic capture and live replay.
         """
         if self._remote_tail_scratch is None:
-            from vllm.models.deepseek_v4.common.eager_graph import (
-                _max_capture_tokens,
-            )
-
             # Bigger buckets never capture (the grapher's own gate), so the
             # scratch only needs to cover capturable sizes.
             cap = _max_capture_tokens()
@@ -1277,6 +1295,22 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             )
             self._remote_tail_scratch = (zero_lens, swa_indices, out_buf)
         return self._remote_tail_scratch
+
+    def _fused_scratch_slices_for(
+        self, bucket: int, device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Address-stable ``zero_lens``/``swa_indices`` slices for one bucket.
+
+        The scratch tensors are persistent, so the slices are deterministic
+        per bucket; caching them keeps per-call view construction off the
+        fused replay's host path.
+        """
+        cached = self._scratch_slices.get(bucket)
+        if cached is None:
+            zero_lens, swa_indices, _ = self._remote_tail_scratch_for(device)
+            cached = (zero_lens[:bucket], swa_indices[:bucket])
+            self._scratch_slices[bucket] = cached
+        return cached
 
     def _remote_tail(
         self,
@@ -1370,10 +1404,6 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             )
         graph = self._remote_tail_graph
         bucket = q.shape[0]
-        from vllm.models.deepseek_v4.common.eager_graph import (
-            _max_capture_tokens,
-        )
-
         if bucket > _max_capture_tokens():
             # Buckets beyond the capture cap stay eager by design; the
             # synthetic scratch (local_out, remote-tail zeros) is only sized
@@ -1383,7 +1413,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         self._maybe_capture_local_head(q, bucket)
         if graph.has_entry(bucket):
             return
-        mode = os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1")
+        mode = _REMOTE_TAIL_GRAPH_MODE
         if mode == "0":
             return
         zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(q.device)
@@ -1502,7 +1532,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
         return segment
 
-    def _maybe_capture_fused_split(self, q: torch.Tensor) -> None:
+    def _maybe_capture_fused_split(self, q: torch.Tensor, output: torch.Tensor) -> None:
         """Synthetic capture of the fused split segment during the startup
         capture phase; requires a live peer-fetch session whose pointers can
         be baked into the graph."""
@@ -1517,10 +1547,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         if capture is None or capture._capturing:
             _skip("no eager-break capture window")
             return
-        if os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") != "1":
+        if _REMOTE_TAIL_GRAPH_MODE != "1":
             _skip("remote tail graph disabled")
             return
-        if os.environ.get("UNIFIED_KV_FUSED_SPLIT_GRAPH", "1") != "1":
+        if _FUSED_SPLIT_GRAPH_ENABLED is False:
             _skip("fused split graph disabled")
             return
         if self._remote_staging_provider is None:
@@ -1556,10 +1586,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         if staging_cache is None:
             _skip("no staging cache view")
             return
-        from vllm.models.deepseek_v4.common.eager_graph import (
-            EagerSegmentGraph,
-            _max_capture_tokens,
-        )
+        from vllm.models.deepseek_v4.common.eager_graph import EagerSegmentGraph
 
         bucket = q.shape[0]
         if bucket > _max_capture_tokens():
@@ -1575,15 +1602,43 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             self._fused_session = session
         zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(q.device)
         topk_width = self.topk_indices_buffer.shape[-1]
-        local_indices = torch.zeros(
-            (bucket, 1, topk_width), dtype=torch.int32, device=q.device
+        # Capture with the REAL persistent buffers the live path uses, so
+        # every input can be declared stable (address-verified at replay,
+        # no staging copy): the detect-workspace buffers behind
+        # local_indices/local_lens, the provider's persistent remote-index
+        # buffers, and the outer graph's own q/output activation slots.
+        ws_key = (bucket, topk_width, q.device.index)
+        ws_bufs = self._detect_ws.get(ws_key)
+        if ws_bufs is None:
+            i32 = dict(dtype=torch.int32, device=q.device)
+            ws_bufs = (
+                torch.empty((bucket, topk_width), **i32),
+                torch.empty((bucket, topk_width), **i32),
+                torch.empty((bucket, topk_width), **i32),
+                torch.empty(
+                    (bucket, topk_width), dtype=torch.uint8, device=q.device
+                ),
+                torch.empty((bucket, topk_width), **i32),
+                torch.empty(bucket, **i32),
+            )
+            self._detect_ws[ws_key] = ws_bufs
+        local_indices = ws_bufs[4].view(bucket, 1, topk_width)
+        local_lens = ws_bufs[5]
+        # Keyed by the compact planner's 2-D topk shape, exactly like the
+        # live submit; viewed into the capture's 3-D form (same storage).
+        remote_indices, remote_lens = provider.persistent_remote_index_buffers(
+            device=q.device,
+            dtype=torch.int32,
+            topk_shape=(bucket, topk_width),
         )
-        local_lens = torch.zeros(bucket, dtype=torch.int32, device=q.device)
-        remote_indices = torch.zeros(
-            (bucket, 1, topk_width), dtype=torch.int32, device=q.device
-        )
-        # One remote page per token keeps the captured pass non-degenerate.
-        remote_lens = torch.ones(bucket, dtype=torch.int32, device=q.device)
+        # The first (eager warm) run executes for real: zero local pages and
+        # one remote page per token keep it non-degenerate without reading
+        # uninitialized indices. Live submits overwrite both buffers later.
+        local_indices.zero_()
+        local_lens.zero_()
+        remote_indices.zero_()
+        remote_lens.fill_(1)
+        remote_indices = remote_indices.view(bucket, 1, topk_width)
         # The completion spin passes trivially here: the session has not
         # published anything during startup, so the request block's sequence
         # still equals the zero-initialized completion sequence.
@@ -1602,24 +1657,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 zero_lens[:bucket],
                 swa_indices[:bucket],
                 staging_cache,
-                out_buf[:bucket],
+                output,
             ],
             self._fused_split_fn,
-            staged=[
-                True,
-                True,
-                True,
-                False,
-                False,
-                False,
-                False,
-                True,
-                True,
-                False,
-                False,
-                False,
-                False,
-            ],
+            staged=[False] * 13,
         )
 
     def _collect_miss_trace(
@@ -1935,25 +1976,38 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             and getattr(prepared, "compact_slots", False)
         )
         if async_admission:
-            rows_by_req = []
-            for req_idx in range(num_decodes):
-                request_id = request_ids[req_idx]
-                if request_id is None:
-                    rows_by_req.append(())
-                    continue
-                generation = (
-                    request_generations[req_idx]
-                    if request_generations is not None
-                    else 0
+            # The C++ admission worker owns the whole per-layer chain: it
+            # resolves each request's batch row from the req_id->row dict,
+            # reads block rows straight from the CPU block table, plans,
+            # copies, patches the persistent tables, commits, and replays
+            # the Python block-id mirror — zero per-request Python work.
+            bt_cpu = getattr(attn_metadata, "unified_kv_block_table_cpu", None)
+            bt_gpu = getattr(attn_metadata, "unified_kv_block_table_gpu", None)
+            bt_row_lens = getattr(
+                attn_metadata, "unified_kv_block_table_row_lens", None
+            )
+            row_index_map = getattr(
+                attn_metadata, "unified_kv_row_index_map", None
+            )
+            mirror_requests = getattr(
+                attn_metadata, "unified_kv_mirror_requests", None
+            )
+            if (
+                bt_cpu is None
+                or bt_gpu is None
+                or bt_row_lens is None
+                or row_index_map is None
+                or mirror_requests is None
+            ):
+                raise RuntimeError(
+                    "Unified KV async admission requires the C++ block-table "
+                    "patch inputs (block table tensors, row lengths, row "
+                    "index map, and the request dict) on the attention "
+                    "metadata."
                 )
-                rows_by_req.append(worker_row(request_id, generation, worker_group_idx))
             admission_pipeline.submit(
                 prepared=prepared,
                 provider=self._remote_staging_provider,
-                worker_patch=worker_patch,
-                worker_patch_batch=getattr(
-                    attn_metadata, "unified_kv_worker_patch_batch", None
-                ),
                 page_ids=split_miss.page_ids,
                 remote_pages=split_miss.remote_pages,
                 token_to_req=token_to_req,
@@ -1970,12 +2024,15 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     if seq_lens_cpu is not None
                     else swa_metadata.seq_lens[:num_decodes].tolist()
                 ),
-                rows_by_req=rows_by_req,
                 tokens_per_page=block_size,
                 staging_slot_base=getattr(prepared, "staging_slot_base", 0),
                 staging_partition=getattr(prepared, "staging_partition", 0),
+                block_table_cpu=bt_cpu,
+                block_table_gpu=bt_gpu,
+                block_table_row_lens=bt_row_lens,
+                row_index_map=row_index_map,
+                mirror_requests=mirror_requests,
             )
-
         # The local/remote counts depend on this layer's sparse selection and
         # residency. FlashMLA plans may only be reused when those lengths are
         # identical, so split passes plan through fresh per-call holders
@@ -1987,15 +2044,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # control snapshot in a single captured segment. Only valid for
         # peer-fetch tickets from the session whose protocol pointers the
         # fused graph baked at capture.
-        from vllm.models.deepseek_v4.common.eager_graph import (
-            _max_capture_tokens,
-        )
-
         fused_ticket = getattr(prepared, "ticket", None)
         fused = (
             miss_trace is None
-            and os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "1"
-            and os.environ.get("UNIFIED_KV_FUSED_SPLIT_GRAPH", "1") == "1"
+            and _REMOTE_TAIL_GRAPH_MODE == "1"
+            and _FUSED_SPLIT_GRAPH_ENABLED
             and num_decode_tokens <= _max_capture_tokens()
             and getattr(self, "_fused_split_graph", None) is not None
             and getattr(fused_ticket, "session", None) is self._fused_session
@@ -2009,9 +2062,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 # Replay (or first eager run) of the fused segment: the
                 # in-graph spin node orders the remote pass behind the fetch,
                 # and the tail memcpy node queues the pinned control snapshot
-                # the fault read below consumes.
-                zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(
-                    q.device
+                # the fault read below consumes. Every input is a persistent
+                # buffer (detect workspace, provider index buffers, the outer
+                # graph's q/output slots), so the replay needs no staging
+                # copies: addresses are verified per replay and a moved
+                # buffer falls back to this eager call.
+                zero_slice, swa_slice = self._fused_scratch_slices_for(
+                    num_decode_tokens, q.device
                 )
                 self._fused_split_graph.run(
                     num_decode_tokens,
@@ -2023,33 +2080,20 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         swa_metadata.decode_swa_indices,
                         kv_cache,
                         swa_cache,
-                        prepared.remote_indices,
+                        prepared.remote_indices.view(
+                            num_decode_tokens, 1, -1
+                        ),
                         prepared.remote_lens,
-                        zero_lens[:num_decode_tokens],
-                        swa_indices[:num_decode_tokens],
+                        zero_slice,
+                        swa_slice,
                         prepared.staging_cache,
-                        out_buf[:num_decode_tokens],
+                        output,
                     ],
                     self._fused_split_fn,
-                    staged=[
-                        True,
-                        True,
-                        True,
-                        False,
-                        False,
-                        False,
-                        False,
-                        True,
-                        True,
-                        False,
-                        False,
-                        False,
-                        False,
-                    ],
+                    staged=_FUSED_STAGED,
                 )
                 fused_ticket.mark_ordered_in_graph()
                 fused_ticket.arm_snapshot()
-                output.copy_(out_buf[:num_decode_tokens])
             else:
                 local_out = _local_out_buf(q.device, q.shape[2], q.dtype)[
                     :num_decode_tokens
@@ -2112,7 +2156,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(
                     q.device
                 )
-                if os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "merge":
+                if _REMOTE_TAIL_GRAPH_MODE == "merge":
                     # Bisect mode: remote pass eager, only merge+copy captured.
                     remote_out, remote_lse = flash_mla_with_kvcache(
                         q=q,
@@ -2145,7 +2189,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         staged=[True, True, True, True, False],
                     )
                     output.copy_(out_buf[:num_decode_tokens])
-                elif os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1") == "0":
+                elif _REMOTE_TAIL_GRAPH_MODE == "0":
                     # Kill switch: run the tail eagerly, writing output directly.
                     self._remote_tail(
                         local_out,

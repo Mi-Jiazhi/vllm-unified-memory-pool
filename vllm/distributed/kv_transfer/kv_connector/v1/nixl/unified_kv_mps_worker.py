@@ -307,6 +307,7 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
     request_ptr = resolve(payload["request"])
     staging_ptr = resolve(payload["staging"])
     packed_ptr = resolve(payload["packed"])
+    _maybe_start_engine_watchdog(ext, control_ptr)
     if bool(payload.get("writeback_enabled", False)):
         resolve(payload["writeback_descriptor"])
         resolve(payload["writeback_scratch"])
@@ -395,6 +396,69 @@ def _mark_pages_decode(ext, msg: dict[str, Any]) -> int:
             int(msg.get("layer_index", -1)),
         )
     )
+
+
+def _maybe_start_engine_watchdog(ext, control_ptr: int) -> None:
+    """Debug watchdog (UNIFIED_KV_PF_WATCHDOG=1): record engine state.
+
+    Polls the shared control block and the host-side engine flag directly
+    from this process (no pipe traffic, so it cannot interleave with
+    command responses) and appends JSON lines to
+    ``/tmp/ukv_pf_watchdog_producer_<pid>.jsonl``. The post-mortem state —
+    ``request_ready`` stuck at 1 and ``completion_seq`` frozen while
+    ``running`` stays true — distinguishes a wedged engine CTA from a
+    trapped kernel or a dead process; errors surfacing on later CUDA calls
+    identify a trapped context.
+    """
+    import json
+    import os
+    import threading
+    import time
+
+    if os.environ.get("UNIFIED_KV_PF_WATCHDOG", "0") != "1":
+        return
+    path = f"/tmp/ukv_pf_watchdog_producer_{os.getpid()}.jsonl"
+    out = open(path, "a", buffering=1)
+
+    def _poll() -> None:
+        last: tuple | None = None
+        heartbeat = 0.0
+        while True:
+            try:
+                running = bool(ext.prefill_worker_running())
+                state = ext.read_control(int(control_ptr))
+                record = (
+                    running,
+                    int(state[0]),
+                    int(state[1]),
+                    int(state[2]),
+                    int(state[3]),
+                )
+                now = time.time()
+                if record != last or now - heartbeat >= 5.0:
+                    heartbeat = now
+                    out.write(
+                        json.dumps(
+                            {
+                                "t": round(now, 3),
+                                "running": running,
+                                "request_ready": record[1],
+                                "completion_seq": record[2],
+                                "fault_code": record[3],
+                                "fault_detail": record[4],
+                            }
+                        )
+                        + "\n"
+                    )
+                    last = record
+            except Exception as exc:
+                out.write(
+                    json.dumps({"t": round(time.time(), 3), "error": repr(exc)})
+                    + "\n"
+                )
+            time.sleep(0.25)
+
+    threading.Thread(target=_poll, name="ukv-pf-engine-watchdog", daemon=True).start()
 
 
 def run_mps_worker_main(conn: Connection) -> None:

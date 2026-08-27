@@ -680,6 +680,14 @@ class NixlBaseConnectorScheduler:
 
         meta.reqs_to_send = self._reqs_need_send
         meta.reqs_in_batch = self._reqs_in_batch
+        # Unified-KV requests still bound to a peer-fetch id must not have
+        # their producer-side KV reclaimed by the NIXL lease: the consumer
+        # fetches pages on demand for the whole decode, and the terminal
+        # notification — not the lease — ends the transfer. (getattr: unit
+        # tests drive build_connector_meta on partially-initialized objects.)
+        prefill_request_ids = getattr(self, "_prefill_request_ids", None)
+        if prefill_request_ids:
+            meta.unified_kv_lease_exempt = tuple(prefill_request_ids)
         meta.reqs_not_processed = self._reqs_not_processed
         if self._pending_peer_fetch_installs or self._pending_peer_fetch_removals:
             meta.unified_kv_peer_fetch_installs = self._pending_peer_fetch_installs

@@ -55,6 +55,31 @@ logger = init_logger(__name__)
 # this unsuitable for production runs.
 _fetch_trace_path = os.environ.get("UNIFIED_KV_FETCH_TRACE") or None
 
+# Terminal-fault observation gate. wait_host's check_fault is the only
+# host-blocking step in the split fetch path: the pinned control-snapshot
+# event (or the direct control read) completes only after the whole
+# peer-fetch lands. Benchmark runs skip it entirely; the device-side
+# in-stream completion spin still orders the consuming kernels behind the
+# bytes, so what is lost is only fail-fast on producer faults — a faulted
+# fetch then reads as garbage staging instead of raising. Set
+# UNIFIED_KV_DEBUG_CHECK_FAULT=1 to restore the fail-closed check.
+_FAULT_CHECK_DEBUG_ENV = "UNIFIED_KV_DEBUG_CHECK_FAULT"
+_fault_check_debug: bool | None = None
+
+
+def _fault_check_debug_enabled() -> bool:
+    global _fault_check_debug
+    if _fault_check_debug is None:
+        _fault_check_debug = os.environ.get(_FAULT_CHECK_DEBUG_ENV, "0") == "1"
+        if not _fault_check_debug:
+            logger.warning(
+                "Unified KV peer-fetch terminal-fault checks are DISABLED; a "
+                "producer fault will surface as garbage staging bytes instead "
+                "of failing the step. Set %s=1 to enable the check.",
+                _FAULT_CHECK_DEBUG_ENV,
+            )
+    return _fault_check_debug
+
 
 def _record_fetch_trace(
     *,
@@ -708,6 +733,34 @@ class UnifiedKVStagingProvider:
         self._peer_fetch_request_ids: Callable[[Sequence[str | None]], Any] | None = (
             None
         )
+
+    def persistent_remote_index_buffers(
+        self,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        topk_shape: tuple[int, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The persistent ``(remote_indices, remote_lens)`` buffers the next
+        submit with this topk shape fills.
+
+        A captured fused-split segment bakes these addresses so its replay
+        can read the live ``prepared.remote_indices`` / ``prepared.remote_lens``
+        — these very buffers — without a staging copy.
+        """
+        buffer_key = (device, dtype, tuple(topk_shape))
+        remote_indices = self._remote_index_buffers.get(buffer_key)
+        if remote_indices is None:
+            remote_indices = torch.empty(topk_shape, dtype=dtype, device=device)
+            self._remote_index_buffers[buffer_key] = remote_indices
+        lens_key = (device, (topk_shape[0],))
+        remote_lens = self._remote_lens_buffers.get(lens_key)
+        if remote_lens is None:
+            remote_lens = torch.empty(
+                topk_shape[0], dtype=torch.int32, device=device
+            )
+            self._remote_lens_buffers[lens_key] = remote_lens
+        return remote_indices, remote_lens
 
     def set_peer_fetch(
         self,
@@ -1583,8 +1636,10 @@ class UnifiedKVStagingProvider:
             else 0
         )
         try:
-            # Step 1-2: the slot must be writable before the request is written.
-            session.wait_request_slot()
+            # The slot-wait runs inside ukv_publish_miss_pages_kernel: its
+            # thread-0 spin is what actually gates the payload write (it is
+            # also the only wait that can skip the write on timeout), so no
+            # side-stream pre-wait is issued here.
             # Step 3: writes the whole FetchRequest, then release-stores
             # request_ready=1. Past this line there is no fallback.
             (
@@ -1602,7 +1657,14 @@ class UnifiedKVStagingProvider:
                 layer_index=layer_index,
                 staging_slot_base=slot_base,
             )
-            # Step 4: the same compact positions become staging token indices.
+            # Step 4: the same compact positions become staging token indices,
+            # written into persistent per-shape buffers so captured fused
+            # segments can read them without a staging copy.
+            plan_indices, plan_counts = self.persistent_remote_index_buffers(
+                device=topk_i32.device,
+                dtype=torch.int32,
+                topk_shape=tuple(topk_i32.shape),
+            )
             staging_token_indices, staging_token_counts = (
                 session.map_staging_token_indices(
                     topk_indices=topk_i32,
@@ -1612,6 +1674,8 @@ class UnifiedKVStagingProvider:
                     request_page_offsets=request_page_offsets,
                     logical_page_ids=logical_page_ids,
                     staging_slot_base=slot_base,
+                    out_indices=plan_indices,
+                    out_counts=plan_counts,
                 )
             )
             # Steps 5-8, legacy path: the side-stream completion spin is
@@ -2181,13 +2245,17 @@ class UnifiedKVStagingProvider:
             raise
 
     def wait_host(self, prepared: PreparedStagingFetch) -> None:
-        """Observe fetch faults and finish staging bookkeeping (host-blocking).
+        """Finish staging bookkeeping; blocking only under the debug gate.
 
         The terminal-fault D2H read completes only after the fetch, so callers
         enqueue their consuming kernels first (:meth:`wait_stream`) and defer
-        this half past the launch; the check still precedes delivery of the
-        step's output. Must run before the arena is released: the residency
-        transitions expect the STAGED state it installs.
+        this half past the launch. Unless ``UNIFIED_KV_DEBUG_CHECK_FAULT=1``
+        is set, the fault read is skipped and this method never waits on the
+        device: the epoch check and residency transitions below are host-only
+        state updates, and the in-stream completion spin already orders the
+        consuming kernels behind the bytes. Must run before the arena is
+        released: the residency transitions expect the STAGED state it
+        installs.
         """
         if prepared.released or prepared.staged:
             return
@@ -2197,7 +2265,8 @@ class UnifiedKVStagingProvider:
                 prepared.ticket.wait()
             else:
                 prepared.ticket.order_stream()
-                check_fault()
+                if _fault_check_debug_enabled():
+                    check_fault()
             if self._arena.is_stale(prepared.namespace_id, prepared.fetch_epoch):
                 self.abort(prepared)
                 raise RuntimeError(

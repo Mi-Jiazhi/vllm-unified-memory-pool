@@ -681,7 +681,8 @@ class _Pairing:
     def fetch(self, plan: dict[str, torch.Tensor], *, layer: int) -> int:
         """Run the §13 ordering for one plan and return its sequence number."""
         session = self.session
-        session.wait_request_slot()
+        # No host-issued slot wait: the publish kernel's thread-0 spin gates
+        # the payload write.
         offsets, page_ids, total, fetch_seq = session.publish(
             num_requests=1,
             layer_index=self.layer_indices[layer],

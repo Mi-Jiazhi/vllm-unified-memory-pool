@@ -45,6 +45,13 @@ import torch
 from vllm.forward_context import is_forward_context_available
 from vllm.logger import init_logger
 
+try:  # Hoisted to module level: a per-call import costs ~2us on the hot path.
+    from vllm.compilation.breakable_cudagraph import (
+        BreakableCUDAGraphCapture,
+    )
+except ImportError:
+    BreakableCUDAGraphCapture = None
+
 logger = init_logger(__name__)
 
 
@@ -56,11 +63,7 @@ def _breakable_capture_window():
     graph pools and staging buffers is safe (no concurrent fetch/admission
     device work exists yet). During live replay the context is None.
     """
-    try:
-        from vllm.compilation.breakable_cudagraph import (
-            BreakableCUDAGraphCapture,
-        )
-    except ImportError:
+    if BreakableCUDAGraphCapture is None:
         return None
     return BreakableCUDAGraphCapture.current()
 
@@ -84,10 +87,17 @@ def eager_segment_graph_enabled() -> bool:
     return os.environ.get("VLLM_DSV4_EAGER_SEGMENT_GRAPH", "1") == "1"
 
 
+_MAX_CAPTURE_TOKENS = int(
+    os.environ.get("VLLM_DSV4_EAGER_SEGMENT_GRAPH_MAX_TOKENS", "64")
+)
+
+
 def _max_capture_tokens() -> int:
     # Decode-side buckets are tiny; large buckets belong to prefill-heavy
     # steps where launch overhead amortizes and graph memory does not.
-    return int(os.environ.get("VLLM_DSV4_EAGER_SEGMENT_GRAPH_MAX_TOKENS", "64"))
+    # Latched at import: the env var is a startup knob, and re-reading it
+    # per call costs host time on the decode hot path.
+    return _MAX_CAPTURE_TOKENS
 
 
 # Staging buffers are shared across every callsite/layer: replays are
@@ -115,6 +125,8 @@ class _Entry:
         "state",
         "stable",
         "static_inputs",
+        "stable_ptrs",
+        "has_staged",
         "graph",
         "static_outputs",
         "mismatches",
@@ -125,6 +137,11 @@ class _Entry:
         self.state = "captured"
         self.stable: list[bool] = []
         self.static_inputs: list[torch.Tensor] = []
+        # Capture-time addresses of the static inputs and whether any input
+        # needs a staging copy: the all-stable replay loop compares against
+        # the frozen pointers instead of re-calling data_ptr on both sides.
+        self.stable_ptrs: list[int] = []
+        self.has_staged = False
         self.graph: torch.cuda.CUDAGraph | None = None
         self.static_outputs: Any = None
         self.mismatches = 0
@@ -212,12 +229,14 @@ class EagerSegmentGraph:
                 return fn(*inputs)
             entry = _Entry()
             entry.stable = [not flag for flag in staged]
+            entry.has_staged = not all(entry.stable)
             entry.static_inputs = [
                 live if is_stable else _staging_for(live, (self.name, idx))
                 for idx, (live, is_stable) in enumerate(
                     zip(inputs, entry.stable, strict=True)
                 )
             ]
+            entry.stable_ptrs = [t.data_ptr() for t in entry.static_inputs]
             # Run this call eagerly (also warms the JIT), then capture for
             # future calls. Capture records but does not execute, so the
             # eager result is returned for this call.
@@ -245,35 +264,56 @@ class EagerSegmentGraph:
         # Replay path: stage unstable inputs, verify stable ones still live
         # at their captured addresses. No allocation happens here.
         assert entry.graph is not None
-        for idx, (live, staged_input, is_stable) in enumerate(
-            zip(inputs, entry.static_inputs, entry.stable, strict=True)
-        ):
-            if is_stable:
-                if live.data_ptr() != staged_input.data_ptr():
-                    entry.mismatches += 1
-                    logger.warning(
-                        "EagerSegmentGraph %s: key %r input #%d moved "
-                        "(capture=%#x, live=%#x, shape=%s)",
-                        self.name,
-                        key,
-                        idx,
-                        staged_input.data_ptr(),
-                        live.data_ptr(),
-                        tuple(live.shape),
-                    )
-                    if entry.mismatches > 2:
-                        entry.state = "failed"
-                        logger.warning(
-                            "EagerSegmentGraph %s: input buffer for key %r "
-                            "keeps moving; disabling graph",
-                            self.name,
-                            key,
-                        )
-                    return fn(*inputs)
-            else:
-                staged_input.copy_(live, non_blocking=True)
+        if entry.has_staged:
+            for idx, (live, staged_input, is_stable) in enumerate(
+                zip(inputs, entry.static_inputs, entry.stable, strict=True)
+            ):
+                if is_stable:
+                    if live.data_ptr() != staged_input.data_ptr():
+                        if self._stable_input_moved(entry, key, idx, live):
+                            return fn(*inputs)
+                else:
+                    staged_input.copy_(live, non_blocking=True)
+        else:
+            # All-stable segment (the fused split graph): compare against the
+            # pointers frozen at capture; one data_ptr call per input.
+            idx = 0
+            for live, ptr in zip(inputs, entry.stable_ptrs):
+                if live.data_ptr() != ptr:
+                    if self._stable_input_moved(entry, key, idx, live):
+                        return fn(*inputs)
+                idx += 1
         entry.graph.replay()
         return entry.static_outputs
+
+    def _stable_input_moved(
+        self,
+        entry: _Entry,
+        key: Any,
+        idx: int,
+        live: torch.Tensor,
+    ) -> bool:
+        """Record a moved stable input; True when the caller must run eager."""
+        entry.mismatches += 1
+        logger.warning(
+            "EagerSegmentGraph %s: key %r input #%d moved "
+            "(capture=%#x, live=%#x, shape=%s)",
+            self.name,
+            key,
+            idx,
+            entry.static_inputs[idx].data_ptr(),
+            live.data_ptr(),
+            tuple(live.shape),
+        )
+        if entry.mismatches > 2:
+            entry.state = "failed"
+            logger.warning(
+                "EagerSegmentGraph %s: input buffer for key %r keeps moving; "
+                "disabling graph",
+                self.name,
+                key,
+            )
+        return True
 
     def _capture(
         self,

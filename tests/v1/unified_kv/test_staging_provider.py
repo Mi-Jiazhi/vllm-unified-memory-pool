@@ -1055,3 +1055,79 @@ def test_unified_kv_staging_plan_rejects_out_of_range_metadata():
             torch.tensor([0], dtype=torch.int64),
             1,
         )
+
+
+class _FaultGateTicket:
+    """Split-interface ticket double recording check_fault invocations."""
+
+    def __init__(self, error=None):
+        self.error = error
+        self.fault_checks = 0
+
+    def order_stream(self):
+        pass
+
+    def check_fault(self):
+        self.fault_checks += 1
+        if self.error is not None:
+            raise self.error
+
+    def wait(self, timeout_s=None):
+        self.check_fault()
+
+    def close(self):
+        pass
+
+
+def test_wait_host_skips_fault_check_unless_debug(monkeypatch):
+    import vllm.v1.unified_kv.staging_provider as sp
+
+    monkeypatch.setattr(sp, "_fault_check_debug", False)
+    store = ResidencyStateStore()
+    provider, _ = _provider(residency_store=store)
+    prepared = provider.submit(**_inputs())
+    ticket = _FaultGateTicket()
+    prepared.ticket = ticket
+
+    provider.wait_host(prepared)
+
+    assert ticket.fault_checks == 0
+    assert prepared.staged
+    assert store.snapshot(ResidencyKey(3, "r0", 3)).state == (
+        PageResidencyState.STAGED
+    )
+
+
+def test_wait_host_checks_fault_in_debug_mode(monkeypatch):
+    import vllm.v1.unified_kv.staging_provider as sp
+
+    monkeypatch.setattr(sp, "_fault_check_debug", True)
+    store = ResidencyStateStore()
+    provider, _ = _provider(residency_store=store)
+    prepared = provider.submit(**_inputs())
+    ticket = _FaultGateTicket()
+    prepared.ticket = ticket
+
+    provider.wait_host(prepared)
+
+    assert ticket.fault_checks == 1
+    assert prepared.staged
+
+
+def test_wait_host_debug_fault_aborts_and_rolls_back(monkeypatch):
+    import vllm.v1.unified_kv.staging_provider as sp
+
+    monkeypatch.setattr(sp, "_fault_check_debug", True)
+    store = ResidencyStateStore()
+    provider, _ = _provider(residency_store=store)
+    prepared = provider.submit(**_inputs())
+    prepared.ticket = _FaultGateTicket(error=RuntimeError("producer fault"))
+
+    with pytest.raises(RuntimeError, match="producer fault"):
+        provider.wait_host(prepared)
+
+    assert not prepared.staged
+    assert store.snapshot(ResidencyKey(3, "r0", 3)).state == (
+        PageResidencyState.REMOTE
+    )
+    assert provider.arena.free_pages == provider.arena.capacity_pages

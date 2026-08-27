@@ -2,9 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 import math
+import os
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from collections.abc import Sequence
+
+# Debug switch restoring the pre-incremental projection behavior: every
+# allocation re-projects the request's whole block table into the residency
+# store, which doubles as a continuous invariant check at ~100x the steady
+# state cost. Enable to hunt for store/table divergence in tests or repros.
+_VERIFY_FULL_PROJECTION = (
+    os.environ.get("UNIFIED_KV_RESIDENCY_VERIFY_FULL_SYNC", "0") == "1"
+)
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool, BlockPoolNamespace
@@ -1062,10 +1071,16 @@ class PartialResidencyManager(FullAttentionManager):
 
     def _record_remote_page(self, request_id: str, logical_page_id: int) -> None:
         key = self._residency_key(request_id, logical_page_id)
-        record = self.residency_store.snapshot(key)
-        if record is None:
+        try:
+            # Covers both "absent" and "already REMOTE" in one locked store
+            # call; only other states fall through to the explicit check.
             self.residency_store.ensure_remote(key, reason="manager_remote")
             return
+        except ResidencyTransitionError:
+            record = self.residency_store.snapshot(key)
+            if record is None:
+                # ensure_remote cannot lose a race under the store lock.
+                raise
         if record.state not in (
             PageResidencyState.REMOTE,
             PageResidencyState.FETCHING,
@@ -1081,10 +1096,17 @@ class PartialResidencyManager(FullAttentionManager):
         if block_id == REMOTE_PAGE_BLOCK_ID:
             raise ValueError("local residency cannot use the remote sentinel")
         key = self._residency_key(request_id, logical_page_id)
-        record = self.residency_store.snapshot(key)
-        if record is None:
-            self.residency_store.initialize_local(key, block_id, reason="manager_local")
+        try:
+            # Absent pages are the steady-state decode case: create the
+            # LOCAL_READY record without a prior snapshot round trip.
+            self.residency_store.initialize_local(
+                key, block_id, reason="manager_local"
+            )
             return
+        except ResidencyTransitionError:
+            record = self.residency_store.snapshot(key)
+            if record is None:
+                raise
         if record.local_block_id is not None and record.local_block_id != block_id:
             raise ResidencyTransitionError(
                 f"Residency block mismatch for {key!r}: "
@@ -1112,9 +1134,25 @@ class PartialResidencyManager(FullAttentionManager):
             )
 
     def _sync_residency_projection(
-        self, request_id: str, blocks: Sequence[KVCacheBlock]
+        self,
+        request_id: str,
+        blocks: Sequence[KVCacheBlock],
+        *,
+        start_page: int = 0,
     ) -> None:
-        for logical_page_id, block in enumerate(blocks):
+        """Project block-table pages into the residency store.
+
+        Every other mutation path (warm install/release, staged admission,
+        replacement commit/rollback, request free) maintains the store
+        directly, so callers pass ``start_page`` to project only the segment
+        they changed; a decode step then costs one or two pages per request
+        instead of a full re-projection. ``_VERIFY_FULL_PROJECTION`` restores
+        the legacy whole-table re-projection as a continuous invariant check.
+        """
+        if _VERIFY_FULL_PROJECTION:
+            start_page = 0
+        for logical_page_id in range(start_page, len(blocks)):
+            block = blocks[logical_page_id]
             if block.block_id == REMOTE_PAGE_BLOCK_ID:
                 self._record_remote_page(request_id, logical_page_id)
             else:
@@ -1264,7 +1302,12 @@ class PartialResidencyManager(FullAttentionManager):
         num_required_pages = cdiv(num_tokens, self.block_size)
         num_new_pages = num_required_pages - len(req_blocks)
         if num_new_pages <= 0:
-            self._sync_residency_projection(request_id, req_blocks)
+            # Steady-state decode: the block table did not grow, and every
+            # other mutation path maintains the residency store directly, so
+            # there is nothing to project. Verification mode re-projects the
+            # whole table as a continuous invariant check.
+            if _VERIFY_FULL_PROJECTION:
+                self._sync_residency_projection(request_id, req_blocks)
             return []
 
         first_new_page = len(req_blocks)
@@ -1277,7 +1320,11 @@ class PartialResidencyManager(FullAttentionManager):
         for logical_page_id in range(first_new_page, first_new_page + num_new_pages):
             self.page_frequency.setdefault((request_id, logical_page_id), 0)
             self.page_last_access_step.setdefault((request_id, logical_page_id), 0)
-        self._sync_residency_projection(request_id, req_blocks)
+        # Only the appended segment is new; earlier pages were already
+        # projected (or are maintained directly by their mutation paths).
+        self._sync_residency_projection(
+            request_id, req_blocks, start_page=first_new_page
+        )
         self.new_block_ids.extend(block.block_id for block in new_blocks)
         return new_blocks
 

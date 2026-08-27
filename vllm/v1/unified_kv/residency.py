@@ -130,10 +130,40 @@ class ResidencyStateStore:
             raise ValueError(
                 f"history_limit must be non-negative, got {history_limit}."
             )
-        self._records: dict[ResidencyKey, ResidencyRecord] = {}
+        self._records: dict[tuple[int, str, int], dict[int, ResidencyRecord]] = {}
         self._history: dict[ResidencyKey, deque[ResidencyRecord]] = {}
         self._history_maxlen = history_limit or None
         self._lock = RLock()
+
+    # Records are bucketed per (namespace_id, request_id, request_generation)
+    # with an int logical-page-id inner dict. The projection-sync hot path
+    # used to pay a frozen-dataclass __init__/__hash__/__eq__ per page; tuple
+    # and int keys keep the common lookups in C. The public API still speaks
+    # ResidencyKey everywhere.
+
+    @staticmethod
+    def _bucket_key(key: ResidencyKey) -> tuple[int, str, int]:
+        return (key.namespace_id, key.request_id, key.request_generation)
+
+    def _get(
+        self, records: dict[tuple[int, str, int], dict[int, ResidencyRecord]],
+        key: ResidencyKey,
+    ) -> ResidencyRecord | None:
+        bucket = records.get(self._bucket_key(key))
+        if bucket is None:
+            return None
+        return bucket.get(key.logical_page_id)
+
+    def _set(
+        self, records: dict[tuple[int, str, int], dict[int, ResidencyRecord]],
+        key: ResidencyKey,
+        record: ResidencyRecord,
+    ) -> None:
+        bucket_key = self._bucket_key(key)
+        bucket = records.get(bucket_key)
+        if bucket is None:
+            bucket = records[bucket_key] = {}
+        bucket[key.logical_page_id] = record
 
     def _append_history(self, records: Iterable[ResidencyRecord]) -> None:
         for record in records:
@@ -150,7 +180,7 @@ class ResidencyStateStore:
     ) -> ResidencyRecord:
         """Create a remote record, or return an existing remote record."""
         with self._lock:
-            record = self._records.get(key)
+            record = self._get(self._records, key)
             if record is not None:
                 if record.state != PageResidencyState.REMOTE:
                     raise ResidencyTransitionError(
@@ -160,7 +190,7 @@ class ResidencyStateStore:
             record = ResidencyRecord(
                 key=key, state=PageResidencyState.REMOTE, last_reason=reason
             )
-            self._records[key] = record
+            self._set(self._records, key, record)
             self._append_history((record,))
             return record
 
@@ -174,7 +204,7 @@ class ResidencyStateStore:
         with self._lock:
             records: list[ResidencyRecord] = []
             for key in keys:
-                record = self._records.get(key)
+                record = self._get(self._records, key)
                 if record is not None:
                     if record.state != PageResidencyState.REMOTE:
                         raise ResidencyTransitionError(
@@ -185,7 +215,7 @@ class ResidencyStateStore:
                 record = ResidencyRecord(
                     key=key, state=PageResidencyState.REMOTE, last_reason=reason
                 )
-                self._records[key] = record
+                self._set(self._records, key, record)
                 self._append_history((record,))
                 records.append(record)
             return tuple(records)
@@ -197,7 +227,7 @@ class ResidencyStateStore:
         if local_block_id == REMOTE_PAGE_BLOCK_ID:
             raise ValueError("local block id uses the remote sentinel")
         with self._lock:
-            if key in self._records:
+            if self._get(self._records, key) is not None:
                 raise ResidencyTransitionError(f"record already exists for {key!r}")
             record = ResidencyRecord(
                 key=key,
@@ -205,7 +235,7 @@ class ResidencyStateStore:
                 local_block_id=local_block_id,
                 last_reason=reason,
             )
-            self._records[key] = record
+            self._set(self._records, key, record)
             self._append_history((record,))
             return record
 
@@ -233,11 +263,11 @@ class ResidencyStateStore:
             reason=reason,
         )
         with self._lock:
-            record = self._records.get(key)
+            record = self._get(self._records, key)
             if record is None:
                 raise ResidencyTransitionError(f"no record for {key!r}")
             updated = self._validate_and_apply(record, request)
-            self._records[key] = updated
+            self._set(self._records, key, updated)
             self._append_history((updated,))
             return updated
 
@@ -260,18 +290,20 @@ class ResidencyStateStore:
             updated: list[ResidencyRecord] = []
             try:
                 for request in requests:
-                    record = records.get(request.key)
+                    record = self._get(records, request.key)
                     if record is None:
-                        raise ResidencyTransitionError(f"no record for {request.key!r}")
+                        raise ResidencyTransitionError(
+                            f"no record for {request.key!r}"
+                        )
                     next_record = self._validate_and_apply(record, request)
                     journal.append((request.key, record))
-                    records[request.key] = next_record
+                    self._set(records, request.key, next_record)
                     updated.append(next_record)
             except Exception:
                 # Reverse order matters: a batch may transition one key twice,
                 # and only the oldest journal entry holds the pre-batch record.
                 for key, previous in reversed(journal):
-                    records[key] = previous
+                    self._set(records, key, previous)
                 raise
             self._append_history(updated)
             return tuple(updated)
@@ -282,15 +314,19 @@ class ResidencyStateStore:
         """Return an immutable record, or a copy of all records."""
         with self._lock:
             if key is not None:
-                return self._records.get(key)
-            return dict(self._records)
+                return self._get(self._records, key)
+            return {
+                record.key: record
+                for bucket in self._records.values()
+                for record in bucket.values()
+            }
 
     def snapshot_many(
         self, keys: Sequence[ResidencyKey]
     ) -> dict[ResidencyKey, ResidencyRecord | None]:
         """Return several records under one lock acquisition."""
         with self._lock:
-            return {key: self._records.get(key) for key in keys}
+            return {key: self._get(self._records, key) for key in keys}
 
     def snapshot_request(
         self, namespace_id: int, request_id: str
@@ -299,23 +335,28 @@ class ResidencyStateStore:
         with self._lock:
             records = [
                 record
-                for key, record in self._records.items()
-                if key.namespace_id == namespace_id and key.request_id == request_id
+                for bucket_key, bucket in self._records.items()
+                if bucket_key[0] == namespace_id and bucket_key[1] == request_id
+                for record in bucket.values()
             ]
-            return tuple(sorted(records, key=lambda record: record.key.logical_page_id))
+            return tuple(
+                sorted(records, key=lambda record: record.key.logical_page_id)
+            )
 
     def discard_request(self, namespace_id: int, request_id: str) -> int:
         """Discard all records for a request and return the number removed."""
         with self._lock:
-            keys = [
-                key
-                for key in self._records
-                if key.namespace_id == namespace_id and key.request_id == request_id
-            ]
-            for key in keys:
-                del self._records[key]
-                self._history.pop(key, None)
-            return len(keys)
+            removed = 0
+            for bucket_key in [
+                bucket_key
+                for bucket_key in self._records
+                if bucket_key[0] == namespace_id and bucket_key[1] == request_id
+            ]:
+                bucket = self._records.pop(bucket_key)
+                for record in bucket.values():
+                    self._history.pop(record.key, None)
+                removed += len(bucket)
+            return removed
 
     def trace(
         self, key: ResidencyKey | None = None
@@ -345,7 +386,7 @@ class ResidencyStateStore:
         with self._lock:
             updated: list[ResidencyRecord] = []
             for key, snapshot in records.items():
-                current = self._records.get(key)
+                current = self._get(self._records, key)
                 if current is None:
                     raise ResidencyTransitionError(
                         f"cannot restore missing residency record {key!r}"
@@ -355,7 +396,7 @@ class ResidencyStateStore:
                     version=max(current.version, snapshot.version) + 1,
                     last_reason=reason,
                 )
-                self._records[key] = restored
+                self._set(self._records, key, restored)
                 self._append_history((restored,))
                 updated.append(restored)
             return tuple(updated)

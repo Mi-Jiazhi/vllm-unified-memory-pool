@@ -252,6 +252,12 @@ if [[ -n "${BENCH_OUTPUT_FILE:-}" ]]; then
   OUTPUT_ARGS=(--output-file "$BENCH_OUTPUT_FILE")
 fi
 
+# BENCH_THINK=1: enable DeepSeek V4 thinking mode on every bench request.
+THINK_ARGS=()
+if [[ "${BENCH_THINK:-0}" == "1" ]]; then
+  THINK_ARGS=(--thinking)
+fi
+
 # One bench invocation per batch size against the same server session; a
 # space-separated BENCH_NUM_REQUESTS sweeps several concurrency levels without
 # paying the engine startup cost per point.
@@ -266,6 +272,7 @@ for bs in ${BENCH_NUM_REQUESTS:-16}; do
     --max-tokens "${BENCH_MAX_TOKENS:-128}" \
     --label "${MODE}_bs${bs}" \
     "${OUTPUT_ARGS[@]}" \
+    "${THINK_ARGS[@]}" \
     "${PROFILE_TRIGGER_ARGS[@]}" || status=$?
 done
 

@@ -14,6 +14,12 @@ every step.
 import random
 
 import pytest
+import os
+import sys
+import time
+
+from pathlib import Path
+
 import torch
 
 from vllm.v1.unified_kv.worker_lru import (
@@ -516,6 +522,11 @@ def test_admission_pipeline_drains_copies_patches_and_releases():
     released = []
     provider = SimpleNamespace(release_after_host_sync=lambda p: released.append(p))
     patch_calls = []
+    bt_cpu = torch.zeros(4, 6, dtype=torch.int32)
+    bt_cpu[0, :6] = torch.tensor([10, -1, -1, 12, 13, 14], dtype=torch.int32)
+    bt_cpu[1, :4] = torch.tensor([20, 21, -1, 23], dtype=torch.int32)
+    bt_gpu = bt_cpu.clone().cuda()
+    bt_row_lens = torch.tensor([6, 4, 0, 0], dtype=torch.int32)
 
     pipeline.submit(
         prepared=prepared,
@@ -541,7 +552,10 @@ def test_admission_pipeline_drains_copies_patches_and_releases():
         request_generations=(0, 0),
         prompt_lens=(96, 64),
         access_steps=(100, 50),
-        rows_by_req=[[10, -1, -1, 12, 13, 14], [20, 21, -1, 23]],
+        block_table_cpu=bt_cpu,
+        block_table_gpu=bt_gpu,
+        block_table_row_lens=bt_row_lens,
+        row_index_map={"req-a": 0, "req-b": 1},
         tokens_per_page=16,
     )
     assert pipeline.has_pending
@@ -564,6 +578,76 @@ def test_admission_pipeline_drains_copies_patches_and_releases():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_admission_pipeline_patches_block_tables_on_worker_thread():
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
+
+    torch.accelerator.set_device_index(0)
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    pipeline = AdmissionPipeline(lru)
+
+    staging = torch.arange(4 * 2 * 584, dtype=torch.float32)
+    staging = staging.reshape(4, 2, 584).cuda()
+    persistent = torch.zeros(32, 2, 584).cuda()
+    prepared = SimpleNamespace(staging_cache=staging)
+    provider = SimpleNamespace(release_after_host_sync=lambda p: None)
+    bt_cpu = torch.zeros(4, 6, dtype=torch.int32)
+    bt_cpu[0, :6] = torch.tensor([10, -1, -1, 12, 13, 14], dtype=torch.int32)
+    bt_cpu[1, :4] = torch.tensor([20, 21, -1, 23], dtype=torch.int32)
+    bt_gpu = bt_cpu.clone().cuda()
+    bt_row_lens = torch.tensor([6, 4, 0, 0], dtype=torch.int32)
+    mirror_requests = {
+        "req-a": SimpleNamespace(block_ids=[[10, -1, -1, 12, 13, 14]]),
+        "req-b": SimpleNamespace(block_ids=[[20, 21, -1, 23]]),
+    }
+
+    pipeline.submit(
+        prepared=prepared,
+        provider=provider,
+        worker_patch=None,
+        worker_patch_batch=None,
+        page_ids=torch.tensor([[1, 2, 3, 5], [0, 2, -1, -1]], dtype=torch.int32).cuda(),
+        remote_pages=torch.tensor(
+            [[1, 2, -1, -1], [2, -1, -1, -1]], dtype=torch.int32
+        ).cuda(),
+        token_to_req=torch.tensor([0, 1], dtype=torch.int32).cuda(),
+        is_valid=torch.tensor([1, 1], dtype=torch.bool).cuda(),
+        persistent_kv_cache=persistent,
+        layer_name="layer.0",
+        group_idx=0,
+        num_requests=2,
+        request_ids=("req-a", "req-b"),
+        request_generations=(0, 0),
+        prompt_lens=(96, 64),
+        access_steps=(100, 50),
+        block_table_cpu=bt_cpu,
+        block_table_gpu=bt_gpu,
+        block_table_row_lens=bt_row_lens,
+        row_index_map={"req-a": 0, "req-b": 1},
+        mirror_requests=mirror_requests,
+        tokens_per_page=16,
+    )
+    assert pipeline.has_pending
+    pipeline.signal_consumed()
+    pipeline.drain()
+    assert not pipeline.has_pending
+
+    torch.cuda.synchronize()
+    # Victim columns go remote; incoming columns point at the target blocks;
+    # untouched columns keep their loaded row content.
+    assert bt_cpu[0].tolist() == [-1, 10, 13, 12, -1, 14]
+    assert bt_cpu[1].tolist() == [20, -1, 21, 23, 0, 0]
+    assert torch.equal(bt_gpu[0].cpu(), bt_cpu[0])
+    assert torch.equal(bt_gpu[1].cpu(), bt_cpu[1])
+    # Untouched rows stay zero.
+    assert bt_cpu[2:].sum() == 0
+    # The worker replayed the same patch into the Python block-id mirror.
+    assert mirror_requests["req-a"].block_ids[0] == [-1, 10, 13, 12, -1, 14]
+    assert mirror_requests["req-b"].block_ids[0] == [20, -1, 21, 23]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_admission_pipeline_discard_unblocks_worker_without_patching():
     from types import SimpleNamespace
 
@@ -577,6 +661,10 @@ def test_admission_pipeline_discard_unblocks_worker_without_patching():
     prepared = SimpleNamespace(staging_cache=staging)
     provider = SimpleNamespace(release_after_host_sync=lambda p: None)
     patch_calls = []
+    bt_cpu = torch.zeros(4, 6, dtype=torch.int32)
+    bt_cpu[0, :6] = torch.tensor([10, -1, -1, 12, 13, 14], dtype=torch.int32)
+    bt_gpu = bt_cpu.clone().cuda()
+    bt_row_lens = torch.tensor([6, 0, 0, 0], dtype=torch.int32)
 
     pipeline.submit(
         prepared=prepared,
@@ -595,10 +683,107 @@ def test_admission_pipeline_discard_unblocks_worker_without_patching():
         request_generations=(0,),
         prompt_lens=(96,),
         access_steps=(100,),
-        rows_by_req=[[10, -1, -1, 12, 13, 14]],
+        block_table_cpu=bt_cpu,
+        block_table_gpu=bt_gpu,
+        block_table_row_lens=bt_row_lens,
+        row_index_map={"req-a": 0},
         tokens_per_page=16,
     )
     # Fault path: no signal_consumed, discard must still unblock the worker.
     pipeline.discard()
     assert not pipeline.has_pending
     assert patch_calls == []
+
+
+def _admission_thread_affinity():
+    """Cpus_allowed_list of the 'ukv-admission' thread of this process."""
+    import os
+
+    for tid in os.listdir("/proc/self/task"):
+        try:
+            with open(f"/proc/self/task/{tid}/comm") as fh:
+                if fh.read().strip() != "ukv-admission":
+                    continue
+            with open(f"/proc/self/task/{tid}/status") as fh:
+                for line in fh:
+                    if line.startswith("Cpus_allowed_list:"):
+                        return line.split(":", 1)[1].strip()
+        except OSError:
+            continue
+    return None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_admission_worker_pins_to_one_cpu(monkeypatch):
+    from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
+
+    monkeypatch.delenv("UNIFIED_KV_ADMISSION_CORE", raising=False)
+    torch.accelerator.set_device_index(0)
+    pipeline = AdmissionPipeline(CPP.WorkerLru(protected_sink_pages=0))
+    for _ in range(100):
+        affinity = _admission_thread_affinity()
+        if affinity is not None:
+            break
+        time.sleep(0.05)
+    assert affinity is not None, "ukv-admission thread did not start"
+    assert "," not in affinity and "-" not in affinity, (
+        f"expected a single pinned core, got {affinity}"
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_admission_worker_affinity_can_be_disabled(monkeypatch):
+    from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
+
+    monkeypatch.setenv("UNIFIED_KV_ADMISSION_CORE", "off")
+    torch.accelerator.set_device_index(0)
+    pipeline = AdmissionPipeline(CPP.WorkerLru(protected_sink_pages=0))
+    for _ in range(100):
+        affinity = _admission_thread_affinity()
+        if affinity is not None:
+            break
+        time.sleep(0.05)
+    assert affinity is not None, "ukv-admission thread did not start"
+    assert "," in affinity or "-" in affinity, (
+        f"expected the full allowed set, got {affinity}"
+    )
+
+
+def test_admission_pin_core_respects_topology():
+    from vllm.v1.unified_kv.worker_placement import (
+        _admission_pin_core,
+        _parse_cpulist,
+        _read_cpulist,
+    )
+
+    assert _parse_cpulist("0-3,8,10-12\n") == {0, 1, 2, 3, 8, 10, 11, 12}
+
+    from vllm.v1.unified_kv.worker_placement import _current_cpu
+
+    main_cpu = _current_cpu()
+    allowed = os.sched_getaffinity(0)
+    core = _admission_pin_core()
+    if core is None:
+        # Only legitimate on a single-cpu allowance or non-Linux.
+        assert len(allowed) < 2 or not sys.platform.startswith("linux")
+        return
+    assert core in allowed
+
+    # Never a SMT sibling of the main thread's current core.
+    siblings = _read_cpulist(
+        f"/sys/devices/system/cpu/cpu{main_cpu}/topology/"
+        "thread_siblings_list"
+    )
+    if siblings:
+        assert core not in siblings
+
+    # Same NUMA node as the main thread when topology is exposed.
+    for node_dir in sorted(Path("/sys/devices/system/node").glob("node[0-9]*")):
+        node_cpus = _read_cpulist(node_dir / "cpulist")
+        if node_cpus and main_cpu in node_cpus:
+            if node_cpus & allowed - siblings:
+                assert core in node_cpus
+            break
+
+    # Deterministic per process.
+    assert _admission_pin_core() == core

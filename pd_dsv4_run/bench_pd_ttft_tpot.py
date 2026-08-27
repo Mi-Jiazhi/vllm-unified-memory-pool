@@ -73,6 +73,7 @@ async def one_request(
     max_tokens: int,
     index: int,
     progress: dict | None = None,
+    thinking: bool = False,
 ) -> dict:
     payload = {
         "model": model,
@@ -85,33 +86,45 @@ async def one_request(
         "ignore_eos": True,
         "stream": True,
     }
+    if thinking:
+        # DeepSeek V4 chat template: thinking=True switches the encode to
+        # thinking mode (reasoning preamble before the answer).
+        payload["chat_template_kwargs"] = {"thinking": True}
     t0 = time.perf_counter()
     token_times: list[float] = []
     text_parts: list[str] = []
-    async with session.post(
-        f"{url}/v1/chat/completions", json=payload
-    ) as response:
-        response.raise_for_status()
-        async for raw in response.content:
-            for line in raw.split(b"\n"):
-                if not line.startswith(b"data:"):
-                    continue
-                data = line[5:].strip()
-                if data == b"[DONE]":
-                    continue
-                try:
-                    chunk = json.loads(data)
-                except json.JSONDecodeError:
-                    continue
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                if delta.get("content"):
-                    token_times.append(time.perf_counter())
-                    text_parts.append(delta["content"])
-                    if progress is not None:
-                        progress["counts"][index] = len(token_times)
+    try:
+        async with session.post(
+            f"{url}/v1/chat/completions", json=payload
+        ) as response:
+            response.raise_for_status()
+            async for raw in response.content:
+                for line in raw.split(b"\n"):
+                    if not line.startswith(b"data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == b"[DONE]":
+                        continue
+                    try:
+                        chunk = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    if delta.get("content"):
+                        token_times.append(time.perf_counter())
+                        text_parts.append(delta["content"])
+                        if progress is not None:
+                            progress["counts"][index] = len(token_times)
+    finally:
+        if progress is not None:
+            # Signal the profile controller that this request will advance
+            # no further — without it, a request that ends early (fault
+            # abort, stream drop, exception) parks the controller's wait
+            # loops forever.
+            progress["done"][index] = True
     t_end = time.perf_counter()
     n = len(token_times)
     return {
@@ -147,15 +160,21 @@ async def profile_controller(
     the bench length.
     """
     counts = progress["counts"]
+    done = progress["done"]
     try:
-        while any(c == 0 for c in counts):
+        while any(c == 0 and not d for c, d in zip(counts, done)):
             await asyncio.sleep(0.005)
         async with session.post(f"{decode_profile_url}/start_profile"):
             pass
         progress["profile_started"] = time.perf_counter()
         start_counts = list(counts)
         while min(counts[i] - start_counts[i] for i in range(num_requests)) < steps:
-            if all(c >= progress["max_tokens"] for c in counts):
+            if all(done):
+                break  # every request ended; keep whatever was recorded
+            if all(
+                c >= progress["max_tokens"] or d
+                for c, d in zip(counts, done)
+            ):
                 break  # generation finished early; keep whatever was recorded
             await asyncio.sleep(0.005)
         async with session.post(f"{decode_profile_url}/stop_profile"):
@@ -220,6 +239,11 @@ async def main() -> None:
         default=None,
         help="Base URL of the decode engine for /start_profile & /stop_profile.",
     )
+    parser.add_argument(
+        "--thinking",
+        action="store_true",
+        help="Enable DeepSeek V4 thinking mode via chat_template_kwargs.",
+    )
     args = parser.parse_args()
 
     prompts = load_prompts(args.num_requests)
@@ -227,6 +251,7 @@ async def main() -> None:
     samples: list[tuple[float, int, int]] = []
     progress = {
         "counts": [0] * args.num_requests,
+        "done": [False] * args.num_requests,
         "max_tokens": args.max_tokens,
     }
     timeout = aiohttp.ClientTimeout(total=3600)
@@ -250,7 +275,7 @@ async def main() -> None:
             *(
                 one_request_guarded(
                     session, args.proxy_url, args.model, prompt,
-                    args.max_tokens, i, progress,
+                    args.max_tokens, i, progress, args.thinking,
                 )
                 for i, prompt in enumerate(prompts)
             )

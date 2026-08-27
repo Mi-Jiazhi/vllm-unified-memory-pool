@@ -47,6 +47,7 @@ setuptools.setup(
             name="unified_kv_lru",
             sources=[os.path.join(ROOT_DIR, "unified_kv_lru.cu")],
             extra_compile_args={"cxx": CXX_FLAGS, "nvcc": NVCC_FLAGS},
+            extra_link_args=["-ldl"],
         )
     ],
     cmdclass={"build_ext": BuildExtension},

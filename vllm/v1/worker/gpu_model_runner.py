@@ -2294,6 +2294,46 @@ class GPUModelRunner(
         block_table_gid_0 = _get_block_table(0)
         slot_mapping_gid_0 = slot_mappings[0]
 
+        # Full per-group block-table tensors for the C++ admission worker,
+        # which owns the whole per-layer chain: it reads each request's block
+        # row straight from the CPU table (bounded by the per-row length
+        # array), plans, copies, and patches the persistent tables — all on
+        # its own thread. Each KV group's cm gets its own table — the C4A
+        # split layers patch the group they belong to, never group 0's.
+        # Ineligible layouts fail closed rather than falling back: hybrid
+        # block layouts (blocks_per_kv_block != 1) have no C++ patch path.
+        def _unified_kv_bt_tensors(kv_cache_gid):
+            if isinstance(
+                kv_cache_groups[kv_cache_gid].kv_cache_spec,
+                EncoderOnlyAttentionSpec,
+            ):
+                return None, None, None
+            bt = self.input_batch.block_table[kv_cache_gid]
+            if bt.blocks_per_kv_block != 1:
+                raise RuntimeError(
+                    "Unified KV async admission requires a non-hybrid block "
+                    f"layout (group {kv_cache_gid} has blocks_per_kv_block="
+                    f"{bt.blocks_per_kv_block})."
+                )
+            if not (
+                bt.block_table.cpu.is_contiguous()
+                and bt.block_table.gpu.is_contiguous()
+                and bt.num_blocks_per_row.flags["C_CONTIGUOUS"]
+            ):
+                raise RuntimeError(
+                    "Unified KV async admission requires contiguous block "
+                    f"table buffers (group {kv_cache_gid})."
+                )
+            return (
+                bt.block_table.cpu,
+                bt.block_table.gpu,
+                torch.from_numpy(bt.num_blocks_per_row),
+            )
+
+        unified_kv_bt_cpu, unified_kv_bt_gpu, unified_kv_bt_row_lens = (
+            _unified_kv_bt_tensors(0)
+        )
+
         # Views over each stacked C4A family's shared block table, so sibling
         # per-layer builders can batch their compressed slot-mapping kernel.
         # One slice object per family: object identity is the per-step cache
@@ -2470,10 +2510,7 @@ class GPUModelRunner(
                 [-1, remap.target_block_id],
             )
 
-        def _worker_patch_batch(remaps):
-            # Merge one request's remaps into a single block-table patch.
-            # Remaps arrive grouped per request from the worker placement
-            # driver, but bucket defensively in case callers interleave.
+        def _apply_remap_batch(remaps):
             by_request: dict[tuple[str, int], list] = {}
             for remap in remaps:
                 key = (remap.request_id, remap.group_idx)
@@ -2496,8 +2533,22 @@ class GPUModelRunner(
                     block_ids,
                 )
 
-        cm_base = CommonAttentionMetadata(
-            query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
+        def _worker_patch_batch(remaps):
+            # Merge one request's remaps into a single block-table patch.
+            # Remaps arrive grouped per request from the worker placement
+            # driver, but bucket defensively in case callers interleave.
+            # The patch is host-side bookkeeping, so it runs on the
+            # background patch worker instead of blocking the admission
+            # drain; flush_patches() re-establishes visibility before the
+            # next block-row snapshot, miss detect, and step boundary.
+            # NOTE: _worker_patch (single remap) stays synchronous — the
+            # conservation-mode writeback on_commit path drives it and its
+            # patch must land before the same layer's detect.
+            from vllm.v1.unified_kv.patch_worker import submit_patch
+
+            submit_patch(lambda: _apply_remap_batch(remaps))
+
+        cm_base = CommonAttentionMetadata(            query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
             query_start_loc_cpu=self.query_start_loc.cpu[: num_reqs_padded + 1],
             seq_lens=self.seq_lens[:num_reqs_padded],
             _seq_lens_cpu=seq_lens_cpu,
@@ -2540,6 +2591,11 @@ class GPUModelRunner(
             unified_kv_worker_row=_worker_row,
             unified_kv_worker_patch=_worker_patch,
             unified_kv_worker_patch_batch=_worker_patch_batch,
+            unified_kv_row_index_map=self.input_batch.req_id_to_index,
+            unified_kv_mirror_requests=self.requests,
+            unified_kv_block_table_cpu=unified_kv_bt_cpu,
+            unified_kv_block_table_gpu=unified_kv_bt_gpu,
+            unified_kv_block_table_row_lens=unified_kv_bt_row_lens,
         )
 
         if self.dcp_world_size > 1:
@@ -2664,6 +2720,11 @@ class GPUModelRunner(
             if kv_cache_gid > 0:
                 cm.block_table_tensor = _get_block_table(kv_cache_gid)
                 cm.slot_mapping = slot_mappings[kv_cache_gid]
+                (
+                    cm.unified_kv_block_table_cpu,
+                    cm.unified_kv_block_table_gpu,
+                    cm.unified_kv_block_table_row_lens,
+                ) = _unified_kv_bt_tensors(kv_cache_gid)
             cm.unified_kv_group_idx = kv_cache_gid
             stacked_view = stacked_block_table_views.get(kv_cache_gid)
             cm.unified_kv_stacked_block_table = (

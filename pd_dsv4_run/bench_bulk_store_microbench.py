@@ -151,11 +151,23 @@ __device__ __forceinline__ bool mbar_try_wait(uint64_t* mbar, uint32_t parity) {
   return done != 0u;
 }
 
+// Leave at most n store groups in flight. The operand must be an immediate,
+// so a runtime depth needs this ladder; the caller rounds down to a supported
+// value, which only ever makes the WAR guarantee stronger.
+__device__ __forceinline__ void wait_store_groups(int n) {
+  if (n >= 23) asm volatile("cp.async.bulk.wait_group 23;");
+  else if (n >= 15) asm volatile("cp.async.bulk.wait_group 15;");
+  else if (n >= 7) asm volatile("cp.async.bulk.wait_group 7;");
+  else if (n >= 3) asm volatile("cp.async.bulk.wait_group 3;");
+  else if (n >= 1) asm volatile("cp.async.bulk.wait_group 1;");
+  else asm volatile("cp.async.bulk.wait_group 0;");
+}
+
 template <int SPLITS>
 __global__ void bulk_copy_loop_kernel(uint8_t* __restrict__ dst,
                                       const uint8_t* __restrict__ src,
                                       uint32_t chunk_bytes, int rotations,
-                                      int iters,
+                                      int iters, int store_depth,
                                       uint64_t* __restrict__ out_cycles) {
   extern __shared__ __align__(128) uint8_t smem[];
   const uint32_t slot_pitch = (chunk_bytes + 127u) & ~127u;
@@ -205,11 +217,11 @@ __global__ void bulk_copy_loop_kernel(uint8_t* __restrict__ dst,
           "r"(smem_addr), "r"(chunk_bytes)
           : "memory");
       asm volatile("cp.async.bulk.commit_group;");
-      if (SPLITS == 1) {
-        asm volatile("cp.async.bulk.wait_group 0;");
-      } else {
-        asm volatile("cp.async.bulk.wait_group 1;");
-      }
+      // store_depth groups stay in flight, so the store side is paced
+      // independently of the load ring depth (SPLITS). As in any single-ring
+      // pipeline the newest store may still be in flight when its slot is
+      // reloaded next iteration; this bench times issue rates only.
+      wait_store_groups(store_depth);
     }
   }
   asm volatile("cp.async.bulk.wait_group 0;");
@@ -287,7 +299,7 @@ void run_bench(int64_t dst_ptr, int64_t dst_dev, int64_t src_dev,
 void run_copy_loop(int64_t dst_ptr, int64_t src_ptr, int64_t dst_dev,
                    int64_t src_dev, int64_t chunk_bytes, int64_t splits,
                    int64_t ctas, int64_t rotations, int64_t iters,
-                   torch::Tensor out_cycles) {
+                   int64_t store_depth, torch::Tensor out_cycles) {
   const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(src_dev));
   enable_peer(dst_dev, src_dev);
   auto* dst = reinterpret_cast<uint8_t*>(dst_ptr);
@@ -310,7 +322,10 @@ void run_copy_loop(int64_t dst_ptr, int64_t src_ptr, int64_t dst_dev,
     bulk_copy_loop_kernel<SPLITS>                                        \
         <<<static_cast<int>(ctas), kThreads, smem,                       \
            c10::cuda::getCurrentCUDAStream()>>>(dst, src, chunk, rot,    \
-                                                n_iters, cycles);         \
+                                                n_iters,                \
+                                                static_cast<int>(       \
+                                                    store_depth),       \
+                                                cycles);                \
     CHECK_CUDA(cudaGetLastError());                                      \
   } while (0)
   switch (splits) {
@@ -334,7 +349,7 @@ void run_bench(int64_t dst_ptr, int64_t dst_dev, int64_t src_dev,
 void run_copy_loop(int64_t dst_ptr, int64_t src_ptr, int64_t dst_dev,
                    int64_t src_dev, int64_t chunk_bytes, int64_t splits,
                    int64_t ctas, int64_t rotations, int64_t iters,
-                   torch::Tensor out_cycles);
+                   int64_t store_depth, torch::Tensor out_cycles);
 """
 
 
@@ -354,12 +369,15 @@ def main() -> None:
                         help="plain STG uint4 store baseline (no TMA)")
     parser.add_argument("--copy-loop", action="store_true",
                         help="bulk load + bulk store op pair per iteration")
+    parser.add_argument("--store-depth", type=int, default=1,
+                        help="copy-loop: store groups kept in flight "
+                             "(rounded down to 0/1/3/7/15/23)")
     parser.add_argument("--interleave", action="store_true",
                         help="CTAs interleave chunks in one shared ring")
     args = parser.parse_args()
 
     ext = load_inline(
-        name="ukv_bulk_store_microbench_v5",
+        name="ukv_bulk_store_microbench_v6",
         cpp_sources=[CPP_SRC],
         cuda_sources=[CUDA_SRC],
         functions=["run_bench", "run_copy_loop"],
@@ -383,7 +401,7 @@ def main() -> None:
                        device=f"cuda:{args.src_device}")
            if args.copy_loop else None)
 
-    mode = ("copy-loop" if args.copy_loop else
+    mode = (f"copy-loop(store_depth={args.store_depth})" if args.copy_loop else
             "stg" if args.stg else f"tma(issue={args.issue_threads})")
     print(f"microbench: kernel GPU {args.src_device} -> dst GPU "
           f"{args.dst_device} (remote={args.dst_device != args.src_device}), "
@@ -405,22 +423,29 @@ def main() -> None:
         for ctas in ctas_list:
             cycles = torch.zeros(ctas, dtype=torch.uint64,
                                  device=args.src_device)
-            torch.cuda.synchronize(args.src_device)
-            start.record()
-            if args.copy_loop:
-                ext.run_copy_loop(
-                    int(dst.data_ptr()), int(src.data_ptr()),
-                    args.dst_device, args.src_device,
-                    chunk, splits, ctas, rotations, args.iters, cycles,
-                )
-            else:
-                ext.run_bench(
-                    int(dst.data_ptr()), args.dst_device, args.src_device,
-                    chunk, splits, ctas, rotations, args.iters,
-                    args.issue_threads,
-                    3 if args.interleave else (1 if args.stg else 0),
-                    cycles,
-                )
+            # Warm up: the first launch of a config pays peer-mapping and
+            # page-fault costs that halve the reported rate.
+            for warm in range(2):
+                if warm:
+                    torch.cuda.synchronize(args.src_device)
+                    start.record()
+                if args.copy_loop:
+                    ext.run_copy_loop(
+                        int(dst.data_ptr()), int(src.data_ptr()),
+                        args.dst_device, args.src_device,
+                        chunk, splits, ctas, rotations, args.iters,
+                        args.store_depth, cycles,
+                    )
+                else:
+                    ext.run_bench(
+                        int(dst.data_ptr()), args.dst_device, args.src_device,
+                        chunk, splits, ctas, rotations, args.iters,
+                        args.issue_threads,
+                        3 if args.interleave else (1 if args.stg else 0),
+                        cycles,
+                    )
+                if not warm:
+                    torch.cuda.synchronize(args.src_device)
             end.record()
             end.synchronize()
             ms = start.elapsed_time(end)

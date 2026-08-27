@@ -294,7 +294,6 @@ class PeerFetchSession:
         # §13: the completion wait runs on a side stream so the main stream can
         # keep issuing local attention while the producer copies.
         self._side_stream = torch.cuda.Stream(device=self._device)
-        self._slot_ready = torch.cuda.Event()
         self._published = torch.cuda.Event()
         self._fetch_done = torch.cuda.Event()
         # When the extension owns the publish/completion events, all three
@@ -508,6 +507,64 @@ class PeerFetchSession:
             self._capabilities,
         )
         self._maybe_start_writeback_watchdog()
+        self._maybe_start_pf_watchdog()
+
+    def _maybe_start_pf_watchdog(self) -> None:
+        """Debug watchdog (UNIFIED_KV_PF_WATCHDOG=1): record control state.
+
+        Appends JSON lines (state changes plus a 5s heartbeat) to
+        ``/tmp/ukv_pf_watchdog_decode_<pid>.jsonl``. The timeline of
+        ``request_ready`` / ``completion_seq`` / ``fault_code`` versus the
+        consumer's ``fetch_seq`` is what distinguishes a wedged producer
+        engine (slot stuck at 1, completion frozen) from a healthy one, and
+        shows which fault code appeared first.
+        """
+        if os.environ.get("UNIFIED_KV_PF_WATCHDOG", "0") != "1":
+            return
+        import json
+        import threading
+
+        path = f"/tmp/ukv_pf_watchdog_decode_{os.getpid()}.jsonl"
+        out = open(path, "a", buffering=1)
+
+        def _poll() -> None:
+            last: tuple | None = None
+            heartbeat = 0.0
+            while self._ready and not self._closed:
+                try:
+                    state = self._ext.read_control(self._control_ptr)
+                    record = (
+                        int(state[0]),
+                        int(state[1]),
+                        int(state[2]),
+                        int(state[3]),
+                        self._fetch_seq,
+                    )
+                    now = time.time()
+                    if record != last or now - heartbeat >= 5.0:
+                        heartbeat = now
+                        out.write(
+                            json.dumps(
+                                {
+                                    "t": round(now, 3),
+                                    "request_ready": record[0],
+                                    "completion_seq": record[1],
+                                    "fault_code": record[2],
+                                    "fault_detail": record[3],
+                                    "fetch_seq": record[4],
+                                }
+                            )
+                            + "\n"
+                        )
+                        last = record
+                except Exception as exc:
+                    out.write(
+                        json.dumps({"t": round(time.time(), 3), "error": repr(exc)})
+                        + "\n"
+                    )
+                time.sleep(0.25)
+
+        threading.Thread(target=_poll, name="ukv-pf-watchdog", daemon=True).start()
 
     def _maybe_start_writeback_watchdog(self) -> None:
         """Debug watchdog (UNIFIED_KV_WB_WATCHDOG=1): log stalled descriptors.
@@ -569,35 +626,12 @@ class PeerFetchSession:
         logger.info("Unified KV peer fetch rejected by the producer: %s", reason)
 
     # --- the fetch itself (§13 ordering) ------------------------------- #
-
-    def wait_request_slot(self) -> None:
-        """Step 1-2: order the main stream behind the slot becoming writable.
-
-        The spin runs on the side stream and the main stream joins it through an
-        event, so the main stream is never occupied by a spinning kernel. The
-        producer releases the slot as soon as it has snapshotted, so this rarely
-        waits; the bound exists to turn a lost producer into a fault.
-        """
-        main_stream = torch.cuda.current_stream(self._device)
-        ordered = getattr(self._ext, "wait_request_slot_ordered", None)
-        if ordered is not None:
-            # One extension call does the join/spin/rejoin choreography in
-            # C++; the six Python-level stream/event crossings below cost
-            # ~80us of host time per layer on the fetch hot path.
-            ordered(
-                self._control_ptr,
-                main_stream.cuda_stream,
-                self._side_stream.cuda_stream,
-                _SLOT_WAIT_ITERS,
-            )
-            return
-        with torch.cuda.stream(self._side_stream):
-            # The previous fetch's staging bytes are consumed on the main
-            # stream, so the spin must not start before that work is issued.
-            self._side_stream.wait_stream(main_stream)
-            self._ext.wait_request_slot(self._control_ptr, _SLOT_WAIT_ITERS)
-            self._slot_ready.record(self._side_stream)
-        main_stream.wait_event(self._slot_ready)
+    # No host-issued slot wait: ukv_publish_miss_pages_kernel spins on
+    # ``request_ready`` immediately before writing the request payload, and
+    # that in-kernel spin is the only wait that can skip the write on
+    # timeout, so it alone carries the ordering. A former side-stream
+    # pre-wait existed to overlap the spin with host enqueue time but cost
+    # ~22us of host choreography per layer on the common no-wait path.
 
     def publish(
         self,
@@ -655,8 +689,31 @@ class PeerFetchSession:
         request_page_offsets: torch.Tensor,
         logical_page_ids: torch.Tensor,
         staging_slot_base: int = 0,
+        out_indices: torch.Tensor | None = None,
+        out_counts: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Step 4: translate token positions into staging token positions."""
+        """Step 4: translate token positions into staging token positions.
+
+        ``out_indices``/``out_counts`` name persistent buffers to fill (shape
+        [tokens, topk] / [tokens], int32); the kernel overwrites every entry,
+        so their contents need no reset and their addresses stay stable for
+        captured segments.
+        """
+        if out_indices is not None and out_counts is not None:
+            self._ext.map_staging_token_indices_out(
+                topk_indices,
+                is_remote,
+                is_valid,
+                token_to_request,
+                request_page_offsets,
+                logical_page_ids,
+                self._geometry.storage_block_size,
+                self._control_ptr,
+                int(staging_slot_base),
+                out_indices,
+                out_counts,
+            )
+            return out_indices, out_counts
         return self._ext.map_staging_token_indices(
             topk_indices,
             is_remote,
@@ -1166,12 +1223,15 @@ class PeerFetchProducerHost:
             "decode_device": int(decode_device),
             "use_tma": bool(registration.get("use_tma")),
             # Copy-engine variant for the persistent kernel's page loop:
-            # 5 = warp-specialized pipelined 1D bulk (default; 119 GB/s at
-            # 4 CTAs vs legacy's 13 GB/s, byte-verified through the exact
-            # P/D regression), 0 = legacy synchronous per-page copy. Set
-            # UNIFIED_KV_PEER_FETCH_COPY_MODE=0 to fall back.
+            # 6 = producer/consumer warp specialization (default; one warp
+            # produces resolve metadata double-buffered while the other
+            # warps run independent copy pipelines -- 127 GB/s at 4 CTAs and
+            # 0.035 ms single-fetch latency vs legacy's 13 GB/s and 0.101 ms,
+            # byte-verified through the exact P/D regression). 5 = the
+            # warp-specialized variant that wins at >=16 CTAs, 0 = legacy
+            # synchronous per-page copy.
             "copy_mode": int(
-                os.environ.get("UNIFIED_KV_PEER_FETCH_COPY_MODE", "5")
+                os.environ.get("UNIFIED_KV_PEER_FETCH_COPY_MODE", "6")
             ),
             "control_bytes": int(registration["control_bytes"]),
             "request_bytes": int(registration["request_bytes"]),

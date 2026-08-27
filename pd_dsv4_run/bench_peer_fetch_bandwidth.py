@@ -310,13 +310,20 @@ def main() -> None:
         "--copy-mode",
         type=int,
         default=0,
-        choices=(0, 1, 2, 3, 4, 5),
+        choices=(0, 1, 2, 3, 4, 5, 6, 7),
         help="0=legacy sync TMA, 1=pipelined pure TMA, 2=hybrid LDG+TMA "
         "store, 3=pipelined 1D bulk, 4=hybrid LDG+1D bulk store, "
-        "5=warp-specialized 1D bulk",
+        "5=warp-specialized 1D bulk, 6=producer/consumer 1D bulk, "
+        "7=split load/store issue warps",
     )
     parser.add_argument(
         "--ctas", type=int, default=4, help="persistent copy-engine CTAs"
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=128,
+        help="threads per persistent CTA (mode 5: workers = threads/32)",
     )
     parser.add_argument(
         "--no-verify", action="store_true", help="skip data verification"
@@ -378,6 +385,7 @@ def main() -> None:
         not args.no_tma,
         args.copy_mode,
         args.ctas,
+        args.threads,
     )
     pages_per_round = sum(len(e["miss_page_ids"]) for e in entries)
     max_replicas = max(1, MAX_MISS_PAGES // max(1, pages_per_round))

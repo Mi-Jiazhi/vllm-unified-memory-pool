@@ -86,6 +86,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Bound on NIXL-lease renewals for unified-KV requests: each renewal adds
+# _lease_extension (~20s), so 150 renewals bounds a leaked request's block
+# hold at ~50 minutes — far beyond any decode, short of a process lifetime.
+_MAX_UNIFIED_KV_LEASE_RENEWALS = 150
+
 
 class NixlBaseConnectorWorker:
     """Base implementation of Worker side methods shared by pull and push."""
@@ -277,6 +282,12 @@ class NixlBaseConnectorWorker:
         )
         # NOTE (NickLucche): For now we use a hardcoded value for a simpler interface.
         self._lease_extension = kv_lease_duration * 2 // 3
+        # Unified-KV lease renewal: request ids whose peer-fetch binding is
+        # still live (refreshed from scheduler metadata each step) and how
+        # many times each has been renewed past its original lease. See
+        # get_finished's expiry loop.
+        self._unified_kv_lease_exempt: set[str] = set()
+        self._unified_kv_lease_renewals: dict[str, int] = {}
 
         self._is_hma_required = (
             not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
@@ -2176,12 +2187,46 @@ class NixlBaseConnectorWorker:
         self._sync_device_after_mamba_recv(done_recving, failed_recv_reqs)
 
         # Handle timeout to avoid stranding blocks on remote.
-        now = time.perf_counter()
+        self._expire_leased_sends(time.perf_counter(), done_sending)
+
+        return done_sending, done_recving
+
+    def _expire_leased_sends(self, now: float, done_sending: set) -> None:
+        """Release never-retrieved sends whose lease expired.
+
+        Unified-KV requests with a live peer-fetch binding are renewed
+        instead of released: their blocks back on-demand fetches for the
+        whole decode, and the consumer's terminal notification (the
+        read-done notification) completes the transfer through the ordinary
+        done-sending path. Renewals are bounded so a dropped terminal
+        notification cannot strand blocks forever.
+        """
         while self._reqs_to_send:
             req_id, expires = next(iter(self._reqs_to_send.items()))
             # Sorted dict, oldest requests are put first so we can exit early.
             if now < expires:
                 break
+            if req_id in self._unified_kv_lease_exempt:
+                renewals = self._unified_kv_lease_renewals.get(req_id, 0)
+                if renewals < _MAX_UNIFIED_KV_LEASE_RENEWALS:
+                    if renewals == 0:
+                        logger.info(
+                            "Unified KV request %s outlives its NIXL lease; "
+                            "renewing while its peer-fetch binding is live.",
+                            req_id,
+                        )
+                    self._unified_kv_lease_renewals[req_id] = renewals + 1
+                    del self._reqs_to_send[req_id]
+                    # Re-insert at the tail so the oldest-first walk continues.
+                    self._reqs_to_send[req_id] = now + self._lease_extension
+                    continue
+                logger.warning(
+                    "Unified KV request %s exceeded %d lease renewals; "
+                    "releasing blocks — the consumer's terminal notification "
+                    "never arrived.",
+                    req_id,
+                    _MAX_UNIFIED_KV_LEASE_RENEWALS,
+                )
             count = self.consumer_notification_counts_by_req.pop(req_id, 0)
             self.xfer_stats.record_kv_expired_req()
             logger.warning(
@@ -2192,9 +2237,16 @@ class NixlBaseConnectorWorker:
             )
             self._reqs_to_process.remove(req_id)
             del self._reqs_to_send[req_id]
+            self._unified_kv_lease_renewals.pop(req_id, None)
             done_sending.add(req_id)
 
-        return done_sending, done_recving
+        if len(self._unified_kv_lease_renewals) > 1024:
+            # Prune counters for requests that left the lease map normally.
+            self._unified_kv_lease_renewals = {
+                req_id: count
+                for req_id, count in self._unified_kv_lease_renewals.items()
+                if req_id in self._reqs_to_send
+            }
 
     def _sync_device_after_mamba_recv(
         self,
@@ -2218,6 +2270,18 @@ class NixlBaseConnectorWorker:
         Subclasses must implement this to handle mode-specific notifications.
         """
         raise NotImplementedError
+
+    def _refresh_unified_kv_lease_exempt(
+        self, metadata: NixlConnectorMetadata
+    ) -> None:
+        """Refresh the live peer-fetch binding set used by the lease expiry.
+
+        The producer scheduler republishes the ids each step; an id that was
+        retired (its transfer completed via the consumer's terminal
+        # notification) drops out, letting any surviving lease expire
+        normally.
+        """
+        self._unified_kv_lease_exempt = set(metadata.unified_kv_lease_exempt)
 
     def _handle_heartbeat(self, payload: str) -> None:
         """Extend leases for requests referenced in a heartbeat.

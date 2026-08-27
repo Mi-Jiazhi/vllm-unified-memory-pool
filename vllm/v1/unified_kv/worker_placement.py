@@ -28,6 +28,7 @@ import os
 import time
 from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -98,8 +99,8 @@ class AdmissionPipeline:
         *,
         prepared,
         provider,
-        worker_patch,
-        worker_patch_batch,
+        worker_patch=None,
+        worker_patch_batch=None,
         page_ids: torch.Tensor,
         remote_pages: torch.Tensor,
         token_to_req: torch.Tensor,
@@ -112,10 +113,14 @@ class AdmissionPipeline:
         request_generations: Sequence[int] | None,
         prompt_lens: Sequence[int] | None,
         access_steps: Sequence[int],
-        rows_by_req: Sequence[Sequence[int]],
+        block_table_cpu: torch.Tensor,
+        block_table_gpu: torch.Tensor,
+        block_table_row_lens: torch.Tensor,
+        row_index_map: dict,
         tokens_per_page: int,
         staging_slot_base: int = 0,
         staging_partition: int = 0,
+        mirror_requests: dict | None = None,
     ) -> None:
         """Hand one layer's admission to the worker thread.
 
@@ -123,6 +128,15 @@ class AdmissionPipeline:
         queued; call :meth:`signal_consumed` once they are.
         ``staging_slot_base`` shifts the compact copy slots into this event's
         arena partition; ``staging_partition`` selects the pending slot.
+
+        The C++ worker owns the whole chain: it resolves each request's batch
+        row from ``row_index_map`` (req_id -> row, C-API dict lookups under
+        the submit GIL), reads block rows straight from ``block_table_cpu``
+        (bounded by ``block_table_row_lens``), plans, copies, patches the
+        persistent tables, commits, and — when ``mirror_requests`` (the
+        runner's request dict) is given — replays the patch into the Python
+        block-id mirror itself, all GIL-free except that brief replay.
+        ``drain`` then just waits and releases the arena.
         """
         partition = int(staging_partition)
         if partition < 0:
@@ -148,15 +162,20 @@ class AdmissionPipeline:
             ),
             [int(p) for p in prompt_lens] if prompt_lens is not None else None,
             [int(s) for s in access_steps],
-            [list(row) for row in rows_by_req],
             tokens_per_page,
             num_requests,
             staging_slot_base,
+            block_table_cpu,
+            block_table_gpu,
+            block_table_row_lens,
+            row_index_map,
+            mirror_requests,
         )
         self._pending[partition] = (
             self._tag,
             prepared,
             provider,
+            mirror_requests is not None,
             worker_patch,
             worker_patch_batch,
         )
@@ -177,16 +196,32 @@ class AdmissionPipeline:
         pending = self._pending.pop(partition, None)
         if pending is None:
             return
-        tag, prepared, provider, worker_patch, worker_patch_batch = pending
+        (
+            tag,
+            prepared,
+            provider,
+            mirror_mode,
+            worker_patch,
+            worker_patch_batch,
+        ) = pending
         t0 = time.perf_counter_ns() if _DRAIN_TIMING else 0
-        remaps = self._worker.wait_result(tag)
-        t1 = time.perf_counter_ns() if _DRAIN_TIMING else 0
-        if remaps:
-            if worker_patch_batch is not None:
-                worker_patch_batch(remaps)
-            else:
-                for remap in remaps:
-                    worker_patch(remap)
+        if mirror_mode:
+            # The worker already patched the persistent tables and replayed
+            # the Python mirror; the drain only waits and releases.
+            self._worker.wait_result_discard(tag)
+            t1 = time.perf_counter_ns() if _DRAIN_TIMING else 0
+            remaps = ()
+        else:
+            remaps = self._worker.wait_result(tag)
+            t1 = time.perf_counter_ns() if _DRAIN_TIMING else 0
+            if remaps:
+                if _REMAP_TRACE:
+                    _record_remap_count(len(remaps))
+                if worker_patch_batch is not None:
+                    worker_patch_batch(remaps)
+                else:
+                    for remap in remaps:
+                        worker_patch(remap)
         provider.release_after_host_sync(prepared)
         if _DRAIN_TIMING:
             _record_drain_timing(t1 - t0, time.perf_counter_ns() - t0)
@@ -209,6 +244,196 @@ class AdmissionPipeline:
 _ADMISSION_PIPELINE: AdmissionPipeline | None = None
 _ADMISSION_PIPELINE_LRU = None
 
+# Debug-only remap census (UNIFIED_KV_REMAP_TRACE=1): remaps per drain.
+_REMAP_TRACE = os.environ.get("UNIFIED_KV_REMAP_TRACE") == "1"
+_remap_stats = {"drains": 0, "remaps": 0, "max": 0}
+_REMAP_LOG_EVERY = 100
+
+
+def _record_remap_count(count: int) -> None:
+    s = _remap_stats
+    s["drains"] += 1
+    s["remaps"] += count
+    s["max"] = max(s["max"], count)
+    if s["drains"] % _REMAP_LOG_EVERY == 0:
+        n = s["drains"]
+        print(
+            f"ukv-admission remaps: n={n} mean={s['remaps'] / n:.1f} "
+            f"max={s['max']}",
+            flush=True,
+        )
+
+
+def _parse_cpulist(text: str) -> set[int]:
+    """Parse a sysfs cpulist ("0-3,8,10-12") into a cpu set."""
+    cores: set[int] = set()
+    for part in text.strip().split(","):
+        if "-" in part:
+            lo, hi = part.split("-")
+            cores.update(range(int(lo), int(hi) + 1))
+        elif part:
+            cores.add(int(part))
+    return cores
+
+
+def _read_cpulist(path) -> set[int] | None:
+    try:
+        with open(path) as fh:
+            return _parse_cpulist(fh.read())
+    except OSError:
+        return None
+
+
+def _current_cpu() -> int | None:
+    """The calling thread's most recent CPU, or None when unknowable."""
+    getcpu = getattr(os, "sched_getcpu", None)
+    if getcpu is not None:
+        try:
+            return getcpu()
+        except OSError:
+            return None
+    try:
+        with open("/proc/self/stat") as fh:
+            # Field 39 (1-indexed) is the processor; the comm field can
+            # contain spaces, so split after the closing paren.
+            fields = fh.read().rsplit(") ", 1)[1].split()
+            return int(fields[36])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _admission_pin_core() -> int | None:
+    """Pick a CPU for the admission worker thread, topology-aware.
+
+    Constraints, in order: inside the process's allowed set; on the same
+    NUMA node as the calling (main) thread — the worker's hot data (the
+    CPU block table) is main-thread-allocated and node-local; on a
+    different physical core than the main thread — SMT siblings share a
+    core's execution units, so pinning next to a sibling would not
+    de-conflict anything; and distinct across sibling worker processes.
+
+    The cross-process choice indexes the sorted target list by the TP rank:
+    every worker on a NUMA node derives the same list, so rank-based
+    indexing picks distinct cores by construction. (The previous pid-hash
+    pick had no coordination: when two ranks' hashes collided, their
+    admission threads time-shared one core, the straggling ranks gated
+    every allreduce, and decode ran ~2.3x slower for the whole run.)
+    """
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        allowed = os.sched_getaffinity(0)
+    except (AttributeError, OSError):
+        return None
+    main_cpu = _current_cpu()
+    if main_cpu is None or len(allowed) < 2:
+        return None
+    main_siblings = _read_cpulist(
+        f"/sys/devices/system/cpu/cpu{main_cpu}/topology/"
+        "thread_siblings_list"
+    )
+    if main_siblings is None:
+        main_siblings = {main_cpu}
+
+    # Restrict to the main thread's NUMA node when that leaves a choice.
+    node_cpus: set[int] | None = None
+    for node_dir in sorted(Path("/sys/devices/system/node").glob("node[0-9]*")):
+        cores = _read_cpulist(node_dir / "cpulist")
+        if cores and main_cpu in cores:
+            node_cpus = cores
+            break
+    candidates = set(allowed)
+    if node_cpus is not None and (candidates & node_cpus) - main_siblings:
+        candidates &= node_cpus
+    if not candidates:
+        return None
+
+    # One target per physical core: two workers never land on sibling
+    # threads. The main thread's own core group stays in the list so that
+    # every same-node worker derives the SAME sorted list — rank indexing is
+    # then collision-free across processes.
+    by_physical_core: dict[frozenset, int] = {}
+    for cpu in sorted(candidates):
+        siblings = _read_cpulist(
+            f"/sys/devices/system/cpu/cpu{cpu}/topology/"
+            "thread_siblings_list"
+        )
+        key = frozenset(siblings) if siblings else frozenset({cpu})
+        by_physical_core.setdefault(key, cpu)
+    targets = sorted(by_physical_core.values())
+    main_core = frozenset(main_siblings)
+
+    def _physical_core_of(cpu: int) -> frozenset:
+        siblings = _read_cpulist(
+            f"/sys/devices/system/cpu/cpu{cpu}/topology/"
+            "thread_siblings_list"
+        )
+        return frozenset(siblings) if siblings else frozenset({cpu})
+
+    rank = None
+    world_size = 4
+    try:
+        from vllm.distributed.parallel_state import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+            model_parallel_is_initialized,
+        )
+
+        if model_parallel_is_initialized():
+            rank = get_tensor_model_parallel_rank()
+            try:
+                world_size = max(1, get_tensor_model_parallel_world_size())
+            except Exception:
+                world_size = 4
+    except Exception:
+        rank = None
+
+    if rank is not None:
+        # Ranks occupy indices {rank, rank+world_size, ...} modulo the list:
+        # stepping by world_size keeps a displaced rank clear of every other
+        # rank's base index, so picks stay pairwise distinct even when a
+        # rank's own main core forces it off its base slot.
+        index = rank % len(targets)
+        pick = targets[index]
+        steps = 0
+        while (
+            _physical_core_of(pick) == main_core
+            and steps * world_size < len(targets)
+        ):
+            index = (index + world_size) % len(targets)
+            pick = targets[index]
+            steps += 1
+        return pick
+    # Fallback for un-parallel contexts (tests, tools): keep the old
+    # per-process hash but exclude the main core group outright.
+    targets = [cpu for cpu in targets if _physical_core_of(cpu) != main_core]
+    if not targets:
+        return None
+    return targets[os.getpid() % len(targets)]
+
+
+def _configure_admission_pin() -> None:
+    """Export the topology-aware pin target for the C++ worker thread.
+
+    An explicitly set UNIFIED_KV_ADMISSION_CORE (core number, or "off")
+    always wins; otherwise the computed core is exported and the C++
+    thread applies it at startup.
+    """
+    if os.environ.get("UNIFIED_KV_ADMISSION_CORE"):
+        return
+    core = _admission_pin_core()
+    if core is None:
+        return
+    os.environ["UNIFIED_KV_ADMISSION_CORE"] = str(core)
+    print(
+        f"ukv-admission pin target: cpu {core} (pid {os.getpid()}, "
+        "same NUMA node as the main thread, distinct physical core; "
+        "set UNIFIED_KV_ADMISSION_CORE to override)",
+        flush=True,
+    )
+
 
 def get_admission_pipeline(worker_lru) -> AdmissionPipeline | None:
     """Return the per-process async admission pipeline, or None when disabled.
@@ -223,6 +448,7 @@ def get_admission_pipeline(worker_lru) -> AdmissionPipeline | None:
     if module is None or not hasattr(module, "AdmissionWorker"):
         return None
     if _ADMISSION_PIPELINE is None:
+        _configure_admission_pin()
         _ADMISSION_PIPELINE = AdmissionPipeline(worker_lru)
         _ADMISSION_PIPELINE_LRU = worker_lru
     elif _ADMISSION_PIPELINE_LRU is not worker_lru:
@@ -235,6 +461,12 @@ def drain_admission_pipeline() -> None:
     if _ADMISSION_PIPELINE is not None:
         for partition in list(_ADMISSION_PIPELINE._pending):
             _ADMISSION_PIPELINE.drain(partition)
+    # Deferred block-table patches must land before the step returns: the
+    # scheduler can then finish requests and condense the batch, which
+    # reassigns block-table rows that a late patch would otherwise write.
+    from vllm.v1.unified_kv.patch_worker import flush_patches
+
+    flush_patches()
 
 
 def _unique_pages_by_request(

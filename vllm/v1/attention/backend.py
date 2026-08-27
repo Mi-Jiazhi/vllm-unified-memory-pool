@@ -447,6 +447,22 @@ class CommonAttentionMetadata:
     unified_kv_worker_patch_batch: Any | None = None
     """Batched variant of ``unified_kv_worker_patch`` taking a remap sequence.
     When None, worker placement falls back to per-remap patching."""
+    unified_kv_row_index_map: Any | None = None
+    """The batch's ``req_id -> row index`` dict; the C++ admission worker
+    resolves each request's block-table row from it under the submit GIL."""
+    unified_kv_mirror_requests: Any | None = None
+    """The runner's request dict; the C++ admission worker replays its table
+    patch into each request's Python block-id mirror under a brief GIL
+    hold, so the drain wakes with nothing left to do."""
+    unified_kv_block_table_cpu: Any | None = None
+    """Full CPU block-table tensor (contiguous int32) of this metadata's KV
+    cache group, for the C++ admission worker's patch; None disables
+    in-worker patching."""
+    unified_kv_block_table_gpu: Any | None = None
+    """Full GPU block-table tensor matching ``..._cpu``."""
+    unified_kv_block_table_row_lens: Any | None = None
+    """Int32 tensor of per-row valid lengths matching ``..._cpu``; the C++
+    admission worker reads block rows from the table bounded by these."""
 
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
@@ -617,6 +633,11 @@ class CommonAttentionMetadata:
             unified_kv_worker_row=self.unified_kv_worker_row,
             unified_kv_worker_patch=self.unified_kv_worker_patch,
             unified_kv_worker_patch_batch=self.unified_kv_worker_patch_batch,
+            unified_kv_row_index_map=self.unified_kv_row_index_map,
+            unified_kv_mirror_requests=self.unified_kv_mirror_requests,
+            unified_kv_block_table_cpu=self.unified_kv_block_table_cpu,
+            unified_kv_block_table_gpu=self.unified_kv_block_table_gpu,
+            unified_kv_block_table_row_lens=self.unified_kv_block_table_row_lens,
             causal=self.causal[:num_actual_reqs]
             if isinstance(self.causal, torch.Tensor)
             else self.causal,

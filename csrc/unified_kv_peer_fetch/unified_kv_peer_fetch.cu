@@ -73,7 +73,10 @@ constexpr int UKV_MAX_BATCH_REQUESTS = 256;
 // path (~30x TPOT). The compact plan dedups to roughly a quarter of the
 // bound in practice; 32768 covers bs=64 at width 512 and costs 128 KiB in
 // the FetchRequest block.
-constexpr int UKV_MAX_MISS_PAGES = 32768;
+// 65536 covers the static miss-page bound (num_tokens x topk_width) through
+// bs=128; at bs>64 the 32768 bound silently pushed the fetch to the
+// host-mediated NIXL path.
+constexpr int UKV_MAX_MISS_PAGES = 65536;
 constexpr int UKV_MAX_PAGES_PER_REQUEST = 8192;
 constexpr int UKV_BITMAP_WORDS_PER_REQUEST = UKV_MAX_PAGES_PER_REQUEST / 32;
 constexpr int UKV_REQUEST_TABLE_SLOTS = 2048;
@@ -261,6 +264,28 @@ __device__ __forceinline__ void ukv_release_store_u32(uint32_t* address,
                : "memory");
 }
 
+// CTA-scope acquire/release on shared memory, for the cross-warp credit
+// handshake in copy_mode 7 (the .sys/global variants above cannot address
+// shared memory).
+__device__ __forceinline__ uint32_t
+ukv_shared_acquire_load_u32(const uint32_t* address) {
+  const uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(address));
+  uint32_t value;
+  asm volatile("ld.acquire.cta.shared::cta.u32 %0, [%1];"
+               : "=r"(value)
+               : "r"(smem)
+               : "memory");
+  return value;
+}
+
+__device__ __forceinline__ void ukv_shared_release_store_u32(uint32_t* address,
+                                                            uint32_t value) {
+  const uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(address));
+  asm volatile("st.release.cta.shared::cta.u32 [%0], %1;" ::"r"(smem),
+               "r"(value)
+               : "memory");
+}
+
 __device__ __forceinline__ void ukv_debug_add(uint64_t* address,
                                               uint64_t value) {
   atomicAdd(reinterpret_cast<unsigned long long*>(address),
@@ -416,7 +441,7 @@ __global__ void ukv_count_miss_pages_kernel(
 // Prefix-sum the counts, wait for the shared slot, emit the payload, publish.
 // A single block keeps the CSR scan and the release store trivially ordered.
 __global__ void ukv_publish_miss_pages_kernel(
-    const uint32_t* __restrict__ page_bitmap,
+    uint32_t* __restrict__ page_bitmap,
     const int32_t* __restrict__ request_counts,
     const uint64_t* __restrict__ prefill_request_ids, int num_requests,
     uint32_t fetch_seq, uint32_t layer_index, uint32_t staging_slot_base,
@@ -509,6 +534,15 @@ __global__ void ukv_publish_miss_pages_kernel(
     __threadfence_system();
     ukv_release_store_u32(&control->request_ready, 1u);
     ukv_debug_stamp(debug_ts, 9);
+  }
+
+  // Clear the bitmap for the ring slot's next reuse. The emit loop above
+  // finished before the __syncthreads() at its end, so no thread is still
+  // reading it. This removes a host-side zero_() fill launch per call.
+  const int64_t bitmap_words =
+      static_cast<int64_t>(num_requests) * UKV_BITMAP_WORDS_PER_REQUEST;
+  for (int64_t i = threadIdx.x; i < bitmap_words; i += blockDim.x) {
+    page_bitmap[i] = 0u;
   }
 }
 
@@ -705,8 +739,12 @@ __device__ __forceinline__ void ukv_mbarrier_init(uint64_t* mbar,
 __device__ __forceinline__ void ukv_mbarrier_arrive_expect_tx(uint64_t* mbar,
                                                               uint32_t bytes) {
   const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+  // Release: metadata published before the arrive must be visible to the
+  // thread that later completes a try_wait on this mbarrier (copy_mode 7
+  // splits the producer and consumer of a slot across warps).
   asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" ::"r"(addr),
-               "r"(bytes));
+               "r"(bytes)
+               : "memory");
 }
 
 __device__ __forceinline__ bool ukv_mbarrier_try_wait(uint64_t* mbar,
@@ -720,7 +758,8 @@ __device__ __forceinline__ bool ukv_mbarrier_try_wait(uint64_t* mbar,
       "selp.b32 %0, 1, 0, p;\n"
       "}\n"
       : "=r"(done)
-      : "r"(addr), "r"(phase));
+      : "r"(addr), "r"(phase)
+      : "memory");
   return done != 0u;
 }
 
@@ -1114,6 +1153,60 @@ __device__ void ukv_bulk_pipeline_copy(const UkvPersistentArgs& args,
   }
 }
 
+// wait_group pacing for slot reuse. The PTX operand is an immediate, so
+// dispatch on the per-worker ring depth; smaller N is always safe.
+__device__ __forceinline__ void ukv_pace_store_groups(uint32_t ring) {
+  if (ring >= 8) {
+    ukv_tma_store_wait_group<7>();
+  } else if (ring >= 6) {
+    ukv_tma_store_wait_group<5>();
+  } else if (ring >= 4) {
+    ukv_tma_store_wait_group<3>();
+  } else if (ring >= 3) {
+    ukv_tma_store_wait_group<2>();
+  } else if (ring >= 2) {
+    ukv_tma_store_wait_group<1>();
+  } else {
+    ukv_tma_store_wait_group<0>();
+  }
+}
+
+// Largest wait_group immediate not exceeding n. Waiting for fewer
+// outstanding groups than asked is always safe, so rounding down is fine.
+__device__ __forceinline__ uint32_t ukv_store_group_immediate(uint32_t n) {
+  if (n >= 7) {
+    return 7;
+  } else if (n >= 5) {
+    return 5;
+  } else if (n >= 3) {
+    return 3;
+  } else if (n >= 2) {
+    return 2;
+  } else if (n >= 1) {
+    return 1;
+  }
+  return 0;
+}
+
+// Leave at most `n` store groups in flight; `n` must come from
+// ukv_store_group_immediate so the PTX immediate matches the credit the
+// caller publishes.
+__device__ __forceinline__ void ukv_wait_store_groups_n(uint32_t n) {
+  if (n >= 7) {
+    ukv_tma_store_wait_group<7>();
+  } else if (n >= 5) {
+    ukv_tma_store_wait_group<5>();
+  } else if (n >= 3) {
+    ukv_tma_store_wait_group<3>();
+  } else if (n >= 2) {
+    ukv_tma_store_wait_group<2>();
+  } else if (n >= 1) {
+    ukv_tma_store_wait_group<1>();
+  } else {
+    ukv_tma_store_wait_group<0>();
+  }
+}
+
 // copy_mode 5: warp-specialized 1D bulk pipeline. Four workers (lane 0 of
 // each warp) each own SLOTS/4 ring slots and run an independent
 // issue-load / wait-mbar / bulk-store pipeline over their share of each
@@ -1133,14 +1226,17 @@ __device__ void ukv_warp_pipeline_copy(const UkvPersistentArgs& args,
       ukv_smem + UKV_PIPELINE_SLOTS * slot_pitch);
   __shared__ uint64_t s_dst_offs[UKV_PIPELINE_SLOTS];
   constexpr uint32_t kBatch = UKV_RESOLVE_BATCH;
-  constexpr uint32_t kWorkers = 4;
-  constexpr uint32_t kRing = UKV_PIPELINE_SLOTS / kWorkers;
+  // One worker per warp (lane 0). More warps per CTA => more parallel issue
+  // streams for the per-page bookkeeping; the 24-slot ring is split evenly
+  // (host validates SLOTS % kWorkers == 0).
+  const uint32_t kWorkers = blockDim.x / 32u;
+  const uint32_t kRing = UKV_PIPELINE_SLOTS / kWorkers;
   __shared__ uint64_t s_res_src[kBatch];
   __shared__ uint64_t s_res_dst[kBatch];
   __shared__ int32_t s_res_valid[kBatch];
   const uint32_t tid = threadIdx.x;
   const uint32_t worker = tid / 32u;
-  const bool is_worker = (tid % 32u == 0u) && worker < kWorkers;
+  const bool is_worker = (tid % 32u == 0u);
   (void)layer_index;
 
   uint32_t issued = 0;  // this worker's successful loads
@@ -1204,7 +1300,7 @@ __device__ void ukv_warp_pipeline_copy(const UkvPersistentArgs& args,
             if (issued >= kRing) {
               // Slot reuse: the store that read this slot is my own
               // kRing-th-oldest group; wait_group retires it.
-              ukv_tma_store_wait_group<kRing - 1>();
+              ukv_pace_store_groups(kRing);
             }
             const uint32_t slot =
                 worker + (issued % kRing) * kWorkers;
@@ -1247,6 +1343,332 @@ __device__ void ukv_warp_pipeline_copy(const UkvPersistentArgs& args,
                         bufs + slot * slot_pitch, args.payload_bytes);
       asm volatile("cp.async.bulk.commit_group;");
       ++stored;
+    }
+    ukv_tma_store_wait_group<0>();
+  }
+}
+
+// copy_mode 6: producer/consumer warp specialization (FlashAttention
+// style). Warp 0 is the metadata producer: all 32 lanes resolve pages of
+// batch n+1 into a double-buffered entry ring while warps 1..k consume batch
+// n through their private slot pipelines. Unlike mode 5 (where the resolve
+// window stalls the worker whose lane 0 doubles as resolver), no copy worker
+// ever pauses for metadata: resolve of the next batch fully overlaps the
+// current batch's loads AND stores.
+__device__ void ukv_pc_pipeline_copy(const UkvPersistentArgs& args,
+                                     const FetchRequest* __restrict__ snapshot,
+                                     uint32_t request_count,
+                                     uint32_t total_pages,
+                                     uint32_t layer_index,
+                                     uint64_t layer_offset,
+                                     uint32_t* __restrict__ phase) {
+  extern __shared__ __align__(128) uint8_t ukv_smem[];
+  const uint32_t slot_pitch = (args.payload_bytes + 127u) & ~127u;
+  uint8_t* const bufs = ukv_smem;
+  uint64_t* const mbars = reinterpret_cast<uint64_t*>(
+      ukv_smem + UKV_PIPELINE_SLOTS * slot_pitch);
+  __shared__ uint64_t s_dst_offs[UKV_PIPELINE_SLOTS];
+  constexpr uint32_t kBatch = 32;  // one entry per producer-warp lane
+  // Double-buffered resolve entries; consumers read `parity` while the
+  // producer fills `parity ^ 1`. s_res_valid: 0 = pool exhausted,
+  // 1 = stolen but faulted, 2 = stolen and resolved.
+  __shared__ uint64_t s_res_src[2][kBatch];
+  __shared__ uint64_t s_res_dst[2][kBatch];
+  __shared__ int32_t s_res_valid[2][kBatch];
+  __shared__ int32_t s_more[2];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t warp = tid / 32u;
+  const uint32_t lane = tid % 32u;
+  const uint32_t kWorkers = blockDim.x / 32u - 1u;  // warps 1..N-1 consume
+  const uint32_t worker = warp - 1u;
+  const uint32_t kRing =
+      (UKV_PIPELINE_SLOTS - worker + kWorkers - 1u) / kWorkers;
+  const bool is_producer = (warp == 0u);
+  const bool is_consumer = !is_producer && lane == 0u;
+  (void)layer_index;
+
+  auto resolve_batch = [&](uint32_t buf) {
+    const uint32_t page = atomicAdd(args.next_page_index, 1u);
+    uint32_t valid = 0;
+    if (page < total_pages) {
+      uint64_t src = 0;
+      uint64_t dst = 0;
+      if (ukv_resolve_page(args, snapshot, request_count, page, layer_offset,
+                           &src, &dst)) {
+        valid = 2;
+        s_res_src[buf][lane] = src;
+        s_res_dst[buf][lane] = dst;
+      } else {
+        valid = 1;
+      }
+    }
+    s_res_valid[buf][lane] = static_cast<int32_t>(valid);
+    const unsigned any = __ballot_sync(0xffffffffu, valid != 0u);
+    if (lane == 0u) {
+      s_more[buf] = (any != 0u) ? 1 : 0;
+    }
+  };
+
+  uint32_t issued = 0;  // this consumer's successful loads
+  uint32_t stored = 0;  // this consumer's stores (one bulk-group each)
+
+  // Prologue: resolve batch 0 so consumers have work after the first
+  // barrier; afterwards the producer always fills the other buffer.
+  if (is_producer) {
+    resolve_batch(0);
+  }
+  __syncthreads();
+  uint32_t parity = 0;
+  while (s_more[parity]) {
+    if (is_producer) {
+      resolve_batch(parity ^ 1u);
+    } else if (is_consumer) {
+      // Consume batch `parity`: my entries arrive round-robin. The loop
+      // exits when the batch's entries are all issued -- outstanding stores
+      // stay in flight across batch boundaries (the pipeline never empties).
+      uint32_t e = worker;
+      while (e < kBatch) {
+        while (e < kBatch && issued - stored < kRing) {
+          if (s_res_valid[parity][e] == 2) {
+            if (issued >= kRing) {
+              ukv_pace_store_groups(kRing);
+            }
+            const uint32_t slot = worker + (issued % kRing) * kWorkers;
+            s_dst_offs[slot] = s_res_dst[parity][e];
+            ukv_mbarrier_arrive_expect_tx(&mbars[slot], args.payload_bytes);
+            ukv_bulk_load_1d(bufs + slot * slot_pitch,
+                             args.packed_base + s_res_src[parity][e],
+                             args.payload_bytes, &mbars[slot]);
+            ++issued;
+          }
+          e += kWorkers;
+        }
+        if (stored < issued) {
+          const uint32_t slot = worker + (stored % kRing) * kWorkers;
+          while (!ukv_mbarrier_try_wait(&mbars[slot], phase[slot])) {
+            __nanosleep(8);
+          }
+          phase[slot] ^= 1u;
+          ukv_bulk_store_1d(args.staging_base + s_dst_offs[slot],
+                            bufs + slot * slot_pitch, args.payload_bytes);
+          asm volatile("cp.async.bulk.commit_group;");
+          ++stored;
+        }
+      }
+    }
+    __syncthreads();
+    parity ^= 1u;
+  }
+  if (is_consumer) {
+    // Drain this consumer's outstanding stores before the round barrier.
+    while (stored < issued) {
+      const uint32_t slot = worker + (stored % kRing) * kWorkers;
+      while (!ukv_mbarrier_try_wait(&mbars[slot], phase[slot])) {
+        __nanosleep(8);
+      }
+      phase[slot] ^= 1u;
+      ukv_bulk_store_1d(args.staging_base + s_dst_offs[slot],
+                        bufs + slot * slot_pitch, args.payload_bytes);
+      asm volatile("cp.async.bulk.commit_group;");
+      ++stored;
+    }
+    ukv_tma_store_wait_group<0>();
+  }
+}
+
+// copy_mode 7: three-role warp specialization -- resolve producer, one
+// dedicated load issuer, and N dedicated store consumers. Modes 5/6 alternate
+// "issue load / spin on mbarrier / issue store" inside a single lane, so that
+// lane's store queue drains while it spins, and its store depth is capped by
+// its private ring (3-4 slots at 256 threads). The microbenchmark shows
+// remote bulk store throughput is depth-dominated (25 GB/s at depth 1 vs
+// 50 GB/s at depth >=8), so mode 7 splits the two issue duties: warp 1 only
+// fills slots, warps 2..N-1 only drain them, and neither ever blocks on the
+// other's bookkeeping.
+//
+// Slot partition (same principle as modes 5/6): store consumer c owns slots
+// c + i*kStorers, so commit_group / wait_group -- which track bulk groups per
+// issuing thread -- stay consumer-private.
+//
+// Because a slot's load and store are now issued by different warps, the
+// intra-lane `issued - stored < ring` guard is replaced by a credit
+// handshake over two monotonic shared counters per consumer:
+//   s_filled[c] -- slots handed to c (issuer publishes, release)
+//   s_freed[c]  -- slots of c whose store has retired (consumer publishes)
+// The WAR invariant `filled - freed < ring` is exactly the condition that the
+// store which last read the slot about to be refilled has already retired.
+//
+// s_batch_epoch closes the liveness hole: a consumer must not park on the
+// batch barrier while the issuer is still filling, or the issuer could block
+// on that consumer's credit forever. The issuer bumps the epoch after
+// finishing a batch; consumers only leave their drain loop once they are
+// caught up AND the epoch has advanced past their iteration.
+__device__ void ukv_split_pipeline_copy(const UkvPersistentArgs& args,
+                                        const FetchRequest* __restrict__ snapshot,
+                                        uint32_t request_count,
+                                        uint32_t total_pages,
+                                        uint32_t layer_index,
+                                        uint64_t layer_offset,
+                                        uint32_t* __restrict__ phase) {
+  extern __shared__ __align__(128) uint8_t ukv_smem[];
+  const uint32_t slot_pitch = (args.payload_bytes + 127u) & ~127u;
+  uint8_t* const bufs = ukv_smem;
+  uint64_t* const mbars = reinterpret_cast<uint64_t*>(
+      ukv_smem + UKV_PIPELINE_SLOTS * slot_pitch);
+  __shared__ uint64_t s_dst_offs[UKV_PIPELINE_SLOTS];
+  constexpr uint32_t kBatch = 32;  // one entry per producer-warp lane
+  constexpr uint32_t kMaxStorers = 8;
+  __shared__ uint64_t s_res_src[2][kBatch];
+  __shared__ uint64_t s_res_dst[2][kBatch];
+  __shared__ int32_t s_res_valid[2][kBatch];
+  __shared__ int32_t s_more[2];
+  __shared__ uint32_t s_filled[kMaxStorers];
+  __shared__ uint32_t s_freed[kMaxStorers];
+  __shared__ uint32_t s_batch_epoch;
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t warp = tid / 32u;
+  const uint32_t lane = tid % 32u;
+  // warp 0 resolves, warp 1 issues loads, warps 2.. drain stores.
+  const uint32_t kStorers = blockDim.x / 32u - 2u;
+  const bool is_producer = (warp == 0u);
+  const bool is_issuer = (warp == 1u && lane == 0u);
+  const bool is_storer = (warp >= 2u && lane == 0u);
+  const uint32_t storer = (warp >= 2u) ? (warp - 2u) : 0u;
+  // Ring depth of consumer c: its slots are c, c+kStorers, ... below SLOTS.
+  auto ring_of = [&](uint32_t c) {
+    return (UKV_PIPELINE_SLOTS - c + kStorers - 1u) / kStorers;
+  };
+  (void)layer_index;
+
+  if (tid < kMaxStorers) {
+    s_filled[tid] = 0u;
+    s_freed[tid] = 0u;
+  }
+  if (tid == 0u) {
+    s_batch_epoch = 0u;
+  }
+
+  auto resolve_batch = [&](uint32_t buf) {
+    const uint32_t page = atomicAdd(args.next_page_index, 1u);
+    uint32_t valid = 0;
+    if (page < total_pages) {
+      uint64_t src = 0;
+      uint64_t dst = 0;
+      if (ukv_resolve_page(args, snapshot, request_count, page, layer_offset,
+                           &src, &dst)) {
+        valid = 2;
+        s_res_src[buf][lane] = src;
+        s_res_dst[buf][lane] = dst;
+      } else {
+        valid = 1;
+      }
+    }
+    s_res_valid[buf][lane] = static_cast<int32_t>(valid);
+    const unsigned any = __ballot_sync(0xffffffffu, valid != 0u);
+    if (lane == 0u) {
+      s_more[buf] = (any != 0u) ? 1 : 0;
+    }
+  };
+
+  // Prologue: resolve batch 0 so the issuer has work after the first barrier.
+  if (is_producer) {
+    resolve_batch(0);
+  }
+  __syncthreads();
+
+  uint32_t filled[kMaxStorers];
+  for (uint32_t c = 0; c < kMaxStorers; ++c) {
+    filled[c] = 0u;
+  }
+  uint32_t next_storer = 0u;  // issuer: consumer for the next page
+  uint32_t epoch = 0u;        // issuer: batches finished
+  uint32_t taken = 0u;        // consumer: slots it has stored
+  uint32_t retired = 0u;      // consumer: stores known retired
+  uint32_t iteration = 0u;    // consumer: batches seen
+  const uint32_t my_ring = is_storer ? ring_of(storer) : 1u;
+  // Keep at most pace_n groups outstanding: each wait_group then frees at
+  // least one slot. The immediate must not exceed ring-1 or the WAR
+  // invariant published through s_freed would be false.
+  const uint32_t pace_n = ukv_store_group_immediate(my_ring - 1u);
+  uint32_t parity = 0u;
+
+  while (s_more[parity]) {
+    if (is_producer) {
+      resolve_batch(parity ^ 1u);
+    } else if (is_issuer) {
+      // Fill slots for this batch: bookkeeping plus cp.async.bulk load issue
+      // only, never an mbarrier spin, so the load DMA queue stays fed.
+      for (uint32_t e = 0; e < kBatch; ++e) {
+        if (s_res_valid[parity][e] != 2) {
+          continue;
+        }
+        const uint32_t c = next_storer;
+        next_storer = (next_storer + 1u == kStorers) ? 0u : (next_storer + 1u);
+        const uint32_t ring = ring_of(c);
+        while (filled[c] - ukv_shared_acquire_load_u32(&s_freed[c]) >= ring) {
+          __nanosleep(8);
+        }
+        const uint32_t slot = c + (filled[c] % ring) * kStorers;
+        s_dst_offs[slot] = s_res_dst[parity][e];
+        // mbarrier.arrive is a release pattern: the s_dst_offs write above is
+        // visible to whoever completes a try_wait on this mbarrier.
+        ukv_mbarrier_arrive_expect_tx(&mbars[slot], args.payload_bytes);
+        ukv_bulk_load_1d(bufs + slot * slot_pitch,
+                         args.packed_base + s_res_src[parity][e],
+                         args.payload_bytes, &mbars[slot]);
+        ++filled[c];
+        ukv_shared_release_store_u32(&s_filled[c], filled[c]);
+      }
+      ukv_shared_release_store_u32(&s_batch_epoch, ++epoch);
+    } else if (is_storer) {
+      // Drain what the issuer publishes, keeping up to pace_n stores in
+      // flight so the NVLink path holds a deep queue across batches. Staying
+      // in this loop until the epoch advances is what keeps the issuer from
+      // blocking on credit that a parked consumer would never publish.
+      while (true) {
+        if (taken < ukv_shared_acquire_load_u32(&s_filled[storer])) {
+          const uint32_t slot = storer + (taken % my_ring) * kStorers;
+          while (!ukv_mbarrier_try_wait(&mbars[slot], phase[slot])) {
+            __nanosleep(8);
+          }
+          phase[slot] ^= 1u;
+          ukv_bulk_store_1d(args.staging_base + s_dst_offs[slot],
+                            bufs + slot * slot_pitch, args.payload_bytes);
+          asm volatile("cp.async.bulk.commit_group;");
+          ++taken;
+          if (taken - retired > pace_n) {
+            ukv_wait_store_groups_n(pace_n);
+            retired = taken - pace_n;
+            ukv_shared_release_store_u32(&s_freed[storer], retired);
+          }
+          continue;
+        }
+        if (ukv_shared_acquire_load_u32(&s_batch_epoch) > iteration) {
+          break;
+        }
+        __nanosleep(8);
+      }
+      ++iteration;
+    }
+    __syncthreads();
+    parity ^= 1u;
+  }
+
+  // The loop's last __syncthreads() published every s_filled write, so the
+  // counters are final here; drain fully before the round's completion
+  // barrier.
+  if (is_storer) {
+    while (taken < s_filled[storer]) {
+      const uint32_t slot = storer + (taken % my_ring) * kStorers;
+      while (!ukv_mbarrier_try_wait(&mbars[slot], phase[slot])) {
+        __nanosleep(8);
+      }
+      phase[slot] ^= 1u;
+      ukv_bulk_store_1d(args.staging_base + s_dst_offs[slot],
+                        bufs + slot * slot_pitch, args.payload_bytes);
+      asm volatile("cp.async.bulk.commit_group;");
+      ++taken;
     }
     ukv_tma_store_wait_group<0>();
   }
@@ -1662,7 +2084,7 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
 // snapshotting — so the other CTAs must wake on a separate, monotonically
 // increasing signal instead of on the slot itself.
 __global__
-__launch_bounds__(UKV_PERSISTENT_THREADS) void ukv_peer_fetch_persistent_kernel(
+__launch_bounds__(320) void ukv_peer_fetch_persistent_kernel(
     UkvPersistentArgs args) {
   extern __shared__ __align__(128) uint8_t ukv_smem[];
   __shared__ uint32_t s_state;
@@ -1691,7 +2113,7 @@ __launch_bounds__(UKV_PERSISTENT_THREADS) void ukv_peer_fetch_persistent_kernel(
 #endif
 
 #if defined(UKV_ENABLE_TMA)
-  if (args.copy_mode == 1 || args.copy_mode == 3 || args.copy_mode == 5) {
+  if (args.copy_mode == 1 || args.copy_mode == 3 || args.copy_mode >= 5) {
     // One-time init for the pipelined copy engine: the mbarriers and their
     // phase bits live for the kernel's whole lifetime (parity continues
     // across rounds), so they are initialized once here rather than per page.
@@ -1830,7 +2252,8 @@ __launch_bounds__(UKV_PERSISTENT_THREADS) void ukv_peer_fetch_persistent_kernel(
       const uint64_t layer_offset = args.layer_offsets[layer_index];
 
 #if defined(UKV_ENABLE_TMA)
-      if ((args.copy_mode == 1 || args.copy_mode == 3 || args.copy_mode == 5) &&
+      if ((args.copy_mode == 1 || args.copy_mode == 3 ||
+           args.copy_mode >= 5) &&
           args.use_tma != 0) {
         if (args.copy_mode == 1) {
           ukv_tma_pipeline_copy(args, snapshot, request_count, total_pages,
@@ -1838,9 +2261,15 @@ __launch_bounds__(UKV_PERSISTENT_THREADS) void ukv_peer_fetch_persistent_kernel(
         } else if (args.copy_mode == 3) {
           ukv_bulk_pipeline_copy(args, snapshot, request_count, total_pages,
                                  layer_index, layer_offset, s_tma_phase);
-        } else {
+        } else if (args.copy_mode == 5) {
           ukv_warp_pipeline_copy(args, snapshot, request_count, total_pages,
                                  layer_index, layer_offset, s_tma_phase);
+        } else if (args.copy_mode == 6) {
+          ukv_pc_pipeline_copy(args, snapshot, request_count, total_pages,
+                               layer_index, layer_offset, s_tma_phase);
+        } else {
+          ukv_split_pipeline_copy(args, snapshot, request_count, total_pages,
+                                  layer_index, layer_offset, s_tma_phase);
         }
       } else if ((args.copy_mode == 2 || args.copy_mode == 4) &&
                  args.use_tma != 0) {
@@ -2320,8 +2749,9 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
   if (ring.second[0].page_bitmap.defined()) {
     buffers = &ring.second[ring.first];
     ring.first = (ring.first + 1) % 4;
-    buffers->page_bitmap.zero_();
-    buffers->total_pages.zero_();
+    // No zero_() fills here: ukv_publish_miss_pages_kernel clears the
+    // bitmap at the end of each round (it is the bitmap's last reader) and
+    // writes total_pages unconditionally, so a reused set is already clean.
   } else {
     for (auto& set : ring.second) {
       set.page_bitmap =
@@ -2362,7 +2792,7 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
       reinterpret_cast<const uint32_t*>(page_bitmap.const_data_ptr<int32_t>()),
       static_cast<int>(num_requests), request_counts.data_ptr<int32_t>());
   ukv_publish_miss_pages_kernel<<<1, 256, 0, stream>>>(
-      reinterpret_cast<const uint32_t*>(page_bitmap.const_data_ptr<int32_t>()),
+      reinterpret_cast<uint32_t*>(page_bitmap.data_ptr<int32_t>()),
       request_counts.const_data_ptr<int32_t>(),
       reinterpret_cast<const uint64_t*>(prefill_request_ids.const_data_ptr()),
       static_cast<int>(num_requests), static_cast<uint32_t>(fetch_seq),
@@ -2423,6 +2853,68 @@ std::tuple<torch::Tensor, torch::Tensor> ukv_map_staging_token_indices(
       reinterpret_cast<FetchControl*>(control_ptr));
   CHECK_CUDA(cudaGetLastError());
   return {staging_token_indices, staging_token_counts};
+}
+
+// Out-buffer variant: the kernel writes every element of both outputs (kept
+// entries, UNSELECTED_SLOT fill, and one count per row), so persistent
+// caller-owned buffers need no zeroing and their addresses stay stable for
+// captured segments.
+void ukv_map_staging_token_indices_out(
+    const torch::Tensor& topk_indices, const torch::Tensor& is_remote,
+    const c10::optional<torch::Tensor>& is_valid,
+    const torch::Tensor& token_to_request,
+    const torch::Tensor& request_page_offsets,
+    const torch::Tensor& logical_page_ids, int64_t storage_block_size,
+    int64_t control_ptr, int64_t staging_slot_base,
+    const torch::Tensor& staging_token_indices,
+    const torch::Tensor& staging_token_counts) {
+  ukv_check_int32(topk_indices, "topk_indices");
+  ukv_check_int32(token_to_request, "token_to_request");
+  ukv_check_int32(request_page_offsets, "request_page_offsets");
+  ukv_check_int32(logical_page_ids, "logical_page_ids");
+  TORCH_CHECK(topk_indices.dim() == 2, "topk_indices must be 2D");
+  TORCH_CHECK(is_remote.sizes() == topk_indices.sizes(),
+              "is_remote must match topk_indices");
+  TORCH_CHECK(
+      is_remote.scalar_type() == torch::kBool && is_remote.is_contiguous(),
+      "is_remote must be a contiguous bool tensor");
+  TORCH_CHECK(storage_block_size > 0, "storage_block_size must be positive");
+
+  const int num_tokens = static_cast<int>(topk_indices.size(0));
+  const int topk = static_cast<int>(topk_indices.size(1));
+  TORCH_CHECK(staging_token_indices.dim() == 2 &&
+                  staging_token_indices.size(0) == num_tokens &&
+                  staging_token_indices.size(1) == topk &&
+                  staging_token_indices.scalar_type() == torch::kInt32 &&
+                  staging_token_indices.is_contiguous(),
+              "staging_token_indices must be a contiguous int32 tensor of "
+              "topk_indices shape");
+  TORCH_CHECK(staging_token_counts.dim() == 1 &&
+                  staging_token_counts.size(0) == num_tokens &&
+                  staging_token_counts.scalar_type() == torch::kInt32 &&
+                  staging_token_counts.is_contiguous(),
+              "staging_token_counts must be a contiguous int32 tensor with "
+              "one entry per token");
+  if (num_tokens == 0) {
+    return;
+  }
+  const bool* is_valid_ptr = ukv_optional_mask(is_valid, num_tokens);
+
+  constexpr int kThreads = 128;
+  const int warps_per_block = kThreads / 32;
+  const int blocks = (num_tokens + warps_per_block - 1) / warps_per_block;
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  ukv_map_staging_token_indices_kernel<<<blocks, kThreads, 0, stream>>>(
+      topk_indices.const_data_ptr<int32_t>(), is_remote.const_data_ptr<bool>(),
+      is_valid_ptr, token_to_request.const_data_ptr<int32_t>(),
+      request_page_offsets.const_data_ptr<int32_t>(),
+      logical_page_ids.const_data_ptr<int32_t>(), num_tokens, topk,
+      static_cast<int>(storage_block_size),
+      static_cast<int32_t>(staging_slot_base),
+      staging_token_indices.data_ptr<int32_t>(),
+      staging_token_counts.data_ptr<int32_t>(),
+      reinterpret_cast<FetchControl*>(control_ptr));
+  CHECK_CUDA(cudaGetLastError());
 }
 
 void ukv_wait_request_slot(int64_t control_ptr, int64_t timeout_iters) {
@@ -2823,7 +3315,7 @@ void ukv_prefill_start_worker(
     const std::vector<int64_t>& layer_offsets, int64_t frame_stride_bytes,
     int64_t payload_bytes, int64_t destination_slot_bytes, int64_t max_requests,
     int64_t max_pages_per_request, bool use_tma, int64_t copy_mode,
-    int64_t persistent_ctas, bool conserve_pool,
+    int64_t persistent_ctas, int64_t persistent_threads, bool conserve_pool,
     int64_t writeback_descriptor_ptr, int64_t writeback_descriptor_bytes,
     int64_t writeback_descriptor_slots,
     int64_t writeback_entries_per_descriptor, int64_t writeback_scratch_ptr,
@@ -2864,10 +3356,12 @@ void ukv_prefill_start_worker(
               UKV_MAX_PAGES_PER_REQUEST, "]");
   TORCH_CHECK(staging_bytes >= destination_slot_bytes,
               "staging must hold at least one page");
-  TORCH_CHECK(copy_mode >= 0 && copy_mode <= 5,
+  TORCH_CHECK(copy_mode >= 0 && copy_mode <= 7,
               "copy_mode must be 0 (legacy), 1 (pipelined TMA), 2 (hybrid "
               "LDG+TMA store), 3 (pipelined 1D bulk), 4 (hybrid LDG + 1D "
-              "bulk store), or 5 (warp-specialized 1D bulk), got ",
+              "bulk store), 5 (warp-specialized 1D bulk), 6 "
+              "(producer/consumer 1D bulk), or 7 (split load/store issue), "
+              "got ",
               copy_mode);
   TORCH_CHECK(copy_mode == 0 || use_tma,
               "copy modes 1-4 require use_tma=True");
@@ -2880,6 +3374,27 @@ void ukv_prefill_start_worker(
               16 * 128 * 8, ", got ", payload_bytes);
   TORCH_CHECK(persistent_ctas > 0 && persistent_ctas <= 1024,
               "persistent_ctas must be in (0, 1024], got ", persistent_ctas);
+  TORCH_CHECK(persistent_threads % 32 == 0 && persistent_threads >= 32 &&
+                  persistent_threads <= 320,
+              "persistent_threads must be a multiple of 32 in [32, 320], got ",
+              persistent_threads);
+  TORCH_CHECK(copy_mode != 5 ||
+                  UKV_PIPELINE_SLOTS % (persistent_threads / 32) == 0,
+              "copy_mode 5 requires ", UKV_PIPELINE_SLOTS,
+              " pipeline slots divisible by the worker count (threads/32), "
+              "got threads=",
+              persistent_threads);
+  TORCH_CHECK(copy_mode != 6 || persistent_threads >= 64,
+              "copy_mode 6 needs at least one consumer warp, got threads=",
+              persistent_threads);
+  // Mode 7 dedicates warp 0 to resolve and warp 1 to load issue, so it needs
+  // a third warp for the first store consumer; the credit tables are sized
+  // for at most 8 consumers (10 warps).
+  TORCH_CHECK(copy_mode != 7 || (persistent_threads >= 96 &&
+                                 persistent_threads / 32 - 2 <= 8),
+              "copy_mode 7 needs threads in [96, 320] (resolve + issue + "
+              "1..8 store warps), got threads=",
+              persistent_threads);
 
   const at::cuda::CUDAGuard guard(
       static_cast<c10::DeviceIndex>(prefill_device));
@@ -3061,13 +3576,13 @@ void ukv_prefill_start_worker(
                           sizeof(CUtensorMap), cudaMemcpyHostToDevice));
     g_worker.use_tma = 1;
     g_worker.tma_tile_columns = columns;
-    if (copy_mode >= 1 && copy_mode <= 5) {
+    if (copy_mode >= 1 && copy_mode <= 7) {
       // Pipelined engines: one page buffer per slot; modes 1/3 also park one
       // mbarrier per slot after the buffers.
       const size_t slot_pitch =
           (static_cast<size_t>(payload_bytes) + 127u) & ~size_t{127u};
       shared_bytes = UKV_PIPELINE_SLOTS * slot_pitch;
-      if (copy_mode == 1 || copy_mode == 3 || copy_mode == 5) {
+      if (copy_mode == 1 || copy_mode == 3 || copy_mode >= 5) {
         shared_bytes += UKV_PIPELINE_SLOTS * sizeof(uint64_t);
       }
     } else {
@@ -3159,7 +3674,8 @@ void ukv_prefill_start_worker(
             static_cast<long long>(g_worker.row_chunks_total));
     fflush(stderr);
   }
-  ukv_peer_fetch_persistent_kernel<<<fetch_ctas, UKV_PERSISTENT_THREADS,
+  ukv_peer_fetch_persistent_kernel<<<fetch_ctas,
+                                     static_cast<int>(persistent_threads),
                                      shared_bytes, g_worker.stream>>>(args);
   CHECK_CUDA(cudaGetLastError());
   g_worker.running = true;
@@ -3512,6 +4028,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("token_to_request"), py::arg("request_page_offsets"),
         py::arg("logical_page_ids"), py::arg("storage_block_size"),
         py::arg("control_ptr") = 0, py::arg("staging_slot_base") = 0);
+  m.def("map_staging_token_indices_out", &ukv_map_staging_token_indices_out,
+        py::arg("topk_indices"), py::arg("is_remote"), py::arg("is_valid"),
+        py::arg("token_to_request"), py::arg("request_page_offsets"),
+        py::arg("logical_page_ids"), py::arg("storage_block_size"),
+        py::arg("control_ptr") = 0, py::arg("staging_slot_base") = 0,
+        py::arg("staging_token_indices"), py::arg("staging_token_counts"));
   m.def("wait_request_slot", &ukv_wait_request_slot, py::arg("control_ptr"),
         py::arg("timeout_iters") = 0);
   m.def("wait_request_slot_ordered", &ukv_wait_request_slot_ordered,
@@ -3549,6 +4071,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("max_pages_per_request"), py::arg("use_tma") = false,
         py::arg("copy_mode") = 0,
         py::arg("persistent_ctas") = UKV_PERSISTENT_CTAS,
+        py::arg("persistent_threads") = UKV_PERSISTENT_THREADS,
         py::arg("conserve_pool") = false,
         py::arg("writeback_descriptor_ptr") = 0,
         py::arg("writeback_descriptor_bytes") = 0,
