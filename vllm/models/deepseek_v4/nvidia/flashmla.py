@@ -1939,10 +1939,12 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             is_remote=split_miss.is_remote,
             storage_block_size=block_size,
             request_ids=swa_metadata.unified_kv_request_ids,
+            # None lets submit apply its own zero-generation default; a
+            # (0,)*len(...) default here would be constructed per layer even
+            # when the attribute exists (getattr evaluates its default
+            # eagerly).
             request_generations=getattr(
-                swa_metadata,
-                "unified_kv_request_generations",
-                (0,) * len(swa_metadata.unified_kv_request_ids),
+                swa_metadata, "unified_kv_request_generations", None
             ),
             token_request_ids=getattr(
                 swa_metadata, "unified_kv_token_request_ids", None

@@ -66,6 +66,21 @@ _fetch_trace_path = os.environ.get("UNIFIED_KV_FETCH_TRACE") or None
 _FAULT_CHECK_DEBUG_ENV = "UNIFIED_KV_DEBUG_CHECK_FAULT"
 _fault_check_debug: bool | None = None
 
+# Phase A step batching (UNIFIED_KV_PUBLISH_BATCH_STEP): the peer-fetch
+# submit preamble (producer-id resolution, §14 eligibility, negotiated layer
+# ordinals) is layer-invariant within a scheduler step, so it is computed
+# once per step on a shared memo instead of once per C4A layer. Set to 0 to
+# restore the per-layer evaluation.
+_PUBLISH_BATCH_STEP_ENV = "UNIFIED_KV_PUBLISH_BATCH_STEP"
+_publish_batch_step: bool | None = None
+
+
+def _publish_batch_step_enabled() -> bool:
+    global _publish_batch_step
+    if _publish_batch_step is None:
+        _publish_batch_step = os.environ.get(_PUBLISH_BATCH_STEP_ENV, "1") == "1"
+    return _publish_batch_step
+
 
 def _fault_check_debug_enabled() -> bool:
     global _fault_check_debug
@@ -449,6 +464,57 @@ class _TokenIdentityCache:
         self._identity = identity
 
 
+class _PeerFetchStepMemo:
+    """Step-level memo for the layer-invariant peer-fetch submit preamble.
+
+    Every C4A layer of one scheduler step resolves the same _TokenIdentity
+    object out of the shared _token_identity_cache, so identity-of-identity
+    is the step boundary: the memo hangs its values off that object and
+    rebuilds when it (or the session/lookup wiring) changes. Values that are
+    per-layer data — the negotiated producer layer ordinal — live in a
+    per-layer dict on the memo rather than as a single cached value.
+    """
+
+    __slots__ = (
+        "identity",
+        "session",
+        "lookup",
+        "prefill_ids",
+        "eligibility_key",
+        "eligibility_error",
+        "layer_indices",
+    )
+
+    def __init__(self) -> None:
+        self.identity: _TokenIdentity | None = None
+        self.session = None
+        self.lookup = None
+        self.prefill_ids: torch.Tensor | None = None
+        # (num_requests, miss_page_bound) the eligibility verdict was
+        # computed against; both follow from the identity and the step's
+        # topk shape, so an identity match almost always implies a key
+        # match — the key is rechecked defensively.
+        self.eligibility_key: tuple[int, int] | None = None
+        self.eligibility_error: str | None = None
+        self.layer_indices: dict[str, int] = {}
+
+    def matches(self, identity: _TokenIdentity, session, lookup) -> bool:
+        return (
+            self.identity is identity
+            and self.session is session
+            and self.lookup is lookup
+        )
+
+    def reset(self, identity: _TokenIdentity, session, lookup) -> None:
+        self.identity = identity
+        self.session = session
+        self.lookup = lookup
+        self.prefill_ids = None
+        self.eligibility_key = None
+        self.eligibility_error = None
+        self.layer_indices.clear()
+
+
 def copy_staged_page_to_persistent(
     prepared: PreparedStagingFetch,
     target_cache: torch.Tensor,
@@ -650,6 +716,10 @@ class UnifiedKVStagingProvider:
     # publish kernel (stream-ordered).
     _peer_fetch_token_buffers: dict = {}
     _peer_fetch_token_sources: dict = {}
+    # Step-level memo for the layer-invariant peer-fetch submit preamble
+    # (UNIFIED_KV_PUBLISH_BATCH_STEP=0 disables): same step-boundary argument
+    # as the identity cache above.
+    _peer_fetch_step_memo = _PeerFetchStepMemo()
 
     def __init__(
         self,
@@ -1554,6 +1624,49 @@ class UnifiedKVStagingProvider:
             self._peer_fetch_token_sources[key] = ordinals
         return buffer
 
+    def _peer_fetch_eligibility(
+        self,
+        *,
+        session,
+        lookup: Callable[[Sequence[str | None]], Any],
+        identity: _TokenIdentity,
+        num_requests: int,
+        miss_page_bound: int,
+    ) -> tuple[torch.Tensor | None, str | None]:
+        """One §14 evaluation: (prefill_request_ids, None) or (ids, reason).
+
+        Every input is step-invariant (the batch composition and the topk
+        shape do not change between the C4A layers of a step), so the caller
+        memoizes the verdict on the step memo and replays it for later
+        layers.
+        """
+        prefill_request_ids = lookup(identity.ordinal_to_request)
+        if prefill_request_ids is None:
+            return None, (
+                "batch is missing a producer request id or spans several "
+                "producer engines"
+            )
+        try:
+            session.check_eligible(
+                num_requests=num_requests,
+                prefill_request_ids=prefill_request_ids,
+                max_miss_pages=miss_page_bound,
+                # resolve_request_ids already rejects non-positive producer
+                # ids on the host; skip the device readback, whose .item()
+                # sync would drain the GPU pipeline on the fetch hot path.
+                ids_host_validated=True,
+            )
+        except PeerFetchUnavailable as reason:
+            return prefill_request_ids, str(reason)
+        arena = self._arena
+        event_capacity = getattr(arena, "event_capacity_pages", arena.capacity_pages)
+        if event_capacity < miss_page_bound:
+            return prefill_request_ids, (
+                "staging workspace cannot cover this step's static "
+                "miss-page upper bound"
+            )
+        return prefill_request_ids, None
+
     def _submit_peer_fetch(
         self,
         *,
@@ -1581,33 +1694,37 @@ class UnifiedKVStagingProvider:
         # One query row can select at most ``topk`` distinct pages, and every row
         # of every request in the batch could miss.
         miss_page_bound = topk_indices.shape[0] * topk_indices.shape[1]
+        memo = self._peer_fetch_step_memo
+        use_memo = _publish_batch_step_enabled()
+        if use_memo and not memo.matches(identity, session, lookup):
+            memo.reset(identity, session, lookup)
         try:
-            # The producer's layer ordinal is negotiated, so it is resolved per
-            # step rather than captured at install time.
-            layer_index = session.layer_index(self._layer_name)
-            prefill_request_ids = lookup(identity.ordinal_to_request)
-            if prefill_request_ids is None:
-                raise PeerFetchUnavailable(
-                    "batch is missing a producer request id or spans several "
-                    "producer engines"
+            # The producer's layer ordinal is negotiated, so it is resolved
+            # per step rather than captured at install time. It is per-layer
+            # data living on the step memo: one dict lookup per layer.
+            layer_index = memo.layer_indices.get(self._layer_name) if use_memo else None
+            if layer_index is None:
+                layer_index = session.layer_index(self._layer_name)
+                if use_memo:
+                    memo.layer_indices[self._layer_name] = layer_index
+            eligibility_key = (num_requests, miss_page_bound)
+            if use_memo and memo.eligibility_key == eligibility_key:
+                prefill_request_ids = memo.prefill_ids
+                reason = memo.eligibility_error
+            else:
+                prefill_request_ids, reason = self._peer_fetch_eligibility(
+                    session=session,
+                    lookup=lookup,
+                    identity=identity,
+                    num_requests=num_requests,
+                    miss_page_bound=miss_page_bound,
                 )
-            session.check_eligible(
-                num_requests=num_requests,
-                prefill_request_ids=prefill_request_ids,
-                max_miss_pages=miss_page_bound,
-                # resolve_request_ids already rejects non-positive producer
-                # ids on the host; skip the device readback, whose .item()
-                # sync would drain the GPU pipeline on the fetch hot path.
-                ids_host_validated=True,
-            )
-            event_capacity = getattr(
-                self._arena, "event_capacity_pages", self._arena.capacity_pages
-            )
-            if event_capacity < miss_page_bound:
-                raise PeerFetchUnavailable(
-                    "staging workspace cannot cover this step's static "
-                    "miss-page upper bound"
-                )
+                if use_memo:
+                    memo.prefill_ids = prefill_request_ids
+                    memo.eligibility_key = eligibility_key
+                    memo.eligibility_error = reason
+            if reason is not None:
+                raise PeerFetchUnavailable(reason)
         except PeerFetchUnavailable as reason:
             logger.debug(
                 "Unified KV layer %s falls back to the host path: %s",
@@ -1617,7 +1734,11 @@ class UnifiedKVStagingProvider:
             return None
 
         token_to_request = self._peer_fetch_token_to_request(identity, device)
-        topk_i32 = topk_indices.to(dtype=torch.int32)
+        topk_i32 = (
+            topk_indices
+            if topk_indices.dtype == torch.int32
+            else topk_indices.to(dtype=torch.int32)
+        )
         # No is_remote & is_valid precompute: both peer-fetch kernels take
         # the two masks separately and combine them in-kernel.
 

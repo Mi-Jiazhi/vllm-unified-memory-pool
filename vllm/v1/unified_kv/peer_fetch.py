@@ -671,12 +671,13 @@ class PeerFetchSession:
         )
         # Step 5: the side stream may only start waiting for completion after
         # the request is visible, so it waits on an event recorded here.
+        # current_stream is queried once: the Stream object construction is
+        # ~1us of host time this hot path pays per layer otherwise.
+        stream = torch.cuda.current_stream(self._device)
         if self._ordered_events:
-            self._ext.record_published(
-                torch.cuda.current_stream(self._device).cuda_stream
-            )
+            self._ext.record_published(stream.cuda_stream)
         else:
-            self._published.record(torch.cuda.current_stream(self._device))
+            self._published.record(stream)
         return offsets, page_ids, total, fetch_seq
 
     def map_staging_token_indices(
