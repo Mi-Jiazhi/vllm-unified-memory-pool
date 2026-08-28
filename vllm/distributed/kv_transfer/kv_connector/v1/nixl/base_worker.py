@@ -350,11 +350,20 @@ class NixlBaseConnectorWorker:
         if nixl_agent_config is None:
             config = None
         else:
-            # Enable telemetry by default for NIXL 0.7.1 and above.
+            # Enable telemetry by default for NIXL 0.7.1 and above. Pass the
+            # backend list on BOTH branches: upstream nixl defaults to
+            # ["UCX"] so omitting it used to be equivalent, but downstream
+            # builds change that default (e.g. to ["Mooncake"]), which
+            # silently registers no backend and later fails register_memory
+            # with KeyError: 'UCX'.
             config = (
                 nixl_agent_config(backends=self.nixl_backends, capture_telemetry=True)
                 if len(non_ucx_backends) > 0
-                else nixl_agent_config(num_threads=num_threads, capture_telemetry=True)
+                else nixl_agent_config(
+                    num_threads=num_threads,
+                    backends=self.nixl_backends,
+                    capture_telemetry=True,
+                )
             )
 
         self.nixl_wrapper = nixl_wrapper_cls(str(uuid.uuid4()), config)
