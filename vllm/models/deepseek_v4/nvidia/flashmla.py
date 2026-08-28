@@ -1663,6 +1663,41 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             staged=[False] * 13,
         )
 
+    def _fused_split_prefused(
+        self, num_decode_tokens: int, miss_trace
+    ) -> bool:
+        """The pre-publish half of the fused-segment eligibility test.
+
+        Publishing is irreversible, so the fused decision must be decidable
+        before the submit below. Every input is known at this point: the
+        graph-mode constants, this module's capture state, the step's token
+        count, and the provider's peer-fetch session identity. The fetch's
+        own §14 eligibility is NOT decidable here — a layer whose submit
+        falls back to the host path fails the ticket re-check after publish
+        and runs the unfused path exactly as before.
+        """
+        if (
+            miss_trace is not None
+            or _REMOTE_TAIL_GRAPH_MODE != "1"
+            or not _FUSED_SPLIT_GRAPH_ENABLED
+            or num_decode_tokens > _max_capture_tokens()
+        ):
+            return False
+        if getattr(self, "_fused_split_graph", None) is None:
+            return False
+        provider = self._remote_staging_provider
+        session = (
+            getattr(provider, "peer_fetch_session", None)
+            if provider is not None
+            else None
+        )
+        # ``_fused_split_graph is not None`` implies ``_fused_session`` was
+        # set alongside it at capture, so the identity check below never
+        # collapses to ``None is None``.
+        return session is not None and session is self._fused_session and getattr(
+            session, "supports_in_stream_completion", False
+        )
+
     def _collect_miss_trace(
         self,
         *,
@@ -1932,6 +1967,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         _bg_copy_worker = get_bg_copy_worker()
         if _bg_copy_worker is not None:
             _bg_copy_worker.wait_event_on_current_stream()
+        # B-0: the fused-segment decision is computed BEFORE the
+        # irreversible publish; the post-publish check below only re-verifies
+        # that the returned ticket belongs to the captured session (it cannot
+        # when the submit fell back to the host-mediated path).
+        prefused = self._fused_split_prefused(num_decode_tokens, miss_trace)
         submit_kwargs = dict(
             req_ids=req_ids,
             is_valid=is_valid,
@@ -2043,16 +2083,12 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             miss_trace["events"][0].record(torch.cuda.current_stream())
 
         # One-graph fast path: local head + completion spin + remote tail +
-        # control snapshot in a single captured segment. Only valid for
-        # peer-fetch tickets from the session whose protocol pointers the
-        # fused graph baked at capture.
+        # control snapshot in a single captured segment. The decision was
+        # made pre-publish (``prefused``); here the ticket only re-verifies
+        # the captured session and its in-graph wait capability.
         fused_ticket = getattr(prepared, "ticket", None)
         fused = (
-            miss_trace is None
-            and _REMOTE_TAIL_GRAPH_MODE == "1"
-            and _FUSED_SPLIT_GRAPH_ENABLED
-            and num_decode_tokens <= _max_capture_tokens()
-            and getattr(self, "_fused_split_graph", None) is not None
+            prefused
             and getattr(fused_ticket, "session", None) is self._fused_session
             and getattr(fused_ticket, "supports_in_graph_wait", False)
         )
@@ -2263,11 +2299,23 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # before any admission/release below. The D2H read completes only
             # after the fetch, so the consumer kernels queued above are never
             # gated on it.
-            if async_admission:
+            # The consumed edge belongs to the published fetch, not to the
+            # admission pipeline's submission state: every peer-fetch publish
+            # must be followed by exactly one signal. Pin that emergent
+            # equivalence (publish ⟺ async admission) as an explicit
+            # contract — the Phase-B publish thread orders on the same event
+            # and would deadlock if a publishing layer skipped the signal.
+            if getattr(prepared, "consumed_event", None) is not None:
+                assert async_admission, (
+                    "Unified KV published a peer fetch without async "
+                    "admission: the consumed-event contract requires the "
+                    "worker-placement fast path on every publishing layer."
+                )
                 # Signal before the host blocks: the worker's grouping and
                 # planning then overlap the fault read, and its copies are
-                # ordered behind the consumed event either way.
-                admission_pipeline.signal_consumed()
+                # ordered behind the consumed event either way. The ring
+                # event is recorded inside, on this stream.
+                admission_pipeline.signal_consumed(prepared)
             wait_host = getattr(self._remote_staging_provider, "wait_host", None)
             if wait_host is not None:
                 wait_host(prepared)

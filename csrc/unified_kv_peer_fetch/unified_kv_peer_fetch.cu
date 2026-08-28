@@ -2736,6 +2736,15 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
   // of depth give every consumer several layers of slack before a set is
   // rewritten. The tensors are big enough (UKV_MAX_MISS_PAGES) that
   // allocating them per layer showed up in profiles.
+  //
+  // The ring map and its round-robin counters are shared mutable state:
+  // once the publish path runs on a background thread, a fallback layer on
+  // the main thread could otherwise race a rebalancing std::map insert or
+  // lose a counter update, handing two layers the same buffer set. The
+  // guard covers only selection (microseconds); the launches below stay
+  // unlocked. Node stability keeps the returned pointer valid after the
+  // guard drops: another thread may insert a new key, but never reseat an
+  // existing node.
   struct PublishBuffers {
     torch::Tensor page_bitmap;
     torch::Tensor request_counts;
@@ -2744,25 +2753,29 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
     torch::Tensor total_pages;
   };
   static std::map<int64_t, std::pair<int, std::array<PublishBuffers, 4>>> rings;
-  auto& ring = rings[num_requests];
+  static std::mutex rings_mutex;
   PublishBuffers* buffers;
-  if (ring.second[0].page_bitmap.defined()) {
-    buffers = &ring.second[ring.first];
-    ring.first = (ring.first + 1) % 4;
-    // No zero_() fills here: ukv_publish_miss_pages_kernel clears the
-    // bitmap at the end of each round (it is the bitmap's last reader) and
-    // writes total_pages unconditionally, so a reused set is already clean.
-  } else {
-    for (auto& set : ring.second) {
-      set.page_bitmap =
-          torch::zeros({num_requests, UKV_BITMAP_WORDS_PER_REQUEST}, options);
-      set.request_counts = torch::empty({num_requests}, options);
-      set.request_page_offsets = torch::empty({num_requests + 1}, options);
-      set.logical_page_ids = torch::empty({UKV_MAX_MISS_PAGES}, options);
-      set.total_pages = torch::zeros({1}, options);
+  {
+    std::lock_guard<std::mutex> rings_lock(rings_mutex);
+    auto& ring = rings[num_requests];
+    if (ring.second[0].page_bitmap.defined()) {
+      buffers = &ring.second[ring.first];
+      ring.first = (ring.first + 1) % 4;
+      // No zero_() fills here: ukv_publish_miss_pages_kernel clears the
+      // bitmap at the end of each round (it is the bitmap's last reader) and
+      // writes total_pages unconditionally, so a reused set is already clean.
+    } else {
+      for (auto& set : ring.second) {
+        set.page_bitmap =
+            torch::zeros({num_requests, UKV_BITMAP_WORDS_PER_REQUEST}, options);
+        set.request_counts = torch::empty({num_requests}, options);
+        set.request_page_offsets = torch::empty({num_requests + 1}, options);
+        set.logical_page_ids = torch::empty({UKV_MAX_MISS_PAGES}, options);
+        set.total_pages = torch::zeros({1}, options);
+      }
+      buffers = &ring.second[ring.first];
+      ring.first = (ring.first + 1) % 4;
     }
-    buffers = &ring.second[ring.first];
-    ring.first = (ring.first + 1) % 4;
   }
   auto& page_bitmap = buffers->page_bitmap;
   auto& request_counts = buffers->request_counts;

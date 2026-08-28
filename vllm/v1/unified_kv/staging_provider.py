@@ -145,6 +145,38 @@ def _load_unified_kv_staging_op() -> None:
 _load_unified_kv_staging_op()
 
 
+class _ConsumedEventRing:
+    """Reusable CUDA events for the per-layer "staging consumed" edge.
+
+    Every published fetch needs one event recorded after its
+    staging-consuming kernels are queued; creating and destroying a fresh
+    event per layer showed up in the hot path. A reused event may only be
+    re-recorded after every consumer captured its previous record (a
+    cudaStreamWaitEvent binds the record current at call time), which holds
+    here: the admission worker waits inline in process() with at most one
+    task in flight per arena partition, and the Phase-B publish thread
+    captures its wait microseconds after the record. Depth 8 covers several
+    steps of that slack.
+    """
+
+    _DEPTH = 8
+
+    def __init__(self) -> None:
+        self._events: dict[int, list[torch.cuda.Event]] = {}
+        self._cursors: dict[int, int] = {}
+
+    def next(self, device: torch.device) -> torch.cuda.Event:
+        index = device.index if device.index is not None else -1
+        events = self._events.get(index)
+        if events is None:
+            events = [torch.cuda.Event() for _ in range(self._DEPTH)]
+            self._events[index] = events
+            self._cursors[index] = 0
+        cursor = self._cursors[index]
+        self._cursors[index] = (cursor + 1) % self._DEPTH
+        return events[cursor]
+
+
 @dataclass
 class PreparedStagingFetch:
     staging_cache: torch.Tensor
@@ -186,6 +218,13 @@ class PreparedStagingFetch:
     # Which workspace partition this event claimed (0 for single-partition
     # arenas); the admission pipeline keys its pending slot on it.
     staging_partition: int = 0
+    # Ring-owned event the caller records once this fetch's
+    # staging-consuming kernels are queued. Only set on the peer-fetch path:
+    # the edge orders the admission worker's copies today and becomes the
+    # publish thread's prev-task ordering edge in Phase B.
+    consumed_event: torch.cuda.Event | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @property
     def fetch_seq(self) -> int | None:
@@ -720,6 +759,18 @@ class UnifiedKVStagingProvider:
     # (UNIFIED_KV_PUBLISH_BATCH_STEP=0 disables): same step-boundary argument
     # as the identity cache above.
     _peer_fetch_step_memo = _PeerFetchStepMemo()
+    # Ring of reusable "staging consumed" events, one per published layer.
+    _consumed_event_ring = _ConsumedEventRing()
+    # Persistent publish-kernel input sets (P0-2), per (device, tokens,
+    # topk): the kernels must never read a tensor that the caching
+    # allocator can reseat while the Phase-B publish stream still uses it.
+    _peer_fetch_input_buffers: dict = {}
+    # Source identity of the prefill-id upload, memoized per step.
+    _peer_fetch_prefill_id_bufs: dict = {}
+    _peer_fetch_prefill_id_src: dict = {}
+    # Source identity of the is_valid upload (layer-invariant within a
+    # step): (identity, data_ptr) of the tensor last copied in.
+    _peer_fetch_valid_src: tuple | None = None
 
     def __init__(
         self,
@@ -1624,6 +1675,63 @@ class UnifiedKVStagingProvider:
             self._peer_fetch_token_sources[key] = ordinals
         return buffer
 
+    def _peer_fetch_stage_publish_inputs(
+        self,
+        *,
+        device: torch.device,
+        topk_i32: torch.Tensor,
+        is_remote: torch.Tensor,
+        is_valid: torch.Tensor,
+        prefill_request_ids: torch.Tensor,
+        identity: _TokenIdentity,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Stage the publish/map kernel inputs into persistent buffers.
+
+        Two hazards motivate the copies (P0-2). First, caching-allocator
+        blocks are bound to their allocation stream: a transient input freed
+        while the Phase-B publish stream still reads it is a cross-stream
+        use-after-free, and provider-owned buffers never return to the pool.
+        Second, the per-layer sources are rewritten in place every layer —
+        the indexer rewrites ``topk_indices_buffer`` and detect rewrites its
+        workspace — so a kernel that runs a layer behind must read a
+        snapshot, not the live buffer. The copies below are stream-ordered
+        after this layer's detect and before the next layer's rewrite.
+
+        ``is_valid`` and the prefill ids are layer-invariant within a step,
+        so their uploads are memoized like the token ordinals; ``topk`` and
+        ``is_remote`` change per layer and copy every time.
+        """
+        n_tokens, topk = topk_i32.shape
+        key = (device, n_tokens, topk)
+        bufs = self._peer_fetch_input_buffers.get(key)
+        if bufs is None:
+            bufs = (
+                torch.empty((n_tokens, topk), dtype=torch.int32, device=device),
+                torch.empty((n_tokens, topk), dtype=torch.bool, device=device),
+                torch.empty((n_tokens,), dtype=torch.bool, device=device),
+            )
+            self._peer_fetch_input_buffers[key] = bufs
+        topk_buf, remote_buf, valid_buf = bufs
+        topk_buf.copy_(topk_i32, non_blocking=True)
+        remote_buf.copy_(is_remote, non_blocking=True)
+        valid_src = (identity, is_valid.data_ptr())
+        if type(self)._peer_fetch_valid_src != valid_src:
+            valid_buf.copy_(is_valid, non_blocking=True)
+            type(self)._peer_fetch_valid_src = valid_src
+
+        num_requests = prefill_request_ids.numel()
+        id_key = (device, num_requests)
+        id_buf = self._peer_fetch_prefill_id_bufs.get(id_key)
+        if id_buf is None:
+            id_buf = torch.empty(
+                num_requests, dtype=torch.int64, device=device
+            )
+            self._peer_fetch_prefill_id_bufs[id_key] = id_buf
+        if self._peer_fetch_prefill_id_src.get(id_key) is not identity:
+            id_buf.copy_(prefill_request_ids, non_blocking=True)
+            self._peer_fetch_prefill_id_src[id_key] = identity
+        return topk_buf, remote_buf, valid_buf, id_buf
+
     def _peer_fetch_eligibility(
         self,
         *,
@@ -1738,6 +1846,18 @@ class UnifiedKVStagingProvider:
             topk_indices
             if topk_indices.dtype == torch.int32
             else topk_indices.to(dtype=torch.int32)
+        )
+        # Snapshot every kernel input into provider-owned persistent buffers
+        # (P0-2): safe against allocator reseating and next-layer rewrites.
+        topk_i32, is_remote, is_valid, prefill_request_ids = (
+            self._peer_fetch_stage_publish_inputs(
+                device=device,
+                topk_i32=topk_i32,
+                is_remote=is_remote,
+                is_valid=is_valid,
+                prefill_request_ids=prefill_request_ids,
+                identity=identity,
+            )
         )
         # No is_remote & is_valid precompute: both peer-fetch kernels take
         # the two masks separately and combine them in-kernel.
@@ -1858,6 +1978,7 @@ class UnifiedKVStagingProvider:
                 compact_slots=True,
                 staging_slot_base=slot_base,
                 staging_partition=partition,
+                consumed_event=self._consumed_event_ring.next(device),
             )
         except Exception:
             # A failure after publication cannot be unwound, but the arena event

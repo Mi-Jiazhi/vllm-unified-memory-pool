@@ -559,7 +559,7 @@ def test_admission_pipeline_drains_copies_patches_and_releases():
         tokens_per_page=16,
     )
     assert pipeline.has_pending
-    pipeline.signal_consumed()
+    pipeline.signal_consumed(prepared)
     pipeline.drain()
 
     assert not pipeline.has_pending
@@ -629,7 +629,7 @@ def test_admission_pipeline_patches_block_tables_on_worker_thread():
         tokens_per_page=16,
     )
     assert pipeline.has_pending
-    pipeline.signal_consumed()
+    pipeline.signal_consumed(prepared)
     pipeline.drain()
     assert not pipeline.has_pending
 

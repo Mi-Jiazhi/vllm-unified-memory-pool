@@ -911,14 +911,15 @@ class AdmissionWorker {
 
   // Record that the staging-consuming kernels (attention) have been queued on
   // the calling thread's stream; the worker's copies order behind this.
-  void signal_consumed(int64_t tag) {
-    cudaEvent_t event = make_event();
-    record(event);
+  // The event is caller-owned (a reused ring slot on the Python side): it
+  // arrives already recorded on the consuming stream, and this worker never
+  // destroys it.
+  void signal_consumed(int64_t tag, int64_t consumed_event) {
+    cudaEvent_t event = reinterpret_cast<cudaEvent_t>(consumed_event);
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = inflight_.find(tag);
     if (it == inflight_.end()) {
       // The task already finished without needing the event.
-      cudaEventDestroy(event);
       return;
     }
     it->second->consumed = event;
@@ -1085,9 +1086,9 @@ class AdmissionWorker {
         task->mirror_requests = nullptr;
       }
       // A consumed event that arrived after process() stopped needing it is
-      // still owned by this task; destroy it here.
-      if (task->consumed_set && task->consumed != nullptr) {
-        cudaEventDestroy(task->consumed);
+      // still referenced by this task; the ring owns it, so just drop the
+      // reference here.
+      if (task->consumed_set) {
         task->consumed = nullptr;
       }
       {
@@ -1286,10 +1287,9 @@ class AdmissionWorker {
       task.block_table_gpu.view(-1).index_copy_(0, pos, val);
       UKV_NVTX_POP();
     }
-    if (task.consumed_set && task.consumed != nullptr) {
-      cudaEventDestroy(task.consumed);
-      task.consumed = nullptr;
-    }
+    // Ring-owned consumed event: waited on above, never destroyed here.
+    task.consumed = nullptr;
+    task.consumed_set = false;
     done.copies_done = make_event();
     C10_CUDA_CHECK(cudaEventRecord(done.copies_done, worker_stream.stream()));
     if (trace) {
@@ -1479,7 +1479,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("row_index_map") = py::none(),
            py::arg("mirror_requests") = py::none())
       .def("signal_consumed", &AdmissionWorker::signal_consumed,
-           py::arg("tag"))
+           py::arg("tag"), py::arg("consumed_event"))
       .def("wait_result", &AdmissionWorker::wait_result, py::arg("tag"),
            py::call_guard<py::gil_scoped_release>())
       .def("wait_result_discard", &AdmissionWorker::wait_result_discard,

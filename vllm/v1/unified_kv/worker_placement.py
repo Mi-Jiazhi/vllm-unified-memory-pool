@@ -89,6 +89,11 @@ class AdmissionPipeline:
         self._tag = 0
         self._pending: dict[int, tuple] = {}
         self._last_submit_partition = 0
+        # One-off consumed events (non-ring fallback) must stay alive until
+        # the drain: the C++ worker stores the raw handle, and a Python-side
+        # GC of the event would leave the worker waiting on a destroyed
+        # cudaEvent_t.
+        self._one_off_consumed_events: list[torch.cuda.Event] = []
 
     @property
     def has_pending(self) -> bool:
@@ -181,11 +186,26 @@ class AdmissionPipeline:
         )
         self._last_submit_partition = partition
 
-    def signal_consumed(self) -> None:
-        """Report that this layer's staging-consuming kernels are queued."""
-        pending = self._pending.get(self._last_submit_partition)
+    def signal_consumed(self, prepared) -> None:
+        """Report that this layer's staging-consuming kernels are queued.
+
+        The caller hands over the prepared fetch instead of relying on the
+        last-submitted partition: the consumed edge is a property of the
+        published fetch (the Phase-B publish thread will order on the same
+        event), not of this pipeline's submission state machine. The ring
+        event is recorded here, on the calling (main) stream, right after
+        the consuming kernels were queued.
+        """
+        event = getattr(prepared, "consumed_event", None)
+        if event is None:
+            # Non-ring fallback (unit-test doubles, third-party prepared
+            # fetches): a one-off event still gives the worker its edge.
+            event = torch.cuda.Event()
+            self._one_off_consumed_events.append(event)
+        event.record()
+        pending = self._pending.get(int(getattr(prepared, "staging_partition", 0)))
         if pending is not None:
-            self._worker.signal_consumed(pending[0])
+            self._worker.signal_consumed(pending[0], event.cuda_event)
 
     def drain(self, partition: int = 0) -> None:
         """Finish the partition's pending layer: patch, release the arena half.
@@ -222,6 +242,9 @@ class AdmissionPipeline:
                 else:
                     for remap in remaps:
                         worker_patch(remap)
+        # The worker has consumed every queued edge for this partition;
+        # one-off fallback events may now be collected.
+        self._one_off_consumed_events.clear()
         provider.release_after_host_sync(prepared)
         if _DRAIN_TIMING:
             _record_drain_timing(t1 - t0, time.perf_counter_ns() - t0)
@@ -237,8 +260,17 @@ class AdmissionPipeline:
         if pending is None:
             return
         tag = pending[0]
-        self._worker.signal_consumed(tag)
+        event = getattr(pending[1], "consumed_event", None)
+        if event is None:
+            # The worker blocks on the consumed edge; a one-off event keeps
+            # the abort path from deadlocking when the prepared fetch did
+            # not carry a ring slot.
+            event = torch.cuda.Event()
+            self._one_off_consumed_events.append(event)
+        event.record()
+        self._worker.signal_consumed(tag, event.cuda_event)
         self._worker.wait_result(tag)
+        self._one_off_consumed_events.clear()
 
 
 _ADMISSION_PIPELINE: AdmissionPipeline | None = None
