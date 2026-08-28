@@ -161,6 +161,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         aux_stream_list: list[torch.cuda.Stream] | None = None,
     ) -> None:
         super().__init__()
+        self.vllm_config = vllm_config
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         cache_config = vllm_config.cache_config
