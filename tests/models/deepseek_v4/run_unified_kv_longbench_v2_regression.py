@@ -601,6 +601,9 @@ def run_regression(
         gpu_memory_utilization=0.9,
         max_model_len=16384,
         dynamic_sparse_token_budget=0,
+        # This checkpoint's config.json carries no expert_dtype; the default
+        # "fp4" misroutes FP8 experts to the mxfp4 triton kernel (SWIGLUOAI).
+        hf_overrides={"expert_dtype": "fp8"},
         seed=0,
     )
     sampling_params = SamplingParams(

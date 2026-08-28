@@ -164,6 +164,48 @@ class EagerSegmentGraph:
     def has_entry(self, key: Any) -> bool:
         return key in self._entries
 
+    def capture_entry(
+        self,
+        key: Any,
+        inputs: list[torch.Tensor],
+        fn: Callable[..., Any],
+        staged: list[bool],
+    ) -> Any:
+        """Eagerly run ``fn`` once, then unconditionally capture it for ``key``.
+
+        Unlike :meth:`run`, which only creates entries during the model's
+        graph-capture phase, this is for explicit warmup callsites that
+        already know they are in a safe window (startup, before any
+        fetch/admission background device work exists). Returns the eager
+        result of this call; on capture failure the entry is marked failed
+        and later :meth:`run` calls fall back to eager.
+        """
+        entry = _Entry()
+        entry.stable = [not flag for flag in staged]
+        entry.has_staged = not all(entry.stable)
+        entry.static_inputs = [
+            live if is_stable else _staging_for(live, (self.name, idx))
+            for idx, (live, is_stable) in enumerate(
+                zip(inputs, entry.stable, strict=True)
+            )
+        ]
+        entry.stable_ptrs = [t.data_ptr() for t in entry.static_inputs]
+        result = fn(*inputs)
+        try:
+            self._capture(entry, inputs, fn)
+        except Exception:
+            logger.warning(
+                "EagerSegmentGraph %s: warmup capture failed for key %r; "
+                "falling back to eager",
+                self.name,
+                key,
+                exc_info=True,
+            )
+            entry.state = "failed"
+            entry.graph = None
+        self._entries[key] = entry
+        return result
+
     def __init__(self, name: str) -> None:
         self.name = name
         self._entries: dict[Any, _Entry] = {}
@@ -263,6 +305,46 @@ class EagerSegmentGraph:
 
         # Replay path: stage unstable inputs, verify stable ones still live
         # at their captured addresses. No allocation happens here.
+        result, _ = self._replay(entry, key, inputs, fn)
+        return result
+
+    def replay_entry(
+        self,
+        key: Any,
+        inputs: list[torch.Tensor],
+        fn: Callable[..., Any],
+    ) -> tuple[Any, bool]:
+        """Replay the pre-captured graph for ``key``; run ``fn`` eagerly otherwise.
+
+        Never captures: entries come from :meth:`capture_entry` during
+        explicit warmup, so this is safe to call outside the model's
+        capture phase and without a forward context. Returns
+        ``(result, replayed)`` so the caller knows whether in-graph side
+        effects (e.g. a D2H copy) actually happened.
+        """
+        if not eager_segment_graph_enabled():
+            return fn(*inputs), False
+        entry = self._entries.get(key)
+        if entry is None or entry.state != "captured":
+            return fn(*inputs), False
+        if torch.cuda.is_current_stream_capturing():
+            return fn(*inputs), False
+        return self._replay(entry, key, inputs, fn)
+
+    def static_output_for(self, key: Any) -> Any:
+        """The captured graph's static output buffer, or None if unavailable."""
+        entry = self._entries.get(key)
+        if entry is None or entry.state != "captured":
+            return None
+        return entry.static_outputs
+
+    def _replay(
+        self,
+        entry: _Entry,
+        key: Any,
+        inputs: list[torch.Tensor],
+        fn: Callable[..., Any],
+    ) -> tuple[Any, bool]:
         assert entry.graph is not None
         if entry.has_staged:
             for idx, (live, staged_input, is_stable) in enumerate(
@@ -271,7 +353,7 @@ class EagerSegmentGraph:
                 if is_stable:
                     if live.data_ptr() != staged_input.data_ptr():
                         if self._stable_input_moved(entry, key, idx, live):
-                            return fn(*inputs)
+                            return fn(*inputs), False
                 else:
                     staged_input.copy_(live, non_blocking=True)
         else:
@@ -281,10 +363,10 @@ class EagerSegmentGraph:
             for live, ptr in zip(inputs, entry.stable_ptrs):
                 if live.data_ptr() != ptr:
                     if self._stable_input_moved(entry, key, idx, live):
-                        return fn(*inputs)
+                        return fn(*inputs), False
                 idx += 1
         entry.graph.replay()
-        return entry.static_outputs
+        return entry.static_outputs, True
 
     def _stable_input_moved(
         self,

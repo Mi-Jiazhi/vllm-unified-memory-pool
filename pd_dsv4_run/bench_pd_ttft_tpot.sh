@@ -60,6 +60,9 @@ COMMON_ARGS=(
   --no-enable-prefix-caching
   --max-model-len 16384
   --dynamic-sparse-token-budget 0
+  # This checkpoint's config.json carries no expert_dtype; the default "fp4"
+  # misroutes FP8 experts to the mxfp4 triton kernel (SWIGLUOAI-only).
+  --hf-overrides '{"expert_dtype":"fp8"}'
 )
 
 P_PID=""
@@ -157,13 +160,31 @@ if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
     --profiler-config.profiler torch
     --profiler-config.torch_profiler_dir "$BENCH_PROFILE_DIR"
     --profiler-config.torch_profiler_with_stack="${BENCH_PROFILE_WITH_STACK:-false}"
+    --enable-layerwise-nvtx-tracing
   )
+fi
+
+# Optional Nsight Systems wrap of the decode role: BENCH_DECODE_NSYS=<prefix>
+# records cuda+nvtx for the whole server tree (spawned workers included).
+# BENCH_DECODE_NSYS_CAPTURE=1 defers collection to the first
+# ukv/admission_process range (skips minutes of engine startup) and keeps
+# recording until shutdown.
+DECODE_LAUNCH=()
+if [[ -n "${BENCH_DECODE_NSYS:-}" ]]; then
+  NSYS_CAPTURE_ARGS=()
+  if [[ "${BENCH_DECODE_NSYS_CAPTURE:-0}" == "1" ]]; then
+    NSYS_CAPTURE_ARGS=(-c nvtx -p 'ukv/admission_process@*' --capture-range-end=none)
+  fi
+  DECODE_LAUNCH=(/opt/nvidia/nsight-systems-cli/2025.6.1/target-linux-x64/nsys
+    profile --trace=cuda,nvtx "${NSYS_CAPTURE_ARGS[@]}" --force-overwrite=true
+    -o "$BENCH_DECODE_NSYS")
 fi
 
 # Decode memory util defaults to 0.85, not 0.9: the default
 # FULL_AND_PIECEWISE capture set (51 buckets, ~16 GiB of graphs) OOMs at 0.9
 # during capture (verified 2026-08-23).
 env "${D_ENV[@]}" \
+  "${DECODE_LAUNCH[@]}" \
   "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.85}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \

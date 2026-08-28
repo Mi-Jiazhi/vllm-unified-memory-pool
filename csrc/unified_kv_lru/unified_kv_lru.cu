@@ -749,20 +749,55 @@ class WorkerLru {
 // been queued, which also implies the fetch bytes are valid). The main
 // thread's single synchronization point is wait_result, called when the next
 // layer's fetch needs the staging arena handed over.
-// NVTX range annotations for the admission worker thread. Weak symbols:
-// resolve to null when libnvtx isn't loaded (no profiler attached), and to
-// the real functions when it is (CUDA runtime or profiler loads libnvtx).
-// The null check makes this safe and near-zero-cost without a profiler.
+// NVTX range annotations for the admission worker thread. The functions are
+// resolved lazily via dlopen/dlsym: weak-undefined references would let the
+// linker relax the guard to a constant false (LE relaxation drops the dynamic
+// relocation), which silently compiles every marker out on modern binutils.
+// libnvtx3interop is probed with RTLD_NOLOAD first so the markers only ever
+// activate when a profiler (or DT_NEEDED) already pulled the library in.
+// The dl* prototypes are redeclared with default visibility because this TU
+// builds with -fvisibility=hidden, which would otherwise mark the imports
+// hidden and make them unresolvable at link time.
 extern "C" {
-__attribute__((weak)) unsigned int nvtxRangePushA(const char*);
-__attribute__((weak)) unsigned int nvtxRangePop(void);
+__attribute__((visibility("default"))) void* dlopen(const char*, int);
+__attribute__((visibility("default"))) void* dlsym(void*, const char*);
+}
+#ifndef RTLD_NOW
+#define RTLD_NOW 2
+#endif
+#ifndef RTLD_NOLOAD
+#define RTLD_NOLOAD 4
+#endif
+
+using UkvNvtxPushFn = unsigned int (*)(const char*);
+using UkvNvtxPopFn = unsigned int (*)(void);
+
+static UkvNvtxPushFn nvtx_push_fn = nullptr;
+static UkvNvtxPopFn nvtx_pop_fn = nullptr;
+
+static bool ukv_nvtx_resolve() {
+  static bool resolved = [] {
+    void* handle = dlopen("libnvtx3interop.so.1", RTLD_NOW | RTLD_NOLOAD);
+    if (handle == nullptr) {
+      handle = dlopen("libnvtx3interop.so.1", RTLD_NOW);
+    }
+    if (handle == nullptr) {
+      return false;
+    }
+    nvtx_push_fn = reinterpret_cast<UkvNvtxPushFn>(
+        dlsym(handle, "nvtxRangePushA"));
+    nvtx_pop_fn =
+        reinterpret_cast<UkvNvtxPopFn>(dlsym(handle, "nvtxRangePop"));
+    return nvtx_push_fn != nullptr && nvtx_pop_fn != nullptr;
+  }();
+  return resolved;
 }
 
 static inline void ukv_nvtx_push(const char* name) {
-  if (nvtxRangePushA != nullptr) nvtxRangePushA(name);
+  if (ukv_nvtx_resolve()) nvtx_push_fn(name);
 }
 static inline void ukv_nvtx_pop() {
-  if (nvtxRangePop != nullptr) nvtxRangePop();
+  if (ukv_nvtx_resolve()) nvtx_pop_fn();
 }
 
 #define UKV_NVTX_PUSH(name) ukv_nvtx_push(name)

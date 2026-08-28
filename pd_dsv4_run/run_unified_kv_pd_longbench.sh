@@ -53,6 +53,9 @@ COMMON_ARGS=(
   --no-enable-prefix-caching
   --max-model-len 16384
   --dynamic-sparse-token-budget 0
+  # This checkpoint's config.json carries no expert_dtype; the default "fp4"
+  # misroutes FP8 experts to the mxfp4 triton kernel (SWIGLUOAI-only).
+  --hf-overrides '{"expert_dtype":"fp8"}'
 )
 
 P_PID=""

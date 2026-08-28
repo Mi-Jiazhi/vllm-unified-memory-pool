@@ -7,6 +7,7 @@ import itertools
 import os
 import threading
 import time
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -642,6 +643,36 @@ class GPUModelRunner(
         # Request states.
         self.requests: dict[str, CachedRequestState] = {}
         self._unified_kv_worker_lru = None
+        # Admission error deferred from the start-of-step drain to the
+        # post-forward TP consensus (see _drain_unified_kv_admission).
+        self._unified_kv_deferred_admission_error: tuple[str, str] | None = None
+        # Drain placement kill switch for A/B: default drains at the top of
+        # the next step (max overlap); "0" restores the legacy post-forward
+        # drain inside execute_model.
+        self._unified_kv_drain_at_step_start = (
+            os.environ.get("UNIFIED_KV_DRAIN_AT_STEP_START", "1") == "1"
+        )
+        # CPU flag buffer for the host-side (gloo) peer-fetch fault
+        # consensus: keeps the per-step all-reduce off the GPU entirely —
+        # no H2D staging, no NCCL launch, no .item() stream drain.
+        self._fault_flag_cpu = torch.zeros(1, dtype=torch.int32)
+        self._fault_flag_cpu_np = self._fault_flag_cpu.numpy()
+        # Decode-tail CUDA graphs (compute_logits / greedy sampler core):
+        # entries are pre-captured during warmup (see
+        # _precapture_tail_graphs) and replayed on the decode hot path.
+        self._tail_graphs_initialized = False
+        self._tail_logits_graph = None
+        self._tail_sample_graph = None
+        # Set by _sample_maybe_graphed when the sample graph already issued
+        # this step's sampled-ids D2H into sampled_token_ids_pinned_cpu.
+        self._sampled_ids_d2h_issued = False
+        # Set by sample_tokens when a grammar bitmask touched the logits.
+        self._grammar_bitmask_applied = False
+        # Next-bucket padding state for the tail graphs: sorted captured
+        # bucket sizes and a persistent padded logits-indices buffer (both
+        # filled by _precapture_tail_graphs during warmup).
+        self._tail_bucket_sizes: list[int] = []
+        self._tail_padded_indices: torch.Tensor | None = None
         # NOTE(rob): num_prompt_logprobs only includes reqs
         # that are currently in the prefill phase.
         self.num_prompt_logprobs: dict[str, int] = {}
@@ -1124,6 +1155,47 @@ class GPUModelRunner(
 
             self._unified_kv_worker_lru = make_worker_kv_lru()
         return self._unified_kv_worker_lru
+
+    def _drain_unified_kv_admission(self) -> None:
+        """Wait out the async admission pipeline and flush deferred patches.
+
+        Called at the top of ``execute_model`` (before ``_update_states``)
+        instead of right after the forward pass: the trailing layers'
+        admission then has the whole inter-step window (sampling, output
+        bookkeeping, engine round trip) to finish, so the wait here is
+        usually zero. It must complete before ``_update_states`` — a
+        finished request condenses the batch and reassigns block-table
+        rows that a late C++/patch-worker write would otherwise corrupt —
+        and before ``commit_block_table`` copies the CPU block table the
+        worker patches concurrently. A no-op when Unified KV is disabled.
+
+        A stashed error is cleared by the post-forward consensus check
+        that consumes it, not here: in the spec-decode path this drain
+        also runs inside ``sample_tokens`` (after the current step's
+        consensus), and clearing here would drop that error before the
+        next step's consensus can read it.
+        """
+        from vllm.v1.unified_kv.worker_placement import (
+            drain_admission_pipeline,
+        )
+
+        try:
+            drain_admission_pipeline()
+        except Exception as admission_error:
+            from vllm.v1.unified_kv.config import get_unified_kv_config
+
+            if (
+                get_unified_kv_config().split_attention_enabled
+                and self.parallel_config.tensor_parallel_size > 1
+            ):
+                # Defer to the post-forward consensus all-reduce so all
+                # TP ranks raise together instead of diverging.
+                self._unified_kv_deferred_admission_error = (
+                    "admission",
+                    str(admission_error),
+                )
+            else:
+                raise
 
     # Note: used for model runner override.
     def _sync_device(self) -> None:
@@ -3851,6 +3923,150 @@ class GPUModelRunner(
             ec_connector_output,
         )
 
+    def _maybe_init_tail_graphs(self) -> None:
+        """Lazily create the decode-tail graph containers (env/kill-switch gated).
+
+        The sample graph chains off the logits graph's static output, so it
+        is only useful together with the logits graph; both default on and
+        are disabled via VLLM_TAIL_LOGITS_GRAPH=0 / VLLM_TAIL_SAMPLE_GRAPH=0.
+        """
+        if self._tail_graphs_initialized:
+            return
+        self._tail_graphs_initialized = True
+        if (
+            self.lora_config is not None
+            or self.is_pooling_model
+            or not current_platform.is_cuda()
+        ):
+            return
+        logits_on = os.environ.get("VLLM_TAIL_LOGITS_GRAPH", "1") == "1"
+        sample_on = os.environ.get("VLLM_TAIL_SAMPLE_GRAPH", "1") == "1"
+        if not (logits_on and sample_on):
+            # The sample graph's stable input is the logits graph's static
+            # output buffer; without it the pointer check always misses.
+            sample_on = False
+        if not (logits_on or sample_on):
+            return
+        from vllm.models.deepseek_v4.common.eager_graph import EagerSegmentGraph
+
+        if logits_on:
+            self._tail_logits_graph = EagerSegmentGraph("runner.tail_logits")
+        if sample_on:
+            self._tail_sample_graph = EagerSegmentGraph("runner.tail_sample")
+
+    def _tail_bucket_for(self, num_reqs: int) -> int | None:
+        """Smallest captured bucket >= num_reqs, or None when out of range."""
+        sizes = self._tail_bucket_sizes
+        idx = bisect_left(sizes, num_reqs)
+        return sizes[idx] if idx < len(sizes) else None
+
+    def _compute_logits_maybe_graphed(
+        self, sample_hidden_states: torch.Tensor
+    ) -> torch.Tensor | None:
+        graph = self._tail_logits_graph
+        if graph is None:
+            return self.model.compute_logits(sample_hidden_states)
+        logits, _ = graph.replay_entry(
+            key=sample_hidden_states.shape[0],
+            inputs=[sample_hidden_states],
+            fn=lambda h: self.model.compute_logits(h),
+        )
+        return logits
+
+    def _compute_logits_tail_padded(
+        self,
+        hidden_states: torch.Tensor,
+        logits_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """compute_logits through the tail graph with next-bucket padding.
+
+        Standard cudagraph practice: pad logits_indices up to the next
+        captured bucket (padded slots point at row 0, so the extra gathered
+        rows are valid but meaningless), replay the bucket graph, and slice
+        the padded rows off the outputs. Steps beyond the largest bucket
+        (or with no graph) run the exact-shape eager path. Returns
+        (sample_hidden_states, logits) with exactly num_reqs rows; the
+        tensors are views of the graph's static buffers and stay valid
+        until the next replay.
+        """
+        num_reqs = logits_indices.shape[0]
+        graph = self._tail_logits_graph
+        bucket = self._tail_bucket_for(num_reqs) if graph is not None else None
+        if bucket is None or bucket == num_reqs:
+            sample_hidden_states = hidden_states[logits_indices]
+            if bucket is None:
+                return (
+                    sample_hidden_states,
+                    self.model.compute_logits(sample_hidden_states),
+                )
+            logits, _ = graph.replay_entry(
+                key=num_reqs,
+                inputs=[sample_hidden_states],
+                fn=lambda h: self.model.compute_logits(h),
+            )
+            return sample_hidden_states, logits
+        idx = self._tail_padded_indices
+        idx[:bucket].fill_(0)
+        idx[:num_reqs].copy_(logits_indices)
+        sample_hidden_states = hidden_states[idx[:bucket]]
+        logits, _ = graph.replay_entry(
+            key=bucket,
+            inputs=[sample_hidden_states],
+            fn=lambda h: self.model.compute_logits(h),
+        )
+        return sample_hidden_states[:num_reqs], logits[:num_reqs]
+
+    def _greedy_sample_graph_eligible(self, sampling_metadata) -> bool:
+        """Whether this step's sampling config matches the captured greedy graph.
+
+        The captured op sequence is exactly: fp32 cast -> argmax -> long ->
+        int32 -> unsqueeze (+ pinned D2H in sync scheduling). Any feature
+        that adds ops (logprobs, penalties, bad words, masks, thinking
+        budget, grammar) must fall back to the eager sampler.
+        """
+        holder = sampling_metadata.thinking_budget_state_holder
+        return (
+            self._tail_sample_graph is not None
+            and not self._grammar_bitmask_applied
+            and sampling_metadata.all_greedy
+            and sampling_metadata.no_penalties
+            and sampling_metadata.max_num_logprobs is None
+            and not sampling_metadata.logprob_token_ids
+            and not sampling_metadata.bad_words_token_ids
+            and sampling_metadata.allowed_token_ids_mask is None
+            and (holder is None or not holder.has_tracked_requests())
+        )
+
+    def _sample_maybe_graphed(self, logits, sampling_metadata) -> SamplerOutput:
+        if not self._greedy_sample_graph_eligible(sampling_metadata):
+            return self.sampler(logits=logits, sampling_metadata=sampling_metadata)
+        num_reqs = logits.shape[0]
+        bucket = self._tail_bucket_for(num_reqs)
+        if bucket is None:
+            return self.sampler(logits=logits, sampling_metadata=sampling_metadata)
+        output, replayed = self._tail_sample_graph.replay_entry(
+            key=bucket,
+            inputs=[logits],
+            fn=lambda lg: self.sampler(logits=lg, sampling_metadata=sampling_metadata),
+        )
+        if not replayed:
+            return output
+        # The static output has `bucket` rows; only the first num_reqs are
+        # real (padded rows sampled garbage hidden-states-row-0 logits).
+        sampled = output.sampled_token_ids[:num_reqs]
+        if self.use_async_scheduling:
+            # The static output buffer would be handed to the async copy
+            # stream, whose deferred D2H races the next replay's overwrite.
+            sampled = sampled.clone()
+        else:
+            # The captured graph already issued the D2H into the pinned
+            # buffer; _to_list only needs to record+sync the event.
+            self._sampled_ids_d2h_issued = True
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=output.logprobs_tensors,
+        )
+
     def _sample(
         self,
         logits: torch.Tensor | None,
@@ -3858,14 +4074,12 @@ class GPUModelRunner(
     ) -> SamplerOutput:
         # Sample the next token and get logprobs if needed.
         sampling_metadata = self.input_batch.sampling_metadata
+        self._sampled_ids_d2h_issued = False
         # Update output token ids with tokens sampled in last step
         # if async scheduling and required by current sampling params.
         self.input_batch.update_async_output_token_ids()
         if spec_decode_metadata is None:
-            return self.sampler(
-                logits=logits,
-                sampling_metadata=sampling_metadata,
-            )
+            return self._sample_maybe_graphed(logits, sampling_metadata)
 
         # Update spec_token_ids with real draft tokens from pre step only when
         # output_token_ids is needed (penalties or bad_words are in use).
@@ -4336,6 +4550,13 @@ class GPUModelRunner(
                 "after execute_model() returns None."
             )
 
+        # Finish the previous step's trailing admission work before any
+        # state update: _update_states may finish requests and condense
+        # the batch, and _prepare_inputs snapshots the CPU block table —
+        # both race the admission worker's late patches.
+        if self._unified_kv_drain_at_step_start:
+            self._drain_unified_kv_admission()
+
         if self.routed_experts_initialized:
             self.routed_experts_capturer.clear_buffer()
 
@@ -4631,27 +4852,14 @@ class GPUModelRunner(
 
             from vllm.v1.unified_kv.config import get_unified_kv_config
             from vllm.v1.unified_kv.peer_fetch import UKV_PEER_FETCH_FAULT_CTX_KEY
-            from vllm.v1.unified_kv.worker_placement import (
-                drain_admission_pipeline,
-            )
 
-            # The async admission pipeline defers the trailing layer's work
-            # to here: patch the block table and release the staging arena.
-            # A worker error is funneled into the peer-fetch fault channel so
-            # all TP ranks raise together below instead of diverging.
-            try:
-                drain_admission_pipeline()
-            except Exception as admission_error:
-                if (
-                    get_unified_kv_config().split_attention_enabled
-                    and self.parallel_config.tensor_parallel_size > 1
-                ):
-                    get_forward_context().additional_kwargs[
-                        UKV_PEER_FETCH_FAULT_CTX_KEY
-                    ] = ("admission", str(admission_error))
-                else:
-                    raise
-
+            # The admission pipeline is drained at the top of the next
+            # step (see _drain_unified_kv_admission); a failure there was
+            # stashed and is funneled into the same fault channel so all
+            # TP ranks raise together below instead of diverging.
+            if not self._unified_kv_drain_at_step_start:
+                # Legacy placement: drain right after the forward pass.
+                self._drain_unified_kv_admission()
             if (
                 get_unified_kv_config().split_attention_enabled
                 and self.parallel_config.tensor_parallel_size > 1
@@ -4661,16 +4869,23 @@ class GPUModelRunner(
                 # stranding sibling ranks in a collective they'd never
                 # complete. Reach consensus with one cheap, unconditional
                 # all-reduce every step, then raise on every rank together.
+                # The flag is a single CPU int, so the consensus runs on
+                # the TP gloo group: no H2D staging (the old torch.tensor(
+                # device=...) did a synchronizing pageable copy), no NCCL
+                # launch (~200us of host wrapper), and no .item() readback
+                # that drained the whole forward stream. The brief host
+                # barrier overlaps the in-flight forward on the GPU, and
+                # every rank hits this unconditional point each step, so it
+                # cannot deadlock.
                 local_fault = get_forward_context().additional_kwargs.get(
                     UKV_PEER_FETCH_FAULT_CTX_KEY
+                ) or self._unified_kv_deferred_admission_error
+                self._unified_kv_deferred_admission_error = None
+                self._fault_flag_cpu_np[0] = 1 if local_fault is not None else 0
+                torch.distributed.all_reduce(
+                    self._fault_flag_cpu, group=get_tp_group().cpu_group
                 )
-                fault_flag = torch.tensor(
-                    [1 if local_fault is not None else 0],
-                    device=self.device,
-                    dtype=torch.int32,
-                )
-                any_fault = int(get_tp_group().all_reduce(fault_flag).item()) > 0
-                if any_fault:
+                if self._fault_flag_cpu_np[0] > 0:
                     raise RuntimeError(
                         "Unified KV peer fetch faulted on at least one TP "
                         f"rank this step (local fault: {local_fault}); "
@@ -4704,8 +4919,16 @@ class GPUModelRunner(
                         kv_connector_output,
                     )
 
-                sample_hidden_states = hidden_states[logits_indices]
-                logits = self.model.compute_logits(sample_hidden_states)
+                if spec_decode_metadata is None:
+                    sample_hidden_states, logits = self._compute_logits_tail_padded(
+                        hidden_states, logits_indices
+                    )
+                else:
+                    # Spec decode keeps exact-shape logits: the rejection
+                    # sampler consumes all (k+1)*num_reqs rows and the draft
+                    # shapes are not worth dedicated graph buckets.
+                    sample_hidden_states = hidden_states[logits_indices]
+                    logits = self._compute_logits_maybe_graphed(sample_hidden_states)
             else:
                 # Rare case.
                 assert not self.is_pooling_model
@@ -4803,6 +5026,9 @@ class GPUModelRunner(
         self.execute_model_state = None
 
         # Apply structured output bitmasks if present.
+        # A bitmask mutates the logits outside any captured graph, so the
+        # greedy sample graph must stay eager this step.
+        self._grammar_bitmask_applied = grammar_output is not None
         if grammar_output is not None:
             apply_grammar_bitmask(
                 scheduler_output, grammar_output, self.input_batch, logits
@@ -4850,6 +5076,15 @@ class GPUModelRunner(
         spec_config = self.speculative_config
         propose_drafts_after_bookkeeping = False
         if spec_config is not None:
+            # The drafter reads the (possibly still being patched) block
+            # tables via the spec-decode attention metadata, and it runs
+            # before the next step's top-of-execute_model admission drain
+            # would land those patches. Drain here instead; without spec
+            # decode nothing below touches block-table state, so the drain
+            # stays deferred to the next step. (Legacy placement drains
+            # right after the forward, which already covers the drafter.)
+            if self._unified_kv_drain_at_step_start:
+                self._drain_unified_kv_admission()
             # Decide whether to run the drafter or zero out draft tokens.
             input_fits_in_drafter = self._input_fits_in_drafter(
                 spec_decode_common_attn_metadata
@@ -6393,6 +6628,7 @@ class GPUModelRunner(
     def _dummy_sampler_run(
         self,
         hidden_states: torch.Tensor,
+        warm_up_tail_graphs: bool = False,
     ) -> torch.Tensor:
         # The dummy hidden states may contain special values,
         # like `inf` or `nan`.
@@ -6495,7 +6731,107 @@ class GPUModelRunner(
                 logits,
                 dummy_metadata,
             )
+        # Only the post-capture_model warmup (gpu_worker) may pre-capture:
+        # profile_run also reaches here, and allocating graph pools that
+        # early would eat into the KV-cache memory budget measured
+        # afterwards. Post-capture, the pools come out of the same
+        # utilization headroom as the model's own cudagraph pools.
+        if warm_up_tail_graphs:
+            self._precapture_tail_graphs()
         return sampler_output
+
+    def _precapture_tail_graphs(self) -> None:
+        """Pre-capture the decode tail graphs (compute_logits, greedy sampler).
+
+        Runs from _dummy_sampler_run, i.e. the post-capture_model warmup
+        window: no fetch/admission background device work exists yet (so
+        graph-pool allocation is safe), every TP rank walks the same bucket
+        list (so the captured vocab all_gather lines up across ranks), and
+        the weights are loaded. Buckets first seen live stay eager, exactly
+        like the model-side EagerSegmentGraph callsites.
+        """
+        self._maybe_init_tail_graphs()
+        if self._tail_logits_graph is None:
+            return
+        max_reqs = int(os.environ.get("VLLM_TAIL_GRAPH_MAX_REQS", "64"))
+        cap = min(self.max_num_reqs, max_reqs)
+        sizes = sorted(
+            s
+            for s in set(self.compilation_config.cudagraph_capture_sizes or ())
+            if 0 < s <= cap
+        )
+        if not sizes:
+            sizes = [s for s in (1, 2, 4, 8, 16, 32, 64) if s <= cap]
+        if not sizes:
+            return
+        self._tail_bucket_sizes = sizes
+        # Persistent padded logits-indices buffer for next-bucket replay;
+        # padding slots are zero-filled per step (row 0 is always valid).
+        self._tail_padded_indices = torch.zeros(
+            sizes[-1], dtype=torch.int64, device=self.device
+        )
+        hidden_size = self.model_config.get_hidden_size()
+        hidden_dtype = self.model_config.dtype
+        captured = 0
+        for size in sizes:
+            hidden = torch.zeros(
+                size, hidden_size, dtype=hidden_dtype, device=self.device
+            )
+            self._tail_logits_graph.capture_entry(
+                key=size,
+                inputs=[hidden],
+                fn=lambda h: self.model.compute_logits(h),
+                staged=[True],
+            )
+            logits = self._tail_logits_graph.static_output_for(size)
+            if logits is None or self._tail_sample_graph is None:
+                continue
+            # Chain the sample graph off the logits graph's static output:
+            # at replay time the pointer check passes exactly when the
+            # logits graph replayed, and falls back to eager otherwise.
+            greedy_metadata = SamplingMetadata(
+                temperature=torch.zeros(size, device=self.device),
+                all_greedy=True,
+                all_random=False,
+                top_p=torch.zeros(size, device=self.device),
+                top_k=torch.zeros(size, device=self.device),
+                generators={},
+                max_num_logprobs=None,
+                logprob_token_ids=None,
+                no_penalties=True,
+                prompt_token_ids=None,
+                frequency_penalties=torch.zeros(size, device=self.device),
+                presence_penalties=torch.zeros(size, device=self.device),
+                repetition_penalties=torch.zeros(size, device=self.device),
+                output_token_ids=[[] for _ in range(size)],
+                spec_token_ids=None,
+                allowed_token_ids_mask=None,
+                bad_words_token_ids={},
+                logitsprocs=LogitsProcessors(),
+            )
+
+            def _greedy_sample_fn(lg, md=greedy_metadata, n=size):
+                out = self.sampler(logits=lg, sampling_metadata=md)
+                if not self.use_async_scheduling:
+                    self.sampled_token_ids_pinned_cpu[:n].copy_(
+                        out.sampled_token_ids, non_blocking=True
+                    )
+                return out
+
+            self._tail_sample_graph.capture_entry(
+                key=size,
+                inputs=[logits],
+                fn=_greedy_sample_fn,
+                staged=[False],
+            )
+            captured += 1
+        logger.info(
+            "Pre-captured decode tail graphs for %d bucket sizes up to %d "
+            "reqs (logits + %d greedy sample)",
+            len(sizes),
+            cap,
+            captured,
+        )
 
     def _dummy_pooler_run_task(
         self,
@@ -8023,7 +8359,12 @@ class GPUModelRunner(
         # forward loop, this has caused perf issue for a disagg
         # setup.
         pinned = self.sampled_token_ids_pinned_cpu[: sampled_token_ids.shape[0]]
-        pinned.copy_(sampled_token_ids, non_blocking=True)
+        # When the greedy sample graph replayed this step, its captured
+        # graph already issued this D2H into the same pinned buffer; the
+        # event recorded here still orders after that in-graph memcpy
+        # because both run on this stream.
+        if not self._sampled_ids_d2h_issued:
+            pinned.copy_(sampled_token_ids, non_blocking=True)
         self.transfer_event.record()
         self.transfer_event.synchronize()
         return pinned.tolist()
