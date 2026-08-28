@@ -30,12 +30,15 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -135,6 +138,11 @@ enum UkvFault : int32_t {
   UKV_FAULT_WRITEBACK_VALIDATION = 15,
   UKV_FAULT_WRITEBACK_LOCK = 16,
   UKV_FAULT_ROW_SWAP_TIMEOUT = 17,
+  // Local-only: the in-graph publish-flag spin timed out waiting for the
+  // backend publish thread. Never written into the IPC control block — the
+  // wait gates on a local host thread, and GIL/scheduler jitter must not
+  // poison the shared producer session.
+  UKV_FAULT_LOCAL_PUBLISH_TIMEOUT = 18,
 };
 
 // ---------------------------------------------------------------------------
@@ -625,6 +633,49 @@ __global__ void ukv_map_staging_token_indices_kernel(
   if (lane == 0) {
     staging_token_counts[row] = written;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Phase B-1 publish flags
+//
+// The flag for one layer slot means "the publish + map kernel pair for this
+// layer has produced all its outputs (request block, remote_indices,
+// remote_lens) and they are visible to the fused graph". The map kernel is
+// multi-block, so the release is a separate single-thread kernel launched
+// right after it on the publish stream: stream order is the cross-block
+// join, and the release store then publishes every prior write.
+// ---------------------------------------------------------------------------
+
+__global__ void ukv_release_publish_flag_kernel(uint32_t* flag_slot) {
+  ukv_release_store_u32(flag_slot, 1u);
+}
+
+// In-graph wait node: spin until the flag flips to 1. Bounded; on timeout
+// writes the local fault word (device memory, read back by the host at the
+// step's fault-observation point) instead of trapping, so a CUDA-graph
+// replay poisons neither the context nor the producer session.
+__global__ void ukv_spin_publish_flag_kernel(uint32_t* flag_slot,
+                                             int64_t timeout_iters,
+                                             uint32_t* fault_word) {
+  int64_t iters = 0;
+  while (ukv_acquire_load_u32(flag_slot) == 0u) {
+    if (++iters > timeout_iters) {
+      if (fault_word != nullptr) {
+        atomicExch(fault_word,
+                   static_cast<uint32_t>(UKV_FAULT_LOCAL_PUBLISH_TIMEOUT));
+        __threadfence();
+      }
+      return;
+    }
+    __nanosleep(64);
+  }
+}
+
+// In-graph reset node, ordered after the remote tail: the next step's
+// publish may only rewrite this slot after the consumed-event chain covers
+// this replay (plan §1), so a plain store suffices.
+__global__ void ukv_reset_publish_flag_kernel(uint32_t* flag_slot) {
+  *reinterpret_cast<volatile uint32_t*>(flag_slot) = 0u;
 }
 
 // ---------------------------------------------------------------------------
@@ -3998,6 +4049,239 @@ bool ukv_has_tma() {
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Phase B-1: backend publish worker
+//
+// The publish+map launch sequence is pure enqueueing: no sync, no GIL, no
+// D2H. Running it on a dedicated thread keeps it AHEAD of the GPU — the
+// fused graph's flag spin consumes its output, and a publisher that merely
+// keeps pace turns every jitter into a GPU bubble. The single device
+// ordering edge into each task is one event the main thread records at
+// submit time; that point on the main stream already follows this layer's
+// detect launch, the previous layer's fused-graph replay, and the previous
+// layer's consumed record (main-stream program order), so it covers both
+// the detect_done and the prev_consumed edges of plan §6.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct UkvPublishTask {
+  // at::Tensor members only (refcount is thread-safe); no py::object —
+  // the worker thread must never need the GIL.
+  torch::Tensor topk_i32;
+  torch::Tensor is_remote;
+  torch::Tensor is_valid;
+  torch::Tensor token_to_request;
+  torch::Tensor prefill_request_ids;
+  torch::Tensor out_indices;
+  torch::Tensor out_counts;
+  int64_t num_requests = 0;
+  int64_t storage_block_size = 0;
+  int64_t fetch_seq = 0;
+  int64_t layer_index = 0;
+  int64_t staging_slot_base = 0;
+  int64_t slot_wait_iters = 0;
+  int64_t control_ptr = 0;
+  int64_t request_ptr = 0;
+  int64_t flag_slot_ptr = 0;
+  int64_t wait_event = 0;  // cudaEvent_t, recorded by the main thread
+  int64_t task_id = 0;
+};
+
+class UkvPublishWorker {
+ public:
+  explicit UkvPublishWorker(int64_t device_index) : device_index_(device_index) {
+    worker_ = std::thread([this] { run(); });
+  }
+  ~UkvPublishWorker() { stop(); }
+
+  int64_t submit(UkvPublishTask task) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    task.task_id = ++seq_;
+    queue_.push_back(std::move(task));
+    cv_.notify_one();
+    return seq_;
+  }
+
+  // Blocking fetch of a task's publish outputs. In practice the caller (the
+  // deferred page-slot resolver) runs long after the publish completed — the
+  // admission drain for the layer orders after the fused replay, which
+  // orders after the flag spin, which orders after this publish — so the
+  // wait is a correctness net, not a synchronization point.
+  std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> outputs(
+      int64_t task_id) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    done_cv_.wait(lock, [&] {
+      return outputs_.count(task_id) > 0 || failure_ != nullptr;
+    });
+    if (outputs_.count(task_id) == 0) {
+      std::rethrow_exception(failure_);
+    }
+    auto out = std::move(outputs_[task_id]);
+    outputs_.erase(task_id);
+    return out;
+  }
+
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stop_) {
+        return;
+      }
+      stop_ = true;
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+  }
+
+ private:
+  void run() {
+    pthread_setname_np(pthread_self(), "ukv-publish");
+    const c10::cuda::CUDAGuard device_guard(
+        static_cast<c10::DeviceIndex>(device_index_));
+    const auto pub_stream =
+        c10::cuda::getStreamFromPool(false, device_index_);
+    const c10::cuda::CUDAStreamGuard stream_guard(pub_stream);
+    while (true) {
+      UkvPublishTask task;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+        if (stop_ && queue_.empty()) {
+          return;
+        }
+        task = std::move(queue_.front());
+        queue_.pop_front();
+      }
+      try {
+        process(task, pub_stream.stream());
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        failure_ = std::current_exception();
+        done_cv_.notify_all();
+      }
+    }
+  }
+
+  void process(UkvPublishTask& t, cudaStream_t stream) {
+    C10_CUDA_CHECK(cudaStreamWaitEvent(
+        stream, reinterpret_cast<cudaEvent_t>(t.wait_event), 0));
+    auto [offsets, page_ids, total] = ukv_build_and_publish_plan(
+        t.topk_i32, t.is_remote, t.is_valid, t.token_to_request,
+        t.prefill_request_ids, t.num_requests, t.storage_block_size,
+        t.fetch_seq, t.layer_index, t.control_ptr, t.request_ptr,
+        t.slot_wait_iters, 0, t.staging_slot_base);
+    ukv_map_staging_token_indices_out(
+        t.topk_i32, t.is_remote, t.is_valid, t.token_to_request, offsets,
+        page_ids, t.storage_block_size, t.control_ptr, t.staging_slot_base,
+        t.out_indices, t.out_counts);
+    // P0-1: the flag release is its own single-thread launch, ordered behind
+    // the whole multi-block map kernel by the publish stream.
+    if (t.flag_slot_ptr != 0) {
+      ukv_release_publish_flag_kernel<<<1, 1, 0, stream>>>(
+          reinterpret_cast<uint32_t*>(t.flag_slot_ptr));
+      C10_CUDA_CHECK(cudaGetLastError());
+    }
+    // §13 step 5, recorded where the publish actually ran: the ordered-events
+    // completion chain must bind to the publish stream's record, not to a
+    // main-stream point that may precede the actual payload write.
+    C10_CUDA_CHECK(cudaEventRecord(ukv_published_event(), stream));
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      outputs_.emplace(t.task_id,
+                       std::make_tuple(std::move(offsets), std::move(page_ids),
+                                       std::move(total)));
+      // The outputs are ring-buffer views that stay valid; only the map
+      // entries accumulate, so bound the bookkeeping.
+      while (outputs_.size() > 64) {
+        outputs_.erase(outputs_.begin());
+      }
+    }
+    done_cv_.notify_all();
+  }
+
+  int64_t device_index_;
+  std::thread worker_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::condition_variable done_cv_;
+  std::deque<UkvPublishTask> queue_;
+  std::map<int64_t, std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>>
+      outputs_;
+  std::exception_ptr failure_;
+  int64_t seq_ = 0;
+  bool stop_ = false;
+};
+
+}  // namespace
+
+// --- publish flag buffer management ----------------------------------------
+// Layout: [flags: num_slots * uint32][fault_word: uint32], one device buffer
+// per session. The fault word lives on the device because device atomics to
+// host-pinned memory are not portable; the host reads it back at the step's
+// fault-observation point.
+
+int64_t ukv_alloc_publish_flags(int64_t num_slots) {
+  TORCH_CHECK(num_slots > 0, "num_slots must be positive");
+  return ukv_alloc_device((num_slots + 1) * 4,
+                          c10::cuda::current_device());
+}
+
+void ukv_free_publish_flags(int64_t ptr) { ukv_free_device(ptr); }
+
+void ukv_spin_publish_flag(int64_t flag_slot_ptr, int64_t timeout_iters,
+                           int64_t fault_word_ptr) {
+  TORCH_CHECK(flag_slot_ptr != 0, "flag_slot_ptr must be non-zero");
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  ukv_spin_publish_flag_kernel<<<1, 1, 0, stream>>>(
+      reinterpret_cast<uint32_t*>(flag_slot_ptr), timeout_iters,
+      reinterpret_cast<uint32_t*>(fault_word_ptr));
+  C10_CUDA_CHECK(cudaGetLastError());
+}
+
+void ukv_reset_publish_flag(int64_t flag_slot_ptr) {
+  TORCH_CHECK(flag_slot_ptr != 0, "flag_slot_ptr must be non-zero");
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  ukv_reset_publish_flag_kernel<<<1, 1, 0, stream>>>(
+      reinterpret_cast<uint32_t*>(flag_slot_ptr));
+  C10_CUDA_CHECK(cudaGetLastError());
+}
+
+// Prime a flag to 1 (host launcher on the current stream). Used by the fused
+// graph's capture warm-up: the eager run executes the spin node for real and
+// must pass; the same run's reset node then returns the flag to 0.
+void ukv_set_publish_flag(int64_t flag_slot_ptr) {
+  TORCH_CHECK(flag_slot_ptr != 0, "flag_slot_ptr must be non-zero");
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  ukv_release_publish_flag_kernel<<<1, 1, 0, stream>>>(
+      reinterpret_cast<uint32_t*>(flag_slot_ptr));
+  C10_CUDA_CHECK(cudaGetLastError());
+}
+
+// P0-4: clear every flag (and the fault word) after a fault or a layer
+// fallback. Async on the current (main) stream, which program-orders it
+// before the next step's first publish enqueue.
+void ukv_clear_publish_flags(int64_t flags_ptr, int64_t num_slots) {
+  TORCH_CHECK(flags_ptr != 0, "flags_ptr must be non-zero");
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  C10_CUDA_CHECK(cudaMemsetAsync(reinterpret_cast<void*>(flags_ptr), 0,
+                                 static_cast<size_t>((num_slots + 1) * 4),
+                                 stream));
+}
+
+// Host readback of the local publish fault word (one int32).
+int64_t ukv_read_publish_fault(int64_t flags_ptr, int64_t num_slots) {
+  TORCH_CHECK(flags_ptr != 0, "flags_ptr must be non-zero");
+  uint32_t value = 0;
+  C10_CUDA_CHECK(cudaMemcpy(
+      &value,
+      reinterpret_cast<const uint32_t*>(flags_ptr) + num_slots, sizeof(value),
+      cudaMemcpyDeviceToHost));
+  return static_cast<int64_t>(value);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "Unified KV compact miss-page peer fetch (decode <-> prefill)";
 
@@ -4108,4 +4392,46 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("debug_times", &ukv_debug_times);
   m.def("debug_times_ptr",
         []() { return reinterpret_cast<int64_t>(g_worker.debug_consumer); });
+
+  // Phase B-1: publish flags and the backend publish worker.
+  m.def("alloc_publish_flags", &ukv_alloc_publish_flags, py::arg("num_slots"));
+  m.def("free_publish_flags", &ukv_free_publish_flags, py::arg("pointer"));
+  m.def("spin_publish_flag", &ukv_spin_publish_flag, py::arg("flag_slot_ptr"),
+        py::arg("timeout_iters"), py::arg("fault_word_ptr"));
+  m.def("reset_publish_flag", &ukv_reset_publish_flag, py::arg("flag_slot_ptr"));
+  m.def("set_publish_flag", &ukv_set_publish_flag, py::arg("flag_slot_ptr"));
+  m.def("clear_publish_flags", &ukv_clear_publish_flags, py::arg("flags_ptr"),
+        py::arg("num_slots"));
+  m.def("read_publish_fault", &ukv_read_publish_fault, py::arg("flags_ptr"),
+        py::arg("num_slots"));
+
+  py::class_<UkvPublishTask>(m, "PublishTask")
+      .def(py::init<>())
+      .def_readwrite("topk_i32", &UkvPublishTask::topk_i32)
+      .def_readwrite("is_remote", &UkvPublishTask::is_remote)
+      .def_readwrite("is_valid", &UkvPublishTask::is_valid)
+      .def_readwrite("token_to_request", &UkvPublishTask::token_to_request)
+      .def_readwrite("prefill_request_ids",
+                     &UkvPublishTask::prefill_request_ids)
+      .def_readwrite("out_indices", &UkvPublishTask::out_indices)
+      .def_readwrite("out_counts", &UkvPublishTask::out_counts)
+      .def_readwrite("num_requests", &UkvPublishTask::num_requests)
+      .def_readwrite("storage_block_size",
+                     &UkvPublishTask::storage_block_size)
+      .def_readwrite("fetch_seq", &UkvPublishTask::fetch_seq)
+      .def_readwrite("layer_index", &UkvPublishTask::layer_index)
+      .def_readwrite("staging_slot_base", &UkvPublishTask::staging_slot_base)
+      .def_readwrite("slot_wait_iters", &UkvPublishTask::slot_wait_iters)
+      .def_readwrite("control_ptr", &UkvPublishTask::control_ptr)
+      .def_readwrite("request_ptr", &UkvPublishTask::request_ptr)
+      .def_readwrite("flag_slot_ptr", &UkvPublishTask::flag_slot_ptr)
+      .def_readwrite("wait_event", &UkvPublishTask::wait_event);
+
+  py::class_<UkvPublishWorker, std::shared_ptr<UkvPublishWorker>>(
+      m, "PublishWorker")
+      .def(py::init<int64_t>(), py::arg("device_index"))
+      .def("submit", &UkvPublishWorker::submit, py::arg("task"))
+      .def("outputs", &UkvPublishWorker::outputs, py::arg("task_id"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("stop", &UkvPublishWorker::stop);
 }

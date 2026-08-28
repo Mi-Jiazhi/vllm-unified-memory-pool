@@ -237,7 +237,27 @@ def register_staging_provider(
         logger.warning(
             "Staging provider already registered for %s; replacing.", layer_name
         )
+        slot = getattr(_registry[layer_name], "publish_flag_slot", -1)
+        if slot < 0:
+            slot = len(_registry) - 1
+    else:
+        slot = len(_registry)
     _registry[layer_name] = provider
+    # Publish-flag slot by registration order: consumer-local, fixed before
+    # the first fused capture, independent of the producer's negotiated
+    # layer ordinals.
+    setattr(provider, "publish_flag_slot", slot)
+
+
+def publish_flag_slot_count() -> int:
+    """Number of registered providers = publish-flag slots needed.
+
+    Slot indices are a consumer-local concern (the flag orders the local
+    publish thread against the local fused graph), so they follow provider
+    registration order rather than the negotiated producer layer ordinals —
+    which need not exist yet when the fused graphs are captured.
+    """
+    return len(_registry)
 
 
 def has_staging_provider(layer_name: str) -> bool:

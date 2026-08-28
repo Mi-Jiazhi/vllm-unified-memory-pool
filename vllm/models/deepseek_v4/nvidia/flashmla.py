@@ -47,6 +47,7 @@ from vllm.v1.unified_kv.peer_fetch import (
     UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT,
     UKV_PEER_FETCH_FAULT_CTX_KEY,
     PeerFetchFault,
+    backend_publish_enabled,
 )
 from vllm.v1.unified_kv.replacement import PendingRemapKey
 from vllm.v1.unified_kv.split_attention import (
@@ -1475,7 +1476,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             staged=[False, True, True, True, True, False, False, False, False, False],
         )
 
-    def _fused_split_segment_factory(self, session):
+    def _fused_split_segment_factory(self, session, flag_slot: int = -1):
         """Build the one-graph split segment bound to one peer-fetch session.
 
         The completion spin and control snapshot are extension launches whose
@@ -1484,9 +1485,16 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         graphs, which callers guard by identity-checking ``_fused_session``
         against the live ticket's session. Fusing also removes the staging
         copies of the local results: they become graph-internal tensors.
+
+        With backend publish enabled (plan §4), the segment additionally
+        spins on this layer's publish flag before the completion spin and
+        resets it after the remote tail: the flag is the release handoff
+        from the publish thread, whose map kernel rewrites the shared
+        remote-index buffers the remote pass reads.
         """
         wait_in_stream = session.wait_completion_in_stream
         snapshot_in_stream = session.snapshot_control_in_stream
+        use_flag = flag_slot >= 0 and backend_publish_enabled()
 
         def segment(
             local_indices,
@@ -1512,6 +1520,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 kv_cache,
                 swa_cache,
             )
+            if use_flag:
+                # Backend publish only: wait for the publish thread's
+                # release of this layer's publish+map outputs.
+                session.spin_publish_flag_in_stream(flag_slot)
             # Device-side wait for this fetch; the request block names it.
             wait_in_stream()
             self._remote_tail(
@@ -1526,6 +1538,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 swa_cache,
                 out_buf,
             )
+            if use_flag:
+                # The staging bytes are consumed; only now may the next
+                # step's publish rewrite this slot's outputs.
+                session.reset_publish_flag_in_stream(flag_slot)
             # Tail memcpy node: pinned control snapshot for the host's
             # fault read, stream-ordered behind the spin above.
             snapshot_in_stream()
@@ -1598,7 +1614,20 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         if self._fused_split_graph.has_entry(bucket):
             return
         if self._fused_split_fn is None:
-            self._fused_split_fn = self._fused_split_segment_factory(session)
+            flag_slot = -1
+            if backend_publish_enabled():
+                # The flag buffer's address is baked into every captured
+                # graph, so it must be sized once for all publishing layers
+                # before the first capture.
+                from vllm.v1.unified_kv.staging_registry import (
+                    publish_flag_slot_count,
+                )
+
+                session.ensure_publish_flags(publish_flag_slot_count())
+                flag_slot = getattr(provider, "publish_flag_slot", -1)
+            self._fused_split_fn = self._fused_split_segment_factory(
+                session, flag_slot
+            )
             self._fused_session = session
         zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(q.device)
         topk_width = self.topk_indices_buffer.shape[-1]
@@ -1641,7 +1670,14 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         remote_indices = remote_indices.view(bucket, 1, topk_width)
         # The completion spin passes trivially here: the session has not
         # published anything during startup, so the request block's sequence
-        # still equals the zero-initialized completion sequence.
+        # still equals the zero-initialized completion sequence. The flag
+        # spin, in contrast, would wait out its whole bound: prime the flag
+        # so the eager warm run passes it, and let that same run's reset
+        # node return the flag to 0 before live steps.
+        if backend_publish_enabled():
+            warm_slot = getattr(provider, "publish_flag_slot", -1)
+            if warm_slot >= 0:
+                session.prime_publish_flag(warm_slot)
         self._fused_split_graph.run(
             bucket,
             [
@@ -1972,6 +2008,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # that the returned ticket belongs to the captured session (it cannot
         # when the submit fell back to the host-mediated path).
         prefused = self._fused_split_prefused(num_decode_tokens, miss_trace)
+        # plan §5.1 hard precondition: a backend-published fetch is only ever
+        # consumed through the fused graph's flag spin, so the publish thread
+        # serves exactly the prefused layers; everyone else publishes inline.
+        backend_publish = prefused and backend_publish_enabled()
         submit_kwargs = dict(
             req_ids=req_ids,
             is_valid=is_valid,
@@ -1992,6 +2032,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             token_request_generations=getattr(
                 swa_metadata, "unified_kv_token_request_generations", None
             ),
+            backend_publish=backend_publish,
         )
         try:
             prepared = self._remote_staging_provider.submit(**submit_kwargs)
@@ -2004,6 +2045,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             submit_kwargs.pop("request_generations", None)
             submit_kwargs.pop("token_request_ids", None)
             submit_kwargs.pop("token_request_generations", None)
+            submit_kwargs.pop("backend_publish", None)
+            # A provider that predates the field cannot publish on the
+            # backend thread anyway; drop the P-domain intent with it.
+            backend_publish = False
             prepared = self._remote_staging_provider.submit(**submit_kwargs)
         page_fetch_epoch_map = getattr(prepared, "page_fetch_epoch_map", None)
         if page_fetch_epoch_map is None:

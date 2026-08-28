@@ -373,6 +373,36 @@ class _PeerFetchPageSlots:
         return tuple(table)
 
 
+@dataclass(frozen=True, kw_only=True)
+class _PeerFetchBackendPageSlots:
+    """Page-slot resolver for a backend-published fetch (Phase B-1).
+
+    The publish outputs stay on the publish worker until first use; the
+    blocking pull is a correctness net — in practice the resolver runs after
+    the layer's admission drain, which the fused replay's flag spin has
+    already ordered behind this publish.
+    """
+
+    namespace_id: int
+    ordinal_to_request: tuple[str | None, ...]
+    generation_by_ordinal: tuple[int, ...]
+    session: Any
+    task_id: int
+    staging_slot_base: int = 0
+
+    def __call__(self) -> tuple[tuple[ResidencyKey, int], ...]:
+        offsets, page_ids, total = self.session.publish_outputs(self.task_id)
+        return _PeerFetchPageSlots(
+            namespace_id=self.namespace_id,
+            ordinal_to_request=self.ordinal_to_request,
+            generation_by_ordinal=self.generation_by_ordinal,
+            request_page_offsets=offsets,
+            logical_page_ids=page_ids,
+            total_pages=total,
+            staging_slot_base=self.staging_slot_base,
+        )()
+
+
 def _python_unified_kv_staging_plan(
     selected_token_pages: torch.Tensor,
     token_request_ordinals: torch.Tensor,
@@ -854,6 +884,9 @@ class UnifiedKVStagingProvider:
         self._peer_fetch_request_ids: Callable[[Sequence[str | None]], Any] | None = (
             None
         )
+        # Publish-flag slot assigned at registry insertion (registration
+        # order); -1 until registered. Consumer-local and capture-stable.
+        self.publish_flag_slot: int = -1
 
     def persistent_remote_index_buffers(
         self,
@@ -1783,6 +1816,7 @@ class UnifiedKVStagingProvider:
         is_remote: torch.Tensor,
         storage_block_size: int,
         identity: _TokenIdentity,
+        backend_publish: bool = False,
     ) -> PreparedStagingFetch | None:
         """Publish this layer's misses to the peer copy engine (§12.1, §13).
 
@@ -1790,6 +1824,12 @@ class UnifiedKVStagingProvider:
         been published and the caller runs the host-mediated path. Once the
         request is published the fetch is owned by the producer, so every error
         from that point on is terminal rather than a fallback.
+
+        ``backend_publish`` moves the publish+map launch pair to the backend
+        publish thread (plan §6); it may only be set when the caller already
+        decided this layer replays the fused split graph — the graph's flag
+        spin is the only consumer-side ordering for a backend-published
+        fetch (§5.1 hard precondition).
         """
         session = self._peer_fetch
         assert session is not None
@@ -1877,54 +1917,103 @@ class UnifiedKVStagingProvider:
             else 0
         )
         try:
-            # The slot-wait runs inside ukv_publish_miss_pages_kernel: its
-            # thread-0 spin is what actually gates the payload write (it is
-            # also the only wait that can skip the write on timeout), so no
-            # side-stream pre-wait is issued here.
-            # Step 3: writes the whole FetchRequest, then release-stores
-            # request_ready=1. Past this line there is no fallback.
-            (
-                request_page_offsets,
-                logical_page_ids,
-                total_pages,
-                fetch_seq,
-            ) = session.publish(
-                topk_indices=topk_i32,
-                is_remote=is_remote,
-                is_valid=is_valid,
-                token_to_request=token_to_request,
-                prefill_request_ids=prefill_request_ids,
-                num_requests=num_requests,
-                layer_index=layer_index,
-                staging_slot_base=slot_base,
-            )
-            # Step 4: the same compact positions become staging token indices,
-            # written into persistent per-shape buffers so captured fused
-            # segments can read them without a staging copy.
+            # Step 4's outputs live in persistent per-shape buffers so
+            # captured fused segments can read them without a staging copy;
+            # select them up front — the backend path fills them off-thread.
             plan_indices, plan_counts = self.persistent_remote_index_buffers(
                 device=topk_i32.device,
                 dtype=torch.int32,
                 topk_shape=tuple(topk_i32.shape),
             )
-            staging_token_indices, staging_token_counts = (
-                session.map_staging_token_indices(
+            if backend_publish:
+                # plan §6: publish + map launch on the backend publish
+                # thread. The wait event recorded inside backend_publish
+                # (current stream, here) follows this layer's detect launch
+                # and the previous layer's fused replay + consumed record,
+                # covering both ordering edges. The flag release rides the
+                # map kernel's completion on the publish stream.
+                task_id, fetch_seq = session.backend_publish(
+                    topk_i32=topk_i32,
+                    is_remote=is_remote,
+                    is_valid=is_valid,
+                    token_to_request=token_to_request,
+                    prefill_request_ids=prefill_request_ids,
+                    num_requests=num_requests,
+                    layer_index=layer_index,
+                    staging_slot_base=slot_base,
+                    out_indices=plan_indices,
+                    out_counts=plan_counts,
+                    flag_slot_ptr=session.publish_flag_slot_ptr(
+                        self.publish_flag_slot
+                    ),
+                )
+                staging_token_indices = plan_indices
+                staging_token_counts = plan_counts
+                request_page_offsets = None
+                logical_page_ids = None
+                total_pages = None
+                page_slot_resolver: (
+                    _PeerFetchPageSlots | _PeerFetchBackendPageSlots
+                ) = _PeerFetchBackendPageSlots(
+                    namespace_id=self._namespace_id,
+                    ordinal_to_request=identity.ordinal_to_request,
+                    generation_by_ordinal=identity.generation_by_ordinal,
+                    session=session,
+                    task_id=task_id,
+                    staging_slot_base=slot_base,
+                )
+            else:
+                # The slot-wait runs inside ukv_publish_miss_pages_kernel: its
+                # thread-0 spin is what actually gates the payload write (it is
+                # also the only wait that can skip the write on timeout), so no
+                # side-stream pre-wait is issued here.
+                # Step 3: writes the whole FetchRequest, then release-stores
+                # request_ready=1. Past this line there is no fallback.
+                (
+                    request_page_offsets,
+                    logical_page_ids,
+                    total_pages,
+                    fetch_seq,
+                ) = session.publish(
                     topk_indices=topk_i32,
                     is_remote=is_remote,
                     is_valid=is_valid,
                     token_to_request=token_to_request,
+                    prefill_request_ids=prefill_request_ids,
+                    num_requests=num_requests,
+                    layer_index=layer_index,
+                    staging_slot_base=slot_base,
+                )
+                # Step 4: the same compact positions become staging token
+                # indices.
+                staging_token_indices, staging_token_counts = (
+                    session.map_staging_token_indices(
+                        topk_indices=topk_i32,
+                        is_remote=is_remote,
+                        is_valid=is_valid,
+                        token_to_request=token_to_request,
+                        request_page_offsets=request_page_offsets,
+                        logical_page_ids=logical_page_ids,
+                        staging_slot_base=slot_base,
+                        out_indices=plan_indices,
+                        out_counts=plan_counts,
+                    )
+                )
+                # Steps 5-8, legacy path: the side-stream completion spin is
+                # queued now and joined by ``wait()`` after local attention.
+                # The in-stream path skips it — the spin runs on the calling
+                # stream (or inside the fused segment graph) instead.
+                if not getattr(session, "supports_in_stream_completion", False):
+                    session.enqueue_completion_wait(fetch_seq)
+                page_slot_resolver = _PeerFetchPageSlots(
+                    namespace_id=self._namespace_id,
+                    ordinal_to_request=identity.ordinal_to_request,
+                    generation_by_ordinal=identity.generation_by_ordinal,
                     request_page_offsets=request_page_offsets,
                     logical_page_ids=logical_page_ids,
+                    total_pages=total_pages,
                     staging_slot_base=slot_base,
-                    out_indices=plan_indices,
-                    out_counts=plan_counts,
                 )
-            )
-            # Steps 5-8, legacy path: the side-stream completion spin is
-            # queued now and joined by ``wait()`` after local attention. The
-            # in-stream path skips it — the spin runs on the calling stream
-            # (or inside the fused segment graph) instead.
-            if not getattr(session, "supports_in_stream_completion", False):
-                session.enqueue_completion_wait(fetch_seq)
 
             if _fetch_trace_path is not None:
                 # Debug-only fetch telemetry (UNIFIED_KV_FETCH_TRACE): one
@@ -1932,6 +2021,12 @@ class UnifiedKVStagingProvider:
                 # latency analysis. The D2H read makes this unsuitable for
                 # production runs.
                 try:
+                    if request_page_offsets is None:
+                        # Backend publish: pull the outputs off the worker
+                        # (synchronizes with the publish thread; debug only).
+                        request_page_offsets, logical_page_ids, total_pages = (
+                            session.publish_outputs(task_id)
+                        )
                     _record_fetch_trace(
                         fetch_seq=fetch_seq,
                         layer_name=self._layer_name,
@@ -1966,15 +2061,7 @@ class UnifiedKVStagingProvider:
                 # §15: the page identities only exist on the device. Reading
                 # them back costs a synchronization, so it is deferred until a
                 # host consumer such as the worker LRU actually asks.
-                page_slot_resolver=_PeerFetchPageSlots(
-                    namespace_id=self._namespace_id,
-                    ordinal_to_request=identity.ordinal_to_request,
-                    generation_by_ordinal=identity.generation_by_ordinal,
-                    request_page_offsets=request_page_offsets,
-                    logical_page_ids=logical_page_ids,
-                    total_pages=total_pages,
-                    staging_slot_base=slot_base,
-                ),
+                page_slot_resolver=page_slot_resolver,
                 compact_slots=True,
                 staging_slot_base=slot_base,
                 staging_partition=partition,
@@ -1998,6 +2085,7 @@ class UnifiedKVStagingProvider:
         request_generations: tuple[int, ...] | None = None,
         token_request_ids: tuple[str | None, ...] | None = None,
         token_request_generations: tuple[int, ...] | None = None,
+        backend_publish: bool = False,
     ) -> PreparedStagingFetch:
         if storage_block_size != self._geometry.storage_block_size:
             raise ValueError(
@@ -2032,6 +2120,7 @@ class UnifiedKVStagingProvider:
                 is_remote=is_remote,
                 storage_block_size=storage_block_size,
                 identity=identity,
+                backend_publish=backend_publish,
             )
             if prepared is not None:
                 return prepared

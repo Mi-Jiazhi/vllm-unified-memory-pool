@@ -93,6 +93,44 @@ _SLOT_WAIT_ITERS = int(
 _COMPLETION_WAIT_ITERS = int(
     os.environ.get("VLLM_UKV_PEER_FETCH_COMPLETION_WAIT_ITERS", 200_000_000)
 )
+# plan.md §4 hard constraint: the flag spin waits on a local host thread, so
+# its bound must exceed the publish kernel's in-kernel slot wait — otherwise a
+# legitimately slow producer trips the flag timeout (misread as a local
+# failure) before the slot timeout it should have surfaced as.
+_FLAG_SPIN_ITERS = int(
+    os.environ.get(
+        "VLLM_UKV_PEER_FETCH_FLAG_SPIN_ITERS", max(2 * _SLOT_WAIT_ITERS, 1)
+    )
+)
+# Phase B-1 kill switch (plan §8): publish+map on the backend publish thread.
+_BACKEND_PUBLISH = os.environ.get("UNIFIED_KV_BACKEND_PUBLISH", "0") == "1"
+
+
+def backend_publish_enabled() -> bool:
+    return _BACKEND_PUBLISH
+
+
+class _PublishWaitEventRing:
+    """Reusable events for the main-thread record that gates each task.
+
+    One event per task is recorded at submit time; the publish thread binds
+    its cudaStreamWaitEvent within microseconds, far before the slot comes
+    around again (depth 8 ≈ 8 layers of slack), so a re-record never rebinds
+    an unconsumed wait.
+    """
+
+    _DEPTH = 8
+
+    def __init__(self) -> None:
+        self._events: list[torch.cuda.Event] = []
+        self._cursor = 0
+
+    def next(self) -> torch.cuda.Event:
+        if not self._events:
+            self._events = [torch.cuda.Event() for _ in range(self._DEPTH)]
+        event = self._events[self._cursor]
+        self._cursor = (self._cursor + 1) % self._DEPTH
+        return event
 
 
 class PeerFetchUnavailable(RuntimeError):
@@ -215,6 +253,14 @@ class PeerFetchSession:
         self._rejected: str | None = None
         self._capabilities: dict[str, Any] = {}
         self._layer_index_by_name: dict[str, int] = {}
+        # Phase B-1 backend publish state (UNIFIED_KV_BACKEND_PUBLISH): the
+        # worker thread and its gating-event ring are created lazily on the
+        # first backend publish; the flag buffer is allocated by the first
+        # fused capture, which also fixes its address for the baked graphs.
+        self._publish_worker = None
+        self._publish_wait_ring: _PublishWaitEventRing | None = None
+        self._publish_flags_ptr = 0
+        self._publish_flags_num = 0
 
         if not staging_buffer.is_cuda or not staging_buffer.is_contiguous():
             raise ValueError("staging buffer must be contiguous CUDA memory.")
@@ -680,6 +726,155 @@ class PeerFetchSession:
             self._published.record(stream)
         return offsets, page_ids, total, fetch_seq
 
+    # --- Phase B-1: backend publish (plan §6) ------------------------------ #
+
+    def ensure_publish_flags(self, num_slots: int) -> int:
+        """Allocate (once) the publish-flag buffer; return its base pointer.
+
+        The address is baked into captured fused graphs, so the buffer is
+        allocated on first use and never resized; ``num_slots`` must already
+        cover every publishing layer.
+        """
+        if self._publish_flags_ptr == 0:
+            self._publish_flags_ptr = int(
+                self._ext.alloc_publish_flags(int(num_slots))
+            )
+            self._publish_flags_num = int(num_slots)
+        elif num_slots > self._publish_flags_num:
+            raise RuntimeError(
+                f"publish flags sized for {self._publish_flags_num} slots, "
+                f"need {num_slots}: the buffer address is baked into captured "
+                "graphs and cannot be reallocated"
+            )
+        return self._publish_flags_ptr
+
+    def publish_flag_slot_ptr(self, slot: int) -> int:
+        """Device address of one layer's publish flag."""
+        if self._publish_flags_ptr == 0:
+            raise RuntimeError("publish flags not allocated")
+        if not 0 <= slot < self._publish_flags_num:
+            raise ValueError(f"publish flag slot {slot} out of range")
+        return self._publish_flags_ptr + 4 * slot
+
+    def publish_fault_word_ptr(self) -> int:
+        """Device address of the local publish-timeout fault word."""
+        if self._publish_flags_ptr == 0:
+            raise RuntimeError("publish flags not allocated")
+        return self._publish_flags_ptr + 4 * self._publish_flags_num
+
+    def read_publish_fault(self) -> int:
+        """Host readback of the local publish fault word (0 = no fault)."""
+        if self._publish_flags_ptr == 0:
+            return 0
+        return int(
+            self._ext.read_publish_fault(
+                self._publish_flags_ptr, self._publish_flags_num
+            )
+        )
+
+    def clear_publish_flags(self) -> None:
+        """P0-4: reset all flags after a fault or a fallback.
+
+        Async on the current (main) stream, which program-orders the memset
+        before the next step's first publish enqueue.
+        """
+        if self._publish_flags_ptr != 0:
+            self._ext.clear_publish_flags(
+                self._publish_flags_ptr, self._publish_flags_num
+            )
+
+    def backend_publish(
+        self,
+        *,
+        topk_i32: torch.Tensor,
+        is_remote: torch.Tensor,
+        is_valid: torch.Tensor,
+        token_to_request: torch.Tensor,
+        prefill_request_ids: torch.Tensor,
+        num_requests: int,
+        layer_index: int,
+        staging_slot_base: int,
+        out_indices: torch.Tensor,
+        out_counts: torch.Tensor,
+        flag_slot_ptr: int,
+    ) -> tuple[int, int]:
+        """Enqueue the publish+map pair on the backend publish thread.
+
+        The main thread allocates the fetch sequence (allocation order ==
+        publish order, since this is the only allocator and the queue is
+        FIFO) and records the gating event on the current stream; that
+        record point follows this layer's detect launch and the previous
+        layer's fused replay + consumed record, covering both ordering
+        edges the publish thread needs. Returns (task_id, fetch_seq).
+        """
+        if self._publish_worker is None:
+            self._publish_worker = self._ext.PublishWorker(self._device)
+            self._publish_wait_ring = _PublishWaitEventRing()
+        assert self._publish_wait_ring is not None
+        wait_event = self._publish_wait_ring.next()
+        wait_event.record(torch.cuda.current_stream(self._device))
+        self._fetch_seq += 1
+        fetch_seq = self._fetch_seq
+        task = self._ext.PublishTask()
+        task.topk_i32 = topk_i32
+        task.is_remote = is_remote
+        task.is_valid = is_valid
+        task.token_to_request = token_to_request
+        task.prefill_request_ids = prefill_request_ids
+        task.out_indices = out_indices
+        task.out_counts = out_counts
+        task.num_requests = int(num_requests)
+        task.storage_block_size = int(self._geometry.storage_block_size)
+        task.fetch_seq = int(fetch_seq)
+        task.layer_index = int(layer_index)
+        task.staging_slot_base = int(staging_slot_base)
+        task.slot_wait_iters = _SLOT_WAIT_ITERS
+        task.control_ptr = self._control_ptr
+        task.request_ptr = self._request_ptr
+        task.flag_slot_ptr = int(flag_slot_ptr)
+        task.wait_event = int(wait_event.cuda_event)
+        task_id = int(self._publish_worker.submit(task))
+        return task_id, fetch_seq
+
+    def publish_outputs(
+        self, task_id: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(request_page_offsets, logical_page_ids, total_pages) of a task.
+
+        Blocks until the publish thread filled them — in practice never, the
+        resolver runs after the layer's admission drain, which is ordered
+        behind the fused replay whose flag spin gated on this very publish.
+        """
+        worker = self._publish_worker
+        if worker is None:
+            raise RuntimeError("no backend publish worker")
+        return worker.outputs(task_id)
+
+    def spin_publish_flag_in_stream(self, slot: int) -> None:
+        """Launch the publish-flag spin on the current stream.
+
+        Capture-stable graph node: at every replay it waits for the backend
+        publish thread's release of this layer's publish+map outputs.
+        """
+        self._ext.spin_publish_flag(
+            self.publish_flag_slot_ptr(slot),
+            _FLAG_SPIN_ITERS,
+            self.publish_fault_word_ptr(),
+        )
+
+    def reset_publish_flag_in_stream(self, slot: int) -> None:
+        """Graph node clearing the flag, ordered after the remote tail."""
+        self._ext.reset_publish_flag(self.publish_flag_slot_ptr(slot))
+
+    def prime_publish_flag(self, slot: int) -> None:
+        """Set the flag for the capture warm-up run.
+
+        The eager warm run executes the spin node for real and must pass;
+        that same run's reset node then returns the flag to 0, so live
+        replays start clean.
+        """
+        self._ext.set_publish_flag(self.publish_flag_slot_ptr(slot))
+
     def map_staging_token_indices(
         self,
         *,
@@ -807,7 +1002,22 @@ class PeerFetchSession:
         else:
             _, _, fault_code, fault_detail = self.read_control()
         if fault_code:
+            # P0-4: this step aborts mid-flight — a backend-published flag
+            # whose graph never replayed would stay set and let the next
+            # step's spin pass on stale outputs. The async clear runs on the
+            # main stream, program-ordered before any next-step publish.
+            self.clear_publish_flags()
             raise PeerFetchFault(fault_code, fault_detail)
+        # plan §4: the publish-flag spin's local fault word lives outside the
+        # IPC control block by design — a backend-publish timeout must abort
+        # this step without poisoning the producer session. Only read it when
+        # the flag buffer exists (backend publish in use); the 4-byte D2H is a
+        # couple of microseconds on this already-synchronizing path.
+        if self._publish_flags_ptr:
+            publish_fault = self.read_publish_fault()
+            if publish_fault:
+                self.clear_publish_flags()
+                raise PeerFetchFault(publish_fault, 0)
 
     def publish_writeback(
         self,
@@ -1030,6 +1240,11 @@ class PeerFetchSession:
                 worker.drain()
         self._closed = True
         self._ready = False
+        # Stop the publish thread before freeing the protocol memory its
+        # queued kernels might still reference.
+        if self._publish_worker is not None:
+            self._publish_worker.stop()
+            self._publish_worker = None
         for pointer in (self._control_ptr, self._request_ptr):
             if pointer:
                 self._ext.free_device(pointer)
@@ -1039,6 +1254,9 @@ class PeerFetchSession:
         ):
             if pointer:
                 self._ext.free_device(pointer)
+        if self._publish_flags_ptr:
+            self._ext.free_publish_flags(self._publish_flags_ptr)
+        self._publish_flags_ptr = 0
         self._control_ptr = 0
         self._request_ptr = 0
         self._writeback_descriptor_ptr = 0
