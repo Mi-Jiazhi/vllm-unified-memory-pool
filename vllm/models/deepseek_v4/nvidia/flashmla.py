@@ -1615,7 +1615,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             return
         if self._fused_split_fn is None:
             flag_slot = -1
-            if backend_publish_enabled():
+            if self._backend_publish_ok():
                 # The flag buffer's address is baked into every captured
                 # graph, so it must be sized once for all publishing layers
                 # before the first capture.
@@ -1674,7 +1674,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # spin, in contrast, would wait out its whole bound: prime the flag
         # so the eager warm run passes it, and let that same run's reset
         # node return the flag to 0 before live steps.
-        if backend_publish_enabled():
+        if self._backend_publish_ok():
             warm_slot = getattr(provider, "publish_flag_slot", -1)
             if warm_slot >= 0:
                 session.prime_publish_flag(warm_slot)
@@ -1698,6 +1698,31 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             self._fused_split_fn,
             staged=[False] * 13,
         )
+
+    def _backend_publish_ok(self) -> bool:
+        """plan §8 fallback triggers, shared by capture and live submit.
+
+        The graph's flag nodes and the publish path's backend decision must
+        agree exactly: a captured spin whose publishes never run on the
+        backend thread would wait out its bound every replay, and a backend
+        publish whose graph has no spin would leave the flag set (a stale-1
+        hazard for the next step). Both call sites therefore consult this
+        single predicate.
+        """
+        if not backend_publish_enabled():
+            return False
+        vllm_config = getattr(self, "vllm_config", None)
+        if vllm_config is None:
+            return False
+        if vllm_config.parallel_config.pipeline_parallel_size > 1:
+            return False
+        if getattr(vllm_config.scheduler_config, "async_scheduling", False):
+            return False
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        if getattr(get_unified_kv_config(), "conserve_pool", False):
+            return False
+        return True
 
     def _fused_split_prefused(
         self, num_decode_tokens: int, miss_trace
@@ -2011,7 +2036,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # plan §5.1 hard precondition: a backend-published fetch is only ever
         # consumed through the fused graph's flag spin, so the publish thread
         # serves exactly the prefused layers; everyone else publishes inline.
-        backend_publish = prefused and backend_publish_enabled()
+        backend_publish = prefused and self._backend_publish_ok()
         submit_kwargs = dict(
             req_ids=req_ids,
             is_valid=is_valid,
