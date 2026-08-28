@@ -930,6 +930,8 @@ class AdmissionWorker {
   // Block until the layer's admission is fully done: copies complete on the
   // device, LRU committed, and return the applied remaps for the caller to
   // patch the block table. This is the pipeline's only host synchronization.
+  // The device-side wait happened on the worker thread (B-2), so this is a
+  // pure condition-variable wait.
   std::vector<RemapEntry> wait_result(int64_t tag) {
     Done done;
     {
@@ -940,10 +942,6 @@ class AdmissionWorker {
     }
     if (done.error != nullptr) {
       std::rethrow_exception(done.error);
-    }
-    if (done.copies_done != nullptr) {
-      cudaEventSynchronize(done.copies_done);
-      cudaEventDestroy(done.copies_done);
     }
     return std::move(done.applied);
   }
@@ -960,10 +958,6 @@ class AdmissionWorker {
     }
     if (done.error != nullptr) {
       std::rethrow_exception(done.error);
-    }
-    if (done.copies_done != nullptr) {
-      cudaEventSynchronize(done.copies_done);
-      cudaEventDestroy(done.copies_done);
     }
   }
 
@@ -1076,6 +1070,13 @@ class AdmissionWorker {
         done = process(*task);
       } catch (...) {
         done.error = std::current_exception();
+      }
+      // B-2: even on the error path, a recorded copies event must not leak
+      // nor reach wait_result unsynchronized (it no longer syncs it).
+      if (done.copies_done != nullptr) {
+        cudaEventSynchronize(done.copies_done);
+        cudaEventDestroy(done.copies_done);
+        done.copies_done = nullptr;
       }
       // Release the mirror reference if process() didn't consume it.
       if (task->mirror_requests != nullptr) {
@@ -1373,6 +1374,16 @@ class AdmissionWorker {
             total.max_ms(), d2h.mean_ms(), plan.mean_ms(), wait.mean_ms(),
             enqueue.mean_ms(), commit.mean_ms(), replay.mean_ms());
       }
+    }
+    // B-2 (plan §7): this thread — the domain that trails the GPU by design —
+    // absorbs the copies-completion wait. Once process() returns, the drain's
+    // condition-variable predicate covers device completion too, so the main
+    // thread's drain is pure host bookkeeping and never pays a
+    // cudaEventSynchronize ioctl.
+    if (done.copies_done != nullptr) {
+      C10_CUDA_CHECK(cudaEventSynchronize(done.copies_done));
+      C10_CUDA_CHECK(cudaEventDestroy(done.copies_done));
+      done.copies_done = nullptr;
     }
     UKV_NVTX_POP();  // ukv/admission_process
     return done;
