@@ -819,6 +819,14 @@ class PeerFetchSession:
         if self._publish_worker is None:
             self._publish_worker = self._ext.PublishWorker(self._device)
             self._publish_wait_ring = _PublishWaitEventRing()
+            self._publish_worker.wait_ready()
+            logger.info(
+                "Unified KV backend publish worker ready (device=%d, "
+                "flag_slots=%d)",
+                self._device,
+                self._publish_flags_num,
+            )
+            return
         self._publish_worker.wait_ready()
 
     def backend_publish(

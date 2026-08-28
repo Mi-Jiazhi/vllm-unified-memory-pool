@@ -237,4 +237,35 @@
   域自行释放、fetch_seq 保留 M 分配、event ring 深度按领先 step 数、flag fault 独立且 bound > slot-wait、外加两个挪线程引入的新 P0(caching-allocator
   跨流、静态 ring 竞争)和 flag 陈旧态清理。
 
+---
+## 实施状态(2026-08-29,branch unified_kv_deepseekV4_flash)
 
+已落地(均为本分支 commit):
+
+- **Phase A**(6466d443f):step 级 memo(`_PeerFetchStepMemo` 类属性,key 挂 identity 对象)+ `topk.to(int32)` dtype 守卫 + publish 单次
+  current_stream + flashmla `request_generations=None` 默认。`UNIFIED_KV_PUBLISH_BATCH_STEP=0` 回退。tests/v1/unified_kv 506 绿 + feature/P-D bs=1 精确回归通过。
+- **Phase B-0**(39471a82f):`_fused_split_prefused` 上提(数学等价:旧 fused ⟺ 新 fused);consumed-event ring(深度 8,provider 类属性)+
+  `signal_consumed(prepared)` 显式化 + `publish ⟺ async_admission` assert;C++ `signal_consumed(tag, event)` 不再 make/destroy;P0-2 持久输入
+  buffer(`_peer_fetch_stage_publish_inputs`,每层快照 topk/is_remote,step memo is_valid/prefill_ids);P0-3 ring 锁。
+- **Phase B-1**(46cabfd0d + 6f20d01e4 + 115fb44d7):`UkvPublishWorker`(FIFO 队列,单 wait event 覆盖 detect_done+prev_consumed 两边——submit
+  时 record 点在 main stream 程序序上已蕴含两者);flag 协议:release 用独立单线程 kernel 排在 map 后(stream 序代替 kernel 内跨 block join);
+  flag slot = provider 注册序号(消费方本地、capture 前固定、与协商层序无关);`_backend_publish_ok()` 单一谓词同时闸 capture 与 submit
+  (PP>1/async/conserve_pool 回退);P0-4 clear 挂在 raise_on_fault。默认 `UNIFIED_KV_BACKEND_PUBLISH=0`。bs=1 P/D 回归 BP=1 通过。
+- **Phase B-2**(aa60a4556):copies_done 的 cudaEventSynchronize 挪入 worker process() 末尾(A 域),M 的 drain 纯 cv 簿记。
+
+实施期新发现并解决的坑(不在原 plan):
+
+1. **环境**:系统 dist-packages 被装入上游 vllm 0.24.1(8-27),遮蔽 editable 源码树(脚本式运行全挂);venv 符号链接修复。nixl 定制 wheel
+   把 nixl_agent_config 默认 backends 改成 ["Mooncake"],base_worker 的 UCX 分支不传 backends → 引擎起不来(KeyError 'UCX');已显式传(95f0fed5f)。
+2. **cudaMalloc 隐式 device 同步死锁**:publish ring 原按 num_requests 分 key,新 bs 首现在 P 线程上触发 cudaMalloc → 与运行中的 flag spin
+   互斥(malloc 等 spin 退出,spin 等 flag)。ring 改固定 max 尺寸单组(4 sets,~2MiB)+ PublishWorker 启动 warmup(dummy task 预热全部
+   kernel + ring 分配,`wait_ready()` 屏障)+ worker 创建挪到 capture 窗口。
+3. **跨流调度冷启动(H20/GSP 实测)**:进程内第一个"长驻 spin kernel 在跑 + 另一 stream launch"组合会把后者堵到 spin 退出;其后一切正常。
+   `ensure_publish_flags` 在 capture 前用一组 bounded spin + side-stream release 消化掉,否则首个 live step 会白吃一次 flag 超时。
+   `tests/v1/unified_kv/test_backend_publish.py` 的 fixture 同样消化。
+4. **flag fault 观察沿用 wait_host 的 debug gate**(`UNIFIED_KV_DEBUG_CHECK_FAULT`):与 producer fault 的 bench 哲学一致,bench 默认不
+   fail-fast;故障注入测试需开 debug gate。
+5. fault word 在 **device** 内存而非 pinned:device 原子写 host pinned 在 PCIe 平台不保证;wait_host 读回。
+
+验证状态:tests/v1/unified_kv 506 绿(test_capacity_overflow_faults 为存量失败,与本计划无关);feature bs=1 精确回归 PASS;P/D bs=1
+精确回归 BP=0/1 均 PASS;bs=3 on/off 对拍、bench trace、py-spy/nsys 待跑。
