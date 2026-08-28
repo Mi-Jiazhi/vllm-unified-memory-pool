@@ -2781,21 +2781,14 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
 
   const auto options =
       torch::TensorOptions().dtype(torch::kInt32).device(topk_indices.device());
-  // Reused per-(num_requests) output sets in a small ring. The publish
-  // outputs are consumed only on the calling stream (map_staging) or read
-  // by the host after the admission drain for a later layer, so four sets
-  // of depth give every consumer several layers of slack before a set is
-  // rewritten. The tensors are big enough (UKV_MAX_MISS_PAGES) that
-  // allocating them per layer showed up in profiles.
-  //
-  // The ring map and its round-robin counters are shared mutable state:
-  // once the publish path runs on a background thread, a fallback layer on
-  // the main thread could otherwise race a rebalancing std::map insert or
-  // lose a counter update, handing two layers the same buffer set. The
-  // guard covers only selection (microseconds); the launches below stay
-  // unlocked. Node stability keeps the returned pointer valid after the
-  // guard drops: another thread may insert a new key, but never reseat an
-  // existing node.
+  // Reused output sets in a small ring, sized once at the maximum batch:
+  // keyed-by-num_requests rings made every new batch size allocate, and a
+  // caching-allocator cudaMalloc implicitly device-synchronizes — fatal when
+  // it happens on the publish thread while a fused graph's flag spin is
+  // running (the malloc waits for the spin, the spin waits for the flag).
+  // Four fixed sets give every consumer several layers of slack, and the
+  // ~2 MiB total is negligible. The kernels only touch the first
+  // num_requests rows of each buffer.
   struct PublishBuffers {
     torch::Tensor page_bitmap;
     torch::Tensor request_counts;
@@ -2803,30 +2796,33 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
     torch::Tensor logical_page_ids;
     torch::Tensor total_pages;
   };
-  static std::map<int64_t, std::pair<int, std::array<PublishBuffers, 4>>> rings;
+  static std::array<PublishBuffers, 4> ring_sets;
+  static int ring_cursor = 0;
+  // The ring and its round-robin counter are shared mutable state: with the
+  // publish path on a background thread, a fallback layer on the main thread
+  // could otherwise interleave the cursor update, handing two layers the
+  // same buffer set. The guard covers only selection (microseconds); the
+  // launches below stay unlocked.
   static std::mutex rings_mutex;
   PublishBuffers* buffers;
   {
     std::lock_guard<std::mutex> rings_lock(rings_mutex);
-    auto& ring = rings[num_requests];
-    if (ring.second[0].page_bitmap.defined()) {
-      buffers = &ring.second[ring.first];
-      ring.first = (ring.first + 1) % 4;
-      // No zero_() fills here: ukv_publish_miss_pages_kernel clears the
-      // bitmap at the end of each round (it is the bitmap's last reader) and
-      // writes total_pages unconditionally, so a reused set is already clean.
-    } else {
-      for (auto& set : ring.second) {
-        set.page_bitmap =
-            torch::zeros({num_requests, UKV_BITMAP_WORDS_PER_REQUEST}, options);
-        set.request_counts = torch::empty({num_requests}, options);
-        set.request_page_offsets = torch::empty({num_requests + 1}, options);
+    if (!ring_sets[0].page_bitmap.defined()) {
+      for (auto& set : ring_sets) {
+        set.page_bitmap = torch::zeros(
+            {UKV_MAX_BATCH_REQUESTS, UKV_BITMAP_WORDS_PER_REQUEST}, options);
+        set.request_counts = torch::empty({UKV_MAX_BATCH_REQUESTS}, options);
+        set.request_page_offsets =
+            torch::empty({UKV_MAX_BATCH_REQUESTS + 1}, options);
         set.logical_page_ids = torch::empty({UKV_MAX_MISS_PAGES}, options);
         set.total_pages = torch::zeros({1}, options);
       }
-      buffers = &ring.second[ring.first];
-      ring.first = (ring.first + 1) % 4;
     }
+    buffers = &ring_sets[ring_cursor];
+    ring_cursor = (ring_cursor + 1) % 4;
+    // No zero_() fills here: ukv_publish_miss_pages_kernel clears the
+    // bitmap at the end of each round (it is the bitmap's last reader) and
+    // writes total_pages unconditionally, so a reused set is already clean.
   }
   auto& page_bitmap = buffers->page_bitmap;
   auto& request_counts = buffers->request_counts;
@@ -2867,7 +2863,11 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
       UKV_MAX_MISS_PAGES, static_cast<int>(slot_wait_iters), publish,
       reinterpret_cast<uint64_t*>(debug_ptr));
   CHECK_CUDA(cudaGetLastError());
-  return {request_page_offsets, logical_page_ids, total_pages};
+  // Return the offsets narrowed to this batch's length (a zero-copy view):
+  // the ring buffer is fixed at UKV_MAX_BATCH_REQUESTS+1, but callers and
+  // the wire format expect exactly num_requests+1 entries.
+  return {request_page_offsets.narrow(0, 0, num_requests + 1), logical_page_ids,
+          total_pages};
 }
 
 std::tuple<torch::Tensor, torch::Tensor> ukv_map_staging_token_indices(
@@ -4136,7 +4136,60 @@ class UkvPublishWorker {
     }
   }
 
+  // Block until the worker thread finished its warm-up (kernel module loads
+  // and the publish ring's allocation). Called at session/capture setup so
+  // the live path never pays either.
+  void wait_ready() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    init_cv_.wait(lock, [&] { return init_done_; });
+    if (init_failure_ != nullptr) {
+      std::rethrow_exception(init_failure_);
+    }
+  }
+
  private:
+  // One dummy task exercises every kernel of the publish+map chain and
+  // forces the fixed-size ring's allocation, on the publish stream, before
+  // any traffic: a first-time caching-allocator cudaMalloc implicitly
+  // device-synchronizes, which on the live path could deadlock against a
+  // fused graph's flag spin (malloc waits for the spin, the spin waits for
+  // the flag).
+  void warmup(cudaStream_t stream) {
+    const auto i32 = torch::TensorOptions()
+                         .dtype(torch::kInt32)
+                         .device(torch::kCUDA,
+                                 static_cast<c10::DeviceIndex>(device_index_));
+    const auto boolean =
+        torch::TensorOptions()
+            .dtype(torch::kBool)
+            .device(torch::kCUDA,
+                    static_cast<c10::DeviceIndex>(device_index_));
+    const auto i64 = torch::TensorOptions()
+                         .dtype(torch::kInt64)
+                         .device(torch::kCUDA,
+                                 static_cast<c10::DeviceIndex>(device_index_));
+    UkvPublishTask t;
+    t.topk_i32 = torch::zeros({1, 1}, i32);
+    t.is_remote = torch::zeros({1, 1}, boolean);
+    t.is_valid = torch::ones({1}, boolean);
+    t.token_to_request = torch::zeros({1}, i32);
+    t.prefill_request_ids = torch::ones({1}, i64);
+    t.out_indices = torch::empty({1, 1}, i32);
+    t.out_counts = torch::empty({1}, i32);
+    t.num_requests = 1;
+    t.storage_block_size = 1;
+    t.fetch_seq = 0;
+    t.layer_index = 0;
+    t.staging_slot_base = 0;
+    t.slot_wait_iters = 0;
+    t.control_ptr = 0;
+    t.request_ptr = 0;
+    t.flag_slot_ptr = 0;
+    t.wait_event = 0;
+    process(t, stream);
+    C10_CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+
   void run() {
     pthread_setname_np(pthread_self(), "ukv-publish");
     const c10::cuda::CUDAGuard device_guard(
@@ -4144,6 +4197,22 @@ class UkvPublishWorker {
     const auto pub_stream =
         c10::cuda::getStreamFromPool(false, device_index_);
     const c10::cuda::CUDAStreamGuard stream_guard(pub_stream);
+    try {
+      warmup(pub_stream.stream());
+    } catch (...) {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        init_failure_ = std::current_exception();
+        init_done_ = true;
+      }
+      init_cv_.notify_all();
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      init_done_ = true;
+    }
+    init_cv_.notify_all();
     while (true) {
       UkvPublishTask task;
       {
@@ -4166,8 +4235,10 @@ class UkvPublishWorker {
   }
 
   void process(UkvPublishTask& t, cudaStream_t stream) {
-    C10_CUDA_CHECK(cudaStreamWaitEvent(
-        stream, reinterpret_cast<cudaEvent_t>(t.wait_event), 0));
+    if (t.wait_event != 0) {
+      C10_CUDA_CHECK(cudaStreamWaitEvent(
+          stream, reinterpret_cast<cudaEvent_t>(t.wait_event), 0));
+    }
     auto [offsets, page_ids, total] = ukv_build_and_publish_plan(
         t.topk_i32, t.is_remote, t.is_valid, t.token_to_request,
         t.prefill_request_ids, t.num_requests, t.storage_block_size,
@@ -4207,6 +4278,9 @@ class UkvPublishWorker {
   std::mutex mutex_;
   std::condition_variable cv_;
   std::condition_variable done_cv_;
+  std::condition_variable init_cv_;
+  bool init_done_ = false;
+  std::exception_ptr init_failure_;
   std::deque<UkvPublishTask> queue_;
   std::map<int64_t, std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>>
       outputs_;
@@ -4432,6 +4506,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def(py::init<int64_t>(), py::arg("device_index"))
       .def("submit", &UkvPublishWorker::submit, py::arg("task"))
       .def("outputs", &UkvPublishWorker::outputs, py::arg("task_id"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("wait_ready", &UkvPublishWorker::wait_ready,
            py::call_guard<py::gil_scoped_release>())
       .def("stop", &UkvPublishWorker::stop);
 }

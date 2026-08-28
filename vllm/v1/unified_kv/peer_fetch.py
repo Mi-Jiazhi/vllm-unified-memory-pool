@@ -740,6 +740,12 @@ class PeerFetchSession:
                 self._ext.alloc_publish_flags(int(num_slots))
             )
             self._publish_flags_num = int(num_slots)
+            self._warm_publish_flag_scheduling()
+            if backend_publish_enabled():
+                # Create the worker in this startup/capture window so its
+                # warm-up (kernel module loads + ring allocation) never lands
+                # on the live path.
+                self._ensure_publish_worker()
         elif num_slots > self._publish_flags_num:
             raise RuntimeError(
                 f"publish flags sized for {self._publish_flags_num} slots, "
@@ -747,6 +753,31 @@ class PeerFetchSession:
                 "graphs and cannot be reallocated"
             )
         return self._publish_flags_ptr
+
+    def _warm_publish_flag_scheduling(self) -> None:
+        """Absorb the one-shot cross-stream scheduling cold start.
+
+        Measured on this platform (H20, GSP): the first time a long-running
+        spin kernel is in flight while another stream launches a kernel, the
+        second launch is held until the spin exits; every later pair
+        overlaps normally. Left to chance, the victim would be the first
+        live step's flag spin vs. the publish thread's release — a spurious
+        local-publish timeout. Run one bounded spin + side-stream release
+        pair here, at capture time before any traffic, so the cold start is
+        paid where its ~0.5s cost is invisible. The spin's bound is small so
+        a cold start self-terminates; the flag and fault word are cleared
+        afterwards.
+        """
+        slot_ptr = self.publish_flag_slot_ptr(0)
+        side = torch.cuda.Stream(device=self._device)
+        self._ext.spin_publish_flag(
+            slot_ptr, 2_000_000, self.publish_fault_word_ptr()
+        )
+        with torch.cuda.stream(side):
+            self._ext.set_publish_flag(slot_ptr)
+        torch.cuda.synchronize(self._device)
+        self.clear_publish_flags()
+        torch.cuda.synchronize(self._device)
 
     def publish_flag_slot_ptr(self, slot: int) -> int:
         """Device address of one layer's publish flag."""
@@ -783,6 +814,13 @@ class PeerFetchSession:
                 self._publish_flags_ptr, self._publish_flags_num
             )
 
+    def _ensure_publish_worker(self) -> None:
+        """Create the backend publish worker and block on its warm-up."""
+        if self._publish_worker is None:
+            self._publish_worker = self._ext.PublishWorker(self._device)
+            self._publish_wait_ring = _PublishWaitEventRing()
+        self._publish_worker.wait_ready()
+
     def backend_publish(
         self,
         *,
@@ -808,8 +846,9 @@ class PeerFetchSession:
         edges the publish thread needs. Returns (task_id, fetch_seq).
         """
         if self._publish_worker is None:
-            self._publish_worker = self._ext.PublishWorker(self._device)
-            self._publish_wait_ring = _PublishWaitEventRing()
+            # Normally created at flag allocation (startup); this is the
+            # defensive path for a session that never captured fused graphs.
+            self._ensure_publish_worker()
         assert self._publish_wait_ring is not None
         wait_event = self._publish_wait_ring.next()
         wait_event.record(torch.cuda.current_stream(self._device))
