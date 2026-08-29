@@ -150,16 +150,19 @@ env "${P_ENV[@]}" \
 P_PID=$!
 
 # Optional torch profiler on the decode role: set BENCH_PROFILE_DIR to record
-# traces around the measured workload (start/stop profile bracket the bench).
-# with_stack defaults off: python-stack recording multiplies trace size and
-# worker export time; enable via BENCH_PROFILE_WITH_STACK=1 when needed.
+# traces around the measured workload. Defaults as of 2026-08-29:
+# with_stack=ON (the python stacks are what make decode hot-path analysis
+# useful) and a bounded 8-step mid-flight window via BENCH_PROFILE_STEPS
+# (steady-state decode only; keeps with_stack traces small). Override with
+# BENCH_PROFILE_WITH_STACK=0 / BENCH_PROFILE_STEPS=<n> / BENCH_PROFILE_STEPS=""
+# to opt out.
 PROFILE_ARGS=()
 if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
   mkdir -p "$BENCH_PROFILE_DIR"
   PROFILE_ARGS=(
     --profiler-config.profiler torch
     --profiler-config.torch_profiler_dir "$BENCH_PROFILE_DIR"
-    --profiler-config.torch_profiler_with_stack="${BENCH_PROFILE_WITH_STACK:-false}"
+    --profiler-config.torch_profiler_with_stack="${BENCH_PROFILE_WITH_STACK:-true}"
     --enable-layerwise-nvtx-tracing
   )
 fi
@@ -257,12 +260,13 @@ echo "=== TTFT/TPOT bench: mode=${MODE} bs=${BENCH_NUM_REQUESTS:-16} max_tokens=
 # BENCH_PROFILE_STEPS: let the driver bracket the profiling window around
 # steady-state decode (start once every request has its first token, stop
 # after N further tokens on the slowest request). Idle/prefill steps are
-# never recorded, which keeps with_stack traces small. When unset, keep the
-# legacy whole-bench bracketing.
+# never recorded, which keeps with_stack traces small. Defaults to 8 when
+# profiling; BENCH_PROFILE_STEPS=0 restores the legacy whole-bench bracketing.
 PROFILE_TRIGGER_ARGS=()
-if [[ -n "${BENCH_PROFILE_DIR:-}" && -n "${BENCH_PROFILE_STEPS:-}" ]]; then
+_profile_steps="${BENCH_PROFILE_STEPS:-8}"
+if [[ -n "${BENCH_PROFILE_DIR:-}" && "${_profile_steps}" != "0" ]]; then
   PROFILE_TRIGGER_ARGS=(
-    --profile-steps "$BENCH_PROFILE_STEPS"
+    --profile-steps "${_profile_steps}"
     --decode-profile-url "http://127.0.0.1:${D_PORT}"
   )
 elif [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
