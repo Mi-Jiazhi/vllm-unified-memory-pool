@@ -76,6 +76,12 @@ class StagingArenaGeometry:
     storage_block_size: int
     required_pages: int
     cap_pages: int
+    # Per-request static miss-page bound after capping by the request's own
+    # logical page count: a request can never miss more pages than it has.
+    # The eligibility check must use this same capped bound — the arena was
+    # sized by it, so checking with the uncapped index_topk bound would
+    # reject batches the arena was deliberately built to serve.
+    max_pages_per_request: int = 0
 
     @property
     def total_bytes(self) -> int:
@@ -121,11 +127,19 @@ def compute_staging_geometry(
             f"num_speculative_tokens must be non-negative, got "
             f"{num_speculative_tokens}."
         )
-    if max_decode_rows <= 0:
-        raise ValueError(f"max_decode_rows must be positive, got {max_decode_rows}.")
+    if max_decode_rows < 0:
+        raise ValueError(f"max_decode_rows must be non-negative, got {max_decode_rows}.")
 
     cap_pages = staging_max_bytes // page_bytes
     max_logical_pages = cdiv(max_model_len, csa_main_block_size)
+    per_request_cap = min(index_topk, max_logical_pages)
+    if max_decode_rows == 0:
+        # Auto: as many decode rows as the byte budget covers. A fixed row
+        # cap smaller than the live decode concurrency makes the eligibility
+        # check reject steps the arena was meant to serve (silent host-path
+        # fallback, or a fault under strict mode); the byte budget remains
+        # the real constraint.
+        max_decode_rows = max(1, cap_pages // max(per_request_cap, 1))
     max_query_rows = max_decode_rows * (1 + num_speculative_tokens)
     required_pages = min(
         index_topk * max_query_rows,
@@ -145,6 +159,7 @@ def compute_staging_geometry(
         storage_block_size=storage_block_size,
         required_pages=required_pages,
         cap_pages=cap_pages,
+        max_pages_per_request=min(index_topk, max_logical_pages),
     )
 
 

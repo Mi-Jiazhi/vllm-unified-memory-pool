@@ -553,7 +553,9 @@ class Worker(WorkerBase):
                     max_model_len=self.model_config.max_model_len,
                     index_topk=self.model_config.hf_config.index_topk,
                     staging_max_bytes=unified_config.staging_max_bytes,
-                    max_decode_rows=16,
+                    # 0 = auto: same budget-driven row count the registry
+                    # computes; the estimate must match it exactly.
+                    max_decode_rows=unified_config.staging_max_decode_rows,
                     replacement_enabled=unified_config.replacement_enabled,
                     replacement_scratch_pages=(
                         unified_config.replacement_scratch_pages

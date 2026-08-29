@@ -198,9 +198,11 @@ class UnifiedKVConfig:
     warm_release_timeout_ms: int = 5000
     writeback_drain_timeout_ms: int = 2000
     # Decode rows the staging arena must cover in one layer event. Sized from
-    # the largest decode batch the scheduler may admit; a batch bigger than
-    # this fails closed with StagingOverflowError naming the required bytes.
-    staging_max_decode_rows: int = 16
+    # the largest decode batch the scheduler may admit; 0 = auto-size from
+    # the staging byte budget (see compute_staging_geometry). A batch whose
+    # static miss-page bound exceeds the arena fails closed with
+    # StagingOverflowError naming the required bytes.
+    staging_max_decode_rows: int = 0
 
     def __post_init__(self) -> None:
         if self.page_placement not in _PAGE_PLACEMENTS:
@@ -593,7 +595,11 @@ def _parse_unified_kv_config(
         writeback_drain_timeout_ms=_parse_positive_int(
             env, "UNIFIED_KV_WRITEBACK_DRAIN_TIMEOUT_MS", 2000
         ),
-        staging_max_decode_rows=_parse_positive_int(
-            env, "UNIFIED_KV_STAGING_MAX_DECODE_ROWS", 16
+        # 0 = auto: as many decode rows as the staging byte budget covers
+        # (compute_staging_geometry); a fixed cap smaller than the live
+        # decode concurrency made the eligibility check reject servable
+        # steps (silent host-path fallback, or a fault under strict mode).
+        staging_max_decode_rows=_parse_nonnegative_int(
+            env, "UNIFIED_KV_STAGING_MAX_DECODE_ROWS", 0
         ),
     )

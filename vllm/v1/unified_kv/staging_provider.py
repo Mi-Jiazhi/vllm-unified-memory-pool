@@ -1795,8 +1795,9 @@ class UnifiedKVStagingProvider:
         event_capacity = getattr(arena, "event_capacity_pages", arena.capacity_pages)
         if event_capacity < miss_page_bound:
             return prefill_request_ids, (
-                "staging workspace cannot cover this step's static "
-                "miss-page upper bound"
+                "staging workspace cannot cover this step's static miss-page "
+                f"upper bound (capacity={event_capacity} pages, "
+                f"bound={miss_page_bound} pages)"
             )
         return prefill_request_ids, None
 
@@ -1837,8 +1838,18 @@ class UnifiedKVStagingProvider:
         num_requests = len(identity.ordinal_to_request)
         device = topk_indices.device
         # One query row can select at most ``topk`` distinct pages, and every row
-        # of every request in the batch could miss.
+        # of every request in the batch could miss — but never more pages than
+        # a request has. The arena was sized with that capped per-request
+        # bound, so the check must use it too: the uncapped index_topk bound
+        # would reject batches the arena was deliberately built to serve.
         miss_page_bound = topk_indices.shape[0] * topk_indices.shape[1]
+        per_request_cap = getattr(
+            getattr(self._arena, "geometry", None), "max_pages_per_request", 0
+        )
+        if per_request_cap:
+            miss_page_bound = min(
+                miss_page_bound, topk_indices.shape[0] * per_request_cap
+            )
         memo = self._peer_fetch_step_memo
         use_memo = _publish_batch_step_enabled()
         if use_memo and not memo.matches(identity, session, lookup):
