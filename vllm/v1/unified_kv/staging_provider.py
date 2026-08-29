@@ -17,7 +17,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.v1.unified_kv.peer_fetch import PeerFetchUnavailable
+from vllm.v1.unified_kv.peer_fetch import PeerFetchUnavailable, peer_fetch_strict
 from vllm.v1.unified_kv.replacement import (
     PendingRemapCoordinator,
     ReplacementTransaction,
@@ -1827,6 +1827,11 @@ class UnifiedKVStagingProvider:
         assert session is not None
         lookup = self._peer_fetch_request_ids
         if lookup is None:
+            if peer_fetch_strict() and session.ready:
+                raise PeerFetchUnavailable(
+                    "peer-fetch session is READY but has no request-id "
+                    "lookup configured"
+                )
             return None
 
         num_requests = len(identity.ordinal_to_request)
@@ -1866,6 +1871,13 @@ class UnifiedKVStagingProvider:
             if reason is not None:
                 raise PeerFetchUnavailable(reason)
         except PeerFetchUnavailable as reason:
+            # Strict default: once the session is READY, an eligibility
+            # failure is a real fault (capacity, unroutable ids), not a
+            # reason to silently degrade ~30x to the host path. Raise into
+            # the caller's fault-consensus channel. Before READY (the
+            # negotiation window) the fallback stays.
+            if peer_fetch_strict() and session.ready:
+                raise
             logger.debug(
                 "Unified KV layer %s falls back to the host path: %s",
                 self._layer_name,

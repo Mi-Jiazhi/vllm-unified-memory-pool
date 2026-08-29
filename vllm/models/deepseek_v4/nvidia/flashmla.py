@@ -44,9 +44,11 @@ from vllm.v1.unified_kv.miss_detection import (
     detect_remote_pages,
 )
 from vllm.v1.unified_kv.peer_fetch import (
+    UKV_FAULT_HOST_INELIGIBLE,
     UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT,
     UKV_PEER_FETCH_FAULT_CTX_KEY,
     PeerFetchFault,
+    PeerFetchUnavailable,
     backend_publish_enabled,
 )
 from vllm.v1.unified_kv.replacement import PendingRemapKey
@@ -2081,6 +2083,20 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # backend thread anyway; drop the P-domain intent with it.
             backend_publish = False
             prepared = self._remote_staging_provider.submit(**submit_kwargs)
+        except PeerFetchUnavailable as exc:
+            # Strict mode (session READY): an eligibility failure aborts the
+            # step through the TP fault consensus instead of silently
+            # degrading to the host path. Leave `output` untouched — the
+            # step is discarded; later layers skip via the fault flag.
+            logger.error(
+                "Unified KV peer fetch ineligible on %s after READY: %s",
+                self.prefix,
+                exc,
+            )
+            get_forward_context().additional_kwargs[
+                UKV_PEER_FETCH_FAULT_CTX_KEY
+            ] = (UKV_FAULT_HOST_INELIGIBLE, 0)
+            return
         page_fetch_epoch_map = getattr(prepared, "page_fetch_epoch_map", None)
         if page_fetch_epoch_map is None:
             page_fetch_epoch_map = {}

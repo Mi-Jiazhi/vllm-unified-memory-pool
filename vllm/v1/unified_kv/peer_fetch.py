@@ -49,6 +49,21 @@ UKV_PEER_FETCH_FAULT_CTX_KEY = "ukv_peer_fetch_fault"
 # the bounded drain wait. Synthetic host codes start at 1000 so they can never
 # collide with the device-side UkvFault enum, which is append-only.
 UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT = 1001
+# A §14 eligibility failure after the session is READY. Before the strict
+# default this silently fell back to the host-mediated path (up to 30x slower
+# per affected layer); now it aborts the step through the TP consensus.
+UKV_FAULT_HOST_INELIGIBLE = 1002
+
+# Fail-closed by default: with a READY session, a fetch that cannot publish
+# raises through the fault consensus instead of silently degrading to the
+# host-mediated path. The pre-READY negotiation window still falls back (no
+# producer has attached yet). UNIFIED_KV_PEER_FETCH_STRICT=0 restores the
+# legacy silent fallback.
+_PEER_FETCH_STRICT = os.environ.get("UNIFIED_KV_PEER_FETCH_STRICT", "1") == "1"
+
+
+def peer_fetch_strict() -> bool:
+    return _PEER_FETCH_STRICT
 
 
 class PeerFetchFault(RuntimeError):
