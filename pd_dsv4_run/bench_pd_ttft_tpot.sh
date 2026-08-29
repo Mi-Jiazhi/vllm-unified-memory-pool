@@ -153,9 +153,12 @@ P_PID=$!
 # traces around the measured workload. Defaults as of 2026-08-29:
 # with_stack=ON (the python stacks are what make decode hot-path analysis
 # useful) and a bounded 8-step mid-flight window via BENCH_PROFILE_STEPS
-# (steady-state decode only; keeps with_stack traces small). Override with
-# BENCH_PROFILE_WITH_STACK=0 / BENCH_PROFILE_STEPS=<n> / BENCH_PROFILE_STEPS=""
-# to opt out.
+# (steady-state decode only; keeps with_stack traces small). The bench
+# driver's start/stop brackets the window, and the engine-side
+# max-iterations cap is the authoritative stop — the driver's token counter
+# lags under thinking-mode streaming and event-loop congestion.
+# Override with BENCH_PROFILE_WITH_STACK=0 / BENCH_PROFILE_STEPS=<n> /
+# BENCH_PROFILE_STEPS=0 to opt out.
 PROFILE_ARGS=()
 if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
   mkdir -p "$BENCH_PROFILE_DIR"
@@ -163,6 +166,7 @@ if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
     --profiler-config.profiler torch
     --profiler-config.torch_profiler_dir "$BENCH_PROFILE_DIR"
     --profiler-config.torch_profiler_with_stack="${BENCH_PROFILE_WITH_STACK:-true}"
+    --profiler-config.max-iterations "${BENCH_PROFILE_STEPS:-8}"
     --enable-layerwise-nvtx-tracing
   )
 fi
