@@ -1712,41 +1712,33 @@ class UnifiedKVStagingProvider:
         self,
         *,
         device: torch.device,
-        topk_i32: torch.Tensor,
-        is_remote: torch.Tensor,
         is_valid: torch.Tensor,
         prefill_request_ids: torch.Tensor,
         identity: _TokenIdentity,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Stage the publish/map kernel inputs into persistent buffers.
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Step-memoized uploads for the two layer-invariant publish inputs.
 
-        Two hazards motivate the copies (P0-2). First, caching-allocator
-        blocks are bound to their allocation stream: a transient input freed
-        while the Phase-B publish stream still reads it is a cross-stream
-        use-after-free, and provider-owned buffers never return to the pool.
-        Second, the per-layer sources are rewritten in place every layer —
-        the indexer rewrites ``topk_indices_buffer`` and detect rewrites its
-        workspace — so a kernel that runs a layer behind must read a
-        snapshot, not the live buffer. The copies below are stream-ordered
-        after this layer's detect and before the next layer's rewrite.
+        The per-layer inputs (topk_i32, is_remote) are NOT copied: their
+        source buffers are persistent (the model's topk_indices_buffer, the
+        detect workspace), so there is no allocator lifetime hazard, and the
+        next layer's rewrite is ordered behind this layer's publish by the
+        flag protocol itself — detect(i+1) on the main stream follows
+        graph(i), whose flag spin exits only after the release that follows
+        publish(i)'s reads (plan §1). A snapshot copy would buy nothing.
 
-        ``is_valid`` and the prefill ids are layer-invariant within a step,
-        so their uploads are memoized like the token ordinals; ``topk`` and
-        ``is_remote`` change per layer and copy every time.
+        ``is_valid`` (freshly allocated by the metadata builder each step)
+        and the prefill ids (negotiator cache, evicted past 32 entries) DO
+        return to the caching allocator; a backend-stream read racing the
+        main stream's reuse of the freed block is the use-after-free hazard
+        P0-2 covers. Both are step-invariant, so one upload per step into a
+        provider-owned buffer removes it at zero per-layer cost.
         """
-        n_tokens, topk = topk_i32.shape
-        key = (device, n_tokens, topk)
-        bufs = self._peer_fetch_input_buffers.get(key)
-        if bufs is None:
-            bufs = (
-                torch.empty((n_tokens, topk), dtype=torch.int32, device=device),
-                torch.empty((n_tokens, topk), dtype=torch.bool, device=device),
-                torch.empty((n_tokens,), dtype=torch.bool, device=device),
-            )
-            self._peer_fetch_input_buffers[key] = bufs
-        topk_buf, remote_buf, valid_buf = bufs
-        topk_buf.copy_(topk_i32, non_blocking=True)
-        remote_buf.copy_(is_remote, non_blocking=True)
+        n_tokens = is_valid.numel()
+        key = (device, n_tokens)
+        valid_buf = self._peer_fetch_input_buffers.get(key)
+        if valid_buf is None:
+            valid_buf = torch.empty((n_tokens,), dtype=torch.bool, device=device)
+            self._peer_fetch_input_buffers[key] = valid_buf
         valid_src = (identity, is_valid.data_ptr())
         if type(self)._peer_fetch_valid_src != valid_src:
             valid_buf.copy_(is_valid, non_blocking=True)
@@ -1763,7 +1755,7 @@ class UnifiedKVStagingProvider:
         if self._peer_fetch_prefill_id_src.get(id_key) is not identity:
             id_buf.copy_(prefill_request_ids, non_blocking=True)
             self._peer_fetch_prefill_id_src[id_key] = identity
-        return topk_buf, remote_buf, valid_buf, id_buf
+        return valid_buf, id_buf
 
     def _peer_fetch_eligibility(
         self,
@@ -1887,17 +1879,17 @@ class UnifiedKVStagingProvider:
             if topk_indices.dtype == torch.int32
             else topk_indices.to(dtype=torch.int32)
         )
-        # Snapshot every kernel input into provider-owned persistent buffers
-        # (P0-2): safe against allocator reseating and next-layer rewrites.
-        topk_i32, is_remote, is_valid, prefill_request_ids = (
-            self._peer_fetch_stage_publish_inputs(
-                device=device,
-                topk_i32=topk_i32,
-                is_remote=is_remote,
-                is_valid=is_valid,
-                prefill_request_ids=prefill_request_ids,
-                identity=identity,
-            )
+        # topk_i32 and is_remote are read by the publish/map kernels
+        # unchanged: their sources are persistent buffers, and the next
+        # layer's rewrite is ordered behind this layer's publish by the flag
+        # protocol itself (detect(i+1) follows graph(i) whose spin exits only
+        # after the release that follows publish(i)'s reads — plan §1).
+        # Only the two step-invariant, allocator-owned inputs are staged.
+        is_valid, prefill_request_ids = self._peer_fetch_stage_publish_inputs(
+            device=device,
+            is_valid=is_valid,
+            prefill_request_ids=prefill_request_ids,
+            identity=identity,
         )
         # No is_remote & is_valid precompute: both peer-fetch kernels take
         # the two masks separately and combine them in-kernel.
