@@ -267,5 +267,16 @@
    fail-fast;故障注入测试需开 debug gate。
 5. fault word 在 **device** 内存而非 pinned:device 原子写 host pinned 在 PCIe 平台不保证;wait_host 读回。
 
-验证状态:tests/v1/unified_kv 506 绿(test_capacity_overflow_faults 为存量失败,与本计划无关);feature bs=1 精确回归 PASS;P/D bs=1
-精确回归 BP=0/1 均 PASS;bs=3 on/off 对拍、bench trace、py-spy/nsys 待跑。
+验证状态(2026-08-29 终态):
+- tests/v1/unified_kv **512 绿**(含新增 test_backend_publish.py 6 项;test_capacity_overflow_faults 为存量失败,与本计划无关)。
+- feature bs=1 精确回归 PASS;P/D bs=1 精确回归 BP=0/1 均 PASS。
+- **bs=3 on/off 对拍 PASS**(`UNIFIED_KV_PD_BATCH_SIZES=3`,两侧均与 bs=1 fixture 逐 token 精确匹配;P 域激活经启动日志确认:
+  `backend_publish_ok=True` ×21 层、`backend publish worker ready` ×4 rank)。注意:本 fork 默认 async scheduling 开(上游 None→True
+  语义),而 §8 将其列为回退触发 → 对拍/bench 在 decode 侧 `--no-async-scheduling` 下进行;async 下的 P 域激活是后续工作。
+- bench bs=16/32(64 tok,no-async,unified 模式):bs=32 TPOT **39.8 → 33.7ms(-15%)**;bs=16 持平(37.2 → 37.9ms,噪声内)。
+- 故障注入(plan §9.4)以 kernel 级单测覆盖:延迟 publish → flag 超时写本地 fault 字(test_flag_spin_timeout_*);
+  延迟 map → P0-1 序(test_publish_worker_releases_flag_after_map,flag=1 蕴含 map 写完);慢 producer → bound 关系断言
+  (flag bound = 2× slot-wait)。端到端注入未做。
+- py-spy 未做:P 线程无 GIL 是构造保证(纯 C++ std::thread,任务只含 POD + at::Tensor,无任何 Python 调用);
+  行为证据是 bs=32 TPOT 改善而非退化。
+
