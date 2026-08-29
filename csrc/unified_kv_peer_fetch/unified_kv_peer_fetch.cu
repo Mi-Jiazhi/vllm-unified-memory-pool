@@ -43,6 +43,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+
 namespace py = pybind11;
 
 #define CHECK_CUDA(call)                                                      \
@@ -4192,6 +4196,50 @@ class UkvPublishWorker {
 
   void run() {
     pthread_setname_np(pthread_self(), "ukv-publish");
+    // Pin like the admission worker (ukv-admission), but one slot further
+    // into the allowed set so the two helper threads never share a core:
+    // "off" disables, an integer selects explicitly, unset auto-selects by
+    // PID hash + 1.
+    {
+      const char* core_env = std::getenv("UNIFIED_KV_PUBLISH_CORE");
+      int target = -1;
+      if (core_env != nullptr && std::string(core_env) == "off") {
+        target = -1;
+      } else if (core_env != nullptr) {
+        try {
+          target = std::stoi(core_env);
+        } catch (const std::exception&) {
+          target = -1;
+        }
+      } else {
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+          int count = CPU_COUNT(&allowed);
+          if (count > 1) {
+            int ordinal =
+                static_cast<int>((static_cast<uint64_t>(getpid()) + 1) %
+                                 static_cast<uint64_t>(count));
+            int seen = 0;
+            for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+              if (CPU_ISSET(cpu, &allowed)) {
+                if (seen == ordinal) {
+                  target = cpu;
+                  break;
+                }
+                ++seen;
+              }
+            }
+          }
+        }
+      }
+      if (target >= 0) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(target, &mask);
+        sched_setaffinity(0, sizeof(mask), &mask);
+      }
+    }
     const c10::cuda::CUDAGuard device_guard(
         static_cast<c10::DeviceIndex>(device_index_));
     const auto pub_stream =
