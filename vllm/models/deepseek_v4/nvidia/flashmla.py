@@ -1615,7 +1615,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             return
         if self._fused_split_fn is None:
             flag_slot = -1
-            if self._backend_publish_ok():
+            bp_ok = self._backend_publish_ok()
+            logger.info_once(
+                "Unified KV fused capture on %s: backend_publish_ok=%s",
+                self.prefix,
+                bp_ok,
+            )
+            if bp_ok:
                 # The flag buffer's address is baked into every captured
                 # graph, so it must be sized once for all publishing layers
                 # before the first capture.

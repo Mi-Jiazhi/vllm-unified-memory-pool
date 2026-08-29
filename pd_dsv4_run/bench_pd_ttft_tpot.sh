@@ -188,6 +188,7 @@ env "${D_ENV[@]}" \
   "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.85}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \
+  ${UNIFIED_KV_PD_DECODE_EXTRA_ARGS:-} \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' \
   "${PROFILE_ARGS[@]}" \
   >"/tmp/bench_${MODE}_decode.log" 2>&1 &
