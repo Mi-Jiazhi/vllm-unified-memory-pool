@@ -166,7 +166,7 @@ if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
     --profiler-config.profiler torch
     --profiler-config.torch_profiler_dir "$BENCH_PROFILE_DIR"
     --profiler-config.torch_profiler_with_stack="${BENCH_PROFILE_WITH_STACK:-true}"
-    --profiler-config.max-iterations "${BENCH_PROFILE_STEPS:-8}"
+    --profiler-config.max_iterations "${BENCH_PROFILE_STEPS:-8}"
     --enable-layerwise-nvtx-tracing
   )
 fi
