@@ -851,7 +851,8 @@ class AdmissionWorker {
               int64_t tokens_per_page, int64_t num_requests,
               int64_t staging_slot_base, at::Tensor block_table_cpu,
               at::Tensor block_table_gpu, at::Tensor block_table_row_lens,
-              py::object row_index_map, py::object mirror_requests) {
+              py::object row_index_map, py::object mirror_requests,
+              py::object on_complete) {
     TORCH_CHECK(persistent_cache.dim() == 3 &&
                     persistent_cache.size(-1) == 584,
                 "persistent cache must have shape [blocks, storage, 584]");
@@ -897,6 +898,11 @@ class AdmissionWorker {
     // Steal the pybind reference (submit runs with the GIL held).
     if (!mirror_requests.is_none()) {
       task->mirror_requests = mirror_requests.release().ptr();
+    }
+    // Same steal for the completion callback: invoked on the worker thread
+    // under a fresh GIL once the copies are known complete (drain offload).
+    if (!on_complete.is_none()) {
+      task->on_complete = on_complete.release().ptr();
     }
     task->inputs_ready = make_event();
     {
@@ -987,6 +993,7 @@ class AdmissionWorker {
     at::Tensor block_table_row_lens;
     std::vector<int64_t> row_indices;
     PyObject* mirror_requests = nullptr;  // stolen reference
+    PyObject* on_complete = nullptr;      // stolen reference, None if unset
   };
 
   struct Done {
@@ -1091,6 +1098,33 @@ class AdmissionWorker {
       // reference here.
       if (task->consumed_set) {
         task->consumed = nullptr;
+      }
+      // Drain offload: on success the worker itself runs the completion
+      // callback (partition-release bookkeeping) before publishing done_,
+      // so the main thread's drain is a pure flag read in steady state. The
+      // callback needs the GIL; its failure is routed into done.error like a
+      // process() failure so the main thread still observes it.
+      if (task->on_complete != nullptr) {
+        if (done.error == nullptr) {
+          try {
+            py::gil_scoped_acquire acquire;
+            py::object callback =
+                py::reinterpret_steal<py::object>(task->on_complete);
+            task->on_complete = nullptr;
+            callback();
+          } catch (const py::error_already_set& error) {
+            done.error = std::make_exception_ptr(
+                std::runtime_error(
+                    std::string("Unified KV admission completion callback "
+                                "failed: ") +
+                    error.what()));
+          }
+        }
+        if (task->on_complete != nullptr) {
+          // Error path: never invoked; release the stolen reference.
+          Py_DECREF(task->on_complete);
+          task->on_complete = nullptr;
+        }
       }
       {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1488,7 +1522,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("block_table_gpu") = py::none(),
            py::arg("block_table_row_lens") = py::none(),
            py::arg("row_index_map") = py::none(),
-           py::arg("mirror_requests") = py::none())
+           py::arg("mirror_requests") = py::none(),
+           py::arg("on_complete") = py::none())
       .def("signal_consumed", &AdmissionWorker::signal_consumed,
            py::arg("tag"), py::arg("consumed_event"))
       .def("wait_result", &AdmissionWorker::wait_result, py::arg("tag"),

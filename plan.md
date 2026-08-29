@@ -267,7 +267,7 @@
    fail-fast;故障注入测试需开 debug gate。
 5. fault word 在 **device** 内存而非 pinned:device 原子写 host pinned 在 PCIe 平台不保证;wait_host 读回。
 
-验证状态(2026-08-29 终态):
+验证状态(2026-08-29 终态，其后有增补):
 - tests/v1/unified_kv **512 绿**(含新增 test_backend_publish.py 6 项;test_capacity_overflow_faults 为存量失败,与本计划无关)。
 - feature bs=1 精确回归 PASS;P/D bs=1 精确回归 BP=0/1 均 PASS。
 - **bs=3 on/off 对拍 PASS**(`UNIFIED_KV_PD_BATCH_SIZES=3`,两侧均与 bs=1 fixture 逐 token 精确匹配;P 域激活经启动日志确认:
@@ -280,3 +280,13 @@
 - py-spy 未做:P 线程无 GIL 是构造保证(纯 C++ std::thread,任务只含 POD + at::Tensor,无任何 Python 调用);
   行为证据是 bs=32 TPOT 改善而非退化。
 
+---
+## 增补:drain 层间部分下沉到 A 线程(2026-08-29 晚,§7 完整版)
+
+B-2 只把 copies 的 device 等待挪进 A;分区释放簿记(release_event)仍在 M 的 drain。实测 8-step trace:drain 每层 p50 34.5µs、p90 214µs,
+~95% 是 cv 等 A 完成 i-2。该等待是分区资源背压,不可消除只可转移;可挪的是簿记与"已完成情形的 cv 往返"。
+
+落地方案:A 的 process() 成功后、done_ 发布前,经 GIL 调 on_complete 回调(release_after_host_sync + pending pop);M 的 drain 退化为
+pending 标志检查,pending 不在即返回。非 mirror 模式不挂回调(remaps 的消费者在 M)。step 边界 drain(gpu_model_runner._update_states
+前的 patch 可见性 rendezvous)明确保留在 M。arena 状态机不加锁:A 的 release 与 M 的 begin 之间有 pending-pop 作 happens-before
+(GIL 内存屏障),begin 仍是单写者。

@@ -24,6 +24,7 @@ the flow without changing its semantics:
 
 from __future__ import annotations
 
+import functools
 import os
 import time
 from bisect import bisect_left
@@ -149,6 +150,19 @@ class AdmissionPipeline:
         if partition in self._pending:
             raise RuntimeError("admission pipeline already has a pending layer")
         self._tag += 1
+        mirror_mode = mirror_requests is not None
+        # Drain offload: in mirror mode the worker thread owns the whole
+        # chain including the Python mirror replay, so it can also do the
+        # partition-release bookkeeping at the exact moment it knows the
+        # copies are complete. The main thread's drain then degenerates to a
+        # flag read (and a rare wait when the worker genuinely lags). The
+        # non-mirror path keeps the remaps consumer on the drain, so no
+        # callback is registered there.
+        on_complete = None
+        if mirror_mode:
+            on_complete = functools.partial(
+                self._on_admission_complete, partition, prepared, provider
+            )
         self._worker.submit(
             self._tag,
             page_ids,
@@ -175,16 +189,30 @@ class AdmissionPipeline:
             block_table_row_lens,
             row_index_map,
             mirror_requests,
+            on_complete,
         )
         self._pending[partition] = (
             self._tag,
             prepared,
             provider,
-            mirror_requests is not None,
+            mirror_mode,
             worker_patch,
             worker_patch_batch,
         )
         self._last_submit_partition = partition
+
+    def _on_admission_complete(self, partition, prepared, provider) -> None:
+        """Worker-thread completion hook: release the arena partition.
+
+        Runs on the admission worker (under the GIL) after its copies are
+        known complete — the only thread that can know that without a wait.
+        Popping the pending slot is what turns the main thread's drain into
+        a no-op.
+        """
+        try:
+            provider.release_after_host_sync(prepared)
+        finally:
+            self._pending.pop(partition, None)
 
     def signal_consumed(self, prepared) -> None:
         """Report that this layer's staging-consuming kernels are queued.
@@ -210,8 +238,11 @@ class AdmissionPipeline:
     def drain(self, partition: int = 0) -> None:
         """Finish the partition's pending layer: patch, release the arena half.
 
-        Blocks only while the worker thread genuinely lags; in steady state
-        one full extra layer of work covered the admission latency.
+        Mirror-mode layers self-release on the worker thread (the completion
+        callback registered at submit), so a pending slot is present here
+        only while the worker genuinely lags — the wait is then real
+        backpressure, not bookkeeping. The non-mirror path still consumes
+        the remaps and releases here.
         """
         pending = self._pending.pop(partition, None)
         if pending is None:
@@ -227,10 +258,12 @@ class AdmissionPipeline:
         t0 = time.perf_counter_ns() if _DRAIN_TIMING else 0
         if mirror_mode:
             # The worker already patched the persistent tables and replayed
-            # the Python mirror; the drain only waits and releases.
+            # the Python mirror; the partition release is done by its
+            # completion callback. A still-pending slot means the worker is
+            # behind: wait (propagating any worker error); the callback ran
+            # before done_ was published, so the release is already done.
             self._worker.wait_result_discard(tag)
             t1 = time.perf_counter_ns() if _DRAIN_TIMING else 0
-            remaps = ()
         else:
             remaps = self._worker.wait_result(tag)
             t1 = time.perf_counter_ns() if _DRAIN_TIMING else 0
@@ -242,10 +275,10 @@ class AdmissionPipeline:
                 else:
                     for remap in remaps:
                         worker_patch(remap)
+            provider.release_after_host_sync(prepared)
         # The worker has consumed every queued edge for this partition;
         # one-off fallback events may now be collected.
         self._one_off_consumed_events.clear()
-        provider.release_after_host_sync(prepared)
         if _DRAIN_TIMING:
             _record_drain_timing(t1 - t0, time.perf_counter_ns() - t0)
 
