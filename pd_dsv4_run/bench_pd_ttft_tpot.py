@@ -113,9 +113,13 @@ async def one_request(
                     if not choices:
                         continue
                     delta = choices[0].get("delta") or {}
-                    if delta.get("content"):
+                    # Thinking mode streams the reasoning preamble as
+                    # reasoning_content; counting only content would stall
+                    # the profile controller's step window until the answer
+                    # phase, inflating the trace to the whole decode.
+                    if delta.get("content") or delta.get("reasoning_content"):
                         token_times.append(time.perf_counter())
-                        text_parts.append(delta["content"])
+                        text_parts.append(delta.get("content") or "")
                         if progress is not None:
                             progress["counts"][index] = len(token_times)
     finally:
