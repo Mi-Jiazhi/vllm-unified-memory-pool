@@ -11,7 +11,7 @@ for the whole run (the historical ~35ms/~90ms TPOT bimodality).
 import pytest
 
 from vllm.v1.unified_kv import worker_placement
-from vllm.v1.unified_kv.worker_placement import _admission_pin_core
+from vllm.v1.unified_kv.worker_placement import _admission_pin_cores
 
 
 def _physical_core(cpu: int) -> frozenset:
@@ -22,8 +22,15 @@ def _physical_core(cpu: int) -> frozenset:
 
 
 @pytest.mark.parametrize("main_cpu", [0, 96])
-def test_rank_indexed_pins_are_distinct(monkeypatch, main_cpu):
-    """Ranks 0..3 pick pairwise-distinct physical cores for any main CPU."""
+@pytest.mark.parametrize("lanes", [1, 3])
+def test_rank_indexed_pins_are_distinct(monkeypatch, main_cpu, lanes):
+    """Ranks 0..3 x lanes pick pairwise-distinct physical cores.
+
+    Lanes are as dangerous as ranks here: three admission threads in one
+    process sharing a core would serialize the very pipeline the lanes exist
+    to parallelize, and collisions across ranks reproduce the allreduce
+    straggler.
+    """
 
     def fake_current_cpu():
         return main_cpu
@@ -40,11 +47,14 @@ def test_rank_indexed_pins_are_distinct(monkeypatch, main_cpu):
         ps, "get_tensor_model_parallel_rank", lambda: next(it, 3)
     )
 
-    picks = [_admission_pin_core() for _ in ranks]
-    assert all(p is not None for p in picks)
+    picks: list[int] = []
+    for _ in ranks:
+        got = _admission_pin_cores(lanes)
+        assert got is not None and len(got) == lanes
+        picks.extend(got)
     cores = [_physical_core(p) for p in picks]
     assert len({c for c in cores}) == len(cores), (
-        f"admission pins collide across ranks: {picks}"
+        f"admission pins collide across ranks/lanes: {picks}"
     )
     # The worker must not share a physical core with its own main thread.
     main_core = _physical_core(main_cpu)
@@ -52,11 +62,12 @@ def test_rank_indexed_pins_are_distinct(monkeypatch, main_cpu):
 
 
 def test_uninitialized_falls_back_to_hash(monkeypatch):
-    """Without parallel state the pid-hash fallback still returns a core."""
+    """Without parallel state the pid-hash fallback still returns cores."""
     monkeypatch.setattr(worker_placement, "_current_cpu", lambda: 0)
     import vllm.distributed.parallel_state as ps
 
     monkeypatch.setattr(ps, "model_parallel_is_initialized", lambda: False)
-    pick = _admission_pin_core()
-    assert pick is not None
-    assert _physical_core(pick) != _physical_core(0)
+    picks = _admission_pin_cores(3)
+    assert picks is not None and len(picks) == 3
+    assert len({_physical_core(p) for p in picks}) == 3
+    assert all(_physical_core(p) != _physical_core(0) for p in picks)

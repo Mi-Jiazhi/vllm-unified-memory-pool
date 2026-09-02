@@ -4867,30 +4867,47 @@ class GPUModelRunner(
                 # A peer-fetch fault on any one TP rank was deferred (see
                 # flashmla.py) rather than raised mid-forward, to avoid
                 # stranding sibling ranks in a collective they'd never
-                # complete. Reach consensus with one cheap, unconditional
-                # all-reduce every step, then raise on every rank together.
-                # The flag is a single CPU int, so the consensus runs on
-                # the TP gloo group: no H2D staging (the old torch.tensor(
-                # device=...) did a synchronizing pageable copy), no NCCL
-                # launch (~200us of host wrapper), and no .item() readback
-                # that drained the whole forward stream. The brief host
-                # barrier overlaps the in-flight forward on the GPU, and
-                # every rank hits this unconditional point each step, so it
-                # cannot deadlock.
+                # complete.
+                #
+                # UNIFIED_KV_DEBUG_CHECK_FAULT=1 (debug): reach consensus
+                # with one cheap, unconditional gloo all-reduce every step,
+                # then raise on every rank together. The flag is a single
+                # CPU int: no H2D staging, no NCCL launch, no .item()
+                # readback. The brief host barrier overlaps the in-flight
+                # forward on the GPU, and every rank hits this unconditional
+                # point each step, so it cannot deadlock.
+                #
+                # Default (production): skip the per-step barrier entirely —
+                # raise the local fault directly. A rank that faults while
+                # its siblings continue will strand them in a later
+                # collective (NCCL watchdog territory); that is the accepted
+                # trade for never paying the barrier on the fault-free path.
+                from vllm.v1.unified_kv.staging_provider import (
+                    _fault_check_debug_enabled,
+                )
+
                 local_fault = get_forward_context().additional_kwargs.get(
                     UKV_PEER_FETCH_FAULT_CTX_KEY
                 ) or self._unified_kv_deferred_admission_error
                 self._unified_kv_deferred_admission_error = None
-                self._fault_flag_cpu_np[0] = 1 if local_fault is not None else 0
-                torch.distributed.all_reduce(
-                    self._fault_flag_cpu, group=get_tp_group().cpu_group
-                )
-                if self._fault_flag_cpu_np[0] > 0:
+                if _fault_check_debug_enabled():
+                    self._fault_flag_cpu_np[0] = 1 if local_fault is not None else 0
+                    torch.distributed.all_reduce(
+                        self._fault_flag_cpu, group=get_tp_group().cpu_group
+                    )
+                    if self._fault_flag_cpu_np[0] > 0:
+                        raise RuntimeError(
+                            "Unified KV peer fetch faulted on at least one TP "
+                            f"rank this step (local fault: {local_fault}); "
+                            "aborting the whole TP group together instead of "
+                            "leaving siblings deadlocked on a collective."
+                        )
+                elif local_fault is not None:
                     raise RuntimeError(
-                        "Unified KV peer fetch faulted on at least one TP "
-                        f"rank this step (local fault: {local_fault}); "
-                        "aborting the whole TP group together instead of "
-                        "leaving siblings deadlocked on a collective."
+                        f"Unified KV peer fetch faulted on this TP rank "
+                        f"(fault: {local_fault}); the debug fault consensus "
+                        "(UNIFIED_KV_DEBUG_CHECK_FAULT=1) is off, so sibling "
+                        "ranks are not being brought down in step."
                     )
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):

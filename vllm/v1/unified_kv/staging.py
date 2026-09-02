@@ -25,6 +25,7 @@ See docs/design/unified-kv-staging-workspace.md.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 
@@ -118,7 +119,6 @@ def compute_staging_geometry(
         ("max_model_len", max_model_len),
         ("index_topk", index_topk),
         ("staging_max_bytes", staging_max_bytes),
-        ("max_decode_rows", max_decode_rows),
     ):
         if value <= 0:
             raise ValueError(f"{name} must be positive, got {value}.")
@@ -248,6 +248,10 @@ class WorkerStagingWorkspace:
         self._active_owners: list[tuple[int, int] | None] = [None] * partitions
         self._cursors: list[int] = [0] * partitions
         self._next_partition = 0
+        # Guards owner/cursor state against the release race between the main
+        # thread's drain and the admission worker's completion callback: the
+        # idempotent prepared.released check is only atomic under this lock.
+        self._lock = threading.Lock()
         # Partition of the most recent begin_event; the fetch publisher reads
         # it to derive the producer's staging slot base for the event.
         self.current_partition = 0
@@ -289,20 +293,31 @@ class WorkerStagingWorkspace:
 
     def begin_event(self, namespace_id: int) -> int:
         """Claim the next partition for a new event; return its epoch."""
-        partition = self._next_partition
-        if self.partitions > 1:
-            self._next_partition = (self._next_partition + 1) % self.partitions
-        if self._active_owners[partition] is not None:
-            raise RuntimeError(
-                f"Unified KV worker staging workspace partition {partition} "
-                f"is already owned by event {self._active_owners[partition]}."
-            )
-        epoch = self._epochs.get(namespace_id, 0) + 1
-        self._epochs[namespace_id] = epoch
-        self._active_owners[partition] = (namespace_id, epoch)
-        self._cursors[partition] = self.partition_slot_base(partition)
-        self.current_partition = partition
-        return epoch
+        with self._lock:
+            partition = self._next_partition
+            if self.partitions > 1:
+                self._next_partition = (self._next_partition + 1) % self.partitions
+            if self._active_owners[partition] is not None:
+                raise RuntimeError(
+                    f"Unified KV worker staging workspace partition {partition} "
+                    f"is already owned by event {self._active_owners[partition]} "
+                    f"(begin ns={namespace_id} epochs={self._epochs} "
+                    f"owners={self._active_owners})."
+                )
+            epoch = self._epochs.get(namespace_id, 0) + 1
+            self._epochs[namespace_id] = epoch
+            self._active_owners[partition] = (namespace_id, epoch)
+            self._cursors[partition] = self.partition_slot_base(partition)
+            self.current_partition = partition
+            import os as _os
+
+            if _os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
+                print(
+                    f"ukv-drain: begin ns={namespace_id} epoch={epoch} "
+                    f"p={partition}",
+                    flush=True,
+                )
+            return epoch
 
     def reserve(self, namespace_id: int, fetch_epoch: int, page_count: int) -> range:
         """Reserve consecutive slots for the active event."""
@@ -334,18 +349,29 @@ class WorkerStagingWorkspace:
 
     def release_event(self, namespace_id: int, epoch: int) -> int:
         """Reset the active event in constant time if its owner token matches."""
+        with self._lock:
+            return self._release_event_locked(namespace_id, epoch)
+
+    def _release_event_locked(self, namespace_id: int, epoch: int) -> int:
         owner = (namespace_id, epoch)
         matches = [p for p in range(self.partitions)
                    if self._active_owners[p] == owner]
         if not matches:
             raise RuntimeError(
                 "Unified KV worker staging release does not own the arena: "
-                f"expected owner {owner}."
+                f"expected owner {owner} (owners={self._active_owners})."
             )
         partition = matches[0]
         released = self._cursors[partition]
         self._cursors[partition] = self.partition_slot_base(partition)
         self._active_owners[partition] = None
+        import os as _os
+
+        if _os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
+            print(
+                f"ukv-drain: release ns={namespace_id} epoch={epoch} p={partition}",
+                flush=True,
+            )
         return released
 
     def release_after_event(

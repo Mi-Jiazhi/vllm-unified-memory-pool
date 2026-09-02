@@ -422,6 +422,17 @@ class PeerFetchSession:
         return self._in_stream_completion
 
     @property
+    def control_ptr(self) -> int:
+        """Device address of the shared FetchControl block, 0 once closed.
+
+        Exposed for consumers that need the fetch-landed edge on a stream of
+        their own (the admission worker's staging->persistent copies): the
+        producer signals completion by storing into this block, so ordering
+        against it is a spin on ``completion_seq``, not a CUDA event.
+        """
+        return 0 if self._closed else self._control_ptr
+
+    @property
     def rejected(self) -> str | None:
         return self._rejected
 

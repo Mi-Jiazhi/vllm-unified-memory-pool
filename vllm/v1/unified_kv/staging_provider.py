@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -2605,6 +2606,8 @@ class UnifiedKVStagingProvider:
         """
         if prepared.released or prepared.staged:
             return
+        import os as _os
+
         try:
             check_fault = getattr(prepared.ticket, "check_fault", None)
             if check_fault is None:
@@ -2614,6 +2617,12 @@ class UnifiedKVStagingProvider:
                 if _fault_check_debug_enabled():
                     check_fault()
             if self._arena.is_stale(prepared.namespace_id, prepared.fetch_epoch):
+                if _os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
+                    print(
+                        f"ukv-drain {self._layer_name}: STALE-ABORT "
+                        f"ns={prepared.namespace_id} epoch={prepared.fetch_epoch}",
+                        flush=True,
+                    )
                 self.abort(prepared)
                 raise RuntimeError(
                     f"Unified KV staging completion for layer {self._layer_name!r} "
@@ -2648,15 +2657,39 @@ class UnifiedKVStagingProvider:
         before the next fetch claims the arena, so recording and syncing a
         stream event here would only re-wait for work that is already done.
         Non-workspace arenas keep the evented path.
+
+        Called from both the main thread (drain) and the admission worker
+        (completion callback): the prepared.released check plus the arena
+        release must be atomic against that race, so the workspace path
+        double-checks under the arena lock.
+
+        The workspace release is pure host bookkeeping (a cursor reset), so it
+        is safe from either thread: reuse of the partition is ordered on the
+        device by the main thread's wait on the per-partition copies-done
+        event. The evented fallback below is not — it records on the *calling*
+        thread's current stream, which off the main thread is the worker's own
+        stream and would not cover the consuming attention. That path is
+        therefore refused from the worker thread rather than silently
+        under-ordering the release.
         """
         if prepared.released:
             return
         arena = self._arena
         if not isinstance(arena, WorkerStagingWorkspace):
+            if threading.current_thread() is not threading.main_thread():
+                raise RuntimeError(
+                    "Unified KV: release_after_host_sync on a non-workspace "
+                    "arena must run on the main thread; its event would "
+                    "otherwise record on the admission worker's stream and "
+                    "miss the consuming attention."
+                )
             self.release_after_current_stream(prepared)
             return
-        arena.release_event(prepared.namespace_id, prepared.fetch_epoch)
-        prepared.released = True
+        with arena._lock:
+            if prepared.released:
+                return
+            arena._release_event_locked(prepared.namespace_id, prepared.fetch_epoch)
+            prepared.released = True
 
     def release_after_current_stream(self, prepared: PreparedStagingFetch) -> None:
         if prepared.released:
@@ -2690,8 +2723,15 @@ class UnifiedKVStagingProvider:
             try:
                 prepared.ticket.close()
             finally:
-                arena.release_event(prepared.namespace_id, prepared.fetch_epoch)
-                prepared.released = True
+                # Same double-check protocol as release_after_host_sync:
+                # the admission worker's completion callback may have
+                # released concurrently.
+                with arena._lock:
+                    if not prepared.released:
+                        arena._release_event_locked(
+                            prepared.namespace_id, prepared.fetch_epoch
+                        )
+                        prepared.released = True
             return
         try:
             prepared.ticket.close()

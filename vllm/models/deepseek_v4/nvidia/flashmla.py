@@ -57,7 +57,10 @@ from vllm.v1.unified_kv.split_attention import (
     fused_merge_and_sink,
     mask_compact_and_resolve_global,
 )
-from vllm.v1.unified_kv.worker_placement import admit_worker_pages
+from vllm.v1.unified_kv.worker_placement import (
+    EARLY_INPUTS_READY,
+    admit_worker_pages,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
@@ -829,6 +832,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         detect_graph=self._detect_graph_for(),
                         detect_workspace=self._detect_ws,
                     )
+                    # The admission worker's grouping D2H reads only what
+                    # detect just produced, so arm its ordering edge here
+                    # rather than letting submit() record one behind the
+                    # peer-fetch publish kernels (~46us of unrelated GPU work
+                    # per layer). A marked layer that never reaches submit()
+                    # costs nothing: the event ring reuses the slot.
+                    self._mark_admission_inputs_ready(attn_metadata)
                     if _MISS_TRACE_PATH is not None:
                         _trace_decode_miss(
                             self.prefix,
@@ -1158,6 +1168,36 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
             self._detect_graph = EagerSegmentGraph(f"ukv-detect:{self.prefix}")
         return self._detect_graph
+
+    def _mark_admission_inputs_ready(self, attn_metadata) -> None:
+        """Arm the admission worker's grouping-D2H ordering edge here.
+
+        That D2H reads only the miss-detection outputs, so its edge belongs
+        right after detect. ``submit`` records one otherwise, but by then the
+        peer-fetch publish kernels are queued ahead of it and the worker waits
+        out GPU work it has no dependency on.
+
+        The guards mirror the ones :meth:`_forward_decode_split` uses to
+        resolve the pipeline, so a layer marks only when the same layer's
+        ``submit`` will claim the mark.
+        """
+        if not EARLY_INPUTS_READY:
+            return
+        config = get_unified_kv_config()
+        if (
+            not config.worker_page_placement
+            or config.conserve_pool
+            or not getattr(config, "worker_placement_fast_path", False)
+        ):
+            return
+        worker_lru = getattr(attn_metadata, "unified_kv_worker_lru", None)
+        if worker_lru is None:
+            return
+        from vllm.v1.unified_kv.worker_placement import get_admission_pipeline
+
+        pipeline = get_admission_pipeline(worker_lru)
+        if pipeline is not None:
+            pipeline.mark_inputs_ready(self.prefix)
 
     def _local_head(
         self,
@@ -2022,6 +2062,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             )
 
             admission_pipeline = get_admission_pipeline(worker_lru)
+        if os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
+            print(
+                f"ukv-drain {self.prefix}: pipeline={'Y' if admission_pipeline is not None else 'N'} "
+                f"worker_placement={worker_placement} fast_path={fast_path} "
+                f"worker_lru={'Y' if worker_lru is not None else 'N'}",
+                flush=True,
+            )
         if admission_pipeline is not None:
             # With a double-buffered workspace this layer's fetch claims the
             # partition last used two layers back, so the drain only waits
@@ -2109,6 +2156,16 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             and persistent_kv_cache is not None
             and getattr(prepared, "compact_slots", False)
         )
+        if os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
+            print(
+                f"ukv-drain {self.prefix}: async_admission={async_admission} "
+                f"ns={getattr(prepared, 'namespace_id', '?')} "
+                f"epoch={getattr(prepared, 'fetch_epoch', '?')} "
+                f"compact={getattr(prepared, 'compact_slots', '?')} "
+                f"consumed_ev={getattr(prepared, 'consumed_event', None) is not None} "
+                f"pkv={'Y' if persistent_kv_cache is not None else 'N'}",
+                flush=True,
+            )
         if async_admission:
             # The C++ admission worker owns the whole per-layer chain: it
             # resolves each request's batch row from the req_id->row dict,
@@ -2631,12 +2688,17 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # record it and return normally so every rank stays in lockstep;
             # gpu_model_runner checks this after the full forward pass and
             # raises on every rank together.
-            if async_admission:
-                # Unblock the worker thread; its result is discarded with the
-                # doomed step, and the abort below releases the arena.
-                admission_pipeline.discard()
-            torch.accelerator.synchronize()
-            self._remote_staging_provider.abort(prepared)
+            try:
+                if async_admission:
+                    # Unblock the worker thread; its result is discarded with
+                    # the doomed step, and the abort below releases the arena.
+                    admission_pipeline.discard()
+            finally:
+                # The abort must run even when discard rethrows a worker
+                # error: a skipped abort leaves the partition owned and the
+                # next step's begin_event fails closed with "already owned".
+                torch.accelerator.synchronize()
+                self._remote_staging_provider.abort(prepared)
             get_forward_context().additional_kwargs[UKV_PEER_FETCH_FAULT_CTX_KEY] = (
                 fault.fault_code,
                 fault.fault_detail,
@@ -2644,10 +2706,12 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         except Exception:
             # Error paths are rare; synchronize before recycling slots in case
             # a CUDA launch succeeded before a later host-side exception.
-            if async_admission:
-                admission_pipeline.discard()
-            torch.accelerator.synchronize()
-            self._remote_staging_provider.abort(prepared)
+            try:
+                if async_admission:
+                    admission_pipeline.discard()
+            finally:
+                torch.accelerator.synchronize()
+                self._remote_staging_provider.abort(prepared)
             raise
 
     def _admit_worker_pages_fast(

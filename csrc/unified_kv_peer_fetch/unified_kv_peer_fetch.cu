@@ -2716,6 +2716,219 @@ int64_t ukv_bitmap_words_per_request() { return UKV_BITMAP_WORDS_PER_REQUEST; }
 int64_t ukv_persistent_ctas() { return UKV_PERSISTENT_CTAS; }
 
 // ---------------------------------------------------------------------------
+// Page grouping for the admission worker (Tier 2)
+//
+// The admission worker needs, per request, the sorted distinct SELECTED pages
+// and the sorted distinct MISS pages. It used to compute both by pulling the
+// full [num_tokens, topk] page/remote tensors to the host and running the same
+// per-request bitmap the GPU already runs for the fetch plan -- 91us of host
+// time per layer, and a second implementation of an algorithm whose output the
+// compact-slot contract requires to be bit-identical to the first.
+//
+// These kernels produce both CSRs on the device instead. They are deliberately
+// separate from ukv_{mark,count,publish}_miss_pages_kernel above: that path is
+// tied to the wire format (it writes FetchRequest and release-stores
+// request_ready), whereas this one is decode-local and must also cover the
+// selected pages, which never go on the wire.
+//
+// The inputs mirror group_pages_by_request exactly (page ids already reduced
+// from token indices, with negative entries marking "not selected" / "not a
+// miss"), so this is a drop-in replacement and the differential test can drive
+// both from one set of arguments.
+// ---------------------------------------------------------------------------
+
+__global__ void ukv_mark_group_pages_kernel(
+    const int32_t* __restrict__ page_ids,      // [num_tokens, width]
+    const int32_t* __restrict__ remote_pages,  // [num_tokens, width]
+    const bool* __restrict__ is_valid,         // [num_tokens] or null
+    const int32_t* __restrict__ token_to_request,  // [num_tokens]
+    int num_tokens, int width, int num_requests,
+    uint32_t* __restrict__ selected_bitmap,  // [num_requests, words]
+    uint32_t* __restrict__ miss_bitmap) {
+  const int64_t total = static_cast<int64_t>(num_tokens) * width;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  int64_t flat = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (; flat < total; flat += stride) {
+    const int row = static_cast<int>(flat / width);
+    if (is_valid != nullptr && !is_valid[row]) {
+      continue;
+    }
+    const int32_t request_index = token_to_request[row];
+    if (request_index < 0 || request_index >= num_requests) {
+      continue;  // host grouping skips these silently; match it
+    }
+    const int64_t base =
+        static_cast<int64_t>(request_index) * UKV_BITMAP_WORDS_PER_REQUEST;
+    const int32_t selected = page_ids[flat];
+    if (selected >= 0 && selected < UKV_MAX_PAGES_PER_REQUEST) {
+      atomicOr(selected_bitmap + base + (selected >> 5),
+               1u << (selected & 31));
+    }
+    const int32_t miss = remote_pages[flat];
+    if (miss >= 0 && miss < UKV_MAX_PAGES_PER_REQUEST) {
+      atomicOr(miss_bitmap + base + (miss >> 5), 1u << (miss & 31));
+    }
+  }
+}
+
+// Count set bits per request, for BOTH bitmaps in one launch.
+//
+// grid.x = num_requests, grid.y = 2 (0 = selected, 1 = miss): the two bitmaps
+// are independent, so folding them into one launch halves the driver overhead
+// without changing the work.
+__global__ void ukv_count_group_pages_kernel(
+    const uint32_t* __restrict__ selected_bitmap,
+    const uint32_t* __restrict__ miss_bitmap, int num_requests,
+    int32_t* __restrict__ selected_counts, int32_t* __restrict__ miss_counts) {
+  const int request_index = blockIdx.x;
+  if (request_index >= num_requests) {
+    return;
+  }
+  const bool is_miss = blockIdx.y == 1;
+  const uint32_t* words =
+      (is_miss ? miss_bitmap : selected_bitmap) +
+      static_cast<int64_t>(request_index) * UKV_BITMAP_WORDS_PER_REQUEST;
+  int local = 0;
+  for (int w = threadIdx.x; w < UKV_BITMAP_WORDS_PER_REQUEST; w += blockDim.x) {
+    local += __popc(words[w]);
+  }
+  __shared__ int s_total;
+  if (threadIdx.x == 0) {
+    s_total = 0;
+  }
+  __syncthreads();
+  atomicAdd(&s_total, local);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    (is_miss ? miss_counts : selected_counts)[request_index] = s_total;
+  }
+}
+
+// Exclusive prefix sum of the counts into offsets, for both bitmaps.
+//
+// Split out of the emit kernel so that emit can run one block PER REQUEST. The
+// scan is inherently serial across requests but tiny (num_requests <= 256), so
+// a single warp does it; emit then reads the finished offsets. Fusing the two
+// forced emit into a single block, which serialized 32 requests' word scans
+// onto one SM and measured 98us per launch versus 1.6us for the count kernel
+// doing the same amount of scanning across 32 blocks.
+__global__ void ukv_scan_group_offsets_kernel(
+    const int32_t* __restrict__ selected_counts,
+    const int32_t* __restrict__ miss_counts, int num_requests, int max_pages,
+    int32_t* __restrict__ selected_offsets,
+    int32_t* __restrict__ miss_offsets, int32_t* __restrict__ selected_total,
+    int32_t* __restrict__ miss_total) {
+  if (threadIdx.x != 0) {
+    return;
+  }
+  const bool is_miss = blockIdx.x == 1;
+  const int32_t* counts = is_miss ? miss_counts : selected_counts;
+  int32_t* offsets = is_miss ? miss_offsets : selected_offsets;
+  int32_t running = 0;
+  for (int r = 0; r < num_requests; ++r) {
+    offsets[r] = running;
+    running += counts[r];
+  }
+  offsets[num_requests] = running;
+  // Fail closed: emitting past the buffer would corrupt memory, so publish an
+  // empty grouping and let the host fall back to its own path. Zeroing every
+  // offset also makes each emit block's range empty, so it writes nothing.
+  if (running > max_pages) {
+    for (int r = 0; r <= num_requests; ++r) {
+      offsets[r] = 0;
+    }
+    running = 0;
+  }
+  *(is_miss ? miss_total : selected_total) = running;
+}
+
+// Emit each request's pages in ascending order, clearing the bitmap on the way
+// out so the buffer is reusable without a separate zero-fill (this kernel is
+// the bitmap's last reader).
+//
+// grid.x = num_requests, grid.y = 2 (0 = selected, 1 = miss): one block per
+// (request, bitmap), so requests are processed in parallel rather than being
+// serialized onto one SM. The original single-block version measured 98us per
+// launch; a one-thread-per-block version still cost 56us because 255 of the 256
+// threads idled. Both were occupancy problems, not algorithmic ones.
+//
+// Within a block every thread takes a strided slice of the words. A word's
+// output position is the request's base offset plus the number of set bits in
+// all LOWER-numbered words, so each thread needs an exclusive prefix sum of
+// per-word popcounts. That is computed in two passes over shared memory: a
+// per-thread partial sum, then a small serial scan of the 256 partials (done by
+// thread 0, 256 adds in registers), after which every thread knows its own
+// starting cursor and writes its bits independently.
+__global__ void ukv_emit_group_pages_kernel(
+    uint32_t* __restrict__ selected_bitmap, uint32_t* __restrict__ miss_bitmap,
+    const int32_t* __restrict__ selected_offsets,
+    const int32_t* __restrict__ miss_offsets,
+    int32_t* __restrict__ selected_pages, int32_t* __restrict__ miss_pages,
+    int num_requests) {
+  const int request_index = blockIdx.x;
+  if (request_index >= num_requests) {
+    return;
+  }
+  const bool is_miss = blockIdx.y == 1;
+  uint32_t* words =
+      (is_miss ? miss_bitmap : selected_bitmap) +
+      static_cast<int64_t>(request_index) * UKV_BITMAP_WORDS_PER_REQUEST;
+  const int32_t* offsets = is_miss ? miss_offsets : selected_offsets;
+  int32_t* out = is_miss ? miss_pages : selected_pages;
+  const int32_t base = offsets[request_index];
+  const int32_t end = offsets[request_index + 1];
+
+  // Cache this thread's words and their popcounts. Each thread owns the words
+  // [tid, tid + blockDim, ...], i.e. a strided slice, and clears them as it
+  // reads so the all-zero invariant is restored even for ranges that emit
+  // nothing (the overflow path zeroes every offset, making end == base).
+  constexpr int kWordsPerThread =
+      (UKV_BITMAP_WORDS_PER_REQUEST + 255) / 256;  // 1 at 8192 pages
+  uint32_t mine[kWordsPerThread];
+  int local = 0;
+  for (int i = 0; i < kWordsPerThread; ++i) {
+    const int w = threadIdx.x + i * static_cast<int>(blockDim.x);
+    if (w < UKV_BITMAP_WORDS_PER_REQUEST) {
+      mine[i] = words[w];
+      words[w] = 0u;
+      local += __popc(mine[i]);
+    } else {
+      mine[i] = 0u;
+    }
+  }
+
+  // Exclusive scan of the per-thread counts, so each thread learns where its
+  // slice starts. blockDim is 256, so one serial pass by thread 0 is cheap and
+  // avoids a multi-step tree scan.
+  __shared__ int32_t s_counts[256];
+  s_counts[threadIdx.x] = local;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int32_t running = 0;
+    for (unsigned t = 0; t < blockDim.x; ++t) {
+      const int32_t c = s_counts[t];
+      s_counts[t] = running;
+      running += c;
+    }
+  }
+  __syncthreads();
+
+  int32_t cursor = base + s_counts[threadIdx.x];
+  for (int i = 0; i < kWordsPerThread; ++i) {
+    const int w = threadIdx.x + i * static_cast<int>(blockDim.x);
+    if (w >= UKV_BITMAP_WORDS_PER_REQUEST) {
+      break;
+    }
+    uint32_t bits = mine[i];
+    while (bits != 0u && cursor < end) {
+      const int bit = __ffs(static_cast<int>(bits)) - 1;
+      bits &= bits - 1u;
+      out[cursor++] = w * 32 + bit;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Host: decode-side launchers (§6, §13)
 // ---------------------------------------------------------------------------
 
@@ -2872,6 +3085,192 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
   // the wire format expect exactly num_requests+1 entries.
   return {request_page_offsets.narrow(0, 0, num_requests + 1), logical_page_ids,
           total_pages};
+}
+
+// Device buffers for the grouping, shared by the pybind and C-linkage entry
+// points. Same rationale as the publish path's ring: a caching-allocator
+// cudaMalloc implicitly device-synchronizes, which must never happen while a
+// fetch's completion spin is in flight. Fixed sets sized at the maximum batch,
+// taken round-robin so consecutive layers never share buffers still being read
+// by the worker's D2H.
+struct GroupBuffers {
+  torch::Tensor selected_bitmap;
+  torch::Tensor miss_bitmap;
+  torch::Tensor selected_counts;
+  torch::Tensor miss_counts;
+  torch::Tensor selected_offsets;
+  torch::Tensor miss_offsets;
+  torch::Tensor selected_pages;
+  torch::Tensor miss_pages;
+  torch::Tensor selected_total;
+  torch::Tensor miss_total;
+};
+
+GroupBuffers* ukv_take_group_buffers(const torch::TensorOptions& options) {
+  static std::array<GroupBuffers, 4> ring_sets;
+  static int ring_cursor = 0;
+  // The cursor is shared mutable state: the worker thread and a main-thread
+  // caller could otherwise interleave and be handed the same set.
+  static std::mutex rings_mutex;
+  std::lock_guard<std::mutex> lock(rings_mutex);
+  if (!ring_sets[0].selected_bitmap.defined()) {
+    for (auto& set : ring_sets) {
+      // The bitmaps start zeroed and the emit kernel restores that on the way
+      // out, so no per-call fill is needed.
+      set.selected_bitmap = torch::zeros(
+          {UKV_MAX_BATCH_REQUESTS, UKV_BITMAP_WORDS_PER_REQUEST}, options);
+      set.miss_bitmap = torch::zeros(
+          {UKV_MAX_BATCH_REQUESTS, UKV_BITMAP_WORDS_PER_REQUEST}, options);
+      set.selected_counts = torch::empty({UKV_MAX_BATCH_REQUESTS}, options);
+      set.miss_counts = torch::empty({UKV_MAX_BATCH_REQUESTS}, options);
+      set.selected_offsets =
+          torch::empty({UKV_MAX_BATCH_REQUESTS + 1}, options);
+      set.miss_offsets = torch::empty({UKV_MAX_BATCH_REQUESTS + 1}, options);
+      set.selected_pages = torch::empty({UKV_MAX_MISS_PAGES}, options);
+      set.miss_pages = torch::empty({UKV_MAX_MISS_PAGES}, options);
+      set.selected_total = torch::zeros({1}, options);
+      set.miss_total = torch::zeros({1}, options);
+    }
+  }
+  GroupBuffers* buffers = &ring_sets[ring_cursor];
+  ring_cursor = (ring_cursor + 1) % 4;
+  return buffers;
+}
+
+void ukv_launch_group_pages(const int32_t* page_ids,
+                            const int32_t* remote_pages, const bool* is_valid,
+                            const int32_t* token_to_request, int num_tokens,
+                            int width, int num_requests, GroupBuffers* buffers,
+                            cudaStream_t stream) {
+  auto* selected_bmp =
+      reinterpret_cast<uint32_t*>(buffers->selected_bitmap.data_ptr<int32_t>());
+  auto* miss_bmp =
+      reinterpret_cast<uint32_t*>(buffers->miss_bitmap.data_ptr<int32_t>());
+  const int64_t total = static_cast<int64_t>(num_tokens) * width;
+  constexpr int kThreads = 256;
+  const int blocks = static_cast<int>(
+      std::min<int64_t>(4096, (total + kThreads - 1) / kThreads));
+  if (blocks > 0) {
+    ukv_mark_group_pages_kernel<<<blocks, kThreads, 0, stream>>>(
+        page_ids, remote_pages, is_valid, token_to_request, num_tokens, width,
+        num_requests, selected_bmp, miss_bmp);
+  }
+  // Three launches, not five: each kernel handles both bitmaps via grid.y, so
+  // the driver overhead is paid once per stage instead of once per stage per
+  // bitmap.
+  const dim3 both(static_cast<unsigned>(num_requests), 2);
+  ukv_count_group_pages_kernel<<<both, kThreads, 0, stream>>>(
+      selected_bmp, miss_bmp, num_requests,
+      buffers->selected_counts.data_ptr<int32_t>(),
+      buffers->miss_counts.data_ptr<int32_t>());
+  ukv_scan_group_offsets_kernel<<<2, 32, 0, stream>>>(
+      buffers->selected_counts.const_data_ptr<int32_t>(),
+      buffers->miss_counts.const_data_ptr<int32_t>(), num_requests,
+      UKV_MAX_MISS_PAGES, buffers->selected_offsets.data_ptr<int32_t>(),
+      buffers->miss_offsets.data_ptr<int32_t>(),
+      buffers->selected_total.data_ptr<int32_t>(),
+      buffers->miss_total.data_ptr<int32_t>());
+  ukv_emit_group_pages_kernel<<<both, kThreads, 0, stream>>>(
+      selected_bmp, miss_bmp,
+      buffers->selected_offsets.const_data_ptr<int32_t>(),
+      buffers->miss_offsets.const_data_ptr<int32_t>(),
+      buffers->selected_pages.data_ptr<int32_t>(),
+      buffers->miss_pages.data_ptr<int32_t>(), num_requests);
+}
+
+// Group both selected and miss pages per request, entirely on the device.
+//
+// Returns (selected_offsets, selected_pages, miss_offsets, miss_pages) as
+// int32 CUDA tensors in CSR form: request r owns pages[offsets[r]:offsets[r+1]],
+// ascending and distinct. The admission worker copies these to the host instead
+// of the full [num_tokens, width] page tensors, which is both less data and
+// removes the host-side bitmap pass. An overflow past the page buffer publishes
+// an empty grouping for every request (offsets all zero) so the caller can fail
+// closed rather than read past the allocation.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+ukv_group_pages_on_device(const torch::Tensor& page_ids,
+                          const torch::Tensor& remote_pages,
+                          const c10::optional<torch::Tensor>& is_valid,
+                          const torch::Tensor& token_to_request,
+                          int64_t num_requests) {
+  ukv_check_int32(page_ids, "page_ids");
+  ukv_check_int32(remote_pages, "remote_pages");
+  ukv_check_int32(token_to_request, "token_to_request");
+  TORCH_CHECK(page_ids.sizes() == remote_pages.sizes(),
+              "page_ids and remote_pages must have the same shape");
+  TORCH_CHECK(num_requests > 0 && num_requests <= UKV_MAX_BATCH_REQUESTS,
+              "num_requests must be in (0, ", UKV_MAX_BATCH_REQUESTS, "], got ",
+              num_requests);
+  const int num_tokens = static_cast<int>(token_to_request.numel());
+  const int64_t total = page_ids.numel();
+  TORCH_CHECK(num_tokens == 0 || total % num_tokens == 0,
+              "page tensors must be a whole number of per-token rows");
+  const int width = num_tokens > 0 ? static_cast<int>(total / num_tokens) : 0;
+  const bool* is_valid_ptr = ukv_optional_mask(is_valid, num_tokens);
+
+  const auto options =
+      torch::TensorOptions().dtype(torch::kInt32).device(page_ids.device());
+  GroupBuffers* buffers = ukv_take_group_buffers(options);
+
+  ukv_launch_group_pages(
+      page_ids.const_data_ptr<int32_t>(),
+      remote_pages.const_data_ptr<int32_t>(), is_valid_ptr,
+      token_to_request.const_data_ptr<int32_t>(), num_tokens, width,
+      static_cast<int>(num_requests), buffers,
+      at::cuda::getCurrentCUDAStream());
+  CHECK_CUDA(cudaGetLastError());
+
+  // Offsets narrowed to this batch (zero-copy views); the page buffers stay
+  // full-length because their used extent is only known on the device.
+  return {buffers->selected_offsets.narrow(0, 0, num_requests + 1),
+          buffers->selected_pages,
+          buffers->miss_offsets.narrow(0, 0, num_requests + 1),
+          buffers->miss_pages};
+}
+
+// C-linkage twin for the admission extension, which is a separate .so and
+// cannot link this one (same arrangement as the fetch-landed waiter).
+//
+// Raw pointers rather than at::Tensor: the two .so files are built separately,
+// so passing an ATen object across would couple them to an identical ATen ABI
+// for no benefit. The caller supplies its own stream, because the worker runs
+// the grouping on its private stream and must not be ordered by whatever the
+// main thread's current stream happens to be.
+//
+// The out_* pointers receive DEVICE addresses into this module's buffer ring;
+// they stay valid until the ring wraps (4 deep, i.e. 4 more calls), which is
+// far more slack than the one task in flight per staging partition. Returns 0
+// on success, non-zero on a rejected argument.
+extern "C" int ukv_group_pages_on_device_c(
+    const int32_t* page_ids, const int32_t* remote_pages, const bool* is_valid,
+    const int32_t* token_to_request, int num_tokens, int width,
+    int num_requests, int device_index, int64_t stream_ptr,
+    const int32_t** out_selected_offsets, const int32_t** out_selected_pages,
+    const int32_t** out_miss_offsets, const int32_t** out_miss_pages) {
+  if (num_requests <= 0 || num_requests > UKV_MAX_BATCH_REQUESTS ||
+      page_ids == nullptr || remote_pages == nullptr ||
+      token_to_request == nullptr) {
+    return 1;
+  }
+  const auto options = torch::TensorOptions()
+                           .dtype(torch::kInt32)
+                           .device(torch::kCUDA, device_index);
+  GroupBuffers* buffers = ukv_take_group_buffers(options);
+  ukv_launch_group_pages(page_ids, remote_pages, is_valid, token_to_request,
+                         num_tokens, width, num_requests, buffers,
+                         reinterpret_cast<cudaStream_t>(stream_ptr));
+  if (cudaGetLastError() != cudaSuccess) {
+    return 2;
+  }
+  *out_selected_offsets = buffers->selected_offsets.const_data_ptr<int32_t>();
+  *out_selected_pages = buffers->selected_pages.const_data_ptr<int32_t>();
+  *out_miss_offsets = buffers->miss_offsets.const_data_ptr<int32_t>();
+  *out_miss_pages = buffers->miss_pages.const_data_ptr<int32_t>();
+  return 0;
+}
+
+int64_t ukv_group_pages_waiter_address() {
+  return reinterpret_cast<int64_t>(&ukv_group_pages_on_device_c);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> ukv_map_staging_token_indices(
@@ -3091,6 +3490,45 @@ void ukv_wait_completion_stream(int64_t control_ptr, int64_t request_ptr,
       reinterpret_cast<const FetchRequest*>(request_ptr),
       static_cast<int>(timeout_iters));
   CHECK_CUDA(cudaGetLastError());
+}
+
+// Fetch-landed edge for a consumer on an arbitrary stream. The staging bytes
+// are written by the *peer process's* persistent kernel over IPC, so no event
+// of ours can express "the copy finished": that kernel is on no stream of
+// ours and never exits. Polling the shared completion_seq is the only device
+// side expression of the edge, which is why this is a spin and not an event.
+//
+// The C-linkage twin below hands the address to the admission extension (a
+// separate .so that cannot link this one): its worker thread needs the same
+// edge on its own stream so the staging->persistent copies order behind the
+// fetch directly, instead of behind the attention that also reads staging.
+// A plain function pointer keeps that call GIL-free and link-free.
+void ukv_wait_completion_on_stream(int64_t control_ptr, int64_t fetch_seq,
+                                   int64_t timeout_iters, int64_t stream_ptr) {
+  TORCH_CHECK(control_ptr != 0, "control_ptr must be non-zero");
+  ukv_wait_completion_kernel<<<1, 1, 0,
+                               reinterpret_cast<cudaStream_t>(stream_ptr)>>>(
+      reinterpret_cast<FetchControl*>(control_ptr),
+      static_cast<uint32_t>(fetch_seq), static_cast<int>(timeout_iters),
+      nullptr);
+  CHECK_CUDA(cudaGetLastError());
+}
+
+extern "C" void ukv_wait_completion_on_stream_c(int64_t control_ptr,
+                                                int64_t fetch_seq,
+                                                int64_t timeout_iters,
+                                                int64_t stream_ptr) {
+  ukv_wait_completion_on_stream(control_ptr, fetch_seq, timeout_iters,
+                               stream_ptr);
+}
+
+// Address of the C-linkage waiter, for the admission extension to call
+// through. Returned as an integer because the two extensions share no
+// headers; the signature is fixed by contract:
+//   void(int64_t control_ptr, int64_t fetch_seq, int64_t timeout_iters,
+//        int64_t stream_ptr)
+int64_t ukv_completion_waiter_address() {
+  return reinterpret_cast<int64_t>(&ukv_wait_completion_on_stream_c);
 }
 
 void ukv_snapshot_control(int64_t control_ptr, int64_t pinned_ptr) {
@@ -4442,6 +4880,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("control_ptr") = 0, py::arg("request_ptr") = 0,
         py::arg("slot_wait_iters") = 0, py::arg("debug_ptr") = 0,
         py::arg("staging_slot_base") = 0);
+  m.def("group_pages_on_device", &ukv_group_pages_on_device,
+        py::arg("page_ids"), py::arg("remote_pages"), py::arg("is_valid"),
+        py::arg("token_to_request"), py::arg("num_requests"));
   m.def("map_staging_token_indices", &ukv_map_staging_token_indices,
         py::arg("topk_indices"), py::arg("is_remote"), py::arg("is_valid"),
         py::arg("token_to_request"), py::arg("request_page_offsets"),
@@ -4469,6 +4910,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("wait_completion_stream", &ukv_wait_completion_stream,
         py::arg("control_ptr"), py::arg("request_ptr"),
         py::arg("timeout_iters"));
+  m.def("wait_completion_on_stream", &ukv_wait_completion_on_stream,
+        py::arg("control_ptr"), py::arg("fetch_seq"),
+        py::arg("timeout_iters"), py::arg("stream_ptr"));
+  m.def("completion_waiter_address", &ukv_completion_waiter_address);
+  m.def("group_pages_waiter_address", &ukv_group_pages_waiter_address);
   m.def("snapshot_control", &ukv_snapshot_control, py::arg("control_ptr"),
         py::arg("pinned_ptr"));
   m.def("read_control", &ukv_read_control, py::arg("control_ptr"));

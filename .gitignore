@@ -323,3 +323,19 @@ benchmarks/**/*.pdf
 *.nsys-rep
 *.txt
 *.json.gz
+
+# Local dev environment and build artifacts (this working tree)
+.vllm
+build-stable/
+
+# Benchmark/measurement run outputs: logs, traces and recorded tasks. The
+# SCRIPTS under pd_dsv4_run/ are tracked; their timestamped output dirs are not
+# (hundreds of MB per session).
+pd_dsv4_run/*_20[0-9][0-9][0-1][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]/
+pd_dsv4_run/ab_OFF_r*/
+pd_dsv4_run/ab_ON_r*/
+pd_dsv4_run/ab_plan*_r*/
+pd_dsv4_run/abp*_r*/
+pd_dsv4_run/m_ctrl_*/
+pd_dsv4_run/m_t1t2_*/
+pd_dsv4_run/miss_trace_bs16/

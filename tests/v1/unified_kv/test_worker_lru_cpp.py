@@ -11,6 +11,7 @@ operation sequences and compares plan outputs and full namespace state after
 every step.
 """
 
+import ctypes
 import random
 
 import pytest
@@ -195,6 +196,99 @@ def test_cpp_lru_matches_python_reference_under_randomized_workload():
                     assert _py_state_dump(py_lru, req, gen, name) == (
                         _cpp_state_dump(cpp_lru, req, gen, name)
                     ), f"state divergence at step {step}: {req}/{gen}/{name}"
+
+
+def test_cpp_lru_matches_python_reference_at_decode_scale():
+    """Differential fuzz at a realistic page count, stressing victim reuse.
+
+    The primary fuzz above uses 24 context pages, which rarely forces the
+    plan's incremental victim re-sort (a miss that refreshes a resident page's
+    recency while candidates are already ordered). A ~740-page row — a 12k
+    token prompt at 16 tokens/page — plus miss lists that overlap the selected
+    set drive that path on nearly every step, which is where a stale sort key
+    would surface.
+    """
+    rng = random.Random(20260831)
+    py_lru = WorkerKVLRU(protected_sink_pages=2)
+    cpp_lru = CPP.WorkerLru(protected_sink_pages=2)
+
+    context_pages = 740
+    request_ids = ["req-a", "req-b"]
+    rows: dict[tuple[str, str], list[int]] = {}
+    next_block = [0]
+
+    def row_for(request_id, layer):
+        key = (request_id, layer)
+        if key not in rows:
+            rows[key] = [
+                next_block[0] + i if rng.random() < 0.9 else -1
+                for i in range(context_pages)
+            ]
+            next_block[0] += context_pages
+        return rows[key]
+
+    for step in range(60):
+        request_id = rng.choice(request_ids)
+        layer = rng.choice([LAYER_A, LAYER_B])
+        row = row_for(request_id, layer)
+        if rng.random() < 0.2:
+            idx = rng.randrange(len(row))
+            row[idx] = next_block[0] if rng.random() < 0.5 else -1
+            next_block[0] += 1
+
+        kwargs = dict(
+            request_id=request_id,
+            request_generation=0,
+            layer_name=layer,
+            group_idx=0,
+        )
+        prompt_len = len(row) * 16
+        for lru in (py_lru, cpp_lru):
+            lru.sync_row(
+                **kwargs,
+                block_row=row,
+                prompt_len=prompt_len,
+                tokens_per_page=16,
+                access_step=step,
+            )
+
+        # A decode step selects a sparse top-k; misses deliberately overlap it
+        # so resident hits refresh recency mid-plan (the dirty re-sort path).
+        selected = sorted({rng.randrange(context_pages) for _ in range(64)})
+        for lru in (py_lru, cpp_lru):
+            lru.touch(**kwargs, logical_page_ids=selected, access_step=step)
+
+        misses = sorted(
+            {rng.choice(selected) for _ in range(8)}
+            | {rng.randrange(context_pages) for _ in range(8)}
+        )
+        py_remaps, py_fallback = py_lru.plan(
+            **kwargs,
+            miss_page_ids=misses,
+            selected_page_ids=selected,
+            access_step=step,
+            pinned_page_ids=[],
+        )
+        cpp_remaps, cpp_fallback = cpp_lru.plan(
+            **kwargs,
+            miss_page_ids=misses,
+            selected_page_ids=selected,
+            access_step=step,
+            pinned_page_ids=[],
+        )
+        assert [_remap_tuple(r) for r in py_remaps] == [
+            _remap_tuple(r) for r in cpp_remaps
+        ], f"plan divergence at step {step}"
+        assert py_fallback == cpp_fallback, f"fallback divergence at step {step}"
+
+        py_lru.commit(py_remaps, access_step=step)
+        cpp_lru.commit(cpp_remaps, access_step=step)
+
+        for req in request_ids:
+            for name in (LAYER_A, LAYER_B):
+                assert _py_state_dump(py_lru, req, 0, name) == (
+                    _cpp_state_dump(cpp_lru, req, 0, name)
+                ), f"state divergence at step {step}: {req}/{name}"
 
 
 def test_cpp_lru_clear_and_validation():
@@ -560,7 +654,7 @@ def test_admission_pipeline_drains_copies_patches_and_releases():
     )
     assert pipeline.has_pending
     pipeline.signal_consumed(prepared)
-    pipeline.drain()
+    pipeline.drain(full=True)
 
     assert not pipeline.has_pending
     # One flat batch per layer; the runner's patch buckets per request.
@@ -574,7 +668,7 @@ def test_admission_pipeline_drains_copies_patches_and_releases():
     assert dict(state_a["logical_to_block"]) == {1: 10, 2: 13, 3: 12, 5: 14}
 
     # drain with nothing pending is a no-op
-    pipeline.drain()
+    pipeline.drain(full=True)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -630,7 +724,7 @@ def test_admission_pipeline_patches_block_tables_on_worker_thread():
     )
     assert pipeline.has_pending
     pipeline.signal_consumed(prepared)
-    pipeline.drain()
+    pipeline.drain(full=True)
     assert not pipeline.has_pending
 
     torch.cuda.synchronize()
@@ -642,9 +736,20 @@ def test_admission_pipeline_patches_block_tables_on_worker_thread():
     assert torch.equal(bt_gpu[1].cpu(), bt_cpu[1])
     # Untouched rows stay zero.
     assert bt_cpu[2:].sum() == 0
-    # The worker replayed the same patch into the Python block-id mirror.
+
+    # The Python block-id mirror is patched on THIS thread, not on the worker:
+    # mutating it needs the GIL, which a worker would have to hold for the
+    # whole pybind loop (blocking the main thread and serializing workers
+    # against each other). The worker stages the remaps; the step-boundary
+    # replay applies them. Until then the mirror legitimately lags.
+    if pipeline._worker.mirror_replay_deferred:
+        # Staged, not yet applied: the mirror still holds the loaded row.
+        assert mirror_requests["req-a"].block_ids[0] == [10, -1, -1, 12, 13, 14]
+        assert pipeline.replay_mirror_patches() == 3
     assert mirror_requests["req-a"].block_ids[0] == [-1, 10, 13, 12, -1, 14]
     assert mirror_requests["req-b"].block_ids[0] == [20, -1, 21, 23]
+    # Replaying again must not double-apply.
+    assert pipeline.replay_mirror_patches() == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -693,6 +798,67 @@ def test_admission_pipeline_discard_unblocks_worker_without_patching():
     pipeline.discard()
     assert not pipeline.has_pending
     assert patch_calls == []
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("mark_layer", ["layer.0", "layer.9", None])
+def test_early_inputs_ready_mark_is_layer_scoped(mark_layer):
+    """A mark is adopted only by the layer that made it.
+
+    The grouping D2H reads what miss detection just wrote, so its ordering edge
+    belongs right after detect rather than in submit (which runs behind the
+    peer-fetch publish kernels). Adopting *another* layer's mark would be worse
+    than not marking at all: that edge predates this layer's detect, so the
+    copies could read the tensor while the kernel is still writing it. The
+    counters are the only direct evidence — the phase timing is dominated by
+    GPU lag and moves the same either way.
+    """
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
+
+    torch.accelerator.set_device_index(0)
+    pipeline = AdmissionPipeline(CPP.WorkerLru(protected_sink_pages=0))
+    worker = pipeline._worker
+    staging = torch.zeros(4, 2, 584).cuda()
+    persistent = torch.zeros(32, 2, 584).cuda()
+    prepared = SimpleNamespace(staging_cache=staging)
+    provider = SimpleNamespace(release_after_host_sync=lambda p: None)
+    bt_cpu = torch.zeros(4, 6, dtype=torch.int32)
+    bt_gpu = bt_cpu.clone().cuda()
+    bt_row_lens = torch.tensor([6, 0, 0, 0], dtype=torch.int32)
+
+    if mark_layer is not None:
+        pipeline.mark_inputs_ready(mark_layer)
+    pipeline.submit(
+        prepared=prepared,
+        provider=provider,
+        worker_patch=None,
+        worker_patch_batch=lambda remaps: None,
+        page_ids=torch.tensor([[1, -1, -1, -1]], dtype=torch.int32).cuda(),
+        remote_pages=torch.tensor([[1, -1, -1, -1]], dtype=torch.int32).cuda(),
+        token_to_req=torch.tensor([0], dtype=torch.int32).cuda(),
+        is_valid=torch.tensor([1], dtype=torch.bool).cuda(),
+        persistent_kv_cache=persistent,
+        layer_name="layer.0",
+        group_idx=0,
+        num_requests=1,
+        request_ids=("req-a",),
+        request_generations=(0,),
+        prompt_lens=(96,),
+        access_steps=(100,),
+        block_table_cpu=bt_cpu,
+        block_table_gpu=bt_gpu,
+        block_table_row_lens=bt_row_lens,
+        row_index_map={"req-a": 0},
+        tokens_per_page=16,
+    )
+    pipeline.signal_consumed(prepared)
+    pipeline.drain(full=True)
+
+    claimed = 1 if mark_layer == "layer.0" else 0
+    assert worker.marks_claimed == claimed
+    assert worker.marks_self_recorded == 1 - claimed
 
 
 def _admission_thread_affinity():
@@ -751,7 +917,7 @@ def test_admission_worker_affinity_can_be_disabled(monkeypatch):
 
 def test_admission_pin_core_respects_topology():
     from vllm.v1.unified_kv.worker_placement import (
-        _admission_pin_core,
+        _admission_pin_cores,
         _parse_cpulist,
         _read_cpulist,
     )
@@ -762,11 +928,12 @@ def test_admission_pin_core_respects_topology():
 
     main_cpu = _current_cpu()
     allowed = os.sched_getaffinity(0)
-    core = _admission_pin_core()
-    if core is None:
+    cores = _admission_pin_cores()
+    if not cores:
         # Only legitimate on a single-cpu allowance or non-Linux.
         assert len(allowed) < 2 or not sys.platform.startswith("linux")
         return
+    (core,) = cores
     assert core in allowed
 
     # Never a SMT sibling of the main thread's current core.
@@ -786,4 +953,299 @@ def test_admission_pin_core_respects_topology():
             break
 
     # Deterministic per process.
-    assert _admission_pin_core() == core
+    assert _admission_pin_cores() == cores
+
+
+def _peer_fetch_ext():
+    """The peer-fetch extension, or None when it is not built."""
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            unified_kv_mps_worker,
+        )
+
+        return unified_kv_mps_worker.load_extension()
+    except Exception:
+        return None
+
+
+class _FakeControlBlock:
+    """Device FetchControl the test drives in place of the peer producer.
+
+    The real block is IPC-shared and written by the producer's persistent
+    kernel; backing it with a tensor here lets the test release
+    ``completion_seq`` itself, which is exactly the edge the admission worker
+    now waits on. Field order matches ``struct FetchControl``:
+    request_ready, completion_seq, fault_code, fault_detail.
+    """
+
+    def __init__(self, device):
+        # alignas(128); allocate the whole block so nothing aliases past it.
+        self._words = torch.zeros(32, dtype=torch.int32, device=device)
+
+    @property
+    def control_ptr(self) -> int:
+        return int(self._words.data_ptr())
+
+    def release(self, fetch_seq: int) -> None:
+        """Publish completion_seq = fetch_seq, as the producer would.
+
+        Two properties matter, and both are needed to avoid deadlocking
+        against the very spin under test. The write is a DMA rather than a
+        ``fill_`` kernel, because a launch issued while a spin is in flight
+        can be held until that spin exits on this platform (see
+        ``_warm_publish_flag_scheduling``). And it is *async on a
+        non-blocking stream*, because a plain ``cudaMemcpy`` carries legacy
+        null-stream semantics and would serialize behind the worker's stream.
+        The real producer is a resident kernel in the peer process, so it
+        needs neither a launch slot nor a stream of ours.
+        """
+        source = torch.tensor([int(fetch_seq)], dtype=torch.int32).pin_memory()
+        stream = torch.cuda.Stream()
+        cudart = ctypes.CDLL("libcudart.so")
+        # completion_seq is the second int32 of struct FetchControl.
+        status = cudart.cudaMemcpyAsync(
+            ctypes.c_void_p(int(self._words.data_ptr()) + 4),
+            ctypes.c_void_p(int(source.data_ptr())),
+            ctypes.c_size_t(4),
+            ctypes.c_int(1),  # cudaMemcpyHostToDevice
+            ctypes.c_void_p(stream.cuda_stream),
+        )
+        assert status == 0, f"cudaMemcpyAsync failed: {status}"
+        # Keep the pinned source alive until the DMA retires.
+        self._pending = (source, stream)
+
+    def warm_cross_stream_scheduling(self, ext) -> None:
+        """Absorb the one-shot cross-stream scheduling cold start.
+
+        On this platform the FIRST time a long-running spin kernel is in flight
+        while another stream issues work, that second operation is held until
+        the spin exits; every later pair overlaps normally. Production pays this
+        at capture time (PeerFetchSession._warm_publish_flag_scheduling); a test
+        that skips it has its own status read blocked for the spin's full
+        iteration bound, which then reads as a timeout fault. Run one short
+        bounded spin plus a cross-stream read here so the cold start is paid on
+        a throwaway sequence number.
+        """
+        warm = torch.cuda.Stream()
+        ext.wait_completion_on_stream(
+            self.control_ptr, 0x7FFFFFFF, 2_000_000, warm.cuda_stream
+        )
+        self.fault_code()
+        torch.cuda.synchronize()
+        self._words.zero_()
+        torch.cuda.synchronize()
+
+    def fault_code(self) -> int:
+        """Read fault_code, safe to call while a spin may still be in flight."""
+        out = torch.empty(1, dtype=torch.int32).pin_memory()
+        stream = torch.cuda.Stream()
+        cudart = ctypes.CDLL("libcudart.so")
+        status = cudart.cudaMemcpyAsync(
+            ctypes.c_void_p(int(out.data_ptr())),
+            ctypes.c_void_p(int(self._words.data_ptr()) + 8),
+            ctypes.c_size_t(4),
+            ctypes.c_int(2),  # cudaMemcpyDeviceToHost
+            ctypes.c_void_p(stream.cuda_stream),
+        )
+        assert status == 0, f"cudaMemcpyAsync failed: {status}"
+        stream.synchronize()
+        return int(out[0])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_admission_copies_order_on_fetch_landed_not_on_attention():
+    """The staged copies wait for the fetch, not for the consuming attention.
+
+    Both are readers of the staging bytes, so ordering the copies behind the
+    attention is a false dependency. The worker must therefore make progress
+    with no ``signal_consumed`` at all, and must NOT copy before the producer
+    releases ``completion_seq``.
+    """
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
+
+    ext = _peer_fetch_ext()
+    if ext is None or not hasattr(ext, "completion_waiter_address"):
+        pytest.skip("peer-fetch extension without the completion waiter")
+
+    torch.accelerator.set_device_index(0)
+    device = torch.device("cuda", 0)
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    pipeline = AdmissionPipeline(lru)
+
+    staging = torch.arange(4 * 2 * 584, dtype=torch.float32)
+    staging = staging.reshape(4, 2, 584).cuda()
+    persistent = torch.zeros(32, 2, 584).cuda()
+    control = _FakeControlBlock(device)
+    control.warm_cross_stream_scheduling(ext)
+    fetch_seq = 7
+    # The ticket's session is where the pipeline reads the control block from.
+    prepared = SimpleNamespace(
+        staging_cache=staging,
+        staging_partition=0,
+        fetch_seq=fetch_seq,
+        ticket=SimpleNamespace(session=control),
+    )
+    provider = SimpleNamespace(release_after_host_sync=lambda p: None)
+    bt_cpu = torch.zeros(4, 6, dtype=torch.int32)
+    bt_cpu[0, :6] = torch.tensor([10, -1, -1, 12, 13, 14], dtype=torch.int32)
+    bt_gpu = bt_cpu.clone().cuda()
+    bt_row_lens = torch.tensor([6, 0, 0, 0], dtype=torch.int32)
+
+    pipeline.submit(
+        prepared=prepared,
+        provider=provider,
+        worker_patch=None,
+        worker_patch_batch=lambda remaps: None,
+        page_ids=torch.tensor([[1, 2, 3, 5]], dtype=torch.int32).cuda(),
+        remote_pages=torch.tensor([[1, -1, -1, -1]], dtype=torch.int32).cuda(),
+        token_to_req=torch.tensor([0], dtype=torch.int32).cuda(),
+        is_valid=torch.tensor([1], dtype=torch.bool).cuda(),
+        persistent_kv_cache=persistent,
+        layer_name="layer.0",
+        group_idx=0,
+        num_requests=1,
+        request_ids=("req-a",),
+        request_generations=(0,),
+        prompt_lens=(96,),
+        access_steps=(100,),
+        block_table_cpu=bt_cpu,
+        block_table_gpu=bt_gpu,
+        block_table_row_lens=bt_row_lens,
+        row_index_map={"req-a": 0},
+        tokens_per_page=16,
+    )
+
+    # The fetch has not landed, so the copies must still be parked on the
+    # spin. No signal_consumed is ever sent anywhere in this test: if the
+    # worker were still waiting on the attention edge it would never proceed.
+    #
+    # The wait is deliberately short. The worker owns a dedicated stream, so
+    # its spin starts as soon as it is enqueued rather than queueing behind
+    # other work; sleeping long enough to be "sure" would just burn through the
+    # spin's iteration bound and surface as a timeout fault. A brief window is
+    # enough to show the copies have not run, and the fault word is read
+    # asynchronously because blocking the host on the worker's stream while the
+    # spin is in flight would deadlock.
+    time.sleep(0.02)
+    assert control.fault_code() == 0, "the spin faulted before the release"
+
+    control.release(fetch_seq)
+    pipeline.drain(full=True)
+    torch.cuda.synchronize()
+
+    assert control.fault_code() == 0, "the spin timed out instead of landing"
+    assert torch.equal(persistent[10], staging[0])
+    assert not pipeline.has_pending
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_deferred_mirror_replay_preserves_application_order():
+    """Same-page remaps must land in the order the workers applied them.
+
+    The deferred replay groups staged remaps by target row before applying
+    them, because staging order is by layer and interleaves rows. That reorder
+    must be STABLE: two remaps whose victim/incoming pages overlap leave the
+    mirror in whichever state the later one wrote, and that has to match the
+    block table the workers already patched. An unstable sort passes every
+    single-remap-per-row test and fails only here.
+    """
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
+
+    torch.accelerator.set_device_index(0)
+    pipeline = AdmissionPipeline(CPP.WorkerLru(protected_sink_pages=0))
+    worker = pipeline._worker
+    if not worker.mirror_replay_deferred:
+        pytest.skip("deferred mirror replay disabled")
+
+    # Two remaps for one row, staged in this order, both writing page 1:
+    # the first installs block 100 there, the second evicts it to remote.
+    # Applied in order the row ends with -1; reversed it would end with 100.
+    def remap(victim, incoming, target):
+        entry = CPP.WorkerLRURemapEntry()
+        entry.request_id = "req-a"
+        entry.request_generation = 0
+        entry.layer_name = "layer.0"
+        entry.group_idx = 0
+        entry.victim_logical_page_id = victim
+        entry.logical_page_id = incoming
+        entry.target_block_id = target
+        return entry
+
+    staged = [remap(0, 1, 100), remap(1, 2, 200)]
+    worker.stage_mirror_replay_for_test(staged)
+
+    mirror = {"req-a": SimpleNamespace(block_ids=[[10, 11, 12, 13]])}
+    assert worker.replay_mirror_patches(mirror) == 2
+    # remap 1: page0 -> remote, page1 -> 100. remap 2: page1 -> remote,
+    # page2 -> 200. Order-sensitive at page 1.
+    assert mirror["req-a"].block_ids[0] == [-1, -1, 200, 13]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_admission_discard_unblocks_a_fetch_landed_task():
+    """The abort path must not deadlock on the fetch-landed spin.
+
+    ``discard`` signals the consumed event to unblock a worker parked on the
+    attention edge. A task parked on the fetch-landed spin ignores that
+    signal, so the spin has to be satisfiable by the release alone.
+    """
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
+
+    ext = _peer_fetch_ext()
+    if ext is None or not hasattr(ext, "completion_waiter_address"):
+        pytest.skip("peer-fetch extension without the completion waiter")
+
+    torch.accelerator.set_device_index(0)
+    device = torch.device("cuda", 0)
+    pipeline = AdmissionPipeline(CPP.WorkerLru(protected_sink_pages=0))
+
+    staging = torch.zeros(4, 2, 584).cuda()
+    persistent = torch.zeros(32, 2, 584).cuda()
+    control = _FakeControlBlock(device)
+    fetch_seq = 3
+    prepared = SimpleNamespace(
+        staging_cache=staging,
+        staging_partition=0,
+        fetch_seq=fetch_seq,
+        ticket=SimpleNamespace(session=control),
+    )
+    bt_cpu = torch.zeros(4, 6, dtype=torch.int32)
+    bt_cpu[0, :6] = torch.tensor([10, -1, -1, 12, 13, 14], dtype=torch.int32)
+    patch_calls = []
+
+    pipeline.submit(
+        prepared=prepared,
+        provider=SimpleNamespace(release_after_host_sync=lambda p: None),
+        worker_patch=None,
+        worker_patch_batch=lambda remaps: patch_calls.append(list(remaps)),
+        page_ids=torch.tensor([[1, -1, -1, -1]], dtype=torch.int32).cuda(),
+        remote_pages=torch.tensor([[1, -1, -1, -1]], dtype=torch.int32).cuda(),
+        token_to_req=torch.tensor([0], dtype=torch.int32).cuda(),
+        is_valid=torch.tensor([1], dtype=torch.bool).cuda(),
+        persistent_kv_cache=persistent,
+        layer_name="layer.0",
+        group_idx=0,
+        num_requests=1,
+        request_ids=("req-a",),
+        request_generations=(0,),
+        prompt_lens=(96,),
+        access_steps=(100,),
+        block_table_cpu=bt_cpu,
+        block_table_gpu=bt_cpu.clone().cuda(),
+        block_table_row_lens=torch.tensor([6, 0, 0, 0], dtype=torch.int32),
+        row_index_map={"req-a": 0},
+        tokens_per_page=16,
+    )
+    # The fetch lands even though the step is being abandoned: the producer
+    # owns the published request and completes it regardless.
+    control.release(fetch_seq)
+    pipeline.discard()
+    assert not pipeline.has_pending
+    assert patch_calls == []
+

@@ -45,25 +45,284 @@ from vllm.v1.unified_kv.worker_lru import (
 _REQ_KEY_STRIDE = 1 << 32
 
 _DRAIN_TIMING = os.environ.get("UNIFIED_KV_ADMISSION_DRAIN_TIMING") == "1"
-_drain_stats = {"count": 0, "wait_ns": 0, "total_ns": 0, "max_ns": 0}
+_DRAIN_DEBUG = os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1"
+# Two buckets, because the two drain kinds measure unrelated things and a
+# combined average is dominated by the wrong one. "layer" (full=False) waits
+# only until the worker ENQUEUED its copies — host queueing delay, which is what
+# the admission pipeline's shape controls. "step" (full=True, one per live
+# partition at the step boundary) waits out cudaEventSynchronize, i.e. until the
+# GPU has drained everything queued ahead of those copies.
+#
+# Percentiles over a window, not a cumulative mean: the first drain of a run
+# blocks through peer-fetch negotiation and lands at ~76.8 SECONDS. Spread over
+# 39k samples that single outlier contributed ~1970us of a 2700us "average",
+# i.e. 73% of the number, and its magnitude varies per run — which made the mean
+# useless for comparing two arms.
+_drain_windows: dict[str, list[int]] = {"layer": [], "step": []}
 _DRAIN_LOG_EVERY = 500
 
+# Kill switch for the fetch-landed ordering of the admission copies. With "0"
+# the worker falls back to ordering them behind the consuming attention (the
+# pre-existing behaviour), which is correct but serializes two readers of the
+# same staging bytes.
+_FETCH_LANDED_ORDERING = (
+    os.environ.get("UNIFIED_KV_ADMISSION_FETCH_LANDED", "1") == "1"
+)
 
-def _record_drain_timing(wait_ns: int, total_ns: int) -> None:
-    s = _drain_stats
-    s["count"] += 1
-    s["wait_ns"] += wait_ns
-    s["total_ns"] += total_ns
-    s["max_ns"] = max(s["max_ns"], total_ns)
-    if s["count"] % _DRAIN_LOG_EVERY == 0:
-        n = s["count"]
+# Pull the grouping D2H's ordering edge back to the miss-detection kernel.
+# submit() runs after the peer-fetch publish has queued four more kernels
+# (mark / count / publish / map_staging_token_indices) that the D2H does not
+# depend on, so recording the edge there makes the worker wait out GPU work it
+# has no dependency on.
+#
+# Default ON as of 2026-09-02. It was opt-in before because an A/B on
+# 2026-08-31 came out inside the noise: the skippable GPU work is ~34us
+# (2.6 + 1.4 + 9.9 + 19.9), which was small next to the 270-390us of GPU lag
+# the worker was carrying then. Two things have changed since: the grouping now
+# runs on the device and copies back ~15KB of CSR instead of 128KB of page
+# tensors, so the worker reaches its wait much earlier, and the trace shows the
+# grouping kernel still queued behind map_staging_token_indices. Verify with
+# `early=` in the ukv-admission process line -- it counts marks CLAIMED versus
+# total submits, and a zero there means the mark never reached submit (which is
+# indistinguishable from "the edge bought nothing" in the phase numbers alone).
+EARLY_INPUTS_READY = (
+    os.environ.get("UNIFIED_KV_ADMISSION_EARLY_INPUTS_READY", "1") == "1"
+)
+
+# Capture one layer's submit() inputs to a file so the admission worker's host
+# phases can be replayed offline instead of through a full P/D benchmark. Set
+# UNIFIED_KV_ADMISSION_RECORD to a path; one submit is written to
+# "<path>.rank<N>.pt" and every later one is a no-op.
+#
+# NOT the first submit: early in a run the batch is still filling (the first
+# carries num_requests=1) and residency is cold, so the captured task plans zero
+# remaps and replaying it times nothing. Skip ahead to a steady-state task and
+# require a batch worth measuring. See tests/v1/unified_kv/admission_replay.py.
+_RECORD_PATH = os.environ.get("UNIFIED_KV_ADMISSION_RECORD")
+_RECORD_SKIP = int(os.environ.get("UNIFIED_KV_ADMISSION_RECORD_SKIP", "2000"))
+_RECORD_MIN_REQUESTS = int(
+    os.environ.get("UNIFIED_KV_ADMISSION_RECORD_MIN_REQUESTS", "8")
+)
+_recorded = False
+_record_seen = 0
+
+
+def _record_admission_task(kwargs: dict, tag: int) -> None:
+    """Dump one submit()'s inputs; best-effort and never fatal.
+
+    Tensors are moved to host and detached so the file is loadable without a
+    GPU. The Python mirror dict and the completion callback are dropped: they
+    are the two inputs that cannot be serialized, and the replay harness
+    supplies its own.
+    """
+    global _recorded, _record_seen
+    if _recorded:
+        return
+    # Wait out the warmup and the batch ramp: a task captured before the batch
+    # is full plans few or no remaps, which makes the replay silently trivial.
+    _record_seen += 1
+    if _record_seen <= _RECORD_SKIP:
+        return
+    if int(kwargs.get("num_requests") or 0) < _RECORD_MIN_REQUESTS:
+        return
+    payload: dict[str, Any] = {"tag": int(tag)}
+    for key, value in kwargs.items():
+        if key in ("prepared", "provider", "mirror_requests"):
+            continue
+        if callable(value):
+            continue
+        if isinstance(value, torch.Tensor):
+            payload[key] = value.detach().to("cpu", copy=True)
+        elif isinstance(value, dict):
+            payload[key] = dict(value)
+        elif isinstance(value, (list, tuple)):
+            payload[key] = list(value)
+        else:
+            payload[key] = value
+    # The staging cache lives on `prepared`, not in kwargs, and is the one
+    # tensor whose SHAPE the replay needs (its contents are irrelevant: the
+    # copy is measured, not verified).
+    staging = getattr(kwargs.get("prepared"), "staging_cache", None)
+    if isinstance(staging, torch.Tensor):
+        payload["staging_cache_shape"] = tuple(staging.shape)
+        payload["staging_cache_dtype"] = staging.dtype
+    persistent = kwargs.get("persistent_kv_cache")
+    if isinstance(persistent, torch.Tensor):
+        # Shape/dtype only: a real persistent cache is gigabytes.
+        payload.pop("persistent_kv_cache", None)
+        payload["persistent_cache_shape"] = tuple(persistent.shape)
+        payload["persistent_cache_dtype"] = persistent.dtype
+    try:
+        rank = torch.distributed.get_rank()
+    except Exception:
+        rank = 0
+    path = Path(f"{_RECORD_PATH}.rank{rank}.pt")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(payload, path)
         print(
-            f"ukv-admission drain timing: n={n} "
-            f"avg_wait={s['wait_ns'] / n / 1e3:.1f}us "
-            f"avg_total={s['total_ns'] / n / 1e3:.1f}us "
-            f"max_total={s['max_ns'] / 1e3:.1f}us",
+            f"ukv-admission recorded task tag={tag} "
+            f"num_requests={payload.get('num_requests')} "
+            f"(after {_record_seen} submits) -> {path}",
             flush=True,
         )
+    except Exception as error:  # pragma: no cover - diagnostic path
+        print(f"ukv-admission record failed: {error}", flush=True)
+    _recorded = True
+
+
+def _configured_admission_workers() -> int:
+    """Lane count for the C++ admission worker; must agree with its own parse.
+
+    Python only needs it to size the pin-core list. Kept clamped identically to
+    ``AdmissionWorker::configured_lanes`` so the two never disagree about how
+    many threads will exist.
+    """
+    try:
+        value = int(os.environ.get("UNIFIED_KV_ADMISSION_WORKERS", "1"))
+    except ValueError:
+        return 1
+    return max(1, min(value, 8))
+
+
+ADMISSION_WORKERS = _configured_admission_workers()
+
+
+def _fetch_landed_waiter_address() -> int:
+    """Address of the peer-fetch completion waiter, or 0 when unavailable.
+
+    The admission copies must order behind the arrival of the staging bytes,
+    which are written by the peer process's persistent kernel over IPC. That
+    kernel is on no stream of ours and never exits, so the edge cannot be a
+    CUDA event: it is only observable by polling the shared ``completion_seq``.
+    The peer-fetch extension owns that spin kernel and publishes the address
+    of a C-linkage entry point; the admission extension (a separate ``.so``
+    that cannot link it) calls through the pointer. A missing symbol or a
+    failed import just leaves the consumed-event fallback in place.
+    """
+    if not _FETCH_LANDED_ORDERING:
+        return 0
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            unified_kv_mps_worker as _mps_worker,
+        )
+
+        ext = _mps_worker.load_extension()
+    except Exception:
+        return 0
+    getter = getattr(ext, "completion_waiter_address", None)
+    if getter is None:
+        return 0
+    try:
+        return int(getter())
+    except Exception:
+        return 0
+
+
+def _ddebug(*args) -> None:
+    if _DRAIN_DEBUG:
+        print("ukv-drain:", *args, flush=True)
+
+
+# Main-thread cost of the deferred mirror replay. Its whole premise is that
+# moving the work off the worker is a win; that only holds if the main thread's
+# share is smaller than what the worker gave up, so it has to be measured on
+# the same footing (UNIFIED_KV_REPLAY_TIMING=1).
+_REPLAY_TIMING = os.environ.get("UNIFIED_KV_REPLAY_TIMING") == "1"
+_replay_stats = {"calls": 0, "ns": 0, "remaps": 0, "max_ns": 0}
+_REPLAY_LOG_EVERY = 100
+
+
+def _record_replay_timing(ns: int, remaps: int) -> None:
+    s = _replay_stats
+    s["calls"] += 1
+    s["ns"] += ns
+    s["remaps"] += remaps
+    s["max_ns"] = max(s["max_ns"], ns)
+    if s["calls"] % _REPLAY_LOG_EVERY == 0:
+        print(
+            f"ukv-replay main-thread: n={s['calls']} "
+            f"mean={s['ns'] / s['calls'] / 1e6:.3f}ms "
+            f"max={s['max_ns'] / 1e6:.3f}ms "
+            f"remaps/call={s['remaps'] / s['calls']:.1f}",
+            flush=True,
+        )
+        s.update({"calls": 0, "ns": 0, "remaps": 0, "max_ns": 0})
+
+
+def _group_pages_launcher_address() -> int:
+    """Address of the peer-fetch device-grouping launcher, or 0 if unavailable.
+
+    Tier 2: the per-request page grouping the admission worker needs is the
+    same bitmap the peer-fetch module already runs on the GPU for the fetch
+    plan. That module owns the kernels and this one is a separate ``.so`` that
+    cannot link it, so the address is published and called through a pointer --
+    the same arrangement as :func:`_fetch_landed_waiter_address`. A zero here
+    just leaves the host-side grouping in service.
+    """
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            unified_kv_mps_worker as _mps_worker,
+        )
+
+        ext = _mps_worker.load_extension()
+    except Exception:
+        return 0
+    getter = getattr(ext, "group_pages_waiter_address", None)
+    if getter is None:
+        return 0
+    try:
+        return int(getter())
+    except Exception:
+        return 0
+
+
+def _fetch_landed_inputs(prepared, provider) -> tuple[int, int]:
+    """(control_ptr, fetch_seq) for the worker's fetch-landed spin, or (0, 0).
+
+    Both come from the peer-fetch session that published this fetch. A fetch
+    satisfied entirely by retained pages carries no sequence, and non
+    peer-fetch providers carry no session at all; both fall back to the
+    consumed event by returning zero.
+    """
+    if not _FETCH_LANDED_ORDERING:
+        return 0, 0
+    fetch_seq = getattr(prepared, "fetch_seq", None)
+    if fetch_seq is None:
+        return 0, 0
+    session = getattr(getattr(prepared, "ticket", None), "session", None)
+    if session is None:
+        session = getattr(provider, "peer_fetch_session", None)
+    control_ptr = getattr(session, "control_ptr", 0)
+    if not control_ptr:
+        return 0, 0
+    return int(control_ptr), int(fetch_seq)
+
+
+def _record_drain_timing(kind: str, wait_ns: int) -> None:
+    window = _drain_windows[kind]
+    window.append(wait_ns)
+    if len(window) < _DRAIN_LOG_EVERY:
+        return
+    window.sort()
+    n = len(window)
+    # trimmed_mean is the headline: the aggregate blocking time per drain is what
+    # shows up in step time, and this distribution is heavy-tailed (p99/p50 =
+    # 3.4), so a percentile hides changes that are concentrated in the tail while
+    # a plain mean is owned by the run's first drain (~76.8s through peer-fetch
+    # negotiation). Dropping the top 1% removes that outlier and keeps the rest
+    # of the tail, which is where the pipeline's stalls actually live.
+    keep = window[: max(1, n - n // 100)]
+    print(
+        f"ukv-admission drain timing: kind={kind} n={n} "
+        f"trimmed_mean={sum(keep) / len(keep) / 1e3:.1f}us "
+        f"p50={window[n // 2] / 1e3:.1f}us "
+        f"p90={window[n * 9 // 10] / 1e3:.1f}us "
+        f"p99={window[min(n - 1, n * 99 // 100)] / 1e3:.1f}us "
+        f"max={window[-1] / 1e3:.1f}us",
+        flush=True,
+    )
+    window.clear()
 
 
 class AdmissionPipeline:
@@ -86,7 +345,10 @@ class AdmissionPipeline:
         if module is None or not hasattr(module, "AdmissionWorker"):
             raise RuntimeError("AdmissionWorker extension is not available")
         self.worker_lru = worker_lru
-        self._worker = module.AdmissionWorker(worker_lru)
+        self._worker = module.AdmissionWorker(
+            worker_lru, _fetch_landed_waiter_address(),
+            _group_pages_launcher_address(),
+        )
         self._tag = 0
         self._pending: dict[int, tuple] = {}
         self._last_submit_partition = 0
@@ -95,10 +357,23 @@ class AdmissionPipeline:
         # GC of the event would leave the worker waiting on a destroyed
         # cudaEvent_t.
         self._one_off_consumed_events: list[torch.cuda.Event] = []
+        # The runner's request dict, for the deferred mirror replay below.
+        self._mirror_requests: dict | None = None
 
     @property
     def has_pending(self) -> bool:
         return bool(self._pending)
+
+    def mark_inputs_ready(self, layer_name: str) -> None:
+        """Record the grouping D2H's ordering edge on the current stream.
+
+        Call right after the miss-detection kernel is queued. ``submit`` then
+        consumes this edge instead of recording its own, which would sit behind
+        the peer-fetch publish kernels. Marking a layer that never reaches
+        ``submit`` is harmless: the ring slot is simply reused, and the layer
+        name keeps a later layer from adopting the stale edge.
+        """
+        self._worker.mark_inputs_ready(layer_name)
 
     def submit(
         self,
@@ -135,6 +410,13 @@ class AdmissionPipeline:
         ``staging_slot_base`` shifts the compact copy slots into this event's
         arena partition; ``staging_partition`` selects the pending slot.
 
+        When the prepared fetch carries a peer-fetch identity (a session
+        control block plus this fetch's sequence), the worker orders its
+        copies behind the arrival of the staging bytes directly, so they run
+        concurrently with the attention that reads the same bytes. Absent
+        that identity it falls back to the consumed event, which orders the
+        copies behind the attention instead.
+
         The C++ worker owns the whole chain: it resolves each request's batch
         row from ``row_index_map`` (req_id -> row, C-API dict lookups under
         the submit GIL), reads block rows straight from ``block_table_cpu``
@@ -151,6 +433,11 @@ class AdmissionPipeline:
             raise RuntimeError("admission pipeline already has a pending layer")
         self._tag += 1
         mirror_mode = mirror_requests is not None
+        _ddebug(
+            f"submit tag={self._tag} p={partition} ns={getattr(prepared, 'namespace_id', '?')}"
+            f" epoch={getattr(prepared, 'fetch_epoch', '?')} mirror={mirror_mode} "
+            f"pending={sorted(self._pending)}"
+        )
         # Drain offload: in mirror mode the worker thread owns the whole
         # chain including the Python mirror replay, so it can also do the
         # partition-release bookkeeping at the exact moment it knows the
@@ -161,7 +448,42 @@ class AdmissionPipeline:
         on_complete = None
         if mirror_mode:
             on_complete = functools.partial(
-                self._on_admission_complete, partition, prepared, provider
+                self._on_admission_complete, self._tag, partition, prepared, provider
+            )
+        control_ptr, fetch_seq = _fetch_landed_inputs(prepared, provider)
+        if _RECORD_PATH is not None and not _recorded:
+            _record_admission_task(
+                {
+                    "prepared": prepared,
+                    "page_ids": page_ids,
+                    "remote_pages": remote_pages,
+                    "token_to_req": token_to_req,
+                    "is_valid": is_valid,
+                    "persistent_kv_cache": persistent_kv_cache,
+                    "layer_name": layer_name,
+                    "group_idx": group_idx,
+                    "num_requests": num_requests,
+                    "request_ids": list(request_ids),
+                    "request_generations": (
+                        [int(g) for g in request_generations]
+                        if request_generations is not None
+                        else None
+                    ),
+                    "prompt_lens": (
+                        [int(p) for p in prompt_lens]
+                        if prompt_lens is not None
+                        else None
+                    ),
+                    "access_steps": [int(s) for s in access_steps],
+                    "block_table_cpu": block_table_cpu,
+                    "block_table_gpu": block_table_gpu,
+                    "block_table_row_lens": block_table_row_lens,
+                    "row_index_map": row_index_map,
+                    "tokens_per_page": tokens_per_page,
+                    "staging_slot_base": staging_slot_base,
+                    "staging_partition": partition,
+                },
+                self._tag,
             )
         self._worker.submit(
             self._tag,
@@ -184,12 +506,15 @@ class AdmissionPipeline:
             tokens_per_page,
             num_requests,
             staging_slot_base,
+            partition,
             block_table_cpu,
             block_table_gpu,
             block_table_row_lens,
             row_index_map,
             mirror_requests,
             on_complete,
+            control_ptr,
+            fetch_seq,
         )
         self._pending[partition] = (
             self._tag,
@@ -200,19 +525,34 @@ class AdmissionPipeline:
             worker_patch_batch,
         )
         self._last_submit_partition = partition
+        if mirror_mode:
+            # Deferred replay applies the staged remaps on this (main) thread;
+            # it reaches the mirror through here rather than through a
+            # reference the worker would have to hold and drop under the GIL.
+            self._mirror_requests = mirror_requests
 
-    def _on_admission_complete(self, partition, prepared, provider) -> None:
+    def _on_admission_complete(self, tag, partition, prepared, provider) -> None:
         """Worker-thread completion hook: release the arena partition.
 
         Runs on the admission worker (under the GIL) after its copies are
         known complete — the only thread that can know that without a wait.
-        Popping the pending slot is what turns the main thread's drain into
-        a no-op.
+        The pending pop is tag-guarded: the slot may already hold a NEWER
+        task's entry (the main thread submits ahead of this callback), and
+        popping that would orphan the newer task's release — the
+        already-owned failure mode. The callback's own entry was then
+        necessarily popped by the main thread's drain, so there is nothing
+        to pop here; the release itself is idempotent via prepared.released.
         """
         try:
             provider.release_after_host_sync(prepared)
         finally:
-            self._pending.pop(partition, None)
+            entry = self._pending.get(partition)
+            if entry is not None and entry[0] == tag:
+                self._pending.pop(partition, None)
+            _ddebug(
+                f"callback tag={tag} p={partition} released "
+                f"pending={sorted(self._pending)}"
+            )
 
     def signal_consumed(self, prepared) -> None:
         """Report that this layer's staging-consuming kernels are queued.
@@ -235,18 +575,36 @@ class AdmissionPipeline:
         if pending is not None:
             self._worker.signal_consumed(pending[0], event.cuda_event)
 
-    def drain(self, partition: int = 0) -> None:
+    def drain(self, partition: int = 0, full: bool = False) -> None:
         """Finish the partition's pending layer: patch, release the arena half.
 
-        Mirror-mode layers self-release on the worker thread (the completion
-        callback registered at submit), so a pending slot is present here
-        only while the worker genuinely lags — the wait is then real
-        backpressure, not bookkeeping. The non-mirror path still consumes
-        the remaps and releases here.
+        Mirror mode, inter-layer (full=False): bind a device-side stream wait
+        behind the admission copies (cudaStreamWaitEvent on the persistent
+        per-partition event); the host waits only until the worker has
+        ENQUEUED the copies, and partition reuse is ordered on the device
+        timeline — the worker's commit/mirror-replay/eventSync tail no
+        longer gates the drain.
+
+        Mirror mode, step boundary (full=True): wait until the worker's
+        completion callback actually ran — mirror replay and commit follow
+        the copies record, so the step's patch-visibility rendezvous needs
+        full completion, not just the device edge.
+
+        The release bookkeeping is idempotent across this call and the
+        worker's completion callback (prepared.released). The non-mirror
+        path still consumes the remaps and releases here after full
+        completion.
         """
         pending = self._pending.pop(partition, None)
         if pending is None:
+            _ddebug(f"drain p={partition} full={full} -> no pending")
             return
+        _ddebug(
+            f"drain p={partition} full={full} tag={pending[0]} "
+            f"ns={getattr(pending[1], 'namespace_id', '?')}"
+            f" epoch={getattr(pending[1], 'fetch_epoch', '?')}"
+            f" released={getattr(pending[1], 'released', '?')}"
+        )
         (
             tag,
             prepared,
@@ -256,31 +614,71 @@ class AdmissionPipeline:
             worker_patch_batch,
         ) = pending
         t0 = time.perf_counter_ns() if _DRAIN_TIMING else 0
-        if mirror_mode:
-            # The worker already patched the persistent tables and replayed
-            # the Python mirror; the partition release is done by its
-            # completion callback. A still-pending slot means the worker is
-            # behind: wait (propagating any worker error); the callback ran
-            # before done_ was published, so the release is already done.
-            self._worker.wait_result_discard(tag)
-            t1 = time.perf_counter_ns() if _DRAIN_TIMING else 0
-        else:
-            remaps = self._worker.wait_result(tag)
-            t1 = time.perf_counter_ns() if _DRAIN_TIMING else 0
-            if remaps:
-                if _REMAP_TRACE:
-                    _record_remap_count(len(remaps))
-                if worker_patch_batch is not None:
-                    worker_patch_batch(remaps)
-                else:
-                    for remap in remaps:
-                        worker_patch(remap)
+        # The release must run even when the wait rethrows (a worker error
+        # surfaces here): a skipped release leaves the partition owned, and
+        # the next begin_event then fails closed with "already owned".
+        # Fault semantics make this safe — the doomed step abandons the
+        # partition contents anyway.
+        try:
+            if mirror_mode and not full:
+                self._worker.wait_copies_on_stream(tag)
+                t1 = time.perf_counter_ns() if _DRAIN_TIMING else 0
+            elif mirror_mode:
+                self._worker.wait_callback_done(tag)
+                t1 = time.perf_counter_ns() if _DRAIN_TIMING else 0
+            else:
+                remaps = self._worker.wait_result(tag)
+                t1 = time.perf_counter_ns() if _DRAIN_TIMING else 0
+                if remaps:
+                    if _REMAP_TRACE:
+                        _record_remap_count(len(remaps))
+                    if worker_patch_batch is not None:
+                        worker_patch_batch(remaps)
+                    else:
+                        for remap in remaps:
+                            worker_patch(remap)
+        finally:
             provider.release_after_host_sync(prepared)
         # The worker has consumed every queued edge for this partition;
         # one-off fallback events may now be collected.
         self._one_off_consumed_events.clear()
         if _DRAIN_TIMING:
-            _record_drain_timing(t1 - t0, time.perf_counter_ns() - t0)
+            _record_drain_timing("step" if full else "layer", t1 - t0)
+
+    def replay_mirror_patches(self) -> int:
+        """Apply the workers' staged block-id mirror patches on this thread.
+
+        The admission workers write the authoritative CPU/GPU block tables
+        themselves, but the runner also keeps a Python ``list[list[int]]``
+        mirror per request. Mutating that list requires the GIL, and doing so
+        on a worker meant holding the interpreter for a whole pybind loop —
+        time the main thread could not run, and a point two workers could
+        never overlap. The workers now stage the remaps as plain data and this
+        applies them, in application order, at the step boundary.
+
+        Safe at this point because nothing between a worker's patch and here
+        reads the mirror: the fast admission path reads the block-table
+        tensors, and every mirror reader (request add/update, block-table row
+        append, patch_block_table_entries) runs at a step boundary after this
+        drain. Returns the number of remaps applied.
+
+        The loop itself lives in the extension: a step's worth of remaps spans
+        every layer (~2.6k entries at bs=32), and applying them from Python
+        cost ~2.1us each against ~0.7us in C++, which put it on the step's
+        critical path. The extension also groups them by target row first —
+        staging order is by layer, which interleaves rows and makes every
+        lookup a miss.
+        """
+        if not getattr(self._worker, "mirror_replay_deferred", False):
+            return 0
+        requests = self._mirror_requests
+        if requests is None:
+            return 0
+        t0 = time.perf_counter_ns() if _REPLAY_TIMING else 0
+        applied = int(self._worker.replay_mirror_patches(requests))
+        if _REPLAY_TIMING and applied:
+            _record_replay_timing(time.perf_counter_ns() - t0, applied)
+        return applied
 
     def discard(self) -> None:
         """Fault path: let the worker finish, but skip patch and release.
@@ -302,7 +700,10 @@ class AdmissionPipeline:
             self._one_off_consumed_events.append(event)
         event.record()
         self._worker.signal_consumed(tag, event.cuda_event)
-        self._worker.wait_result(tag)
+        # Mirror-mode tasks self-consume (their completion callback runs and
+        # no done_ entry is published), so wait on the callback channel —
+        # it also covers the done_ error path.
+        self._worker.wait_callback_done(tag)
         self._one_off_consumed_events.clear()
 
 
@@ -367,15 +768,16 @@ def _current_cpu() -> int | None:
         return None
 
 
-def _admission_pin_core() -> int | None:
-    """Pick a CPU for the admission worker thread, topology-aware.
+def _admission_pin_cores(count: int = 1) -> list[int] | None:
+    """Pick `count` CPUs for the admission worker threads, topology-aware.
 
     Constraints, in order: inside the process's allowed set; on the same
     NUMA node as the calling (main) thread — the worker's hot data (the
     CPU block table) is main-thread-allocated and node-local; on a
     different physical core than the main thread — SMT siblings share a
     core's execution units, so pinning next to a sibling would not
-    de-conflict anything; and distinct across sibling worker processes.
+    de-conflict anything; and distinct across sibling worker processes AND
+    across this process's own lanes.
 
     The cross-process choice indexes the sorted target list by the TP rank:
     every worker on a NUMA node derives the same list, so rank-based
@@ -383,6 +785,15 @@ def _admission_pin_core() -> int | None:
     pick had no coordination: when two ranks' hashes collided, their
     admission threads time-shared one core, the straggling ranks gated
     every allreduce, and decode ran ~2.3x slower for the whole run.)
+
+    With `count` lanes each rank claims a contiguous block of `count`
+    indices, so the same argument covers lanes: rank r lane k takes index
+    r*count + k, pairwise distinct while world_size*count fits the list.
+    At count == 1 the indices, the displacement step, and hence every pick
+    are identical to the single-lane scheme.
+
+    Returns fewer entries than requested when the target list is too short;
+    the C++ side leaves the surplus lanes unpinned rather than doubling up.
     """
     import sys
 
@@ -456,44 +867,60 @@ def _admission_pin_core() -> int | None:
         rank = None
 
     if rank is not None:
-        # Ranks occupy indices {rank, rank+world_size, ...} modulo the list:
-        # stepping by world_size keeps a displaced rank clear of every other
-        # rank's base index, so picks stay pairwise distinct even when a
-        # rank's own main core forces it off its base slot.
-        index = rank % len(targets)
-        pick = targets[index]
-        steps = 0
-        while (
-            _physical_core_of(pick) == main_core
-            and steps * world_size < len(targets)
-        ):
-            index = (index + world_size) % len(targets)
+        # Ranks occupy indices {rank*count + k, +world_size*count, ...} modulo
+        # the list: stepping by world_size*count keeps a displaced rank clear of
+        # every other rank's block, so picks stay pairwise distinct even when a
+        # rank's own main core forces a lane off its base slot.
+        stride = world_size * count
+        picks: list[int] = []
+        for lane in range(count):
+            index = (rank * count + lane) % len(targets)
             pick = targets[index]
-            steps += 1
-        return pick
+            steps = 0
+            while (
+                _physical_core_of(pick) == main_core or pick in picks
+            ) and steps * stride < len(targets):
+                index = (index + stride) % len(targets)
+                pick = targets[index]
+                steps += 1
+            if _physical_core_of(pick) == main_core or pick in picks:
+                break
+            picks.append(pick)
+        return picks or None
     # Fallback for un-parallel contexts (tests, tools): keep the old
     # per-process hash but exclude the main core group outright.
     targets = [cpu for cpu in targets if _physical_core_of(cpu) != main_core]
     if not targets:
         return None
-    return targets[os.getpid() % len(targets)]
+    base = os.getpid() % len(targets)
+    return [
+        targets[(base + lane) % len(targets)]
+        for lane in range(min(count, len(targets)))
+    ]
 
 
 def _configure_admission_pin() -> None:
-    """Export the topology-aware pin target for the C++ worker thread.
+    """Export the topology-aware pin target for the C++ worker threads.
 
-    An explicitly set UNIFIED_KV_ADMISSION_CORE (core number, or "off")
-    always wins; otherwise the computed core is exported and the C++
-    thread applies it at startup.
+    An explicitly set UNIFIED_KV_ADMISSION_CORE (comma-separated core list,
+    a single core number, or "off") always wins; otherwise one core per lane
+    is computed and exported, and the C++ threads apply them at startup.
     """
     if os.environ.get("UNIFIED_KV_ADMISSION_CORE"):
         return
-    core = _admission_pin_core()
-    if core is None:
+    cores = _admission_pin_cores(ADMISSION_WORKERS)
+    if not cores:
         return
-    os.environ["UNIFIED_KV_ADMISSION_CORE"] = str(core)
+    os.environ["UNIFIED_KV_ADMISSION_CORE"] = ",".join(str(c) for c in cores)
+    if len(cores) < ADMISSION_WORKERS:
+        print(
+            f"ukv-admission pin: only {len(cores)} distinct cores available "
+            f"for {ADMISSION_WORKERS} lanes; the surplus lanes stay unpinned "
+            "(sharing a core would stall every rank's allreduce)",
+            flush=True,
+        )
     print(
-        f"ukv-admission pin target: cpu {core} (pid {os.getpid()}, "
+        f"ukv-admission pin target: cpu {cores} (pid {os.getpid()}, "
         "same NUMA node as the main thread, distinct physical core; "
         "set UNIFIED_KV_ADMISSION_CORE to override)",
         flush=True,
@@ -525,7 +952,14 @@ def drain_admission_pipeline() -> None:
     """End-of-step hook: finish any trailing layers' deferred admissions."""
     if _ADMISSION_PIPELINE is not None:
         for partition in list(_ADMISSION_PIPELINE._pending):
-            _ADMISSION_PIPELINE.drain(partition)
+            # The step boundary is a patch-visibility rendezvous: mirror
+            # replay and commit follow the copies record, so this needs full
+            # completion, not just the device edge.
+            _ADMISSION_PIPELINE.drain(partition, full=True)
+        # Only after every worker finished can the staged mirror patches be
+        # complete; applying them here (rather than on the workers) keeps the
+        # GIL out of the admission threads entirely.
+        _ADMISSION_PIPELINE.replay_mirror_patches()
     # Deferred block-table patches must land before the step returns: the
     # scheduler can then finish requests and condense the batch, which
     # reassigns block-table rows that a late patch would otherwise write.
