@@ -464,10 +464,11 @@ class DeepseekV4FlashMLAMetadataBuilder(
         """Per-layer view of a family template, sharing every common field.
 
         The runner does one full ``build`` for the representative group of a
-        stacked C4A family, then calls this for each sibling: only the block
-        table, compressed slot mapping, and group index are per-layer. The
-        compressed slot mapping slice is a cache hit (the representative's
-        build already launched the grouped kernel for the whole family).
+        stacked C4A family, then calls this for each sibling: the block table,
+        compressed slot mapping, group index, and the admission block-table
+        tensors are per-layer. The compressed slot mapping slice is a cache hit
+        (the representative's build already launched the grouped kernel for the
+        whole family).
         """
         cm = common_attn_metadata
         if self.compress_ratio > 1:
@@ -481,6 +482,9 @@ class DeepseekV4FlashMLAMetadataBuilder(
             block_table=cm.block_table_tensor,
             slot_mapping=slot_mapping,
             unified_kv_group_idx=cm.unified_kv_group_idx,
+            unified_kv_block_table_cpu=cm.unified_kv_block_table_cpu,
+            unified_kv_block_table_gpu=cm.unified_kv_block_table_gpu,
+            unified_kv_block_table_row_lens=cm.unified_kv_block_table_row_lens,
         )
 
     def _build_c128a_metadata(

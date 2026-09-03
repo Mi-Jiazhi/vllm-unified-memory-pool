@@ -369,6 +369,12 @@ def test_build_stacked_view_overrides_only_per_layer_fields():
     qsl_cpu = qsl.cpu()
     # Slice once: ``stacked[g]`` creates a fresh view object per evaluation.
     tables = [stacked[g] for g in range(NUM_GROUPS)]
+    # The admission worker keys its LRU state by group index and patches the
+    # table it is handed, so a member inheriting the representative's tensors
+    # would account for one row while rewriting another.
+    stacked_cpu = stacked.cpu()
+    cpu_tables = [stacked_cpu[g] for g in range(NUM_GROUPS)]
+    row_lens = [torch.full((NUM_REQS,), MAX_PAGES, dtype=torch.int32) for _ in tables]
 
     cms = []
     for g in range(NUM_GROUPS):
@@ -388,6 +394,9 @@ def test_build_stacked_view_overrides_only_per_layer_fields():
                 unified_kv_stacked_block_table=stacked,
                 unified_kv_stacked_group_idx=g,
                 unified_kv_stacked_family_size=NUM_GROUPS,
+                unified_kv_block_table_cpu=cpu_tables[g],
+                unified_kv_block_table_gpu=tables[g],
+                unified_kv_block_table_row_lens=row_lens[g],
             )
         )
 
@@ -415,6 +424,9 @@ def test_build_stacked_view_overrides_only_per_layer_fields():
         assert view.block_table is tables[g]
         assert view.unified_kv_group_idx == g
         assert torch.equal(view.slot_mapping, refs[g])
+        assert view.unified_kv_block_table_cpu is cpu_tables[g]
+        assert view.unified_kv_block_table_gpu is tables[g]
+        assert view.unified_kv_block_table_row_lens is row_lens[g]
         # Shared fields alias the template's objects.
         assert view.query_start_loc is template.query_start_loc
         assert view.req_id_per_token is template.req_id_per_token

@@ -1208,6 +1208,54 @@ class GPUModelRunner(
             self.async_output_copy_stream = stream
         return stream
 
+    def _snapshot_unified_kv_block_ids(self, req_id: str) -> None:
+        """Save a departing request's real block mapping into its Python copy.
+
+        Unified KV permutes which of a request's *own* persistent blocks backs
+        which logical page: an eviction hands the victim page's block to the
+        incoming page and marks the victim remote. The admission worker applies
+        that permutation straight into the CPU block table without the GIL, so
+        the table row -- not ``request.block_ids`` -- is the live mapping.
+
+        ``remove_request`` is about to ``clear_row`` this row, and the row may
+        then be reused by ``condense``/``add_row`` for a different request. The
+        Python list is therefore the only copy that survives, and it is what
+        ``add_row`` refills from if this request is scheduled again. Without
+        this snapshot the request would come back pointing at the *pre-remap*
+        mapping, i.e. reading another logical page's KV out of a recycled
+        block -- silently, with no bounds error to catch it.
+
+        Only the unscheduled path needs this. Finished requests are already
+        gone from ``self.requests`` (and their LRU state cleared), and the
+        streaming-rebuild path replaces ``block_ids`` wholesale.
+        """
+        if self._unified_kv_worker_lru is None:
+            return
+        request = self.requests.get(req_id)
+        if request is None:
+            return
+        req_index = self.input_batch.req_id_to_index.get(req_id)
+        if req_index is None:
+            return
+        block_tables = self.input_batch.block_table.block_tables
+        for group_idx, row in enumerate(request.block_ids):
+            if group_idx >= len(block_tables):
+                break
+            block_table = block_tables[group_idx]
+            # num_blocks_per_row counts KERNEL blocks; only a 1:1 layout lets
+            # the row be read back as logical block ids. Unified KV already
+            # requires that (see _unified_kv_bt_tensors), and a hybrid group is
+            # never remapped, so skipping it loses nothing.
+            if block_table.blocks_per_kv_block != 1:
+                continue
+            num_blocks = int(block_table.num_blocks_per_row[req_index])
+            if num_blocks <= 0:
+                continue
+            live = block_table.block_table.np[req_index, :num_blocks].tolist()
+            # Decode growth can leave the Python list longer than the committed
+            # row; keep that tail, only the table-backed prefix is authoritative.
+            row[:num_blocks] = live
+
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Callable | None:
         """Update the cached states and the persistent batch with the scheduler
         output.
@@ -1268,6 +1316,7 @@ class GPUModelRunner(
         # have low request overlap (e.g., alternating between two distinct
         # sets of requests), this optimization becomes very inefficient.
         for req_id in unscheduled_req_ids:
+            self._snapshot_unified_kv_block_ids(req_id)
             self.input_batch.remove_request(req_id)
 
         is_ngram_gpu = (
@@ -2466,6 +2515,16 @@ class GPUModelRunner(
                 ].get_device_tensor(num_reqs_padded)
                 cm_m.slot_mapping = slot_mappings[member]
                 cm_m.unified_kv_group_idx = member
+                # Per-member admission tables. The family shares one backing
+                # buffer but each member owns a distinct slice, and the C++
+                # worker keys its LRU state by group index: inheriting the
+                # representative's slice here would make every member read and
+                # patch group members[0]'s row while accounting for its own.
+                (
+                    cm_m.unified_kv_block_table_cpu,
+                    cm_m.unified_kv_block_table_gpu,
+                    cm_m.unified_kv_block_table_row_lens,
+                ) = _unified_kv_bt_tensors(member)
                 stacked_view = stacked_block_table_views.get(member)
                 cm_m.unified_kv_stacked_block_table = (
                     stacked_view[0] if stacked_view is not None else None

@@ -124,6 +124,40 @@ bool async_upload_enabled() {
   return enabled;
 }
 
+// Sensitivity control, not an optimization: run plan_state N times per request
+// and keep the first result. Behaviour is unchanged (the extra passes are
+// side-effect-free whenever resident_miss == 0, which steady-state decode is),
+// but the plan phase's share of the task grows N-fold. The point is to settle
+// whether plan time passes through to the main thread's drain and to TPOT at
+// all: the real candidate optimizations are worth ~70us/layer, which is inside
+// run-to-run noise, whereas N=4 moves ~4.4ms/step and must be resolvable. If
+// TPOT does not track it, no amount of admit_plan work can pay off.
+int64_t plan_repeat() {
+  static const int64_t reps = [] {
+    const char* env = std::getenv("UNIFIED_KV_ADMISSION_PLAN_REPEAT");
+    const int64_t n = env == nullptr ? 1 : std::atoll(env);
+    return n < 1 ? 1 : n;
+  }();
+  return reps;
+}
+
+// Per-step mirror replay. Off by default: the Python block-id list is only
+// read back by add_row, which fires when a request re-enters the persistent
+// batch, and gpu_model_runner._snapshot_unified_kv_block_ids now captures the
+// live row at the moment a request leaves it. Replaying every step therefore
+// maintained a copy nobody read -- 4233 remaps/step, and ~2.5ms/step of held
+// GIL once the replay moved onto the worker.
+//
+// UNIFIED_KV_MIRROR_REPLAY=1 restores it (both the deferred and the on-worker
+// forms, per UNIFIED_KV_MIRROR_REPLAY_ON_WORKER).
+bool mirror_replay_enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("UNIFIED_KV_MIRROR_REPLAY");
+    return env != nullptr && std::string(env) != "0";
+  }();
+  return enabled;
+}
+
 // Upload host vectors to the device without the implicit synchronization that
 // at::tensor(std::vector, cuda_options) performs.
 //
@@ -1055,9 +1089,34 @@ class PageSet {
   uint32_t epoch_ = 0;
 };
 
+// Victim key, materialized alongside the page so the comparator never reads
+// the page table: a comparator that looks pages up costs two lookups per
+// comparison, i.e. O(n log n) lookups to order n pages.
+struct VictimCandidate {
+  int64_t last_access;
+  int64_t frequency;
+  int64_t page;
+  int64_t block_id;
+};
+
+inline bool victim_less(const VictimCandidate& a, const VictimCandidate& b) {
+  return std::tie(a.last_access, a.frequency, a.page, a.block_id) <
+         std::tie(b.last_access, b.frequency, b.page, b.block_id);
+}
+
 struct NsState {
   PageMap pages;
-  std::unordered_set<int64_t> protected_pages;
+  // The protected set is always {0 .. protected_sink_count-1} u
+  // {protected_tail_page}, so it is a range test rather than a container. It
+  // used to be an unordered_set, which the two hottest loops in plan_state
+  // queried once per element: the miss loop per non-resident miss and the
+  // candidate build per resident page — ~120k hash lookups per step at bs=32
+  // across 21 layers.
+  int64_t protected_sink_count = 0;
+  int64_t protected_tail_page = -1;
+  bool is_protected(int64_t page) const {
+    return page < protected_sink_count || page == protected_tail_page;
+  }
   int64_t prompt_logical_pages = 0;
   int64_t logical_page_count = 0;
   int64_t version = 0;
@@ -1068,10 +1127,41 @@ struct NsState {
   bool has_snapshot = false;
   int64_t synced_prompt_len = -1;
   int64_t synced_tokens_per_page = 0;
+
+  // Victim ordering, prebuilt off the critical path (see
+  // prebuild_victim_orders). It holds every page the *static* criteria admit
+  // as a victim -- resident, inside the prompt, not protected -- and is NOT
+  // filtered by the step's selection, which is unknown when it is built. The
+  // consumer skips selected entries as it pops, which yields the same sequence
+  // as filtering before the sort: deleting elements from a sorted range leaves
+  // the order of the rest unchanged.
+  std::vector<VictimCandidate> victim_order;
+  // Bumped by every mutation of `pages` that could invalidate the ordering
+  // (sync_row's rebuild, commit). A prebuilt order is only usable while the
+  // two match; recency bumps of *selected* pages are deliberately excluded,
+  // since those entries are skipped anyway.
+  int64_t pages_epoch = 0;
+  int64_t victim_order_epoch = -1;
 };
 
-class WorkerLru {
- public:
+// Per-request bookkeeping that the admission worker postpones until after the
+// staging->persistent copies are enqueued and copies_done is recorded, i.e.
+// after the main thread's drain has been released. Both deferred pieces only
+// bump recency, and nothing between the plan and that record reads recency:
+// the remaps are already chosen, and the candidate ordering excludes selected
+// pages by construction, so touching them cannot reorder it.
+//
+// `selected` / `miss` point into the caller's widened page lists, which outlive
+// the deferred call inside one process() invocation.
+struct DeferredPlanTail {
+  NsState* state = nullptr;
+  const std::vector<int64_t>* selected = nullptr;
+  const std::vector<int64_t>* miss = nullptr;
+  size_t tail_from = 0;
+  int64_t access_step = 0;
+};
+
+class WorkerLru { public:
   explicit WorkerLru(int64_t protected_sink_pages)
       : protected_sink_pages_(protected_sink_pages) {
     if (protected_sink_pages < 0) {
@@ -1192,14 +1282,8 @@ class WorkerLru {
 
     state.prompt_logical_pages = prompt_pages;
     state.logical_page_count = row_len;
-    state.protected_pages.clear();
-    const int64_t sink = std::min(protected_sink_pages_, prompt_pages);
-    for (int64_t page = 0; page < sink; ++page) {
-      state.protected_pages.insert(page);
-    }
-    if (prompt_pages > 0) {
-      state.protected_pages.insert(prompt_pages - 1);
-    }
+    state.protected_sink_count = std::min(protected_sink_pages_, prompt_pages);
+    state.protected_tail_page = prompt_pages > 0 ? prompt_pages - 1 : -1;
 
     // Drop residency for pages the row no longer backs. Bounded by the
     // storage extent, not by the row: pages beyond row_len must go too.
@@ -1231,6 +1315,10 @@ class WorkerLru {
     state.has_snapshot = true;
     state.synced_prompt_len = prompt_len;
     state.synced_tokens_per_page = tokens_per_page;
+    // Reached only on the rebuild path, so any prebuilt victim ordering is now
+    // stale (pages may have been added or dropped, and the protected range may
+    // have moved).
+    ++state.pages_epoch;
   }
 
  public:
@@ -1301,16 +1389,26 @@ class WorkerLru {
 
   // State-taking core; see sync_row_state for why the lookup is hoisted. The
   // identity arguments are only stamped into the emitted remaps.
+  //
+  // want_fallback controls whether the unplannable pages are collected. Only
+  // ~5 of the ~56 misses per request can be admitted (the pool holds no more
+  // victims), so the fallback list is by far the larger output — and the
+  // async worker never reads it.
+  //
+  // tail_from_out, when given, suppresses the tail loop and reports where it
+  // would have started, so the caller can run it off the drain's critical path
+  // (see DeferredPlanTail).
   std::pair<std::vector<RemapEntry>, std::vector<int64_t>> plan_state(
       NsState& state, const std::string& request_id,
       int64_t request_generation, const std::string& layer_name,
       int64_t group_idx, const std::vector<int64_t>& miss_page_ids,
       const std::vector<int64_t>& selected_page_ids, int64_t access_step,
-      const std::vector<int64_t>& pinned_page_ids) {
+      const std::vector<int64_t>& pinned_page_ids,
+      bool want_fallback = true, size_t* tail_from_out = nullptr) {
     const bool ptrace = admission_trace_enabled();
     const int64_t tp0 = ptrace ? now_ns() : 0;
     int64_t ns_sets = 0, ns_build = 0, ns_sort = 0, ns_resort = 0;
-    int64_t n_resorts = 0, n_candidates = 0;
+    int64_t n_resorts = 0, n_pool = -1, n_skipped = 0;
     // Scratch membership sets, reused across calls. Per thread rather than per
     // WorkerLru: admit_plan runs its per-request loop on the PlanPool, and
     // PageSet's epoch trick requires a single user at a time, which
@@ -1334,21 +1432,14 @@ class WorkerLru {
     }
 
     // Victim ordering. The key is identical to the reference —
-    // (last_access, frequency, page, block) — so tie-breaking is unchanged,
-    // but it is materialized alongside the page instead of being looked up
-    // inside the comparator: a comparator that reads the page table costs two
-    // lookups per comparison, i.e. O(n log n) lookups to order n pages.
-    // Sorting precomputed keys makes it O(n).
-    struct Candidate {
-      int64_t last_access;
-      int64_t frequency;
-      int64_t page;
-      int64_t block_id;
-    };
-    const auto victim_less = [](const Candidate& a, const Candidate& b) {
-      return std::tie(a.last_access, a.frequency, a.page, a.block_id) <
-             std::tie(b.last_access, b.frequency, b.page, b.block_id);
-    };
+    // (last_access, frequency, page, block) — see VictimCandidate.
+    //
+    // Two production sites feed the same consumer: `state.victim_order`, built
+    // off the critical path by prebuild_victim_orders, or an inline build into
+    // thread-local scratch when no usable prebuild exists. Both hold every
+    // statically eligible page and leave the selection filtering to the pop
+    // loop, so the consumed sequence is identical either way.
+    using Candidate = VictimCandidate;
     // Refresh a candidate's key in place after its page was touched; keys are
     // only stale for pages whose recency this call already bumped.
     const auto refresh_keys = [&state](std::vector<Candidate>::iterator first,
@@ -1363,12 +1454,32 @@ class WorkerLru {
       }
     };
 
-    std::vector<Candidate> candidates;
+    // Reused across calls for the same reason as the scratch PageSets above:
+    // plan_state runs single-threaded on each PlanPool slot, and a fresh
+    // vector here is one malloc per request per layer.
+    static thread_local std::vector<Candidate> inline_candidates;
+    // A prebuilt order is only valid while the resident set has not moved
+    // under it, and only when no page is pinned: the prebuild cannot know a
+    // future pinned set, and pinned pages must never be evicted.
+    const bool use_prebuilt =
+        state.victim_order_epoch == state.pages_epoch &&
+        pinned_page_ids.empty();
+    std::vector<Candidate>& candidates =
+        use_prebuilt ? state.victim_order : inline_candidates;
+    if (!use_prebuilt) {
+      inline_candidates.clear();
+    }
     size_t candidate_idx = 0;
-    bool candidates_built = false;
+    bool candidates_built = use_prebuilt;
     bool candidates_dirty = false;
     std::vector<RemapEntry> remaps;
+    // The pool yields only a handful of victims per request in practice, so a
+    // small reserve covers the common case without sizing to the miss list.
+    remaps.reserve(std::min<size_t>(miss_page_ids.size(), 16));
     std::vector<int64_t> fallback;
+    if (want_fallback) {
+      fallback.reserve(miss_page_ids.size());
+    }
     // Counts the one branch that couples the miss set to the victim ORDERING:
     // a miss page that is already resident bumps its own recency and dirties
     // the candidate sort. Everything else in this loop only consumes the
@@ -1376,7 +1487,12 @@ class WorkerLru {
     // is known would almost always still be valid, which is what a
     // precompute-then-consume split would need.
     int64_t n_resident_miss = 0;
-    for (const int64_t page : miss_page_ids) {
+    // Index-based so the loop can hand the remaining misses to the fast tail
+    // below the moment the candidate pool runs dry.
+    const size_t n_miss = miss_page_ids.size();
+    size_t mi = 0;
+    for (; mi < n_miss; ++mi) {
+      const int64_t page = miss_page_ids[mi];
       if (installed.contains(page)) {
         // A duplicate of a miss already planned above.
         continue;
@@ -1395,37 +1511,28 @@ class WorkerLru {
         // planned neither as an incoming page nor as a victim, matching the
         // Python reference. It stays transient until the transaction
         // resolves.
-        fallback.push_back(page);
+        if (want_fallback) {
+          fallback.push_back(page);
+        }
         installed.insert(page);
         continue;
       }
       if (page < 0 || page >= state.prompt_logical_pages ||
-          state.protected_pages.count(page)) {
-        fallback.push_back(page);
+          state.is_protected(page)) {
+        if (want_fallback) {
+          fallback.push_back(page);
+        }
         continue;
       }
       if (!candidates_built) {
         const int64_t tb0 = ptrace ? now_ns() : 0;
-        candidates.reserve(static_cast<size_t>(state.pages.size()));
-        state.pages.for_each([&](int64_t victim_page, const PageEntry& e) {
-          // Decode-growth pages (>= prompt_logical_pages) exist only on the
-          // decode side and can never be written back; they are never
-          // eligible victims. Matches the Python reference.
-          if (!selected.contains(victim_page) &&
-              !state.protected_pages.count(victim_page) &&
-              !pinned.contains(victim_page) &&
-              victim_page < state.prompt_logical_pages) {
-            candidates.push_back(
-                Candidate{e.last_access, e.frequency, victim_page, e.block_id});
-          }
-        });
+        build_victim_order(state, &pinned, candidates);
         const int64_t tb1 = ptrace ? now_ns() : 0;
         std::sort(candidates.begin(), candidates.end(), victim_less);
         candidates_built = true;
         if (ptrace) {
           ns_build = tb1 - tb0;
           ns_sort = now_ns() - tb1;
-          n_candidates = static_cast<int64_t>(candidates.size());
         }
       } else if (candidates_dirty) {
         const int64_t tr0 = ptrace ? now_ns() : 0;
@@ -1442,11 +1549,29 @@ class WorkerLru {
           ++n_resorts;
         }
       }
-      if (candidate_idx >= candidates.size()) {
-        fallback.push_back(page);
-        continue;
+      if (ptrace && n_pool < 0) {
+        n_pool = static_cast<int64_t>(candidates.size());
       }
-      const int64_t victim_page = candidates[candidate_idx++].page;
+      // Pop the least-valuable page that this step is not reading. Entries that
+      // are selected (or already evicted here) are skipped rather than removed,
+      // so the prebuilt order survives into later requests untouched.
+      int64_t victim_page = -1;
+      while (candidate_idx < candidates.size()) {
+        const int64_t cand = candidates[candidate_idx++].page;
+        if (selected.contains(cand) || evicted.contains(cand) ||
+            !state.pages.contains(cand)) {
+          ++n_skipped;
+          continue;
+        }
+        victim_page = cand;
+        break;
+      }
+      if (victim_page < 0) {
+        // Pool exhausted: nothing from here on can be admitted, so leave the
+        // victim machinery behind and let the tail loop finish the list --
+        // including this page, which it reclassifies from scratch.
+        break;
+      }
       const int64_t target_block_id = state.pages.at_unchecked(victim_page).block_id;
       remaps.push_back(RemapEntry{request_id, request_generation, layer_name,
                                   group_idx, victim_page, page,
@@ -1455,17 +1580,50 @@ class WorkerLru {
       installed.insert(page);
       selected.insert(page);
     }
+    // Fast tail. At bs=32 the miss list is ~56 pages but the pool offers only
+    // ~5 victims, so ~50 of those iterations used to run the full branch chain
+    // only to reach the same conclusion. Once the pool is dry the outcome is
+    // fixed, and only two effects remain:
+    //
+    //   * a miss page that is already resident still bumps its own recency;
+    //   * with want_fallback, every other page joins the fallback list, in the
+    //     miss-list order -- all three of the original branches (pinned,
+    //     protected/out-of-range, exhausted) pushed it, so the branch it would
+    //     have taken does not change the result. Only `pinned` additionally
+    //     marked the page installed.
+    //
+    // No resort is needed: it would run over the empty range above
+    // candidate_idx. `evicted` is kept in the resident test rather than assumed
+    // empty because plan() is also callable with caller-supplied page lists.
+    //
+    // With tail_from_out the loop is skipped entirely and its start index is
+    // handed back; `resident_miss` in the trace then counts only the pages
+    // before the break (zero in steady-state decode either way).
+    if (tail_from_out != nullptr) {
+      *tail_from_out = mi;
+    } else {
+      run_plan_tail(state, miss_page_ids, mi, access_step, pinned, installed,
+                    evicted, want_fallback, fallback, n_resident_miss);
+    }
     if (ptrace) {
       // thread_local: plan_state runs on every PlanPool slot, so a shared
       // window would be a data race on the sample vectors.
       static thread_local PhaseStats s_sets, s_build, s_sort, s_resort, s_nres,
-          s_ncand, s_total, s_nmiss, s_nresident;
+          s_ncand, s_total, s_nmiss, s_nresident, s_nsel, s_npages, s_nskip;
+      // candidates == |resident| - |resident n selected| - protected, so
+      // candidates alone cannot say whether the pool is saturated by the
+      // selection (a capacity shortfall) or merely churning. These two make
+      // that comparison direct: with a shortfall, |resident| tracks
+      // |selected| - miss.
+      s_nsel.add(static_cast<int64_t>(selected_page_ids.size()));
+      s_npages.add(state.pages.size());
       s_sets.add(ns_sets);
       s_build.add(ns_build);
       s_sort.add(ns_sort);
       s_resort.add(ns_resort);
       s_nres.add(n_resorts);
-      s_ncand.add(n_candidates);
+      s_ncand.add(n_pool < 0 ? 0 : n_pool);
+      s_nskip.add(n_skipped);
       s_total.add(now_ns() - tp0);
       s_nmiss.add(static_cast<int64_t>(miss_page_ids.size()));
       s_nresident.add(n_resident_miss);
@@ -1473,21 +1631,142 @@ class WorkerLru {
         std::fprintf(stderr,
                      "ukv-admission plan_locked: n=%lld total=%.3fms | "
                      "sets=%.3f build=%.3f sort=%.3f resort=%.3f | "
-                     "resorts=%.1f candidates=%.0f | miss=%.0f "
-                     "resident_miss=%.0f\n",
+                     "resorts=%.1f pool=%.0f skipped=%.0f | miss=%.0f "
+                     "resident_miss=%.0f | selected=%.0f resident=%.0f\n",
                      static_cast<long long>(s_sets.count), s_total.p50_ms(),
                      s_sets.p50_ms(), s_build.p50_ms(), s_sort.p50_ms(),
                      s_resort.p50_ms(), s_nres.p50_ms() * 1e6,
-                     s_ncand.p50_ms() * 1e6, s_nmiss.p50_ms() * 1e6,
-                     s_nresident.p50_ms() * 1e6);
+                     s_ncand.p50_ms() * 1e6, s_nskip.p50_ms() * 1e6,
+                     s_nmiss.p50_ms() * 1e6,
+                     s_nresident.p50_ms() * 1e6, s_nsel.p50_ms() * 1e6,
+                     s_npages.p50_ms() * 1e6);
         for (PhaseStats* s : {&s_sets, &s_build, &s_sort, &s_resort, &s_nres,
-                              &s_ncand, &s_total, &s_nmiss, &s_nresident}) {
+                              &s_ncand, &s_total, &s_nmiss, &s_nresident,
+                              &s_nsel, &s_npages, &s_nskip}) {
           s->reset_window();
         }
       }
     }
     return {std::move(remaps), std::move(fallback)};
   }
+
+  // Every page the static criteria admit as a victim: resident, inside the
+  // prompt, not protected, not pinned. Decode-growth pages (>=
+  // prompt_logical_pages) exist only on the decode side and can never be
+  // written back, so they are never eligible. Matches the Python reference.
+  //
+  // The step's selection is deliberately NOT applied here: the prebuild does
+  // not know it, and the consumer skips selected entries as it pops, which
+  // yields the same sequence.
+  static void build_victim_order(const NsState& state, const PageSet* pinned,
+                                 std::vector<VictimCandidate>& out) {
+    out.clear();
+    out.reserve(static_cast<size_t>(state.pages.size()));
+    state.pages.for_each([&](int64_t page, const PageEntry& e) {
+      if (page < state.prompt_logical_pages && !state.is_protected(page) &&
+          (pinned == nullptr || !pinned->contains(page))) {
+        out.push_back(
+            VictimCandidate{e.last_access, e.frequency, page, e.block_id});
+      }
+    });
+  }
+
+ public:
+  // Rebuilds each request's victim ordering so the next step's plan can pop
+  // from it instead of scanning the page table on the critical path. Called by
+  // the admission worker after commit_batch -- i.e. after the drain has been
+  // released and after the last mutation of `pages` for this layer -- so the
+  // recorded epoch stays valid until the next step's sync_row.
+  void prebuild_victim_orders(const std::vector<DeferredPlanTail>& items) {
+    if (items.empty()) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const DeferredPlanTail& item : items) {
+      if (item.state == nullptr) {
+        continue;
+      }
+      NsState& state = *item.state;
+      build_victim_order(state, nullptr, state.victim_order);
+      std::sort(state.victim_order.begin(), state.victim_order.end(),
+                victim_less);
+      state.victim_order_epoch = state.pages_epoch;
+    }
+  }
+
+ private:
+  // Shared by the inline and the deferred path so the two cannot drift.
+  static void run_plan_tail(NsState& state,
+                            const std::vector<int64_t>& miss_page_ids,
+                            size_t from, int64_t access_step,
+                            const PageSet& pinned, PageSet& installed,
+                            const PageSet& evicted, bool want_fallback,
+                            std::vector<int64_t>& fallback,
+                            int64_t& n_resident_miss) {
+    const size_t n_miss = miss_page_ids.size();
+    for (size_t mi = from; mi < n_miss; ++mi) {
+      const int64_t page = miss_page_ids[mi];
+      if (installed.contains(page)) {
+        continue;
+      }
+      PageEntry* entry = state.pages.find(page);
+      if (entry != nullptr && !evicted.contains(page)) {
+        ++n_resident_miss;
+        entry->last_access = access_step;
+        entry->frequency += 1;
+        continue;
+      }
+      if (want_fallback) {
+        fallback.push_back(page);
+        if (pinned.contains(page)) {
+          installed.insert(page);
+        }
+      }
+    }
+  }
+
+ public:
+  // Runs the postponed touch + plan tail for one layer's batch. The admission
+  // worker calls this after copies_done is recorded, so the work sits outside
+  // the window the main thread's drain waits on.
+  //
+  // Order matters: touch before tail for each request, matching the inline
+  // sequence. A resident miss page is also in `selected`, so both orderings
+  // bump it twice (frequency += 2).
+  void finish_deferred_plan(const std::vector<DeferredPlanTail>& items) {
+    if (items.empty()) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    // The deferred tail never emits fallback (the worker path does not ask for
+    // it) and the pages it reaches produced no remaps, so pinned / installed /
+    // evicted membership is empty by construction. Empty scratch sets satisfy
+    // run_plan_tail's signature without re-deriving them.
+    static thread_local PageSet no_pinned;
+    static thread_local PageSet no_installed;
+    static thread_local PageSet no_evicted;
+    no_pinned.reset();
+    no_installed.reset();
+    no_evicted.reset();
+    std::vector<int64_t> unused_fallback;
+    int64_t unused_resident = 0;
+    for (const DeferredPlanTail& item : items) {
+      if (item.state == nullptr) {
+        continue;
+      }
+      if (item.selected != nullptr) {
+        touch_state(*item.state, *item.selected, item.access_step);
+      }
+      if (item.miss != nullptr) {
+        run_plan_tail(*item.state, *item.miss, item.tail_from,
+                      item.access_step, no_pinned, no_installed, no_evicted,
+                      /*want_fallback=*/false, unused_fallback,
+                      unused_resident);
+      }
+    }
+  }
+
+ private:
 
  public:
   void commit(const std::vector<RemapEntry>& remaps, int64_t access_step) {
@@ -1515,6 +1794,8 @@ class WorkerLru {
   // CSR-dense concatenation of each request's sorted distinct miss pages, so
   // the slot is a prefix sum plus a binary search, computed here where the
   // miss lists already live.
+  // Python-facing signature: no deferral, so the pybind arg list stays in
+  // step with the bound overload.
   std::vector<AdmitPlanResult> admit_plan(
       const std::string& layer_name, int64_t group_idx,
       const std::vector<std::optional<std::string>>& request_ids,
@@ -1524,7 +1805,24 @@ class WorkerLru {
       const std::vector<std::vector<int64_t>>& block_rows,
       const std::vector<std::vector<int64_t>>& selected_by_req,
       const std::vector<std::vector<int64_t>>& miss_by_req,
-      int64_t tokens_per_page) {
+      int64_t tokens_per_page, bool want_fallback = true) {
+    return admit_plan_with_deferred(
+        layer_name, group_idx, request_ids, request_generations, prompt_lens,
+        access_steps, block_rows, selected_by_req, miss_by_req,
+        tokens_per_page, want_fallback, nullptr);
+  }
+
+  std::vector<AdmitPlanResult> admit_plan_with_deferred(
+      const std::string& layer_name, int64_t group_idx,
+      const std::vector<std::optional<std::string>>& request_ids,
+      const std::optional<std::vector<int64_t>>& request_generations,
+      const std::optional<std::vector<int64_t>>& prompt_lens,
+      const std::vector<int64_t>& access_steps,
+      const std::vector<std::vector<int64_t>>& block_rows,
+      const std::vector<std::vector<int64_t>>& selected_by_req,
+      const std::vector<std::vector<int64_t>>& miss_by_req,
+      int64_t tokens_per_page, bool want_fallback = true,
+      std::vector<DeferredPlanTail>* deferred = nullptr) {
     const size_t n = request_ids.size();
     TORCH_CHECK(access_steps.size() == n && block_rows.size() == n &&
                     selected_by_req.size() == n && miss_by_req.size() == n,
@@ -1544,6 +1842,9 @@ class WorkerLru {
     }
 
     std::vector<AdmitPlanResult> results(n);
+    if (deferred != nullptr) {
+      deferred->assign(n, DeferredPlanTail{});
+    }
     const bool trace = admission_trace_enabled();
     int64_t ns_lock = 0, ns_sync = 0, ns_touch = 0, ns_plan = 0;
     const int64_t t_lock0 = trace ? now_ns() : 0;
@@ -1623,11 +1924,31 @@ class WorkerLru {
       sync_row_state(*state, block_rows[i], prompt_len_of[i], tokens_per_page,
                      access_step);
       const int64_t t1 = trace ? now_ns() : 0;
-      touch_state(*state, selected_by_req[i], access_step);
+      // touch only bumps recency of pages in `selected`, and the victim
+      // ordering excludes exactly those pages -- so deferring it past the
+      // drain release cannot change the plan below.
+      if (deferred == nullptr) {
+        touch_state(*state, selected_by_req[i], access_step);
+      }
       const int64_t t2 = trace ? now_ns() : 0;
+      size_t tail_from = 0;
       auto [remaps, fallback] =
           plan_state(*state, request_id, generation, layer_name, group_idx,
-                     miss_by_req[i], selected_by_req[i], access_step, {});
+                     miss_by_req[i], selected_by_req[i], access_step, {},
+                     want_fallback,
+                     deferred != nullptr ? &tail_from : nullptr);
+      if (deferred != nullptr) {
+        (*deferred)[i] = DeferredPlanTail{state, &selected_by_req[i],
+                                          &miss_by_req[i], tail_from,
+                                          access_step};
+      }
+      // Sensitivity control (see plan_repeat): amplify the plan phase without
+      // changing the result. Off by default.
+      for (int64_t rep = plan_repeat(); rep > 1; --rep) {
+        plan_state(*state, request_id, generation, layer_name, group_idx,
+                   miss_by_req[i], selected_by_req[i], access_step, {},
+                   /*want_fallback=*/false);
+      }
       if (trace) {
         SlotTimers& acc = slot_ns[static_cast<size_t>(slot)];
         const int64_t t3 = now_ns();
@@ -1703,6 +2024,9 @@ class WorkerLru {
       state.pages.set(remap.logical_page_id,
                       PageEntry{remap.target_block_id, access_step, frequency});
       state.version += 1;
+      // The resident set moved, so a prebuilt victim ordering no longer
+      // describes it.
+      ++state.pages_epoch;
       if (state.has_snapshot) {
         const int64_t len = static_cast<int64_t>(state.row_snapshot.size());
         // Mirror the block-table patch into the snapshot so the next
@@ -1786,7 +2110,15 @@ class WorkerLru {
     out["logical_to_block"] = std::move(logical_to_block);
     out["last_access_step"] = std::move(last_access_step);
     out["frequency"] = std::move(frequency);
-    out["protected_pages"] = py::cast(state.protected_pages);
+    // Materialized on demand: the state stores the range, not the set.
+    std::unordered_set<int64_t> protected_pages;
+    for (int64_t page = 0; page < state.protected_sink_count; ++page) {
+      protected_pages.insert(page);
+    }
+    if (state.protected_tail_page >= 0) {
+      protected_pages.insert(state.protected_tail_page);
+    }
+    out["protected_pages"] = py::cast(protected_pages);
     out["prompt_logical_pages"] = py::int_(state.prompt_logical_pages);
     out["logical_page_count"] = py::int_(state.logical_page_count);
     out["version"] = py::int_(state.version);
@@ -2066,10 +2398,12 @@ class AdmissionWorker {
     // replay deferred to the main thread the worker never touches the mirror,
     // so no reference is taken at all: acquiring the GIL merely to drop one
     // would reintroduce exactly the contention the deferral removes.
-    if (!mirror_requests.is_none() && !mirror_replay_deferred_) {
+    if (!mirror_requests.is_none() && !mirror_replay_deferred_ &&
+        mirror_replay_enabled()) {
       task->mirror_requests = mirror_requests.release().ptr();
     }
-    task->wants_mirror_replay = !mirror_requests.is_none();
+    task->wants_mirror_replay =
+        !mirror_requests.is_none() && mirror_replay_enabled();
     // Same steal for the completion callback: invoked on the worker thread
     // under a fresh GIL once the copies are known complete (drain offload).
     if (!on_complete.is_none()) {
@@ -2416,6 +2750,10 @@ class AdmissionWorker {
   }
 
   bool mirror_replay_deferred() const { return mirror_replay_deferred_; }
+  // Whether the per-step Python mirror replay runs at all; see
+  // mirror_replay_enabled(). Exposed so tests branch on the live mode instead
+  // of assuming one.
+  bool mirror_replay_active() const { return mirror_replay_enabled(); }
 
   // Test hook: stage remaps as if a worker had produced them, so the replay's
   // ordering contract can be exercised without driving a real admission.
@@ -3033,11 +3371,16 @@ class AdmissionWorker {
       t_after_widen = now_ns();
     }
     UKV_NVTX_PUSH("ukv/plan");
+    // Postponed per-request bookkeeping (touch + plan tail); replayed after
+    // copies_done is recorded, i.e. after the drain has been released.
+    std::vector<DeferredPlanTail> deferred_plan;
     auto results =
-        lru_->admit_plan(task.layer_name, task.group_idx, task.request_ids,
-                         task.request_generations, task.prompt_lens,
-                         task.access_steps, block_rows, selected64,
-                         missed64, task.tokens_per_page);
+        lru_->admit_plan_with_deferred(
+            task.layer_name, task.group_idx, task.request_ids,
+            task.request_generations, task.prompt_lens,
+            task.access_steps, block_rows, selected64,
+            missed64, task.tokens_per_page,
+            /*want_fallback=*/false, &deferred_plan);
     UKV_NVTX_POP();
     if (trace) {
       t_after_plan = now_ns();
@@ -3264,9 +3607,24 @@ class AdmissionWorker {
     if (trace) {
       t_after_enqueue = now_ns();
     }
+    // Drain is released above, so the postponed touch + plan tail runs here,
+    // off the window the main thread waits on. It must precede commit_batch:
+    // commit reads the incoming pages' frequency.
+    if (!deferred_plan.empty()) {
+      UKV_NVTX_PUSH("ukv/plan_tail");
+      lru_->finish_deferred_plan(deferred_plan);
+      UKV_NVTX_POP();
+    }
     if (!done.applied.empty()) {
       UKV_NVTX_PUSH("ukv/commit");
       lru_->commit_batch(done.applied, steps);
+      UKV_NVTX_POP();
+    }
+    // Rebuild each request's victim ordering for the next step now that commit
+    // has settled the resident set. Still off the drain's critical path.
+    if (!deferred_plan.empty()) {
+      UKV_NVTX_PUSH("ukv/prebuild_victims");
+      lru_->prebuild_victim_orders(deferred_plan);
       UKV_NVTX_POP();
     }
     if (trace) {
@@ -3550,7 +3908,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("request_generations"), py::arg("prompt_lens"),
            py::arg("access_steps"), py::arg("block_rows"),
            py::arg("selected_by_req"), py::arg("miss_by_req"),
-           py::arg("tokens_per_page"), py::call_guard<py::gil_scoped_release>())
+           py::arg("tokens_per_page"), py::arg("want_fallback") = true,
+           py::call_guard<py::gil_scoped_release>())
       .def("clear_request", &WorkerLru::clear_request, py::arg("request_id"),
            py::arg("request_generation") = std::nullopt,
            py::call_guard<py::gil_scoped_release>())
@@ -3610,6 +3969,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("stage_mirror_replay_for_test",
            &AdmissionWorker::stage_mirror_replay_for_test, py::arg("remaps"))
       .def_property_readonly("mirror_replay_deferred",
-                             &AdmissionWorker::mirror_replay_deferred);
+                             &AdmissionWorker::mirror_replay_deferred)
+      .def_property_readonly("mirror_replay_active",
+                             &AdmissionWorker::mirror_replay_active);
 #endif
 }

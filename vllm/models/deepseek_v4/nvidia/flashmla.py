@@ -65,6 +65,12 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
 
+# Diagnostic state for the one-line-per-layer block-table identity probe.
+# Resolved once: the check sits on the per-layer admission submit path.
+_BT_PROBE_ENABLED = bool(os.environ.get("UNIFIED_KV_ADMISSION_TRACE"))
+_BT_PROBE_SEEN: set[tuple[str, int]] = set()
+_BT_PROBE_PTRS: set[int] = set()
+
 # Debug-only device asserts on the decode hot path; see split_attention.py.
 _ASSERT_PAGE_RANGE = os.environ.get("UNIFIED_KV_ASSERT_PAGE_RANGE", "0") == "1"
 
@@ -2196,6 +2202,24 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     "index map, and the request dict) on the attention "
                     "metadata."
                 )
+            # Diagnostic: which physical block table does each (layer, group)
+            # actually admit against? The stacked C4A family fan-out copies the
+            # representative group's cm, so sibling groups may be reading and
+            # patching a table that is not their own. One line per layer.
+            if _BT_PROBE_ENABLED:
+                _key = (self.prefix, worker_group_idx)
+                if _key not in _BT_PROBE_SEEN:
+                    _BT_PROBE_SEEN.add(_key)
+                    _BT_PROBE_PTRS.add(bt_cpu.data_ptr())
+                    print(
+                        f"ukv-btprobe layer={self.prefix} "
+                        f"group={worker_group_idx} "
+                        f"cpu_ptr={bt_cpu.data_ptr():#x} "
+                        f"gpu_ptr={bt_gpu.data_ptr():#x} "
+                        f"| layers={len(_BT_PROBE_SEEN)} "
+                        f"distinct_cpu_tables={len(_BT_PROBE_PTRS)}",
+                        flush=True,
+                    )
             admission_pipeline.submit(
                 prepared=prepared,
                 provider=self._remote_staging_provider,

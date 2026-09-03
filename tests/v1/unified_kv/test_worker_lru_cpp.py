@@ -742,6 +742,15 @@ def test_admission_pipeline_patches_block_tables_on_worker_thread():
     # whole pybind loop (blocking the main thread and serializing workers
     # against each other). The worker stages the remaps; the step-boundary
     # replay applies them. Until then the mirror legitimately lags.
+    if not pipeline._worker.mirror_replay_active:
+        # Default since the departing-request snapshot landed: nobody reads the
+        # mirror while the request is in the batch, so it is not maintained
+        # per step at all. gpu_model_runner._snapshot_unified_kv_block_ids
+        # refreshes it from the live row when the request leaves.
+        assert mirror_requests["req-a"].block_ids[0] == [10, -1, -1, 12, 13, 14]
+        assert mirror_requests["req-b"].block_ids[0] == [20, 21, -1, 23]
+        assert pipeline.replay_mirror_patches() == 0
+        return
     if pipeline._worker.mirror_replay_deferred:
         # Staged, not yet applied: the mirror still holds the loaded row.
         assert mirror_requests["req-a"].block_ids[0] == [10, -1, -1, 12, 13, 14]
