@@ -89,6 +89,39 @@ def test_group_plan_preserves_layer_and_page_order():
     assert full.logical_page_ids == (0, 1, 2)
 
 
+def test_group_plan_transfers_only_selected_window_pages():
+    handoff = UnifiedKVRequestHandoff(
+        request_id="req",
+        warm_pages_by_layer={"layer.3": [2, 3]},
+        logical_page_count_by_layer={"layer.3": 4},
+        storage_page_size_by_layer={"layer.3": 64},
+        remote_owner_by_layer={"layer.3": None},
+        transfer_mode_by_layer={"layer.3": "window"},
+    )
+    spec = FullAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float32,
+    )
+    config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["layer.3"], spec)],
+    )
+
+    plan = build_static_warm_group_transfer_plan(
+        handoff=handoff,
+        kv_cache_config=config,
+        local_block_ids=([20, 21],),
+        remote_block_ids=([100, 101, 102, 103],),
+    )
+
+    assert plan.remote_block_ids == ([102, 103],)
+    assert plan.transfers[0].transfer_mode == "window"
+    assert plan.transfers[0].logical_page_ids == (2, 3)
+
+
 def test_pack_and_install_preserves_fp8_data_and_scales():
     spec = build_static_warm_transfer_spec(
         handoff=make_handoff(),

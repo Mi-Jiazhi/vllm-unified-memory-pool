@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import NamedTuple
 
 from vllm import envs
+from vllm.logger import init_logger
 from vllm.v1.core.block_pool import BlockPool, BlockPoolNamespace
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
@@ -26,10 +28,33 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 from vllm.v1.request import Request
+from vllm.v1.unified_kv.bundle_allocator import C4ABundleAllocator
+from vllm.v1.unified_kv.config import (
+    get_unified_kv_config,
+    use_c4a_bundle_allocator,
+    use_packed_region_split,
+    use_producer_prefill_window_recycling,
+)
 from vllm.v1.unified_kv.policy import (
     UnifiedKVPolicyMap,
     policy_for_group,
 )
+
+logger = init_logger(__name__)
+
+# UNIFIED_KV_ALLOC_TRACE=1 dumps the per-KV-cache-group block requirement of the
+# first few requests. Comparing the breakdown between a baseline and a unified
+# run is the only direct way to see which group is responsible for a difference
+# in per-request decode footprint: the aggregate pool usage gauge cannot.
+#
+# The bound is configurable because a P/D decode engine admits several tiny
+# warmup requests (peer-fetch negotiation, connector handshake) before the first
+# real one, and a bound of 3 spends the whole budget on 8-token requests whose
+# footprint says nothing.
+_ALLOC_TRACE = os.environ.get("UNIFIED_KV_ALLOC_TRACE") == "1"
+_ASSERT_NO_ALIAS = os.environ.get("UNIFIED_KV_ASSERT_NO_ALIAS") == "1"
+_ALLOC_TRACE_MAX_REQS = int(os.environ.get("UNIFIED_KV_ALLOC_TRACE_MAX_REQS", "3"))
+_alloc_traced_reqs: set[str] = set()
 
 
 def _validate_prefix_cache_retention_interval(
@@ -134,6 +159,28 @@ class KVCacheCoordinator(ABC):
                     f"are not supported for group {group_policy.group_id}."
                 )
 
+        # Bundle-allocated CSA layers share one block id space (and therefore
+        # the shared pool) so their overlapping block region cannot alias the
+        # main region's bytes. See C4ABundleAllocator. The predicate is
+        # ``allocator_mode``, not ``transfer_mode``: both derive from the same
+        # spec property, but the producer pins transfer_mode to "full"
+        # (policy.py), which would make this set empty there regardless of the
+        # switch.
+        unified_kv_config = get_unified_kv_config()
+        bundle_alloc = use_c4a_bundle_allocator(unified_kv_config)
+        producer_prefill_window_recycling = (
+            use_producer_prefill_window_recycling(unified_kv_config)
+        )
+        bundled_group_ids = {
+            group_policy.group_id
+            for group_policy in group_policies
+            if bundle_alloc
+            and group_policy.enabled
+            and group_policy.allocator_mode == "namespace"
+        }
+        self.bundle_allocator = (
+            C4ABundleAllocator(self.block_pool) if bundled_group_ids else None
+        )
         manager_block_pools = tuple(
             self.block_pool.get_or_create_namespace(
                 group_policy.group_id,
@@ -141,10 +188,29 @@ class KVCacheCoordinator(ABC):
                     enable_caching and group_policy.transfer_mode == "full"
                 ),
             )
-            if group_policy.enabled and group_policy.allocator_mode == "namespace"
+            if (
+                group_policy.enabled
+                and group_policy.allocator_mode == "namespace"
+                and group_policy.group_id not in bundled_group_ids
+            )
             else self.block_pool
             for group_policy in group_policies
         )
+        # The region split and the shared id space must be decided together:
+        # an overlapping CSA region served by a namespace pool would hand out
+        # the same bytes from two free lists. Fail closed rather than corrupt.
+        if use_packed_region_split(unified_kv_config):
+            for group_policy, pool in zip(
+                group_policies, manager_block_pools, strict=True
+            ):
+                if group_policy.allocator_mode == "namespace" and isinstance(
+                    pool, BlockPoolNamespace
+                ):
+                    raise ValueError(
+                        "Unified KV bundle layout puts partial CSA blocks in "
+                        "an overlapping region, but group "
+                        f"{group_policy.group_id} still uses a namespace pool."
+                    )
         self.single_type_managers = tuple(
             get_manager_for_kv_cache_spec(
                 kv_cache_spec=kv_cache_group.kv_cache_spec,
@@ -152,6 +218,14 @@ class KVCacheCoordinator(ABC):
                 max_model_len=max_model_len,
                 unified_kv_policy=group_policies[i],
                 block_pool=manager_block_pools[i],
+                bundle_allocator=(
+                    self.bundle_allocator
+                    if group_policies[i].group_id in bundled_group_ids
+                    else None
+                ),
+                producer_prefill_window_recycling=(
+                    producer_prefill_window_recycling
+                ),
                 enable_caching=(
                     enable_caching
                     and (
@@ -174,6 +248,67 @@ class KVCacheCoordinator(ABC):
         _validate_prefix_cache_retention_interval(
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
+
+        # Packed regions reuse one block's byte range and rely on block
+        # ownership to keep them apart, so an aliasing bug shows up as two
+        # layers at the same in-block offset holding one block id. Nothing
+        # checks that, and the symptom is silently wrong KV rather than a
+        # fault, so keep an opt-in probe (UNIFIED_KV_ASSERT_NO_ALIAS=1).
+        self._alias_probe_offsets: dict[int, tuple[tuple[str, int], ...]] | None = None
+        if _ASSERT_NO_ALIAS:
+            offset_by_layer: dict[str, int] = {}
+            for tensor in kv_cache_config.kv_cache_tensors:
+                if tensor.block_stride <= 0:
+                    continue
+                for layer_name in tensor.shared_by:
+                    offset_by_layer[layer_name] = tensor.offset
+            self._alias_probe_offsets = {
+                group_id: tuple(
+                    (layer_name, offset_by_layer[layer_name])
+                    for layer_name in group.layer_names
+                    if layer_name in offset_by_layer
+                )
+                for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+            }
+
+    def _assert_no_block_aliasing(self, request_id: str) -> None:
+        """Fail closed if one block id is claimed at one offset by two layers.
+
+        Two layers may share an in-block offset (packed regions restart their
+        offsets, and one region's slots are shared across groups), and two
+        layers may share a block id (a namespace pool numbers independently).
+        What must never happen is both at once: that is the same bytes handed
+        to two layers, which decodes into plausible-looking garbage.
+
+        The null block is exempt: a sliding-window group pads the positions it
+        has dropped with it, so every such group holds it at once by design.
+        """
+        if self._alias_probe_offsets is None:
+            return
+        seen: dict[tuple[int, int], str] = {}
+        for group_id, manager in enumerate(self.single_type_managers):
+            layers = self._alias_probe_offsets.get(group_id, ())
+            if not layers:
+                continue
+            blocks = manager.req_to_blocks.get(request_id)
+            if not blocks:
+                continue
+            for block in blocks:
+                if block.is_null:
+                    continue
+                block_id = block.block_id
+                for layer_name, offset in layers:
+                    key = (block_id, offset)
+                    owner = seen.get(key)
+                    if owner is None:
+                        seen[key] = layer_name
+                    elif owner != layer_name:
+                        raise RuntimeError(
+                            "Unified KV packed block aliasing for request "
+                            f"{request_id!r}: block {block_id} at in-block "
+                            f"offset {offset} is claimed by both {owner!r} and "
+                            f"{layer_name!r} (group {group_id})."
+                        )
 
     def get_num_blocks_to_allocate(
         self,
@@ -236,6 +371,14 @@ class KVCacheCoordinator(ABC):
         one independent partial-residency allocator.
         """
         requirements: dict[int | None, int] = {}
+        bundled_demand = 0
+        trace = (
+            _ALLOC_TRACE
+            and request_id not in _alloc_traced_reqs
+            and len(_alloc_traced_reqs) < _ALLOC_TRACE_MAX_REQS
+        )
+        if trace:
+            _alloc_traced_reqs.add(request_id)
         for i, manager in enumerate(self.single_type_managers):
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
@@ -262,10 +405,37 @@ class KVCacheCoordinator(ABC):
                 if isinstance(manager.block_pool, BlockPoolNamespace)
                 else None
             )
+            if trace:
+                spec = self.kv_cache_config.kv_cache_groups[i].kv_cache_spec
+                logger.info(
+                    "ukv-alloc: req=%s group=%d mgr=%s spec=%s block_size=%d "
+                    "layers=%d ns=%s num_tokens=%d total_computed=%d "
+                    "-> blocks=%d",
+                    request_id,
+                    i,
+                    type(manager).__name__,
+                    type(spec).__name__,
+                    spec.block_size,
+                    len(self.kv_cache_config.kv_cache_groups[i].layer_names),
+                    namespace_id,
+                    num_tokens,
+                    total_computed_tokens,
+                    num_blocks,
+                )
+            if getattr(manager, "bundle_allocator", None) is not None:
+                # Bundle-allocated layers share their blocks: the k-th block
+                # serves every layer at that layer's own offset, so the group
+                # of them needs max(demand), not the sum. Summing would
+                # overstate the request by the layer count and make the
+                # scheduler refuse or preempt requests that in fact fit.
+                bundled_demand = max(bundled_demand, num_blocks)
+                continue
             if num_blocks > 0:
                 requirements[namespace_id] = (
                     requirements.get(namespace_id, 0) + num_blocks
                 )
+        if bundled_demand > 0:
+            requirements[None] = requirements.get(None, 0) + bundled_demand
         return requirements
 
     def is_allocation_temporarily_blocked(
@@ -288,11 +458,17 @@ class KVCacheCoordinator(ABC):
     ) -> dict[int | None, int]:
         """Return physical blocks already held by a request per allocator."""
         held: dict[int | None, int] = {}
+        bundled_held = 0
         for manager in self.single_type_managers:
             num_blocks = sum(
                 not block.is_null for block in manager.req_to_blocks.get(request_id, ())
             )
             if num_blocks == 0:
+                continue
+            if getattr(manager, "bundle_allocator", None) is not None:
+                # Shared blocks are held once, not once per layer (see
+                # get_num_blocks_to_allocate_by_pool).
+                bundled_held = max(bundled_held, num_blocks)
                 continue
             namespace_id = (
                 manager.block_pool.namespace_id
@@ -300,6 +476,8 @@ class KVCacheCoordinator(ABC):
                 else None
             )
             held[namespace_id] = held.get(namespace_id, 0) + num_blocks
+        if bundled_held > 0:
+            held[None] = held.get(None, 0) + bundled_held
         return held
 
     def can_allocate(
@@ -432,6 +610,7 @@ class KVCacheCoordinator(ABC):
                 num_tokens_main_model,
             )
             new_blocks_per_group.append(new_blocks)
+        self._assert_no_block_aliasing(request_id)
         return tuple(new_blocks_per_group)
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
@@ -473,9 +652,9 @@ class KVCacheCoordinator(ABC):
                 raise IndexError(f"unknown KV cache group {group_id}")
             normalized[group_id] = tuple(page_ids)
 
-        # Validate every group before mutating any one manager. This makes a
-        # scatter-release fail closed instead of partially transferring
-        # ownership when one layer/group has invalid metadata.
+        # Validate every group before mutating any one manager. Validation
+        # filters out pages that are already free (null entries), so the
+        # release below uses the filtered list.
         for group_id, page_ids in normalized.items():
             if not page_ids:
                 continue
@@ -485,7 +664,7 @@ class KVCacheCoordinator(ABC):
                 raise TypeError(
                     f"KV cache group {group_id} does not support logical page release"
                 )
-            validate(request_id, page_ids)
+            normalized[group_id] = validate(request_id, page_ids)
 
         released: dict[int, list[KVCacheBlock]] = {}
         for group_id, page_ids in normalized.items():
@@ -493,6 +672,17 @@ class KVCacheCoordinator(ABC):
                 continue
             manager = self.single_type_managers[group_id]
             released[group_id] = manager.release_logical_pages(request_id, page_ids)
+        return released
+
+    def release_producer_prefill_recycled_blocks(
+        self, request_id: str
+    ) -> dict[int, list[KVCacheBlock]]:
+        """Release every request-private prefill recycle queue after handoff."""
+        released: dict[int, list[KVCacheBlock]] = {}
+        for group_id, manager in enumerate(self.single_type_managers):
+            blocks = manager.release_recycled_blocks(request_id)
+            if blocks:
+                released[group_id] = blocks
         return released
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:

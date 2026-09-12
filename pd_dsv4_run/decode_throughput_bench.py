@@ -110,10 +110,39 @@ def _prompt_token_counts(
 
 
 def _pick_prompts(pool_size: int) -> list[dict[str, Any]]:
-    """Return the shortest-token LongBench v2 items as bench prompts."""
+    """Return bench prompts.
+
+    Default: the shortest-token LongBench v2 items (small-prompt throughput
+    regime). With ``UKV_THROUGHPUT_PROMPT_TOKENS`` set, instead pick items
+    whose context reaches that many tokens and truncate each to the target,
+    so the driver can probe the long-context regime where decode holds many
+    large-KV residents at once.
+    """
     dataset_path, model_path = resolve_paths()
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
     counts = _prompt_token_counts(dataset, model_path)
+    target = int(os.environ.get("UKV_THROUGHPUT_PROMPT_TOKENS", "0"))
+    if target > 0:
+        long_enough = [item for item in dataset if counts[item["_id"]] >= target]
+        if len(long_enough) < pool_size:
+            raise RuntimeError(
+                f"Only {len(long_enough)} prompts reach {target} tokens; "
+                f"need {pool_size}."
+            )
+        picked = long_enough[:pool_size]
+        out = []
+        for item in picked:
+            count = counts[item["_id"]]
+            chars_per_token = len(item["context"]) / count
+            cut = dict(item)
+            cut["context"] = item["context"][: int(target * chars_per_token)]
+            out.append(cut)
+        print(
+            f"[throughput] prompt pool: {len(out)} items truncated to "
+            f"~{target} tokens",
+            flush=True,
+        )
+        return out
     eligible = [item for item in dataset if counts[item["_id"]] <= MAX_PROMPT_TOKENS]
     eligible.sort(key=lambda item: counts[item["_id"]])
     if len(eligible) < pool_size:

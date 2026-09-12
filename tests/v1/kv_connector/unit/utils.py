@@ -527,6 +527,7 @@ def make_nixl_scheduler(
         sched._unified_kv_demand_enabled = False
         sched._unified_kv_partial_reqs = set()
         sched._unified_kv_warm_candidates = {}
+        sched._unified_kv_producer_handoffs = {}
         sched._unified_kv_peer_fetch_enabled = False
         sched._pending_peer_fetch_installs = {}
         sched._pending_peer_fetch_removals = set()

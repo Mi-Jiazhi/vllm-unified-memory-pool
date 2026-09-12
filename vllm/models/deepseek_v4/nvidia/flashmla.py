@@ -466,13 +466,29 @@ def _detect_split_and_resolve_local(
 _LOCAL_OUT_BUFS: dict = {}
 
 
-def _local_out_buf(device, heads: int, dtype) -> torch.Tensor:
-    key = (device, heads, dtype)
+def _local_out_buf(device, heads: int, dtype, min_tokens: int = 0) -> torch.Tensor:
+    """Persistent local-head output workspace, sized for the caller's batch.
+
+    The capture bound is not an upper bound on the decode batch: batches above
+    it stay eager (see ``EagerSegmentGraph.run``) but still need a full-size
+    output tensor. Sizing this buffer by the capture bound alone made every
+    caller's ``[:n]`` slice silently return fewer than ``n`` rows once the
+    decode batch passed it, which FlashMLA reports as "out must have shape
+    (b, s_q, h_q, d_v)" rather than as an index error -- decode died at 65
+    concurrent requests with the default bound of 64.
+
+    Entries are bucketed by row count instead of grown in place: a captured
+    segment bakes in its buffer's address, so the capture-sized entry must
+    never be reallocated. Oversized eager batches get their own power-of-two
+    entries, which caps the number of distinct allocations at log2(max batch).
+    """
+    capture_rows = _max_capture_tokens()
+    needed = max(capture_rows, int(min_tokens))
+    rows = capture_rows if needed <= capture_rows else 1 << (needed - 1).bit_length()
+    key = (device, heads, dtype, rows)
     buf = _LOCAL_OUT_BUFS.get(key)
     if buf is None:
-        buf = torch.empty(
-            (_max_capture_tokens(), 1, heads, 512), dtype=dtype, device=device
-        )
+        buf = torch.empty((rows, 1, heads, 512), dtype=dtype, device=device)
         _LOCAL_OUT_BUFS[key] = buf
     return buf
 
@@ -1221,7 +1237,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         it as a verified stable input; the plan tensors are graph-pool
         allocations recomputed by the recorded planner at replay.
         """
-        local_out = _local_out_buf(q.device, q.shape[2], q.dtype)[: q.shape[0]]
+        local_out = _local_out_buf(q.device, q.shape[2], q.dtype, q.shape[0])[
+            : q.shape[0]
+        ]
         try:
             _, local_lse = flash_mla_with_kvcache(
                 q=q,
@@ -1495,7 +1513,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         num_heads = q.shape[1]
         # Same shared buffer the live local pass writes via out=, so the
         # stable-input address check passes at replay.
-        local_out = _local_out_buf(q.device, num_heads, q.dtype)[:bucket]
+        local_out = _local_out_buf(q.device, num_heads, q.dtype, bucket)[:bucket]
         local_lse = torch.zeros(
             (bucket, num_heads, 1), dtype=torch.float32, device=q.device
         )
@@ -1575,7 +1593,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # Device-side wait for this fetch; the request block names it.
             wait_in_stream()
             self._remote_tail(
-                _local_out_buf(q.device, q.shape[2], q.dtype)[: q.shape[0]],
+                _local_out_buf(q.device, q.shape[2], q.dtype, q.shape[0])[
+                    : q.shape[0]
+                ],
                 local_lse,
                 remote_indices,
                 remote_lens,
@@ -2306,9 +2326,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 fused_ticket.mark_ordered_in_graph()
                 fused_ticket.arm_snapshot()
             else:
-                local_out = _local_out_buf(q.device, q.shape[2], q.dtype)[
-                    :num_decode_tokens
-                ]
+                local_out = _local_out_buf(
+                    q.device, q.shape[2], q.dtype, num_decode_tokens
+                )[:num_decode_tokens]
                 if self._local_head_graph is None:
                     from vllm.models.deepseek_v4.common.eager_graph import (
                         EagerSegmentGraph,
@@ -2472,23 +2492,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # before any admission/release below. The D2H read completes only
             # after the fetch, so the consumer kernels queued above are never
             # gated on it.
-            # The consumed edge belongs to the published fetch, not to the
-            # admission pipeline's submission state: every peer-fetch publish
-            # must be followed by exactly one signal. Pin that emergent
-            # equivalence (publish ⟺ async admission) as an explicit
-            # contract — the Phase-B publish thread orders on the same event
-            # and would deadlock if a publishing layer skipped the signal.
+            # Every published fetch needs a consumed edge, including
+            # conservation, whose writeback admission bypasses the pipeline.
             if getattr(prepared, "consumed_event", None) is not None:
-                assert async_admission, (
-                    "Unified KV published a peer fetch without async "
-                    "admission: the consumed-event contract requires the "
-                    "worker-placement fast path on every publishing layer."
-                )
-                # Signal before the host blocks: the worker's grouping and
-                # planning then overlap the fault read, and its copies are
-                # ordered behind the consumed event either way. The ring
-                # event is recorded inside, on this stream.
-                admission_pipeline.signal_consumed(prepared)
+                if async_admission:
+                    admission_pipeline.signal_consumed(prepared)
+                else:
+                    prepared.consumed_event.record(torch.cuda.current_stream())
             wait_host = getattr(self._remote_staging_provider, "wait_host", None)
             if wait_host is not None:
                 wait_host(prepared)

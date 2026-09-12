@@ -37,8 +37,8 @@ export UNIFIED_KV_WARM_PAGE_BUDGET="${UNIFIED_KV_WARM_PAGE_BUDGET:-0}"
 export UNIFIED_KV_RESIDENT_PAGE_RATIO="${UNIFIED_KV_RESIDENT_PAGE_RATIO:-0.4}"
 export UNIFIED_KV_REQUIRE_HANDOFF=1
 # Pool conservation (warm handoff ownership transfer + decode writeback).
-# Default off; flip to 1 only with matching producer/consumer builds.
-export UNIFIED_KV_CONSERVE_POOL="${UNIFIED_KV_CONSERVE_POOL:-0}"
+# Default on (writeback enabled); flip to 0 only to disable explicitly.
+export UNIFIED_KV_CONSERVE_POOL="${UNIFIED_KV_CONSERVE_POOL:-1}"
 export UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}"
 
 COMMON_ARGS=(
@@ -51,7 +51,7 @@ COMMON_ARGS=(
   --enable-expert-parallel
   --gpu-memory-utilization 0.9
   --no-enable-prefix-caching
-  --max-model-len 16384
+  --max-model-len "${UNIFIED_KV_PD_MAX_MODEL_LEN:-16384}"
   --dynamic-sparse-token-budget 0
   # This checkpoint's config.json carries no expert_dtype; the default "fp4"
   # misroutes FP8 experts to the mxfp4 triton kernel (SWIGLUOAI-only).
@@ -228,13 +228,19 @@ if [[ "${UNIFIED_KV_PEER_FETCH:-1}" == "1" ]]; then
   # The peer-fetch session negotiates while requests flow; a bare bs=1
   # regression finishes before the producer can answer the registration.
   # Send warmup traffic until every decode rank reports READY, mirroring
-  # bench_pd_ttft_tpot.sh.
+  # bench_pd_ttft_tpot.sh. Count distinct decode workers, not log lines: a
+  # worker logs READY once when its session is up and again only if it had to
+  # resend REGISTER, so line counts (4..8 for TP=4) say nothing about
+  # readiness. Starting before every worker is up produced garbage outputs in
+  # the 2026-09 runs (requests served through half-negotiated sessions read
+  # the wrong pages).
   DECODE_LOG="${UNIFIED_KV_PD_DECODE_LOG:-/tmp/unified_kv_pd_decode.log}"
   warmup_deadline=$((SECONDS + ${UNIFIED_KV_PD_PEER_FETCH_WARMUP_TIMEOUT:-300}))
   expected_ready="${UNIFIED_KV_PD_PEER_FETCH_WARMUP_READY:-4}"
   echo "=== Peer-fetch warmup: negotiating until ${expected_ready} ranks READY ==="
   while true; do
-    ready_count=$(grep -c "peer fetch READY" "$DECODE_LOG" 2>/dev/null || true)
+    ready_count=$(grep "peer fetch READY" "$DECODE_LOG" 2>/dev/null \
+      | grep -oP "Worker_TP\d+" | sort -u | wc -l || true)
     ready_count=${ready_count:-0}
     if (( ready_count >= expected_ready )); then
       echo "Peer fetch READY on ${ready_count} rank(s); starting regression."

@@ -501,14 +501,14 @@ def register_csa_staging_providers(
     target_page = get_unified_kv_config().csa_storage_page_size
     # Only the partial-residency layers (the configured CSA storage page) join the
     # fast path; full-attention caches at the default page keep the host path.
-    # Those partial-residency layers share one interleaved packed KV buffer, so
-    # their KV groups share one logical->physical block table (the producer
-    # verifies this at install: block_ids[g] is byte-identical across them). The
-    # single-slot FetchRequest binds one representative namespace whose rows are
-    # installed into the producer's per-request table, and each layer fetches
-    # through its own layer_index selecting the per-layer offset within that
-    # shared block. If the arena ever mixes groups with non-shared block tables,
-    # the exact-output regression fails loudly rather than corrupting silently.
+    # Those partial-residency layers keep their own logical->physical block
+    # tables (per-group tables landed with the stacked C4A families), but the
+    # tables draw from one shared block supply: a request's k-th resident page
+    # is the same physical block for every layer, at that layer's own offset
+    # inside it. The single-slot FetchRequest therefore binds one
+    # representative namespace whose rows are installed into the producer's
+    # per-request table, and each layer fetches through its own layer_index
+    # selecting the per-layer offset within that shared block.
     fast_namespaces = {
         group.kv_cache_group_id
         for group, layer_name, _ in layer_specs

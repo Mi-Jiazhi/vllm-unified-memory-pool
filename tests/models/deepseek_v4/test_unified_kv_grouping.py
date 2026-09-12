@@ -27,7 +27,11 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm.v1.unified_kv.config import UnifiedKVConfig, get_unified_kv_config
+from vllm.v1.unified_kv.config import (
+    UnifiedKVConfig,
+    get_unified_kv_config,
+    reset_unified_kv_config_cache,
+)
 from vllm.v1.unified_kv.policy import (
     UnifiedKVPolicyMap,
     transfer_mode_for_kv_cache_spec,
@@ -721,9 +725,16 @@ def test_page16_grouping_and_packed_layout(monkeypatch: pytest.MonkeyPatch):
     assert specs[C128_STATE].page_size_bytes == PS_SWA
     assert specs[C128_STATE].page_size_padded == PS_SWA
     assert specs[SWA_CACHE].page_size_bytes == PS_SWA
-    assert len(tensors) == 4
-    stride = PS_C4A_PAGE16 + PS_SWA + PS_C4I + PS_C128A
+
+    # No role is set here, so the region split (consumer-only) is off and the
+    # slots tile one block exactly once, as they did before the universal
+    # block layout. Bounded-window group splitting is role-independent and
+    # does apply, but sibling sub-groups alias each other's slots, so the
+    # slot count per page size is unchanged.
+    stride = tensors[0].block_stride
     assert all(t.block_stride == stride for t in tensors)
+    assert len(_regions_from_tensors(tensors)) == 1
+    assert stride == PS_C4A_PAGE16 + PS_SWA + PS_C4I + PS_C128A
     assert _tensor_page_sizes(tensors, specs) == [
         PS_C4A_PAGE16,
         PS_C4I,
@@ -732,9 +743,6 @@ def test_page16_grouping_and_packed_layout(monkeypatch: pytest.MonkeyPatch):
     ]
     shared = sorted(name for t in tensors for name in t.shared_by)
     assert shared == sorted(specs)
-    swa_tensors = [t for t in tensors if SWA_CACHE in t.shared_by]
-    assert len(swa_tensors) == 1
-    assert sorted(swa_tensors[0].shared_by) == sorted([SWA_CACHE, C4_STATE, C128_STATE])
     assert num_blocks == 100 * 1024 * 1024 // stride
 
 
@@ -982,3 +990,233 @@ def test_per_layer_csa_mtp_layer_gets_own_eagle_group(
     assert eagle_flags[(MTP_LAYER_NAME,)] is True
     for name in C4A_LAYER_NAMES:
         assert eagle_flags.get((name,)) is False
+
+
+def _multi_c4a_packed_layout(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    role: str | None,
+    unified_kv: str = "1",
+    bundle: str | None = None,
+    producer_region_split: str | None = None,
+    num_c4a: int = 3,
+    available_memory: int = 512 * 1024 * 1024,
+):
+    monkeypatch.setenv("UNIFIED_KV", unified_kv)
+    if unified_kv == "1":
+        monkeypatch.setenv("UNIFIED_KV_CSA_STORAGE_PAGE_SIZE", "16")
+    else:
+        # A non-default storage page requires UNIFIED_KV=1 (config fails closed).
+        monkeypatch.delenv("UNIFIED_KV_CSA_STORAGE_PAGE_SIZE", raising=False)
+    if role is None:
+        monkeypatch.delenv("UNIFIED_KV_ROLE", raising=False)
+    else:
+        monkeypatch.setenv("UNIFIED_KV_ROLE", role)
+    if bundle is None:
+        monkeypatch.delenv("UNIFIED_KV_C4A_BUNDLE_LAYOUT", raising=False)
+    else:
+        monkeypatch.setenv("UNIFIED_KV_C4A_BUNDLE_LAYOUT", bundle)
+    if producer_region_split is None:
+        monkeypatch.delenv("UNIFIED_KV_PRODUCER_REGION_SPLIT", raising=False)
+    else:
+        monkeypatch.setenv(
+            "UNIFIED_KV_PRODUCER_REGION_SPLIT", producer_region_split
+        )
+    reset_unified_kv_config_cache()
+    specs = _make_multi_c4a_specs(num_c4a)
+    grouped = group_and_unify_kv_cache_specs(
+        specs, split_unified_kv_transfer_modes=True
+    )
+    groups = _get_kv_cache_groups_uniform_groups(grouped)
+    num_blocks, tensors = _get_kv_cache_config_packed(
+        _mock_packed_vllm_config(), groups, available_memory
+    )
+    return groups, num_blocks, tensors
+
+
+def _csa_tensors(tensors, num_c4a: int = 3):
+    names = set(C4A_LAYER_NAMES[:num_c4a])
+    return [t for t in tensors if names & set(t.shared_by)]
+
+
+def _regions_from_tensors(tensors):
+    """Recover the emitted regions: each one restarts its offsets at zero."""
+    regions: list[list] = []
+    for tensor in tensors:
+        if tensor.offset == 0:
+            regions.append([])
+        regions[-1].append(tensor)
+    return regions
+
+
+def test_universal_block_is_the_widest_region_not_their_sum(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Regions share the block's bytes, so the stride stops accumulating."""
+    _, _, legacy = _multi_c4a_packed_layout(monkeypatch, role="consumer", bundle="0")
+    _, _, bundled = _multi_c4a_packed_layout(monkeypatch, role="consumer")
+
+    legacy_stride = legacy[0].block_stride
+    bundled_stride = bundled[0].block_stride
+    assert all(t.block_stride == bundled_stride for t in bundled)
+
+    regions = _regions_from_tensors(bundled)
+    assert len(regions) >= 3, "indexer, CSA and bounded-window regions at least"
+
+    def region_bytes(region):
+        return sum(
+            (
+                region[i + 1].offset - region[i].offset
+                if i + 1 < len(region)
+                else bundled_stride - region[i].offset
+            )
+            for i in range(len(region))
+        )
+
+    # Every region fits, and the widest one sets the stride.
+    sizes = [region_bytes(region) for region in regions]
+    assert max(sizes) == bundled_stride
+    assert bundled_stride < legacy_stride
+    # The legacy block carried every region at once.
+    assert legacy_stride == sum(
+        (
+            legacy[i + 1].offset - legacy[i].offset
+            if i + 1 < len(legacy)
+            else legacy_stride - legacy[i].offset
+        )
+        for i in range(len(legacy))
+    )
+
+    # No layer is dropped or duplicated by the repartition.
+    assert sorted(name for t in bundled for name in t.shared_by) == sorted(
+        name for t in legacy for name in t.shared_by
+    )
+
+
+def test_csa_layers_form_their_own_region(monkeypatch: pytest.MonkeyPatch):
+    """The bundle-allocated layers must be alone in their region."""
+    _, _, tensors = _multi_c4a_packed_layout(monkeypatch, role="consumer")
+
+    csa = _csa_tensors(tensors)
+    assert len(csa) == 3, "one slot per C4A layer"
+    csa_regions = [
+        region
+        for region in _regions_from_tensors(tensors)
+        if any(t in csa for t in region)
+    ]
+    assert len(csa_regions) == 1
+    assert sorted(csa_regions[0], key=lambda t: t.offset) == sorted(
+        csa, key=lambda t: t.offset
+    )
+    assert min(t.offset for t in csa) == 0
+
+
+def test_regions_overlap_and_tile_internally(monkeypatch: pytest.MonkeyPatch):
+    """Every region starts at byte 0; within a region slots never collide."""
+    _, _, tensors = _multi_c4a_packed_layout(monkeypatch, role="consumer")
+    stride = tensors[0].block_stride
+
+    regions = _regions_from_tensors(tensors)
+    for region in regions:
+        assert region[0].offset == 0
+        offsets = [t.offset for t in region]
+        assert offsets == sorted(offsets)
+        assert len(set(offsets)) == len(offsets)
+    assert all(t.offset < stride for t in tensors)
+
+
+def test_bundle_layout_raises_the_block_count(monkeypatch: pytest.MonkeyPatch):
+    """A narrower block means more blocks out of the same memory."""
+    available = 512 * 1024 * 1024
+    _, legacy_blocks, legacy = _multi_c4a_packed_layout(
+        monkeypatch, role="consumer", bundle="0", available_memory=available
+    )
+    _, bundled_blocks, bundled = _multi_c4a_packed_layout(
+        monkeypatch, role="consumer", available_memory=available
+    )
+
+    assert legacy_blocks == available // legacy[0].block_stride
+    assert bundled_blocks == available // bundled[0].block_stride
+    assert bundled_blocks > legacy_blocks
+
+
+@pytest.mark.parametrize("bundle", ["1", "0"])
+def test_grouping_is_identical_across_roles(
+    monkeypatch: pytest.MonkeyPatch, bundle: str
+):
+    """P and D must agree on the group structure, whatever the byte layout.
+
+    The handoff carries one block-id list per KV cache group, so a producer
+    and a consumer that disagree on grouping cannot map those lists onto each
+    other. Only the region layout is allowed to differ by role.
+    """
+    consumer_groups, _, _ = _multi_c4a_packed_layout(
+        monkeypatch, role="consumer", bundle=bundle
+    )
+    producer_groups, _, _ = _multi_c4a_packed_layout(
+        monkeypatch, role="producer", bundle=bundle
+    )
+
+    assert [list(g.layer_names) for g in consumer_groups] == [
+        list(g.layer_names) for g in producer_groups
+    ]
+
+
+def test_producer_region_split_is_enabled_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Producer and consumer share the full universal block geometry."""
+    _, _, producer = _multi_c4a_packed_layout(monkeypatch, role="producer")
+    _, _, consumer = _multi_c4a_packed_layout(monkeypatch, role="consumer")
+
+    assert len(_regions_from_tensors(producer)) >= 3
+    assert len(_regions_from_tensors(consumer)) >= 3
+    assert consumer[0].block_stride == producer[0].block_stride
+
+
+def test_producer_region_split_can_be_disabled_for_diagnosis(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The conservative producer geometry remains available for diagnosis."""
+    _, _, producer = _multi_c4a_packed_layout(
+        monkeypatch,
+        role="producer",
+        producer_region_split="0",
+    )
+    _, _, consumer = _multi_c4a_packed_layout(monkeypatch, role="consumer")
+
+    assert len(_regions_from_tensors(producer)) == 1
+    assert consumer[0].block_stride < producer[0].block_stride
+
+
+@pytest.mark.parametrize(
+    "unified_kv,role",
+    [
+        ("0", None),  # baseline
+        ("0", "consumer"),  # baseline even if a role leaks in
+    ],
+)
+def test_baseline_layout_keeps_one_region(
+    monkeypatch: pytest.MonkeyPatch,
+    unified_kv: str,
+    role: str | None,
+):
+    """With Unified KV off, nothing splits and slots tile the block once."""
+    _, _, tensors = _multi_c4a_packed_layout(
+        monkeypatch, role=role, unified_kv=unified_kv
+    )
+
+    offsets = sorted(t.offset for t in tensors)
+    assert len(set(offsets)) == len(offsets)
+    stride = tensors[0].block_stride
+    assert (
+        sum(
+            (
+                (offsets[i + 1] - offsets[i])
+                if i + 1 < len(offsets)
+                else stride - offsets[i]
+            )
+            for i in range(len(offsets))
+        )
+        == stride
+    )

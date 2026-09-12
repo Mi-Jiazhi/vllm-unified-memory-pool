@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 import math
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -82,6 +83,10 @@ from vllm.v1.unified_kv.residency import ResidencyKey
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+# See pull_scheduler._PREEMPT_TRACE: same switch, used here to log the exact
+# step at which a producer releases a request's prompt KV.
+_PREEMPT_TRACE = os.environ.get("UNIFIED_KV_PREEMPT_TRACE") == "1"
 
 
 class Scheduler(SchedulerInterface):
@@ -3305,11 +3310,21 @@ class Scheduler(SchedulerInterface):
                 self._free_blocks(self.requests[req_id])
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
+            if _PREEMPT_TRACE:
+                # The producer's prompt KV lives exactly until this point: the
+                # consumer's read-done notification lands here and the blocks go
+                # straight back to the pool. Anything the consumer needs later
+                # (e.g. after a preemption) can no longer be pulled from here.
+                logger.info(
+                    "ukv-preempt producer_free: req=%s status=%s",
+                    req_id,
+                    self.requests[req_id].status,
+                )
             assert req_id in self.requests
             self._free_blocks(self.requests[req_id])
 
     def _apply_unified_kv_warm_releases(self) -> None:
-        """Release producer warm blocks only after row publication ACKs."""
+        """Release initial-transfer blocks after all producer ranks ACK."""
         if self.connector is None:
             return
         take = getattr(self.connector, "take_unified_kv_warm_releases", None)
@@ -3322,16 +3337,29 @@ class Scheduler(SchedulerInterface):
             ):
                 self._record_unified_kv_admission_rejection("stale_generation")
                 continue
-            handoff = get_unified_kv_request_handoff(
-                request.kv_transfer_params,
-                request_id=request.request_id,
+            get_handoff = getattr(
+                self.connector, "get_unified_kv_producer_handoff", None
             )
+            handoff = (
+                get_handoff(request.request_id) if get_handoff is not None else None
+            )
+            if handoff is None:
+                handoff = get_unified_kv_request_handoff(
+                    request.kv_transfer_params,
+                    request_id=request.request_id,
+                )
             if handoff is None or handoff.handoff_epoch != release.handoff_epoch:
                 self._record_unified_kv_admission_rejection("stale_generation")
                 continue
             pages_by_group = {
                 int(group_id): tuple(page_ids)
                 for group_id, page_ids in release.pages_by_group.items()
+            }
+            decode_owned_pages_by_group = {
+                int(group_id): tuple(page_ids)
+                for group_id, page_ids in (
+                    release.decode_owned_pages_by_group or {}
+                ).items()
             }
             # The row marks are already published, so a release naming pages
             # outside the negotiated warm set would free blocks the consumer
@@ -3353,12 +3381,45 @@ class Scheduler(SchedulerInterface):
                 if not warm_ok or not set(page_ids) <= warm_pages:
                     warm_ok = False
                     break
+                modes = {
+                    handoff.transfer_mode_by_layer[layer_name]
+                    for layer_name in groups[group_id].layer_names
+                }
+                owned_pages = set(decode_owned_pages_by_group.get(group_id, ()))
+                if owned_pages - set(page_ids):
+                    warm_ok = False
+                    break
+                if "partial" in modes:
+                    if owned_pages != set(page_ids):
+                        warm_ok = False
+                        break
+                elif owned_pages:
+                    warm_ok = False
+                    break
             if not warm_ok:
                 self._record_unified_kv_admission_rejection("warm_set_mismatch")
                 continue
-            self.kv_cache_manager.release_unified_kv_pages(
+            released_pages = self.kv_cache_manager.release_unified_kv_pages(
                 request.request_id,
                 pages_by_group,
+            )
+            released_recycled = (
+                self.kv_cache_manager.release_producer_prefill_recycled_blocks(
+                    request.request_id
+                )
+            )
+            logger.debug(
+                "Unified KV initial handoff released producer blocks for %s: "
+                "pages=%s recycled=%s",
+                request.request_id,
+                {
+                    group_id: len(blocks)
+                    for group_id, blocks in released_pages.items()
+                },
+                {
+                    group_id: len(blocks)
+                    for group_id, blocks in released_recycled.items()
+                },
             )
 
     def _update_requests_with_invalid_blocks(

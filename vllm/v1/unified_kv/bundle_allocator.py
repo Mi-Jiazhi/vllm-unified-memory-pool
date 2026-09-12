@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Shared block supply for the partial-residency CSA layers.
+
+The layers of one compressed-attention family each keep an independent
+logical page table, but their resident pages are the same size and are
+selected in the same quantity. Storing them in per-layer containers forces
+every container to be sized for the worst case, so the aggregate footprint
+grows with the layer count. Interleaving them instead — one container holding
+the k-th element of every layer at a fixed per-layer byte offset — makes the
+footprint grow with the *page* count only, and turns the container's
+reference count into a natural occupancy counter.
+
+That is what this allocator provides: the k-th block a request acquires is
+the same physical block for every layer, so block k holds layer ``L``'s k-th
+resident page at offset ``L * page_size`` inside the CSA block region (see
+``partition_packed_regions``). Blocks come from one shared pool, which is
+also what makes the CSA region safe to overlap the main region's bytes: two
+independent free lists would otherwise hand out the same address twice.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+
+class BundleConsistencyError(RuntimeError):
+    """Raised when bundle bookkeeping disagrees with pool reference counts."""
+
+
+@dataclass
+class _RequestBundle:
+    """One request's ordered block bundle.
+
+    ``blocks[k]`` is the physical block behind bundle index ``k``; it is
+    ``None`` once no layer holds it (the block went back to the pool and a
+    later acquire must allocate a fresh one rather than resurrect it).
+    ``holders[k]`` is the set of layer namespace ids currently occupying a
+    slot of that block, i.e. the block's occupancy. ``cursors[ns]`` is the
+    next bundle index layer ``ns`` will take.
+    """
+
+    blocks: list[KVCacheBlock | None] = field(default_factory=list)
+    holders: list[set[int]] = field(default_factory=list)
+    cursors: dict[int, int] = field(default_factory=dict)
+    index_by_block_id: dict[int, int] = field(default_factory=dict)
+
+    def __len__(self) -> int:
+        return len(self.blocks)
+
+
+class C4ABundleAllocator:
+    """Hand out bundle-aligned blocks to the partial CSA layers of a request."""
+
+    def __init__(self, block_pool: BlockPool) -> None:
+        self.block_pool = block_pool
+        self._bundles: dict[str, _RequestBundle] = {}
+
+    def bundle_size(self, request_id: str) -> int:
+        """Return how many bundle indices the request currently spans."""
+        bundle = self._bundles.get(request_id)
+        return 0 if bundle is None else len(bundle)
+
+    def occupancy(self, request_id: str, index: int) -> int:
+        """Return how many layers occupy a slot of bundle block ``index``."""
+        bundle = self._bundles.get(request_id)
+        if bundle is None or index >= len(bundle):
+            return 0
+        return len(bundle.holders[index])
+
+    def blocks_for(
+        self, namespace_id: int, request_id: str = "req"
+    ) -> list[int | None]:
+        """Return one layer's block ids in bundle order (diagnostics/tests)."""
+        bundle = self._bundles.get(request_id)
+        if bundle is None:
+            return []
+        return [
+            block.block_id if block is not None else None
+            for index, block in enumerate(bundle.blocks)
+            if namespace_id in bundle.holders[index]
+        ]
+
+    def acquire(
+        self,
+        request_id: str,
+        namespace_id: int,
+        count: int,
+    ) -> list[KVCacheBlock]:
+        """Return ``count`` blocks for one layer, aligned with its siblings.
+
+        The pairing is positional and monotonic: a layer's n-th acquisition is
+        always bundle index n, so layer L's k-th resident page lands in block
+        k for every L regardless of the order in which the layers happen to
+        allocate. Choosing "lowest index this layer does not already hold"
+        instead would let a layer that fell behind fill a sibling's gap, which
+        makes the page-to-block pairing depend on arrival order -- and the
+        consumer's pairing must match the order the producer's warm set was
+        built in, or a page reads another page's bytes.
+        """
+        if count <= 0:
+            return []
+        bundle = self._bundles.setdefault(request_id, _RequestBundle())
+        start = bundle.cursors.get(namespace_id, 0)
+        bundle.cursors[namespace_id] = start + count
+        acquired: list[KVCacheBlock] = []
+        for index in range(start, start + count):
+            while index >= len(bundle):
+                bundle.blocks.append(None)
+                bundle.holders.append(set())
+            if namespace_id in bundle.holders[index]:
+                raise BundleConsistencyError(
+                    f"Bundle index {index} of request {request_id!r} is "
+                    f"already held by layer {namespace_id}."
+                )
+            block = bundle.blocks[index]
+            if block is None:
+                block = self.block_pool.get_new_blocks(1)[0]
+                bundle.blocks[index] = block
+                bundle.index_by_block_id[block.block_id] = index
+            else:
+                self._check_occupancy(request_id, index, block)
+                self.block_pool.touch([block])
+            bundle.holders[index].add(namespace_id)
+            acquired.append(block)
+        return acquired
+
+    def release(
+        self,
+        request_id: str,
+        namespace_id: int,
+        blocks: Iterable[KVCacheBlock],
+    ) -> None:
+        """Drop one layer's claim on ``blocks``.
+
+        The caller still returns the blocks to the pool; this only updates
+        occupancy so a block whose last slot was released is not resurrected
+        by a later acquire. Blocks the bundle never handed out (an admission
+        install picks its own free target) are ignored.
+        """
+        bundle = self._bundles.get(request_id)
+        if bundle is None:
+            return
+        for block in blocks:
+            index = bundle.index_by_block_id.get(block.block_id)
+            if index is None or bundle.blocks[index] is not block:
+                continue
+            holders = bundle.holders[index]
+            if namespace_id not in holders:
+                continue
+            holders.discard(namespace_id)
+            if not holders:
+                bundle.blocks[index] = None
+                del bundle.index_by_block_id[block.block_id]
+
+    def free_request(self, request_id: str, namespace_id: int) -> None:
+        """Release every block one layer holds for ``request_id``."""
+        bundle = self._bundles.get(request_id)
+        if bundle is None:
+            return
+        bundle.cursors.pop(namespace_id, None)
+        for index, holders in enumerate(bundle.holders):
+            if namespace_id not in holders:
+                continue
+            holders.discard(namespace_id)
+            if not holders:
+                block = bundle.blocks[index]
+                if block is not None:
+                    bundle.index_by_block_id.pop(block.block_id, None)
+                bundle.blocks[index] = None
+        if all(not holders for holders in bundle.holders):
+            del self._bundles[request_id]
+
+    def _check_occupancy(
+        self,
+        request_id: str,
+        index: int,
+        block: KVCacheBlock,
+    ) -> None:
+        """Fail closed if a sibling freed a block behind the bundle's back.
+
+        Occupancy must equal the pool reference count, because every layer
+        that occupies a slot holds exactly one reference. A mismatch means a
+        release path bypassed ``release``/``free_request``, and touching the
+        block would hand out bytes the pool believes are free.
+        """
+        bundle = self._bundles[request_id]
+        occupancy = len(bundle.holders[index])
+        if occupancy != block.ref_cnt:
+            raise BundleConsistencyError(
+                f"Bundle occupancy for request {request_id!r} index {index} "
+                f"(block {block.block_id}) is {occupancy} but the pool "
+                f"reference count is {block.ref_cnt}."
+            )

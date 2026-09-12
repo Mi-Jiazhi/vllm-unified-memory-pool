@@ -207,6 +207,8 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
                         or existing.consumer_engine_id != release.consumer_engine_id
                         or existing.expected_tp_size != release.expected_tp_size
                         or existing.pages_by_group != release.pages_by_group
+                        or existing.decode_owned_pages_by_group
+                        != release.decode_owned_pages_by_group
                     ):
                         raise ValueError(
                             "Conflicting Unified KV warm release for "
@@ -244,7 +246,7 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
 
 @dataclass(frozen=True)
 class UnifiedKVWarmRelease:
-    """One validated warm ownership transfer reported by a worker."""
+    """One validated initial-handoff completion reported by a worker."""
 
     request_id: str
     prefill_request_id: int
@@ -254,6 +256,7 @@ class UnifiedKVWarmRelease:
     consumer_tp_rank: int
     expected_tp_size: int
     pages_by_group: dict[int, tuple[int, ...]]
+    decode_owned_pages_by_group: dict[int, tuple[int, ...]] | None = None
 
     def __post_init__(self) -> None:
         if not self.request_id:
@@ -273,6 +276,19 @@ class UnifiedKVWarmRelease:
                 raise ValueError("warm page ids must be sorted and unique")
             if any(page_id < 0 for page_id in page_ids):
                 raise ValueError("warm page ids must be non-negative")
+        owned = self.decode_owned_pages_by_group
+        if owned is None:
+            object.__setattr__(
+                self, "decode_owned_pages_by_group", self.pages_by_group
+            )
+            owned = self.pages_by_group
+        for group_id, page_ids in owned.items():
+            if group_id not in self.pages_by_group:
+                raise ValueError("decode-owned group must also be released")
+            if tuple(sorted(set(page_ids))) != tuple(page_ids):
+                raise ValueError("decode-owned page ids must be sorted and unique")
+            if not set(page_ids) <= set(self.pages_by_group[group_id]):
+                raise ValueError("decode-owned pages must be a subset of released pages")
 
     @property
     def identity(self) -> tuple[str, int, int, int]:

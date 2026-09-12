@@ -86,6 +86,22 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_PAGE_HASH = os.environ.get("UNIFIED_KV_PAGE_HASH") == "1"
+_PAGE_HASH_ALL = os.environ.get("UNIFIED_KV_PAGE_HASH_ALL") == "1"
+
+
+def page_sha256(kv_tensor: "torch.Tensor", block_id: int) -> str:
+    """Hash one packed page: ``kv_tensor[block_id]`` is exactly the extent the
+    NIXL per-layer path copies, so the same expression on both engines pairs
+    producer bytes with consumer-received bytes.
+    """
+    import hashlib
+
+    page = kv_tensor[block_id]
+    return hashlib.sha256(
+        page.detach().contiguous().cpu().numpy().tobytes()
+    ).hexdigest()[:16]
+
 # Bound on NIXL-lease renewals for unified-KV requests: each renewal adds
 # _lease_extension (~20s), so 150 renewals bounds a leaked request's block
 # hold at ~50 minutes — far beyond any decode, short of a process lifetime.
@@ -464,6 +480,10 @@ class NixlBaseConnectorWorker:
         # descriptors above. Demand fetch must never use a producer block id to
         # index the decode-local KV pool.
         self.local_packed_layer_regions: dict[str, NixlPackedLayerRegion] = {}
+        # Per remote engine: whether its packed block stride equals ours. Only
+        # the whole-block transfer path requires it (see
+        # _validate_remote_agent_handshake).
+        self._packed_stride_matches: dict[str, bool] = {}
         self.local_packed_layer_xfer_handle: int | None = None
         self._staging_local_dlist_handles: list[int] = []
         self.remote_packed_layer_regions = defaultdict[
@@ -1759,11 +1779,32 @@ class NixlBaseConnectorWorker:
                 )
             )
 
-        # Register with NIXL.
-        descs = self.nixl_wrapper.get_xfer_descs(blocks_data, self.nixl_memory_type)
-        self.dst_xfer_side_handles[engine_id][remote_tp_rank] = (
-            self.nixl_wrapper.prep_xfer_dlist(remote_agent_name, descs)
+        # Register with NIXL. The whole-frame descriptors address the remote
+        # by its own block stride but size each one by *our* frame length, so
+        # an asymmetric packed layout would run them past the end of the
+        # remote region and NIXL would reject the whole list. Such a pair only
+        # ever transfers through the per-layer descriptors below, so skip a
+        # list that could not be used anyway (pull_worker fails closed if a
+        # request ever needs it).
+        skip_whole_frame_dlist = (
+            bool(self.local_packed_layer_regions)
+            and bool(nixl_agent_meta.packed_layer_regions)
+            and not self._packed_stride_matches.get(engine_id, True)
         )
+        if skip_whole_frame_dlist:
+            logger.info(
+                "Unified KV: skipping whole-frame remote descriptors for engine "
+                "%s rank %s; packed strides differ (local=%s, remote=%s).",
+                engine_id,
+                remote_tp_rank,
+                self.block_len_per_layer[0] if self.block_len_per_layer else None,
+                nixl_agent_meta.block_lens[0] if nixl_agent_meta.block_lens else None,
+            )
+        else:
+            descs = self.nixl_wrapper.get_xfer_descs(blocks_data, self.nixl_memory_type)
+            self.dst_xfer_side_handles[engine_id][remote_tp_rank] = (
+                self.nixl_wrapper.prep_xfer_dlist(remote_agent_name, descs)
+            )
         if nixl_agent_meta.packed_layer_regions:
             if len(nixl_agent_meta.kv_caches_base_addr) != 1:
                 raise RuntimeError(
@@ -1814,13 +1855,19 @@ class NixlBaseConnectorWorker:
             )
         for layer_name, remote in remote_by_layer.items():
             local = self.local_packed_layer_regions[layer_name]
+            # ``frame_stride_bytes`` and ``layer_offset_bytes`` are deliberately
+            # not compared: each side builds its own descriptor list from its
+            # own geometry (see ``_build_packed_layer_blocks``, which is called
+            # with the remote's regions for the remote handle), so a transfer
+            # only needs the two sides to agree on how much data a page holds
+            # and on the ordinal that names it. The consumer's universal block
+            # layout gives partial CSA layers a different stride and offset
+            # than the producer's, which is safe for exactly that reason.
             comparable = (
                 "namespace_id",
                 "region_ordinal",
                 "payload_bytes",
                 "slot_bytes",
-                "frame_stride_bytes",
-                "layer_offset_bytes",
             )
             for field_name in comparable:
                 if getattr(local, field_name) != getattr(remote, field_name):
@@ -1939,7 +1986,19 @@ class NixlBaseConnectorWorker:
         # the per-rank KV head ratio rather than the raw tp_ratio, because GQA
         # replication caps per-rank heads at 1 when tp > total_kv_heads
         # (issue #45330). Mamba uses the ssm_sizes counterpart, so skip here.
-        if not self._has_mamba:
+        # A packed allocation described by per-layer regions transfers through
+        # those regions, never through the whole-block descriptors, so the two
+        # sides may pack a block differently. Record whether they happen to
+        # agree; the generic block-granular path is what actually needs them
+        # to, and it checks this before issuing a transfer.
+        self._packed_stride_matches[remote_engine_id] = bool(
+            self.block_len_per_layer
+            and nixl_agent_meta.block_lens
+            and self.block_len_per_layer[0] == nixl_agent_meta.block_lens[0]
+        )
+        skip_block_len_check = bool(self.local_packed_layer_regions)
+
+        if not self._has_mamba and not skip_block_len_check:
             assert len(self.block_len_per_layer) == len(nixl_agent_meta.block_lens), (
                 "Number of KV layers must match between prefill and decode"
             )
@@ -2198,7 +2257,19 @@ class NixlBaseConnectorWorker:
         # Handle timeout to avoid stranding blocks on remote.
         self._expire_leased_sends(time.perf_counter(), done_sending)
 
+        done_recving = self._filter_finished_recving(
+            done_recving, failed_recv_reqs, finished_req_ids or set()
+        )
         return done_sending, done_recving
+
+    def _filter_finished_recving(
+        self,
+        done_recving: set[str],
+        failed_recv_reqs: set[str],
+        finished_req_ids: set[str],
+    ) -> set[str]:
+        """Apply protocol admission after retiring and postprocessing READs."""
+        return done_recving
 
     def _expire_leased_sends(self, now: float, done_sending: set) -> None:
         """Release never-retrieved sends whose lease expired.

@@ -391,6 +391,126 @@ def test_sliding_window_remove_skipped_blocks():
     assert_block_id(block_table, [null_block_id] * 4 + original_block_ids[4:])
 
 
+def test_sliding_window_recycles_blocks_only_within_its_region():
+    spec = SlidingWindowSpec(
+        block_size=2,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+        sliding_window=4,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=16, enable_caching=False, hash_block_size=2
+    )
+    manager = SlidingWindowManager(
+        spec,
+        block_pool=block_pool,
+        enable_caching=False,
+        kv_cache_group_id=0,
+        scheduler_block_size=spec.block_size,
+        producer_prefill_window_recycling=True,
+    )
+    manager.allocate_new_blocks("test", num_tokens=8, num_tokens_main_model=8)
+    free_after_alloc = block_pool.get_num_free_blocks()
+
+    manager.remove_skipped_blocks("test", 7)
+
+    assert block_pool.get_num_free_blocks() == free_after_alloc
+    recycled_ids = [
+        block.block_id for block in manager._local_recycled_blocks["test"]
+    ]
+    assert len(recycled_ids) == 2
+    assert (
+        manager.get_num_blocks_to_allocate(
+            request_id="test",
+            num_tokens=4,
+            new_computed_blocks=[],
+            total_computed_tokens=0,
+            num_tokens_main_model=4,
+        )
+        == 0
+    )
+    manager.num_cached_block["test"] = 0
+    assert (
+        manager.get_num_blocks_to_allocate(
+            request_id="test",
+            num_tokens=10,
+            new_computed_blocks=[],
+            total_computed_tokens=7,
+            num_tokens_main_model=8,
+        )
+        == 0
+    )
+
+    acquired = manager._acquire_blocks("test", 2)
+    assert {block.block_id for block in acquired} == set(recycled_ids)
+    assert "test" not in manager._local_recycled_blocks
+    assert block_pool.get_num_free_blocks() == free_after_alloc
+
+    manager.req_to_blocks["test"].extend(acquired)
+    other = manager._acquire_blocks("other", 1)
+    assert other[0].block_id not in recycled_ids
+    manager.req_to_blocks["other"].extend(other)
+    manager.free("test")
+    manager.free("other")
+    assert block_pool.get_num_free_blocks() == block_pool.num_gpu_blocks - 1
+
+
+def test_region_local_recycling_rejects_prefix_cache():
+    spec = SlidingWindowSpec(
+        block_size=2,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+        sliding_window=4,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=16, enable_caching=True, hash_block_size=2
+    )
+
+    with pytest.raises(ValueError, match="requires prefix caching to be disabled"):
+        SlidingWindowManager(
+            spec,
+            block_pool=block_pool,
+            enable_caching=True,
+            kv_cache_group_id=0,
+            scheduler_block_size=spec.block_size,
+            producer_prefill_window_recycling=True,
+        )
+
+
+def test_region_local_recycled_blocks_can_be_released_after_handoff():
+    spec = SlidingWindowSpec(
+        block_size=2,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+        sliding_window=4,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=16, enable_caching=False, hash_block_size=2
+    )
+    manager = SlidingWindowManager(
+        spec,
+        block_pool=block_pool,
+        enable_caching=False,
+        kv_cache_group_id=0,
+        scheduler_block_size=spec.block_size,
+        producer_prefill_window_recycling=True,
+    )
+    manager.allocate_new_blocks("test", num_tokens=8, num_tokens_main_model=8)
+    manager.remove_skipped_blocks("test", 7)
+    recycled = tuple(manager._local_recycled_blocks["test"])
+    free_before = block_pool.get_num_free_blocks()
+
+    released = manager.release_recycled_blocks("test")
+
+    assert tuple(released) == recycled
+    assert "test" not in manager._local_recycled_blocks
+    assert block_pool.get_num_free_blocks() == free_before + len(recycled)
+    assert "test" in manager.req_to_blocks
+
+
 def test_rswa_remove_skipped_blocks_gap_range():
     block_size = 4
     rswa_spec = RSWASpec(

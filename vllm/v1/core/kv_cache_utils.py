@@ -36,7 +36,11 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request
-from vllm.v1.unified_kv.config import get_unified_kv_config
+from vllm.v1.unified_kv.config import (
+    get_unified_kv_config,
+    split_window_groups_for_universal_block,
+    use_packed_region_split,
+)
 from vllm.v1.unified_kv.policy import transfer_mode_for_kv_cache_spec
 from vllm.v1.utils import tensor_data
 
@@ -990,9 +994,7 @@ def _pool_bytes_per_block(
     ):
         return kv_cache_groups[0].kv_cache_spec.page_size_bytes
     if _use_packed_kv_cache_config(vllm_config, kv_cache_groups):
-        # buckets = {page_size: [[layer_names], [layer_names], ...]}
-        buckets = _bucket_layers_by_page_size(kv_cache_groups)
-        return sum(ps * len(slots) for ps, slots in buckets.items())
+        return packed_block_bytes(kv_cache_groups)
     group_size = max(len(g.layer_names) for g in kv_cache_groups)
     page_size = get_uniform_page_size([g.kv_cache_spec for g in kv_cache_groups])
     return page_size * group_size
@@ -1256,6 +1258,15 @@ def _get_kv_cache_groups_uniform_page_size(
     return create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
 
 
+def is_partial_csa_group(group: KVCacheGroupSpec) -> bool:
+    """Return whether every layer of ``group`` uses partial KV transfer."""
+    spec = group.kv_cache_spec
+    return isinstance(spec, UniformTypeKVCacheSpecs) and all(
+        transfer_mode_for_kv_cache_spec(spec.kv_cache_specs[layer_name]) == "partial"
+        for layer_name in group.layer_names
+    )
+
+
 def _bucket_layers_by_page_size(
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> dict[int, list[list[str]]]:
@@ -1273,13 +1284,8 @@ def _bucket_layers_by_page_size(
     partial_slot_count: dict[int, int] = defaultdict(int)
     for group in kv_cache_groups:
         spec = group.kv_cache_spec
-        is_partial_csa = isinstance(spec, UniformTypeKVCacheSpecs) and all(
-            transfer_mode_for_kv_cache_spec(spec.kv_cache_specs[layer_name])
-            == "partial"
-            for layer_name in group.layer_names
-        )
         slot_count: dict[int, int] = (
-            partial_slot_count if is_partial_csa else defaultdict(int)
+            partial_slot_count if is_partial_csa_group(group) else defaultdict(int)
         )
         for layer_name in group.layer_names:
             if isinstance(spec, UniformTypeKVCacheSpecs):
@@ -1292,6 +1298,164 @@ def _bucket_layers_by_page_size(
                 buckets[ps].append([])
             buckets[ps][slot_idx].append(layer_name)
     return buckets
+
+
+def region_bytes(region: dict[int, list[list[str]]]) -> int:
+    """Return how many bytes of a block one region's slots occupy."""
+    return sum(ps * len(slots) for ps, slots in region.items())
+
+
+def packed_block_regions(
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> list[dict[int, list[list[str]]]]:
+    """Return the packed regions actually used for this configuration.
+
+    Single source of truth for the packed geometry: the layout emitter and the
+    memory pre-check must not derive the block width independently, or one of
+    them silently prices blocks that do not exist.
+    """
+    config = get_unified_kv_config()
+    if use_packed_region_split(config):
+        return partition_packed_regions(kv_cache_groups)
+    return [_bucket_layers_by_page_size(kv_cache_groups)]
+
+
+def packed_block_bytes(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
+    """Return how many bytes one packed block id reserves."""
+    return max(region_bytes(r) for r in packed_block_regions(kv_cache_groups))
+
+
+def _is_bounded_window_group(group: KVCacheGroupSpec) -> bool:
+    """Return whether the group's per-request page count is bounded.
+
+    A sliding-window cache keeps a fixed window regardless of prompt length,
+    so its page count per request is O(1); a full-attention cache grows with
+    the prompt, so its page count is O(prompt).
+    """
+    spec = group.kv_cache_spec
+    inner = (
+        list(spec.kv_cache_specs.values())
+        if isinstance(spec, UniformTypeKVCacheSpecs)
+        else [spec]
+    )
+    return bool(inner) and all(
+        isinstance(
+            s, SlidingWindowSpec | SlidingWindowMLASpec | ChunkedLocalAttentionSpec
+        )
+        for s in inner
+    )
+
+
+def _assert_regions_respect_block_tables(
+    regions: list[dict[int, list[list[str]]]],
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> None:
+    """Fail closed if any group's layers straddle two overlapping regions.
+
+    Regions reuse the same bytes and rely on block ownership to keep them
+    apart, but ownership is only resolvable per block id — and one KV cache
+    group addresses all of its layers through a single block table. Two layers
+    of one group in two regions would therefore resolve the same block id to
+    the same bytes and silently overwrite each other.
+    """
+    region_of_layer: dict[str, int] = {}
+    for index, region in enumerate(regions):
+        for slots in region.values():
+            for slot in slots:
+                for layer_name in slot:
+                    region_of_layer[layer_name] = index
+    for group in kv_cache_groups:
+        indices = {
+            region_of_layer[name]
+            for name in group.layer_names
+            if name in region_of_layer
+        }
+        if len(indices) > 1:
+            raise ValueError(
+                "A KV cache group shares one block table, so its layers must "
+                f"stay in one packed region; group {group.layer_names[0]!r}.. "
+                f"spans regions {sorted(indices)}."
+            )
+
+
+def partition_packed_regions(
+    kv_cache_groups: list[KVCacheGroupSpec],
+    *,
+    private_window_regions: bool = True,
+) -> list[dict[int, list[list[str]]]]:
+    """Split the packed slot map into mutually exclusive block regions.
+
+    A region is a set of slots a block holds *alternatively* rather than
+    *simultaneously*: a block belongs to one region for its whole lifetime, so
+    regions reuse the same byte range instead of each widening every block.
+    Slot offsets restart at zero per region and the stride is the widest
+    region, which drops the dead weight a block used to carry for the slots it
+    never fills.
+
+    A region is always a union of whole KV cache groups: a group addresses its
+    layers through one block table, so splitting one across two overlapping
+    regions would alias their bytes (see
+    ``_assert_regions_respect_block_tables``).
+
+    Two region classes fall out of that constraint here:
+
+    * the partial-residency CSA layers, which are already one group per layer
+      and are bundle-allocated from one id space so the k-th resident page of
+      every layer shares a block (``C4ABundleAllocator``);
+    * every bounded-window group on its own, since its per-request page count
+      is O(1) and giving it a private region costs only a few block ids;
+    * all remaining full-attention caches together, whose pages scale with the
+      prompt and are cheapest to keep in one region.
+
+    Narrowing the block further requires *regrouping* the wide bounded-window
+    groups so each sub-group owns a block table, not merely repacking bytes.
+    """
+    partial_groups = [g for g in kv_cache_groups if is_partial_csa_group(g)]
+    if not partial_groups:
+        return [_bucket_layers_by_page_size(kv_cache_groups)]
+
+    window_groups: list[KVCacheGroupSpec] = []
+    full_groups: list[KVCacheGroupSpec] = []
+    for group in kv_cache_groups:
+        if is_partial_csa_group(group):
+            continue
+        if _is_bounded_window_group(group):
+            window_groups.append(group)
+        else:
+            full_groups.append(group)
+
+    regions: list[dict[int, list[list[str]]]] = []
+    # Diagnostic overrides for the producer-side region split investigation.
+    split_mode = os.environ.get("UNIFIED_KV_REGION_SPLIT_MODE")
+    if split_mode == "force_all":
+        private_window_regions = True
+    elif split_mode == "csa_only":
+        private_window_regions = False
+    elif split_mode == "window_only":
+        regions.append(_bucket_layers_by_page_size(full_groups + partial_groups))
+        regions.extend(
+            _bucket_layers_by_page_size([group]) for group in window_groups
+        )
+        _assert_regions_respect_block_tables(regions, kv_cache_groups)
+        return regions
+    if not private_window_regions:
+        # Compatibility path for producer deployments that have not opted into
+        # deferred bounded-window recycling. Keeping window groups in the main
+        # region avoids cross-region reuse of their physical blocks.
+        if full_groups or window_groups:
+            regions.append(_bucket_layers_by_page_size(full_groups + window_groups))
+        regions.append(_bucket_layers_by_page_size(partial_groups))
+        _assert_regions_respect_block_tables(regions, kv_cache_groups)
+        return regions
+    if full_groups:
+        regions.append(_bucket_layers_by_page_size(full_groups))
+    regions.append(_bucket_layers_by_page_size(partial_groups))
+    # One region per bounded-window group: whole groups keep their block table
+    # unambiguous, and their O(1) page count makes the extra ids negligible.
+    regions.extend(_bucket_layers_by_page_size([group]) for group in window_groups)
+
+    _assert_regions_respect_block_tables(regions, kv_cache_groups)
+    return regions
 
 
 def _use_packed_kv_cache_config(
@@ -1328,28 +1492,67 @@ def _get_kv_cache_config_packed(
     tables so block-id namespaces never collide). Each emitted tensor aliases
     one physical backing allocation, with per-block data laid out contiguously.
     """
-    # buckets = {page_size: [[layer_names], [layer_names], ...]}
-    buckets = _bucket_layers_by_page_size(kv_cache_groups)
-    total_num_bytes_per_block = sum(ps * len(slots) for ps, slots in buckets.items())
+    # regions[i] = {page_size: [[layer_names], [layer_names], ...]}. A block
+    # belongs to exactly one region, so regions overlap in the block's byte
+    # range and the stride is the widest region rather than their sum.
+    regions = packed_block_regions(kv_cache_groups)
+    region_sizes = [region_bytes(region) for region in regions]
+    total_num_bytes_per_block = max(region_sizes)
 
     num_blocks = available_memory // total_num_bytes_per_block
     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+    # The packed layout decides decode capacity: num_blocks is one global
+    # budget shared by every pool, so a page size that needs more slots
+    # shrinks the block count for all groups. Per-layer partial-residency
+    # groups cannot alias slots, which makes their slot count the dominant
+    # term. Log the breakdown so a capacity regression can be attributed.
+    logger.info(
+        "packed KV layout: bytes_per_block=%d num_blocks=%d regions=%s",
+        total_num_bytes_per_block,
+        num_blocks,
+        [
+            {
+                "bytes": size,
+                "slots_by_page_size": {
+                    ps: len(slots) for ps, slots in sorted(region.items())
+                },
+            }
+            for region, size in zip(regions, region_sizes, strict=True)
+        ],
+    )
+    for gi, g in enumerate(kv_cache_groups):
+        spec = g.kv_cache_spec
+        names = list(g.layer_names)
+        logger.info(
+            "packed group %d: spec=%s layers=%d block_size=%s page_size=%s "
+            "first=%s last=%s",
+            gi,
+            type(spec).__name__,
+            len(names),
+            getattr(spec, "block_size", None),
+            getattr(spec, "page_size_bytes", None),
+            names[0] if names else None,
+            names[-1] if names else None,
+        )
 
     total_size = total_num_bytes_per_block * num_blocks
 
     kv_cache_tensors: list[KVCacheTensor] = []
-    byte_offset = 0
-    for ps, slots in buckets.items():
-        for slot in slots:
-            kv_cache_tensors.append(
-                KVCacheTensor(
-                    size=total_size,
-                    shared_by=slot,
-                    offset=byte_offset,
-                    block_stride=total_num_bytes_per_block,
+    for region in regions:
+        # Offsets restart per region: a block dedicated to this region uses
+        # the low bytes of its stride and leaves the rest unused.
+        byte_offset = 0
+        for ps, slots in region.items():
+            for slot in slots:
+                kv_cache_tensors.append(
+                    KVCacheTensor(
+                        size=total_size,
+                        shared_by=slot,
+                        offset=byte_offset,
+                        block_stride=total_num_bytes_per_block,
+                    )
                 )
-            )
-            byte_offset += ps
+                byte_offset += ps
 
     return num_blocks, kv_cache_tensors
 
@@ -1773,7 +1976,86 @@ def _get_kv_cache_groups_uniform_groups(
                 )
             )
 
-    return [*mla_groups, *swa_mla_groups]
+    groups = [*mla_groups, *swa_mla_groups]
+    if split_window_groups_for_universal_block(unified_kv_config):
+        groups = _split_window_groups_to_fit_block(groups)
+    return groups
+
+
+def _layer_tuples_by_page_size(
+    group: KVCacheGroupSpec,
+) -> tuple[list[tuple[str, ...]], int]:
+    """Return the group's layer tuples and the bytes one tuple occupies.
+
+    A layer tuple takes one layer of every page size the group carries, which
+    is the unit the group's own splitting already works in: keeping tuples
+    intact preserves the invariant that every page size contributes the same
+    number of layers.
+    """
+    spec = group.kv_cache_spec
+    assert isinstance(spec, UniformTypeKVCacheSpecs)
+    layers_per_size: dict[int, list[str]] = defaultdict(list)
+    for layer_name, layer_spec in spec.kv_cache_specs.items():
+        layers_per_size[layer_spec.page_size_bytes].append(layer_name)
+    tuple_bytes = sum(layers_per_size)
+    return list(zip(*(layers_per_size[ps] for ps in sorted(layers_per_size)))), (
+        tuple_bytes
+    )
+
+
+def _split_window_groups_to_fit_block(
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> list[KVCacheGroupSpec]:
+    """Split bounded-window groups so no single group widens the block.
+
+    The universal block is as wide as the widest packed region, and a region
+    must hold whole groups (one group, one block table). A bounded-window
+    group holding every one of its layers therefore sets the block width for
+    everybody, even though each request only keeps a window's worth of pages
+    in it. Splitting it into groups that each fit the width the prompt-scaled
+    regions already demand removes that, at the cost of a few more block
+    tables and block ids per request.
+    """
+    window_groups = [g for g in kv_cache_groups if _is_bounded_window_group(g)]
+    other_groups = [g for g in kv_cache_groups if not _is_bounded_window_group(g)]
+    if not window_groups or not other_groups:
+        return kv_cache_groups
+
+    # The prompt-scaled regions cannot be narrowed by splitting (it would
+    # multiply their per-request block ids), so they set the target width.
+    target = max(region_bytes(r) for r in partition_packed_regions(other_groups))
+
+    split: list[KVCacheGroupSpec] = []
+    for group in window_groups:
+        layer_tuples, tuple_bytes = _layer_tuples_by_page_size(group)
+        if tuple_bytes <= 0 or len(layer_tuples) <= 1:
+            split.append(group)
+            continue
+        tuples_per_group = max(1, target // tuple_bytes)
+        if tuples_per_group >= len(layer_tuples):
+            split.append(group)
+            continue
+        spec = group.kv_cache_spec
+        assert isinstance(spec, UniformTypeKVCacheSpecs)
+        for start in range(0, len(layer_tuples), tuples_per_group):
+            names = [
+                name
+                for layer_tuple in layer_tuples[start : start + tuples_per_group]
+                for name in layer_tuple
+            ]
+            sub_spec = UniformTypeKVCacheSpecs.from_specs(
+                {name: spec.kv_cache_specs[name] for name in names}
+            )
+            assert sub_spec is not None
+            split.append(KVCacheGroupSpec(layer_names=names, kv_cache_spec=sub_spec))
+    logger.info(
+        "universal block: split %d bounded-window group(s) into %d to fit "
+        "%d bytes",
+        len(window_groups),
+        len(split),
+        target,
+    )
+    return [*other_groups, *split]
 
 
 def _annotate_eagle_groups_deepseek_v4(
@@ -1937,11 +2219,11 @@ def _max_memory_usage_bytes_from_groups(
         # DeepSeek V4 packed layout. One BlockPool allocation reserves a full
         # packed block stride, even though a cache group uses only its own
         # tensor slots. Sum each group's maximum page count and multiply by
-        # the packed bytes reserved for one block ID.
-        packed_bytes_per_block = sum(
-            page_size * len(slots)
-            for page_size, slots in _bucket_layers_by_page_size(kv_cache_groups).items()
-        )
+        # the packed bytes reserved for one block ID. That width must come
+        # from the same partition the layout emits: summing every region's
+        # slots would price a block that is never allocated, and the
+        # pre-check would reject configurations that fit comfortably.
+        packed_bytes_per_block = packed_block_bytes(kv_cache_groups)
 
         def is_partial_csa(group: KVCacheGroupSpec) -> bool:
             spec = cast(UniformTypeKVCacheSpecs, group.kv_cache_spec)

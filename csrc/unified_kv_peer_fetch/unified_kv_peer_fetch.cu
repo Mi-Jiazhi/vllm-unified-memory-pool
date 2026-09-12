@@ -83,7 +83,10 @@ constexpr int UKV_MAX_BATCH_REQUESTS = 256;
 // 65536 covers the static miss-page bound (num_tokens x topk_width) through
 // bs=128; at bs>64 the 32768 bound silently pushed the fetch to the
 // host-mediated NIXL path.
-constexpr int UKV_MAX_MISS_PAGES = 65536;
+// 262144 covers the bound through bs=482 at width 544 (the 2026-09 capacity
+// sweep drives 280+ concurrent decode rows); each page-id slot costs 4 bytes
+// in the FetchRequest block, so this costs 1 MiB.
+constexpr int UKV_MAX_MISS_PAGES = 262144;
 constexpr int UKV_MAX_PAGES_PER_REQUEST = 8192;
 constexpr int UKV_BITMAP_WORDS_PER_REQUEST = UKV_MAX_PAGES_PER_REQUEST / 32;
 constexpr int UKV_REQUEST_TABLE_SLOTS = 2048;
@@ -886,8 +889,8 @@ __device__ __forceinline__ void ukv_tma_store_wait_group() {
 
 // Resolve one page to its source (packed KV) and destination (staging arena)
 // byte offsets. Returns false when the page is rejected — the caller skips
-// it, matching the legacy per-page loop's `continue`. The logic is the
-// per-page body of the legacy loop, verbatim.
+// it, matching the legacy per-page loop's `continue`. Conservation uses
+// per-layer rows and observes writeback's seqlock before reading ownership.
 __device__ __forceinline__ bool ukv_resolve_page(
     const UkvPersistentArgs& args, const FetchRequest* __restrict__ snapshot,
     uint32_t request_count, uint32_t page_index, uint64_t layer_offset,
@@ -939,13 +942,45 @@ __device__ __forceinline__ bool ukv_resolve_page(
   const int32_t slot_row_offset = static_cast<int32_t>(ukv_acquire_load_u32(
       reinterpret_cast<const uint32_t*>(&args.slots[slot].row_offset)));
   const int64_t row =
-      static_cast<int64_t>(slot_row_offset) + static_cast<int64_t>(logical_page_id);
+      static_cast<int64_t>(slot_row_offset) +
+      (args.conserve_pool ? static_cast<int64_t>(snapshot->layer_index) *
+                                args.max_pages_per_request
+                          : 0) +
+      static_cast<int64_t>(logical_page_id);
   if (row < 0 || row >= args.block_row_capacity) {
     ukv_raise_fault(args.control, UKV_FAULT_ADDRESS_RANGE,
                     static_cast<int32_t>(row));
     return false;
   }
-  const int32_t physical_block_id = args.block_rows[row];
+  const uint32_t* row_epoch = args.row_epochs + row;
+  const uint64_t epoch_deadline = ukv_globaltimer() + UKV_ROW_SWAP_WAIT_NS;
+  int32_t physical_block_id = UKV_ROW_OWNED_BY_DECODE;
+  bool epoch_stable = false;
+  while (ukv_globaltimer() < epoch_deadline) {
+    const uint32_t epoch_before = ukv_acquire_load_u32(row_epoch);
+    if (epoch_before & 1u) {
+      __nanosleep(64);
+      continue;
+    }
+    physical_block_id = args.block_rows[row];
+    const uint32_t epoch_after = ukv_acquire_load_u32(row_epoch);
+    if (epoch_before == epoch_after) {
+      epoch_stable = true;
+      break;
+    }
+    __nanosleep(64);
+  }
+  if (!epoch_stable) {
+    ukv_raise_fault(args.control, UKV_FAULT_ROW_SWAP_TIMEOUT,
+                    static_cast<int32_t>(logical_page_id));
+    return false;
+  }
+  if (physical_block_id == UKV_ROW_OWNED_BY_DECODE) {
+    ukv_raise_fault(args.control, UKV_FAULT_ROW_OWNED_BY_DECODE,
+                    static_cast<int32_t>(logical_page_id) |
+                        (static_cast<int32_t>(snapshot->layer_index) << 20));
+    return false;
+  }
   if (physical_block_id < 0) {
     ukv_raise_fault(args.control, UKV_FAULT_BAD_PHYSICAL_BLOCK,
                     physical_block_id);

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import queue
 from types import SimpleNamespace
 
+import msgspec
 import pytest
 import torch
 
@@ -18,11 +20,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     RemoteMeta,
     ReqMeta,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.peer_fetch_negotiation import (
+    PeerFetchNegotiator,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
     NixlPullConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.staging_fetch import (
     NixlUnifiedKVStagingFetchBackend,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.unified_kv_mps_worker import (
+    UKV_GPU_OWNER_BIND,
+    UKV_GPU_OWNER_BOUND,
+    UKV_GPU_READY,
+    UKV_GPU_REJECT,
 )
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -40,10 +51,309 @@ from vllm.v1.unified_kv.staging_fetch import (
     StagingPageRequest,
 )
 from vllm.v1.unified_kv.static_transfer import (
+    StaticWarmTransferSpec,
     build_static_warm_group_transfer_plan,
 )
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.fixture
+def owner_recv_worker():
+    def make_worker(request_ids=("req",), *, rank=0, conserve=True, demand=True):
+        incoming = []
+        outgoing = []
+        processed = []
+        worker = object.__new__(NixlPullConnectorWorker)
+        worker.shutdown = lambda: None
+        worker.engine_id = "consumer"
+        worker.tp_rank = rank
+        worker.world_size = 2
+        worker._unified_kv_conserve_pool = conserve
+        worker._unified_kv_demand_enabled = demand
+        worker._pending_owner_recvs = {}
+        worker._demand_terminal_timeout_s = 60.0
+        worker._demand_terminal_pending = set()
+        worker._demand_terminal_deadlines = {}
+        worker._pending_warm_releases = {}
+        worker._recving_transfers = {req_id: [] for req_id in request_ids}
+        worker._recving_metadata = {
+            req_id: ReqMeta(
+                local_block_ids=([index],),
+                local_physical_block_ids=([index],),
+                tp_size=2,
+                remote=RemoteMeta(
+                    block_ids=((index,),),
+                    host="127.0.0.1",
+                    port=5559,
+                    engine_id="producer",
+                    request_id=f"producer-{req_id}",
+                    prefill_request_id=index + 1,
+                    request_generation=3,
+                ),
+            )
+            for index, req_id in enumerate(request_ids)
+        }
+        worker._demand_fetch_requests = dict(worker._recving_metadata)
+        worker._failed_recv_reqs = queue.Queue()
+        worker.transfer_topo = SimpleNamespace(
+            get_engine_info=lambda engine_id: SimpleNamespace(remote_block_size=16),
+            block_size_ratio=lambda block_size: 1,
+        )
+        worker.use_host_buffer = False
+        worker.use_mla = True
+        worker.enable_heterogeneous_attn_post_process = True
+        worker.post_process_device_kv_on_receive_heterogeneous_attn = processed.append
+        worker.release_unified_kv_staging = lambda req_ids: None
+        worker._sync_device_after_mamba_recv = lambda done, failed: None
+        worker._expire_leased_sends = lambda now, done: None
+        worker._send_pending_warm_releases = lambda: None
+        worker._send_demand_terminal_notifications = lambda: None
+        worker._remote_agents = {"producer": {rank: f"producer-rank-{rank}"}}
+
+        def get_new_notifs():
+            notifications = list(incoming)
+            incoming.clear()
+            return {"producer": notifications}
+
+        worker.nixl_wrapper = SimpleNamespace(get_new_notifs=get_new_notifs)
+        session = SimpleNamespace(ready=False, rejected=None)
+
+        def mark_ready(**kwargs):
+            session.ready = True
+
+        def mark_rejected(reason):
+            session.rejected = reason
+
+        session.mark_ready = mark_ready
+        session.mark_rejected = mark_rejected
+        negotiator = object.__new__(PeerFetchNegotiator)
+        negotiator._worker = worker
+        negotiator._session = session
+        negotiator._session_engine_id = "producer"
+        negotiator._pending_registration = {}
+        negotiator._refused = {}
+        negotiator._conserve_pool = conserve
+        negotiator._owner_bind_sent = set()
+        negotiator._owner_bound = set()
+        negotiator._send = lambda agent, prefix, payload: outgoing.append(
+            (agent, prefix, payload)
+        )
+        worker._peer_fetch_negotiator = negotiator
+
+        def notify(prefix, **payload):
+            incoming.append(prefix + msgspec.msgpack.encode(payload))
+
+        def ready():
+            notify(
+                UKV_GPU_READY,
+                producer_engine_id="producer",
+                layer_index_by_name={"layer.0": 0},
+            )
+
+        def owner_bound(*req_ids):
+            notify(
+                UKV_GPU_OWNER_BOUND,
+                bindings=[
+                    {
+                        "prefill_request_id": worker._demand_fetch_requests[
+                            req_id
+                        ].remote.prefill_request_id,
+                        "request_generation": 3,
+                    }
+                    for req_id in req_ids
+                ],
+            )
+
+        return SimpleNamespace(
+            worker=worker,
+            negotiator=negotiator,
+            outgoing=outgoing,
+            processed=processed,
+            ready=ready,
+            owner_bound=owner_bound,
+            notify=notify,
+        )
+
+    return make_worker
+
+
+def test_owner_recv_waits_for_ready_and_owner_bound(owner_recv_worker):
+    state = owner_recv_worker()
+    worker = state.worker
+
+    assert worker.get_finished() == (set(), set())
+    assert worker._recving_transfers == {}
+    assert worker._recving_metadata == {}
+    assert state.processed == [[0]]
+    assert state.outgoing == []
+    assert set(worker._pending_owner_recvs) == {"req"}
+    deadline = worker._pending_owner_recvs["req"]
+
+    state.ready()
+    assert worker.get_finished() == (set(), set())
+    assert worker._pending_owner_recvs["req"] == deadline
+    assert state.negotiator.session.ready
+    assert state.negotiator._owner_bound == set()
+    assert state.outgoing[-1] == (
+        "producer-rank-0",
+        UKV_GPU_OWNER_BIND,
+        {
+            "consumer_engine_id": "consumer",
+            "consumer_tp_rank": 0,
+            "consumer_tp_size": 2,
+            "bindings": [{"prefill_request_id": 1, "request_generation": 3}],
+        },
+    )
+
+    state.owner_bound("req")
+    assert worker.get_finished() == (set(), {"req"})
+    assert worker._pending_owner_recvs == {}
+    assert worker.get_finished() == (set(), set())
+    assert worker._recving_transfers == {}
+    assert worker._recving_metadata == {}
+    assert state.processed == [[0]]
+
+
+def test_owner_recv_delayed_acks_are_independent_per_request_and_rank(
+    owner_recv_worker,
+):
+    states = [owner_recv_worker(("req-a", "req-b"), rank=rank) for rank in range(2)]
+    for state in states:
+        assert state.worker.get_finished() == (set(), set())
+        state.ready()
+        assert state.worker.get_finished() == (set(), set())
+        assert set(state.worker._pending_owner_recvs) == {"req-a", "req-b"}
+        assert state.worker._recving_transfers == {}
+        assert state.worker._recving_metadata == {}
+
+    states[0].owner_bound("req-a")
+    assert states[0].worker.get_finished() == (set(), {"req-a"})
+    assert states[1].worker.get_finished() == (set(), set())
+    assert set(states[0].worker._pending_owner_recvs) == {"req-b"}
+    assert set(states[1].worker._pending_owner_recvs) == {"req-a", "req-b"}
+
+    states[1].owner_bound("req-b")
+    assert states[1].worker.get_finished() == (set(), {"req-b"})
+    assert states[0].worker.get_finished() == (set(), set())
+    states[0].owner_bound("req-b")
+    states[1].owner_bound("req-a")
+    assert states[0].worker.get_finished() == (set(), {"req-b"})
+    assert states[1].worker.get_finished() == (set(), {"req-a"})
+
+    for rank, state in enumerate(states):
+        state.owner_bound("req-a", "req-b")
+        assert state.worker.get_finished() == (set(), set())
+        assert state.worker._pending_owner_recvs == {}
+        assert sorted(state.processed) == [[0], [1]]
+        assert all(
+            agent == f"producer-rank-{rank}"
+            and prefix == UKV_GPU_OWNER_BIND
+            and payload["consumer_tp_rank"] == rank
+            for agent, prefix, payload in state.outgoing
+        )
+
+
+@pytest.mark.parametrize("conserve,demand", [(False, True), (True, False)])
+def test_owner_recv_disabled_gate_passes_through(owner_recv_worker, conserve, demand):
+    state = owner_recv_worker(conserve=conserve, demand=demand)
+    assert state.worker.get_finished() == (set(), {"req"})
+    assert state.worker.get_finished() == (set(), set())
+    assert state.worker._pending_owner_recvs == {}
+    assert state.outgoing == []
+    assert state.processed == [[0]]
+
+
+def test_owner_recv_non_demand_request_passes_through(owner_recv_worker):
+    state = owner_recv_worker()
+    state.worker._demand_fetch_requests.clear()
+    assert state.worker.get_finished() == (set(), {"req"})
+    assert state.worker.get_finished() == (set(), set())
+    assert state.worker._pending_owner_recvs == {}
+    assert state.outgoing == []
+    assert state.processed == [[0]]
+
+
+def test_owner_recv_failed_queue_bypasses_gate(owner_recv_worker):
+    state = owner_recv_worker()
+    worker = state.worker
+    worker._pending_owner_recvs["req"] = float("inf")
+    worker._failed_recv_reqs.put("req")
+
+    assert worker.get_finished() == (set(), {"req"})
+    assert worker._pending_owner_recvs == {}
+    assert worker._recving_transfers == {}
+    assert worker._recving_metadata == {}
+    assert worker.get_finished() == (set(), set())
+    assert state.processed == []
+    assert state.outgoing == []
+
+
+def test_owner_recv_aborted_pending_clears_gate(owner_recv_worker):
+    state = owner_recv_worker()
+    worker = state.worker
+    assert worker.get_finished() == (set(), set())
+    state.ready()
+    assert worker.get_finished() == (set(), set())
+    sent_before_abort = len(state.outgoing)
+
+    assert worker.get_finished({"req"}) == (set(), {"req"})
+    assert worker._pending_owner_recvs == {}
+    assert len(state.outgoing) == sent_before_abort
+    state.owner_bound("req")
+    assert worker.get_finished() == (set(), set())
+    assert state.processed == [[0]]
+
+
+def test_owner_recv_allows_copy_engine_cold_start(owner_recv_worker, monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_worker
+
+    clock = [1000.0]
+    monkeypatch.setattr(pull_worker.time, "monotonic", lambda: clock[0])
+    state = owner_recv_worker()
+    state.worker._demand_terminal_timeout_s = 30.0
+    assert state.worker.get_finished() == (set(), set())
+    clock[0] += 31.0
+    assert state.worker.get_finished() == (set(), set())
+    state.ready()
+    assert state.worker.get_finished() == (set(), set())
+    state.owner_bound("req")
+    assert state.worker.get_finished() == (set(), {"req"})
+
+
+def test_owner_recv_timeout_never_reports_unbound_request(owner_recv_worker):
+    state = owner_recv_worker()
+    assert state.worker.get_finished() == (set(), set())
+    state.worker._pending_owner_recvs["req"] = float("-inf")
+    with pytest.raises(RuntimeError, match="owner binding timed out.*req"):
+        state.worker.get_finished()
+    assert state.worker._recving_transfers == {}
+    assert state.worker._recving_metadata == {}
+    assert state.processed == [[0]]
+
+
+def test_owner_recv_rejected_session_fails_without_reporting_ready(owner_recv_worker):
+    state = owner_recv_worker()
+    assert state.worker.get_finished() == (set(), set())
+    state.notify(
+        UKV_GPU_REJECT,
+        producer_engine_id="producer",
+        reason="owner session unavailable",
+    )
+    with pytest.raises(RuntimeError, match="owner session unavailable"):
+        state.worker.get_finished()
+    assert state.processed == [[0]]
+    assert state.outgoing == []
+
+
+def test_owner_recv_wrong_producer_does_not_accept_existing_binding(owner_recv_worker):
+    state = owner_recv_worker()
+    state.negotiator._session_engine_id = "other-producer"
+    state.negotiator._owner_bound.add(1)
+    state.ready()
+    with pytest.raises(RuntimeError, match="different producer"):
+        state.worker.get_finished()
+    assert state.outgoing == []
 
 
 def test_packed_layer_descriptors_use_frame_stride_and_payload_bytes():
@@ -90,6 +400,7 @@ def test_nixl_staging_fetch_uses_producer_mapping_and_region_descriptor():
 
         def transfer(self, handle):
             calls.append(("transfer", handle))
+            return "DONE"
 
         def check_xfer_state(self, handle):
             return "DONE"
@@ -153,6 +464,7 @@ def test_nixl_staging_fetch_uses_producer_mapping_and_region_descriptor():
     }
     backend._local_handles = {layer: 500}
     backend._default_timeout_s = 1.0
+    backend._arena = SimpleNamespace(capacity_pages=128)
 
     ticket = backend.submit_batch(
         [
@@ -178,6 +490,10 @@ def test_nixl_staging_fetch_uses_producer_mapping_and_region_descriptor():
 def test_demand_terminal_notification_releases_directory_once():
     sent = []
     worker = object.__new__(NixlPullConnectorWorker)
+    worker.shutdown = lambda: None
+    worker._peer_fetch_negotiator = None
+    worker._pending_warm_releases = {}
+    worker._warm_release_sent = set()
     worker.world_size = 4
     worker._demand_terminal_pending = {"local-req"}
     worker._demand_terminal_notified = {}
@@ -269,6 +585,131 @@ def test_nixl_metadata_keeps_full_remote_page_directory():
     assert req_meta.remote is not None
     assert req_meta.remote.block_ids == ((17, 4, 99),)
     assert req_meta.initial_remote_block_ids == ((17, 99),)
+
+
+def test_initial_handoff_release_covers_full_window_and_partial_pages():
+    worker = SimpleNamespace(
+        engine_id="consumer",
+        tp_rank=0,
+        world_size=1,
+        _unified_kv_conserve_pool=False,
+        _peer_fetch_negotiator=object(),
+        _pending_warm_releases={},
+    )
+    meta = ReqMeta(
+        local_block_ids=(),
+        local_physical_block_ids=(),
+        tp_size=1,
+        remote=RemoteMeta(
+            block_ids=((10, 11), (20, 21), (30, 31)),
+            host="127.0.0.1",
+            port=5559,
+            engine_id="producer",
+            request_id="producer-req",
+            prefill_request_id=7,
+            request_generation=3,
+        ),
+        static_warm_transfers=(
+            StaticWarmTransferSpec(
+                request_id="req",
+                layer_name="csa",
+                namespace_id=0,
+                logical_page_ids=(0,),
+                source_block_ids=(10,),
+                target_block_ids=(40,),
+                storage_page_size=16,
+                transfer_mode="partial",
+            ),
+            StaticWarmTransferSpec(
+                request_id="req",
+                layer_name="indexer",
+                namespace_id=1,
+                logical_page_ids=(0, 1),
+                source_block_ids=(20, 21),
+                target_block_ids=(50, 51),
+                storage_page_size=64,
+                transfer_mode="full",
+            ),
+            StaticWarmTransferSpec(
+                request_id="req",
+                layer_name="window",
+                namespace_id=2,
+                logical_page_ids=(1,),
+                source_block_ids=(31,),
+                target_block_ids=(60,),
+                storage_page_size=64,
+                transfer_mode="window",
+            ),
+        ),
+        request_generation=3,
+        handoff_epoch=3,
+    )
+
+    NixlPullConnectorWorker._queue_initial_handoff_release(
+        worker, "local-req", meta
+    )
+
+    payload = worker._pending_warm_releases["local-req"]
+    assert payload["pages_by_group"] == {0: (0,), 1: (0, 1), 2: (1,)}
+    assert payload["decode_owned_pages_by_group"] == {0: (0,)}
+
+    from vllm.v1.unified_kv.warm_pins import release_warm_pins
+
+    release_warm_pins("local-req")
+
+
+def test_initial_handoff_without_peer_fetch_retains_partial_pages():
+    worker = SimpleNamespace(
+        engine_id="consumer",
+        tp_rank=0,
+        world_size=1,
+        _unified_kv_conserve_pool=False,
+        _peer_fetch_negotiator=None,
+        _pending_warm_releases={},
+    )
+    meta = ReqMeta(
+        local_block_ids=(),
+        local_physical_block_ids=(),
+        tp_size=1,
+        remote=RemoteMeta(
+            block_ids=((10,), (20,)),
+            host="127.0.0.1",
+            port=5559,
+            engine_id="producer",
+            request_id="producer-req",
+            prefill_request_id=7,
+        ),
+        static_warm_transfers=(
+            StaticWarmTransferSpec(
+                request_id="req",
+                layer_name="csa",
+                namespace_id=0,
+                logical_page_ids=(0,),
+                source_block_ids=(10,),
+                target_block_ids=(30,),
+                storage_page_size=16,
+                transfer_mode="partial",
+            ),
+            StaticWarmTransferSpec(
+                request_id="req",
+                layer_name="window",
+                namespace_id=1,
+                logical_page_ids=(0,),
+                source_block_ids=(20,),
+                target_block_ids=(40,),
+                storage_page_size=64,
+                transfer_mode="window",
+            ),
+        ),
+    )
+
+    NixlPullConnectorWorker._queue_initial_handoff_release(
+        worker, "local-req", meta
+    )
+
+    payload = worker._pending_warm_releases["local-req"]
+    assert payload["pages_by_group"] == {1: (0,)}
+    assert payload["decode_owned_pages_by_group"] == {}
 
 
 def _free_target_command(**overrides) -> AdmissionCommand:

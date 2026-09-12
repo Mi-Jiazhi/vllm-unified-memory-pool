@@ -131,6 +131,7 @@ class NixlBaseConnectorScheduler:
         )
         self._unified_kv_partial_reqs: set[ReqId] = set()
         self._unified_kv_warm_candidates = {}
+        self._unified_kv_producer_handoffs = {}
         # Monotonic 64-bit producer request ids (§5.1). Never reused, so no
         # generation counter is needed to distinguish a retired id from a live
         # one; the peer-fetch kernel faults on an id it no longer holds.
@@ -516,7 +517,10 @@ class NixlBaseConnectorScheduler:
         request: "Request",
         block_ids: BlockIds,
     ):
-        from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+        from vllm.v1.kv_cache_interface import (
+            SlidingWindowSpec,
+            UniformTypeKVCacheSpecs,
+        )
         from vllm.v1.unified_kv.config import get_unified_kv_config
         from vllm.v1.unified_kv.handoff import build_unified_kv_request_handoff
         from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
@@ -574,7 +578,7 @@ class NixlBaseConnectorScheduler:
             )
             for layer_name, candidate in candidates.items()
         }
-        return build_unified_kv_request_handoff(
+        handoff = build_unified_kv_request_handoff(
             request_id=request.request_id,
             candidates=candidates,
             layer_policies=policies,
@@ -586,6 +590,30 @@ class NixlBaseConnectorScheduler:
             request_generation=request.request_generation,
             handoff_epoch=request.request_generation,
         )
+        # Full-transfer bounded-window caches need only the live suffix. The
+        # ordinary NIXL path applies the same rule in get_sw_clipped_blocks();
+        # Unified KV must preserve logical page IDs for per-layer transfer, so
+        # express the clipping in the handoff instead of slicing block lists.
+        for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups):
+            group_spec = group.kv_cache_spec
+            layer_specs = (
+                group_spec.kv_cache_specs
+                if isinstance(group_spec, UniformTypeKVCacheSpecs)
+                else dict.fromkeys(group.layer_names, group_spec)
+            )
+            if not all(
+                isinstance(spec, SlidingWindowSpec) for spec in layer_specs.values()
+            ):
+                continue
+            retained_pages = self.blocks_per_sw[group_id]
+            for layer_name in group.layer_names:
+                logical_pages = logical_page_count_by_layer[layer_name]
+                first_page = max(0, logical_pages - retained_pages)
+                handoff.warm_pages_by_layer[layer_name] = list(
+                    range(first_page, logical_pages)
+                )
+                handoff.transfer_mode_by_layer[layer_name] = "window"
+        return handoff
 
     def queue_unified_kv_admission_commands(self, metadata: object | None) -> None:
         """Queue validated scheduler commands for the next worker step."""
@@ -784,6 +812,10 @@ class NixlBaseConnectorScheduler:
         self._pending_unified_kv_warm_releases.clear()
         return releases
 
+    def get_unified_kv_producer_handoff(self, request_id: str):
+        """Return the producer-local handoff contract for one retained request."""
+        return self._unified_kv_producer_handoffs.get(request_id)
+
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
         """Consume worker metadata and stop heartbeating completed requests."""
         self.update_connector_worker_meta(connector_output.kv_connector_worker_meta)
@@ -794,6 +826,7 @@ class NixlBaseConnectorScheduler:
         # id at the same moment: the id is the only thing standing between a late
         # consumer request and blocks that now belong to someone else.
         for req_id in connector_output.finished_sending or ():
+            self._unified_kv_producer_handoffs.pop(req_id, None)
             self.retire_prefill_request_id(req_id)
 
     def has_pending_push_work(self) -> bool:

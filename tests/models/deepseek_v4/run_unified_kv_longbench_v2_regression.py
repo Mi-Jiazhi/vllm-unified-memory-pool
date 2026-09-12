@@ -390,9 +390,22 @@ def _run_pd_regression(
 
     metrics_before = httpx.get(f"{decode_url}/metrics", timeout=30.0).text
     peak = 0
+    # Capacity observables, opt-in via UKV_CAPACITY_SAMPLE=1. The engine's
+    # "GPU KV cache size: N tokens" line is an estimate
+    # (max_concurrency * max_model_len), so the only trustworthy evidence
+    # that the KV pool is the binding constraint is a saturated usage gauge
+    # together with a non-zero preemption count. Off by default: scraping
+    # /metrics on the polling thread perturbs decode timing enough to change
+    # which pages the sparse selection keeps, which breaks the exact-match
+    # regression at batch sizes above 1.
+    sample_capacity = os.environ.get("UKV_CAPACITY_SAMPLE") == "1"
+    kv_usage_peak = 0.0
+    running_peak = 0
+    waiting_peak = 0
+    preemptions_peak = 0.0
 
     def poll_runtime(stop_polling: threading.Event) -> None:
-        nonlocal peak
+        nonlocal peak, kv_usage_peak, running_peak, waiting_peak, preemptions_peak
         while not stop_polling.is_set():
             try:
                 metadata, _ = get_runtime()
@@ -402,6 +415,26 @@ def _run_pd_regression(
                 )
             except Exception:
                 pass
+            if sample_capacity:
+                try:
+                    text = httpx.get(f"{decode_url}/metrics", timeout=5.0).text
+                    kv_usage_peak = max(
+                        kv_usage_peak, _prometheus_sum(text, "vllm:kv_cache_usage_perc")
+                    )
+                    running_peak = max(
+                        running_peak,
+                        int(_prometheus_sum(text, "vllm:num_requests_running")),
+                    )
+                    waiting_peak = max(
+                        waiting_peak,
+                        int(_prometheus_sum(text, "vllm:num_requests_waiting")),
+                    )
+                    preemptions_peak = max(
+                        preemptions_peak,
+                        _prometheus_sum(text, "vllm:num_preemptions_total"),
+                    )
+                except Exception:
+                    pass
             stop_polling.wait(0.05)
 
     samples: list[dict[str, Any]] = []
@@ -437,6 +470,18 @@ def _run_pd_regression(
                             "max_tokens": max_tokens,
                             "stream": False,
                             "return_token_ids": True,
+                            **(
+                                {
+                                    # Diagnostic: dump per-token logprobs with
+                                    # EOS suppressed, so the logits at the
+                                    # would-be-EOS position are visible too.
+                                    "logprobs": True,
+                                    "top_logprobs": 10,
+                                    "ignore_eos": True,
+                                }
+                                if os.environ.get("DSV4_REGRESSION_LOGPROBS")
+                                else {}
+                            ),
                             **(
                                 {"chat_template_kwargs": {"thinking": True}}
                                 if thinking
@@ -481,6 +526,9 @@ def _run_pd_regression(
             for sample_id, response in responses:
                 item = by_id[sample_id]
                 payload = response.json()
+                if _logprobs_path := os.environ.get("DSV4_REGRESSION_LOGPROBS"):
+                    with open(_logprobs_path, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"_id": sample_id, "response": payload}, ensure_ascii=False) + "\n")
                 choices = payload.get("choices") or []
                 if not choices:
                     raise AssertionError(f"P/D response has no choices: {payload!r}")
@@ -524,6 +572,26 @@ def _run_pd_regression(
 
     metadata, admission = get_runtime()
     from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    # Capacity observables go to stdout only: the fixture comparison is an
+    # exact match on `actual`, so load-dependent numbers must stay out of it.
+    # Emitted before verification so a fixture mismatch still yields the data.
+    if sample_capacity:
+        print(
+            "UKV_CAPACITY "
+            + json.dumps(
+                {
+                    "batch_size": batch_size,
+                    "kv_cache_usage_perc_peak": round(kv_usage_peak, 4),
+                    "num_requests_running_peak": running_peak,
+                    "num_requests_waiting_peak": waiting_peak,
+                    "preemptions_total": int(preemptions_peak),
+                    "remote_page_count_peak": peak,
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
 
     ukv_config = get_unified_kv_config()
     runtime_summary = _pd_runtime_summary(

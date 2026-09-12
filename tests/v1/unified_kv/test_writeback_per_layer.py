@@ -303,3 +303,110 @@ def test_reserve_then_complete_without_bind_is_rejected():
     # Completing a remap whose source was never bound is a bug.
     with pytest.raises(RuntimeError):
         coordinator.complete(key)
+
+
+@pytest.mark.parametrize("has_consumed_event", [False, True])
+def test_conserved_forward_signals_consumed_before_admission(
+    monkeypatch, has_consumed_event
+):
+    from types import SimpleNamespace
+
+    from vllm.models.deepseek_v4.nvidia import flashmla
+    from vllm.v1.unified_kv import writeback_worker
+
+    order = []
+    stream = object()
+    tensor = torch.zeros((1, 1), dtype=torch.int32)
+    session = object()
+    event = SimpleNamespace(
+        record=lambda current: order.append(("consumed", current))
+    )
+    prepared = SimpleNamespace(
+        consumed_event=event if has_consumed_event else None,
+        compact_slots=True,
+        ticket=SimpleNamespace(
+            session=session,
+            supports_in_graph_wait=True,
+            mark_ordered_in_graph=lambda: None,
+            arm_snapshot=lambda: None,
+        ),
+        remote_indices=tensor,
+        remote_lens=tensor,
+        staging_cache=tensor,
+    )
+    provider = SimpleNamespace(
+        submit=lambda **kwargs: prepared,
+        wait_host=lambda item: order.append("wait"),
+        release_after_current_stream=lambda item: order.append("release"),
+    )
+    attention = SimpleNamespace(
+        prefix="model.layers.2.attn",
+        compress_ratio=4,
+        _remote_staging_provider=provider,
+        _fused_session=session,
+        _fused_split_prefused=lambda *args: True,
+        _backend_publish_ok=lambda: False,
+        _fused_scratch_slices_for=lambda *args: (tensor, tensor),
+        _fused_split_fn=object(),
+        _fused_split_graph=SimpleNamespace(
+            run=lambda *args, **kwargs: order.append("attention")
+        ),
+        _admit_worker_pages_fast=lambda **kwargs: order.append("admit"),
+    )
+    swa_metadata = SimpleNamespace(
+        unified_kv_request_ids=("req",),
+        seq_lens=torch.tensor([1]),
+        token_to_req_indices=torch.tensor([0]),
+        is_valid_token=torch.tensor([True]),
+        decode_swa_lens=tensor,
+        decode_swa_indices=tensor,
+    )
+    attn_metadata = SimpleNamespace(
+        req_id_per_token=torch.tensor([0]),
+        unified_kv_worker_lru=object(),
+        unified_kv_worker_row=object(),
+        unified_kv_worker_patch=object(),
+        unified_kv_group_idx=0,
+    )
+    monkeypatch.setattr(flashmla, "_MISS_TRACE_ENABLED", False)
+    monkeypatch.setattr(flashmla, "_log_fused_split_default_path", lambda *args: None)
+    monkeypatch.setattr(
+        flashmla, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={})
+    )
+    monkeypatch.setattr(
+        flashmla,
+        "get_unified_kv_config",
+        lambda: SimpleNamespace(
+            conserve_pool=True,
+            worker_page_placement=True,
+            worker_placement_fast_path=True,
+        ),
+    )
+    monkeypatch.setattr(
+        flashmla, "_pad_request_sequences", lambda *args: (("req",), (0,), None, (1,))
+    )
+    monkeypatch.setattr(writeback_worker, "get_bg_copy_worker", lambda: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+
+    flashmla.DeepseekV4FlashMLAAttention._forward_decode_split(
+        attention,
+        q=tensor.unsqueeze(-1),
+        swa_cache=tensor,
+        kv_cache=tensor,
+        persistent_kv_cache=tensor,
+        swa_metadata=swa_metadata,
+        attn_metadata=attn_metadata,
+        split_miss=SimpleNamespace(is_remote=tensor),
+        num_decodes=1,
+        num_decode_tokens=1,
+        block_size=16,
+        topk_indices=tensor,
+        global_local=tensor,
+        local_lens=tensor,
+        tile_metadata=None,
+        output=tensor,
+    )
+    expected = ["attention"]
+    if has_consumed_event:
+        expected.append(("consumed", stream))
+    assert order == expected + ["wait", "admit", "release"]

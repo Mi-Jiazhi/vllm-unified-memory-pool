@@ -190,7 +190,7 @@ class UnifiedKVConfig:
     # eager break at forward_mqa, so decode keeps FULL_AND_PIECEWISE capture
     # instead of being downgraded to PIECEWISE.
     full_cudagraph_decode: bool = True
-    conserve_pool: bool = False
+    conserve_pool: bool = True
     row_metadata_max_bytes: int = _DEFAULT_ROW_METADATA_MAX_BYTES
     writeback_descriptor_slots: int = _DEFAULT_WRITEBACK_DESCRIPTOR_SLOTS
     writeback_scratch_pages: int = _DEFAULT_WRITEBACK_SCRATCH_PAGES
@@ -203,6 +203,17 @@ class UnifiedKVConfig:
     # static miss-page bound exceeds the arena fails closed with
     # StagingOverflowError naming the required bytes.
     staging_max_decode_rows: int = 0
+    # Universal block layout: partial-residency CSA layers move out of the
+    # main packed region into their own region, so a block carries either the
+    # main slots or the CSA slots but never both. Their blocks then come from
+    # one shared id space via the bundle allocator, which is what makes the
+    # two regions safe to overlap. Set UNIFIED_KV_C4A_BUNDLE_LAYOUT=0 to fall
+    # back to the per-layer namespace layout.
+    c4a_bundle_layout: bool = True
+    # Unified KV uses split regions and bundle allocation on both roles by
+    # default. Producer-side halves remain separately switchable for diagnosis.
+    producer_region_split: bool = True
+    producer_bundle_alloc: bool = True
 
     def __post_init__(self) -> None:
         if self.page_placement not in _PAGE_PLACEMENTS:
@@ -511,6 +522,77 @@ def get_unified_kv_config(
 _CACHED_CONFIG: UnifiedKVConfig | None = None
 
 
+def split_window_groups_for_universal_block(config: UnifiedKVConfig) -> bool:
+    """Return whether bounded-window groups are split to narrow the block.
+
+    Role-independent on purpose: the P/D handoff carries one block-id list per
+    KV cache group, so producer and consumer must agree on the group
+    structure. Only the *byte layout* differs by role (see
+    ``use_packed_region_split``); the grouping must not.
+    """
+    return config.enabled and config.c4a_bundle_layout
+
+
+def use_packed_region_split(config: UnifiedKVConfig) -> bool:
+    """Return whether the CSA slots get their own overlapping block region.
+
+    Splitting the slot map narrows the universal block to the widest region
+    instead of the sum of every slot, and the block width is what decides how
+    many blocks the pool holds.
+
+    Both P and D use the full split by default. Unified handoff explicitly
+    selects only the live suffix of bounded-window groups, matching the
+    ordinary NIXL clipping path.
+    """
+    return (
+        config.enabled
+        and config.c4a_bundle_layout
+        and (
+            config.role == "consumer"
+            or (config.role == "producer" and config.producer_region_split)
+        )
+    )
+
+
+def use_c4a_bundle_allocator(config: UnifiedKVConfig) -> bool:
+    """Return whether the partial CSA layers draw from one shared id space.
+
+    The bundle allocator is what makes an overlapping CSA region safe: two
+    independent free lists over the same bytes would hand the same address out
+    twice. It must therefore be on wherever :func:`use_packed_region_split`
+    is -- the coordinator fails closed otherwise -- but it may be on alone,
+    which swaps the allocator and leaves the block width untouched. That
+    combination is the other half of the bisect.
+    """
+    return (
+        config.enabled
+        and config.c4a_bundle_layout
+        and (
+            config.role == "consumer"
+            or (config.role == "producer" and config.producer_bundle_alloc)
+        )
+    )
+
+
+def use_producer_prefill_window_recycling(config: UnifiedKVConfig) -> bool:
+    """Return whether bounded-window blocks need producer-local recycling.
+
+    Chunked prefill evaluates many query positions in one forward, so their
+    visible windows overlap across the chunk. With overlapping packed regions,
+    blocks that leave the scheduler's current window must not return to the
+    cross-region pool while that producer request can still reuse them.
+
+    Decode is deliberately excluded: each decode step evaluates only the
+    current query position, so blocks outside its one live window can return
+    through the normal global-pool path.
+    """
+    if os.environ.get("UNIFIED_KV_PRODUCER_WINDOW_RECYCLING") == "0":
+        # Diagnostic kill-switch: producer-local recycling is the suspect in
+        # the 067c2703 EOS-position logit shift (2026-09-08).
+        return False
+    return config.role == "producer" and use_packed_region_split(config)
+
+
 def reset_unified_kv_config_cache() -> None:
     """Drop the cached production config (test isolation only)."""
     global _CACHED_CONFIG
@@ -570,7 +652,7 @@ def _parse_unified_kv_config(
         full_cudagraph_decode=_parse_bool(
             env, "UNIFIED_KV_FULL_CUDAGRAPH_DECODE", default=True
         ),
-        conserve_pool=_parse_bool(env, "UNIFIED_KV_CONSERVE_POOL", default=False),
+        conserve_pool=_parse_bool(env, "UNIFIED_KV_CONSERVE_POOL", default=True),
         row_metadata_max_bytes=_parse_nonnegative_int(
             env, "UNIFIED_KV_ROW_METADATA_MAX_BYTES", _DEFAULT_ROW_METADATA_MAX_BYTES
         ),
@@ -601,5 +683,14 @@ def _parse_unified_kv_config(
         # steps (silent host-path fallback, or a fault under strict mode).
         staging_max_decode_rows=_parse_nonnegative_int(
             env, "UNIFIED_KV_STAGING_MAX_DECODE_ROWS", 0
+        ),
+        c4a_bundle_layout=_parse_bool(
+            env, "UNIFIED_KV_C4A_BUNDLE_LAYOUT", default=True
+        ),
+        producer_region_split=_parse_bool(
+            env, "UNIFIED_KV_PRODUCER_REGION_SPLIT", default=True
+        ),
+        producer_bundle_alloc=_parse_bool(
+            env, "UNIFIED_KV_PRODUCER_BUNDLE_ALLOC", default=True
         ),
     )

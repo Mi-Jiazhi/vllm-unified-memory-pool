@@ -181,6 +181,7 @@ def _child_main(conn) -> None:
                         max_requests=payload["max_requests"],
                         max_pages_per_request=payload["max_pages_per_request"],
                         use_tma=payload["use_tma"],
+                        copy_mode=payload["copy_mode"],
                         conserve_pool=payload.get("conserve_pool", False),
                         writeback_descriptor_ptr=pointers.get("descriptor", 0),
                         writeback_descriptor_bytes=payload.get(
@@ -293,6 +294,7 @@ class PeerFetchEngine:
         destination_slot_bytes: int = DESTINATION_SLOT_BYTES,
         layer_offsets: tuple[int, ...] = LAYER_OFFSETS,
         use_tma: bool = False,
+        copy_mode: int = 0,
         max_requests: int = 8,
         max_pages_per_request: int = 64,
         conserve_pool: bool = False,
@@ -371,6 +373,7 @@ class PeerFetchEngine:
         assert checksum == expected, "packed pool differs between processes"
         self.start(
             use_tma=use_tma,
+            copy_mode=copy_mode,
             max_requests=max_requests,
             max_pages_per_request=max_pages_per_request,
         )
@@ -390,6 +393,7 @@ class PeerFetchEngine:
         self,
         *,
         use_tma: bool,
+        copy_mode: int = 0,
         max_requests: int = 8,
         max_pages_per_request: int = 64,
         payload_bytes: int | None = None,
@@ -421,6 +425,7 @@ class PeerFetchEngine:
                     "max_requests": max_requests,
                     "max_pages_per_request": max_pages_per_request,
                     "use_tma": use_tma,
+                    "copy_mode": copy_mode,
                     "conserve_pool": self.conserve_pool,
                     "writeback_descriptor_bytes": self.descriptor_bytes,
                     "writeback_descriptor_slots": self.writeback_slots,
@@ -1231,7 +1236,12 @@ def test_illegal_request_faults(ext, scenario, expected_fault):
 
 
 def _conserve_engine(
-    ext, *, writeback: bool = True, row_metadata_max_bytes: int = 0
+    ext,
+    *,
+    writeback: bool = True,
+    row_metadata_max_bytes: int = 0,
+    copy_mode: int = 0,
+    use_tma: bool = False,
 ) -> PeerFetchEngine:
     return PeerFetchEngine(
         ext,
@@ -1242,7 +1252,8 @@ def _conserve_engine(
         frame_stride_bytes=WB_FRAME_STRIDE_BYTES,
         destination_slot_bytes=WB_SLOT_BYTES,
         layer_offsets=WB_LAYER_OFFSETS,
-        use_tma=False,
+        use_tma=use_tma,
+        copy_mode=copy_mode,
         max_requests=8,
         max_pages_per_request=WB_NUM_PAGES,
         conserve_pool=True,
@@ -1352,7 +1363,54 @@ def _pool_frame(layer_index: int, block: int) -> torch.Tensor:
     return pool[begin : begin + WB_PAYLOAD_BYTES]
 
 
-def test_writeback_completes_and_swaps_rows(ext, writeback_capable):
+@pytest.mark.parametrize("copy_mode", [0, 1, 2, 3, 4, 5, 6])
+def test_conserve_copy_modes_resolve_layer_rows(ext, copy_mode):
+    """All copy paths resolve ownership and physical blocks per layer."""
+    use_tma = ext.has_tma()
+    if copy_mode != 0 and not use_tma:
+        pytest.skip("copy modes 1-6 require TMA support")
+    # Keep all pipeline buffers below the default 48 KiB shared-memory limit.
+    payload_bytes = 1024
+    engine = PeerFetchEngine(
+        ext,
+        0,
+        pool_bytes=WB_POOL_BYTES,
+        capacity_pages=WB_NUM_PAGES,
+        payload_bytes=payload_bytes,
+        frame_stride_bytes=WB_FRAME_STRIDE_BYTES,
+        destination_slot_bytes=WB_SLOT_BYTES,
+        layer_offsets=WB_LAYER_OFFSETS,
+        use_tma=use_tma,
+        copy_mode=copy_mode,
+        max_requests=8,
+        max_pages_per_request=WB_NUM_PAGES,
+        conserve_pool=True,
+    )
+    try:
+        _install_conserve(engine)
+        expected = _pool_frame(1, WB_BLOCK_ROWS[1][2])[:payload_bytes]
+        state, slot = _fetch_one(engine, fetch_seq=1, layer_index=1, page=2)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(slot[:payload_bytes], expected)
+        assert torch.all(slot[payload_bytes:] == CANARY)
+
+        assert engine.mark_decode(WB_REQUEST_ID, [2], layer_index=0) == 1
+        state, slot = _fetch_one(engine, fetch_seq=2, layer_index=1, page=2)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(slot[:payload_bytes], expected)
+        assert torch.all(slot[payload_bytes:] == CANARY)
+
+        state, _ = _fetch_one(engine, fetch_seq=3, layer_index=0, page=2)
+        assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("copy_mode", [0, 6])
+@pytest.mark.parametrize("layer_index", [0, 1])
+def test_writeback_completes_and_swaps_rows(
+    ext, writeback_capable, copy_mode, layer_index
+):
     """Payload lands before the swap is published; ownership flips with it.
 
     After a successful descriptor, a fetch of the victim page must return the
@@ -1361,15 +1419,17 @@ def test_writeback_completes_and_swaps_rows(ext, writeback_capable):
     ROW_OWNED_BY_DECODE because its row was released. The faulting fetch is
     asserted last: the fault word is sticky for the worker's lifetime.
     """
-    engine = _conserve_engine(ext)
+    if copy_mode != 0 and not ext.has_tma():
+        pytest.skip("copy mode 6 requires TMA support")
+    engine = _conserve_engine(ext, copy_mode=copy_mode, use_tma=(copy_mode != 0))
     try:
         _install_conserve(engine)
-        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=0)
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=layer_index)
         payload = _scratch_payload(1)
         _write_scratch(engine, 3, payload)
         engine.publish_writeback(
             descriptor_slot=0,
-            layer_index=0,
+            layer_index=layer_index,
             required_fetch_seq=0,
             writeback_seq=1,
             entries=[(WB_REQUEST_ID, 0, 2, 5, 3)],
@@ -1378,12 +1438,12 @@ def test_writeback_completes_and_swaps_rows(ext, writeback_capable):
         assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
         assert engine.state()[2] == 0, "a clean writeback must not fault"
 
-        state, slot = _fetch_one(engine, fetch_seq=1, layer_index=0, page=2)
+        state, slot = _fetch_one(engine, fetch_seq=1, layer_index=layer_index, page=2)
         assert state[2] == 0, f"fault {state[2]}/{state[3]}"
         assert torch.equal(slot[:WB_PAYLOAD_BYTES], payload)
         assert torch.all(slot[WB_PAYLOAD_BYTES:] == CANARY)
 
-        state, _ = _fetch_one(engine, fetch_seq=2, layer_index=0, page=5)
+        state, _ = _fetch_one(engine, fetch_seq=2, layer_index=layer_index, page=5)
         assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
     finally:
         engine.close()

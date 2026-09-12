@@ -251,6 +251,23 @@ def test_warm_release_metadata_rejects_conflicting_payloads():
         first.aggregate(second)
 
 
+def test_handoff_release_separates_reclaimed_and_decode_owned_pages():
+    release = UnifiedKVWarmRelease(
+        request_id="req",
+        prefill_request_id=17,
+        request_generation=3,
+        handoff_epoch=9,
+        consumer_engine_id="decode",
+        consumer_tp_rank=0,
+        expected_tp_size=1,
+        pages_by_group={0: (1, 4), 1: (0, 1), 2: (7,)},
+        decode_owned_pages_by_group={0: (1, 4)},
+    )
+
+    assert release.pages_by_group == {0: (1, 4), 1: (0, 1), 2: (7,)}
+    assert release.decode_owned_pages_by_group == {0: (1, 4)}
+
+
 def test_indexer_hook_uses_main_layer_name_with_trace_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ):

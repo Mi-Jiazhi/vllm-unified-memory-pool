@@ -58,7 +58,7 @@ COMMON_ARGS=(
   --tensor-parallel-size 4
   --enable-expert-parallel
   --no-enable-prefix-caching
-  --max-model-len 16384
+  --max-model-len "${BENCH_MAX_MODEL_LEN:-16384}"
   --dynamic-sparse-token-budget 0
   # This checkpoint's config.json carries no expert_dtype; the default "fp4"
   # misroutes FP8 experts to the mxfp4 triton kernel (SWIGLUOAI-only).
@@ -222,10 +222,20 @@ wait_server() {
 wait_server "$P_PORT"
 wait_server "$D_PORT"
 
+# BENCH_REQUIRE_HANDOFF=1 makes the proxy reject any request whose prefill
+# response lacks a usable Unified KV handoff. Without it a request that never
+# got a handoff falls back to whole-frame P/D transfer, which the universal
+# block layout cannot serve (the two sides pack a block differently).
+PROXY_ARGS=()
+if [[ "${BENCH_REQUIRE_HANDOFF:-0}" == "1" ]]; then
+  PROXY_ARGS+=(--require-unified-kv-handoff)
+fi
+
 "$PY" tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
   --port "$PROXY_PORT" \
   --prefiller-hosts 127.0.0.1 --prefiller-ports "$P_PORT" \
   --decoder-hosts 127.0.0.1 --decoder-ports "$D_PORT" \
+  "${PROXY_ARGS[@]}" \
   >"/tmp/bench_${MODE}_proxy.log" 2>&1 &
 PROXY_PID=$!
 
@@ -240,10 +250,14 @@ done
 if [[ "$MODE" == "unified" && "${UNIFIED_KV_PEER_FETCH:-1}" == "1" ]]; then
   DECODE_LOG="/tmp/bench_${MODE}_decode.log"
   warmup_deadline=$((SECONDS + ${UNIFIED_KV_PD_PEER_FETCH_WARMUP_TIMEOUT:-300}))
+  # Count distinct decode workers that reported READY, not log lines: a worker
+  # logs READY once when its session is up and again only if it had to resend
+  # REGISTER, so line counts (4..8 for TP=4) say nothing about readiness.
   expected_ready="${UNIFIED_KV_PD_PEER_FETCH_WARMUP_READY:-4}"
   echo "=== Peer-fetch warmup: negotiating until ${expected_ready} ranks READY ==="
   while true; do
-    ready_count=$(grep -c "peer fetch READY" "$DECODE_LOG" 2>/dev/null || true)
+    ready_count=$(grep "peer fetch READY" "$DECODE_LOG" 2>/dev/null \
+      | grep -oP "Worker_TP\d+" | sort -u | wc -l || true)
     ready_count=${ready_count:-0}
     if (( ready_count >= expected_ready )); then
       echo "Peer fetch READY on ${ready_count} rank(s); starting workload."
@@ -291,19 +305,31 @@ if [[ "${BENCH_THINK:-0}" == "1" ]]; then
   THINK_ARGS=(--thinking)
 fi
 
-# One bench invocation per batch size against the same server session; a
-# space-separated BENCH_NUM_REQUESTS sweeps several concurrency levels without
-# paying the engine startup cost per point.
+# One bench invocation per operating point against the same server session.
+# BENCH_PLAN is a space-separated list of "prompt_tokens:max_tokens:bs" triples,
+# which lets a single engine startup cover several prompt lengths and generation
+# lengths (both are per-request properties, not engine config). A bare
+# space-separated BENCH_NUM_REQUESTS keeps the legacy behaviour.
+PLAN="${BENCH_PLAN:-}"
+if [[ -z "$PLAN" ]]; then
+  for bs in ${BENCH_NUM_REQUESTS:-16}; do
+    PLAN+=" ${BENCH_PROMPT_TOKENS:-0}:${BENCH_MAX_TOKENS:-128}:${bs}"
+  done
+fi
+
 status=0
-for bs in ${BENCH_NUM_REQUESTS:-16}; do
-  echo "=== TTFT/TPOT bench: mode=${MODE} bs=${bs} max_tokens=${BENCH_MAX_TOKENS:-128} ==="
+for spec in $PLAN; do
+  IFS=: read -r ptok mtok bs <<<"$spec"
+  echo "=== TTFT/TPOT bench: mode=${MODE} prompt_tokens=${ptok} max_tokens=${mtok} bs=${bs} ==="
   "$PY" pd_dsv4_run/bench_pd_ttft_tpot.py \
     --proxy-url "http://127.0.0.1:${PROXY_PORT}" \
     --decode-url "http://127.0.0.1:${D_PORT}" \
+    --prefill-url "http://127.0.0.1:${P_PORT}" \
     --model "$MODEL" \
     --num-requests "$bs" \
-    --max-tokens "${BENCH_MAX_TOKENS:-128}" \
-    --label "${MODE}_bs${bs}" \
+    --max-tokens "$mtok" \
+    --prompt-tokens "$ptok" \
+    --label "${MODE}_p${ptok}_m${mtok}_bs${bs}" \
     "${OUTPUT_ARGS[@]}" \
     "${THINK_ARGS[@]}" \
     "${PROFILE_TRIGGER_ARGS[@]}" || status=$?

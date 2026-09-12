@@ -725,6 +725,12 @@ class KVCacheManager:
             logical_page_ids_by_group,
         )
 
+    def release_producer_prefill_recycled_blocks(
+        self, request_id: str
+    ) -> dict[int, list[KVCacheBlock]]:
+        """Release request-private window history after initial handoff."""
+        return self.coordinator.release_producer_prefill_recycled_blocks(request_id)
+
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""
         return self.get_blocks(request_id).get_block_ids()

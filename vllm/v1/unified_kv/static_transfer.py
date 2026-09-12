@@ -106,7 +106,7 @@ def _validate_layer_handoff(
             f"Warm pages for {layer_name!r} exceed its logical page range."
         )
     transfer_mode = handoff.transfer_mode_by_layer[layer_name]
-    if transfer_mode not in ("full", "partial"):
+    if transfer_mode not in ("full", "partial", "window"):
         raise ValueError(
             f"Invalid transfer mode {transfer_mode!r} for layer {layer_name!r}."
         )
@@ -190,9 +190,14 @@ def build_static_warm_group_transfer_plan(
                 handoff,
                 layer_name,
             )
-            if other_mode != "full" or other_ids != logical_page_ids:
+            if (
+                transfer_mode == "partial"
+                or other_mode != transfer_mode
+                or other_ids != logical_page_ids
+            ):
                 raise ValueError(
-                    "Partial Unified KV groups must contain exactly one layer."
+                    "Partial Unified KV groups must contain exactly one layer; "
+                    "multi-layer full/window groups must agree on transferred pages."
                 )
 
         logical_page_count = handoff.logical_page_count_by_layer[representative]

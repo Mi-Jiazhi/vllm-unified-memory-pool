@@ -24,6 +24,7 @@ trip to learn something that cannot change while both processes live.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -32,6 +33,12 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    page_sha256,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    _PAGE_HASH_ALL,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.unified_kv_mps_worker import (
     UKV_GPU_FAULT,
     UKV_GPU_OWNER_BIND,
@@ -61,6 +68,8 @@ if TYPE_CHECKING:
     from vllm.v1.unified_kv.staging import StagingPageGeometry
 
 logger = init_logger(__name__)
+
+_PAGE_HASH = os.environ.get("UNIFIED_KV_PAGE_HASH") == "1"
 
 # How long a consumer waits for READY/REJECT before resending UKV_GPU_REGISTER.
 # The producer's answer can take seconds (handshake-back plus copy-engine
@@ -355,6 +364,28 @@ class PeerFetchNegotiator:
             return None
         prefill_request_id = int(meta.remote.prefill_request_id)
         return prefill_request_id if prefill_request_id > 0 else None
+
+    def ensure_request_ready(self, request_id: str) -> bool:
+        """Advance request binding without blocking notification polling."""
+        meta = self._worker._demand_fetch_requests.get(request_id)
+        if meta is None or meta.remote is None:
+            raise RuntimeError(
+                f"Unified KV request {request_id!r} has no remote metadata"
+            )
+        if meta.remote.prefill_request_id <= 0:
+            raise RuntimeError(f"Unified KV request {request_id!r} has no producer id")
+        session = self._session
+        if session is None:
+            raise RuntimeError("Unified KV conservation requires a peer-fetch session")
+        if session.rejected is not None:
+            raise RuntimeError(f"Unified KV peer fetch rejected: {session.rejected}")
+        if not session.ready:
+            return False
+        if meta.remote.engine_id != self._session_engine_id:
+            raise RuntimeError(
+                f"Unified KV request {request_id!r} belongs to a different producer"
+            )
+        return self.ensure_owner_binding(int(meta.remote.prefill_request_id))
 
     def ensure_owner_binding(self, prefill_request_id: int) -> bool:
         """Return whether one request has an acknowledged owner binding."""
@@ -745,7 +776,8 @@ class PeerFetchNegotiator:
                     generation,
                 )
                 self._request_generations[request_id] = generation
-                if rows is not None:
+                # A retry must not reset rows changed by warm release/writeback.
+                if rows is not None and existing is None:
                     self._install_rows(host, request_id, rows, generation)
                 accepted.append(
                     {
@@ -776,6 +808,10 @@ class PeerFetchNegotiator:
         replicating one representative namespace would alias distinct blocks.
         """
         layer_rows = None
+        if not self._conserve_pool:
+            self._assert_peer_fetch_groups_agree(prefill_request_id, block_ids)
+        if _PAGE_HASH:
+            self._dump_page_hashes(prefill_request_id, block_ids)
         if self._conserve_pool:
             layout = self.packed_layout()
             groups = self._worker.kv_cache_config.kv_cache_groups
@@ -807,6 +843,114 @@ class PeerFetchNegotiator:
         return host.install_request(
             int(prefill_request_id), block_ids, request_generation, layer_rows
         )
+
+    def _assert_peer_fetch_groups_agree(
+        self,
+        prefill_request_id: int,
+        block_ids: Any,
+    ) -> None:
+        """Fail closed unless every peer-fetch layer shares one row list.
+
+        Without conservation the producer installs a single representative
+        group's rows (``PeerFetchProducerHost.install_request``) and the copy
+        engine replays them for every layer at its own ``layer_offsets`` slot.
+        That is only correct while the layers allocate in lockstep -- which the
+        bundle allocator guarantees, and which per-layer namespace pools happen
+        to satisfy because their free lists start identical. Neither is checked
+        anywhere else, so a layer that drifts would silently make the consumer
+        fetch 20 of 21 layers from the wrong blocks: the KV still decodes, just
+        from someone else's pages.
+        """
+        layout = self.packed_layout()
+        groups = self._worker.kv_cache_config.kv_cache_groups
+        reference_group: int | None = None
+        reference_rows: list[int] | None = None
+        for group_id, group in enumerate(groups):
+            if group_id >= len(block_ids):
+                break
+            if not any(
+                layer_name in layout.layer_index_by_name
+                for layer_name in group.layer_names
+            ):
+                continue
+            rows = [int(row) for row in block_ids[group_id]]
+            if reference_rows is None:
+                reference_group, reference_rows = group_id, rows
+            elif rows != reference_rows:
+                raise RuntimeError(
+                    "Unified KV peer fetch installs one representative row "
+                    f"list, but group {group_id} disagrees with group "
+                    f"{reference_group} for request {prefill_request_id}: "
+                    f"{len(rows)} vs {len(reference_rows)} rows, first "
+                    f"difference at index "
+                    f"{next((i for i, (a, b) in enumerate(zip(rows, reference_rows)) if a != b), min(len(rows), len(reference_rows)))}."
+                )
+
+    def _dump_page_hashes(self, prefill_request_id: int, block_ids: Any) -> None:
+        """Hash the first/last two pages of every group as installed.
+
+        Paired with the consumer-side dump in ``_read_static_warm_blocks`` on
+        (group, source block id); a mismatch means the bytes the consumer
+        received for that page are not the bytes the producer holds.
+
+        Each install also re-hashes every page installed by earlier requests:
+        a page whose bytes change while it is still installed has been written
+        by someone other than its owner, which nothing in the allocator allows.
+        """
+        history = getattr(self, "_page_hash_history", None)
+        if history is None:
+            history = self._page_hash_history = {}
+        groups = self._worker.kv_cache_config.kv_cache_groups
+
+        def hash_page(group_id: int, block_id: int) -> str | None:
+            layer = sorted(groups[group_id].layer_names)[0]
+            tensor = self._worker.device_kv_caches.get(layer)
+            if tensor is None or block_id >= tensor.shape[0]:
+                return None
+            return page_sha256(tensor, block_id)
+
+        for (old_req, key), old_sha in list(history.items()):
+            group_id, block_id = key
+            current = hash_page(group_id, block_id)
+            if current is not None and current != old_sha:
+                logger.warning(
+                    "ukvhash-mutated: req=%s group=%d src=%d sha %s -> %s "
+                    "while installed (detected at install of req=%s)",
+                    old_req,
+                    group_id,
+                    block_id,
+                    old_sha,
+                    current,
+                    prefill_request_id,
+                )
+
+        for group_id, group in enumerate(groups):
+            if group_id >= len(block_ids):
+                break
+            rows = [int(row) for row in block_ids[group_id]]
+            if not rows:
+                continue
+            indices = (
+                range(len(rows))
+                if _PAGE_HASH_ALL
+                else {0, 1, len(rows) - 2, len(rows) - 1}
+            )
+            for idx in indices:
+                if not 0 <= idx < len(rows):
+                    continue
+                block_id = rows[idx]
+                sha = hash_page(group_id, block_id)
+                if sha is None:
+                    continue
+                history[(prefill_request_id, (group_id, block_id))] = sha
+                logger.info(
+                    "ukvhash: req=%s group=%d idx=%d src=%d sha=%s",
+                    prefill_request_id,
+                    group_id,
+                    idx,
+                    block_id,
+                    sha,
+                )
 
     def _layer_marks(
         self, pages_by_group: dict[int, tuple[int, ...]]
@@ -849,67 +993,6 @@ class PeerFetchNegotiator:
             return
         identity = (request_id, prefill_request_id, generation, epoch)
         with self._hosts_lock:
-            owner = self._request_owners.get(prefill_request_id)
-            if owner is None:
-                rows = self._page_table.get(prefill_request_id)
-                if rows is None:
-                    # Benign straggler: the request was retired (terminal
-                    # notification or the dead-peer lease) while this warm
-                    # completion was in flight or queued behind its bind
-                    # retry. Its rows and pages are gone — there is nothing
-                    # to mark or release. ACK so the consumer drops its warm
-                    # pins; rejecting would kill a healthy engine over a
-                    # notification for a request that no longer exists.
-                    logger.info(
-                        "UKV warm completion for retired request %d "
-                        "(generation %d) ignored as a straggler",
-                        prefill_request_id,
-                        generation,
-                    )
-                    self._send(
-                        agent_name,
-                        UKV_WARM_ACK,
-                        {
-                            "producer_engine_id": self._worker.engine_id,
-                            "producer_request_id": request_id,
-                            "prefill_request_id": prefill_request_id,
-                            "request_generation": generation,
-                            "handoff_epoch": epoch,
-                        },
-                    )
-                    return
-                # Rows landed but no owner binding: the bind was silently
-                # skipped (binds wait for the page table) and the consumer's
-                # warm release raced its bind retry. The notification carries
-                # the complete binding identity and the consumer only sends
-                # it after its own bind gate, so self-heal the registration
-                # and install the rows; the bind's own retry re-registers
-                # idempotently.
-                logger.info(
-                    "UKV warm completion self-healed the missing owner "
-                    "binding for request %d (generation %d)",
-                    prefill_request_id,
-                    generation,
-                )
-                self._request_owners[prefill_request_id] = (
-                    consumer_engine_id,
-                    consumer_rank,
-                    generation,
-                )
-                self._request_generations[prefill_request_id] = generation
-                host = self._hosts.get(consumer_engine_id)
-                if host is not None and host.ready:
-                    self._install_rows(host, prefill_request_id, rows, generation)
-            elif owner != (consumer_engine_id, consumer_rank, generation):
-                self._send(
-                    agent_name,
-                    UKV_WARM_REJECT,
-                    {
-                        "producer_engine_id": self._worker.engine_id,
-                        "reason": "warm completion owner identity mismatch",
-                    },
-                )
-                return
             if expected_tp_size != self._worker.world_size:
                 self._send(
                     agent_name,
@@ -920,40 +1003,143 @@ class PeerFetchNegotiator:
                     },
                 )
                 return
-            if identity not in self._warm_done_seen:
-                pages_by_group = {
-                    int(group_id): tuple(sorted(set(int(page) for page in pages)))
-                    for group_id, pages in (payload.get("pages_by_group") or {}).items()
-                }
-                host = self._hosts.get(consumer_engine_id)
-                if host is None or not host.ready:
+            if self._conserve_pool:
+                owner = self._request_owners.get(prefill_request_id)
+                if owner is None:
+                    rows = self._page_table.get(prefill_request_id)
+                    if rows is None:
+                        # Benign straggler: the request was retired while this
+                        # completion was in flight. There is nothing to release.
+                        logger.info(
+                            "UKV warm completion for retired request %d "
+                            "(generation %d) ignored as a straggler",
+                            prefill_request_id,
+                            generation,
+                        )
+                        self._send(
+                            agent_name,
+                            UKV_WARM_ACK,
+                            {
+                                "producer_engine_id": self._worker.engine_id,
+                                "producer_request_id": request_id,
+                                "prefill_request_id": prefill_request_id,
+                                "request_generation": generation,
+                                "handoff_epoch": epoch,
+                            },
+                        )
+                        return
+                    # The ownership notification itself contains the complete
+                    # identity, so it can repair a bind retry that raced it.
+                    logger.info(
+                        "UKV warm completion self-healed the missing owner "
+                        "binding for request %d (generation %d)",
+                        prefill_request_id,
+                        generation,
+                    )
+                    self._request_owners[prefill_request_id] = (
+                        consumer_engine_id,
+                        consumer_rank,
+                        generation,
+                    )
+                    self._request_generations[prefill_request_id] = generation
+                    host = self._hosts.get(consumer_engine_id)
+                    if host is not None and host.ready:
+                        self._install_rows(host, prefill_request_id, rows, generation)
+                elif owner != (consumer_engine_id, consumer_rank, generation):
                     self._send(
                         agent_name,
                         UKV_WARM_REJECT,
                         {
                             "producer_engine_id": self._worker.engine_id,
-                            "reason": "warm completion owner host is not READY",
+                            "reason": "warm completion owner identity mismatch",
+                        },
+                    )
+                    return
+            if identity not in self._warm_done_seen:
+                pages_by_group = {
+                    int(group_id): tuple(sorted(set(int(page) for page in pages)))
+                    for group_id, pages in (payload.get("pages_by_group") or {}).items()
+                }
+                raw_decode_owned = payload.get("decode_owned_pages_by_group")
+                legacy_ownership = raw_decode_owned is None
+                decode_owned_pages_by_group = {
+                    int(group_id): tuple(sorted(set(int(page) for page in pages)))
+                    for group_id, pages in (
+                        pages_by_group
+                        if raw_decode_owned is None
+                        else raw_decode_owned
+                    ).items()
+                }
+                if any(
+                    group_id not in pages_by_group
+                    or not set(pages) <= set(pages_by_group[group_id])
+                    for group_id, pages in decode_owned_pages_by_group.items()
+                ):
+                    self._send(
+                        agent_name,
+                        UKV_WARM_REJECT,
+                        {
+                            "producer_engine_id": self._worker.engine_id,
+                            "reason": (
+                                "decode-owned pages are not a subset of initial "
+                                "handoff pages"
+                            ),
                         },
                     )
                     return
                 if not self._conserve_pool:
-                    namespace_id = host._namespace_id
-                    if set(pages_by_group) != {namespace_id}:
+                    if legacy_ownership:
+                        host = self._hosts.get(consumer_engine_id)
+                        if host is None or not host.ready:
+                            self._send(
+                                agent_name,
+                                UKV_WARM_REJECT,
+                                {
+                                    "producer_engine_id": self._worker.engine_id,
+                                    "reason": (
+                                        "warm completion owner host is not READY"
+                                    ),
+                                },
+                            )
+                            return
+                        namespace_id = host._namespace_id
+                        if set(decode_owned_pages_by_group) != {namespace_id}:
+                            self._send(
+                                agent_name,
+                                UKV_WARM_REJECT,
+                                {
+                                    "producer_engine_id": self._worker.engine_id,
+                                    "reason": (
+                                        "warm completion spans multiple "
+                                        "namespaces, but this peer-fetch host "
+                                        "owns one namespace"
+                                    ),
+                                },
+                            )
+                            return
+                        marks = (
+                            (
+                                -1,
+                                decode_owned_pages_by_group.get(namespace_id, ()),
+                            ),
+                        )
+                    else:
+                        marks = ()
+                else:
+                    host = self._hosts.get(consumer_engine_id)
+                    if host is None or not host.ready:
                         self._send(
                             agent_name,
                             UKV_WARM_REJECT,
                             {
                                 "producer_engine_id": self._worker.engine_id,
-                                "reason": (
-                                    "warm completion spans multiple namespaces, "
-                                    "but this peer-fetch host owns one namespace"
-                                ),
+                                "reason": "warm completion owner host is not READY",
                             },
                         )
                         return
-                    marks = ((-1, pages_by_group.get(namespace_id, ())),)
-                else:
-                    marks_or_reason = self._layer_marks(pages_by_group)
+                    marks_or_reason = self._layer_marks(
+                        decode_owned_pages_by_group
+                    )
                     if isinstance(marks_or_reason, str):
                         self._send(
                             agent_name,
@@ -1005,6 +1191,7 @@ class PeerFetchNegotiator:
                     consumer_tp_rank=consumer_rank,
                     expected_tp_size=expected_tp_size,
                     pages_by_group=pages_by_group,
+                    decode_owned_pages_by_group=decode_owned_pages_by_group,
                 )
         self._send(
             agent_name,

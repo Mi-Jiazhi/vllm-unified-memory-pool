@@ -216,6 +216,11 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
             return ()
         return self.connector_scheduler.take_unified_kv_warm_releases()
 
+    def get_unified_kv_producer_handoff(self, request_id: str):
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.get_unified_kv_producer_handoff(request_id)
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)

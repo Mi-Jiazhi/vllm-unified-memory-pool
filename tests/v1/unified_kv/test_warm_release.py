@@ -423,6 +423,37 @@ def test_warm_done_legacy_single_namespace(monkeypatch):
     negotiator._handle_warm_done(_warm_done(pages_by_group={1: (3, 4)}))
     assert host.marks == [(7, (3, 4), -1, 5.0)]
 
+
+def test_initial_handoff_done_without_conservation_does_not_require_host(
+    monkeypatch,
+):
+    env = {key: value for key, value in _CONSERVE_ENV.items()}
+    env["UNIFIED_KV_CONSERVE_POOL"] = "0"
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    reset_unified_kv_config_cache()
+    worker = _FakeWorker()
+    negotiator = _negotiator(worker)
+    negotiator._hosts.pop(CONSUMER, None)
+    payload = _warm_done(
+        pages_by_group={0: (1,), 1: (2,), 2: (7,)},
+        decode_owned_pages_by_group={0: (1,), 1: (2,)},
+    )
+
+    negotiator._handle_warm_done(payload)
+
+    assert len(worker.releases) == 1
+    assert worker.releases[0]["pages_by_group"] == {
+        0: (1,),
+        1: (2,),
+        2: (7,),
+    }
+    assert worker.releases[0]["decode_owned_pages_by_group"] == {
+        0: (1,),
+        1: (2,),
+    }
+    assert [prefix for _, prefix, _ in worker.nixl_wrapper.sent] == [UKV_WARM_ACK]
+
     negotiator._handle_warm_done(
         _warm_done(pages_by_group={0: (1,), 1: (2,)}, handoff_epoch=3)
     )
@@ -535,3 +566,9 @@ def test_owner_bind_waits_for_page_table_rows(conserve_env):
     assert host.installs == [(7, [[10, 11], [20, 21]], 5, [[10, 11], [20, 21]])]
     payload = _msgspec.msgpack.decode(prefixes[1][2][len(UKV_GPU_OWNER_BOUND) :])
     assert payload["bindings"] == [{"prefill_request_id": 7, "request_generation": 5}]
+
+    # A delayed retry must not restore rows already changed by writeback.
+    negotiator._handle_owner_bind(bind)
+    assert len(host.installs) == 1
+    repeated = _msgspec.msgpack.decode(prefixes[2][2][len(UKV_GPU_OWNER_BOUND) :])
+    assert repeated == payload

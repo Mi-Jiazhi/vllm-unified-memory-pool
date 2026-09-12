@@ -15,6 +15,7 @@ _VERIFY_FULL_PROJECTION = (
     os.environ.get("UNIFIED_KV_RESIDENCY_VERIFY_FULL_SYNC", "0") == "1"
 )
 
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool, BlockPoolNamespace
 from vllm.v1.core.kv_cache_utils import (
@@ -62,7 +63,15 @@ from vllm.v1.unified_kv.residency import (
     ResidencyStateStore,
     ResidencyTransitionError,
 )
+from vllm.v1.unified_kv.bundle_allocator import C4ABundleAllocator
 from vllm.v1.unified_kv.warm_pages import select_warm_pages
+
+_LEAK_WINDOW_BLOCKS = os.environ.get("UNIFIED_KV_LEAK_WINDOW_BLOCKS") == "1"
+_FREE_TRACE = os.environ.get("UNIFIED_KV_FREE_TRACE") == "1"
+_ALLOC_ID_TRACE = os.environ.get("UNIFIED_KV_ALLOC_ID_TRACE") == "1"
+_RECYCLE_POOL_ORDER = os.environ.get("UNIFIED_KV_RECYCLE_POOL_ORDER") == "1"
+
+logger = init_logger(__name__)
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -81,6 +90,8 @@ class SingleTypeKVCacheManager(ABC):
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
         max_admission_blocks_per_request: int | None = None,
+        bundle_allocator: "C4ABundleAllocator | None" = None,
+        producer_prefill_window_recycling: bool = False,
     ) -> None:
         """
         Initializes the SingleTypeKVCacheManager.
@@ -96,6 +107,9 @@ class SingleTypeKVCacheManager(ABC):
                 chunked-local); `None` (the default) means no cap, which is
                 correct for full-attention-style specs that hold every
                 block until the request finishes.
+            producer_prefill_window_recycling: Keep skipped producer-prefill
+                blocks in a per-request, manager-local free list. Decode must
+                leave this false and use normal global-pool recycling.
         """
         self.scheduler_block_size = scheduler_block_size
         # The block size for this manager; used for actual block allocation.
@@ -107,7 +121,26 @@ class SingleTypeKVCacheManager(ABC):
         self.kv_cache_spec = kv_cache_spec
         self.block_pool = block_pool
         self.enable_caching = enable_caching
+        # When set, this group's blocks are shared with its sibling groups:
+        # the k-th block a request takes serves every one of them at that
+        # group's own byte offset inside it. See C4ABundleAllocator.
+        self.bundle_allocator = bundle_allocator
+        # Groups that share their blocks address the pool through one stable
+        # id, so the residency key stays the group id even when the physical
+        # pool is shared.
+        self.namespace_id = kv_cache_group_id
         self._max_admission_blocks_per_request = max_admission_blocks_per_request
+        self.producer_prefill_window_recycling = (
+            producer_prefill_window_recycling
+        )
+        if self.producer_prefill_window_recycling and self.enable_caching:
+            raise ValueError(
+                "Region-local sliding-window recycling requires prefix caching "
+                "to be disabled."
+            )
+        self._local_recycled_blocks: defaultdict[str, list[KVCacheBlock]] = (
+            defaultdict(list)
+        )
         self.new_block_ids: list[int] = []
 
         # Mapping from request ID to blocks to track the blocks allocated
@@ -187,7 +220,9 @@ class SingleTypeKVCacheManager(ABC):
             # NOTE: With speculative decoding, request's blocks may be allocated
             # for draft tokens which are later rejected. In this case,
             # num_required_blocks may be smaller than num_req_blocks.
-            return max(num_required_blocks - num_req_blocks, 0)
+            num_new_blocks = max(num_required_blocks - num_req_blocks, 0)
+            locally_reusable = len(self._local_recycled_blocks.get(request_id, ()))
+            return max(num_new_blocks - locally_reusable, 0)
 
         num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
         num_local_computed_blocks = len(new_computed_blocks) + num_req_blocks
@@ -213,7 +248,10 @@ class SingleTypeKVCacheManager(ABC):
         num_evictable_blocks = self._get_num_evictable_blocks(
             new_computed_blocks[num_skipped_new_computed_blocks:]
         )
-        return num_new_blocks + num_evictable_blocks
+        locally_reusable = min(
+            num_new_blocks, len(self._local_recycled_blocks.get(request_id, ()))
+        )
+        return num_new_blocks - locally_reusable + num_evictable_blocks
 
     def add_local_computed_blocks(
         self,
@@ -299,8 +337,9 @@ class SingleTypeKVCacheManager(ABC):
             return
 
         req_blocks = self.req_to_blocks[request_id]
-        allocated_blocks = self.block_pool.get_new_blocks(
-            cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
+        allocated_blocks = self._acquire_blocks(
+            request_id,
+            cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks),
         )
         req_blocks.extend(allocated_blocks)
         if type(self.kv_cache_spec) in (
@@ -334,7 +373,7 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return []
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            new_blocks = self._acquire_blocks(request_id, num_new_blocks)
             req_blocks.extend(new_blocks)
             if type(self.kv_cache_spec) in (
                 FullAttentionSpec,
@@ -431,8 +470,56 @@ class SingleTypeKVCacheManager(ABC):
         """
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
+        req_blocks.extend(self._local_recycled_blocks.pop(request_id, ()))
         self.num_cached_block.pop(request_id, None)
         return req_blocks
+
+    def _acquire_blocks(self, request_id: str, count: int) -> list[KVCacheBlock]:
+        """Take ``count`` blocks, bundle-aligned with the sibling groups.
+
+        Every allocation path goes through here, not just the partial-residency
+        one: a bundled group has had its namespace pool taken away, so reaching
+        for the shared pool directly would both scale its footprint with the
+        layer count and put blocks of an overlapping region on the wrong side
+        of the bundle's id space.
+        """
+        recycled = self._local_recycled_blocks[request_id]
+        recycled_count = min(count, len(recycled))
+        if _RECYCLE_POOL_ORDER:
+            # Match the global pool's LIFO: free_blocks() prepends each batch
+            # so the highest table index comes out first. The local list does
+            # the same when new frees are prepended and pops read the front.
+            blocks = [recycled.pop(0) for _ in range(recycled_count)]
+        else:
+            blocks = [recycled.pop() for _ in range(recycled_count)]
+        if not recycled:
+            self._local_recycled_blocks.pop(request_id, None)
+        remaining = count - recycled_count
+        if self.bundle_allocator is None:
+            blocks.extend(self.block_pool.get_new_blocks(remaining))
+        else:
+            blocks.extend(
+                self.bundle_allocator.acquire(
+                    request_id, self.namespace_id, remaining
+                )
+            )
+        if _ALLOC_ID_TRACE and blocks:
+            logger.info(
+                "ukvalloc: req=%s mgr=%s ns=%s ids=%s",
+                request_id,
+                type(self).__name__,
+                self.namespace_id,
+                [b.block_id for b in blocks],
+            )
+        return blocks
+
+    def _release_blocks(
+        self, request_id: str, blocks: Sequence[KVCacheBlock]
+    ) -> None:
+        """Return blocks to the pool and drop this group's bundle claim."""
+        if self.bundle_allocator is not None:
+            self.bundle_allocator.release(request_id, self.namespace_id, blocks)
+        self.block_pool.free_blocks(reversed(blocks))
 
     def free(self, request_id: str) -> None:
         """
@@ -442,7 +529,17 @@ class SingleTypeKVCacheManager(ABC):
             request_id: The request ID.
         """
         # Free blocks in reverse order so that the tail blocks are freed first.
-        self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
+        blocks = self.pop_blocks_for_free(request_id)
+        if self.bundle_allocator is not None:
+            self.bundle_allocator.free_request(request_id, self.namespace_id)
+        self.block_pool.free_blocks(reversed(blocks))
+
+    def release_recycled_blocks(self, request_id: str) -> list[KVCacheBlock]:
+        """Release request-private prefill blocks without ending the request."""
+        blocks = self._local_recycled_blocks.pop(request_id, [])
+        if blocks:
+            self._release_blocks(request_id, blocks)
+        return blocks
 
     def release_logical_pages(
         self,
@@ -463,7 +560,7 @@ class SingleTypeKVCacheManager(ABC):
             block = blocks[page_id]
             released.append(block)
             blocks[page_id] = self._null_block
-        self.block_pool.free_blocks(reversed(released))
+        self._release_blocks(request_id, released)
         return released
 
     def validate_logical_page_release(
@@ -480,9 +577,13 @@ class SingleTypeKVCacheManager(ABC):
         blocks = self.req_to_blocks[request_id]
         if any(page_id < 0 or page_id >= len(blocks) for page_id in page_ids):
             raise IndexError("logical page id is outside the request block table")
-        if any(blocks[page_id].is_null for page_id in page_ids):
-            raise ValueError("logical page is already released or null")
-        return page_ids
+        # A null entry is already free: sliding-window recycling nulls
+        # out-of-window positions, and re-releasing one of those is the same
+        # end state. Warm releases race that recycling, so they must skip
+        # rather than fail on nulls.
+        return tuple(
+            page_id for page_id in page_ids if not blocks[page_id].is_null
+        )
 
     @abstractmethod
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
@@ -577,7 +678,25 @@ class SingleTypeKVCacheManager(ABC):
             freed.append(blocks[i])
             blocks[i] = self._null_block
         if freed:
-            self.block_pool.free_blocks(freed)
+            if _FREE_TRACE:
+                logger.info(
+                    "ukvfree: req=%s mgr=%s ns=%s freed=%s",
+                    request_id,
+                    type(self).__name__,
+                    self.namespace_id,
+                    [b.block_id for b in freed],
+                )
+            if _LEAK_WINDOW_BLOCKS:
+                # Diagnostic: intentionally retain forever to distinguish a
+                # stale read from null-block aliasing.
+                return
+            if self.producer_prefill_window_recycling:
+                if _RECYCLE_POOL_ORDER:
+                    self._local_recycled_blocks[request_id][:0] = freed
+                else:
+                    self._local_recycled_blocks[request_id].extend(freed)
+            else:
+                self.block_pool.free_blocks(freed)
 
     def remove_skipped_blocks(
         self,
@@ -719,6 +838,7 @@ class PartialResidencyManager(FullAttentionManager):
         *,
         unified_kv_policy: UnifiedKVGroupPolicy,
         residency_store: ResidencyStateStore | None = None,
+        bundle_allocator: C4ABundleAllocator | None = None,
         **kwargs,
     ) -> None:
         if not isinstance(kv_cache_spec, FullAttentionSpec):
@@ -743,20 +863,31 @@ class PartialResidencyManager(FullAttentionManager):
                 "block allowance, or remote-fetch capability."
             )
 
-        super().__init__(kv_cache_spec, **kwargs)
+        super().__init__(kv_cache_spec, bundle_allocator=bundle_allocator, **kwargs)
         self.unified_kv_policy = unified_kv_policy
         self.residency_store = residency_store or ResidencyStateStore()
-        if not isinstance(self.block_pool, BlockPoolNamespace):
+        if bundle_allocator is None:
+            if not isinstance(self.block_pool, BlockPoolNamespace):
+                raise ValueError(
+                    "PartialResidencyManager requires a namespace-local block pool."
+                )
+            if self.block_pool.namespace_id != unified_kv_policy.group_id:
+                raise ValueError(
+                    "PartialResidencyManager namespace must match its stable "
+                    f"group id: {self.block_pool.namespace_id} != "
+                    f"{unified_kv_policy.group_id}."
+                )
+        elif isinstance(self.block_pool, BlockPoolNamespace):
+            # Bundle blocks must come from the one id space that the CSA
+            # region shares with the main region; a namespace pool has its
+            # own free list over the same ids and would alias their bytes.
             raise ValueError(
-                "PartialResidencyManager requires a namespace-local block pool."
+                "Bundle-allocated PartialResidencyManager requires the shared "
+                "block pool, not a namespace-local pool."
             )
-        if self.block_pool.namespace_id != unified_kv_policy.group_id:
-            raise ValueError(
-                "PartialResidencyManager namespace must match its stable "
-                f"group id: {self.block_pool.namespace_id} != "
-                f"{unified_kv_policy.group_id}."
-            )
-        self.namespace_id = self.block_pool.namespace_id
+        # The namespace id stays the layer's stable group id even when the
+        # physical pool is shared: it is the residency store's layer key.
+        self.namespace_id = unified_kv_policy.group_id
         # Prefix caching is unsafe while the logical table can contain remote
         # sentinels. The namespace pool has no hash cache.
         self.enable_caching = False
@@ -1188,6 +1319,18 @@ class PartialResidencyManager(FullAttentionManager):
             pages = self.req_to_static_warm_pages[request_id]
             expected_pages = self.req_to_prompt_logical_pages[request_id]
             if expected_pages != num_pages:
+                # num_pages comes from the scheduler's computed-token count,
+                # which preemption resets to 0 while this static handoff
+                # contract survives. Log the contract before failing so the
+                # trace shows which request lost its pages and how many.
+                logger.error(
+                    "ukv-preempt warm_mismatch: req=%s expected_pages=%d "
+                    "num_pages=%d warm_set_size=%d",
+                    request_id,
+                    expected_pages,
+                    num_pages,
+                    len(pages),
+                )
                 raise ValueError(
                     "Static warm handoff logical page count mismatch for "
                     f"{request_id!r}: {expected_pages} != {num_pages}."
@@ -1275,7 +1418,7 @@ class PartialResidencyManager(FullAttentionManager):
         req_blocks = self.req_to_blocks[request_id]
         assert not req_blocks
         warm_page_ids = self._select_warm_pages(request_id, num_logical_pages)
-        allocated_blocks = self.block_pool.get_new_blocks(len(warm_page_ids))
+        allocated_blocks = self._acquire_blocks(request_id, len(warm_page_ids))
         req_blocks.extend([self._remote_block] * num_logical_pages)
         for logical_page_id, block in zip(warm_page_ids, allocated_blocks):
             req_blocks[logical_page_id] = block
@@ -1311,7 +1454,7 @@ class PartialResidencyManager(FullAttentionManager):
             return []
 
         first_new_page = len(req_blocks)
-        new_blocks = self.block_pool.get_new_blocks(num_new_pages)
+        new_blocks = self._acquire_blocks(request_id, num_new_pages)
         req_blocks.extend(new_blocks)
         self.req_to_protected_pages.setdefault(request_id, set()).update(
             range(first_new_page, first_new_page + num_new_pages)
@@ -1371,7 +1514,7 @@ class PartialResidencyManager(FullAttentionManager):
                 PageResidencyState.REMOTE,
                 reason="warm_release",
             )
-        self.block_pool.free_blocks(reversed(released))
+        self._release_blocks(request_id, released)
         return released
 
     def validate_logical_page_release(
@@ -2823,6 +2966,8 @@ def get_manager_for_kv_cache_spec(
     max_num_batched_tokens: int,
     max_model_len: int,
     unified_kv_policy: UnifiedKVGroupPolicy | None = None,
+    bundle_allocator: C4ABundleAllocator | None = None,
+    producer_prefill_window_recycling: bool = False,
     **kwargs,
 ) -> SingleTypeKVCacheManager:
     """
@@ -2838,6 +2983,11 @@ def get_manager_for_kv_cache_spec(
         max_model_len: The maximum context length the model could serve
         unified_kv_policy: Optional external policy used to select a partial
             residency manager without changing the KVCacheSpec type.
+        bundle_allocator: Shared block supply for bundle-allocated partial
+            CSA layers. Ignored by every other manager type.
+        producer_prefill_window_recycling: Reuse skipped producer-prefill
+            blocks only within the same request and packed region. Decode must
+            keep this disabled.
 
     Returns:
         An instance of the appropriate SingleTypeKVCacheManager subclass
@@ -2860,8 +3010,11 @@ def get_manager_for_kv_cache_spec(
         return PartialResidencyManager(
             kv_cache_spec,
             unified_kv_policy=unified_kv_policy,
+            bundle_allocator=bundle_allocator,
             **kwargs,
         )
+    if bundle_allocator is not None:
+        kwargs["bundle_allocator"] = bundle_allocator
 
     # SlidingWindow / ChunkedLocalAttention managers recycle blocks;
     # the runtime admission cap must match the recycling-aware bound the
@@ -2873,6 +3026,9 @@ def get_manager_for_kv_cache_spec(
         kv_cache_spec,
         (SlidingWindowSpec, ChunkedLocalAttentionSpec),
     ):
+        kwargs["producer_prefill_window_recycling"] = (
+            producer_prefill_window_recycling
+        )
         kwargs["max_admission_blocks_per_request"] = (
             kv_cache_spec.max_admission_blocks_per_request(
                 max_num_batched_tokens=max_num_batched_tokens,

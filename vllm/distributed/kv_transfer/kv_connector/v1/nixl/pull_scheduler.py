@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pull-specific scheduler-side logic for the NIXL connector."""
 
+import os
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +25,14 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# UNIFIED_KV_PREEMPT_TRACE=1 promotes the KV-transfer decisions that matter for
+# preemption recovery to INFO: what the connector reports as externally
+# available each time a request is (re-)admitted, and when the one-shot
+# do_remote_prefill flag is consumed. A preempted request re-enters the waiting
+# queue with num_computed_tokens reset to 0, so these two lines say whether it
+# can re-obtain its KV from the producer or has to recompute locally.
+_PREEMPT_TRACE = os.environ.get("UNIFIED_KV_PREEMPT_TRACE") == "1"
+
 
 class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
     """Pull-specific scheduler logic (READ-based KV transfer)."""
@@ -44,6 +53,33 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         super().__init__(vllm_config, engine_id, kv_cache_config)
 
     def get_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> tuple[int, bool]:
+        result = self._match_external_tokens(request, num_computed_tokens)
+        if _PREEMPT_TRACE and request.num_preemptions:
+            # Only preempted requests are interesting here, and only they are
+            # rare enough to log per admission attempt: the waiting-queue loop
+            # calls this for every candidate on every scheduler step.
+            params = request.kv_transfer_params or {}
+            logger.info(
+                "ukv-preempt match: req=%s preemptions=%d status=%s "
+                "num_computed=%d -> external=%d async=%s | "
+                "do_remote_prefill=%s remote_blocks_processed=%s "
+                "has_remote_block_ids=%s has_ukv_handoff=%s",
+                request.request_id,
+                request.num_preemptions,
+                request.status,
+                num_computed_tokens,
+                result[0],
+                result[1],
+                params.get("do_remote_prefill"),
+                params.get("_remote_blocks_processed"),
+                bool(params.get("remote_block_ids")),
+                UNIFIED_KV_HANDOFF_PARAM in params,
+            )
+        return result
+
+    def _match_external_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
         """
@@ -200,6 +236,14 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # Only trigger 1 KV transfer per request.
             params["do_remote_prefill"] = False
             params["_remote_blocks_processed"] = True
+            if _PREEMPT_TRACE:
+                logger.info(
+                    "ukv-preempt consume: req=%s preemptions=%d "
+                    "external_tokens=%d -> do_remote_prefill cleared",
+                    request.request_id,
+                    request.num_preemptions,
+                    num_external_tokens,
+                )
 
     def request_finished(
         self,
@@ -322,6 +366,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             request_generation=request.request_generation,
         )
         if handoff is not None:
+            self._unified_kv_producer_handoffs[request.request_id] = handoff
             output_params = with_unified_kv_request_handoff(output_params, handoff)
             # §5.1: the consumer only stores this id and hands it back, so the
             # producer's page table stays private to the producer.

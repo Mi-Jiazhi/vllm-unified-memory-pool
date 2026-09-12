@@ -7,7 +7,13 @@ import pytest
 
 from vllm.config import CompilationConfig, CUDAGraphMode
 from vllm.config.vllm import VllmConfig
-from vllm.v1.unified_kv.config import UnifiedKVConfig, get_unified_kv_config
+from vllm.v1.unified_kv.config import (
+    UnifiedKVConfig,
+    get_unified_kv_config,
+    use_c4a_bundle_allocator,
+    use_packed_region_split,
+    use_producer_prefill_window_recycling,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -53,6 +59,67 @@ def test_parse_enabled_consumer_dry_run_config():
     # forward_mqa carries an unconditional eager break by default, so decode
     # keeps FULL_AND_PIECEWISE capture.
     assert not config.requires_piecewise_cudagraph
+    assert not use_producer_prefill_window_recycling(config)
+
+
+def test_window_local_recycling_is_producer_prefill_only():
+    producer = UnifiedKVConfig(
+        enabled=True,
+        role="producer",
+        c4a_bundle_layout=True,
+        producer_region_split=True,
+    )
+    consumer = UnifiedKVConfig(
+        enabled=True,
+        role="consumer",
+        c4a_bundle_layout=True,
+    )
+    auto = UnifiedKVConfig(enabled=True, role="auto", c4a_bundle_layout=True)
+
+    assert use_producer_prefill_window_recycling(producer)
+    assert not use_producer_prefill_window_recycling(consumer)
+    assert not use_producer_prefill_window_recycling(auto)
+
+
+@pytest.mark.parametrize("role", ["producer", "consumer"])
+def test_unified_kv_enables_split_regions_by_default(role: str):
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_ROLE": role,
+        }
+    )
+
+    assert config.c4a_bundle_layout
+    assert config.producer_region_split
+    assert config.producer_bundle_alloc
+    assert use_packed_region_split(config)
+    assert use_c4a_bundle_allocator(config)
+
+
+def test_producer_split_region_diagnostic_opt_out():
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_ROLE": "producer",
+            "UNIFIED_KV_PRODUCER_REGION_SPLIT": "0",
+        }
+    )
+
+    assert not use_packed_region_split(config)
+    # The allocator half remains independently enabled for diagnosis.
+    assert use_c4a_bundle_allocator(config)
+
+
+def test_producer_window_recycling_follows_region_split_switch():
+    producer = UnifiedKVConfig(
+        enabled=True,
+        role="producer",
+        c4a_bundle_layout=True,
+        producer_region_split=False,
+    )
+
+    assert not use_producer_prefill_window_recycling(producer)
 
 
 def test_parse_full_cudagraph_decode_opt_out():

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Iterable, Sequence
 from typing import Any
 
@@ -29,6 +30,8 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+_POOL_TRACE = os.environ.get("UNIFIED_KV_POOL_TRACE") == "1"
 
 
 class BlockHashToBlockMap:
@@ -613,6 +616,10 @@ class BlockPool:
                 block.ref_cnt += 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block, self.namespace_id)
+        if _POOL_TRACE and self.namespace_id is None:
+            logger.info(
+                "ukvpop: ids=%s", [block.block_id for block in ret]
+            )
         return ret
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
@@ -692,6 +699,12 @@ class BlockPool:
                     blocks_without_hash.append(block)
                 else:
                     blocks_with_hash.append(block)
+        if _POOL_TRACE and self.namespace_id is None:
+            returned = blocks_without_hash + blocks_with_hash
+            if returned:
+                logger.info(
+                    "ukvret: ids=%s", [block.block_id for block in returned]
+                )
 
         # Blocks without hash always get evicted first - prepend them last to the tail
         self.free_block_queue.prepend_n(blocks_without_hash)

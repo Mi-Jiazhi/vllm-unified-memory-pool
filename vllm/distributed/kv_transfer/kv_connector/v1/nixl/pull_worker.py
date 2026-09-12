@@ -2,14 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pull-specific (READ) worker-side logic for the NIXL connector."""
 
+import os
 import time
 from typing import TYPE_CHECKING
 
+import msgspec
 import numpy as np
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
+    page_sha256,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
@@ -21,6 +24,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.peer_fetch_negotiation im
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     ReadSpec,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.unified_kv_mps_worker import (
+    UKV_WARM_DONE,
+)
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -28,6 +34,10 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
+
+_READ_TRACE = os.environ.get("UNIFIED_KV_READ_TRACE") == "1"
+_PAGE_HASH = os.environ.get("UNIFIED_KV_PAGE_HASH") == "1"
+_PAGE_HASH_ALL = os.environ.get("UNIFIED_KV_PAGE_HASH_ALL") == "1"
 
 
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
@@ -52,6 +62,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 "unified_kv_terminal_timeout_s", 30.0
             )
         )
+        # READs can retire before their peer-fetch owner binding is acknowledged.
+        self._pending_owner_recvs: dict[str, float] = {}
         self._pending_warm_releases: dict[str, dict[str, object]] = {}
         self._warm_release_sent: set[str] = set()
         from vllm.v1.unified_kv.config import get_unified_kv_config
@@ -259,7 +271,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         if not local_desc_ids:
             self._recving_transfers[req_id] = []
+            self._queue_initial_handoff_release(req_id, meta)
             return
+        if _READ_TRACE:
+            for transfer in meta.static_warm_transfers:
+                logger.info(
+                    "ukvread: req=%s group=%s sources=%s",
+                    req_id,
+                    transfer.namespace_id,
+                    sorted(set(transfer.source_block_ids)),
+                )
         handle = self.nixl_wrapper.make_prepped_xfer(
             "READ",
             local_handle,
@@ -270,13 +291,60 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         )
         self.nixl_wrapper.transfer(handle)
         self._recving_transfers[req_id].append(handle)
-        # Conservation is opt-in: without it the producer keeps its lease for
-        # the whole decode and there is no warm-release protocol to drive.
-        if self._unified_kv_conserve_pool and meta.remote.prefill_request_id > 0:
-            pages_by_group: dict[int, set[int]] = {}
+        if _PAGE_HASH:
+            # Byte-level pairing with the producer's install-time dump: hash
+            # the same pages after the read lands, keyed by source block id.
+            deadline = time.perf_counter() + 30
+            while (
+                self.nixl_wrapper.check_xfer_state(handle) == "PROC"
+                and time.perf_counter() < deadline
+            ):
+                time.sleep(0.005)
             for transfer in meta.static_warm_transfers:
-                if transfer.transfer_mode != "partial":
+                group = self.kv_cache_config.kv_cache_groups[transfer.namespace_id]
+                layer = sorted(group.layer_names)[0]
+                tensor = self.device_kv_caches.get(layer)
+                if tensor is None:
                     continue
+                count = len(transfer.source_block_ids)
+                indices = (
+                    range(count) if _PAGE_HASH_ALL else (0, 1, count - 2, count - 1)
+                )
+                for idx in indices:
+                    src = transfer.source_block_ids[idx]
+                    dst = transfer.target_block_ids[idx]
+                    logger.info(
+                        "ukvhash: req=%s prefill_req=%s group=%d layer=%s "
+                        "idx=%d src=%d sha=%s",
+                        req_id,
+                        meta.remote.prefill_request_id,
+                        transfer.namespace_id,
+                        layer,
+                        idx,
+                        src,
+                        page_sha256(tensor, int(dst)),
+                    )
+        self._queue_initial_handoff_release(req_id, meta)
+
+    def _queue_initial_handoff_release(self, req_id: str, meta: ReqMeta) -> None:
+        """Queue producer reclamation after the initial static READ completes."""
+        assert meta.remote is not None
+        # Initial-transfer completion is independent of replacement
+        # conservation. Full/indexer and window pages have no producer-side
+        # reader after this READ; CSA warm pages are decode-owned, leaving only
+        # the non-resident CSA complement on the producer.
+        if meta.remote.prefill_request_id > 0:
+            engine_id = meta.remote.engine_id
+            pages_by_group: dict[int, set[int]] = {}
+            decode_owned_pages_by_group: dict[int, set[int]] = {}
+            peer_fetch_enabled = getattr(self, "_peer_fetch_negotiator", None) is not None
+            for transfer in meta.static_warm_transfers:
+                if transfer.transfer_mode == "partial":
+                    if not peer_fetch_enabled:
+                        continue
+                    decode_owned_pages_by_group.setdefault(
+                        transfer.namespace_id, set()
+                    ).update(transfer.logical_page_ids)
                 pages_by_group.setdefault(transfer.namespace_id, set()).update(
                     transfer.logical_page_ids
                 )
@@ -293,10 +361,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     group_id: tuple(sorted(page_ids))
                     for group_id, page_ids in pages_by_group.items()
                 },
+                "decode_owned_pages_by_group": {
+                    group_id: tuple(sorted(page_ids))
+                    for group_id, page_ids in decode_owned_pages_by_group.items()
+                },
             }
-            # The ownership claim above is only truthful while the pages stay
-            # resident here: an evicted warm page would let the producer free
-            # the last copy. Pin the set until the release ACKs.
+            # Until ACK, the producer may not yet have changed its row
+            # ownership. Without conservation there is no writeback path, so
+            # these pages remain pinned for the request lifetime; with
+            # conservation the ACK enables safe eviction and writeback.
             from vllm.v1.unified_kv.warm_pins import register_warm_pins
 
             register_warm_pins(
@@ -304,7 +377,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 int(meta.request_generation),
                 {
                     int(group_id): tuple(sorted(page_ids))
-                    for group_id, page_ids in pages_by_group.items()
+                    for group_id, page_ids in decode_owned_pages_by_group.items()
                 },
             )
 
@@ -326,6 +399,27 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             if meta.initial_remote_block_ids is not None
             else meta.remote.block_ids
         )
+
+        # Below this point blocks move as whole packed frames, which assumes
+        # both sides lay a block out identically. The consumer's universal
+        # block layout breaks that assumption, and only the per-layer path
+        # above is geometry-independent. Fail closed rather than scatter a
+        # frame across the wrong slots -- but only when bytes would actually
+        # move: a request aborted before it was scheduled is registered with
+        # an empty block list purely so this side notifies the producer to
+        # release its prompt blocks, and that carries no payload.
+        if (
+            remote_logical_block_ids
+            and self.local_packed_layer_regions
+            and not self._packed_stride_matches.get(engine_id, True)
+        ):
+            raise RuntimeError(
+                f"Unified KV: request {req_id!r} needs the whole-frame transfer "
+                f"path, but the packed block layouts of this engine and "
+                f"{engine_id!r} differ. Only requests carrying static warm "
+                "transfers can cross an asymmetric packed layout."
+            )
+
         remote_block_ids = self._logical_to_remote_kernel_block_ids(
             remote_logical_block_ids,
             remote_info.remote_physical_blocks_per_logical,
@@ -571,6 +665,23 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # request-id decoding below.
                 if negotiator is not None and negotiator.handle_notification(notif):
                     continue
+                if notif.startswith(UKV_WARM_DONE):
+                    payload = msgspec.msgpack.decode(notif[len(UKV_WARM_DONE) :])
+                    self.record_unified_kv_warm_release(
+                        request_id=str(payload["producer_request_id"]),
+                        prefill_request_id=int(payload["prefill_request_id"]),
+                        request_generation=int(payload["request_generation"]),
+                        handoff_epoch=int(payload["handoff_epoch"]),
+                        consumer_engine_id=str(payload["consumer_engine_id"]),
+                        consumer_tp_rank=int(payload["consumer_tp_rank"]),
+                        expected_tp_size=int(payload["expected_tp_size"]),
+                        pages_by_group={
+                            int(group_id): tuple(int(page) for page in pages)
+                            for group_id, pages in payload["pages_by_group"].items()
+                        },
+                        decode_owned_pages_by_group={},
+                    )
+                    continue
                 msg = notif.decode("utf-8")
 
                 # Handle heartbeat messages from D-side.
@@ -688,13 +799,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         The rows are decode-owned from this point, so further evictions must
         (and can) go through writeback; the pin's job is done.
         """
-        from vllm.v1.unified_kv.warm_pins import release_warm_pins
-
         for req_id, payload in list(self._pending_warm_releases.items()):
             if int(payload["prefill_request_id"]) == int(prefill_request_id):
                 self._pending_warm_releases.pop(req_id, None)
                 self._warm_release_sent.discard(req_id)
-                release_warm_pins(req_id)
+                if self._unified_kv_conserve_pool:
+                    from vllm.v1.unified_kv.warm_pins import release_warm_pins
+
+                    release_warm_pins(req_id)
 
     def _retire_request_binding(self, req_id: str) -> None:
         """Drop the owner binding and any unsent warm release for a request.
@@ -723,6 +835,36 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             self._peer_fetch_negotiator = None
         super().shutdown()
 
+    def _filter_finished_recving(
+        self,
+        done_recving: set[str],
+        failed_recv_reqs: set[str],
+        finished_req_ids: set[str],
+    ) -> set[str]:
+        if not (self._unified_kv_conserve_pool and self._unified_kv_demand_enabled):
+            return done_recving
+        bypass = failed_recv_reqs | finished_req_ids | self._demand_terminal_pending
+        now = time.monotonic()
+        for req_id in done_recving - bypass:
+            if req_id in self._demand_fetch_requests:
+                # Include the producer copy-engine startup budget (300s).
+                self._pending_owner_recvs.setdefault(req_id, now + 300.0)
+        ready = done_recving - self._pending_owner_recvs.keys()
+        negotiator = self._peer_fetch_negotiator
+        for req_id, deadline in list(self._pending_owner_recvs.items()):
+            if req_id not in bypass:
+                if negotiator is None:
+                    raise RuntimeError("Unified KV conservation requires peer fetch")
+                if not negotiator.ensure_request_ready(req_id):
+                    if now >= deadline:
+                        raise RuntimeError(
+                            f"Unified KV owner binding timed out for request {req_id!r}"
+                        )
+                    continue
+            ready.add(req_id)
+            del self._pending_owner_recvs[req_id]
+        return ready
+
     def get_finished(
         self, finished_req_ids: set[str] | None = None
     ) -> tuple[set[str], set[str]]:
@@ -744,8 +886,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
     def _send_pending_warm_releases(self) -> None:
         negotiator = self._peer_fetch_negotiator
-        if negotiator is None:
-            return
         for req_id, payload in list(self._pending_warm_releases.items()):
             if req_id in self._warm_release_sent:
                 continue
@@ -757,8 +897,27 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # warm completion sent now would race that retirement as a
                 # straggler. The warm pins are released by the terminal path.
                 continue
+            if negotiator is None:
+                engine_id = str(payload["producer_engine_id"])
+                agent_name = (self._remote_agents.get(engine_id) or {}).get(
+                    self.tp_rank
+                )
+                if agent_name is None:
+                    continue
+                direct_payload = dict(payload)
+                direct_payload["decode_owned_pages_by_group"] = {}
+                self.nixl_wrapper.send_notif(
+                    agent_name,
+                    notif_msg=UKV_WARM_DONE
+                    + msgspec.msgpack.encode(direct_payload),
+                )
+                self._pending_warm_releases.pop(req_id, None)
+                continue
             prefill_request_id = int(payload["prefill_request_id"])
-            if not negotiator.ensure_owner_binding(prefill_request_id):
+            if (
+                self._unified_kv_conserve_pool
+                and not negotiator.ensure_owner_binding(prefill_request_id)
+            ):
                 continue
             negotiator.send_warm_done(payload)
             self._warm_release_sent.add(req_id)
