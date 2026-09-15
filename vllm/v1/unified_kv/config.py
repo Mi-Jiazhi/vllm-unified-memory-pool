@@ -5,15 +5,19 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, cast
 
+from vllm.logger import init_logger
 from vllm.v1.unified_kv.warm_pages import (
     UnifiedKVWarmPolicy,
     proportional_page_budget,
 )
+
+logger = init_logger(__name__)
 
 UnifiedKVRole = Literal["auto", "producer", "consumer"]
 UnifiedKVPagePlacement = Literal["scheduler", "worker"]
@@ -146,6 +150,14 @@ def _parse_ratio(env: Mapping[str, str]) -> float:
     return value
 
 
+def _parse_float(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = _get(env, name, str(default))
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid floating-point value for {name}: {raw!r}.") from exc
+
+
 def _parse_csa_storage_page_size(
     env: Mapping[str, str],
 ) -> UnifiedKVCSAStoragePageSize:
@@ -214,6 +226,23 @@ class UnifiedKVConfig:
     # default. Producer-side halves remain separately switchable for diagnosis.
     producer_region_split: bool = True
     producer_bundle_alloc: bool = True
+    # Producer-side APC: allow the native prefix cache to run on the producer
+    # (prefill) engine in unified KV P/D mode. Gates every producer-APC
+    # behavior: the conservation prefix-caching rejection is waived, and
+    # producer window recycling yields to the APC free-queue semantics.
+    producer_apc: bool = False
+    # Soft cap on prefix-cache residency as a fraction of the pool's blocks:
+    # registrations beyond the cap evict the oldest cached free blocks first.
+    # 0 = unlimited (native APC behavior). Allocation pressure always wins —
+    # this only bounds what registration retains, never blocks allocation.
+    prefix_cache_ratio: float = 0.0
+    # Decode→producer KV archival on request completion: copies the resident
+    # generated-token KV back and registers it in the producer prefix cache.
+    # Both engines must enable it; correctness never depends on success.
+    archive_enabled: bool = False
+    archive_timeout_s: float = 3.0
+    archive_max_inflight: int = 1
+    archive_max_blocks: int = 8192
 
     def __post_init__(self) -> None:
         if self.page_placement not in _PAGE_PLACEMENTS:
@@ -259,6 +288,37 @@ class UnifiedKVConfig:
             raise ValueError(
                 "replacement_scratch_pages must be positive when "
                 "replacement_enabled is true."
+            )
+        if self.producer_apc and not self.enabled:
+            raise ValueError("UNIFIED_KV_PRODUCER_APC requires UNIFIED_KV=1.")
+        if not (0.0 <= self.prefix_cache_ratio <= 1.0):
+            raise ValueError(
+                "UNIFIED_KV_PREFIX_CACHE_RATIO must be in [0, 1], got "
+                f"{self.prefix_cache_ratio}."
+            )
+        if self.prefix_cache_ratio > 0 and not self.producer_apc:
+            raise ValueError(
+                "UNIFIED_KV_PREFIX_CACHE_RATIO requires UNIFIED_KV_PRODUCER_APC=1."
+            )
+        if self.archive_enabled and not self.enabled:
+            raise ValueError("UNIFIED_KV_ARCHIVE_ENABLED requires UNIFIED_KV=1.")
+        if not math.isfinite(self.archive_timeout_s) or self.archive_timeout_s <= 0:
+            raise ValueError(
+                "UNIFIED_KV_ARCHIVE_TIMEOUT_S must be finite and positive, got "
+                f"{self.archive_timeout_s}."
+            )
+        if self.archive_max_inflight <= 0 or self.archive_max_blocks <= 0:
+            raise ValueError("Archive in-flight and block budgets must be positive.")
+        if self.producer_apc and self.role != "producer":
+            # Not an error: the producer scheduler legitimately builds a
+            # consumer-view copy via replace(role="consumer") when deriving
+            # handoff policies, and on a real consumer the flag is inert —
+            # the eviction ring is only allocated by the producer host and
+            # the drain is gated on role=="producer". Warn only.
+            logger.warning(
+                "UNIFIED_KV_PRODUCER_APC is set on a non-producer role "
+                "(%s); it has no effect there.",
+                self.role,
             )
         if self.conserve_pool:
             if not self.enabled:
@@ -489,9 +549,16 @@ class UnifiedKVConfig:
                 "Unified KV pool conservation requires equal producer and "
                 "consumer tensor-parallel sizes."
             )
-        if producer_prefix_caching:
+        if producer_prefix_caching and not self.producer_apc:
+            # With the explicit opt-in, conservation coexists with producer
+            # prefix caching: the writeback-evict hook retires hashes on
+            # swapped producer blocks and the terminal path drains pending
+            # writebacks before freeing (see staging_provider / scheduler).
+            # Without it, a cached entry can point at bytes a consumer
+            # writeback silently replaced, so keep failing closed.
             raise RuntimeError(
-                "Unified KV pool conservation does not support producer prefix caching."
+                "Unified KV pool conservation does not support producer prefix "
+                "caching without UNIFIED_KV_PRODUCER_APC=1."
             )
         if peer_fetch_ready is False:
             raise RuntimeError(
@@ -585,7 +652,15 @@ def use_producer_prefill_window_recycling(config: UnifiedKVConfig) -> bool:
     Decode is deliberately excluded: each decode step evaluates only the
     current query position, so blocks outside its one live window can return
     through the normal global-pool path.
+
+    Producer APC takes precedence and disables recycling: recycled blocks
+    bypass the free queue while potentially carrying prefix-cache hashes, and
+    the global-pool free path (the pre-recycling producer behavior, validated
+    by every benchmark before 8442ff5f5) preserves the native APC lifecycle —
+    freed blocks keep their hash and become LRU eviction candidates.
     """
+    if config.producer_apc:
+        return False
     if os.environ.get("UNIFIED_KV_PRODUCER_WINDOW_RECYCLING") == "0":
         # Diagnostic kill-switch: producer-local recycling is the suspect in
         # the 067c2703 EOS-position logit shift (2026-09-08).
@@ -692,5 +767,15 @@ def _parse_unified_kv_config(
         ),
         producer_bundle_alloc=_parse_bool(
             env, "UNIFIED_KV_PRODUCER_BUNDLE_ALLOC", default=True
+        ),
+        producer_apc=_parse_bool(env, "UNIFIED_KV_PRODUCER_APC", default=False),
+        prefix_cache_ratio=_parse_float(env, "UNIFIED_KV_PREFIX_CACHE_RATIO", 0.0),
+        archive_enabled=_parse_bool(env, "UNIFIED_KV_ARCHIVE_ENABLED", default=False),
+        archive_timeout_s=_parse_float(env, "UNIFIED_KV_ARCHIVE_TIMEOUT_S", 3.0),
+        archive_max_inflight=_parse_positive_int(
+            env, "UNIFIED_KV_ARCHIVE_MAX_INFLIGHT", 1
+        ),
+        archive_max_blocks=_parse_positive_int(
+            env, "UNIFIED_KV_ARCHIVE_MAX_BLOCKS", 8192
         ),
     )

@@ -537,6 +537,8 @@ class PeerFetchNegotiator:
             on_ack(
                 prefill_request_id=int(payload.get("prefill_request_id", 0)),
                 producer_request_id=str(payload.get("producer_request_id", "")),
+                request_generation=int(payload.get("request_generation", -1)),
+                handoff_epoch=int(payload.get("handoff_epoch", -1)),
             )
 
     def _handle_warm_reject(self, notif: bytes) -> None:
@@ -1355,6 +1357,24 @@ class PeerFetchNegotiator:
     def check_alive(self) -> None:
         for host in list(self._hosts.values()):
             host.check_alive()
+
+    def drain_swapped_block_rings(self) -> tuple[tuple[int, ...], bool]:
+        """Drain every hosted engine's producer-APC eviction ring.
+
+        Returns the union of newly writeback-swapped block ids and whether
+        any engine reported ring overflow (lost entries → caller must
+        conservatively clear the producer-side prefix cache).
+        """
+        with self._hosts_lock:
+            hosts = list(self._hosts.values())
+        ids: list[int] = []
+        overflowed = False
+        for host in hosts:
+            host_ids, host_overflowed = host.drain_swapped_block_ring()
+            if host_ids:
+                ids.extend(host_ids)
+            overflowed = overflowed or host_overflowed
+        return tuple(ids), overflowed
 
     # --- routing and teardown ------------------------------------------- #
 

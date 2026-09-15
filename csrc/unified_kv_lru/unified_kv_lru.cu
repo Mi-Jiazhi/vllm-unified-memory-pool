@@ -35,6 +35,7 @@
 #include <functional>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <deque>
 #include <map>
@@ -318,7 +319,8 @@ using PageLists = std::vector<std::vector<int32_t>>;
 std::pair<PageLists, PageLists> group_pages_by_request(
     const at::Tensor& page_ids, const at::Tensor& remote_pages,
     const at::Tensor& token_to_req, const at::Tensor& is_valid,
-    int64_t num_requests) {
+    int64_t num_requests,
+    std::vector<at::Tensor>* keepalive = nullptr) {
   TORCH_CHECK(num_requests >= 0, "num_requests must be non-negative");
   // Prologue: reshape/dtype/contiguity normalization of the four inputs. On
   // CUDA these are not free -- a non-int32 or non-contiguous input turns each
@@ -413,6 +415,13 @@ std::pair<PageLists, PageLists> group_pages_by_request(
         host_valid = at::empty({num_tokens}, bopts);
       }
       dbg_allocs = now_ns() - t0;
+    }
+    if (keepalive != nullptr) {
+      // A failed stream synchronization must not free in-flight D2H storage,
+      // even when the admission thread exits during shutdown.
+      keepalive->insert(keepalive->end(),
+                        {pages, remote, reqs, valid, host_pages, host_reqs,
+                         host_valid});
     }
     {
       const auto t0 = now_ns();
@@ -911,6 +920,8 @@ struct AdmitPlanResult {
   int64_t access_step = 0;
   std::vector<RemapEntry> remaps;
   std::vector<int64_t> fallback;
+  int64_t row_index = -1;
+  int64_t row_length = 0;
 };
 
 struct NsKey {
@@ -1805,11 +1816,13 @@ class WorkerLru { public:
       const std::vector<std::vector<int64_t>>& block_rows,
       const std::vector<std::vector<int64_t>>& selected_by_req,
       const std::vector<std::vector<int64_t>>& miss_by_req,
-      int64_t tokens_per_page, bool want_fallback = true) {
+      int64_t tokens_per_page, bool want_fallback = true,
+      const std::optional<std::vector<std::vector<int64_t>>>& pinned_by_req =
+          std::nullopt) {
     return admit_plan_with_deferred(
         layer_name, group_idx, request_ids, request_generations, prompt_lens,
         access_steps, block_rows, selected_by_req, miss_by_req,
-        tokens_per_page, want_fallback, nullptr);
+        tokens_per_page, want_fallback, nullptr, pinned_by_req);
   }
 
   std::vector<AdmitPlanResult> admit_plan_with_deferred(
@@ -1822,7 +1835,9 @@ class WorkerLru { public:
       const std::vector<std::vector<int64_t>>& selected_by_req,
       const std::vector<std::vector<int64_t>>& miss_by_req,
       int64_t tokens_per_page, bool want_fallback = true,
-      std::vector<DeferredPlanTail>* deferred = nullptr) {
+      std::vector<DeferredPlanTail>* deferred = nullptr,
+      const std::optional<std::vector<std::vector<int64_t>>>& pinned_by_req =
+          std::nullopt) {
     const size_t n = request_ids.size();
     TORCH_CHECK(access_steps.size() == n && block_rows.size() == n &&
                     selected_by_req.size() == n && miss_by_req.size() == n,
@@ -1832,6 +1847,9 @@ class WorkerLru { public:
         "request_generations must match request_ids length");
     TORCH_CHECK(!prompt_lens.has_value() || prompt_lens->size() == n,
                 "prompt_lens must match request_ids length");
+    TORCH_CHECK(!pinned_by_req.has_value() || pinned_by_req->size() == n,
+                "pinned_by_req must match request_ids length");
+    const std::vector<int64_t> no_pins;
 
     // CSR-dense bases span every ordinal, including id-less slots.
     std::vector<int64_t> slot_bases(n, 0);
@@ -1934,7 +1952,8 @@ class WorkerLru { public:
       size_t tail_from = 0;
       auto [remaps, fallback] =
           plan_state(*state, request_id, generation, layer_name, group_idx,
-                     miss_by_req[i], selected_by_req[i], access_step, {},
+                     miss_by_req[i], selected_by_req[i], access_step,
+                     pinned_by_req.has_value() ? (*pinned_by_req)[i] : no_pins,
                      want_fallback,
                      deferred != nullptr ? &tail_from : nullptr);
       if (deferred != nullptr) {
@@ -1946,7 +1965,8 @@ class WorkerLru { public:
       // changing the result. Off by default.
       for (int64_t rep = plan_repeat(); rep > 1; --rep) {
         plan_state(*state, request_id, generation, layer_name, group_idx,
-                   miss_by_req[i], selected_by_req[i], access_step, {},
+                   miss_by_req[i], selected_by_req[i], access_step,
+                   pinned_by_req.has_value() ? (*pinned_by_req)[i] : no_pins,
                    /*want_fallback=*/false);
       }
       if (trace) {
@@ -2304,15 +2324,11 @@ class AdmissionWorker {
 
   ~AdmissionWorker() {
     auto stop_and_join = [this] {
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stop_ = true;
-      }
-      cv_.notify_all();
-      for (auto& lane : lanes_) {
-        if (lane->thread.joinable()) {
-          lane->thread.join();
-        }
+      try {
+        shutdown();
+      } catch (...) {
+        // An unretired plan owns a self-reference, so destroying this worker
+        // cannot release its GPU inputs after a fatal CUDA failure.
       }
     };
     // The worker destroys AdmissionTask tensors on its own thread, which
@@ -2346,6 +2362,10 @@ class AdmissionWorker {
               at::Tensor block_table_gpu, at::Tensor block_table_row_lens,
               py::object row_index_map, py::object mirror_requests,
               py::object on_complete, int64_t control_ptr, int64_t fetch_seq) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      TORCH_CHECK(!stop_, "admission worker stopped");
+    }
     TORCH_CHECK(persistent_cache.dim() == 3 &&
                     persistent_cache.size(-1) == 584,
                 "persistent cache must have shape [blocks, storage, 584]");
@@ -2421,7 +2441,16 @@ class AdmissionWorker {
     } else {
       marks_claimed_.fetch_add(1, std::memory_order_relaxed);
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (stop_) {
+      lock.unlock();
+      // submit still holds the GIL; release stolen references outside mutex_.
+      Py_XDECREF(task->mirror_requests);
+      task->mirror_requests = nullptr;
+      Py_XDECREF(task->on_complete);
+      task->on_complete = nullptr;
+      throw std::runtime_error("admission worker stopped");
+    }
     inflight_[tag] = task;
     if (admission_trace_enabled()) {
       task->submit_ns = now_ns();
@@ -2435,6 +2464,213 @@ class AdmissionWorker {
         static_cast<int64_t>(lanes_.size()))];
     lane.queue.push_back(std::move(task));
     cv_.notify_all();
+  }
+
+  void submit_plan(
+      int64_t tag, at::Tensor page_ids, at::Tensor remote_pages,
+      at::Tensor token_to_req, at::Tensor is_valid, std::string layer_name,
+      int64_t group_idx,
+      std::vector<std::optional<std::string>> request_ids,
+      std::optional<std::vector<int64_t>> request_generations,
+      std::optional<std::vector<int64_t>> prompt_lens,
+      std::vector<int64_t> access_steps, int64_t tokens_per_page,
+      int64_t num_requests, int64_t staging_partition,
+      const at::Tensor& block_table_cpu,
+      const at::Tensor& block_table_row_lens, const py::object& row_index_map,
+      std::optional<std::vector<std::vector<int64_t>>> pinned_by_req) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      check_plan_tag_locked(tag);
+    }
+    const size_t n = request_ids.size();
+    TORCH_CHECK(num_requests >= 0 && static_cast<size_t>(num_requests) == n,
+                "request_ids must have num_requests entries");
+    TORCH_CHECK(access_steps.size() == n &&
+                    (!request_generations.has_value() ||
+                     request_generations->size() == n) &&
+                    (!prompt_lens.has_value() || prompt_lens->size() == n) &&
+                    (!pinned_by_req.has_value() || pinned_by_req->size() == n),
+                "per-request metadata must match request_ids length");
+    TORCH_CHECK(block_table_cpu.defined() && block_table_cpu.device().is_cpu() &&
+                    block_table_cpu.scalar_type() == at::kInt &&
+                    block_table_cpu.dim() == 2 &&
+                    block_table_cpu.layout() == at::kStrided &&
+                    block_table_cpu.stride(1) == 1,
+                "block_table_cpu must be a CPU int32 2D table with row stride 1");
+    TORCH_CHECK(block_table_row_lens.defined() &&
+                    block_table_row_lens.device().is_cpu() &&
+                    block_table_row_lens.scalar_type() == at::kInt &&
+                    block_table_row_lens.dim() == 1 &&
+                    block_table_row_lens.layout() == at::kStrided &&
+                    block_table_row_lens.size(0) == block_table_cpu.size(0),
+                "block_table_row_lens must be CPU int32 with one length per row");
+    TORCH_CHECK(py::isinstance<py::dict>(row_index_map),
+                "row_index_map must be a request-id to row-index dict");
+    TORCH_CHECK(page_ids.defined() && page_ids.is_cuda(),
+                "plan detection inputs must be CUDA tensors");
+    for (const at::Tensor* input :
+         {&page_ids, &remote_pages, &token_to_req, &is_valid}) {
+      TORCH_CHECK(input->defined() && input->device() == page_ids.device() &&
+                      input->layout() == at::kStrided,
+                  "plan detection inputs must be strided tensors "
+                  "on one CUDA device");
+    }
+    TORCH_CHECK(page_ids.numel() == remote_pages.numel() &&
+                    token_to_req.numel() == is_valid.numel() &&
+                    (token_to_req.numel() == 0 ||
+                     page_ids.numel() % token_to_req.numel() == 0),
+                "plan detection input element counts do not match");
+
+    auto task = std::make_shared<AdmissionTask>();
+    task->kind = TaskKind::PLAN_ONLY;
+    task->tag = tag;
+    task->page_ids = std::move(page_ids);
+    task->remote_pages = std::move(remote_pages);
+    task->token_to_req = std::move(token_to_req);
+    task->is_valid = std::move(is_valid);
+    task->layer_name = std::move(layer_name);
+    task->group_idx = group_idx;
+    task->request_ids = std::move(request_ids);
+    task->request_generations = std::move(request_generations);
+    task->prompt_lens = std::move(prompt_lens);
+    task->access_steps = std::move(access_steps);
+    task->pinned_by_req = std::move(pinned_by_req);
+    task->tokens_per_page = tokens_per_page;
+    task->num_requests = num_requests;
+    task->staging_partition = staging_partition;
+    task->row_indices.assign(n, -1);
+    task->row_lengths.assign(n, 0);
+    task->block_rows.resize(n);
+    const py::dict rows = py::reinterpret_borrow<py::dict>(row_index_map);
+    const int32_t* const table = block_table_cpu.const_data_ptr<int32_t>();
+    const int32_t* const lengths =
+        block_table_row_lens.const_data_ptr<int32_t>();
+    std::set<std::pair<std::string, int64_t>> identities;
+    for (size_t i = 0; i < n; ++i) {
+      if (!task->request_ids[i].has_value()) {
+        continue;  // Preserve this ordinal in the grouping and CSR bases.
+      }
+      const std::string& rid = *task->request_ids[i];
+      const int64_t generation = task->request_generations.has_value()
+                                     ? (*task->request_generations)[i]
+                                     : 0;
+      TORCH_CHECK(identities.emplace(rid, generation).second,
+                  "duplicate request namespace in plan batch");
+      TORCH_CHECK(rows.contains(rid), "row_index_map is missing request ", rid);
+      const py::object row = rows[py::str(rid)];
+      TORCH_CHECK(py::isinstance<py::int_>(row),
+                  "row_index_map values must be integers");
+      const int64_t row_index = row.cast<int64_t>();
+      TORCH_CHECK(row_index >= 0 && row_index < block_table_cpu.size(0),
+                  "row_index_map row is out of range");
+      const int64_t length =
+          lengths[row_index * block_table_row_lens.stride(0)];
+      TORCH_CHECK(length >= 0 && length <= block_table_cpu.size(1),
+                  "block table row length is out of range");
+      task->row_indices[i] = row_index;
+      task->row_lengths[i] = length;
+      if (length > 0) {
+        const int32_t* const begin =
+            table + row_index * block_table_cpu.stride(0);
+        task->block_rows[i].assign(begin, begin + length);
+      }
+    }
+    // Only vectors escape this GIL-held snapshot; the worker never receives
+    // references to the live CPU table, lengths, or Python row map.
+    const c10::cuda::CUDAGuard guard(task->page_ids.device());
+    task->inputs_ready = take_marked_inputs_ready(task->layer_name);
+    if (task->inputs_ready == nullptr) {
+      task->inputs_ready = next_ring_event();
+      record(task->inputs_ready);
+      marks_self_recorded_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      marks_claimed_.fetch_add(1, std::memory_order_relaxed);
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      check_plan_tag_locked(tag);
+      Lane& lane = *lanes_[static_cast<size_t>(
+          std::max<int64_t>(0, staging_partition) %
+          static_cast<int64_t>(lanes_.size()))];
+      // No potentially throwing operation follows a successful enqueue.
+      // Keep our local reference until after unlocking on either outcome.
+      plans_.emplace(tag, task);
+      try {
+        lane.queue.push_back(task);
+      } catch (...) {
+        plans_.erase(tag);
+        throw;
+      }
+      last_plan_tag_ = tag;
+      task->submit_ns = admission_trace_enabled() ? now_ns() : 0;
+    }
+    cv_.notify_all();
+  }
+
+  std::vector<AdmitPlanResult> wait_plan(int64_t tag) {
+    auto task = consume_plan(tag);
+    if (task->plan_error != nullptr) {
+      std::rethrow_exception(task->plan_error);
+    }
+    return std::move(task->plan_results);
+  }
+
+  void discard_plan(int64_t tag) {
+    // Cleanup must not mask an attention/fetch error with a retired planning
+    // error. Unknown tags and unretired inputs still fail in consume_plan.
+    auto task = consume_plan(tag);
+  }
+
+  bool has_plan(int64_t tag) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return plans_.count(tag) != 0;
+  }
+
+  int64_t plan_completed_count() const {
+    return plan_completed_count_.load(std::memory_order_relaxed);
+  }
+
+  int64_t plan_worker_tid() const {
+    return plan_worker_tid_.load(std::memory_order_relaxed);
+  }
+
+  void pause_plans_for_test(bool paused) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      plans_paused_ = paused;
+    }
+    cv_.notify_all();
+  }
+
+  void wait_plan_started_for_test(int64_t tag) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    TORCH_CHECK(plans_.count(tag) != 0, "unknown or consumed plan tag ", tag);
+    cv_.wait(lock, [&] {
+      auto it = plans_.find(tag);
+      return it == plans_.end() || it->second->plan_started;
+    });
+    TORCH_CHECK(plans_.count(tag) != 0, "unknown or consumed plan tag ", tag);
+  }
+
+  void shutdown() {
+    // Every caller (including the destructor) releases the GIL before join.
+    std::lock_guard<std::mutex> join_lock(shutdown_mutex_);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    for (auto& lane : lanes_) {
+      if (lane->thread.joinable()) {
+        lane->thread.join();
+      }
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& item : plans_) {
+      TORCH_CHECK(item.second->inputs_retired,
+                  "plan inputs not retired after shutdown; retain plan tag ",
+                  item.first);
+    }
   }
 
   // Record the grouping D2H's ordering edge NOW, on the caller's stream.
@@ -2763,7 +2999,10 @@ class AdmissionWorker {
   }
 
  private:
+  enum class TaskKind { AUTOMATIC, PLAN_ONLY };
+
   struct AdmissionTask {
+    TaskKind kind = TaskKind::AUTOMATIC;
     int64_t tag = 0;
     at::Tensor page_ids, remote_pages, token_to_req, is_valid;
     at::Tensor staging_cache, persistent_cache;
@@ -2774,6 +3013,22 @@ class AdmissionWorker {
     std::optional<std::vector<int64_t>> prompt_lens;
     std::vector<int64_t> access_steps;
     std::vector<std::vector<int64_t>> block_rows;
+    std::optional<std::vector<std::vector<int64_t>>> pinned_by_req;
+    std::vector<int64_t> row_lengths;
+    // The map owns the result until wait/discard consumes it. Only the worker
+    // writes retirement fields; readers inspect them after plan_done under
+    // mutex_. No Python objects are accessed by the planning thread.
+    std::vector<AdmitPlanResult> plan_results;
+    std::exception_ptr plan_error;
+    bool plan_started = false;
+    bool plan_done = false;
+    bool input_reads_started = false;
+    bool inputs_retired = false;
+    cudaStream_t input_stream = nullptr;
+    std::vector<at::Tensor> grouping_keepalive;
+    // Fatal CUDA errors can leave reads unprovably retired. This self-hold
+    // deliberately quarantines their storage even beyond worker destruction.
+    std::shared_ptr<AdmissionTask> unretired_hold;
     int64_t tokens_per_page = 0;
     int64_t num_requests = 0;
     int64_t staging_slot_base = 0;
@@ -2821,6 +3076,49 @@ class AdmissionWorker {
     std::thread thread;
     int index = 0;
   };
+
+  void check_plan_tag_locked(int64_t tag) const {
+    TORCH_CHECK(!stop_, "admission worker stopped");
+    TORCH_CHECK(!last_plan_tag_.has_value() || tag > *last_plan_tag_,
+                "plan tags must increase monotonically and cannot be reused");
+  }
+
+  std::shared_ptr<AdmissionTask> consume_plan(int64_t tag) {
+    std::shared_ptr<AdmissionTask> task;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      auto it = plans_.find(tag);
+      TORCH_CHECK(it != plans_.end(), "unknown or consumed plan tag ", tag);
+      task = it->second;
+      cv_.wait(lock, [&] { return task->plan_done; });
+      TORCH_CHECK(plans_.count(tag) != 0,
+                  "unknown or consumed plan tag ", tag);
+      TORCH_CHECK(task->inputs_retired,
+                  "plan inputs not retired; retain buffers for plan tag ", tag);
+      plans_.erase(tag);
+    }
+    cv_.notify_all();
+    // TensorImpl destruction may acquire the GIL: never drop the final task
+    // reference while holding mutex_, including on an error/duplicate wait.
+    return task;
+  }
+
+  static void retire_failed_plan_inputs(AdmissionTask& task) {
+    if (task.inputs_retired) {
+      return;
+    }
+    if (!task.input_reads_started) {
+      task.inputs_retired = true;
+      return;
+    }
+    try {
+      const c10::cuda::CUDAGuard guard(task.page_ids.device());
+      task.inputs_retired =
+          cudaStreamSynchronize(task.input_stream) == cudaSuccess;
+    } catch (...) {
+      // A failed guard/sync does not prove that the device stopped reading.
+    }
+  }
 
   static cudaEvent_t make_event() {
     cudaEvent_t event;
@@ -3023,11 +3321,55 @@ class AdmissionWorker {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [&] { return stop_ || !lane.queue.empty(); });
         if (stop_) {
-          return;
+          // Preserve the automatic path's stop policy, but publish a safe
+          // terminal result for every queued plan-only input owner.
+          auto next = std::find_if(lane.queue.begin(), lane.queue.end(),
+                                   [](const auto& queued) {
+                                     return queued->kind == TaskKind::PLAN_ONLY;
+                                   });
+          if (next == lane.queue.end()) {
+            return;
+          }
+          task = *next;
+          lane.queue.erase(next);
+        } else {
+          task = lane.queue.front();
+          lane.queue.pop_front();
         }
-        task = lane.queue.front();
-        lane.queue.pop_front();
         depth_at_dequeue = static_cast<int64_t>(lane.queue.size()) + 1;
+      }
+      if (task->kind == TaskKind::PLAN_ONLY) {
+        try {
+          {
+            std::lock_guard<std::mutex> lock(mutex_);
+            task->plan_started = true;
+            plan_worker_tid_.store(static_cast<int64_t>(syscall(SYS_gettid)),
+                                   std::memory_order_relaxed);
+          }
+          cv_.notify_all();
+          {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [&] { return stop_ || !plans_paused_; });
+            TORCH_CHECK(!stop_,
+                        "admission worker stopped before plan input reads");
+          }
+          process(*task, lane.index);
+        } catch (...) {
+          task->plan_error = std::current_exception();
+          retire_failed_plan_inputs(*task);
+        }
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (!task->inputs_retired) {
+            task->unretired_hold = task;
+          }
+          if (task->plan_error == nullptr) {
+            plan_completed_count_.fetch_add(1, std::memory_order_relaxed);
+          }
+          task->plan_done = true;
+        }
+        cv_.notify_all();
+        continue;
       }
       // Handoff cost of the cv rendezvous: submit -> this thread holding the
       // task. This is the entire quantity a spin-wait lane could reduce, and
@@ -3161,6 +3503,11 @@ class AdmissionWorker {
         !task.token_to_req.is_contiguous()) {
       return false;
     }
+    if (task.kind == TaskKind::PLAN_ONLY &&
+        (task.is_valid.scalar_type() != at::kBool ||
+         !task.is_valid.is_contiguous())) {
+      return false;  // The host path normalizes validity rather than ignoring it.
+    }
     const bool* valid_ptr = nullptr;
     if (task.is_valid.defined() && task.is_valid.numel() == num_tokens &&
         task.is_valid.scalar_type() == at::kBool &&
@@ -3206,6 +3553,9 @@ class AdmissionWorker {
     int32_t* const h_sel_pages = h_mis_off + offs_len;
     int32_t* const h_mis_pages = h_sel_pages + pages_cap;
     const auto stream_raw = stream.stream();
+    if (task.kind == TaskKind::PLAN_ONLY) {
+      task.grouping_keepalive.push_back(pinned);
+    }
     pinned_inflight = true;
     C10_CUDA_CHECK(cudaMemcpyAsync(h_sel_off, sel_off,
                                    offs_len * sizeof(int32_t),
@@ -3305,6 +3655,11 @@ class AdmissionWorker {
     // Falls back to the host path when the peer-fetch module did not publish
     // the launcher, or via UNIFIED_KV_ADMISSION_GPU_GROUPING=0.
     PageLists selected32, missed32;
+    if (task.kind == TaskKind::PLAN_ONLY) {
+      task.input_stream = worker_stream.stream();
+      // The grouping entry can launch dtype/contiguity kernels before D2H.
+      task.input_reads_started = true;
+    }
     bool grouped_on_device = false;
     if (group_pages_fn_ != nullptr && gpu_grouping_enabled()) {
       grouped_on_device = group_pages_on_device(task, worker_stream, selected32,
@@ -3313,7 +3668,14 @@ class AdmissionWorker {
     if (!grouped_on_device) {
       std::tie(selected32, missed32) = group_pages_by_request(
           task.page_ids, task.remote_pages, task.token_to_req, task.is_valid,
-          task.num_requests);
+          task.num_requests, task.kind == TaskKind::PLAN_ONLY
+                                 ? &task.grouping_keepalive
+                                 : nullptr);
+    }
+    if (task.kind == TaskKind::PLAN_ONLY) {
+      // Both grouping paths synchronize their device work and D2H before
+      // returning. No subsequent plan operation reads device inputs.
+      task.inputs_retired = true;
     }
     UKV_NVTX_POP();
     if (trace) {
@@ -3327,6 +3689,21 @@ class AdmissionWorker {
       }
       return out;
     };
+    if (task.kind == TaskKind::PLAN_ONLY) {
+      auto selected64 = widen(selected32);
+      auto missed64 = widen(missed32);
+      task.plan_results = lru_->admit_plan(
+          task.layer_name, task.group_idx, task.request_ids,
+          task.request_generations, task.prompt_lens, task.access_steps,
+          task.block_rows, selected64, missed64, task.tokens_per_page,
+          /*want_fallback=*/true, task.pinned_by_req);
+      for (size_t i = 0; i < task.plan_results.size(); ++i) {
+        task.plan_results[i].row_index = task.row_indices[i];
+        task.plan_results[i].row_length = task.row_lengths[i];
+      }
+      UKV_NVTX_POP();  // ukv/admission_process
+      return {};
+    }
     // Block-table row reading: skip entirely when no table was provided.
     const bool has_block_table = task.block_table_cpu.defined() &&
                                  task.block_table_cpu.size(0) > 0;
@@ -3818,6 +4195,8 @@ class AdmissionWorker {
   // is otherwise indistinguishable from "the early edge bought nothing".
   std::atomic<int64_t> marks_claimed_{0};
   std::atomic<int64_t> marks_self_recorded_{0};
+  std::atomic<int64_t> plan_completed_count_{0};
+  std::atomic<int64_t> plan_worker_tid_{0};
   // Deferred mirror replay (default): the worker stages remaps here instead of
   // touching Python, and the main thread applies them at the next step's
   // drain. Its own mutex, held only for the append and the swap-out, so it
@@ -3835,6 +4214,10 @@ class AdmissionWorker {
   std::condition_variable recorded_cv_;
   std::unordered_map<int64_t, std::shared_ptr<AdmissionTask>> inflight_;
   std::unordered_map<int64_t, Done> done_;
+  std::unordered_map<int64_t, std::shared_ptr<AdmissionTask>> plans_;
+  std::optional<int64_t> last_plan_tag_;
+  bool plans_paused_ = false;
+  std::mutex shutdown_mutex_;
   // Tags whose completion callback ran; the step boundary's full rendezvous
   // (wait_callback_done) waits on these.
   std::unordered_set<int64_t> callback_done_;
@@ -3852,9 +4235,16 @@ class AdmissionWorker {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "Unified KV worker placement hot path (host C++)";
 
-  m.def("group_pages_by_request", &group_pages_by_request, py::arg("page_ids"),
-        py::arg("remote_pages"), py::arg("token_to_req"), py::arg("is_valid"),
-        py::arg("num_requests"), py::call_guard<py::gil_scoped_release>());
+  m.def("group_pages_by_request",
+        [](const at::Tensor& page_ids, const at::Tensor& remote_pages,
+           const at::Tensor& token_to_req, const at::Tensor& is_valid,
+           int64_t num_requests) {
+          return group_pages_by_request(page_ids, remote_pages, token_to_req,
+                                        is_valid, num_requests);
+        },
+        py::arg("page_ids"), py::arg("remote_pages"), py::arg("token_to_req"),
+        py::arg("is_valid"), py::arg("num_requests"),
+        py::call_guard<py::gil_scoped_release>());
 
   py::class_<RemapEntry>(m, "WorkerLRURemapEntry")
       .def(py::init<>())
@@ -3880,7 +4270,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_readonly("request_generation", &AdmitPlanResult::request_generation)
       .def_readonly("access_step", &AdmitPlanResult::access_step)
       .def_readonly("remaps", &AdmitPlanResult::remaps)
-      .def_readonly("fallback", &AdmitPlanResult::fallback);
+      .def_readonly("fallback", &AdmitPlanResult::fallback)
+      .def_readonly("row_index", &AdmitPlanResult::row_index)
+      .def_readonly("row_length", &AdmitPlanResult::row_length);
 
   py::class_<WorkerLru>(m, "WorkerLru")
       .def(py::init<int64_t>(), py::arg("protected_sink_pages") = 10)
@@ -3909,6 +4301,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("access_steps"), py::arg("block_rows"),
            py::arg("selected_by_req"), py::arg("miss_by_req"),
            py::arg("tokens_per_page"), py::arg("want_fallback") = true,
+           py::arg("pinned_by_req") = std::nullopt,
            py::call_guard<py::gil_scoped_release>())
       .def("clear_request", &WorkerLru::clear_request, py::arg("request_id"),
            py::arg("request_generation") = std::nullopt,
@@ -3941,6 +4334,31 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("mirror_requests") = py::none(),
            py::arg("on_complete") = py::none(), py::arg("control_ptr") = 0,
            py::arg("fetch_seq") = 0)
+      .def("submit_plan", &AdmissionWorker::submit_plan, py::arg("tag"),
+           py::arg("page_ids"), py::arg("remote_pages"),
+           py::arg("token_to_req"), py::arg("is_valid"), py::arg("layer_name"),
+           py::arg("group_idx"), py::arg("request_ids"),
+           py::arg("request_generations"), py::arg("prompt_lens"),
+           py::arg("access_steps"), py::arg("tokens_per_page"),
+           py::arg("num_requests"), py::arg("staging_partition"),
+           py::arg("block_table_cpu"), py::arg("block_table_row_lens"),
+           py::arg("row_index_map"), py::arg("pinned_by_req") = std::nullopt)
+      .def("wait_plan", &AdmissionWorker::wait_plan, py::arg("tag"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("discard_plan", &AdmissionWorker::discard_plan, py::arg("tag"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("has_plan", &AdmissionWorker::has_plan, py::arg("tag"))
+      .def_property_readonly("plan_completed_count",
+                             &AdmissionWorker::plan_completed_count)
+      .def_property_readonly("plan_worker_tid",
+                             &AdmissionWorker::plan_worker_tid)
+      .def("pause_plans_for_test", &AdmissionWorker::pause_plans_for_test,
+           py::arg("paused"))
+      .def("wait_plan_started_for_test",
+           &AdmissionWorker::wait_plan_started_for_test, py::arg("tag"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("shutdown", &AdmissionWorker::shutdown,
+           py::call_guard<py::gil_scoped_release>())
       .def("mark_inputs_ready", &AdmissionWorker::mark_inputs_ready,
            py::arg("layer_name"))
       .def_property_readonly("marks_claimed",

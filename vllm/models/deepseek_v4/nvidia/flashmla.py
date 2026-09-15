@@ -59,7 +59,9 @@ from vllm.v1.unified_kv.split_attention import (
 )
 from vllm.v1.unified_kv.worker_placement import (
     EARLY_INPUTS_READY,
+    accept_worker_remaps,
     admit_worker_pages,
+    get_conserve_admission_pipeline,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -1208,7 +1210,6 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         config = get_unified_kv_config()
         if (
             not config.worker_page_placement
-            or config.conserve_pool
             or not getattr(config, "worker_placement_fast_path", False)
         ):
             return
@@ -1217,7 +1218,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             return
         from vllm.v1.unified_kv.worker_placement import get_admission_pipeline
 
-        pipeline = get_admission_pipeline(worker_lru)
+        if config.conserve_pool:
+            session = getattr(self._remote_staging_provider, "_peer_fetch", None)
+            if session is None or not getattr(session, "ready", False):
+                return
+            pipeline = get_conserve_admission_pipeline(worker_lru)
+        else:
+            pipeline = get_admission_pipeline(worker_lru)
         if pipeline is not None:
             pipeline.mark_inputs_ready(self.prefix)
 
@@ -2079,6 +2086,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # fetch claims the staging arena: drain waits for its copies, patches
         # the block table, and releases the arena.
         admission_pipeline = None
+        plan_pipeline = None
+        admission_plan = None
+        async_admission = False
         fast_path = getattr(
             unified_kv_config, "worker_placement_fast_path", False
         ) or getattr(unified_kv_config, "conserve_pool", False)
@@ -2088,6 +2098,18 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             )
 
             admission_pipeline = get_admission_pipeline(worker_lru)
+        elif (
+            worker_placement
+            and getattr(unified_kv_config, "worker_placement_fast_path", False)
+            and unified_kv_config.conserve_pool
+        ):
+            session = getattr(self._remote_staging_provider, "_peer_fetch", None)
+            if session is not None and getattr(session, "ready", False):
+                plan_pipeline = get_conserve_admission_pipeline(worker_lru)
+                if plan_pipeline is not None and EARLY_INPUTS_READY:
+                    # Padding above may have created a new token-to-request
+                    # tensor after detect's original mark. Include that write.
+                    plan_pipeline.mark_inputs_ready(self.prefix)
         if os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
             print(
                 f"ukv-drain {self.prefix}: pipeline={'Y' if admission_pipeline is not None else 'N'} "
@@ -2170,125 +2192,119 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 UKV_PEER_FETCH_FAULT_CTX_KEY
             ] = (UKV_FAULT_HOST_INELIGIBLE, 0)
             return
-        page_fetch_epoch_map = getattr(prepared, "page_fetch_epoch_map", None)
-        if page_fetch_epoch_map is None:
-            page_fetch_epoch_map = {}
-
-        # Hand this layer's admission to the worker thread as early as
-        # possible: grouping and planning then overlap the attention below.
-        # Only the compact layout carries the slot contract the worker needs.
-        async_admission = (
-            admission_pipeline is not None
-            and persistent_kv_cache is not None
-            and getattr(prepared, "compact_slots", False)
-        )
-        if os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
-            print(
-                f"ukv-drain {self.prefix}: async_admission={async_admission} "
-                f"ns={getattr(prepared, 'namespace_id', '?')} "
-                f"epoch={getattr(prepared, 'fetch_epoch', '?')} "
-                f"compact={getattr(prepared, 'compact_slots', '?')} "
-                f"consumed_ev={getattr(prepared, 'consumed_event', None) is not None} "
-                f"pkv={'Y' if persistent_kv_cache is not None else 'N'}",
-                flush=True,
-            )
-        if async_admission:
-            # The C++ admission worker owns the whole per-layer chain: it
-            # resolves each request's batch row from the req_id->row dict,
-            # reads block rows straight from the CPU block table, plans,
-            # copies, patches the persistent tables, commits, and replays
-            # the Python block-id mirror — zero per-request Python work.
-            bt_cpu = getattr(attn_metadata, "unified_kv_block_table_cpu", None)
-            bt_gpu = getattr(attn_metadata, "unified_kv_block_table_gpu", None)
-            bt_row_lens = getattr(
-                attn_metadata, "unified_kv_block_table_row_lens", None
-            )
-            row_index_map = getattr(
-                attn_metadata, "unified_kv_row_index_map", None
-            )
-            mirror_requests = getattr(
-                attn_metadata, "unified_kv_mirror_requests", None
-            )
-            if (
-                bt_cpu is None
-                or bt_gpu is None
-                or bt_row_lens is None
-                or row_index_map is None
-                or mirror_requests is None
-            ):
-                raise RuntimeError(
-                    "Unified KV async admission requires the C++ block-table "
-                    "patch inputs (block table tensors, row lengths, row "
-                    "index map, and the request dict) on the attention "
-                    "metadata."
-                )
-            # Diagnostic: which physical block table does each (layer, group)
-            # actually admit against? The stacked C4A family fan-out copies the
-            # representative group's cm, so sibling groups may be reading and
-            # patching a table that is not their own. One line per layer.
-            if _BT_PROBE_ENABLED:
-                _key = (self.prefix, worker_group_idx)
-                if _key not in _BT_PROBE_SEEN:
-                    _BT_PROBE_SEEN.add(_key)
-                    _BT_PROBE_PTRS.add(bt_cpu.data_ptr())
-                    print(
-                        f"ukv-btprobe layer={self.prefix} "
-                        f"group={worker_group_idx} "
-                        f"cpu_ptr={bt_cpu.data_ptr():#x} "
-                        f"gpu_ptr={bt_gpu.data_ptr():#x} "
-                        f"| layers={len(_BT_PROBE_SEEN)} "
-                        f"distinct_cpu_tables={len(_BT_PROBE_PTRS)}",
-                        flush=True,
-                    )
-            admission_pipeline.submit(
-                prepared=prepared,
-                provider=self._remote_staging_provider,
-                page_ids=split_miss.page_ids,
-                remote_pages=split_miss.remote_pages,
-                token_to_req=token_to_req,
-                is_valid=is_valid,
-                persistent_kv_cache=persistent_kv_cache,
-                layer_name=self.prefix,
-                group_idx=worker_group_idx,
-                num_requests=num_decodes,
-                request_ids=request_ids,
-                request_generations=request_generations,
-                prompt_lens=prompt_lens,
-                access_steps=(
-                    list(seq_lens_cpu)
-                    if seq_lens_cpu is not None
-                    else swa_metadata.seq_lens[:num_decodes].tolist()
-                ),
-                tokens_per_page=block_size,
-                staging_slot_base=getattr(prepared, "staging_slot_base", 0),
-                staging_partition=getattr(prepared, "staging_partition", 0),
-                block_table_cpu=bt_cpu,
-                block_table_gpu=bt_gpu,
-                block_table_row_lens=bt_row_lens,
-                row_index_map=row_index_map,
-                mirror_requests=mirror_requests,
-            )
-        # The local/remote counts depend on this layer's sparse selection and
-        # residency. FlashMLA plans may only be reused when those lengths are
-        # identical, so split passes plan through fresh per-call holders
-        # inside the captured segments.
-        if miss_trace is not None:
-            miss_trace["events"][0].record(torch.cuda.current_stream())
-
-        # One-graph fast path: local head + completion spin + remote tail +
-        # control snapshot in a single captured segment. The decision was
-        # made pre-publish (``prefused``); here the ticket only re-verifies
-        # the captured session and its in-graph wait capability.
-        fused_ticket = getattr(prepared, "ticket", None)
-        fused = (
-            prefused
-            and getattr(fused_ticket, "session", None) is self._fused_session
-            and getattr(fused_ticket, "supports_in_graph_wait", False)
-        )
-        _log_fused_split_default_path(
-            self, fused, fused_ticket, miss_trace, num_decode_tokens
-        )
         try:
+            page_fetch_epoch_map = getattr(prepared, "page_fetch_epoch_map", None)
+            if page_fetch_epoch_map is None:
+                page_fetch_epoch_map = {}
+
+            # Only ordinary admission owns automatic copy/patch/commit.
+            async_admission = (
+                admission_pipeline is not None
+                and persistent_kv_cache is not None
+                and getattr(prepared, "compact_slots", False)
+            )
+            plan_only = (
+                plan_pipeline is not None
+                and persistent_kv_cache is not None
+                and getattr(prepared, "compact_slots", False)
+            )
+            if async_admission or plan_only:
+                bt_cpu = getattr(attn_metadata, "unified_kv_block_table_cpu", None)
+                bt_gpu = getattr(attn_metadata, "unified_kv_block_table_gpu", None)
+                bt_row_lens = getattr(
+                    attn_metadata, "unified_kv_block_table_row_lens", None
+                )
+                row_index_map = getattr(
+                    attn_metadata, "unified_kv_row_index_map", None
+                )
+                mirror_requests = getattr(
+                    attn_metadata, "unified_kv_mirror_requests", None
+                )
+                if (
+                    bt_cpu is None
+                    or (async_admission and bt_gpu is None)
+                    or bt_row_lens is None
+                    or row_index_map is None
+                    or mirror_requests is None
+                ):
+                    raise RuntimeError(
+                        "Unified KV async admission requires block table tensors, "
+                        "row lengths, row index map, and the request dict."
+                    )
+                if _BT_PROBE_ENABLED:
+                    _key = (self.prefix, worker_group_idx)
+                    if _key not in _BT_PROBE_SEEN:
+                        _BT_PROBE_SEEN.add(_key)
+                        _BT_PROBE_PTRS.add(bt_cpu.data_ptr())
+                        gpu_ptr = bt_gpu.data_ptr() if bt_gpu is not None else 0
+                        print(
+                            f"ukv-btprobe layer={self.prefix} "
+                            f"group={worker_group_idx} "
+                            f"cpu_ptr={bt_cpu.data_ptr():#x} "
+                            f"gpu_ptr={gpu_ptr:#x} "
+                            f"| layers={len(_BT_PROBE_SEEN)} "
+                            f"distinct_cpu_tables={len(_BT_PROBE_PTRS)}",
+                            flush=True,
+                        )
+                admission_kwargs = dict(
+                    prepared=prepared,
+                    page_ids=split_miss.page_ids,
+                    remote_pages=split_miss.remote_pages,
+                    token_to_req=token_to_req,
+                    is_valid=is_valid,
+                    layer_name=self.prefix,
+                    group_idx=worker_group_idx,
+                    num_requests=num_decodes,
+                    request_ids=request_ids,
+                    request_generations=request_generations,
+                    prompt_lens=prompt_lens,
+                    access_steps=(
+                        list(seq_lens_cpu)
+                        if seq_lens_cpu is not None
+                        else swa_metadata.seq_lens[:num_decodes].tolist()
+                    ),
+                    tokens_per_page=block_size,
+                    block_table_cpu=bt_cpu,
+                    block_table_row_lens=bt_row_lens,
+                    row_index_map=row_index_map,
+                )
+                if plan_only:
+                    pending = self._remote_staging_provider.pending_remap_coordinator()
+                    if pending is None:
+                        raise RuntimeError(
+                            "conserved plan requires pending coordinator"
+                        )
+                    from vllm.v1.unified_kv.warm_pins import warm_pin_keys
+
+                    pins = set(pending.pinned_page_keys) | warm_pin_keys(
+                        layer_name=self.prefix, group_idx=worker_group_idx
+                    )
+                    admission_plan = plan_pipeline.submit_plan(
+                        **admission_kwargs, pending_remap_keys=pins,
+                    )
+                else:
+                    admission_pipeline.submit(
+                        **admission_kwargs,
+                        provider=self._remote_staging_provider,
+                        persistent_kv_cache=persistent_kv_cache,
+                        staging_slot_base=getattr(prepared, "staging_slot_base", 0),
+                        staging_partition=getattr(prepared, "staging_partition", 0),
+                        block_table_gpu=bt_gpu,
+                        mirror_requests=mirror_requests,
+                    )
+            if miss_trace is not None:
+                miss_trace["events"][0].record(torch.cuda.current_stream())
+
+            # Include fused setup in the prepared owner's exception scope.
+            fused_ticket = getattr(prepared, "ticket", None)
+            fused = (
+                prefused
+                and getattr(fused_ticket, "session", None) is self._fused_session
+                and getattr(fused_ticket, "supports_in_graph_wait", False)
+            )
+            _log_fused_split_default_path(
+                self, fused, fused_ticket, miss_trace, num_decode_tokens
+            )
             if fused:
                 # Replay (or first eager run) of the fused segment: the
                 # in-graph spin node orders the remote pass behind the fetch,
@@ -2493,7 +2509,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # after the fetch, so the consumer kernels queued above are never
             # gated on it.
             # Every published fetch needs a consumed edge, including
-            # conservation, whose writeback admission bypasses the pipeline.
+            # conservation, whose planner never waits for this event.
             if getattr(prepared, "consumed_event", None) is not None:
                 if async_admission:
                     admission_pipeline.signal_consumed(prepared)
@@ -2528,6 +2544,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         worker_row=worker_row,
                         worker_patch=worker_patch,
                         worker_group_idx=worker_group_idx,
+                        admission_plan=admission_plan,
                     )
                     self._remote_staging_provider.release_after_current_stream(prepared)
                     return
@@ -2722,6 +2739,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # record it and return normally so every rank stays in lockstep;
             # gpu_model_runner checks this after the full forward pass and
             # raises on every rank together.
+            # This must precede every release-finally: failure to retire native
+            # reads retains the prepared guard and forbids arena recycling.
+            plan_discard = getattr(prepared, "admission_plan_discard", None)
+            if plan_discard is not None:
+                plan_discard()
             try:
                 if async_admission:
                     # Unblock the worker thread; its result is discarded with
@@ -2731,19 +2753,26 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 # The abort must run even when discard rethrows a worker
                 # error: a skipped abort leaves the partition owned and the
                 # next step's begin_event fails closed with "already owned".
+                if unified_kv_config.conserve_pool and _bg_copy_worker is not None:
+                    # A partial accept may have queued jobs not yet on the GPU.
+                    _bg_copy_worker.drain()
                 torch.accelerator.synchronize()
                 self._remote_staging_provider.abort(prepared)
             get_forward_context().additional_kwargs[UKV_PEER_FETCH_FAULT_CTX_KEY] = (
                 fault.fault_code,
                 fault.fault_detail,
             )
-        except Exception:
-            # Error paths are rare; synchronize before recycling slots in case
-            # a CUDA launch succeeded before a later host-side exception.
+        except BaseException:
+            # Retirement failure must never enter the arena-release finally.
+            plan_discard = getattr(prepared, "admission_plan_discard", None)
+            if plan_discard is not None:
+                plan_discard()
             try:
                 if async_admission:
                     admission_pipeline.discard()
             finally:
+                if unified_kv_config.conserve_pool and _bg_copy_worker is not None:
+                    _bg_copy_worker.drain()
                 torch.accelerator.synchronize()
                 self._remote_staging_provider.abort(prepared)
             raise
@@ -2764,6 +2793,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         worker_row,
         worker_patch,
         worker_group_idx: int,
+        admission_plan=None,
     ) -> None:
         """Batched worker-placement admission for one split-attention layer.
 
@@ -2795,8 +2825,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 page_key=page_key,
             )
 
-        # The compact peer-fetch layout stages compact position i into arena
-        # slot i with the page list CSR-dense over the batch, so admission
+        # The compact peer-fetch layout stages position i into partition slot
+        # i with the page list CSR-dense over the batch, so admission
         # resolves remaps to slots arithmetically and copies the whole layer
         # in one pass; neither the page-slot table nor the page-key map is
         # ever materialized on this path.
@@ -2862,6 +2892,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 # by pending_flush() after the planner loop. One descriptor
                 # per layer per step is exactly the per-layer barrier's
                 # in-flight bound.
+                if admission_plan is not None:
+                    admission_plan.validate_remap(remap)
                 request_id = remap.request_id
                 producer_id = self._remote_staging_provider.peer_fetch_request_id(
                     request_id
@@ -2906,12 +2938,21 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         )
                         batch["slot"] = None
                     return False
-                backup_victim, overwrite_victim = pending.bind_pending_source(
-                    key,
-                    source_cache=source_cache,
-                    source_slot=source_slot,
-                    persistent_cache=persistent_kv_cache,
-                )
+                try:
+                    # Compact slots are relative; noncompact slots are absolute.
+                    if compact_slot_copy is not None:
+                        source_slot += prepared.staging_slot_base
+                    backup_victim, overwrite_victim = pending.bind_pending_source(
+                        key,
+                        source_cache=source_cache,
+                        source_slot=source_slot,
+                        persistent_cache=persistent_kv_cache,
+                    )
+                except Exception:
+                    # No copy thunk escaped, so this reservation can retire now.
+                    # The finally flush still publishes earlier accepted entries.
+                    pending.complete(key, success=False)
+                    raise
                 batch["entries"].append(
                     (
                         producer_id,
@@ -2998,6 +3039,31 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     bg_worker.submit(publish_job)
                 else:
                     publish_job()
+
+        if admission_plan is not None:
+            if pending_handler is None or compact_slot_copy is None:
+                raise RuntimeError(
+                    "plan-only acceptance requires conserved compact fetch"
+                )
+            try:
+                results = admission_plan.wait()
+                admission_plan.validate_results(
+                    results,
+                    requests=attn_metadata.unified_kv_mirror_requests,
+                    row_index_map=attn_metadata.unified_kv_row_index_map,
+                    row_lens=attn_metadata.unified_kv_block_table_row_lens,
+                )
+                for result in results:
+                    accept_worker_remaps(
+                        remaps=result.remaps,
+                        access_step=result.access_step,
+                        pending_remap_handler=pending_handler,
+                        compact_slot_base=0,
+                    )
+            finally:
+                pending_flush()
+            admission_plan.finish()
+            return
 
         pending_remap_keys = (
             set(pending.pinned_page_keys) if pending is not None else set()

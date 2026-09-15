@@ -3,9 +3,17 @@
 
 import pytest
 
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    get_request_block_hasher,
+    init_none_hash,
+    make_block_hash_with_group_id,
+)
+from vllm.v1.request import Request
 
 pytestmark = pytest.mark.cpu_test
 
@@ -13,6 +21,8 @@ pytestmark = pytest.mark.cpu_test
 def make_pool(
     num_gpu_blocks: int = 8,
     metrics_collector: KVCacheMetricsCollector | None = None,
+    *,
+    require_free_cache_hits: bool = False,
 ) -> BlockPool:
     return BlockPool(
         num_gpu_blocks=num_gpu_blocks,
@@ -20,6 +30,19 @@ def make_pool(
         hash_block_size=16,
         enable_kv_cache_events=True,
         metrics_collector=metrics_collector,
+        require_free_cache_hits=require_free_cache_hits,
+    )
+
+
+@pytest.fixture
+def cached_prefix_request():
+    init_none_hash(sha256)
+    return Request(
+        request_id="cached-prefix",
+        prompt_token_ids=list(range(16)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, sha256),
     )
 
 
@@ -103,6 +126,108 @@ def test_full_local_namespace_supports_prefix_cache_and_root_lookup():
     pool.evict_blocks({block.block_id})
     assert block.block_hash is None
     assert pool.get_cached_block(block_hash, [2]) is None
+
+
+@pytest.mark.parametrize("require_free_cache_hits", [False, True])
+@pytest.mark.parametrize("num_copies", [1, 2])
+def test_namespace_cached_hits_respect_ownership(
+    cached_prefix_request, require_free_cache_hits, num_copies
+):
+    pool = make_pool(require_free_cache_hits=require_free_cache_hits)
+    namespace = pool.get_or_create_namespace(2, enable_caching=True)
+    assert namespace.require_free_cache_hits is require_free_cache_hits
+    blocks = namespace.get_new_blocks(num_copies)
+    for block in blocks:
+        namespace.cache_full_blocks(
+            request=cached_prefix_request,
+            blocks=[block],
+            num_cached_blocks=0,
+            num_full_blocks=1,
+            block_size=16,
+            kv_cache_group_id=2,
+        )
+    block_hash = cached_prefix_request.block_hashes[0]
+    qualified_hash = make_block_hash_with_group_id(block_hash, 2)
+
+    for lookup_pool in (pool, namespace):
+        expected = None if require_free_cache_hits else [blocks[0]]
+        assert lookup_pool.get_cached_block(block_hash, [2]) == expected
+    assert [block.ref_cnt for block in blocks] == [1] * num_copies
+    assert namespace.get_num_free_blocks() == 7 - num_copies
+
+    # The earliest copy stays busy when two copies share the same hash.
+    pool.free_blocks([blocks[-1]])
+    selected = blocks[-1] if require_free_cache_hits else blocks[0]
+    free_before = namespace.free_block_queue.get_all_free_blocks()
+    for lookup_pool in (pool, namespace):
+        assert lookup_pool.get_cached_block(block_hash, [2]) == [selected]
+    assert namespace.free_block_queue.get_all_free_blocks() == free_before
+    assert [block.ref_cnt for block in blocks] == [1] * (num_copies - 1) + [0]
+    assert all(block.block_hash == qualified_hash for block in blocks)
+    assert all(
+        namespace.cached_block_hash_to_block.contain(qualified_hash, block.block_id)
+        for block in blocks
+    )
+    assert namespace.cached_block_count == num_copies
+
+
+@pytest.mark.parametrize("group_ids", [[0, 2], [2, 4]])
+@pytest.mark.parametrize("busy_index", [0, 1])
+def test_cross_group_busy_cache_miss_does_not_mutate_pool(
+    cached_prefix_request, group_ids, busy_index
+):
+    pool = make_pool(require_free_cache_hits=True)
+    group_pools = [
+        (
+            pool
+            if group_id == 0
+            else pool.get_or_create_namespace(group_id, enable_caching=True)
+        )
+        for group_id in group_ids
+    ]
+    blocks = []
+    for group_id, group_pool in zip(group_ids, group_pools, strict=True):
+        block = group_pool.get_new_blocks(1)[0]
+        group_pool.cache_full_blocks(
+            request=cached_prefix_request,
+            blocks=[block],
+            num_cached_blocks=0,
+            num_full_blocks=1,
+            block_size=16,
+            kv_cache_group_id=group_id,
+        )
+        blocks.append(block)
+    pool.free_blocks([blocks[1 - busy_index]])
+    block_hash = cached_prefix_request.block_hashes[0]
+    free_before = [
+        group_pool.free_block_queue.get_all_free_blocks() for group_pool in group_pools
+    ]
+    hashes_before = [block.block_hash for block in blocks]
+    refs_before = [block.ref_cnt for block in blocks]
+    pool.take_events()
+
+    assert pool.get_cached_block(block_hash, group_ids) is None
+
+    assert [block.ref_cnt for block in blocks] == refs_before
+    assert [block.block_hash for block in blocks] == hashes_before
+    assert [
+        group_pool.free_block_queue.get_all_free_blocks() for group_pool in group_pools
+    ] == free_before
+    for group_id, group_pool, block in zip(group_ids, group_pools, blocks, strict=True):
+        assert (
+            group_pool.cached_block_hash_to_block.get_one_block(
+                make_block_hash_with_group_id(block_hash, group_id)
+            )
+            is block
+        )
+        assert len(group_pool.cached_block_hash_to_block) == 1
+        assert group_pool.cached_block_count == 1
+        assert group_pool.cached_block_hashes_by_block == {}
+    assert pool.take_events() == []
+
+    pool.free_blocks([blocks[busy_index]])
+    assert pool.get_cached_block(block_hash, group_ids) == blocks
+    assert all(block.ref_cnt == 0 for block in blocks)
 
 
 def test_namespace_prefix_cache_is_disabled_fail_closed():

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import msgspec
 import numpy as np
+import torch
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
@@ -82,6 +83,202 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._peer_fetch_pending_producer: tuple | None = None
         if unified_kv_config.peer_fetch_enabled:
             self._peer_fetch_negotiator = PeerFetchNegotiator(self)
+        self._archive = None
+        self._archive_mirrors = {}
+        self._archive_peer_versions = {}
+        self._archive_pending_offers = {}
+        self._archive_cancelled_pending = {}
+        self._archive_frozen_requests = {}
+        self._archive_local_retired = {}
+        self._archive_local_finished = set()
+        if unified_kv_config.archive_enabled:
+            from vllm.distributed.kv_transfer.kv_connector.v1.nixl.archive_worker import (  # noqa: E501
+                NixlArchiveWorker,
+            )
+
+            self._archive = NixlArchiveWorker(self)
+
+    def _track_archive_source(self, req_id: str, meta: ReqMeta) -> None:
+        if self._archive is None or meta.remote is None:
+            return
+        from vllm.v1.unified_kv.archive import ArchiveSourceMirror
+        from vllm.v1.unified_kv.replacement import register_archive_source
+
+        rows = meta.remote.block_ids
+        groups = self.kv_cache_config.kv_cache_groups
+        if len(rows) != len(groups):
+            return
+        mirror = ArchiveSourceMirror(
+            request_generation=meta.local_request_generation,
+            handoff_epoch=meta.handoff_epoch,
+            producer_pages_by_layer={
+                layer: tuple(rows[index])
+                for index, group in enumerate(groups)
+                for layer in group.layer_names
+            },
+            conserve_pool=self._unified_kv_conserve_pool,
+        )
+        self._archive_mirrors[req_id] = mirror
+        register_archive_source(req_id, mirror)
+
+    def prepare_unified_kv_archives(self, metadata, snapshot) -> None:
+        if self._archive is None:
+            return
+        commands = getattr(metadata, "unified_kv_archive_commands", ())
+        freezes = [command for command in commands if command["kind"] == "freeze"]
+        if not freezes:
+            return
+        from dataclasses import fields
+
+        from vllm.v1.unified_kv.archive import (
+            ArchiveGroupSpec,
+            ArchivePlan,
+            plan_archive_pages,
+        )
+        from vllm.v1.unified_kv.staging_provider import drain_archive_remaps
+
+        # The model runner has already joined admission/patch workers. This
+        # final drain patches their last remaps before any CPU row is removed.
+        drain_archive_remaps(wait=True)
+        for command in freezes:
+            archive_id, req_id = command["archive_id"], command["request_id"]
+            self._archive_frozen_requests[archive_id] = req_id
+            spec = command["spec"]
+            try:
+                mirror = self._archive_mirrors.get(req_id)
+                if mirror is None:
+                    raise ValueError(
+                        "archive source provenance is unavailable: missing"
+                    )
+                if not mirror.valid:
+                    raise ValueError(
+                        "archive source provenance is unavailable: "
+                        f"{mirror.invalid_reason}"
+                    )
+                if (
+                    mirror.request_generation != spec["consumer_generation"]
+                    or mirror.handoff_epoch != spec["handoff_epoch"]
+                ):
+                    raise ValueError(
+                        "archive source provenance is unavailable: identity mismatch "
+                        f"mirror={mirror.request_generation}/{mirror.handoff_epoch} "
+                        f"request={spec['consumer_generation']}/{spec['handoff_epoch']}"
+                    )
+                if (
+                    self._archive_peer_versions.get(spec["producer_engine_id"], {}).get(
+                        self.tp_rank
+                    )
+                    != 1
+                ):
+                    raise ValueError("producer does not support archive protocol")
+                captured = snapshot(req_id)
+                if captured is None or captured[0] != spec["consumer_generation"]:
+                    raise ValueError("archive worker generation is stale")
+                rows = [list(row) for row in captured[1]]
+                groups = tuple(ArchiveGroupSpec(**group) for group in spec["groups"])
+                scheduler_rows = spec["scheduler_blocks"]
+                if len(rows) != len(scheduler_rows):
+                    raise ValueError("archive block table geometry changed")
+                for group in groups:
+                    if group.sliding_window is not None:
+                        # Window blocks may have been freed on the scheduler
+                        # before its finished notification reached this row.
+                        live = scheduler_rows[group.group_id]
+                        row = rows[group.group_id]
+                        rows[group.group_id] = [
+                            block if index < len(live) and live[index] == block else 0
+                            for index, block in enumerate(row)
+                        ]
+                diagnostics = {}
+                boundary, pages = plan_archive_pages(
+                    groups=groups,
+                    decode_block_ids_by_group=tuple(tuple(row) for row in rows),
+                    producer_block_ids_by_layer=mirror.snapshot(),
+                    computed_tokens=spec["computed_tokens"],
+                    hash_tokens=len(spec["block_hashes"]) * spec["hash_block_size"],
+                    scheduler_block_size=spec["scheduler_block_size"],
+                    use_eagle=spec["use_eagle"],
+                    min_tokens=spec["num_prompt_tokens"],
+                    producer_computed_tokens=spec["producer_computed_tokens"],
+                    diagnostics=diagnostics,
+                )
+                if boundary <= spec["num_prompt_tokens"]:
+                    raise ValueError(
+                        f"no recoverable generated-token boundary: {diagnostics} "
+                        f"computed={spec['computed_tokens']}"
+                    )
+                values = {
+                    item.name: spec[item.name]
+                    for item in fields(ArchivePlan)
+                    if item.name in spec
+                }
+                values.update(
+                    tp_rank=self.tp_rank,
+                    num_tokens=boundary,
+                    token_ids=tuple(spec["token_ids"][:boundary]),
+                    block_hashes=tuple(
+                        spec["block_hashes"][: boundary // spec["hash_block_size"]]
+                    ),
+                    pages=pages,
+                )
+                plan = ArchivePlan(**values)
+                plan.validate()
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream())
+                self._archive_pending_offers[archive_id] = (plan, ready)
+            except (ValueError, KeyError, IndexError, TypeError) as error:
+                self._archive.events.append(
+                    {
+                        "kind": "failed",
+                        "archive_id": archive_id,
+                        "rank": self.tp_rank,
+                        "payload": {
+                            "request_id": req_id,
+                            "reason": str(error),
+                            "quarantined": False,
+                        },
+                    }
+                )
+
+    def _poll_archives(self) -> None:
+        if self._archive is None:
+            return
+        from vllm.v1.unified_kv.staging_provider import drain_archive_remaps
+
+        if getattr(self, "_demand_terminal_pending", ()):
+            drain_archive_remaps()
+        for archive_id, (plan, ready) in list(self._archive_pending_offers.items()):
+            if ready.query():
+                del self._archive_pending_offers[archive_id]
+                cancelled = self._archive_cancelled_pending.pop(archive_id, None)
+                if cancelled is not None:
+                    self._retire_unoffered_archive(archive_id, plan.consumer_request_id)
+                else:
+                    try:
+                        self._archive.offer(plan)
+                    except (ValueError, KeyError, TypeError) as error:
+                        self._archive.events.append({
+                            "kind": "failed", "archive_id": archive_id,
+                            "rank": self.tp_rank,
+                            "payload": {"request_id": plan.consumer_request_id,
+                                        "reason": str(error), "quarantined": False},
+                        })
+        self._archive.poll()
+
+    def _retire_unoffered_archive(self, archive_id: str, req_id: str) -> None:
+        if archive_id in self._archive_local_retired:
+            return
+        self._archive_local_retired[archive_id] = req_id
+        self._archive.events.append({
+            "kind": "retired", "archive_id": archive_id, "rank": self.tp_rank,
+            "payload": {"request_id": req_id, "committed": False},
+        })
+
+    def _archive_holds_request(self, req_id: str) -> bool:
+        return getattr(self, "_archive", None) is not None and (
+            req_id in self._archive_frozen_requests.values()
+            or self._archive.holds_request(req_id)
+        )
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """
@@ -89,6 +286,34 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         We check for these trnxs to complete in each step().
         """
         self._refresh_unified_kv_lease_exempt(metadata)
+        archive = getattr(self, "_archive", None)
+        if archive is not None:
+            from vllm.v1.unified_kv.replacement import release_archive_source
+
+            commands = []
+            for command in metadata.unified_kv_archive_commands:
+                kind, archive_id = command["kind"], command["archive_id"]
+                if kind == "freeze":
+                    continue
+                if kind == "cancel" and archive_id in self._archive_pending_offers:
+                    self._archive_cancelled_pending[archive_id] = command
+                    continue
+                if kind == "cancel":
+                    req_id = self._archive_frozen_requests.get(archive_id)
+                    if req_id is not None and not archive.holds_request(req_id):
+                        self._retire_unoffered_archive(archive_id, req_id)
+                        continue
+                if kind == "release":
+                    req_id = self._archive_frozen_requests.pop(archive_id, None)
+                    if req_id is not None:
+                        self._archive_mirrors.pop(req_id, None)
+                        release_archive_source(req_id)
+                    local_req = self._archive_local_retired.pop(archive_id, None)
+                    if local_req is not None:
+                        self._archive_local_finished.add(local_req)
+                        continue
+                commands.append(command)
+            archive.start(tuple(commands))
         for req_id, meta in metadata.reqs_to_recv.items():
             meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
                 meta.local_block_ids
@@ -113,6 +338,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         f"Unified KV NIXL request {req_id!r} was registered twice."
                     )
                 self._demand_fetch_requests[req_id] = meta
+            if archive is not None:
+                self._track_archive_source(req_id, meta)
             if remote_engine_id not in self._remote_agents:
                 # Initiate handshake with remote engine to exchange metadata.
                 with self._handshake_lock:
@@ -337,7 +564,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             engine_id = meta.remote.engine_id
             pages_by_group: dict[int, set[int]] = {}
             decode_owned_pages_by_group: dict[int, set[int]] = {}
-            peer_fetch_enabled = getattr(self, "_peer_fetch_negotiator", None) is not None
+            peer_fetch_enabled = (
+                getattr(self, "_peer_fetch_negotiator", None) is not None
+            )
             for transfer in meta.static_warm_transfers:
                 if transfer.transfer_mode == "partial":
                     if not peer_fetch_enabled:
@@ -663,6 +892,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             for notif in notifs:
                 # §9 messages carry msgpack, so they must be claimed before the
                 # request-id decoding below.
+                archive = getattr(self, "_archive", None)
+                if archive is not None and archive.handle_notification(notif):
+                    continue
+                if notif.startswith(b"UKV_ARCHIVE_"):
+                    # Optional messages from a mismatched peer must never reach
+                    # the legacy UTF-8 request-id parser.
+                    continue
                 if negotiator is not None and negotiator.handle_notification(notif):
                     continue
                 if notif.startswith(UKV_WARM_DONE):
@@ -727,6 +963,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     def _send_demand_terminal_notifications(self) -> None:
         now = time.monotonic()
         for req_id in list(self._demand_terminal_pending):
+            if self._archive_holds_request(req_id):
+                continue
             deadline = self._demand_terminal_deadlines.get(req_id)
             if deadline is not None and now >= deadline:
                 logger.warning(
@@ -792,7 +1030,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 self._demand_fetch_requests.pop(req_id, None)
 
     def on_unified_kv_warm_ack(
-        self, *, prefill_request_id: int, producer_request_id: str
+        self,
+        *,
+        prefill_request_id: int,
+        producer_request_id: str,
+        request_generation: int | None = None,
+        handoff_epoch: int | None = None,
     ) -> None:
         """Drop the warm-release state and pins once the producer has marked.
 
@@ -801,6 +1044,29 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         """
         for req_id, payload in list(self._pending_warm_releases.items()):
             if int(payload["prefill_request_id"]) == int(prefill_request_id):
+                if producer_request_id != payload["producer_request_id"]:
+                    continue
+                if (
+                    request_generation is not None
+                    and request_generation != payload["request_generation"]
+                ):
+                    continue
+                if (
+                    handoff_epoch is not None
+                    and handoff_epoch != payload["handoff_epoch"]
+                ):
+                    continue
+                mirror = getattr(self, "_archive_mirrors", {}).get(req_id)
+                if mirror is not None:
+                    for group_id, pages in payload["pages_by_group"].items():
+                        group = self.kv_cache_config.kv_cache_groups[group_id]
+                        for layer in group.layer_names:
+                            mirror.mark_decode_owned(
+                                layer,
+                                tuple(pages),
+                                request_generation=mirror.request_generation,
+                                handoff_epoch=payload["handoff_epoch"],
+                            )
                 self._pending_warm_releases.pop(req_id, None)
                 self._warm_release_sent.discard(req_id)
                 if self._unified_kv_conserve_pool:
@@ -823,6 +1089,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 negotiator.retire_request_owner(prefill_request_id)
         self._pending_warm_releases.pop(req_id, None)
         self._warm_release_sent.discard(req_id)
+        if getattr(self, "_archive", None) is not None:
+            from vllm.v1.unified_kv.replacement import release_archive_source
+
+            self._archive_mirrors.pop(req_id, None)
+            release_archive_source(req_id)
         from vllm.v1.unified_kv.warm_pins import release_warm_pins
 
         release_warm_pins(req_id)
@@ -869,6 +1140,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self, finished_req_ids: set[str] | None = None
     ) -> tuple[set[str], set[str]]:
         done_sending, done_recving = super().get_finished(finished_req_ids)
+        archive = getattr(self, "_archive", None)
+        if archive is not None:
+            self._poll_archives()
+            done_sending.update(archive.take_finished())
+            done_sending.update(self._archive_local_finished)
+            self._archive_local_finished.clear()
         self._send_pending_warm_releases()
         if finished_req_ids:
             newly_finished = finished_req_ids & self._demand_fetch_requests.keys()
@@ -880,7 +1157,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 # pages can never be evicted and the queued warm release is
                 # moot. Dropping it here avoids a straggler WARM_DONE racing
                 # the producer's retirement of the same request.
-                self._pending_warm_releases.pop(req_id, None)
+                if not self._archive_holds_request(req_id):
+                    self._pending_warm_releases.pop(req_id, None)
         self._send_demand_terminal_notifications()
         return done_sending, done_recving
 

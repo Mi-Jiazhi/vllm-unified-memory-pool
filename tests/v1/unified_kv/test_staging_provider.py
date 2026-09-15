@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -1131,3 +1133,205 @@ def test_wait_host_debug_fault_aborts_and_rolls_back(monkeypatch):
         PageResidencyState.REMOTE
     )
     assert provider.arena.free_pages == provider.arena.capacity_pages
+
+
+@pytest.mark.parametrize("provider_factory", [_provider, _worker_provider])
+@pytest.mark.parametrize("failure", [None, "order_stream", "check_fault", "stale"])
+@pytest.mark.parametrize("discard_clears_guard", [False, True])
+def test_abort_discards_admission_plan_before_closing_and_releasing(
+    monkeypatch, provider_factory, failure, discard_clears_guard
+):
+    provider, _ = provider_factory()
+    prepared = provider.submit(**_inputs())
+    assert prepared.admission_plan_discard is None
+    guard_field = prepared.__dataclass_fields__["admission_plan_discard"]
+    assert not guard_field.compare
+    assert not guard_field.repr
+    calls = Mock()
+    calls.close = Mock(wraps=prepared.ticket.close)
+    prepared.ticket = SimpleNamespace(
+        close=calls.close,
+        order_stream=Mock(),
+        check_fault=Mock(),
+    )
+    release_name = (
+        "_release_event_locked"
+        if provider.uses_exclusive_workspace
+        else "release_event"
+    )
+    calls.release = Mock(wraps=getattr(provider.arena, release_name))
+    monkeypatch.setattr(provider.arena, release_name, calls.release)
+
+    def discard():
+        assert not prepared.released
+        assert provider.arena.free_pages < provider.arena.capacity_pages
+        calls.close.assert_not_called()
+        if discard_clears_guard:
+            prepared.admission_plan_discard = None
+
+    calls.discard = Mock(side_effect=discard)
+    prepared.admission_plan_discard = calls.discard
+    monkeypatch.setattr(staging_provider, "_fault_check_debug", True)
+    if failure is None:
+        provider.abort(prepared)
+    else:
+        if failure == "stale":
+            monkeypatch.setattr(provider.arena, "is_stale", lambda *args: True)
+            operation = provider.wait_host
+            error = "stale epoch"
+        else:
+            error = f"{failure} failed"
+            getattr(prepared.ticket, failure).side_effect = RuntimeError(error)
+            operation = (
+                provider.wait_stream
+                if failure == "order_stream"
+                else provider.wait_host
+            )
+        with pytest.raises(RuntimeError, match=error):
+            operation(prepared)
+
+    provider.abort(prepared)
+    assert [call[0] for call in calls.mock_calls] == ["discard", "close", "release"]
+    assert prepared.admission_plan_discard is None
+    assert prepared.released
+    assert provider.arena.free_pages == provider.arena.capacity_pages
+
+
+@pytest.mark.parametrize("provider_factory", [_provider, _worker_provider])
+@pytest.mark.parametrize("failure", [None, "order_stream", "check_fault", "stale"])
+def test_abort_keeps_staging_and_guard_when_admission_plan_cannot_retire(
+    monkeypatch, provider_factory, failure
+):
+    provider, _ = provider_factory()
+    prepared = provider.submit(**_inputs())
+    ticket = prepared.ticket
+    staging_cache = prepared.staging_cache
+    calls = Mock()
+    calls.close = Mock(wraps=ticket.close)
+    monkeypatch.setattr(ticket, "close", calls.close)
+    release_name = (
+        "_release_event_locked"
+        if provider.uses_exclusive_workspace
+        else "release_event"
+    )
+    calls.release = Mock(wraps=getattr(provider.arena, release_name))
+    monkeypatch.setattr(provider.arena, release_name, calls.release)
+    calls.discard = Mock(side_effect=RuntimeError("native reads cannot be retired"))
+    prepared.admission_plan_discard = calls.discard
+    free_pages = provider.arena.free_pages
+    operation = provider.abort
+    if failure == "stale":
+        monkeypatch.setattr(provider.arena, "is_stale", lambda *args: True)
+        operation = provider.wait_host
+    elif failure is not None:
+        prepared.ticket = SimpleNamespace(
+            close=calls.close,
+            order_stream=Mock(),
+            check_fault=Mock(),
+        )
+        getattr(prepared.ticket, failure).side_effect = RuntimeError(failure)
+        operation = (
+            provider.wait_stream if failure == "order_stream" else provider.wait_host
+        )
+    fetch_ticket = prepared.ticket
+    monkeypatch.setattr(staging_provider, "_fault_check_debug", True)
+
+    with pytest.raises(RuntimeError, match="native reads cannot be retired"):
+        operation(prepared)
+
+    calls.close.assert_not_called()
+    calls.release.assert_not_called()
+    assert not ticket.closed
+    assert not prepared.released
+    assert prepared.admission_plan_discard is calls.discard
+    assert prepared.ticket is fetch_ticket
+    assert prepared.staging_cache is staging_cache
+    assert provider.arena.free_pages == free_pages
+
+    calls.discard.side_effect = None
+    provider.abort(prepared)
+    provider.abort(prepared)
+
+    discard_attempts = 3 if failure == "stale" else 2
+    assert [call[0] for call in calls.mock_calls] == [
+        *(["discard"] * discard_attempts),
+        "close",
+        "release",
+    ]
+    assert ticket.closed
+    assert prepared.admission_plan_discard is None
+    assert prepared.released
+    assert provider.arena.free_pages == provider.arena.capacity_pages
+
+
+@pytest.mark.parametrize("provider_factory", [_provider, _worker_provider])
+@pytest.mark.parametrize(
+    "release_name", ["release_after_host_sync", "release_after_current_stream"]
+)
+def test_release_rejects_pending_admission_plan_before_any_side_effect(
+    monkeypatch, provider_factory, release_name
+):
+    provider, _ = provider_factory()
+    prepared = provider.submit(**_inputs())
+    provider.wait(prepared)
+    discard = Mock()
+    prepared.admission_plan_discard = discard
+    release = getattr(provider, release_name)
+    event = SimpleNamespace(record=Mock(), synchronize=Mock())
+    make_event = Mock(return_value=event)
+    monkeypatch.setattr(torch.cuda, "Event", make_event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
+    free_pages = provider.arena.free_pages
+
+    with pytest.raises(RuntimeError, match="pending admission plan"):
+        release(prepared)
+
+    discard.assert_not_called()
+    make_event.assert_not_called()
+    assert prepared.admission_plan_discard is discard
+    assert not prepared.released
+    assert not prepared.ticket.closed
+    assert provider.arena.free_pages == free_pages
+
+    prepared.admission_plan_discard = None
+    release(prepared)
+    release(prepared)
+
+    expected_events = int(
+        release_name == "release_after_current_stream"
+        or not provider.uses_exclusive_workspace
+    )
+    assert make_event.call_count == expected_events
+    assert event.record.call_count == expected_events
+    assert event.synchronize.call_count == expected_events
+    assert prepared.released
+    assert provider.arena.free_pages == provider.arena.capacity_pages
+
+    prepared.admission_plan_discard = discard
+    with pytest.raises(RuntimeError, match="pending admission plan"):
+        release(prepared)
+    discard.assert_not_called()
+    assert make_event.call_count == expected_events
+    prepared.admission_plan_discard = None
+    release(prepared)
+
+
+@pytest.mark.parametrize("provider_factory", [_provider, _worker_provider])
+def test_abort_discards_pending_plan_even_when_already_released(
+    monkeypatch, provider_factory
+):
+    provider, _ = provider_factory()
+    prepared = provider.submit(**_inputs())
+    provider.abort(prepared)
+    close = Mock()
+    monkeypatch.setattr(prepared.ticket, "close", close)
+    discard = Mock()
+    prepared.admission_plan_discard = discard
+
+    provider.abort(prepared)
+    provider.abort(prepared)
+
+    discard.assert_called_once_with()
+    close.assert_not_called()
+    assert prepared.admission_plan_discard is None
+    assert prepared.released

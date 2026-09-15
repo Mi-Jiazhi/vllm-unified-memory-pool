@@ -51,6 +51,15 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        self._archive = None
+        if get_unified_kv_config().archive_enabled:
+            from vllm.distributed.kv_transfer.kv_connector.v1.nixl.archive_scheduler import (  # noqa: E501
+                NixlArchiveScheduler,
+            )
+
+            self._archive = NixlArchiveScheduler(self)
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -288,6 +297,13 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             params["do_remote_prefill"] = False
             return False, None
 
+        archive = getattr(self, "_archive", None)
+        if (
+            is_d_node
+            and archive is not None
+            and archive.request_finished(request, block_ids)
+        ):
+            return True, None
         if is_d_node and not self.is_bidirectional_kv_xfer_enabled:
             return False, None
 

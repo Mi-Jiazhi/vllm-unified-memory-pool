@@ -18,6 +18,51 @@ from vllm.v1.unified_kv.config import (
 pytestmark = pytest.mark.cpu_test
 
 
+def test_archive_defaults_and_explicit_budgets():
+    config = get_unified_kv_config({"UNIFIED_KV_CONSERVE_POOL": "0"})
+    assert not config.archive_enabled
+    assert config.archive_timeout_s == 3.0
+    assert config.archive_max_inflight == 1
+    assert config.archive_max_blocks == 8192
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_CONSERVE_POOL": "0",
+            "UNIFIED_KV_ARCHIVE_ENABLED": "1",
+            "UNIFIED_KV_ARCHIVE_TIMEOUT_S": "2.5",
+            "UNIFIED_KV_ARCHIVE_MAX_INFLIGHT": "2",
+            "UNIFIED_KV_ARCHIVE_MAX_BLOCKS": "1024",
+        }
+    )
+    assert config.archive_enabled
+    assert config.archive_timeout_s == 2.5
+    assert config.archive_max_inflight == 2
+    assert config.archive_max_blocks == 1024
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "0", "-1"])
+def test_archive_timeout_must_be_finite_and_positive(value):
+    with pytest.raises(ValueError, match="ARCHIVE_TIMEOUT_S"):
+        get_unified_kv_config(
+            {
+                "UNIFIED_KV_CONSERVE_POOL": "0",
+                "UNIFIED_KV_ARCHIVE_TIMEOUT_S": value,
+            }
+        )
+
+
+@pytest.mark.parametrize("name", ["MAX_INFLIGHT", "MAX_BLOCKS"])
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_archive_budgets_must_be_positive(name, value):
+    with pytest.raises(ValueError):
+        get_unified_kv_config(
+            {
+                "UNIFIED_KV_CONSERVE_POOL": "0",
+                f"UNIFIED_KV_ARCHIVE_{name}": value,
+            }
+        )
+
+
 def test_default_config_disables_unified_kv():
     config = get_unified_kv_config({})
 

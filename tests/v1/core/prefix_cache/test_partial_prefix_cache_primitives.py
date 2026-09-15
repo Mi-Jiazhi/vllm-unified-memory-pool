@@ -55,6 +55,7 @@ def cache_full_block_and_partial_tail(
     token_ids: list[int],
     *,
     enable_kv_cache_events: bool = False,
+    require_free_cache_hits: bool = False,
 ) -> tuple[BlockPool, Request, list[KVCacheBlock], BlockHash]:
     hash_block_size = 2
     block_size = 6
@@ -65,6 +66,7 @@ def cache_full_block_and_partial_tail(
         enable_caching=True,
         hash_block_size=hash_block_size,
         enable_kv_cache_events=enable_kv_cache_events,
+        require_free_cache_hits=require_free_cache_hits,
     )
     blocks = pool.get_new_blocks(2)
 
@@ -85,6 +87,83 @@ def cache_full_block_and_partial_tail(
         block_size=block_size,
     )
     return pool, req, blocks, partial_hash
+
+
+@pytest.mark.parametrize("require_free_cache_hits", [False, True])
+@pytest.mark.parametrize("entry_kind", ["primary", "additional", "promoted_full"])
+def test_partial_cache_hit_ownership_through_full_promotion(
+    require_free_cache_hits, entry_kind
+):
+    pool, req, blocks, primary_hash = cache_full_block_and_partial_tail(
+        list(range(10)), require_free_cache_hits=require_free_cache_hits
+    )
+    tail = blocks[1]
+    additional_hash = boundary_hash(req, 2, 8)
+    additional_key = pool.cache_partial_block(
+        request=req,
+        block=tail,
+        num_tokens=8,
+        kv_cache_group_id=0,
+        block_size=6,
+    )
+    assert tail.block_hash == kv_cache_utils.make_block_hash_with_group_id(
+        primary_hash, 0
+    )
+    assert pool.cached_block_hashes_by_block[tail.block_id] == {additional_key}
+    target_hash = primary_hash if entry_kind == "primary" else additional_hash
+
+    if entry_kind == "promoted_full":
+        req.append_output_token_ids([10, 11])
+        pool.cache_full_blocks(
+            request=req,
+            blocks=blocks,
+            num_cached_blocks=1,
+            num_full_blocks=2,
+            block_size=6,
+            kv_cache_group_id=0,
+        )
+        target_hash = boundary_hash(req, 2, 12)
+        assert tail.block_hash == kv_cache_utils.make_block_hash_with_group_id(
+            target_hash, 0
+        )
+        assert tail.block_id not in pool.cached_block_hashes_by_block
+        for old_hash in (primary_hash, additional_hash):
+            assert not pool.cached_block_hash_to_block.contain(
+                kv_cache_utils.make_block_hash_with_group_id(old_hash, 0),
+                tail.block_id,
+            )
+
+    hashes_before = tail.block_hash
+    extra_keys_before = set(pool.cached_block_hashes_by_block.get(tail.block_id, ()))
+    expected_busy = None if require_free_cache_hits else [tail]
+    assert pool.get_cached_block(target_hash, [0]) == expected_busy
+    assert tail.ref_cnt == 1
+    assert pool.get_num_free_blocks() == 0
+    assert tail.block_hash == hashes_before
+    assert pool.cached_block_hashes_by_block.get(tail.block_id, set()) == (
+        extra_keys_before
+    )
+    if not require_free_cache_hits:
+        # Native APC still lets another request hold a live writer's block.
+        shared = pool.get_cached_block(target_hash, [0])
+        assert shared == [tail]
+        pool.touch(shared)
+        assert tail.ref_cnt == 2
+        pool.free_blocks(shared)
+        assert tail.ref_cnt == 1
+
+    pool.free_blocks(blocks)
+    assert pool.get_num_free_blocks() == 2
+    reusable = pool.get_cached_block(target_hash, [0])
+    assert reusable == [tail]
+    assert tail.ref_cnt == 0
+    pool.touch(reusable)
+    assert tail.ref_cnt == 1
+    assert pool.get_num_free_blocks() == 1
+    assert pool.get_cached_block(target_hash, [0]) == expected_busy
+    pool.free_blocks(reusable)
+    assert pool.get_cached_block(target_hash, [0]) == [tail]
+    assert pool.get_num_free_blocks() == 2
 
 
 def test_boundary_hashes_reuse_fine_grained_chain():

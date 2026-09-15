@@ -132,6 +132,71 @@ class C4ABundleAllocator:
             acquired.append(block)
         return acquired
 
+    def install_hit_blocks(
+        self,
+        request_id: str,
+        namespace_id: int,
+        blocks: Iterable[KVCacheBlock],
+    ) -> list[KVCacheBlock]:
+        """Install prefix-cache hit blocks as the request's leading pages.
+
+        A cache hit hands the request physical blocks that already carry its
+        prefix bytes, so those pages ARE the request's first bundle indices:
+        ``cursors`` advance past them and every later ``acquire`` continues
+        from there, preserving the positional pairing with the consumer's
+        warm-set construction order.
+
+        The first sibling group to install creates the bundle entries; every
+        other sibling must resolve to the same physical blocks, because their
+        ``(hash, group_id)`` keys were registered on one shared block (the
+        sibling branch of ``BlockPool.cache_full_blocks``). A different block
+        at the same position means the hash chains diverged, which would pair
+        two layers' pages onto different bytes — fail closed instead.
+
+        Unlike ``acquire``, this must not call ``_check_occupancy``: a shared
+        cache-hit block's pool reference count counts every request's layers,
+        while this bundle's occupancy counts only this request's, so the two
+        legitimately diverge for concurrent hits on the same prefix.
+        """
+        bundle = self._bundles.setdefault(request_id, _RequestBundle())
+        index = bundle.cursors.get(namespace_id, 0)
+        installed: list[KVCacheBlock] = []
+        for block in blocks:
+            if block.is_null:
+                # A null holds no physical page and consumes no bundle index.
+                continue
+            while index >= len(bundle):
+                bundle.blocks.append(None)
+                bundle.holders.append(set())
+            if namespace_id in bundle.holders[index]:
+                raise BundleConsistencyError(
+                    f"Bundle index {index} of request {request_id!r} is "
+                    f"already held by layer {namespace_id}."
+                )
+            existing = bundle.blocks[index]
+            if existing is None:
+                if block.block_id in bundle.index_by_block_id:
+                    raise BundleConsistencyError(
+                        f"Block {block.block_id} would occupy two bundle "
+                        f"indices of request {request_id!r}."
+                    )
+                bundle.blocks[index] = block
+                bundle.index_by_block_id[block.block_id] = index
+            elif existing is not block:
+                raise BundleConsistencyError(
+                    f"Sibling group {namespace_id} hit block {block.block_id} "
+                    f"at bundle index {index} of request {request_id!r}, but "
+                    f"an earlier sibling installed block {existing.block_id}. "
+                    "The per-group hash chains diverged."
+                )
+            self.block_pool.touch([block])
+            bundle.holders[index].add(namespace_id)
+            installed.append(block)
+            index += 1
+        if index != bundle.cursors.get(namespace_id, 0):
+            bundle.cursors[namespace_id] = index
+        return installed
+
     def release(
         self,
         request_id: str,

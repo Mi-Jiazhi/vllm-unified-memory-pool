@@ -289,7 +289,16 @@ class SingleTypeKVCacheManager(ABC):
             new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
 
         # Touch the computed blocks to make sure they won't be evicted.
-        if self.enable_caching:
+        if self.bundle_allocator is not None:
+            # Bundle groups pair pages positionally, so hit blocks must enter
+            # the bundle (advancing the layer's cursor) rather than only
+            # bumping the pool refcount: a later acquire would otherwise
+            # re-allocate fresh blocks at those indices and break the
+            # producer/consumer warm-set pairing.
+            self.bundle_allocator.install_hit_blocks(
+                request_id, self.namespace_id, new_computed_blocks
+            )
+        elif self.enable_caching:
             self.block_pool.touch(new_computed_blocks)
         else:
             assert not any(new_computed_blocks), (

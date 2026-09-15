@@ -118,12 +118,26 @@ class KVCacheCoordinator(ABC):
         )
         self.scheduler_block_size = scheduler_block_size
 
+        unified_kv_config = get_unified_kv_config()
         self.block_pool = BlockPool(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
             hash_block_size=hash_block_size,
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
+            prefix_cache_ratio=(
+                unified_kv_config.prefix_cache_ratio
+                if unified_kv_policy_map is not None
+                else 0.0
+            ),
+            require_free_cache_hits=(
+                unified_kv_policy_map is not None
+                and enable_caching
+                and unified_kv_config.enabled
+                and unified_kv_config.role == "producer"
+                and unified_kv_config.producer_apc
+                and unified_kv_config.conserve_pool
+            ),
         )
 
         # KV cache group indices that get the EAGLE last-block drop.
@@ -166,7 +180,6 @@ class KVCacheCoordinator(ABC):
         # spec property, but the producer pins transfer_mode to "full"
         # (policy.py), which would make this set empty there regardless of the
         # switch.
-        unified_kv_config = get_unified_kv_config()
         bundle_alloc = use_c4a_bundle_allocator(unified_kv_config)
         producer_prefill_window_recycling = (
             use_producer_prefill_window_recycling(unified_kv_config)

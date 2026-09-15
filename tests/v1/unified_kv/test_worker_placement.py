@@ -16,6 +16,7 @@ from vllm.v1.unified_kv.worker_lru import (
     WorkerLRURemap,
 )
 from vllm.v1.unified_kv.worker_placement import (
+    accept_worker_remaps,
     admit_worker_pages,
     group_pages_by_request,
 )
@@ -214,6 +215,44 @@ def test_admit_worker_pages_skips_remap_with_missing_page_key():
     # the untouched block row instead of recording a phantom install.
     assert state.logical_to_block == {0: 10, 2: 12, 3: 13}
     assert state.version == 0
+
+
+@pytest.mark.parametrize("layout", ["sync-compact", "native-compact", "host"])
+def test_accept_worker_remaps_preserves_slots_and_continues_after_refusal(layout):
+    from types import SimpleNamespace
+
+    remaps = [
+        SimpleNamespace(
+            request_id="req-a",
+            request_generation=3,
+            layer_name="layer.0",
+            group_idx=0,
+            logical_page_id=page,
+            victim_logical_page_id=victim,
+            target_block_id=10 + victim,
+            compact_slot=slot,
+        )
+        for page, victim, slot in [(1, 0, 6), (4, 2, 8), (7, 3, -1)]
+    ]
+    handled = []
+
+    def handler(remap, slot, step):
+        handled.append((remap.logical_page_id, slot, step))
+        return len(handled) != 1
+
+    compact = layout != "host"
+    accept_worker_remaps(
+        remaps=remaps,
+        access_step=100,
+        pending_remap_handler=handler,
+        compact_slot_base=6 if compact else None,
+        miss_pages=[1, 2, 4] if layout == "sync-compact" else None,
+        page_key_map={("req-a", 1): object(), ("req-a", 4): object()},
+        page_slot_map={("req-a", 1): 10, ("req-a", 4): 12, ("req-a", 7): 15},
+    )
+    # Native slots already span preceding requests; never add that base twice.
+    slots = (6, 8) if compact else (10, 12)
+    assert handled == [(1, slots[0], 100), (4, slots[1], 100)]
 
 
 def test_admit_worker_pages_host_path_routes_remaps_to_pending_handler():
@@ -644,3 +683,366 @@ def test_copy_staging_slots_to_persistent_copies_indexed_pages():
         copy_staging_slots_to_persistent(staging, target, [4], [1])
     with pytest.raises(ValueError, match="out-of-range cache block"):
         copy_staging_slots_to_persistent(staging, target, [1], [6])
+
+
+@pytest.mark.parametrize(
+    "disabled", ["UNIFIED_KV_ADMISSION_ASYNC", "UNIFIED_KV_PLACEMENT_CPP"]
+)
+def test_conserve_plan_explicit_sync_does_not_require_native(monkeypatch, disabled):
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    monkeypatch.setenv("UNIFIED_KV_ADMISSION_ASYNC", "1")
+    monkeypatch.setenv("UNIFIED_KV_PLACEMENT_CPP", "1")
+    monkeypatch.setenv(disabled, "0")
+    monkeypatch.setattr(
+        wp, "cpp_worker_lru_module", lambda: pytest.fail("loaded native")
+    )
+    assert wp.get_conserve_admission_pipeline(object()) is None
+
+
+@pytest.mark.parametrize("missing_module", [False, True])
+def test_conserve_plan_missing_capabilities_fails_closed(monkeypatch, missing_module):
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    monkeypatch.setenv("UNIFIED_KV_ADMISSION_ASYNC", "1")
+    monkeypatch.setenv("UNIFIED_KV_PLACEMENT_CPP", "1")
+    module = (
+        None
+        if missing_module
+        else SimpleNamespace(
+            __file__="/old/unified_kv_lru.so",
+            AdmissionWorker=object,
+        )
+    )
+    monkeypatch.setattr(wp, "cpp_worker_lru_module", lambda: module)
+    with pytest.raises(
+        RuntimeError, match="missing AdmissionWorker capabilities"
+    ) as error:
+        wp.get_conserve_admission_pipeline(object())
+    assert "submit_plan" in str(error.value)
+    assert ("<not loaded>" if missing_module else module.__file__) in str(error.value)
+    # The old nonconserved policy still safely declines an absent extension.
+    if missing_module:
+        assert wp.get_admission_pipeline(object()) is None
+
+
+class _PlanWorkerStub:
+    plan_completed_count = 0
+    plan_worker_tid = 123
+
+    def __init__(self, *args):
+        self.pending = set()
+        self.calls = []
+        self.mode = "ok"
+        self.prepared = None
+
+    def submit_plan(self, *args):
+        assert self.prepared.admission_plan_discard is not None
+        self.calls.append(("submit", args[0]))
+        self.args = args
+        if self.mode == "submit-error":
+            raise RuntimeError("submit failed")
+        self.pending.add(args[0])
+
+    def has_plan(self, tag):
+        return tag in self.pending
+
+    def wait_plan(self, tag):
+        self.calls.append(("wait", tag))
+        if self.mode == "unretired":
+            raise RuntimeError("native reads not retired")
+        self.pending.remove(tag)
+        if self.mode == "worker-error":
+            raise RuntimeError("worker failed")
+        return ["plan result"]
+
+    def discard_plan(self, tag):
+        self.calls.append(("discard", tag))
+        if self.mode == "unretired":
+            raise RuntimeError("native reads not retired")
+        self.pending.remove(tag)
+
+    def shutdown(self):
+        self.calls.append(("shutdown",))
+        if self.mode == "unretired":
+            raise RuntimeError("native reads not retired")
+
+
+def _plan_pipeline_case(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    class NativeLru:
+        pass
+
+    module = SimpleNamespace(
+        __file__="/new/unified_kv_lru.so",
+        WorkerLru=NativeLru,
+        AdmissionWorker=_PlanWorkerStub,
+    )
+    monkeypatch.setenv("UNIFIED_KV_ADMISSION_ASYNC", "1")
+    monkeypatch.setenv("UNIFIED_KV_PLACEMENT_CPP", "1")
+    monkeypatch.setattr(wp, "cpp_worker_lru_module", lambda: module)
+    monkeypatch.setattr(wp, "_ADMISSION_PIPELINE", None)
+    monkeypatch.setattr(wp, "_ADMISSION_PIPELINE_LRU", None)
+    monkeypatch.setattr(wp, "_configure_admission_pin", lambda: None)
+    monkeypatch.setattr(wp, "_fetch_landed_waiter_address", lambda: 0)
+    monkeypatch.setattr(wp, "_group_pages_launcher_address", lambda: 0)
+    pipeline = wp.get_conserve_admission_pipeline(NativeLru())
+    prepared = SimpleNamespace(staging_partition=1, admission_plan_discard=None)
+    pipeline._worker.prepared = prepared
+    tensor = torch.zeros((3, 2), dtype=torch.int32)
+    kwargs = dict(
+        prepared=prepared,
+        page_ids=tensor,
+        remote_pages=tensor,
+        token_to_req=torch.arange(3, dtype=torch.int32),
+        is_valid=torch.ones(3, dtype=torch.bool),
+        layer_name="layer.0",
+        group_idx=2,
+        request_ids=("a", None, "b"),
+        request_generations=(7, 0, 9),
+        prompt_lens=(32, 0, 48),
+        access_steps=(100, 0, 110),
+        tokens_per_page=16,
+        num_requests=3,
+        block_table_cpu=tensor,
+        block_table_row_lens=torch.tensor([2, 2, 2], dtype=torch.int32),
+        row_index_map={"a": 0, "b": 2},
+        pending_remap_keys={
+            ("a", 7, "layer.0", 2, 3),
+            ("a", 7, "layer.0", 2, 5),
+            ("a", 7, "layer.0", 2, 8),
+            ("a", 6, "layer.0", 2, 9),
+            ("a", 7, "layer.1", 2, 10),
+            ("a", 7, "layer.0", 3, 11),
+            ("b", 9, "layer.0", 2, 4),
+        },
+    )
+    return wp, pipeline, prepared, kwargs
+
+
+def test_plan_ticket_owns_inputs_pins_and_same_layer_receive(monkeypatch, capsys):
+    wp, pipeline, prepared, kwargs = _plan_pipeline_case(monkeypatch)
+    ticket = pipeline.submit_plan(**kwargs)
+    assert pipeline.has_pending
+    assert pipeline._worker.args[-4] is kwargs["block_table_cpu"]
+    assert [sorted(p) for p in pipeline._worker.args[-1]] == [[3, 5, 8], [], [4]]
+    assert ticket.request_ids == ("a", None, "b")
+    with pytest.raises(RuntimeError, match="unreceived task"):
+        pipeline.submit_plan(**kwargs)
+    with pytest.raises(RuntimeError, match="unreceived admission plan"):
+        ticket.finish()
+    assert ticket.wait() == ["plan result"]
+    ticket.finish()
+    ticket.discard()
+    ticket.discard()
+    assert prepared.admission_plan_discard is None
+    assert not pipeline.has_pending
+    assert pipeline._worker.calls == [("submit", 1), ("wait", 1)]
+    wp.get_conserve_admission_pipeline(pipeline.worker_lru)
+    assert capsys.readouterr().out.count("conserve plan-only") == 1
+
+
+@pytest.mark.parametrize("failure", ["submit-error", "worker-error", "unretired"])
+def test_plan_ticket_failure_retirement_is_fail_closed(monkeypatch, failure):
+    _, pipeline, prepared, kwargs = _plan_pipeline_case(monkeypatch)
+    worker = pipeline._worker
+    worker.mode = failure
+    if failure == "submit-error":
+        with pytest.raises(RuntimeError, match="submit failed"):
+            pipeline.submit_plan(**kwargs)
+        assert prepared.admission_plan_discard is None
+        assert not pipeline.has_pending
+        return
+    ticket = pipeline.submit_plan(**kwargs)
+    with pytest.raises(RuntimeError):
+        ticket.wait()
+    if failure == "unretired":
+        with pytest.raises(RuntimeError, match="not retired"):
+            ticket.discard()
+        assert prepared.admission_plan_discard is not None
+        assert pipeline.has_pending
+        assert worker.has_plan(ticket.tag)
+        worker.mode = "ok"
+    ticket.discard()
+    ticket.discard()
+    assert not pipeline.has_pending
+    assert not worker.pending
+    assert prepared.admission_plan_discard is None
+    if failure == "worker-error":
+        assert worker.calls == [("submit", 1), ("wait", 1)]
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        None,
+        "generation",
+        "row-index",
+        "row-length",
+        "layer",
+        "group",
+        "result-generation",
+        "victim",
+        "incoming",
+        "replaced-request",
+    ],
+)
+def test_plan_accept_validates_live_identity_and_target(monkeypatch, mutation):
+    from types import SimpleNamespace
+
+    _, pipeline, _, kwargs = _plan_pipeline_case(monkeypatch)
+    ticket = pipeline.submit_plan(**kwargs)
+    ticket.wait()
+    requests = {
+        "a": SimpleNamespace(request_generation=7, block_ids=[[], [], [4, -1]]),
+        "b": SimpleNamespace(request_generation=9, block_ids=[[], [], [8, -1]]),
+    }
+    results = [
+        SimpleNamespace(
+            request_id=rid,
+            request_generation=gen,
+            access_step=step,
+            row_index=row,
+            row_length=length,
+            remaps=[],
+        )
+        for rid, gen, step, row, length in [
+            ("a", 7, 100, 0, 2),
+            ("", 0, 0, -1, 0),
+            ("b", 9, 110, 2, 2),
+        ]
+    ]
+    remap = SimpleNamespace(
+        request_id="a",
+        request_generation=7,
+        layer_name="layer.0",
+        group_idx=2,
+        victim_logical_page_id=0,
+        logical_page_id=1,
+        target_block_id=4,
+    )
+    if mutation == "generation":
+        requests["a"].request_generation += 1
+    elif mutation == "row-index":
+        kwargs["row_index_map"]["a"] = 1
+    elif mutation == "row-length":
+        requests["a"].block_ids[2].append(-1)
+    elif mutation == "result-generation":
+        results[0].request_generation += 1
+
+    def validate():
+        ticket.validate_results(
+            results,
+            requests=requests,
+            row_index_map=kwargs["row_index_map"],
+            row_lens=kwargs["block_table_row_lens"],
+        )
+        if mutation == "layer":
+            remap.layer_name = "layer.1"
+        elif mutation == "group":
+            remap.group_idx = 1
+        elif mutation == "victim":
+            requests["a"].block_ids[2][0] = 5
+        elif mutation == "incoming":
+            requests["a"].block_ids[2][1] = 6
+        elif mutation == "replaced-request":
+            requests["a"] = SimpleNamespace(
+                request_generation=7, block_ids=[[], [], [4, -1]]
+            )
+        ticket.validate_remap(remap)
+
+    try:
+        if mutation is None:
+            validate()
+        else:
+            with pytest.raises(RuntimeError, match="admission"):
+                validate()
+        assert pipeline._worker.calls == [("submit", 1), ("wait", 1)]
+    finally:
+        ticket.discard()
+
+
+def test_plan_submission_freezes_only_the_decode_prefix(monkeypatch):
+    _, pipeline, _, kwargs = _plan_pipeline_case(monkeypatch)
+    kwargs.update(
+        request_ids=("a", None, "b", "prefill"),
+        request_generations=(7, 0, 9, 100),
+        prompt_lens=(32, 0, 48, 200),
+        access_steps=(100, 0, 110, 200),
+    )
+    ticket = pipeline.submit_plan(**kwargs)
+    try:
+        assert ticket.request_ids == ("a", None, "b")
+        assert ticket.request_generations == (7, 0, 9)
+        assert ticket.prompt_lens == (32, 0, 48)
+        assert ticket.access_steps == (100, 0, 110)
+        assert pipeline._worker.args[7:11] == (
+            ticket.request_ids,
+            ticket.request_generations,
+            ticket.prompt_lens,
+            ticket.access_steps,
+        )
+        assert len(pipeline._worker.args[-1]) == 3
+    finally:
+        ticket.discard()
+
+
+def test_plan_guard_refuses_a_background_python_consumer(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _, pipeline, prepared, kwargs = _plan_pipeline_case(monkeypatch)
+    ticket = pipeline.submit_plan(**kwargs)
+    with (
+        ThreadPoolExecutor(max_workers=1) as executor,
+        pytest.raises(RuntimeError, match="model thread"),
+    ):
+        executor.submit(ticket.discard).result()
+    assert pipeline.has_pending
+    assert prepared.admission_plan_discard is not None
+    ticket.discard()
+    assert not pipeline.has_pending
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_runner_shutdown_retires_plan_before_freeing_model(monkeypatch, retired):
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv import writeback_worker
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+    wp, pipeline, prepared, kwargs = _plan_pipeline_case(monkeypatch)
+    pipeline.submit_plan(**kwargs)
+    if not retired:
+        pipeline._worker.mode = "unretired"
+    events = []
+    monkeypatch.setattr(
+        writeback_worker,
+        "get_bg_copy_worker",
+        lambda: SimpleNamespace(drain=lambda: events.append("copy-drain")),
+    )
+
+    def cleanup():
+        events.append("model-cleanup")
+        raise RuntimeError("cleanup reached")
+
+    runner = SimpleNamespace(_cleanup_profiling_kv_cache=cleanup)
+    with pytest.raises(
+        RuntimeError, match="cleanup reached" if retired else "not retired"
+    ):
+        GPUModelRunner.shutdown(runner)
+    if retired:
+        assert events == ["copy-drain", "model-cleanup"]
+        assert prepared.admission_plan_discard is None
+        assert wp._ADMISSION_PIPELINE is None
+        assert pipeline._worker.calls == [("submit", 1), ("shutdown",), ("discard", 1)]
+    else:
+        assert events == []
+        assert prepared.admission_plan_discard is not None
+        assert wp._ADMISSION_PIPELINE is pipeline
+        pipeline._worker.mode = "ok"
+        wp.shutdown_conserve_admission_pipeline()

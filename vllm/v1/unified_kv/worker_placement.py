@@ -13,7 +13,7 @@ the flow without changing its semantics:
   page)`` pairs into sortable keys so Python only walks distinct pages);
 * on the compact peer-fetch layout the staged page list is the CSR-dense
   concatenation of each request's sorted distinct miss pages and compact
-  position ``i`` occupies arena slot ``i``, so a remap resolves to a slot by
+  position ``i`` occupies slot ``i`` within its partition, so a remap resolves by
   prefix sum plus binary search on data already on the host, and the whole
   layer's copies batch into one indexed pass;
 * off the compact layout, staged-page identity lookup uses one prebuilt map
@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import functools
 import os
+import threading
 import time
 from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
@@ -325,6 +326,157 @@ def _record_drain_timing(kind: str, wait_ns: int) -> None:
     window.clear()
 
 
+class AdmissionPlanTicket:
+    """Main-thread owner of a plan that must be received within its layer."""
+
+    def __init__(
+        self,
+        pipeline,
+        tag,
+        prepared,
+        layer_name,
+        group_idx,
+        request_ids,
+        request_generations,
+        prompt_lens,
+        access_steps,
+    ) -> None:
+        self.pipeline = pipeline
+        self.tag = tag
+        self.prepared = prepared
+        self.layer_name = layer_name
+        self.group_idx = group_idx
+        self.request_ids = request_ids
+        self.request_generations = request_generations
+        self.prompt_lens = prompt_lens
+        self.access_steps = access_steps
+        self.submitted = False
+        self.received = False
+        self.owner_thread = threading.get_ident()
+        self._validated_rows = {}
+        self._requests = None
+
+    def _check_thread(self) -> None:
+        if threading.get_ident() != self.owner_thread:
+            raise RuntimeError("admission plan must be consumed on its model thread")
+
+    def wait(self):
+        self._check_thread()
+        if not self.submitted or self.received:
+            raise RuntimeError("admission plan is not awaiting a result")
+        worker = self.pipeline._worker
+        try:
+            result = worker.wait_plan(self.tag)
+        except BaseException:
+            # Unretired failures retain a native entry and the prepared guard.
+            self.received = not worker.has_plan(self.tag)
+            raise
+        self.received = True
+        if (
+            worker.plan_completed_count > 0
+            and not getattr(self.pipeline, "_plan_thread_logged", False)
+        ):
+            print(
+                f"ukv-admission plan executed: native_tid={worker.plan_worker_tid} "
+                f"model_tid={threading.get_native_id()} "
+                f"completed={worker.plan_completed_count}",
+                flush=True,
+            )
+            self.pipeline._plan_thread_logged = True
+        return result
+
+    def validate_results(self, results, *, requests, row_index_map, row_lens) -> None:
+        self._check_thread()
+        if not self.received or len(results) != len(self.request_ids):
+            raise RuntimeError("invalid admission plan result count or state")
+        validated = {}
+        for index, (rid, result) in enumerate(
+            zip(self.request_ids, results, strict=True)
+        ):
+            if rid is None:
+                if result.remaps or result.row_index != -1 or result.row_length != 0:
+                    raise RuntimeError("admission plan assigned a padding request")
+                continue
+            request = requests.get(rid)
+            generation = self.request_generations[index]
+            if (
+                request is None
+                or request.request_generation != generation
+                or result.request_id != rid
+                or result.request_generation != generation
+                or result.access_step != self.access_steps[index]
+                or row_index_map.get(rid) != result.row_index
+                or not 0 <= result.row_index < len(row_lens)
+                or not 0 <= self.group_idx < len(request.block_ids)
+            ):
+                raise RuntimeError(f"stale admission plan identity for {rid}")
+            row = request.block_ids[self.group_idx]
+            if (
+                len(row) != result.row_length
+                or int(row_lens[result.row_index]) != result.row_length
+            ):
+                raise RuntimeError(f"stale admission plan row for {rid}")
+            validated[rid] = (request, generation, result.row_length)
+        self._validated_rows = validated
+        self._requests = requests
+
+    def validate_remap(self, remap) -> None:
+        self._check_thread()
+        expected = self._validated_rows.get(remap.request_id)
+        if (
+            expected is None
+            or remap.layer_name != self.layer_name
+            or remap.group_idx != self.group_idx
+        ):
+            raise RuntimeError("admission remap belongs to a different namespace")
+        request, generation, length = expected
+        if (
+            self._requests.get(remap.request_id) is not request
+            or request.request_generation != generation
+            or remap.request_generation != generation
+        ):
+            raise RuntimeError("stale admission remap generation")
+        row = request.block_ids[self.group_idx]
+        victim, incoming = remap.victim_logical_page_id, remap.logical_page_id
+        if (
+            len(row) != length
+            or not 0 <= victim < length
+            or not 0 <= incoming < length
+            or victim == incoming
+            or remap.target_block_id < 0
+            or row[victim] != remap.target_block_id
+            or row[incoming] >= 0
+        ):
+            raise RuntimeError("stale admission remap target")
+
+    def finish(self) -> None:
+        self._check_thread()
+        if self.submitted and not self.received:
+            raise RuntimeError("cannot release an unreceived admission plan")
+        if self.pipeline._plan_ticket is self:
+            self.pipeline._plan_ticket = None
+        if getattr(self.prepared, "admission_plan_discard", None) == self.discard:
+            self.prepared.admission_plan_discard = None
+
+    def discard(self) -> None:
+        self._check_thread()
+        if self.submitted and not self.received:
+            worker = self.pipeline._worker
+            if not worker.has_plan(self.tag):
+                self.received = True
+                self.finish()
+                return
+            try:
+                worker.discard_plan(self.tag)
+            except BaseException:
+                self.received = not worker.has_plan(self.tag)
+                if self.received:
+                    self.finish()
+                raise
+            self.received = True
+        self.finish()
+
+
 class AdmissionPipeline:
     """Per-worker coordinator that runs admission on the C++ worker thread.
 
@@ -351,6 +503,8 @@ class AdmissionPipeline:
         )
         self._tag = 0
         self._pending: dict[int, tuple] = {}
+        self._plan_ticket: AdmissionPlanTicket | None = None
+        self._plan_only = False
         self._last_submit_partition = 0
         # One-off consumed events (non-ring fallback) must stay alive until
         # the drain: the C++ worker stores the raw handle, and a Python-side
@@ -362,7 +516,7 @@ class AdmissionPipeline:
 
     @property
     def has_pending(self) -> bool:
-        return bool(self._pending)
+        return bool(self._pending) or self._plan_ticket is not None
 
     def mark_inputs_ready(self, layer_name: str) -> None:
         """Record the grouping D2H's ordering edge on the current stream.
@@ -374,6 +528,93 @@ class AdmissionPipeline:
         name keeps a later layer from adopting the stale edge.
         """
         self._worker.mark_inputs_ready(layer_name)
+
+    def submit_plan(
+        self,
+        *,
+        prepared,
+        page_ids: torch.Tensor,
+        remote_pages: torch.Tensor,
+        token_to_req: torch.Tensor,
+        is_valid: torch.Tensor,
+        layer_name: str,
+        group_idx: int,
+        request_ids: Sequence[str | None],
+        request_generations: Sequence[int] | None,
+        prompt_lens: Sequence[int] | None,
+        access_steps: Sequence[int],
+        tokens_per_page: int,
+        num_requests: int,
+        block_table_cpu: torch.Tensor,
+        block_table_row_lens: torch.Tensor,
+        row_index_map: dict,
+        pending_remap_keys: set[tuple[str, int, str, int, int]],
+    ) -> AdmissionPlanTicket:
+        if self._plan_ticket is not None or self._pending:
+            raise RuntimeError("admission pipeline already has an unreceived task")
+        self._plan_only = True
+        # Mixed batches carry prefill metadata after the decode prefix.
+        ids = tuple(request_ids[:num_requests])
+        generations = (
+            tuple(int(g) for g in request_generations[:num_requests])
+            if request_generations is not None
+            else (0,) * len(ids)
+        )
+        prompts = (
+            tuple(int(p) for p in prompt_lens[:num_requests])
+            if prompt_lens is not None else None
+        )
+        steps = tuple(int(s) for s in access_steps[:num_requests])
+        pins = {}
+        for rid, generation, layer, group, page in pending_remap_keys:
+            if layer == layer_name and group == group_idx:
+                pins.setdefault((rid, generation), []).append(page)
+        pinned_by_req = [
+            pins.get((rid, generation), []) if rid is not None else []
+            for rid, generation in zip(ids, generations, strict=True)
+        ]
+        self._tag += 1
+        ticket = AdmissionPlanTicket(
+            self,
+            self._tag,
+            prepared,
+            layer_name,
+            group_idx,
+            ids,
+            generations,
+            prompts,
+            steps,
+        )
+        # Install the cleanup owner before the native queue can see the task.
+        self._plan_ticket = ticket
+        prepared.admission_plan_discard = ticket.discard
+        ticket.submitted = True
+        try:
+            self._worker.submit_plan(
+                ticket.tag,
+                page_ids,
+                remote_pages,
+                token_to_req,
+                is_valid,
+                layer_name,
+                group_idx,
+                ids,
+                generations,
+                prompts,
+                steps,
+                tokens_per_page,
+                num_requests,
+                prepared.staging_partition,
+                block_table_cpu,
+                block_table_row_lens,
+                row_index_map,
+                pinned_by_req,
+            )
+        except BaseException:
+            ticket.submitted = self._worker.has_plan(ticket.tag)
+            ticket.discard()
+            raise
+        return ticket
 
     def submit(
         self,
@@ -948,8 +1189,78 @@ def get_admission_pipeline(worker_lru) -> AdmissionPipeline | None:
     return _ADMISSION_PIPELINE
 
 
+def get_conserve_admission_pipeline(worker_lru) -> AdmissionPipeline | None:
+    """Select plan-only for eligible conserved fetches, refusing an old binary."""
+    if (
+        os.environ.get("UNIFIED_KV_ADMISSION_ASYNC", "1") == "0"
+        or os.environ.get("UNIFIED_KV_PLACEMENT_CPP", "1") == "0"
+    ):
+        return None
+    module = cpp_worker_lru_module()
+    path = getattr(module, "__file__", "<not loaded>")
+    worker_class = getattr(module, "AdmissionWorker", None)
+    required = (
+        "submit_plan",
+        "wait_plan",
+        "discard_plan",
+        "has_plan",
+        "plan_completed_count",
+        "plan_worker_tid",
+    )
+    missing = [name for name in required if not hasattr(worker_class, name)]
+    if missing:
+        raise RuntimeError(
+            f"Unified KV conserve plan-only requires a rebuilt extension: {path}; "
+            f"missing AdmissionWorker capabilities: {', '.join(missing)}"
+        )
+    if not isinstance(worker_lru, module.WorkerLru):
+        raise RuntimeError(
+            f"Unified KV conserve plan-only requires native WorkerLru from {path}"
+        )
+    pipeline = get_admission_pipeline(worker_lru)
+    assert pipeline is not None
+    pipeline._plan_only = True
+    if not getattr(pipeline, "_conserve_mode_logged", False):
+        print(
+            f"ukv-admission conserve plan-only: extension={path} "
+            f"workers={ADMISSION_WORKERS}",
+            flush=True,
+        )
+        pipeline._conserve_mode_logged = True
+    return pipeline
+
+
+def shutdown_conserve_admission_pipeline() -> None:
+    """Retire planner inputs before model shutdown releases their storage."""
+    global _ADMISSION_PIPELINE, _ADMISSION_PIPELINE_LRU
+    pipeline = _ADMISSION_PIPELINE
+    if pipeline is None or not pipeline._plan_only:
+        return
+    # Stop native submissions and join reads first. An unretired error must
+    # retain both the native owner and the prepared callback; do not use finally.
+    pipeline._worker.shutdown()
+    if pipeline._plan_ticket is not None:
+        pipeline._plan_ticket.discard()
+    from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
+
+    copy_worker = get_bg_copy_worker()
+    if copy_worker is not None:
+        copy_worker.drain()
+    _ADMISSION_PIPELINE = None
+    _ADMISSION_PIPELINE_LRU = None
+
+
+def assert_no_pending_admission_plan() -> None:
+    """Refuse row reuse or archival if a layer failed to join its planner."""
+    ticket = getattr(_ADMISSION_PIPELINE, "_plan_ticket", None)
+    if ticket is not None:
+        ticket.discard()
+        raise RuntimeError("unreceived admission plan escaped its layer")
+
+
 def drain_admission_pipeline() -> None:
     """End-of-step hook: finish any trailing layers' deferred admissions."""
+    assert_no_pending_admission_plan()
     if _ADMISSION_PIPELINE is not None:
         for partition in list(_ADMISSION_PIPELINE._pending):
             # The step boundary is a patch-visibility rendezvous: mirror
@@ -1040,6 +1351,47 @@ def group_pages_by_request(
         remote_pages.reshape(num_tokens, -1), req, keep, num_requests
     )
     return selected, missed
+
+
+def accept_worker_remaps(
+    *,
+    remaps: Sequence[WorkerLRURemap],
+    access_step: int,
+    pending_remap_handler: Callable[[WorkerLRURemap, int, int], bool],
+    compact_slot_base: int | None = None,
+    miss_pages: Sequence[int] | None = None,
+    page_key_map: Mapping[tuple[str, int], Any] | None = None,
+    page_slot_map: Mapping[tuple[str, int], int] | None = None,
+) -> None:
+    """Offer an already computed plan to the conserved writeback transaction.
+
+    Compact slots are event-relative: synchronous plans resolve them from the
+    complete miss list, native plans carry them on each remap. Noncompact
+    slots are absolute arena indices. Refused reservations remain transient;
+    neither refusal nor acceptance touches the LRU or commits a mapping here.
+    """
+    for remap in remaps:
+        if compact_slot_base is not None:
+            if miss_pages is None:
+                slot = remap.compact_slot
+            else:
+                position = bisect_left(miss_pages, remap.logical_page_id)
+                if (
+                    position >= len(miss_pages)
+                    or miss_pages[position] != remap.logical_page_id
+                ):
+                    continue
+                slot = compact_slot_base + position
+            if slot < 0:
+                continue
+        else:
+            identity = (remap.request_id, remap.logical_page_id)
+            if page_key_map is None or page_key_map.get(identity) is None:
+                continue
+            slot = page_slot_map.get(identity) if page_slot_map is not None else None
+            if slot is None:
+                continue
+        pending_remap_handler(remap, slot, access_step)
 
 
 def admit_worker_pages(
@@ -1299,6 +1651,33 @@ def admit_worker_pages(
         )
         if not remaps:
             continue
+        if pending_remap_handler is not None:
+            compact_base = None
+            if compact_slot_copy is not None:
+                compact_base = slot_bases[req_idx]
+            else:
+                if page_key_map is None:
+                    page_key_map = resolve_page_keys()
+                if page_slot_map is None and any(
+                    page_key_map.get((remap.request_id, remap.logical_page_id))
+                    is not None
+                    for remap in remaps
+                ):
+                    page_slot_map = (
+                        resolve_page_slot_map()
+                        if resolve_page_slot_map is not None
+                        else {}
+                    )
+            accept_worker_remaps(
+                remaps=remaps,
+                access_step=access_step,
+                pending_remap_handler=pending_remap_handler,
+                compact_slot_base=compact_base,
+                miss_pages=miss_pages,
+                page_key_map=page_key_map,
+                page_slot_map=page_slot_map,
+            )
+            continue
         if compact_slot_copy is not None:
             base = slot_bases[req_idx]
             applied = []
@@ -1310,13 +1689,6 @@ def admit_worker_pages(
                 ):
                     # Same tolerant semantics as a missing page key: plan
                     # only emits pages from miss_pages, so this is defensive.
-                    continue
-                if pending_remap_handler is not None:
-                    pending_remap_handler(
-                        remap,
-                        base + position,
-                        access_step,
-                    )
                     continue
                 staged_slots.append(base + position)
                 staged_blocks.append(remap.target_block_id)
@@ -1334,23 +1706,6 @@ def admit_worker_pages(
                 # materialized is skipped rather than installed incorrectly,
                 # and is left out of the commit so LRU state, block table, and
                 # persistent cache stay mutually consistent.
-                continue
-            if pending_remap_handler is not None:
-                # Conservation: even the host-mediated fetch path must route
-                # evictions through the writeback handler — a direct patch
-                # would drop a decode-owned (row -2) victim without returning
-                # its ownership, and the next fetch of that page faults
-                # UKV_FAULT_ROW_OWNED_BY_DECODE on the producer.
-                if page_slot_map is None:
-                    page_slot_map = (
-                        resolve_page_slot_map()
-                        if resolve_page_slot_map is not None
-                        else {}
-                    )
-                slot = page_slot_map.get((remap.request_id, remap.logical_page_id))
-                if slot is None:
-                    continue
-                pending_remap_handler(remap, slot, access_step)
                 continue
             copy_staged_page(page_key, remap.target_block_id)
             applied.append(remap)

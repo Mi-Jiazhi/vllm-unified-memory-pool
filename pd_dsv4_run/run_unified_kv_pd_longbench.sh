@@ -11,8 +11,8 @@ export NO_PROXY="localhost,127.0.0.1"
 
 MODEL="${UNIFIED_KV_PD_MODEL:-/dockerdata/.cache/huggingface/hub/models--sgl-project--DeepSeek-V4-Flash-FP8/snapshots/ae01d80c06cdfe30581edfd0e1c5449dc7ed7f17}"
 export UNIFIED_KV_PD_MODEL="$MODEL"
-PY="$REPO_ROOT/.vllm/bin/python"
-VLLM="$REPO_ROOT/.vllm/bin/vllm"
+PY="${UNIFIED_KV_PD_PYTHON:-$REPO_ROOT/.venv/bin/python}"
+PY_CMD=(uv run --offline --no-project --python "$PY" "$PY")
 P_PORT="${UNIFIED_KV_PD_PREFILL_PORT:-8100}"
 D_PORT="${UNIFIED_KV_PD_DECODE_PORT:-8200}"
 PROXY_PORT="${UNIFIED_KV_PD_PROXY_PORT:-8192}"
@@ -26,6 +26,7 @@ export VLLM_DSV4_USE_DEEP_GEMM_O_PROJ=0
 export VLLM_DEEP_GEMM_WARMUP=skip
 export VLLM_ENABLE_V1_MULTIPROCESSING=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS="${VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS:-90}"
 export VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1
 export UCX_NET_DEVICES="${UCX_NET_DEVICES:-all}"
 export VLLM_KV_CACHE_LAYOUT=HND
@@ -52,6 +53,7 @@ COMMON_ARGS=(
   --gpu-memory-utilization 0.9
   --no-enable-prefix-caching
   --max-model-len "${UNIFIED_KV_PD_MAX_MODEL_LEN:-16384}"
+  --shutdown-timeout "${UNIFIED_KV_PD_SHUTDOWN_TIMEOUT:-120}"
   --dynamic-sparse-token-budget 0
   # This checkpoint's config.json carries no expert_dtype; the default "fp4"
   # misroutes FP8 experts to the mxfp4 triton kernel (SWIGLUOAI-only).
@@ -63,16 +65,18 @@ D_PID=""
 PROXY_PID=""
 cleanup() {
   set +e
-  for pid in "$PROXY_PID" "$D_PID" "$P_PID"; do
+  # Signal the API supervisors, not their CUDA worker/process groups. Stop
+  # the producer copy engines before waiting for consumer memory retirement.
+  for pid in "$PROXY_PID" "$P_PID" "$D_PID"; do
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null || true
+    fi
+  done
+  for pid in "$P_PID" "$D_PID" "$PROXY_PID"; do
+    if [[ -n "$pid" ]]; then
       wait "$pid" 2>/dev/null || true
     fi
   done
-  # API-server death does not stop engines mid-model-load; without this they
-  # finish loading ~94 GiB per GPU as orphans and poison the next run.
-  pkill -f "VLLM::EngineCore" 2>/dev/null || true
-  pkill -f "VLLM::Worker" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
@@ -87,79 +91,23 @@ ALL_GPUS="0,1,2,3,4,5,6,7"
 # time-slicing against prefill kernels) when every client is a real MPS
 # client. Setting CUDA_MPS_PIPE_DIRECTORY alone is not sufficient: without a
 # listening control daemon, CUDA silently falls back to plain contexts.
-# Start the daemon up front so the run fails loudly here rather than
-# degrading into multi-ms wait_completion spins.
+# Require the daemon up front rather than degrading into blocking waits.
 MPS_PIPE_DIR="${UNIFIED_KV_PD_MPS_PIPE_DIRECTORY:-/tmp/ukv-mps/pipe}"
 MPS_LOG_DIR="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}"
-mkdir -p "$MPS_PIPE_DIR" "$MPS_LOG_DIR"
-# Dead MPS clients leave their allocations in the server after force-killed
-# runs (nvidia-smi shows the memory with no owning process). Reap leftovers
-# from prior runs, wait for their memory to drain, and bounce the daemon if
-# it is still holding dead clients' memory afterwards.
-pkill -f "vllm serve" 2>/dev/null || true
-pkill -f "toy_proxy_server" 2>/dev/null || true
-# Orphaned engines/workers do not match "vllm serve" (distinct proctitles)
-# and keep loading the model for minutes after their API server dies, then
-# linger as dead MPS clients. Kill them directly so the drain wait below
-# actually bounds the preflight.
-pkill -f "VLLM::EngineCore" 2>/dev/null || true
-pkill -f "VLLM::Worker" 2>/dev/null || true
-# SIGKILLed MPS clients leave dirty slots in the daemon even after their
-# memory reads as freed; new clients then fail with cudaErrorDevicesUnavailable.
-# Bounce the daemon unconditionally — it is cheap and always safe here.
-echo quit | CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
-  nvidia-cuda-mps-control >/dev/null 2>&1 || true
-sleep 3
-rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
-for _ in $(seq 1 9); do
-  max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
-  [ "${max_used:-0}" -lt 5000 ] && break
-  sleep 10
-done
-max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
-if [ "${max_used:-0}" -gt 5000 ] && ! pgrep -f "vllm serve" >/dev/null 2>&1; then
-  echo "preflight: ${max_used} MiB held by dead MPS clients; bouncing daemon" >&2
-  echo quit | CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
-    nvidia-cuda-mps-control >/dev/null 2>&1 || true
-  sleep 3
-  rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
-  CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
-  CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
-    nvidia-cuda-mps-control -d
-  # The release is not instantaneous; wait for the stale contexts to go.
-  for _ in $(seq 1 9); do
-    max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
-    [ "${max_used:-0}" -lt 5000 ] && break
-    sleep 10
-  done
-fi
-
-if [ ! -S "$MPS_PIPE_DIR/control" ] || ! pgrep -f nvidia-cuda-mps-control >/dev/null 2>&1; then
-  # The daemon caps clients at the device set it was started with; the outer
-  # regression wrapper exports CUDA_VISIBLE_DEVICES=0,1,2,3, so start it with
-  # the full set explicitly or decode-side (>=4) devices become invisible.
-  rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
-  CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
-  CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
-    nvidia-cuda-mps-control -d
-  # -d returns before the daemon creates the socket; wait for it.
-  for _ in $(seq 1 10); do
-    [ -S "$MPS_PIPE_DIR/control" ] && break
-    sleep 1
-  done
-fi
-if [ ! -S "$MPS_PIPE_DIR/control" ] || ! pgrep -f nvidia-cuda-mps-control >/dev/null 2>&1; then
-  echo "FATAL: MPS control daemon failed to start ($MPS_PIPE_DIR/control missing)" >&2
+# MPS is shared infrastructure: do not kill other runs or restart their daemon.
+if [[ "${UNIFIED_KV_PEER_FETCH:-1}" == "1" && ! -S "$MPS_PIPE_DIR/control" ]]; then
+  echo "FATAL: start an MPS daemon at $MPS_PIPE_DIR before running this test" >&2
   exit 1
 fi
 
 
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 UNIFIED_KV_ROLE=producer \
-VLLM_NIXL_SIDE_CHANNEL_PORT=5559 \
+UNIFIED_KV_PRODUCER_APC="${UNIFIED_KV_PRODUCER_APC:-0}" \
+VLLM_NIXL_SIDE_CHANNEL_PORT="${UNIFIED_KV_PD_PREFILL_SIDE_PORT:-5559}" \
 CUDA_MPS_PIPE_DIRECTORY="${UNIFIED_KV_PD_MPS_PIPE_DIRECTORY:-/tmp/ukv-mps/pipe}" \
 CUDA_MPS_LOG_DIRECTORY="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}" \
-  "$VLLM" serve "$MODEL" --port "$P_PORT" "${COMMON_ARGS[@]}" \
+  setsid "${PY_CMD[@]}" -m vllm.entrypoints.cli.main serve "$MODEL" --port "$P_PORT" "${COMMON_ARGS[@]}" \
   --device-ids "${UNIFIED_KV_PD_PREFILL_GPUS:-0,1,2,3}" \
   --enforce-eager \
   ${UNIFIED_KV_PD_PREFILL_EXTRA_ARGS:-} \
@@ -179,10 +127,12 @@ DECODE_CC_DEFAULT='--compilation-config {"max_cudagraph_capture_size":512,"cudag
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 UNIFIED_KV_ROLE=consumer \
 UNIFIED_KV_PAGE_PLACEMENT=worker \
+UNIFIED_KV_PRODUCER_APC=0 \
+UNIFIED_KV_PREFIX_CACHE_RATIO=0 \
 UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}" \
-VLLM_NIXL_SIDE_CHANNEL_PORT=5659 \
+VLLM_NIXL_SIDE_CHANNEL_PORT="${UNIFIED_KV_PD_DECODE_SIDE_PORT:-5659}" \
 VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 \
-  "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
+  setsid "${PY_CMD[@]}" -m vllm.entrypoints.cli.main serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.85}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \
   ${UNIFIED_KV_PD_DECODE_EXTRA_ARGS:-$DECODE_CC_DEFAULT} \
@@ -208,7 +158,7 @@ wait_server() {
 wait_server "$P_PORT"
 wait_server "$D_PORT"
 
-"$PY" tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
+setsid "${PY_CMD[@]}" tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
   --port "$PROXY_PORT" \
   --prefiller-hosts 127.0.0.1 --prefiller-ports "$P_PORT" \
   --decoder-hosts 127.0.0.1 --decoder-ports "$D_PORT" \
@@ -247,9 +197,9 @@ if [[ "${UNIFIED_KV_PEER_FETCH:-1}" == "1" ]]; then
       break
     fi
     if (( SECONDS >= warmup_deadline )); then
-      echo "WARNING: peer fetch negotiation did not converge in time " \
+      echo "FATAL: peer fetch negotiation did not converge in time " \
         "(${ready_count}/${expected_ready} READY)" >&2
-      break
+      exit 1
     fi
     curl --noproxy '*' -fsS -X POST \
       "http://127.0.0.1:${PROXY_PORT}/v1/completions" \
@@ -266,7 +216,7 @@ BATCH_SIZES="${UNIFIED_KV_PD_BATCH_SIZES:-1}"
 if [[ "${UNIFIED_KV_PD_THROUGHPUT:-0}" == "1" ]]; then
   DRIVER="$REPO_ROOT/pd_dsv4_run/decode_throughput_bench.py"
 else
-  DRIVER="$REPO_ROOT/tests/models/deepseek_v4/run_unified_kv_longbench_v2_regression.py"
+  DRIVER="${UNIFIED_KV_PD_DRIVER:-$REPO_ROOT/tests/models/deepseek_v4/run_unified_kv_longbench_v2_regression.py}"
 fi
 status=0
 for bs in $BATCH_SIZES; do
@@ -274,6 +224,7 @@ for bs in $BATCH_SIZES; do
   DSV4_REGRESSION_BATCH_SIZE="$bs" \
   UNIFIED_KV_PD_PROXY_URL="http://127.0.0.1:${PROXY_PORT}" \
   UNIFIED_KV_PD_DECODE_URL="http://127.0.0.1:${D_PORT}" \
-    "$PY" "$DRIVER" "$@" || status=$?
+    UNIFIED_KV_PD_PREFILL_URL="http://127.0.0.1:${P_PORT}" \
+    "${PY_CMD[@]}" "$DRIVER" "$@" || status=$?
 done
 exit "$status"

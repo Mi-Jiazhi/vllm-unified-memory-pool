@@ -216,6 +216,25 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
             return ()
         return self.connector_scheduler.take_unified_kv_warm_releases()
 
+    def take_unified_kv_swapped_blocks(self) -> tuple[set[int], bool]:
+        if self.connector_scheduler is None:
+            return set(), False
+        return self.connector_scheduler.take_unified_kv_swapped_blocks()
+
+    def advance_unified_kv_archives(
+        self, kv_cache_manager, requests, reserved_blocks
+    ) -> None:
+        scheduler = self.connector_scheduler
+        archive = getattr(scheduler, "_archive", None)
+        if archive is not None:
+            archive.advance(kv_cache_manager, requests, reserved_blocks)
+
+    def prepare_unified_kv_archives(self, metadata, snapshot) -> None:
+        worker = self.connector_worker
+        prepare = getattr(worker, "prepare_unified_kv_archives", None)
+        if prepare is not None:
+            prepare(metadata, snapshot)
+
     def get_unified_kv_producer_handoff(self, request_id: str):
         if self.connector_scheduler is None:
             return None

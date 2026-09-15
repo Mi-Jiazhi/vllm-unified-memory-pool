@@ -355,6 +355,14 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
         ),
         writeback_scratch_bytes=int(payload.get("writeback_scratch_bytes_total", 0)),
         row_metadata_max_bytes=int(payload.get("row_metadata_max_bytes", 0)),
+        swapped_block_ring_ptr=(
+            int(resolve(payload["swapped_block_ring"]))
+            if payload.get("swapped_block_ring") is not None
+            else 0
+        ),
+        swapped_block_ring_capacity=int(
+            payload.get("swapped_block_ring_capacity", 0)
+        ),
     )
     conn.send(
         {

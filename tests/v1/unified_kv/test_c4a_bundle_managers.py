@@ -12,12 +12,16 @@ alone.
 import pytest
 import torch
 
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     PartialResidencyManager,
 )
 from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.request import Request
 from vllm.v1.unified_kv.bundle_allocator import C4ABundleAllocator
 from vllm.v1.unified_kv.policy import UnifiedKVGroupPolicy
 
@@ -101,7 +105,13 @@ def _namespace_managers(num_layers: int = NUM_LAYERS, num_gpu_blocks: int = 512)
     return pool, managers
 
 
-def _full_transfer_managers(num_layers: int = NUM_LAYERS, num_gpu_blocks: int = 512):
+def _full_transfer_managers(
+    num_layers: int = NUM_LAYERS,
+    num_gpu_blocks: int = 512,
+    *,
+    enable_caching=False,
+    require_free_cache_hits=False,
+):
     """The producer arrangement: bundle allocator, but full-transfer managers.
 
     ``get_manager_for_kv_cache_spec`` only builds a ``PartialResidencyManager``
@@ -111,8 +121,9 @@ def _full_transfer_managers(num_layers: int = NUM_LAYERS, num_gpu_blocks: int = 
     """
     pool = BlockPool(
         num_gpu_blocks=num_gpu_blocks,
-        enable_caching=False,
+        enable_caching=enable_caching,
         hash_block_size=BLOCK_SIZE,
+        require_free_cache_hits=require_free_cache_hits,
     )
     allocator = C4ABundleAllocator(pool)
     managers = [
@@ -120,7 +131,7 @@ def _full_transfer_managers(num_layers: int = NUM_LAYERS, num_gpu_blocks: int = 
             _spec(),
             block_pool=pool,
             bundle_allocator=allocator,
-            enable_caching=False,
+            enable_caching=enable_caching,
             kv_cache_group_id=group_id,
             scheduler_block_size=BLOCK_SIZE,
         )
@@ -197,6 +208,140 @@ def test_decode_growth_stays_bundled():
     assert len(reference) == NUM_PAGES + 1
     for manager in managers[1:]:
         assert _table(manager) == reference
+
+
+def test_producer_prefix_hit_installs_into_the_bundle():
+    """A producer APC hit keeps the bundle pairing intact.
+
+    The hit blocks ARE the request's leading bundle pages: every group's
+    table starts with them, and the suffix allocation continues from the
+    advanced cursor instead of re-issuing those indices.
+    """
+    pool, allocator, managers = _full_transfer_managers(
+        num_layers=3, enable_caching=True
+    )
+    # Pool-owned blocks (ref_cnt 0) behave like cache-hit candidates.
+    hits = pool.get_new_blocks(2)
+    pool.free_blocks(list(reversed(hits)))
+    hit_tokens = 2 * BLOCK_SIZE
+
+    for manager in managers:
+        manager.add_local_computed_blocks("B", hits, hit_tokens, 0)
+
+    for manager in managers:
+        assert [b.block_id for b in manager.req_to_blocks["B"]] == [
+            b.block_id for b in hits
+        ]
+    for index in range(2):
+        assert allocator.occupancy("B", index) == 3
+
+    # Suffix allocation continues from bundle index 2 in every group.
+    for manager in managers:
+        manager.allocate_new_blocks("B", PROMPT_TOKENS, 0)
+    tables = [_table(manager, "B") for manager in managers]
+    assert all(t[:2] == [b.block_id for b in hits] for t in tables)
+    assert tables[0] == tables[1] == tables[2]
+    assert len(tables[0]) == NUM_PAGES
+    assert allocator.bundle_size("B") == NUM_PAGES
+    # The hit pages are shared by all three groups; each holds one ref.
+    assert [hit.ref_cnt for hit in hits] == [3, 3]
+
+
+def test_producer_cached_bundle_is_reused_only_after_last_sibling_frees():
+    init_none_hash(sha256)
+    pool, allocator, managers = _full_transfer_managers(
+        num_layers=3,
+        num_gpu_blocks=32,
+        enable_caching=True,
+        require_free_cache_hits=True,
+    )
+    seed, request_a, request_b = [
+        Request(
+            request_id=request_id,
+            prompt_token_ids=list(range(num_tokens)),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            cache_salt="shared-bundle-prefix",
+            block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256),
+        )
+        for request_id, num_tokens in (
+            ("seed", 2 * BLOCK_SIZE),
+            ("A", PROMPT_TOKENS),
+            ("B", PROMPT_TOKENS),
+        )
+    ]
+    hit_tokens = seed.num_prompt_tokens
+    group_ids = [manager.kv_cache_group_id for manager in managers]
+    free_before = pool.get_num_free_blocks()
+    for manager in managers:
+        manager.allocate_new_blocks(seed.request_id, hit_tokens, hit_tokens)
+        manager.cache_blocks(seed, hit_tokens)
+    cached_blocks = list(managers[0].req_to_blocks[seed.request_id])
+    assert len(pool.cached_block_hash_to_block) == 2 * len(managers)
+    for manager in managers:
+        manager.free(seed.request_id)
+    assert pool.get_num_free_blocks() == free_before
+    assert all(block.ref_cnt == 0 for block in cached_blocks)
+
+    def find_hits(request):
+        return FullAttentionManager.find_longest_cache_hit(
+            block_hashes=request.block_hashes,
+            max_length=request.num_prompt_tokens - 1,
+            kv_cache_group_ids=group_ids,
+            block_pool=pool,
+            kv_cache_spec=_spec(),
+            drop_eagle_block=False,
+            alignment_tokens=BLOCK_SIZE,
+        )
+
+    # Resolve every group before the first sibling touches any physical block.
+    hits_a = find_hits(request_a)
+    assert hits_a == tuple(cached_blocks for _ in managers)
+    assert all(block.ref_cnt == 0 for block in cached_blocks)
+    assert pool.get_num_free_blocks() == free_before
+    for installed_count, (manager, hits) in enumerate(
+        zip(managers, hits_a, strict=True), start=1
+    ):
+        manager.add_local_computed_blocks(request_a.request_id, hits, hit_tokens, 0)
+        assert all(block.ref_cnt == installed_count for block in cached_blocks)
+        # Later siblings may install their saved hits, but no new request may hit.
+        assert find_hits(request_b) == tuple([] for _ in managers)
+    assert pool.get_num_free_blocks() == free_before - len(cached_blocks)
+    for index in range(len(cached_blocks)):
+        assert allocator.occupancy(request_a.request_id, index) == len(managers)
+
+    for freed_count, manager in enumerate(managers[:-1], start=1):
+        manager.free(request_a.request_id)
+        remaining = len(managers) - freed_count
+        assert all(block.ref_cnt == remaining for block in cached_blocks)
+        assert find_hits(request_b) == tuple([] for _ in managers)
+        assert pool.get_num_free_blocks() == free_before - len(cached_blocks)
+        assert len(pool.cached_block_hash_to_block) == 2 * len(managers)
+
+    managers[-1].free(request_a.request_id)
+    assert allocator.bundle_size(request_a.request_id) == 0
+    assert pool.get_num_free_blocks() == free_before
+    hits_b = find_hits(request_b)
+    assert hits_b == hits_a
+    assert all(block.ref_cnt == 0 for block in cached_blocks)
+    for manager, hits in zip(managers, hits_b, strict=True):
+        manager.add_local_computed_blocks(request_b.request_id, hits, hit_tokens, 0)
+    for manager in managers:
+        manager.allocate_new_blocks(request_b.request_id, PROMPT_TOKENS, 0)
+
+    tables = [_table(manager, request_b.request_id) for manager in managers]
+    assert tables[0] == tables[1] == tables[2]
+    assert tables[0][:2] == [block.block_id for block in cached_blocks]
+    assert len(tables[0]) == len(set(tables[0])) == NUM_PAGES
+    assert allocator.bundle_size(request_b.request_id) == NUM_PAGES
+    assert pool.get_num_free_blocks() == free_before - NUM_PAGES
+    for index, block in enumerate(managers[0].req_to_blocks[request_b.request_id]):
+        assert allocator.occupancy(request_b.request_id, index) == len(managers)
+        assert block.ref_cnt == len(managers)
+    for manager in managers:
+        manager.free(request_b.request_id)
+    assert pool.get_num_free_blocks() == free_before
+    assert allocator.bundle_size(request_b.request_id) == 0
 
 
 def test_freeing_every_layer_returns_the_whole_bundle():

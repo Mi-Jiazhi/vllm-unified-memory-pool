@@ -191,3 +191,102 @@ def test_acquire_of_zero_blocks_is_a_noop():
     _, allocator = make_allocator()
     assert allocator.acquire("req", 0, 0) == []
     assert allocator.bundle_size("req") == 0
+
+
+def make_cached_pool(num_gpu_blocks: int = 64):
+    """A pool with caching on, mirroring producer APC configuration."""
+    return BlockPool(
+        num_gpu_blocks=num_gpu_blocks,
+        enable_caching=True,
+        hash_block_size=4,
+    )
+
+
+def test_install_hit_blocks_takes_the_leading_indices():
+    """Hit blocks are the request's first bundle pages; acquire continues."""
+    pool = make_cached_pool()
+    allocator = C4ABundleAllocator(pool)
+
+    # Blocks freed with their content alive (ref_cnt 0, pool-owned) behave
+    # like cache-hit candidates.
+    hits = pool.get_new_blocks(3)
+    pool.free_blocks(list(reversed(hits)))
+
+    installed = allocator.install_hit_blocks("req", 0, hits)
+    assert ids(installed) == ids(hits)
+    assert allocator.bundle_size("req") == 3
+    assert [allocator.occupancy("req", i) for i in range(3)] == [1, 1, 1]
+    # Eviction candidates left the free queue on touch.
+    assert all(block.ref_cnt == 1 for block in hits)
+
+    # Acquire continues from the advanced cursor, never re-issuing index 0..2.
+    fresh = allocator.acquire("req", 0, 2)
+    assert not set(ids(fresh)) & set(ids(hits))
+    assert allocator.bundle_size("req") == 5
+
+
+def test_install_hit_blocks_siblings_must_agree_on_the_block():
+    """Every sibling resolves the same prefix hit to the same physical block."""
+    pool = make_cached_pool()
+    allocator = C4ABundleAllocator(pool)
+
+    hits = pool.get_new_blocks(2)
+    pool.free_blocks(list(reversed(hits)))
+
+    for namespace_id in range(NUM_LAYERS):
+        assert ids(allocator.install_hit_blocks("req", namespace_id, hits)) == ids(
+            hits
+        )
+    assert [hit.ref_cnt for hit in hits] == [NUM_LAYERS] * 2
+    for index in range(2):
+        assert allocator.occupancy("req", index) == NUM_LAYERS
+
+    # A sibling whose hash chain resolves to a different block must fail
+    # closed instead of pairing two layers onto different bytes.
+    divergent = pool.get_new_blocks(1)
+    pool.free_blocks(list(reversed(hits[1:])))  # keep hits[0] untouched
+    with pytest.raises(BundleConsistencyError, match="diverged"):
+        allocator.install_hit_blocks("req", NUM_LAYERS, [hits[0], divergent[0]])
+
+
+def test_install_hit_blocks_sharable_across_requests():
+    """Concurrent requests hitting the same prefix share blocks legitimately.
+
+    The bundle occupancy counts one request's layers; the pool refcount counts
+    every request's, so install must not assert their equality (unlike
+    acquire's exclusive-block invariant).
+    """
+    pool = make_cached_pool()
+    allocator = C4ABundleAllocator(pool)
+
+    hits = pool.get_new_blocks(2)
+    pool.free_blocks(list(reversed(hits)))
+
+    for namespace_id in range(NUM_LAYERS):
+        allocator.install_hit_blocks("req1", namespace_id, hits)
+    for namespace_id in range(NUM_LAYERS):
+        allocator.install_hit_blocks("req2", namespace_id, hits)
+    assert [hit.ref_cnt for hit in hits] == [2 * NUM_LAYERS] * 2
+    assert allocator.occupancy("req1", 0) == NUM_LAYERS
+    assert allocator.occupancy("req2", 0) == NUM_LAYERS
+
+    # Freeing one request leaves the other fully intact. The manager frees
+    # once per group (each group's block list holds the shared block once).
+    for namespace_id in range(NUM_LAYERS):
+        allocator.free_request("req1", namespace_id)
+        pool.free_blocks(list(reversed(hits)))
+    assert [hit.ref_cnt for hit in hits] == [NUM_LAYERS] * 2
+    assert allocator.occupancy("req2", 0) == NUM_LAYERS
+
+
+def test_install_hit_blocks_skips_nulls_without_consuming_an_index():
+    pool = make_cached_pool()
+    allocator = C4ABundleAllocator(pool)
+
+    hits = pool.get_new_blocks(2)
+    pool.free_blocks(list(reversed(hits)))
+    null = pool.null_block
+
+    installed = allocator.install_hit_blocks("req", 0, [hits[0], null, hits[1]])
+    assert ids(installed) == ids(hits)
+    assert allocator.bundle_size("req") == 2

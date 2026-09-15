@@ -75,6 +75,7 @@ class NixlAgentMetadata:
     attn_backend_name: str
     physical_blocks_per_logical_kv_block: int
     packed_layer_regions: tuple[NixlPackedLayerRegion, ...] = ()
+    archive_protocol_version: int = 0
 
 
 @dataclass
@@ -197,11 +198,13 @@ class ReqMeta:
     initial_remote_block_ids: tuple[tuple[int, ...], ...] | None = None
     request_generation: int = 0
     handoff_epoch: int = 0
+    local_request_generation: int = 0
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.reqs_to_recv: dict[ReqId, ReqMeta] = {}
+        self.unified_kv_archive_commands: tuple[dict[str, Any], ...] = ()
         self.reqs_to_save: dict[ReqId, ReqMeta] = {}
         self.reqs_to_send: dict[ReqId, float] = {}
         self.reqs_in_batch: set[ReqId] = set()

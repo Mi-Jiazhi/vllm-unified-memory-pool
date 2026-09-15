@@ -53,6 +53,26 @@ from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, mock_kv
 pytestmark = pytest.mark.cpu_test
 
 
+def test_allocation_trace_distinguishes_capacity_blocking(monkeypatch):
+    import vllm.v1.core.sched.scheduler as scheduler_module
+
+    scheduler = create_scheduler()
+    request = create_requests(num_requests=1)[0]
+    scheduler.add_request(request)
+    monkeypatch.setattr(scheduler_module, "_ALLOC_TRACE", True)
+    log = Mock()
+    monkeypatch.setattr(scheduler_module.logger, "info_once", log)
+    monkeypatch.setattr(
+        scheduler.kv_cache_manager, "allocate_slots", Mock(return_value=None)
+    )
+    output = scheduler.schedule()
+    assert output.total_num_scheduled_tokens == 0
+    assert request in scheduler.waiting
+    log.assert_called_once_with(
+        "Unified KV waiting admission blocked by KV block capacity"
+    )
+
+
 def test_add_requests():
     scheduler = create_scheduler()
     requests = create_requests(num_requests=10)

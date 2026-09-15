@@ -587,6 +587,20 @@ class KVConnectorBase_V1(ABC):
         """Take producer-side warm ownership acknowledgements."""
         return ()
 
+    def take_unified_kv_swapped_blocks(self) -> tuple[set[int], bool]:
+        """Take producer-APC writeback-swapped blocks pending eviction."""
+        return set(), False
+
+    def advance_unified_kv_archives(
+        self, kv_cache_manager, requests, reserved_blocks
+    ) -> None:
+        """Advance optional archive transactions on the scheduler thread."""
+        del kv_cache_manager, requests, reserved_blocks
+
+    def prepare_unified_kv_archives(self, metadata, snapshot) -> None:
+        """Freeze archive sources before the model worker removes request rows."""
+        del metadata, snapshot
+
     # ==============================
     # Scheduler-side methods
     # ==============================

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Block pool for KV cache blocks with optional prefix-cache quota."""
+
 import os
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -62,15 +64,17 @@ class BlockHashToBlockMap:
             BlockHashWithGroupId, KVCacheBlock | dict[int, KVCacheBlock]
         ] = {}
 
-    def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
-        """
-        Gets any block with the given block hash key.
-        """
+    def get_one_block(
+        self, key: BlockHashWithGroupId, *, require_free: bool = False
+    ) -> KVCacheBlock | None:
+        """Get the first eligible block with the given block hash key."""
         blocks = self._cache.get(key)
         if blocks is not None:
             if isinstance(blocks, KVCacheBlock):
-                return blocks
+                return blocks if not require_free or blocks.ref_cnt == 0 else None
             if isinstance(blocks, dict):
+                if require_free:
+                    return next((b for b in blocks.values() if b.ref_cnt == 0), None)
                 return next(iter(blocks.values()))
             self._unexpected_blocks_type(blocks)
         return None
@@ -140,6 +144,18 @@ class BlockHashToBlockMap:
     def __len__(self) -> int:
         return len(self._cache)
 
+    def blocks(self) -> list[KVCacheBlock]:
+        """All cached blocks, deduplicated across hash keys."""
+        unique: dict[int, KVCacheBlock] = {}
+        for blocks in self._cache.values():
+            if isinstance(blocks, KVCacheBlock):
+                unique[blocks.block_id] = blocks
+            elif isinstance(blocks, dict):
+                unique.update(blocks)
+            else:
+                self._unexpected_blocks_type(blocks)
+        return list(unique.values())
+
     def _unexpected_blocks_type(self, blocks: Any) -> None:
         raise AssertionError(f"Invalid KV cache block type {type(blocks)}")
 
@@ -161,6 +177,12 @@ class BlockPool:
             actual block size can be a multiple of hash_block_size.
         enable_kv_cache_events: Whether to enable kv cache events.
         metrics_collector: Optional metrics collector for tracking block residency.
+        prefix_cache_ratio: Soft cap on cached-block residency as a fraction
+            of ``num_gpu_blocks``; registrations beyond the cap evict the
+            oldest cached free blocks first. 0 disables the cap (native APC
+            behavior). Allocation pressure is unaffected.
+        require_free_cache_hits: Only reuse unreferenced cached blocks when an
+            active request may overwrite its physical KV through writeback.
     """
 
     def __init__(
@@ -171,14 +193,29 @@ class BlockPool:
         enable_kv_cache_events: bool = False,
         metrics_collector: KVCacheMetricsCollector | None = None,
         namespace_id: int | None = None,
+        prefix_cache_ratio: float = 0.0,
+        require_free_cache_hits: bool = False,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         if namespace_id is not None and namespace_id < 0:
             raise ValueError("namespace_id must be non-negative")
+        if not 0.0 <= prefix_cache_ratio <= 1.0:
+            raise ValueError(
+                f"prefix_cache_ratio must be in [0, 1], got {prefix_cache_ratio}."
+            )
         self.namespace_id = namespace_id
         self.num_gpu_blocks = num_gpu_blocks
         self.enable_caching = enable_caching
+        self.require_free_cache_hits = require_free_cache_hits
         self.hash_block_size = hash_block_size
+        self._prefix_cache_ratio = prefix_cache_ratio
+        # Blocks whose bytes back live prefix-cache entries, counted once per
+        # physical block (bundle siblings register several group keys on one
+        # block but share it).
+        self.cached_block_count = 0
+        self.prefix_cache_quota_evictions = 0
+        # Namespace pools account into the root pool's quota.
+        self._quota_root: BlockPool | None = None
         # All kv-cache blocks.
         self.blocks: list[KVCacheBlock] = [
             KVCacheBlock(idx) for idx in range(num_gpu_blocks)
@@ -228,7 +265,9 @@ class BlockPool:
             hash_block_size=self.hash_block_size,
             enable_kv_cache_events=self.enable_kv_cache_events,
             metrics_collector=self.metrics_collector,
+            require_free_cache_hits=self.require_free_cache_hits,
         )
+        namespace._quota_root = self
         self.namespace_pools[namespace_id] = namespace
         self._namespace_owner_by_block_object.update(
             (id(block), namespace) for block in namespace.blocks
@@ -247,7 +286,7 @@ class BlockPool:
     ) -> list[KVCacheBlock] | None:
         """Get the cached block by the block hash for each group in
         `kv_cache_group_ids`, or None if cache miss for any group.
-        If there are duplicated blocks, we return the first block in the cache.
+        If there are duplicates, return the first eligible physical copy.
 
         Args:
             block_hash: The hash value of the block.
@@ -262,8 +301,11 @@ class BlockPool:
                 block_hash, group_id
             )
             group_pool = self.namespace_pools.get(group_id, self)
+            # A live writer can swap this block's bytes after another request
+            # installs a hit. Hash eviction cannot revoke that installed reference.
             block = group_pool.cached_block_hash_to_block.get_one_block(
-                block_hash_with_group_id
+                block_hash_with_group_id,
+                require_free=group_pool.require_free_cache_hits,
             )
             if not block:
                 return None
@@ -308,6 +350,18 @@ class BlockPool:
             return
         new_full_blocks = blocks[num_cached_blocks:num_full_blocks]
         assert block_mask is None or len(block_mask) == len(new_full_blocks)
+        if (self._quota_root or self)._prefix_cache_ratio > 0.0:
+            self._enforce_cache_quota(
+                len(
+                    {
+                        id(blk)
+                        for i, blk in enumerate(new_full_blocks)
+                        if not blk.is_null
+                        and blk.block_hash is None
+                        and (block_mask is None or block_mask[i])
+                    }
+                )
+            )
         if block_size == self.hash_block_size:
             # Common case.
             block_hashes: BlockHashList = request.block_hashes
@@ -338,14 +392,29 @@ class BlockPool:
                 block_hash, kv_cache_group_id
             )
             if blk.block_hash is not None:
-                # The only valid case where a "new full block" already has a
-                # hash is partial->full promotion of the same cache block.
-                assert (
-                    blk.block_hash_num_tokens is not None
-                    and blk.block_hash_num_tokens < num_hash_tokens
-                )
-                removed_hashes = self._remove_cached_block_hashes(blk)
-                self._emit_block_removed_events(removed_hashes)
+                if blk.block_hash == block_hash_with_group_id:
+                    # Idempotent re-registration for this group: nothing to do.
+                    continue
+                if get_group_id(blk.block_hash) != get_group_id(
+                    block_hash_with_group_id
+                ):
+                    # Bundle sibling group: one physical block serves several
+                    # KV cache groups (C4ABundleAllocator), each registering
+                    # its own (hash, group_id) key for the same bytes. Keep
+                    # every sibling's entry and only add this one — removing
+                    # them here would evict the earlier siblings' keys and
+                    # make the block permanently un-hittable for them.
+                    pass
+                else:
+                    # Same group: the only valid case where a "new full
+                    # block" already has a hash is partial->full promotion of
+                    # the same cache block.
+                    assert (
+                        blk.block_hash_num_tokens is not None
+                        and blk.block_hash_num_tokens < num_hash_tokens
+                    )
+                    removed_hashes = self._remove_cached_block_hashes(blk)
+                    self._emit_block_removed_events(removed_hashes)
             self._insert_block_hash(
                 block_hash_with_group_id,
                 blk,
@@ -443,6 +512,9 @@ class BlockPool:
         """
         if block.is_null:
             return None
+
+        if (self._quota_root or self)._prefix_cache_ratio > 0.0:
+            self._enforce_cache_quota(int(block.block_hash is None))
 
         assert block_size > self.hash_block_size
         assert block_size % self.hash_block_size == 0
@@ -547,6 +619,11 @@ class BlockPool:
             ):
                 removed_hashes.append(block_hash)
         block.reset_hash()
+        if block_hashes:
+            # Every recorded key for this block was dropped above (pop only
+            # fails to count a key another block now owns), so the block no
+            # longer occupies cache residency.
+            self.cached_block_count -= 1
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -580,11 +657,62 @@ class BlockPool:
 
         if block.block_hash is None:
             block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
+            self.cached_block_count += 1
         else:
             self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+
+    def _cached_block_count_total(self) -> int:
+        """Cached residency across this pool and its namespaces."""
+        root = self._quota_root or self
+        if root is not self:
+            return root._cached_block_count_total()
+        return self.cached_block_count + sum(
+            pool.cached_block_count for pool in self.namespace_pools.values()
+        )
+
+    def _enforce_cache_quota(self, num_new: int) -> None:
+        """Evict oldest cached free blocks until ``num_new`` more fit the cap.
+
+        Only registration is bounded: this runs before a cache write, never
+        on the allocation path, so allocation pressure can still reclaim any
+        cached block through the normal free queue. Blocks currently pinned
+        (ref_cnt > 0) are not evictable here; they count against the quota
+        but are left alone.
+        """
+        root = self._quota_root or self
+        if root is not self:
+            root._enforce_cache_quota(num_new)
+            return
+        if self._prefix_cache_ratio <= 0.0 or num_new <= 0:
+            return
+        quota = int(self.num_gpu_blocks * self._prefix_cache_ratio)
+        excess = self._cached_block_count_total() + num_new - quota
+        if excess <= 0:
+            return
+        for pool in (self, *self.namespace_pools.values()):
+            # Follow the allocator's current LRU without changing the free queue.
+            queue = pool.free_block_queue
+            block = queue.fake_free_list_head.next_free_block
+            while excess > 0 and block is not queue.fake_free_list_tail:
+                assert block is not None
+                if block.ref_cnt == 0 and block.block_hash is not None:
+                    pool._maybe_evict_cached_block(block)
+                    self.prefix_cache_quota_evictions += 1
+                    excess -= 1
+                block = block.next_free_block
+            if excess <= 0:
+                break
+        if excess > 0:
+            # Only pinned cached blocks remain beyond the cap; registration
+            # proceeds anyway — the soft cap never blocks computation.
+            logger.debug(
+                "prefix-cache quota overshoot: %d blocks over cap with only "
+                "pinned entries left",
+                excess,
+            )
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
@@ -733,6 +861,22 @@ class BlockPool:
                     if namespace.enable_caching:
                         namespace._maybe_evict_cached_block(namespace.blocks[block_id])
 
+    def evict_all_cached_blocks(self) -> int:
+        """Evict every prefix-cache entry without touching block ownership.
+
+        This is the fail-safe for unrecoverable cache-invalidation loss
+        (e.g. the producer-APC eviction ring overflowed): unlike
+        ``reset_prefix_cache`` it does not require the pool to be idle.
+
+        Returns the number of blocks whose entries were evicted.
+        """
+        evicted = 0
+        for pool in (self, *self.namespace_pools.values()):
+            for block in pool.cached_block_hash_to_block.blocks():
+                if pool._maybe_evict_cached_block(block):
+                    evicted += 1
+        return evicted
+
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
         flows to invalid prefix caching after the weights are updated,
@@ -757,6 +901,7 @@ class BlockPool:
         for pool in pools:
             pool.cached_block_hash_to_block = BlockHashToBlockMap()
             pool.cached_block_hashes_by_block.clear()
+            pool.cached_block_count = 0
             for block in pool.blocks:
                 block.reset_hash()
 
@@ -823,6 +968,7 @@ class BlockPoolNamespace(BlockPool):
         hash_block_size: int,
         enable_kv_cache_events: bool,
         metrics_collector: KVCacheMetricsCollector | None,
+        require_free_cache_hits: bool = False,
     ) -> None:
         super().__init__(
             num_gpu_blocks=num_gpu_blocks,
@@ -831,6 +977,7 @@ class BlockPoolNamespace(BlockPool):
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
             namespace_id=namespace_id,
+            require_free_cache_hits=require_free_cache_hits,
         )
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:

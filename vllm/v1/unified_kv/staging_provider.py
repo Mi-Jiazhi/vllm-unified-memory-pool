@@ -9,6 +9,7 @@ import json
 import os
 import threading
 import time
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +50,24 @@ from vllm.v1.unified_kv.staging_fetch import (
 )
 
 logger = init_logger(__name__)
+_ARCHIVE_STAGING_PROVIDERS: weakref.WeakSet = weakref.WeakSet()
+
+
+def drain_archive_remaps(*, wait: bool = False) -> None:
+    """Retire final writebacks even when no next attention step will run."""
+    drainers = {}
+    for provider in tuple(_ARCHIVE_STAGING_PROVIDERS):
+        coordinator = provider.pending_remap_coordinator()
+        if coordinator is None or not coordinator.has_pending:
+            continue
+        previous = drainers.get(id(coordinator))
+        # The registry shares the coordinator with host-only layers too;
+        # only a peer-enabled layer can poll its shared completion stream.
+        if previous is None or previous.peer_fetch_session is None:
+            drainers[id(coordinator)] = provider
+    for provider in drainers.values():
+        provider.drain_pending_remaps(wait=wait)
+
 
 # Debug-only fetch telemetry: when UNIFIED_KV_FETCH_TRACE names a file, each
 # published fetch appends one JSONL record (page counts, layer, timestamp)
@@ -224,6 +243,9 @@ class PreparedStagingFetch:
     # the edge orders the admission worker's copies today and becomes the
     # publish thread's prev-task ordering edge in Phase B.
     consumed_event: torch.cuda.Event | None = field(
+        default=None, repr=False, compare=False
+    )
+    admission_plan_discard: Callable[[], None] | None = field(
         default=None, repr=False, compare=False
     )
 
@@ -868,6 +890,10 @@ class UnifiedKVStagingProvider:
         self._replacement_transactions: dict[tuple, object] = {}
         self._replacement_caches: dict[tuple, torch.Tensor] = {}
         self._pending_remap_coordinator = pending_remap_coordinator
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        if get_unified_kv_config().archive_enabled:
+            _ARCHIVE_STAGING_PROVIDERS.add(self)
         self._pending_descriptor_keys: dict[tuple[int, int], list[object]] = {}
         self._slot_id_buffers: dict[
             tuple[torch.device, torch.dtype, tuple[int, ...]], torch.Tensor
@@ -1006,6 +1032,9 @@ class UnifiedKVStagingProvider:
             return
         session = self._peer_fetch
         if session is None:
+            # Archive polling also runs before the first peer negotiation.
+            if not coordinator.has_pending:
+                return
             raise RuntimeError("pending remaps require a peer-fetch session")
         if wait:
             from vllm.v1.unified_kv.writeback_worker import (
@@ -1024,6 +1053,15 @@ class UnifiedKVStagingProvider:
                 if not keys:
                     keys = tuple(
                         self._pending_descriptor_keys.pop((slot, completion_seq), ())
+                    )
+                if not keys:
+                    from vllm.v1.unified_kv.replacement import (
+                        invalidate_archive_sources,
+                    )
+
+                    invalidate_archive_sources(
+                        f"unmatched_writeback_descriptor: slot={slot} "
+                        f"seq={completion_seq} coordinator={id(coordinator)}"
                     )
                 for key in keys:
                     ready.append((key, fault_code == 0))
@@ -2672,6 +2710,10 @@ class UnifiedKVStagingProvider:
         therefore refused from the worker thread rather than silently
         under-ordering the release.
         """
+        if prepared.admission_plan_discard is not None:
+            raise RuntimeError(
+                "Unified KV: cannot release staging with a pending admission plan."
+            )
         if prepared.released:
             return
         arena = self._arena
@@ -2692,6 +2734,10 @@ class UnifiedKVStagingProvider:
             prepared.released = True
 
     def release_after_current_stream(self, prepared: PreparedStagingFetch) -> None:
+        if prepared.admission_plan_discard is not None:
+            raise RuntimeError(
+                "Unified KV: cannot release staging with a pending admission plan."
+            )
         if prepared.released:
             return
         event = torch.cuda.Event()
@@ -2716,6 +2762,9 @@ class UnifiedKVStagingProvider:
             prepared.released = True
 
     def abort(self, prepared: PreparedStagingFetch) -> None:
+        if prepared.admission_plan_discard is not None:
+            prepared.admission_plan_discard()
+            prepared.admission_plan_discard = None
         if prepared.released:
             return
         arena = self._arena

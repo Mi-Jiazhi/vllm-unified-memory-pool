@@ -395,6 +395,18 @@ class PendingRemapCoordinator:
             if item.on_commit is None:
                 raise RuntimeError("pending remap has no commit callback")
             item.on_commit(item)
+            mirror = _ARCHIVE_SOURCE_MIRRORS.get(key.request_id)
+            if (
+                mirror is not None
+                and mirror.request_generation == key.request_generation
+            ):
+                mirror.complete_swap(
+                    key.layer_name,
+                    key.incoming_page_id,
+                    key.victim_page_id,
+                    item.writeback_seq,
+                    request_generation=key.request_generation,
+                )
             item.phase = PendingRemapPhase.COMMITTED
             self.committed_writebacks += 1
             import os as _os
@@ -521,6 +533,28 @@ class PendingRemapCoordinator:
 # held until its writebacks have retired. Without this the producer could tear
 # down the request's rows while a swap for it is still in flight.
 _ACTIVE_COORDINATORS: list[weakref.ReferenceType[PendingRemapCoordinator]] = []
+_ARCHIVE_SOURCE_MIRRORS: dict[str, object] = {}
+
+
+def register_archive_source(request_id: str, mirror) -> None:
+    previous = _ARCHIVE_SOURCE_MIRRORS.get(request_id)
+    if previous is not None and previous is not mirror:
+        if mirror.request_generation < previous.request_generation:
+            mirror.invalidate("stale_registration")
+            return
+        previous.invalidate("replaced_registration")
+        if mirror.request_generation == previous.request_generation:
+            mirror.invalidate("duplicate_registration")
+    _ARCHIVE_SOURCE_MIRRORS[request_id] = mirror
+
+
+def release_archive_source(request_id: str) -> None:
+    _ARCHIVE_SOURCE_MIRRORS.pop(request_id, None)
+
+
+def invalidate_archive_sources(reason: str = "unmatched_writeback_descriptor") -> None:
+    for mirror in _ARCHIVE_SOURCE_MIRRORS.values():
+        mirror.invalidate(reason)
 
 
 def register_pending_coordinator(coordinator: PendingRemapCoordinator) -> None:

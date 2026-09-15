@@ -87,6 +87,7 @@ logger = init_logger(__name__)
 # See pull_scheduler._PREEMPT_TRACE: same switch, used here to log the exact
 # step at which a producer releases a request's prompt KV.
 _PREEMPT_TRACE = os.environ.get("UNIFIED_KV_PREEMPT_TRACE") == "1"
+_ALLOC_TRACE = os.environ.get("UNIFIED_KV_ALLOC_TRACE") == "1"
 
 
 class Scheduler(SchedulerInterface):
@@ -313,6 +314,7 @@ class Scheduler(SchedulerInterface):
             hash_block_size = block_size
         unified_kv_config = get_unified_kv_config()
         self.unified_kv_require_handoff = unified_kv_config.require_handoff
+        self.unified_kv_archive_enabled = unified_kv_config.archive_enabled
         self.unified_kv_replacement_enabled = unified_kv_config.replacement_enabled
         unified_kv_policy_map = (
             UnifiedKVPolicyMap.from_kv_cache_config(
@@ -544,6 +546,12 @@ class Scheduler(SchedulerInterface):
         scheduled_timestamp = time.monotonic()
 
         self.kv_cache_manager.new_step_starts()
+        if self.unified_kv_archive_enabled and self.connector is not None:
+            self.connector.advance_unified_kv_archives(
+                self.kv_cache_manager,
+                self.requests,
+                self._inflight_prefill_reserved_blocks(),
+            )
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
@@ -1067,6 +1075,10 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
+                    if _ALLOC_TRACE:
+                        logger.info_once(
+                            "Unified KV waiting admission blocked by KV block capacity"
+                        )
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager
@@ -2283,6 +2295,7 @@ class Scheduler(SchedulerInterface):
             if self.connector is not None:
                 self.connector.update_connector_worker_meta(worker_meta)
                 self._apply_unified_kv_warm_releases()
+                self._apply_unified_kv_swapped_block_evictions()
 
         # Persist per-step routed experts into the scheduler-side slot
         # buffer (CPU->CPU fancy-index assign; ~few MB per step).
@@ -3322,6 +3335,38 @@ class Scheduler(SchedulerInterface):
                 )
             assert req_id in self.requests
             self._free_blocks(self.requests[req_id])
+
+    def _apply_unified_kv_swapped_block_evictions(self) -> None:
+        """Evict prefix-cache entries for writeback-swapped producer blocks.
+
+        A conservation writeback replaces a producer block's bytes, so any
+        cached entry naming it would serve stale data on the next prefix hit.
+        The engine publishes those block ids on a host-drained ring; overflow
+        means some ids were lost, which is unrecoverable per-block and
+        degrades to clearing every cached entry instead.
+        """
+        if self.connector is None:
+            return
+        take = getattr(self.connector, "take_unified_kv_swapped_blocks", None)
+        if take is None:
+            return
+        block_ids, overflowed = take()
+        if not block_ids and not overflowed:
+            return
+        if overflowed:
+            evicted = self.kv_cache_manager.block_pool.evict_all_cached_blocks()
+            logger.error(
+                "Unified KV producer APC eviction ring overflowed; cleared "
+                "%d cached blocks conservatively (lost writeback-swapped ids "
+                "are unrecoverable)",
+                evicted,
+            )
+        if block_ids:
+            self.kv_cache_manager.evict_blocks(block_ids)
+            logger.debug(
+                "Unified KV producer APC evicted %d writeback-swapped blocks",
+                len(block_ids),
+            )
 
     def _apply_unified_kv_warm_releases(self) -> None:
         """Release initial-transfer blocks after all producer ranks ACK."""

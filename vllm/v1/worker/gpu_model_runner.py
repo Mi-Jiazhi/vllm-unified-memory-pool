@@ -1176,9 +1176,13 @@ class GPUModelRunner(
         next step's consensus can read it.
         """
         from vllm.v1.unified_kv.worker_placement import (
+            assert_no_pending_admission_plan,
             drain_admission_pipeline,
         )
 
+        # Unlike ordinary deferred copies, plan-only may not cross a layer.
+        # Do not defer this invariant until after rows have been reassigned.
+        assert_no_pending_admission_plan()
         try:
             drain_admission_pipeline()
         except Exception as admission_error:
@@ -1231,6 +1235,9 @@ class GPUModelRunner(
         """
         if self._unified_kv_worker_lru is None:
             return
+        from vllm.v1.unified_kv.worker_placement import assert_no_pending_admission_plan
+
+        assert_no_pending_admission_plan()
         request = self.requests.get(req_id)
         if request is None:
             return
@@ -1266,6 +1273,24 @@ class GPUModelRunner(
         The SamplingMetadata is updated and copied to the GPU if there is a
         new/resumed/paused/finished request in the batch.
         """
+        from vllm.v1.unified_kv.worker_placement import assert_no_pending_admission_plan
+
+        assert_no_pending_admission_plan()
+        if scheduler_output.finished_req_ids and has_kv_transfer_group():
+
+            def archive_snapshot(req_id):
+                self._snapshot_unified_kv_block_ids(req_id)
+                request = self.requests.get(req_id)
+                if request is None:
+                    return None
+                return request.request_generation, tuple(
+                    tuple(row) for row in request.block_ids
+                )
+
+            get_kv_transfer_group().prepare_unified_kv_archives(
+                scheduler_output.kv_connector_metadata, archive_snapshot
+            )
+
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             request = self.requests.pop(req_id, None)
@@ -7113,8 +7138,12 @@ class GPUModelRunner(
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
         from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
+        from vllm.v1.unified_kv.worker_placement import (
+            shutdown_conserve_admission_pipeline,
+        )
         from vllm.v1.worker.workspace import reset_workspace_manager
 
+        shutdown_conserve_admission_pipeline()
         # Calls torch.accelerator.synchronize()
         self._cleanup_profiling_kv_cache()
         if current_platform.is_rocm():

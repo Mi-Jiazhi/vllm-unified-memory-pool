@@ -252,6 +252,14 @@ struct UkvPersistentArgs {
   // production. Slots: 0 leader wake, 1 snapshot, 2 steal+sync, 3 lookup,
   // 4 copy, 5 completion tail, 6 rounds, 7 pages.
   uint64_t* debug_times;
+  // Producer APC eviction ring (host-drained; nullptr when producer APC is
+  // off). Layout in int32 elements: [0]=append cursor, [1]=dropped count,
+  // [2]=host-published read cursor, [3..3+capacity)=block ids whose bytes a
+  // completed writeback replaced. Writers wrap modulo capacity and drop with
+  // a counter when the host falls a full lap behind; a -1 entry is a slot
+  // the writer has reserved but not filled yet.
+  int32_t* swapped_block_ring;
+  uint32_t swapped_block_ring_capacity;
 #if defined(UKV_ENABLE_TMA)
   const CUtensorMap* source_descriptors;  // [num_layers]
   const CUtensorMap* staging_descriptor;
@@ -2137,6 +2145,37 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
                                   incoming_epoch + 2u);
             ukv_release_store_u32(args.row_epochs + victim_row,
                                   victim_epoch + 2u);
+            // Producer APC: this block's bytes no longer match any
+            // prefix-cache hash registered for it. Publish it to the
+            // host-drained ring so the scheduler can evict the stale
+            // entries. The append is ordered after the row swap is globally
+            // visible, so a draining host never evicts before the fetch
+            // side can no longer read the old bytes. The slot is left -1
+            // until the value lands, which is how the host distinguishes a
+            // reserved-but-unwritten slot from a readable one.
+            if (args.swapped_block_ring != nullptr &&
+                args.swapped_block_ring_capacity > 0) {
+              uint32_t* ring =
+                  reinterpret_cast<uint32_t*>(args.swapped_block_ring);
+              uint32_t pos;
+              bool reserved = false;
+              while (!reserved) {
+                // Read head before tail: an older head only overestimates
+                // occupancy. Never reserve or overwrite a slot when full.
+                const uint32_t host_read = ukv_acquire_load_u32(ring + 2);
+                pos = ukv_acquire_load_u32(ring);
+                if (pos - host_read >= args.swapped_block_ring_capacity) {
+                  atomicAdd(ring + 1, 1u);
+                  break;
+                }
+                reserved = atomicCAS(ring, pos, pos + 1u) == pos;
+              }
+              if (reserved) {
+                ukv_release_store_u32(
+                    ring + 3 + (pos % args.swapped_block_ring_capacity),
+                    static_cast<uint32_t>(destination_block));
+              }
+            }
           }
           atomicExch(args.layer_locks + lock_index, 0u);
         }
@@ -3738,6 +3777,10 @@ struct UkvWorker {
   uint32_t payload_bytes = 0;
   uint32_t destination_slot_bytes = 0;
 
+  // Producer APC eviction ring; nullptr disables reporting entirely.
+  int32_t* swapped_block_ring = nullptr;
+  uint32_t swapped_block_ring_capacity = 0;
+
   int use_tma = 0;
   uint32_t tma_tile_columns = 0;
 #if defined(UKV_ENABLE_TMA)
@@ -3860,7 +3903,8 @@ void ukv_prefill_start_worker(
     int64_t writeback_descriptor_ptr, int64_t writeback_descriptor_bytes,
     int64_t writeback_descriptor_slots,
     int64_t writeback_entries_per_descriptor, int64_t writeback_scratch_ptr,
-    int64_t writeback_scratch_bytes, int64_t row_metadata_max_bytes) {
+    int64_t writeback_scratch_bytes, int64_t row_metadata_max_bytes,
+    int64_t swapped_block_ring_ptr, int64_t swapped_block_ring_capacity) {
   std::lock_guard<std::mutex> lock(g_worker_mutex);
   TORCH_CHECK(!g_worker.running, "peer fetch worker is already running");
   TORCH_CHECK(control_ptr != 0 && request_ptr != 0 && staging_ptr != 0,
@@ -3982,6 +4026,18 @@ void ukv_prefill_start_worker(
   g_worker.num_layers = static_cast<int>(layer_offsets.size());
   g_worker.num_slots = static_cast<int32_t>(max_requests);
   g_worker.max_pages_per_request = static_cast<int32_t>(max_pages_per_request);
+  TORCH_CHECK((swapped_block_ring_ptr == 0) == (swapped_block_ring_capacity == 0),
+              "swapped-block ring pointer and capacity must be set together");
+  TORCH_CHECK(swapped_block_ring_capacity >= 0 &&
+                  swapped_block_ring_capacity <= (int64_t{1} << 31) &&
+                  (swapped_block_ring_capacity &
+                   (swapped_block_ring_capacity - 1)) == 0,
+              "swapped-block ring capacity must be zero or a uint32-safe "
+              "power of two");
+  g_worker.swapped_block_ring =
+      reinterpret_cast<int32_t*>(swapped_block_ring_ptr);
+  g_worker.swapped_block_ring_capacity =
+      static_cast<uint32_t>(swapped_block_ring_capacity);
   if (conserve_pool) {
     g_worker.row_chunk_rows = max_pages_per_request *
                               static_cast<int64_t>(g_worker.num_layers);
@@ -4180,6 +4236,8 @@ void ukv_prefill_start_worker(
   args.snapshot_seq = g_worker.snapshot_seq;
   args.done_count = g_worker.done_count;
   args.debug_times = g_worker.debug_times;
+  args.swapped_block_ring = g_worker.swapped_block_ring;
+  args.swapped_block_ring_capacity = g_worker.swapped_block_ring_capacity;
   args.use_tma = g_worker.use_tma;
   args.copy_mode = static_cast<int>(copy_mode);
   args.tma_tile_columns = g_worker.tma_tile_columns;
@@ -4979,7 +5037,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("writeback_entries_per_descriptor") = 0,
         py::arg("writeback_scratch_ptr") = 0,
         py::arg("writeback_scratch_bytes") = 0,
-        py::arg("row_metadata_max_bytes") = 0);
+        py::arg("row_metadata_max_bytes") = 0,
+        py::arg("swapped_block_ring_ptr") = 0,
+        py::arg("swapped_block_ring_capacity") = 0);
   m.def("prefill_install_request", &ukv_prefill_install_request,
         py::arg("prefill_request_id"), py::arg("block_rows"),
         py::arg("request_generation") = 0);

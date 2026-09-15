@@ -149,6 +149,10 @@ class NixlBaseConnectorScheduler:
         # Ranks that have reported each not-yet-complete release, accumulated
         # across steps until the expected worker count is reached.
         self._unified_kv_warm_release_ranks: dict[tuple, set[int]] = {}
+        # Producer APC: writeback-swapped producer blocks awaiting eviction,
+        # and whether any engine ring overflowed (lost ids → full clear).
+        self._pending_unified_kv_swapped_blocks: set[int] = set()
+        self._unified_kv_swapped_ring_overflowed: bool = False
         self._last_heartbeat_time: float = 0.0
 
         # Gather Sliding Window sizes for each kv cache group (if any) in number of
@@ -524,6 +528,7 @@ class NixlBaseConnectorScheduler:
         from vllm.v1.unified_kv.config import get_unified_kv_config
         from vllm.v1.unified_kv.handoff import build_unified_kv_request_handoff
         from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
+        from vllm.v1.unified_kv.warm_pages import aggregate_ranked_page_scores
 
         config = get_unified_kv_config()
         if not config.enabled or config.role != "producer":
@@ -601,6 +606,29 @@ class NixlBaseConnectorScheduler:
                 if isinstance(group_spec, UniformTypeKVCacheSpecs)
                 else dict.fromkeys(group.layer_names, group_spec)
             )
+            if config.archive_enabled:
+                for layer_name, spec in layer_specs.items():
+                    if (
+                        layer_name not in partial_layers
+                        or request.num_prompt_tokens % spec.block_size == 0
+                    ):
+                        continue
+                    # Generation appends to the last partial prompt page.
+                    # Protecting it from eviction cannot repair an initial hole.
+                    tail = logical_page_count_by_layer[layer_name] - 1
+                    pages = handoff.warm_pages_by_layer[layer_name]
+                    if tail in pages:
+                        continue
+                    candidate = candidates[layer_name]
+                    scores = aggregate_ranked_page_scores(
+                        candidate.compressed_topk_indices.tolist(),
+                        storage_page_size=storage_page_size_by_layer[layer_name],
+                        num_pages=tail + 1,
+                    )
+                    if pages:
+                        pages.remove(min(pages, key=lambda page: (scores[page], -page)))
+                    pages.append(tail)
+                    pages.sort()
             if not all(
                 isinstance(spec, SlidingWindowSpec) for spec in layer_specs.values()
             ):
@@ -644,6 +672,9 @@ class NixlBaseConnectorScheduler:
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
         meta = NixlConnectorMetadata()
+        archive = getattr(self, "_archive", None)
+        if archive is not None:
+            meta.unified_kv_archive_commands = archive.take_commands()
         if self._pending_unified_kv_admission_commands:
             from vllm.v1.unified_kv.admission import (
                 UnifiedKVAdmissionCommandMetadata,
@@ -702,6 +733,7 @@ class NixlBaseConnectorScheduler:
                 static_warm_transfers=static_warm_transfers,
                 initial_remote_block_ids=initial_remote_block_ids,
             )
+            meta.reqs_to_recv[req_id].local_request_generation = req.request_generation
 
         if self.use_host_buffer:
             self._build_save_meta(meta, scheduler_output)
@@ -754,6 +786,19 @@ class NixlBaseConnectorScheduler:
             return
         if not isinstance(worker_meta, UnifiedKVWarmPageWorkerMetadata):
             return
+        archive = getattr(self, "_archive", None)
+        if archive is not None and worker_meta.archive_events:
+            archive.update_events(worker_meta.archive_events)
+        if worker_meta.swapped_block_ids or worker_meta.swapped_ring_overflowed:
+            # Producer APC: any rank's report poisons the shared logical
+            # block, so union without waiting for full-rank coverage.
+            self._pending_unified_kv_swapped_blocks.update(
+                worker_meta.swapped_block_ids
+            )
+            self._unified_kv_swapped_ring_overflowed = (
+                self._unified_kv_swapped_ring_overflowed
+                or worker_meta.swapped_ring_overflowed
+            )
         for release in worker_meta.releases:
             expected_workers = max(
                 1,
@@ -812,6 +857,14 @@ class NixlBaseConnectorScheduler:
         self._pending_unified_kv_warm_releases.clear()
         return releases
 
+    def take_unified_kv_swapped_blocks(self) -> tuple[set[int], bool]:
+        """Take producer-APC writeback-swapped block ids pending eviction."""
+        blocks = self._pending_unified_kv_swapped_blocks
+        overflowed = self._unified_kv_swapped_ring_overflowed
+        self._pending_unified_kv_swapped_blocks = set()
+        self._unified_kv_swapped_ring_overflowed = False
+        return blocks, overflowed
+
     def get_unified_kv_producer_handoff(self, request_id: str):
         """Return the producer-local handoff contract for one retained request."""
         return self._unified_kv_producer_handoffs.get(request_id)
@@ -830,7 +883,8 @@ class NixlBaseConnectorScheduler:
             self.retire_prefill_request_id(req_id)
 
     def has_pending_push_work(self) -> bool:
-        return False
+        archive = getattr(self, "_archive", None)
+        return archive is not None and archive.pending
 
     ############################################################
     # Abstract methods that subclasses must implement

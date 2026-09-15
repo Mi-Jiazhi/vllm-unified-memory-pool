@@ -636,6 +636,32 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 releases.extend(take())
         return tuple(releases)
 
+    def take_unified_kv_swapped_blocks(self) -> tuple[set[int], bool]:
+        blocks: set[int] = set()
+        overflowed = False
+        for connector in self._connectors:
+            take = getattr(connector, "take_unified_kv_swapped_blocks", None)
+            if take is not None:
+                child_blocks, child_overflowed = take()
+                blocks |= child_blocks
+                overflowed = overflowed or child_overflowed
+        return blocks, overflowed
+
+    def advance_unified_kv_archives(
+        self, kv_cache_manager, requests, reserved_blocks
+    ) -> None:
+        for connector in self._connectors:
+            connector.advance_unified_kv_archives(
+                kv_cache_manager, requests, reserved_blocks
+            )
+
+    def prepare_unified_kv_archives(self, metadata, snapshot) -> None:
+        if isinstance(metadata, MultiKVConnectorMetadata):
+            for connector, child in zip(
+                self._connectors, metadata.metadata, strict=True
+            ):
+                connector.prepare_unified_kv_archives(child, snapshot)
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         multi_connector_worker_meta: MultiKVConnectorWorkerMetadata | None = None
         if connector_output.kv_connector_worker_meta is not None:

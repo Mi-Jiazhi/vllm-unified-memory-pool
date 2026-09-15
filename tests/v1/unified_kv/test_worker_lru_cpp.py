@@ -474,6 +474,10 @@ def test_admit_plan_matches_python_reference_randomized():
         generations = [rng.choice([0, 0, 1]) for _ in range(num_requests)]
         prompt_lens = [context_pages * 16] * num_requests
         access_steps = [rng.randint(1, 500) for _ in range(num_requests)]
+        pinned = [
+            sorted({rng.randrange(context_pages) for _ in range(rng.randint(0, 3))})
+            for _ in range(num_requests)
+        ]
 
         py_lru = WorkerKVLRU(protected_sink_pages=2)
         cpp_lru = CPP.WorkerLru(protected_sink_pages=2)
@@ -488,6 +492,7 @@ def test_admit_plan_matches_python_reference_randomized():
             selected_by_req=selected,
             miss_by_req=missed,
             tokens_per_page=16,
+            pinned_by_req=pinned,
         )
         assert len(results) == num_requests
 
@@ -528,7 +533,9 @@ def test_admit_plan_matches_python_reference_randomized():
                 miss_page_ids=missed[req_idx],
                 selected_page_ids=selected[req_idx],
                 access_step=access_steps[req_idx],
+                pinned_page_ids=pinned[req_idx],
             )
+            assert (result.row_index, result.row_length) == (-1, 0)
             assert result.request_id == request_id
             assert result.access_step == access_steps[req_idx]
             assert [_remap_tuple(r) for r in result.remaps] == [
@@ -868,6 +875,477 @@ def test_early_inputs_ready_mark_is_layer_scoped(mark_layer):
     claimed = 1 if mark_layer == "layer.0" else 0
     assert worker.marks_claimed == claimed
     assert worker.marks_self_recorded == 1 - claimed
+
+
+def test_admit_plan_validates_pin_ordinals_and_preserves_defaults():
+    args = dict(
+        layer_name=LAYER_A,
+        group_idx=0,
+        request_ids=["req-a", None],
+        request_generations=None,
+        prompt_lens=None,
+        access_steps=[10, 20],
+        block_rows=[[10, -1, 12, 13], []],
+        selected_by_req=[[1, 3], []],
+        miss_by_req=[[1], [2]],
+        tokens_per_page=16,
+    )
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    with pytest.raises(RuntimeError, match="pinned_by_req.*length"):
+        lru.admit_plan(**args, pinned_by_req=[[]])
+    assert lru.num_states() == 0
+    unpinned = lru.admit_plan(**args)[0]
+    assert unpinned.remaps
+    pinned = CPP.WorkerLru(protected_sink_pages=0).admit_plan(
+        **args, pinned_by_req=[[0, 2], []]
+    )[0]
+    assert not pinned.remaps
+    assert pinned.fallback == [1]
+    assert (pinned.row_index, pinned.row_length) == (-1, 0)
+    with pytest.raises(AttributeError):
+        pinned.row_index = 1
+
+
+def _native_plan_inputs(dtype=torch.int32):
+    # Both row stride and the valid-length stride differ from contiguous
+    # storage. The unreferenced row and every suffix contain poison values.
+    storage = torch.full((6, 12), 901, dtype=torch.int32)
+    table = storage[::2, :8]
+    table[0] = torch.tensor([20, 21, -1, 23, 24, -1, 26, 27])
+    table[2, :7] = torch.tensor([10, -1, -1, 12, 13, 14, -1])
+    lengths = torch.tensor([8, 902, 0, 902, 7, 902], dtype=torch.int32)[::2]
+    return dict(
+        page_ids=torch.tensor(
+            [[1, 2, 5, -1], [3, 4, -1, -1], [0, 2, 7, -1], [4, 5, 6, 7]],
+            dtype=dtype,
+            device="cuda",
+        ),
+        remote_pages=torch.tensor(
+            [[1, 2, 6, 7], [3, 4, -1, -1], [2, 5, 8, -1], [0, 3, 4, 5]],
+            dtype=dtype,
+            device="cuda",
+        ),
+        token_to_req=torch.tensor([0, 1, 2, 0], dtype=dtype, device="cuda"),
+        is_valid=torch.tensor([True, True, True, False], device="cuda"),
+        layer_name=LAYER_A,
+        group_idx=0,
+        request_ids=["req-a", None, "req-b"],
+        request_generations=[3, 99, 7],
+        prompt_lens=[112, 16, 128],
+        access_steps=[100, 50, 70],
+        tokens_per_page=16,
+        num_requests=3,
+        staging_partition=1,
+        block_table_cpu=table,
+        block_table_row_lens=lengths,
+        row_index_map={"req-a": 2, "req-b": 0},
+        pinned_by_req=[[2, 4], [], [1, 5]],
+    )
+
+
+def _sync_native_plan(lru, inputs):
+    selected, missed = _torch_reference_group(
+        inputs["page_ids"],
+        inputs["remote_pages"],
+        inputs["token_to_req"],
+        inputs["is_valid"],
+        inputs["num_requests"],
+    )
+    rows = []
+    for rid in inputs["request_ids"]:
+        if rid is None:
+            rows.append([])
+            continue
+        idx = inputs["row_index_map"][rid]
+        length = int(inputs["block_table_row_lens"][idx])
+        rows.append(inputs["block_table_cpu"][idx, :length].tolist())
+    return lru.admit_plan(
+        layer_name=inputs["layer_name"],
+        group_idx=inputs["group_idx"],
+        request_ids=inputs["request_ids"],
+        request_generations=inputs["request_generations"],
+        prompt_lens=inputs["prompt_lens"],
+        access_steps=inputs["access_steps"],
+        block_rows=rows,
+        selected_by_req=selected,
+        miss_by_req=missed,
+        tokens_per_page=inputs["tokens_per_page"],
+        pinned_by_req=inputs["pinned_by_req"],
+    )
+
+
+def _native_plan_dump(results):
+    return [
+        (
+            item.request_id,
+            item.request_generation,
+            item.access_step,
+            [(_remap_tuple(remap), remap.compact_slot) for remap in item.remaps],
+            list(item.fallback),
+        )
+        for item in results
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("device_grouping", [False, True])
+@pytest.mark.parametrize(
+    "dtype,valid_dtype",
+    [(torch.int32, torch.bool), (torch.int64, torch.bool), (torch.int32, torch.int32)],
+)
+def test_native_plan_matches_sync_and_reuses_inputs(
+    device_grouping, dtype, valid_dtype
+):
+    group_addr = 0
+    if device_grouping:
+        ext = _peer_fetch_ext()
+        if ext is None:
+            pytest.skip("device grouping extension unavailable")
+        group_addr = ext.group_pages_waiter_address()
+        assert group_addr
+    torch.accelerator.set_device_index(0)
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    oracle = CPP.WorkerLru(protected_sink_pages=0)
+    worker = CPP.AdmissionWorker(lru, 0, group_addr)
+    inputs = _native_plan_inputs(dtype)
+    inputs["is_valid"] = inputs["is_valid"].to(valid_dtype)
+    payload = torch.arange(32 * 2 * 584, device="cuda").reshape(32, 2, 584)
+    gpu_table = inputs["block_table_cpu"].cuda()
+    payload_before = payload.clone()
+    gpu_before = gpu_table.clone()
+    cpu_before = inputs["block_table_cpu"].clone()
+    rng = random.Random(20260914)
+    namespaces = set()
+    saw_remap = saw_fallback = False
+    try:
+        # More than four calls exercise the peer-fetch grouping buffer ring.
+        # Reuse the exact tensor allocations, only after consuming each plan.
+        for step in range(12):
+            inputs["layer_name"] = [LAYER_A, LAYER_B][step % 2]
+            inputs["request_generations"] = [step // 4, 99, step // 6]
+            inputs["access_steps"] = [100 + step, 50 + step, 70 + step]
+            inputs["staging_partition"] = step % 2
+            if step:
+                page_values = [[rng.randrange(10) for _ in range(4)] for _ in range(4)]
+                miss_values = [[rng.randrange(10) for _ in range(4)] for _ in range(4)]
+                inputs["page_ids"].copy_(torch.tensor(page_values, dtype=dtype))
+                inputs["remote_pages"].copy_(torch.tensor(miss_values, dtype=dtype))
+            expected = _sync_native_plan(oracle, inputs)
+            detection_before = {
+                name: inputs[name].clone()
+                for name in ("page_ids", "remote_pages", "token_to_req", "is_valid")
+            }
+            worker.pause_plans_for_test(True)
+            worker.submit_plan(step + 1, **inputs)
+            worker.wait_plan_started_for_test(step + 1)
+            assert worker.plan_completed_count == step
+            assert torch.equal(inputs["block_table_cpu"], cpu_before)
+            assert torch.equal(gpu_table, gpu_before)
+            assert torch.equal(payload, payload_before)
+            worker.pause_plans_for_test(False)
+            # There is deliberately no signal_consumed on a plan-only task.
+            actual = worker.wait_plan(step + 1)
+            assert _native_plan_dump(actual) == _native_plan_dump(expected)
+            assert [(r.row_index, r.row_length) for r in actual] == [
+                (2, 7),
+                (-1, 0),
+                (0, 8),
+            ]
+            assert not worker.has_plan(step + 1)
+            assert worker.plan_completed_count == step + 1
+            saw_remap |= any(r.remaps for r in actual)
+            saw_fallback |= any(r.fallback for r in actual)
+            for i, rid in enumerate(inputs["request_ids"]):
+                if rid is not None:
+                    namespaces.add(
+                        (rid, inputs["request_generations"][i], inputs["layer_name"])
+                    )
+            for rid, generation, layer in namespaces:
+                assert lru.debug_state(rid, generation, layer, 0) == oracle.debug_state(
+                    rid, generation, layer, 0
+                )
+                assert lru.debug_state(rid, generation, layer, 0)["version"] == 0
+            assert torch.equal(inputs["block_table_cpu"], cpu_before)
+            assert torch.equal(gpu_table, gpu_before)
+            assert torch.equal(payload, payload_before)
+            for name, before in detection_before.items():
+                assert torch.equal(inputs[name], before)
+        assert saw_remap and saw_fallback
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_native_plan_noncontiguous_validity_preserves_mask():
+    ext = _peer_fetch_ext()
+    if ext is None:
+        pytest.skip("device grouping extension unavailable")
+    torch.accelerator.set_device_index(0)
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    oracle = CPP.WorkerLru(protected_sink_pages=0)
+    worker = CPP.AdmissionWorker(lru, 0, ext.group_pages_waiter_address())
+    inputs = _native_plan_inputs()
+    backing = torch.ones(8, dtype=torch.bool, device="cuda")
+    backing[::2].copy_(inputs["is_valid"])
+    inputs["is_valid"] = backing[::2]
+    assert not inputs["is_valid"].is_contiguous()
+    expected = _sync_native_plan(oracle, inputs)
+    try:
+        worker.submit_plan(1, **inputs)
+        assert _native_plan_dump(worker.wait_plan(1)) == _native_plan_dump(expected)
+        for rid, gen in [("req-a", 3), ("req-b", 7)]:
+            assert lru.debug_state(rid, gen, LAYER_A, 0) == oracle.debug_state(
+                rid, gen, LAYER_A, 0
+            )
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_native_plan_submit_snapshots_rows_metadata_and_pins():
+    import threading
+
+    torch.accelerator.set_device_index(0)
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    oracle = CPP.WorkerLru(protected_sink_pages=0)
+    worker = CPP.AdmissionWorker(lru)
+    inputs = _native_plan_inputs()
+    expected = _sync_native_plan(oracle, inputs)
+    worker.pause_plans_for_test(True)
+    try:
+        worker.submit_plan(1, **inputs)
+        worker.wait_plan_started_for_test(1)
+        assert worker.has_plan(1)
+        assert worker.plan_completed_count == 0
+        assert worker.plan_worker_tid not in (0, threading.get_native_id())
+        assert lru.num_states() == 0
+        inputs["block_table_cpu"].fill_(777)
+        inputs["block_table_row_lens"].zero_()
+        inputs["row_index_map"].clear()
+        inputs["request_generations"][:] = [999] * 3
+        inputs["access_steps"][:] = [999] * 3
+        inputs["prompt_lens"][:] = [0] * 3
+        inputs["pinned_by_req"][0][:] = [0, 1, 2, 3, 4, 5, 6]
+        inputs["pinned_by_req"][2].clear()
+        worker.pause_plans_for_test(False)
+        actual = worker.wait_plan(1)
+        assert _native_plan_dump(actual) == _native_plan_dump(expected)
+        assert [(r.row_index, r.row_length) for r in actual] == [
+            (2, 7),
+            (-1, 0),
+            (0, 8),
+        ]
+        assert actual[2].remaps[0].compact_slot == 6
+        assert torch.all(inputs["block_table_cpu"] == 777)
+        assert torch.all(inputs["block_table_row_lens"] == 0)
+        for rid, generation in [("req-a", 3), ("req-b", 7)]:
+            assert lru.debug_state(rid, generation, LAYER_A, 0) == oracle.debug_state(
+                rid, generation, LAYER_A, 0
+            )
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("mark_layer", [LAYER_A, LAYER_B, None])
+def test_native_plan_early_mark_is_layer_scoped(mark_layer):
+    torch.accelerator.set_device_index(0)
+    worker = CPP.AdmissionWorker(CPP.WorkerLru(protected_sink_pages=0))
+    inputs = _native_plan_inputs()
+    try:
+        if mark_layer is not None:
+            worker.mark_inputs_ready(mark_layer)
+        else:
+            inputs["request_generations"] = None
+            inputs["prompt_lens"] = None
+            inputs["pinned_by_req"] = None
+        worker.submit_plan(1, **inputs)
+        assert worker.wait_plan(1)[0].remaps
+        claimed = int(mark_layer == LAYER_A)
+        assert worker.marks_claimed == claimed
+        assert worker.marks_self_recorded == 1 - claimed
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_native_plan_discard_does_not_commit_or_repeat_recency():
+    torch.accelerator.set_device_index(0)
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    oracle = CPP.WorkerLru(protected_sink_pages=0)
+    worker = CPP.AdmissionWorker(lru)
+    inputs = _native_plan_inputs()
+    try:
+        expected = _sync_native_plan(oracle, inputs)
+        assert any(r.remaps for r in expected)
+        worker.submit_plan(1, **inputs)
+        worker.discard_plan(1)
+        assert not worker.has_plan(1)
+        for rid, gen in [("req-a", 3), ("req-b", 7)]:
+            assert lru.debug_state(rid, gen, LAYER_A, 0) == oracle.debug_state(
+                rid, gen, LAYER_A, 0
+            )
+        with pytest.raises(RuntimeError, match="unknown or consumed"):
+            worker.discard_plan(1)
+        inputs["access_steps"] = [101, 51, 71]
+        expected = _sync_native_plan(oracle, inputs)
+        worker.submit_plan(2, **inputs)
+        assert _native_plan_dump(worker.wait_plan(2)) == _native_plan_dump(expected)
+        for rid, gen in [("req-a", 3), ("req-b", 7)]:
+            assert lru.debug_state(rid, gen, LAYER_A, 0) == oracle.debug_state(
+                rid, gen, LAYER_A, 0
+            )
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_native_plan_tags_and_retired_errors_are_consumed_once():
+    torch.accelerator.set_device_index(0)
+    worker = CPP.AdmissionWorker(CPP.WorkerLru(protected_sink_pages=0))
+    inputs = _native_plan_inputs()
+    try:
+        for method in (
+            worker.wait_plan,
+            worker.discard_plan,
+            worker.wait_plan_started_for_test,
+        ):
+            with pytest.raises(RuntimeError, match="unknown or consumed"):
+                method(999)
+        worker.submit_plan(10, **inputs)
+        with pytest.raises(RuntimeError, match="monotonically"):
+            worker.submit_plan(10, **inputs)
+        worker.wait_plan(10)
+        with pytest.raises(RuntimeError, match="unknown or consumed"):
+            worker.wait_plan(10)
+        with pytest.raises(RuntimeError, match="monotonically"):
+            worker.submit_plan(9, **inputs)
+        # This fails in the backend after grouping/D2H has retired, without a
+        # device trap or any callback from the native thread into Python.
+        inputs["tokens_per_page"] = 0
+        worker.submit_plan(11, **inputs)
+        with pytest.raises(ValueError, match="tokens_per_page must be positive"):
+            worker.wait_plan(11)
+        assert not worker.has_plan(11)
+        with pytest.raises(RuntimeError, match="unknown or consumed"):
+            worker.discard_plan(11)
+        worker.submit_plan(12, **inputs)
+        # Cleanup consumes the retired planning failure without replacing the
+        # original attention/fetch error that caused the caller to discard.
+        worker.discard_plan(12)
+        assert not worker.has_plan(12)
+        inputs["tokens_per_page"] = 16
+        worker.submit_plan(13, **inputs)
+        assert worker.wait_plan(13)[0].remaps
+        assert worker.plan_completed_count == 2
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "bad_field",
+    [
+        "request_ids",
+        "duplicate_namespace",
+        "request_generations",
+        "prompt_lens",
+        "access_steps",
+        "pinned_by_req",
+        "table_dtype",
+        "table_device",
+        "table_dim",
+        "table_stride",
+        "length_dtype",
+        "length_dim",
+        "length_count",
+        "length_range",
+        "row_missing",
+        "row_range",
+        "input_device",
+        "input_shape",
+    ],
+)
+def test_native_plan_submit_validation_is_atomic(bad_field):
+    torch.accelerator.set_device_index(0)
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    worker = CPP.AdmissionWorker(lru)
+    inputs = _native_plan_inputs()
+    bad = dict(inputs)
+    if bad_field in {
+        "request_ids",
+        "request_generations",
+        "prompt_lens",
+        "access_steps",
+        "pinned_by_req",
+    }:
+        bad[bad_field] = []
+    elif bad_field == "duplicate_namespace":
+        bad["request_ids"] = ["req-a", None, "req-a"]
+        bad["request_generations"] = [3, 99, 3]
+    elif bad_field == "table_dtype":
+        bad["block_table_cpu"] = inputs["block_table_cpu"].long()
+    elif bad_field == "table_device":
+        bad["block_table_cpu"] = inputs["block_table_cpu"].cuda()
+    elif bad_field == "table_dim":
+        bad["block_table_cpu"] = inputs["block_table_cpu"].reshape(-1)
+    elif bad_field == "table_stride":
+        bad["block_table_cpu"] = inputs["block_table_cpu"][:, ::2]
+    elif bad_field == "length_dtype":
+        bad["block_table_row_lens"] = inputs["block_table_row_lens"].long()
+    elif bad_field == "length_dim":
+        bad["block_table_row_lens"] = inputs["block_table_row_lens"].unsqueeze(0)
+    elif bad_field == "length_count":
+        bad["block_table_row_lens"] = inputs["block_table_row_lens"][:1]
+    elif bad_field == "length_range":
+        bad["block_table_row_lens"] = torch.tensor([9, 0, 7], dtype=torch.int32)
+    elif bad_field == "row_missing":
+        bad["row_index_map"] = {}
+    elif bad_field == "row_range":
+        bad["row_index_map"] = {"req-a": -1, "req-b": 0}
+    elif bad_field == "input_device":
+        bad["remote_pages"] = inputs["remote_pages"].cpu()
+    elif bad_field == "input_shape":
+        bad["remote_pages"] = inputs["remote_pages"][:, :1]
+    try:
+        with pytest.raises(RuntimeError):
+            worker.submit_plan(1, **bad)
+        assert not worker.has_plan(1)
+        assert lru.num_states() == 0
+        # Rejection did not enqueue work or reserve the tag.
+        worker.submit_plan(1, **inputs)
+        assert worker.wait_plan(1)[0].remaps
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("explicit_shutdown", [False, True])
+def test_native_plan_shutdown_retires_paused_and_queued_inputs(explicit_shutdown):
+    torch.accelerator.set_device_index(0)
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    worker = CPP.AdmissionWorker(lru)
+    inputs = _native_plan_inputs()
+    worker.pause_plans_for_test(True)
+    worker.submit_plan(1, **inputs)
+    worker.wait_plan_started_for_test(1)
+    worker.submit_plan(2, **inputs)
+    if explicit_shutdown:
+        worker.shutdown()
+        assert lru.num_states() == 0
+        assert worker.plan_completed_count == 0
+        for tag in (1, 2):
+            assert worker.has_plan(tag)
+            with pytest.raises(RuntimeError, match="worker stopped"):
+                worker.wait_plan(tag)
+            assert not worker.has_plan(tag)
+        with pytest.raises(RuntimeError, match="worker stopped"):
+            worker.submit_plan(3, **inputs)
+        worker.shutdown()
+    else:
+        # The destructor must release the GIL while waking and joining lanes.
+        del worker
+        assert lru.num_states() == 0
 
 
 def _admission_thread_affinity():

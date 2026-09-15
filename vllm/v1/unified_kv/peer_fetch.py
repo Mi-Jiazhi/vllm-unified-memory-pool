@@ -1423,6 +1423,17 @@ class PeerFetchProducerHost:
         # Set at pairing time: the consumer's KV group whose rows the engine
         # resolves. It is not known before the registration arrives.
         self._namespace_id: int | None = None
+        # Producer APC eviction ring: the engine appends the block id whose
+        # bytes each completed writeback replaced; the scheduler evicts the
+        # stale prefix-cache entries. Layout (int32): [0]=append cursor,
+        # [1]=dropped count, [2]=host read cursor, [3:]=entries (-1 = hole).
+        self._swapped_block_ring: torch.Tensor | None = None
+        self._swapped_ring_read = 0
+
+    # Producer APC eviction-ring capacity. One scheduler step can retire at
+    # most descriptor_slots * entries_per_desc writeback entries per rank, so
+    # this is >20 steps of headroom against a stalled drain.
+    SWAPPED_RING_CAPACITY = 16384
 
     @property
     def ready(self) -> bool:
@@ -1572,6 +1583,32 @@ class PeerFetchProducerHost:
             payload["writeback_scratch_bytes_total"] = int(
                 registration["writeback_scratch_bytes_total"]
             )
+        if (
+            registration.get("writeback_enabled", False)
+            and get_unified_kv_config().producer_apc
+        ):
+            # Producer APC: export the eviction ring the engine appends
+            # swapped block ids to. With APC off the pointer stays zero and
+            # the kernel skips the publish path entirely.
+            capacity = self.SWAPPED_RING_CAPACITY
+            ring = torch.full(
+                (3 + capacity,),
+                -1,
+                dtype=torch.int32,
+                device=torch.device("cuda", self._prefill_device),
+            )
+            ring[0:3] = 0
+            torch.cuda.current_stream(ring.device).synchronize()
+            self._swapped_block_ring = ring
+            self._swapped_ring_read = 0
+            ring_handle, ring_offset, _ = self._ext.export_region(
+                int(ring.data_ptr())
+            )
+            payload["swapped_block_ring"] = {
+                "handle": ring_handle,
+                "offset": int(ring_offset),
+            }
+            payload["swapped_block_ring_capacity"] = int(capacity)
         context = mp.get_context("spawn")
         parent_conn, child_conn = context.Pipe()
         process = context.Process(
@@ -1707,6 +1744,70 @@ class PeerFetchProducerHost:
             )
         return marked
 
+    def drain_swapped_block_ring(self) -> tuple[tuple[int, ...], bool]:
+        """Read newly writeback-swapped block ids from the APC eviction ring.
+
+        Returns ``(block_ids, overflowed)``. ``overflowed`` means the engine
+        reported drops (the host fell a full ring lap behind), so some
+        swapped blocks never reached the ring: the caller must conservatively
+        clear every prefix-cache entry that could name a producer block,
+        because the missing ids cannot be recovered.
+
+        Writers reserve with a bounded CAS, then publish a block id. A full
+        queue increments the dropped count without reserving or overwriting
+        any slot. A -1 entry is an unpublished reservation: stop and retry it
+        next step, including after wraparound. Clear consumed slots to -1
+        before publishing the read cursor, on the same CUDA stream. Power-of-two
+        capacity keeps slot indexing consistent across uint32 cursor wrap.
+        """
+        ring = self._swapped_block_ring
+        if ring is None:
+            return (), False
+        # Derive capacity from the buffer, not the class constant, so the
+        # modulo arithmetic stays correct for any ring this host was given.
+        capacity = ring.numel() - 3
+        if capacity <= 0 or capacity > 1 << 31 or capacity & (capacity - 1):
+            raise RuntimeError("Producer APC eviction ring capacity is invalid")
+        counters = ring[0:2].cpu()
+        append_cursor = int(counters[0].item()) & 0xFFFFFFFF
+        dropped = int(counters[1].item()) & 0xFFFFFFFF
+        overflowed = dropped != getattr(self, "_swapped_ring_dropped_seen", 0)
+        if overflowed:
+            self._swapped_ring_dropped_seen = dropped
+        read = self._swapped_ring_read
+        n = (append_cursor - read) & 0xFFFFFFFF
+        if n > capacity:
+            raise RuntimeError("Producer APC eviction ring reserved beyond capacity")
+        if n == 0:
+            return (), overflowed
+        ids: list[int] = []
+        scanned = 0
+        while scanned < n:
+            chunk = min(n - scanned, capacity - ((read + scanned) % capacity))
+            start = 3 + ((read + scanned) % capacity)
+            values = ring[start : start + chunk].cpu().tolist()
+            hole_at = -1
+            for i, value in enumerate(values):
+                if value == -1:
+                    hole_at = i
+                    break
+                if value < -1:
+                    raise RuntimeError("Producer APC eviction ring entry is invalid")
+                ids.append(int(value))
+            taken_here = hole_at if hole_at >= 0 else chunk
+            if taken_here:
+                ring[start : start + taken_here] = -1
+            scanned += taken_here
+            if hole_at >= 0:
+                break
+        if scanned:
+            new_read = (read + scanned) & 0xFFFFFFFF
+            self._swapped_ring_read = new_read
+            # Ordered after the slot clears on the same stream; publish the
+            # uint32 cursor through signed int32 tensor storage.
+            ring[2] = new_read if new_read < 0x80000000 else new_read - 0x100000000
+        return tuple(ids), overflowed
+
     def installed_request_ids(self) -> frozenset[int]:
         return frozenset(self._installed)
 
@@ -1748,6 +1849,8 @@ class PeerFetchProducerHost:
                 self._process.join(10)
             self._process = None
         self._installed.clear()
+        # The engine child maps this buffer; it is dead by this point.
+        self._swapped_block_ring = None
 
     # --- pipe plumbing -------------------------------------------------- #
 

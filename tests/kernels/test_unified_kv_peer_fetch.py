@@ -150,7 +150,9 @@ def _child_main(conn) -> None:
         torch.accelerator.synchronize()
 
         pointers = {}
-        for name in ("control", "request", "staging", "descriptor", "scratch"):
+        for name in (
+            "control", "request", "staging", "descriptor", "scratch", "swapped_ring"
+        ):
             if name not in setup:
                 continue
             handle, offset = setup[name]
@@ -195,6 +197,9 @@ def _child_main(conn) -> None:
                             "writeback_scratch_bytes", 0),
                         row_metadata_max_bytes=payload.get(
                             "row_metadata_max_bytes", 0),
+                        swapped_block_ring_ptr=pointers.get("swapped_ring", 0),
+                        swapped_block_ring_capacity=payload.get(
+                            "swapped_ring_capacity", 0),
                     )
                     running = True
                     conn.send(("started", ext.prefill_worker_running()))
@@ -302,6 +307,8 @@ class PeerFetchEngine:
         writeback_entries_per_descriptor: int = 0,
         scratch_pages: int = 0,
         row_metadata_max_bytes: int = 0,
+        swapped_ring_capacity: int = 0,
+        swapped_ring_initial_cursor: int = 0,
     ) -> None:
         self.ext = ext
         self.device = device
@@ -318,6 +325,7 @@ class PeerFetchEngine:
         )
         self.scratch_pages = scratch_pages
         self.row_metadata_max_bytes = row_metadata_max_bytes
+        self.swapped_ring_capacity = swapped_ring_capacity
 
         max_batch = ext.max_batch_requests()
         self.ids_offset = 16
@@ -353,6 +361,27 @@ class PeerFetchEngine:
             regions["descriptor"] = ext.export_region(self.descriptor_ptr)[:2]
             regions["scratch"] = ext.export_region(self.scratch_ptr)[:2]
 
+        self.swapped_ring_ptr = 0
+        self.swapped_ring = None
+        if swapped_ring_capacity > 0:
+            ring_bytes = (3 + swapped_ring_capacity) * 4
+            self.swapped_ring_ptr = ext.alloc_device(ring_bytes, device)
+            self.swapped_ring = ext.view_bytes(
+                self.swapped_ring_ptr, ring_bytes, device
+            ).view(torch.int32)
+            initial_cursor = swapped_ring_initial_cursor & 0xFFFFFFFF
+            if initial_cursor >= 0x80000000:
+                initial_cursor -= 0x100000000
+            initial_ring = torch.full(
+                (3 + swapped_ring_capacity,), -1, dtype=torch.int32
+            )
+            initial_ring[:3] = torch.tensor(
+                [initial_cursor, 0, initial_cursor], dtype=torch.int32
+            )
+            self.swapped_ring.copy_(initial_ring)
+            torch.accelerator.synchronize()
+            regions["swapped_ring"] = ext.export_region(self.swapped_ring_ptr)[:2]
+
         context = mp.get_context("spawn")
         self._conn, child_conn = context.Pipe()
         self._child = context.Process(
@@ -371,12 +400,16 @@ class PeerFetchEngine:
         _, checksum = self._expect("ready")
         expected = int(pool_pattern(pool_bytes).to(torch.int64).sum())
         assert checksum == expected, "packed pool differs between processes"
-        self.start(
-            use_tma=use_tma,
-            copy_mode=copy_mode,
-            max_requests=max_requests,
-            max_pages_per_request=max_pages_per_request,
-        )
+        try:
+            self.start(
+                use_tma=use_tma,
+                copy_mode=copy_mode,
+                max_requests=max_requests,
+                max_pages_per_request=max_pages_per_request,
+            )
+        except BaseException:
+            self.close()
+            raise
 
     # -- child commands ----------------------------------------------------
 
@@ -436,6 +469,7 @@ class PeerFetchEngine:
                         self.scratch_pages * self.destination_slot_bytes
                     ),
                     "row_metadata_max_bytes": self.row_metadata_max_bytes,
+                    "swapped_ring_capacity": self.swapped_ring_capacity,
                 },
             )
         )
@@ -521,6 +555,7 @@ class PeerFetchEngine:
                 self.staging_ptr,
                 self.descriptor_ptr,
                 self.scratch_ptr,
+                self.swapped_ring_ptr,
             ):
                 if pointer:
                     self.ext.free_device(pointer)
@@ -544,6 +579,7 @@ class PeerFetchEngine:
                 self.staging_ptr,
                 self.descriptor_ptr,
                 self.scratch_ptr,
+                self.swapped_ring_ptr,
             ):
                 if pointer:
                     self.ext.free_device(pointer)
@@ -1242,6 +1278,8 @@ def _conserve_engine(
     row_metadata_max_bytes: int = 0,
     copy_mode: int = 0,
     use_tma: bool = False,
+    swapped_ring_capacity: int = 0,
+    swapped_ring_initial_cursor: int = 0,
 ) -> PeerFetchEngine:
     return PeerFetchEngine(
         ext,
@@ -1261,6 +1299,8 @@ def _conserve_engine(
         writeback_entries_per_descriptor=4 if writeback else 0,
         scratch_pages=4 if writeback else 0,
         row_metadata_max_bytes=row_metadata_max_bytes,
+        swapped_ring_capacity=swapped_ring_capacity,
+        swapped_ring_initial_cursor=swapped_ring_initial_cursor,
     )
 
 
@@ -1447,6 +1487,103 @@ def test_writeback_completes_and_swaps_rows(
         assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("initial_cursor", [0, 0x7FFFFFFE, 0xFFFFFFFE])
+def test_writeback_swapped_ring_full_drop_and_reuse(
+    ext, writeback_capable, initial_cursor
+):
+    """A full eviction ring drops only the notification, not the row swap."""
+    from vllm.v1.unified_kv.peer_fetch import PeerFetchProducerHost
+
+    engine = _conserve_engine(
+        ext, swapped_ring_capacity=2, swapped_ring_initial_cursor=initial_cursor
+    )
+    try:
+        _install_conserve(engine)
+        assert engine.mark_decode(WB_REQUEST_ID, [0, 2], layer_index=0) == 2
+        ring = engine.swapped_ring
+        host = PeerFetchProducerHost.__new__(PeerFetchProducerHost)
+        host._swapped_block_ring = ring
+        host._swapped_ring_read = initial_cursor
+        host._swapped_ring_dropped_seen = 0
+
+        # The first two swaps notify blocks 25 and 12. Reversing the first
+        # swap while full still replaces block 25, but cannot overwrite its ID.
+        for seq, (victim, incoming) in enumerate(((2, 5), (0, 1), (5, 2)), 1):
+            payload = _scratch_payload(100 + seq)
+            _write_scratch(engine, 0, payload)
+            engine.publish_writeback(
+                descriptor_slot=0,
+                layer_index=0,
+                required_fetch_seq=seq - 1,
+                writeback_seq=seq,
+                entries=[(WB_REQUEST_ID, 0, victim, incoming, 0)],
+            )
+            row = engine.wait_writeback(0, seq)
+            assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+            assert engine.state()[2] == 0
+
+            words = ring.cpu().tolist()
+            assert words[0] & 0xFFFFFFFF == (initial_cursor + min(seq, 2)) & 0xFFFFFFFF
+            assert words[1] == int(seq == 3)
+            assert words[2] & 0xFFFFFFFF == initial_cursor
+            assert words[3:] == ([25, -1] if seq == 1 else [25, 12])
+
+            state, slot = _fetch_one(
+                engine, fetch_seq=seq, layer_index=0, page=victim
+            )
+            assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+            assert torch.equal(slot[:WB_PAYLOAD_BYTES], payload)
+            assert torch.all(slot[WB_PAYLOAD_BYTES:] == CANARY)
+
+        assert host.drain_swapped_block_ring() == ((25, 12), True)
+        after_drain = (initial_cursor + 2) & 0xFFFFFFFF
+        assert host._swapped_ring_read == after_drain
+        words = ring.cpu().tolist()
+        assert words[0] & 0xFFFFFFFF == after_drain
+        assert words[1] == 1
+        assert words[2] & 0xFFFFFFFF == after_drain
+        assert words[3:] == [-1, -1]
+        assert host.drain_swapped_block_ring() == ((), False)
+
+        payload = _scratch_payload(104)
+        _write_scratch(engine, 0, payload)
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=3,
+            writeback_seq=4,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 0)],
+        )
+        row = engine.wait_writeback(0, 4)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+        state, slot = _fetch_one(engine, fetch_seq=4, layer_index=0, page=2)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], payload)
+        assert torch.all(slot[WB_PAYLOAD_BYTES:] == CANARY)
+
+        after_reuse = (initial_cursor + 3) & 0xFFFFFFFF
+        words = ring.cpu().tolist()
+        assert words[0] & 0xFFFFFFFF == after_reuse
+        assert words[1] == 1
+        assert words[2] & 0xFFFFFFFF == after_drain
+        assert words[3:] == [25, -1]
+        assert host.drain_swapped_block_ring() == ((25,), False)
+        assert host._swapped_ring_read == after_reuse
+        words = ring.cpu().tolist()
+        assert words[0] & 0xFFFFFFFF == after_reuse
+        assert words[1] == 1
+        assert words[2] & 0xFFFFFFFF == after_reuse
+        assert words[3:] == [-1, -1]
+        assert host.drain_swapped_block_ring() == ((), False)
+    finally:
+        engine.close()
+
+
+def test_swapped_ring_rejects_non_power_of_two_capacity(ext):
+    with pytest.raises(RuntimeError, match="swapped-block ring capacity.*power of two"):
+        _conserve_engine(ext, swapped_ring_capacity=3)
 
 
 def test_writeback_requires_fetch_seq(ext, writeback_capable):
@@ -1712,3 +1849,304 @@ def test_mark_pages_decode_per_layer(ext):
         assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("layer_index", [0, 1])
+@pytest.mark.parametrize("generation", [0, 7])
+def test_native_plan_exchange_waits_for_producer_completion(
+    ext, writeback_capable, monkeypatch, layer_index, generation
+):
+    """A native plan exchanges real IPC payloads before publishing D ownership."""
+    from types import SimpleNamespace
+
+    from vllm.models.deepseek_v4.nvidia import flashmla
+    from vllm.v1.unified_kv import worker_placement, writeback_worker
+    from vllm.v1.unified_kv.peer_fetch import PeerFetchSession
+    from vllm.v1.unified_kv.replacement import (
+        PendingRemapCoordinator,
+        ReplacementScratchArena,
+    )
+    from vllm.v1.worker.block_table import BlockTable
+    from vllm.v1.worker.gpu_input_batch import InputBatch
+
+    cpp = worker_placement.cpp_worker_lru_module()
+    if cpp is None:
+        pytest.skip("unified_kv_lru extension not built")
+    monkeypatch.setattr(
+        worker_placement,
+        "_group_pages_launcher_address",
+        ext.group_pages_waiter_address,
+    )
+    monkeypatch.setattr(writeback_worker, "get_bg_copy_worker", lambda: None)
+    monkeypatch.delenv("UNIFIED_KV_WB_TRACE", raising=False)
+    engine = _conserve_engine(ext)
+    pipeline = None
+    try:
+        request_id, layer = "native-exchange", f"model.layers.{layer_index}.attn"
+        victim, incoming, base, fetch_seq = 2, 5, 4, 1
+        row = [-1, -1, 0, -1, -1, -1, -1, 1]
+        request = SimpleNamespace(
+            req_id=request_id, request_generation=generation, block_ids=[row.copy()]
+        )
+        table = BlockTable(
+            block_size=16,
+            max_num_reqs=1,
+            max_num_blocks_per_req=WB_NUM_PAGES,
+            max_num_batched_tokens=1,
+            pin_memory=True,
+            device=torch.device("cuda", 0),
+            kernel_block_size=16,
+            cp_kv_cache_interleave_size=1,
+        )
+        table.add_row(row, 0)
+        table.commit_block_table(1)
+        cpu_table, gpu_table = table.block_table.cpu, table.block_table.gpu
+        row_lens = torch.from_numpy(table.num_blocks_per_row)
+        batch = SimpleNamespace(req_id_to_index={request_id: 0}, block_table=[table])
+        expected_pool = pool_pattern(WB_POOL_BYTES)
+        source = (
+            WB_BLOCK_ROWS[layer_index][incoming] * WB_FRAME_STRIDE_BYTES
+            + WB_LAYER_OFFSETS[layer_index]
+        )
+        incoming_bytes = expected_pool[source : source + WB_PAYLOAD_BYTES].clone()
+        victim_bytes = _pool_frame(layer_index, WB_BLOCK_ROWS[layer_index][victim])
+        persistent_bytes = torch.full(
+            (2, WB_SLOT_BYTES), CANARY, dtype=torch.uint8, device="cuda"
+        )
+        persistent = persistent_bytes[:, None, :WB_PAYLOAD_BYTES]
+        persistent[0, 0].copy_(victim_bytes)
+        persistent_before = persistent_bytes.cpu()
+        engine.staging.fill_(CANARY)
+        staging_bytes = engine.staging.view(WB_NUM_PAGES, WB_SLOT_BYTES)
+        staging_bytes[:base, :WB_PAYLOAD_BYTES].fill_(0x6D)
+        expected_staging = staging_bytes.cpu()
+        engine.scratch.fill_(CANARY)
+        scratch = ReplacementScratchArena(
+            num_slots=4,
+            storage_block_size=1,
+            payload_width=WB_PAYLOAD_BYTES,
+            buffer=engine.scratch.view(4, WB_SLOT_BYTES)[:, None, :WB_PAYLOAD_BYTES],
+        )
+        pending = PendingRemapCoordinator(scratch)
+        _install_conserve(engine, generation=generation)
+        assert engine.mark_decode(WB_REQUEST_ID, [victim], layer_index) == 1
+
+        def fetch(page, seq, slot, layer_id=layer_index):
+            engine.write_payload(
+                fetch_seq=seq,
+                layer_index=layer_id,
+                request_ids=(WB_REQUEST_ID,),
+                offsets=(0, 1),
+                pages=(page,),
+            )
+            # FetchRequest's fourth int32 is the absolute staging partition base.
+            engine.request[12:16].copy_(
+                torch.tensor([slot], dtype=torch.int32).view(torch.uint8)
+            )
+            engine.control[:4].copy_(
+                torch.tensor([1], dtype=torch.int32).view(torch.uint8)
+            )
+            torch.cuda.current_stream().synchronize()
+            assert engine.wait_completion(seq) == [0, seq, 0, 0]
+
+        class Session(PeerFetchSession):
+            def __init__(self):
+                self._writeback_enabled = True
+                self._writeback_descriptor_slots = engine.writeback_slots
+                self._writeback_entries_per_desc = (
+                    engine.writeback_entries_per_descriptor
+                )
+                self._writeback_inflight = {}
+                self._writeback_next_seq = 0
+
+            def layer_index(self, name):
+                assert name == layer
+                return layer_index
+
+            def publish_writeback(self, **descriptor):
+                assert descriptor["required_fetch_seq"] == fetch_seq
+                # The real producer must wait for a second real fetch, not a mock ACK.
+                descriptor["required_fetch_seq"] += 1
+                engine.publish_writeback(**descriptor)
+
+            def read_writeback_descriptors(self):
+                return engine.read_writeback()
+
+        session = Session()
+        provider = SimpleNamespace(
+            _peer_fetch=session,
+            pending_remap_coordinator=lambda: pending,
+            peer_fetch_request_id={request_id: WB_REQUEST_ID}.__getitem__,
+            register_pending_descriptor=pending.register_descriptor,
+        )
+        prepared = SimpleNamespace(
+            compact_slots=True,
+            staging_partition=1,
+            staging_slot_base=base,
+            staging_cache=staging_bytes[:, None, :WB_PAYLOAD_BYTES],
+            fetch_seq=fetch_seq,
+        )
+        pages = torch.tensor(
+            [[incoming, WB_NUM_PAGES - 1]], dtype=torch.int32, device="cuda"
+        )
+        remote = torch.tensor([[incoming, -1]], dtype=torch.int32, device="cuda")
+        token_to_req = torch.tensor([0], dtype=torch.int32, device="cuda")
+        valid = torch.tensor([True], device="cuda")
+        lru = cpp.WorkerLru(protected_sink_pages=0)
+        pipeline = worker_placement.AdmissionPipeline(lru)
+        ticket = pipeline.submit_plan(
+            prepared=prepared,
+            page_ids=pages,
+            remote_pages=remote,
+            token_to_req=token_to_req,
+            is_valid=valid,
+            layer_name=layer,
+            group_idx=0,
+            request_ids=(request_id,),
+            request_generations=(generation,),
+            prompt_lens=(WB_NUM_PAGES * 16,),
+            access_steps=(129,),
+            tokens_per_page=16,
+            num_requests=1,
+            block_table_cpu=cpu_table,
+            block_table_row_lens=row_lens,
+            row_index_map=batch.req_id_to_index,
+            pending_remap_keys=set(),
+        )
+        fetch(incoming, fetch_seq, base)
+        expected_staging[base, :WB_PAYLOAD_BYTES] = incoming_bytes
+        assert torch.equal(staging_bytes.cpu(), expected_staging)
+
+        def assert_uncommitted():
+            assert request.block_ids == [row]
+            assert cpu_table.tolist() == [row] and gpu_table.cpu().tolist() == [row]
+            state = lru.debug_state(request_id, generation, layer, 0)
+            assert state["version"] == 0 and state["row_snapshot"] == row
+            assert state["logical_to_block"] == {victim: 0, WB_NUM_PAGES - 1: 1}
+            assert state["protected_pages"] == {WB_NUM_PAGES - 1}
+
+        native_wait = ticket.wait
+
+        def wait_and_check():
+            results = native_wait()
+            assert len(results) == 1 and isinstance(results[0], cpp.AdmitPlanResult)
+            assert len(results[0].remaps) == 1 and not results[0].fallback
+            assert results[0].remaps[0].compact_slot == 0
+            assert pipeline._worker.plan_completed_count == 1
+            assert torch.equal(persistent_bytes.cpu(), persistent_before)
+            assert_uncommitted()
+            return results
+
+        monkeypatch.setattr(ticket, "wait", wait_and_check)
+
+        def worker_patch(remap):
+            InputBatch.patch_block_table_entries(
+                batch,
+                request,
+                remap.group_idx,
+                [remap.victim_logical_page_id, remap.logical_page_id],
+                [-1, remap.target_block_id],
+            )
+
+        flashmla.DeepseekV4FlashMLAAttention._admit_worker_pages_fast(
+            SimpleNamespace(prefix=layer, _remote_staging_provider=provider),
+            prepared=prepared,
+            persistent_kv_cache=persistent,
+            swa_metadata=None,
+            attn_metadata=SimpleNamespace(
+                unified_kv_mirror_requests={request_id: request},
+                unified_kv_row_index_map=batch.req_id_to_index,
+                unified_kv_block_table_row_lens=row_lens,
+            ),
+            split_miss=SimpleNamespace(page_ids=pages, remote_pages=remote),
+            num_decodes=1,
+            block_size=16,
+            token_to_req=token_to_req,
+            is_valid=valid,
+            worker_lru=lru,
+            worker_row=None,
+            worker_patch=worker_patch,
+            worker_group_idx=0,
+            admission_plan=ticket,
+        )
+        torch.cuda.current_stream().synchronize()
+        assert ticket.received and not pipeline.has_pending
+        assert prepared.admission_plan_discard is None
+        (item,) = pending.pending
+        key = item.key
+        assert (
+            key.request_generation,
+            key.victim_page_id,
+            key.incoming_page_id,
+            key.target_block_id,
+        ) == (generation, victim, incoming, 0)
+        assert pending.descriptor_snapshot() == {(layer_index, 1): 1}
+        assert scratch.free_slots == 3 and len(pending.pinned_page_keys) == 2
+        expected_persistent = persistent_before.clone()
+        expected_persistent[0, :WB_PAYLOAD_BYTES] = incoming_bytes
+        expected_scratch = torch.full((4, WB_SLOT_BYTES), CANARY, dtype=torch.uint8)
+        expected_scratch[item.scratch_slot, :WB_PAYLOAD_BYTES] = victim_bytes
+        assert torch.equal(persistent_bytes.cpu(), expected_persistent)
+        assert torch.equal(
+            engine.scratch.cpu().view(4, WB_SLOT_BYTES), expected_scratch
+        )
+        assert torch.equal(staging_bytes.cpu(), expected_staging)
+        assert_uncommitted()
+        assert engine.read_writeback()[layer_index][2] < item.writeback_seq
+        assert session.poll_writeback_completions() == ()
+        assert torch.equal(engine.pool_read(0, WB_POOL_BYTES), expected_pool)
+
+        fetch(WB_NUM_PAGES - 1, fetch_seq + 1, base + 1)
+        expected_staging[base + 1, :WB_PAYLOAD_BYTES] = _pool_frame(
+            layer_index, WB_BLOCK_ROWS[layer_index][-1]
+        )
+        status = engine.wait_writeback(layer_index, item.writeback_seq)
+        assert status == [
+            0,
+            item.writeback_seq,
+            item.writeback_seq,
+            0,
+            0,
+            fetch_seq + 1,
+            layer_index,
+        ]
+        assert_uncommitted()
+        assert session.poll_writeback_completions() == ((layer_index, 1, 0, 0),)
+        assert pending.take_descriptor_keys(layer_index, item.writeback_seq) == (key,)
+        pending.complete(key, success=status[3] == 0)
+        committed = row.copy()
+        committed[victim], committed[incoming] = -1, 0
+        assert request.block_ids == [committed]
+        assert cpu_table.tolist() == [committed] and gpu_table.cpu().tolist() == [
+            committed
+        ]
+        state = lru.debug_state(request_id, generation, layer, 0)
+        assert state["version"] == 1 and state["row_snapshot"] == committed
+        assert state["logical_to_block"] == {incoming: 0, WB_NUM_PAGES - 1: 1}
+        assert not pending.has_pending and not pending.pinned_page_keys
+        assert pending.committed_writebacks == 1 and scratch.free_slots == 4
+        assert pending.descriptor_snapshot() == {} and session._writeback_inflight == {}
+        expected_pool[source : source + WB_PAYLOAD_BYTES] = victim_bytes
+        # The whole-pool snapshot also guards frame padding and all other layers.
+        assert torch.equal(engine.pool_read(0, WB_POOL_BYTES), expected_pool)
+        fetch(victim, fetch_seq + 2, base + 2)
+        expected_staging[base + 2, :WB_PAYLOAD_BYTES] = victim_bytes
+        fetch(incoming, fetch_seq + 3, base + 3, 1 - layer_index)
+        expected_staging[base + 3, :WB_PAYLOAD_BYTES] = _pool_frame(
+            1 - layer_index, WB_BLOCK_ROWS[1 - layer_index][incoming]
+        )
+        assert torch.equal(staging_bytes.cpu(), expected_staging)
+        assert torch.equal(persistent_bytes.cpu(), expected_persistent)
+        assert torch.equal(
+            engine.scratch.cpu().view(4, WB_SLOT_BYTES), expected_scratch
+        )
+    finally:
+        try:
+            if pipeline is not None:
+                try:
+                    if pipeline._plan_ticket is not None:
+                        pipeline._plan_ticket.discard()
+                finally:
+                    pipeline._worker.shutdown()
+        finally:
+            engine.close()

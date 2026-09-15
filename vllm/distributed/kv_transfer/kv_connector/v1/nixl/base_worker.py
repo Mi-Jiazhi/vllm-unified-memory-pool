@@ -1117,6 +1117,7 @@ class NixlBaseConnectorWorker:
                 self._physical_blocks_per_logical_kv_block
             ),
             packed_layer_regions=packed_layer_regions,
+            archive_protocol_version=(1 if getattr(self, "_archive", None) else 0),
         )
         assert self.compat_hash is not None
         encoder = msgspec.msgpack.Encoder()
@@ -1710,6 +1711,9 @@ class NixlBaseConnectorWorker:
             nixl_agent_meta.kv_caches_base_addr
         )
         self._validate_remote_agent_handshake(nixl_agent_meta, remote_tp_size)
+        if getattr(self, "_archive", None) is not None:
+            peers = self._archive_peer_versions.setdefault(engine_id, {})
+            peers[remote_tp_rank] = nixl_agent_meta.archive_protocol_version
 
         # This is 1 when P and D `--tensor-parallel-size` match. Otherwise,
         # this is the ratio between the two sizes.
@@ -2286,6 +2290,13 @@ class NixlBaseConnectorWorker:
             # Sorted dict, oldest requests are put first so we can exit early.
             if now < expires:
                 break
+            archive = getattr(self, "_archive", None)
+            if archive is not None and archive.holds_request(req_id):
+                # A lease cannot prove that asynchronous archive reads stopped.
+                # Its bounded quarantine owns this source until explicit retirement.
+                del self._reqs_to_send[req_id]
+                self._reqs_to_send[req_id] = now + self._lease_extension
+                continue
             if req_id in self._unified_kv_lease_exempt:
                 renewals = self._unified_kv_lease_renewals.get(req_id, 0)
                 if renewals < _MAX_UNIFIED_KV_LEASE_RENEWALS:
@@ -3011,20 +3022,62 @@ class NixlBaseConnectorWorker:
         )
 
         config = get_unified_kv_config()
+        archive = getattr(self, "_archive", None)
+        archive_events = archive.take_events() if archive is not None else ()
         if not config.enabled or config.role != "producer":
+            if archive_events:
+                return UnifiedKVWarmPageWorkerMetadata.from_candidates(
+                    {},
+                    worker_ranks=(self.tp_rank,),
+                    expected_workers=self.world_size,
+                    archive_events=archive_events,
+                )
             return None
         candidates = get_unified_kv_warm_page_collector().take_all()
         releases = tuple(
             self._unified_kv_warm_releases.pop(identity)
             for identity in sorted(self._unified_kv_warm_releases)
         )
-        if not candidates and not releases:
+        swapped_block_ids: tuple[int, ...] = ()
+        ring_overflowed = False
+        if config.producer_apc:
+            negotiator = getattr(self, "_peer_fetch_negotiator", None)
+            if negotiator is not None:
+                swapped_block_ids, ring_overflowed = (
+                    negotiator.drain_swapped_block_rings()
+                )
+                if ring_overflowed:
+                    logger.error(
+                        "Unified KV producer APC eviction ring overflowed: "
+                        "some writeback-swapped blocks are unrecoverable, so "
+                        "the scheduler must conservatively clear the "
+                        "producer-side prefix cache."
+                    )
+        if (
+            not candidates
+            and not releases
+            and not swapped_block_ids
+            and not archive_events
+        ):
+            if ring_overflowed:
+                # Overflow must reach the scheduler even with no warm traffic.
+                return UnifiedKVWarmPageWorkerMetadata.from_candidates(
+                    {},
+                    releases=(),
+                    worker_ranks=(self.tp_rank,),
+                    expected_workers=self.world_size,
+                    swapped_block_ids=(),
+                    swapped_ring_overflowed=True,
+                )
             return None
         return UnifiedKVWarmPageWorkerMetadata.from_candidates(
             candidates,
             releases=releases,
             worker_ranks=(self.tp_rank,),
             expected_workers=self.world_size,
+            swapped_block_ids=swapped_block_ids,
+            swapped_ring_overflowed=ring_overflowed,
+            archive_events=archive_events,
         )
 
     def record_unified_kv_warm_release(self, **kwargs: Any) -> None:
@@ -3116,8 +3169,11 @@ class NixlBaseConnectorWorker:
             for meta in getattr(self, "_demand_fetch_requests", {}).values()
             if meta.remote is not None
         }
+        archive = getattr(self, "_archive", None)
         for eid, last_active in list(self._engine_last_active.items()):
             if eid in active_demand_engines:
+                continue
+            if archive is not None and archive.holds_engine(eid):
                 continue
             if now - last_active > self._engine_ttl:
                 self._cleanup_remote_engine(eid)

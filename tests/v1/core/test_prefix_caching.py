@@ -44,6 +44,8 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SlidingWindowSpec,
 )
+from vllm.v1.unified_kv.config import UnifiedKVConfig
+from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
 
 pytestmark = pytest.mark.cpu_test
 
@@ -1653,6 +1655,494 @@ def test_cache_blocks_multi_group():
         block_pool.get_cached_block(req.block_hashes[2], kv_cache_group_ids=[0, 1])
         is None
     )
+
+
+def test_cache_blocks_bundle_sibling_groups_share_one_block():
+    """Bundle siblings register one (hash, group_id) key per group on the
+    SAME physical block (C4ABundleAllocator layout).
+
+    Registering a later sibling must not evict the earlier siblings' entries,
+    and evicting the block must retire every sibling's entry at once.
+    """
+    block_size = 4
+    block_pool = BlockPool(
+        num_gpu_blocks=10, enable_caching=True, hash_block_size=block_size
+    )
+    req = make_request("0", list(range(16)), block_size, sha256)
+    assert len(req.block_hashes) == 4
+
+    # The bundle allocator hands the same physical blocks to every sibling
+    # group, so all groups cache onto one shared block list.
+    blocks = block_pool.get_new_blocks(4)
+    for group_id in (0, 1, 2):
+        block_pool.cache_full_blocks(
+            request=req,
+            blocks=blocks,
+            num_cached_blocks=0,
+            num_full_blocks=4,
+            block_size=block_size,
+            kv_cache_group_id=group_id,
+        )
+
+    # Every sibling's entry is live and resolves to the shared block.
+    for i in range(4):
+        for group_id in (0, 1, 2):
+            assert block_pool.get_cached_block(
+                req.block_hashes[i], kv_cache_group_ids=[group_id]
+            ) == [blocks[i]]
+
+    # One primary hash plus the other siblings' secondary hashes coexist.
+    assert blocks[0].block_hash is not None
+    assert len(block_pool.cached_block_hashes_by_block[blocks[0].block_id]) == 2
+
+    # Re-registration of the same (hash, group) is idempotent.
+    block_pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=4,
+        block_size=block_size,
+        kv_cache_group_id=1,
+    )
+    assert len(block_pool.cached_block_hashes_by_block[blocks[0].block_id]) == 2
+
+    # One eviction retires every sibling's entry for the block.
+    block_pool._maybe_evict_cached_block(blocks[0])
+    for group_id in (0, 1, 2):
+        assert (
+            block_pool.get_cached_block(
+                req.block_hashes[0], kv_cache_group_ids=[group_id]
+            )
+            is None
+        )
+    assert blocks[0].block_hash is None
+    assert blocks[0].block_id not in block_pool.cached_block_hashes_by_block
+    # Other blocks are unaffected.
+    assert block_pool.get_cached_block(
+        req.block_hashes[1], kv_cache_group_ids=[0]
+    ) == [blocks[1]]
+
+
+def test_evict_all_cached_blocks_clears_every_group_but_keeps_ownership():
+    """The ring-overflow fail-safe evicts all entries without freeing blocks."""
+    block_size = 4
+    block_pool = BlockPool(
+        num_gpu_blocks=10, enable_caching=True, hash_block_size=block_size
+    )
+    req = make_request("0", list(range(16)), block_size, sha256)
+
+    blocks = block_pool.get_new_blocks(4)
+    for group_id in (0, 1, 2):
+        block_pool.cache_full_blocks(
+            request=req,
+            blocks=blocks,
+            num_cached_blocks=0,
+            num_full_blocks=4,
+            block_size=block_size,
+            kv_cache_group_id=group_id,
+        )
+    ref_before = [block.ref_cnt for block in blocks]
+
+    evicted = block_pool.evict_all_cached_blocks()
+    assert evicted == 4
+    # Every group's entry is gone...
+    for i in range(4):
+        for group_id in (0, 1, 2):
+            assert (
+                block_pool.get_cached_block(
+                    req.block_hashes[i], kv_cache_group_ids=[group_id]
+                )
+                is None
+            )
+    assert not block_pool.cached_block_hashes_by_block
+    # ...but block ownership and the free queue are untouched.
+    assert [block.ref_cnt for block in blocks] == ref_before
+    assert block_pool.get_num_free_blocks() == 10 - 1 - 4  # null + allocated
+    # Idempotent on an empty cache.
+    assert block_pool.evict_all_cached_blocks() == 0
+
+
+def _free_with_hash(pool: BlockPool, blocks: list[KVCacheBlock]) -> None:
+    """Release blocks through the request-free path (reverse order)."""
+    pool.free_blocks(list(reversed(blocks)))
+
+
+def test_prefix_cache_ratio_caps_cached_residency():
+    """Registration beyond the cap evicts the oldest cached free blocks."""
+    block_size = 4
+    # 10 blocks total (1 null): ratio 0.4 -> quota of 4 cached blocks.
+    block_pool = BlockPool(
+        num_gpu_blocks=10,
+        enable_caching=True,
+        hash_block_size=block_size,
+        prefix_cache_ratio=0.4,
+    )
+    req = make_request("0", list(range(16)), block_size, sha256)
+
+    # First request fills the cache to exactly the quota.
+    blocks_a = block_pool.get_new_blocks(4)
+    block_pool.cache_full_blocks(
+        request=req,
+        blocks=blocks_a,
+        num_cached_blocks=0,
+        num_full_blocks=4,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    assert block_pool.cached_block_count == 4
+    _free_with_hash(block_pool, blocks_a)
+    assert block_pool.cached_block_count == 4  # freed but still cached
+
+    # Second (different) request registers 2 more: 4 + 2 > 4 -> the two
+    # tail-most cached free blocks are evicted first (free order puts the
+    # block-chain tail at the queue head), the head blocks survive.
+    req_b = make_request("1", list(range(100, 116)), block_size, sha256)
+    blocks_b = block_pool.get_new_blocks(2)
+    block_pool.cache_full_blocks(
+        request=req_b,
+        blocks=blocks_b,
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    assert block_pool.cached_block_count == 4
+    assert (
+        block_pool.get_cached_block(req.block_hashes[3], kv_cache_group_ids=[0])
+        is None
+    )
+    assert (
+        block_pool.get_cached_block(req.block_hashes[2], kv_cache_group_ids=[0])
+        is None
+    )
+    assert block_pool.get_cached_block(
+        req.block_hashes[1], kv_cache_group_ids=[0]
+    ) == [blocks_a[1]]
+    assert block_pool.get_cached_block(
+        req_b.block_hashes[0], kv_cache_group_ids=[0]
+    ) == [blocks_b[0]]
+
+    # Count only physical blocks evicted by the quota, not sibling hash keys.
+    assert block_pool.prefix_cache_quota_evictions == 2
+    # Evicted blocks lost their hash but stayed in the free queue.
+    assert blocks_a[3].block_hash is None
+    assert blocks_a[3].ref_cnt == 0
+    assert block_pool.get_num_free_blocks() == 10 - 1 - 2  # null + B held
+
+
+def test_prefix_cache_ratio_counts_bundle_block_once():
+    """Sibling registrations on one shared block count (and evict) once."""
+    block_size = 4
+    block_pool = BlockPool(
+        num_gpu_blocks=10,
+        enable_caching=True,
+        hash_block_size=block_size,
+        prefix_cache_ratio=0.2,  # quota = 2
+    )
+    req = make_request("0", list(range(16)), block_size, sha256)
+
+    blocks = block_pool.get_new_blocks(2)
+    for group_id in (0, 1, 2):
+        block_pool.cache_full_blocks(
+            request=req,
+            blocks=blocks,
+            num_cached_blocks=0,
+            num_full_blocks=2,
+            block_size=block_size,
+            kv_cache_group_id=group_id,
+        )
+    # Three groups, two physical blocks: the count tracks blocks, not keys.
+    assert block_pool.cached_block_count == 2
+
+    _free_with_hash(block_pool, blocks)
+    assert block_pool.cached_block_count == 2
+
+    # One new registration beyond quota evicts the tail-most shared block —
+    # all three sibling entries disappear together.
+    req_b = make_request("1", list(range(100, 104)), block_size, sha256)
+    blocks_b = block_pool.get_new_blocks(1)
+    block_pool.cache_full_blocks(
+        request=req_b,
+        blocks=blocks_b,
+        num_cached_blocks=0,
+        num_full_blocks=1,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    assert block_pool.cached_block_count == 2
+    assert block_pool.prefix_cache_quota_evictions == 1
+    for group_id in (0, 1, 2):
+        assert (
+            block_pool.get_cached_block(
+                req.block_hashes[1], kv_cache_group_ids=[group_id]
+            )
+            is None
+        )
+        assert block_pool.get_cached_block(
+            req.block_hashes[0], kv_cache_group_ids=[group_id]
+        ) == [blocks[0]]
+
+
+def test_prefix_cache_ratio_zero_is_unlimited():
+    block_size = 4
+    block_pool = BlockPool(
+        num_gpu_blocks=10, enable_caching=True, hash_block_size=block_size
+    )
+    assert block_pool._prefix_cache_ratio == 0.0
+    req = make_request("0", list(range(32)), block_size, sha256)
+    blocks = block_pool.get_new_blocks(8)
+    block_pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=8,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    assert block_pool.cached_block_count == 8
+    _free_with_hash(block_pool, blocks)
+    # Nothing evicted even though 8/10 far exceeds any small ratio.
+    assert block_pool.get_cached_block(
+        req.block_hashes[7], kv_cache_group_ids=[0]
+    ) == [blocks[7]]
+
+    for _ in range(64):
+        block_pool.touch(blocks)
+        _free_with_hash(block_pool, blocks)
+    assert block_pool.cached_block_count == 8
+    assert block_pool.free_block_queue.get_all_free_blocks()[-8:] == blocks[::-1]
+    assert not hasattr(block_pool, "_cached_free_blocks")
+
+
+@pytest.mark.parametrize("namespace_id", [None, 1])
+def test_prefix_cache_ratio_zero_skips_quota_accounting(namespace_id, monkeypatch):
+    root = BlockPool(num_gpu_blocks=10, enable_caching=True, hash_block_size=4)
+    pool = (
+        root
+        if namespace_id is None
+        else root.get_or_create_namespace(namespace_id, enable_caching=True)
+    )
+    group_id = namespace_id or 0
+
+    def enforce_quota(num_new):
+        pytest.fail("Disabled quota must not run accounting")
+
+    monkeypatch.setattr(pool, "_enforce_cache_quota", enforce_quota)
+    req = make_request("0", list(range(16)), 4, sha256)
+    blocks = pool.get_new_blocks(1)
+    pool.cache_partial_block(req, blocks[0], 4, group_id, 16)
+    pool.cache_full_blocks(req, blocks, 0, 1, 16, group_id)
+    assert root._cached_block_count_total() == 1
+    assert root.get_cached_block(req.block_hashes[3], [group_id]) == blocks
+
+
+def test_prefix_cache_ratio_leaves_pinned_blocks_alone():
+    """Blocks referenced by a live request count against the cap but are
+    never evicted by it; registration still proceeds (soft cap)."""
+    block_size = 4
+    block_pool = BlockPool(
+        num_gpu_blocks=10,
+        enable_caching=True,
+        hash_block_size=block_size,
+        prefix_cache_ratio=0.2,  # quota = 2
+    )
+    req = make_request("0", list(range(16)), block_size, sha256)
+
+    # All 4 blocks stay pinned (no free call) with cache entries.
+    blocks = block_pool.get_new_blocks(4)
+    block_pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=4,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    # Over quota (4 > 2) but nothing evictable — all pinned.
+    assert block_pool.cached_block_count == 4
+    assert block_pool.get_cached_block(
+        req.block_hashes[0], kv_cache_group_ids=[0]
+    ) == [blocks[0]]
+
+
+def test_prefix_cache_ratio_sibling_and_repeat_keep_free_entries():
+    block_pool = BlockPool(
+        num_gpu_blocks=10,
+        enable_caching=True,
+        hash_block_size=4,
+        prefix_cache_ratio=0.2,
+    )
+    req = make_request("0", list(range(8)), 4, sha256)
+    blocks = block_pool.get_new_blocks(2)
+    block_pool.cache_full_blocks(req, blocks, 0, 2, 4, 0)
+    block_pool.free_blocks([blocks[1]])
+    free_ids = [b.block_id for b in block_pool.free_block_queue.get_all_free_blocks()]
+
+    # Neither a new sibling key nor repeated keys consume physical residency.
+    for group_id in (1, 0, 1):
+        block_pool.cache_full_blocks(req, blocks, 0, 1, 4, group_id)
+        assert block_pool.cached_block_count == 2
+        assert block_pool.get_cached_block(req.block_hashes[1], [0]) == [blocks[1]]
+        assert block_pool.get_cached_block(req.block_hashes[0], [0, 1]) == [
+            blocks[0],
+            blocks[0],
+        ]
+        assert [b.ref_cnt for b in blocks] == [1, 0]
+        assert [
+            b.block_id for b in block_pool.free_block_queue.get_all_free_blocks()
+        ] == free_ids
+
+
+def test_prefix_cache_ratio_counts_distinct_new_objects():
+    block_pool = BlockPool(
+        num_gpu_blocks=10,
+        enable_caching=True,
+        hash_block_size=4,
+        prefix_cache_ratio=0.3,
+    )
+    old_req = make_request("old", list(range(8)), 4, sha256)
+    old_blocks = block_pool.get_new_blocks(2)
+    block_pool.cache_full_blocks(old_req, old_blocks, 0, 2, 4, 0)
+    _free_with_hash(block_pool, old_blocks)
+
+    req = make_request("new", list(range(100, 116)), 4, sha256)
+    # Repeated references with the same key must reserve only one block.
+    req.block_hashes[1] = req.block_hashes[0]
+    block, masked_block = block_pool.get_new_blocks(2)
+    block_pool.cache_full_blocks(
+        req,
+        [block, block, block_pool.null_block, masked_block],
+        0,
+        4,
+        4,
+        0,
+        block_mask=[True, True, True, False],
+    )
+    assert block_pool.cached_block_count == 3
+    assert masked_block.block_hash is None
+    for i, old_block in enumerate(old_blocks):
+        assert block_pool.get_cached_block(old_req.block_hashes[i], [0]) == [old_block]
+
+
+def test_prefix_cache_ratio_uses_touched_free_queue_order():
+    block_pool = BlockPool(
+        num_gpu_blocks=10,
+        enable_caching=True,
+        hash_block_size=4,
+        prefix_cache_ratio=0.2,
+    )
+    req = make_request("0", list(range(8)), 4, sha256)
+    blocks = block_pool.get_new_blocks(2)
+    block_pool.cache_full_blocks(req, blocks, 0, 2, 4, 0)
+    _free_with_hash(block_pool, blocks)
+
+    # The chain tail starts oldest, but a hit makes it the newest free entry.
+    block_pool.touch([blocks[1]])
+    block_pool.free_blocks([blocks[1]])
+    assert block_pool.free_block_queue.get_all_free_blocks()[-2:] == blocks
+    new_req = make_request("1", list(range(100, 104)), 4, sha256)
+    new_blocks = block_pool.get_new_blocks(1)
+    free_ids = [b.block_id for b in block_pool.free_block_queue.get_all_free_blocks()]
+    ref_counts = [b.ref_cnt for b in block_pool.blocks]
+
+    block_pool.cache_full_blocks(new_req, new_blocks, 0, 1, 4, 0)
+    assert block_pool.cached_block_count == 2
+    assert block_pool.get_cached_block(req.block_hashes[0], [0]) is None
+    assert block_pool.get_cached_block(req.block_hashes[1], [0]) == [blocks[1]]
+    assert [b.ref_cnt for b in block_pool.blocks] == ref_counts
+    assert [
+        b.block_id for b in block_pool.free_block_queue.get_all_free_blocks()
+    ] == free_ids
+
+
+def test_prefix_cache_ratio_partial_promotion_keeps_free_entries():
+    block_pool = BlockPool(
+        num_gpu_blocks=10,
+        enable_caching=True,
+        hash_block_size=4,
+        prefix_cache_ratio=0.2,
+    )
+    old_req = make_request("old", list(range(16)), 4, sha256)
+    old_blocks = block_pool.get_new_blocks(1)
+    block_pool.cache_full_blocks(old_req, old_blocks, 0, 1, 16, 0)
+    block_pool.free_blocks(old_blocks)
+
+    req = make_request("new", list(range(100, 116)), 4, sha256)
+    block = block_pool.get_new_blocks(1)[0]
+    # First hash, idempotent write, shorter alias, and partial promotion.
+    for num_tokens in (8, 8, 4, 12):
+        block_pool.cache_partial_block(req, block, num_tokens, 0, 16)
+        assert block_pool.cached_block_count == 2
+        assert block_pool.get_cached_block(old_req.block_hashes[3], [0]) == old_blocks
+        partial_hash = req.block_hashes[num_tokens // 4 - 1]
+        assert block_pool.get_cached_block(partial_hash, [0]) == [block]
+    assert block_pool.get_cached_block(req.block_hashes[0], [0]) is None
+    assert block_pool.get_cached_block(req.block_hashes[1], [0]) is None
+
+    block_pool.cache_full_blocks(req, [block], 0, 1, 16, 0)
+    assert block_pool.cached_block_count == 2
+    assert block_pool.get_cached_block(old_req.block_hashes[3], [0]) == old_blocks
+    assert block_pool.get_cached_block(req.block_hashes[3], [0]) == [block]
+    assert block_pool.get_cached_block(req.block_hashes[2], [0]) is None
+    assert [b.ref_cnt for b in (old_blocks[0], block)] == [0, 1]
+
+    block_pool._maybe_evict_cached_block(block)
+    assert block_pool.cached_block_count == 1
+    assert not block_pool._maybe_evict_cached_block(block)
+    assert block_pool.cached_block_count == 1
+    block_pool.free_blocks([block])
+    assert block_pool.reset_prefix_cache()
+    assert block_pool.cached_block_count == 0
+
+
+def test_prefix_cache_ratio_aggregates_namespace_residency():
+    root = BlockPool(
+        num_gpu_blocks=10,
+        enable_caching=True,
+        hash_block_size=4,
+        prefix_cache_ratio=0.3,
+    )
+    first = root.get_or_create_namespace(1, enable_caching=True)
+    second = root.get_or_create_namespace(2, enable_caching=True)
+    req = make_request("0", list(range(8)), 4, sha256)
+    root_blocks = root.get_new_blocks(1)
+    first_blocks = first.get_new_blocks(2)
+    second_blocks = second.get_new_blocks(1)
+    assert (
+        root_blocks[0].block_id == first_blocks[0].block_id == second_blocks[0].block_id
+    )
+    assert len({id(root_blocks[0]), id(first_blocks[0]), id(second_blocks[0])}) == 3
+    root.cache_full_blocks(req, root_blocks, 0, 1, 4, 0)
+    first.cache_full_blocks(req, first_blocks, 0, 2, 4, 1)
+    assert root._cached_block_count_total() == 3
+    root.free_blocks(first_blocks[::-1])
+    first.touch([first_blocks[1]])
+    first.free_blocks([first_blocks[1]])
+    pools = (root, first, second)
+    free_ids = [
+        [b.block_id for b in pool.free_block_queue.get_all_free_blocks()]
+        for pool in pools
+    ]
+    ref_counts = [[b.ref_cnt for b in pool.blocks] for pool in pools]
+
+    # The root quota applies to namespace registration, using its own LRU.
+    second.cache_full_blocks(req, second_blocks, 0, 1, 4, 2)
+    assert [pool.cached_block_count for pool in pools] == [1, 1, 1]
+    assert second._cached_block_count_total() == 3
+    assert root.get_cached_block(req.block_hashes[0], [0]) == root_blocks
+    assert root.get_cached_block(req.block_hashes[0], [1]) is None
+    assert root.get_cached_block(req.block_hashes[1], [1]) == [first_blocks[1]]
+    assert root.get_cached_block(req.block_hashes[0], [2]) == second_blocks
+    assert [
+        [b.block_id for b in pool.free_block_queue.get_all_free_blocks()]
+        for pool in pools
+    ] == free_ids
+    assert [[b.ref_cnt for b in pool.blocks] for pool in pools] == ref_counts
+
+    root.free_blocks(root_blocks + second_blocks)
+    assert root.reset_prefix_cache()
+    assert [pool.cached_block_count for pool in pools] == [0, 0, 0]
+    assert root._cached_block_count_total() == 0
 
 
 def test_mm_prefix_caching():
@@ -3334,6 +3824,173 @@ def test_hybrid_local_kv_retention_mtp_reuses_latest_boundary(monkeypatch):
     computed_blocks, num_computed_tokens = manager.get_computed_blocks(req1)
     assert num_computed_tokens == 12 * block_size
     assert [len(blocks) for blocks in computed_blocks.blocks] == [3, 12]
+
+
+@pytest.mark.parametrize("conserve_pool", [False, True])
+@pytest.mark.parametrize("bundle_layout", [False, True])
+@pytest.mark.parametrize("seed_cache", [False, True])
+def test_conservation_prefix_hit_isolates_active_producer(
+    monkeypatch, conserve_pool, bundle_layout, seed_cache
+):
+    config = UnifiedKVConfig(
+        enabled=True,
+        role="producer",
+        producer_apc=True,
+        conserve_pool=conserve_pool,
+        peer_fetch_enabled=True,
+        csa_storage_page_size=16,
+        c4a_bundle_layout=bundle_layout,
+    )
+    monkeypatch.setattr(
+        "vllm.v1.core.kv_cache_coordinator.get_unified_kv_config", lambda: config
+    )
+    block_size = 256
+    cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                [f"model.layers.{layer}.self_attn"],
+                MLAAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=512,
+                    dtype=torch.uint8,
+                    compress_ratio=4,
+                    model_version="deepseek_v4",
+                ),
+            )
+            for layer in (2, 4, 6)
+        ]
+        + [
+            KVCacheGroupSpec(
+                ["indexer"],
+                FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            )
+        ],
+    )
+    manager = make_kv_cache_manager(
+        cache_config,
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+        unified_kv_policy_map=UnifiedKVPolicyMap.from_kv_cache_config(
+            config, cache_config
+        ),
+    )
+    assert (manager.coordinator.bundle_allocator is not None) == bundle_layout
+    tokens = list(range(3 * block_size))
+
+    def admit(request_id):
+        request = make_request(
+            request_id, tokens, block_size, sha256, cache_salt="shared"
+        )
+        hits, hit_tokens = manager.get_computed_blocks(request)
+        assert manager.allocate_slots(
+            request, len(tokens) - hit_tokens, hit_tokens, hits
+        ) is not None
+        return request, hit_tokens, manager.get_blocks(request_id).blocks
+
+    if seed_cache:
+        seed, _, _ = admit("seed")
+        manager.free(seed)
+    request_a, a_hits, a_blocks = admit("A")
+    assert a_hits == (2 * block_size if seed_cache else 0)
+    request_b, b_hits, b_blocks = admit("B")
+
+    # Model per-layer payload bytes at the real allocated physical objects.
+    payloads = {
+        (group, id(block)): bytearray(b"prompt")
+        for tables in (a_blocks, b_blocks)
+        for group, blocks in enumerate(tables)
+        for block in blocks
+    }
+    payloads[(0, id(a_blocks[0][0]))][:] = b"victim"
+    b_payload = payloads[(0, id(b_blocks[0][0]))]
+    assert b_payload == (b"prompt" if conserve_pool else b"victim")
+    assert b_hits == (0 if conserve_pool else 2 * block_size)
+    if conserve_pool:
+        assert not {id(b) for group in a_blocks for b in group} & {
+            id(b) for group in b_blocks for b in group
+        }
+
+    # Retire the writer only after invalidating its overwritten physical block.
+    manager.block_pool.evict_blocks([a_blocks[0][0].block_id])
+    manager.free(request_a)
+    manager.free(request_b)
+    request_c = make_request("C", tokens, block_size, sha256, cache_salt="shared")
+    _, c_hits = manager.get_computed_blocks(request_c)
+    if conserve_pool:
+        assert c_hits == 2 * block_size
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_free_cache_lookup_skips_active_copies_without_eviction(duplicate):
+    pool = BlockPool(16, True, 4, require_free_cache_hits=True)
+    request = make_request("seed", [1] * 4, 4, sha256)
+    blocks = pool.get_new_blocks(2 if duplicate else 1)
+    for block in blocks:
+        pool.cache_full_blocks(request, [block], 0, 1, 4, 0)
+    key = make_block_hash_with_group_id(request.block_hashes[0], 0)
+    free_before = pool.get_num_free_blocks()
+    assert pool.get_cached_block(request.block_hashes[0], [0]) is None
+    assert pool.get_num_free_blocks() == free_before
+    assert all(block.ref_cnt == 1 for block in blocks)
+    assert all(pool.cached_block_hash_to_block.contain(key, b.block_id) for b in blocks)
+
+    pool.free_blocks([blocks[-1]])
+    assert pool.get_cached_block(request.block_hashes[0], [0]) == [blocks[-1]]
+    pool.touch([blocks[-1]])
+    assert pool.get_cached_block(request.block_hashes[0], [0]) is None
+    pool.free_blocks([blocks[0]])
+    assert pool.get_cached_block(request.block_hashes[0], [0]) == [blocks[0]]
+
+
+@pytest.mark.parametrize(
+    "enabled,role,apc,conserve,with_policy,caching,expected",
+    [
+        (True, "producer", True, True, True, True, True),
+        (True, "producer", True, False, True, True, False),
+        (True, "producer", False, True, True, True, False),
+        (True, "consumer", True, True, True, True, False),
+        (True, "producer", True, True, False, True, False),
+        (True, "producer", True, True, True, False, False),
+        (False, "auto", False, False, False, True, False),
+    ],
+)
+def test_free_cache_lookup_only_for_conserving_producer_apc(
+    monkeypatch, enabled, role, apc, conserve, with_policy, caching, expected
+):
+    config = UnifiedKVConfig(
+        enabled=enabled,
+        role=role,
+        producer_apc=apc,
+        conserve_pool=conserve,
+        peer_fetch_enabled=True,
+        csa_storage_page_size=16 if enabled else 64,
+        page_placement="worker",
+    )
+    monkeypatch.setattr(
+        "vllm.v1.core.kv_cache_coordinator.get_unified_kv_config", lambda: config
+    )
+    cache_config = make_kv_cache_config(16, 16)
+    manager = make_kv_cache_manager(
+        cache_config,
+        max_model_len=256,
+        hash_block_size=16,
+        enable_caching=caching,
+        unified_kv_policy_map=(
+            UnifiedKVPolicyMap.from_kv_cache_config(config, cache_config)
+            if with_policy
+            else None
+        ),
+    )
+    assert manager.block_pool.require_free_cache_hits is expected
 
 
 def test_block_lookup_cache_single_block_per_key():
