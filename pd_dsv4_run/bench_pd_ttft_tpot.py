@@ -3,10 +3,12 @@
 
 """TTFT/TPOT benchmark driver for the P/D LongBench workload.
 
-Fires N concurrent streaming chat requests through the P/D proxy, records
-per-request TTFT (first content chunk) and per-token intervals (TPOT), and
-meanwhile polls the decode engine's /metrics to capture the true decode-side
-concurrency (peak vllm:num_requests_running). Prints one JSON summary.
+Fires N concurrent streaming chat requests through the P/D proxy and records
+client-side TTFT (first content/reasoning chunk), mean chunk arrival intervals,
+and TPOT estimated from the first/last chunk and the final usage token count.
+These are client delivery timings, not GPU step timings or per-token timestamps.
+Meanwhile polls the decode engine's /metrics for decode-side concurrency
+(peak vllm:num_requests_running). Prints one JSON summary.
 
 With --archive-rounds, use exact completion token IDs for two-round prefix
 reuse and check P's local APC token counters. Seed pairs serially before the
@@ -128,13 +130,14 @@ async def one_request(
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.0,
+        "seed": 0,
         # Force the full generation length: the LongBench answer format stops
         # at EOS after ~8 tokens, which would leave decode concurrency near 1
         # and make TPOT meaningless.
         "ignore_eos": True,
         "stream": True,
-        # The final chunk then carries prompt_tokens, which is the only exact
-        # measure of the served prompt length after context truncation.
+        # Final usage supplies exact prompt and completion token counts;
+        # a content chunk can contain more than one generated token.
         "stream_options": {"include_usage": True},
     }
     if cache_salt is not None:
@@ -144,9 +147,12 @@ async def one_request(
         # thinking mode (reasoning preamble before the answer).
         payload["chat_template_kwargs"] = {"thinking": True}
     t0 = time.perf_counter()
-    token_times: list[float] = []
+    chunk_times: list[float] = []
     text_parts: list[str] = []
     prompt_len: int | None = None
+    completion_tokens: int | None = None
+    saw_done = False
+    finish_reason = None
     try:
         async with session.post(f"{url}/v1/chat/completions", json=payload) as response:
             response.raise_for_status()
@@ -156,27 +162,28 @@ async def one_request(
                         continue
                     data = line[5:].strip()
                     if data == b"[DONE]":
+                        saw_done = True
                         continue
-                    try:
-                        chunk = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
+                    chunk = json.loads(data)
+                    if chunk.get("error"):
+                        raise ValueError(f"Stream error: {chunk['error']}")
                     usage = chunk.get("usage")
                     if usage:
                         prompt_len = usage.get("prompt_tokens")
+                        completion_tokens = usage.get("completion_tokens")
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
+                    if choices[0].get("finish_reason") is not None:
+                        finish_reason = choices[0]["finish_reason"]
                     delta = choices[0].get("delta") or {}
-                    # Thinking mode streams the reasoning preamble as
-                    # reasoning_content; counting only content would stall
-                    # the profile controller's step window until the answer
-                    # phase, inflating the trace to the whole decode.
+                    # Include reasoning chunks so profiling can start before
+                    # the final answer. These are message counts, not tokens.
                     if delta.get("content") or delta.get("reasoning_content"):
-                        token_times.append(time.perf_counter())
+                        chunk_times.append(time.perf_counter())
                         text_parts.append(delta.get("content") or "")
                         if progress is not None:
-                            progress["counts"][index] = len(token_times)
+                            progress["counts"][index] = len(chunk_times)
     finally:
         if progress is not None:
             # Signal the profile controller that this request will advance
@@ -185,14 +192,36 @@ async def one_request(
             # loops forever.
             progress["done"][index] = True
     t_end = time.perf_counter()
-    n = len(token_times)
+    n = len(chunk_times)
+    error = None
+    if type(completion_tokens) is not int or completion_tokens < 0:
+        completion_tokens = None
+        error = "Missing or invalid usage.completion_tokens"
+    elif completion_tokens != max_tokens:
+        error = (
+            f"Output length mismatch: generated {completion_tokens}, "
+            f"requested {max_tokens}"
+        )
+    elif not saw_done or finish_reason != "length":
+        error = "Stream ended without DONE and length finish reason"
+    elif not n:
+        error = "No content or reasoning chunks received"
     return {
         "index": index,
-        "ttft_s": (token_times[0] - t0) if n else None,
+        "ttft_s": (chunk_times[0] - t0) if n else None,
         "total_s": t_end - t0,
-        "tokens": n,
+        "completion_tokens": completion_tokens,
+        "max_tokens": max_tokens,
+        "stream_chunks": n,
         "prompt_tokens": prompt_len,
-        "tpot_s": ((token_times[-1] - token_times[0]) / (n - 1)) if n > 1 else None,
+        "finish_reason": finish_reason,
+        "tpot_s": (chunk_times[-1] - chunk_times[0]) / (completion_tokens - 1)
+        if n > 1 and completion_tokens is not None and completion_tokens > 1
+        else None,
+        "stream_chunk_interval_s": (chunk_times[-1] - chunk_times[0]) / (n - 1)
+        if n > 1
+        else None,
+        "error": error,
         "text": "".join(text_parts),
     }
 
@@ -211,13 +240,12 @@ async def profile_controller(
     progress: dict,
     num_requests: int,
 ) -> None:
-    """Record a bounded mid-flight window of decode steps.
+    """Trigger profiling after every live request has begun streaming.
 
-    Waits until every request has produced at least one token (steady-state
-    decode for the whole batch), starts the profiler, and stops it once the
-    slowest request has advanced ``steps`` more tokens. Idle and prefill
-    steps are never recorded, so with_stack traces stay small regardless of
-    the bench length.
+    Progress counts content/reasoning chunks for chat requests, exact token
+    IDs for archive requests. Neither measures GPU steps. The worker-side
+    wait/warmup/active schedule bounds recording; this controller brackets
+    it using ``steps`` additional progress units on the slowest request.
     """
     counts = progress["counts"]
     done = progress["done"]
@@ -1144,9 +1172,10 @@ async def main() -> None:
         "--profile-steps",
         type=int,
         default=0,
-        help="Start the decode engine's profiler once every request is in "
-        "steady-state decode, and stop it after this many further tokens on "
-        "the slowest request. Requires --decode-profile-url.",
+        help="Trigger profiling after every live request begins streaming; stop "
+        "after this many further chunks on the slowest chat request (exact token "
+        "IDs in archive mode). Not GPU steps: configure a bounded worker-side "
+        "wait/warmup/active schedule. Requires --decode-profile-url.",
     )
     parser.add_argument(
         "--decode-profile-url",
@@ -1402,11 +1431,20 @@ async def main() -> None:
             await profiler_task
 
     results = [r for r in gathered if isinstance(r, dict)]
-    failures = [r for r in gathered if not isinstance(r, dict)]
-    # Keep the generated text out of the perf summary; it goes to the
-    # optional output file for baseline-vs-unified accuracy diffing.
+    completed = [r for r in results if not r["error"]]
+    failures = [str(r) for r in gathered if not isinstance(r, dict)]
+    failures.extend(r["error"] for r in results if r["error"])
+    # Preserve invalid lengths in the output file, but exclude failed requests
+    # from successful-request latency statistics.
     outputs = [
-        {"index": r["index"], "tokens": r["tokens"], "text": r.pop("text")}
+        {
+            "index": r["index"],
+            "completion_tokens": r["completion_tokens"],
+            "max_tokens": r["max_tokens"],
+            "stream_chunks": r["stream_chunks"],
+            "error": r["error"],
+            "text": r.pop("text"),
+        }
         for r in results
     ]
     if args.output_file:
@@ -1433,17 +1471,35 @@ async def main() -> None:
         )
         print(f"outputs written to {args.output_file}")
 
-    ttfts = [r["ttft_s"] for r in results if r["ttft_s"] is not None]
-    tpots = [r["tpot_s"] for r in results if r["tpot_s"] is not None]
+    ttfts = [r["ttft_s"] for r in completed if r["ttft_s"] is not None]
+    tpots = [r["tpot_s"] for r in completed if r["tpot_s"] is not None]
+    chunk_intervals = [
+        r["stream_chunk_interval_s"]
+        for r in completed
+        if r["stream_chunk_interval_s"] is not None
+    ]
     prompt_lens = [
         r["prompt_tokens"] for r in results if r.get("prompt_tokens") is not None
     ]
     decode_concurrency = _concurrency(samples)
-    generated = sum(r["tokens"] for r in results)
+    generated = sum(r["completion_tokens"] or 0 for r in results)
     summary = {
         "label": args.label,
         "num_requests": args.num_requests,
         "max_tokens": args.max_tokens,
+        "passed": not failures and len(completed) == args.num_requests,
+        "timing_basis": {
+            "ttft_s": "Client request start to first content/reasoning chunk",
+            "tpot_s": (
+                "Client first-to-last chunk interval / (usage.completion_tokens - 1); "
+                "an estimated generation average, not GPU step latency or individual "
+                "token timestamps; the first chunk can contain multiple tokens"
+            ),
+            "stream_chunk_interval_s": (
+                "Client first-to-last chunk interval / (stream_chunks - 1)"
+            ),
+            "latency_scope": "Only requests with verified full output lengths",
+        },
         "prompt_tokens_arg": args.prompt_tokens,
         "prompt_tokens_served": {
             "min": min(prompt_lens),
@@ -1451,12 +1507,25 @@ async def main() -> None:
         }
         if prompt_lens
         else None,
-        "completed_requests": len(results),
+        "completed_requests": len(completed),
         "failed_requests": len(failures),
-        "failure_sample": str(failures[0])[:200] if failures else None,
+        "failure_sample": failures[0][:200] if failures else None,
+        "short_output_requests": sum(
+            r["completion_tokens"] is not None
+            and r["completion_tokens"] < args.max_tokens
+            for r in results
+        ),
+        "missing_usage_requests": sum(r["completion_tokens"] is None for r in results),
         "wall_s": round(wall, 3),
         "generated_tokens": generated,
-        "output_tok_s": round(generated / wall, 2) if wall > 0 else None,
+        "generated_tokens_basis": (
+            "Sum of reported usage.completion_tokens, including short outputs; "
+            "missing usage is not inferred from chunk counts"
+        ),
+        "stream_chunks": sum(r["stream_chunks"] for r in results),
+        "output_tok_s": round(generated / wall, 2)
+        if wall > 0 and not failures
+        else None,
         "ttft_s": {
             "mean": round(sum(ttfts) / len(ttfts), 4),
             "p50": round(_percentile(ttfts, 50), 4),
@@ -1473,12 +1542,20 @@ async def main() -> None:
         }
         if tpots
         else None,
+        "stream_chunk_interval_s": {
+            "mean": round(statistics.mean(chunk_intervals), 4),
+            "p50": round(_percentile(chunk_intervals, 50), 4),
+            "p90": round(_percentile(chunk_intervals, 90), 4),
+            "max": round(max(chunk_intervals), 4),
+        }
+        if chunk_intervals
+        else None,
         "decode_concurrency": decode_concurrency,
         "prefill_concurrency": _concurrency(prefill_samples),
         "per_request": results,
     }
     print(json.dumps(summary, indent=2))
-    if failures or any(r["tokens"] == 0 for r in results):
+    if not summary["passed"]:
         raise SystemExit(1)
 
 

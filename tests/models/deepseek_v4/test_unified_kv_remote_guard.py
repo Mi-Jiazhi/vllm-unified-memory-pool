@@ -131,3 +131,43 @@ def test_guard_skipped_when_backend_supports_remote_blocks():
         supports_remote_blocks=True,
         backend_name="fake-remote-aware-backend",
     )
+
+
+def _with_host_mirror(host: torch.Tensor, device: torch.Tensor, rows: int):
+    """Metadata whose block table is a row prefix of ``device``."""
+    cm = _make_common_attn_metadata(device[:rows])
+    cm.unified_kv_block_table_cpu = host
+    cm.unified_kv_block_table_gpu = device
+    return cm
+
+
+def test_clean_host_mirror_skips_device_check():
+    host = torch.tensor([[0, 1], [2, 3], [9, 9]], dtype=torch.int32)
+    # Unreachable in practice (device sentinels are written to the host
+    # first); here it shows that a clean mirror answers without the device.
+    device = torch.tensor(
+        [[0, REMOTE_PAGE_BLOCK_ID], [2, 3], [9, 9]], dtype=torch.int32
+    )
+    assert _with_host_mirror(host, device, 2).contains_remote_pages() is False
+
+
+def test_negative_host_entry_is_confirmed_on_device():
+    # A stale host padding row does not count: the device row is null-filled.
+    host = torch.tensor([[0, 1], [REMOTE_PAGE_BLOCK_ID, 3]], dtype=torch.int32)
+    device = torch.tensor([[0, 1], [0, 0]], dtype=torch.int32)
+    assert _with_host_mirror(host, device, 2).contains_remote_pages() is False
+    device[0, 1] = REMOTE_PAGE_BLOCK_ID
+    host[0, 1] = REMOTE_PAGE_BLOCK_ID
+    assert _with_host_mirror(host, device, 2).contains_remote_pages() is True
+
+
+def test_host_mirror_needs_a_row_prefix_view_of_the_device_table():
+    host = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    device = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    detached = torch.tensor([[0, REMOTE_PAGE_BLOCK_ID]], dtype=torch.int32)
+    cm = _with_host_mirror(host, device, 1)
+    cm.block_table_tensor = detached
+    assert cm.contains_remote_pages() is True
+    cm.block_table_tensor = device[1:]
+    cm.block_table_tensor[0, 0] = REMOTE_PAGE_BLOCK_ID
+    assert cm.contains_remote_pages() is True

@@ -517,7 +517,11 @@ class PeerFetchNegotiator:
         if self._session is not None and not self._session.ready:
             self._session.mark_rejected(reason)
             return
-        raise RuntimeError(f"Unified KV request owner binding failed: {reason}")
+        from vllm.v1.unified_kv.peer_fetch import latch_connector_fault
+
+        latch_connector_fault(
+            "owner_reject", f"Unified KV request owner binding failed: {reason}"
+        )
 
     def send_warm_done(self, payload: dict[str, Any]) -> None:
         """Notify the producer that its static warm pages were consumed."""
@@ -543,19 +547,27 @@ class PeerFetchNegotiator:
 
     def _handle_warm_reject(self, notif: bytes) -> None:
         payload = _decode(UKV_WARM_REJECT, notif)
-        raise RuntimeError(
-            "Unified KV warm ownership transfer failed: "
-            f"{payload.get('reason', 'unspecified')}"
+        from vllm.v1.unified_kv.peer_fetch import latch_connector_fault
+
+        latch_connector_fault(
+            "warm_reject",
+            f"Unified KV warm ownership transfer failed: "
+            f"{payload.get('reason', 'unspecified')}",
         )
 
     def _handle_fault(self, notif: bytes) -> None:
         payload = _decode(UKV_GPU_FAULT, notif)
         # §9 step 9: after READY there is no fallback, so a producer-side engine
-        # failure cannot be downgraded to a warning.
-        raise RuntimeError(
-            "Unified KV peer fetch engine on producer "
+        # failure cannot be downgraded to a warning. It is latched rather than
+        # raised because this runs in get_finished, past this step's fault
+        # check; the model runner reports it on the next step.
+        from vllm.v1.unified_kv.peer_fetch import latch_connector_fault
+
+        latch_connector_fault(
+            "producer_engine_fault",
+            f"Unified KV peer fetch engine on producer "
             f"{payload.get('producer_engine_id')} faulted: "
-            f"{payload.get('reason')}"
+            f"{payload.get('reason')}",
         )
 
     # --- producer role -------------------------------------------------- #
@@ -1421,8 +1433,23 @@ class PeerFetchNegotiator:
             except Exception:
                 logger.debug("Unified KV peer fetch host close failed", exc_info=True)
         if self._session is not None:
-            self._session.close()
-            self._session = None
+            # The hosts closed above are the engines this process runs *for its
+            # consumers*; they are keyed by consumer engine id and say nothing
+            # about the producer this session fetches *from*. That producer's
+            # copy engine is a child of its own engine process, so its stop can
+            # only be proven there. With no such proof available here, the
+            # session retains its IPC regions and reports the failure; the
+            # owners stay reachable and process teardown reclaims them.
+            try:
+                self._session.close()
+            except Exception:
+                logger.exception(
+                    "Unified KV peer fetch session retained its IPC regions on "
+                    "shutdown: no verified producer stop is available to this "
+                    "process. Reclamation is left to process teardown."
+                )
+            else:
+                self._session = None
 
     def retire_request_owner(self, prefill_request_id: int) -> None:
         """Forget the consumer-side binding after terminal request cleanup."""

@@ -51,7 +51,7 @@ from vllm.v1.unified_kv.peer_fetch import (
     PeerFetchUnavailable,
     backend_publish_enabled,
 )
-from vllm.v1.unified_kv.replacement import PendingRemapKey
+from vllm.v1.unified_kv.replacement import PendingRemapKey, publish_archive_swaps
 from vllm.v1.unified_kv.split_attention import (
     assert_disjoint_cover,
     fused_merge_and_sink,
@@ -62,6 +62,7 @@ from vllm.v1.unified_kv.worker_placement import (
     accept_worker_remaps,
     admit_worker_pages,
     get_conserve_admission_pipeline,
+    get_prepared_writeback_layer,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -495,7 +496,7 @@ def _local_out_buf(device, heads: int, dtype, min_tokens: int = 0) -> torch.Tens
     return buf
 
 
-def _pad_request_sequences(swa_metadata, num_decodes):
+def _pad_request_sequences(swa_metadata, num_decodes, compress_ratio=1):
     """Pad per-request python sequences to the (padded) decode count.
 
     Under padded CUDA-graph replay ``num_decodes`` is the captured batch size
@@ -507,6 +508,27 @@ def _pad_request_sequences(swa_metadata, num_decodes):
     request_generations = getattr(swa_metadata, "unified_kv_request_generations", None)
     prompt_lens = getattr(swa_metadata, "unified_kv_prompt_lens", None)
     seq_lens_cpu = getattr(swa_metadata, "unified_kv_seq_lens_cpu", None)
+    cache = None
+    if is_forward_context_available():
+        context = get_forward_context()
+        step_token = getattr(context, "_unified_kv_step_token", None)
+        if step_token is None:
+            step_token = object()
+            setattr(context, "_unified_kv_step_token", step_token)
+        state = context.additional_kwargs.get("unified_kv_decode_request_sequences")
+        if state is None or state[0] is not step_token:
+            state = (step_token, {})
+            context.additional_kwargs["unified_kv_decode_request_sequences"] = state
+        cache = state[1]
+        key = (
+            num_decodes, compress_ratio, request_ids,
+            tuple(request_generations) if request_generations is not None else None,
+            tuple(prompt_lens) if prompt_lens is not None else None,
+            tuple(seq_lens_cpu) if seq_lens_cpu is not None else None,
+        )
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
     if len(request_ids) < num_decodes:
         pad = num_decodes - len(request_ids)
         request_ids = request_ids + (None,) * pad
@@ -516,7 +538,15 @@ def _pad_request_sequences(swa_metadata, num_decodes):
             prompt_lens = tuple(prompt_lens) + (0,) * pad
         if seq_lens_cpu is not None:
             seq_lens_cpu = tuple(seq_lens_cpu) + (0,) * pad
-    return request_ids, request_generations, prompt_lens, seq_lens_cpu
+    if prompt_lens is not None and compress_ratio != 1:
+        prompt_lens = tuple(
+            (int(length) + compress_ratio - 1) // compress_ratio
+            for length in prompt_lens
+        )
+    result = request_ids, request_generations, prompt_lens, seq_lens_cpu
+    if cache is not None:
+        cache[key] = result
+    return result
 
 
 class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
@@ -1221,6 +1251,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         if config.conserve_pool:
             session = getattr(self._remote_staging_provider, "_peer_fetch", None)
             if session is None or not getattr(session, "ready", False):
+                return
+            coordinator_for = getattr(
+                self._remote_staging_provider, "pending_remap_coordinator", None
+            )
+            if coordinator_for is not None and getattr(
+                coordinator_for(), "_native_writeback_ledger", None
+            ) is not None:
                 return
             pipeline = get_conserve_admission_pipeline(worker_lru)
         else:
@@ -2018,22 +2055,19 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         token_to_req = token_to_req[:num_decode_tokens]
         is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
         req_ids = attn_metadata.req_id_per_token[:num_decode_tokens]
+        prepared_step = get_prepared_writeback_layer(
+            self.prefix, attn_metadata, self._remote_staging_provider,
+            persistent_kv_cache,
+        )
         (
             request_ids,
             request_generations,
             prompt_lens,
             seq_lens_cpu,
-        ) = _pad_request_sequences(swa_metadata, num_decodes)
-        if prompt_lens is not None:
-            # The worker LRU's page grid is in compressed tokens (its
-            # tokens_per_page is the compressed storage page); raw prompt
-            # token counts would push the prompt-page boundary past the
-            # prompt and let the LRU evict decode-only pages, which no
-            # producer row table can ever write back.
-            prompt_lens = tuple(
-                (int(p) + self.compress_ratio - 1) // self.compress_ratio
-                for p in prompt_lens
-            )
+        ) = (
+            prepared_step.request_sequences if prepared_step is not None
+            else _pad_request_sequences(swa_metadata, num_decodes, self.compress_ratio)
+        )
 
         # Local pass inputs: remote-masked, compacted, and globally resolved
         # by the fused detect launch in _forward_decode.
@@ -2106,9 +2140,18 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             session = getattr(self._remote_staging_provider, "_peer_fetch", None)
             if session is not None and getattr(session, "ready", False):
                 plan_pipeline = get_conserve_admission_pipeline(worker_lru)
-                if plan_pipeline is not None and EARLY_INPUTS_READY:
-                    # Padding above may have created a new token-to-request
-                    # tensor after detect's original mark. Include that write.
+                coordinator_for = getattr(
+                    self._remote_staging_provider, "pending_remap_coordinator", None
+                )
+                native_writeback = coordinator_for is not None and getattr(
+                    coordinator_for(), "_native_writeback_ledger", None
+                ) is not None
+                if (
+                    plan_pipeline is not None
+                    and EARLY_INPUTS_READY
+                    and not native_writeback
+                ):
+                    # Include any padded token-to-request write in the reference path.
                     plan_pipeline.mark_inputs_ready(self.prefix)
         if os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
             print(
@@ -2123,13 +2166,32 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # for that older admission, not the previous layer's.
             arena = getattr(self._remote_staging_provider, "arena", None)
             admission_pipeline.drain(getattr(arena, "next_partition", 0))
+        if plan_pipeline is not None:
+            # Same boundary for the native writeback path: its admissions are
+            # armed and left running, and the partition this fetch is about to
+            # claim is the only one whose readers must have retired. The arena
+            # also refuses to re-own a partition whose event was not released,
+            # so this call is what releases it.
+            arena = getattr(self._remote_staging_provider, "arena", None)
+            plan_pipeline.retire_staging_partition(
+                getattr(arena, "next_partition", 0)
+            )
         # The background writeback-copy worker's deferred overwrite may still
         # read a staged source slot; order the main stream after its newest
-        # finished job before this fetch claims (and overwrites) the arena.
+        # submitted job before this fetch claims (and overwrites) the arena.
         from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
 
         _bg_copy_worker = get_bg_copy_worker()
-        if _bg_copy_worker is not None:
+        if _bg_copy_worker is not None and plan_pipeline is None:
+            # Only the partition this fetch is about to claim can be
+            # overwritten, and on the native writeback path the
+            # retire_staging_partition above is already that partition's wait
+            # and release. A still-parked writeback reads some other
+            # partition, which this fetch never touches, and the arena fails
+            # closed (begin_event raises on an owned partition) rather than
+            # handing one out early. On the ledger path this call expands to a
+            # host-blocking wait over every tracked task of every layer, which
+            # would undo the deferral for all partitions but one.
             _bg_copy_worker.wait_event_on_current_stream()
         # B-0: the fused-segment decision is computed BEFORE the
         # irreversible publish; the post-publish check below only re-verifies
@@ -2259,7 +2321,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     request_generations=request_generations,
                     prompt_lens=prompt_lens,
                     access_steps=(
-                        list(seq_lens_cpu)
+                        seq_lens_cpu
                         if seq_lens_cpu is not None
                         else swa_metadata.seq_lens[:num_decodes].tolist()
                     ),
@@ -2274,14 +2336,30 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         raise RuntimeError(
                             "conserved plan requires pending coordinator"
                         )
-                    from vllm.v1.unified_kv.warm_pins import warm_pin_keys
+                    if getattr(pending, "_native_writeback_ledger", None) is not None:
+                        # The native path derives both pin sets itself: the
+                        # ledger scans its in-flight tasks and submit_writeback
+                        # reads the warm set. Collecting them here cost a whole
+                        # cross-language ledger snapshot per layer for a value
+                        # this branch never passes on.
+                        admission_plan = plan_pipeline.submit_writeback(
+                            **admission_kwargs,
+                            provider=self._remote_staging_provider,
+                            writeback_worker=_bg_copy_worker,
+                            metadata=attn_metadata,
+                            persistent_kv_cache=persistent_kv_cache,
+                            prepared_step=prepared_step,
+                        )
+                    else:
+                        from vllm.v1.unified_kv.warm_pins import warm_pin_keys
 
-                    pins = set(pending.pinned_page_keys) | warm_pin_keys(
-                        layer_name=self.prefix, group_idx=worker_group_idx
-                    )
-                    admission_plan = plan_pipeline.submit_plan(
-                        **admission_kwargs, pending_remap_keys=pins,
-                    )
+                        admission_plan = plan_pipeline.submit_plan(
+                            **admission_kwargs,
+                            pending_remap_keys=set(pending.pinned_page_keys)
+                            | warm_pin_keys(
+                                layer_name=self.prefix, group_idx=worker_group_idx
+                            ),
+                        )
                 else:
                     admission_pipeline.submit(
                         **admission_kwargs,
@@ -2546,7 +2624,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         worker_group_idx=worker_group_idx,
                         admission_plan=admission_plan,
                     )
-                    self._remote_staging_provider.release_after_current_stream(prepared)
+                    if getattr(prepared, "admission_plan_discard", None) is None:
+                        # A deferred native writeback still reads this staging
+                        # partition; its retirement releases the space at the
+                        # boundary that reuses it.
+                        self._remote_staging_provider.release_after_current_stream(
+                            prepared
+                        )
                     return
                 for req_idx in range(num_decodes):
                     request_id = request_ids[req_idx]
@@ -2801,6 +2885,50 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         access steps in one transfer and defers staged-page identity
         resolution until a remap actually needs it.
         """
+        provider = self._remote_staging_provider
+        coordinator = getattr(provider, "pending_remap_coordinator", lambda: None)()
+        if getattr(coordinator, "_native_writeback_ledger", None) is not None:
+            if admission_plan is None:
+                if prepared.compact_slots:
+                    raise RuntimeError(
+                        "compact native writeback was not registered early"
+                    )
+                from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
+
+                pipeline = get_conserve_admission_pipeline(worker_lru)
+                if pipeline is None:
+                    raise RuntimeError("native writeback requires its admission pipeline")
+                ids, generations, prompts, seq_lens = _pad_request_sequences(
+                    swa_metadata, num_decodes,
+                )
+                if prompts is not None:
+                    prompts = tuple((int(p) + self.compress_ratio - 1)
+                                    // self.compress_ratio for p in prompts)
+                admission_plan = pipeline.submit_writeback(
+                    prepared=prepared, provider=provider,
+                    writeback_worker=get_bg_copy_worker(), metadata=attn_metadata,
+                    persistent_kv_cache=persistent_kv_cache,
+                    page_ids=split_miss.page_ids, remote_pages=split_miss.remote_pages,
+                    token_to_req=token_to_req, is_valid=is_valid,
+                    layer_name=self.prefix, group_idx=worker_group_idx,
+                    num_requests=num_decodes, request_ids=ids,
+                    request_generations=generations, prompt_lens=prompts,
+                    access_steps=(list(seq_lens) if seq_lens is not None
+                                  else swa_metadata.seq_lens[:num_decodes].tolist()),
+                    tokens_per_page=block_size,
+                    block_table_cpu=attn_metadata.unified_kv_block_table_cpu,
+                    block_table_row_lens=attn_metadata.unified_kv_block_table_row_lens,
+                    row_index_map=attn_metadata.unified_kv_row_index_map,
+                )
+            if not getattr(admission_plan, "is_native_writeback", False):
+                raise RuntimeError("native writeback cannot accept a reference plan")
+            # S4 keeps a conservative local retirement and replay barrier.
+            admission_plan.arm()
+            return
+
+        worker_patch_native = getattr(
+            attn_metadata, "unified_kv_worker_patch_native", None
+        )
 
         def resolve_page_keys():
             mapping: dict[tuple[str, int], object] = {}
@@ -2870,6 +2998,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             if session is None:
                 raise RuntimeError("conserved admission requires peer-fetch session")
             source_cache = prepared.staging_cache
+            from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
+
+            bg_worker = get_bg_copy_worker()
+            native_writeback = (
+                getattr(bg_worker, "is_native", False)
+                and bg_worker.supports(worker_lru, persistent_kv_cache)
+            )
             # One writeback batch per layer admission: the slot is the
             # layer's own descriptor slot, entries/thunks/keys accumulate
             # per remap, and pending_flush publishes them together. The
@@ -2883,6 +3018,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 "entries": [],
                 "thunks": [],
                 "keys": [],
+                "flips": [],
+                "source_slots": [],
             }
 
             def pending_handler(remap, source_slot, access_step):
@@ -2926,10 +3063,6 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     key,
                     required_fetch_seq=int(prepared.fetch_seq or 0),
                     writeback_seq=writeback_seq,
-                    on_commit=lambda _: (
-                        worker_patch(remap),
-                        worker_lru.commit((remap,), access_step=access_step),
-                    ),
                 )
                 if item is None:
                     if not batch["entries"]:
@@ -2942,12 +3075,20 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     # Compact slots are relative; noncompact slots are absolute.
                     if compact_slot_copy is not None:
                         source_slot += prepared.staging_slot_base
-                    backup_victim, overwrite_victim = pending.bind_pending_source(
-                        key,
-                        source_cache=source_cache,
-                        source_slot=source_slot,
-                        persistent_cache=persistent_kv_cache,
-                    )
+                    if native_writeback:
+                        pending.bind_native_source(
+                            key,
+                            source_cache=source_cache,
+                            source_slot=source_slot,
+                            persistent_cache=persistent_kv_cache,
+                        )
+                    else:
+                        backup_victim, overwrite_victim = pending.bind_pending_source(
+                            key,
+                            source_cache=source_cache,
+                            source_slot=source_slot,
+                            persistent_cache=persistent_kv_cache,
+                        )
                 except Exception:
                     # No copy thunk escaped, so this reservation can retire now.
                     # The finally flush still publishes earlier accepted entries.
@@ -2962,8 +3103,14 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         item.scratch_slot,
                     )
                 )
-                batch["thunks"].append((backup_victim, overwrite_victim))
+                if not native_writeback:
+                    batch["thunks"].append((backup_victim, overwrite_victim))
+                batch["source_slots"].append(source_slot)
                 batch["keys"].append(key)
+                # The D-side flip is applied at publish time (see
+                # publish_job): decode updates its own block table without
+                # waiting for the producer's completion.
+                batch["flips"].append((remap, access_step))
                 return True
 
             def pending_flush() -> None:
@@ -2974,7 +3121,17 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 entries = tuple(batch["entries"])
                 keys = tuple(batch["keys"])
                 thunks = list(batch["thunks"])
+                flips = tuple(batch["flips"])
+                # Captured on the main thread: the D-side flips enqueue their
+                # GPU writes on the forward stream so they stay stream-ordered
+                # ahead of every later reader, exactly like an inline patch.
+                flip_stream = (
+                    torch.cuda.current_stream()
+                    if torch.cuda.is_available()
+                    else None
+                )
                 batch["slot"] = None
+                batch["flips"] = []
                 if not entries:
                     session.cancel_writeback_descriptor(slot, seq)
                     return
@@ -2984,13 +3141,64 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     keys,
                 )
 
+                if native_writeback:
+                    bg_worker.submit_batch(
+                        session=session,
+                        coordinator=pending,
+                        keys=keys,
+                        remaps=[remap for remap, _ in flips],
+                        access_steps=[step for _, step in flips],
+                        source_slots=batch["source_slots"],
+                        source_cache=source_cache,
+                        persistent_cache=persistent_kv_cache,
+                        metadata=attn_metadata,
+                        descriptor_slot=slot,
+                        layer_index=batch["layer"],
+                        required_fetch_seq=int(prepared.fetch_seq or 0),
+                        writeback_seq=seq,
+                        entries=entries,
+                        worker_lru=worker_lru,
+                    )
+                    return
+
                 def publish_job() -> None:
                     # Runs either inline or on the background copy worker's
                     # stream: each remap's backup before its overwrite (same
-                    # block), publish strictly after all of them.
+                    # block). The D-side flips follow the overwrite and land
+                    # ahead of the publish: decode updates its own block
+                    # table without waiting for the producer, and a flip
+                    # failure leaves the descriptor unpublished so the
+                    # per-layer barrier drain times out into the terminal
+                    # fault instead of silently continuing.
                     for backup_victim, overwrite_victim in thunks:
                         backup_victim()
                         overwrite_victim()
+                    if flips:
+                        by_step: dict[int, list] = {}
+                        for flip_remap, flip_access_step in flips:
+                            by_step.setdefault(flip_access_step, []).append(
+                                flip_remap
+                            )
+                        if worker_patch_native is not None:
+                            # Native path: the mirror update plus the
+                            # persistent-table writes run inside the runner
+                            # closure; GPU writes land on the forward stream.
+                            worker_patch_native(
+                                [flip_remap for flip_remap, _ in flips],
+                                flip_stream.cuda_stream
+                                if flip_stream is not None
+                                else 0,
+                            )
+                        elif flip_stream is not None:
+                            with torch.cuda.stream(flip_stream):
+                                for flip_remap, _ in flips:
+                                    worker_patch(flip_remap)
+                        else:
+                            for flip_remap, _ in flips:
+                                worker_patch(flip_remap)
+                        for access_step, remaps in by_step.items():
+                            worker_lru.commit(tuple(remaps), access_step=access_step)
+                    publish_archive_swaps(keys, seq)
                     session.publish_reserved_writeback(
                         descriptor_slot=slot,
                         layer_index=batch["layer"],
@@ -3026,13 +3234,34 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                                     )
                                     + "\n"
                                 )
+                        if _wb_trace and flips:
+                            # kind=commit now marks the D-side flip at
+                            # publish time, not the producer-completion
+                            # confirm.
+                            with open(_wb_trace, "a", encoding="utf-8") as _out:
+                                for key in keys:
+                                    _out.write(
+                                        _json.dumps(
+                                            {
+                                                "ts": _time.time(),
+                                                "kind": "commit",
+                                                "pid": _os.getpid(),
+                                                "layer": self.prefix,
+                                                "slot": slot,
+                                                "seq": seq,
+                                                "req": key.request_id,
+                                                "gen": key.request_generation,
+                                                "victim": key.victim_page_id,
+                                                "incoming": key.incoming_page_id,
+                                                "target": key.target_block_id,
+                                            },
+                                            separators=(",", ":"),
+                                        )
+                                        + "\n"
+                                    )
 
-                from vllm.v1.unified_kv.writeback_worker import (
-                    get_bg_copy_worker,
-                )
-
-                bg_worker = get_bg_copy_worker()
-                if bg_worker is not None:
+                if bg_worker is not None and not getattr(bg_worker, "is_native", False):
+                    # Reference executor used by CPU/control-plane tests.
                     # The victim->scratch copies and the publish leave the
                     # decode main thread; the per-layer barrier (drain)
                     # rejoins them before this layer runs again.

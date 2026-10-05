@@ -88,7 +88,7 @@ def eager_segment_graph_enabled() -> bool:
 
 
 _MAX_CAPTURE_TOKENS = int(
-    os.environ.get("VLLM_DSV4_EAGER_SEGMENT_GRAPH_MAX_TOKENS", "64")
+    os.environ.get("VLLM_DSV4_EAGER_SEGMENT_GRAPH_MAX_TOKENS", "256")
 )
 
 

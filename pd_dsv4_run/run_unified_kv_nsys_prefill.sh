@@ -124,6 +124,12 @@ NSYS_OUT="${UNIFIED_KV_PD_PREFILL_NSYS_OUT:?set UNIFIED_KV_PD_PREFILL_NSYS_OUT}"
 CUDART="${UNIFIED_KV_PD_CUDART:-/dockerdata/vllm-unified-memory-pool/.vllm/lib/python3.12/site-packages/nvidia/cuda_runtime/lib/libcudart.so.12}"
 mkdir -p "$(dirname "$NSYS_OUT")"
 
+source "$REPO_ROOT/pd_dsv4_run/numa_bind.sh"
+pd_numa_launch P_NUMA prefill "${UNIFIED_KV_PD_PREFILL_NUMA_NODE:-}" \
+  "${UNIFIED_KV_PD_PREFILL_GPUS:-0,1,2,3}"
+pd_numa_launch D_NUMA decode "${UNIFIED_KV_PD_DECODE_NUMA_NODE:-}" \
+  "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}"
+
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 LD_PRELOAD="$CUDART" \
 VLLM_CUDART_SO_PATH="$CUDART" \
@@ -132,7 +138,7 @@ UNIFIED_KV_ROLE=producer \
 VLLM_NIXL_SIDE_CHANNEL_PORT=5559 \
 CUDA_MPS_PIPE_DIRECTORY="${UNIFIED_KV_PD_MPS_PIPE_DIRECTORY:-/tmp/ukv-mps/pipe}" \
 CUDA_MPS_LOG_DIRECTORY="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}" \
-  nsys profile \
+  "${P_NUMA[@]}" nsys profile \
   --trace=cuda,nvtx,nccl \
   --nccl-trace=all \
   --cuda-trace-scope=process-tree \
@@ -158,7 +164,7 @@ CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 UNIFIED_KV_ROLE=consumer \
 UNIFIED_KV_PAGE_PLACEMENT=worker \
 VLLM_NIXL_SIDE_CHANNEL_PORT=5659 \
-  "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
+  "${D_NUMA[@]}" "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.9}" \
   --compilation-config "${UNIFIED_KV_PD_DECODE_COMPILATION_CONFIG:-{\}}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \

@@ -95,6 +95,28 @@ class _Response:
         return self.metric_text
 
 
+@pytest.mark.parametrize("completion_tokens", [4, 2, None])
+@pytest.mark.parametrize("done", [False, True])
+@_async_test
+async def test_chat_benchmark_uses_usage_not_chunk_count(completion_tokens, done):
+    events = [
+        {"choices": [{"delta": {"content": "one two"}}]},
+        {"choices": [{"delta": {"content": " three four"},
+                       "finish_reason": "length"}]},
+    ]
+    if completion_tokens is not None:
+        events.append({"choices": [], "usage": {
+            "prompt_tokens": 3, "completion_tokens": completion_tokens,
+        }})
+    session = SimpleNamespace(
+        post=lambda *args, **kwargs: _Response(body=_sse(events, done=done))
+    )
+    result = await bench.one_request(session, "http://test", "model", "text", 4, 0)
+    assert result["completion_tokens"] == completion_tokens
+    assert result["stream_chunks"] == 2
+    assert (result["error"] is None) == (completion_tokens == 4 and done)
+
+
 class _Session:
     def __init__(self, *, hit_mode="generated", body=None, fail_prompt=None):
         self.hit_mode = hit_mode
@@ -144,8 +166,12 @@ class _Session:
             return _Response(
                 body=_sse(
                     [
-                        {"choices": [{"delta": {"content": "answer"}}]},
-                        {"choices": [], "usage": {"prompt_tokens": 3}},
+                        {"choices": [{"delta": {"content": "answer"},
+                                      "finish_reason": "length"}]},
+                        {"choices": [], "usage": {
+                            "prompt_tokens": 3,
+                            "completion_tokens": json["max_tokens"],
+                        }},
                     ]
                 )
             )

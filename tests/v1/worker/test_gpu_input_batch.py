@@ -26,6 +26,46 @@ DEVICES = [f"{DEVICE_TYPE}:{i}" for i in range(min(current_platform.device_count
 MAX_NUM_PROMPT_TOKENS = 64
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("num_groups", [0, 1, 3])
+def test_cpu_slot_mapping_keeps_per_group_fallback(monkeypatch, num_groups):
+    import vllm.v1.worker.block_table as block_table_module
+
+    tables = MultiGroupBlockTable(
+        max_num_reqs=2,
+        max_model_len=128,
+        max_num_batched_tokens=4,
+        pin_memory=False,
+        device=torch.device("cpu"),
+        block_sizes=[16] * num_groups,
+        kernel_block_sizes=[16] * num_groups,
+        max_num_blocks=[8] * num_groups,
+    )
+    calls = []
+
+    def compute(table, num_reqs, query_start_loc, positions, **kwargs):
+        calls.append((table, num_reqs, query_start_loc, positions, kwargs))
+
+    # Without Triton its decorator leaves an ordinary, non-subscriptable function.
+    monkeypatch.setattr(
+        block_table_module, "_compute_slot_mapping_all_groups_kernel", lambda: None
+    )
+    monkeypatch.setattr(BlockTable, "compute_slot_mapping", compute)
+    query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
+    positions = torch.tensor([15, 31], dtype=torch.int64)
+    query_cpu, positions_cpu = query_start_loc.numpy(), positions.numpy()
+    tables.compute_slot_mapping(
+        2, query_start_loc, positions, query_cpu, positions_cpu
+    )
+    assert len(calls) == num_groups
+    for table, call in zip(tables.block_tables, calls):
+        assert call[0] is table and call[1] == 2
+        assert call[2] is query_start_loc and call[3] is positions
+        assert call[4]["query_start_loc_cpu"] is query_cpu
+        assert call[4]["positions_cpu"] is positions_cpu
+    assert tables._slot_mapping_metadata is None
+
+
 def _compare_objs(obj1, obj2, skip: Sequence = ("logitsprocs", "batch_update_builder")):
     attrs = inspect.getmembers(obj1, lambda a: not (inspect.isroutine(a)))
     attr_names = set(
@@ -370,6 +410,10 @@ def test_swap_states_in_input_batch(device: str, batch_size: int, swap_list: lis
 
     input_batch.refresh_metadata()
     ref_input_batch.refresh_metadata()
+    # Swapping marks rows for upload even if both rows contain only zeros.
+    # Compare both batches after committing their pending table writes.
+    input_batch.block_table.commit_block_table(batch_size)
+    ref_input_batch.block_table.commit_block_table(batch_size)
 
     _compare_objs(input_batch, ref_input_batch)
 

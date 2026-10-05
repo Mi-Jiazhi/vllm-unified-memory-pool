@@ -447,6 +447,11 @@ class CommonAttentionMetadata:
     unified_kv_worker_patch_batch: Any | None = None
     """Batched variant of ``unified_kv_worker_patch`` taking a remap sequence.
     When None, worker placement falls back to per-remap patching."""
+    unified_kv_worker_patch_native: Any | None = None
+    """Publish-time flip variant taking ``(remaps, stream)``: the callable
+    applies the D-side block-table flip through the native extension on the
+    caller-provided stream. When None, worker placement falls back to the
+    Python patch path."""
     unified_kv_row_index_map: Any | None = None
     """The batch's ``req_id -> row index`` dict; the C++ admission worker
     resolves each request's block-table row from it under the submit GIL."""
@@ -526,8 +531,36 @@ class CommonAttentionMetadata:
         block_table = self.block_table_tensor
         if block_table is None or block_table.numel() == 0:
             return False
+        host_rows = self._host_block_table_rows()
+        if host_rows is not None and not (host_rows < 0).any():
+            return False
         # Local block ids are non-negative; only the remote sentinel is < 0.
         return bool((block_table < 0).any().item())
+
+    def _host_block_table_rows(self) -> np.ndarray | None:
+        """Host mirror of ``block_table_tensor``'s rows, when it has one.
+
+        Every host row write is committed to the device, or written there
+        after the host, and padding rows are filled with the null block, so a
+        mirror without a negative entry rules the sentinel out without a
+        device sync. A negative host entry still needs the device check: the
+        mirror does not reflect the null-filled padding rows.
+        """
+        host = self.unified_kv_block_table_cpu
+        device = self.unified_kv_block_table_gpu
+        table = self.block_table_tensor
+        if (
+            not isinstance(host, torch.Tensor)
+            or not isinstance(device, torch.Tensor)
+            or host.device.type != "cpu"
+            or host.shape != device.shape
+            or table.dim() != 2
+            or table.data_ptr() != device.data_ptr()
+            or table.stride() != device.stride()
+            or table.shape[1] != device.shape[1]
+        ):
+            return None
+        return host.numpy()[: table.shape[0]]
 
     def for_layer(self, layer_name: str) -> "CommonAttentionMetadata":
         """Select the block table owned by ``layer_name`` when available."""
@@ -633,6 +666,7 @@ class CommonAttentionMetadata:
             unified_kv_worker_row=self.unified_kv_worker_row,
             unified_kv_worker_patch=self.unified_kv_worker_patch,
             unified_kv_worker_patch_batch=self.unified_kv_worker_patch_batch,
+            unified_kv_worker_patch_native=self.unified_kv_worker_patch_native,
             unified_kv_row_index_map=self.unified_kv_row_index_map,
             unified_kv_mirror_requests=self.unified_kv_mirror_requests,
             unified_kv_block_table_cpu=self.unified_kv_block_table_cpu,
@@ -721,6 +755,10 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
     # Does this backend/builder support updating the block table in existing
     # metadata
     supports_update_block_table: bool = False
+    # Whether refresh_steady_decode writes its group's block table in place.
+    # Such writes may be deferred past later groups' refreshes, so the runner
+    # refreshes only if no other builder class shares that table.
+    steady_decode_refresh_writes_block_table: ClassVar[bool] = False
 
     @abstractmethod
     def __init__(
@@ -810,6 +848,39 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
         Only needs to be implemented if supports_update_block_table is True.
         """
         raise NotImplementedError
+
+    def supports_steady_decode_refresh(self, metadata: M) -> bool:
+        """Whether ``refresh_steady_decode`` can reproduce ``metadata``."""
+        return False
+
+    def refresh_steady_decode(
+        self,
+        metadata: M,
+        common_attn_metadata: CommonAttentionMetadata,
+        step_objects: dict[tuple[str, int], Any],
+    ) -> M | None:
+        """Rebuild ``metadata`` for a decode step with an unchanged batch layout.
+
+        ``metadata`` is this builder's result for the same KV cache group at
+        the previous step with the same requests, order, token counts and
+        padding, and ``common_attn_metadata`` is the group's input to that
+        result with this step's ``query_start_loc_cpu``, ``max_seq_len`` and
+        ``unified_kv_computed_starts``. Implementations return a new object
+        equal to what a full build would return now, relaunching the device
+        work that depends on per-step inputs, or None to request a full build.
+        The runner updates and reuses ``common_attn_metadata`` across steps,
+        so neither result may keep a reference to it.
+
+        Args:
+            metadata: The previous step's result for this group.
+            common_attn_metadata: The group's common metadata for this step.
+            step_objects: Replacements for per-step objects shared between
+                groups, keyed by field name and previous object id.
+
+        Returns:
+            This step's metadata, or None.
+        """
+        return None
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata

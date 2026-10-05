@@ -10,6 +10,7 @@ from typing_extensions import Self
 
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    _upcast_e8m0_to_fp32,
     process_fp8_weight_block_strategy,
 )
 from vllm.model_executor.utils import replace_parameter
@@ -45,6 +46,9 @@ class Fp8BlockScaledMMLinearKernel(
     # Set to False in subclasses that accept BF16 input directly (e.g. FlashInfer)
     # and therefore do not need the input quantization step in apply_weights.
     apply_input_quant: ClassVar[bool] = True
+    # Set in subclasses whose kernel only takes fp32 block scales, so E8M0
+    # weight scales are decoded once after loading instead of on every GEMM.
+    decode_e8m0_weight_scale: ClassVar[bool] = False
 
     def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
         super().__init__(config)
@@ -90,6 +94,11 @@ class Fp8BlockScaledMMLinearKernel(
             params.weight,
             weight_scale,
         )
+        if (
+            self.decode_e8m0_weight_scale
+            and new_weight_scale.dtype == torch.float8_e8m0fnu
+        ):
+            new_weight_scale = _upcast_e8m0_to_fp32(new_weight_scale)
 
         replace_parameter(layer, params.WEIGHT, new_weight.data)
         replace_parameter(layer, scale_attr_name, new_weight_scale.data)

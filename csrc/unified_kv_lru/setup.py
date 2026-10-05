@@ -2,14 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Build script for the Unified KV worker placement host extension.
 
-The sources are host-only C++ (no device kernels); the file carries a .cu
-suffix and builds as a CUDAExtension so the c10 CUDA runtime is linked and
-the page grouping can issue pinned, stream-ordered D2H copies with a single
-stream synchronization.
+Host admission and writeback workers share this CUDA extension. The small
+writeback publication kernel provides the system-scope release required by
+the peer-fetch descriptor ABI in ../unified_kv_writeback.cuh.
 
 Build with the repository-local interpreter::
 
-    ../../.vllm/bin/python setup.py build_ext --inplace
+    ../../.venv/bin/python setup.py build_ext --inplace
 """
 
 import os
@@ -56,6 +55,7 @@ setuptools.setup(
         CUDAExtension(
             name="unified_kv_lru",
             sources=[os.path.join(ROOT_DIR, "unified_kv_lru.cu")],
+            depends=[os.path.join(ROOT_DIR, "..", "unified_kv_writeback.cuh")],
             extra_compile_args={"cxx": CXX_FLAGS, "nvcc": NVCC_FLAGS},
             # Link the NVTX3 interop shim so the weak nvtxRangePushA/Pop
             # markers in the admission thread resolve to real definitions at

@@ -22,6 +22,8 @@
 #include <cuda_runtime.h>
 #include <torch/extension.h>
 
+#include "../unified_kv_writeback.cuh"
+
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -90,8 +92,14 @@ constexpr int UKV_MAX_MISS_PAGES = 262144;
 constexpr int UKV_MAX_PAGES_PER_REQUEST = 8192;
 constexpr int UKV_BITMAP_WORDS_PER_REQUEST = UKV_MAX_PAGES_PER_REQUEST / 32;
 constexpr int UKV_REQUEST_TABLE_SLOTS = 2048;
-constexpr int UKV_WRITEBACK_MAX_ENTRIES = 32;
+using ukv_writeback::UKV_WRITEBACK_MAX_ENTRIES;
+using ukv_writeback::WritebackDescriptor;
+using ukv_writeback::WritebackEntry;
 constexpr uint64_t UKV_EMPTY_REQUEST_ID = 0ull;
+// A removed id inside another id's linear-probe run. Lookups step over it
+// (it is neither their target nor EMPTY) and installs reuse the slot; an
+// EMPTY there would end the run and orphan every id placed past it.
+constexpr uint64_t UKV_TOMBSTONE_REQUEST_ID = ~0ull;
 constexpr int UKV_PERSISTENT_CTAS = 4;
 constexpr int UKV_PERSISTENT_THREADS = 128;
 constexpr uint32_t UKV_TMA_MAX_BOX_ROWS = 256;
@@ -181,31 +189,6 @@ struct alignas(128) FetchControl {
   int32_t fault_detail;
 };
 
-struct WritebackEntry {
-  uint64_t prefill_request_id;
-  uint32_t request_generation;
-  uint32_t victim_logical_page_id;
-  uint32_t incoming_logical_page_id;
-  uint32_t scratch_page_id;
-  uint32_t reserved;
-};
-
-struct alignas(128) WritebackDescriptor {
-  uint32_t ready;
-  uint32_t entry_count;
-  uint32_t layer_index;
-  uint32_t reserved;
-  uint64_t writeback_seq;
-  uint64_t required_fetch_seq;
-  uint64_t completion_seq;
-  int32_t fault_code;
-  int32_t fault_detail;
-  WritebackEntry entries[UKV_WRITEBACK_MAX_ENTRIES];
-};
-
-static_assert(alignof(WritebackDescriptor) == 128);
-static_assert(sizeof(WritebackEntry) == 32);
-
 // Prefill-private logical->physical rows for one request, installed over the
 // low-frequency MPS pipe rather than over the per-step wire.
 struct UkvRequestSlot {
@@ -213,6 +196,44 @@ struct UkvRequestSlot {
   int32_t num_pages;
   int32_t row_offset;
   uint32_t request_generation;
+};
+
+enum UkvWritebackStage {
+  UKV_WB_VALIDATE,
+  UKV_WB_COPY,
+  UKV_WB_METADATA,
+  UKV_WB_ACK,
+  UKV_WB_STAGE_COUNT,
+};
+
+struct UkvWritebackTimingRecord {
+  uint64_t writeback_seq;
+  uint64_t required_fetch_seq;
+  uint64_t first_seen_ns;
+  uint64_t fetch_wait_begin_ns;
+  uint64_t work_begin_ns;
+  uint64_t done_ns;
+  uint64_t dispatch_ns;
+  uint64_t stage_ns[UKV_WB_STAGE_COUNT];
+  uint64_t fetch_wait_checks;
+  uint32_t descriptor_slot;
+  uint32_t layer_index;
+  uint32_t entry_count;
+  uint32_t copied_entries;
+  uint32_t committed_entries;
+  uint32_t first_pending_fetch_seq;
+  int32_t fault_code;
+  int32_t fault_detail;
+};
+
+struct UkvWritebackTimingSlot {
+  uint64_t sequence;
+  uint64_t record_index;
+};
+
+struct UkvWritebackTimingCounts {
+  uint64_t observed;
+  uint64_t dropped;
 };
 
 struct UkvPersistentArgs {
@@ -252,6 +273,11 @@ struct UkvPersistentArgs {
   // production. Slots: 0 leader wake, 1 snapshot, 2 steal+sync, 3 lookup,
   // 4 copy, 5 completion tail, 6 rounds, 7 pages.
   uint64_t* debug_times;
+  UkvWritebackTimingRecord* writeback_timing_records;
+  UkvWritebackTimingSlot* writeback_timing_slots;
+  UkvWritebackTimingCounts* writeback_timing_counts;
+  uint32_t* writeback_timing_ready;
+  uint32_t writeback_timing_capacity;
   // Producer APC eviction ring (host-drained; nullptr when producer APC is
   // off). Layout in int32 elements: [0]=append cursor, [1]=dropped count,
   // [2]=host-published read cursor, [3..3+capacity)=block ids whose bytes a
@@ -1928,10 +1954,61 @@ __device__ __forceinline__ int64_t ukv_layer_row(
          static_cast<int64_t>(logical_page_id);
 }
 
+__device__ __forceinline__ uint64_t ukv_writeback_clock() {
+  uint64_t value;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(value) : : "memory");
+  return value;
+}
+
+// Only the writeback CTA's thread zero writes these prefill-local records.
+__device__ __forceinline__ UkvWritebackTimingRecord* ukv_writeback_timing_begin(
+    const UkvPersistentArgs& args, uint32_t slot, uint64_t now) {
+  const auto& descriptor = args.writeback_descriptors[slot];
+  auto& state = args.writeback_timing_slots[slot];
+  if (state.sequence != descriptor.writeback_seq) {
+    state.sequence = descriptor.writeback_seq;
+    state.record_index = args.writeback_timing_counts->observed++;
+    if (state.record_index >= args.writeback_timing_capacity) {
+      ++args.writeback_timing_counts->dropped;
+      return nullptr;
+    }
+    auto& record = args.writeback_timing_records[state.record_index];
+    record.writeback_seq = descriptor.writeback_seq;
+    record.required_fetch_seq = descriptor.required_fetch_seq;
+    record.first_seen_ns = now;
+    record.descriptor_slot = slot;
+    record.layer_index = descriptor.layer_index;
+    record.entry_count = descriptor.entry_count;
+  }
+  return state.record_index < args.writeback_timing_capacity
+             ? args.writeback_timing_records + state.record_index
+             : nullptr;
+}
+
+__device__ __forceinline__ uint64_t
+ukv_writeback_timing_mark(UkvWritebackTimingRecord* record,
+                          UkvWritebackStage stage, uint64_t started) {
+  if (record == nullptr) return 0;
+  const uint64_t now = ukv_writeback_clock();
+  record->stage_ns[stage] += now - started;
+  return now;
+}
+
+__device__ __forceinline__ void ukv_writeback_timing_finish(
+    const UkvPersistentArgs& args, UkvWritebackTimingRecord* record,
+    uint64_t started) {
+  record->done_ns = ukv_writeback_timing_mark(record, UKV_WB_ACK, started);
+  __threadfence_system();
+  ukv_release_store_u32(
+      args.writeback_timing_ready + (record - args.writeback_timing_records),
+      1u);
+}
+
 // The writeback worker is a device function, not a second kernel: on this
 // platform a second resident kernel wedges the driver's DMA path, so
 // synchronous cudaMemcpy calls (install, mark, stop) never return. It runs as
 // a reserved tail CTA of the one persistent kernel instead.
+template <bool Timing>
 __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
   __shared__ uint32_t failed;
   __shared__ int32_t fault_detail;
@@ -1948,6 +2025,15 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
       if (ukv_acquire_load_u32(&descriptor->ready) == 0u) {
         continue;
       }
+      UkvWritebackTimingRecord* timing = nullptr;
+      uint64_t stage_started = 0;
+      if constexpr (Timing) {
+        if (threadIdx.x == 0) {
+          stage_started = ukv_writeback_clock();
+          timing =
+              ukv_writeback_timing_begin(args, descriptor_index, stage_started);
+        }
+      }
       if (threadIdx.x == 0) {
         current_layer = descriptor->layer_index;
         current_entry_count = descriptor->entry_count;
@@ -1963,6 +2049,13 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
       __syncthreads();
       if (failed != 0u) {
         if (threadIdx.x == 0) {
+          if (timing != nullptr) {
+            const uint64_t now = ukv_writeback_clock();
+            timing->dispatch_ns += now - stage_started;
+            timing->work_begin_ns = stage_started = now;
+            timing->fault_code = UKV_FAULT_WRITEBACK_DESCRIPTOR;
+            timing->fault_detail = fault_detail;
+          }
           descriptor->fault_code = UKV_FAULT_WRITEBACK_DESCRIPTOR;
           descriptor->fault_detail = fault_detail;
           ukv_raise_fault(args.control, UKV_FAULT_WRITEBACK_DESCRIPTOR,
@@ -1970,20 +2063,41 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
           __threadfence_system();
           descriptor->completion_seq = descriptor->writeback_seq;
           ukv_release_store_u32(&descriptor->ready, 0u);
+          if constexpr (Timing) {
+            if (timing != nullptr) {
+              ukv_writeback_timing_finish(args, timing, stage_started);
+            }
+            args.writeback_timing_slots[descriptor_index].sequence = 0;
+          }
         }
         __syncthreads();
         continue;
       }
-      if (ukv_acquire_load_u32(&args.control->completion_seq) <
-          descriptor->required_fetch_seq) {
+      const uint32_t completed_fetch =
+          ukv_acquire_load_u32(&args.control->completion_seq);
+      const uint64_t required_fetch = descriptor->required_fetch_seq;
+      if (timing != nullptr) {
+        const uint64_t now = ukv_writeback_clock();
+        timing->dispatch_ns += now - stage_started;
+        stage_started = now;
+      }
+      if (completed_fetch < required_fetch) {
         // The fetch round that read the source blocks has not retired yet;
         // leave the descriptor ready and rescan it on the next pass.
+        if (timing != nullptr) {
+          if (timing->fetch_wait_checks++ == 0) {
+            timing->fetch_wait_begin_ns = stage_started;
+            timing->first_pending_fetch_seq = completed_fetch;
+          }
+        }
         continue;
       }
 
+      if (timing != nullptr) timing->work_begin_ns = stage_started;
       progressed = true;
       for (uint32_t entry_index = 0; entry_index < current_entry_count;
            ++entry_index) {
+        if (timing != nullptr) stage_started = ukv_writeback_clock();
         const auto& entry = descriptor->entries[entry_index];
         int slot = -1;
         if (threadIdx.x == 0) {
@@ -2007,6 +2121,7 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
             descriptor->fault_code = entry_fault;
             descriptor->fault_detail = fault_detail;
           }
+          ukv_writeback_timing_mark(timing, UKV_WB_VALIDATE, stage_started);
           break;
         }
         // Corroborating identity check: a stale descriptor replayed after the
@@ -2026,6 +2141,7 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
             descriptor->fault_code = entry_fault;
             descriptor->fault_detail = fault_detail;
           }
+          ukv_writeback_timing_mark(timing, UKV_WB_VALIDATE, stage_started);
           break;
         }
         const uint32_t layer = current_layer;
@@ -2075,6 +2191,7 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
             descriptor->fault_code = entry_fault;
             descriptor->fault_detail = fault_detail;
           }
+          ukv_writeback_timing_mark(timing, UKV_WB_VALIDATE, stage_started);
           break;
         }
         const int32_t destination_block = args.block_rows[incoming_row];
@@ -2095,6 +2212,7 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
             descriptor->fault_code = UKV_FAULT_WRITEBACK_VALIDATION;
             descriptor->fault_detail = fault_detail;
           }
+          ukv_writeback_timing_mark(timing, UKV_WB_VALIDATE, stage_started);
           break;
         }
 
@@ -2115,15 +2233,28 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
             descriptor->fault_code = UKV_FAULT_WRITEBACK_VALIDATION;
             descriptor->fault_detail = fault_detail;
           }
+          ukv_writeback_timing_mark(timing, UKV_WB_VALIDATE, stage_started);
           break;
         }
-        for (uint32_t byte = threadIdx.x; byte < args.payload_bytes;
-             byte += blockDim.x) {
-          args.packed_base[destination_offset + byte] =
-              args.writeback_scratch[scratch_offset + byte];
+        stage_started =
+            ukv_writeback_timing_mark(timing, UKV_WB_VALIDATE, stage_started);
+        const uint8_t* source = args.writeback_scratch + scratch_offset;
+        uint8_t* destination = args.packed_base + destination_offset;
+        if (((reinterpret_cast<uintptr_t>(source) |
+              reinterpret_cast<uintptr_t>(destination)) &
+             (alignof(uint4) - 1u)) == 0u) {
+          ukv_copy_page_vector(source, destination, args.payload_bytes);
+        } else {
+          for (uint32_t byte = threadIdx.x; byte < args.payload_bytes;
+               byte += blockDim.x) {
+            destination[byte] = source[byte];
+          }
         }
         __syncthreads();
         __threadfence_system();
+        stage_started =
+            ukv_writeback_timing_mark(timing, UKV_WB_COPY, stage_started);
+        if (timing != nullptr) ++timing->copied_entries;
         if (threadIdx.x == 0) {
           const uint32_t incoming_epoch =
               ukv_acquire_load_u32(args.row_epochs + incoming_row);
@@ -2180,6 +2311,8 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
           atomicExch(args.layer_locks + lock_index, 0u);
         }
         __syncthreads();
+        ukv_writeback_timing_mark(timing, UKV_WB_METADATA, stage_started);
+        if (timing != nullptr && failed == 0u) ++timing->committed_entries;
         if (failed != 0u) {
           if (threadIdx.x == 0) {
             descriptor->fault_code = UKV_FAULT_WRITEBACK_VALIDATION;
@@ -2189,6 +2322,7 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
         }
       }
       if (threadIdx.x == 0) {
+        if (timing != nullptr) stage_started = ukv_writeback_clock();
         if (failed == 0u) {
           descriptor->fault_code = UKV_FAULT_NONE;
           descriptor->fault_detail = 0;
@@ -2196,9 +2330,19 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
           ukv_raise_fault(args.control, descriptor->fault_code,
                           descriptor->fault_detail);
         }
+        if (timing != nullptr) {
+          timing->fault_code = descriptor->fault_code;
+          timing->fault_detail = descriptor->fault_detail;
+        }
         __threadfence_system();
         descriptor->completion_seq = descriptor->writeback_seq;
         ukv_release_store_u32(&descriptor->ready, 0u);
+        if constexpr (Timing) {
+          if (timing != nullptr) {
+            ukv_writeback_timing_finish(args, timing, stage_started);
+          }
+          args.writeback_timing_slots[descriptor_index].sequence = 0;
+        }
       }
       __syncthreads();
     }
@@ -2212,8 +2356,8 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
 // touches the shared slot, because it releases the slot early — right after
 // snapshotting — so the other CTAs must wake on a separate, monotonically
 // increasing signal instead of on the slot itself.
-__global__
-__launch_bounds__(320) void ukv_peer_fetch_persistent_kernel(
+template <bool WritebackTiming>
+__global__ __launch_bounds__(320) void ukv_peer_fetch_persistent_kernel(
     UkvPersistentArgs args) {
   extern __shared__ __align__(128) uint8_t ukv_smem[];
   __shared__ uint32_t s_state;
@@ -2225,7 +2369,7 @@ __launch_bounds__(320) void ukv_peer_fetch_persistent_kernel(
   const int has_writeback_cta =
       (args.conserve_pool && args.writeback_descriptors != nullptr) ? 1 : 0;
   if (has_writeback_cta && blockIdx.x == gridDim.x - 1) {
-    ukv_writeback_main(args);
+    ukv_writeback_main<WritebackTiming>(args);
     return;
   }
 
@@ -3628,28 +3772,13 @@ std::vector<int64_t> ukv_read_control(int64_t control_ptr) {
           static_cast<int64_t>(host.fault_detail)};
 }
 
-// Publishes the descriptor ready flag. Stream-ordered after the payload
-// copies; the system fence plus release store pairs with the consumer's
-// system-scope acquire load, which a plain cudaMemcpyAsync would not.
-__global__ void ukv_publish_ready_kernel(uint32_t* ready) {
-  __threadfence_system();
-  ukv_release_store_u32(ready, 1u);
-}
-
 void ukv_publish_writeback_descriptor(
     int64_t descriptor_ptr, int64_t descriptor_slots, int64_t descriptor_slot,
     int64_t layer_index, int64_t required_fetch_seq, int64_t writeback_seq,
     const torch::Tensor& entries, int64_t stream_ptr) {
-  TORCH_CHECK(descriptor_ptr != 0, "descriptor_ptr must be non-zero");
-  TORCH_CHECK(descriptor_slots > 0 && descriptor_slot >= 0 &&
-                  descriptor_slot < descriptor_slots,
-              "invalid writeback descriptor slot");
-  // required_fetch_seq and writeback_seq are different clocks: the fetch
-  // sequence counts fetch rounds, the writeback sequence orders this
-  // session's descriptors for completion matching. Only their individual
-  // validity is checked here.
-  TORCH_CHECK(layer_index >= 0 && required_fetch_seq >= 0 && writeback_seq > 0,
-              "invalid writeback descriptor sequencing");
+  ukv_writeback::validate_descriptor(
+      descriptor_ptr, descriptor_slots, descriptor_slot, layer_index,
+      required_fetch_seq, writeback_seq);
   TORCH_CHECK(entries.device().is_cpu() && entries.is_contiguous() &&
                   entries.scalar_type() == torch::kInt64 && entries.dim() == 2 &&
                   entries.size(1) == 5 && entries.size(0) > 0 &&
@@ -3666,33 +3795,13 @@ void ukv_publish_writeback_descriptor(
   host.required_fetch_seq = static_cast<uint64_t>(required_fetch_seq);
   const auto* source = entries.const_data_ptr<int64_t>();
   for (int64_t i = 0; i < entries.size(0); ++i) {
-    TORCH_CHECK(source[i * 5] > 0 && source[i * 5 + 1] >= 0 &&
-                    source[i * 5 + 2] >= 0 && source[i * 5 + 3] >= 0 &&
-                    source[i * 5 + 4] >= 0,
-                "writeback entry fields must be non-negative");
-    auto& target = host.entries[i];
-    target.prefill_request_id = static_cast<uint64_t>(source[i * 5]);
-    target.request_generation = static_cast<uint32_t>(source[i * 5 + 1]);
-    target.victim_logical_page_id = static_cast<uint32_t>(source[i * 5 + 2]);
-    target.incoming_logical_page_id =
-        static_cast<uint32_t>(source[i * 5 + 3]);
-    target.scratch_page_id = static_cast<uint32_t>(source[i * 5 + 4]);
+    host.entries[i] = ukv_writeback::make_entry(source + i * 5);
   }
 
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-  const size_t header_offset = offsetof(WritebackDescriptor, entry_count);
-  const size_t header_bytes =
-      offsetof(WritebackDescriptor, entries) - header_offset;
-  CHECK_CUDA(cudaMemcpyAsync(
-      reinterpret_cast<uint8_t*>(descriptor) + header_offset,
-      reinterpret_cast<const uint8_t*>(&host) + header_offset, header_bytes,
-      cudaMemcpyHostToDevice, stream));
-  CHECK_CUDA(cudaMemcpyAsync(
-      descriptor->entries, host.entries,
-      static_cast<size_t>(host.entry_count) * sizeof(WritebackEntry),
-      cudaMemcpyHostToDevice, stream));
-  ukv_publish_ready_kernel<<<1, 1, 0, stream>>>(&descriptor->ready);
-  CHECK_CUDA(cudaGetLastError());
+  // Preserve the compatibility path's pageable H2D staging behavior. The
+  // native worker instead owns immutable pinned payloads until GPU retirement.
+  ukv_writeback::publish(descriptor, host, stream);
 }
 
 std::vector<std::vector<int64_t>> ukv_read_writeback_descriptors(
@@ -3762,6 +3871,15 @@ struct UkvWorker {
   uint64_t* debug_times =
       nullptr;  // UKV_DEBUG_TIMING cycle counters (prefill-local)
   uint64_t* debug_consumer = nullptr;  // cross-GPU stamps (decode-local)
+  UkvWritebackTimingRecord* writeback_timing_records = nullptr;
+  UkvWritebackTimingSlot* writeback_timing_slots = nullptr;
+  UkvWritebackTimingCounts* writeback_timing_counts = nullptr;
+  uint32_t* writeback_timing_ready = nullptr;
+  UkvWritebackTimingRecord* writeback_timing_host_records = nullptr;
+  uint32_t* writeback_timing_host_ready = nullptr;
+  UkvWritebackTimingCounts* writeback_timing_host_counts = nullptr;
+  cudaStream_t writeback_timing_stream = nullptr;
+  uint32_t writeback_timing_capacity = 0;
 
   uint8_t* packed_base = nullptr;
   uint64_t packed_bytes = 0;
@@ -3796,8 +3914,92 @@ struct UkvWorker {
   uint64_t stamp = 0;
 };
 
+struct UkvWritebackTimingSnapshot {
+  int prefill_device = -1;
+  int decode_device = -1;
+  uint32_t payload_bytes = 0;
+  uint32_t capacity = 0;
+  bool final = false;
+  UkvWritebackTimingCounts counts{};
+  std::vector<UkvWritebackTimingRecord> records;
+};
+
 UkvWorker g_worker;
+UkvWritebackTimingSnapshot g_writeback_timing_snapshot;
 std::mutex g_worker_mutex;
+
+// Caller holds g_worker_mutex. Only the independent copy stream is waited on.
+void ukv_collect_writeback_timing(bool stopped) {
+  auto& snapshot = g_writeback_timing_snapshot;
+  snapshot.final = stopped;
+  const size_t capacity = g_worker.writeback_timing_capacity;
+  if (capacity == 0) return;
+  const at::cuda::CUDAGuard guard(
+      static_cast<c10::DeviceIndex>(g_worker.prefill_device));
+  const auto stream = g_worker.writeback_timing_stream;
+  auto* host_records = g_worker.writeback_timing_host_records;
+  auto* host_ready = g_worker.writeback_timing_host_ready;
+  auto* host_counts = g_worker.writeback_timing_host_counts;
+  snapshot.records.clear();
+  if (stopped) {
+    CHECK_CUDA(cudaMemcpyAsync(host_counts, g_worker.writeback_timing_counts,
+                               sizeof(*host_counts), cudaMemcpyDeviceToHost,
+                               stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    const size_t count = static_cast<size_t>(
+        std::min<uint64_t>(host_counts->observed, capacity));
+    if (count != 0) {
+      CHECK_CUDA(cudaMemcpyAsync(
+          host_records, g_worker.writeback_timing_records,
+          count * sizeof(*host_records), cudaMemcpyDeviceToHost, stream));
+      CHECK_CUDA(cudaStreamSynchronize(stream));
+      snapshot.records.assign(host_records, host_records + count);
+    }
+  } else {
+    CHECK_CUDA(cudaMemcpyAsync(host_ready, g_worker.writeback_timing_ready,
+                               capacity * sizeof(*host_ready),
+                               cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    // The first copy selects immutable records; never copy an unpublished one.
+    for (size_t begin = 0; begin < capacity;) {
+      if (host_ready[begin] != 1u) {
+        ++begin;
+        continue;
+      }
+      size_t end = begin + 1;
+      while (end < capacity && host_ready[end] == 1u) ++end;
+      CHECK_CUDA(cudaMemcpyAsync(host_records + begin,
+                                 g_worker.writeback_timing_records + begin,
+                                 (end - begin) * sizeof(*host_records),
+                                 cudaMemcpyDeviceToHost, stream));
+      begin = end;
+    }
+    CHECK_CUDA(cudaMemcpyAsync(host_counts, g_worker.writeback_timing_counts,
+                               sizeof(*host_counts), cudaMemcpyDeviceToHost,
+                               stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    for (size_t i = 0; i < capacity; ++i) {
+      if (host_ready[i] == 1u) snapshot.records.push_back(host_records[i]);
+    }
+  }
+  snapshot.counts = *host_counts;
+}
+
+template <bool Timing>
+void ukv_launch_persistent(const UkvPersistentArgs& args, int blocks,
+                           int threads, size_t shared_bytes,
+                           cudaStream_t stream) {
+  if (shared_bytes > 48 * 1024) {
+    CHECK_CUDA(
+        cudaFuncSetAttribute(reinterpret_cast<const void*>(
+                                 &ukv_peer_fetch_persistent_kernel<Timing>),
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(shared_bytes)));
+  }
+  ukv_peer_fetch_persistent_kernel<Timing>
+      <<<blocks, threads, shared_bytes, stream>>>(args);
+  CHECK_CUDA(cudaGetLastError());
+}
 
 uint64_t ukv_gcd(uint64_t a, uint64_t b) {
   while (b != 0) {
@@ -3862,27 +4064,42 @@ bool ukv_remove_request_locked(uint64_t request_id) {
   const int32_t slot = it->second;
   const at::cuda::CUDAGuard guard(
       static_cast<c10::DeviceIndex>(g_worker.prefill_device));
-  const uint64_t empty = UKV_EMPTY_REQUEST_ID;
+  const auto write_id = [](int32_t index, uint64_t id) {
+    CHECK_CUDA(cudaMemcpy(&g_worker.slots[index].prefill_request_id, &id,
+                          sizeof(uint64_t), cudaMemcpyHostToDevice));
+    g_worker.slot_ids[index] = id;
+  };
   // Clearing the id is what retires the slot for the kernel, so it must be
   // ordered after everything the kernel could still be reading.
-  CHECK_CUDA(cudaMemcpy(&g_worker.slots[slot].prefill_request_id, &empty,
-                        sizeof(uint64_t), cudaMemcpyHostToDevice));
+  write_id(slot, UKV_TOMBSTONE_REQUEST_ID);
   if (g_worker.conserve_pool &&
       g_worker.slot_row_chunks[static_cast<size_t>(slot)] >= 0) {
     g_worker.free_row_chunks.push_back(
         g_worker.slot_row_chunks[static_cast<size_t>(slot)]);
     g_worker.slot_row_chunks[static_cast<size_t>(slot)] = -1;
   }
-  g_worker.slot_ids[slot] = UKV_EMPTY_REQUEST_ID;
   g_worker.slot_stamps[slot] = 0;
   g_worker.installed.erase(it);
+  // No id is placed past an EMPTY slot, so a tombstone right before one ends
+  // no live run: reclaim it, then walk back over the tombstones before it.
+  int32_t index = slot;
+  for (int step = 0; step < UKV_REQUEST_TABLE_SLOTS; ++step) {
+    const int32_t next = (index + 1) % UKV_REQUEST_TABLE_SLOTS;
+    if (g_worker.slot_ids[index] != UKV_TOMBSTONE_REQUEST_ID ||
+        g_worker.slot_ids[next] != UKV_EMPTY_REQUEST_ID) {
+      break;
+    }
+    write_id(index, UKV_EMPTY_REQUEST_ID);
+    index = (index + UKV_REQUEST_TABLE_SLOTS - 1) % UKV_REQUEST_TABLE_SLOTS;
+  }
   return true;
 }
 
 int32_t ukv_find_free_slot(uint64_t request_id) {
   uint64_t index = ukv_hash_request_id(request_id) % UKV_REQUEST_TABLE_SLOTS;
   for (int probe = 0; probe < UKV_REQUEST_TABLE_SLOTS; ++probe) {
-    if (g_worker.slot_ids[index] == UKV_EMPTY_REQUEST_ID) {
+    if (g_worker.slot_ids[index] == UKV_EMPTY_REQUEST_ID ||
+        g_worker.slot_ids[index] == UKV_TOMBSTONE_REQUEST_ID) {
       return static_cast<int32_t>(index);
     }
     index = (index + 1) % UKV_REQUEST_TABLE_SLOTS;
@@ -3904,7 +4121,8 @@ void ukv_prefill_start_worker(
     int64_t writeback_descriptor_slots,
     int64_t writeback_entries_per_descriptor, int64_t writeback_scratch_ptr,
     int64_t writeback_scratch_bytes, int64_t row_metadata_max_bytes,
-    int64_t swapped_block_ring_ptr, int64_t swapped_block_ring_capacity) {
+    int64_t swapped_block_ring_ptr, int64_t swapped_block_ring_capacity,
+    int64_t writeback_timing_capacity) {
   std::lock_guard<std::mutex> lock(g_worker_mutex);
   TORCH_CHECK(!g_worker.running, "peer fetch worker is already running");
   TORCH_CHECK(control_ptr != 0 && request_ptr != 0 && staging_ptr != 0,
@@ -3913,6 +4131,12 @@ void ukv_prefill_start_worker(
               "packed KV pointer and size must be non-zero");
   const bool writeback_enabled =
       writeback_descriptor_ptr != 0 || writeback_scratch_ptr != 0;
+  TORCH_CHECK(
+      writeback_timing_capacity >= 0 && writeback_timing_capacity <= 65536,
+      "writeback timing capacity must be in [0, 65536]");
+  TORCH_CHECK(
+      writeback_timing_capacity == 0 || (conserve_pool && writeback_enabled),
+      "writeback timing requires an enabled writeback worker");
   if (writeback_enabled) {
     TORCH_CHECK(writeback_descriptor_ptr != 0 &&
                     writeback_descriptor_bytes > 0 &&
@@ -4194,6 +4418,41 @@ void ukv_prefill_start_worker(
               "use_tma=False");
 #endif
 
+  g_writeback_timing_snapshot = {};
+  g_writeback_timing_snapshot.prefill_device = g_worker.prefill_device;
+  g_writeback_timing_snapshot.decode_device = g_worker.decode_device;
+  g_writeback_timing_snapshot.payload_bytes = g_worker.payload_bytes;
+  g_writeback_timing_snapshot.capacity = g_worker.writeback_timing_capacity =
+      static_cast<uint32_t>(writeback_timing_capacity);
+  if (writeback_timing_capacity > 0) {
+    const size_t record_bytes = static_cast<size_t>(writeback_timing_capacity) *
+                                sizeof(UkvWritebackTimingRecord);
+    const size_t slot_bytes = static_cast<size_t>(writeback_descriptor_slots) *
+                              sizeof(UkvWritebackTimingSlot);
+    CHECK_CUDA(cudaMalloc(&g_worker.writeback_timing_records, record_bytes));
+    CHECK_CUDA(cudaMemset(g_worker.writeback_timing_records, 0, record_bytes));
+    CHECK_CUDA(cudaMalloc(&g_worker.writeback_timing_slots, slot_bytes));
+    CHECK_CUDA(cudaMemset(g_worker.writeback_timing_slots, 0, slot_bytes));
+    CHECK_CUDA(cudaMalloc(&g_worker.writeback_timing_counts,
+                          sizeof(UkvWritebackTimingCounts)));
+    CHECK_CUDA(cudaMemset(g_worker.writeback_timing_counts, 0,
+                          sizeof(UkvWritebackTimingCounts)));
+    const size_t ready_bytes =
+        static_cast<size_t>(writeback_timing_capacity) * sizeof(uint32_t);
+    CHECK_CUDA(cudaMalloc(&g_worker.writeback_timing_ready, ready_bytes));
+    CHECK_CUDA(cudaMemset(g_worker.writeback_timing_ready, 0, ready_bytes));
+    CHECK_CUDA(cudaMallocHost(
+        reinterpret_cast<void**>(&g_worker.writeback_timing_host_records),
+        record_bytes));
+    CHECK_CUDA(cudaMallocHost(
+        reinterpret_cast<void**>(&g_worker.writeback_timing_host_ready),
+        ready_bytes));
+    CHECK_CUDA(cudaMallocHost(
+        reinterpret_cast<void**>(&g_worker.writeback_timing_host_counts),
+        sizeof(UkvWritebackTimingCounts)));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&g_worker.writeback_timing_stream,
+                                         cudaStreamNonBlocking));
+  }
   CHECK_CUDA(
       cudaStreamCreateWithFlags(&g_worker.stream, cudaStreamNonBlocking));
   // Every initializer above was issued on the default stream, which a
@@ -4236,6 +4495,11 @@ void ukv_prefill_start_worker(
   args.snapshot_seq = g_worker.snapshot_seq;
   args.done_count = g_worker.done_count;
   args.debug_times = g_worker.debug_times;
+  args.writeback_timing_records = g_worker.writeback_timing_records;
+  args.writeback_timing_slots = g_worker.writeback_timing_slots;
+  args.writeback_timing_counts = g_worker.writeback_timing_counts;
+  args.writeback_timing_ready = g_worker.writeback_timing_ready;
+  args.writeback_timing_capacity = g_worker.writeback_timing_capacity;
   args.swapped_block_ring = g_worker.swapped_block_ring;
   args.swapped_block_ring_capacity = g_worker.swapped_block_ring_capacity;
   args.use_tma = g_worker.use_tma;
@@ -4246,12 +4510,6 @@ void ukv_prefill_start_worker(
   args.staging_descriptor = g_worker.staging_descriptor;
 #endif
 
-  if (shared_bytes > 48 * 1024) {
-    CHECK_CUDA(cudaFuncSetAttribute(
-        reinterpret_cast<const void*>(&ukv_peer_fetch_persistent_kernel),
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(shared_bytes)));
-  }
   // Fetch CTAs stay configurable (persistent_ctas); conservation writeback
   // reserves one extra tail CTA that never joins fetch rounds.
   const int fetch_ctas =
@@ -4273,10 +4531,15 @@ void ukv_prefill_start_worker(
             static_cast<long long>(g_worker.row_chunks_total));
     fflush(stderr);
   }
-  ukv_peer_fetch_persistent_kernel<<<fetch_ctas,
-                                     static_cast<int>(persistent_threads),
-                                     shared_bytes, g_worker.stream>>>(args);
-  CHECK_CUDA(cudaGetLastError());
+  if (writeback_timing_capacity > 0) {
+    ukv_launch_persistent<true>(args, fetch_ctas,
+                                static_cast<int>(persistent_threads),
+                                shared_bytes, g_worker.stream);
+  } else {
+    ukv_launch_persistent<false>(args, fetch_ctas,
+                                 static_cast<int>(persistent_threads),
+                                 shared_bytes, g_worker.stream);
+  }
   g_worker.running = true;
 }
 
@@ -4287,8 +4550,9 @@ int64_t ukv_prefill_install_request(int64_t prefill_request_id,
                                     int64_t request_generation) {
   std::lock_guard<std::mutex> lock(g_worker_mutex);
   TORCH_CHECK(g_worker.running, "peer fetch worker is not running");
-  TORCH_CHECK(prefill_request_id != 0,
-              "prefill_request_id 0 is reserved for the empty slot");
+  TORCH_CHECK(prefill_request_id > 0,
+              "prefill_request_id must be positive; 0 and -1 mark empty and "
+              "removed request slots");
   TORCH_CHECK(request_generation >= 0,
               "request_generation must be non-negative");
   const auto rows = block_rows.to(torch::kInt32).contiguous().cpu();
@@ -4333,6 +4597,7 @@ int64_t ukv_prefill_install_request(int64_t prefill_request_id,
       int32_t victim = -1;
       for (int32_t i = 0; i < UKV_REQUEST_TABLE_SLOTS; ++i) {
         if (g_worker.slot_ids[i] != UKV_EMPTY_REQUEST_ID &&
+            g_worker.slot_ids[i] != UKV_TOMBSTONE_REQUEST_ID &&
             g_worker.slot_stamps[i] < victim_stamp) {
           victim_stamp = g_worker.slot_stamps[i];
           victim = i;
@@ -4525,6 +4790,19 @@ void ukv_prefill_stop_worker() {
     CHECK_CUDA(cudaStreamDestroy(g_worker.writeback_stream));
   }
 
+  ukv_collect_writeback_timing(true);
+  if (g_worker.writeback_timing_capacity > 0) {
+    CHECK_CUDA(cudaStreamDestroy(g_worker.writeback_timing_stream));
+    CHECK_CUDA(cudaFreeHost(g_worker.writeback_timing_host_records));
+    CHECK_CUDA(cudaFreeHost(g_worker.writeback_timing_host_ready));
+    CHECK_CUDA(cudaFreeHost(g_worker.writeback_timing_host_counts));
+    ukv_free_device(reinterpret_cast<int64_t>(g_worker.writeback_timing_ready));
+    ukv_free_device(
+        reinterpret_cast<int64_t>(g_worker.writeback_timing_records));
+    ukv_free_device(reinterpret_cast<int64_t>(g_worker.writeback_timing_slots));
+    ukv_free_device(
+        reinterpret_cast<int64_t>(g_worker.writeback_timing_counts));
+  }
   ukv_free_device(reinterpret_cast<int64_t>(g_worker.snapshot));
   ukv_free_device(reinterpret_cast<int64_t>(g_worker.slots));
   ukv_free_device(reinterpret_cast<int64_t>(g_worker.block_rows));
@@ -4540,6 +4818,43 @@ void ukv_prefill_stop_worker() {
   ukv_free_device(reinterpret_cast<int64_t>(g_worker.staging_descriptor));
 #endif
   g_worker = UkvWorker{};
+}
+
+py::dict ukv_prefill_writeback_timing() {
+  std::lock_guard<std::mutex> lock(g_worker_mutex);
+  if (g_worker.running) ukv_collect_writeback_timing(false);
+  const auto& snapshot = g_writeback_timing_snapshot;
+  py::dict result;
+  result["schema_version"] = 2;
+  result["enabled"] = snapshot.capacity != 0;
+  result["final"] = snapshot.final;
+  result["clock"] = "device-local globaltimer, nanoseconds";
+  result["prefill_device"] = snapshot.prefill_device;
+  result["decode_device"] = snapshot.decode_device;
+  result["payload_bytes"] = snapshot.payload_bytes;
+  result["capacity"] = snapshot.capacity;
+  result["observed"] = snapshot.counts.observed;
+  result["dropped"] = snapshot.counts.dropped;
+  result["columns"] = py::make_tuple(
+      "descriptor_slot", "writeback_seq", "layer_index", "entry_count",
+      "required_fetch_seq", "first_pending_fetch_seq", "fetch_wait_checks",
+      "first_seen_ns", "fetch_wait_begin_ns", "work_begin_ns", "done_ns",
+      "dispatch_ns", "validation_ns", "copy_ns", "metadata_ns", "ack_ns",
+      "copied_entries", "committed_entries", "fault_code", "fault_detail");
+  py::list records;
+  for (const auto& row : snapshot.records) {
+    records.append(py::make_tuple(
+        row.descriptor_slot, row.writeback_seq, row.layer_index,
+        row.entry_count, row.required_fetch_seq, row.first_pending_fetch_seq,
+        row.fetch_wait_checks, row.first_seen_ns, row.fetch_wait_begin_ns,
+        row.work_begin_ns, row.done_ns, row.dispatch_ns,
+        row.stage_ns[UKV_WB_VALIDATE], row.stage_ns[UKV_WB_COPY],
+        row.stage_ns[UKV_WB_METADATA], row.stage_ns[UKV_WB_ACK],
+        row.copied_entries, row.committed_entries, row.fault_code,
+        row.fault_detail));
+  }
+  result["records"] = records;
+  return result;
 }
 
 bool ukv_prefill_worker_running() { return g_worker.running; }
@@ -5019,27 +5334,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("read_writeback_descriptors", &ukv_read_writeback_descriptors,
         py::arg("descriptor_ptr"), py::arg("descriptor_slots"));
 
-  m.def("prefill_start_worker", &ukv_prefill_start_worker,
-        py::arg("prefill_device"), py::arg("decode_device"),
-        py::arg("control_ptr"), py::arg("request_ptr"), py::arg("staging_ptr"),
-        py::arg("staging_bytes"), py::arg("packed_ptr"),
-        py::arg("packed_bytes"), py::arg("layer_offsets"),
-        py::arg("frame_stride_bytes"), py::arg("payload_bytes"),
-        py::arg("destination_slot_bytes"), py::arg("max_requests"),
-        py::arg("max_pages_per_request"), py::arg("use_tma") = false,
-        py::arg("copy_mode") = 0,
-        py::arg("persistent_ctas") = UKV_PERSISTENT_CTAS,
-        py::arg("persistent_threads") = UKV_PERSISTENT_THREADS,
-        py::arg("conserve_pool") = false,
-        py::arg("writeback_descriptor_ptr") = 0,
-        py::arg("writeback_descriptor_bytes") = 0,
-        py::arg("writeback_descriptor_slots") = 0,
-        py::arg("writeback_entries_per_descriptor") = 0,
-        py::arg("writeback_scratch_ptr") = 0,
-        py::arg("writeback_scratch_bytes") = 0,
-        py::arg("row_metadata_max_bytes") = 0,
-        py::arg("swapped_block_ring_ptr") = 0,
-        py::arg("swapped_block_ring_capacity") = 0);
+  m.def(
+      "prefill_start_worker", &ukv_prefill_start_worker,
+      py::arg("prefill_device"), py::arg("decode_device"),
+      py::arg("control_ptr"), py::arg("request_ptr"), py::arg("staging_ptr"),
+      py::arg("staging_bytes"), py::arg("packed_ptr"), py::arg("packed_bytes"),
+      py::arg("layer_offsets"), py::arg("frame_stride_bytes"),
+      py::arg("payload_bytes"), py::arg("destination_slot_bytes"),
+      py::arg("max_requests"), py::arg("max_pages_per_request"),
+      py::arg("use_tma") = false, py::arg("copy_mode") = 0,
+      py::arg("persistent_ctas") = UKV_PERSISTENT_CTAS,
+      py::arg("persistent_threads") = UKV_PERSISTENT_THREADS,
+      py::arg("conserve_pool") = false, py::arg("writeback_descriptor_ptr") = 0,
+      py::arg("writeback_descriptor_bytes") = 0,
+      py::arg("writeback_descriptor_slots") = 0,
+      py::arg("writeback_entries_per_descriptor") = 0,
+      py::arg("writeback_scratch_ptr") = 0,
+      py::arg("writeback_scratch_bytes") = 0,
+      py::arg("row_metadata_max_bytes") = 0,
+      py::arg("swapped_block_ring_ptr") = 0,
+      py::arg("swapped_block_ring_capacity") = 0,
+      py::arg("writeback_timing_capacity") = 0);
   m.def("prefill_install_request", &ukv_prefill_install_request,
         py::arg("prefill_request_id"), py::arg("block_rows"),
         py::arg("request_generation") = 0);
@@ -5049,6 +5364,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("prefill_request_id"), py::arg("logical_page_ids"),
         py::arg("layer_index") = -1);
   m.def("prefill_stop_worker", &ukv_prefill_stop_worker);
+  m.def("prefill_writeback_timing", &ukv_prefill_writeback_timing);
   m.def("prefill_worker_running", &ukv_prefill_worker_running);
   m.def("prefill_installed_count", &ukv_prefill_installed_count);
   m.def("row_metadata_stats", &ukv_row_metadata_stats);

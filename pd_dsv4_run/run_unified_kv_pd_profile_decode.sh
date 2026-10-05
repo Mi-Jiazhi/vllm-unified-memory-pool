@@ -11,11 +11,17 @@ export NO_PROXY="localhost,127.0.0.1"
 
 MODEL="${UNIFIED_KV_PD_MODEL:-/dockerdata/.cache/huggingface/hub/models--sgl-project--DeepSeek-V4-Flash-FP8/snapshots/ae01d80c06cdfe30581edfd0e1c5449dc7ed7f17}"
 export UNIFIED_KV_PD_MODEL="$MODEL"
-PY="$REPO_ROOT/.vllm/bin/python"
-VLLM="$REPO_ROOT/.vllm/bin/vllm"
+PY="${UNIFIED_KV_PD_PYTHON:-$REPO_ROOT/.venv/bin/python}"
+PY_CMD=(uv run --offline --no-project --python "$PY" "$PY")
 P_PORT="${UNIFIED_KV_PD_PREFILL_PORT:-8100}"
 D_PORT="${UNIFIED_KV_PD_DECODE_PORT:-8200}"
 PROXY_PORT="${UNIFIED_KV_PD_PROXY_PORT:-8192}"
+PROFILE_DIR="${UNIFIED_KV_PD_DECODE_PROFILE_DIR:?set UNIFIED_KV_PD_DECODE_PROFILE_DIR}"
+mkdir -p "$PROFILE_DIR"
+PREFILL_LOG="${UNIFIED_KV_PD_PREFILL_LOG:-$PROFILE_DIR/prefill.log}"
+DECODE_LOG="${UNIFIED_KV_PD_DECODE_LOG:-$PROFILE_DIR/decode.log}"
+PROXY_LOG="${UNIFIED_KV_PD_PROXY_LOG:-$PROFILE_DIR/proxy.log}"
+echo "Engine logs: prefill=$PREFILL_LOG decode=$DECODE_LOG proxy=$PROXY_LOG"
 
 export HF_HOME="${HF_HOME:-/dockerdata/.cache/huggingface}"
 export HF_HUB_OFFLINE=1
@@ -51,6 +57,11 @@ COMMON_ARGS=(
   --no-enable-prefix-caching
   --max-model-len ${UNIFIED_KV_PD_MAX_MODEL_LEN:-16384}
   --dynamic-sparse-token-budget 0
+  # This checkpoint's config.json carries no expert_dtype; the default "fp4"
+  # misroutes FP8 experts to the mxfp4 triton kernel (SWIGLUOAI-only), which
+  # fails every worker with "Mxfp4 MoE backend 'TRITON' does not support
+  # MoEActivation.SILU". Same override the longbench launcher carries.
+  --hf-overrides '{"expert_dtype":"fp8"}'
 )
 
 P_PID=""
@@ -58,9 +69,14 @@ D_PID=""
 PROXY_PID=""
 cleanup() {
   set +e
-  for pid in "$PROXY_PID" "$D_PID" "$P_PID"; do
+  # Signal only this run's supervisors, before waiting for either engine.
+  for pid in "$PROXY_PID" "$P_PID" "$D_PID"; do
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null || true
+    fi
+  done
+  for pid in "$P_PID" "$D_PID" "$PROXY_PID"; do
+    if [[ -n "$pid" ]]; then
       wait "$pid" 2>/dev/null || true
     fi
   done
@@ -78,94 +94,65 @@ ALL_GPUS="0,1,2,3,4,5,6,7"
 # time-slicing against prefill kernels) when every client is a real MPS
 # client. Setting CUDA_MPS_PIPE_DIRECTORY alone is not sufficient: without a
 # listening control daemon, CUDA silently falls back to plain contexts.
-# Start the daemon up front so the run fails loudly here rather than
-# degrading into multi-ms wait_completion spins.
+# Require the daemon up front rather than degrading into blocking waits.
 MPS_PIPE_DIR="${UNIFIED_KV_PD_MPS_PIPE_DIRECTORY:-/tmp/ukv-mps/pipe}"
 MPS_LOG_DIR="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}"
-mkdir -p "$MPS_PIPE_DIR" "$MPS_LOG_DIR"
-# Dead MPS clients leave their allocations in the server after force-killed
-# runs (nvidia-smi shows the memory with no owning process). Reap leftovers
-# from prior runs, wait for their memory to drain, and bounce the daemon if
-# it is still holding dead clients' memory afterwards.
-pkill -f "vllm serve" 2>/dev/null || true
-pkill -f "toy_proxy_server" 2>/dev/null || true
-for _ in $(seq 1 9); do
-  max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
-  [ "${max_used:-0}" -lt 5000 ] && break
-  sleep 10
-done
-max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
-if [ "${max_used:-0}" -gt 5000 ] && ! pgrep -f "vllm serve" >/dev/null 2>&1; then
-  echo "preflight: ${max_used} MiB held by dead MPS clients; bouncing daemon" >&2
-  echo quit | CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
-    nvidia-cuda-mps-control >/dev/null 2>&1 || true
-  sleep 3
-  rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
-  CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
-  CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
-    nvidia-cuda-mps-control -d
-  # The release is not instantaneous; wait for the stale contexts to go.
-  for _ in $(seq 1 9); do
-    max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
-    [ "${max_used:-0}" -lt 5000 ] && break
-    sleep 10
-  done
-fi
-
-if [ ! -S "$MPS_PIPE_DIR/control" ] || ! pgrep -f nvidia-cuda-mps-control >/dev/null 2>&1; then
-  # The daemon caps clients at the device set it was started with; the outer
-  # regression wrapper exports CUDA_VISIBLE_DEVICES=0,1,2,3, so start it with
-  # the full set explicitly or decode-side (>=4) devices become invisible.
-  rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
-  CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
-  CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
-    nvidia-cuda-mps-control -d
-  # -d returns before the daemon creates the socket; wait for it.
-  for _ in $(seq 1 10); do
-    [ -S "$MPS_PIPE_DIR/control" ] && break
-    sleep 1
-  done
-fi
-if [ ! -S "$MPS_PIPE_DIR/control" ] || ! pgrep -f nvidia-cuda-mps-control >/dev/null 2>&1; then
-  echo "FATAL: MPS control daemon failed to start ($MPS_PIPE_DIR/control missing)" >&2
+# MPS is shared infrastructure: do not kill other runs or restart their daemon.
+if [[ "${UNIFIED_KV_PEER_FETCH:-1}" == "1" && ! -S "$MPS_PIPE_DIR/control" ]]; then
+  echo "FATAL: start an MPS daemon at $MPS_PIPE_DIR before running this test" >&2
   exit 1
 fi
 
 
+source "$REPO_ROOT/pd_dsv4_run/numa_bind.sh"
+pd_numa_launch P_NUMA prefill "${UNIFIED_KV_PD_PREFILL_NUMA_NODE:-}" \
+  "${UNIFIED_KV_PD_PREFILL_GPUS:-0,1,2,3}"
+pd_numa_launch D_NUMA decode "${UNIFIED_KV_PD_DECODE_NUMA_NODE:-}" \
+  "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}"
+
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 UNIFIED_KV_ROLE=producer \
 UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}" \
-VLLM_NIXL_SIDE_CHANNEL_PORT=5559 \
+VLLM_NIXL_SIDE_CHANNEL_PORT="${UNIFIED_KV_PD_PREFILL_SIDE_PORT:-5559}" \
 CUDA_MPS_PIPE_DIRECTORY="${UNIFIED_KV_PD_MPS_PIPE_DIRECTORY:-/tmp/ukv-mps/pipe}" \
 CUDA_MPS_LOG_DIRECTORY="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}" \
-  "$VLLM" serve "$MODEL" --port "$P_PORT" "${COMMON_ARGS[@]}" \
+  "${P_NUMA[@]}" "${PY_CMD[@]}" -m vllm.entrypoints.cli.main serve "$MODEL" --port "$P_PORT" "${COMMON_ARGS[@]}" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_PREFILL_GPU_MEM_UTIL:-0.9}" \
   --device-ids "${UNIFIED_KV_PD_PREFILL_GPUS:-0,1,2,3}" \
   --enforce-eager \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}' \
-  >"${UNIFIED_KV_PD_PREFILL_LOG:-/tmp/unified_kv_pd_prefill.log}" 2>&1 &
+  >"$PREFILL_LOG" 2>&1 &
 P_PID=$!
 
 # Torch profiler on the decode role only, so the captured trace covers
 # decode steps (CUDA graph replay + peer-fetch) and not prefill or the
 # one-time CUDA graph capture at startup.
-PROFILE_DIR="${UNIFIED_KV_PD_DECODE_PROFILE_DIR:?set UNIFIED_KV_PD_DECODE_PROFILE_DIR}"
-mkdir -p "$PROFILE_DIR"
+PROFILE_WAIT_ITERS="${UNIFIED_KV_PD_PROFILE_WAIT_ITERS:-6}"
+PROFILE_WARMUP_ITERS="${UNIFIED_KV_PD_PROFILE_WARMUP_ITERS:-2}"
+PROFILE_ACTIVE_ITERS="${UNIFIED_KV_PD_PROFILE_ACTIVE_ITERS:-4}"
+if (( PROFILE_WAIT_ITERS + PROFILE_WARMUP_ITERS <= 0 || PROFILE_ACTIVE_ITERS <= 0 )); then
+  echo "FATAL: profiling needs a bounded worker schedule with positive active steps" >&2
+  exit 1
+fi
 
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 UNIFIED_KV_ROLE=consumer \
 UNIFIED_KV_PAGE_PLACEMENT=worker \
 UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}" \
-VLLM_NIXL_SIDE_CHANNEL_PORT=5659 \
-  "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
+VLLM_NIXL_SIDE_CHANNEL_PORT="${UNIFIED_KV_PD_DECODE_SIDE_PORT:-5659}" \
+  "${D_NUMA[@]}" "${PY_CMD[@]}" -m vllm.entrypoints.cli.main serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.9}" \
   --compilation-config "${UNIFIED_KV_PD_DECODE_COMPILATION_CONFIG:-{\}}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' \
   --profiler-config.profiler torch \
   --profiler-config.torch_profiler_dir "$PROFILE_DIR" \
-  --profiler-config.torch_profiler_with_stack=true \
-  >"${UNIFIED_KV_PD_DECODE_LOG:-/tmp/unified_kv_pd_decode.log}" 2>&1 &
+  --profiler-config.torch_profiler_with_stack="${UNIFIED_KV_PD_PROFILE_WITH_STACK:-true}" \
+  --profiler-config.wait_iterations "$PROFILE_WAIT_ITERS" \
+  --profiler-config.warmup_iterations "$PROFILE_WARMUP_ITERS" \
+  --profiler-config.active_iterations "$PROFILE_ACTIVE_ITERS" \
+  --profiler-config.ignore_frontend="${UNIFIED_KV_PD_PROFILE_IGNORE_FRONTEND:-true}" \
+  >"$DECODE_LOG" 2>&1 &
 D_PID=$!
 
 wait_server() {
@@ -186,12 +173,12 @@ wait_server() {
 wait_server "$P_PORT"
 wait_server "$D_PORT"
 
-"$PY" tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
+"${PY_CMD[@]}" tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
   --port "$PROXY_PORT" \
   --prefiller-hosts 127.0.0.1 --prefiller-ports "$P_PORT" \
   --decoder-hosts 127.0.0.1 --decoder-ports "$D_PORT" \
   --require-unified-kv-handoff \
-  >"${UNIFIED_KV_PD_PROXY_LOG:-/tmp/unified_kv_pd_proxy.log}" 2>&1 &
+  >"$PROXY_LOG" 2>&1 &
 PROXY_PID=$!
 
 until curl --noproxy '*' -fsS "http://127.0.0.1:${PROXY_PORT}/healthcheck" >/dev/null 2>&1; do
@@ -208,25 +195,25 @@ done
 # engines to step a few times; the producer's copy-engine build alone takes
 # seconds. Without this, a short workload can finish before the fast path is
 # armed, and every fetch then silently falls back to the NIXL host path.
-if [[ "${UNIFIED_KV_PEER_FETCH:-0}" == "1" ]]; then
-  DECODE_LOG="${UNIFIED_KV_PD_DECODE_LOG:-/tmp/unified_kv_pd_decode.log}"
+if [[ "${UNIFIED_KV_PEER_FETCH:-1}" == "1" ]]; then
   warmup_deadline=$((SECONDS + ${UNIFIED_KV_PD_PEER_FETCH_WARMUP_TIMEOUT:-300}))
   expected_ready="${UNIFIED_KV_PD_PEER_FETCH_WARMUP_READY:-4}"
   echo "=== Peer-fetch warmup: negotiating until ${expected_ready} ranks READY ==="
   while true; do
-    ready_count=$(grep -c "peer fetch READY" "$DECODE_LOG" 2>/dev/null || true)
+    # A worker can report readiness more than once; count distinct workers.
+    ready_count=$(grep "peer fetch READY" "$DECODE_LOG" 2>/dev/null \
+      | grep -oP "Worker_TP\d+" | sort -u | wc -l || true)
     ready_count=${ready_count:-0}
     if (( ready_count >= expected_ready )); then
       echo "Peer fetch READY on ${ready_count} rank(s); starting workload."
       break
     fi
     if (( SECONDS >= warmup_deadline )); then
-      echo "WARNING: peer fetch negotiation did not converge in time " \
-        "(${ready_count}/${expected_ready} READY); fetches will fall back " \
-        "to the NIXL host path." >&2
-      break
+      echo "FATAL: peer fetch negotiation did not converge in time " \
+        "(${ready_count}/${expected_ready} READY)" >&2
+      exit 1
     fi
-    curl --noproxy '*' -fsS -X POST \
+    curl --noproxy '*' -fsS --max-time "$((warmup_deadline - SECONDS + 1))" -X POST \
       "http://127.0.0.1:${PROXY_PORT}/v1/completions" \
       -H 'Content-Type: application/json' \
       -d "{\"model\": \"$MODEL\", \"prompt\": \"Unified KV peer fetch warmup.\", \"max_tokens\": 16, \"temperature\": 0}" \
@@ -243,7 +230,11 @@ status=0
 # handoffs racing the first writebacks — is the fragile phase for the
 # CUPTI+MPS+peer-writeback combination; starting in steady-state decode
 # avoids it. UNIFIED_KV_PD_PROFILE_DURATION_SECS stops the profiler after a
-# fixed window (default 0 = record until the workload ends).
+# fixed window (default 0 = stop when the workload ends).
+#
+# Recording itself remains bounded by the worker schedule: six wait steps,
+# two warmup steps, then four recorded steps. The frontend stays disabled
+# because it does not follow this iteration schedule.
 PROFILE_START_DELAY="${UNIFIED_KV_PD_PROFILE_START_DELAY_SECS:-0}"
 PROFILE_DURATION="${UNIFIED_KV_PD_PROFILE_DURATION_SECS:-0}"
 PROFILE_TIMER_PID=""
@@ -265,7 +256,7 @@ for bs in $BATCH_SIZES; do
   DSV4_REGRESSION_BATCH_SIZE="$bs" \
   UNIFIED_KV_PD_PROXY_URL="http://127.0.0.1:${PROXY_PORT}" \
   UNIFIED_KV_PD_DECODE_URL="http://127.0.0.1:${D_PORT}" \
-    "$PY" tests/models/deepseek_v4/run_unified_kv_longbench_v2_regression.py "$@" || status=$?
+    "${PY_CMD[@]}" tests/models/deepseek_v4/run_unified_kv_longbench_v2_regression.py "$@" || status=$?
 done
 # A delayed profiling window may still be mid-flight when the workload ends;
 # the EXIT trap must not kill the servers before it finishes and the worker
@@ -290,8 +281,7 @@ wait_traces_written() {
   echo "Waiting for torch profiler traces to finish exporting under ${dir} ..."
   while (( SECONDS < deadline )); do
     local all_ok=1 incomplete=0
-    # We expect one .trace.json.gz per decode worker rank (rank0..rank3) plus
-    # the async_llm frontend trace. Verify whichever already exist.
+    # Verify worker traces; frontend recording is disabled by default.
     while IFS= read -r f; do
       if gzip -t "$f" 2>/dev/null; then
         : # complete

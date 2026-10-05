@@ -517,6 +517,8 @@ class ElasticEPScalingExecutor:
         ):
             bt.block_table.gpu.copy_(saved_gpu)
             bt.block_table.cpu.copy_(saved_cpu)
+            # The snapshots may differ, e.g. GPU-only padding before rewarm.
+            bt.mark_dirty()
         if new_dp_size < old_dp_size:
             self._set_eplb_suppressed(False)
 
@@ -684,3 +686,5 @@ class ElasticEPScalingExecutor:
         ):
             bt.block_table.gpu.copy_(saved_gpu)
             bt.block_table.cpu.copy_(saved_cpu)
+            # The snapshots may differ, e.g. GPU-only padding before rewarm.
+            bt.mark_dirty()

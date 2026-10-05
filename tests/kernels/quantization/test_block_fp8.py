@@ -13,7 +13,11 @@ from tests.kernels.quant_utils import (
 )
 from vllm.config import VllmConfig
 from vllm.model_executor.kernels.linear.scaled_mm.cutlass import cutlass_scaled_mm
+from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+    TritonFp8BlockScaledMMKernel,
+)
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    _upcast_e8m0_to_fp32,
     per_token_group_quant_fp8,
     w8a8_triton_block_scaled_mm,
 )
@@ -133,6 +137,61 @@ def test_w8a8_block_fp8_matmul(M, N, K, block_size, out_dtype, seed):
         torch.abs(out.to(torch.float32) - ref_out.to(torch.float32))
     ) / torch.mean(torch.abs(ref_out.to(torch.float32)))
     assert rel_diff < 0.001
+
+
+def _e8m0_block_weight(N: int, K: int, block_size: list[int]):
+    fp8_max = torch.finfo(current_platform.fp8_dtype()).max
+    B_fp32 = (torch.rand(N, K, dtype=torch.float32) - 0.5) * 2 * fp8_max
+    B_fp8 = B_fp32.to(current_platform.fp8_dtype())
+    n_tiles = (N + block_size[0] - 1) // block_size[0]
+    k_tiles = (K + block_size[1] - 1) // block_size[1]
+    exponents = torch.randint(110, 127, (n_tiles, k_tiles), dtype=torch.uint8)
+    return B_fp8, exponents.view(torch.float8_e8m0fnu)
+
+
+@pytest.mark.parametrize("M", [1, 16, 83])
+@torch.inference_mode()
+def test_w8a8_block_fp8_matmul_predecoded_e8m0_weight_scale(M):
+    torch.manual_seed(0)
+    N, K, block_size = 576, 4096, [128, 128]
+    A_fp8, As = per_token_group_quant_fp8(
+        torch.randn(M, K, dtype=torch.bfloat16), block_size[1]
+    )
+    B_fp8, Bs = _e8m0_block_weight(N, K, block_size)
+
+    ref_out = w8a8_triton_block_scaled_mm(
+        A_fp8, B_fp8, As, Bs, block_size, torch.bfloat16
+    )
+    out = w8a8_triton_block_scaled_mm(
+        A_fp8, B_fp8, As, _upcast_e8m0_to_fp32(Bs), block_size, torch.bfloat16
+    )
+    assert torch.equal(out, ref_out)
+
+
+class _E8M0KeepingBlockKernel(TritonFp8BlockScaledMMKernel):
+    decode_e8m0_weight_scale = False
+
+
+@pytest.mark.parametrize(
+    "kernel_cls", [TritonFp8BlockScaledMMKernel, _E8M0KeepingBlockKernel]
+)
+@torch.inference_mode()
+def test_triton_block_kernel_decodes_e8m0_weight_scale_once(kernel_cls):
+    torch.manual_seed(0)
+    B_fp8, Bs = _e8m0_block_weight(576, 3884, [128, 128])
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(B_fp8, requires_grad=False)
+    layer.weight_scale_inv = torch.nn.Parameter(Bs.clone(), requires_grad=False)
+
+    object.__new__(kernel_cls).process_weights_after_loading(layer)
+
+    scale = layer.weight_scale_inv
+    if kernel_cls.decode_e8m0_weight_scale:
+        assert scale.dtype == torch.float32
+        assert torch.equal(scale, _upcast_e8m0_to_fp32(Bs))
+    else:
+        assert scale.dtype == torch.float8_e8m0fnu
+        assert torch.equal(scale.view(torch.uint8), Bs.view(torch.uint8))
 
 
 @pytest.mark.skipif(

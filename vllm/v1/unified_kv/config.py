@@ -30,6 +30,18 @@ _ROLES = {"auto", "producer", "consumer"}
 _PAGE_PLACEMENTS = {"scheduler", "worker"}
 _CSA_STORAGE_PAGE_SIZES = {16, 32, 64}
 _DEFAULT_STAGING_MAX_BYTES = 512 * 1024 * 1024
+# Per-event partitions the worker staging workspace is multi-buffered into. A
+# layer's event only waits for the event N layers back -- the previous user of
+# the same partition -- so this bounds how far the model thread can run ahead
+# of the admission copies, and that lead is what hides the next step's host
+# prep behind the GPU. On the decode trace workload (1-4 running) 4 -> 8 took
+# the TPOT median from 19.7 to 18.6 ms and the GPU idle between steps from 2.9
+# to 2.4 ms; 6 landed in between. (An older bs=16 series, bound elsewhere on
+# the host, had 3-8 level with 4, and 2 -> 4 at 28.7 -> 22.1 ms.) Arena bytes
+# scale linearly with this -- about 2 GiB of KV cache per GPU at 8 on DeepSeek
+# V4 Flash TP4 -- and estimate_csa_staging_reserved_bytes must be told the same
+# number or the reservation under-counts.
+_DEFAULT_STAGING_PARTITIONS = 8
 _DEFAULT_RETAINED_PAGE_BUDGET = 0
 _DEFAULT_RETAINED_TTL_EVENTS = 0
 _DEFAULT_REPLACEMENT_ENABLED = False
@@ -190,6 +202,7 @@ class UnifiedKVConfig:
     require_handoff: bool = False
     csa_storage_page_size: UnifiedKVCSAStoragePageSize = 64
     staging_max_bytes: int = _DEFAULT_STAGING_MAX_BYTES
+    staging_partitions: int = _DEFAULT_STAGING_PARTITIONS
     retained_page_budget: int = _DEFAULT_RETAINED_PAGE_BUDGET
     retained_ttl_events: int = _DEFAULT_RETAINED_TTL_EVENTS
     replacement_enabled: bool = _DEFAULT_REPLACEMENT_ENABLED
@@ -261,6 +274,11 @@ class UnifiedKVConfig:
         if self.staging_max_bytes <= 0:
             raise ValueError(
                 f"staging_max_bytes must be positive, got {self.staging_max_bytes}."
+            )
+        if self.staging_partitions <= 0:
+            raise ValueError(
+                "staging_partitions must be positive, got "
+                f"{self.staging_partitions}."
             )
         if self.retained_page_budget < 0:
             raise ValueError(
@@ -695,6 +713,9 @@ def _parse_unified_kv_config(
         csa_storage_page_size=_parse_csa_storage_page_size(env),
         staging_max_bytes=_parse_positive_int(
             env, "UNIFIED_KV_STAGING_MAX_BYTES", _DEFAULT_STAGING_MAX_BYTES
+        ),
+        staging_partitions=_parse_positive_int(
+            env, "UNIFIED_KV_STAGING_PARTITIONS", _DEFAULT_STAGING_PARTITIONS
         ),
         retained_page_budget=_parse_nonnegative_int(
             env,

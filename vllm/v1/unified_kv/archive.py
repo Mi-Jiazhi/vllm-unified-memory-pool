@@ -320,11 +320,12 @@ def plan_archive_pages(
 
 
 class ArchiveSourceMirror:
-    """Track proven producer locations, never infer a missing swap event.
+    """Track producer locations from published swaps, never infer missing events.
 
-    The caller must deliver every successful completion before taking a
-    snapshot, and invalidate the mirror if a descriptor or lifecycle event is
-    lost. A sequence may cover several disjoint swaps in the same layer.
+    The directory may lead the producer until its writeback completes. Callers
+    must join publication and drain producer completions before using a
+    snapshot as an archive source, and invalidate it if a descriptor or
+    lifecycle event is lost. One sequence may cover several disjoint swaps.
     """
 
     def __init__(

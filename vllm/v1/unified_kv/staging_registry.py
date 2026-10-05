@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, Protocol
@@ -132,13 +131,25 @@ def estimate_csa_staging_reserved_bytes(
     max_decode_rows: int = 16,
     replacement_enabled: bool = False,
     replacement_scratch_pages: int = 0,
+    partitions: int = 1,
 ) -> int:
     """Estimate Unified KV staging bytes before KV-cache allocation.
 
     The GPU worker calls this during memory profiling, before a staging arena
     exists.  It must therefore reproduce the shared-arena geometry calculation
     without consulting the runtime registry.
+
+    Args:
+        partitions: Per-event partitions the worker workspace will be
+            multi-buffered into, which multiplies the arena. Pass 1 for the
+            non-worker placement path, which does not partition. Omitting it
+            is what made this estimate under-count by (N-1) arenas: the
+            reservation is subtracted from the KV-cache budget, so the
+            unreserved remainder was taken from memory already handed to the
+            KV cache.
     """
+    if partitions < 1:
+        raise ValueError(f"partitions must be positive, got {partitions}.")
     c4a_specs = [
         spec
         for spec in kv_cache_specs.values()
@@ -164,7 +175,7 @@ def estimate_csa_staging_reserved_bytes(
         if replacement_enabled
         else 0
     )
-    return geometry.total_bytes + scratch_bytes
+    return geometry.total_bytes * partitions + scratch_bytes
 
 
 def register_staging_provider(
@@ -342,6 +353,46 @@ def clear_staging_providers() -> None:
     _registered_scratch = None
 
 
+def _create_pending_remap_coordinator(
+    session,
+    *,
+    storage_block_size,
+    device,
+    native_ledger=False,
+    task_capacity=32,
+    completion_capacity=64,
+) -> PendingRemapCoordinator:
+    from vllm.v1.unified_kv.peer_fetch import _WRITEBACK_BINDING_LOCK
+
+    with _WRITEBACK_BINDING_LOCK:
+        if getattr(session, "_native_writeback_ledger", None) is not None:
+            raise RuntimeError("session already has a native writeback ledger")
+        if getattr(session, "_native_writeback_binding", False):
+            raise RuntimeError("native writeback ledger binding is in progress")
+        if native_ledger and getattr(session, "_reference_writeback_bound", False):
+            raise RuntimeError("session already has a reference writeback coordinator")
+        if getattr(session, "_closed", False):
+            raise RuntimeError("writeback session is not open")
+        scratch = ReplacementScratchArena(
+            num_slots=session.writeback_scratch_pages,
+            storage_block_size=storage_block_size,
+            device=device,
+            buffer=session.writeback_scratch_cache(),
+        )
+        coordinator = PendingRemapCoordinator(scratch)
+        if native_ledger:
+            session._bind_native_writeback_ledger(
+                coordinator,
+                task_capacity=task_capacity,
+                completion_capacity=completion_capacity,
+            )
+        else:
+            session._reference_writeback_bound = True
+        # Terminal notifications must see every coordinator's in-flight work.
+        register_pending_coordinator(coordinator)
+        return coordinator
+
+
 def register_csa_staging_providers(
     *,
     csa_groups: list,
@@ -370,6 +421,8 @@ def register_csa_staging_providers(
     worker_page_placement: bool = False,
 ) -> int:
     """Register one lightweight provider per C4A layer over one shared arena."""
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
     from vllm.v1.unified_kv.staging_provider import UnifiedKVStagingProvider
 
     if worker_page_placement and retention_enabled:
@@ -427,11 +480,12 @@ def register_csa_staging_providers(
         # so layer i's fetch only waits for layer i-N's admission copies, not
         # layer i-1's. Slot ids stay absolute over the whole buffer, keeping
         # NIXL descriptors and the peer-fetch IPC region unchanged.
-        partitions = int(os.environ.get("UNIFIED_KV_STAGING_PARTITIONS", "2"))
-        if partitions < 1:
-            raise ValueError(
-                f"UNIFIED_KV_STAGING_PARTITIONS must be positive, got {partitions}."
-            )
+        #
+        # The count comes from the config rather than the environment so that
+        # estimate_csa_staging_reserved_bytes below reserves against the same
+        # number; reading it twice from two places is how the reservation came
+        # to under-count by (N-1) arenas.
+        partitions = get_unified_kv_config().staging_partitions
         workspace_geometry = replace(
             geometry, capacity_pages=geometry.capacity_pages * partitions
         )
@@ -496,8 +550,6 @@ def register_csa_staging_providers(
     peer_fetch_session = None
     peer_fetch_request_ids = None
     session_factory = getattr(fetch_backend, "create_peer_fetch_session", None)
-    from vllm.v1.unified_kv.config import get_unified_kv_config
-
     target_page = get_unified_kv_config().csa_storage_page_size
     # Only the partial-residency layers (the configured CSA storage page) join the
     # fast path; full-attention caches at the default page keep the host path.
@@ -525,16 +577,15 @@ def register_csa_staging_providers(
                 "Unified KV conservation requires a peer-fetch session before "
                 "registering worker placement."
             )
-        pending_scratch = ReplacementScratchArena(
-            num_slots=peer_fetch_session.writeback_scratch_pages,
+        pending_remap_coordinator = _create_pending_remap_coordinator(
+            peer_fetch_session,
             storage_block_size=storage_block_size,
             device=first_pool.device,
-            buffer=peer_fetch_session.writeback_scratch_cache(),
+            # The native ledger is the resource authority for this session: it
+            # owns scratch, descriptor reservations, pins and the completion
+            # records, so the Python reference path must not also allocate them.
+            native_ledger=True,
         )
-        pending_remap_coordinator = PendingRemapCoordinator(pending_scratch)
-        # The connector holds a request's terminal notification until its
-        # writebacks retire, so the registry must see every coordinator.
-        register_pending_coordinator(pending_remap_coordinator)
     for group, layer_name, _ in layer_specs:
         provider = UnifiedKVStagingProvider(
             arena=arena,

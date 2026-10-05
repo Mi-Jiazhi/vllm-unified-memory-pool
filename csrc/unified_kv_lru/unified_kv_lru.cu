@@ -27,12 +27,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/syscall.h>
@@ -57,6 +61,7 @@
   #include <c10/cuda/CUDAGuard.h>
   #include <c10/cuda/CUDAStream.h>
   #include <cuda_runtime_api.h>
+  #include "../unified_kv_writeback.cuh"
 #endif
 
 namespace py = pybind11;
@@ -82,6 +87,118 @@ bool admission_trace_enabled() {
       std::getenv("UNIFIED_KV_ADMISSION_TRACE") != nullptr;
   return enabled;
 }
+
+bool writeback_edge_trace_enabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("UNIFIED_KV_WRITEBACK_EDGE_TRACE");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+  }();
+  return enabled;
+}
+
+// Recomputes the in-flight pin set the way it was computed before the gather
+// rewrite and requires the two to agree. Off by default: it reintroduces
+// exactly the cost the rewrite removed, so it is a verification switch, not a
+// safety net left on in production.
+bool check_pin_gather() {
+  static const bool enabled =
+      std::getenv("UNIFIED_KV_CHECK_PIN_GATHER") != nullptr;
+  return enabled;
+}
+
+// Redoes the work the gather rewrite removed and throws the answer away, so
+// that one binary can be run with and without that cost and nothing else.
+// This exists because the equivalence check above is not a usable stand-in for
+// it: the check also builds a per-request set and compares, so it costs about
+// 2.5x the removed work and touches memory differently. Attributing a step-time
+// change to a cost requires putting back that cost, not a larger relative.
+bool replay_old_pin_cost() {
+  static const bool enabled =
+      std::getenv("UNIFIED_KV_REPLAY_PIN_COST") != nullptr;
+  return enabled;
+}
+
+// Cadence of the writeback executor loop between polls while it still has
+// something to discover. Named because the knob below is expressed against it.
+constexpr int64_t kPollIdleUs = 1000;
+
+// Report window for the barrier-wait trace. Wider than kTraceEvery because a
+// per-layer barrier blocks far more often than the phases that use it.
+constexpr int64_t kWaitTraceEvery = 500;
+
+// Floor on that cadence while a caller is parked on a phase the executor
+// alone can publish.
+//
+// The executor learns of every such phase by polling, and nothing wakes it
+// when a CUDA event lands or when the producer writes its acknowledgement, so
+// this period *is* the discovery latency. The acknowledgement costs two turns
+// -- one to issue the 48-byte header snapshot, one to read it -- which at the
+// idle cadence puts 1-2ms in front of a fact that is already true.
+//
+// Three regimes, one variable, so a single build carries every arm:
+//   0           off. No announcement, no wake, idle cadence throughout. This
+//               is the control.
+//   1000        announce only. The parked caller hands the loop one immediate
+//               look but does not change its cadence. The wake and the cadence
+//               are separate mechanisms and this separates them.
+//   20..999     announce, and let the loop poll this fast while parked.
+//   unset       kDefaultPollFloorUs, the floor the bs=128 decode runs used.
+//
+// A malformed or out-of-range value is rejected rather than clamped: silently
+// falling back would make a typo in a sweep script read as a null result, and
+// clamping toward zero would produce the spin this file rejects above.
+constexpr int64_t kDefaultPollFloorUs = 30;
+
+int64_t writeback_poll_floor_us() {
+  static const int64_t floor_us = [] {
+    const char* env = std::getenv("UNIFIED_KV_WRITEBACK_POLL_FLOOR_US");
+    if (env == nullptr || *env == '\0') return kDefaultPollFloorUs;
+    char* end = nullptr;
+    errno = 0;
+    const long long parsed = std::strtoll(env, &end, 10);
+    TORCH_CHECK(errno == 0 && end != env && *end == '\0',
+                "UNIFIED_KV_WRITEBACK_POLL_FLOOR_US must be an integer number "
+                "of microseconds, got '", env, "'");
+    if (parsed == 0) return int64_t{0};
+    TORCH_CHECK(parsed >= 20 && parsed <= kPollIdleUs,
+                "UNIFIED_KV_WRITEBACK_POLL_FLOOR_US must be 0 or in [20, ",
+                kPollIdleUs, "], got ", parsed);
+    return static_cast<int64_t>(parsed);
+  }();
+  return floor_us;
+}
+
+// Per-rank witness for the barrier wait, printed by the worker process itself.
+// The equivalent scheduler counters do not survive the trip: the writeback
+// interval is merged only when the transfer stats for that step are non-empty,
+// which a decode rank in steady state does not satisfy. Off by default; it
+// holds the executor lock while it prints, so it is a measurement switch, not
+// something to leave on for a latency run.
+bool writeback_wait_trace() {
+  static const bool enabled =
+      std::getenv("UNIFIED_KV_WRITEBACK_WAIT_TRACE") != nullptr;
+  return enabled;
+}
+
+// Keeps a discarded computation from being optimised away.
+std::atomic<int64_t>& pin_cost_sink() {
+  static std::atomic<int64_t> sink{0};
+  return sink;
+}
+
+// How often, and by how many pages, scanning the in-flight ledger actually
+// contributes a pin. Cumulative for the life of the process, because the
+// question is whether it is ever nonzero, not what its typical value is.
+std::atomic<int64_t>& inflight_pin_calls() {
+  static std::atomic<int64_t> calls{0};
+  return calls;
+}
+
+std::atomic<int64_t>& inflight_pin_pages() {
+  static std::atomic<int64_t> pages{0};
+  return pages;
+}
+
 
 // A/B switch for the reused grouping bitmaps; "0" restores the per-call
 // allocate-and-zero so both can be measured from one .so. Temporary: drop it
@@ -308,6 +425,27 @@ struct PhaseStats {
   }
   double max_ms() const { return static_cast<double>(max_ns) / 1e6; }
   void reset_window() { window.clear(); }
+};
+
+// Diagnostic owner tags are published only while the named critical section
+// owns its mutex. They let a contending thread identify the holder's path.
+struct TraceLockOwner {
+  std::atomic<const char*>& owner;
+  std::atomic<int64_t>& tid;
+  bool enabled;
+
+  TraceLockOwner(std::atomic<const char*>& owner_, std::atomic<int64_t>& tid_,
+                 const char* name)
+      : owner(owner_), tid(tid_), enabled(admission_trace_enabled()) {
+    if (enabled) {
+      tid.store(static_cast<int64_t>(syscall(SYS_gettid)),
+                std::memory_order_relaxed);
+      owner.store(name, std::memory_order_release);
+    }
+  }
+  ~TraceLockOwner() {
+    if (enabled) owner.store(nullptr, std::memory_order_release);
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -773,20 +911,23 @@ class PlanPool {
   }
 
  private:
-  // Opt-in. The per-request loop is genuinely independent and O(batch), but at
-  // bs=32 it is only 10-19% of a task (~0.07-0.13ms of ~0.7ms) and the work is
+  // The per-request loop is genuinely independent and O(batch). At bs=32 it is
+  // only 10-19% of a task (~0.07-0.13ms of ~0.7ms) and the work is
   // memory-bound PageMap walking, so four slots buy 1.6-2.4x the total CPU
-  // time rather than a 4x speedup; three alternating A/B batches put steady
-  // tok/s inside the noise band either way. The knob stays for larger batches,
-  // where Amdahl's ceiling and the per-slot working set both improve.
+  // time for no steady tok/s change. At bs=128 the plan holds the shared LRU
+  // lock long enough to stall the writeback thread: four slots cut the lock's
+  // p99 hold 0.766 -> 0.398ms and writeback waits over 1ms 3652 -> 12, so four
+  // is the default; set 1 to plan serially.
+  static constexpr int kDefaultThreads = 4;
+
   static int configured_threads() {
     const char* env = std::getenv("UNIFIED_KV_ADMISSION_PLAN_THREADS");
-    int threads = 1;
+    int threads = kDefaultThreads;
     if (env != nullptr) {
       try {
         threads = std::stoi(env);
       } catch (const std::exception&) {
-        threads = 1;
+        threads = kDefaultThreads;
       }
     }
     return std::max(1, threads);
@@ -1693,6 +1834,7 @@ class WorkerLru { public:
       return;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    TraceLockOwner owner(mutex_owner_, mutex_owner_tid_, "prebuild_victim_orders");
     for (const DeferredPlanTail& item : items) {
       if (item.state == nullptr) {
         continue;
@@ -1749,6 +1891,7 @@ class WorkerLru { public:
       return;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    TraceLockOwner owner(mutex_owner_, mutex_owner_tid_, "finish_deferred_plan");
     // The deferred tail never emits fallback (the worker path does not ask for
     // it) and the pages it reaches produced no remaps, so pinned / installed /
     // evicted membership is empty by construction. Empty scratch sets satisfy
@@ -1792,9 +1935,46 @@ class WorkerLru { public:
       throw std::invalid_argument(
           "remaps and access_steps must have equal lengths");
     }
+    const bool trace = admission_trace_enabled();
+    const int64_t t_enter = trace ? now_ns() : 0;
+    const char* holder = trace ? mutex_owner_.load(std::memory_order_acquire)
+                               : nullptr;
+    const int64_t holder_tid = trace ? mutex_owner_tid_.load(
+                                            std::memory_order_relaxed) : 0;
     std::lock_guard<std::mutex> lock(mutex_);
+    const int64_t t_locked = trace ? now_ns() : 0;
+    TraceLockOwner owner(mutex_owner_, mutex_owner_tid_, "commit_batch");
     for (size_t i = 0; i < remaps.size(); ++i) {
       commit_locked({remaps[i]}, access_steps[i]);
+    }
+    if (trace) {
+      const int64_t t_end = now_ns();
+      static thread_local PhaseStats s_wait, s_hold;
+      s_wait.add(t_locked - t_enter);
+      s_hold.add(t_end - t_locked);
+      char thread_name[16] = {};
+      pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
+      if (t_locked - t_enter >= 1000000) {
+        std::fprintf(stderr,
+                     "ukv-admission lru_commit slow: dev_thread=%s tid=%lld "
+                     "wait=%.3fms hold=%.3fms holder=%s holder_tid=%lld "
+                     "remaps=%zu ns=%lld\n",
+                     thread_name, static_cast<long long>(syscall(SYS_gettid)),
+                     (t_locked - t_enter) / 1e6, (t_end - t_locked) / 1e6,
+                     holder ? holder : "unmarked",
+                     static_cast<long long>(holder_tid), remaps.size(),
+                     static_cast<long long>(t_enter));
+      }
+      if (s_wait.count % kTraceEvery == 0) {
+        std::fprintf(stderr,
+                     "ukv-admission lru_commit: thread=%s n=%lld p99_wait=%.3fms "
+                     "p99_hold=%.3fms max_wait=%.3fms max_hold=%.3fms\n",
+                     thread_name, static_cast<long long>(s_wait.count),
+                     s_wait.p99_ms(), s_hold.p99_ms(), s_wait.max_ms(),
+                     s_hold.max_ms());
+        s_wait.reset_window();
+        s_hold.reset_window();
+      }
     }
   }
 
@@ -1874,9 +2054,11 @@ class WorkerLru { public:
     // (the synchronous driver, the pending-remap on_commit callback) remains
     // excluded exactly as it was when this loop ran inline.
     std::lock_guard<std::mutex> lock(mutex_);
+    const int64_t t_locked = trace ? now_ns() : 0;
     if (trace) {
-      ns_lock = now_ns() - t_lock0;
+      ns_lock = t_locked - t_lock0;
     }
+    TraceLockOwner owner(mutex_owner_, mutex_owner_tid_, "admit_plan");
     // Serial pre-pass: resolve (and insert) every namespace state before the
     // parallel region, so the map itself is only ever mutated by one thread.
     // unordered_map is node-based, so these pointers survive later rehashes
@@ -2011,6 +2193,28 @@ class WorkerLru { public:
         for (PhaseStats* s : {&s_lock, &s_sync, &s_touch, &s_plan}) {
           s->reset_window();
         }
+      }
+    }
+    if (trace) {
+      const int64_t t_done = now_ns();
+      static thread_local PhaseStats s_wait, s_hold;
+      static thread_local int64_t slow_holds = 0;
+      s_wait.add(t_locked - t_lock0);
+      s_hold.add(t_done - t_locked);
+      if (t_done - t_locked >= 1000000) ++slow_holds;
+      if (s_hold.count % kTraceEvery == 0) {
+        std::fprintf(stderr,
+                     "ukv-admission plan_lock: tid=%lld n=%lld "
+                     "wait_p50=%.3fms wait_p99=%.3fms "
+                     "hold_p50=%.3fms hold_p99=%.3fms "
+                     "hold_max=%.3fms hold_ge_1ms=%lld\n",
+                     static_cast<long long>(syscall(SYS_gettid)),
+                     static_cast<long long>(s_hold.count), s_wait.p50_ms(),
+                     s_wait.p99_ms(), s_hold.p50_ms(), s_hold.p99_ms(),
+                     s_hold.max_ms(), static_cast<long long>(slow_holds));
+        s_wait.reset_window();
+        s_hold.reset_window();
+        slow_holds = 0;
       }
     }
     return results;
@@ -2156,9 +2360,3838 @@ class WorkerLru { public:
   int64_t protected_sink_pages_;
   std::unordered_map<NsKey, NsState, NsKeyHash> states_;
   std::mutex mutex_;
+  std::atomic<const char*> mutex_owner_{nullptr};
+  std::atomic<int64_t> mutex_owner_tid_{0};
 };
 
 #ifdef USE_CUDA
+
+static inline void ukv_nvtx_push(const char* name);
+static inline void ukv_nvtx_pop();
+static bool ukv_nvtx_resolve();
+
+struct WritebackNvtxRange {
+  explicit WritebackNvtxRange(const char* name) { ukv_nvtx_push(name); }
+  ~WritebackNvtxRange() { ukv_nvtx_pop(); }
+};
+
+struct WritebackPatch {
+  int64_t offset;
+  int32_t value;
+};
+
+__global__ void ukv_writeback_patch_kernel(int32_t* table,
+                                          const WritebackPatch* patches,
+                                          int count) {
+  // A remap batch is at most 64 cells. Preserve last-write-wins order even
+  // when two remaps touch the same cell; launching 64 writers would race.
+  for (int i = 0; i < count; ++i) table[patches[i].offset] = patches[i].value;
+}
+
+// One launch moves every page of one layer: gather the victim into scratch,
+// then scatter the staged page onto that same persistent slot. Slot lists are
+// passed by value (at most UKV_WRITEBACK_MAX_ENTRIES) so the executor does
+// not stage another host buffer or issue one driver call per page.
+//
+// Geometry matches the previous per-page memcpy: a contiguous suffix is a
+// byte span, the next dimension is a pitched row, and any outer dimensions
+// are enumerated. `fully_contiguous` is that span covering the whole page.
+struct UkvPageCopyGeom {
+  int64_t width = 0;
+  int64_t rows = 1;
+  int64_t src_pitch = 0;
+  int64_t dst_pitch = 0;
+  int64_t outer = 1;
+  int64_t src_stride0 = 0;
+  int64_t dst_stride0 = 0;
+  int32_t nouter = 0;
+  int32_t fully_contiguous = 0;
+  int64_t outer_sizes[6] = {};
+  int64_t outer_src_stride[6] = {};
+  int64_t outer_dst_stride[6] = {};
+};
+
+struct UkvWritebackCopyArgs {
+  uint8_t* scratch = nullptr;
+  uint8_t* persistent = nullptr;
+  const uint8_t* staging = nullptr;
+  int32_t n = 0;
+  int32_t scratch_slots[ukv_writeback::UKV_WRITEBACK_MAX_ENTRIES] = {};
+  int32_t target_slots[ukv_writeback::UKV_WRITEBACK_MAX_ENTRIES] = {};
+  int32_t source_slots[ukv_writeback::UKV_WRITEBACK_MAX_ENTRIES] = {};
+  UkvPageCopyGeom backup;
+  UkvPageCopyGeom install;
+};
+
+static_assert(sizeof(UkvWritebackCopyArgs) < 4096,
+              "writeback copy arguments exceed the CUDA parameter limit");
+
+__device__ void ukv_copy_span(uint8_t* dst, const uint8_t* src, int64_t n) {
+  if (n <= 0) return;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
+  if ((addr & 15) == 0 && (n & 15) == 0) {
+    auto* d4 = reinterpret_cast<uint4*>(dst);
+    const auto* s4 = reinterpret_cast<const uint4*>(src);
+    const int64_t nvec = n >> 4;
+    for (int64_t i = threadIdx.x; i < nvec; i += blockDim.x) d4[i] = s4[i];
+    return;
+  }
+  if ((addr & 3) == 0 && (n & 3) == 0) {
+    auto* d4 = reinterpret_cast<uint32_t*>(dst);
+    const auto* s4 = reinterpret_cast<const uint32_t*>(src);
+    const int64_t nvec = n >> 2;
+    for (int64_t i = threadIdx.x; i < nvec; i += blockDim.x) d4[i] = s4[i];
+    return;
+  }
+  for (int64_t i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
+__device__ void ukv_row_offsets(const UkvPageCopyGeom& geom, int64_t linear,
+                                int64_t& src_off, int64_t& dst_off) {
+  const int64_t outer_index = linear / geom.rows;
+  const int64_t row = linear - outer_index * geom.rows;
+  src_off = row * geom.src_pitch;
+  dst_off = row * geom.dst_pitch;
+  int64_t remaining = outer_index;
+  for (int d = 0; d < geom.nouter; ++d) {
+    const int64_t size = geom.outer_sizes[d];
+    const int64_t coord = remaining % size;
+    remaining /= size;
+    src_off += coord * geom.outer_src_stride[d];
+    dst_off += coord * geom.outer_dst_stride[d];
+  }
+}
+
+// Every thread in the block participates. The caller places the backup/install
+// barrier outside this function.
+__device__ void ukv_apply_page(const UkvPageCopyGeom& geom, const uint8_t* src_base,
+                               uint8_t* dst_base, int32_t src_slot, int32_t dst_slot) {
+  const uint8_t* src = src_base + static_cast<int64_t>(src_slot) * geom.src_stride0;
+  uint8_t* dst = dst_base + static_cast<int64_t>(dst_slot) * geom.dst_stride0;
+  if (geom.fully_contiguous) {
+    ukv_copy_span(dst, src, geom.width);
+    return;
+  }
+  const int64_t nrows = geom.outer * geom.rows;
+  if (geom.width >= 64) {
+    for (int64_t linear = 0; linear < nrows; ++linear) {
+      int64_t src_off = 0, dst_off = 0;
+      ukv_row_offsets(geom, linear, src_off, dst_off);
+      ukv_copy_span(dst + dst_off, src + src_off, geom.width);
+    }
+    return;
+  }
+  for (int64_t linear = threadIdx.x; linear < nrows; linear += blockDim.x) {
+    int64_t src_off = 0, dst_off = 0;
+    ukv_row_offsets(geom, linear, src_off, dst_off);
+    uint8_t* out = dst + dst_off;
+    const uint8_t* in = src + src_off;
+    for (int64_t b = 0; b < geom.width; ++b) out[b] = in[b];
+  }
+}
+
+__global__ void ukv_writeback_copy_pages(UkvWritebackCopyArgs args) {
+  const int page = static_cast<int>(blockIdx.x);
+  if (page >= args.n) return;
+  ukv_apply_page(args.backup, args.persistent, args.scratch, args.target_slots[page],
+                 args.scratch_slots[page]);
+  // The install overwrites the victim slot the backup just read.
+  __syncthreads();
+  ukv_apply_page(args.install, args.staging, args.persistent, args.source_slots[page],
+                 args.target_slots[page]);
+}
+
+static UkvPageCopyGeom ukv_page_copy_geom(const at::Tensor& dst, const at::Tensor& src) {
+  UkvPageCopyGeom geom;
+  const int64_t elem = src.element_size();
+  TORCH_CHECK(elem > 0 && elem == static_cast<int64_t>(dst.element_size()),
+              "writeback page element sizes differ");
+  geom.src_stride0 = src.stride(0) * elem;
+  geom.dst_stride0 = dst.stride(0) * elem;
+  int64_t width = elem;
+  int64_t dim = src.dim() - 1;
+  while (dim >= 1 &&
+         (src.size(dim) == 1 ||
+          (src.stride(dim) * elem == width && dst.stride(dim) * elem == width))) {
+    width *= src.size(dim);
+    --dim;
+  }
+  geom.width = width;
+  if (dim == 0) {
+    geom.fully_contiguous = 1;
+    geom.rows = 1;
+    geom.outer = 1;
+    return geom;
+  }
+  geom.rows = src.size(dim);
+  geom.src_pitch = src.stride(dim) * elem;
+  geom.dst_pitch = dst.stride(dim) * elem;
+  geom.outer = 1;
+  for (int64_t d = dim - 1; d >= 1; --d) {
+    TORCH_CHECK(geom.nouter < 6, "writeback page rank exceeds the copy kernel");
+    geom.outer_sizes[geom.nouter] = src.size(d);
+    geom.outer_src_stride[geom.nouter] = src.stride(d) * elem;
+    geom.outer_dst_stride[geom.nouter] = dst.stride(d) * elem;
+    geom.outer *= src.size(d);
+    ++geom.nouter;
+  }
+  return geom;
+}
+
+static void ukv_enqueue_writeback_copies(
+    const at::Tensor& scratch, const int32_t* scratch_slots,
+    const at::Tensor& persistent, const int32_t* target_slots,
+    const at::Tensor& staging, const int32_t* source_slots, int32_t n,
+    cudaStream_t stream) {
+  if (n == 0) return;
+  TORCH_CHECK(n > 0 && n <= ukv_writeback::UKV_WRITEBACK_MAX_ENTRIES,
+              "writeback copy batch exceeds descriptor capacity");
+  UkvWritebackCopyArgs args;
+  args.scratch = static_cast<uint8_t*>(scratch.data_ptr());
+  args.persistent = static_cast<uint8_t*>(persistent.data_ptr());
+  args.staging = static_cast<const uint8_t*>(staging.const_data_ptr());
+  args.n = n;
+  args.backup = ukv_page_copy_geom(scratch, persistent);
+  args.install = ukv_page_copy_geom(persistent, staging);
+  for (int32_t i = 0; i < n; ++i) {
+    args.scratch_slots[i] = scratch_slots[i];
+    args.target_slots[i] = target_slots[i];
+    args.source_slots[i] = source_slots[i];
+  }
+  ukv_writeback_copy_pages<<<n, 256, 0, stream>>>(args);
+  ukv_writeback::check_cuda(cudaGetLastError());
+}
+
+// The ledger is host-only. Its transition methods consume facts established by
+// the executor; they do not record events, copy bytes, or poll the producer.
+struct WritebackTicket {
+  int64_t incarnation = 0;
+  int64_t sequence = 0;
+};
+
+// Spin-on-own-stream edge for "this fetch landed", published by the peer-fetch
+// extension and already used by the admission worker. The writeback copies take
+// it so they stop inheriting the caller's stream queue.
+using FetchLandedSpinFn = void (*)(int64_t control_ptr, int64_t fetch_seq,
+                                   int64_t timeout_iters, int64_t stream);
+
+int64_t ukv_completion_wait_iters() {
+  static const int64_t iters = [] {
+    const char* env = std::getenv("VLLM_UKV_PEER_FETCH_COMPLETION_WAIT_ITERS");
+    if (env != nullptr) {
+      try {
+        return static_cast<int64_t>(std::stoll(env));
+      } catch (const std::exception&) {
+      }
+    }
+    return static_cast<int64_t>(200000000);
+  }();
+  return iters;
+}
+
+struct WritebackTaskSpec {
+  std::string layer_name;
+  int64_t group_idx = 0;
+  int64_t required_fetch_seq = 0;
+  int64_t staging_slot_base = 0;
+  int64_t staging_slot_count = 0;
+  bool compact_slots = true;
+  std::vector<std::string> request_ids;
+  std::vector<int64_t> request_generations, producer_ids, row_indices, row_lens;
+  std::vector<std::vector<int64_t>> warm_pins;
+  at::Tensor table_cpu, source_cache, persistent_cache;
+  // Fetch-landed identity, copied into the job by submit_native. Zero means
+  // the caller supplied none and the worker keeps its stream-ordering edge.
+  int64_t control_ptr = 0;
+  int64_t fetch_seq = 0;
+};
+
+struct WritebackPlanSpec {
+  at::Tensor page_ids, remote_pages, token_to_req, is_valid;
+  int64_t num_requests = 0;
+  std::vector<int64_t> request_ordinals, prompt_lens, access_steps;
+  int64_t tokens_per_page = 0;
+  int64_t staging_partition = 0;
+};
+
+struct PreparedWritebackGroup {
+  WritebackTaskSpec spec;
+  WritebackPlanSpec plan;
+  at::Tensor table_gpu;
+};
+
+using WritebackGroupInput =
+    std::tuple<std::string, int64_t, int64_t, at::Tensor, at::Tensor,
+               at::Tensor, at::Tensor>;
+
+py::list prepare_writeback_step(
+    const std::vector<std::string>& request_ids,
+    const std::vector<int64_t>& generations,
+    const std::vector<int64_t>& producer_ids,
+    const std::vector<int64_t>& ordinals,
+    const std::optional<std::vector<int64_t>>& prompt_lens,
+    const std::vector<int64_t>& access_steps, int64_t num_requests,
+    const py::dict& requests, const py::dict& row_map,
+    const py::dict& archive_registry, const py::dict& warm_pins,
+    const std::vector<WritebackGroupInput>& inputs) {
+  const size_t n = request_ids.size();
+  TORCH_CHECK(generations.size() == n && producer_ids.size() == n &&
+                  ordinals.size() == n && access_steps.size() == n &&
+                  (!prompt_lens || prompt_lens->size() == n) &&
+                  num_requests >= static_cast<int64_t>(n),
+              "invalid step request metadata");
+  std::vector<int64_t> indices;
+  std::vector<py::object> block_ids;
+  // Each request id keys several dicts per group; convert it once.
+  std::vector<py::str> rids;
+  indices.reserve(n);
+  block_ids.reserve(n);
+  rids.reserve(n);
+  py::dict archives;
+  std::set<std::string> seen;
+  for (size_t i = 0; i < n; ++i) {
+    const py::str& rid = rids.emplace_back(request_ids[i]);
+    TORCH_CHECK(seen.insert(request_ids[i]).second && requests.contains(rid) &&
+                    row_map.contains(rid), "native writeback request identity changed");
+    py::object request = requests[rid];
+    TORCH_CHECK(py::cast<int64_t>(request.attr("request_generation")) == generations[i],
+                "native writeback request identity changed");
+    indices.push_back(py::cast<int64_t>(row_map[rid]));
+    block_ids.push_back(request.attr("block_ids"));
+    archives[rid] = archive_registry.contains(rid)
+                        ? py::object(archive_registry[rid]) : py::none();
+  }
+  std::vector<std::shared_ptr<PreparedWritebackGroup>> groups;
+  groups.reserve(inputs.size());
+  {
+    py::gil_scoped_release release;
+    for (const auto& [layer, group, page_size, table_cpu, table_gpu, lengths, cache] : inputs) {
+      TORCH_CHECK(group >= 0 && page_size > 0 && table_cpu.is_cpu() &&
+                      table_cpu.dim() == 2 && table_cpu.scalar_type() == at::kInt &&
+                      table_gpu.sizes() == table_cpu.sizes() && lengths.is_cpu() &&
+                      lengths.dim() == 1 && lengths.stride(0) > 0 &&
+                      (lengths.scalar_type() == at::kInt ||
+                       lengths.scalar_type() == at::kLong),
+                  "invalid step block table metadata");
+      auto entry = std::make_shared<PreparedWritebackGroup>();
+      auto& spec = entry->spec;
+      auto& plan = entry->plan;
+      spec.layer_name = layer;
+      spec.group_idx = group;
+      spec.request_ids = request_ids;
+      spec.request_generations = generations;
+      spec.producer_ids = producer_ids;
+      spec.row_indices = indices;
+      spec.table_cpu = table_cpu;
+      spec.persistent_cache = cache;
+      entry->table_gpu = table_gpu;
+      plan.num_requests = num_requests;
+      plan.request_ordinals = ordinals;
+      plan.access_steps = access_steps;
+      plan.tokens_per_page = page_size;
+      spec.row_lens.reserve(n);
+      spec.warm_pins.resize(n);
+      plan.prompt_lens.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        TORCH_CHECK(indices[i] >= 0 && indices[i] < table_cpu.size(0) &&
+                        indices[i] < lengths.size(0) && ordinals[i] >= 0 &&
+                        ordinals[i] < num_requests && access_steps[i] >= 0,
+                    "native admission row index is out of range");
+        const int64_t offset = indices[i] * lengths.stride(0);
+        const int64_t length = lengths.scalar_type() == at::kInt
+                                   ? lengths.data_ptr<int32_t>()[offset]
+                                   : lengths.data_ptr<int64_t>()[offset];
+        TORCH_CHECK(length >= 0 && length <= table_cpu.size(1),
+                    "native admission row length is out of range");
+        spec.row_lens.push_back(length);
+        plan.prompt_lens.push_back(prompt_lens ? (*prompt_lens)[i] : length * page_size);
+      }
+      groups.push_back(std::move(entry));
+    }
+  }
+  const bool has_warm_pins = !warm_pins.empty();
+  py::list result;
+  for (const auto& entry : groups) {
+    auto& spec = entry->spec;
+    const py::int_ group_key(spec.group_idx);
+    py::dict rows, spans;
+    for (size_t i = 0; i < n; ++i) {
+      TORCH_CHECK(spec.group_idx < static_cast<int64_t>(py::len(block_ids[i])),
+                  "native writeback request identity changed");
+      py::object row = block_ids[i][group_key];
+      TORCH_CHECK(py::isinstance<py::list>(row) &&
+                      static_cast<int64_t>(py::len(row)) == spec.row_lens[i],
+                  "native writeback request identity changed");
+      const py::str& rid = rids[i];
+      rows[rid] = row;
+      spans[rid] = py::make_tuple(indices[i], spec.row_lens[i]);
+      if (has_warm_pins) {
+        const auto pin_key = py::make_tuple(rid, generations[i], group_key);
+        if (warm_pins.contains(pin_key)) {
+          spec.warm_pins[i] = py::cast<std::vector<int64_t>>(warm_pins[pin_key]);
+        }
+      }
+    }
+    result.append(py::make_tuple(entry, py::make_tuple(rows, spans, archives)));
+  }
+  return result;
+}
+
+struct WritebackSubmission {
+  WritebackTicket ticket;
+  std::string status;
+  WritebackTicket predecessor;
+  std::string wait_phase;
+};
+
+struct WritebackBatch {
+  WritebackTicket ticket;
+  int64_t order = 0;
+  int64_t descriptor_slot = -1;
+  int64_t writeback_seq = 0;
+  int64_t layer_index = -1;
+  int64_t required_fetch_seq = 0;
+  std::vector<RemapEntry> remaps;
+  std::vector<int64_t> source_slots, scratch_slots, access_steps, row_indices;
+  std::vector<std::array<int64_t, 5>> entries;
+  std::vector<AdmitPlanResult> results;
+  size_t request_applied = 0;
+  size_t archive_applied = 0;
+  bool terminal = false;
+  bool cancelled = false;
+  bool published = false;
+  bool failed = false;
+  std::string error;
+};
+
+// What one ``release_finished_bulk`` sweep reports: the sequences that left the
+// table, and the first error among failed records. A failed task never
+// releases its resources, so it never turns terminal; it stays for coordinated
+// shutdown to quarantine and is reported again on every sweep.
+struct ReleasedWritebacks {
+  std::vector<int64_t> released;
+  std::string error;
+};
+
+// Frees plain host containers on a background thread. Only for payloads whose
+// destruction needs neither the GIL nor any lock a GIL holder may wait on:
+// every tensor, Python-facing owner and exception must be dropped before push.
+template <typename T>
+class BackgroundReclaimer {
+ public:
+  BackgroundReclaimer() = default;
+  BackgroundReclaimer(const BackgroundReclaimer&) = delete;
+  BackgroundReclaimer& operator=(const BackgroundReclaimer&) = delete;
+
+  ~BackgroundReclaimer() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+    }
+    cv_.notify_one();
+    if (thread_.joinable()) thread_.join();
+  }
+
+  void push(T payload) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+      queue_.push_back(std::move(payload));
+    }
+    cv_.notify_one();
+  }
+
+ private:
+  void run() {
+    pthread_setname_np(pthread_self(), "ukv-reclaim");
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+      cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+      if (queue_.empty()) return;
+      std::deque<T> batch;
+      batch.swap(queue_);
+      lock.unlock();
+      batch.clear();
+      lock.lock();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<T> queue_;
+  std::thread thread_;
+  bool stop_ = false;
+};
+
+using WritebackPin = std::tuple<std::string, int64_t, std::string, int64_t, int64_t>;
+
+struct WritebackSnapshot {
+  std::map<std::string, int64_t> metrics;
+  std::set<std::string> pending_request_ids;
+  std::set<WritebackPin> pins;
+  std::map<std::pair<int64_t, int64_t>, int64_t> descriptors;
+  int64_t free_scratch_slots = 0;
+  int64_t queued_jobs = 0;
+  int64_t unreplayed_records = 0;
+  // Ready records the caller has nothing left to apply to, still held because
+  // the peer has not acked. Occupies a task slot without being actionable.
+  int64_t stranded_records = 0;
+  int64_t execution_slots = 0;
+  int64_t next_seq = 0;
+  bool has_inflight = false;
+  bool ready = false;
+  bool closed = false;
+  std::string failure;
+};
+
+class WritebackLedger {
+  friend class WritebackWorker;
+  struct Task {
+    WritebackTaskSpec spec;
+    // Keep the final TensorImpl references until caller-side result replay.
+    at::Tensor table_gpu;
+    // The caller releases the planner's input owners with the durable result.
+    std::shared_ptr<void> planner_owner;
+    bool plan_delivered = false;
+    bool grouping_retired = false;
+    std::vector<std::vector<int64_t>> rows, plan_pins;
+    std::vector<AdmitPlanResult> plans;
+    std::vector<int64_t> sources;
+    WritebackBatch batch;
+    bool plan_ready = false;
+    bool armed = false;
+    bool inputs_retired = false;
+    bool reserved = false;
+    bool started = false;
+    bool host_enqueued = false;
+    bool gpu_retired = false;
+    bool ack = false;
+    bool resources_released = false;
+    bool failed = false;
+    bool result_ready = false;
+    bool execution_slot = true;
+  };
+
+ public:
+  using TaskNode = std::map<int64_t, Task>::node_type;
+
+  WritebackLedger(at::Tensor scratch_cache, int64_t descriptor_ptr,
+                  int64_t descriptor_slots, int64_t entries_per_descriptor,
+                  int64_t task_capacity = 32, int64_t completion_capacity = 64,
+                  int64_t max_pending = -1)
+      : scratch_(std::move(scratch_cache)), descriptor_ptr_(descriptor_ptr),
+        descriptor_slots_(descriptor_slots), entries_per_desc_(entries_per_descriptor),
+        task_capacity_(task_capacity), completion_capacity_(completion_capacity) {
+    TORCH_CHECK(scratch_.defined() && scratch_.dim() == 3 && scratch_.size(0) > 0 &&
+                    scratch_.size(1) > 0 && scratch_.size(2) > 0,
+                "scratch must be a nonempty page tensor");
+    TORCH_CHECK(descriptor_ptr > 0, "descriptor address must be positive");
+    TORCH_CHECK(scratch_.size(0) <= std::numeric_limits<uint32_t>::max(),
+                "scratch page count must fit uint32");
+    ukv_writeback::validate_descriptor(descriptor_ptr, descriptor_slots, 0, 0, 0, 1);
+    TORCH_CHECK(entries_per_desc_ > 0 && entries_per_desc_ <=
+                    ukv_writeback::UKV_WRITEBACK_MAX_ENTRIES,
+                "descriptor entry capacity must be in [1, 32]");
+    TORCH_CHECK(task_capacity_ > 0 && task_capacity_ <= 4096 &&
+                    completion_capacity_ > 0 && completion_capacity_ <= 4096,
+                "task and completion capacities must be in [1, 4096]");
+    max_pending_ = max_pending == -1 ? scratch_.size(0) : max_pending;
+    TORCH_CHECK(max_pending_ > 0 && max_pending_ <= scratch_.size(0),
+                "max_pending must fit scratch capacity");
+    failure_.reserve(1024);
+    static std::atomic<int64_t> next_incarnation{0};
+    incarnation_ = ++next_incarnation;
+    for (int64_t i = 0; i < scratch_.size(0); ++i) free_slots_.insert(i);
+  }
+
+  int64_t incarnation() const { return incarnation_; }
+
+  void activate(const std::map<std::string, int64_t>& layers) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    TORCH_CHECK(!bound_, "bound writeback ledger cannot renegotiate layers");
+    check_accepting();
+    TORCH_CHECK(!layers.empty(), "READY requires negotiated layers");
+    std::set<int64_t> ordinals;
+    for (const auto& [name, index] : layers) {
+      TORCH_CHECK(!name.empty() && index >= 0 &&
+                      index <= std::numeric_limits<uint32_t>::max() &&
+                      ordinals.insert(index).second,
+                  "invalid negotiated layer identity");
+    }
+    TORCH_CHECK(!ready_ || layers_ == layers, "negotiated layers changed");
+    layers_ = layers;
+    ready_ = true;
+  }
+
+  // Capacity denial is not a transient page decision. The executor must wait
+  // outside the ledger lock, or return to its caller to replay completions.
+  WritebackSubmission try_submit(
+      WritebackTaskSpec spec, const std::vector<AdmitPlanResult>* prepared = nullptr,
+      const std::vector<int64_t>& absolute_sources = {}, at::Tensor table_gpu = {},
+      bool execution_available = true, bool registering_plan = false) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // register_plan's phase split put 86-90% of its wall time in here, so this
+    // is the level that has to be broken down: the in-flight scan compares
+    // request ids pairwise, the pin set is rebuilt per call, and the pin match
+    // rescans that whole set once per request. All three grow with in-flight
+    // tasks and batch size, which is why the cost only shows up at bs=32.
+    const bool trace = admission_trace_enabled();
+    const int64_t t_enter = trace ? now_ns() : 0;
+    TORCH_CHECK(!bound_ || prepared != nullptr || registering_plan,
+                "bound writeback ledger requires submit_native");
+    check_accepting();
+    TORCH_CHECK(ready_, "writeback ledger is not READY");
+    TORCH_CHECK(layers_.count(spec.layer_name), "unknown negotiated layer");
+    validate_spec(spec);
+    const int64_t t_validated = trace ? now_ns() : 0;
+    // A request id must not be live under two different (generation, producer)
+    // tuples: block-table rows and peer-fetch identities are handed out by
+    // request id alone, so two incarnations of one id would silently share them
+    // instead of failing. The registry answers this in one lookup per incoming
+    // request; the cross-product scan it replaced cost
+    // tasks x reqs x reqs string comparisons (0.65 ms per call at bs=128).
+    check_live_identity(spec);
+    for (const auto& [id, old] : tasks_) {
+      // Check before copying CPU rows or pins. Shared backing alone does not
+      // conflict: stacked tables and packed pages can occupy disjoint bytes.
+      if (!old.host_enqueued &&
+          (!old.batch.cancelled || (old.planner_owner && !old.inputs_retired)) &&
+          (old.spec.layer_name == spec.layer_name ||
+           views_may_overlap(old.spec.table_cpu, spec.table_cpu) ||
+           views_may_overlap(old.table_gpu, table_gpu) ||
+           views_may_overlap(old.spec.persistent_cache, spec.persistent_cache))) {
+        return {{}, "predecessor_pending", old.batch.ticket,
+                old.batch.cancelled ? "inputs_retired" : "host_enqueued"};
+      }
+      if ((registering_plan || old.planner_owner) && !old.inputs_retired &&
+          (staging_overlaps(old.spec, spec) ||
+           aliases(old.spec.persistent_cache, spec.source_cache) ||
+           aliases(old.spec.source_cache, spec.persistent_cache))) {
+        return {{}, "predecessor_pending", old.batch.ticket, "inputs_retired"};
+      }
+    }
+    if (tasks_.size() >= static_cast<size_t>(completion_capacity_)) {
+      return {{}, "replay_required"};
+    }
+    if (execution_slots_ >= task_capacity_ || !execution_available) {
+      return {{}, "task_capacity"};
+    }
+    const int64_t t_scanned = trace ? now_ns() : 0;
+    Task item;
+    item.spec = spec;
+    // Pages this submission must not touch, gathered per incoming request.
+    //
+    // This used to materialise one deduplicated ordered set of (request,
+    // generation, layer, group, page) keys across every in-flight task and
+    // then walk the whole thing once per request, keeping the keys whose first
+    // four fields matched. Neither property that shape paid for was used: the
+    // ordering was never queried, only iterated, and the deduplication was
+    // redundant because the per-request page list collapses repeats anyway.
+    // What it did cost was an ordered container keyed on two strings, so every
+    // key insertion ran a logarithmic number of string comparisons and one
+    // allocation, for keys that were then discarded by the identity filter.
+    //
+    // Gathering straight into per-request page lists keeps the result
+    // identical and skips the intermediate entirely. Most in-flight tasks
+    // belong to other layers, so the layer and group test rejects them with a
+    // single comparison before any page is examined.
+    std::vector<std::vector<int64_t>> pin_pages(spec.request_ids.size());
+    for (size_t i = 0; i < spec.request_ids.size(); ++i) {
+      if (!spec.warm_pins.empty()) {
+        pin_pages[i].assign(spec.warm_pins[i].begin(), spec.warm_pins[i].end());
+      }
+    }
+    const int64_t t_pins_built = trace ? now_ns() : 0;
+    // Counted to settle whether this scan ever finds anything in production.
+    // The step boundary drains and clears the ledger before any layer runs, so
+    // within a step the in-flight entries can only belong to earlier layers,
+    // and the layer test below rejects those on the first comparison. If that
+    // reasoning holds, the count stays at zero for the whole run and the scan
+    // is dead work rather than merely cheap work.
+    int64_t found_pages = 0;
+    for (const auto& [sequence, inflight] : tasks_) {
+      if (inflight.resources_released) continue;
+      for (const auto& r : inflight.batch.remaps) {
+        if (r.group_idx != spec.group_idx || r.layer_name != spec.layer_name) {
+          continue;
+        }
+        for (size_t i = 0; i < spec.request_ids.size(); ++i) {
+          if (r.request_generation == spec.request_generations[i] &&
+              r.request_id == spec.request_ids[i]) {
+            pin_pages[i].push_back(r.logical_page_id);
+            pin_pages[i].push_back(r.victim_logical_page_id);
+            found_pages += 2;
+          }
+        }
+      }
+      if (inflight.spec.group_idx != spec.group_idx ||
+          inflight.spec.layer_name != spec.layer_name) {
+        continue;
+      }
+      for (size_t j = 0; j < inflight.spec.warm_pins.size(); ++j) {
+        for (size_t i = 0; i < spec.request_ids.size(); ++i) {
+          if (inflight.spec.request_generations[j] ==
+                  spec.request_generations[i] &&
+              inflight.spec.request_ids[j] == spec.request_ids[i]) {
+            pin_pages[i].insert(pin_pages[i].end(),
+                                inflight.spec.warm_pins[j].begin(),
+                                inflight.spec.warm_pins[j].end());
+            found_pages +=
+                static_cast<int64_t>(inflight.spec.warm_pins[j].size());
+          }
+        }
+      }
+    }
+    if (found_pages > 0) {
+      static thread_local bool reported = false;
+      inflight_pin_calls().fetch_add(1, std::memory_order_relaxed);
+      inflight_pin_pages().fetch_add(found_pages, std::memory_order_relaxed);
+      if (!reported) {
+        // Printed once per thread so the first occurrence can be traced back to
+        // a code path. A nonzero count means a same-layer entry was still in
+        // the ledger, which the step-boundary drain is supposed to prevent.
+        reported = true;
+        std::fprintf(stderr,
+                     "ukv-admission inflight pins FOUND: layer=%s group=%lld "
+                     "reqs=%zu tasks=%zu pages=%lld\n",
+                     spec.layer_name.c_str(),
+                     static_cast<long long>(spec.group_idx),
+                     spec.request_ids.size(), tasks_.size(),
+                     static_cast<long long>(found_pages));
+      }
+    }
+    for (auto& pages : pin_pages) {
+      std::sort(pages.begin(), pages.end());
+      pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+      item.plan_pins.push_back(std::move(pages));
+    }
+    const int64_t t_pins_matched = trace ? now_ns() : 0;
+    if (replay_old_pin_cost()) {
+      // Byte for byte the two steps the rewrite deleted: materialise the
+      // ordered set of keys across every in-flight task, then walk it once per
+      // request keeping the ones whose identity matches. The result is summed
+      // into a sink and dropped, so the only thing this switch changes is how
+      // long the ledger lock is held.
+      const auto pins = pending_pins();
+      int64_t total = 0;
+      for (size_t i = 0; i < spec.request_ids.size(); ++i) {
+        std::set<int64_t> pages;
+        if (!spec.warm_pins.empty()) {
+          pages.insert(spec.warm_pins[i].begin(), spec.warm_pins[i].end());
+        }
+        for (const auto& key : pins) {
+          if (std::get<0>(key) == spec.request_ids[i] &&
+              std::get<1>(key) == spec.request_generations[i] &&
+              std::get<2>(key) == spec.layer_name &&
+              std::get<3>(key) == spec.group_idx) {
+            pages.insert(std::get<4>(key));
+          }
+        }
+        total += static_cast<int64_t>(pages.size());
+      }
+      pin_cost_sink().fetch_add(total, std::memory_order_relaxed);
+    }
+    if (check_pin_gather()) {
+      // Proof, not inspection, that the gather above is equivalent to the
+      // shape it replaced. Losing a pin here would let the planner move a page
+      // an in-flight task still reads, and nothing downstream would report it:
+      // the warm-pin intersection check in validate_plan only gets weaker when
+      // a pin goes missing. So the old formulation is kept alive and compared
+      // against, behind an environment switch, and any divergence throws with
+      // both lists in the message.
+      const auto reference = pending_pins();
+      for (size_t i = 0; i < spec.request_ids.size(); ++i) {
+        std::set<int64_t> expected;
+        if (!spec.warm_pins.empty()) {
+          expected.insert(spec.warm_pins[i].begin(), spec.warm_pins[i].end());
+        }
+        for (const auto& key : reference) {
+          if (std::get<0>(key) == spec.request_ids[i] &&
+              std::get<1>(key) == spec.request_generations[i] &&
+              std::get<2>(key) == spec.layer_name &&
+              std::get<3>(key) == spec.group_idx) {
+            expected.insert(std::get<4>(key));
+          }
+        }
+        const std::vector<int64_t> want(expected.begin(), expected.end());
+        if (want != item.plan_pins[i]) {
+          std::string message = "pin gather diverged for request " +
+                                spec.request_ids[i] + " want";
+          for (int64_t page : want) message += " " + std::to_string(page);
+          message += " got";
+          for (int64_t page : item.plan_pins[i]) {
+            message += " " + std::to_string(page);
+          }
+          TORCH_CHECK(false, message);
+        }
+      }
+    }
+    const int32_t* const table = spec.table_cpu.data_ptr<int32_t>();
+    const int64_t row_stride = spec.table_cpu.stride(0);
+    const int64_t col_stride = spec.table_cpu.stride(1);
+    for (size_t i = 0; i < spec.request_ids.size(); ++i) {
+      const int32_t* const begin = table + spec.row_indices[i] * row_stride;
+      std::vector<int64_t> row;
+      if (col_stride == 1) {
+        // One widening pass over a contiguous row instead of an index
+        // computation per page. submit_plan's sibling snapshot already reads
+        // rows this way, so the layout assumption is not new here; the strided
+        // loop below stays for any table that is not row-contiguous.
+        row.assign(begin, begin + spec.row_lens[i]);
+      } else {
+        row.reserve(spec.row_lens[i]);
+        for (int64_t j = 0; j < spec.row_lens[i]; ++j) {
+          row.push_back(begin[j * col_stride]);
+        }
+      }
+      item.rows.push_back(std::move(row));
+    }
+    const int64_t t_rows_copied = trace ? now_ns() : 0;
+    TORCH_CHECK(next_ticket_ < std::numeric_limits<int64_t>::max(),
+                "writeback ticket exhausted");
+    item.batch.ticket = {incarnation_, next_ticket_ + 1};
+    item.batch.layer_index = layers_.at(spec.layer_name);
+    item.batch.required_fetch_seq = spec.required_fetch_seq;
+    item.batch.remaps.reserve(entries_per_desc_);
+    item.batch.source_slots.reserve(entries_per_desc_);
+    item.batch.scratch_slots.reserve(entries_per_desc_);
+    item.batch.access_steps.reserve(entries_per_desc_);
+    item.batch.row_indices.reserve(entries_per_desc_);
+    item.batch.entries.reserve(entries_per_desc_);
+    item.batch.error.reserve(1024);
+    item.table_gpu = std::move(table_gpu);
+    if (prepared != nullptr) {
+      item.sources = validate_plan(item, *prepared, absolute_sources);
+      item.plans = *prepared;
+      prepare_results(item);
+      item.plan_ready = true;
+      item.armed = true;
+    }
+    const WritebackTicket ticket = item.batch.ticket;
+    track_live_identity(item.spec);
+    tasks_.emplace(ticket.sequence, std::move(item));
+    ++next_ticket_;
+    ++execution_slots_;
+    if (trace) {
+      // Reported only on the accepted path, so the count lines up with
+      // register_plan's. `rest` is the residual: ticket bookkeeping, the
+      // reserves, and the prepared-plan validation when one is supplied.
+      static thread_local PhaseStats s_validate, s_scan, s_pins_build,
+          s_pins_match, s_rows, s_rest, s_total, s_tasks;
+      const int64_t t_end = now_ns();
+      s_validate.add(t_validated - t_enter);
+      s_scan.add(t_scanned - t_validated);
+      s_pins_build.add(t_pins_built - t_scanned);
+      s_pins_match.add(t_pins_matched - t_pins_built);
+      s_rows.add(t_rows_copied - t_pins_matched);
+      s_rest.add(t_end - t_rows_copied);
+      s_total.add(t_end - t_enter);
+      // Not a duration: scaled by 1e6 so PhaseStats::p50_ms divides it back to
+      // a plain median in-flight task count, which is the multiplier both the
+      // predecessor scan and the pin gather are linear in.
+      s_tasks.add(static_cast<int64_t>(tasks_.size()) * 1000000);
+      if (s_total.count % kTraceEvery == 0) {
+        std::fprintf(stderr,
+                     "ukv-admission try_submit: n=%lld total_p50=%.3fms "
+                     "p99=%.3f max=%.3f | validate=%.3f inflight_scan=%.3f "
+                     "pins_seed=%.3f pins_gather=%.3f rows=%.3f rest=%.3f "
+                     "| reqs=%zu tasks_p50=%.0f "
+                     "| inflight_pin_calls=%lld inflight_pin_pages=%lld\n",
+                     static_cast<long long>(s_total.count), s_total.p50_ms(),
+                     s_total.p99_ms(), s_total.max_ms(), s_validate.p50_ms(),
+                     s_scan.p50_ms(), s_pins_build.p50_ms(),
+                     s_pins_match.p50_ms(), s_rows.p50_ms(), s_rest.p50_ms(),
+                     spec.request_ids.size(), s_tasks.p50_ms(),
+                     static_cast<long long>(
+                         inflight_pin_calls().load(std::memory_order_relaxed)),
+                     static_cast<long long>(
+                         inflight_pin_pages().load(std::memory_order_relaxed)));
+        for (PhaseStats* stat : {&s_validate, &s_scan, &s_pins_build,
+                                 &s_pins_match, &s_rows, &s_rest, &s_total,
+                                 &s_tasks}) {
+          stat->reset_window();
+        }
+      }
+    }
+    return {ticket, "accepted"};
+  }
+
+  std::vector<std::vector<int64_t>> block_rows(WritebackTicket ticket) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return task(ticket).rows;
+  }
+
+  std::vector<std::vector<int64_t>> planning_pins(WritebackTicket ticket) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return task(ticket).plan_pins;
+  }
+
+  void set_plan(WritebackTicket ticket, std::vector<AdmitPlanResult> plans,
+                const std::vector<int64_t>& absolute_source_slots = {}) {
+    // This call is the whole cost of the executor's plan-delivery segment, so
+    // split it: waiting on mutex_, the per-request validation, the per-request
+    // result copy, and the install.
+    const bool trace = admission_trace_enabled();
+    const int64_t t_enter = trace ? now_ns() : 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int64_t t_locked = trace ? now_ns() : 0;
+    check_executor();
+    check_accepting();
+    Task& item = task(ticket);
+    TORCH_CHECK(!item.plan_ready && !item.batch.cancelled,
+                "plan already supplied or task cancelled");
+    const int64_t t_checked = trace ? now_ns() : 0;
+    auto sources = validate_plan(item, plans, absolute_source_slots);
+    const int64_t t_validated = trace ? now_ns() : 0;
+    item.plans = std::move(plans);
+    prepare_results(item);
+    const int64_t t_prepared = trace ? now_ns() : 0;
+    item.sources = std::move(sources);
+    item.plan_ready = true;
+    if (trace) {
+      const int64_t t_end = now_ns();
+      static thread_local PhaseStats s_wait, s_check, s_validate, s_prepare,
+          s_install, s_total;
+      s_wait.add(t_locked - t_enter);
+      s_check.add(t_checked - t_locked);
+      s_validate.add(t_validated - t_checked);
+      s_prepare.add(t_prepared - t_validated);
+      s_install.add(t_end - t_prepared);
+      s_total.add(t_end - t_enter);
+      if (s_total.count % kTraceEvery == 0) {
+        std::fprintf(stderr,
+                     "ukv-admission set_plan: n=%lld | p99: wait=%.3f "
+                     "check=%.3f validate=%.3f prepare=%.3f install=%.3f "
+                     "total=%.3f | max: wait=%.3f validate=%.3f prepare=%.3f "
+                     "install=%.3f total=%.3f\n",
+                     static_cast<long long>(s_total.count), s_wait.p99_ms(),
+                     s_check.p99_ms(), s_validate.p99_ms(), s_prepare.p99_ms(),
+                     s_install.p99_ms(), s_total.p99_ms(), s_wait.max_ms(),
+                     s_validate.max_ms(), s_prepare.max_ms(), s_install.max_ms(),
+                     s_total.max_ms());
+        for (PhaseStats* stat : {&s_wait, &s_check, &s_validate, &s_prepare,
+                                 &s_install, &s_total}) {
+          stat->reset_window();
+        }
+      }
+    }
+  }
+
+  void mark_armed(WritebackTicket ticket) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    check_executor();
+    Task& item = task(ticket);
+    TORCH_CHECK(!item.batch.cancelled && !item.armed, "task already armed or cancelled");
+    item.armed = true;
+  }
+
+  void mark_inputs_retired(WritebackTicket ticket) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    check_executor();
+    Task& item = task(ticket);
+    item.inputs_retired = true;
+    settle(item);
+  }
+
+  WritebackBatch reserve(WritebackTicket ticket) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    check_executor();
+    check_accepting();
+    Task& item = task(ticket);
+    TORCH_CHECK(item.plan_ready && item.armed && !item.reserved &&
+                    !item.batch.cancelled,
+                "reserve requires a ready, armed, unreserved task");
+    validate_live_rows(item);
+    // Recheck pins from reservations that arrived after this plan snapshot.
+    //
+    // A pin only conflicts with a remap when every part of the identity
+    // agrees: same request, same generation, same layer, same group, same
+    // page. An entry from another layer names a different place entirely and
+    // can never match however its page number reads. So walking the ledger and
+    // rejecting on layer and group before looking at any page reaches exactly
+    // the same verdict as materialising every pin into one ordered set and
+    // querying it, which is what this used to do.
+    //
+    // That set was measured at 344 to 364 entries and 85 to 93 us to build,
+    // against 3 us to query, roughly 31700 times per rank, all under the
+    // ledger lock. Nearly every entry in it belonged to another layer, so the
+    // old shape copied each one into a sorted, string-keyed structure only to
+    // reject it. The submission path was relieved of the same pattern earlier.
+    const bool trace = admission_trace_enabled();
+    const int64_t t_enter = trace ? now_ns() : 0;
+    bool conflict = false;
+    for (const auto& plan : item.plans) {
+      for (const auto& remap : plan.remaps) {
+        for (const auto& [sequence, other] : tasks_) {
+          if (other.resources_released) continue;
+          for (const auto& r : other.batch.remaps) {
+            if (r.group_idx != remap.group_idx ||
+                r.request_generation != remap.request_generation ||
+                r.layer_name != remap.layer_name ||
+                r.request_id != remap.request_id) {
+              continue;
+            }
+            conflict = conflict ||
+                       r.logical_page_id == remap.logical_page_id ||
+                       r.logical_page_id == remap.victim_logical_page_id ||
+                       r.victim_logical_page_id == remap.logical_page_id ||
+                       r.victim_logical_page_id == remap.victim_logical_page_id;
+          }
+          if (other.spec.group_idx != remap.group_idx ||
+              other.spec.layer_name != remap.layer_name) {
+            continue;
+          }
+          for (size_t j = 0; j < other.spec.warm_pins.size(); ++j) {
+            if (other.spec.request_generations[j] != remap.request_generation ||
+                other.spec.request_ids[j] != remap.request_id) {
+              continue;
+            }
+            for (const int64_t page : other.spec.warm_pins[j]) {
+              conflict = conflict || page == remap.logical_page_id ||
+                         page == remap.victim_logical_page_id;
+            }
+          }
+        }
+      }
+    }
+    TORCH_CHECK(!conflict, "writeback remap intersects pending pins");
+    if (check_pin_gather()) {
+      // Same discipline as the submission-path rewrite: keep the old
+      // formulation alive behind a switch and require the two to agree, so
+      // equivalence is demonstrated rather than argued.
+      const auto pins = pending_pins();
+      bool reference = false;
+      for (const auto& plan : item.plans) {
+        for (const auto& remap : plan.remaps) {
+          reference = reference ||
+                      pins.count(pin(remap, remap.logical_page_id)) > 0 ||
+                      pins.count(pin(remap, remap.victim_logical_page_id)) > 0;
+        }
+      }
+      TORCH_CHECK(reference == conflict,
+                  "reserve conflict check diverged: set says ", reference,
+                  " scan says ", conflict);
+    }
+    if (trace) {
+      static thread_local PhaseStats s_scan;
+      s_scan.add(now_ns() - t_enter);
+      if (s_scan.count % kTraceEvery == 0) {
+        std::fprintf(stderr,
+                     "ukv-admission reserve recheck: n=%lld scan_p50=%.3fms "
+                     "p99=%.3f max=%.3f | tasks=%zu\n",
+                     static_cast<long long>(s_scan.count), s_scan.p50_ms(),
+                     s_scan.p99_ms(), s_scan.max_ms(), tasks_.size());
+        s_scan.reset_window();
+      }
+    }
+    auto& batch = item.batch;
+    size_t source_index = 0;
+    for (size_t i = 0; i < item.plans.size(); ++i) {
+      const auto& plan = item.plans[i];
+      for (const auto& remap : plan.remaps) {
+        const int64_t source = item.sources[source_index++];
+        if (batch.descriptor_slot < 0) {
+          const int64_t slot = batch.layer_index % descriptor_slots_;
+          if (descriptors_.count(slot)) {
+            ++descriptor_fallbacks_;
+            batch.results[i].fallback.push_back(remap.logical_page_id);
+            continue;
+          }
+          TORCH_CHECK(next_seq_ < std::numeric_limits<int64_t>::max(),
+                      "writeback sequence exhausted");
+          batch.descriptor_slot = slot;
+          batch.writeback_seq = ++next_seq_;
+          descriptors_[slot] = ticket.sequence;
+        }
+        if (batch.remaps.size() >= static_cast<size_t>(entries_per_desc_)) {
+          ++descriptor_fallbacks_;
+          batch.results[i].fallback.push_back(remap.logical_page_id);
+          continue;
+        }
+        if (pending_ >= max_pending_ || free_slots_.empty()) {
+          ++transient_fallbacks_;
+          batch.results[i].fallback.push_back(remap.logical_page_id);
+          if (batch.remaps.empty()) {
+            descriptors_.erase(batch.descriptor_slot);
+            batch.descriptor_slot = -1;
+          }
+          continue;
+        }
+        const int64_t scratch_slot = *free_slots_.begin();
+        free_slots_.erase(free_slots_.begin());
+        batch.remaps.push_back(remap);
+        batch.source_slots.push_back(source);
+        batch.scratch_slots.push_back(scratch_slot);
+        batch.access_steps.push_back(plan.access_step);
+        batch.row_indices.push_back(item.spec.row_indices[i]);
+        batch.entries.push_back({item.spec.producer_ids[i], remap.request_generation,
+                                 remap.victim_logical_page_id, remap.logical_page_id,
+                                 scratch_slot});
+        batch.results[i].remaps.push_back(remap);
+        ++pending_;
+      }
+    }
+    item.reserved = true;
+    item.ack = batch.remaps.empty();
+    return batch;
+  }
+
+  void mark_started(WritebackTicket ticket) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    check_executor();
+    check_accepting();
+    Task& item = task(ticket);
+    TORCH_CHECK(item.reserved && !item.started && !item.batch.cancelled,
+                "execution requires an unstarted reservation");
+    validate_live_rows(item);
+    item.started = true;
+  }
+
+  void mark_host_enqueued(WritebackTicket ticket) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    check_executor();
+    Task& item = task(ticket);
+    TORCH_CHECK(item.started && !item.host_enqueued, "invalid host completion");
+    item.host_enqueued = true;
+    publish_result(item);
+    settle(item);
+  }
+
+  void mark_gpu_retired(WritebackTicket ticket) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    check_executor();
+    Task& item = task(ticket);
+    TORCH_CHECK(item.started, "GPU retirement requires started work");
+    item.gpu_retired = true;
+    settle(item);
+  }
+
+  bool observe_ack(int64_t incarnation, int64_t slot, int64_t expected_seq,
+                   int64_t ready, int64_t completion_seq, int64_t fault_code = 0,
+                   int64_t fault_detail = 0) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    check_executor();
+    if (incarnation != incarnation_) return false;
+    TORCH_CHECK(slot >= 0 && slot < descriptor_slots_, "ACK slot out of range");
+    const auto found = descriptors_.find(slot);
+    if (found == descriptors_.end()) return false;
+    Task& item = tasks_.at(found->second);
+    if (item.failed || !item.started || item.batch.writeback_seq != expected_seq || ready != 0 ||
+        completion_seq < expected_seq) return false;
+    if (completion_seq != expected_seq || fault_code != 0) {
+      failure_ = "writeback ACK mismatch or fault: slot=" + std::to_string(slot) +
+          " expected=" + std::to_string(expected_seq) +
+          " completion=" + std::to_string(completion_seq) +
+          " fault=" + std::to_string(fault_code) + "/" + std::to_string(fault_detail);
+      accepting_ = false;
+      item.failed = true;
+      item.batch.failed = true;
+      item.batch.error.assign(failure_.data(), std::min<size_t>(failure_.size(), 1024));
+      publish_result(item);
+      TORCH_CHECK(false, failure_);
+    }
+    item.ack = true;
+    settle(item);
+    return true;
+  }
+
+  void cancel(WritebackTicket ticket) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    check_executor();
+    cancel_locked(task(ticket));
+  }
+
+  // ``pending_only`` drops ready records the caller has already fully applied.
+  // Such a record lingers only until the peer acks, so re-offering it costs a
+  // whole batch copy plus a no-op cursor confirmation on every poll. Defaults
+  // off so the unqualified call keeps returning every ready record; shutdown
+  // in particular must leave it off, because it reclaims a published-but-
+  // unreturned ticket out of the result set itself.
+  std::vector<WritebackBatch> results(bool pending_only = false) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<WritebackBatch> out;
+    for (const auto& [sequence, item] : tasks_) {
+      if (!item.result_ready) continue;
+      if (pending_only && !replay_pending(item)) continue;
+      out.push_back(item.batch);
+    }
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+      return a.order < b.order;
+    });
+    return out;
+  }
+
+  void confirm_result(int64_t order, int64_t request_applied,
+                      int64_t archive_applied, bool terminal_consumed = false) {
+    // Node destruction (including TensorImpl/Python ownership) is outside locks.
+    decltype(tasks_)::node_type reclaimed;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto found = std::find_if(tasks_.begin(), tasks_.end(), [&](const auto& entry) {
+      return order > 0 && entry.second.result_ready && entry.second.batch.order == order;
+    });
+    TORCH_CHECK(found != tasks_.end(), "unknown completion order");
+    Task& item = found->second;
+    auto& batch = item.batch;
+    const int64_t n = applied_target(batch);
+    TORCH_CHECK(request_applied >= static_cast<int64_t>(batch.request_applied) &&
+                    request_applied <= n &&
+                    archive_applied >= static_cast<int64_t>(batch.archive_applied) &&
+                    archive_applied <= request_applied,
+                "invalid completion replay cursor");
+    for (const auto& [sequence, previous_item] : tasks_) {
+      const auto& previous = previous_item.batch;
+      if (previous.order == 0 || previous.order >= order) continue;
+      const size_t count = static_cast<size_t>(applied_target(previous));
+      TORCH_CHECK(previous.request_applied == count && previous.archive_applied == count,
+                  "completion replay must confirm a published prefix");
+    }
+    TORCH_CHECK(!terminal_consumed || (batch.terminal && request_applied == n &&
+                                       archive_applied == n),
+                "terminal completion is not ready for consumption");
+    batch.request_applied = static_cast<size_t>(request_applied);
+    batch.archive_applied = static_cast<size_t>(archive_applied);
+    if (terminal_consumed) {
+      untrack_live_identity(found->second.spec);
+      reclaimed = tasks_.extract(found);
+    }
+  }
+
+  // Drop every record the executor has finished with, and report what went.
+  //
+  // This replaces the per-remap ``confirm_result`` round trip for callers that
+  // read the block table itself rather than the returned remap list. Such a
+  // caller owes the ledger exactly one thing: this release. The reason it
+  // cannot be done by the executor is ownership, not consumption -- a record
+  // pins the caller's tensors and the planner's inputs so the executor's
+  // asynchronous copies cannot read freed memory, and dropping the last
+  // reference may run Python teardown, which only the calling thread may do.
+  //
+  // The dropped records land in ``reclaimed`` instead of being destroyed here:
+  // destruction must stay outside the lock, because the last reference can
+  // need the GIL while a GIL holder is already blocked on this mutex.
+  ReleasedWritebacks release_finished_bulk(std::vector<TaskNode>& reclaimed) {
+    ReleasedWritebacks out;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = tasks_.begin(); it != tasks_.end();) {
+      Task& item = it->second;
+      if (item.failed) {
+        if (out.error.empty()) out.error = item.batch.error;
+        ++it;
+        continue;
+      }
+      if (!item.batch.terminal) {
+        ++it;
+        continue;
+      }
+      out.released.push_back(item.batch.ticket.sequence);
+      untrack_live_identity(item.spec);
+      reclaimed.push_back(tasks_.extract(it++));
+    }
+    return out;
+  }
+
+  // Drop a released record's own tensor references on the calling thread; the
+  // last one can need the GIL. The planner owner is typed by the admission
+  // worker, which strips it through ``planner_owner``.
+  static void release_tensors(TaskNode& node) {
+    Task& item = node.mapped();
+    item.spec.table_cpu.reset();
+    item.spec.source_cache.reset();
+    item.spec.persistent_cache.reset();
+    item.table_gpu.reset();
+  }
+
+  static std::shared_ptr<void>& planner_owner(TaskNode& node) {
+    return node.mapped().planner_owner;
+  }
+
+  // Hand stripped records to the background reclaimer: at a few hundred small
+  // host allocations per record, freeing them was most of the release cost.
+  void reclaim(std::vector<TaskNode> stripped) {
+    if (!stripped.empty()) reclaimer_.push(std::move(stripped));
+  }
+
+  WritebackSnapshot snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    WritebackSnapshot out;
+    out.metrics = {{"pending", pending_}, {"committed", committed_},
+                   {"transient_fallbacks", transient_fallbacks_},
+                   {"bounded_wait_count", bounded_wait_count_},
+                   {"bounded_wait_time_ns", bounded_wait_time_ns_}};
+    out.free_scratch_slots = static_cast<int64_t>(free_slots_.size());
+    out.next_seq = next_seq_;
+    out.execution_slots = execution_slots_;
+    out.has_inflight = !tasks_.empty();
+    out.ready = ready_;
+    out.closed = closed_;
+    out.failure = failure_;
+    for (const auto& [sequence, item] : tasks_) {
+      if (!item.result_ready) continue;
+      ++out.unreplayed_records;
+      if (!replay_pending(item)) ++out.stranded_records;
+    }
+    out.pins = pending_pins();
+    for (const auto& [sequence, item] : tasks_) {
+      out.pending_request_ids.insert(item.spec.request_ids.begin(), item.spec.request_ids.end());
+      if (!item.reserved && !item.batch.cancelled) ++out.queued_jobs;
+    }
+    for (const auto& [slot, sequence] : descriptors_) {
+      const auto& batch = tasks_.at(sequence).batch;
+      out.descriptors[{slot, batch.writeback_seq}] = batch.remaps.size();
+    }
+    return out;
+  }
+
+  void record_bounded_wait(int64_t elapsed_ns) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++bounded_wait_count_;
+    bounded_wait_time_ns_ += elapsed_ns;
+    // Cumulative and never reset, so a caller can difference it across a step
+    // boundary and learn how much of that step the model thread spent parked
+    // here. The bounded_wait_* pair above is cumulative too, but it counts only
+    // the waits; without a boundary reading there is no way to tell whether
+    // they are a few percent of a step or the whole of it, and that is exactly
+    // the question that decides whether shortening them is worth anything.
+    blocked_ns_ += elapsed_ns;
+  }
+
+  // Nanoseconds this caller's thread has spent inside a blocking wait for the
+  // life of the ledger. Read at two step boundaries and difference.
+  int64_t blocked_time_ns() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return blocked_ns_;
+  }
+
+  std::map<std::string, bool> task_state(WritebackTicket ticket) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const Task& item = task(ticket);
+    return {{"plan_ready", item.plan_ready}, {"armed", item.armed},
+            {"plan_delivered", item.plan_delivered},
+            {"grouping_retired", item.grouping_retired},
+            {"inputs_retired", item.inputs_retired}, {"reserved", item.reserved},
+            {"started", item.started}, {"host_enqueued", item.host_enqueued},
+            {"gpu_retired", item.gpu_retired}, {"ack", item.ack},
+            {"resources_released", item.resources_released},
+            {"terminal", item.batch.terminal}, {"cancelled", item.batch.cancelled},
+            {"failed", item.failed}};
+  }
+
+  void close(bool remote_stopped = false) {
+    at::Tensor reclaimed;
+    std::lock_guard<std::mutex> lock(mutex_);
+    TORCH_CHECK(!bound_, "bound writeback ledger must close through its worker");
+    if (closed_) return;
+    accepting_ = false;
+    TORCH_CHECK(tasks_.empty(), "writeback ledger close has in-flight work or replay");
+    TORCH_CHECK(remote_stopped,
+                "writeback ledger close requires verified remote stop");
+    reclaimed = std::move(scratch_);
+    descriptor_ptr_ = 0;
+    ready_ = false;
+    closed_ = true;
+  }
+
+ private:
+  static std::optional<uintptr_t> view_bytes(const at::Tensor& tensor) {
+    const auto limit = std::numeric_limits<uintptr_t>::max();
+    uintptr_t last = 0;
+    for (int64_t dim = 0; dim < tensor.dim(); ++dim) {
+      if (tensor.stride(dim) < 0) return std::nullopt;
+      const auto count = static_cast<uintptr_t>(tensor.size(dim) - 1);
+      const auto stride = static_cast<uintptr_t>(tensor.stride(dim));
+      if (stride && count > (limit - last) / stride) return std::nullopt;
+      last += count * stride;
+    }
+    const auto element = static_cast<uintptr_t>(tensor.element_size());
+    if (last >= limit / element) return std::nullopt;
+    return (last + 1) * element;
+  }
+
+  // Only recognize pages that are contiguous internally, separated by one
+  // positive block stride. Unknown layouts retain the conservative dependency.
+  static std::optional<std::pair<uintptr_t, uintptr_t>> packed_page_bytes(
+      const at::Tensor& tensor) {
+    if (tensor.dim() != 3 || tensor.stride(0) <= 0) return std::nullopt;
+    const auto limit = std::numeric_limits<uintptr_t>::max();
+    uintptr_t width = tensor.element_size();
+    for (int64_t dim = 2; dim > 0; --dim) {
+      if (tensor.size(dim) > 1 &&
+          (tensor.stride(dim) < 0 ||
+           static_cast<uintptr_t>(tensor.stride(dim)) !=
+               width / tensor.element_size())) return std::nullopt;
+      const auto count = static_cast<uintptr_t>(tensor.size(dim));
+      if (count > limit / width) return std::nullopt;
+      width *= count;
+    }
+    const auto stride = static_cast<uintptr_t>(tensor.stride(0));
+    if (stride > limit / tensor.element_size()) return std::nullopt;
+    const auto step = stride * tensor.element_size();
+    if (width > step) return std::nullopt;
+    return std::make_pair(step, width);
+  }
+
+  static bool views_may_overlap(const at::Tensor& a, const at::Tensor& b) {
+    if (!a.defined() || !b.defined() || a.device() != b.device() ||
+        a.numel() == 0 || b.numel() == 0) return false;
+    if (a.layout() != at::kStrided || b.layout() != at::kStrided) return true;
+    const auto a_bytes = view_bytes(a), b_bytes = view_bytes(b);
+    if (!a_bytes || !b_bytes) return true;
+    const auto pa = reinterpret_cast<uintptr_t>(a.data_ptr());
+    const auto pb = reinterpret_cast<uintptr_t>(b.data_ptr());
+    const auto limit = std::numeric_limits<uintptr_t>::max();
+    if (*a_bytes > limit - pa || *b_bytes > limit - pb) return true;
+    if (pa <= pb ? pb - pa >= *a_bytes : pa - pb >= *b_bytes) return false;
+    const auto a_page = packed_page_bytes(a), b_page = packed_page_bytes(b);
+    if (!a_page || !b_page || a_page->first != b_page->first) return true;
+    const auto step = a_page->first;
+    const auto delta = (pa <= pb ? pb - pa : pa - pb) % step;
+    const auto first_width = pa <= pb ? a_page->second : b_page->second;
+    const auto second_width = pa <= pb ? b_page->second : a_page->second;
+    // Prove disjointness even for infinitely repeated pages. This also checks
+    // the neighboring block, not merely the two pages at their first address.
+    return !(delta >= first_width && second_width <= step - delta);
+  }
+
+  static bool aliases(const at::Tensor& a, const at::Tensor& b) {
+    if (!a.defined() || !b.defined() || a.device() != b.device()) return false;
+    const auto& sa = a.storage();
+    const auto& sb = b.storage();
+    if (sa.is_alias_of(sb)) return true;
+    // External buffers can have distinct StorageImpls over overlapping bytes.
+    if (sa.nbytes() == 0 || sb.nbytes() == 0) return false;
+    const auto pa = reinterpret_cast<uintptr_t>(sa.data());
+    const auto pb = reinterpret_cast<uintptr_t>(sb.data());
+    return pa <= pb ? pb - pa < sa.nbytes() : pa - pb < sb.nbytes();
+  }
+
+  static bool staging_overlaps(const WritebackTaskSpec& a,
+                                const WritebackTaskSpec& b) {
+    if (!aliases(a.source_cache, b.source_cache)) return false;
+    if (a.source_cache.data_ptr() != b.source_cache.data_ptr() ||
+        a.source_cache.strides() != b.source_cache.strides()) return true;
+    return a.staging_slot_base < b.staging_slot_base + b.staging_slot_count &&
+           b.staging_slot_base < a.staging_slot_base + a.staging_slot_count;
+  }
+
+  void check_accepting() const {
+    TORCH_CHECK(failure_.empty(), failure_);
+    TORCH_CHECK(accepting_ && !closed_, "writeback ledger is closed to submissions");
+  }
+
+  Task& task(WritebackTicket ticket) {
+    TORCH_CHECK(ticket.incarnation == incarnation_, "stale writeback incarnation");
+    auto found = tasks_.find(ticket.sequence);
+    TORCH_CHECK(found != tasks_.end(), "unknown writeback ticket");
+    return found->second;
+  }
+  const Task& task(WritebackTicket ticket) const {
+    return const_cast<WritebackLedger*>(this)->task(ticket);
+  }
+
+  void validate_spec(const WritebackTaskSpec& spec) const {
+    const size_t n = spec.request_ids.size();
+    TORCH_CHECK(spec.group_idx >= 0 && spec.required_fetch_seq >= 0 &&
+                    spec.request_generations.size() == n && spec.producer_ids.size() == n &&
+                    spec.row_indices.size() == n && spec.row_lens.size() == n &&
+                    (spec.warm_pins.empty() || spec.warm_pins.size() == n),
+                "invalid writeback request arrays");
+    TORCH_CHECK(spec.table_cpu.defined() && spec.table_cpu.is_cpu() &&
+                    spec.table_cpu.dim() == 2 && spec.table_cpu.scalar_type() == at::kInt &&
+                    spec.table_cpu.stride(0) > 0 && spec.table_cpu.stride(1) > 0,
+                "writeback table must be a positive-stride CPU int32 matrix");
+    for (const auto* cache : {&spec.source_cache, &spec.persistent_cache}) {
+      TORCH_CHECK(cache->defined() && cache->dim() == 3 && cache->size(0) > 0 &&
+                      cache->device() == scratch_.device() &&
+                      cache->scalar_type() == scratch_.scalar_type() &&
+                      cache->sizes().slice(1) == scratch_.sizes().slice(1),
+                  "writeback cache geometry mismatch");
+    }
+    TORCH_CHECK(spec.staging_slot_base >= 0 && spec.staging_slot_count >= 0 &&
+                    spec.staging_slot_base <= spec.source_cache.size(0) &&
+                    spec.staging_slot_count <= spec.source_cache.size(0) - spec.staging_slot_base,
+                "writeback staging partition out of range");
+    std::set<std::string> ids;
+    std::set<int64_t> rows, producers;
+    for (size_t i = 0; i < n; ++i) {
+      TORCH_CHECK(!spec.request_ids[i].empty() && ids.insert(spec.request_ids[i]).second &&
+                      spec.request_generations[i] >= 0 &&
+                      spec.request_generations[i] <= std::numeric_limits<uint32_t>::max() &&
+                      spec.producer_ids[i] > 0 && producers.insert(spec.producer_ids[i]).second,
+                  "invalid request identity or generation");
+      TORCH_CHECK(spec.row_indices[i] >= 0 && spec.row_indices[i] < spec.table_cpu.size(0) &&
+                      rows.insert(spec.row_indices[i]).second && spec.row_lens[i] >= 0 &&
+                      spec.row_lens[i] <= spec.table_cpu.size(1),
+                  "writeback row index or length out of range");
+      if (!spec.warm_pins.empty()) {
+        for (int64_t page : spec.warm_pins[i]) {
+          TORCH_CHECK(page >= 0 && page < spec.row_lens[i], "warm pin outside row");
+        }
+      }
+    }
+  }
+
+  // UNIFIED_KV_VALIDATE_PLAN controls the per-request plan checks that run on
+  // the ukv-writeback thread. They are OFF by default: they cost ~1.8 ms per
+  // call (7 ms peak) inside WritebackWorker::State::mutex, which is what
+  // arm_native and deliver_plan queue behind, and a bs=128 proof run over
+  // 147k calls per rank recorded zero failures. Nothing downstream reads a
+  // value computed only by a check, and everything asserted here is covered
+  // by tests/v1/unified_kv/test_worker_lru_cpp.py, which re-enables them.
+  //
+  //   unset / "0" / "off" -> skip the checks (default)
+  //   "1"                 -> validate and throw
+  //   "count"             -> validate, count failures, do NOT throw
+  //
+  // Set it to "1" or "count" when chasing an accuracy problem or any other
+  // writeback anomaly: a failure here means a plan disagreed with the ledger's
+  // live row / pin state, which is otherwise silent.
+  static int plan_validate_mode() {
+    static const int mode = [] {
+      const char* env = std::getenv("UNIFIED_KV_VALIDATE_PLAN");
+      if (env == nullptr || *env == '\0') return 0;
+      const std::string value(env);
+      if (value == "0" || value == "off") return 0;
+      if (value == "count") return 2;
+      return 1;
+    }();
+    return mode;
+  }
+
+  struct PlanCheckStats {
+    std::atomic<int64_t> calls{0};
+    std::atomic<int64_t> failures{0};
+  };
+  static PlanCheckStats& plan_check_stats() {
+    static PlanCheckStats s;
+    return s;
+  }
+
+  std::vector<int64_t> validate_plan(
+      const Task& item, const std::vector<AdmitPlanResult>& plans,
+      const std::vector<int64_t>& absolute_sources) const {
+    const int mode = plan_validate_mode();
+    PlanCheckStats& stats = plan_check_stats();
+    const int64_t call = mode == 0
+        ? 0
+        : stats.calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    // The predicate is evaluated only when the checks are on, so skipping them
+    // also skips the ordered-set insertions that made this call expensive.
+    auto guard = [&](auto&& ok, const char* msg) {
+      if (mode == 0 || ok()) return;
+      const int64_t n = stats.failures.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 5) {
+        std::fprintf(stderr, "ukv-admission plan_check FAILURE: %s\n", msg);
+      }
+      if (mode == 1) TORCH_CHECK(false, "%s", msg);
+    };
+    const auto& spec = item.spec;
+    guard([&] { return plans.size() == spec.request_ids.size(); },
+          "plan request count mismatch");
+    std::vector<int64_t> sources;
+    std::set<int64_t> targets, source_slots;
+    std::set<WritebackPin> pages;
+    for (size_t i = 0; i < plans.size(); ++i) {
+      const auto& plan = plans[i];
+      guard([&] {
+        return plan.request_id == spec.request_ids[i] &&
+               plan.request_generation == spec.request_generations[i] &&
+               plan.row_index == spec.row_indices[i] &&
+               plan.row_length == spec.row_lens[i] && plan.access_step >= 0;
+      }, "plan identity, generation or row changed");
+      for (const auto& r : plan.remaps) {
+        guard([&] {
+          return r.request_id == plan.request_id &&
+                 r.request_generation == plan.request_generation &&
+                 r.layer_name == spec.layer_name && r.group_idx == spec.group_idx;
+        }, "remap identity or generation mismatch");
+        guard([&] {
+          return r.victim_logical_page_id >= 0 && r.logical_page_id >= 0 &&
+                 r.victim_logical_page_id != r.logical_page_id &&
+                 r.victim_logical_page_id < plan.row_length &&
+                 r.logical_page_id < plan.row_length && r.target_block_id >= 0 &&
+                 r.target_block_id < spec.persistent_cache.size(0) &&
+                 r.target_block_id <= std::numeric_limits<int32_t>::max();
+        }, "remap page or target block out of range");
+        const auto& row = item.rows[i];
+        guard([&] {
+          return row[r.victim_logical_page_id] == r.target_block_id &&
+                 row[r.logical_page_id] == kRemotePageBlockId;
+        }, "remap expected-old mapping mismatch");
+        guard([&] {
+          return targets.insert(r.target_block_id).second &&
+                 pages.insert(pin(r, r.logical_page_id)).second &&
+                 pages.insert(pin(r, r.victim_logical_page_id)).second;
+        }, "overlapping writeback remaps");
+        if (!item.plan_pins[i].empty()) {
+          const auto& warm = item.plan_pins[i];
+          guard([&] {
+            return std::find(warm.begin(), warm.end(), r.logical_page_id) == warm.end() &&
+                   std::find(warm.begin(), warm.end(), r.victim_logical_page_id) == warm.end();
+          }, "remap intersects warm pins");
+        }
+        int64_t slot;
+        if (spec.compact_slots) {
+          guard([&] {
+            return absolute_sources.empty() && r.compact_slot >= 0 &&
+                   r.compact_slot < spec.staging_slot_count;
+          }, "invalid compact source offset");
+          slot = spec.staging_slot_base + r.compact_slot;
+        } else {
+          guard([&] { return sources.size() < absolute_sources.size(); },
+                "missing absolute source slot");
+          slot = absolute_sources.at(sources.size());
+          guard([&] {
+            return slot >= spec.staging_slot_base &&
+                   slot - spec.staging_slot_base < spec.staging_slot_count;
+          }, "absolute source slot outside partition");
+        }
+        const int64_t fields[] = {spec.producer_ids[i], r.request_generation,
+                                   r.victim_logical_page_id, r.logical_page_id, 0};
+        (void)ukv_writeback::make_entry(fields);
+        guard([&] { return source_slots.insert(slot).second; },
+              "duplicate writeback source slot");
+        sources.push_back(slot);
+      }
+      for (int64_t page : plan.fallback) {
+        guard([&] { return page >= 0 && page < plan.row_length; },
+              "fallback page outside row");
+      }
+    }
+
+    guard([&] {
+      return spec.compact_slots || sources.size() == absolute_sources.size();
+    }, "absolute source slot count mismatch");
+    if (mode != 0 && call % kTraceEvery == 0) {
+      std::fprintf(stderr,
+                   "ukv-admission plan_check: calls=%lld failures=%lld mode=%d\n",
+                   static_cast<long long>(stats.calls.load(std::memory_order_relaxed)),
+                   static_cast<long long>(stats.failures.load(std::memory_order_relaxed)),
+                   mode);
+    }
+    return sources;
+  }
+
+  static WritebackPin pin(const RemapEntry& r, int64_t page) {
+    return {r.request_id, r.request_generation, r.layer_name, r.group_idx, page};
+  }
+
+  std::set<WritebackPin> pending_pins() const {
+    std::set<WritebackPin> pins;
+    for (const auto& [sequence, item] : tasks_) {
+      if (item.resources_released) continue;
+      for (const auto& r : item.batch.remaps) {
+        pins.insert(pin(r, r.logical_page_id));
+        pins.insert(pin(r, r.victim_logical_page_id));
+      }
+      for (size_t i = 0; i < item.spec.warm_pins.size(); ++i) {
+        for (int64_t page : item.spec.warm_pins[i]) {
+          pins.emplace(item.spec.request_ids[i], item.spec.request_generations[i],
+                       item.spec.layer_name, item.spec.group_idx, page);
+        }
+      }
+    }
+    return pins;
+  }
+
+  void validate_live_rows(const Task& item) const {
+    const auto& spec = item.spec;
+    const int32_t* table = spec.table_cpu.data_ptr<int32_t>();
+    for (size_t i = 0; i < item.plans.size(); ++i) {
+      const int64_t base = spec.row_indices[i] * spec.table_cpu.stride(0);
+      for (const auto& r : item.plans[i].remaps) {
+        TORCH_CHECK(table[base + r.victim_logical_page_id * spec.table_cpu.stride(1)] == r.target_block_id &&
+                        table[base + r.logical_page_id * spec.table_cpu.stride(1)] == kRemotePageBlockId,
+                    "live expected-old mapping mismatch");
+      }
+    }
+  }
+
+  static void prepare_results(Task& item) {
+    std::vector<AdmitPlanResult> results;
+    results.reserve(item.plans.size());
+    for (const auto& plan : item.plans) {
+      results.push_back(AdmitPlanResult{
+          plan.request_id, plan.request_generation, plan.access_step,
+          {}, plan.fallback, plan.row_index, plan.row_length});
+    }
+    item.batch.results = std::move(results);
+  }
+
+  void cancel_locked(Task& item) {
+    TORCH_CHECK(!item.started, "cannot cancel started writeback");
+    if (item.batch.cancelled) return;
+    item.batch.cancelled = true;
+    publish_result(item);
+    settle(item);
+  }
+
+  // How many remaps the caller is expected to replay. A cancelled batch, and a
+  // failed one that never published, expose none: their pages never moved.
+  int64_t applied_target(const WritebackBatch& batch) const {
+    return batch.cancelled || (batch.failed && !batch.published && bound_)
+               ? 0 : static_cast<int64_t>(batch.remaps.size());
+  }
+
+  // Whether handing this record to the caller can still change anything. Once
+  // every remap is applied, a record lingers only until the peer acks, and
+  // re-offering it costs a full batch copy plus a no-op cursor confirmation on
+  // every reap. Failed and terminal records stay visible: the caller raises
+  // from the former and releases the task slot through the latter.
+  bool replay_pending(const Task& item) const {
+    const WritebackBatch& batch = item.batch;
+    if (batch.terminal || batch.failed) return true;
+    const int64_t target = applied_target(batch);
+    return static_cast<int64_t>(batch.request_applied) < target ||
+           static_cast<int64_t>(batch.archive_applied) < target;
+  }
+
+  void publish_result(Task& item) {
+    // The task's durable result storage was allocated before acceptance.
+    if (item.batch.order == 0) item.batch.order = ++next_order_;
+    item.result_ready = true;
+  }
+
+  int64_t reserve_result_order(WritebackTicket ticket) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& batch = task(ticket).batch;
+    if (batch.order == 0) batch.order = ++next_order_;
+    return batch.order;
+  }
+
+  void mark_published(WritebackTicket ticket) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& item = task(ticket);
+    item.batch.published = true;
+    publish_result(item);
+  }
+
+  void check_executor() const {
+    TORCH_CHECK(!bound_ || executor_thread_ == std::this_thread::get_id(),
+                "bound writeback ledger transitions belong to its worker");
+  }
+
+  void fail(WritebackTicket ticket, const std::string& message) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    accepting_ = false;
+    if (failure_.empty()) failure_.assign(message.data(),
+                                         std::min<size_t>(message.size(), 1024));
+    auto mark_failed = [&](Task& item) {
+      item.failed = true;
+      item.batch.failed = true;
+      item.batch.error.assign(message.data(), std::min<size_t>(message.size(), 1024));
+      publish_result(item);
+    };
+    if (ticket.sequence != 0) {
+      mark_failed(task(ticket));
+    } else {
+      for (auto& [sequence, item] : tasks_) {
+        if (!item.batch.terminal) mark_failed(item);
+      }
+    }
+  }
+
+  bool phase_reached(WritebackTicket ticket, const std::string& phase) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto& item = task(ticket);
+    if (phase == "terminal") return item.batch.terminal;
+    if (phase == "host_enqueued") return item.host_enqueued;
+    if (phase == "gpu_retired") return item.gpu_retired;
+    if (phase == "plan_ready") return item.plan_ready;
+    if (phase == "plan_delivered") return item.plan_delivered;
+    if (phase == "grouping_retired") return item.grouping_retired;
+    if (phase == "armed") return item.armed;
+    if (phase == "inputs_retired") return item.inputs_retired;
+    return item.ack;
+  }
+
+  void settle(Task& item) {
+    const bool local_done = item.host_enqueued && item.gpu_retired;
+    if (!item.resources_released && !item.failed &&
+        ((item.batch.cancelled && item.inputs_retired) || (local_done && item.ack))) {
+      for (int64_t slot : item.batch.scratch_slots) free_slots_.insert(slot);
+      pending_ -= static_cast<int64_t>(item.batch.remaps.size());
+      if (!item.batch.cancelled) committed_ += item.batch.remaps.size();
+      if (item.batch.descriptor_slot >= 0) descriptors_.erase(item.batch.descriptor_slot);
+      item.resources_released = true;
+    }
+    if (item.execution_slot && item.inputs_retired && (local_done || item.batch.cancelled)) {
+      item.execution_slot = false;
+      --execution_slots_;
+      // Tensor ownership is reclaimed by confirm_result on the caller thread.
+    }
+    item.batch.terminal = item.resources_released && !item.execution_slot;
+  }
+
+  at::Tensor scratch_;
+  int64_t descriptor_ptr_, descriptor_slots_, entries_per_desc_;
+  int64_t task_capacity_, completion_capacity_, max_pending_, incarnation_;
+  int64_t next_ticket_ = 0, next_seq_ = 0, next_order_ = 0, execution_slots_ = 0;
+  int64_t pending_ = 0, committed_ = 0, transient_fallbacks_ = 0;
+  int64_t descriptor_fallbacks_ = 0;
+  // Caller-side bounded waits on a native water mark, in the same units the
+  // Python reference coordinator reports: a call that found the phase already
+  // reached is not a wait, so it is not counted.
+  int64_t bounded_wait_count_ = 0, bounded_wait_time_ns_ = 0;
+  int64_t blocked_ns_ = 0;
+  bool ready_ = false, accepting_ = true, closed_ = false;
+  std::string failure_;
+  std::map<std::string, int64_t> layers_;
+  std::set<int64_t> free_slots_;
+  std::map<int64_t, Task> tasks_;
+  // Live request identities, keyed by request id. One id spans every in-flight
+  // task of its cohort (one task per layer group per step), so entries are
+  // reference-counted. It exists so the identity invariant in try_submit can be
+  // answered with one lookup per incoming request instead of a cross-product
+  // scan over every in-flight task's request list.
+  struct LiveIdentity {
+    int64_t generation = 0;
+    int64_t producer = 0;
+    int64_t refs = 0;
+  };
+  std::unordered_map<std::string, LiveIdentity> live_identity_;
+
+  void track_live_identity(const WritebackTaskSpec& spec) {
+    for (size_t i = 0; i < spec.request_ids.size(); ++i) {
+      auto& slot = live_identity_[spec.request_ids[i]];
+      if (slot.refs == 0) {
+        slot.generation = spec.request_generations[i];
+        slot.producer = spec.producer_ids[i];
+      }
+      ++slot.refs;
+    }
+  }
+
+  void untrack_live_identity(const WritebackTaskSpec& spec) {
+    for (const auto& rid : spec.request_ids) {
+      auto found = live_identity_.find(rid);
+      if (found == live_identity_.end()) continue;
+      if (--found->second.refs <= 0) live_identity_.erase(found);
+    }
+  }
+
+  void check_live_identity(const WritebackTaskSpec& spec) const {
+    for (size_t i = 0; i < spec.request_ids.size(); ++i) {
+      auto found = live_identity_.find(spec.request_ids[i]);
+      if (found == live_identity_.end()) continue;
+      TORCH_CHECK(found->second.generation == spec.request_generations[i] &&
+                      found->second.producer == spec.producer_ids[i],
+                  "request identity changed while writeback is in flight");
+    }
+  }
+  std::map<int64_t, int64_t> descriptors_;
+  bool bound_ = false;
+  std::thread::id executor_thread_;
+  mutable std::mutex mutex_;
+  BackgroundReclaimer<std::vector<TaskNode>> reclaimer_;
+};
+
+// Jobs own only native values and tensors. Host completion means all work,
+// including the completion event, was enqueued; GPU retirement is separate.
+class WritebackWorker {
+  friend class AdmissionWorker;
+  using Clock = std::chrono::steady_clock;
+  using Descriptor = ukv_writeback::WritebackDescriptor;
+  static constexpr size_t kMaxEntries = ukv_writeback::UKV_WRITEBACK_MAX_ENTRIES;
+
+  struct Payload {
+    Descriptor descriptor;
+    WritebackPatch patches[kMaxEntries * 2];
+  };
+
+  enum class NativePhase { free, waiting, queued, executing, retiring, cancelled, held };
+
+  struct Job {
+    int64_t ticket = 0;
+    WritebackTicket native_ticket;
+    NativePhase native_phase = NativePhase::free;
+    bool done_recorded = false;
+    bool input_recorded = false;
+    bool native_host_pending = false;
+    int64_t native_host_order = 0;
+    bool native_gpu_done = false;
+    bool native_started = false;
+    bool native_planning = false;
+    bool plan_delivered = false;
+    bool plan_processed = false;
+    bool grouping_retired = false;
+    bool grouping_recorded = false;
+    std::vector<AdmitPlanResult> native_plans;
+    std::exception_ptr plan_error;
+    at::Tensor source, persistent, scratch, table_cpu, table_gpu;
+    std::vector<RemapEntry> remaps;
+    std::vector<int64_t> source_slots, scratch_slots, access_steps;
+    std::vector<int64_t> row_indices, row_lens;
+    // Fetch-landed identity for the staged copies. When both are set the
+    // copies order behind "this fetch landed" on the worker's own stream
+    // instead of behind a point on the caller's stream.
+    int64_t control_ptr = 0;
+    int64_t fetch_seq = 0;
+    std::string edge_trace_layer;
+    Descriptor* destination = nullptr;
+    cudaEvent_t inputs_ready = nullptr;
+    cudaEvent_t grouping_ready = nullptr;
+    cudaEvent_t done = nullptr;
+    Payload* payload = nullptr;
+    WritebackPatch* device_patches = nullptr;
+
+    Job() {
+      remaps.reserve(kMaxEntries);
+      source_slots.reserve(kMaxEntries);
+      scratch_slots.reserve(kMaxEntries);
+      access_steps.reserve(kMaxEntries);
+      row_indices.reserve(kMaxEntries);
+    }
+
+    void release_tensors() {
+      source.reset();
+      persistent.reset();
+      scratch.reset();
+      table_cpu.reset();
+      table_gpu.reset();
+    }
+
+  };
+
+  struct State {
+    explicit State(std::shared_ptr<WorkerLru> owner, int ordinal)
+        : lru(std::move(owner)), device(ordinal) {}
+    std::shared_ptr<WorkerLru> lru;
+    int device;
+    cudaStream_t stream = nullptr;
+    // Peer-fetch "fetch landed" spinner, taken from the constructor. The
+    // executor loop and process() are static, so this lives on State rather
+    // than as a member reference they cannot name.
+    FetchLandedSpinFn fetch_landed_spin = nullptr;
+    Payload* payloads = nullptr;
+    WritebackPatch* device_patches = nullptr;
+    std::vector<std::unique_ptr<Job>> jobs;
+    std::thread thread;
+    std::mutex mutex;
+    std::atomic<const char*> mutex_owner{nullptr};
+    std::atomic<int64_t> mutex_owner_tid{0};
+    std::condition_variable cv;
+    int64_t submitted = 0;
+    int64_t host_done = 0;
+    int64_t gpu_retired = 0;
+    int64_t consumed = 0;
+    int64_t capacity_waiters = 0;
+    // Cadence control for the executor loop. Callers parked on a phase only
+    // this loop publishes raise phase_waiters; the loop then polls at
+    // poll_period_us, doubling towards kPollIdleUs on each expiry so a wait
+    // that is doomed cannot hold the fast rate for its whole timeout. Both are
+    // read and written only under `mutex`, like every other member here.
+    int64_t phase_waiters = 0;
+    int64_t poll_period_us = kPollIdleUs;
+    bool accepting = true;
+    bool stopping = false;
+    bool exited = false;
+    bool closed = false;
+    bool local_quiescent = false;
+    bool paused = false;
+    int64_t before_process_ms = 0;
+    int64_t before_record_ms = 0;
+    bool fail_before_publish = false;
+    bool fail_after_publish = false;
+    bool fail_before_process = false;
+    bool pause_status_apply = false;
+    bool pause_gpu_retirement = false;
+    bool pause_host_completion = false;
+    std::shared_ptr<WritebackLedger> ledger;
+    at::Tensor descriptor_owner;
+    static constexpr size_t kHeaderBytes = offsetof(Descriptor, entries);
+    static_assert(kHeaderBytes == 48, "writeback header ABI changed");
+    struct AckIdentity {
+      int64_t incarnation = 0, slot = -1, sequence = 0;
+      WritebackTicket ticket;
+    };
+    uint8_t* status_headers = nullptr;
+    std::vector<AckIdentity> status_identity;
+    cudaStream_t status_stream = nullptr;
+    cudaEvent_t status_event = nullptr;
+    size_t status_count = 0;
+    int64_t status_first_slot = 0;
+    bool status_inflight = false;
+    bool status_event_recorded = false;
+    bool native_abort = false;
+    bool joining = false;
+    int64_t status_issued = 0;
+    int64_t status_completed = 0;
+    std::exception_ptr failure;
+
+    Job& job(int64_t ticket) {
+      return *jobs[static_cast<size_t>(ticket - 1) % jobs.size()];
+    }
+
+    void check_failure() const {
+      if (failure) std::rethrow_exception(failure);
+    }
+
+    void retire(std::vector<at::Tensor>& reclaimed) {
+      while (gpu_retired < host_done) {
+        Job& item = job(gpu_retired + 1);
+        const cudaError_t result = cudaEventQuery(item.done);
+        if (result == cudaErrorNotReady) return;
+        ukv_writeback::check_cuda(result);
+        // The caller releases these owners after unlocking, even on failure.
+        reclaimed.emplace_back(std::move(item.source));
+        reclaimed.emplace_back(std::move(item.persistent));
+        reclaimed.emplace_back(std::move(item.scratch));
+        reclaimed.emplace_back(std::move(item.table_cpu));
+        reclaimed.emplace_back(std::move(item.table_gpu));
+        ++gpu_retired;
+      }
+    }
+
+    // Only called after the thread has exited and stream completion was
+    // positively established. Failed/timeout shutdowns retain this storage.
+    void destroy_resources() {
+      for (auto& item : jobs) {
+        item->release_tensors();
+        if (item->inputs_ready) cudaEventDestroy(item->inputs_ready);
+        if (item->grouping_ready) cudaEventDestroy(item->grouping_ready);
+        if (item->done) cudaEventDestroy(item->done);
+        item->inputs_ready = item->grouping_ready = item->done = nullptr;
+      }
+      if (status_event) cudaEventDestroy(status_event);
+      if (status_stream) cudaStreamDestroy(status_stream);
+      if (status_headers) cudaFreeHost(status_headers);
+      status_event = nullptr;
+      status_stream = nullptr;
+      status_headers = nullptr;
+      descriptor_owner.reset();
+      if (payloads) cudaFreeHost(payloads);
+      if (device_patches) cudaFree(device_patches);
+      if (stream) cudaStreamDestroy(stream);
+      payloads = nullptr;
+      device_patches = nullptr;
+      stream = nullptr;
+    }
+  };
+
+ public:
+  WritebackWorker(std::shared_ptr<WorkerLru> lru, int64_t device,
+                  int64_t capacity = 32, int64_t fetch_landed_addr = 0)
+      : fetch_landed_spin_(fetch_landed_addr == 0
+                               ? nullptr
+                               : reinterpret_cast<FetchLandedSpinFn>(
+                                     fetch_landed_addr)) {
+    TORCH_CHECK(lru != nullptr, "WritebackWorker requires an LRU");
+    TORCH_CHECK(device >= 0 && device <= std::numeric_limits<int>::max(),
+                "invalid writeback device");
+    TORCH_CHECK(capacity > 0 && capacity <= 4096,
+                "writeback capacity must be in [1, 4096]");
+    state_ = std::make_unique<State>(lru, static_cast<int>(device));
+    State& s = *state_;
+    s.fetch_landed_spin = fetch_landed_spin_;
+    c10::cuda::CUDAGuard guard(s.device);
+    Descriptor* warm = nullptr;
+    try {
+      // Defaults to the device's highest priority so a staged copy does not
+      // queue behind the model's long kernels; 0 keeps the default priority.
+      const char* priority_env = std::getenv("UNIFIED_KV_WRITEBACK_HIGH_PRIORITY");
+      TORCH_CHECK(priority_env == nullptr || std::strcmp(priority_env, "0") == 0 ||
+                      std::strcmp(priority_env, "1") == 0,
+                  "UNIFIED_KV_WRITEBACK_HIGH_PRIORITY must be 0 or 1");
+      if (priority_env == nullptr || std::strcmp(priority_env, "1") == 0) {
+        int least_priority = 0, greatest_priority = 0;
+        ukv_writeback::check_cuda(cudaDeviceGetStreamPriorityRange(
+            &least_priority, &greatest_priority));
+        ukv_writeback::check_cuda(cudaStreamCreateWithPriority(
+            &s.stream, cudaStreamNonBlocking, greatest_priority));
+        if (writeback_edge_trace_enabled()) {
+          std::fprintf(stderr, "ukv-edge stream_priority=%d range=[%d,%d]\n",
+                       greatest_priority, greatest_priority, least_priority);
+        }
+      } else {
+        ukv_writeback::check_cuda(
+            cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking));
+      }
+      ukv_writeback::check_cuda(cudaMallocHost(
+          reinterpret_cast<void**>(&s.payloads), sizeof(Payload) * capacity));
+      std::memset(s.payloads, 0, sizeof(Payload) * capacity);
+      ukv_writeback::check_cuda(cudaMalloc(
+          reinterpret_cast<void**>(&s.device_patches),
+          sizeof(WritebackPatch) * kMaxEntries * 2 * capacity));
+      s.jobs.reserve(capacity);
+      for (int64_t i = 0; i < capacity; ++i) {
+        s.jobs.push_back(std::make_unique<Job>());
+        Job& item = *s.jobs.back();
+        item.payload = s.payloads + i;
+        item.device_patches = s.device_patches + i * kMaxEntries * 2;
+        ukv_writeback::check_cuda(cudaEventCreateWithFlags(
+            &item.inputs_ready, cudaEventDisableTiming));
+        ukv_writeback::check_cuda(cudaEventCreateWithFlags(
+            &item.grouping_ready, cudaEventDisableTiming));
+        ukv_writeback::check_cuda(
+            cudaEventCreateWithFlags(&item.done, cudaEventDisableTiming));
+        ukv_writeback::check_cuda(cudaEventRecord(item.inputs_ready, s.stream));
+        ukv_writeback::check_cuda(cudaEventRecord(item.done, s.stream));
+      }
+      // Load the publication kernel and exercise the runtime before live
+      // decode, where lazy module loading / allocation can synchronize streams.
+      ukv_writeback::check_cuda(
+          cudaMalloc(reinterpret_cast<void**>(&warm), sizeof(Descriptor)));
+      ukv_writeback::publish(warm, s.payloads[0].descriptor, s.stream);
+      ukv_writeback::check_cuda(cudaMemcpyAsync(
+          s.device_patches, s.payloads[0].patches, sizeof(WritebackPatch),
+          cudaMemcpyHostToDevice, s.stream));
+      ukv_writeback_patch_kernel<<<1, 1, 0, s.stream>>>(
+          reinterpret_cast<int32_t*>(warm), s.device_patches, 1);
+      ukv_writeback::check_cuda(cudaGetLastError());
+      ukv_writeback::check_cuda(cudaMemcpy2DAsync(
+          warm->entries, sizeof(ukv_writeback::WritebackEntry),
+          warm->entries + 2, sizeof(ukv_writeback::WritebackEntry),
+          sizeof(ukv_writeback::WritebackEntry), 1, cudaMemcpyDeviceToDevice,
+          s.stream));
+      ukv_writeback::check_cuda(cudaStreamSynchronize(s.stream));
+      ukv_writeback::check_cuda(cudaFree(warm));
+      warm = nullptr;
+      s.thread = std::thread([state = &s] { run(*state); });
+    } catch (...) {
+      if (s.stream) cudaStreamSynchronize(s.stream);
+      if (warm) cudaFree(warm);
+      s.destroy_resources();
+      throw;
+    }
+  }
+
+  ~WritebackWorker() {
+    if (!state_) return;
+    auto finish = [this] {
+      try {
+        close(30.0);
+      } catch (...) {
+        State& s = *state_;
+        std::unique_lock<std::mutex> lock(s.mutex);
+        s.accepting = false;
+        s.stopping = true;
+        s.native_abort = true;
+        s.paused = false;
+        s.cv.notify_all();
+        const bool exited = s.cv.wait_until(lock, deadline_after(1.0),
+                                             [&] { return s.exited; });
+        lock.unlock();
+        if (exited && s.thread.joinable()) s.thread.join();
+        // No remote-stop proof, fault, or timeout: quarantine all native owners.
+        // The thread captures State, not this, and State also owns the LRU.
+        if (!s.closed) (void)state_.release();
+      }
+    };
+    if (PyGILState_Check()) {
+      PyThreadState* thread_state = PyEval_SaveThread();
+      finish();
+      PyEval_RestoreThread(thread_state);
+    } else {
+      finish();
+    }
+  }
+
+  void bind_ledger(std::shared_ptr<WritebackLedger> ledger,
+                   const at::Tensor& descriptor_tensor) {
+    TORCH_CHECK(ledger, "bind_ledger requires a ledger");
+    State& s = *state_;
+    c10::cuda::CUDAGuard guard(s.device);
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.check_failure();
+    TORCH_CHECK(s.accepting && s.submitted == 0 && !s.ledger,
+                "bind_ledger must precede every submission and is single-use");
+    std::lock_guard<std::mutex> ledger_lock(ledger->mutex_);
+    ledger->check_accepting();
+    TORCH_CHECK(!ledger->bound_ && ledger->tasks_.empty() &&
+                    ledger->next_ticket_ == 0 && ledger->ready_,
+                "binding requires an unused READY ledger");
+    validate_cache(ledger->scratch_, "scratch_cache", s.device);
+    TORCH_CHECK(descriptor_tensor.defined() && descriptor_tensor.is_cuda() &&
+                    descriptor_tensor.get_device() == s.device &&
+                    descriptor_tensor.is_contiguous() &&
+                    reinterpret_cast<int64_t>(descriptor_tensor.data_ptr()) ==
+                        ledger->descriptor_ptr_ &&
+                    descriptor_tensor.nbytes() / sizeof(Descriptor) >=
+                        static_cast<size_t>(ledger->descriptor_slots_),
+                "descriptor tensor must cover the ledger address and slot range on its device");
+    try {
+      s.status_identity.resize(ledger->descriptor_slots_);
+      ukv_writeback::check_cuda(cudaMallocHost(
+          reinterpret_cast<void**>(&s.status_headers),
+          sizeof(Descriptor) * s.status_identity.size()));
+      ukv_writeback::check_cuda(
+          cudaStreamCreateWithFlags(&s.status_stream, cudaStreamNonBlocking));
+      ukv_writeback::check_cuda(cudaEventCreateWithFlags(
+          &s.status_event, cudaEventDisableTiming));
+    } catch (...) {
+      if (s.status_event) cudaEventDestroy(s.status_event);
+      if (s.status_stream) cudaStreamDestroy(s.status_stream);
+      if (s.status_headers) cudaFreeHost(s.status_headers);
+      s.status_event = nullptr;
+      s.status_stream = nullptr;
+      s.status_headers = nullptr;
+      throw;
+    }
+    ledger->executor_thread_ = s.thread.get_id();
+    ledger->bound_ = true;
+    // An external from_blob tensor does not own its IPC allocation; the session
+    // must separately retain that allocator until verified remote stop.
+    s.descriptor_owner = descriptor_tensor;
+    s.ledger = std::move(ledger);
+    s.cv.notify_all();
+  }
+
+  WritebackSubmission submit_native(
+      WritebackTaskSpec spec, const std::vector<AdmitPlanResult>& plans,
+      const at::Tensor& table_gpu, int64_t stream,
+      const std::vector<int64_t>& absolute_source_slots = {}) {
+    State& s = *state_;
+    c10::cuda::CUDAGuard guard(s.device);
+    std::unique_lock<std::mutex> lock(s.mutex);
+    s.check_failure();
+    TORCH_CHECK(s.ledger && s.accepting, "native writeback worker is not accepting");
+    validate_cache(spec.source_cache, "source_cache", s.device);
+    validate_cache(spec.persistent_cache, "persistent_cache", s.device);
+    TORCH_CHECK(spec.table_cpu.defined() && table_gpu.defined() &&
+                    table_gpu.is_cuda() && table_gpu.get_device() == s.device &&
+                    table_gpu.scalar_type() == at::kInt && table_gpu.dim() == 2 &&
+                    table_gpu.sizes() == spec.table_cpu.sizes() &&
+                    table_gpu.stride(0) > 0 && table_gpu.stride(1) > 0,
+                "native writeback requires matching CPU/CUDA int32 tables");
+    Job* available = nullptr;
+    for (auto& item : s.jobs) {
+      if (item->native_phase == NativePhase::free) {
+        available = item.get();
+        break;
+      }
+    }
+    auto submission = s.ledger->try_submit(spec, &plans, absolute_source_slots,
+                                          table_gpu, available != nullptr);
+    if (submission.status != "accepted") return submission;
+    Job& item = *available;
+    item.native_ticket = submission.ticket;
+    item.source = spec.source_cache;
+    item.persistent = spec.persistent_cache;
+    item.scratch = s.ledger->scratch_;
+    item.control_ptr = spec.control_ptr;
+    item.fetch_seq = spec.fetch_seq;
+    item.table_cpu = spec.table_cpu;
+    item.table_gpu = table_gpu;
+    if (writeback_edge_trace_enabled()) {
+      item.edge_trace_layer = spec.layer_name;
+    }
+    item.done_recorded = false;
+    item.input_recorded = false;
+    item.native_host_pending = false;
+    item.native_gpu_done = false;
+    item.native_started = false;
+    item.native_planning = false;
+    item.plan_delivered = item.plan_processed = false;
+    item.grouping_retired = item.grouping_recorded = false;
+    item.plan_error = nullptr;
+    item.native_phase = NativePhase::held;
+    try {
+      ukv_writeback::check_cuda(cudaEventRecord(
+          item.inputs_ready, reinterpret_cast<cudaStream_t>(stream)));
+      if (writeback_edge_trace_enabled()) {
+        std::fprintf(stderr,
+                     "ukv-edge arm ns=%lld ticket=%lld:%lld layer=%s "
+                     "event=%p stream=%p kind=direct\n",
+                     static_cast<long long>(now_ns()),
+                     static_cast<long long>(submission.ticket.incarnation),
+                     static_cast<long long>(submission.ticket.sequence),
+                     item.edge_trace_layer.c_str(),
+                     static_cast<void*>(item.inputs_ready),
+                     reinterpret_cast<void*>(stream));
+      }
+      item.input_recorded = true;
+      item.native_phase = NativePhase::queued;
+      ++s.submitted;
+    } catch (...) {
+      latch_native_failure(s, submission.ticket, std::current_exception());
+      s.cv.notify_all();
+      throw;
+    }
+    s.cv.notify_all();
+    return submission;
+  }
+
+  void arm_native(WritebackTicket ticket, int64_t stream) {
+    State& s = *state_;
+    // Same shape as register_plan: this call's wall time is not something the
+    // profiler can name. It takes two locks, and the interesting question is
+    // which of them the caller is parked on, so time the two separately.
+    const bool trace = admission_trace_enabled();
+    const int64_t t_enter = trace ? now_ns() : 0;
+    c10::cuda::CUDAGuard guard(s.device);
+    const int64_t t_guard = trace ? now_ns() : 0;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    TraceLockOwner owner(s.mutex_owner, s.mutex_owner_tid, "arm_native");
+    const int64_t t_locked = trace ? now_ns() : 0;
+    s.check_failure();
+    TORCH_CHECK(s.ledger && s.accepting, "native writeback worker is not accepting");
+    Job& item = native_job(s, ticket);
+    TORCH_CHECK(item.native_planning && item.native_phase == NativePhase::waiting &&
+                    !item.input_recorded,
+                "task already armed, cancelled or started");
+    int64_t t_recorded = 0, t_ledger = 0;
+    try {
+      ukv_writeback::check_cuda(cudaEventRecord(
+          item.inputs_ready, reinterpret_cast<cudaStream_t>(stream)));
+      if (writeback_edge_trace_enabled()) {
+        std::fprintf(stderr,
+                     "ukv-edge arm ns=%lld ticket=%lld:%lld layer=%s "
+                     "event=%p stream=%p\n",
+                     static_cast<long long>(now_ns()),
+                     static_cast<long long>(ticket.incarnation),
+                     static_cast<long long>(ticket.sequence),
+                     item.edge_trace_layer.c_str(),
+                     static_cast<void*>(item.inputs_ready),
+                     reinterpret_cast<void*>(stream));
+      }
+      if (trace) t_recorded = now_ns();
+      item.input_recorded = true;
+      std::lock_guard<std::mutex> ledger_lock(s.ledger->mutex_);
+      if (trace) t_ledger = now_ns();
+      s.ledger->task(ticket).armed = true;
+      if (item.plan_processed) item.native_phase = NativePhase::queued;
+    } catch (...) {
+      item.native_phase = NativePhase::held;
+      latch_native_failure(s, ticket, std::current_exception());
+      throw;
+    }
+    const int64_t t_notify = trace ? now_ns() : 0;
+    s.cv.notify_all();
+    if (trace) {
+      const int64_t t_end = now_ns();
+      static thread_local PhaseStats s_guard, s_lock, s_pre, s_ledger, s_notify,
+          s_hold, s_total;
+      s_total.add(t_end - t_enter);
+      s_guard.add(t_guard - t_enter);
+      s_lock.add(t_locked - t_guard);
+      s_pre.add(t_recorded - t_locked);
+      s_ledger.add(t_ledger - t_recorded);
+      s_notify.add(t_end - t_notify);
+      s_hold.add(t_end - t_locked);
+      if (t_end - t_locked >= 1000000) {
+        std::fprintf(stderr,
+                     "ukv-admission state_holder: dev=%d path=arm_native "
+                     "tid=%lld hold=%.3fms ns=%lld\n",
+                     s.device, static_cast<long long>(syscall(SYS_gettid)),
+                     (t_end - t_locked) / 1e6,
+                     static_cast<long long>(t_locked));
+      }
+      if (s_total.count % kTraceEvery == 0) {
+        // Per-segment p99, not p50: arm is bimodal (most calls are ~3 us, the
+        // tail is 1-2 ms), so a p50 per segment hides exactly the calls we
+        // want to attribute.
+        std::fprintf(stderr,
+                     "ukv-admission arm_native: n=%lld total_p50=%.3fms p99=%.3f "
+                     "max=%.3f | p99: guard=%.3f worker_lock=%.3f to_record=%.3f "
+                     "ledger_lock=%.3f notify=%.3f | max: guard=%.3f "
+                     "worker_lock=%.3f to_record=%.3f ledger_lock=%.3f "
+                     "notify=%.3f | hold_p99=%.3f hold_max=%.3f\n",
+                     static_cast<long long>(s_total.count), s_total.p50_ms(),
+                     s_total.p99_ms(), s_total.max_ms(), s_guard.p99_ms(),
+                     s_lock.p99_ms(), s_pre.p99_ms(), s_ledger.p99_ms(),
+                     s_notify.p99_ms(), s_guard.max_ms(), s_lock.max_ms(),
+                     s_pre.max_ms(), s_ledger.max_ms(), s_notify.max_ms(),
+                     s_hold.p99_ms(), s_hold.max_ms());
+        for (PhaseStats* stat : {&s_guard, &s_lock, &s_pre, &s_ledger, &s_notify,
+                                 &s_hold, &s_total}) {
+          stat->reset_window();
+        }
+      }
+    }
+  }
+
+  void cancel_native(WritebackTicket ticket,
+                     std::optional<int64_t> retirement_stream = std::nullopt) {
+    State& s = *state_;
+    c10::cuda::CUDAGuard guard(s.device);
+    std::lock_guard<std::mutex> lock(s.mutex);
+    TORCH_CHECK(s.ledger, "cancel_native requires a bound ledger");
+    const auto state = s.ledger->task_state(ticket);
+    if (state.at("cancelled") && state.at("inputs_retired")) return;
+    Job& item = native_job(s, ticket);
+    if (state.at("cancelled") && item.input_recorded) return;
+    TORCH_CHECK(item.native_phase == NativePhase::queued ||
+                    item.native_phase == NativePhase::waiting ||
+                    item.native_phase == NativePhase::cancelled ||
+                    (item.native_phase == NativePhase::held && !item.native_started),
+                "cannot cancel started writeback");
+    const bool failed = item.native_phase == NativePhase::held;
+    if (!item.input_recorded) {
+      TORCH_CHECK(retirement_stream.has_value(),
+                  "unarmed cancellation requires an attention retirement stream");
+      try {
+        ukv_writeback::check_cuda(cudaEventRecord(item.inputs_ready,
+            reinterpret_cast<cudaStream_t>(*retirement_stream)));
+        item.input_recorded = true;
+      } catch (...) {
+        item.native_phase = NativePhase::held;
+        latch_native_failure(s, ticket, std::current_exception());
+        throw;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> ledger_lock(s.ledger->mutex_);
+      s.ledger->cancel_locked(s.ledger->task(ticket));
+    }
+    item.native_phase = failed ? NativePhase::held : NativePhase::cancelled;
+    s.cv.notify_all();
+  }
+
+  void wait_native(WritebackTicket ticket, const std::string& phase = "terminal",
+                   double timeout_s = 30.0) {
+    TORCH_CHECK(phase == "terminal" || phase == "host_enqueued" ||
+                    phase == "gpu_retired" || phase == "ack" ||
+                    phase == "plan_ready" || phase == "plan_delivered" ||
+                    phase == "grouping_retired" || phase == "armed" ||
+                    phase == "inputs_retired",
+                "unknown native writeback wait phase");
+    State& s = *state_;
+    std::unique_lock<std::mutex> lock(s.mutex);
+    TORCH_CHECK(s.ledger, "wait_native requires a bound ledger");
+    // Same units as the reference coordinator (see PendingRemapCoordinator.drain):
+    // a call that has to block is one bounded wait even if it then times out,
+    // while a call that finds the phase already reached is not a wait at all.
+    // Recorded under the worker lock, keeping the worker->ledger order close()
+    // already establishes.
+    // Announces, for as long as it is alive, that this thread is parked on a
+    // phase only the executor loop publishes. The loop polls at the floor
+    // while the count is nonzero, and the notify hands it the first look now
+    // rather than leaving it to finish the sleep it is already inside -- the
+    // answer is often already sitting in a header snapshot it has taken but
+    // not yet read.
+    //
+    // Scoped rather than the bare ++/-- used for capacity_waiters below: those
+    // waits carry no predicate and cannot throw out of the wait, whereas this
+    // one's predicate reaches task(), which TORCH_CHECKs the ticket. A leaked
+    // count would pin the loop to its floor for the life of the process.
+    struct BlockedOnPhase {
+      State* s = nullptr;
+      BlockedOnPhase(State& state, int64_t floor_us) {
+        if (floor_us <= 0) return;
+        s = &state;
+        ++s->phase_waiters;
+        s->poll_period_us = floor_us;
+        s->cv.notify_all();
+      }
+      ~BlockedOnPhase() { if (s != nullptr) --s->phase_waiters; }
+      BlockedOnPhase(const BlockedOnPhase&) = delete;
+      BlockedOnPhase& operator=(const BlockedOnPhase&) = delete;
+    };
+
+    const bool already = s.ledger->phase_reached(ticket, phase);
+    // Resolve the knob before touching any state: a malformed value throws,
+    // and a throw from the guard's constructor would strand the count it had
+    // already taken.
+    const int64_t floor_us = already ? 0 : writeback_poll_floor_us();
+    const auto started = Clock::now();
+    const auto deadline = deadline_after(timeout_s);
+    const BlockedOnPhase announced(s, floor_us);
+    const bool signalled = s.cv.wait_until(lock, deadline, [&] {
+      return s.ledger->phase_reached(ticket, phase) || s.failure || s.exited;
+    });
+    if (!already) {
+      const int64_t waited_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() -
+                                                              started)
+              .count();
+      s.ledger->record_bounded_wait(waited_ns);
+      if (writeback_wait_trace()) {
+        // Benefit and cost on one line: how long the barrier actually cost,
+        // against how many header snapshots the loop issued to shorten it and
+        // which cadence it was running. The cadence also proves which arm ran,
+        // which is the defence against a knob that never took effect.
+        //
+        // Kept per phase, because the phases have different publishers and
+        // pooling them would report a mixture under whichever name happened to
+        // reach the reporting interval. Keyed by device as well because the
+        // stderr of all four ranks lands in one file with no rank prefix --
+        // this fprintf bypasses the per-worker log decoration, which only
+        // wraps Python logging.
+        struct WaitTrace {
+          PhaseStats stats;
+          int64_t snapshots_at_report = 0;
+        };
+        static std::map<std::string, WaitTrace> by_phase;
+        WaitTrace& entry = by_phase[phase];
+        entry.stats.add(waited_ns);
+        if (entry.stats.count % kWaitTraceEvery == 0) {
+          std::fprintf(stderr,
+                       "ukv-writeback wait dev=%d phase=%s: n=%lld p50=%.3fms "
+                       "p99=%.3fms max=%.3fms | snapshots=%lld period_us=%lld "
+                       "floor_us=%lld\n",
+                       s.device, phase.c_str(),
+                       static_cast<long long>(entry.stats.count),
+                       entry.stats.p50_ms(), entry.stats.p99_ms(),
+                       entry.stats.max_ms(),
+                       static_cast<long long>(s.status_issued -
+                                              entry.snapshots_at_report),
+                       static_cast<long long>(s.poll_period_us),
+                       static_cast<long long>(floor_us));
+          entry.snapshots_at_report = s.status_issued;
+          entry.stats.reset_window();
+        }
+      }
+    }
+    TORCH_CHECK(signalled, "WritebackWorker timed out waiting for native ",
+                phase);
+    // A successfully completed prefix remains observable after a later fault.
+    if (s.ledger->phase_reached(ticket, phase)) return;
+    s.check_failure();
+    TORCH_CHECK(false, "native writeback stopped before requested phase");
+  }
+
+  // Blocks the caller until both readers of the staging partition this task
+  // owns are done with it: the host-side copy thread (inputs_retired) and the
+  // GPU copy stream (gpu_retired). The caller is the model thread, and the
+  // call site is the boundary where a later fetch re-claims that partition.
+  void wait_staging_both_readers_done(WritebackTicket ticket,
+                                      double timeout_s = 30.0) {
+    const auto deadline = deadline_after(timeout_s);
+    const auto remaining = [&] {
+      return std::max(
+          0.0, std::chrono::duration<double>(deadline - Clock::now()).count());
+    };
+    wait_native(ticket, "inputs_retired", remaining());
+    {
+      State& s = *state_;
+      std::lock_guard<std::mutex> lock(s.mutex);
+      TORCH_CHECK(s.ledger,
+                  "wait_staging_both_readers_done requires a bound ledger");
+      std::lock_guard<std::mutex> ledger_lock(s.ledger->mutex_);
+      const auto& item = s.ledger->task(ticket);
+      if (item.batch.cancelled) return;
+      TORCH_CHECK(item.armed, "native writeback task still needs arm");
+    }
+    wait_native(ticket, "gpu_retired", remaining());
+  }
+
+  void wait_native_holding_gil_for_test(
+      WritebackTicket ticket, const std::string& phase = "terminal",
+      double timeout_s = 30.0) {
+    pause_for_test(false);
+    wait_native(ticket, phase, timeout_s);
+  }
+
+  int64_t submit(
+      const at::Tensor& source_cache, const at::Tensor& persistent_cache,
+      const at::Tensor& scratch_cache, const std::vector<RemapEntry>& remaps,
+      const std::vector<int64_t>& source_slots,
+      const std::vector<int64_t>& scratch_slots,
+      const std::vector<int64_t>& access_steps,
+      const std::vector<int64_t>& row_indices, const at::Tensor& table_cpu,
+      const at::Tensor& table_gpu, const std::vector<int64_t>& row_lens,
+      const std::vector<std::array<int64_t, 5>>& entries,
+      int64_t descriptor_ptr, int64_t descriptor_slots, int64_t descriptor_slot,
+      int64_t layer_index, int64_t required_fetch_seq, int64_t writeback_seq,
+      int64_t stream) {
+    State& s = *state_;
+    c10::cuda::CUDAGuard guard(s.device);
+    std::vector<at::Tensor> reclaimed;
+    reclaimed.reserve(s.jobs.size() * 5);
+    std::unique_lock<std::mutex> lock(s.mutex);
+    s.check_failure();
+    TORCH_CHECK(!s.ledger, "bound writeback worker requires submit_native");
+    TORCH_CHECK(s.accepting, "WritebackWorker is closed to submissions");
+    const size_t n = remaps.size();
+    TORCH_CHECK(n <= kMaxEntries && source_slots.size() == n &&
+                    scratch_slots.size() == n && access_steps.size() == n &&
+                    row_indices.size() == n && entries.size() == n,
+                "writeback arrays must have equal lengths <= 32");
+    Descriptor descriptor{};
+    if (n != 0) {
+      validate_cache(source_cache, "source_cache", s.device);
+      validate_cache(persistent_cache, "persistent_cache", s.device);
+      validate_cache(scratch_cache, "scratch_cache", s.device);
+      TORCH_CHECK(source_cache.scalar_type() == persistent_cache.scalar_type() &&
+                      scratch_cache.scalar_type() == persistent_cache.scalar_type(),
+                  "writeback cache dtypes must match");
+      TORCH_CHECK(source_cache.sizes().slice(1) ==
+                          persistent_cache.sizes().slice(1) &&
+                      scratch_cache.sizes().slice(1) ==
+                          persistent_cache.sizes().slice(1),
+                  "writeback cache page shapes must match");
+      ukv_writeback::validate_descriptor(
+          descriptor_ptr, descriptor_slots, descriptor_slot, layer_index,
+          required_fetch_seq, writeback_seq);
+      TORCH_CHECK(table_cpu.is_cpu() && table_cpu.scalar_type() == at::kInt &&
+                      table_cpu.dim() == 2 && table_gpu.is_cuda() &&
+                      table_gpu.get_device() == s.device &&
+                      table_gpu.scalar_type() == at::kInt && table_gpu.dim() == 2 &&
+                      table_gpu.sizes() == table_cpu.sizes(),
+                  "writeback tables must be matching CPU/CUDA int32 matrices");
+      TORCH_CHECK(row_lens.size() == static_cast<size_t>(table_cpu.size(0)),
+                  "row_lens must cover every table row");
+      for (int64_t len : row_lens) {
+        TORCH_CHECK(len >= 0 && len <= table_cpu.size(1),
+                    "writeback row length out of range");
+      }
+      for (const at::Tensor* table : {&table_cpu, &table_gpu}) {
+        TORCH_CHECK(table->stride(0) > 0 && table->stride(1) > 0,
+                    "writeback tables require positive strides");
+      }
+      descriptor.entry_count = static_cast<uint32_t>(n);
+      descriptor.layer_index = static_cast<uint32_t>(layer_index);
+      descriptor.required_fetch_seq = static_cast<uint64_t>(required_fetch_seq);
+      descriptor.writeback_seq = static_cast<uint64_t>(writeback_seq);
+      for (size_t i = 0; i < n; ++i) {
+        const RemapEntry& r = remaps[i];
+        TORCH_CHECK(r.group_idx == remaps[0].group_idx &&
+                        r.layer_name == remaps[0].layer_name,
+                    "one writeback job must belong to one layer and group");
+        TORCH_CHECK(source_slots[i] >= 0 && source_slots[i] < source_cache.size(0) &&
+                        scratch_slots[i] >= 0 &&
+                        scratch_slots[i] < scratch_cache.size(0) &&
+                        r.target_block_id >= 0 &&
+                        r.target_block_id < persistent_cache.size(0) &&
+                        r.target_block_id <= std::numeric_limits<int32_t>::max(),
+                    "writeback cache slot out of range");
+        TORCH_CHECK(r.victim_logical_page_id >= 0 && r.logical_page_id >= 0 &&
+                        r.victim_logical_page_id != r.logical_page_id,
+                    "invalid writeback logical pages");
+        TORCH_CHECK(entries[i][1] == r.request_generation &&
+                        entries[i][2] == r.victim_logical_page_id &&
+                        entries[i][3] == r.logical_page_id &&
+                        entries[i][4] == scratch_slots[i],
+                    "writeback entry does not match its remap");
+        descriptor.entries[i] = ukv_writeback::make_entry(entries[i].data());
+        const int64_t row = row_indices[i];
+        TORCH_CHECK(row >= -1 && row < table_cpu.size(0),
+                    "writeback row index out of range");
+        if (row >= 0) {
+          TORCH_CHECK(r.victim_logical_page_id < row_lens[row] &&
+                          r.logical_page_id < row_lens[row],
+                      "writeback logical page exceeds row length");
+        }
+        for (size_t j = 0; j < i; ++j) {
+          TORCH_CHECK(scratch_slots[j] != scratch_slots[i],
+                      "writeback scratch slots must be distinct");
+        }
+      }
+    }
+    const auto deadline = deadline_after(30.0);
+    while (s.submitted - s.gpu_retired >= static_cast<int64_t>(s.jobs.size())) {
+      try {
+        s.retire(reclaimed);
+      } catch (...) {
+        s.failure = std::current_exception();
+        s.accepting = false;
+        s.stopping = true;
+        s.cv.notify_all();
+        throw;
+      }
+      s.check_failure();
+      TORCH_CHECK(s.accepting, "WritebackWorker is closed to submissions");
+      if (s.submitted - s.gpu_retired < static_cast<int64_t>(s.jobs.size())) break;
+      TORCH_CHECK(Clock::now() < deadline, "WritebackWorker capacity wait timed out");
+      ++s.capacity_waiters;
+      s.cv.notify_all();
+      s.cv.wait_until(lock, std::min(deadline, Clock::now() +
+                                                 std::chrono::milliseconds(1)));
+      --s.capacity_waiters;
+    }
+    // Closing can retire every slot while a capacity waiter releases the lock.
+    s.check_failure();
+    TORCH_CHECK(s.accepting, "WritebackWorker is closed to submissions");
+    const int64_t ticket = s.submitted + 1;
+    Job& item = s.job(ticket);
+    item.source = source_cache;
+    item.persistent = persistent_cache;
+    item.scratch = scratch_cache;
+    item.table_cpu = table_cpu;
+    item.table_gpu = table_gpu;
+    item.remaps = remaps;
+    item.source_slots = source_slots;
+    item.scratch_slots = scratch_slots;
+    item.access_steps = access_steps;
+    item.row_indices = row_indices;
+    item.row_lens = row_lens;
+    item.payload->descriptor = descriptor;
+    item.destination = n == 0 ? nullptr :
+        reinterpret_cast<Descriptor*>(descriptor_ptr) + descriptor_slot;
+    item.ticket = ticket;
+    try {
+      ukv_writeback::check_cuda(cudaEventRecord(
+          item.inputs_ready, reinterpret_cast<cudaStream_t>(stream)));
+    } catch (...) {
+      s.failure = std::current_exception();
+      s.accepting = false;
+      s.stopping = true;
+      s.cv.notify_all();
+      throw;
+    }
+    s.submitted = ticket;
+    s.cv.notify_all();
+    return ticket;
+  }
+
+  void drain(int64_t ticket = 0, double timeout_s = 30.0) {
+    State& s = *state_;
+    c10::cuda::CUDAGuard guard(s.device);
+    std::vector<at::Tensor> reclaimed;
+    reclaimed.reserve(s.jobs.size() * 5);
+    std::unique_lock<std::mutex> lock(s.mutex);
+    TORCH_CHECK(!s.ledger, "bound writeback worker requires wait_native");
+    wait_host(s, lock, ticket, deadline_after(timeout_s));
+    try {
+      s.retire(reclaimed);
+    } catch (...) {
+      s.failure = std::current_exception();
+      s.accepting = false;
+      s.stopping = true;
+      s.cv.notify_all();
+      throw;
+    }
+  }
+
+  void wait_on_stream(int64_t stream, int64_t ticket = 0,
+                      double timeout_s = 30.0) {
+    State& s = *state_;
+    c10::cuda::CUDAGuard guard(s.device);
+    std::vector<at::Tensor> reclaimed;
+    reclaimed.reserve(s.jobs.size() * 5);
+    std::unique_lock<std::mutex> lock(s.mutex);
+    TORCH_CHECK(!s.ledger, "bound writeback worker requires wait_native");
+    ticket = wait_host(s, lock, ticket, deadline_after(timeout_s));
+    // Keep the slot locked until the wait captures this event's recording.
+    // A later re-record cannot change an already enqueued stream wait.
+    try {
+      s.retire(reclaimed);
+      if (ticket <= s.gpu_retired) return;
+      ukv_writeback::check_cuda(cudaStreamWaitEvent(
+          reinterpret_cast<cudaStream_t>(stream), s.job(ticket).done, 0));
+    } catch (...) {
+      s.failure = std::current_exception();
+      s.accepting = false;
+      s.stopping = true;
+      s.cv.notify_all();
+      throw;
+    }
+  }
+
+  std::vector<int64_t> completed() {
+    State& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    TORCH_CHECK(!s.ledger, "bound writeback results belong to its ledger");
+    // Preserve successful results even if the next job failed. The wait and
+    // submit APIs deliver the failure after callers can replay this prefix.
+    std::vector<int64_t> result;
+    result.reserve(static_cast<size_t>(s.host_done - s.consumed));
+    for (int64_t i = s.consumed + 1; i <= s.host_done; ++i) result.push_back(i);
+    s.consumed = s.host_done;
+    return result;
+  }
+
+  int64_t last_submitted() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->submitted;
+  }
+
+  void close(double timeout_s = 30.0, bool remote_stopped = false) {
+    State& s = *state_;
+    c10::cuda::CUDAGuard guard(s.device);
+    const auto deadline = deadline_after(timeout_s);
+    at::Tensor reclaimed_scratch;
+    std::unique_lock<std::mutex> lock(s.mutex);
+    TORCH_CHECK(s.cv.wait_until(lock, deadline, [&] { return !s.joining; }),
+                "WritebackWorker close timed out behind another closer");
+    if (s.closed) {
+      s.check_failure();
+      return;
+    }
+    s.accepting = false;
+    TORCH_CHECK(!s.ledger || remote_stopped,
+                "native writeback close requires verified remote stop");
+    // Own the entire close operation, including the wait that releases mutex.
+    s.joining = true;
+    try {
+      s.stopping = true;
+      s.paused = false;
+      s.pause_status_apply = false;
+      s.pause_gpu_retirement = false;
+      s.pause_host_completion = false;
+      s.cv.notify_all();
+      TORCH_CHECK(s.cv.wait_until(lock, deadline, [&] { return s.exited; }),
+                  "WritebackWorker close timed out waiting for host work");
+      lock.unlock();
+      // Exit is established before joining; no mutex or GIL is held here.
+      if (s.thread.joinable()) s.thread.join();
+      lock.lock();
+      for (;;) {
+        const cudaError_t local = cudaStreamQuery(s.stream);
+        const cudaError_t status = s.status_stream ? cudaStreamQuery(s.status_stream) :
+                                                   cudaSuccess;
+        if (local == cudaSuccess && status == cudaSuccess) break;
+        if (local != cudaErrorNotReady) ukv_writeback::check_cuda(local);
+        if (status != cudaErrorNotReady) ukv_writeback::check_cuda(status);
+        TORCH_CHECK(Clock::now() < deadline,
+                    "WritebackWorker close timed out waiting for GPU retirement");
+        s.cv.wait_until(lock, std::min(deadline, Clock::now() +
+                                                   std::chrono::milliseconds(1)));
+      }
+      // Faulted ledgers may retain resources, but this proves the executor and
+      // both DMA streams no longer touch an externally owned IPC allocation.
+      for (const auto& item : s.jobs) {
+        TORCH_CHECK(!item->native_planning || item->native_phase == NativePhase::free ||
+                        item->native_gpu_done,
+                    "native planner or attention inputs are not retired");
+      }
+      s.local_quiescent = true;
+      if (!s.ledger) s.gpu_retired = s.host_done;
+      if (s.ledger) {
+        s.check_failure();
+        std::lock_guard<std::mutex> ledger_lock(s.ledger->mutex_);
+        TORCH_CHECK(s.ledger->tasks_.empty(),
+                    "native writeback close has in-flight work or replay");
+        reclaimed_scratch = std::move(s.ledger->scratch_);
+        s.ledger->descriptor_ptr_ = 0;
+        s.ledger->accepting_ = false;
+        s.ledger->ready_ = false;
+        s.ledger->closed_ = true;
+      }
+      // Last-reference destruction must not hold a mutex needed by a GIL owner.
+      lock.unlock();
+      s.destroy_resources();
+      lock.lock();
+      s.closed = true;
+      s.joining = false;
+      s.cv.notify_all();
+      s.check_failure();
+    } catch (...) {
+      if (!lock.owns_lock()) lock.lock();
+      s.joining = false;
+      s.cv.notify_all();
+      throw;
+    }
+  }
+
+  bool local_quiescent() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->local_quiescent;
+  }
+
+  bool closed() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->closed;
+  }
+
+  void pause_for_test(bool paused) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->paused = paused;
+    state_->cv.notify_all();
+  }
+
+  void set_delays_for_test(int64_t before_process_ms, int64_t before_record_ms) {
+    TORCH_CHECK(before_process_ms >= 0 && before_process_ms <= 30000 &&
+                    before_record_ms >= 0 && before_record_ms <= 30000,
+                "test delays must be in [0, 30000] milliseconds");
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->before_process_ms = before_process_ms;
+    state_->before_record_ms = before_record_ms;
+  }
+
+  void fail_before_publish_for_test(bool fail) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->fail_before_publish = fail;
+  }
+
+  void fail_before_process_for_test(bool fail) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->fail_before_process = fail;
+  }
+
+  void fail_after_publish_for_test(bool fail) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->fail_after_publish = fail;
+  }
+
+  void pause_status_apply_for_test(bool paused) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->pause_status_apply = paused;
+    state_->cv.notify_all();
+  }
+
+  void pause_gpu_retirement_for_test(bool paused) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->pause_gpu_retirement = paused;
+    state_->cv.notify_all();
+  }
+
+  void pause_host_completion_for_test(bool paused) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->pause_host_completion = paused;
+    state_->cv.notify_all();
+  }
+
+  int64_t wait_status_snapshot_for_test(int64_t after = 0, double timeout_s = 5.0) {
+    State& s = *state_;
+    std::unique_lock<std::mutex> lock(s.mutex);
+    TORCH_CHECK(s.ledger, "status snapshots require a bound ledger");
+    TORCH_CHECK(s.cv.wait_until(lock, deadline_after(timeout_s), [&] {
+      return s.status_completed > after || s.failure || s.exited;
+    }), "WritebackWorker timed out waiting for a status snapshot");
+    s.check_failure();
+    TORCH_CHECK(s.status_completed > after,
+                "native writeback stopped before a status snapshot");
+    return s.status_completed;
+  }
+
+  void wait_capacity_waiter_for_test(double timeout_s = 5.0) {
+    State& s = *state_;
+    std::unique_lock<std::mutex> lock(s.mutex);
+    TORCH_CHECK(s.cv.wait_until(lock, deadline_after(timeout_s), [&] {
+                  return s.capacity_waiters > 0;
+                }), "WritebackWorker timed out waiting for capacity waiter");
+  }
+
+  // Deliberately bound WITHOUT gil_scoped_release. Opening the native gate
+  // and waiting in this call proves the worker never needs a Python callback.
+  void wait_host_done_holding_gil_for_test(int64_t ticket,
+                                          double timeout_s = 30.0) {
+    State& s = *state_;
+    std::unique_lock<std::mutex> lock(s.mutex);
+    TORCH_CHECK(!s.ledger, "bound writeback worker requires wait_native");
+    s.paused = false;
+    s.cv.notify_all();
+    // Observe host completion without retiring the Tensor owners under test.
+    wait_host(s, lock, ticket, deadline_after(timeout_s));
+  }
+
+ private:
+  static Clock::time_point deadline_after(double timeout_s) {
+    TORCH_CHECK(std::isfinite(timeout_s) && timeout_s >= 0 && timeout_s <= 86400,
+                "timeout_s must be finite and in [0, 86400]");
+    return Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                              std::chrono::duration<double>(timeout_s));
+  }
+
+  static int64_t wait_host(State& s, std::unique_lock<std::mutex>& lock,
+                           int64_t ticket, Clock::time_point deadline) {
+    s.check_failure();
+    if (ticket == 0) ticket = s.submitted;
+    TORCH_CHECK(ticket >= 0 && ticket <= s.submitted,
+                "invalid writeback ticket: ", ticket);
+    TORCH_CHECK(s.cv.wait_until(lock, deadline, [&] {
+                  return s.failure || s.host_done >= ticket;
+                }), "WritebackWorker timed out waiting for ticket ", ticket);
+    s.check_failure();
+    return ticket;
+  }
+
+  static Job& native_job(State& s, WritebackTicket ticket) {
+    for (auto& item : s.jobs) {
+      if (item->native_phase != NativePhase::free &&
+          item->native_ticket.incarnation == ticket.incarnation &&
+          item->native_ticket.sequence == ticket.sequence) return *item;
+    }
+    TORCH_CHECK(false, "unknown or retired native job");
+  }
+
+  WritebackSubmission register_plan(
+      const WritebackTaskSpec& spec, const at::Tensor& table_gpu,
+      const std::shared_ptr<void>& owner, int64_t stream, double timeout_s,
+      std::vector<std::vector<int64_t>>& rows,
+      std::vector<std::vector<int64_t>>& pins, cudaEvent_t& grouping_ready) {
+    State& s = *state_;
+    c10::cuda::CUDAGuard guard(s.device);
+    const auto deadline = deadline_after(timeout_s);
+    // This call is on the model thread's per-layer critical path and its wall
+    // time is not explained by anything the profiler can name: it holds the
+    // executor's state mutex for its whole body, and inside that it registers
+    // with the ledger and hands out a copy of every request's block row and
+    // pin list. Time the three separately so the next run says which one it
+    // is instead of leaving it to inference.
+    const bool trace = admission_trace_enabled();
+    const int64_t t_enter = trace ? now_ns() : 0;
+    std::unique_lock<std::mutex> lock(s.mutex);
+    TraceLockOwner lock_owner(s.mutex_owner, s.mutex_owner_tid, "register_plan");
+    const int64_t t_locked = trace ? now_ns() : 0;
+    s.check_failure();
+    TORCH_CHECK(s.ledger && s.accepting, "native writeback worker is not accepting");
+    TORCH_CHECK(spec.compact_slots, "native planner requires compact staging slots");
+    validate_cache(spec.source_cache, "source_cache", s.device);
+    validate_cache(spec.persistent_cache, "persistent_cache", s.device);
+    TORCH_CHECK(spec.table_cpu.defined() && table_gpu.defined() &&
+                    table_gpu.is_cuda() && table_gpu.get_device() == s.device &&
+                    table_gpu.scalar_type() == at::kInt && table_gpu.dim() == 2 &&
+                    table_gpu.sizes() == spec.table_cpu.sizes() &&
+                    table_gpu.stride(0) > 0 && table_gpu.stride(1) > 0,
+                "native writeback requires matching CPU/CUDA int32 tables");
+    for (;;) {
+      s.check_failure();
+      TORCH_CHECK(s.accepting, "native writeback worker is not accepting");
+      Job* available = nullptr;
+      bool unarmed = false;
+      for (auto& item : s.jobs) {
+        if (item->native_phase == NativePhase::free) available = item.get();
+        else if (!item->input_recorded) unarmed = true;
+      }
+      const int64_t t_before_submit = trace ? now_ns() : 0;
+      auto submission = s.ledger->try_submit(spec, nullptr, {}, table_gpu,
+                                             available != nullptr, true);
+      const int64_t t_after_submit = trace ? now_ns() : 0;
+      if (submission.status != "accepted") {
+        // Never wait for replay or an arm that this very caller still owes.
+        if (submission.status != "task_capacity" || unarmed || timeout_s == 0) {
+          return submission;
+        }
+        ++s.capacity_waiters;
+        s.cv.notify_all();
+        if (trace) s.mutex_owner.store(nullptr, std::memory_order_release);
+        const auto status = s.cv.wait_until(lock, deadline);
+        if (trace) s.mutex_owner.store("register_plan",
+                                       std::memory_order_release);
+        --s.capacity_waiters;
+        TORCH_CHECK(status != std::cv_status::timeout,
+                    "WritebackWorker timed out waiting for native capacity");
+        continue;
+      }
+      Job& item = *available;
+      item.native_ticket = submission.ticket;
+      item.source = spec.source_cache;
+      item.persistent = spec.persistent_cache;
+      item.scratch = s.ledger->scratch_;
+      item.table_cpu = spec.table_cpu;
+      item.table_gpu = table_gpu;
+      if (writeback_edge_trace_enabled()) {
+        item.edge_trace_layer = spec.layer_name;
+        std::fprintf(stderr,
+                     "ukv-edge submit ns=%lld ticket=%lld:%lld layer=%s "
+                     "event=%p\n",
+                     static_cast<long long>(now_ns()),
+                     static_cast<long long>(submission.ticket.incarnation),
+                     static_cast<long long>(submission.ticket.sequence),
+                     item.edge_trace_layer.c_str(),
+                     static_cast<void*>(item.inputs_ready));
+      }
+      item.done_recorded = item.input_recorded = false;
+      item.native_host_pending = item.native_gpu_done = item.native_started = false;
+      item.native_planning = true;
+      item.plan_delivered = item.plan_processed = false;
+      item.grouping_retired = item.grouping_recorded = false;
+      item.plan_error = nullptr;
+      item.native_plans.clear();
+      item.native_phase = NativePhase::waiting;
+      {
+        std::lock_guard<std::mutex> ledger_lock(s.ledger->mutex_);
+        s.ledger->task(submission.ticket).planner_owner = owner;
+      }
+      int64_t t_after_handout = 0;
+      try {
+        rows = s.ledger->block_rows(submission.ticket);
+        pins = s.ledger->planning_pins(submission.ticket);
+        if (trace) t_after_handout = now_ns();
+        ukv_writeback::check_cuda(cudaEventRecord(
+            item.grouping_ready, reinterpret_cast<cudaStream_t>(stream)));
+        item.grouping_recorded = true;
+        grouping_ready = item.grouping_ready;
+        ++s.submitted;
+      } catch (...) {
+        item.native_phase = NativePhase::held;
+        latch_native_failure(s, submission.ticket, std::current_exception());
+        throw;
+      }
+      if (trace) {
+        // `other` is the residual: everything between acquiring the mutex and
+        // returning that none of the named segments covers. A large residual
+        // means the cost is somewhere these names do not reach, which is the
+        // failure mode this line exists to expose. lock_wait is only
+        // meaningful on the first pass; a capacity retry re-enters the loop
+        // with the mutex already held.
+        static thread_local PhaseStats s_lock, s_submit, s_handout, s_hold,
+            s_total;
+        const int64_t t_end = now_ns();
+        s_lock.add(t_locked - t_enter);
+        s_submit.add(t_after_submit - t_before_submit);
+        s_handout.add(t_after_handout - t_after_submit);
+        s_hold.add(t_end - t_locked);
+        s_total.add(t_end - t_enter);
+        if (t_end - t_locked >= 1000000) {
+          std::fprintf(stderr,
+                       "ukv-admission state_holder: dev=%d path=register_plan "
+                       "tid=%lld hold=%.3fms ns=%lld\n",
+                       s.device, static_cast<long long>(syscall(SYS_gettid)),
+                       (t_end - t_locked) / 1e6,
+                       static_cast<long long>(t_locked));
+        }
+        if (s_total.count % kTraceEvery == 0) {
+          const double total = s_total.p50_ms(), lock_ms = s_lock.p50_ms();
+          const double submit_ms = s_submit.p50_ms();
+          const double handout_ms = s_handout.p50_ms();
+          std::fprintf(stderr,
+                       "ukv-admission register_plan: n=%lld total_p50=%.3fms "
+                       "p99=%.3f max=%.3f | lock_wait=%.3f ledger_submit=%.3f "
+                       "row_handout=%.3f other=%.3f | hold_p99=%.3f "
+                       "hold_max=%.3f\n",
+                       static_cast<long long>(s_total.count), total,
+                       s_total.p99_ms(), s_total.max_ms(), lock_ms, submit_ms,
+                       handout_ms, total - lock_ms - submit_ms - handout_ms,
+                       s_hold.p99_ms(), s_hold.max_ms());
+          for (PhaseStats* stat : {&s_lock, &s_submit, &s_handout, &s_hold,
+                                   &s_total}) {
+            stat->reset_window();
+          }
+        }
+      }
+      s.cv.notify_all();
+      return submission;
+    }
+  }
+
+  void deliver_plan(WritebackTicket ticket, std::vector<AdmitPlanResult> plans,
+                     bool inputs_retired, std::exception_ptr error,
+                     std::shared_ptr<void> owner) {
+    State& s = *state_;
+    // The other candidate holder of State::mutex: the planning thread parks
+    // arm_native here if this run is slow, and the plan move is pure CPU under
+    // the lock. Split waiting on the lock from holding it.
+    const bool trace = admission_trace_enabled();
+    const int64_t t_enter = trace ? now_ns() : 0;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    TraceLockOwner lock_owner(s.mutex_owner, s.mutex_owner_tid, "deliver_plan");
+    const int64_t t_locked = trace ? now_ns() : 0;
+    Job& item = native_job(s, ticket);
+    TORCH_CHECK(item.native_planning && !item.plan_delivered,
+                "native plan delivered more than once");
+    // Replace the registration hold with the planner's last reference before
+    // exposing completion. No TensorImpl is destroyed on the planning thread.
+    {
+      std::lock_guard<std::mutex> ledger_lock(s.ledger->mutex_);
+      s.ledger->task(ticket).planner_owner = std::move(owner);
+    }
+    item.native_plans = std::move(plans);
+    item.grouping_retired = inputs_retired;
+    item.plan_error = std::move(error);
+    item.plan_delivered = true;
+    if (writeback_edge_trace_enabled()) {
+      std::fprintf(stderr,
+                   "ukv-edge plan ns=%lld ticket=%lld:%lld layer=%s\n",
+                   static_cast<long long>(now_ns()),
+                   static_cast<long long>(ticket.incarnation),
+                   static_cast<long long>(ticket.sequence),
+                   item.edge_trace_layer.c_str());
+    }
+    s.cv.notify_all();
+    if (trace) {
+      const int64_t t_end = now_ns();
+      if (t_end - t_locked >= 1000000) {
+        std::fprintf(stderr,
+                     "ukv-admission state_holder: dev=%d path=deliver_plan "
+                     "tid=%lld hold=%.3fms ns=%lld\n",
+                     s.device, static_cast<long long>(syscall(SYS_gettid)),
+                     (t_end - t_locked) / 1e6,
+                     static_cast<long long>(t_locked));
+      }
+      static thread_local PhaseStats s_wait, s_hold, s_total;
+      s_wait.add(t_locked - t_enter);
+      s_hold.add(t_end - t_locked);
+      s_total.add(t_end - t_enter);
+      if (s_total.count % kTraceEvery == 0) {
+        std::fprintf(stderr,
+                     "ukv-admission deliver_plan: n=%lld | p99: lock_wait=%.3f "
+                     "hold=%.3f total=%.3f | max: lock_wait=%.3f hold=%.3f "
+                     "total=%.3f\n",
+                     static_cast<long long>(s_total.count), s_wait.p99_ms(),
+                     s_hold.p99_ms(), s_total.p99_ms(), s_wait.max_ms(),
+                     s_hold.max_ms(), s_total.max_ms());
+        for (PhaseStats* stat : {&s_wait, &s_hold, &s_total}) {
+          stat->reset_window();
+        }
+      }
+    }
+  }
+
+  static void validate_cache(const at::Tensor& cache, const char* name,
+                              int device) {
+    TORCH_CHECK(cache.is_cuda() && cache.get_device() == device && cache.dim() >= 2,
+                name, " must be a CUDA tensor with a leading slot dimension");
+    for (int64_t i = 0; i < cache.dim(); ++i) {
+      TORCH_CHECK(cache.size(i) > 0 && cache.stride(i) > 0,
+                  name, " must have nonempty dimensions and positive strides");
+    }
+  }
+
+  // One kernel per layer. Victim pages are gathered into the writeback
+  // scratch buffer, then staged pages are scattered onto those persistent
+  // slots. The two directions stay ordered inside the launch (block barrier),
+  // so the executor does not submit one memcpy per page.
+  static void enqueue_copies(const Job& item, cudaStream_t stream) {
+    const int n = static_cast<int>(item.remaps.size());
+    if (n == 0) return;
+    TORCH_CHECK(n <= static_cast<int>(kMaxEntries) &&
+                    item.scratch_slots.size() == item.remaps.size() &&
+                    item.source_slots.size() == item.remaps.size(),
+                "writeback copy batch is inconsistent");
+    int32_t scratch_slots[kMaxEntries];
+    int32_t target_slots[kMaxEntries];
+    int32_t source_slots[kMaxEntries];
+    for (int i = 0; i < n; ++i) {
+      const int64_t scratch_slot = item.scratch_slots[static_cast<size_t>(i)];
+      const int64_t target = item.remaps[static_cast<size_t>(i)].target_block_id;
+      const int64_t source_slot = item.source_slots[static_cast<size_t>(i)];
+      TORCH_CHECK(scratch_slot >= 0 && scratch_slot <= std::numeric_limits<int32_t>::max() &&
+                      target >= 0 && target <= std::numeric_limits<int32_t>::max() &&
+                      source_slot >= 0 && source_slot <= std::numeric_limits<int32_t>::max(),
+                  "writeback copy slot exceeds int32");
+      scratch_slots[i] = static_cast<int32_t>(scratch_slot);
+      target_slots[i] = static_cast<int32_t>(target);
+      source_slots[i] = static_cast<int32_t>(source_slot);
+    }
+    ukv_enqueue_writeback_copies(item.scratch, scratch_slots, item.persistent, target_slots,
+                                 item.source, source_slots, n, stream);
+  }
+
+  static void delay(State& s, int64_t milliseconds) {
+    if (milliseconds == 0) return;
+    std::unique_lock<std::mutex> lock(s.mutex);
+    s.cv.wait_for(lock, std::chrono::milliseconds(milliseconds),
+                  [&] { return s.stopping; });
+  }
+
+  static void process(State& s, Job& item, int64_t record_delay,
+                      bool fail_publish, bool fail_after_publish = false) {
+    char edge_range_name[192];
+    const bool edge_trace = writeback_edge_trace_enabled();
+    if (edge_trace) {
+      std::snprintf(edge_range_name, sizeof(edge_range_name),
+                    "ukv/writeback ticket=%lld:%lld layer=%s",
+                    static_cast<long long>(item.native_ticket.incarnation),
+                    static_cast<long long>(item.native_ticket.sequence),
+                    item.edge_trace_layer.c_str());
+    }
+    WritebackNvtxRange range(edge_trace ? edge_range_name : "ukv/writeback");
+    // The copies read the staging arena, which the peer process fills over IPC.
+    // The edge they need is "this fetch landed", not "the caller's stream
+    // reached the handoff point": ordering behind the latter drags them through
+    // a full layer of model GPU work they share no bytes with. Prefer the
+    // peer-fetch spin on our own stream, which expresses exactly that edge and
+    // nothing more; fall back to the stream edge when no fetch identity was
+    // supplied (test doubles, non-peer-fetch providers).
+    if (s.fetch_landed_spin != nullptr && item.control_ptr != 0) {
+      if (edge_trace) {
+        std::fprintf(stderr,
+                     "ukv-edge wait ns=%lld ticket=%lld:%lld layer=%s "
+                     "kind=fetch seq=%lld stream=%p\n",
+                     static_cast<long long>(now_ns()),
+                     static_cast<long long>(item.native_ticket.incarnation),
+                     static_cast<long long>(item.native_ticket.sequence),
+                     item.edge_trace_layer.c_str(),
+                     static_cast<long long>(item.fetch_seq),
+                     static_cast<void*>(s.stream));
+      }
+      s.fetch_landed_spin(item.control_ptr, item.fetch_seq,
+                         ukv_completion_wait_iters(),
+                         reinterpret_cast<int64_t>(s.stream));
+    } else {
+      if (edge_trace) {
+        const cudaError_t ready = cudaEventQuery(item.inputs_ready);
+        std::fprintf(stderr,
+                     "ukv-edge wait ns=%lld ticket=%lld:%lld layer=%s "
+                     "kind=event event=%p ready=%d stream=%p\n",
+                     static_cast<long long>(now_ns()),
+                     static_cast<long long>(item.native_ticket.incarnation),
+                     static_cast<long long>(item.native_ticket.sequence),
+                     item.edge_trace_layer.c_str(),
+                     static_cast<void*>(item.inputs_ready),
+                     static_cast<int>(ready), static_cast<void*>(s.stream));
+        TORCH_CHECK(ready == cudaSuccess || ready == cudaErrorNotReady,
+                    "writeback edge event query failed: ",
+                    cudaGetErrorString(ready));
+      }
+      ukv_writeback::check_cuda(
+          cudaStreamWaitEvent(s.stream, item.inputs_ready, 0));
+    }
+    // State::mutex is not held. native_iteration drops it before prepare/process
+    // so this launch, and the host patch below, cannot stall register or wait.
+    enqueue_copies(item, s.stream);
+    if (edge_trace && !item.remaps.empty()) {
+      std::fprintf(stderr,
+                   "ukv-edge copy_enqueued ns=%lld ticket=%lld:%lld layer=%s "
+                   "stream=%p pages=%zu\n",
+                   static_cast<long long>(now_ns()),
+                   static_cast<long long>(item.native_ticket.incarnation),
+                   static_cast<long long>(item.native_ticket.sequence),
+                   item.edge_trace_layer.c_str(), static_cast<void*>(s.stream),
+                   item.remaps.size());
+    }
+    int patch_count = 0;
+    for (size_t i = 0; i < item.remaps.size(); ++i) {
+      const int64_t row = item.row_indices[i];
+      if (row < 0) continue;
+      const auto& r = item.remaps[i];
+      const int64_t columns[2] = {r.victim_logical_page_id, r.logical_page_id};
+      const int32_t values[2] = {static_cast<int32_t>(kRemotePageBlockId),
+                                 static_cast<int32_t>(r.target_block_id)};
+      for (int j = 0; j < 2; ++j) {
+        const int64_t cpu_offset = row * item.table_cpu.stride(0) +
+                                   columns[j] * item.table_cpu.stride(1);
+        const int64_t gpu_offset = row * item.table_gpu.stride(0) +
+                                   columns[j] * item.table_gpu.stride(1);
+        item.table_cpu.data_ptr<int32_t>()[cpu_offset] = values[j];
+        item.payload->patches[patch_count++] = {gpu_offset, values[j]};
+      }
+    }
+    if (patch_count != 0) {
+      ukv_writeback::check_cuda(cudaMemcpyAsync(
+          item.device_patches, item.payload->patches,
+          sizeof(WritebackPatch) * patch_count, cudaMemcpyHostToDevice, s.stream));
+      ukv_writeback_patch_kernel<<<1, 1, 0, s.stream>>>(
+          item.table_gpu.data_ptr<int32_t>(), item.device_patches, patch_count);
+      ukv_writeback::check_cuda(cudaGetLastError());
+    }
+    const bool trace = admission_trace_enabled();
+    const int64_t t_commit = trace ? now_ns() : 0;
+    s.lru->commit_batch(item.remaps, item.access_steps);
+    const int64_t t_committed = trace ? now_ns() : 0;
+    TORCH_CHECK(!fail_publish, "injected writeback publication failure");
+    int64_t t_state_locked = t_committed;
+    int64_t t_published = t_committed;
+    const char* state_holder = nullptr;
+    int64_t state_holder_tid = 0;
+    if (item.destination != nullptr) {
+      if (s.ledger) {
+        // Cancellation cannot overtake publication's durable ordering point.
+        if (trace) {
+          state_holder = s.mutex_owner.load(std::memory_order_acquire);
+          state_holder_tid = s.mutex_owner_tid.load(std::memory_order_relaxed);
+        }
+        std::lock_guard<std::mutex> lock(s.mutex);
+        t_state_locked = trace ? now_ns() : 0;
+        TraceLockOwner owner(s.mutex_owner, s.mutex_owner_tid, "publish");
+        ukv_writeback::publish(item.destination, item.payload->descriptor, s.stream);
+        s.ledger->mark_published(item.native_ticket);
+        t_published = trace ? now_ns() : 0;
+      } else {
+        ukv_writeback::publish(item.destination, item.payload->descriptor, s.stream);
+      }
+    }
+    if (trace && item.destination != nullptr && s.ledger) {
+      static thread_local PhaseStats s_commit, s_state_wait, s_state_hold;
+      s_commit.add(t_committed - t_commit);
+      s_state_wait.add(t_state_locked - t_committed);
+      s_state_hold.add(t_published - t_state_locked);
+      if (t_state_locked - t_committed >= 1000000) {
+        std::fprintf(stderr,
+                     "ukv-admission writeback_lock slow: dev=%d ticket=%lld:%lld "
+                     "layer=%s state_wait=%.3fms holder=%s holder_tid=%lld "
+                     "commit=%.3fms ns=%lld\n",
+                     s.device, static_cast<long long>(item.native_ticket.incarnation),
+                     static_cast<long long>(item.native_ticket.sequence),
+                     item.edge_trace_layer.c_str(),
+                     (t_state_locked - t_committed) / 1e6,
+                     state_holder ? state_holder : "unmarked",
+                     static_cast<long long>(state_holder_tid),
+                     (t_committed - t_commit) / 1e6,
+                     static_cast<long long>(t_committed));
+      }
+      if (s_commit.count % kTraceEvery == 0) {
+        std::fprintf(stderr,
+                     "ukv-admission writeback_lock: dev=%d n=%lld p99_commit=%.3fms "
+                     "p99_state_wait=%.3fms p99_state_hold=%.3fms "
+                     "max_commit=%.3fms max_state_wait=%.3fms "
+                     "max_state_hold=%.3fms\n",
+                     s.device, static_cast<long long>(s_commit.count),
+                     s_commit.p99_ms(), s_state_wait.p99_ms(),
+                     s_state_hold.p99_ms(), s_commit.max_ms(),
+                     s_state_wait.max_ms(), s_state_hold.max_ms());
+        for (PhaseStats* stat : {&s_commit, &s_state_wait, &s_state_hold}) {
+          stat->reset_window();
+        }
+      }
+    }
+    TORCH_CHECK(!fail_after_publish, "injected writeback post-publication failure");
+    delay(s, record_delay);
+    ukv_writeback::check_cuda(cudaEventRecord(item.done, s.stream));
+  }
+
+  static void latch_native_failure(State& s, WritebackTicket ticket,
+                                   std::exception_ptr failure) {
+    if (!s.failure) s.failure = failure;
+    s.accepting = false;
+    try {
+      std::rethrow_exception(failure);
+    } catch (const std::exception& error) {
+      s.ledger->fail(ticket, error.what());
+    } catch (...) {
+      s.ledger->fail(ticket, "unknown native writeback failure");
+    }
+    s.cv.notify_all();
+  }
+
+  static void prepare_native(State& s, Job& item) {
+    const auto batch = s.ledger->reserve(item.native_ticket);
+    item.remaps = batch.remaps;
+    item.source_slots = batch.source_slots;
+    item.scratch_slots = batch.scratch_slots;
+    item.access_steps = batch.access_steps;
+    item.row_indices = batch.row_indices;
+    Descriptor descriptor{};
+    descriptor.entry_count = static_cast<uint32_t>(batch.entries.size());
+    descriptor.layer_index = static_cast<uint32_t>(batch.layer_index);
+    descriptor.required_fetch_seq = static_cast<uint64_t>(batch.required_fetch_seq);
+    descriptor.writeback_seq = static_cast<uint64_t>(batch.writeback_seq);
+    for (size_t i = 0; i < batch.entries.size(); ++i) {
+      descriptor.entries[i] = ukv_writeback::make_entry(batch.entries[i].data());
+    }
+    item.payload->descriptor = descriptor;
+    item.destination = batch.descriptor_slot < 0 ? nullptr :
+        reinterpret_cast<Descriptor*>(s.ledger->descriptor_ptr_) + batch.descriptor_slot;
+    s.ledger->mark_started(item.native_ticket);
+    item.native_started = true;
+  }
+
+  // A delivered plan takes WritebackLedger::mutex_ twice: once here for the
+  // delivery flags, once inside set_plan(). Split them so a run can say which
+  // of the two the executor's critical section is actually paying for.
+  static void accept_delivered_plans(State& s, bool trace, int64_t& flags_ns,
+                                     int64_t& install_ns) {
+    for (auto& pointer : s.jobs) {
+      Job& item = *pointer;
+      if (!item.native_planning || !item.plan_delivered || item.plan_processed) continue;
+      item.plan_processed = true;
+      {
+        const int64_t t0 = trace ? now_ns() : 0;
+        std::lock_guard<std::mutex> ledger_lock(s.ledger->mutex_);
+        auto& task = s.ledger->task(item.native_ticket);
+        task.plan_delivered = true;
+        task.grouping_retired = item.grouping_retired;
+        if (trace) flags_ns += now_ns() - t0;
+      }
+      try {
+        TORCH_CHECK(item.grouping_retired, "native plan inputs not retired");
+        if (item.native_phase == NativePhase::cancelled) continue;
+        if (item.plan_error) std::rethrow_exception(item.plan_error);
+        if (s.failure) continue;
+        const int64_t t1 = trace ? now_ns() : 0;
+        s.ledger->set_plan(item.native_ticket, std::move(item.native_plans));
+        if (trace) install_ns += now_ns() - t1;
+        if (item.input_recorded) item.native_phase = NativePhase::queued;
+      } catch (...) {
+        item.native_phase = NativePhase::held;
+        latch_native_failure(s, item.native_ticket, std::current_exception());
+      }
+    }
+  }
+
+  // Four-segment split of one retirement pass, on the ukv-writeback thread.
+  // executor_iter says the whole pass is the expensive part; this says which
+  // part of it. Times are accumulated per pass, not per slot, because a pass
+  // touches many slots.
+  struct RetireSplit {
+    PhaseStats flags, install, deliver, host, query, retire, whole;
+  };
+  static RetireSplit& retire_split() {
+    static thread_local RetireSplit s;
+    return s;
+  }
+
+  static void report_retire_split(int64_t flags, int64_t install,
+                                  int64_t deliver, int64_t host,
+                                  int64_t query, int64_t retire,
+                                  int64_t whole) {
+    RetireSplit& st = retire_split();
+    st.flags.add(flags);
+    st.install.add(install);
+    st.deliver.add(deliver);
+    st.host.add(host);
+    st.query.add(query);
+    st.retire.add(retire);
+    st.whole.add(whole);
+    if (st.whole.count % kTraceEvery != 0) return;
+    std::fprintf(stderr,
+                 "ukv-admission retire_split: n=%lld | p99: flags=%.3f "
+                 "install=%.3f deliver=%.3f host=%.3f query=%.3f retire=%.3f "
+                 "whole=%.3f | max: flags=%.3f install=%.3f deliver=%.3f "
+                 "host=%.3f query=%.3f retire=%.3f whole=%.3f\n",
+                 static_cast<long long>(st.whole.count), st.flags.p99_ms(),
+                 st.install.p99_ms(), st.deliver.p99_ms(), st.host.p99_ms(),
+                 st.query.p99_ms(), st.retire.p99_ms(), st.whole.p99_ms(),
+                 st.flags.max_ms(), st.install.max_ms(), st.deliver.max_ms(),
+                 st.host.max_ms(), st.query.max_ms(), st.retire.max_ms(),
+                 st.whole.max_ms());
+    for (PhaseStats* stat : {&st.flags, &st.install, &st.deliver, &st.host,
+                             &st.query, &st.retire, &st.whole}) {
+      stat->reset_window();
+    }
+  }
+
+  // Executor side of the staging handoff: scans the job slots for the ones
+  // whose CUDA events have landed and publishes the retirement signals
+  // (mark_host_enqueued / mark_inputs_retired) that the model thread is parked
+  // on in wait_staging_both_readers_done. Never blocks on the model thread.
+  static void publish_ready_signal_for_staging(State& s) {
+    const bool trace = admission_trace_enabled();
+    const int64_t t_start = trace ? now_ns() : 0;
+    int64_t deliver_ns = 0, host_ns = 0, query_ns = 0, retire_ns = 0;
+    int64_t flags_ns = 0, install_ns = 0;
+    int64_t t_mark = t_start;
+    accept_delivered_plans(s, trace, flags_ns, install_ns);
+    if (trace) {
+      deliver_ns = now_ns() - t_start;
+      t_mark = now_ns();
+    }
+    while (!s.pause_host_completion) {
+      Job* first = nullptr;
+      for (auto& pointer : s.jobs) {
+        if (pointer->native_host_pending &&
+            (!first || pointer->native_host_order < first->native_host_order)) {
+          first = pointer.get();
+        }
+      }
+      if (!first) break;
+      s.ledger->mark_host_enqueued(first->native_ticket);
+      first->native_host_pending = false;
+      ++s.host_done;
+    }
+    if (trace) {
+      host_ns = now_ns() - t_mark;
+      t_mark = now_ns();
+    }
+    for (auto& pointer : s.jobs) {
+      Job& item = *pointer;
+      if ((item.native_phase == NativePhase::queued ||
+           item.native_phase == NativePhase::waiting) && s.failure) {
+        const int64_t t0 = trace ? now_ns() : 0;
+        s.ledger->cancel(item.native_ticket);
+        if (trace) retire_ns += now_ns() - t0;
+        item.native_phase = NativePhase::cancelled;
+      }
+      const bool cancelled = item.native_phase == NativePhase::cancelled;
+      const bool failed = item.native_phase == NativePhase::held;
+      if (!s.pause_gpu_retirement && !item.native_gpu_done &&
+          (cancelled || item.native_phase == NativePhase::retiring || failed)) {
+        if (item.native_planning) {
+          if (!item.plan_processed || !item.grouping_retired ||
+              !item.grouping_recorded) continue;
+          const int64_t tq = trace ? now_ns() : 0;
+          const cudaError_t grouped = cudaEventQuery(item.grouping_ready);
+          if (trace) query_ns += now_ns() - tq;
+          if (grouped == cudaErrorNotReady) continue;
+          ukv_writeback::check_cuda(grouped);
+        }
+        // A failed record is never replaced by querying the previous ring use.
+        const bool use_done = item.native_started;
+        if (!(use_done ? item.done_recorded : item.input_recorded)) continue;
+        const int64_t tq = trace ? now_ns() : 0;
+        const cudaError_t status = cudaEventQuery(use_done ? item.done : item.inputs_ready);
+        if (trace) query_ns += now_ns() - tq;
+        if (status == cudaErrorNotReady) continue;
+        ukv_writeback::check_cuda(status);
+        // The task still owns these tensors: terminal cannot be confirmed yet.
+        item.release_tensors();
+        const int64_t tr = trace ? now_ns() : 0;
+        s.ledger->mark_inputs_retired(item.native_ticket);
+        if (use_done) s.ledger->mark_gpu_retired(item.native_ticket);
+        if (trace) retire_ns += now_ns() - tr;
+        item.native_gpu_done = true;
+        ++s.gpu_retired;
+      }
+      if (item.native_gpu_done && !item.native_host_pending && !failed) {
+        item.native_phase = NativePhase::free;
+      }
+    }
+    if (trace) {
+      report_retire_split(flags_ns, install_ns, deliver_ns, host_ns, query_ns,
+                          retire_ns, now_ns() - t_start);
+    }
+  }
+
+  static bool poll_native_status(State& s, std::unique_lock<std::mutex>& lock) {
+    if (s.status_inflight) {
+      if (!s.status_event_recorded) return true;
+      const cudaError_t status = cudaEventQuery(s.status_event);
+      if (status == cudaErrorNotReady) return true;
+      ukv_writeback::check_cuda(status);
+      s.status_completed = s.status_issued;
+      if (s.pause_status_apply) return true;
+      for (size_t i = 0; i < s.status_count; ++i) {
+        const auto identity = s.status_identity[i];
+        Descriptor header{};
+        const size_t offset =
+            (identity.slot - s.status_first_slot) * sizeof(Descriptor);
+        std::memcpy(&header, s.status_headers + offset, State::kHeaderBytes);
+        try {
+          TORCH_CHECK(header.completion_seq <=
+                          static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+                      "writeback ACK sequence exceeds signed ledger range");
+          s.ledger->observe_ack(identity.incarnation, identity.slot, identity.sequence,
+                               header.ready, static_cast<int64_t>(header.completion_seq),
+                               header.fault_code, header.fault_detail);
+        } catch (...) {
+          // Preserve other successful descriptors even if this slot faults.
+          latch_native_failure(s, identity.ticket, std::current_exception());
+        }
+      }
+      s.status_inflight = false;
+      s.status_event_recorded = false;
+    }
+    s.status_count = 0;
+    s.status_first_slot = static_cast<int64_t>(s.status_identity.size());
+    int64_t last_slot = -1;
+    {
+      std::lock_guard<std::mutex> lock(s.ledger->mutex_);
+      for (const auto& [slot, sequence] : s.ledger->descriptors_) {
+        const auto& task = s.ledger->tasks_.at(sequence);
+        if (!task.started || task.ack || task.failed) continue;
+        s.status_identity[s.status_count++] = {
+            s.ledger->incarnation_, slot, task.batch.writeback_seq, task.batch.ticket};
+        s.status_first_slot = std::min(s.status_first_slot, slot);
+        last_slot = std::max(last_slot, slot);
+      }
+    }
+    if (s.status_count == 0) return false;
+    s.status_inflight = true;
+    // The snapshot D2H is executor-private. Drop State::mutex across the
+    // driver call so a model thread blocked in register/wait is not stalled
+    // on the copy submission itself.
+    const auto* descriptors = reinterpret_cast<const Descriptor*>(
+        s.ledger->descriptor_ptr_);
+    const size_t bytes =
+        (last_slot - s.status_first_slot) * sizeof(Descriptor) + State::kHeaderBytes;
+    uint8_t* const headers = s.status_headers;
+    const auto* const src = descriptors + s.status_first_slot;
+    cudaStream_t status_stream = s.status_stream;
+    cudaEvent_t status_event = s.status_event;
+    if (admission_trace_enabled()) {
+      s.mutex_owner.store(nullptr, std::memory_order_release);
+    }
+    lock.unlock();
+    try {
+      ukv_writeback::check_cuda(cudaMemcpyAsync(
+          headers, src, bytes, cudaMemcpyDeviceToHost, status_stream));
+      ukv_writeback::check_cuda(cudaEventRecord(status_event, status_stream));
+    } catch (...) {
+      // Even a partially issued snapshot owns the pinned destination.
+      const bool recorded =
+          cudaEventRecord(status_event, status_stream) == cudaSuccess;
+      lock.lock();
+      if (admission_trace_enabled()) {
+        s.mutex_owner.store("executor_iteration", std::memory_order_release);
+      }
+      s.status_event_recorded = recorded;
+      throw;
+    }
+    lock.lock();
+    if (admission_trace_enabled()) {
+      s.mutex_owner.store("executor_iteration", std::memory_order_release);
+    }
+    s.status_event_recorded = true;
+    ++s.status_issued;
+    return true;
+  }
+
+  // Executor-loop timing (UNIFIED_KV_ADMISSION_TRACE). The loop holds
+  // State::mutex for its whole body except while a job executes, and
+  // arm_native's tail is parked on exactly that lock, so the question is which
+  // part of one iteration holds it long enough to matter.
+  struct IterStats {
+    PhaseStats locked, process, after, retire, poll, select;
+    int64_t idle = 0;
+  };
+  static IterStats& iter_stats() {
+    static thread_local IterStats s;
+    return s;
+  }
+
+  static void report_native_iteration(bool trace) {
+    if (!trace) return;
+    IterStats& st = iter_stats();
+    if (st.locked.count == 0 || st.locked.count % kTraceEvery != 0) return;
+    std::fprintf(stderr,
+                 "ukv-admission executor_iter: n=%lld idle=%lld | p99: "
+                 "locked=%.3f retire=%.3f poll=%.3f select=%.3f process=%.3f "
+                 "after=%.3f | max: locked=%.3f retire=%.3f poll=%.3f "
+                 "select=%.3f process=%.3f after=%.3f\n",
+                 static_cast<long long>(st.locked.count),
+                 static_cast<long long>(st.idle), st.locked.p99_ms(),
+                 st.retire.p99_ms(), st.poll.p99_ms(), st.select.p99_ms(),
+                 st.process.p99_ms(), st.after.p99_ms(), st.locked.max_ms(),
+                 st.retire.max_ms(), st.poll.max_ms(), st.select.max_ms(),
+                 st.process.max_ms(), st.after.max_ms());
+    for (PhaseStats* stat : {&st.locked, &st.process, &st.after, &st.retire,
+                             &st.poll, &st.select}) {
+      stat->reset_window();
+    }
+    st.idle = 0;
+  }
+
+  static void record_iteration(bool trace, int64_t t_enter, int64_t t_retired,
+                               int64_t t_polled, int64_t t_selected,
+                               int64_t t_released, int64_t t_relocked,
+                               int64_t t_end, bool executed) {
+    if (!trace) return;
+    IterStats& st = iter_stats();
+    st.retire.add(t_retired - t_enter);
+    st.poll.add(t_polled - t_retired);
+    st.select.add(t_selected - t_polled);
+    if (executed) {
+      st.locked.add((t_released - t_enter) + (t_end - t_relocked));
+      st.process.add(t_relocked - t_released);
+      st.after.add(t_end - t_relocked);
+    } else {
+      st.locked.add(t_released - t_enter);  // t_released == pre-wait stamp
+      ++st.idle;
+    }
+    report_native_iteration(trace);
+  }
+
+  static bool native_iteration(State& s, std::unique_lock<std::mutex>& lock) {
+    if (s.native_abort) return false;
+    TraceLockOwner owner(s.mutex_owner, s.mutex_owner_tid, "executor_iteration");
+    const bool trace = admission_trace_enabled();
+    const int64_t t_enter = trace ? now_ns() : 0;
+    bool status_pending = false;
+    int64_t t_retired = t_enter;
+    try {
+      publish_ready_signal_for_staging(s);
+      t_retired = trace ? now_ns() : 0;
+      status_pending = poll_native_status(s, lock);
+    } catch (...) {
+      latch_native_failure(s, {}, std::current_exception());
+      // CUDA status is no longer trustworthy; retain the complete native state.
+      s.native_abort = true;
+      return false;
+    }
+    const int64_t t_polled = trace ? now_ns() : 0;
+    s.cv.notify_all();
+    Job* next = nullptr;
+    bool local_pending = false;
+    for (auto& pointer : s.jobs) {
+      Job& item = *pointer;
+      if (item.native_phase == NativePhase::queued && !s.failure &&
+          (!s.paused || s.stopping) &&
+          (!next || item.native_ticket.sequence < next->native_ticket.sequence)) {
+        next = &item;
+      }
+      if (item.native_phase != NativePhase::free &&
+          ((item.native_planning && !item.native_gpu_done) ||
+           item.native_phase != NativePhase::held ||
+           (!item.native_gpu_done &&
+            (item.native_started ? item.done_recorded : item.input_recorded)))) {
+        local_pending = true;
+      }
+    }
+    const int64_t t_selected = trace ? now_ns() : 0;
+    if (next != nullptr) {
+      next->native_phase = NativePhase::executing;
+      const bool fail_before = s.fail_before_process;
+      const bool fail_publish = s.fail_before_publish;
+      const bool fail_after = s.fail_after_publish;
+      // Native test gates are nonblocking; legacy artificial delays stay legacy.
+      if (trace) s.mutex_owner.store(nullptr, std::memory_order_release);
+      lock.unlock();
+      const int64_t t_released = trace ? now_ns() : 0;
+      std::exception_ptr failure;
+      try {
+        TORCH_CHECK(!fail_before, "injected writeback pre-execution failure");
+        prepare_native(s, *next);
+        process(s, *next, 0, fail_publish, fail_after);
+        next->done_recorded = true;
+      } catch (...) {
+        failure = std::current_exception();
+        // Copy/CPU patch/LRU commit may already have happened before publication.
+        // A recovery event proves local retirement, never remote safety.
+        if (next->native_started) {
+          next->done_recorded = cudaEventRecord(next->done, s.stream) == cudaSuccess;
+        }
+      }
+      lock.lock();
+      if (trace) s.mutex_owner.store("executor_iteration",
+                                     std::memory_order_release);
+      const int64_t t_relocked = trace ? now_ns() : 0;
+      if (failure) {
+        next->native_phase = NativePhase::held;
+        latch_native_failure(s, next->native_ticket, failure);
+      } else {
+        next->native_phase = NativePhase::retiring;
+        next->native_host_order = s.ledger->reserve_result_order(next->native_ticket);
+        next->native_host_pending = true;
+      }
+      s.cv.notify_all();
+      const int64_t t_end = trace ? now_ns() : 0;
+      record_iteration(trace, t_enter, t_retired, t_polled, t_selected,
+                       t_released, t_relocked, t_end, true);
+      return true;  // One job per turn; always revisit retirement and ACKs.
+    }
+    const int64_t t_prewait = trace ? now_ns() : 0;
+    if (s.stopping && !local_pending && !status_pending) return false;
+    if (local_pending || status_pending) {
+      // Nothing wakes this loop when a CUDA event lands or when the producer
+      // writes its acknowledgement, so this sleep is the discovery latency for
+      // both. With a caller parked on one of those facts that latency is the
+      // whole of its wait, so poll at the floor and back off from there: the
+      // drain timeout is seconds, and a wait that cannot be satisfied must not
+      // hold the fast rate for its length.
+      const int64_t period_us =
+          s.phase_waiters > 0 ? s.poll_period_us : kPollIdleUs;
+      if (trace) s.mutex_owner.store(nullptr, std::memory_order_release);
+      const auto waited =
+          s.cv.wait_for(lock, std::chrono::microseconds(period_us));
+      if (trace) s.mutex_owner.store("executor_iteration",
+                                     std::memory_order_release);
+      // Back off on elapsed time, never on wakeup count. This wait carries no
+      // predicate, so it also returns on notifications that have nothing to do
+      // with the waiter -- its own announcement, and the admission lane
+      // publishing a plan from another thread -- and counting those as periods
+      // would let cross-thread traffic set the cadence.
+      if (waited == std::cv_status::timeout && s.phase_waiters > 0) {
+        s.poll_period_us = std::min<int64_t>(s.poll_period_us * 2, kPollIdleUs);
+      }
+    } else {
+      // Durable but unreplayed results are not GPU work and cannot need polling.
+      if (trace) s.mutex_owner.store(nullptr, std::memory_order_release);
+      s.cv.wait(lock);
+      if (trace) s.mutex_owner.store("executor_iteration",
+                                     std::memory_order_release);
+    }
+    record_iteration(trace, t_enter, t_retired, t_polled, t_selected, t_prewait,
+                     t_prewait, t_prewait, false);
+    return true;
+  }
+
+  static void run(State& s) noexcept {
+    try {
+      pthread_setname_np(pthread_self(), "ukv-writeback");
+      ukv_nvtx_resolve();
+      c10::cuda::CUDAGuard guard(s.device);
+      for (;;) {
+        std::unique_lock<std::mutex> lock(s.mutex);
+        if (s.ledger) {
+          if (!native_iteration(s, lock)) break;
+          continue;
+        }
+        s.cv.wait(lock, [&] {
+          return s.ledger || s.failure || (s.stopping && s.host_done == s.submitted) ||
+                 ((!s.paused || s.stopping) && s.host_done < s.submitted);
+        });
+        if (s.ledger) continue;
+        if (s.failure || (s.stopping && s.host_done == s.submitted)) break;
+        Job& item = s.job(s.host_done + 1);
+        const int64_t process_delay = s.before_process_ms;
+        const int64_t record_delay = s.before_record_ms;
+        const bool fail_publish = s.fail_before_publish;
+        lock.unlock();
+        delay(s, process_delay);
+        process(s, item, record_delay, fail_publish);
+        lock.lock();
+        s.host_done = item.ticket;
+        s.cv.notify_all();
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(s.mutex);
+      if (!s.failure) s.failure = std::current_exception();
+      s.accepting = false;
+      s.stopping = true;
+    }
+    {
+      std::lock_guard<std::mutex> lock(s.mutex);
+      s.exited = true;
+    }
+    s.cv.notify_all();
+  }
+
+  std::unique_ptr<State> state_;
+  FetchLandedSpinFn fetch_landed_spin_ = nullptr;
+};
 
 // Background admission pipeline. One worker thread owns the whole per-layer
 // admission chain (page grouping D2H, LRU plan, staged copies, commit) so the
@@ -2241,6 +6274,8 @@ static inline void ukv_nvtx_pop() {
 #define UKV_NVTX_POP() ukv_nvtx_pop()
 
 class AdmissionWorker {
+  using Clock = std::chrono::steady_clock;
+
  public:
   // Signature of the borrowed peer-fetch waiter (see the header comment):
   // enqueue a completion_seq spin for `fetch_seq` on `stream_ptr`.
@@ -2302,49 +6337,20 @@ class AdmissionWorker {
   // completion_waiter_address(); zero (or an unset waiter) keeps every task on
   // the consumed-event fallback. `group_pages_addr` likewise comes from
   // group_pages_waiter_address(); zero keeps the host-side bitmap grouping.
-  explicit AdmissionWorker(WorkerLru* lru, int64_t fetch_landed_addr = 0,
-                           int64_t group_pages_addr = 0)
-      : lru_(lru),
-        fetch_landed_fn_(reinterpret_cast<FetchLandedFn>(fetch_landed_addr)),
-        group_pages_fn_(reinterpret_cast<GroupPagesFn>(group_pages_addr)) {
-    if (lru == nullptr) {
-      throw std::invalid_argument("AdmissionWorker requires a WorkerLru");
-    }
-    const int lanes = configured_lanes();
-    lanes_.reserve(static_cast<size_t>(lanes));
-    for (int i = 0; i < lanes; ++i) {
-      // unique_ptr, so the Lane a thread holds by reference keeps its address
-      // when the vector grows.
-      lanes_.push_back(std::make_unique<Lane>());
-      Lane* lane = lanes_.back().get();
-      lane->index = i;
-      lane->thread = std::thread([this, lane] { run(*lane); });
-    }
+  static std::shared_ptr<AdmissionWorker> create(
+      std::shared_ptr<WorkerLru> lru, int64_t fetch_landed_addr = 0,
+      int64_t group_pages_addr = 0) {
+    auto worker = std::shared_ptr<AdmissionWorker>(
+        new AdmissionWorker(std::move(lru), fetch_landed_addr, group_pages_addr),
+        &AdmissionWorker::dispose);
+    // A partially started worker uses the same bounded/quarantining deleter.
+    worker->start_lanes();
+    return worker;
   }
 
   ~AdmissionWorker() {
-    auto stop_and_join = [this] {
-      try {
-        shutdown();
-      } catch (...) {
-        // An unretired plan owns a self-reference, so destroying this worker
-        // cannot release its GPU inputs after a fatal CUDA failure.
-      }
-    };
-    // The worker destroys AdmissionTask tensors on its own thread, which
-    // needs the GIL (TensorImpl::decref_pyobject). When this destructor runs
-    // via pybind dealloc, the calling thread holds the GIL, so joining
-    // without releasing it deadlocks: the worker waits for the GIL while
-    // the join waits for the worker.
-    if (PyGILState_Check()) {
-      PyThreadState* tstate = PyEval_SaveThread();
-      stop_and_join();
-      PyEval_RestoreThread(tstate);
-    } else {
-      stop_and_join();
-    }
+    if (thread_exit_key_created_) pthread_key_delete(thread_exit_key_);
   }
-
   AdmissionWorker(const AdmissionWorker&) = delete;
   AdmissionWorker& operator=(const AdmissionWorker&) = delete;
 
@@ -2607,6 +6613,176 @@ class AdmissionWorker {
     cv_.notify_all();
   }
 
+  WritebackSubmission submit_prepared_writeback(
+      std::shared_ptr<WritebackWorker> worker, const PreparedWritebackGroup& prepared,
+      const at::Tensor& source_cache, int64_t fetch_seq, int64_t slot_base,
+      int64_t slot_count, const at::Tensor& page_ids, const at::Tensor& remote_pages,
+      const at::Tensor& token_to_req, const at::Tensor& is_valid,
+      int64_t partition, int64_t stream, double timeout_s = 0.0) {
+    WritebackTaskSpec spec = prepared.spec;
+    WritebackPlanSpec plan = prepared.plan;
+    spec.source_cache = source_cache;
+    spec.required_fetch_seq = fetch_seq;
+    spec.staging_slot_base = slot_base;
+    spec.staging_slot_count = slot_count;
+    plan.page_ids = page_ids;
+    plan.remote_pages = remote_pages;
+    plan.token_to_req = token_to_req;
+    plan.is_valid = is_valid;
+    plan.staging_partition = partition;
+    return submit_writeback(std::move(worker), std::move(spec), prepared.table_gpu,
+                            std::move(plan), stream, timeout_s);
+  }
+
+  WritebackSubmission submit_writeback(
+      std::shared_ptr<WritebackWorker> worker, WritebackTaskSpec spec,
+      const at::Tensor& table_gpu, WritebackPlanSpec plan, int64_t stream,
+      double timeout_s = 30.0) {
+    // register_plan already reports its own cost. This covers the ring around
+    // it, which no counter reached: the argument validation, building the task
+    // record at padded-batch width, and the handover into a lane queue.
+    const bool trace = admission_trace_enabled();
+    const int64_t t_enter = trace ? now_ns() : 0;
+    TORCH_CHECK(worker && worker->state_->lru == lru_,
+                "planner and writeback worker must share the same LRU");
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      TORCH_CHECK(!stop_, "admission worker stopped");
+    }
+    const size_t n = spec.request_ids.size();
+    TORCH_CHECK(plan.num_requests >= 0 &&
+                    static_cast<size_t>(plan.num_requests) >= n &&
+                    plan.request_ordinals.size() == n &&
+                    plan.prompt_lens.size() == n && plan.access_steps.size() == n &&
+                    spec.request_generations.size() == n &&
+                    spec.row_indices.size() == n && spec.row_lens.size() == n &&
+                    plan.tokens_per_page > 0 && plan.staging_partition >= 0,
+                "invalid native planner request metadata");
+    std::set<int64_t> ordinals;
+    for (size_t i = 0; i < n; ++i) {
+      TORCH_CHECK(plan.request_ordinals[i] >= 0 &&
+                      plan.request_ordinals[i] < plan.num_requests &&
+                      ordinals.insert(plan.request_ordinals[i]).second &&
+                      plan.prompt_lens[i] >= 0 && plan.access_steps[i] >= 0,
+                  "invalid native planner ordinal, prompt length or access step");
+    }
+    TORCH_CHECK(plan.page_ids.defined() && plan.page_ids.is_cuda() &&
+                    plan.page_ids.get_device() == worker->state_->device,
+                "plan detection inputs must be CUDA tensors on the worker device");
+    for (const at::Tensor* input :
+         {&plan.page_ids, &plan.remote_pages, &plan.token_to_req, &plan.is_valid}) {
+      TORCH_CHECK(input->defined() && input->device() == plan.page_ids.device() &&
+                      input->layout() == at::kStrided,
+                  "plan detection inputs must be strided tensors on one CUDA device");
+    }
+    TORCH_CHECK(plan.page_ids.numel() == plan.remote_pages.numel() &&
+                    plan.token_to_req.numel() == plan.is_valid.numel() &&
+                    (plan.token_to_req.numel() == 0 ||
+                     plan.page_ids.numel() % plan.token_to_req.numel() == 0),
+                "plan detection input element counts do not match");
+    const int64_t t_validated = trace ? now_ns() : 0;
+    auto task = std::make_shared<AdmissionTask>();
+    task->kind = TaskKind::PLAN_ONLY;
+    task->page_ids = std::move(plan.page_ids);
+    task->remote_pages = std::move(plan.remote_pages);
+    task->token_to_req = std::move(plan.token_to_req);
+    task->is_valid = std::move(plan.is_valid);
+    task->layer_name = spec.layer_name;
+    task->group_idx = spec.group_idx;
+    task->num_requests = plan.num_requests;
+    task->tokens_per_page = plan.tokens_per_page;
+    task->staging_partition = plan.staging_partition;
+    task->native_ordinals = std::move(plan.request_ordinals);
+    task->native_results.reserve(n);
+    task->request_ids.resize(plan.num_requests);
+    task->request_generations.emplace(plan.num_requests, 0);
+    task->prompt_lens.emplace(plan.num_requests, 0);
+    task->access_steps.resize(plan.num_requests, 0);
+    task->row_indices.resize(plan.num_requests, -1);
+    task->row_lengths.resize(plan.num_requests, 0);
+    task->block_rows.resize(plan.num_requests);
+    task->pinned_by_req.emplace(plan.num_requests);
+    for (size_t i = 0; i < n; ++i) {
+      const size_t r = static_cast<size_t>(task->native_ordinals[i]);
+      task->request_ids[r] = spec.request_ids[i];
+      (*task->request_generations)[r] = spec.request_generations[i];
+      (*task->prompt_lens)[r] = plan.prompt_lens[i];
+      task->access_steps[r] = plan.access_steps[i];
+      task->row_indices[r] = spec.row_indices[i];
+      task->row_lengths[r] = spec.row_lens[i];
+    }
+    const int64_t t_task_built = trace ? now_ns() : 0;
+    std::vector<std::vector<int64_t>> rows, pins;
+    auto submission = worker->register_plan(spec, table_gpu, task, stream,
+                                             timeout_s, rows, pins, task->inputs_ready);
+    // A rejected registration leaves the remaining segments unexecuted, so
+    // recording it would mix two different code paths into one distribution.
+    if (submission.status != "accepted") return submission;
+    const int64_t t_registered = trace ? now_ns() : 0;
+    task->native_ticket = submission.ticket;
+    task->tag = submission.ticket.sequence;
+    for (size_t i = 0; i < n; ++i) {
+      const size_t r = static_cast<size_t>(task->native_ordinals[i]);
+      task->block_rows[r] = std::move(rows[i]);
+      (*task->pinned_by_req)[r] = std::move(pins[i]);
+    }
+    const int64_t t_rows_moved = trace ? now_ns() : 0;
+    try {
+      std::lock_guard<std::mutex> lock(mutex_);
+      TORCH_CHECK(!stop_, "admission worker stopped");
+      Lane& lane = *lanes_[static_cast<size_t>(plan.staging_partition) % lanes_.size()];
+      task->native_worker = worker;
+      task->submit_ns = admission_trace_enabled() ? now_ns() : 0;
+      lane.queue.push_back(task);
+    } catch (...) {
+      const auto error = std::current_exception();
+      task->native_worker.reset();
+      // The caller has not returned to launch attention. The supplied stream
+      // therefore also retires this failed registration's detection inputs.
+      worker->cancel_native(submission.ticket, stream);
+      worker->deliver_plan(submission.ticket, {}, true, error, std::move(task));
+      throw;
+    }
+    cv_.notify_all();
+    if (trace) {
+      // `other` is the residual: total minus every named segment. The point of
+      // printing it is that a large residual means the cost is somewhere these
+      // names do not reach. `register` should reproduce the existing
+      // register_plan line, which makes it a built-in cross-check.
+      static thread_local PhaseStats s_validate, s_build, s_register, s_rows,
+          s_enqueue, s_total;
+      const int64_t t_end = now_ns();
+      s_validate.add(t_validated - t_enter);
+      s_build.add(t_task_built - t_validated);
+      s_register.add(t_registered - t_task_built);
+      s_rows.add(t_rows_moved - t_registered);
+      s_enqueue.add(t_end - t_rows_moved);
+      s_total.add(t_end - t_enter);
+      if (s_total.count % kTraceEvery == 0) {
+        const double total = s_total.p50_ms();
+        const double validate = s_validate.p50_ms(), build = s_build.p50_ms();
+        const double reg = s_register.p50_ms(), rows_ms = s_rows.p50_ms();
+        const double enqueue = s_enqueue.p50_ms();
+        std::fprintf(stderr,
+                     "ukv-admission submit_writeback: n=%lld total_p50=%.3fms "
+                     "p99=%.3f max=%.3f | validate=%.3f task_build=%.3f "
+                     "register=%.3f rows_move=%.3f enqueue=%.3f other=%.3f | "
+                     "reqs=%lld pad=%lld\n",
+                     static_cast<long long>(s_total.count), total,
+                     s_total.p99_ms(), s_total.max_ms(), validate, build, reg,
+                     rows_ms, enqueue,
+                     total - validate - build - reg - rows_ms - enqueue,
+                     static_cast<long long>(n),
+                     static_cast<long long>(plan.num_requests));
+        for (PhaseStats* stat : {&s_validate, &s_build, &s_register, &s_rows,
+                                 &s_enqueue, &s_total}) {
+          stat->reset_window();
+        }
+      }
+    }
+    return submission;
+  }
+
   std::vector<AdmitPlanResult> wait_plan(int64_t tag) {
     auto task = consume_plan(tag);
     if (task->plan_error != nullptr) {
@@ -2652,25 +6828,133 @@ class AdmissionWorker {
     TORCH_CHECK(plans_.count(tag) != 0, "unknown or consumed plan tag ", tag);
   }
 
-  void shutdown() {
-    // Every caller (including the destructor) releases the GIL before join.
-    std::lock_guard<std::mutex> join_lock(shutdown_mutex_);
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      stop_ = true;
+  void wait_plan_input_reads_started_for_test(int64_t tag,
+                                               double timeout_s = 5.0) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    auto it = plans_.find(tag);
+    TORCH_CHECK(it != plans_.end(), "unknown or consumed plan tag ", tag);
+    // Re-find the monotonic tag after each wake; a concurrent consumer may
+    // remove it, so this waiter keeps no final Tensor owner under mutex_.
+    TORCH_CHECK(cv_.wait_until(lock, deadline_after(timeout_s), [&] {
+      auto current = plans_.find(tag);
+      return current == plans_.end() || current->second->input_reads_started ||
+             current->second->plan_done || thread_failure_;
+    }), "AdmissionWorker timed out waiting for plan input reads");
+    it = plans_.find(tag);
+    TORCH_CHECK(it != plans_.end() && it->second->input_reads_started,
+                "plan stopped or was consumed before input reads");
+  }
+
+  void set_thread_exit_tensor_for_test(at::Tensor tensor, double timeout_s = 5.0,
+                                      bool use_pthread_key = false) {
+    TORCH_CHECK(tensor.defined(), "thread-exit test tensor must be defined");
+    std::unique_lock<std::mutex> lock(mutex_);
+    TORCH_CHECK(!stop_ && !thread_exit_tensor_set_,
+                "thread-exit tensor must be set once before shutdown");
+    if (use_pthread_key) {
+      const int error = pthread_key_create(&thread_exit_key_, [](void* pointer) {
+        auto* worker = static_cast<AdmissionWorker*>(pointer);
+        // Gate the second destructor pass, after every first-pass callback
+        // (including a future's at-thread-exit notification) has run.
+        if (!worker->thread_exit_key_rearmed_) {
+          worker->thread_exit_key_rearmed_ = true;
+          if (pthread_setspecific(worker->thread_exit_key_, worker) != 0)
+            std::terminate();
+          return;
+        }
+        worker->thread_exit_tensor_.reset();
+      });
+      TORCH_CHECK(error == 0, "cannot create thread-exit test key: ", error);
+      thread_exit_key_created_ = true;
     }
+    thread_exit_tensor_ = std::move(tensor);
+    thread_exit_tensor_set_ = true;
     cv_.notify_all();
-    for (auto& lane : lanes_) {
-      if (lane->thread.joinable()) {
-        lane->thread.join();
+    TORCH_CHECK(cv_.wait_until(lock, deadline_after(timeout_s), [&] {
+      return thread_exit_tensor_installed_ || thread_failure_;
+    }) && thread_exit_tensor_installed_, "thread-exit tensor installation timed out");
+  }
+
+  void wait_shutdown_started_for_test(double timeout_s = 5.0) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    TORCH_CHECK(cv_.wait_until(lock, deadline_after(timeout_s), [&] {
+      return joining_;
+    }), "AdmissionWorker timed out waiting for shutdown to start");
+  }
+
+  void shutdown(double timeout_s = 30.0) {
+    const auto deadline = deadline_after(timeout_s);
+    std::unique_lock<std::mutex> lock(mutex_);
+    shutdown_attempted_ = true;
+    stop_ = true;
+    cv_.notify_all();
+    TORCH_CHECK(cv_.wait_until(lock, deadline, [&] { return !joining_; }),
+                "AdmissionWorker shutdown timed out behind another closer");
+    if (closed_) return;
+    for (const auto& lane : lanes_) {
+      TORCH_CHECK(!lane->started || lane->joined.load(std::memory_order_acquire) ||
+                      !pthread_equal(lane->thread, pthread_self()),
+                  "AdmissionWorker cannot join its own lane; retain worker");
+    }
+    joining_ = true;
+    cv_.notify_all();
+    try {
+      lock.unlock();
+      for (const auto& lane : lanes_) {
+        if (!lane->started || lane->joined.load(std::memory_order_acquire)) continue;
+        for (;;) {
+          // A C++ TLS notification can precede pthread-key destructors. Only
+          // a successful nonblocking join proves all thread cleanup finished.
+          const int error = pthread_tryjoin_np(lane->thread, nullptr);
+          if (error == 0) {
+            lane->joined.store(true, std::memory_order_release);
+            break;
+          }
+          TORCH_CHECK(error == EBUSY, "AdmissionWorker join failed: ", error);
+          TORCH_CHECK(Clock::now() < deadline,
+                      "AdmissionWorker shutdown timed out waiting for thread exit");
+          lock.lock();
+          cv_.wait_until(lock, std::min(deadline, Clock::now() +
+                                                    std::chrono::milliseconds(1)));
+          lock.unlock();
+        }
       }
+      lock.lock();
+      if (thread_failure_) std::rethrow_exception(thread_failure_);
+      TORCH_CHECK(!inputs_unretired_,
+                  "plan inputs not retired after shutdown; retain worker");
+      for (const auto& item : plans_) {
+        TORCH_CHECK(item.second->inputs_retired,
+                    "plan inputs not retired after shutdown; retain plan tag ",
+                    item.first);
+      }
+      local_quiescent_ = true;
+      closed_ = true;
+      joining_ = false;
+      cv_.notify_all();
+    } catch (...) {
+      if (!lock.owns_lock()) lock.lock();
+      joining_ = false;
+      cv_.notify_all();
+      throw;
     }
+  }
+
+  bool threads_exited() const {
+    for (const auto& lane : lanes_) {
+      if (lane->started && !lane->joined.load(std::memory_order_acquire)) return false;
+    }
+    return true;
+  }
+
+  bool local_quiescent() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto& item : plans_) {
-      TORCH_CHECK(item.second->inputs_retired,
-                  "plan inputs not retired after shutdown; retain plan tag ",
-                  item.first);
-    }
+    return local_quiescent_;
+  }
+
+  bool closed() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return closed_;
   }
 
   // Record the grouping D2H's ordering edge NOW, on the caller's stream.
@@ -2998,6 +7282,29 @@ class AdmissionWorker {
     pending_replay_.insert(pending_replay_.end(), remaps.begin(), remaps.end());
   }
 
+  // Drop a released plan owner's tensor, worker and error references on the
+  // calling thread, where the last of them may run Python teardown. Only
+  // plain host containers stay behind. An owner someone else still holds
+  // (the quarantine self-hold) just loses this reference.
+  static void release_owner_references(std::shared_ptr<void>& owner) {
+    if (!owner) return;
+    if (owner.use_count() != 1) {
+      owner.reset();
+      return;
+    }
+    auto* task = static_cast<AdmissionTask*>(owner.get());
+    for (at::Tensor* tensor :
+         {&task->page_ids, &task->remote_pages, &task->token_to_req,
+          &task->is_valid, &task->staging_cache, &task->persistent_cache,
+          &task->block_table_cpu, &task->block_table_gpu,
+          &task->block_table_row_lens}) {
+      tensor->reset();
+    }
+    task->grouping_keepalive.clear();
+    task->native_worker.reset();
+    task->plan_error = nullptr;
+  }
+
  private:
   enum class TaskKind { AUTOMATIC, PLAN_ONLY };
 
@@ -3019,6 +7326,10 @@ class AdmissionWorker {
     // writes retirement fields; readers inspect them after plan_done under
     // mutex_. No Python objects are accessed by the planning thread.
     std::vector<AdmitPlanResult> plan_results;
+    std::shared_ptr<WritebackWorker> native_worker;
+    WritebackTicket native_ticket;
+    std::vector<int64_t> native_ordinals;
+    std::vector<AdmitPlanResult> native_results;
     std::exception_ptr plan_error;
     bool plan_started = false;
     bool plan_done = false;
@@ -3073,9 +7384,77 @@ class AdmissionWorker {
   // and `index` are set once at construction and read-only after.
   struct Lane {
     std::deque<std::shared_ptr<AdmissionTask>> queue;
-    std::thread thread;
+    AdmissionWorker* worker = nullptr;
+    pthread_t thread{};
+    bool started = false;
+    std::atomic<bool> joined{false};
     int index = 0;
   };
+
+  explicit AdmissionWorker(std::shared_ptr<WorkerLru> lru,
+                           int64_t fetch_landed_addr, int64_t group_pages_addr)
+      : lru_(std::move(lru)),
+        fetch_landed_fn_(reinterpret_cast<FetchLandedFn>(fetch_landed_addr)),
+        group_pages_fn_(reinterpret_cast<GroupPagesFn>(group_pages_addr)) {
+    TORCH_CHECK(lru_, "AdmissionWorker requires a WorkerLru");
+    const int lanes = configured_lanes();
+    lanes_.reserve(static_cast<size_t>(lanes));
+    for (int i = 0; i < lanes; ++i) {
+      lanes_.push_back(std::make_unique<Lane>());
+      lanes_.back()->index = i;
+    }
+  }
+
+  void start_lanes() {
+    for (auto& owner : lanes_) {
+      Lane* lane = owner.get();
+      lane->worker = this;
+      const int error = pthread_create(&lane->thread, nullptr, [](void* pointer) -> void* {
+        auto* lane = static_cast<Lane*>(pointer);
+        AdmissionWorker* worker = lane->worker;
+        try {
+          worker->run(*lane);
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(worker->mutex_);
+          if (!worker->thread_failure_)
+            worker->thread_failure_ = std::current_exception();
+          worker->stop_ = true;
+          worker->cv_.notify_all();
+        }
+        return nullptr;
+      }, lane);
+      TORCH_CHECK(error == 0, "cannot start AdmissionWorker lane: ", error);
+      lane->started = true;
+    }
+  }
+
+  static void dispose(AdmissionWorker* worker) noexcept {
+    auto finish = [worker] {
+      // Never add another timeout after an explicit failed shutdown. Keeping
+      // this entire allocation also preserves raw this, lanes, LRU and tasks.
+      if (!worker->shutdown_attempted_.load(std::memory_order_acquire)) {
+        try {
+          worker->shutdown(30.0);
+        } catch (...) {
+        }
+      }
+      if (worker->closed_.load(std::memory_order_acquire)) delete worker;
+    };
+    if (PyGILState_Check()) {
+      PyThreadState* state = PyEval_SaveThread();
+      finish();
+      PyEval_RestoreThread(state);
+    } else {
+      finish();
+    }
+  }
+
+  static Clock::time_point deadline_after(double timeout_s) {
+    TORCH_CHECK(std::isfinite(timeout_s) && timeout_s >= 0 && timeout_s <= 86400,
+                "timeout_s must be finite and in [0, 86400]");
+    return Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                              std::chrono::duration<double>(timeout_s));
+  }
 
   void check_plan_tag_locked(int64_t tag) const {
     TORCH_CHECK(!stop_, "admission worker stopped");
@@ -3319,7 +7698,23 @@ class AdmissionWorker {
       int64_t depth_at_dequeue = 0;
       {
         std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [&] { return stop_ || !lane.queue.empty(); });
+        cv_.wait(lock, [&] {
+          return stop_ || !lane.queue.empty() ||
+                 (lane.index == 0 && thread_exit_tensor_set_ &&
+                  !thread_exit_tensor_installed_);
+        });
+        if (lane.index == 0 && thread_exit_tensor_set_ &&
+            !thread_exit_tensor_installed_) {
+          if (thread_exit_key_created_) {
+            const int error = pthread_setspecific(thread_exit_key_, this);
+            TORCH_CHECK(error == 0, "cannot install thread-exit test key: ", error);
+          } else {
+            static thread_local at::Tensor exit_tensor;
+            exit_tensor = std::move(thread_exit_tensor_);
+          }
+          thread_exit_tensor_installed_ = true;
+          cv_.notify_all();
+        }
         if (stop_) {
           // Preserve the automatic path's stop policy, but publish a safe
           // terminal result for every queued plan-only input owner.
@@ -3332,6 +7727,8 @@ class AdmissionWorker {
           }
           task = *next;
           lane.queue.erase(next);
+        } else if (lane.queue.empty()) {
+          continue;
         } else {
           task = lane.queue.front();
           lane.queue.pop_front();
@@ -3362,6 +7759,9 @@ class AdmissionWorker {
           std::lock_guard<std::mutex> lock(mutex_);
           if (!task->inputs_retired) {
             task->unretired_hold = task;
+            // Native handoffs are not kept in plans_; latch their uncertainty
+            // before transferring ownership to the writeback executor.
+            inputs_unretired_ = true;
           }
           if (task->plan_error == nullptr) {
             plan_completed_count_.fetch_add(1, std::memory_order_relaxed);
@@ -3369,6 +7769,21 @@ class AdmissionWorker {
           task->plan_done = true;
         }
         cv_.notify_all();
+        if (task->native_worker) {
+          if (!task->plan_error) {
+            for (int64_t ordinal : task->native_ordinals) {
+              task->native_results.push_back(std::move(task->plan_results[ordinal]));
+            }
+          }
+          auto worker = std::move(task->native_worker);
+          const auto ticket = task->native_ticket;
+          const bool retired = task->inputs_retired;
+          auto error = task->plan_error;
+          auto results = std::move(task->native_results);
+          // process() has released the LRU lock; mutex_ is also not held.
+          worker->deliver_plan(ticket, std::move(results), retired,
+                               std::move(error), std::move(task));
+        }
         continue;
       }
       // Handoff cost of the cv rendezvous: submit -> this thread holding the
@@ -3656,9 +8071,11 @@ class AdmissionWorker {
     // the launcher, or via UNIFIED_KV_ADMISSION_GPU_GROUPING=0.
     PageLists selected32, missed32;
     if (task.kind == TaskKind::PLAN_ONLY) {
+      std::lock_guard<std::mutex> lock(mutex_);
       task.input_stream = worker_stream.stream();
-      // The grouping entry can launch dtype/contiguity kernels before D2H.
+      // Past cancellation: grouping may launch normalization kernels before D2H.
       task.input_reads_started = true;
+      cv_.notify_all();
     }
     bool grouped_on_device = false;
     if (group_pages_fn_ != nullptr && gpu_grouping_enabled()) {
@@ -4177,7 +8594,7 @@ class AdmissionWorker {
     return done;
   }
 
-  WorkerLru* lru_;
+  std::shared_ptr<WorkerLru> lru_;
   // Borrowed from the peer-fetch extension; null when it was unavailable.
   FetchLandedFn fetch_landed_fn_ = nullptr;
   // Borrowed device-grouping launcher; null when unavailable, which keeps the
@@ -4206,7 +8623,7 @@ class AdmissionWorker {
   std::mutex replay_mutex_;
   std::vector<RemapEntry> pending_replay_;
   std::vector<std::unique_ptr<Lane>> lanes_;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::condition_variable cv_;
   // Signaled when a task's copies_done event has been RECORDED (enqueue
   // complete) — much earlier than done_ (which waits out the device). The
@@ -4217,7 +8634,18 @@ class AdmissionWorker {
   std::unordered_map<int64_t, std::shared_ptr<AdmissionTask>> plans_;
   std::optional<int64_t> last_plan_tag_;
   bool plans_paused_ = false;
-  std::mutex shutdown_mutex_;
+  std::atomic<bool> shutdown_attempted_{false};
+  std::atomic<bool> closed_{false};
+  bool joining_ = false;
+  bool local_quiescent_ = false;
+  bool inputs_unretired_ = false;
+  std::exception_ptr thread_failure_;
+  bool thread_exit_tensor_set_ = false;
+  bool thread_exit_tensor_installed_ = false;
+  bool thread_exit_key_created_ = false;
+  bool thread_exit_key_rearmed_ = false;
+  pthread_key_t thread_exit_key_{};
+  at::Tensor thread_exit_tensor_;
   // Tags whose completion callback ran; the step boundary's full rendezvous
   // (wait_callback_done) waits on these.
   std::unordered_set<int64_t> callback_done_;
@@ -4229,6 +8657,81 @@ class AdmissionWorker {
 };
 
 #endif  // USE_CUDA
+
+// Apply the D-side writeback-remap flips to one group's block table. The
+// patched cells land in the pinned CPU table first, then every touched row
+// is DMA'd to the device on the caller-provided stream (the main forward
+// stream), so the copy is stream-ordered ahead of every kernel the main
+// thread enqueues afterwards — the same visibility contract as the inline
+// set_entries row copy this replaces. Inputs are per-cell (two per remap:
+// victim -> -1, incoming -> target) so the extension stays free of
+// remap-shape knowledge.
+void ukv_apply_remap_patches(const at::Tensor& table_cpu,
+                             const at::Tensor& table_gpu,
+                             const at::Tensor& row_lens,
+                             const at::Tensor& rows,
+                             const at::Tensor& cols,
+                             const at::Tensor& vals,
+                             int64_t stream_handle) {
+  TORCH_CHECK(table_cpu.is_cpu() && table_cpu.scalar_type() == at::kInt &&
+                  table_cpu.is_contiguous(),
+              "table_cpu must be a contiguous CPU int32 tensor");
+  TORCH_CHECK(table_gpu.is_cuda() && table_gpu.scalar_type() == at::kInt &&
+                  table_gpu.is_contiguous(),
+              "table_gpu must be a contiguous CUDA int32 tensor");
+  TORCH_CHECK(table_gpu.sizes() == table_cpu.sizes(),
+              "table_cpu and table_gpu shapes must match");
+  TORCH_CHECK(row_lens.is_cpu() && row_lens.is_contiguous() &&
+                  row_lens.scalar_type() == at::kLong,
+              "row_lens must be a contiguous CPU int64 tensor");
+  for (const at::Tensor* t : {&rows, &cols, &vals}) {
+    TORCH_CHECK(t->is_cpu() && t->is_contiguous() &&
+                    t->scalar_type() == at::kLong,
+                "patch arrays must be contiguous CPU int64 tensors");
+  }
+  TORCH_CHECK(rows.numel() == cols.numel() && rows.numel() == vals.numel(),
+              "patch arrays must have equal lengths");
+  const int64_t height = table_cpu.size(0);
+  const int64_t width = table_cpu.size(1);
+  TORCH_CHECK(row_lens.numel() == height, "row_lens must cover every row");
+
+  int32_t* cpu_ptr = table_cpu.data_ptr<int32_t>();
+  int32_t* gpu_ptr = table_gpu.data_ptr<int32_t>();
+  const int64_t* lens_ptr = row_lens.data_ptr<int64_t>();
+  const int64_t* rows_ptr = rows.data_ptr<int64_t>();
+  const int64_t* cols_ptr = cols.data_ptr<int64_t>();
+  const int64_t* vals_ptr = vals.data_ptr<int64_t>();
+
+  for (int64_t i = 0; i < rows.numel(); ++i) {
+    const int64_t row = rows_ptr[i];
+    const int64_t col = cols_ptr[i];
+    TORCH_CHECK(row >= 0 && row < height, "patch row out of range: ", row);
+    TORCH_CHECK(col >= 0 && col < width, "patch column out of range: ", col);
+    TORCH_CHECK(lens_ptr[row] >= 0 && lens_ptr[row] <= width,
+                "row length out of range: ", lens_ptr[row]);
+    cpu_ptr[row * width + col] = static_cast<int32_t>(vals_ptr[i]);
+  }
+
+  // One DMA per distinct patched row; a publish batch touches few rows, so
+  // a linear dedupe beats a set.
+  std::vector<int64_t> touched;
+  for (int64_t i = 0; i < rows.numel(); ++i) {
+    const int64_t row = rows_ptr[i];
+    if (std::find(touched.begin(), touched.end(), row) == touched.end()) {
+      touched.push_back(row);
+    }
+  }
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
+  for (int64_t row : touched) {
+    const int64_t n = lens_ptr[row];
+    if (n <= 0) {
+      continue;
+    }
+    cudaMemcpyAsync(gpu_ptr + row * width, cpu_ptr + row * width,
+                    static_cast<size_t>(n) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, stream);
+  }
+}
 
 }  // namespace
 
@@ -4244,6 +8747,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         },
         py::arg("page_ids"), py::arg("remote_pages"), py::arg("token_to_req"),
         py::arg("is_valid"), py::arg("num_requests"),
+        py::call_guard<py::gil_scoped_release>());
+
+  m.def("apply_remap_patches", &ukv_apply_remap_patches,
+        py::arg("table_cpu"), py::arg("table_gpu"), py::arg("row_lens"),
+        py::arg("rows"), py::arg("cols"), py::arg("vals"),
+        py::arg("stream"),
         py::call_guard<py::gil_scoped_release>());
 
   py::class_<RemapEntry>(m, "WorkerLRURemapEntry")
@@ -4266,6 +8775,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       });
 
   py::class_<AdmitPlanResult>(m, "AdmitPlanResult")
+      .def(py::init([](std::string request_id, int64_t generation,
+                       int64_t access_step, std::vector<RemapEntry> remaps,
+                       std::vector<int64_t> fallback, int64_t row_index,
+                       int64_t row_length) {
+        return AdmitPlanResult{std::move(request_id), generation, access_step,
+                               std::move(remaps), std::move(fallback), row_index,
+                               row_length};
+      }), py::arg("request_id"), py::arg("request_generation"),
+          py::arg("access_step"), py::arg("remaps"), py::arg("fallback"),
+          py::arg("row_index"), py::arg("row_length"))
       .def_readonly("request_id", &AdmitPlanResult::request_id)
       .def_readonly("request_generation", &AdmitPlanResult::request_generation)
       .def_readonly("access_step", &AdmitPlanResult::access_step)
@@ -4274,7 +8793,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_readonly("row_index", &AdmitPlanResult::row_index)
       .def_readonly("row_length", &AdmitPlanResult::row_length);
 
-  py::class_<WorkerLru>(m, "WorkerLru")
+  py::class_<WorkerLru, std::shared_ptr<WorkerLru>>(m, "WorkerLru")
       .def(py::init<int64_t>(), py::arg("protected_sink_pages") = 10)
       .def("sync_row", &WorkerLru::sync_row, py::arg("request_id"),
            py::arg("request_generation"), py::arg("layer_name"),
@@ -4313,8 +8832,281 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("group_idx"));
 
 #ifdef USE_CUDA
-  py::class_<AdmissionWorker>(m, "AdmissionWorker")
-      .def(py::init<WorkerLru*, int64_t, int64_t>(), py::arg("lru"),
+  py::class_<WritebackTicket>(m, "WritebackTicket")
+      .def_readonly("incarnation", &WritebackTicket::incarnation)
+      .def_readonly("sequence", &WritebackTicket::sequence);
+  py::class_<WritebackPlanSpec>(m, "WritebackPlanSpec")
+      .def(py::init<>())
+      .def(py::init([](at::Tensor page_ids, at::Tensor remote_pages,
+                       at::Tensor token_to_req, at::Tensor is_valid,
+                       int64_t num_requests, std::vector<int64_t> request_ordinals,
+                       std::vector<int64_t> prompt_lens,
+                       std::vector<int64_t> access_steps,
+                       int64_t tokens_per_page, int64_t staging_partition) {
+             return WritebackPlanSpec{
+                 std::move(page_ids), std::move(remote_pages),
+                 std::move(token_to_req), std::move(is_valid), num_requests,
+                 std::move(request_ordinals), std::move(prompt_lens),
+                 std::move(access_steps), tokens_per_page, staging_partition};
+           }),
+           py::arg("page_ids"), py::arg("remote_pages"), py::arg("token_to_req"),
+           py::arg("is_valid"), py::arg("num_requests"), py::arg("request_ordinals"),
+           py::arg("prompt_lens"), py::arg("access_steps"),
+           py::arg("tokens_per_page"), py::arg("staging_partition"))
+      .def_readwrite("page_ids", &WritebackPlanSpec::page_ids)
+      .def_readwrite("remote_pages", &WritebackPlanSpec::remote_pages)
+      .def_readwrite("token_to_req", &WritebackPlanSpec::token_to_req)
+      .def_readwrite("is_valid", &WritebackPlanSpec::is_valid)
+      .def_readwrite("num_requests", &WritebackPlanSpec::num_requests)
+      .def_readwrite("request_ordinals", &WritebackPlanSpec::request_ordinals)
+      .def_readwrite("prompt_lens", &WritebackPlanSpec::prompt_lens)
+      .def_readwrite("access_steps", &WritebackPlanSpec::access_steps)
+      .def_readwrite("tokens_per_page", &WritebackPlanSpec::tokens_per_page)
+      .def_readwrite("staging_partition", &WritebackPlanSpec::staging_partition);
+  py::class_<PreparedWritebackGroup, std::shared_ptr<PreparedWritebackGroup>>(
+      m, "PreparedWritebackGroup");
+  m.def("prepare_writeback_step", &prepare_writeback_step,
+        py::arg("request_ids"), py::arg("generations"), py::arg("producer_ids"),
+        py::arg("ordinals"), py::arg("prompt_lens"), py::arg("access_steps"),
+        py::arg("num_requests"), py::arg("requests"), py::arg("row_map"),
+        py::arg("archive_registry"), py::arg("warm_pins"), py::arg("groups"));
+  py::class_<WritebackSubmission>(m, "WritebackSubmission")
+      .def_readonly("ticket", &WritebackSubmission::ticket)
+      .def_readonly("status", &WritebackSubmission::status)
+      .def_readonly("predecessor", &WritebackSubmission::predecessor)
+      .def_readonly("wait_phase", &WritebackSubmission::wait_phase);
+  py::class_<WritebackTaskSpec>(m, "WritebackTaskSpec")
+      .def(py::init<>())
+      .def(py::init([](std::string layer_name, int64_t group_idx,
+                       int64_t required_fetch_seq, int64_t staging_slot_base,
+                       int64_t staging_slot_count, bool compact_slots,
+                       std::vector<std::string> request_ids,
+                       std::vector<int64_t> request_generations,
+                       std::vector<int64_t> producer_ids,
+                       std::vector<int64_t> row_indices,
+                       std::vector<int64_t> row_lens,
+                       std::vector<std::vector<int64_t>> warm_pins,
+                       at::Tensor table_cpu, at::Tensor source_cache,
+                       at::Tensor persistent_cache) {
+             return WritebackTaskSpec{
+                 std::move(layer_name), group_idx, required_fetch_seq,
+                 staging_slot_base, staging_slot_count, compact_slots,
+                 std::move(request_ids), std::move(request_generations),
+                 std::move(producer_ids), std::move(row_indices),
+                 std::move(row_lens), std::move(warm_pins), std::move(table_cpu),
+                 std::move(source_cache), std::move(persistent_cache)};
+           }),
+           py::arg("layer_name"), py::arg("group_idx"), py::arg("required_fetch_seq"),
+           py::arg("staging_slot_base"), py::arg("staging_slot_count"),
+           py::arg("compact_slots"), py::arg("request_ids"),
+           py::arg("request_generations"), py::arg("producer_ids"),
+           py::arg("row_indices"), py::arg("row_lens"), py::arg("warm_pins"),
+           py::arg("table_cpu"), py::arg("source_cache"), py::arg("persistent_cache"))
+      .def_readwrite("layer_name", &WritebackTaskSpec::layer_name)
+      .def_readwrite("group_idx", &WritebackTaskSpec::group_idx)
+      .def_readwrite("required_fetch_seq", &WritebackTaskSpec::required_fetch_seq)
+      .def_readwrite("staging_slot_base", &WritebackTaskSpec::staging_slot_base)
+      .def_readwrite("staging_slot_count", &WritebackTaskSpec::staging_slot_count)
+      .def_readwrite("compact_slots", &WritebackTaskSpec::compact_slots)
+      .def_readwrite("control_ptr", &WritebackTaskSpec::control_ptr)
+      .def_readwrite("fetch_seq", &WritebackTaskSpec::fetch_seq)
+      .def_readwrite("request_ids", &WritebackTaskSpec::request_ids)
+      .def_readwrite("request_generations", &WritebackTaskSpec::request_generations)
+      .def_readwrite("producer_ids", &WritebackTaskSpec::producer_ids)
+      .def_readwrite("row_indices", &WritebackTaskSpec::row_indices)
+      .def_readwrite("row_lens", &WritebackTaskSpec::row_lens)
+      .def_readwrite("warm_pins", &WritebackTaskSpec::warm_pins)
+      .def_readwrite("table_cpu", &WritebackTaskSpec::table_cpu)
+      .def_readwrite("source_cache", &WritebackTaskSpec::source_cache)
+      .def_readwrite("persistent_cache", &WritebackTaskSpec::persistent_cache);
+  py::class_<WritebackBatch>(m, "WritebackBatch")
+      .def_readonly("ticket", &WritebackBatch::ticket)
+      .def_readonly("order", &WritebackBatch::order)
+      .def_readonly("descriptor_slot", &WritebackBatch::descriptor_slot)
+      .def_readonly("writeback_seq", &WritebackBatch::writeback_seq)
+      .def_readonly("layer_index", &WritebackBatch::layer_index)
+      .def_readonly("required_fetch_seq", &WritebackBatch::required_fetch_seq)
+      .def_readonly("remaps", &WritebackBatch::remaps)
+      .def_readonly("source_slots", &WritebackBatch::source_slots)
+      .def_readonly("scratch_slots", &WritebackBatch::scratch_slots)
+      .def_readonly("access_steps", &WritebackBatch::access_steps)
+      .def_readonly("row_indices", &WritebackBatch::row_indices)
+      .def_readonly("entries", &WritebackBatch::entries)
+      .def_readonly("results", &WritebackBatch::results)
+      .def_readonly("request_applied", &WritebackBatch::request_applied)
+      .def_readonly("archive_applied", &WritebackBatch::archive_applied)
+      .def_readonly("terminal", &WritebackBatch::terminal)
+      .def_readonly("cancelled", &WritebackBatch::cancelled)
+      .def_readonly("published", &WritebackBatch::published)
+      .def_readonly("failed", &WritebackBatch::failed)
+      .def_readonly("error", &WritebackBatch::error);
+  py::class_<WritebackSnapshot>(m, "WritebackSnapshot")
+      .def_readonly("metrics", &WritebackSnapshot::metrics)
+      .def_readonly("pending_request_ids", &WritebackSnapshot::pending_request_ids)
+      .def_readonly("pins", &WritebackSnapshot::pins)
+      .def_readonly("descriptors", &WritebackSnapshot::descriptors)
+      .def_readonly("free_scratch_slots", &WritebackSnapshot::free_scratch_slots)
+      .def_readonly("queued_jobs", &WritebackSnapshot::queued_jobs)
+      .def_readonly("unreplayed_records", &WritebackSnapshot::unreplayed_records)
+      .def_readonly("stranded_records", &WritebackSnapshot::stranded_records)
+      .def_readonly("execution_slots", &WritebackSnapshot::execution_slots)
+      .def_readonly("next_seq", &WritebackSnapshot::next_seq)
+      .def_readonly("has_inflight", &WritebackSnapshot::has_inflight)
+      .def_readonly("ready", &WritebackSnapshot::ready)
+      .def_readonly("closed", &WritebackSnapshot::closed)
+      .def_readonly("failure", &WritebackSnapshot::failure);
+  py::class_<WritebackLedger, std::shared_ptr<WritebackLedger>>(m, "WritebackLedger")
+      .def(py::init<at::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>(),
+           py::arg("scratch_cache"), py::arg("descriptor_ptr"),
+           py::arg("descriptor_slots"), py::arg("entries_per_descriptor"),
+           py::arg("task_capacity") = 32, py::arg("completion_capacity") = 64,
+           py::arg("max_pending") = -1)
+      .def_property_readonly("incarnation", &WritebackLedger::incarnation)
+      .def_property_readonly("blocked_time_ns",
+                             &WritebackLedger::blocked_time_ns)
+      .def("activate", &WritebackLedger::activate, py::arg("layers"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("try_submit", [](WritebackLedger& self, const WritebackTaskSpec& spec) {
+        // Copy mutable pybind fields while Python setters are excluded.
+        WritebackTaskSpec snapshot = spec;
+        py::gil_scoped_release release;
+        return self.try_submit(std::move(snapshot));
+      }, py::arg("spec"))
+      .def("block_rows", &WritebackLedger::block_rows, py::arg("ticket"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("planning_pins", &WritebackLedger::planning_pins, py::arg("ticket"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("set_plan", &WritebackLedger::set_plan, py::arg("ticket"), py::arg("plans"),
+           py::arg("absolute_source_slots") = std::vector<int64_t>{},
+           py::call_guard<py::gil_scoped_release>())
+      .def("mark_armed", &WritebackLedger::mark_armed, py::arg("ticket"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("mark_inputs_retired", &WritebackLedger::mark_inputs_retired, py::arg("ticket"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("reserve", &WritebackLedger::reserve, py::arg("ticket"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("mark_started", &WritebackLedger::mark_started, py::arg("ticket"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("mark_host_enqueued", &WritebackLedger::mark_host_enqueued, py::arg("ticket"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("mark_gpu_retired", &WritebackLedger::mark_gpu_retired, py::arg("ticket"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("observe_ack", &WritebackLedger::observe_ack, py::arg("incarnation"),
+           py::arg("slot"), py::arg("expected_seq"), py::arg("ready"),
+           py::arg("completion_seq"), py::arg("fault_code") = 0,
+           py::arg("fault_detail") = 0, py::call_guard<py::gil_scoped_release>())
+      .def("cancel", &WritebackLedger::cancel, py::arg("ticket"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("results", &WritebackLedger::results,
+           py::arg("pending_only") = false,
+           py::call_guard<py::gil_scoped_release>())
+      .def("confirm_result", &WritebackLedger::confirm_result, py::arg("order"),
+           py::arg("request_applied"), py::arg("archive_applied"),
+           py::arg("terminal_consumed") = false, py::call_guard<py::gil_scoped_release>())
+      .def("release_finished_bulk", [](WritebackLedger& self) {
+        std::vector<WritebackLedger::TaskNode> reclaimed;
+        ReleasedWritebacks out;
+        {
+          py::gil_scoped_release release;
+          out = self.release_finished_bulk(reclaimed);
+        }
+        // Only references can run Python teardown, so only they are dropped
+        // here, under one GIL hold instead of a reacquire per tensor. The
+        // ledger mutex is no longer held, so no GIL-waiting holder can block.
+        for (auto& node : reclaimed) {
+          WritebackLedger::release_tensors(node);
+          AdmissionWorker::release_owner_references(
+              WritebackLedger::planner_owner(node));
+        }
+        self.reclaim(std::move(reclaimed));
+        return py::make_tuple(std::move(out.released), std::move(out.error));
+      })
+      .def("snapshot", &WritebackLedger::snapshot, py::call_guard<py::gil_scoped_release>())
+      .def("task_state", &WritebackLedger::task_state, py::arg("ticket"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("close", &WritebackLedger::close, py::arg("remote_stopped") = false,
+           py::call_guard<py::gil_scoped_release>());
+
+  py::class_<WritebackWorker, std::shared_ptr<WritebackWorker>>(m, "WritebackWorker")
+      .def(py::init<std::shared_ptr<WorkerLru>, int64_t, int64_t, int64_t>(),
+           py::arg("lru"), py::arg("device"), py::arg("capacity") = 32,
+           py::arg("fetch_landed_addr") = 0, py::keep_alive<1, 2>())
+      .def("bind_ledger", &WritebackWorker::bind_ledger, py::arg("ledger"),
+           py::arg("descriptor_tensor"), py::call_guard<py::gil_scoped_release>())
+      .def("submit_native", [](WritebackWorker& self, const WritebackTaskSpec& spec,
+                               const std::vector<AdmitPlanResult>& plans,
+                               const at::Tensor& table_gpu, int64_t stream,
+                               const std::vector<int64_t>& absolute_source_slots) {
+        WritebackTaskSpec snapshot = spec;
+        py::gil_scoped_release release;
+        return self.submit_native(std::move(snapshot), plans, table_gpu, stream,
+                                  absolute_source_slots);
+      }, py::arg("spec"), py::arg("plans"), py::arg("table_gpu"), py::arg("stream"),
+         py::arg("absolute_source_slots") = std::vector<int64_t>{})
+      .def("arm_native", &WritebackWorker::arm_native, py::arg("ticket"),
+           py::arg("stream"), py::call_guard<py::gil_scoped_release>())
+      .def("cancel_native", &WritebackWorker::cancel_native, py::arg("ticket"),
+           py::arg("retirement_stream") = std::nullopt,
+           py::call_guard<py::gil_scoped_release>())
+      .def("wait_native", &WritebackWorker::wait_native, py::arg("ticket"),
+           py::arg("phase") = "terminal", py::arg("timeout_s") = 30.0,
+           py::call_guard<py::gil_scoped_release>())
+      .def("wait_staging_both_readers_done",
+           &WritebackWorker::wait_staging_both_readers_done, py::arg("ticket"),
+           py::arg("timeout_s") = 30.0, py::call_guard<py::gil_scoped_release>())
+      .def("wait_native_holding_gil_for_test",
+           &WritebackWorker::wait_native_holding_gil_for_test, py::arg("ticket"),
+           py::arg("phase") = "terminal", py::arg("timeout_s") = 30.0)
+      .def("submit", &WritebackWorker::submit,
+           py::arg("source_cache"), py::arg("persistent_cache"),
+           py::arg("scratch_cache"), py::arg("remaps"),
+           py::arg("source_slots"), py::arg("scratch_slots"),
+           py::arg("access_steps"), py::arg("row_indices"),
+           py::arg("table_cpu"), py::arg("table_gpu"), py::arg("row_lens"),
+           py::arg("entries"), py::arg("descriptor_ptr"),
+           py::arg("descriptor_slots"), py::arg("descriptor_slot"),
+           py::arg("layer_index"), py::arg("required_fetch_seq"),
+           py::arg("writeback_seq"), py::arg("stream"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("drain", &WritebackWorker::drain, py::arg("ticket") = 0,
+           py::arg("timeout_s") = 30.0, py::call_guard<py::gil_scoped_release>())
+      .def("wait_on_stream", &WritebackWorker::wait_on_stream, py::arg("stream"),
+           py::arg("ticket") = 0, py::arg("timeout_s") = 30.0,
+           py::call_guard<py::gil_scoped_release>())
+      .def("completed", &WritebackWorker::completed,
+           py::call_guard<py::gil_scoped_release>())
+      .def("close", &WritebackWorker::close, py::arg("timeout_s") = 30.0,
+           py::arg("remote_stopped") = false, py::call_guard<py::gil_scoped_release>())
+      .def_property_readonly("last_submitted", &WritebackWorker::last_submitted)
+      .def_property_readonly("local_quiescent", &WritebackWorker::local_quiescent)
+      .def_property_readonly("closed", &WritebackWorker::closed)
+      .def("pause_for_test", &WritebackWorker::pause_for_test, py::arg("paused"))
+      .def("set_delays_for_test", &WritebackWorker::set_delays_for_test,
+           py::arg("before_process_ms"), py::arg("before_record_ms"))
+      .def("fail_before_publish_for_test", &WritebackWorker::fail_before_publish_for_test,
+           py::arg("fail"))
+      .def("fail_before_process_for_test", &WritebackWorker::fail_before_process_for_test,
+           py::arg("fail"))
+      .def("fail_after_publish_for_test", &WritebackWorker::fail_after_publish_for_test,
+           py::arg("fail"))
+      .def("pause_status_apply_for_test", &WritebackWorker::pause_status_apply_for_test,
+           py::arg("paused"))
+      .def("pause_gpu_retirement_for_test", &WritebackWorker::pause_gpu_retirement_for_test,
+           py::arg("paused"))
+      .def("pause_host_completion_for_test", &WritebackWorker::pause_host_completion_for_test,
+           py::arg("paused"))
+      .def("wait_status_snapshot_for_test", &WritebackWorker::wait_status_snapshot_for_test,
+           py::arg("after") = 0, py::arg("timeout_s") = 5.0,
+           py::call_guard<py::gil_scoped_release>())
+      .def("wait_capacity_waiter_for_test",
+           &WritebackWorker::wait_capacity_waiter_for_test,
+           py::arg("timeout_s") = 5.0, py::call_guard<py::gil_scoped_release>())
+      .def("wait_host_done_holding_gil_for_test",
+           &WritebackWorker::wait_host_done_holding_gil_for_test,
+           py::arg("ticket"), py::arg("timeout_s") = 30.0);
+
+  py::class_<AdmissionWorker, std::shared_ptr<AdmissionWorker>>(m, "AdmissionWorker")
+      .def(py::init(&AdmissionWorker::create), py::arg("lru"),
            py::arg("fetch_landed_addr") = 0,
            py::arg("group_pages_addr") = 0, py::keep_alive<1, 2>())
       .def("submit", &AdmissionWorker::submit, py::arg("tag"),
@@ -4334,6 +9126,53 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("mirror_requests") = py::none(),
            py::arg("on_complete") = py::none(), py::arg("control_ptr") = 0,
            py::arg("fetch_seq") = 0)
+      .def("submit_prepared_writeback", &AdmissionWorker::submit_prepared_writeback,
+           py::arg("worker"), py::arg("prepared"), py::arg("source_cache"),
+           py::arg("fetch_seq"), py::arg("slot_base"), py::arg("slot_count"),
+           py::arg("page_ids"), py::arg("remote_pages"), py::arg("token_to_req"),
+           py::arg("is_valid"), py::arg("partition"), py::arg("stream"),
+           py::arg("timeout_s") = 0.0, py::call_guard<py::gil_scoped_release>())
+      .def("submit_writeback", [](AdmissionWorker& self,
+                                  std::shared_ptr<WritebackWorker> worker,
+                                  const WritebackTaskSpec& spec,
+                                  const at::Tensor& table_gpu,
+                                  const WritebackPlanSpec& plan, int64_t stream,
+                                  double timeout_s) {
+        // This is the span a Python-level profile attributes to the call, so
+        // timing it here is what makes the profiled figure comparable with a
+        // probe-free one. The two copies exist so the caller may keep mutating
+        // its own spec objects; they are separated out because they were
+        // previously guessed to be the dominant cost.
+        const bool trace = admission_trace_enabled();
+        const int64_t t_enter = trace ? now_ns() : 0;
+        WritebackTaskSpec snapshot = spec;
+        WritebackPlanSpec plan_snapshot = plan;
+        const int64_t t_copied = trace ? now_ns() : 0;
+        py::gil_scoped_release release;
+        auto submission = self.submit_writeback(
+            std::move(worker), std::move(snapshot), table_gpu,
+            std::move(plan_snapshot), stream, timeout_s);
+        if (trace) {
+          static thread_local PhaseStats s_copy, s_call, s_total;
+          const int64_t t_end = now_ns();
+          s_copy.add(t_copied - t_enter);
+          s_call.add(t_end - t_copied);
+          s_total.add(t_end - t_enter);
+          if (s_total.count % kTraceEvery == 0) {
+            std::fprintf(stderr,
+                         "ukv-admission submit_entry: n=%lld total_p50=%.3fms "
+                         "p99=%.3f max=%.3f | arg_copy=%.3f call=%.3f\n",
+                         static_cast<long long>(s_total.count),
+                         s_total.p50_ms(), s_total.p99_ms(), s_total.max_ms(),
+                         s_copy.p50_ms(), s_call.p50_ms());
+            for (PhaseStats* stat : {&s_copy, &s_call, &s_total}) {
+              stat->reset_window();
+            }
+          }
+        }
+        return submission;
+      }, py::arg("worker"), py::arg("spec"), py::arg("table_gpu"), py::arg("plan"),
+         py::arg("stream"), py::arg("timeout_s") = 30.0)
       .def("submit_plan", &AdmissionWorker::submit_plan, py::arg("tag"),
            py::arg("page_ids"), py::arg("remote_pages"),
            py::arg("token_to_req"), py::arg("is_valid"), py::arg("layer_name"),
@@ -4357,8 +9196,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("wait_plan_started_for_test",
            &AdmissionWorker::wait_plan_started_for_test, py::arg("tag"),
            py::call_guard<py::gil_scoped_release>())
-      .def("shutdown", &AdmissionWorker::shutdown,
+      .def("wait_plan_input_reads_started_for_test",
+           &AdmissionWorker::wait_plan_input_reads_started_for_test,
+           py::arg("tag"), py::arg("timeout_s") = 5.0,
            py::call_guard<py::gil_scoped_release>())
+      .def("set_thread_exit_tensor_for_test",
+           &AdmissionWorker::set_thread_exit_tensor_for_test, py::arg("tensor"),
+           py::arg("timeout_s") = 5.0, py::arg("use_pthread_key") = false,
+           py::call_guard<py::gil_scoped_release>())
+      .def("wait_shutdown_started_for_test",
+           &AdmissionWorker::wait_shutdown_started_for_test,
+           py::arg("timeout_s") = 5.0, py::call_guard<py::gil_scoped_release>())
+      .def("shutdown", &AdmissionWorker::shutdown, py::arg("timeout_s") = 30.0,
+           py::call_guard<py::gil_scoped_release>())
+      .def_property_readonly("threads_exited", &AdmissionWorker::threads_exited)
+      .def_property_readonly("local_quiescent", &AdmissionWorker::local_quiescent)
+      .def_property_readonly("closed", &AdmissionWorker::closed)
       .def("mark_inputs_ready", &AdmissionWorker::mark_inputs_ready,
            py::arg("layer_name"))
       .def_property_readonly("marks_claimed",

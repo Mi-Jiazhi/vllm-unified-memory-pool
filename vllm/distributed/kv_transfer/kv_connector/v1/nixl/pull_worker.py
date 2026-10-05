@@ -58,6 +58,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._demand_terminal_pending: set[str] = set()
         self._demand_terminal_notified: dict[str, set[int]] = {}
         self._demand_terminal_deadlines: dict[str, float] = {}
+        # Requests whose expired terminal hold has already been reported, so
+        # the per-step retry does not repeat the same error every step.
+        self._demand_terminal_drain_reported: set[str] = set()
         self._demand_terminal_timeout_s = float(
             self.kv_transfer_config.get_from_extra_config(
                 "unified_kv_terminal_timeout_s", 30.0
@@ -67,6 +70,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._pending_owner_recvs: dict[str, float] = {}
         self._pending_warm_releases: dict[str, dict[str, object]] = {}
         self._warm_release_sent: set[str] = set()
+        # Requests whose warm ACK lost the archive-ownership contest. Sticky, so
+        # a retried ACK cannot silently drop their payload and pins.
+        self._warm_ack_owner_conflicts: set[str] = set()
         from vllm.v1.unified_kv.config import get_unified_kv_config
 
         unified_kv_config = get_unified_kv_config()
@@ -961,12 +967,43 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         return notified_req_ids
 
     def _send_demand_terminal_notifications(self) -> None:
+        if not self._demand_terminal_pending:
+            return
+        from vllm.v1.unified_kv.replacement import pending_writeback_request_ids
+        from vllm.v1.unified_kv.writeback_worker import reap_native_writebacks
+
+        # Final results need replay even when archival and further steps are
+        # off. The ledger bound to this process and every live coordinator are
+        # both consulted: the deadline branch must not be weaker than the
+        # steady-state hold below, or a timeout would retire a binding that a
+        # non-ledger backend still owns.
+        pending = reap_native_writebacks() | pending_writeback_request_ids()
         now = time.monotonic()
         for req_id in list(self._demand_terminal_pending):
             if self._archive_holds_request(req_id):
                 continue
             deadline = self._demand_terminal_deadlines.get(req_id)
             if deadline is not None and now >= deadline:
+                if req_id in pending:
+                    # Writeback still names this request's producer rows, so
+                    # the binding, mirror and pins stay. This runs in
+                    # get_finished, after the step's fault check has already
+                    # consumed its input, so raising here would abort this
+                    # rank alone and strand its siblings in the next
+                    # collective. The per-layer drain owns that report
+                    # (UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT) and routes it
+                    # through the established fault channel. Report once per
+                    # request: the hold is retried every step.
+                    if req_id not in self._demand_terminal_drain_reported:
+                        self._demand_terminal_drain_reported.add(req_id)
+                        logger.error(
+                            "Unified KV terminal writeback has not drained for "
+                            "request %s; retaining its binding and owners "
+                            "(%d request(s) pending across all backends)",
+                            req_id,
+                            len(pending),
+                        )
+                    continue
                 logger.warning(
                     "Unified KV terminal notification for request %s timed out; "
                     "dropping consumer state and relying on producer lease TTL.",
@@ -976,6 +1013,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 self._demand_terminal_pending.discard(req_id)
                 self._demand_terminal_notified.pop(req_id, None)
                 self._demand_terminal_deadlines.pop(req_id, None)
+                self._demand_terminal_drain_reported.discard(req_id)
                 self._demand_fetch_requests.pop(req_id, None)
                 continue
             # Do not let producer pages go while the initial READ is active.
@@ -989,11 +1027,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # producer tear down its rows; the pending swap resolves against
             # them. Retried on the next step; the deadline above bounds the
             # hold.
-            from vllm.v1.unified_kv.replacement import (
-                pending_writeback_request_ids,
-            )
-
-            if req_id in pending_writeback_request_ids():
+            if req_id in pending:
                 continue
             engine_id = meta.remote.engine_id
             plan = self.tp_mappings.get(engine_id)
@@ -1027,6 +1061,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 self._demand_terminal_pending.discard(req_id)
                 self._demand_terminal_notified.pop(req_id, None)
                 self._demand_terminal_deadlines.pop(req_id, None)
+                self._demand_terminal_drain_reported.discard(req_id)
                 self._demand_fetch_requests.pop(req_id, None)
 
     def on_unified_kv_warm_ack(
@@ -1043,6 +1078,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         (and can) go through writeback; the pin's job is done.
         """
         for req_id, payload in list(self._pending_warm_releases.items()):
+            if req_id in self._warm_ack_owner_conflicts:
+                # A previous ACK for this request already lost the ownership
+                # contest. The fault is latched; a retried ACK must not go on
+                # to drop the payload and the pins it still protects.
+                continue
             if int(payload["prefill_request_id"]) == int(prefill_request_id):
                 if producer_request_id != payload["producer_request_id"]:
                     continue
@@ -1056,8 +1096,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     and handoff_epoch != payload["handoff_epoch"]
                 ):
                     continue
+                from vllm.v1.unified_kv.writeback_worker import reap_native_writebacks
+
+                # Older swaps must not replay over this new ownership update.
+                reap_native_writebacks()
                 mirror = getattr(self, "_archive_mirrors", {}).get(req_id)
                 if mirror is not None:
+                    # A mirror invalidated before this ACK (no usable producer
+                    # directory, a replaced registration, a lost descriptor)
+                    # only means archival is off for the request. This ACK
+                    # changed no owner, so it must still release the payload
+                    # and the pins it is the sole release path for.
+                    was_valid = mirror.valid
                     for group_id, pages in payload["pages_by_group"].items():
                         group = self.kv_cache_config.kv_cache_groups[group_id]
                         for layer in group.layer_names:
@@ -1067,6 +1117,21 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                                 request_generation=mirror.request_generation,
                                 handoff_epoch=payload["handoff_epoch"],
                             )
+                    if was_valid and not mirror.valid:
+                        # Latched, not raised: this runs in get_finished, past
+                        # this step's fault check. The payload and pins stay so
+                        # the contested rows keep their protection.
+                        from vllm.v1.unified_kv.peer_fetch import (
+                            latch_connector_fault,
+                        )
+
+                        self._warm_ack_owner_conflicts.add(req_id)
+                        latch_connector_fault(
+                            "warm_ack_owner",
+                            "Unified KV warm ACK changed archive owner for "
+                            f"request {req_id}",
+                        )
+                        continue
                 self._pending_warm_releases.pop(req_id, None)
                 self._warm_release_sent.discard(req_id)
                 if self._unified_kv_conserve_pool:
@@ -1081,6 +1146,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         the request's rows; once the terminal notification has gone out (or
         timed out), no new fetch can legitimately name it.
         """
+        from vllm.v1.unified_kv.replacement import pending_writeback_request_ids
+        from vllm.v1.unified_kv.writeback_worker import reap_native_writebacks
+
+        if req_id in reap_native_writebacks() | pending_writeback_request_ids():
+            raise RuntimeError(
+                "cannot retire a request with native writeback in flight"
+            )
         negotiator = self._peer_fetch_negotiator
         meta = self._demand_fetch_requests.get(req_id)
         if negotiator is not None and meta is not None and meta.remote is not None:
@@ -1089,6 +1161,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 negotiator.retire_request_owner(prefill_request_id)
         self._pending_warm_releases.pop(req_id, None)
         self._warm_release_sent.discard(req_id)
+        # The fault was already latched, so clearing the sticky marker costs no
+        # guarantee; keeping it would make a later request that reuses this id
+        # skip its warm release for the life of the process.
+        self._warm_ack_owner_conflicts.discard(req_id)
         if getattr(self, "_archive", None) is not None:
             from vllm.v1.unified_kv.replacement import release_archive_source
 
@@ -1100,7 +1176,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
     def shutdown(self):
         # The copy engine outlives this process's streams, so it must be told to
-        # exit before the memory it maps is deregistered below.
+        # exit before the memory it maps is deregistered below. Only its own
+        # engine process can do that; for the session this worker fetches from,
+        # the negotiator reports the unproven close and retains the regions.
         if self._peer_fetch_negotiator is not None:
             self._peer_fetch_negotiator.shutdown()
             self._peer_fetch_negotiator = None

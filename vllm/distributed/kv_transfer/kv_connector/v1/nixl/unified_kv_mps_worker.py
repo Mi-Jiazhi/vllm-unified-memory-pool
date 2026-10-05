@@ -16,12 +16,19 @@ down on command. Per-layer fetches never traverse the pipe.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import time
 import traceback
 from multiprocessing.connection import Connection
+from pathlib import Path
 from typing import Any
 
 import torch
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 # Notification kinds exchanged over the NIXL side channel before any GPU state
 # is shared. Negotiation lives in the parent; the names are defined here
@@ -46,6 +53,46 @@ UKV_PEER_FETCH_ABI_VERSION = 3
 
 _extension = None
 _launch_info: dict[str, Any] = {}
+
+
+def _writeback_timing_options() -> dict[str, int]:
+    if not os.environ.get("UNIFIED_KV_WRITEBACK_TIMING_DIR"):
+        return {}
+    capacity = int(os.environ.get("UNIFIED_KV_WRITEBACK_TIMING_CAPACITY", "65536"))
+    if not 1 <= capacity <= 65536:
+        raise ValueError("writeback timing capacity must be in [1, 65536]")
+    return {"writeback_timing_capacity": capacity}
+
+
+def _dump_writeback_timing(ext) -> None:
+    directory = os.environ.get("UNIFIED_KV_WRITEBACK_TIMING_DIR")
+    if not directory:
+        return
+    result = ext.prefill_writeback_timing()
+    temporary = None
+    try:
+        result["pid"] = os.getpid()
+        result["exported_at_ns"] = time.time_ns()
+        result["launch"] = dict(_launch_info)
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+        filename = (
+            f"prefill-{result['prefill_device']}-decode-{result['decode_device']}"
+            f"-pid-{os.getpid()}.json"
+        )
+        temporary = target / (filename + ".tmp")
+        with temporary.open("w") as output:
+            json.dump(result, output, separators=(",", ":"))
+        temporary.replace(target / filename)
+    except (OSError, TypeError, ValueError):
+        logger.warning(
+            "Failed to write Unified KV writeback timing to %s",
+            directory,
+            exc_info=True,
+        )
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                temporary.unlink(missing_ok=True)
 
 
 def load_extension():
@@ -363,6 +410,7 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
         swapped_block_ring_capacity=int(
             payload.get("swapped_block_ring_capacity", 0)
         ),
+        **_writeback_timing_options(),
     )
     conn.send(
         {
@@ -485,8 +533,16 @@ def run_mps_worker_main(conn: Connection) -> None:
             raise RuntimeError(f"expected an initial 'init' command, got {init_msg!r}")
         opened = _run_init(conn, init_msg["payload"])
         ext = load_extension()
+        timing_enabled = bool(os.environ.get("UNIFIED_KV_WRITEBACK_TIMING_DIR"))
+        next_timing_export = time.monotonic() + 2.0 if timing_enabled else 0.0
 
         while True:
+            if timing_enabled:
+                if time.monotonic() >= next_timing_export:
+                    _dump_writeback_timing(ext)
+                    next_timing_export = time.monotonic() + 2.0
+                if not conn.poll(1.0):
+                    continue
             msg = conn.recv()
             cmd = msg.get("cmd")
             if cmd == "install_request":
@@ -522,6 +578,7 @@ def run_mps_worker_main(conn: Connection) -> None:
                 for base in opened.values():
                     ext.close_region(base)
                 opened = {}
+                _dump_writeback_timing(ext)
                 conn.send({"type": "ack", "cmd": cmd})
                 return
             else:
@@ -541,4 +598,5 @@ def run_mps_worker_main(conn: Connection) -> None:
             with contextlib.suppress(Exception):
                 if ext.prefill_worker_running():
                     ext.prefill_stop_worker()
+                    _dump_writeback_timing(ext)
         raise

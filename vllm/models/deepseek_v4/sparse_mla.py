@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek-V4 FlashMLA sparse backend, metadata, and metadata builder."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import numpy as np
@@ -27,7 +27,10 @@ from vllm.v1.attention.backends.mla.compressor_utils import (
     get_compressed_slot_mapping,
     get_compressed_slot_mapping_grouped,
 )
-from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.attention.backends.utils import (
+    replace_metadata,
+    split_decodes_and_prefills,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 # Pad C128A topk width to this alignment. 128 covers both h_q=64 (B_TOPK=64) and
@@ -283,17 +286,7 @@ class DeepseekV4FlashMLAMetadataBuilder(
         cm = common_attn_metadata
         if cm.block_table_by_layer is not None:
             cm = cm.for_layer(self.layer_names[0])
-        # C4A resolves remote sentinels through its staging-backed split pass.
-        # Other compression modes still clamp block ids below, so they must
-        # reject remote sentinels before that clamp can remap -1 to block 0.
-        assert_no_unhandled_remote_pages(
-            cm,
-            supports_remote_blocks=(
-                self.compress_ratio == 4
-                and DeepseekV4FlashMLABackend.supports_unified_kv_remote_blocks
-            ),
-            backend_name=DeepseekV4FlashMLABackend.get_name(),
-        )
+        self._assert_remote_pages_handled(cm)
         num_tokens = cm.num_actual_tokens
         req_id_per_token = self._shared_req_id_per_token(cm, num_tokens)
 
@@ -335,6 +328,61 @@ class DeepseekV4FlashMLAMetadataBuilder(
             c128a_decode_topk_lens=c128a_fields.get("c128a_decode_topk_lens"),
             c128a_prefill_topk_indices=c128a_fields.get("c128a_prefill_topk_indices"),
         )
+
+    def _assert_remote_pages_handled(self, cm: CommonAttentionMetadata) -> None:
+        # C4A resolves remote sentinels through its staging-backed split pass.
+        # Other compression modes still clamp block ids below, so they must
+        # reject remote sentinels before that clamp can remap -1 to block 0.
+        assert_no_unhandled_remote_pages(
+            cm,
+            supports_remote_blocks=(
+                self.compress_ratio == 4
+                and DeepseekV4FlashMLABackend.supports_unified_kv_remote_blocks
+            ),
+            backend_name=DeepseekV4FlashMLABackend.get_name(),
+        )
+
+    def supports_steady_decode_refresh(
+        self, metadata: DeepseekV4FlashMLAMetadata
+    ) -> bool:
+        cls = type(self)
+        return (
+            cls.build is DeepseekV4FlashMLAMetadataBuilder.build
+            and cls.build_stacked_view
+            is DeepseekV4FlashMLAMetadataBuilder.build_stacked_view
+        )
+
+    def refresh_steady_decode(
+        self,
+        metadata: DeepseekV4FlashMLAMetadata,
+        common_attn_metadata: CommonAttentionMetadata,
+        step_objects: dict[tuple[str, int], Any],
+    ) -> DeepseekV4FlashMLAMetadata:
+        """Relaunch the position-dependent kernels of ``build``.
+
+        ``req_id_per_token`` depends only on the unchanged query layout.
+        """
+        cm = common_attn_metadata
+        if cm.block_table_by_layer is not None:
+            cm = cm.for_layer(self.layer_names[0])
+        self._assert_remote_pages_handled(cm)
+        changes: dict[str, Any] = {"max_seq_len": cm.max_seq_len}
+        if self.compress_ratio > 1:
+            changes["slot_mapping"] = self._compressed_slot_mapping(
+                cm, cm.num_actual_tokens
+            )
+        if self.compress_ratio == 128:
+            c128a_fields = self._build_c128a_metadata(cm, metadata.req_id_per_token)
+            changes.update(
+                c128a_global_decode_topk_indices=c128a_fields.get(
+                    "c128a_global_decode_topk_indices"
+                ),
+                c128a_decode_topk_lens=c128a_fields.get("c128a_decode_topk_lens"),
+                c128a_prefill_topk_indices=c128a_fields.get(
+                    "c128a_prefill_topk_indices"
+                ),
+            )
+        return replace_metadata(metadata, **changes)
 
     def _shared_req_id_per_token(
         self,
@@ -477,7 +525,7 @@ class DeepseekV4FlashMLAMetadataBuilder(
             )
         else:
             slot_mapping = cm.slot_mapping
-        return replace(
+        return replace_metadata(
             template,
             block_table=cm.block_table_tensor,
             slot_mapping=slot_mapping,

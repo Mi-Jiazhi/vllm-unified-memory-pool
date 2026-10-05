@@ -151,6 +151,61 @@ def _inputs(req_ids=(0,), indices=(48,), valid=None, remote=None):
     )
 
 
+@pytest.mark.parametrize("partitions", [1, 2, 3])
+@pytest.mark.parametrize("remote", [False, True])
+def test_s4_prepared_host_fetch_snapshots_physical_partition(partitions, remote):
+    workspace = WorkerStagingWorkspace(
+        StagingArenaGeometry(
+            capacity_pages=4 * partitions,
+            page_bytes=PAGE_BYTES,
+            storage_block_size=16,
+            required_pages=4,
+            cap_pages=4 * partitions,
+        ),
+        device="cpu",
+        partitions=partitions,
+    )
+    provider, backend = _worker_provider(workspace)
+    previous = []
+    for event in range(2 * partitions):
+        prepared = provider.submit(**_inputs(remote=(remote,)))
+        try:
+            partition = event % partitions
+            assert not prepared.compact_slots
+            assert prepared.staging_partition == partition
+            assert prepared.staging_slot_base == 4 * partition
+            assert prepared.staging_slot_count == 4
+            assert prepared.staging_cache.shape[0] == 4 * partitions
+            assert prepared.staging_cache.data_ptr() == workspace.buffer.data_ptr()
+            assert tuple(slot for _, slot in prepared.page_slots) == (
+                (4 * partition,) if remote else ()
+            )
+            if remote:
+                assert backend.pages[-1].staging_slot == prepared.staging_slot_base
+                assert prepared.remote_indices[0, 0, 0] == 4 * partition * 16
+                assert prepared.staging_cache[4 * partition].eq(3).all()
+            else:
+                assert not backend.pages
+                assert prepared.remote_lens.tolist() == [0]
+            provider.wait(prepared)
+        finally:
+            provider.release_after_host_sync(prepared)
+        previous.append(prepared)
+    assert [item.staging_partition for item in previous] == list(range(partitions)) * 2
+    assert all(item.staging_slot_count == 4 for item in previous)
+
+
+def test_s4_prepared_shared_arena_reports_whole_capacity():
+    provider, _ = _provider()
+    prepared = provider.submit(**_inputs())
+    try:
+        assert not prepared.compact_slots
+        assert prepared.staging_partition == prepared.staging_slot_base == 0
+        assert prepared.staging_slot_count == provider.arena.capacity_pages == 8
+    finally:
+        provider.abort(prepared)
+
+
 def test_provider_deduplicates_same_request_page():
     provider, backend = _provider()
     _, remote_idx, remote_lens = provider(**_inputs((0, 0), (48, 48)))

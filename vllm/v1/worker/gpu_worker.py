@@ -560,6 +560,14 @@ class Worker(WorkerBase):
                     replacement_scratch_pages=(
                         unified_config.replacement_scratch_pages
                     ),
+                    # Only worker page placement multi-buffers the arena, so
+                    # only it multiplies the reservation; the host path keeps
+                    # one arena.
+                    partitions=(
+                        unified_config.staging_partitions
+                        if unified_config.worker_page_placement
+                        else 1
+                    ),
                 )
         self.available_kv_cache_memory_bytes = (
             self.requested_memory

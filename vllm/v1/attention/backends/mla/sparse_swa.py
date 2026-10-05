@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, field
-from typing import ClassVar, cast
+import weakref
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 
@@ -17,7 +19,11 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.attention.backends.utils import (
+    refresh_step_object,
+    replace_metadata,
+    split_decodes_and_prefills,
+)
 from vllm.v1.attention.ops.flashmla import FlashMLASchedMeta, get_mla_metadata
 from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
@@ -25,6 +31,9 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
 )
 from vllm.v1.unified_kv.config import get_unified_kv_config
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.block_table import BlockTable
 
 # DeepseekV4 decode layer types, keyed by compress_ratio. Each type has a distinct
 # (topk, extra_topk, extra_page_block_size) config, so they cannot share a
@@ -300,6 +309,107 @@ class DeepseekSparseSWAMetadata:
         return chunk_plan
 
 
+class DeepseekSparseSWADecodeGroup:
+    """Build one-token decode windows into each member's existing buffers."""
+
+    def __init__(
+        self,
+        members: list[tuple["DeepseekSparseSWAMetadataBuilder", "BlockTable"]],
+    ) -> None:
+        # Builders own this group; do not retain their GPU buffers in a cycle.
+        self.members = [(weakref.proxy(member), table) for member, table in members]
+        builder = members[0][0]
+        self.window_size = builder.window_size
+        self.block_size = builder.block_size
+        self.max_tokens = builder.decode_swa_lens.numel()
+        self.max_reqs = min(table.block_table.gpu.shape[0] for _, table in members)
+        # Six pointers followed by block-table and output row strides.
+        with torch.inference_mode(False):
+            self.descriptors = torch.empty(
+                (len(members), 8), dtype=torch.uint64, device=builder.device
+            )
+        self.query_start_loc_cpu: torch.Tensor | None = None
+        self.num_decode_tokens = 0
+        self.num_actual_tokens = 0
+        self._ready = False
+        self.refresh()
+        for member, _ in members:
+            member._decode_group = self
+
+    def refresh(self) -> None:
+        """Refresh pointer values after wake without replacing the descriptor."""
+        rows = [
+            [
+                table.slot_mapping.gpu.data_ptr(),
+                table.block_table.gpu.data_ptr(),
+                builder.is_valid_token.data_ptr(),
+                builder.token_to_req_indices.data_ptr(),
+                builder.decode_swa_indices.data_ptr(),
+                builder.decode_swa_lens.data_ptr(),
+                table.block_table.gpu.stride(0),
+                builder.decode_swa_indices.stride(0),
+            ]
+            for builder, table in self.members
+        ]
+        self.descriptors.copy_(torch.tensor(rows, dtype=torch.uint64))
+        self.query_start_loc_cpu = None
+        self._ready = False
+
+    def ensure(
+        self,
+        query_start_loc_cpu: torch.Tensor,
+        seq_lens: torch.Tensor,
+        num_decode_tokens: int,
+    ) -> bool:
+        if (
+            self.query_start_loc_cpu is query_start_loc_cpu
+            and self.num_decode_tokens == num_decode_tokens
+        ):
+            return self._ready
+
+        # Retain the object, not its id: the runner creates a fresh CPU view
+        # each step, while all group copies in that step share this object.
+        self.query_start_loc_cpu = query_start_loc_cpu
+        self.num_decode_tokens = num_decode_tokens
+        self.num_actual_tokens = int(query_start_loc_cpu[-1].item())
+        self._ready = False
+        if not (
+            0 < num_decode_tokens <= self.max_tokens
+            and 0 <= self.num_actual_tokens <= num_decode_tokens
+            and self.num_actual_tokens <= self.max_reqs
+            and self.num_actual_tokens <= seq_lens.numel()
+        ):
+            return False
+
+        # max_query_len == 1 alone does not rule out an empty request in the
+        # middle. Only a unit-stride prefix with empty trailing requests has
+        # token_idx == req_idx. Check on the host once for the entire group.
+        if any(
+            value != min(index, self.num_actual_tokens)
+            for index, value in enumerate(query_start_loc_cpu.tolist())
+        ):
+            return False
+
+        _compute_grouped_swa_decode_kernel[
+            (num_decode_tokens + 1, len(self.members))
+        ](
+            self.descriptors,
+            seq_lens,
+            num_decode_tokens,
+            self.num_actual_tokens,
+            WINDOW_SIZE=self.window_size,
+            BLOCK_SIZE=self.block_size,
+            MAX_TOKENS=self.max_tokens,
+            TRITON_BLOCK_SIZE=1024,
+        )
+        self._ready = True
+        return True
+
+
+def _new_tile_sched() -> FlashMLASchedMeta:
+    return get_mla_metadata()[0]
+
+
 class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
     """Builds metadata for DeepseekV4 SWA cache.
 
@@ -316,6 +426,9 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
     # Base threshold: query_len <= 1 is decode
     reorder_batch_threshold: int = 1
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    # Packed SWA groups of the same spec differ only in block table and slot
+    # mapping; everything else in the metadata is shared per step.
+    supports_update_block_table = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -401,6 +514,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             dtype=torch.bool,
             device=self.device,
         )
+        self._decode_group: DeepseekSparseSWADecodeGroup | None = None
 
     def build(
         self,
@@ -431,33 +545,43 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             )
         )
 
+        group = self._decode_group
+        grouped_decode = (
+            group is not None
+            and num_prefills == 0
+            and common_attn_metadata.max_query_len == 1
+            and group.ensure(query_start_loc_cpu, seq_lens, num_decode_tokens)
+        )
         # NOTE: Ensure all metadata tensors maintain fixed memory addresses
         # for CUDA graph compatibility.
         query_lens = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
-        x = torch.repeat_interleave(torch.arange(num_reqs), query_lens).pin_memory()
-        token_to_req_indices = self.token_to_req_indices[: x.shape[0]]
-        token_to_req_indices.copy_(x, non_blocking=True)
-
         is_valid_token = self.is_valid_token[: slot_mapping.shape[0]]
-        is_valid_token.copy_(slot_mapping >= 0)
+        if grouped_decode:
+            assert group is not None
+            token_to_req_indices = self.token_to_req_indices[: group.num_actual_tokens]
+        else:
+            x = torch.repeat_interleave(torch.arange(num_reqs), query_lens).pin_memory()
+            token_to_req_indices = self.token_to_req_indices[: x.shape[0]]
+            token_to_req_indices.copy_(x, non_blocking=True)
+            is_valid_token.copy_(slot_mapping >= 0)
 
-        if num_decode_tokens > 0:
-            self.decode_swa_lens[num_decode_tokens:] = 0
-            _compute_swa_indices_and_lens_kernel[(num_decode_tokens,)](
-                self.decode_swa_indices,
-                self.decode_swa_indices.stride(0),
-                self.decode_swa_lens,
-                self.window_size,
-                query_start_loc,
-                seq_lens,
-                token_to_req_indices,
-                is_valid_token,
-                block_table,
-                block_table.stride(0),
-                self.block_size,
-                token_offset=0,
-                TRITON_BLOCK_SIZE=1024,
-            )
+            if num_decode_tokens > 0:
+                self.decode_swa_lens[num_decode_tokens:] = 0
+                _compute_swa_indices_and_lens_kernel[(num_decode_tokens,)](
+                    self.decode_swa_indices,
+                    self.decode_swa_indices.stride(0),
+                    self.decode_swa_lens,
+                    self.window_size,
+                    query_start_loc,
+                    seq_lens,
+                    token_to_req_indices,
+                    is_valid_token,
+                    block_table,
+                    block_table.stride(0),
+                    self.block_size,
+                    token_offset=0,
+                    TRITON_BLOCK_SIZE=1024,
+                )
 
         # Prefill SWA indices live in paged coordinates. `token_offset` lets
         # the kernel read is_valid_token / token_to_req_indices at absolute
@@ -561,6 +685,151 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             **deepseek_v4_fields,  # type: ignore[arg-type]
         )
 
+    def update_block_table(
+        self,
+        metadata: DeepseekSparseSWAMetadata,
+        blk_table: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> DeepseekSparseSWAMetadata:
+        """Re-derive this group's buffers from another group's metadata.
+
+        The cached metadata comes from a packed group of the same spec in the
+        same step: batch-shaped fields (unified_kv tuples, tile-scheduler
+        holders, decode/prefill split) are identical across groups and reused
+        as-is, while everything derived from the block table or the slot
+        mapping is recomputed into this builder's own fixed buffers. The SWA
+        index kernel resolves window pages through each group's block table;
+        a bound decode group computes all members together on the first call.
+        """
+        num_decode_tokens = metadata.num_decode_tokens
+        num_prefill_tokens = metadata.num_prefill_tokens
+        group = self._decode_group
+        if (
+            group is not None
+            and metadata.num_prefills == 0
+            and num_prefill_tokens == 0
+            and metadata.query_start_loc_cpu is not None
+            and metadata.seq_lens is not None
+            and group.ensure(
+                metadata.query_start_loc_cpu, metadata.seq_lens, num_decode_tokens
+            )
+        ):
+            return replace_metadata(
+                metadata,
+                block_table=blk_table,
+                slot_mapping=slot_mapping,
+                is_valid_token=self.is_valid_token[: slot_mapping.shape[0]],
+                token_to_req_indices=(
+                    self.token_to_req_indices[: group.num_actual_tokens]
+                ),
+                decode_swa_indices=self.decode_swa_indices[:num_decode_tokens],
+                decode_swa_lens=self.decode_swa_lens[:num_decode_tokens],
+            )
+
+        is_valid_token = self.is_valid_token[: slot_mapping.shape[0]]
+        is_valid_token.copy_(slot_mapping >= 0)
+
+        if num_decode_tokens > 0:
+            self.decode_swa_lens[num_decode_tokens:] = 0
+            _compute_swa_indices_and_lens_kernel[(num_decode_tokens,)](
+                self.decode_swa_indices,
+                self.decode_swa_indices.stride(0),
+                self.decode_swa_lens,
+                self.window_size,
+                metadata.query_start_loc,
+                metadata.seq_lens,
+                metadata.token_to_req_indices,
+                is_valid_token,
+                blk_table,
+                blk_table.stride(0),
+                self.block_size,
+                token_offset=0,
+                TRITON_BLOCK_SIZE=1024,
+            )
+
+        prefill_swa_indices = None
+        prefill_swa_lens = None
+        if num_prefill_tokens > 0:
+            prefill_swa_indices = self.prefill_swa_indices[:num_prefill_tokens]
+            prefill_swa_lens = self.prefill_swa_lens[:num_prefill_tokens]
+            _compute_swa_indices_and_lens_kernel[(num_prefill_tokens,)](
+                prefill_swa_indices,
+                prefill_swa_indices.stride(0),
+                prefill_swa_lens,
+                self.window_size,
+                metadata.query_start_loc,
+                metadata.seq_lens,
+                metadata.token_to_req_indices,
+                is_valid_token,
+                blk_table,
+                blk_table.stride(0),
+                self.block_size,
+                token_offset=num_decode_tokens,
+                TRITON_BLOCK_SIZE=1024,
+            )
+
+        return replace(
+            metadata,
+            block_table=blk_table,
+            slot_mapping=slot_mapping,
+            is_valid_token=is_valid_token,
+            decode_swa_indices=self.decode_swa_indices[:num_decode_tokens],
+            decode_swa_lens=self.decode_swa_lens[:num_decode_tokens],
+            prefill_swa_indices=prefill_swa_indices,
+            prefill_swa_lens=prefill_swa_lens,
+        )
+
+    def supports_steady_decode_refresh(
+        self, metadata: DeepseekSparseSWAMetadata
+    ) -> bool:
+        cls = type(self)
+        group = self._decode_group
+        return (
+            cls.build is DeepseekSparseSWAMetadataBuilder.build
+            and cls.update_block_table
+            is DeepseekSparseSWAMetadataBuilder.update_block_table
+            and group is not None
+            and group._ready
+            and group.query_start_loc_cpu is metadata.query_start_loc_cpu
+        )
+
+    def refresh_steady_decode(
+        self,
+        metadata: DeepseekSparseSWAMetadata,
+        common_attn_metadata: CommonAttentionMetadata,
+        step_objects: dict[tuple[str, int], Any],
+    ) -> DeepseekSparseSWAMetadata | None:
+        """Relaunch the grouped decode window kernel and renew per-step fields."""
+        cm = common_attn_metadata
+        group = self._decode_group
+        if (
+            group is None
+            or metadata.seq_lens is None
+            or not group.ensure(
+                cm.query_start_loc_cpu, metadata.seq_lens, metadata.num_decode_tokens
+            )
+        ):
+            return None
+
+        def seq_lens_cpu() -> tuple[int, ...]:
+            return tuple(int(v) for v in cm.seq_lens_cpu[: cm.num_reqs].tolist())
+
+        def renew(name: str, factory: Callable[[], Any]) -> Any:
+            return refresh_step_object(
+                step_objects, name, getattr(metadata, name), factory
+            )
+
+        return replace_metadata(
+            metadata,
+            query_start_loc_cpu=cm.query_start_loc_cpu,
+            unified_kv_seq_lens_cpu=renew("unified_kv_seq_lens_cpu", seq_lens_cpu),
+            tile_sched_swaonly=renew("tile_sched_swaonly", _new_tile_sched),
+            tile_sched_c4a=renew("tile_sched_c4a", _new_tile_sched),
+            tile_sched_c128a=renew("tile_sched_c128a", _new_tile_sched),
+            tile_sched_c4a_remote=renew("tile_sched_c4a_remote", _new_tile_sched),
+            flashinfer_sparse_index_cache=renew("flashinfer_sparse_index_cache", dict),
+        )
+
     def build_tile_scheduler(
         self, num_decode_tokens: int
     ) -> dict[str, FlashMLASchedMeta | None]:
@@ -643,6 +912,78 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             result["prefill_max_num_batched_tokens"] = self.max_num_batched_tokens
 
         return result
+
+
+@triton.jit(do_not_specialize=["num_decode_tokens", "num_actual_tokens"])
+def _compute_grouped_swa_decode_kernel(
+    descriptors_ptr,
+    seq_lens_ptr,
+    num_decode_tokens,
+    num_actual_tokens,
+    WINDOW_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    MAX_TOKENS: tl.constexpr,
+    TRITON_BLOCK_SIZE: tl.constexpr,
+):
+    token_idx = tl.program_id(0)
+    descriptor = descriptors_ptr + tl.program_id(1) * 8
+    valid_ptr = tl.load(descriptor + 2).to(tl.pointer_type(tl.uint8))
+    token_to_req_ptr = tl.load(descriptor + 3).to(tl.pointer_type(tl.int32))
+    lens_ptr = tl.load(descriptor + 5).to(tl.pointer_type(tl.int32))
+    offsets = tl.arange(0, TRITON_BLOCK_SIZE)
+
+    # One extra program per group clears the entire persistent tail, including
+    # tokens that disappeared when the batch shrank since the previous step.
+    if token_idx == num_decode_tokens:
+        for start in range(num_decode_tokens, MAX_TOKENS, TRITON_BLOCK_SIZE):
+            tail = start + offsets
+            safe_tail = tl.minimum(tail, MAX_TOKENS - 1)
+            tl.store(lens_ptr + safe_tail, 0, mask=tail < MAX_TOKENS)
+            tl.store(valid_ptr + safe_tail, 0, mask=tail < MAX_TOKENS)
+            tl.store(token_to_req_ptr + safe_tail, 0, mask=tail < MAX_TOKENS)
+        return
+
+    slot_ptr = tl.load(descriptor).to(tl.pointer_type(tl.int64))
+    slot = tl.load(slot_ptr + token_idx)
+    is_valid = (token_idx < num_actual_tokens) & (slot >= 0)
+    tl.store(valid_ptr + token_idx, is_valid)
+    tl.store(
+        token_to_req_ptr + token_idx,
+        tl.where(token_idx < num_actual_tokens, token_idx, 0),
+    )
+    if not is_valid:
+        tl.store(lens_ptr + token_idx, 0)
+        return
+
+    # Eligibility guarantees one token per real request, so its position is
+    # seq_len - 1 and the request row is exactly the token index.
+    seq_len = tl.load(seq_lens_ptr + token_idx)
+    start_pos = tl.maximum(seq_len - WINDOW_SIZE, 0)
+    swa_len = seq_len - start_pos
+    tl.store(lens_ptr + token_idx, swa_len)
+    table_ptr = tl.load(descriptor + 1).to(tl.pointer_type(tl.int32))
+    indices_ptr = tl.load(descriptor + 4).to(tl.pointer_type(tl.int32))
+    table_stride = tl.load(descriptor + 6).to(tl.int64)
+    indices_stride = tl.load(descriptor + 7).to(tl.int64)
+    for start in range(0, WINDOW_SIZE, TRITON_BLOCK_SIZE):
+        offset = start + offsets
+        pos = start_pos + offset
+        # Keep masked address arithmetic within the request's final page.
+        safe_pos = tl.minimum(pos, tl.maximum(seq_len - 1, 0))
+        block_number = tl.load(
+            table_ptr + token_idx * table_stride + safe_pos // BLOCK_SIZE,
+            mask=(offset < WINDOW_SIZE) & (offset < swa_len),
+            other=0,
+        )
+        slot_id = block_number * BLOCK_SIZE + pos % BLOCK_SIZE
+        slot_id = tl.where(offset < swa_len, slot_id, -1)
+        tl.store(
+            indices_ptr
+            + token_idx * indices_stride
+            + tl.minimum(offset, WINDOW_SIZE - 1),
+            slot_id,
+            mask=offset < WINDOW_SIZE,
+        )
 
 
 @triton.jit

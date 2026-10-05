@@ -4,8 +4,8 @@
 #   UKV_MODE=baseline|unified bash pd_dsv4_run/bench_pd_ttft_tpot.sh
 #
 # Both modes use identical engine configs; only the Unified KV feature set
-# differs. The proxy never passes --require-unified-kv-handoff here because
-# that flag forces non-streaming, which would make TTFT unmeasurable.
+# differs. BENCH_REQUIRE_HANDOFF optionally verifies the prefill handoff;
+# the proxy preserves the client's streaming choice for decode.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,11 +19,17 @@ export NO_PROXY="localhost,127.0.0.1"
 
 MODEL="${UNIFIED_KV_PD_MODEL:-/dockerdata/.cache/huggingface/hub/models--sgl-project--DeepSeek-V4-Flash-FP8/snapshots/ae01d80c06cdfe30581edfd0e1c5449dc7ed7f17}"
 export UNIFIED_KV_PD_MODEL="$MODEL"
-PY="$REPO_ROOT/.vllm/bin/python"
-VLLM="$REPO_ROOT/.vllm/bin/vllm"
+PY="${UNIFIED_KV_PD_PYTHON:-$REPO_ROOT/.venv/bin/python}"
+PY_CMD=(uv run --offline --no-project --python "$PY" "$PY")
 P_PORT="${UNIFIED_KV_PD_PREFILL_PORT:-8100}"
 D_PORT="${UNIFIED_KV_PD_DECODE_PORT:-8200}"
 PROXY_PORT="${UNIFIED_KV_PD_PROXY_PORT:-8192}"
+LOG_DIR="${BENCH_LOG_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/bench_${MODE}.XXXXXX")}"
+mkdir -p "$LOG_DIR"
+PREFILL_LOG="${UNIFIED_KV_PD_PREFILL_LOG:-$LOG_DIR/prefill.log}"
+DECODE_LOG="${UNIFIED_KV_PD_DECODE_LOG:-$LOG_DIR/decode.log}"
+PROXY_LOG="${UNIFIED_KV_PD_PROXY_LOG:-$LOG_DIR/proxy.log}"
+echo "Engine logs: prefill=$PREFILL_LOG decode=$DECODE_LOG proxy=$PROXY_LOG"
 
 export HF_HOME="${HF_HOME:-/dockerdata/.cache/huggingface}"
 export HF_HUB_OFFLINE=1
@@ -34,7 +40,12 @@ export VLLM_DSV4_USE_DEEP_GEMM_O_PROJ=0
 export VLLM_DEEP_GEMM_WARMUP=skip
 export VLLM_ENABLE_V1_MULTIPROCESSING=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
-export VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1
+# P/D requires this: the handoff carries the producer's request id and the
+# consumer rejects a mismatch against its own (vllm/v1/unified_kv/handoff.py:64),
+# so both engines must derive the same internal id from the same external one.
+# Verified 2026-09-27: with randomization on, decode dies with
+# "Unified KV handoff request id mismatch: 'cmpl-<uuid>-0-<hex1>' != '...-<hex2>'".
+export VLLM_DISABLE_REQUEST_ID_RANDOMIZATION="${VLLM_DISABLE_REQUEST_ID_RANDOMIZATION:-1}"
 export UCX_NET_DEVICES="${UCX_NET_DEVICES:-all}"
 export VLLM_KV_CACHE_LAYOUT=HND
 export VLLM_SERVER_DEV_MODE=1
@@ -70,9 +81,14 @@ D_PID=""
 PROXY_PID=""
 cleanup() {
   set +e
-  for pid in "$PROXY_PID" "$D_PID" "$P_PID"; do
+  # Signal only this run's supervisors, before waiting for either engine.
+  for pid in "$PROXY_PID" "$P_PID" "$D_PID"; do
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null || true
+    fi
+  done
+  for pid in "$P_PID" "$D_PID" "$PROXY_PID"; do
+    if [[ -n "$pid" ]]; then
       wait "$pid" 2>/dev/null || true
     fi
   done
@@ -83,50 +99,17 @@ ALL_GPUS="0,1,2,3,4,5,6,7"
 
 MPS_PIPE_DIR="${UNIFIED_KV_PD_MPS_PIPE_DIRECTORY:-/tmp/ukv-mps/pipe}"
 MPS_LOG_DIR="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}"
-mkdir -p "$MPS_PIPE_DIR" "$MPS_LOG_DIR"
-pkill -f "vllm serve" 2>/dev/null || true
-pkill -f "toy_proxy_server" 2>/dev/null || true
-for _ in $(seq 1 9); do
-  max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
-  [ "${max_used:-0}" -lt 5000 ] && break
-  sleep 10
-done
-max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
-if [ "${max_used:-0}" -gt 5000 ] && ! pgrep -f "vllm serve" >/dev/null 2>&1; then
-  echo "preflight: ${max_used} MiB held by dead MPS clients; bouncing daemon" >&2
-  echo quit | CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
-    nvidia-cuda-mps-control >/dev/null 2>&1 || true
-  sleep 3
-  rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
-  CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
-  CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
-    nvidia-cuda-mps-control -d
-  for _ in $(seq 1 9); do
-    max_used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
-    [ "${max_used:-0}" -lt 5000 ] && break
-    sleep 10
-  done
-fi
-
-if [ ! -S "$MPS_PIPE_DIR/control" ] || ! pgrep -f nvidia-cuda-mps-control >/dev/null 2>&1; then
-  rm -f "$MPS_PIPE_DIR/control" "$MPS_PIPE_DIR/control_lock" 2>/dev/null || true
-  CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
-  CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR" \
-    nvidia-cuda-mps-control -d
-  # -d returns before the daemon creates the socket; wait for it.
-  for _ in $(seq 1 10); do
-    [ -S "$MPS_PIPE_DIR/control" ] && break
-    sleep 1
-  done
-fi
-if [ ! -S "$MPS_PIPE_DIR/control" ] || ! pgrep -f nvidia-cuda-mps-control >/dev/null 2>&1; then
-  echo "FATAL: MPS control daemon failed to start ($MPS_PIPE_DIR/control missing)" >&2
+# MPS is shared infrastructure: do not kill other runs or restart their daemon.
+if [[ ! -S "$MPS_PIPE_DIR/control" ]]; then
+  echo "FATAL: start an MPS daemon at $MPS_PIPE_DIR before running this test" >&2
   exit 1
 fi
 
-P_ENV=(CUDA_VISIBLE_DEVICES="$ALL_GPUS" VLLM_NIXL_SIDE_CHANNEL_PORT=5559
+P_ENV=(CUDA_VISIBLE_DEVICES="$ALL_GPUS"
+  VLLM_NIXL_SIDE_CHANNEL_PORT="${UNIFIED_KV_PD_PREFILL_SIDE_PORT:-5559}"
   CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR")
-D_ENV=(CUDA_VISIBLE_DEVICES="$ALL_GPUS" VLLM_NIXL_SIDE_CHANNEL_PORT=5659)
+D_ENV=(CUDA_VISIBLE_DEVICES="$ALL_GPUS"
+  VLLM_NIXL_SIDE_CHANNEL_PORT="${UNIFIED_KV_PD_DECODE_SIDE_PORT:-5659}")
 if [[ "$MODE" == "unified" ]]; then
   # Both sides need the flag: the consumer creates the negotiating session
   # (pull_worker.py gates PeerFetchNegotiator on peer_fetch_enabled) and the
@@ -140,68 +123,97 @@ if [[ "$MODE" == "unified" ]]; then
   )
 fi
 
+source "$REPO_ROOT/pd_dsv4_run/numa_bind.sh"
+pd_numa_launch P_NUMA prefill "${UNIFIED_KV_PD_PREFILL_NUMA_NODE:-}" \
+  "${UNIFIED_KV_PD_PREFILL_GPUS:-0,1,2,3}"
+pd_numa_launch D_NUMA decode "${UNIFIED_KV_PD_DECODE_NUMA_NODE:-}" \
+  "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}"
+
 env "${P_ENV[@]}" \
-  "$VLLM" serve "$MODEL" --port "$P_PORT" "${COMMON_ARGS[@]}" \
+  "${P_NUMA[@]}" \
+  "${PY_CMD[@]}" -m vllm.entrypoints.cli.main serve "$MODEL" --port "$P_PORT" "${COMMON_ARGS[@]}" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_PREFILL_GPU_MEM_UTIL:-0.9}" \
   --device-ids "${UNIFIED_KV_PD_PREFILL_GPUS:-0,1,2,3}" \
   --enforce-eager \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}' \
-  >"/tmp/bench_${MODE}_prefill.log" 2>&1 &
+  >"$PREFILL_LOG" 2>&1 &
 P_PID=$!
 
-# Optional torch profiler on the decode role: set BENCH_PROFILE_DIR to record
-# traces around the measured workload. Defaults as of 2026-08-29:
-# with_stack=ON (the python stacks are what make decode hot-path analysis
-# useful) and a bounded 8-step mid-flight window via BENCH_PROFILE_STEPS
-# (steady-state decode only; keeps with_stack traces small). The bench
-# driver's start/stop brackets the window, and the engine-side
-# max-iterations cap is the authoritative stop — the driver's token counter
-# lags under thinking-mode streaming and event-loop congestion.
-# Override with BENCH_PROFILE_WITH_STACK=0 / BENCH_PROFILE_STEPS=<n> /
-# BENCH_PROFILE_STEPS=0 to opt out.
+# The worker schedule records four steps after six wait and two warmup steps.
+# Client chunk counts only trigger/close the window; they are not GPU steps.
+PROFILE_WAIT_ITERS="${BENCH_PROFILE_WAIT_ITERS:-${UNIFIED_KV_PD_PROFILE_WAIT_ITERS:-6}}"
+PROFILE_WARMUP_ITERS="${BENCH_PROFILE_WARMUP_ITERS:-${UNIFIED_KV_PD_PROFILE_WARMUP_ITERS:-2}}"
+PROFILE_ACTIVE_ITERS="${BENCH_PROFILE_ACTIVE_ITERS:-${UNIFIED_KV_PD_PROFILE_ACTIVE_ITERS:-${BENCH_PROFILE_STEPS:-4}}}"
+# A zero trigger setting starts earlier; it never enables unbounded recording.
+if [[ "$PROFILE_ACTIVE_ITERS" == "0" && -z "${BENCH_PROFILE_ACTIVE_ITERS:-}${UNIFIED_KV_PD_PROFILE_ACTIVE_ITERS:-}" ]]; then
+  PROFILE_ACTIVE_ITERS=4
+fi
 PROFILE_ARGS=()
 if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
+  if (( PROFILE_WAIT_ITERS + PROFILE_WARMUP_ITERS <= 0 || PROFILE_ACTIVE_ITERS <= 0 )); then
+    echo "FATAL: profiling needs a bounded worker schedule with positive active steps" >&2
+    exit 1
+  fi
   mkdir -p "$BENCH_PROFILE_DIR"
   PROFILE_ARGS=(
     --profiler-config.profiler torch
     --profiler-config.torch_profiler_dir "$BENCH_PROFILE_DIR"
-    --profiler-config.torch_profiler_with_stack="${BENCH_PROFILE_WITH_STACK:-true}"
-    --profiler-config.max_iterations "${BENCH_PROFILE_STEPS:-8}"
-    # The API-server front-end profiler does not track iterations and would
-    # capture the whole run; we only want the decode workers' window.
-    --profiler-config.ignore_frontend true
-    --enable-layerwise-nvtx-tracing
+    --profiler-config.torch_profiler_with_stack="${BENCH_PROFILE_WITH_STACK:-${UNIFIED_KV_PD_PROFILE_WITH_STACK:-true}}"
+    --profiler-config.wait_iterations "$PROFILE_WAIT_ITERS"
+    --profiler-config.warmup_iterations "$PROFILE_WARMUP_ITERS"
+    --profiler-config.active_iterations "$PROFILE_ACTIVE_ITERS"
+    --profiler-config.ignore_frontend="${BENCH_PROFILE_IGNORE_FRONTEND:-${UNIFIED_KV_PD_PROFILE_IGNORE_FRONTEND:-true}}"
   )
 fi
 
 # Optional Nsight Systems wrap of the decode role: BENCH_DECODE_NSYS=<prefix>
 # records cuda+nvtx for the whole server tree (spawned workers included).
 # BENCH_DECODE_NSYS_CAPTURE=1 defers collection to the first
-# ukv/admission_process range (skips minutes of engine startup) and keeps
-# recording until shutdown.
+# ukv/admission_process range. "api" uses the decode server's CUDA profiler
+# start/stop endpoints and finishes collection when the workload ends.
 DECODE_LAUNCH=()
+CUDA_PROFILE_ARGS=()
 if [[ -n "${BENCH_DECODE_NSYS:-}" ]]; then
   NSYS_CAPTURE_ARGS=()
+  NSYS_EVENT_ARGS=()
+  NSYS_TRACE="cuda,nvtx"
   if [[ "${BENCH_DECODE_NSYS_CAPTURE:-0}" == "1" ]]; then
     NSYS_CAPTURE_ARGS=(-c nvtx -p 'ukv/admission_process@*' --capture-range-end=none)
+  elif [[ "${BENCH_DECODE_NSYS_CAPTURE:-0}" == "api" ]]; then
+    NSYS_CAPTURE_ARGS=(-c cudaProfilerApi --capture-range-end=stop-shutdown)
+    CUDA_PROFILE_ARGS=(--profiler-config.profiler cuda)
+  fi
+  # "graph" keeps per-node graph kernels without cuda-sw/event tracing, which
+  # is intrusive enough to push the writeback worker past its 30s timeout.
+  if [[ "${BENCH_DECODE_NSYS_EVENT_TRACE:-0}" == "1" ]]; then
+    NSYS_TRACE="cuda-sw,nvtx"
+    NSYS_EVENT_ARGS=(--cuda-event-trace=true
+      --cuda-graph-trace="${BENCH_DECODE_NSYS_GRAPH_TRACE:-node}"
+      --cuda-trace-scope=process-tree --sample=none --cpuctxsw=none)
+  elif [[ "${BENCH_DECODE_NSYS_EVENT_TRACE:-0}" == "graph" ]]; then
+    NSYS_EVENT_ARGS=(--cuda-graph-trace="${BENCH_DECODE_NSYS_GRAPH_TRACE:-node}"
+      --cuda-trace-scope=process-tree --sample=none --cpuctxsw=none)
   fi
   DECODE_LAUNCH=(/opt/nvidia/nsight-systems-cli/2025.6.1/target-linux-x64/nsys
-    profile --trace=cuda,nvtx "${NSYS_CAPTURE_ARGS[@]}" --force-overwrite=true
+    profile --trace="$NSYS_TRACE" "${NSYS_EVENT_ARGS[@]}"
+    "${NSYS_CAPTURE_ARGS[@]}" --force-overwrite=true
     -o "$BENCH_DECODE_NSYS")
 fi
+DECODE_LAUNCH=("${D_NUMA[@]}" "${DECODE_LAUNCH[@]}")
 
 # Decode memory util defaults to 0.85, not 0.9: the default
 # FULL_AND_PIECEWISE capture set (51 buckets, ~16 GiB of graphs) OOMs at 0.9
 # during capture (verified 2026-08-23).
 env "${D_ENV[@]}" \
   "${DECODE_LAUNCH[@]}" \
-  "$VLLM" serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
+  "${PY_CMD[@]}" -m vllm.entrypoints.cli.main serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.85}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \
   ${UNIFIED_KV_PD_DECODE_EXTRA_ARGS:-} \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' \
+  "${CUDA_PROFILE_ARGS[@]}" \
   "${PROFILE_ARGS[@]}" \
-  >"/tmp/bench_${MODE}_decode.log" 2>&1 &
+  >"$DECODE_LOG" 2>&1 &
 D_PID=$!
 
 wait_server() {
@@ -231,12 +243,12 @@ if [[ "${BENCH_REQUIRE_HANDOFF:-0}" == "1" ]]; then
   PROXY_ARGS+=(--require-unified-kv-handoff)
 fi
 
-"$PY" tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
+"${PY_CMD[@]}" tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
   --port "$PROXY_PORT" \
   --prefiller-hosts 127.0.0.1 --prefiller-ports "$P_PORT" \
   --decoder-hosts 127.0.0.1 --decoder-ports "$D_PORT" \
   "${PROXY_ARGS[@]}" \
-  >"/tmp/bench_${MODE}_proxy.log" 2>&1 &
+  >"$PROXY_LOG" 2>&1 &
 PROXY_PID=$!
 
 until curl --noproxy '*' -fsS "http://127.0.0.1:${PROXY_PORT}/healthcheck" >/dev/null 2>&1; do
@@ -248,7 +260,6 @@ until curl --noproxy '*' -fsS "http://127.0.0.1:${PROXY_PORT}/healthcheck" >/dev
 done
 
 if [[ "$MODE" == "unified" && "${UNIFIED_KV_PEER_FETCH:-1}" == "1" ]]; then
-  DECODE_LOG="/tmp/bench_${MODE}_decode.log"
   warmup_deadline=$((SECONDS + ${UNIFIED_KV_PD_PEER_FETCH_WARMUP_TIMEOUT:-300}))
   # Count distinct decode workers that reported READY, not log lines: a worker
   # logs READY once when its session is up and again only if it had to resend
@@ -264,11 +275,11 @@ if [[ "$MODE" == "unified" && "${UNIFIED_KV_PEER_FETCH:-1}" == "1" ]]; then
       break
     fi
     if (( SECONDS >= warmup_deadline )); then
-      echo "WARNING: peer fetch negotiation did not converge in time " \
+      echo "FATAL: peer fetch negotiation did not converge in time " \
         "(${ready_count}/${expected_ready} READY)" >&2
-      break
+      exit 1
     fi
-    curl --noproxy '*' -fsS -X POST \
+    curl --noproxy '*' -fsS --max-time "$((warmup_deadline - SECONDS + 1))" -X POST \
       "http://127.0.0.1:${PROXY_PORT}/v1/completions" \
       -H 'Content-Type: application/json' \
       -d "{\"model\": \"$MODEL\", \"prompt\": \"Unified KV peer fetch warmup.\", \"max_tokens\": 16, \"temperature\": 0}" \
@@ -277,14 +288,20 @@ if [[ "$MODE" == "unified" && "${UNIFIED_KV_PEER_FETCH:-1}" == "1" ]]; then
   done
 fi
 
+if [[ "${BENCH_DECODE_NSYS_CAPTURE:-0}" == "api" ]]; then
+  curl --noproxy '*' -fsS -X POST "http://127.0.0.1:${D_PORT}/start_profile" >/dev/null
+fi
+
 echo "=== TTFT/TPOT bench: mode=${MODE} bs=${BENCH_NUM_REQUESTS:-16} max_tokens=${BENCH_MAX_TOKENS:-128} ==="
-# BENCH_PROFILE_STEPS: let the driver bracket the profiling window around
-# steady-state decode (start once every request has its first token, stop
-# after N further tokens on the slowest request). Idle/prefill steps are
-# never recorded, which keeps with_stack traces small. Defaults to 8 when
-# profiling; BENCH_PROFILE_STEPS=0 restores the legacy whole-bench bracketing.
+# Wait until every live request has streamed content, then allow enough
+# further chunks for the entire worker schedule. BENCH_PROFILE_STEPS overrides
+# the recorded steps (default four); wait and warmup are added for the client
+# trigger. Zero starts before the workload but still records only four steps.
 PROFILE_TRIGGER_ARGS=()
-_profile_steps="${BENCH_PROFILE_STEPS:-8}"
+_profile_steps="$((PROFILE_WAIT_ITERS + PROFILE_WARMUP_ITERS + PROFILE_ACTIVE_ITERS))"
+if [[ "${BENCH_PROFILE_STEPS:-4}" == "0" ]]; then
+  _profile_steps=0
+fi
 if [[ -n "${BENCH_PROFILE_DIR:-}" && "${_profile_steps}" != "0" ]]; then
   PROFILE_TRIGGER_ARGS=(
     --profile-steps "${_profile_steps}"
@@ -292,11 +309,6 @@ if [[ -n "${BENCH_PROFILE_DIR:-}" && "${_profile_steps}" != "0" ]]; then
   )
 elif [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then
   curl --noproxy '*' -fsS -X POST "http://127.0.0.1:${D_PORT}/start_profile" >/dev/null
-fi
-
-OUTPUT_ARGS=()
-if [[ -n "${BENCH_OUTPUT_FILE:-}" ]]; then
-  OUTPUT_ARGS=(--output-file "$BENCH_OUTPUT_FILE")
 fi
 
 # BENCH_THINK=1: enable DeepSeek V4 thinking mode on every bench request.
@@ -317,11 +329,22 @@ if [[ -z "$PLAN" ]]; then
   done
 fi
 
+read -ra PLAN_SPECS <<<"$PLAN"
 status=0
-for spec in $PLAN; do
+for spec in "${PLAN_SPECS[@]}"; do
   IFS=: read -r ptok mtok bs <<<"$spec"
+  label="${MODE}_p${ptok}_m${mtok}_bs${bs}"
+  OUTPUT_ARGS=()
+  if [[ -n "${BENCH_OUTPUT_FILE:-}" ]]; then
+    out_file="$BENCH_OUTPUT_FILE"
+    # One file per operating point; otherwise later points overwrite earlier ones.
+    if (( ${#PLAN_SPECS[@]} > 1 )); then
+      out_file="${out_file%.json}.${label}.json"
+    fi
+    OUTPUT_ARGS=(--output-file "$out_file")
+  fi
   echo "=== TTFT/TPOT bench: mode=${MODE} prompt_tokens=${ptok} max_tokens=${mtok} bs=${bs} ==="
-  "$PY" pd_dsv4_run/bench_pd_ttft_tpot.py \
+  "${PY_CMD[@]}" pd_dsv4_run/bench_pd_ttft_tpot.py \
     --proxy-url "http://127.0.0.1:${PROXY_PORT}" \
     --decode-url "http://127.0.0.1:${D_PORT}" \
     --prefill-url "http://127.0.0.1:${P_PORT}" \
@@ -329,13 +352,17 @@ for spec in $PLAN; do
     --num-requests "$bs" \
     --max-tokens "$mtok" \
     --prompt-tokens "$ptok" \
-    --label "${MODE}_p${ptok}_m${mtok}_bs${bs}" \
+    --label "$label" \
     "${OUTPUT_ARGS[@]}" \
     "${THINK_ARGS[@]}" \
     "${PROFILE_TRIGGER_ARGS[@]}" || status=$?
 done
 
-if [[ -n "${BENCH_PROFILE_DIR:-}" && -z "${BENCH_PROFILE_STEPS:-}" ]]; then
+if [[ "${BENCH_DECODE_NSYS_CAPTURE:-0}" == "api" ]]; then
+  curl --noproxy '*' -fsS -X POST "http://127.0.0.1:${D_PORT}/stop_profile" >/dev/null
+fi
+
+if [[ -n "${BENCH_PROFILE_DIR:-}" && "${_profile_steps}" == "0" ]]; then
   curl --noproxy '*' -fsS -X POST "http://127.0.0.1:${D_PORT}/stop_profile" >/dev/null || true
 fi
 if [[ -n "${BENCH_PROFILE_DIR:-}" ]]; then

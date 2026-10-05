@@ -235,6 +235,8 @@ class PreparedStagingFetch:
     # workspace; zero for a single-partition arena. Compact position i is
     # staged at absolute slot (staging_slot_base + i).
     staging_slot_base: int = 0
+    # Physical partition capacity, not the number of pages fetched this event.
+    staging_slot_count: int = 0
     # Which workspace partition this event claimed (0 for single-partition
     # arenas); the admission pipeline keys its pending slot on it.
     staging_partition: int = 0
@@ -1036,17 +1038,59 @@ class UnifiedKVStagingProvider:
             if not coordinator.has_pending:
                 return
             raise RuntimeError("pending remaps require a peer-fetch session")
-        if wait:
-            from vllm.v1.unified_kv.writeback_worker import (
-                get_bg_copy_worker,
+        from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
+
+        worker = get_bg_copy_worker()
+        ledger = getattr(coordinator, "_native_writeback_ledger", None)
+        if ledger is not None:
+            from vllm.v1.unified_kv.config import get_unified_kv_config
+            from vllm.v1.unified_kv.peer_fetch import (
+                UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT,
+                PeerFetchFault,
             )
 
-            worker = get_bg_copy_worker()
-            if worker is not None:
-                worker.drain()
+            if worker is None or worker._ledger is not ledger:
+                if not coordinator.has_pending:
+                    return  # Before the first READY submission binds the executor.
+                raise RuntimeError("native writebacks have no matching executor")
+            try:
+                if wait:
+                    # Honour the caller's per-layer scope, matching the
+                    # reference coordinator: another layer's pending writeback
+                    # is not a dependency of this layer's detect. Without a
+                    # layer this stays the global barrier.
+                    worker.wait(
+                        None if layer_name is None
+                        else worker.tasks_for_layer(layer_name),
+                        phase="terminal",
+                        timeout_s=(get_unified_kv_config().writeback_drain_timeout_ms
+                                   / 1000.0),
+                    )
+                    if layer_name is None:
+                        # A drain with no layer is a step boundary, and that is
+                        # where records are retired now: the per-layer barriers
+                        # deliberately leave them, because nothing between
+                        # layers reads what retiring produces.
+                        worker.reap()
+                else:
+                    worker.reap()
+            except RuntimeError as error:
+                snapshot = ledger.snapshot()
+                logger.error("UKV native writeback drain failed: %s", error)
+                raise PeerFetchFault(
+                    UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT,
+                    snapshot.metrics["pending"],
+                ) from error
+            return
+        if wait and worker is not None:
+            worker.drain()
 
         def poll():
             completed = session.poll_writeback_completions()
+            if getattr(worker, "is_native", False):
+                # A producer ACK may overtake the host result notification.
+                # Replay its local publication before releasing scratch.
+                worker.reap_completions(coordinator, completed)
             ready = []
             for slot, completion_seq, fault_code, fault_detail in completed:
                 keys = coordinator.take_descriptor_keys(slot, completion_seq)
@@ -2118,6 +2162,7 @@ class UnifiedKVStagingProvider:
                 page_slot_resolver=page_slot_resolver,
                 compact_slots=True,
                 staging_slot_base=slot_base,
+                staging_slot_count=arena.event_capacity_pages,
                 staging_partition=partition,
                 consumed_event=self._consumed_event_ring.next(device),
             )
@@ -2227,6 +2272,14 @@ class UnifiedKVStagingProvider:
 
         arena = self._arena
         fetch_epoch = arena.begin_event(self._namespace_id)
+        if isinstance(arena, WorkerStagingWorkspace):
+            partition = arena.current_partition
+            slot_base = arena.partition_slot_base(partition)
+            slot_count = arena.event_capacity_pages
+        else:
+            partition = 0
+            slot_base = 0
+            slot_count = arena.capacity_pages
         ticket: StagingFetchTicket | None = None
         transitioned = False
         page_keys: tuple[ResidencyKey, ...] = ()
@@ -2414,6 +2467,9 @@ class UnifiedKVStagingProvider:
                 layer_name=self._layer_name,
                 retained_page_keys=retained_keys,
                 reused_retained_page_keys=retained_keys,
+                staging_slot_base=slot_base,
+                staging_slot_count=slot_count,
+                staging_partition=partition,
             )
         except Exception:
             try:

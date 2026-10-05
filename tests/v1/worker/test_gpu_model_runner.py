@@ -39,6 +39,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import estimate_max_model_len, get_kv_cache_configs
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
+    EncoderOnlyAttentionSpec,
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
@@ -1685,3 +1686,101 @@ def test_mamba_cache_raises_when_max_num_seqs_exceeds_blocks():
 
         with pytest.raises(ValueError, match="max_num_seqs"):
             runner.initialize_kv_cache(kv_cache_config)
+
+
+def test_get_slot_mappings_caches_views_until_padding_or_tables_change():
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    groups = [
+        KVCacheGroupSpec(layer_names=[f"layer.{i}"], kv_cache_spec=spec)
+        for i in range(2)
+    ]
+    tables = [
+        SimpleNamespace(slot_mapping=SimpleNamespace(gpu=torch.zeros(8)))
+        for _ in groups
+    ]
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        input_batch=SimpleNamespace(block_table=tables),
+    )
+
+    def slot_mappings(num_tokens_padded):
+        return GPUModelRunner._get_slot_mappings(
+            runner,
+            num_tokens_padded=num_tokens_padded,
+            num_reqs_padded=num_tokens_padded,
+            num_tokens_unpadded=num_tokens_padded,
+        )
+
+    by_group, by_layer = slot_mappings(4)
+    again_by_group, again_by_layer = slot_mappings(4)
+    assert again_by_group is not by_group and again_by_layer is not by_layer
+    assert all(again_by_group[g] is by_group[g] for g in range(2))
+    assert again_by_layer == by_layer
+    smaller, _ = slot_mappings(3)
+    assert smaller[0].shape == (3,)
+    runner.input_batch = SimpleNamespace(block_table=list(tables))
+    rebuilt, _ = slot_mappings(3)
+    assert rebuilt[0] is not smaller[0]
+    assert rebuilt[0].data_ptr() == smaller[0].data_ptr()
+
+
+@pytest.mark.parametrize("num_tokens", [1, 3, 4])
+@pytest.mark.parametrize("encoder_only", [False, True])
+def test_get_slot_mappings_reuses_prepared_padding(
+    monkeypatch, num_tokens, encoder_only
+):
+    specs = [
+        FullAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+        )
+        for _ in range(2)
+    ]
+    if encoder_only:
+        specs.append(
+            EncoderOnlyAttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+            )
+        )
+    buffers = [torch.full((8,), -1, dtype=torch.int64) for _ in range(2)]
+    for group, buffer in enumerate(buffers):
+        buffer[:num_tokens] = torch.arange(num_tokens) + 16 * (group + 1)
+    groups = [
+        KVCacheGroupSpec(layer_names=[f"layer.{i}"], kv_cache_spec=spec)
+        for i, spec in enumerate(specs)
+    ]
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        input_batch=SimpleNamespace(
+            block_table=[
+                SimpleNamespace(slot_mapping=SimpleNamespace(gpu=buffer))
+                for buffer in buffers
+            ]
+        ),
+    )
+    fill_sizes = []
+    original_fill = torch.Tensor.fill_
+
+    def count_fill(tensor, value):
+        fill_sizes.append(tensor.numel())
+        return original_fill(tensor, value)
+
+    monkeypatch.setattr(torch.Tensor, "fill_", count_fill)
+    by_group, by_layer = GPUModelRunner._get_slot_mappings(
+        runner,
+        num_tokens_padded=4,
+        num_reqs_padded=4,
+        num_tokens_unpadded=num_tokens,
+    )
+    assert fill_sizes == ([4 - num_tokens] if encoder_only else [])
+    for group, buffer in enumerate(buffers):
+        assert by_group[group].data_ptr() == buffer.data_ptr()
+        assert by_layer[f"layer.{group}"] is by_group[group]
+        assert torch.equal(by_group[group], buffer[:4])
+        assert (by_group[group][num_tokens:] == -1).all()
+    if encoder_only:
+        assert (by_group[2][:num_tokens] == 0).all()
+        assert (by_group[2][num_tokens:] == -1).all()

@@ -1046,3 +1046,749 @@ def test_runner_shutdown_retires_plan_before_freeing_model(monkeypatch, retired)
         assert wp._ADMISSION_PIPELINE is pipeline
         pipeline._worker.mode = "ok"
         wp.shutdown_conserve_admission_pipeline()
+
+
+@pytest.fixture
+def writeback_metadata_inputs(monkeypatch):
+    from types import SimpleNamespace
+
+    import vllm.forward_context as fc
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    class Requests(dict):
+        reads = 0
+
+        def get(self, key, default=None):
+            self.reads += 1
+            return super().get(key, default)
+
+    contexts = [SimpleNamespace(additional_kwargs={})]
+    for module in (fc, wp):
+        monkeypatch.setattr(module, "is_forward_context_available", lambda: True)
+        monkeypatch.setattr(module, "get_forward_context", lambda: contexts[0])
+    requests = Requests({
+        "host-a": SimpleNamespace(
+            request_generation=1, block_ids=[[10, 11, 12], [10, 11, 12]]
+        ),
+        "host-b": SimpleNamespace(
+            request_generation=2, block_ids=[[20, 21], [20, 21]]
+        ),
+    })
+    table = torch.zeros((3, 3), dtype=torch.int32)
+    lengths = torch.tensor([3, 900, 2], dtype=torch.int32)
+    row_map = {"host-a": 0, "host-b": 2}
+    metadata = SimpleNamespace(
+        unified_kv_mirror_requests=requests,
+        unified_kv_row_index_map=row_map,
+        unified_kv_block_table_cpu=table,
+        unified_kv_block_table_gpu=table.clone(),
+        unified_kv_block_table_row_lens=lengths,
+    )
+    lookups = []
+
+    def producer_id(rid):
+        lookups.append(rid)
+        return {"host-a": 101, "host-b": 102}[rid]
+
+    provider = SimpleNamespace(
+        peer_fetch_session=SimpleNamespace(ready=True, _closed=False),
+        peer_fetch_request_id=producer_id,
+    )
+    kwargs = dict(
+        provider=provider, metadata=metadata, group_idx=0,
+        request_ids=("host-a", None, "host-b"), request_generations=(1, 0, 2),
+        prompt_lens=(12, 0, 15), access_steps=(18, 0, 21), tokens_per_page=4,
+        num_requests=3, block_table_cpu=table, block_table_row_lens=lengths,
+        row_index_map=row_map,
+    )
+    pipeline = wp.AdmissionPipeline.__new__(wp.AdmissionPipeline)
+    return SimpleNamespace(
+        contexts=contexts, kwargs=kwargs, metadata=metadata, lookups=lookups,
+        prepare=lambda: pipeline._writeback_request_metadata(**kwargs),
+    )
+
+
+@pytest.mark.parametrize("reuse_kwargs", [False, True])
+def test_writeback_request_metadata_is_step_scoped(
+    writeback_metadata_inputs, reuse_kwargs,
+):
+    from types import SimpleNamespace
+
+    inputs = writeback_metadata_inputs
+    first = inputs.prepare()
+    assert first.ordinals == [0, 2]
+    assert first.row_lens == [3, 2]
+    assert first.producer_ids == [101, 102]
+    assert first.prompt_lens == [12, 15]
+    assert first.access_steps == [18, 21]
+    assert first.signature == (("host-a", 1, 0, 3), ("host-b", 2, 2, 2))
+    assert inputs.prepare() is first
+    assert len(inputs.lookups) == 2
+    extra = inputs.contexts[0].additional_kwargs if reuse_kwargs else {}
+    inputs.contexts[0] = SimpleNamespace(additional_kwargs=extra)
+    second = inputs.prepare()
+    assert second is not first and second.step_token is not first.step_token
+    assert len(inputs.lookups) == 4
+
+
+def test_writeback_request_metadata_only_reads_selected_lengths(
+    writeback_metadata_inputs, monkeypatch,
+):
+    def unexpected(*args, **kwargs):
+        pytest.fail("whole tensor converted to a Python list")
+
+    monkeypatch.setattr(torch.Tensor, "tolist", unexpected)
+    assert writeback_metadata_inputs.prepare().row_lens == [3, 2]
+
+
+def test_writeback_request_metadata_without_context_is_not_cached(
+    writeback_metadata_inputs, monkeypatch,
+):
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    monkeypatch.setattr(wp, "is_forward_context_available", lambda: False)
+    inputs = writeback_metadata_inputs
+    assert inputs.prepare() is not inputs.prepare()
+    assert len(inputs.lookups) == 4
+
+
+def _row_cache_task(inputs, worker, data, layer="layer-a"):
+    from types import SimpleNamespace
+
+    spec = SimpleNamespace(layer_name=layer, group_idx=data.group_idx)
+    return worker._new_ledger_task(spec, inputs.metadata, data)
+
+
+def test_native_row_cache_shares_dicts_and_skips_validation(writeback_metadata_inputs):
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.writeback_worker import NativeCopyWorker
+
+    inputs = writeback_metadata_inputs
+    worker = NativeCopyWorker()
+    worker._ledger = SimpleNamespace(incarnation=1)
+    data = inputs.prepare()
+    first = _row_cache_task(inputs, worker, data)
+    reads = inputs.metadata.unified_kv_mirror_requests.reads
+    second = _row_cache_task(inputs, worker, data, "layer-b")
+    assert second.rows is first.rows
+    assert second.row_spans is first.row_spans
+    assert second.archives is first.archives
+    assert inputs.metadata.unified_kv_mirror_requests.reads == reads
+    first.rows["host-a"][0] = 99
+    assert second.rows["host-a"][0] == 99
+    assert first.layer_name != second.layer_name
+
+
+@pytest.mark.parametrize(
+    "change", ["step", "incarnation", "group", "owner", "signature"]
+)
+def test_native_row_cache_invalidation(writeback_metadata_inputs, change):
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.writeback_worker import NativeCopyWorker
+
+    inputs = writeback_metadata_inputs
+    worker = NativeCopyWorker()
+    worker._ledger = SimpleNamespace(incarnation=1)
+    data = inputs.prepare()
+    first = _row_cache_task(inputs, worker, data)
+    if change == "step":
+        inputs.contexts[0] = SimpleNamespace(additional_kwargs={})
+    elif change == "incarnation":
+        worker._ledger.incarnation = 2
+    elif change == "group":
+        inputs.kwargs["group_idx"] = 1
+    elif change == "owner":
+        table = inputs.kwargs["block_table_cpu"].clone()
+        inputs.kwargs["block_table_cpu"] = table
+        inputs.metadata.unified_kv_block_table_cpu = table
+    else:
+        inputs.kwargs["request_generations"] = (2, 0, 2)
+        inputs.metadata.unified_kv_mirror_requests["host-a"].request_generation = 2
+    second = _row_cache_task(inputs, worker, inputs.prepare())
+    assert second.rows is not first.rows
+    assert second.row_spans is not first.row_spans
+    assert second.archives is not first.archives
+
+
+def test_native_row_cache_reap_clears_without_releasing_task(
+    writeback_metadata_inputs, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv import writeback_worker as ww
+
+    inputs = writeback_metadata_inputs
+    worker = ww.NativeCopyWorker()
+    worker._ledger = SimpleNamespace(
+        incarnation=1, snapshot=lambda: SimpleNamespace(pending_request_ids=()),
+    )
+    first = _row_cache_task(inputs, worker, inputs.prepare())
+    monkeypatch.setattr(ww, "_WORKER", worker)
+    monkeypatch.setattr(worker, "reap", lambda: None)
+    assert ww.reap_native_writebacks() == frozenset()
+    assert not worker._step_rows
+    assert "unified_kv_writeback_requests" not in inputs.contexts[0].additional_kwargs
+    assert first.rows["host-a"] == [10, 11, 12]
+    second = _row_cache_task(inputs, worker, inputs.prepare())
+    assert second.rows is not first.rows
+    worker.close()
+    assert not worker._step_rows
+    assert second.rows["host-a"] == [10, 11, 12]
+
+
+@pytest.mark.parametrize("report_pending", [False, True])
+def test_native_reap_snapshots_only_when_pending_is_reported(
+    monkeypatch, report_pending,
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm.v1.unified_kv import writeback_worker as ww
+
+    worker = ww.NativeCopyWorker()
+    snapshot = Mock(return_value=SimpleNamespace(pending_request_ids={"req"}))
+    worker._ledger = SimpleNamespace(incarnation=1, snapshot=snapshot)
+    reap = Mock()
+    monkeypatch.setattr(ww, "_WORKER", worker)
+    monkeypatch.setattr(worker, "reap", reap)
+    pending = ww.reap_native_writebacks(report_pending=report_pending)
+    reap.assert_called_once_with()
+    assert snapshot.called is report_pending
+    assert pending == (frozenset({"req"}) if report_pending else frozenset())
+
+
+def test_native_row_cache_bind_keeps_only_matching_incarnation(
+    writeback_metadata_inputs, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.writeback_worker import NativeCopyWorker
+
+    inputs = writeback_metadata_inputs
+    worker = NativeCopyWorker()
+    ledger = SimpleNamespace(incarnation=1)
+    session = inputs.kwargs["provider"].peer_fetch_session
+    session._native_writeback_ledger = ledger
+    coordinator = SimpleNamespace(
+        _native_writeback_ledger=ledger, _native_writeback_session=session,
+    )
+    worker._ledger, worker._coordinator = ledger, coordinator
+    monkeypatch.setattr(worker, "initialize", lambda *args: None)
+    first = _row_cache_task(inputs, worker, inputs.prepare())
+    worker.bind_session(session, coordinator, object(), 0)
+    assert _row_cache_task(inputs, worker, inputs.prepare()).rows is first.rows
+    ledger.incarnation = 2
+    worker.bind_session(session, coordinator, object(), 0)
+    assert not worker._step_rows
+    assert _row_cache_task(inputs, worker, inputs.prepare()).rows is not first.rows
+
+
+def test_warm_pin_groups_reuse_sorted_sequences_and_preserve_old_api(monkeypatch):
+    from vllm.v1.unified_kv import warm_pins as pins
+
+    monkeypatch.setattr(pins, "_PINS", {})
+    pins.register_warm_pins("a", 1, {0: (4, 2, 4), 1: (7,)})
+    pins.register_warm_pins("a", 2, {0: (6,)})
+    grouped = pins.warm_pin_groups(0)
+    assert grouped == {("a", 1): (2, 4), ("a", 2): (6,)}
+    assert pins.warm_pin_groups(0)[("a", 1)] is grouped[("a", 1)]
+    assert pins.warm_pin_keys(layer_name="layer", group_idx=0) == frozenset({
+        ("a", 1, "layer", 0, 2), ("a", 1, "layer", 0, 4),
+        ("a", 2, "layer", 0, 6),
+    })
+    pins.release_warm_pins("a")
+    assert pins.warm_pin_groups(0) == {}
+    assert grouped[("a", 1)] == (2, 4)
+
+
+def test_bound_admission_pipeline_skips_startup_checks(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("startup capability or environment check repeated")
+
+    owner = object()
+    pipeline = SimpleNamespace(_conserve_mode_logged=True)
+    monkeypatch.setattr(wp, "_ADMISSION_PIPELINE", pipeline)
+    monkeypatch.setattr(wp, "_ADMISSION_PIPELINE_LRU", owner)
+    monkeypatch.setattr(wp, "cpp_worker_lru_module", unexpected)
+    monkeypatch.setattr(
+        wp, "os", SimpleNamespace(environ=SimpleNamespace(get=unexpected))
+    )
+    assert wp.get_admission_pipeline(owner) is pipeline
+    assert wp.get_conserve_admission_pipeline(owner) is pipeline
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_native_ticket_retirement_uses_one_call_and_preserves_failure(failed):
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.worker_placement import AdmissionWritebackTicket
+    from vllm.v1.unified_kv.writeback_worker import NativeCopyWorker
+
+    calls = []
+
+    def wait_staging_both_readers_done(ticket, timeout_s):
+        calls.append("native")
+        if failed:
+            raise RuntimeError("inputs still in use")
+
+    worker = NativeCopyWorker()
+    worker._ledger = SimpleNamespace(incarnation=1)
+    worker._native = SimpleNamespace(
+        wait_staging_both_readers_done=wait_staging_both_readers_done)
+    task = SimpleNamespace(
+        ticket=SimpleNamespace(incarnation=1, sequence=2), terminal_consumed=False,
+    )
+    worker._native_tasks[2] = task
+    pipeline = SimpleNamespace(
+        _plan_ticket=None, _unpark_writeback=lambda ticket: calls.append("unpark"),
+    )
+    prepared = SimpleNamespace(admission_plan_discard=None, released=False)
+    provider = SimpleNamespace(
+        release_after_host_sync=lambda prepared: calls.append("release"),
+    )
+    ticket = AdmissionWritebackTicket(pipeline, prepared, worker, provider)
+    ticket.task = task
+    pipeline._plan_ticket = ticket
+    prepared.admission_plan_discard = ticket.discard
+    if failed:
+        with pytest.raises(RuntimeError, match="inputs still in use"):
+            ticket.retire(timeout_s=1)
+        assert calls == ["native"]
+        assert pipeline._plan_ticket is ticket
+        assert prepared.admission_plan_discard == ticket.discard
+    else:
+        ticket.retire(timeout_s=1)
+        assert calls == ["native", "unpark", "release"]
+        assert pipeline._plan_ticket is None
+        assert prepared.admission_plan_discard is None
+    assert not task.terminal_consumed
+    assert worker._native_tasks[2] is task
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_early_ready_mark_is_only_kept_for_its_consumer(monkeypatch, native):
+    from types import SimpleNamespace
+
+    from vllm.models.deepseek_v4.nvidia import flashmla
+
+    calls = []
+    pipeline = SimpleNamespace(mark_inputs_ready=calls.append)
+    coordinator = SimpleNamespace(
+        _native_writeback_ledger=object() if native else None,
+    )
+    provider = SimpleNamespace(
+        _peer_fetch=SimpleNamespace(ready=True),
+        pending_remap_coordinator=lambda: coordinator,
+    )
+    layer = SimpleNamespace(_remote_staging_provider=provider, prefix="layer")
+    config = SimpleNamespace(
+        worker_page_placement=True, worker_placement_fast_path=True, conserve_pool=True,
+    )
+    monkeypatch.setattr(flashmla, "EARLY_INPUTS_READY", True)
+    monkeypatch.setattr(flashmla, "get_unified_kv_config", lambda: config)
+    monkeypatch.setattr(
+        flashmla, "get_conserve_admission_pipeline", lambda lru: pipeline
+    )
+    flashmla.DeepseekV4FlashMLAAttention._mark_admission_inputs_ready(
+        layer, SimpleNamespace(unified_kv_worker_lru=object()),
+    )
+    assert calls == ([] if native else ["layer"])
+
+
+@pytest.mark.parametrize("reuse_kwargs", [False, True])
+def test_decode_request_padding_and_compression_are_step_cached(
+    monkeypatch, reuse_kwargs,
+):
+    from types import SimpleNamespace
+
+    from vllm.models.deepseek_v4.nvidia import flashmla
+
+    contexts = [SimpleNamespace(additional_kwargs={})]
+    monkeypatch.setattr(flashmla, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(flashmla, "get_forward_context", lambda: contexts[0])
+    metadata = SimpleNamespace(
+        unified_kv_request_ids=("a",), unified_kv_request_generations=(2,),
+        unified_kv_prompt_lens=(9,), unified_kv_seq_lens_cpu=(12,),
+    )
+    first = flashmla._pad_request_sequences(metadata, 2, 4)
+    assert first == (("a", None), (2, 0), (3, 0), (12, 0))
+    assert flashmla._pad_request_sequences(metadata, 2, 4) is first
+    extra = contexts[0].additional_kwargs if reuse_kwargs else {}
+    contexts[0] = SimpleNamespace(additional_kwargs=extra)
+    assert flashmla._pad_request_sequences(metadata, 2, 4) is not first
+
+
+@pytest.fixture
+def prepared_step_case(writeback_metadata_inputs, monkeypatch):
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+
+    from vllm.models.deepseek_v4.nvidia import flashmla
+    from vllm.v1.unified_kv import config, worker_placement as wp
+    from vllm.v1.unified_kv import writeback_worker as ww
+
+    native = wp.cpp_worker_lru_module()
+    if native is None or not hasattr(native, "prepare_writeback_step"):
+        pytest.skip("step preparation extension is not built")
+    inputs = writeback_metadata_inputs
+    context = inputs.contexts[0]
+    context.is_profile = False
+    context.attn_metadata, context.no_compile_layers = {}, {}
+    pipeline = wp.AdmissionPipeline.__new__(wp.AdmissionPipeline)
+    pipeline.worker_lru = object()
+    pipeline._pending, pipeline._plan_ticket, pipeline._parked = {}, None, {}
+    submissions = []
+
+    def submit(*args, **kwargs):
+        submissions.append(args)
+        return NS(status="accepted", ticket=NS(
+            incarnation=1, sequence=len(submissions),
+        ))
+
+    pipeline._worker = NS(submit_prepared_writeback=submit)
+    provider = inputs.kwargs["provider"]
+    ledger = NS(incarnation=1)
+    session = provider.peer_fetch_session
+    session._native_writeback_ledger = ledger
+    coordinator = NS(
+        _native_writeback_ledger=ledger, _native_writeback_session=session,
+    )
+    provider.pending_remap_coordinator = lambda: coordinator
+    worker = ww.NativeCopyWorker()
+    worker._native, worker._ledger = object(), ledger
+    worker._coordinator, worker._lru = coordinator, pipeline.worker_lru
+    batch = Mock(wraps=native.prepare_writeback_step)
+    monkeypatch.setattr(
+        wp, "cpp_worker_lru_module", lambda: NS(prepare_writeback_step=batch),
+    )
+    monkeypatch.setattr(wp, "get_conserve_admission_pipeline", lambda _: pipeline)
+    monkeypatch.setattr(ww, "get_bg_copy_worker", lambda: worker)
+    monkeypatch.setattr(wp, "_current_raw_stream", lambda _: 0)
+    monkeypatch.setattr(config, "get_unified_kv_config", lambda: NS(
+        split_attention_enabled=True, conserve_pool=True,
+        worker_page_placement=True, worker_placement_fast_path=True,
+    ))
+    monkeypatch.setattr(flashmla, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(flashmla, "get_forward_context", lambda: inputs.contexts[0])
+
+    class Layer:
+        compress_ratio = 4
+
+        def _resolve_staging_provider(self):
+            pass
+
+    monkeypatch.setattr(flashmla, "DeepseekV4FlashMLAAttention", Layer)
+    context.attn_metadata["swa"] = NS(
+        num_decodes=3, num_prefills=0,
+        unified_kv_request_ids=("host-a", None, "host-b"),
+        unified_kv_request_generations=(1, 0, 2),
+        unified_kv_prompt_lens=(48, 0, 60), unified_kv_seq_lens_cpu=(18, 0, 21),
+    )
+    layers = []
+    for group in (0, 1):
+        layer = Layer()
+        layer.prefix = f"layer-{group}"
+        layer.swa_cache_layer = NS(prefix="swa")
+        layer.kv_cache = torch.zeros((3, 4), dtype=torch.uint8)
+        layer._remote_staging_provider = provider
+        metadata = NS(**vars(inputs.metadata))
+        metadata.unified_kv_block_table_cpu = (
+            inputs.metadata.unified_kv_block_table_cpu.clone()
+        )
+        metadata.unified_kv_block_table_gpu = (
+            metadata.unified_kv_block_table_cpu.clone()
+        )
+        metadata.unified_kv_block_table_row_lens = (
+            inputs.metadata.unified_kv_block_table_row_lens.clone()
+        )
+        metadata.unified_kv_group_idx = group
+        metadata.unified_kv_worker_lru = pipeline.worker_lru
+        metadata.block_size = 16
+        context.attn_metadata[layer.prefix] = metadata
+        context.no_compile_layers[layer.prefix] = layer
+        layers.append(layer)
+    context.no_compile_layers["unrelated"] = object()
+    wp.prepare_unified_kv_writeback_step()
+    entries = context.additional_kwargs["unified_kv_prepared_writeback"][1]
+    return NS(inputs=inputs, context=context, layers=layers, entries=entries,
+              pipeline=pipeline, worker=worker, batch=batch, submissions=submissions)
+
+
+def test_step_preparation_batches_distinct_groups_once(prepared_step_case):
+    case = prepared_step_case
+    assert case.batch.call_count == 1
+    assert len(case.inputs.lookups) == 2
+    first, second = case.entries.values()
+    assert first.shared_rows[0] is not second.shared_rows[0]
+    assert first.shared_rows[2] is second.shared_rows[2]
+    requests = case.inputs.metadata.unified_kv_mirror_requests
+    assert first.shared_rows[0]["host-a"] is requests["host-a"].block_ids[0]
+    assert second.shared_rows[0]["host-a"] is requests["host-a"].block_ids[1]
+    assert first.request_sequences[2] == (12, 0, 15)
+
+
+def test_step_prepared_layer_has_no_request_traversal(prepared_step_case, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    case = prepared_step_case
+    requests = case.inputs.metadata.unified_kv_mirror_requests
+    reads = requests.reads
+    monkeypatch.setattr(case.pipeline, "_writeback_request_metadata",
+                        lambda **_: pytest.fail("per-layer metadata construction"))
+    monkeypatch.setattr(case.worker, "_new_ledger_task",
+                        lambda *args: pytest.fail("per-layer row construction"))
+    for index, entry in enumerate(case.entries.values()):
+        prepared = NS(compact_slots=True, staging_cache=entry.persistent_cache,
+                      fetch_seq=index+11, staging_slot_base=index*4,
+                      staging_slot_count=4, staging_partition=index,
+                      admission_plan_discard=None, released=False)
+        page_ids = torch.tensor([[index]], dtype=torch.int32)
+        kwargs = dict(case.inputs.kwargs)
+        kwargs.update(
+            metadata=entry.metadata, provider=entry.provider, group_idx=entry.group_idx,
+            block_table_cpu=entry.metadata.unified_kv_block_table_cpu,
+            block_table_row_lens=entry.metadata.unified_kv_block_table_row_lens,
+        )
+        ticket = case.pipeline.submit_writeback(
+            **kwargs, prepared=prepared, writeback_worker=case.worker,
+            persistent_kv_cache=entry.persistent_cache, page_ids=page_ids,
+            remote_pages=page_ids, token_to_req=page_ids, is_valid=page_ids,
+            layer_name=entry.layer_name, prepared_step=entry,
+        )
+        assert ticket.task.rows is entry.shared_rows[0]
+        assert case.submissions[-1][3] == index+11
+        assert case.submissions[-1][6] is page_ids
+        case.pipeline._plan_ticket = None
+    assert requests.reads == reads
+    assert len(case.inputs.lookups) == 2
+    assert case.batch.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "change", ["pins", "context", "incarnation", "metadata", "reap"]
+)
+def test_step_preparation_rejects_stale_descriptors(
+    prepared_step_case, monkeypatch, change,
+):
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.unified_kv import warm_pins, worker_placement as wp
+
+    case = prepared_step_case
+    entry = next(iter(case.entries.values()))
+    metadata = entry.metadata
+    if change == "pins":
+        monkeypatch.setattr(warm_pins, "_REVISION", entry.pin_revision + 1)
+    elif change == "context":
+        case.inputs.contexts[0] = NS(additional_kwargs={})
+    elif change == "incarnation":
+        entry.ledger.incarnation += 1
+    elif change == "metadata":
+        metadata = NS(**vars(metadata))
+    else:
+        case.worker.clear_step_cache()
+    assert wp.get_prepared_writeback_layer(
+        entry.layer_name, metadata, entry.provider, entry.persistent_cache,
+    ) is None
+    assert entry.shared_rows[0]["host-a"] == [10, 11, 12]
+
+
+@pytest.mark.parametrize("mode", ["profile", "microbatch", "prefill", "not_ready"])
+def test_step_preparation_skips_unsupported_forward(prepared_step_case, mode):
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    case = prepared_step_case
+    if mode == "profile":
+        case.context.is_profile = True
+    elif mode == "microbatch":
+        case.context.attn_metadata = [case.context.attn_metadata]
+    elif mode == "prefill":
+        case.context.attn_metadata["swa"].num_prefills = 1
+    else:
+        case.layers[0]._remote_staging_provider.peer_fetch_session.ready = False
+    wp.prepare_unified_kv_writeback_step()
+    assert "unified_kv_prepared_writeback" not in case.context.additional_kwargs
+    assert case.batch.call_count == 1
+
+
+def test_c4a_writeback_layer_scan_follows_layout(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    class Attention:
+        def __init__(self, ratio, swa):
+            self.compress_ratio = ratio
+            self.swa_cache_layer = NS(prefix=swa)
+
+    monkeypatch.setattr(wp, "_C4A_WRITEBACK_LAYERS", None)
+    c4a, c128a = Attention(4, "swa.a"), Attention(128, "swa.b")
+    layers = {"a": c4a, "b": c128a, "swa.a": object()}
+    metadata = {"swa.a": 0, "b": 0, "a": 0}
+    scanned = wp._c4a_writeback_layers(layers, metadata, Attention)
+    assert scanned == [("a", c4a, "swa.a")]
+    # A fresh dict with the same layout (the next step) reuses the scan.
+    assert wp._c4a_writeback_layers(layers, dict(metadata), Attention) is scanned
+    # Added layers, a new metadata layout, or another class rescan.
+    later = Attention(4, "swa.c")
+    layers["c"] = later
+    assert wp._c4a_writeback_layers(layers, metadata, Attention) == scanned
+    assert wp._c4a_writeback_layers(layers, {**metadata, "c": 0}, Attention) == [
+        ("a", c4a, "swa.a"),
+        ("c", later, "swa.c"),
+    ]
+    assert wp._c4a_writeback_layers(layers, metadata, NS) == []
+
+
+@pytest.fixture
+def parked_writebacks(monkeypatch):
+    """Two trailing-layer writebacks parked on staging partitions 0 and 1."""
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+
+    from vllm.v1.unified_kv import worker_placement as wp
+    from vllm.v1.unified_kv import writeback_worker as ww
+
+    pipeline = wp.AdmissionPipeline.__new__(wp.AdmissionPipeline)
+    pipeline._pending, pipeline._plan_ticket, pipeline._parked = {}, None, {}
+    pipeline._retire_deferred, pipeline._worker = False, NS()
+    retired = []
+
+    class Ticket:
+        def __init__(self, partition, group):
+            self.prepared = NS(staging_partition=partition)
+            self.task = NS(group_idx=group)
+
+        def retire(self):
+            retired.append(self.task.group_idx)
+            pipeline._unpark_writeback(self)
+
+    for partition, group in ((0, 19), (1, 20)):
+        pipeline._park_writeback(Ticket(partition, group))
+    worker = NS(
+        _ledger=object(), _closed=False, _replays_remaps=lambda: False, drain=Mock()
+    )
+    monkeypatch.setattr(wp, "_ADMISSION_PIPELINE", pipeline)
+    monkeypatch.setattr(ww, "get_bg_copy_worker", lambda: worker)
+    return NS(pipeline=pipeline, worker=worker, retired=retired)
+
+
+def test_steady_boundary_parks_writebacks_until_next_claim(parked_writebacks):
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    case = parked_writebacks
+    assert wp.drain_admission_pipeline(defer_writeback_retire=True) is True
+    assert case.retired == [] and case.pipeline._retire_deferred
+    case.worker.drain.assert_not_called()
+    assert wp.deferred_writeback_groups() == {19, 20}
+    # Whichever partition the next fetch claims, every deferred writeback
+    # retires before that fetch can submit.
+    case.pipeline.retire_staging_partition(1)
+    assert sorted(case.retired) == [19, 20]
+    assert not case.pipeline._parked and not case.pipeline._retire_deferred
+    case.worker.drain.assert_called_once_with()
+    assert wp.deferred_writeback_groups() == set()
+    wp.retire_deferred_writebacks()
+    assert sorted(case.retired) == [19, 20]
+
+
+def test_ordinary_boundary_retires_parked_writebacks(parked_writebacks):
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    case = parked_writebacks
+    assert wp.drain_admission_pipeline() is False
+    assert sorted(case.retired) == [19, 20]
+    case.worker.drain.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "blocker", ["switch", "pending", "replay", "no_ledger", "nothing_parked"]
+)
+def test_writeback_retire_deferral_preconditions(
+    parked_writebacks, monkeypatch, blocker
+):
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    case = parked_writebacks
+    if blocker == "switch":
+        monkeypatch.setattr(wp, "_DEFER_STEP_RETIRE", False)
+    elif blocker == "pending":
+        case.pipeline._pending[0] = object()
+    elif blocker == "replay":
+        case.worker._replays_remaps = lambda: True
+    elif blocker == "no_ledger":
+        case.worker._ledger = None
+    else:
+        case.pipeline._parked.clear()
+    assert not wp._writeback_retire_deferrable()
+
+
+_STEADY_CHANGES = {
+    "steady": {},
+    "finished": {"finished_req_ids": {"a"}},
+    "new": {"scheduled_new_reqs": [object()]},
+    "preempted": {"preempted_req_ids": {"a"}},
+    "error": {"request_error_ids": ["a"]},
+    "resumed": {"resumed_req_ids": {"a"}},
+    "spec": {"scheduled_spec_decode_tokens": {"a": [1]}},
+    "unscheduled": {"num_scheduled_tokens": {"a": 1}},
+    "prefill": {"num_scheduled_tokens": {"a": 2, "b": 1}},
+    "foreign": {"num_scheduled_tokens": {"a": 1, "c": 1}},
+}
+
+
+@pytest.mark.parametrize("change", list(_STEADY_CHANGES))
+def test_unified_kv_rows_stable_only_for_pure_decode_of_the_batch(change):
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+    fields = dict(
+        finished_req_ids=set(),
+        scheduled_new_reqs=[],
+        preempted_req_ids=None,
+        request_error_ids=[],
+        resumed_req_ids=set(),
+        scheduled_spec_decode_tokens={},
+        num_scheduled_tokens={"a": 1, "b": 1},
+    )
+    fields.update(_STEADY_CHANGES[change])
+    fields["scheduled_cached_reqs"] = NS(resumed_req_ids=fields.pop("resumed_req_ids"))
+    runner = NS(
+        speculative_config=None, input_batch=NS(req_id_to_index={"a": 0, "b": 1})
+    )
+    stable = GPUModelRunner._unified_kv_rows_stable(runner, NS(**fields))
+    assert stable is (change == "steady")
+
+
+@pytest.mark.parametrize(
+    "groups, copies, retires",
+    [(set(), True, False), ({3}, False, False), ({3}, True, True), (None, True, True)],
+)
+def test_deferred_writebacks_retire_before_a_commit_of_their_rows(
+    monkeypatch, groups, copies, retires
+):
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.unified_kv import worker_placement as wp
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+    calls, queries = [], []
+    monkeypatch.setattr(wp, "deferred_writeback_groups", lambda: groups)
+    monkeypatch.setattr(wp, "retire_deferred_writebacks", lambda: calls.append(1))
+
+    def commit_copies_rows(group_indices, num_reqs):
+        queries.append((group_indices, num_reqs))
+        return copies
+
+    block_table = NS(commit_copies_rows=commit_copies_rows)
+    runner = NS(input_batch=NS(block_table=block_table, num_reqs=2))
+    GPUModelRunner._retire_writebacks_before_commit(runner)
+    assert bool(calls) is retires
+    assert queries == ([] if groups == set() else [(groups, 2)])

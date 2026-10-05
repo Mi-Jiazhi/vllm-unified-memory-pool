@@ -1,0 +1,18 @@
+--- a/vllm/v1/unified_kv/worker_placement.py
++++ b/vllm/v1/unified_kv/worker_placement.py
+@@ -615,6 +615,15 @@
+ 
+ def prepare_unified_kv_writeback_step() -> None:
+     """Prepare native layer descriptors after input updates, before model execution."""
++    # A/B probe (default 0 = off): busy-wait before any prep to measure whether
++    # this phase sits on the decode critical path. If TPOT does not move with
++    # UKV_INJECT_PREP_SPIN_MS=3, the pre-forward host work has slack.
++    spin_ms = float(os.environ.get("UKV_INJECT_PREP_SPIN_MS", "0"))
++    if spin_ms > 0:
++        deadline = time.perf_counter() + spin_ms / 1e3
++        while time.perf_counter() < deadline:
++            pass
++
+     from vllm.v1.unified_kv.config import get_unified_kv_config
+ 
+     config = get_unified_kv_config()

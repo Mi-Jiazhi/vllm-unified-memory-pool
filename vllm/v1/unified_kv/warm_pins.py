@@ -19,26 +19,51 @@ import threading
 
 _lock = threading.Lock()
 # (request_id, generation, group_idx) -> pinned logical pages
-_PINS: dict[tuple[str, int, int], frozenset[int]] = {}
+_PINS: dict[tuple[str, int, int], tuple[int, ...]] = {}
+_REVISION = 0
+
+
+def warm_pin_revision() -> int:
+    return _REVISION
+
+
+def warm_pin_snapshot() -> tuple[int, dict[tuple[str, int, int], tuple[int, ...]]]:
+    """Snapshot immutable page lists with a revision for step preparation."""
+    with _lock:
+        return _REVISION, _PINS.copy()
 
 
 def register_warm_pins(
     request_id: str, generation: int, pages_by_group: dict[int, tuple[int, ...]]
 ) -> None:
     """Pin a request's static warm set until the release is ACKed."""
+    global _REVISION
     with _lock:
         for group_idx, pages in pages_by_group.items():
             if pages:
-                _PINS[(request_id, int(generation), int(group_idx))] = frozenset(
-                    int(page) for page in pages
+                _PINS[(request_id, int(generation), int(group_idx))] = tuple(
+                    sorted({int(page) for page in pages})
                 )
+                _REVISION += 1
 
 
 def release_warm_pins(request_id: str) -> None:
     """Unpin every warm page of a request (ACK, teardown, or terminal)."""
+    global _REVISION
     with _lock:
         for key in [key for key in _PINS if key[0] == request_id]:
             del _PINS[key]
+            _REVISION += 1
+
+
+def warm_pin_groups(group_idx: int) -> dict[tuple[str, int], tuple[int, ...]]:
+    """Snapshot one group's sorted pins without expanding per-page identities."""
+    with _lock:
+        return {
+            (request_id, generation): pages
+            for (request_id, generation, group), pages in _PINS.items()
+            if group == group_idx
+        }
 
 
 def warm_pin_keys(

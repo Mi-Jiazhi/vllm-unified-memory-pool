@@ -21,6 +21,7 @@ from vllm.models.deepseek_v4.common.ops.save_partial_states import (
     save_partial_states,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -29,6 +30,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
+from vllm.v1.attention.backends.utils import defer_step_work
 from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MLAAttentionSpec,
@@ -86,8 +88,57 @@ class CompressorMetadata:
     token_to_req_indices: torch.Tensor | None = None  # [num_tokens]
 
 
+@triton.jit
+def _clamp_block_tables_kernel(descriptors_ptr, BLOCK_SIZE: tl.constexpr):
+    descriptor = descriptors_ptr + tl.program_id(0) * 4
+    row = tl.program_id(1)
+    if row >= tl.load(descriptor + 2).to(tl.int64):
+        return
+    table_ptr = tl.load(descriptor).to(tl.pointer_type(tl.int32))
+    row_ptr = table_ptr + row * tl.load(descriptor + 1).to(tl.int64)
+    num_cols = tl.load(descriptor + 3).to(tl.int64)
+    for start in range(0, num_cols, BLOCK_SIZE):
+        offsets = start + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < num_cols
+        values = tl.load(row_ptr + offsets, mask=mask)
+        tl.store(row_ptr + offsets, tl.maximum(values, 0), mask=mask)
+
+
+# (data_ptr, row stride, rows, cols) of each table -> device descriptors.
+_CLAMP_DESCRIPTORS: dict[tuple, torch.Tensor] = {}
+
+
+def _clamp_block_tables(tables: list[torch.Tensor]) -> None:
+    """``clamp_(min=0)`` on every row-contiguous int32 table in one launch."""
+    if any(
+        not t.is_cuda or t.dtype != torch.int32 or t.dim() != 2 or t.stride(1) != 1
+        for t in tables
+    ):
+        for table in tables:
+            table.clamp_(min=0)
+        return
+    key = tuple({(t.data_ptr(), t.stride(0), t.shape[0], t.shape[1]) for t in tables})
+    descriptors = _CLAMP_DESCRIPTORS.get(key)
+    if descriptors is None:
+        if len(_CLAMP_DESCRIPTORS) >= 16:
+            _CLAMP_DESCRIPTORS.clear()
+        descriptors = torch.tensor(key, dtype=torch.uint64).to(tables[0].device)
+        _CLAMP_DESCRIPTORS[key] = descriptors
+    _clamp_block_tables_kernel[(len(key), max(rows for _, _, rows, _ in key))](
+        descriptors, BLOCK_SIZE=1024
+    )
+
+
 class CompressorMetadataBuilder(AttentionMetadataBuilder):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+    # Packed compressor groups of the same spec differ only in block table
+    # and slot mapping; the token->request map is shared per step.
+    supports_update_block_table = True
+    steady_decode_refresh_writes_block_table = True
+    # (query_start_loc_cpu, num_reqs, pinned token->request map) of the
+    # latest build. Builders of different specs in one step see the same
+    # query_start_loc_cpu object, so its identity keys the step.
+    _host_token_to_req: ClassVar[tuple[torch.Tensor, int, torch.Tensor] | None] = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -109,10 +160,9 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
     ) -> CompressorMetadata:
         if common_attn_metadata.block_table_by_layer is not None:
             common_attn_metadata = common_attn_metadata.for_layer(self.layer_names[0])
-        query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
-        num_reqs = common_attn_metadata.num_reqs
-        query_lens = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
-        x = torch.repeat_interleave(torch.arange(num_reqs), query_lens).pin_memory()
+        x = self._token_to_req_host(
+            common_attn_metadata.query_start_loc_cpu, common_attn_metadata.num_reqs
+        )
         token_to_req_indices = self.token_to_req_indices[: x.shape[0]]
         token_to_req_indices.copy_(x, non_blocking=True)
         return CompressorMetadata(
@@ -120,6 +170,70 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             slot_mapping=common_attn_metadata.slot_mapping,
             block_size=self.block_size,
             token_to_req_indices=token_to_req_indices,
+        )
+
+    @staticmethod
+    def _token_to_req_host(
+        query_start_loc_cpu: torch.Tensor, num_reqs: int
+    ) -> torch.Tensor:
+        cached = CompressorMetadataBuilder._host_token_to_req
+        if (
+            cached is not None
+            and cached[0] is query_start_loc_cpu
+            and cached[1] == num_reqs
+        ):
+            return cached[2]
+        query_lens = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
+        x = torch.repeat_interleave(torch.arange(num_reqs), query_lens).pin_memory()
+        CompressorMetadataBuilder._host_token_to_req = (
+            query_start_loc_cpu,
+            num_reqs,
+            x,
+        )
+        return x
+
+    def update_block_table(
+        self,
+        metadata: CompressorMetadata,
+        blk_table: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> CompressorMetadata:
+        """Reuse the cached metadata with this group's table and slots.
+
+        The cached metadata comes from a packed group of the same spec in the
+        same step, so its token->request map is identical to this group's and
+        is reused without the per-build pinned allocation.
+        """
+        return CompressorMetadata(
+            block_table=blk_table.clamp_(min=0),
+            slot_mapping=slot_mapping,
+            block_size=self.block_size,
+            token_to_req_indices=metadata.token_to_req_indices,
+        )
+
+    def supports_steady_decode_refresh(self, metadata: CompressorMetadata) -> bool:
+        cls = type(self)
+        return (
+            cls.build is CompressorMetadataBuilder.build
+            and cls.update_block_table is CompressorMetadataBuilder.update_block_table
+        )
+
+    def refresh_steady_decode(
+        self,
+        metadata: CompressorMetadata,
+        common_attn_metadata: CommonAttentionMetadata,
+        step_objects: dict[tuple[str, int], Any],
+    ) -> CompressorMetadata:
+        """Re-clamp the block table; the token->request map is unchanged.
+
+        The clamps of all groups run as one launch after the last group.
+        """
+        defer_step_work(step_objects, _clamp_block_tables, metadata.block_table)
+        return CompressorMetadata(
+            block_table=metadata.block_table,
+            slot_mapping=metadata.slot_mapping,
+            block_size=self.block_size,
+            token_to_req_indices=metadata.token_to_req_indices,
         )
 
 

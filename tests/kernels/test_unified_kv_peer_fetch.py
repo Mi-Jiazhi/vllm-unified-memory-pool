@@ -29,6 +29,7 @@ covered by ``tests/v1/unified_kv/test_compact_miss_pages.py``.
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 import multiprocessing as mp
 import os
@@ -187,19 +188,32 @@ def _child_main(conn) -> None:
                         conserve_pool=payload.get("conserve_pool", False),
                         writeback_descriptor_ptr=pointers.get("descriptor", 0),
                         writeback_descriptor_bytes=payload.get(
-                            "writeback_descriptor_bytes", 0),
+                            "writeback_descriptor_bytes", 0
+                        ),
                         writeback_descriptor_slots=payload.get(
-                            "writeback_descriptor_slots", 0),
+                            "writeback_descriptor_slots", 0
+                        ),
                         writeback_entries_per_descriptor=payload.get(
-                            "writeback_entries_per_descriptor", 0),
+                            "writeback_entries_per_descriptor", 0
+                        ),
                         writeback_scratch_ptr=pointers.get("scratch", 0),
                         writeback_scratch_bytes=payload.get(
-                            "writeback_scratch_bytes", 0),
-                        row_metadata_max_bytes=payload.get(
-                            "row_metadata_max_bytes", 0),
+                            "writeback_scratch_bytes", 0
+                        ),
+                        row_metadata_max_bytes=payload.get("row_metadata_max_bytes", 0),
                         swapped_block_ring_ptr=pointers.get("swapped_ring", 0),
                         swapped_block_ring_capacity=payload.get(
-                            "swapped_ring_capacity", 0),
+                            "swapped_ring_capacity", 0
+                        ),
+                        **(
+                            {
+                                "writeback_timing_capacity": payload[
+                                    "writeback_timing_capacity"
+                                ]
+                            }
+                            if payload.get("writeback_timing_capacity")
+                            else {}
+                        ),
                     )
                     running = True
                     conn.send(("started", ext.prefill_worker_running()))
@@ -207,6 +221,8 @@ def _child_main(conn) -> None:
                     ext.prefill_stop_worker()
                     running = False
                     conn.send(("stopped", ext.prefill_worker_running()))
+                elif command == "writeback_timing":
+                    conn.send(("writeback_timing", ext.prefill_writeback_timing()))
                 elif command == "install":
                     rows = torch.tensor(payload["rows"], dtype=torch.int32)
                     evicted = ext.prefill_install_request(
@@ -309,6 +325,7 @@ class PeerFetchEngine:
         row_metadata_max_bytes: int = 0,
         swapped_ring_capacity: int = 0,
         swapped_ring_initial_cursor: int = 0,
+        writeback_timing_capacity: int = 0,
     ) -> None:
         self.ext = ext
         self.device = device
@@ -326,6 +343,7 @@ class PeerFetchEngine:
         self.scratch_pages = scratch_pages
         self.row_metadata_max_bytes = row_metadata_max_bytes
         self.swapped_ring_capacity = swapped_ring_capacity
+        self.writeback_timing_capacity = writeback_timing_capacity
 
         max_batch = ext.max_batch_requests()
         self.ids_offset = 16
@@ -470,6 +488,7 @@ class PeerFetchEngine:
                     ),
                     "row_metadata_max_bytes": self.row_metadata_max_bytes,
                     "swapped_ring_capacity": self.swapped_ring_capacity,
+                    "writeback_timing_capacity": self.writeback_timing_capacity,
                 },
             )
         )
@@ -478,6 +497,10 @@ class PeerFetchEngine:
     def stop(self) -> None:
         self._conn.send(("stop", None))
         assert self._expect("stopped")[1] is False
+
+    def writeback_timing(self) -> dict:
+        self._conn.send(("writeback_timing", None))
+        return self._expect("writeback_timing")[1]
 
     def install(self, request_id: int, rows, generation: int = 0) -> int:
         self._conn.send(
@@ -1256,6 +1279,98 @@ def test_illegal_request_faults(ext, scenario, expected_fault):
         engine.close()
 
 
+# Three ids sharing one home slot of the 2048-slot request table, so linear
+# probing places the second and third one and two slots past it.
+COLLIDING_IDS = (9110, 9167, 9300)
+
+
+def _request_table_home(request_id: int) -> int:
+    """Host mirror of ``ukv_hash_request_id`` (splitmix64) mod the table size."""
+    mask = (1 << 64) - 1
+    x = request_id
+    x ^= x >> 30
+    x = (x * 0xBF58476D1CE4E5B9) & mask
+    x ^= x >> 27
+    x = (x * 0x94D049BB133111EB) & mask
+    x ^= x >> 31
+    return x % 2048
+
+
+def test_removed_ids_do_not_cut_off_their_probe_run(ext):
+    """Removing an id must keep the ids probed past it reachable.
+
+    Emptying the removed slot used to end the probe run, so a fetch for a
+    later id spun until UKV_FAULT_UNKNOWN_REQUEST_ID although it was still
+    installed: 128 concurrent decode requests hit it as soon as the earliest
+    ones finished. Removal now leaves a tombstone inside a run and reclaims
+    tombstones only where the run ends.
+    """
+    assert len({_request_table_home(i) for i in COLLIDING_IDS}) == 1
+    rows = dict(zip(COLLIDING_IDS, (BLOCK_ROWS[i] for i in REQUEST_IDS)))
+    plan_pages = {
+        request_id: PLAN_PAGES[PLAN_OFFSETS[i] : PLAN_OFFSETS[i + 1]]
+        for i, request_id in enumerate(COLLIDING_IDS)
+    }
+    pool = pool_pattern(NUM_BLOCKS * FRAME_STRIDE_BYTES)
+    head, middle, tail = COLLIDING_IDS
+    engine = PeerFetchEngine(
+        ext,
+        0,
+        pool_bytes=NUM_BLOCKS * FRAME_STRIDE_BYTES,
+        capacity_pages=CAPACITY_PAGES,
+        use_tma=False,
+    )
+    fetch_seq = 0
+
+    def fetch(request_ids: tuple[int, ...]) -> None:
+        nonlocal fetch_seq
+        fetch_seq += 1
+        offsets = [0]
+        pages: list[int] = []
+        for request_id in request_ids:
+            pages.extend(plan_pages[request_id])
+            offsets.append(len(pages))
+        engine.arm_staging()
+        engine.publish(
+            fetch_seq=fetch_seq,
+            layer_index=0,
+            request_ids=request_ids,
+            offsets=tuple(offsets),
+            pages=tuple(pages),
+        )
+        state = engine.wait_completion(fetch_seq)
+        assert state[2] == 0, f"fetch of {request_ids} faulted: {state}"
+        _check_pages(
+            engine,
+            engine.staging_host(),
+            pool,
+            layer_index=0,
+            request_ids=request_ids,
+            offsets=tuple(offsets),
+            pages=tuple(pages),
+            block_rows=rows,
+        )
+
+    try:
+        for request_id in COLLIDING_IDS:
+            engine.install(request_id, rows[request_id])
+        assert engine.remove(head) is True
+        fetch((middle, tail))
+        # The head's tombstone is reused, and the whole run is reachable again.
+        engine.install(head, rows[head])
+        fetch(COLLIDING_IDS)
+        # A mid-run removal, then the run end: reclaiming the end walks back
+        # over the middle tombstone without disturbing the head.
+        assert engine.remove(middle) is True
+        fetch((head, tail))
+        assert engine.remove(tail) is True
+        fetch((head,))
+        engine.install(tail, rows[tail])
+        fetch((head, tail))
+    finally:
+        engine.close()
+
+
 # ---------------------------------------------------------------------------
 # Conservation writeback / row-swap protocol
 # ---------------------------------------------------------------------------
@@ -1280,6 +1395,7 @@ def _conserve_engine(
     use_tma: bool = False,
     swapped_ring_capacity: int = 0,
     swapped_ring_initial_cursor: int = 0,
+    writeback_timing_capacity: int = 0,
 ) -> PeerFetchEngine:
     return PeerFetchEngine(
         ext,
@@ -1301,6 +1417,7 @@ def _conserve_engine(
         row_metadata_max_bytes=row_metadata_max_bytes,
         swapped_ring_capacity=swapped_ring_capacity,
         swapped_ring_initial_cursor=swapped_ring_initial_cursor,
+        writeback_timing_capacity=writeback_timing_capacity,
     )
 
 
@@ -1758,6 +1875,256 @@ def test_writeback_layer_isolation(ext, writeback_capable):
         engine.close()
 
 
+@pytest.mark.parametrize(
+    "payload_bytes,slot_bytes,layer_offset",
+    [
+        pytest.param(2048 + tail, 4096, 32, id=f"aligned-tail-{tail}")
+        for tail in range(16)
+    ]
+    + [
+        pytest.param(2051, 4097, 32, id="source-unaligned"),
+        pytest.param(2051, 4096, 33, id="destination-unaligned"),
+        pytest.param(2051, 4097, 33, id="both-unaligned"),
+        pytest.param(15, 4096, 32, id="tail-only"),
+    ],
+)
+def test_writeback_payload_alignment_and_tail(
+    ext, writeback_capable, payload_bytes, slot_bytes, layer_offset
+):
+    """Write only the payload, including unaligned addresses and vector tails."""
+    engine = PeerFetchEngine(
+        ext,
+        0,
+        pool_bytes=WB_POOL_BYTES,
+        capacity_pages=WB_NUM_PAGES,
+        payload_bytes=payload_bytes,
+        frame_stride_bytes=WB_FRAME_STRIDE_BYTES,
+        destination_slot_bytes=slot_bytes,
+        layer_offsets=(layer_offset, WB_LAYER_OFFSETS[1]),
+        use_tma=False,
+        max_requests=8,
+        max_pages_per_request=WB_NUM_PAGES,
+        conserve_pool=True,
+        writeback_slots=4,
+        writeback_entries_per_descriptor=4,
+        scratch_pages=4,
+    )
+    try:
+        engine.pool_fill(CANARY)
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=0)
+        generator = torch.Generator().manual_seed(7)
+        payload = torch.randint(
+            0, 256, (payload_bytes,), dtype=torch.uint8, generator=generator
+        )
+        payload.masked_fill_(payload == CANARY, CANARY ^ 0xFF)
+        scratch_before = torch.full_like(engine.scratch, CANARY ^ 0xFF, device="cpu")
+        scratch_before[slot_bytes : slot_bytes + payload_bytes] = payload
+        engine.scratch.copy_(scratch_before)
+        torch.cuda.current_stream(engine.device).synchronize()
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 1)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row == [0, 1, 1, 0, 0, 0, 0]
+        assert engine.state()[2] == 0
+        begin = WB_BLOCK_ROWS[0][5] * WB_FRAME_STRIDE_BYTES + layer_offset
+        expected = torch.full((WB_POOL_BYTES,), CANARY, dtype=torch.uint8)
+        expected[begin : begin + payload_bytes] = payload
+        assert torch.equal(engine.pool_read(0, WB_POOL_BYTES), expected)
+        assert torch.equal(engine.scratch.cpu(), scratch_before)
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("capacity", [0, 1, 8])
+def test_writeback_timing_records_phases(ext, writeback_capable, capacity):
+    engine = _conserve_engine(ext, writeback_timing_capacity=capacity)
+    try:
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [2, 3, 4], layer_index=0)
+        initial = engine.writeback_timing()
+        assert initial["records"] == [] and initial["final"] is False
+        payload = _scratch_payload(7)
+        for sequence, (victim, incoming) in enumerate(zip((2, 3, 4), (5, 6, 7)), 1):
+            _write_scratch(engine, 0, payload)
+            engine.publish_writeback(
+                descriptor_slot=0,
+                layer_index=0,
+                required_fetch_seq=0,
+                writeback_seq=sequence,
+                entries=[(WB_REQUEST_ID, 0, victim, incoming, 0)],
+            )
+            assert engine.wait_writeback(0, sequence)[3:5] == [0, 0]
+            offset = WB_BLOCK_ROWS[0][incoming] * WB_FRAME_STRIDE_BYTES
+            assert torch.equal(engine.pool_read(offset, WB_PAYLOAD_BYTES), payload)
+        deadline = time.monotonic() + 1.0
+        while True:
+            live = engine.writeback_timing()
+            if len(live["records"]) == min(3, capacity):
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        assert live["final"] is False
+        engine.stop()
+        result = engine.writeback_timing()
+        assert result["records"] == live["records"]
+        assert result["enabled"] is bool(capacity)
+        assert result["final"] is True
+        assert result["capacity"] == capacity
+        assert result["payload_bytes"] == WB_PAYLOAD_BYTES
+        assert result["observed"] == (3 if capacity else 0)
+        assert result["dropped"] == (max(0, 3 - capacity) if capacity else 0)
+        rows = [
+            dict(zip(result["columns"], row, strict=True)) for row in result["records"]
+        ]
+        assert len(rows) == min(3, capacity)
+        for sequence, row in enumerate(rows, 1):
+            assert row["descriptor_slot"] == 0 and row["writeback_seq"] == sequence
+            assert row["entry_count"] == row["copied_entries"] == 1
+            assert row["committed_entries"] == 1
+            assert row["fault_code"] == row["fault_detail"] == 0
+            assert row["fetch_wait_checks"] == row["fetch_wait_begin_ns"] == 0
+            assert 0 < row["first_seen_ns"] <= row["work_begin_ns"] < row["done_ns"]
+            phases = [
+                row[name]
+                for name in ("validation_ns", "copy_ns", "metadata_ns", "ack_ns")
+            ]
+            assert all(value > 0 for value in phases)
+            assert sum(phases) <= row["done_ns"] - row["work_begin_ns"]
+        engine.stop()
+        assert engine.writeback_timing() == result
+    finally:
+        engine.close()
+
+
+def test_writeback_timing_wait_and_incomplete(ext, writeback_capable):
+    engine = _conserve_engine(ext, writeback_timing_capacity=8)
+    try:
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [2, 3], layer_index=0)
+        _write_scratch(engine, 0, _scratch_payload(4))
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=1,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 0)],
+        )
+        time.sleep(0.05)
+        assert engine.read_writeback()[0][0] == 1
+        assert _fetch_one(engine, fetch_seq=1, layer_index=0, page=0)[0][2] == 0
+        assert engine.wait_writeback(0, 1)[3] == 0
+        engine.publish_writeback(
+            descriptor_slot=1,
+            layer_index=0,
+            required_fetch_seq=2,
+            writeback_seq=2,
+            entries=[(WB_REQUEST_ID, 0, 3, 6, 0)],
+        )
+        time.sleep(0.05)
+        assert engine.read_writeback()[1][0] == 1
+        live = engine.writeback_timing()
+        assert live["final"] is False and len(live["records"]) == 1
+        engine.stop()
+        result = engine.writeback_timing()
+        rows = [
+            dict(zip(result["columns"], row, strict=True)) for row in result["records"]
+        ]
+        assert result["observed"] == 2 and result["dropped"] == 0
+        complete, pending = rows
+        assert complete["fetch_wait_checks"] > 0
+        assert complete["first_pending_fetch_seq"] == 0
+        assert (
+            complete["first_seen_ns"]
+            <= complete["fetch_wait_begin_ns"]
+            < complete["work_begin_ns"]
+            < complete["done_ns"]
+        )
+        assert pending["writeback_seq"] == 2 and pending["descriptor_slot"] == 1
+        assert pending["first_pending_fetch_seq"] == 1
+        assert pending["fetch_wait_checks"] > 0 and pending["fetch_wait_begin_ns"] > 0
+        assert pending["work_begin_ns"] == pending["done_ns"] == 0
+        assert pending["copied_entries"] == pending["committed_entries"] == 0
+    finally:
+        engine.close()
+
+
+def test_writeback_timing_records_fault(ext, writeback_capable):
+    engine = _conserve_engine(ext, writeback_timing_capacity=8)
+    try:
+        _install_conserve(engine, generation=1)
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=0)
+        _write_scratch(engine, 0, _scratch_payload(3))
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 0)],
+        )
+        ack = engine.wait_writeback(0, 1)
+        assert ack[3] != 0
+        engine.stop()
+        result = engine.writeback_timing()
+        row = dict(zip(result["columns"], result["records"][0], strict=True))
+        assert row["fault_code"] == ack[3] and row["fault_detail"] == ack[4]
+        assert row["validation_ns"] > 0 and row["ack_ns"] > 0
+        assert row["copy_ns"] == row["metadata_ns"] == 0
+        assert row["copied_entries"] == row["committed_entries"] == 0
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("capacity", [-1, 65537])
+def test_writeback_timing_rejects_capacity(ext, writeback_capable, capacity):
+    with pytest.raises(RuntimeError, match="timing capacity must be"):
+        _conserve_engine(ext, writeback_timing_capacity=capacity)
+
+
+def test_writeback_timing_export(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import unified_kv_mps_worker
+
+    monkeypatch.delenv("UNIFIED_KV_WRITEBACK_TIMING_DIR", raising=False)
+    assert unified_kv_mps_worker._writeback_timing_options() == {}
+    unified_kv_mps_worker._dump_writeback_timing(SimpleNamespace())
+    monkeypatch.setenv("UNIFIED_KV_WRITEBACK_TIMING_DIR", str(tmp_path))
+    monkeypatch.delenv("UNIFIED_KV_WRITEBACK_TIMING_CAPACITY", raising=False)
+    assert unified_kv_mps_worker._writeback_timing_options() == {
+        "writeback_timing_capacity": 65536
+    }
+    ext = SimpleNamespace(
+        prefill_writeback_timing=lambda: {
+            "prefill_device": 0,
+            "decode_device": 4,
+            "enabled": True,
+            "records": [],
+        }
+    )
+    unified_kv_mps_worker._dump_writeback_timing(ext)
+    unified_kv_mps_worker._dump_writeback_timing(ext)
+    paths = list(tmp_path.glob("prefill-0-decode-4-*.json"))
+    assert len(paths) == 1
+    assert not list(tmp_path.glob("*.tmp"))
+    assert json.loads(paths[0].read_text())["enabled"] is True
+
+
+@pytest.mark.parametrize("capacity", ["0", "-1", "65537", "invalid"])
+def test_writeback_timing_rejects_environment(monkeypatch, tmp_path, capacity):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import unified_kv_mps_worker
+
+    monkeypatch.setenv("UNIFIED_KV_WRITEBACK_TIMING_DIR", str(tmp_path))
+    monkeypatch.setenv("UNIFIED_KV_WRITEBACK_TIMING_CAPACITY", capacity)
+    with pytest.raises(ValueError):
+        unified_kv_mps_worker._writeback_timing_options()
+
+
 def test_writeback_never_writes_padding(ext, writeback_capable):
     """Exactly ``payload_bytes`` cross the wire, in both directions.
 
@@ -1951,8 +2318,14 @@ def test_native_plan_exchange_waits_for_producer_completion(
 
         class Session(PeerFetchSession):
             def __init__(self):
+                # Just enough state for the real selected-descriptor read.
+                self._ext = ext
+                self._device = 0
                 self._writeback_enabled = True
                 self._writeback_descriptor_slots = engine.writeback_slots
+                self._writeback_descriptor_ptr = engine.descriptor_ptr
+                self._writeback_status_pinned = None
+                self._writeback_status_stream = None
                 self._writeback_entries_per_desc = (
                     engine.writeback_entries_per_descriptor
                 )
@@ -2025,6 +2398,20 @@ def test_native_plan_exchange_waits_for_producer_completion(
             assert state["logical_to_block"] == {victim: 0, WB_NUM_PAGES - 1: 1}
             assert state["protected_pages"] == {WB_NUM_PAGES - 1}
 
+        def assert_published():
+            # The D-side flip is applied at descriptor-publish time; the
+            # producer completion only confirms and releases the scratch.
+            committed = row.copy()
+            committed[victim], committed[incoming] = -1, 0
+            assert request.block_ids == [committed]
+            assert cpu_table.tolist() == [committed] and gpu_table.cpu().tolist() == [
+                committed
+            ]
+            state = lru.debug_state(request_id, generation, layer, 0)
+            assert state["version"] == 1 and state["row_snapshot"] == committed
+            assert state["logical_to_block"] == {incoming: 0, WB_NUM_PAGES - 1: 1}
+            assert state["protected_pages"] == {WB_NUM_PAGES - 1}
+
         native_wait = ticket.wait
 
         def wait_and_check():
@@ -2091,7 +2478,7 @@ def test_native_plan_exchange_waits_for_producer_completion(
             engine.scratch.cpu().view(4, WB_SLOT_BYTES), expected_scratch
         )
         assert torch.equal(staging_bytes.cpu(), expected_staging)
-        assert_uncommitted()
+        assert_published()
         assert engine.read_writeback()[layer_index][2] < item.writeback_seq
         assert session.poll_writeback_completions() == ()
         assert torch.equal(engine.pool_read(0, WB_POOL_BYTES), expected_pool)
@@ -2110,7 +2497,7 @@ def test_native_plan_exchange_waits_for_producer_completion(
             fetch_seq + 1,
             layer_index,
         ]
-        assert_uncommitted()
+        assert_published()
         assert session.poll_writeback_completions() == ((layer_index, 1, 0, 0),)
         assert pending.take_descriptor_keys(layer_index, item.writeback_seq) == (key,)
         pending.complete(key, success=status[3] == 0)
@@ -2150,3 +2537,725 @@ def test_native_plan_exchange_waits_for_producer_completion(
                     pipeline._worker.shutdown()
         finally:
             engine.close()
+
+
+@contextlib.contextmanager
+def _s2_native_writeback_engine(ext, *, capacity=2, completions=4):
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.worker_lru import cpp_worker_lru_module
+
+    cpp = cpp_worker_lru_module()
+    if cpp is None or not hasattr(cpp.WritebackWorker, "bind_ledger"):
+        pytest.skip("private S2 writeback extension not built")
+    engine = _conserve_engine(ext)
+    worker = None
+    state = SimpleNamespace(expected_error=None)
+    try:
+        _install_conserve(engine, generation=7)
+        engine.staging.fill_(CANARY)
+        engine.scratch.fill_(CANARY)
+        torch.cuda.current_stream().synchronize()
+        lru = cpp.WorkerLru(protected_sink_pages=0)
+        worker = cpp.WritebackWorker(lru, 0, capacity=capacity)
+        descriptor = ext.view_bytes(engine.descriptor_ptr, engine.descriptor_bytes, 0)
+        scratch = engine.scratch.view(4, WB_SLOT_BYTES)[:, None, :WB_PAYLOAD_BYTES]
+        ledger = cpp.WritebackLedger(
+            scratch,
+            engine.descriptor_ptr,
+            engine.writeback_slots,
+            engine.writeback_entries_per_descriptor,
+            task_capacity=capacity,
+            completion_capacity=completions,
+        )
+        ledger.activate({f"s2-layer-{index}": index for index in (0, 1)})
+        worker.bind_ledger(ledger, descriptor)
+        state.cpp, state.engine, state.worker = cpp, engine, worker
+        state.ledger, state.lru = ledger, lru
+        # The raw IPC allocations belong to engine, not its from_blob views.
+        yield state
+    finally:
+        engine.stop()
+        if worker is not None:
+            if state.expected_error is None:
+                worker.close(timeout_s=5, remote_stopped=True)
+            else:
+                with pytest.raises(RuntimeError, match=state.expected_error):
+                    worker.close(timeout_s=5, remote_stopped=True)
+            assert worker.local_quiescent
+        engine.close()
+
+
+def _s2_fetch_into(engine, *, page, seq, slot, layer):
+    engine.write_payload(
+        fetch_seq=seq,
+        layer_index=layer,
+        request_ids=(WB_REQUEST_ID,),
+        offsets=(0, 1),
+        pages=(page,),
+    )
+    engine.request[12:16].copy_(
+        torch.tensor([slot], dtype=torch.int32).view(torch.uint8)
+    )
+    engine.control[:4].copy_(torch.tensor([1], dtype=torch.int32).view(torch.uint8))
+    torch.cuda.current_stream().synchronize()
+    assert engine.wait_completion(seq) == [0, seq, 0, 0]
+
+
+def _s2_exchange_case(state, layer, *, generation=7, compact=True):
+    from types import SimpleNamespace
+
+    cpp, engine = state.cpp, state.engine
+    spec = cpp.WritebackTaskSpec()
+    spec.layer_name = f"s2-layer-{layer}"
+    spec.request_ids = ["s2-exchange"]
+    spec.request_generations = [generation]
+    spec.producer_ids = [WB_REQUEST_ID]
+    spec.row_indices = [0]
+    spec.row_lens = [WB_NUM_PAGES]
+    spec.table_cpu = torch.tensor(
+        [[-1, -1, 0, -1, -1, -1, -1, 1]], dtype=torch.int32, pin_memory=True
+    )
+    storage = torch.full((2, WB_SLOT_BYTES), CANARY, dtype=torch.uint8, device="cuda")
+    spec.persistent_cache = storage[:, None, :WB_PAYLOAD_BYTES]
+    spec.persistent_cache[0, 0].copy_(_pool_frame(layer, WB_BLOCK_ROWS[layer][2]))
+    spec.source_cache = engine.staging.view(WB_NUM_PAGES, WB_SLOT_BYTES)[
+        :, None, :WB_PAYLOAD_BYTES
+    ]
+    spec.staging_slot_base = 4 + layer * 2
+    spec.staging_slot_count = 1
+    spec.compact_slots = compact
+    return SimpleNamespace(
+        spec=spec, table_gpu=spec.table_cpu.cuda(), storage=storage, layer=layer
+    )
+
+
+def _s2_exchange_plan(state, case, incoming, step):
+    spec, cpp = case.spec, state.cpp
+    plans = state.lru.admit_plan(
+        spec.layer_name,
+        0,
+        spec.request_ids,
+        spec.request_generations,
+        [WB_NUM_PAGES * 16],
+        [step],
+        spec.table_cpu.tolist(),
+        [[WB_NUM_PAGES - 1]],
+        [[incoming]],
+        16,
+        True,
+    )
+    (plan,) = plans
+    assert len(plan.remaps) == 1 and not plan.fallback
+    return [
+        cpp.AdmitPlanResult(
+            plan.request_id,
+            plan.request_generation,
+            plan.access_step,
+            plan.remaps,
+            plan.fallback,
+            0,
+            WB_NUM_PAGES,
+        )
+    ]
+
+
+def _s2_submit_exchange(state, case, plans):
+    slots = [] if case.spec.compact_slots else [case.spec.staging_slot_base]
+    return state.worker.submit_native(
+        case.spec,
+        plans,
+        case.table_gpu,
+        torch.cuda.current_stream().cuda_stream,
+        absolute_source_slots=slots,
+    )
+
+
+@pytest.mark.parametrize("layer", [0, 1])
+@pytest.mark.parametrize("compact", [False, True])
+def test_s2_native_tail_ack_recycles_without_python_reap(
+    ext, writeback_capable, layer, compact
+):
+    """A real producer retires repeated capacity-one jobs while Python holds GIL."""
+    with _s2_native_writeback_engine(ext, capacity=1, completions=1) as state:
+        case = _s2_exchange_case(state, layer, compact=compact)
+        engine, worker, ledger = state.engine, state.worker, state.ledger
+        assert engine.mark_decode(WB_REQUEST_ID, [2], layer) == 1
+        expected_pool = pool_pattern(WB_POOL_BYTES)
+        exchanged_frame = (
+            WB_BLOCK_ROWS[layer][5] * WB_FRAME_STRIDE_BYTES + WB_LAYER_OFFSETS[layer]
+        )
+        victim, incoming = 2, 5
+        for seq in range(1, 7):
+            _s2_fetch_into(
+                engine,
+                page=incoming,
+                seq=seq,
+                slot=case.spec.staging_slot_base,
+                layer=layer,
+            )
+            incoming_bytes = case.spec.source_cache[case.spec.staging_slot_base].cpu()
+            victim_bytes = case.spec.persistent_cache[0].cpu()
+            case.spec.required_fetch_seq = seq
+            plans = _s2_exchange_plan(state, case, incoming, seq)
+            worker.pause_for_test(True)
+            submission = _s2_submit_exchange(state, case, plans)
+            assert submission.status == "accepted"
+            assert ledger.snapshot().queued_jobs == 1
+            # This native wait neither queries CUDA nor calls Python reap/poll.
+            worker.wait_native_holding_gil_for_test(submission.ticket, timeout_s=5)
+            snapshot = ledger.snapshot()
+            assert snapshot.metrics["pending"] == 0
+            assert snapshot.metrics["committed"] == seq
+            assert snapshot.free_scratch_slots == 4 and not snapshot.descriptors
+            assert snapshot.execution_slots == 0 and snapshot.unreplayed_records == 1
+            assert snapshot.has_inflight and snapshot.pending_request_ids == {
+                "s2-exchange"
+            }
+            (result,) = ledger.results()
+            assert result.terminal and result.writeback_seq == seq
+            assert result.scratch_slots == [0]
+            assert torch.equal(case.spec.persistent_cache[0].cpu(), incoming_bytes)
+            assert torch.equal(engine.scratch[:WB_PAYLOAD_BYTES].cpu(), victim_bytes[0])
+            assert torch.all(case.storage[:, WB_PAYLOAD_BYTES:].cpu() == CANARY)
+            scratch_host = engine.scratch.cpu().view(4, WB_SLOT_BYTES)
+            assert torch.all(scratch_host[:, WB_PAYLOAD_BYTES:] == CANARY)
+            assert torch.equal(case.table_gpu.cpu(), case.spec.table_cpu)
+            assert case.spec.table_cpu[0, victim] == -1
+            assert case.spec.table_cpu[0, incoming] == 0
+            expected_pool[exchanged_frame : exchanged_frame + WB_PAYLOAD_BYTES] = (
+                victim_bytes[0]
+            )
+            assert torch.equal(engine.pool_read(0, WB_POOL_BYTES), expected_pool)
+            # Result capacity is independent from the returned execution/scratch slots.
+            next_plans = _s2_exchange_plan(state, case, victim, seq + 1)
+            rejected = _s2_submit_exchange(state, case, next_plans)
+            assert rejected.status == "replay_required"
+            ledger.confirm_result(result.order, 1, 1, terminal_consumed=True)
+            assert not ledger.snapshot().has_inflight
+            victim, incoming = incoming, victim
+
+
+def test_s2_native_delayed_ack_does_not_block_other_publication(ext, writeback_capable):
+    """A fetch-sequence gate delays one real ACK, not the execution thread."""
+    with _s2_native_writeback_engine(ext) as state:
+        engine, worker, ledger = state.engine, state.worker, state.ledger
+        first, second = [_s2_exchange_case(state, layer) for layer in (0, 1)]
+        for case in (first, second):
+            assert engine.mark_decode(WB_REQUEST_ID, [2], case.layer) == 1
+            _s2_fetch_into(
+                engine,
+                page=5,
+                seq=case.layer + 1,
+                slot=case.spec.staging_slot_base,
+                layer=case.layer,
+            )
+        first.spec.required_fetch_seq = 3
+        second.spec.required_fetch_seq = 2
+        a = _s2_submit_exchange(state, first, _s2_exchange_plan(state, first, 5, 1))
+        assert a.status == "accepted"
+        worker.wait_native(a.ticket, phase="gpu_retired", timeout_s=5)
+        assert not ledger.task_state(a.ticket)["ack"]
+        worker.pause_for_test(True)
+        b = _s2_submit_exchange(state, second, _s2_exchange_plan(state, second, 5, 1))
+        assert b.status == "accepted"
+        worker.wait_native_holding_gil_for_test(b.ticket, timeout_s=5)
+        assert not ledger.task_state(a.ticket)["ack"]
+        assert ledger.task_state(b.ticket)["terminal"]
+        assert ledger.snapshot().metrics["pending"] == 1
+        assert len(ledger.results()) == 2
+        _s2_fetch_into(engine, page=7, seq=3, slot=7, layer=0)
+        worker.wait_native_holding_gil_for_test(a.ticket, timeout_s=5)
+        assert ledger.snapshot().free_scratch_slots == 4
+        for result in ledger.results():
+            ledger.confirm_result(result.order, 1, 1, terminal_consumed=True)
+        assert not ledger.snapshot().has_inflight
+
+
+def test_s2_native_real_ack_can_precede_host_completion(ext, writeback_capable):
+    with _s2_native_writeback_engine(ext) as state:
+        case = _s2_exchange_case(state, 0)
+        engine, worker, ledger = state.engine, state.worker, state.ledger
+        assert engine.mark_decode(WB_REQUEST_ID, [2], 0) == 1
+        _s2_fetch_into(engine, page=5, seq=1, slot=4, layer=0)
+        case.spec.required_fetch_seq = 1
+        worker.pause_host_completion_for_test(True)
+        plans = _s2_exchange_plan(state, case, 5, 1)
+        submission = _s2_submit_exchange(state, case, plans)
+        assert submission.status == "accepted"
+        try:
+            worker.wait_native_holding_gil_for_test(
+                submission.ticket, phase="ack", timeout_s=5
+            )
+            progress = ledger.task_state(submission.ticket)
+            assert progress["ack"] and not progress["host_enqueued"]
+            assert not progress["resources_released"]
+            assert ledger.snapshot().metrics["pending"] == 1
+        finally:
+            worker.pause_host_completion_for_test(False)
+        worker.wait_native_holding_gil_for_test(submission.ticket, timeout_s=5)
+        (result,) = ledger.results()
+        assert result.terminal and ledger.snapshot().free_scratch_slots == 4
+        ledger.confirm_result(result.order, 1, 1, terminal_consumed=True)
+
+
+def test_s2_native_real_producer_fault_preserves_resources(ext, writeback_capable):
+    with _s2_native_writeback_engine(ext) as state:
+        case = _s2_exchange_case(state, 0, generation=8)
+        engine, worker, ledger = state.engine, state.worker, state.ledger
+        assert engine.mark_decode(WB_REQUEST_ID, [2], 0) == 1
+        _s2_fetch_into(engine, page=5, seq=1, slot=4, layer=0)
+        case.spec.required_fetch_seq = 1
+        plans = _s2_exchange_plan(state, case, 5, 1)
+        worker.pause_for_test(True)
+        submission = _s2_submit_exchange(state, case, plans)
+        assert submission.status == "accepted"
+        state.expected_error = "ACK mismatch or fault"
+        with pytest.raises(RuntimeError, match=state.expected_error):
+            worker.wait_native_holding_gil_for_test(submission.ticket, timeout_s=5)
+        snapshot = ledger.snapshot()
+        assert snapshot.failure and snapshot.metrics["pending"] == 1
+        assert snapshot.free_scratch_slots == 3 and snapshot.descriptors == {(0, 1): 1}
+        assert snapshot.has_inflight and len(snapshot.pins) == 2
+        assert ledger.results() and not ledger.results()[0].terminal
+        with pytest.raises(RuntimeError, match=state.expected_error):
+            _s2_submit_exchange(state, case, plans)
+
+
+def test_writeback_selected_read_matches_full_table(ext, writeback_capable):
+    """The pinned selected-slot header read must equal the full table read.
+
+    read_writeback_descriptors_selected parses the 48-byte descriptor header
+    at fixed offsets; this pins that layout against the extension's own
+    field-by-field emission for completed, pending, and empty slots.
+    """
+    from vllm.v1.unified_kv.peer_fetch import PeerFetchSession
+
+    class SelectedReadSession(PeerFetchSession):
+        """Just enough state to run the real selected-descriptor read."""
+
+        def __init__(self):
+            self._ext = ext
+            self._device = 0
+            self._writeback_enabled = True
+            self._writeback_descriptor_slots = engine.writeback_slots
+            self._writeback_descriptor_ptr = engine.descriptor_ptr
+            self._writeback_status_pinned = None
+            self._writeback_status_stream = None
+
+    engine = _conserve_engine(ext)
+    try:
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=0)
+        _write_scratch(engine, 0, _scratch_payload(5))
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 0)],
+        )
+        completed = engine.wait_writeback(0, 1)
+        assert completed[3] == 0, f"writeback fault {completed}"
+        # Slot 1 stays pending: its gate waits for a fetch that never runs.
+        engine.publish_writeback(
+            descriptor_slot=1,
+            layer_index=1,
+            required_fetch_seq=5,
+            writeback_seq=2,
+            entries=[(WB_REQUEST_ID, 0, 3, 6, 1)],
+        )
+        session = SelectedReadSession()
+        full = engine.read_writeback()
+        selected = session.read_writeback_descriptors_selected(
+            (0, 1, engine.writeback_slots - 1)
+        )
+        for slot in (0, 1, engine.writeback_slots - 1):
+            assert selected[slot] == tuple(full[slot]), f"slot {slot} mismatch"
+        assert selected[0][0] == 0 and selected[0][2] == 1
+        assert selected[1][0] != 0 or selected[1][2] < 2
+        assert session.read_writeback_descriptors_selected(()) == {}
+        with pytest.raises(IndexError, match="slot out of range"):
+            session.read_writeback_descriptors_selected(
+                (engine.writeback_slots,)
+            )
+    finally:
+        engine.close()
+
+
+@contextlib.contextmanager
+def _s3_native_writeback_planner(ext, state):
+    if not hasattr(state.cpp.AdmissionWorker, "submit_writeback"):
+        pytest.skip("private S3 writeback extension not built")
+    planner = state.cpp.AdmissionWorker(state.lru, 0, ext.group_pages_waiter_address())
+    unarmed = {}
+    try:
+        yield planner, unarmed
+    finally:
+        try:
+            for ticket in unarmed.values():
+                state.worker.cancel_native(
+                    ticket, torch.cuda.current_stream().cuda_stream
+                )
+        finally:
+            try:
+                planner.pause_plans_for_test(False)
+                state.worker.pause_for_test(False)
+                state.worker.pause_host_completion_for_test(False)
+            finally:
+                # The enclosing S2 context still owns all IPC allocations.
+                planner.shutdown()
+
+
+def _s3_exchange_inputs(state, case, incoming, step):
+    plan = state.cpp.WritebackPlanSpec()
+    plan.page_ids = torch.tensor(
+        [[WB_NUM_PAGES - 1]], dtype=torch.int32, device="cuda"
+    )
+    plan.remote_pages = torch.tensor([[incoming]], dtype=torch.int32, device="cuda")
+    plan.token_to_req = torch.tensor([0], dtype=torch.int32, device="cuda")
+    plan.is_valid = torch.tensor([True], dtype=torch.bool, device="cuda")
+    plan.num_requests = 1
+    plan.request_ordinals = [0]
+    plan.prompt_lens = [WB_NUM_PAGES * 16]
+    plan.access_steps = [step]
+    plan.tokens_per_page = 16
+    plan.staging_partition = case.layer
+    return plan
+
+
+@pytest.mark.parametrize("layer", [0, 1])
+def test_s3_native_tail_ack_recycles_without_python_reap(
+    ext, writeback_capable, layer
+):
+    """Native planning and real ACK retirement recycle both capacity-one rings."""
+    with _s2_native_writeback_engine(ext, capacity=1, completions=1) as state:
+        case = _s2_exchange_case(state, layer)
+        engine, worker, ledger = state.engine, state.worker, state.ledger
+        stream = torch.cuda.current_stream()
+        assert engine.mark_decode(WB_REQUEST_ID, [2], layer) == 1
+        expected_pool = pool_pattern(WB_POOL_BYTES)
+        expected_staging = torch.full(
+            (WB_NUM_PAGES, WB_SLOT_BYTES), CANARY, dtype=torch.uint8
+        )
+        expected_storage = case.storage.cpu()
+        expected_scratch = torch.full((4, WB_SLOT_BYTES), CANARY, dtype=torch.uint8)
+        expected_table = case.spec.table_cpu.clone()
+        exchanged_frame = (
+            WB_BLOCK_ROWS[layer][5] * WB_FRAME_STRIDE_BYTES + WB_LAYER_OFFSETS[layer]
+        )
+        victim, incoming = 2, 5
+        with _s3_native_writeback_planner(ext, state) as (planner, unarmed):
+            for seq in range(1, 7):
+                _s2_fetch_into(
+                    engine,
+                    page=incoming,
+                    seq=seq,
+                    slot=case.spec.staging_slot_base,
+                    layer=layer,
+                )
+                incoming_bytes = expected_pool[
+                    exchanged_frame : exchanged_frame + WB_PAYLOAD_BYTES
+                ].clone()
+                victim_bytes = expected_storage[0, :WB_PAYLOAD_BYTES].clone()
+                expected_staging[case.spec.staging_slot_base, :WB_PAYLOAD_BYTES] = (
+                    incoming_bytes
+                )
+                case.spec.required_fetch_seq = seq
+                inputs = _s3_exchange_inputs(state, case, incoming, seq)
+                planner.pause_plans_for_test(True)
+                worker.pause_for_test(True)
+                submission = planner.submit_writeback(
+                    worker, case.spec, case.table_gpu, inputs, stream.cuda_stream
+                )
+                assert submission.status == "accepted"
+                unarmed[submission.ticket.sequence] = submission.ticket
+                progress = ledger.task_state(submission.ticket)
+                assert not progress["plan_ready"] and not progress["armed"]
+                assert ledger.snapshot().queued_jobs == 1
+                if seq % 2:
+                    planner.pause_plans_for_test(False)
+                    worker.wait_native(
+                        submission.ticket, phase="plan_ready", timeout_s=5
+                    )
+                    progress = ledger.task_state(submission.ticket)
+                    assert progress["plan_delivered"] and progress["grouping_retired"]
+                    assert not progress["armed"] and not progress["started"]
+                # Model the attention read before arming its retirement event.
+                attention_read = case.spec.source_cache[
+                    case.spec.staging_slot_base
+                ].clone()
+                attention_victim = case.spec.persistent_cache[0].clone()
+                worker.arm_native(submission.ticket, stream.cuda_stream)
+                unarmed.pop(submission.ticket.sequence)
+                if seq % 2 == 0:
+                    assert not ledger.task_state(submission.ticket)["plan_ready"]
+                    planner.pause_plans_for_test(False)
+                worker.wait_native_holding_gil_for_test(submission.ticket, timeout_s=5)
+                progress = ledger.task_state(submission.ticket)
+                assert all(
+                    progress[phase]
+                    for phase in (
+                        "plan_ready",
+                        "plan_delivered",
+                        "grouping_retired",
+                        "armed",
+                        "inputs_retired",
+                        "host_enqueued",
+                        "gpu_retired",
+                        "ack",
+                        "resources_released",
+                        "terminal",
+                    )
+                )
+                snapshot = ledger.snapshot()
+                assert snapshot.metrics["pending"] == 0
+                assert snapshot.metrics["committed"] == seq
+                assert snapshot.free_scratch_slots == 4 and not snapshot.descriptors
+                assert snapshot.execution_slots == 0
+                assert snapshot.unreplayed_records == 1
+                assert snapshot.has_inflight and snapshot.pending_request_ids == {
+                    "s2-exchange"
+                }
+                assert planner.plan_completed_count == seq
+                (result,) = ledger.results()
+                assert result.terminal and result.writeback_seq == seq
+                assert result.scratch_slots == [0]
+                expected_storage[0, :WB_PAYLOAD_BYTES] = incoming_bytes
+                expected_scratch[0, :WB_PAYLOAD_BYTES] = victim_bytes
+                expected_table[0, victim], expected_table[0, incoming] = -1, 0
+                expected_pool[exchanged_frame : exchanged_frame + WB_PAYLOAD_BYTES] = (
+                    victim_bytes
+                )
+                assert torch.equal(attention_read.cpu()[0], incoming_bytes)
+                assert torch.equal(attention_victim.cpu()[0], victim_bytes)
+                assert torch.equal(case.storage.cpu(), expected_storage)
+                assert torch.equal(case.spec.table_cpu, expected_table)
+                assert torch.equal(case.table_gpu.cpu(), expected_table)
+                assert torch.equal(
+                    engine.staging.cpu().view(WB_NUM_PAGES, WB_SLOT_BYTES),
+                    expected_staging,
+                )
+                assert torch.equal(
+                    engine.scratch.cpu().view(4, WB_SLOT_BYTES), expected_scratch
+                )
+                assert torch.equal(engine.pool_read(0, WB_POOL_BYTES), expected_pool)
+                # Backpressure must reject before another real LRU plan is run.
+                next_inputs = _s3_exchange_inputs(state, case, victim, seq + 1)
+                rejected = planner.submit_writeback(
+                    worker, case.spec, case.table_gpu, next_inputs, stream.cuda_stream
+                )
+                if rejected.status == "accepted":
+                    unarmed[rejected.ticket.sequence] = rejected.ticket
+                assert rejected.status == "replay_required"
+                assert planner.plan_completed_count == seq
+                ledger.confirm_result(result.order, 1, 1, terminal_consumed=True)
+                assert not ledger.snapshot().has_inflight
+                victim, incoming = incoming, victim
+
+
+def test_s3_native_unarmed_plan_does_not_block_other_ack(ext, writeback_capable):
+    """One layer's unarmed plan cannot block another layer's real publication."""
+    with _s2_native_writeback_engine(ext, capacity=2) as state:
+        engine, worker, ledger = state.engine, state.worker, state.ledger
+        stream = torch.cuda.current_stream()
+        first, second = [_s2_exchange_case(state, layer) for layer in (0, 1)]
+        expected_pool = pool_pattern(WB_POOL_BYTES)
+        expected_staging = torch.full(
+            (WB_NUM_PAGES, WB_SLOT_BYTES), CANARY, dtype=torch.uint8
+        )
+        original_storage = [case.storage.cpu() for case in (first, second)]
+        original_tables = [case.spec.table_cpu.clone() for case in (first, second)]
+        for case in (first, second):
+            assert engine.mark_decode(WB_REQUEST_ID, [2], case.layer) == 1
+            _s2_fetch_into(
+                engine,
+                page=5,
+                seq=case.layer + 1,
+                slot=case.spec.staging_slot_base,
+                layer=case.layer,
+            )
+            expected_staging[case.spec.staging_slot_base, :WB_PAYLOAD_BYTES] = (
+                _pool_frame(case.layer, WB_BLOCK_ROWS[case.layer][5])
+            )
+            case.spec.required_fetch_seq = case.layer + 1
+        with _s3_native_writeback_planner(ext, state) as (planner, unarmed):
+            first_inputs = _s3_exchange_inputs(state, first, 5, 1)
+            second_inputs = _s3_exchange_inputs(state, second, 5, 1)
+            a = planner.submit_writeback(
+                worker, first.spec, first.table_gpu, first_inputs, stream.cuda_stream
+            )
+            assert a.status == "accepted"
+            unarmed[a.ticket.sequence] = a.ticket
+            worker.wait_native(a.ticket, phase="plan_ready", timeout_s=5)
+            assert not ledger.task_state(a.ticket)["armed"]
+            worker.pause_for_test(True)
+            b = planner.submit_writeback(
+                worker, second.spec, second.table_gpu, second_inputs, stream.cuda_stream
+            )
+            assert b.status == "accepted"
+            unarmed[b.ticket.sequence] = b.ticket
+            second_read = second.spec.source_cache[
+                second.spec.staging_slot_base
+            ].clone()
+            worker.arm_native(b.ticket, stream.cuda_stream)
+            unarmed.pop(b.ticket.sequence)
+            worker.wait_native_holding_gil_for_test(b.ticket, timeout_s=5)
+            first_progress = ledger.task_state(a.ticket)
+            assert first_progress["plan_ready"] and not first_progress["armed"]
+            assert not first_progress["started"] and not first_progress["ack"]
+            assert not first_progress["resources_released"]
+            assert ledger.task_state(b.ticket)["ack"]
+            assert ledger.task_state(b.ticket)["terminal"]
+            snapshot = ledger.snapshot()
+            assert snapshot.metrics["committed"] == 1 and snapshot.queued_jobs == 1
+            assert snapshot.free_scratch_slots == 4 and not snapshot.descriptors
+            assert snapshot.execution_slots == 1
+            assert torch.equal(first.storage.cpu(), original_storage[0])
+            assert torch.equal(first.spec.table_cpu, original_tables[0])
+            assert torch.equal(first.table_gpu.cpu(), original_tables[0])
+            second_frame = (
+                WB_BLOCK_ROWS[1][5] * WB_FRAME_STRIDE_BYTES + WB_LAYER_OFFSETS[1]
+            )
+            expected_pool[second_frame : second_frame + WB_PAYLOAD_BYTES] = (
+                original_storage[1][0, :WB_PAYLOAD_BYTES]
+            )
+            assert torch.equal(engine.pool_read(0, WB_POOL_BYTES), expected_pool)
+            (second_result,) = ledger.results()
+            assert second_result.terminal
+            worker.pause_for_test(True)
+            first_read = first.spec.source_cache[first.spec.staging_slot_base].clone()
+            worker.arm_native(a.ticket, stream.cuda_stream)
+            unarmed.pop(a.ticket.sequence)
+            worker.wait_native_holding_gil_for_test(a.ticket, timeout_s=5)
+            first_frame = WB_BLOCK_ROWS[0][5] * WB_FRAME_STRIDE_BYTES
+            expected_pool[first_frame : first_frame + WB_PAYLOAD_BYTES] = (
+                original_storage[0][0, :WB_PAYLOAD_BYTES]
+            )
+            assert torch.equal(engine.pool_read(0, WB_POOL_BYTES), expected_pool)
+            assert torch.equal(
+                engine.staging.cpu().view(WB_NUM_PAGES, WB_SLOT_BYTES), expected_staging
+            )
+            for case, storage, table, attention_read in zip(
+                (first, second),
+                original_storage,
+                original_tables,
+                (first_read, second_read),
+            ):
+                storage[0, :WB_PAYLOAD_BYTES] = expected_staging[
+                    case.spec.staging_slot_base, :WB_PAYLOAD_BYTES
+                ]
+                table[0, 2], table[0, 5] = -1, 0
+                assert torch.equal(
+                    attention_read.cpu()[0], storage[0, :WB_PAYLOAD_BYTES]
+                )
+                assert torch.equal(case.storage.cpu(), storage)
+                assert torch.equal(case.spec.table_cpu, table)
+                assert torch.equal(case.table_gpu.cpu(), table)
+            expected_scratch = torch.full((4, WB_SLOT_BYTES), CANARY, dtype=torch.uint8)
+            expected_scratch[0, :WB_PAYLOAD_BYTES] = _pool_frame(0, WB_BLOCK_ROWS[0][2])
+            assert torch.equal(
+                engine.scratch.cpu().view(4, WB_SLOT_BYTES), expected_scratch
+            )
+            results = ledger.results()
+            assert len(results) == 2 and results[0].order == second_result.order
+            assert ledger.snapshot().metrics["committed"] == 2
+            assert ledger.snapshot().free_scratch_slots == 4
+            for result in results:
+                assert result.terminal
+                ledger.confirm_result(result.order, 1, 1, terminal_consumed=True)
+            assert not ledger.snapshot().has_inflight
+
+
+def test_s3_native_real_ack_can_precede_host_completion(ext, writeback_capable):
+    with _s2_native_writeback_engine(ext) as state:
+        case = _s2_exchange_case(state, 0)
+        engine, worker, ledger = state.engine, state.worker, state.ledger
+        stream = torch.cuda.current_stream()
+        assert engine.mark_decode(WB_REQUEST_ID, [2], 0) == 1
+        _s2_fetch_into(engine, page=5, seq=1, slot=4, layer=0)
+        case.spec.required_fetch_seq = 1
+        with _s3_native_writeback_planner(ext, state) as (planner, unarmed):
+            inputs = _s3_exchange_inputs(state, case, 5, 1)
+            worker.pause_host_completion_for_test(True)
+            worker.pause_for_test(True)
+            submission = planner.submit_writeback(
+                worker, case.spec, case.table_gpu, inputs, stream.cuda_stream
+            )
+            assert submission.status == "accepted"
+            unarmed[submission.ticket.sequence] = submission.ticket
+            attention_read = case.spec.source_cache[4].clone()
+            worker.arm_native(submission.ticket, stream.cuda_stream)
+            unarmed.pop(submission.ticket.sequence)
+            worker.wait_native_holding_gil_for_test(
+                submission.ticket, phase="ack", timeout_s=5
+            )
+            progress = ledger.task_state(submission.ticket)
+            assert progress["ack"] and not progress["host_enqueued"]
+            assert progress["plan_ready"] and progress["armed"]
+            assert not progress["resources_released"] and not progress["terminal"]
+            assert ledger.snapshot().metrics["pending"] == 1
+            expected_pool = pool_pattern(WB_POOL_BYTES)
+            frame = WB_BLOCK_ROWS[0][5] * WB_FRAME_STRIDE_BYTES
+            expected_pool[frame : frame + WB_PAYLOAD_BYTES] = _pool_frame(
+                0, WB_BLOCK_ROWS[0][2]
+            )
+            assert torch.equal(engine.pool_read(0, WB_POOL_BYTES), expected_pool)
+            worker.pause_host_completion_for_test(False)
+            worker.wait_native_holding_gil_for_test(submission.ticket, timeout_s=5)
+            (result,) = ledger.results()
+            assert result.terminal and ledger.snapshot().free_scratch_slots == 4
+            assert torch.equal(
+                attention_read.cpu(), case.spec.persistent_cache[0].cpu()
+            )
+            ledger.confirm_result(result.order, 1, 1, terminal_consumed=True)
+            assert not ledger.snapshot().has_inflight
+
+
+def test_s3_native_real_producer_fault_preserves_resources(ext, writeback_capable):
+    with _s2_native_writeback_engine(ext) as state:
+        case = _s2_exchange_case(state, 0, generation=8)
+        engine, worker, ledger = state.engine, state.worker, state.ledger
+        stream = torch.cuda.current_stream()
+        assert engine.mark_decode(WB_REQUEST_ID, [2], 0) == 1
+        _s2_fetch_into(engine, page=5, seq=1, slot=4, layer=0)
+        case.spec.required_fetch_seq = 1
+        with _s3_native_writeback_planner(ext, state) as (planner, unarmed):
+            inputs = _s3_exchange_inputs(state, case, 5, 1)
+            worker.pause_for_test(True)
+            submission = planner.submit_writeback(
+                worker, case.spec, case.table_gpu, inputs, stream.cuda_stream
+            )
+            assert submission.status == "accepted"
+            unarmed[submission.ticket.sequence] = submission.ticket
+            attention_read = case.spec.source_cache[4].clone()
+            worker.arm_native(submission.ticket, stream.cuda_stream)
+            unarmed.pop(submission.ticket.sequence)
+            state.expected_error = "ACK mismatch or fault"
+            with pytest.raises(RuntimeError, match=state.expected_error):
+                worker.wait_native_holding_gil_for_test(submission.ticket, timeout_s=5)
+            snapshot = ledger.snapshot()
+            assert snapshot.failure and snapshot.metrics["pending"] == 1
+            assert snapshot.free_scratch_slots == 3
+            assert snapshot.descriptors == {(0, 1): 1}
+            assert snapshot.has_inflight and len(snapshot.pins) == 2
+            assert ledger.results() and not ledger.results()[0].terminal
+            progress = ledger.task_state(submission.ticket)
+            assert progress["plan_delivered"] and progress["grouping_retired"]
+            assert progress["armed"] and progress["failed"]
+            assert not progress["resources_released"] and not progress["terminal"]
+            assert torch.equal(
+                engine.pool_read(0, WB_POOL_BYTES), pool_pattern(WB_POOL_BYTES)
+            )
+            assert torch.equal(
+                attention_read.cpu(), case.spec.persistent_cache[0].cpu()
+            )
+            assert torch.all(case.storage[:, WB_PAYLOAD_BYTES:].cpu() == CANARY)
+            assert torch.all(
+                engine.scratch.cpu().view(4, WB_SLOT_BYTES)[:, WB_PAYLOAD_BYTES:]
+                == CANARY
+            )
+            with pytest.raises(RuntimeError, match=state.expected_error):
+                planner.submit_writeback(
+                    worker, case.spec, case.table_gpu, inputs, stream.cuda_stream
+                )

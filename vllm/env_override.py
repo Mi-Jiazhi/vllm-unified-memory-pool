@@ -119,6 +119,13 @@ os.environ.setdefault("TRITON_CACHE_AUTOTUNING", "1")
 # debug layout (see https://github.com/vllm-project/vllm/issues/41410).
 os.environ.setdefault("TILELANG_CLEANUP_TEMP_FILES", "1")
 
+# Unified KV's writeback and peer-fetch streams otherwise share the driver's
+# default 8 hardware queues with the model stream, which delayed ready staged
+# copies by milliseconds. The driver reads this only when a CUDA context is
+# created, so it has to be in place before any process touches CUDA.
+if os.environ.get("UNIFIED_KV", "").strip().lower() in ("1", "true", "yes", "on"):
+    os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "32")
+
 # ===================================================
 # torch 2.9 Inductor PythonWrapperCodegen monkeypatch
 # ===================================================

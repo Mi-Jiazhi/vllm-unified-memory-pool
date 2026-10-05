@@ -171,6 +171,67 @@ def test_worker_placement_shares_workspace_without_scheduler_state():
     assert connector.candidates == []
 
 
+def test_conserve_pool_registration_binds_the_native_writeback_ledger(monkeypatch):
+    """The conserve path must make the native ledger the resource authority.
+
+    Without this the registration silently falls back to the Python reference
+    coordinator, which would allocate the same scratch and descriptor slots the
+    native executor owns. The production call site passes no flag of its own, so
+    only this assertion keeps the choice from regressing unnoticed.
+    """
+    from vllm.v1.unified_kv import config, staging_registry
+
+    monkeypatch.setattr(
+        config, "get_unified_kv_config",
+        lambda: SimpleNamespace(
+            conserve_pool=True, split_attention_enabled=True,
+            csa_storage_page_size=16,
+            # Worker placement sizes the workspace from this, and the registry
+            # reads it here rather than from the environment so that the
+            # memory reservation can be told the same number.
+            staging_partitions=4,
+        ),
+    )
+    recorded = {}
+
+    def record(session, *, storage_block_size, device, **kwargs):
+        recorded.update(kwargs, session=session, device=device)
+        raise RuntimeError("stop after recording the ledger choice")
+
+    monkeypatch.setattr(
+        staging_registry, "_create_pending_remap_coordinator", record
+    )
+    c4a = _Spec(4, 16)
+    groups = [_group(["layer.0"], c4a, 3)]
+    caches = {"layer.0": torch.zeros((64, 16, 584), dtype=torch.uint8)}
+    session = SimpleNamespace(writeback_scratch_pages=2)
+
+    # The session comes from the fetch backend, which is what production wires.
+    class _SessionConnector(_Connector):
+        def create_unified_kv_staging_fetch_backend(self, **kwargs):
+            backend = super().create_unified_kv_staging_fetch_backend(**kwargs)
+            backend.create_peer_fetch_session = lambda *, namespace_id: session
+            backend.peer_fetch_request_ids = {}
+            return backend
+
+    with pytest.raises(RuntimeError, match="stop after recording"):
+        register_csa_staging_providers(
+            csa_groups=groups,
+            kv_caches=caches,
+            connector=_SessionConnector(),
+            max_model_len=4096,
+            index_topk=8,
+            staging_max_bytes=512 * 1024 * 1024,
+            replacement_enabled=True,
+            replacement_scratch_pages=2,
+            retention_enabled=False,
+            worker_page_placement=True,
+        )
+
+    assert recorded["session"] is session
+    assert recorded["native_ledger"] is True
+
+
 @pytest.mark.parametrize("first_worker_placement", [False, True])
 def test_repeated_registration_rejects_placement_mode_mismatch(
     first_worker_placement,

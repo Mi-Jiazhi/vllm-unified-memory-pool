@@ -3,11 +3,13 @@
 
 import queue
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import msgspec
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import unified_kv_mps_worker
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
@@ -58,6 +60,99 @@ from vllm.v1.unified_kv.static_transfer import (
 pytestmark = pytest.mark.cpu_test
 
 
+@pytest.mark.parametrize("failure", [PermissionError, OSError, TypeError, ValueError])
+def test_writeback_timing_export_keeps_previous_snapshot(
+    monkeypatch, tmp_path, failure
+):
+    monkeypatch.setenv("UNIFIED_KV_WRITEBACK_TIMING_DIR", str(tmp_path))
+    ext = SimpleNamespace(
+        prefill_writeback_timing=lambda: {
+            "prefill_device": 0,
+            "decode_device": 4,
+            "records": [],
+        }
+    )
+    unified_kv_mps_worker._dump_writeback_timing(ext)
+    (path,) = tmp_path.glob("*.json")
+    previous = path.read_bytes()
+    warning = Mock()
+    monkeypatch.setattr(unified_kv_mps_worker.logger, "warning", warning)
+    monkeypatch.setattr(
+        unified_kv_mps_worker.json, "dump", Mock(side_effect=failure("export failed"))
+    )
+
+    unified_kv_mps_worker._dump_writeback_timing(ext)
+
+    warning.assert_called_once()
+    assert path.read_bytes() == previous
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("timing_enabled", [False, True])
+def test_writeback_timing_export_failure_preserves_control(
+    monkeypatch, tmp_path, timing_enabled
+):
+    if timing_enabled:
+        monkeypatch.setenv("UNIFIED_KV_WRITEBACK_TIMING_DIR", str(tmp_path))
+    else:
+        monkeypatch.delenv("UNIFIED_KV_WRITEBACK_TIMING_DIR", raising=False)
+    events = []
+
+    def snapshot():
+        events.append("snapshot")
+        return {"prefill_device": 0, "decode_device": 4, "records": []}
+
+    ext = Mock()
+    ext.prefill_writeback_timing.side_effect = snapshot
+    ext.prefill_stop_worker.side_effect = lambda: events.append("stop")
+    ext.close_region.side_effect = lambda _: events.append("close")
+    ext.prefill_worker_running.return_value = True
+    ext.prefill_installed_count.return_value = 0
+    ext.row_metadata_stats.return_value = []
+    conn = Mock()
+    conn.recv.side_effect = [
+        {"cmd": "init", "payload": {}},
+        {"cmd": "health"},
+        {"cmd": "shutdown"},
+    ]
+    conn.poll.return_value = True
+    conn.send.side_effect = lambda message: events.append(message["type"])
+    monkeypatch.setattr(
+        unified_kv_mps_worker, "_run_init", Mock(return_value={b"ipc": 123})
+    )
+    monkeypatch.setattr(unified_kv_mps_worker, "load_extension", lambda: ext)
+    monkeypatch.setattr(
+        unified_kv_mps_worker.time, "monotonic", Mock(side_effect=[0, 3, 3, 3])
+    )
+    monkeypatch.setattr(
+        unified_kv_mps_worker.json, "dump", Mock(side_effect=OSError("disk full"))
+    )
+    warning = Mock()
+    monkeypatch.setattr(unified_kv_mps_worker.logger, "warning", warning)
+
+    unified_kv_mps_worker.run_mps_worker_main(conn)
+
+    expected = ["health", "stop", "close", "ack"]
+    if timing_enabled:
+        expected = ["snapshot", "health", "stop", "close", "snapshot", "ack"]
+    assert events == expected
+    assert warning.call_count == (2 if timing_enabled else 0)
+    ext.prefill_stop_worker.assert_called_once()
+    ext.close_region.assert_called_once_with(123)
+    assert conn.send.call_args.args[0] == {"type": "ack", "cmd": "shutdown"}
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_writeback_timing_native_failure_is_not_suppressed(monkeypatch, tmp_path):
+    monkeypatch.setenv("UNIFIED_KV_WRITEBACK_TIMING_DIR", str(tmp_path))
+    ext = SimpleNamespace(
+        prefill_writeback_timing=Mock(side_effect=RuntimeError("CUDA failure"))
+    )
+    with pytest.raises(RuntimeError, match="CUDA failure"):
+        unified_kv_mps_worker._dump_writeback_timing(ext)
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.fixture
 def owner_recv_worker():
     def make_worker(request_ids=("req",), *, rank=0, conserve=True, demand=True):
@@ -75,6 +170,7 @@ def owner_recv_worker():
         worker._demand_terminal_timeout_s = 60.0
         worker._demand_terminal_pending = set()
         worker._demand_terminal_deadlines = {}
+        worker._demand_terminal_drain_reported = set()
         worker._pending_warm_releases = {}
         worker._recving_transfers = {req_id: [] for req_id in request_ids}
         worker._recving_metadata = {
@@ -494,10 +590,12 @@ def test_demand_terminal_notification_releases_directory_once():
     worker._peer_fetch_negotiator = None
     worker._pending_warm_releases = {}
     worker._warm_release_sent = set()
+    worker._warm_ack_owner_conflicts = set()
     worker.world_size = 4
     worker._demand_terminal_pending = {"local-req"}
     worker._demand_terminal_notified = {}
     worker._demand_terminal_deadlines = {}
+    worker._demand_terminal_drain_reported = set()
     worker._recving_transfers = {}
     worker._demand_fetch_requests = {
         "local-req": ReqMeta(

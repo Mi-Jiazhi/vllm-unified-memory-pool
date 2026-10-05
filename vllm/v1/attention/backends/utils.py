@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import dataclasses
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields, make_dataclass
@@ -8,6 +9,7 @@ from typing import (
     Any,
     Literal,
     Protocol,
+    TypeVar,
     get_args,
 )
 
@@ -44,6 +46,86 @@ _KV_CACHE_LAYOUT_OVERRIDE: KVCacheLayoutType | None = None
 
 PAD_SLOT_ID = -1
 NULL_BLOCK_ID = 0
+
+_M = TypeVar("_M")
+
+
+@functools.cache
+def _plain_dataclass_fields(cls: type) -> frozenset[str] | None:
+    """Field names if ``replace`` on ``cls`` is just a field-wise copy."""
+    if not dataclasses.is_dataclass(cls) or cls.__dataclass_params__.frozen:
+        return None
+    if hasattr(cls, "__post_init__") or "__slots__" in cls.__dict__:
+        return None
+    cls_fields = fields(cls)
+    if not all(f.init for f in cls_fields):
+        return None
+    return frozenset(f.name for f in cls_fields)
+
+
+def replace_metadata(metadata: _M, **changes: Any) -> _M:
+    """``dataclasses.replace`` for per-step metadata without re-running __init__.
+
+    Per-layer metadata views are derived every step, and for plain dataclasses
+    the field-wise ``replace`` costs several times a shallow copy. Instances
+    carrying non-field attributes (which ``replace`` would drop) and classes
+    whose ``__init__`` does more than assign fields take the ``replace`` path.
+    """
+    names = _plain_dataclass_fields(type(metadata))
+    state = getattr(metadata, "__dict__", None)
+    if (
+        names is None
+        or state is None
+        or len(state) != len(names)
+        or not names.issuperset(changes)
+    ):
+        return dataclasses.replace(metadata, **changes)
+    new = object.__new__(type(metadata))
+    new.__dict__.update(state)
+    new.__dict__.update(changes)
+    return new
+
+
+def refresh_step_object(
+    step_objects: dict[tuple[str, int], Any],
+    name: str,
+    previous: Any,
+    factory: Callable[[], Any],
+) -> Any:
+    """Fresh per-step object replacing ``previous`` (None stays None).
+
+    Groups that shared ``previous`` in the previous build share its
+    replacement, as they would after a full build.
+    """
+    if previous is None:
+        return None
+    key = (name, id(previous))
+    replacement = step_objects.get(key)
+    if replacement is None:
+        replacement = step_objects[key] = factory()
+    return replacement
+
+
+_DEFERRED_STEP_WORK = ("deferred_step_work", 0)
+
+
+def defer_step_work(
+    step_objects: dict[tuple[str, int], Any],
+    flush: Callable[[list[Any]], None],
+    item: Any,
+) -> None:
+    """Queue ``item`` for one batched ``flush(items)`` after every group refreshed.
+
+    Only for per-group device work whose result no other group's refresh reads.
+    """
+    queues = step_objects.setdefault(_DEFERRED_STEP_WORK, {})
+    queues.setdefault(flush, []).append(item)
+
+
+def flush_step_work(step_objects: dict[tuple[str, int], Any]) -> None:
+    """Run the batched work queued by ``defer_step_work``."""
+    for flush, items in step_objects.pop(_DEFERRED_STEP_WORK, {}).items():
+        flush(items)
 
 
 def compute_mm_prefix_range_tensor(

@@ -139,6 +139,7 @@ from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadataBuilde
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
     create_fast_prefill_custom_backend,
+    flush_step_work,
     get_dcp_local_seq_lens,
     reorder_batch_to_split_decodes_and_prefills,
 )
@@ -422,6 +423,38 @@ class ExecuteModelState(NamedTuple):
     slot_mappings: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None
 
 
+class _StackedFamilyBuildInfo(NamedTuple):
+    group_indices: tuple[int, ...]
+    builder: AttentionMetadataBuilder
+    layer_names: tuple[tuple[str, ...], ...]
+
+
+class _AttentionMetadataStaticCache(NamedTuple):
+    input_batch: InputBatch
+    kv_cache_config: KVCacheConfig
+    attn_groups: list[list[AttentionGroup]]
+    block_tables: list[
+        tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
+    ]
+    stacked_families: list[tuple[torch.Tensor, tuple[int, ...]]]
+    stacked_family_candidates: list[_StackedFamilyBuildInfo]
+
+
+class _SteadyDecodeAttnPlan(NamedTuple):
+    """How to refresh the last single-token decode build of one batch layout."""
+
+    static_cache: _AttentionMetadataStaticCache
+    worker_lru: Any
+    # (num_reqs, num_reqs_padded, num_tokens_padded, request ids, generations)
+    layout: tuple
+    # (builder, latest metadata, group CommonAttentionMetadata) in build order.
+    entries: list[tuple[AttentionMetadataBuilder, Any, CommonAttentionMetadata]]
+    # (layer name, entry index) in attn_metadata order.
+    layers: list[tuple[str, int]]
+    padding_fills: list[torch.Tensor]
+    padding_groups: list[int]
+
+
 class GPUModelRunner(
     LoRAModelRunnerMixin, KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin
 ):
@@ -534,6 +567,12 @@ class GPUModelRunner(
         self.cross_layers_attn_backend: type[AttentionBackend] | None = None
         # indexes: [kv_cache_group_id][attn_group]
         self.attn_groups: list[list[AttentionGroup]] = []
+        self._attention_metadata_static_cache: _AttentionMetadataStaticCache | None = (
+            None
+        )
+        self._steady_decode_attn_plan: _SteadyDecodeAttnPlan | None = None
+        # ((block tables, kv cache config, num_tokens_padded), by group, by layer)
+        self._slot_mappings_cache: tuple | None = None
         # self.kv_cache_config: KVCacheConfig
 
         # mm_hash ->  encoder_output
@@ -968,7 +1007,15 @@ class GPUModelRunner(
         self.late_interaction_runner.clear()
 
     def post_kv_cache_wake_up(self) -> None:
+        self._attention_metadata_static_cache = None
+        self._steady_decode_attn_plan = None
+        self._slot_mappings_cache = None
         self.init_fp8_kv_scales()
+        self.input_batch.block_table.refresh_slot_mapping_metadata()
+        for group in getattr(self, "_swa_decode_groups", ()):
+            group.refresh()
+        for table in self.input_batch.block_table.block_tables:
+            table.mark_dirty()
 
     @torch.inference_mode()
     def init_fp8_kv_scales(self) -> None:
@@ -1154,9 +1201,26 @@ class GPUModelRunner(
             from vllm.v1.unified_kv.worker_lru import make_worker_kv_lru
 
             self._unified_kv_worker_lru = make_worker_kv_lru()
+            from vllm.v1.unified_kv.config import get_unified_kv_config
+            from vllm.v1.unified_kv.worker_lru import cpp_worker_lru_module
+            from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
+
+            cpp = cpp_worker_lru_module()
+            if (
+                get_unified_kv_config().conserve_pool
+                and cpp is not None
+                and isinstance(self._unified_kv_worker_lru, cpp.WorkerLru)
+            ):
+                worker = get_bg_copy_worker()
+                if worker is not None:
+                    # Allocate and load kernels during runner warmup, before
+                    # live fetch kernels can wait on this worker's output.
+                    worker.initialize(self._unified_kv_worker_lru, self.device.index)
         return self._unified_kv_worker_lru
 
-    def _drain_unified_kv_admission(self) -> None:
+    def _drain_unified_kv_admission(
+        self, scheduler_output: "SchedulerOutput | None" = None
+    ) -> bool:
         """Wait out the async admission pipeline and flush deferred patches.
 
         Called at the top of ``execute_model`` (before ``_update_states``)
@@ -1169,6 +1233,11 @@ class GPUModelRunner(
         and before ``commit_block_table`` copies the CPU block table the
         worker patches concurrently. A no-op when Unified KV is disabled.
 
+        Given the ``scheduler_output`` of a step that keeps every row in
+        place, the trailing native writebacks may stay parked until the next
+        staging reuse boundary; ``_retire_writebacks_before_commit`` covers
+        the commit. Returns whether they did.
+
         A stashed error is cleared by the post-forward consensus check
         that consumes it, not here: in the spec-decode path this drain
         also runs inside ``sample_tokens`` (after the current step's
@@ -1179,27 +1248,94 @@ class GPUModelRunner(
             assert_no_pending_admission_plan,
             drain_admission_pipeline,
         )
+        from vllm.v1.unified_kv.writeback_worker import reap_native_writebacks
 
         # Unlike ordinary deferred copies, plan-only may not cross a layer.
         # Do not defer this invariant until after rows have been reassigned.
         assert_no_pending_admission_plan()
+        deferred = False
         try:
-            drain_admission_pipeline()
-        except Exception as admission_error:
-            from vllm.v1.unified_kv.config import get_unified_kv_config
-
-            if (
-                get_unified_kv_config().split_attention_enabled
-                and self.parallel_config.tensor_parallel_size > 1
+            if scheduler_output is not None and self._unified_kv_rows_stable(
+                scheduler_output
             ):
-                # Defer to the post-forward consensus all-reduce so all
-                # TP ranks raise together instead of diverging.
-                self._unified_kv_deferred_admission_error = (
-                    "admission",
-                    str(admission_error),
-                )
+                deferred = drain_admission_pipeline(defer_writeback_retire=True)
             else:
-                raise
+                drain_admission_pipeline()
+        except Exception as admission_error:
+            self._stash_unified_kv_admission_error(admission_error)
+            return False
+        # This is the step boundary that retires finished writeback
+        # records (and, under UNIFIED_KV_MIRROR_REPLAY, refreshes their
+        # Python block-id lists from the table; otherwise a departing
+        # request's snapshot does). The per-layer barriers deliberately
+        # do not: nothing between layers reads the result, so retiring
+        # there only bought a cross-language round trip per layer. Placed
+        # before _update_states for the same reason as the drain above --
+        # a reassigned row must not be refreshed from the wrong request.
+        reap_native_writebacks(report_pending=False)
+        return deferred
+
+    def _stash_unified_kv_admission_error(self, admission_error: Exception) -> None:
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        if not (
+            get_unified_kv_config().split_attention_enabled
+            and self.parallel_config.tensor_parallel_size > 1
+        ):
+            raise admission_error
+        # Defer to the post-forward consensus all-reduce so all
+        # TP ranks raise together instead of diverging.
+        self._unified_kv_deferred_admission_error = (
+            "admission",
+            str(admission_error),
+        )
+
+    def _unified_kv_rows_stable(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Whether ``_update_states`` leaves every block-table row in place.
+
+        Only a pure decode step over exactly the current batch qualifies: no
+        request finishes, joins, resumes, or drops out, and an all-decode
+        batch is never reordered.
+        """
+        if (
+            self.speculative_config is not None
+            or scheduler_output.finished_req_ids
+            or scheduler_output.scheduled_new_reqs
+            or scheduler_output.preempted_req_ids
+            or scheduler_output.request_error_ids
+            or scheduler_output.scheduled_cached_reqs.resumed_req_ids
+            or scheduler_output.scheduled_spec_decode_tokens
+        ):
+            return False
+        batch = self.input_batch.req_id_to_index
+        scheduled = scheduler_output.num_scheduled_tokens
+        return len(scheduled) == len(batch) and all(
+            count == 1 and req_id in batch for req_id, count in scheduled.items()
+        )
+
+    def _retire_writebacks_before_commit(self) -> None:
+        """Retire deferred writebacks if this step's commit copies their rows.
+
+        The native executor patches the pinned CPU table and, on its own
+        stream, the device table; a host-to-device copy of the same row that
+        read the CPU table first can land the stale value after the patch.
+        """
+        from vllm.v1.unified_kv.worker_placement import (
+            deferred_writeback_groups,
+            retire_deferred_writebacks,
+        )
+
+        groups = deferred_writeback_groups()
+        if groups is not None and not groups:
+            return
+        if not self.input_batch.block_table.commit_copies_rows(
+            groups, self.input_batch.num_reqs
+        ):
+            return
+        try:
+            retire_deferred_writebacks()
+        except Exception as admission_error:
+            self._stash_unified_kv_admission_error(admission_error)
 
     # Note: used for model runner override.
     def _sync_device(self) -> None:
@@ -2270,21 +2406,33 @@ class GPUModelRunner(
                 non_blocking=True,
             )
 
-        self.req_indices.np[:total_num_scheduled_tokens] = req_indices
-        self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
-        req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
+        if (
+            total_num_scheduled_tokens == num_reqs
+            and num_scheduled_tokens.max() == 1
+            and not self.uses_mrope
+            and self.uses_xdrope_dim == 0
+        ):
+            # One token per request: token i belongs to request i at offset 0.
+            self.positions[:num_reqs].copy_(self.num_computed_tokens[:num_reqs])
+            torch.add(
+                self.num_computed_tokens[:num_reqs], 1, out=self.seq_lens[:num_reqs]
+            )
+        else:
+            self.req_indices.np[:total_num_scheduled_tokens] = req_indices
+            self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
+            req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
 
-        self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
-        self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
-        self.num_scheduled_tokens.copy_to_gpu(num_reqs)
-        num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
-        self.positions[:total_num_scheduled_tokens] = (
-            self.num_computed_tokens[req_indices_gpu].to(torch.int64)
-            + self.query_pos.gpu[:total_num_scheduled_tokens]
-        )
-        self.seq_lens[:num_reqs] = (
-            self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
-        )
+            self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
+            self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
+            self.num_scheduled_tokens.copy_to_gpu(num_reqs)
+            num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
+            self.positions[:total_num_scheduled_tokens] = (
+                self.num_computed_tokens[req_indices_gpu].to(torch.int64)
+                + self.query_pos.gpu[:total_num_scheduled_tokens]
+            )
+            self.seq_lens[:num_reqs] = (
+                self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
+            )
         self.seq_lens[num_reqs:].fill_(0)
 
         self.input_batch.block_table.compute_slot_mapping(
@@ -2377,6 +2525,82 @@ class GPUModelRunner(
             spec_decode_metadata,
         )
 
+    def _get_attention_metadata_static_cache(self) -> _AttentionMetadataStaticCache:
+        cache = getattr(self, "_attention_metadata_static_cache", None)
+        if (
+            cache is not None
+            and cache.input_batch is self.input_batch
+            and cache.kv_cache_config is self.kv_cache_config
+            and cache.attn_groups is self.attn_groups
+        ):
+            return cache
+
+        block_tables: list[
+            tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
+        ] = []
+        for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
+            if isinstance(group.kv_cache_spec, EncoderOnlyAttentionSpec):
+                block_tables.append((None, None, None))
+                continue
+            bt = self.input_batch.block_table[gid]
+            if bt.blocks_per_kv_block != 1:
+                raise RuntimeError(
+                    "Unified KV async admission requires a non-hybrid block "
+                    f"layout (group {gid} has blocks_per_kv_block="
+                    f"{bt.blocks_per_kv_block})."
+                )
+            if not (
+                bt.block_table.cpu.is_contiguous()
+                and bt.block_table.gpu.is_contiguous()
+                and bt.num_blocks_per_row.flags["C_CONTIGUOUS"]
+            ):
+                raise RuntimeError(
+                    "Unified KV async admission requires contiguous block "
+                    f"table buffers (group {gid})."
+                )
+            # Share the live row lengths; scheduler edits must remain visible.
+            block_tables.append(
+                (
+                    bt.block_table.cpu,
+                    bt.block_table.gpu,
+                    torch.from_numpy(bt.num_blocks_per_row),
+                )
+            )
+
+        stacked_families = []
+        stacked_family_candidates = []
+        for family in self.input_batch.block_table.stacked_families:
+            assert family.block_buffer is not None
+            indices = tuple(family.group_indices)
+            stacked_families.append((family.block_buffer.gpu, indices))
+            if len(indices) < 2 or any(len(self.attn_groups[g]) != 1 for g in indices):
+                continue
+            groups = [self.attn_groups[g][0] for g in indices]
+            builders = [group.get_metadata_builder(0) for group in groups]
+            if len({type(builder) for builder in builders}) != 1 or not all(
+                getattr(builder, "supports_stacked_family_build", False)
+                for builder in builders
+            ):
+                continue
+            stacked_family_candidates.append(
+                _StackedFamilyBuildInfo(
+                    indices,
+                    builders[0],
+                    tuple(tuple(group.layer_names) for group in groups),
+                )
+            )
+
+        cache = _AttentionMetadataStaticCache(
+            self.input_batch,
+            self.kv_cache_config,
+            self.attn_groups,
+            block_tables,
+            stacked_families,
+            stacked_family_candidates,
+        )
+        self._attention_metadata_static_cache = cache
+        return cache
+
     def _build_attention_metadata(
         self,
         num_tokens: int,
@@ -2391,8 +2615,14 @@ class GPUModelRunner(
         num_scheduled_tokens: dict[str, int] | None = None,
         cascade_attn_prefix_lens: list[list[int]] | None = None,
         slot_mappings: dict[int, torch.Tensor] | None = None,
+        steady_decode_reuse: bool = False,
     ) -> tuple[PerLayerAttnMetadata, CommonAttentionMetadata | None]:
         """
+        Args:
+            steady_decode_reuse: Whether this build may refresh the previous
+                step's metadata when both are single-token decode steps of the
+                same batch layout. Any other build invalidates that state.
+
         Returns:
             tuple[attn_metadata, spec_decode_common_attn_metadata]
         """
@@ -2400,6 +2630,7 @@ class GPUModelRunner(
         if len(self.kv_cache_config.kv_cache_groups) == 0:
             return {}, None
 
+        static_cache = GPUModelRunner._get_attention_metadata_static_cache(self)
         num_tokens_padded = num_tokens_padded or num_tokens
         num_reqs_padded = num_reqs_padded or num_reqs
         assert num_reqs_padded is not None and num_tokens_padded is not None
@@ -2418,6 +2649,48 @@ class GPUModelRunner(
 
         kv_cache_groups = self.kv_cache_config.kv_cache_groups
 
+        steady_layout = None
+        if (
+            steady_decode_reuse
+            and ubatch_slices is None
+            and not use_spec_decode
+            and not for_cudagraph_capture
+            and cascade_attn_prefix_lens is None
+            and max_query_len == 1
+            and num_tokens == num_reqs
+            and self.speculative_config is None
+            and self.dcp_world_size == 1
+            and not self.cache_config.kv_sharing_fast_prefill
+            and not self.is_mm_prefix_lm
+            and not self.routed_experts_initialized
+        ):
+            request_ids = tuple(self.input_batch.req_ids[:num_reqs])
+            steady_layout = (
+                num_reqs,
+                num_reqs_padded,
+                num_tokens_padded,
+                request_ids,
+                tuple(self.requests[r].request_generation for r in request_ids),
+            )
+            plan = self._steady_decode_attn_plan
+            if (
+                plan is not None
+                and plan.static_cache is static_cache
+                and plan.worker_lru is self._get_unified_kv_worker_lru()
+                and plan.layout == steady_layout
+            ):
+                refreshed = self._refresh_steady_decode_attn_metadata(
+                    plan, num_reqs, num_reqs_padded, max_seq_len
+                )
+                if refreshed is not None:
+                    return refreshed, None
+        self._steady_decode_attn_plan = None
+        steady_entries: list[
+            tuple[AttentionMetadataBuilder, Any, CommonAttentionMetadata]
+        ] = []
+        padding_fills: list[torch.Tensor] = []
+        padding_groups: list[int] = []
+
         def _get_block_table(kv_cache_gid: int):
             assert num_reqs_padded is not None and num_tokens_padded is not None
             kv_cache_spec = kv_cache_groups[kv_cache_gid].kv_cache_spec
@@ -2428,56 +2701,31 @@ class GPUModelRunner(
                     device=self.device,
                 )
             else:
-                blk_table = self.input_batch.block_table[kv_cache_gid]
-                blk_table_tensor = blk_table.get_device_tensor(num_reqs_padded)
+                full_table = static_cache.block_tables[kv_cache_gid][1]
+                assert full_table is not None
+                blk_table_tensor = full_table[:num_reqs_padded]
 
-            # Fill unused block table entries with NULL_BLOCK_ID (null block)
-            # for CUDAGraph padding. Block 0 is reserved for padding.
-            blk_table_tensor[num_reqs:num_reqs_padded].fill_(NULL_BLOCK_ID)
+            if num_reqs_padded > num_reqs:
+                # Fill unused block table entries with NULL_BLOCK_ID (null block)
+                # for CUDAGraph padding. Block 0 is reserved for padding.
+                padding = blk_table_tensor[num_reqs:num_reqs_padded]
+                padding.fill_(NULL_BLOCK_ID)
+                padding_fills.append(padding)
+                if not isinstance(kv_cache_spec, EncoderOnlyAttentionSpec):
+                    # Do not undo padding now; restore it only on a later commit.
+                    self.input_batch.block_table[kv_cache_gid].mark_dirty(
+                        num_reqs, num_reqs_padded
+                    )
+                    padding_groups.append(kv_cache_gid)
             return blk_table_tensor
 
         assert slot_mappings is not None
         block_table_gid_0 = _get_block_table(0)
         slot_mapping_gid_0 = slot_mappings[0]
 
-        # Full per-group block-table tensors for the C++ admission worker,
-        # which owns the whole per-layer chain: it reads each request's block
-        # row straight from the CPU table (bounded by the per-row length
-        # array), plans, copies, and patches the persistent tables — all on
-        # its own thread. Each KV group's cm gets its own table — the C4A
-        # split layers patch the group they belong to, never group 0's.
-        # Ineligible layouts fail closed rather than falling back: hybrid
-        # block layouts (blocks_per_kv_block != 1) have no C++ patch path.
-        def _unified_kv_bt_tensors(kv_cache_gid):
-            if isinstance(
-                kv_cache_groups[kv_cache_gid].kv_cache_spec,
-                EncoderOnlyAttentionSpec,
-            ):
-                return None, None, None
-            bt = self.input_batch.block_table[kv_cache_gid]
-            if bt.blocks_per_kv_block != 1:
-                raise RuntimeError(
-                    "Unified KV async admission requires a non-hybrid block "
-                    f"layout (group {kv_cache_gid} has blocks_per_kv_block="
-                    f"{bt.blocks_per_kv_block})."
-                )
-            if not (
-                bt.block_table.cpu.is_contiguous()
-                and bt.block_table.gpu.is_contiguous()
-                and bt.num_blocks_per_row.flags["C_CONTIGUOUS"]
-            ):
-                raise RuntimeError(
-                    "Unified KV async admission requires contiguous block "
-                    f"table buffers (group {kv_cache_gid})."
-                )
-            return (
-                bt.block_table.cpu,
-                bt.block_table.gpu,
-                torch.from_numpy(bt.num_blocks_per_row),
-            )
-
+        # Each group retains its own full tables and live row-length view.
         unified_kv_bt_cpu, unified_kv_bt_gpu, unified_kv_bt_row_lens = (
-            _unified_kv_bt_tensors(0)
+            static_cache.block_tables[0]
         )
 
         # Views over each stacked C4A family's shared block table, so sibling
@@ -2485,11 +2733,10 @@ class GPUModelRunner(
         # One slice object per family: object identity is the per-step cache
         # key used by the DeepSeek V4 builder.
         stacked_block_table_views: dict[int, tuple[torch.Tensor, int, int]] = {}
-        for family in self.input_batch.block_table.stacked_families:
-            assert family.block_buffer is not None
-            family_view = family.block_buffer.gpu[:, :num_reqs_padded]
-            family_size = len(family.group_indices)
-            for member_idx, gid in enumerate(family.group_indices):
+        for family_tensor, indices in static_cache.stacked_families:
+            family_view = family_tensor[:, :num_reqs_padded]
+            family_size = len(indices)
+            for member_idx, gid in enumerate(indices):
                 stacked_block_table_views[gid] = (family_view, member_idx, family_size)
 
         # P2 C4A group stacking: build once per family and hand the sibling
@@ -2497,47 +2744,43 @@ class GPUModelRunner(
         # member is a single attention group whose builder supports stacked
         # views, and no per-group feature (spec decode, ubatching, cascade
         # attention) needs an individual build.
-        stacked_family_members: dict[int, list[int]] = {}
+        stacked_family_members: dict[int, _StackedFamilyBuildInfo] = {}
         stacked_family_skip: set[int] = set()
         if ubatch_slices is None and self.speculative_config is None:
-            for family in self.input_batch.block_table.stacked_families:
+            for family in static_cache.stacked_family_candidates:
                 indices = family.group_indices
-                if len(indices) < 2:
-                    continue
-                if any(len(self.attn_groups[g]) != 1 for g in indices):
-                    continue
-                builders = [
-                    self.attn_groups[g][0].get_metadata_builder(0) for g in indices
-                ]
-                if len({type(builder) for builder in builders}) != 1 or not all(
-                    getattr(builder, "supports_stacked_family_build", False)
-                    for builder in builders
-                ):
-                    continue
                 if cascade_attn_prefix_lens and any(
                     cascade_attn_prefix_lens[g][0] for g in indices
                 ):
                     continue
-                stacked_family_members[indices[0]] = indices
+                stacked_family_members[indices[0]] = family
                 stacked_family_skip.update(indices[1:])
 
         def _fan_out_stacked_family(
-            members: list[int],
+            family: _StackedFamilyBuildInfo,
             rep_cm: CommonAttentionMetadata,
             template: AttentionMetadata,
         ) -> None:
             """Per-layer views of one family build for the sibling groups."""
             assert isinstance(attn_metadata, dict)
+            members = family.group_indices
             family_view = stacked_block_table_views.get(members[0])
             if family_view is not None and num_reqs_padded > num_reqs:
                 # One fill for every member's cudagraph padding rows.
-                family_view[0][:, num_reqs:].fill_(NULL_BLOCK_ID)
-            builder = self.attn_groups[members[0]][0].get_metadata_builder(0)
-            for member in members[1:]:
+                padding = family_view[0][:, num_reqs:]
+                padding.fill_(NULL_BLOCK_ID)
+                padding_fills.append(padding)
+                for member in members:
+                    self.input_batch.block_table[member].mark_dirty(
+                        num_reqs, num_reqs_padded
+                    )
+                    padding_groups.append(member)
+            builder = family.builder
+            for member, layer_names in zip(members[1:], family.layer_names[1:]):
                 cm_m = copy(rep_cm)
-                cm_m.block_table_tensor = self.input_batch.block_table[
-                    member
-                ].get_device_tensor(num_reqs_padded)
+                full_table = static_cache.block_tables[member][1]
+                assert full_table is not None
+                cm_m.block_table_tensor = full_table[:num_reqs_padded]
                 cm_m.slot_mapping = slot_mappings[member]
                 cm_m.unified_kv_group_idx = member
                 # Per-member admission tables. The family shares one backing
@@ -2549,7 +2792,7 @@ class GPUModelRunner(
                     cm_m.unified_kv_block_table_cpu,
                     cm_m.unified_kv_block_table_gpu,
                     cm_m.unified_kv_block_table_row_lens,
-                ) = _unified_kv_bt_tensors(member)
+                ) = static_cache.block_tables[member]
                 stacked_view = stacked_block_table_views.get(member)
                 cm_m.unified_kv_stacked_block_table = (
                     stacked_view[0] if stacked_view is not None else None
@@ -2561,7 +2804,8 @@ class GPUModelRunner(
                     stacked_view[2] if stacked_view is not None else None
                 )
                 view = builder.build_stacked_view(template, cm_m)
-                for layer_name in self.attn_groups[member][0].layer_names:
+                steady_entries.append((builder, view, cm_m))
+                for layer_name in layer_names:
                     attn_metadata[layer_name] = view
 
         if self.routed_experts_initialized:
@@ -2698,11 +2942,91 @@ class GPUModelRunner(
             # drain; flush_patches() re-establishes visibility before the
             # next block-row snapshot, miss detect, and step boundary.
             # NOTE: _worker_patch (single remap) stays synchronous — the
-            # conservation-mode writeback on_commit path drives it and its
-            # patch must land before the same layer's detect.
+            # conservation-mode publish-flip fallback drives it when the
+            # native extension is unavailable, and its patch must land
+            # before the same layer's detect.
             from vllm.v1.unified_kv.patch_worker import submit_patch
 
             submit_patch(lambda: _apply_remap_batch(remaps))
+
+        def _worker_patch_native(remaps, stream):
+            # Publish-time D-side flips (conservation writeback): the Python
+            # block-id mirror is updated here, while the persistent-table
+            # writes — pinned CPU cells plus one row DMA per touched row on
+            # the caller's stream (the main forward stream) — are batched
+            # into the native extension call.
+            from vllm.v1.unified_kv.worker_lru import cpp_worker_lru_module
+
+            cpp = cpp_worker_lru_module()
+            by_request: dict[tuple[str, int], list] = {}
+            for remap in remaps:
+                by_request.setdefault(
+                    (remap.request_id, remap.group_idx), []
+                ).append(remap)
+            if cpp is None:
+                # Extension absent: run the established inline patch.
+                for (request_id, group_idx), group in by_request.items():
+                    request = self.requests.get(request_id)
+                    if request is None:
+                        continue
+                    cols: list[int] = []
+                    block_ids: list[int] = []
+                    for remap in group:
+                        cols.append(remap.victim_logical_page_id)
+                        block_ids.append(-1)
+                        cols.append(remap.logical_page_id)
+                        block_ids.append(remap.target_block_id)
+                    self.input_batch.patch_block_table_entries(
+                        request, group_idx, cols, block_ids
+                    )
+                return
+            per_group: dict[int, list[tuple[int, int, int]]] = {}
+            for (request_id, group_idx), group in by_request.items():
+                request = self.requests.get(request_id)
+                if request is None:
+                    continue
+                mirror_row = request.block_ids[group_idx]
+                req_index = self.input_batch.req_id_to_index.get(request.req_id)
+                for remap in group:
+                    if not (
+                        0
+                        <= remap.victim_logical_page_id
+                        < len(mirror_row)
+                    ) or not (0 <= remap.logical_page_id < len(mirror_row)):
+                        raise IndexError(
+                            f"remap columns must be in [0, {len(mirror_row)}), "
+                            f"got victim={remap.victim_logical_page_id} "
+                            f"incoming={remap.logical_page_id}"
+                        )
+                    mirror_row[remap.victim_logical_page_id] = -1
+                    mirror_row[remap.logical_page_id] = remap.target_block_id
+                if req_index is None:
+                    # Departed request: its row may already serve another
+                    # request, so only the mirror above is updated.
+                    continue
+                cells = per_group.setdefault(group_idx, [])
+                for remap in group:
+                    cells.append((req_index, remap.victim_logical_page_id, -1))
+                    cells.append(
+                        (req_index, remap.logical_page_id, remap.target_block_id)
+                    )
+            for group_idx, cells in per_group.items():
+                block_table = self.input_batch.block_table[group_idx].block_table
+                rows_t = torch.tensor([cell[0] for cell in cells], dtype=torch.int64)
+                cols_t = torch.tensor([cell[1] for cell in cells], dtype=torch.int64)
+                vals_t = torch.tensor([cell[2] for cell in cells], dtype=torch.int64)
+                row_lens = torch.from_numpy(
+                    self.input_batch.block_table[group_idx].num_blocks_per_row
+                ).to(torch.int64)
+                cpp.apply_remap_patches(
+                    table_cpu=block_table.cpu,
+                    table_gpu=block_table.gpu,
+                    row_lens=row_lens,
+                    rows=rows_t,
+                    cols=cols_t,
+                    vals=vals_t,
+                    stream=stream,
+                )
 
         cm_base = CommonAttentionMetadata(            query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
             query_start_loc_cpu=self.query_start_loc.cpu[: num_reqs_padded + 1],
@@ -2747,6 +3071,7 @@ class GPUModelRunner(
             unified_kv_worker_row=_worker_row,
             unified_kv_worker_patch=_worker_patch,
             unified_kv_worker_patch_batch=_worker_patch_batch,
+            unified_kv_worker_patch_native=_worker_patch_native,
             unified_kv_row_index_map=self.input_batch.req_id_to_index,
             unified_kv_mirror_requests=self.requests,
             unified_kv_block_table_cpu=unified_kv_bt_cpu,
@@ -2847,6 +3172,7 @@ class GPUModelRunner(
             if ubid is None:
                 assert isinstance(attn_metadata, dict)
                 attn_metadata_dict = attn_metadata
+                steady_entries.append((builder, attn_metadata_i, common_attn_metadata))
             else:
                 assert isinstance(attn_metadata, list)
                 attn_metadata_dict = attn_metadata[ubid]
@@ -2880,7 +3206,7 @@ class GPUModelRunner(
                     cm.unified_kv_block_table_cpu,
                     cm.unified_kv_block_table_gpu,
                     cm.unified_kv_block_table_row_lens,
-                ) = _unified_kv_bt_tensors(kv_cache_gid)
+                ) = static_cache.block_tables[kv_cache_gid]
             cm.unified_kv_group_idx = kv_cache_gid
             stacked_view = stacked_block_table_views.get(kv_cache_gid)
             cm.unified_kv_stacked_block_table = (
@@ -2938,7 +3264,105 @@ class GPUModelRunner(
                 spec_decode_common_attn_metadata.unpadded(num_tokens, num_reqs)
             )
 
+        if steady_layout is not None:
+            assert isinstance(attn_metadata, dict)
+            self._record_steady_decode_attn_plan(
+                static_cache,
+                steady_layout,
+                attn_metadata,
+                steady_entries,
+                padding_fills,
+                padding_groups,
+            )
         return attn_metadata, spec_decode_common_attn_metadata
+
+    def _record_steady_decode_attn_plan(
+        self,
+        static_cache: _AttentionMetadataStaticCache,
+        layout: tuple,
+        attn_metadata: dict[str, Any],
+        entries: list[tuple[AttentionMetadataBuilder, Any, CommonAttentionMetadata]],
+        padding_fills: list[torch.Tensor],
+        padding_groups: list[int],
+    ) -> None:
+        """Keep this build for refreshing if every builder can refresh its part."""
+        if any(
+            isinstance(group.kv_cache_spec, EncoderOnlyAttentionSpec)
+            for group in self.kv_cache_config.kv_cache_groups
+        ):
+            return
+        index: dict[int, int] = {}
+        table_builders: dict[int, set[type]] = {}
+        for i, (builder, metadata, cm) in enumerate(entries):
+            if (
+                cm.encoder_seq_lens is not None
+                or cm.block_table_by_layer is not None
+                or not builder.supports_steady_decode_refresh(metadata)
+            ):
+                return
+            index[id(metadata)] = i
+            table_builders.setdefault(cm.block_table_tensor.data_ptr(), set()).add(
+                type(builder)
+            )
+        if any(
+            len(classes) > 1
+            and any(cls.steady_decode_refresh_writes_block_table for cls in classes)
+            for classes in table_builders.values()
+        ):
+            return
+        layers: list[tuple[str, int]] = []
+        for layer_name, metadata in attn_metadata.items():
+            entry = index.get(id(metadata))
+            if entry is None:
+                return
+            layers.append((layer_name, entry))
+        self._steady_decode_attn_plan = _SteadyDecodeAttnPlan(
+            static_cache,
+            self._get_unified_kv_worker_lru(),
+            layout,
+            entries,
+            layers,
+            padding_fills,
+            padding_groups,
+        )
+
+    def _refresh_steady_decode_attn_metadata(
+        self,
+        plan: _SteadyDecodeAttnPlan,
+        num_reqs: int,
+        num_reqs_padded: int,
+        max_seq_len: int,
+    ) -> dict[str, Any] | None:
+        """This step's metadata from ``plan``, or None if it needs a full build.
+
+        Mirrors the full build's per-step side effects: padding rows are
+        re-nulled, since the next commit restores them from the host table.
+        """
+        query_start_loc_cpu = self.query_start_loc.cpu[: num_reqs_padded + 1]
+        computed_starts = tuple(
+            int(value) for value in self.input_batch.num_computed_tokens_cpu[:num_reqs]
+        )
+        for padding in plan.padding_fills:
+            padding.fill_(NULL_BLOCK_ID)
+        block_table = self.input_batch.block_table
+        for kv_cache_gid in plan.padding_groups:
+            block_table[kv_cache_gid].mark_dirty(num_reqs, num_reqs_padded)
+        step_objects: dict[tuple[str, int], Any] = {}
+        refreshed = []
+        for builder, metadata, cm in plan.entries:
+            cm.query_start_loc_cpu = query_start_loc_cpu
+            cm.max_seq_len = max_seq_len
+            cm.unified_kv_computed_starts = computed_starts
+            new_metadata = builder.refresh_steady_decode(metadata, cm, step_objects)
+            if new_metadata is None:
+                return None
+            refreshed.append(new_metadata)
+        flush_step_work(step_objects)
+        plan.entries[:] = [
+            (builder, new_metadata, cm)
+            for (builder, _, cm), new_metadata in zip(plan.entries, refreshed)
+        ]
+        return {layer_name: refreshed[i] for layer_name, i in plan.layers}
 
     def _compute_cascade_attn_prefix_lens(
         self,
@@ -4570,6 +4994,27 @@ class GPUModelRunner(
         ):
             return None, None
 
+        # Views of the persistent slot-mapping buffers depend only on the
+        # padded token count while the tables and groups stay the same.
+        cacheable = ubatch_slices is None and not any(
+            isinstance(group.kv_cache_spec, EncoderOnlyAttentionSpec)
+            for group in self.kv_cache_config.kv_cache_groups
+        )
+        if cacheable:
+            cache_key = (
+                self.input_batch.block_table,
+                self.kv_cache_config,
+                num_tokens_padded,
+            )
+            cached = getattr(self, "_slot_mappings_cache", None)
+            if (
+                cached is not None
+                and cached[0][0] is cache_key[0]
+                and cached[0][1] is cache_key[1]
+                and cached[0][2] == num_tokens_padded
+            ):
+                return dict(cached[1]), dict(cached[2])
+
         def _get_slot_mapping(kv_cache_gid: int):
             assert num_reqs_padded is not None and num_tokens_padded is not None
             kv_cache_spec = self.kv_cache_config.kv_cache_groups[
@@ -4581,13 +5026,12 @@ class GPUModelRunner(
                     dtype=torch.int64,
                     device=self.device,
                 )
+                slot_mapping[num_tokens_unpadded:num_tokens_padded].fill_(-1)
             else:
                 blk_table = self.input_batch.block_table[kv_cache_gid]
+                # compute_slot_mapping already pads the entire persistent buffer.
+                # Dummy runs initialize their mappings separately.
                 slot_mapping = blk_table.slot_mapping.gpu[:num_tokens_padded]
-
-            # Fill unused with -1. Needed for reshape_and_cache in full cuda
-            # graph mode. `blk_table_tensor` -1 to match mamba PAD_SLOT_ID
-            slot_mapping[num_tokens_unpadded:num_tokens_padded].fill_(-1)
 
             return slot_mapping
 
@@ -4611,6 +5055,13 @@ class GPUModelRunner(
                 result.append(sliced_mappings)
             return slot_mappings_by_gid, result
 
+        if cacheable:
+            self._slot_mappings_cache = (
+                cache_key,
+                slot_mappings_by_gid,
+                slot_mappings_by_layer,
+            )
+            return dict(slot_mappings_by_gid), dict(slot_mappings_by_layer)
         return slot_mappings_by_gid, slot_mappings_by_layer
 
     def _is_all_reqs_chunked_prefill(self) -> bool:
@@ -4638,8 +5089,11 @@ class GPUModelRunner(
         # state update: _update_states may finish requests and condense
         # the batch, and _prepare_inputs snapshots the CPU block table —
         # both race the admission worker's late patches.
+        unified_kv_retire_deferred = False
         if self._unified_kv_drain_at_step_start:
-            self._drain_unified_kv_admission()
+            unified_kv_retire_deferred = self._drain_unified_kv_admission(
+                scheduler_output
+            )
 
         if self.routed_experts_initialized:
             self.routed_experts_capturer.clear_buffer()
@@ -4673,6 +5127,8 @@ class GPUModelRunner(
         ):
             # Update persistent batch states.
             deferred_state_corrections_fn = self._update_states(scheduler_output)
+            if unified_kv_retire_deferred:
+                self._retire_writebacks_before_commit()
             if has_kv_transfer_group():
                 set_generations = getattr(
                     get_kv_transfer_group(),
@@ -4711,7 +5167,21 @@ class GPUModelRunner(
                 if not has_kv_transfer_group():
                     # Return empty ModelRunnerOutput if no work to do.
                     return EMPTY_MODEL_RUNNER_OUTPUT
-                return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+                output = self.kv_connector_no_forward(
+                    scheduler_output, self.vllm_config
+                )
+                # This path still handles connector notifications but never
+                # reaches the post-forward fault check, and a producer engine
+                # fault is most likely exactly when nothing is schedulable.
+                from vllm.v1.unified_kv.peer_fetch import take_connector_fault
+
+                connector_fault = take_connector_fault()
+                if connector_fault is not None:
+                    raise RuntimeError(
+                        "Unified KV connector faulted with no schedulable "
+                        f"tokens (fault: {connector_fault})"
+                    )
+                return output
 
             if self.cache_config.kv_sharing_fast_prefill:
                 assert not self.num_prompt_logprobs, (
@@ -4867,6 +5337,7 @@ class GPUModelRunner(
                     num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
                     cascade_attn_prefix_lens=cascade_attn_prefix_lens,
                     slot_mappings=slot_mappings_by_group,
+                    steady_decode_reuse=True,
                 )
             )
 
@@ -4926,6 +5397,11 @@ class GPUModelRunner(
                 defer_finalize=defer_kv_connector_finalize,
             ) as kv_connector_output,
         ):
+            from vllm.v1.unified_kv.worker_placement import (
+                prepare_unified_kv_writeback_step,
+            )
+
+            prepare_unified_kv_writeback_step()
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
@@ -4935,7 +5411,10 @@ class GPUModelRunner(
             )
 
             from vllm.v1.unified_kv.config import get_unified_kv_config
-            from vllm.v1.unified_kv.peer_fetch import UKV_PEER_FETCH_FAULT_CTX_KEY
+            from vllm.v1.unified_kv.peer_fetch import (
+                UKV_PEER_FETCH_FAULT_CTX_KEY,
+                take_connector_fault,
+            )
 
             # The admission pipeline is drained at the top of the next
             # step (see _drain_unified_kv_admission); a failure there was
@@ -4944,6 +5423,11 @@ class GPUModelRunner(
             if not self._unified_kv_drain_at_step_start:
                 # Legacy placement: drain right after the forward pass.
                 self._drain_unified_kv_admission()
+            # Drained outside the consensus gate below: connector notification
+            # handling runs in get_finished regardless of split attention or TP
+            # width, so a fault latched there must still be reported when that
+            # gate does not apply.
+            connector_fault = take_connector_fault()
             if (
                 get_unified_kv_config().split_attention_enabled
                 and self.parallel_config.tensor_parallel_size > 1
@@ -4970,9 +5454,13 @@ class GPUModelRunner(
                     _fault_check_debug_enabled,
                 )
 
-                local_fault = get_forward_context().additional_kwargs.get(
-                    UKV_PEER_FETCH_FAULT_CTX_KEY
-                ) or self._unified_kv_deferred_admission_error
+                local_fault = (
+                    get_forward_context().additional_kwargs.get(
+                        UKV_PEER_FETCH_FAULT_CTX_KEY
+                    )
+                    or self._unified_kv_deferred_admission_error
+                    or connector_fault
+                )
                 self._unified_kv_deferred_admission_error = None
                 if _fault_check_debug_enabled():
                     self._fault_flag_cpu_np[0] = 1 if local_fault is not None else 0
@@ -4993,6 +5481,12 @@ class GPUModelRunner(
                         "(UNIFIED_KV_DEBUG_CHECK_FAULT=1) is off, so sibling "
                         "ranks are not being brought down in step."
                     )
+            elif connector_fault is not None:
+                # No consensus gate applies here, so there is nobody else to
+                # report this: raise on the spot rather than latch it forever.
+                raise RuntimeError(
+                    f"Unified KV connector faulted (fault: {connector_fault})"
+                )
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:
@@ -6392,6 +6886,8 @@ class GPUModelRunner(
                 of max_query_len. Used to profile attention workspace that
                 scales with context length.
         """
+        # Dummy batches reuse the persistent input and metadata buffers.
+        self._steady_decode_attn_plan = None
         mm_config = self.vllm_config.model_config.multimodal_config
         if mm_config and mm_config.mm_encoder_only:
             # The current dummy run only covers LM execution, so we can skip it.
@@ -6556,6 +7052,12 @@ class GPUModelRunner(
                 # remove_request() are visible to the attention metadata
                 # builder. Without this, stale block IDs from finished
                 # requests can corrupt Mamba state.
+                if self._unified_kv_worker_lru is not None:
+                    from vllm.v1.unified_kv.worker_placement import (
+                        retire_deferred_writebacks,
+                    )
+
+                    retire_deferred_writebacks()
                 self.input_batch.block_table.commit_block_table(num_reqs_padded)
 
                 pad_attn = cudagraph_runtime_mode == CUDAGraphMode.FULL
@@ -7174,6 +7676,10 @@ class GPUModelRunner(
         if hasattr(self, "cross_layers_kv_cache"):
             self.cross_layers_kv_cache = None
             self.cross_layers_attn_backend = None
+        self._attention_metadata_static_cache = None
+        self._steady_decode_attn_plan = None
+        self._slot_mappings_cache = None
+        self._swa_decode_groups = []
         if hasattr(self, "attn_groups"):
             self.attn_groups.clear()
         if hasattr(self, "kv_cache_config"):
@@ -7884,6 +8390,61 @@ class GPUModelRunner(
             f"!= kv_cache kernel_block_sizes {kernel_block_sizes}"
         )
 
+    def _configure_incremental_block_table_commit(self) -> None:
+        """Enable only audited, non-hybrid Unified KV consumer tables."""
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        tables = self.input_batch.block_table.block_tables
+        for table in tables:
+            table.set_incremental_commit(False)
+        config = get_unified_kv_config()
+        transfer = self.vllm_config.kv_transfer_config
+        is_consumer = config.role == "consumer" or (
+            config.role == "auto"
+            and transfer is not None
+            and transfer.is_kv_consumer
+            and not transfer.is_kv_producer
+        )
+        if not (
+            config.split_attention_enabled
+            and is_consumer
+            and self.device.type == "cuda"
+            and self._unified_kv_drain_at_step_start
+            and self.speculative_config is None
+            and not self.parallel_config.use_ubatching
+            and len(tables) == len(self.attn_groups)
+        ):
+            return
+
+        from vllm.models.deepseek_v4.sparse_mla import (
+            DeepseekV4FlashMLAMetadataBuilder,
+        )
+        from vllm.v1.attention.backends.mla.sparse_swa import (
+            DeepseekSparseSWAMetadataBuilder,
+        )
+
+        # These builders and their kernels read the persistent table; their
+        # temporary clamped tables do not alias it. In particular, compressor
+        # builders clamp in place and MUST keep the original full-copy path.
+        audited_builders = (
+            DeepseekV4FlashMLAMetadataBuilder,
+            DeepseekSparseSWAMetadataBuilder,
+        )
+        for table, groups in zip(tables, self.attn_groups):
+            enabled = (
+                not table.use_hybrid_blocks
+                and bool(groups)
+                and all(
+                    group.metadata_builders
+                    and all(
+                        type(builder) in audited_builders
+                        for builder in group.metadata_builders
+                    )
+                    for group in groups
+                )
+            )
+            table.set_incremental_commit(enabled)
+
     def _allocate_kv_cache_tensors(
         self, kv_cache_config: KVCacheConfig
     ) -> dict[str, torch.Tensor]:
@@ -8175,6 +8736,10 @@ class GPUModelRunner(
             kv_cache_config: Configuration for the KV cache, including the KV
             cache size of each layer
         """
+        self._attention_metadata_static_cache = None
+        self._steady_decode_attn_plan = None
+        self._slot_mappings_cache = None
+        self._swa_decode_groups = []
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
         self._mamba_bufs = None
@@ -8199,9 +8764,12 @@ class GPUModelRunner(
 
         # Reinitialize need to after initialize_attn_backend
         self.may_reinitialize_input_batch(kv_cache_config, kernel_block_sizes)
+        self._configure_incremental_block_table_commit()
+        self._get_attention_metadata_static_cache()
         kv_caches = self.initialize_kv_cache_tensors(
             kv_cache_config, kernel_block_sizes
         )
+        self._initialize_swa_decode_groups()
 
         if (
             self.speculative_config
@@ -8223,6 +8791,49 @@ class GPUModelRunner(
                 kv_transfer_group.register_kv_caches(kv_caches)
             kv_transfer_group.set_host_xfer_buffer_ops(copy_kv_blocks)
             self._register_csa_staging_providers(kv_caches, kv_transfer_group)
+
+    def _initialize_swa_decode_groups(self) -> None:
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        self._swa_decode_groups: list[DeepseekSparseSWADecodeGroup] = []
+        config = get_unified_kv_config()
+        if (
+            not config.enabled
+            or config.role != "consumer"
+            or not current_platform.is_cuda()
+            or self.device.type != "cuda"
+            or self.speculative_config is not None
+            or self.parallel_config.use_ubatching
+            or self.dcp_world_size != 1
+        ):
+            return
+
+        from vllm.v1.attention.backends.mla.sparse_swa import (
+            DeepseekSparseSWADecodeGroup,
+            DeepseekSparseSWAMetadataBuilder,
+        )
+        from vllm.v1.worker.block_table import BlockTable
+
+        members_by_spec: dict[
+            KVCacheSpec, list[tuple[DeepseekSparseSWAMetadataBuilder, BlockTable]]
+        ] = {}
+        for gid, attn_groups in enumerate(self.attn_groups):
+            # A packed KV group can contain SWA and another attention backend.
+            # Group by the builder's resolved spec, not the containing KV group.
+            for attn_group in attn_groups:
+                builder = attn_group.get_metadata_builder(0)
+                if type(builder) is not DeepseekSparseSWAMetadataBuilder:
+                    continue
+                table = self.input_batch.block_table[gid]
+                if table.pcp_world_size != 1 or table.dcp_world_size != 1:
+                    continue
+                members_by_spec.setdefault(builder.kv_cache_spec, []).append(
+                    (builder, table)
+                )
+
+        for members in members_by_spec.values():
+            if len(members) > 1:
+                self._swa_decode_groups.append(DeepseekSparseSWADecodeGroup(members))
 
     def _register_csa_staging_providers(
         self,

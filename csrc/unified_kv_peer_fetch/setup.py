@@ -4,11 +4,12 @@
 
 The TMA path is compiled only for sm_90+, so ``UKV_ENABLE_TMA`` is defined only
 when at least one target architecture provides the bulk-tensor instructions.
-Every other path is architecture independent.
+Every other path is architecture independent. Writeback descriptor layout and
+publication are shared with unified_kv_lru via ../unified_kv_writeback.cuh.
 
 Build with the repository-local interpreter::
 
-    ../../.vllm/bin/python setup.py build_ext --inplace
+    ../../.venv/bin/python setup.py build_ext --inplace
 """
 
 import os
@@ -129,6 +130,7 @@ setuptools.setup(
         CUDAExtension(
             name="unified_kv_peer_fetch",
             sources=[os.path.join(ROOT_DIR, "unified_kv_peer_fetch.cu")],
+            depends=[os.path.join(ROOT_DIR, "..", "unified_kv_writeback.cuh")],
             libraries=["cuda"],
             library_dirs=library_dirs,
             extra_compile_args={"cxx": CXX_FLAGS, "nvcc": NVCC_FLAGS},

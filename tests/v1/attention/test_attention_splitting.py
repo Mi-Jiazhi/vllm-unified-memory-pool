@@ -383,6 +383,7 @@ def test_prefill_split_across_ubatches(
 
 def test_build_attention_metadata_zeros_stale_is_prefilling():
     """_build_attention_metadata zeroes is_prefilling for padded rows."""
+    from types import SimpleNamespace
     from unittest.mock import MagicMock, patch
 
     from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -401,6 +402,16 @@ def test_build_attention_metadata_zeros_stale_is_prefilling():
         MagicMock()
     ]  # non-empty: skip early return
     runner.attn_groups = [[]]  # empty inner list: inner loop never runs
+    runner._attention_metadata_static_cache = None
+    table_gpu = torch.zeros((num_reqs_padded, 1), dtype=torch.int32)
+    runner.input_batch.block_table.__getitem__.return_value = SimpleNamespace(
+        blocks_per_kv_block=1,
+        block_table=SimpleNamespace(cpu=table_gpu.clone(), gpu=table_gpu),
+        num_blocks_per_row=torch.zeros(num_reqs_padded, dtype=torch.int32).numpy(),
+        get_device_tensor=lambda n: table_gpu[:n],
+        mark_dirty=MagicMock(),
+    )
+    runner.input_batch.block_table.stacked_families = []
     runner.input_batch.num_computed_tokens_cpu_tensor = num_computed
     runner.input_batch.num_prompt_tokens_cpu_tensor = num_prompt
     runner.optimistic_seq_lens_cpu = torch.tensor([100, 200, 300, 0, 0])

@@ -290,3 +290,584 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
     assert builder_calls == 4
     assert sparse_indices_third is not sparse_indices_fourth
     assert sparse_lens_third is not sparse_lens_fourth
+
+
+def _make_swa_builder(window: int = 8, block_size: int = 16):
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        DeepseekSparseSWAMetadataBuilder,
+    )
+
+    builder = object.__new__(DeepseekSparseSWAMetadataBuilder)
+    builder.layer_names = ["swa"]
+    builder.kv_cache_spec = None
+    builder.device = torch.device("cuda")
+    builder.window_size = window
+    builder.block_size = block_size
+    builder.max_model_len = 1024
+    builder.max_num_batched_tokens = 64
+    builder.decode_threshold = 1
+    builder._decode_group = None
+    builder._layer_types = {"swaonly"}
+    max_tokens = builder.max_num_batched_tokens
+    builder.token_to_req_indices = torch.zeros(
+        max_tokens, dtype=torch.int32, device=builder.device
+    )
+    builder.is_valid_token = torch.zeros(
+        max_tokens, dtype=torch.bool, device=builder.device
+    )
+    builder.decode_swa_indices = torch.zeros(
+        max_tokens, 1, window, dtype=torch.int32, device=builder.device
+    )
+    builder.decode_swa_lens = torch.zeros(
+        max_tokens, dtype=torch.int32, device=builder.device
+    )
+    builder.prefill_swa_indices = torch.zeros(
+        max_tokens, 1, window, dtype=torch.int32, device=builder.device
+    )
+    builder.prefill_swa_lens = torch.zeros(
+        max_tokens, dtype=torch.int32, device=builder.device
+    )
+    return builder
+
+
+def _make_swa_cm(block_table: torch.Tensor, slot_mapping: torch.Tensor):
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    device = block_table.device
+    num_reqs = block_table.shape[0]
+    query_start_loc = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
+    query_start_loc_cpu = torch.arange(num_reqs + 1, dtype=torch.int32)
+    seq_lens = torch.tensor([64, 96, 40, 128], dtype=torch.int32, device=device)
+    seq_lens = seq_lens[:num_reqs]
+    return CommonAttentionMetadata(
+        query_start_loc=query_start_loc,
+        query_start_loc_cpu=query_start_loc_cpu,
+        seq_lens=seq_lens,
+        seq_lens_cpu_upper_bound=seq_lens,
+        num_reqs=num_reqs,
+        num_actual_tokens=num_reqs,
+        max_query_len=1,
+        max_seq_len=int(seq_lens.max()),
+        block_table_tensor=block_table,
+        slot_mapping=slot_mapping,
+        positions=torch.zeros(num_reqs, dtype=torch.int64),
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_swa_update_block_table_matches_fresh_build():
+    """update_block_table must equal a fresh build on the same group inputs.
+
+    The packed-group metadata cache reuses one build across groups of the
+    same spec; this pins the per-group re-derivation (block table, slot
+    mapping, SWA window indices) against a from-scratch build.
+    """
+    import vllm.v1.attention.ops.flashmla as fm
+
+    ok, reason = fm.is_flashmla_sparse_supported()
+    if not ok:
+        pytest.skip(reason)
+
+    device = torch.device("cuda")
+    num_reqs, num_blocks, window = 4, 8, 8
+    table_a = torch.arange(num_reqs * num_blocks, dtype=torch.int32, device=device)
+    table_a = table_a.reshape(num_reqs, num_blocks) % 97
+    table_b = (table_a * 3 + 5) % 211
+    slots_a = torch.arange(num_reqs, dtype=torch.int64)
+    slots_b = slots_a + 100
+
+    builder_a = _make_swa_builder(window=window)
+    builder_b = _make_swa_builder(window=window)
+    cm_a = _make_swa_cm(table_a, slots_a)
+    cm_b = _make_swa_cm(table_b, slots_b)
+
+    meta_a = builder_a.build(common_prefix_len=0, common_attn_metadata=cm_a)
+    meta_b_fresh = builder_b.build(common_prefix_len=0, common_attn_metadata=cm_b)
+    meta_b_upd = builder_a.update_block_table(
+        meta_a, cm_b.block_table_tensor, cm_b.slot_mapping
+    )
+
+    assert meta_b_upd is not meta_a
+    assert meta_b_upd.block_table is cm_b.block_table_tensor
+    assert meta_b_upd.slot_mapping is cm_b.slot_mapping
+    for field in (
+        "is_valid_token",
+        "token_to_req_indices",
+        "decode_swa_indices",
+        "decode_swa_lens",
+    ):
+        got = getattr(meta_b_upd, field)
+        want = getattr(meta_b_fresh, field)
+        assert torch.equal(got, want), field
+    # Cross-group shared fields stay identical objects/values.
+    assert meta_b_upd.seq_lens is meta_a.seq_lens
+    assert meta_b_upd.unified_kv_request_ids is meta_a.unified_kv_request_ids
+
+
+def _make_swa_decode_members(num_groups: int, window: int):
+    from types import SimpleNamespace
+
+    members = []
+    for gid in range(num_groups):
+        builder = _make_swa_builder(window=window)
+        # Deliberately vary row stride; groups do not share physical indices.
+        storage = torch.arange(
+            8 * (80 + gid), dtype=torch.int32, device="cuda"
+        ).reshape(8, 80 + gid)
+        table = SimpleNamespace(
+            block_table=SimpleNamespace(gpu=(storage + 1000 * gid)[:, :80]),
+            slot_mapping=SimpleNamespace(
+                gpu=torch.full((64,), -1, dtype=torch.int64, device="cuda")
+            ),
+            pcp_world_size=1,
+            dcp_world_size=1,
+        )
+        members.append((builder, table))
+    return members
+
+
+def _disable_swa_tile_scheduler(monkeypatch):
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        DeepseekSparseSWAMetadataBuilder,
+    )
+
+    monkeypatch.setattr(
+        DeepseekSparseSWAMetadataBuilder,
+        "build_tile_scheduler",
+        lambda self, count: dict.fromkeys(("swaonly", "c4a", "c128a", "c4a_remote")),
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("num_groups", [3, 10])
+@pytest.mark.parametrize("window", [8, 80, 1031])
+def test_grouped_swa_decode_matches_per_group(monkeypatch, num_groups, window):
+    from dataclasses import replace
+
+    import vllm.v1.attention.backends.mla.sparse_swa as swa
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    _disable_swa_tile_scheduler(monkeypatch)
+    members = _make_swa_decode_members(num_groups, window)
+    references = [_make_swa_builder(window=window) for _ in members]
+    group = swa.DeepseekSparseSWADecodeGroup(members)
+    descriptor_ptr = group.descriptors.data_ptr()
+    buffer_names = (
+        "is_valid_token",
+        "token_to_req_indices",
+        "decode_swa_indices",
+        "decode_swa_lens",
+    )
+    addresses = [
+        tuple(getattr(builder, name).data_ptr() for name in buffer_names)
+        + (table.block_table.gpu.data_ptr(), table.slot_mapping.gpu.data_ptr())
+        for builder, table in members
+    ]
+    calls = 0
+    kernel = swa._compute_grouped_swa_decode_kernel
+
+    class CountLaunches:
+        def __getitem__(self, grid):
+            launch = kernel[grid]
+
+            def run(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return launch(*args, **kwargs)
+
+            return run
+
+    monkeypatch.setattr(swa, "_compute_grouped_swa_decode_kernel", CountLaunches())
+    seq_lens = torch.empty(8, dtype=torch.int32, device="cuda")
+    previous_query = None
+    # Equal-sized consecutive steps must still rebuild; then shrink and grow.
+    steps = [(6, 8), (6, 8), (2, 4), (7, 8), (8, 8), (3, 3), (0, 4)]
+    for step, (actual, padded) in enumerate(steps):
+        calls_before = calls
+        query_cpu = torch.arange(padded + 1, dtype=torch.int32).clamp_max_(actual)
+        assert query_cpu is not previous_query
+        previous_query = query_cpu
+        seq_cpu = torch.tensor([1, 7, 16, 17, 63, 90, 1024, 1055], dtype=torch.int32)
+        seq_cpu.add_(step)
+        seq_lens.copy_(seq_cpu)
+        cms = []
+        expected = []
+        query_gpu = query_cpu.to("cuda")
+        for gid, ((builder, table), reference) in enumerate(
+            zip(members, references, strict=True)
+        ):
+            table.block_table.gpu.add_(step + 1)
+            slots = table.slot_mapping.gpu
+            slots.fill_(-1)
+            slots[:actual] = torch.arange(actual, dtype=torch.int64, device="cuda")
+            if actual and gid % 2:
+                slots[gid % actual] = -1
+            builder.decode_swa_lens.fill_(123)
+            builder.token_to_req_indices.fill_(123)
+            builder.is_valid_token.fill_(True)
+            cm = CommonAttentionMetadata(
+                query_start_loc=query_gpu,
+                query_start_loc_cpu=query_cpu,
+                seq_lens=seq_lens[:padded],
+                seq_lens_cpu_upper_bound=seq_cpu[:padded],
+                num_reqs=padded,
+                num_actual_tokens=padded,
+                max_query_len=1,
+                max_seq_len=1200,
+                block_table_tensor=table.block_table.gpu[:padded],
+                # Exercise a slot view larger than the unpadded metadata, too.
+                slot_mapping=slots[:8],
+            )
+            cms.append(cm)
+            expected.append(reference.build(0, cm))
+
+        def unexpected_repeat(*args, **kwargs):
+            pytest.fail("grouped decode must not rebuild the CPU token map")
+
+        with monkeypatch.context() as grouped_only:
+            grouped_only.setattr(torch, "repeat_interleave", unexpected_repeat)
+            metadata = [members[0][0].build(0, cms[0])]
+            for (builder, _), cm in zip(members[1:], cms[1:], strict=True):
+                metadata.append(
+                    builder.update_block_table(
+                        metadata[0], cm.block_table_tensor, cm.slot_mapping
+                    )
+                )
+            # Capture builds every member separately; no buffers may be swapped.
+            for (builder, _), cm in zip(members, cms, strict=True):
+                captured = builder.build_for_cudagraph_capture(cm)
+                for name in buffer_names:
+                    assert getattr(captured, name).untyped_storage().data_ptr() == (
+                        getattr(builder, name).untyped_storage().data_ptr()
+                    )
+        assert calls == calls_before + 1
+        assert group.query_start_loc_cpu is query_cpu
+        assert group.num_actual_tokens == actual
+        assert group.num_decode_tokens == padded
+        assert group.descriptors.data_ptr() == descriptor_ptr
+
+        for gid, ((builder, table), got, want) in enumerate(
+            zip(members, metadata, expected, strict=True)
+        ):
+            assert got.block_table is cms[gid].block_table_tensor
+            assert got.slot_mapping is cms[gid].slot_mapping
+            assert torch.equal(got.is_valid_token, want.is_valid_token)
+            assert torch.equal(got.token_to_req_indices, want.token_to_req_indices)
+            assert torch.equal(got.decode_swa_lens, want.decode_swa_lens)
+            valid = want.is_valid_token[:padded]
+            # The old kernel leaves invalid-token indices undefined. For every
+            # valid token compare the entire window, including its -1 suffix.
+            assert torch.equal(
+                got.decode_swa_indices[valid], want.decode_swa_indices[valid]
+            )
+            assert torch.count_nonzero(builder.decode_swa_lens[padded:]) == 0
+            assert torch.count_nonzero(builder.token_to_req_indices[actual:]) == 0
+            assert torch.count_nonzero(builder.is_valid_token[actual:]) == 0
+            current = tuple(
+                getattr(builder, name).data_ptr() for name in buffer_names
+            ) + (table.block_table.gpu.data_ptr(), table.slot_mapping.gpu.data_ptr())
+            assert current == addresses[gid]
+            for name in buffer_names:
+                assert getattr(got, name).untyped_storage().data_ptr() == (
+                    getattr(builder, name).untyped_storage().data_ptr()
+                )
+            assert got.seq_lens is metadata[0].seq_lens
+
+        # A fresh view with identical values must not hit the previous-step key.
+        next_query = query_cpu.view_as(query_cpu)
+        next_metadata = replace(metadata[0], query_start_loc_cpu=next_query)
+        members[-1][0].update_block_table(
+            next_metadata, cms[-1].block_table_tensor, cms[-1].slot_mapping
+        )
+        assert calls == calls_before + 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_grouped_swa_decode_rejects_nonidentity_requests(monkeypatch):
+    from dataclasses import replace
+
+    import vllm.v1.attention.backends.mla.sparse_swa as swa
+
+    _disable_swa_tile_scheduler(monkeypatch)
+    members = _make_swa_decode_members(3, 8)
+    group = swa.DeepseekSparseSWADecodeGroup(members)
+    builder, table = members[0]
+    slots = table.slot_mapping.gpu[:4]
+    slots[:2] = 0
+    cm = _make_swa_cm(table.block_table.gpu[:4], slots)
+    # The second token belongs to request 2, not request 1.
+    query_cpu = torch.tensor([0, 1, 1, 2, 2], dtype=torch.int32)
+    cm = replace(
+        cm, query_start_loc_cpu=query_cpu, query_start_loc=query_cpu.to("cuda")
+    )
+    assert not group.ensure(query_cpu, cm.seq_lens, cm.num_actual_tokens)
+    got = builder.build(0, cm)
+    want = _make_swa_builder().build(0, cm)
+    assert torch.equal(got.token_to_req_indices, want.token_to_req_indices)
+    assert got.token_to_req_indices.tolist() == [0, 2]
+    assert torch.equal(got.decode_swa_lens, want.decode_swa_lens)
+    assert torch.equal(got.decode_swa_indices[:2], want.decode_swa_indices[:2])
+    assert not group._ready
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_grouped_swa_decode_refresh_preserves_descriptor(monkeypatch):
+    import vllm.v1.attention.backends.mla.sparse_swa as swa
+
+    _disable_swa_tile_scheduler(monkeypatch)
+    members = _make_swa_decode_members(3, 8)
+    group = swa.DeepseekSparseSWADecodeGroup(members)
+    descriptor = group.descriptors
+    expected = descriptor.clone()
+    query = torch.arange(5, dtype=torch.int32)
+    seq_lens = torch.full((4,), 64, dtype=torch.int32, device="cuda")
+    assert group.ensure(query, seq_lens, 4)
+    descriptor.zero_()
+    group.refresh()
+    assert group.descriptors is descriptor
+    assert torch.equal(descriptor, expected)
+    assert group.query_start_loc_cpu is None
+    assert not group._ready
+    for builder, table in members:
+        table.slot_mapping.gpu[:4] = 0
+        builder.decode_swa_lens.fill_(123)
+    assert group.ensure(query, seq_lens, 4)
+    for builder, _ in members:
+        assert builder.decode_swa_lens[:4].tolist() == [8] * 4
+        assert torch.count_nonzero(builder.decode_swa_lens[4:]) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_grouped_swa_decode_captured_consumers_keep_member_buffers(monkeypatch):
+    from dataclasses import replace
+
+    import vllm.v1.attention.backends.mla.sparse_swa as swa
+
+    _disable_swa_tile_scheduler(monkeypatch)
+    members = _make_swa_decode_members(3, 8)
+    swa.DeepseekSparseSWADecodeGroup(members)
+    _, first_table = members[0]
+    base = _make_swa_cm(
+        first_table.block_table.gpu[:4], first_table.slot_mapping.gpu[:4]
+    )
+    captured_metadata = []
+    for builder, table in members:
+        cm = replace(
+            base,
+            block_table_tensor=table.block_table.gpu[:4],
+            slot_mapping=table.slot_mapping.gpu[:4],
+        )
+        captured_metadata.append(builder.build_for_cudagraph_capture(cm))
+
+    fields = (
+        "is_valid_token",
+        "token_to_req_indices",
+        "decode_swa_indices",
+        "decode_swa_lens",
+    )
+    # The runner builds metadata outside the model graph. Capture consumers
+    # of those exact views, then update via the ordinary build/update path.
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        snapshots = [
+            [getattr(metadata, field).clone() for field in fields]
+            for metadata in captured_metadata
+        ]
+
+    for actual in (2, 4, 1):
+        query_cpu = torch.arange(5, dtype=torch.int32).clamp_max_(actual)
+        base = replace(
+            base,
+            query_start_loc_cpu=query_cpu,
+            query_start_loc=query_cpu.to("cuda"),
+        )
+        base.seq_lens.add_(1)
+        cms = []
+        for _, table in members:
+            table.block_table.gpu.add_(10)
+            table.slot_mapping.gpu.fill_(-1)
+            table.slot_mapping.gpu[:actual] = 0
+            cms.append(
+                replace(
+                    base,
+                    block_table_tensor=table.block_table.gpu[:4],
+                    slot_mapping=table.slot_mapping.gpu[:4],
+                )
+            )
+        representative = members[0][0].build(0, cms[0])
+        for (builder, _), cm in zip(members[1:], cms[1:], strict=True):
+            builder.update_block_table(
+                representative, cm.block_table_tensor, cm.slot_mapping
+            )
+        graph.replay()
+        for snapshot, cm in zip(snapshots, cms, strict=True):
+            want = _make_swa_builder().build(0, cm)
+            valid, token_map, indices, lens = snapshot
+            assert torch.equal(valid, want.is_valid_token)
+            assert torch.equal(token_map[:actual], want.token_to_req_indices)
+            assert torch.count_nonzero(token_map[actual:]) == 0
+            assert torch.equal(lens, want.decode_swa_lens)
+            assert torch.equal(indices[valid], want.decode_swa_indices[valid])
+
+
+@pytest.mark.cpu_test
+def test_grouped_swa_decode_does_not_retain_replaced_builders():
+    import weakref
+    from types import SimpleNamespace
+
+    import vllm.v1.attention.backends.mla.sparse_swa as swa
+
+    def make_member():
+        builder = object.__new__(swa.DeepseekSparseSWAMetadataBuilder)
+        builder.device = torch.device("cpu")
+        builder.window_size = 8
+        builder.block_size = 16
+        builder.decode_swa_lens = torch.zeros(8, dtype=torch.int32)
+        builder.decode_swa_indices = torch.zeros((8, 1, 8), dtype=torch.int32)
+        builder.is_valid_token = torch.zeros(8, dtype=torch.bool)
+        builder.token_to_req_indices = torch.zeros(8, dtype=torch.int32)
+        table = SimpleNamespace(
+            block_table=SimpleNamespace(gpu=torch.zeros((2, 4), dtype=torch.int32)),
+            slot_mapping=SimpleNamespace(gpu=torch.zeros(8, dtype=torch.int64)),
+        )
+        return builder, table
+
+    members = [make_member(), make_member()]
+    refs = [weakref.ref(builder) for builder, _ in members]
+    with torch.inference_mode():
+        group = swa.DeepseekSparseSWADecodeGroup(members)
+    assert group.descriptors.shape == (2, 8)
+    assert not group.descriptors.is_inference()
+    group.refresh()
+    del members
+    assert all(ref() is None for ref in refs)
+
+
+def test_grouped_swa_decode_binding_uses_each_builder_spec(monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import vllm.v1.attention.backends.mla.sparse_swa as swa
+    import vllm.v1.unified_kv.config as config_mod
+    import vllm.v1.worker.gpu_model_runner as runner_mod
+    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+
+    spec = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        sliding_window=128,
+        model_version="deepseek_v4",
+    )
+    builders = []
+    for builder_spec in (spec, spec, replace(spec, sliding_window=256)):
+        builder = object.__new__(swa.DeepseekSparseSWAMetadataBuilder)
+        builder.kv_cache_spec = builder_spec
+        builder._decode_group = None
+        builders.append(builder)
+
+    def attn_group(builder):
+        return SimpleNamespace(get_metadata_builder=lambda ubid: builder)
+
+    tables = [
+        SimpleNamespace(pcp_world_size=1, dcp_world_size=1) for _ in builders
+    ]
+    runner = object.__new__(runner_mod.GPUModelRunner)
+    runner.device = torch.device("cuda")
+    runner.speculative_config = None
+    runner.parallel_config = SimpleNamespace(use_ubatching=False)
+    runner.dcp_world_size = 1
+    runner.input_batch = SimpleNamespace(block_table=tables)
+    runner.attn_groups = [
+        [attn_group(object()), attn_group(builders[0])],
+        [attn_group(builders[1]), attn_group(object())],
+        [attn_group(builders[2])],
+    ]
+    config = SimpleNamespace(enabled=True, role="consumer")
+    monkeypatch.setattr(config_mod, "get_unified_kv_config", lambda: config)
+    monkeypatch.setattr(runner_mod.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        swa,
+        "DeepseekSparseSWADecodeGroup",
+        lambda members: SimpleNamespace(members=members),
+    )
+    runner._initialize_swa_decode_groups()
+    assert len(runner._swa_decode_groups) == 1
+    members = runner._swa_decode_groups[0].members
+    assert len(members) == 2
+    for index, (builder, table) in enumerate(members):
+        assert builder is builders[index]
+        assert table is tables[index]
+
+    for owner, attribute, disabled_value in (
+        (config, "enabled", False),
+        (config, "role", "producer"),
+        (runner, "device", torch.device("cpu")),
+        (runner, "speculative_config", object()),
+        (runner.parallel_config, "use_ubatching", True),
+        (runner, "dcp_world_size", 2),
+        (tables[0], "pcp_world_size", 2),
+        (tables[0], "dcp_world_size", 2),
+    ):
+        original = getattr(owner, attribute)
+        setattr(owner, attribute, disabled_value)
+        runner._initialize_swa_decode_groups()
+        assert not runner._swa_decode_groups
+        setattr(owner, attribute, original)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_compressor_update_block_table_matches_fresh_build():
+    from vllm.models.deepseek_v4.compressor import CompressorMetadataBuilder
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    device = torch.device("cuda")
+    num_reqs, num_blocks = 4, 8
+    table_a = (torch.arange(num_reqs * num_blocks, dtype=torch.int32) % 97).reshape(
+        num_reqs, num_blocks
+    )
+    table_b = ((table_a * 3 + 5) % 211).to(device)
+    table_a = table_a.to(device)
+
+    def make_builder():
+        builder = object.__new__(CompressorMetadataBuilder)
+        builder.block_size = 16
+        builder.layer_names = ["c4"]
+        builder.kv_cache_spec = None
+        builder.device = device
+        builder.token_to_req_indices = torch.zeros(64, dtype=torch.int32)
+        return builder
+
+    def make_cm(table):
+        query_start_loc = torch.arange(num_reqs + 1, dtype=torch.int32)
+        return CommonAttentionMetadata(
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc,
+            seq_lens=torch.tensor([64, 96, 40, 128], dtype=torch.int32),
+            num_reqs=num_reqs,
+            num_actual_tokens=num_reqs,
+            max_query_len=1,
+            max_seq_len=128,
+            block_table_tensor=table,
+            slot_mapping=torch.arange(num_reqs, dtype=torch.int64),
+            positions=torch.zeros(num_reqs, dtype=torch.int64),
+        )
+
+    builder_a = make_builder()
+    builder_b = make_builder()
+    meta_a = builder_a.build(common_prefix_len=0, common_attn_metadata=make_cm(table_a))
+    meta_b_fresh = builder_b.build(
+        common_prefix_len=0, common_attn_metadata=make_cm(table_b)
+    )
+    meta_b_upd = builder_a.update_block_table(
+        meta_a, table_b, torch.arange(num_reqs, dtype=torch.int64)
+    )
+
+    assert meta_b_upd.block_table is meta_b_fresh.block_table
+    assert torch.equal(meta_b_upd.slot_mapping, meta_b_fresh.slot_mapping)
+    assert meta_b_upd.block_size == meta_b_fresh.block_size
+    assert torch.equal(
+        meta_b_upd.token_to_req_indices, meta_b_fresh.token_to_req_indices
+    )

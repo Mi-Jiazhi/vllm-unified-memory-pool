@@ -32,6 +32,7 @@ import socket
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from threading import Lock, RLock
 from typing import Any
 
 import torch
@@ -39,6 +40,9 @@ import torch
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+# Serialize ownership selection, READY and IPC teardown, never reference hot paths.
+_WRITEBACK_BINDING_LOCK = RLock()
 
 # ForwardContext.additional_kwargs key used to defer a fault raised mid-forward
 # until every TP rank can reach consensus and raise together (see
@@ -64,6 +68,39 @@ _PEER_FETCH_STRICT = os.environ.get("UNIFIED_KV_PEER_FETCH_STRICT", "1") == "1"
 
 def peer_fetch_strict() -> bool:
     return _PEER_FETCH_STRICT
+
+
+# Faults detected outside the forward pass -- connector notification handling
+# runs in get_finished, after this step's fault check already consumed its
+# input -- are latched here instead of raised on the spot. Raising there would
+# unwind one rank while its siblings proceed into the next collective and hang.
+# The model runner drains this latch on the next step: under the debug fault
+# consensus every rank then aborts together, and by default (consensus off) the
+# faulting rank aborts alone -- the same accepted trade the fetch path already
+# makes, but now at a point that at least reports. First fault wins: with the
+# engine already aborting, later ones are symptoms.
+_DEFERRED_CONNECTOR_FAULT: tuple[str, str] | None = None
+_DEFERRED_FAULT_LOCK = Lock()
+
+
+def latch_connector_fault(source: str, detail: str) -> None:
+    """Record a connector-side fault for the next TP consensus point."""
+    global _DEFERRED_CONNECTOR_FAULT
+    # Logged on the spot: the drain below only runs from the model runner, so a
+    # fault latched while no further step is executed would leave no trace.
+    logger.error("Unified KV connector fault (%s): %s", source, detail)
+    with _DEFERRED_FAULT_LOCK:
+        if _DEFERRED_CONNECTOR_FAULT is None:
+            _DEFERRED_CONNECTOR_FAULT = (source, detail)
+
+
+def take_connector_fault() -> tuple[str, str] | None:
+    """Consume the latched connector fault, if any."""
+    global _DEFERRED_CONNECTOR_FAULT
+    with _DEFERRED_FAULT_LOCK:
+        fault = _DEFERRED_CONNECTOR_FAULT
+        _DEFERRED_CONNECTOR_FAULT = None
+        return fault
 
 
 class PeerFetchFault(RuntimeError):
@@ -230,6 +267,13 @@ class PeerFetchGeometry:
             )
 
 
+# WritebackDescriptor header layout (csrc/unified_kv_peer_fetch): four uint32
+# (ready, entry_count, layer_index, reserved), three uint64 (writeback_seq,
+# required_fetch_seq, completion_seq), then two int32 (fault_code,
+# fault_detail). The entries array follows; poll only ever needs the header.
+_WRITEBACK_HEADER_BYTES = 48
+
+
 class PeerFetchSession:
     """One consumer worker's peer-fetch session against one producer rank.
 
@@ -323,6 +367,12 @@ class PeerFetchSession:
         self._conserve_pool = bool(config.conserve_pool)
         self._writeback_next_seq = 0
         self._writeback_inflight: dict[int, int] = {}
+        self._native_writeback_ledger = None
+        self._native_writeback_binding = False
+        self._reference_writeback_bound = False
+        # Lazily allocated pinned staging for read_writeback_descriptors_selected.
+        self._writeback_status_pinned: torch.Tensor | None = None
+        self._writeback_status_stream: torch.cuda.Stream | None = None
         try:
             if self._writeback_enabled:
                 descriptor_bytes = self._writeback_descriptor_slots * int(
@@ -564,22 +614,35 @@ class PeerFetchSession:
         layer_index_by_name: Mapping[str, int],
     ) -> None:
         """Record ``UKV_GPU_READY``: the producer's engine is resident."""
-        if self._closed:
-            raise RuntimeError("peer fetch session is closed")
-        self._capabilities = dict(capabilities)
-        self._layer_index_by_name = {
-            str(name): int(index) for name, index in layer_index_by_name.items()
-        }
-        self._rejected = None
-        self._ready = True
-        logger.info(
-            "Unified KV peer fetch READY (tma=%s, layers=%d, caps=%s)",
-            self._use_tma,
-            len(self._layer_index_by_name),
-            self._capabilities,
-        )
-        self._maybe_start_writeback_watchdog()
-        self._maybe_start_pf_watchdog()
+        with _WRITEBACK_BINDING_LOCK:
+            if self._closed:
+                raise RuntimeError("peer fetch session is closed")
+            if getattr(self, "_native_writeback_binding", False):
+                raise RuntimeError("native writeback ledger binding is in progress")
+            native_ledger = getattr(self, "_native_writeback_ledger", None)
+            if native_ledger is not None:
+                # Validate against the native mapping before changing session state.
+                native_ledger.activate(
+                    {
+                        str(name): int(index)
+                        for name, index in layer_index_by_name.items()
+                    }
+                )
+            self._capabilities = dict(capabilities)
+            self._layer_index_by_name = {
+                str(name): int(index) for name, index in layer_index_by_name.items()
+            }
+            self._rejected = None
+            self._ready = True
+            logger.info(
+                "Unified KV peer fetch READY (tma=%s, layers=%d, caps=%s)",
+                self._use_tma,
+                len(self._layer_index_by_name),
+                self._capabilities,
+            )
+            if native_ledger is None:
+                self._maybe_start_writeback_watchdog()
+                self._maybe_start_pf_watchdog()
 
     def _maybe_start_pf_watchdog(self) -> None:
         """Debug watchdog (UNIFIED_KV_PF_WATCHDOG=1): record control state.
@@ -1102,6 +1165,7 @@ class PeerFetchSession:
         entries: Sequence[Sequence[int]],
     ) -> None:
         """Publish one writeback descriptor into the mapped consumer region."""
+        self._require_reference_writeback("publish_writeback")
         if not self._writeback_enabled:
             raise RuntimeError("Unified KV writeback is not enabled")
         if not entries:
@@ -1127,6 +1191,73 @@ class PeerFetchSession:
             self._writeback_descriptor_slots,
         )
         return tuple(tuple(int(value) for value in row) for row in values)
+
+    def read_writeback_descriptors_selected(
+        self, slots: Sequence[int]
+    ) -> dict[int, tuple[int, ...]]:
+        """Read only the requested descriptors' completion headers.
+
+        Each ``_WRITEBACK_HEADER_BYTES`` header is DMA'd straight into pinned
+        host memory, so a per-layer drain pays one short device-to-host copy
+        per in-flight slot instead of the full table's synchronous pageable
+        reads in ``read_writeback_descriptors``. Row order matches the
+        extension's ``read_writeback_descriptors`` rows.
+        """
+        if not self._writeback_enabled or not slots:
+            return {}
+        slot_bytes = int(self._ext.writeback_descriptor_bytes())
+        raw = self._ext.view_bytes(
+            self._writeback_descriptor_ptr,
+            self._writeback_descriptor_slots * slot_bytes,
+            self._device,
+        )
+        headers = torch.as_strided(
+            raw,
+            (self._writeback_descriptor_slots, _WRITEBACK_HEADER_BYTES),
+            (slot_bytes, 1),
+        )
+        pinned = self._writeback_status_pinned
+        if pinned is None:
+            with torch.inference_mode(False):
+                pinned = torch.zeros(
+                    (self._writeback_descriptor_slots, _WRITEBACK_HEADER_BYTES),
+                    dtype=torch.uint8,
+                    pin_memory=True,
+                )
+            self._writeback_status_pinned = pinned
+        # The descriptor state is written by the producer's kernel, never by
+        # ops on this process's compute stream, so the reads must not order
+        # behind (and wait on) queued attention work. A dedicated side stream
+        # reproduces the legacy blocking-memcpy semantics the full-table read
+        # had: wait only for the copy itself, not for the model stream.
+        stream = self._writeback_status_stream
+        if stream is None:
+            stream = torch.cuda.Stream(device=self._device)
+            self._writeback_status_stream = stream
+        selected_slots = dict.fromkeys(slots)
+        with torch.cuda.stream(stream):
+            for row, slot in enumerate(selected_slots):
+                if not 0 <= slot < self._writeback_descriptor_slots:
+                    raise IndexError(
+                        f"writeback descriptor slot out of range: {slot}"
+                    )
+                pinned[row].copy_(headers[slot], non_blocking=True)
+        stream.synchronize()
+        states: dict[int, tuple[int, ...]] = {}
+        for row, slot in enumerate(selected_slots):
+            pinned_row = pinned[row]
+            row32 = pinned_row.view(torch.int32)
+            row64 = pinned_row.view(torch.int64)
+            states[slot] = (
+                int(row32[0]),   # ready
+                int(row64[2]),   # writeback_seq
+                int(row64[4]),   # completion_seq
+                int(row32[10]),  # fault_code
+                int(row32[11]),  # fault_detail
+                int(row64[3]),   # required_fetch_seq
+                int(row32[2]),   # layer_index
+            )
+        return states
 
     @property
     def writeback_enabled(self) -> bool:
@@ -1174,6 +1305,115 @@ class PeerFetchSession:
             ),
         )
 
+    def _bind_native_writeback_ledger(
+        self, coordinator, *, task_capacity, completion_capacity
+    ) -> None:
+        """Transfer an unused session's writeback resources to one native owner."""
+        with _WRITEBACK_BINDING_LOCK:
+            if getattr(self, "_native_writeback_ledger", None) is not None:
+                raise RuntimeError("session already has a native writeback ledger")
+            if getattr(self, "_native_writeback_binding", False):
+                raise RuntimeError("native writeback ledger binding is in progress")
+            if getattr(self, "_reference_writeback_bound", False):
+                raise RuntimeError(
+                    "session already has a reference writeback coordinator"
+                )
+            if self._closed or not self._writeback_enabled:
+                raise RuntimeError("writeback session is not open")
+            scratch = coordinator.scratch
+            with coordinator._lock, scratch._lock:
+                if (
+                    coordinator._native_writeback_ledger is not None
+                    or scratch._native_writeback_ledger is not None
+                ):
+                    raise RuntimeError(
+                        "coordinator or scratch already has a native owner"
+                    )
+                if (
+                    coordinator._native_writeback_binding
+                    or scratch._native_writeback_binding
+                ):
+                    raise RuntimeError("native writeback ledger binding is in progress")
+                # Native construction/activation may release the GIL. Reject legacy
+                # writers before inspecting or transferring either Python allocator.
+                self._native_writeback_binding = True
+                coordinator._native_writeback_binding = True
+                scratch._native_writeback_binding = True
+                try:
+                    if self._writeback_inflight or self._writeback_next_seq:
+                        raise RuntimeError(
+                            "native writeback binding requires unused descriptors"
+                        )
+                    if (
+                        coordinator._pending
+                        or coordinator._backups
+                        or coordinator._transactions
+                        or coordinator._descriptor_keys
+                        or scratch._backups
+                        or any(backup is not None for backup in scratch._slot_backups)
+                        or sorted(scratch._free_slots) != list(range(scratch.num_slots))
+                    ):
+                        raise RuntimeError(
+                            "native writeback binding requires inactive scratch"
+                        )
+                    if (
+                        scratch.buffer is None
+                        or scratch.buffer.data_ptr() != self._writeback_scratch_ptr
+                        or scratch.num_slots != self._writeback_scratch_pages
+                    ):
+                        raise RuntimeError(
+                            "scratch does not belong to this writeback session"
+                        )
+                    from vllm.v1.unified_kv.worker_lru import cpp_worker_lru_module
+
+                    cpp = cpp_worker_lru_module()
+                    if cpp is None or not hasattr(cpp, "WritebackLedger"):
+                        raise RuntimeError(
+                            "native WritebackLedger extension is unavailable"
+                        )
+                    ledger = cpp.WritebackLedger(
+                        scratch.buffer,
+                        self._writeback_descriptor_ptr,
+                        self._writeback_descriptor_slots,
+                        self._writeback_entries_per_desc,
+                        task_capacity=task_capacity,
+                        completion_capacity=completion_capacity,
+                        max_pending=coordinator.max_pending,
+                    )
+                    if self.ready:
+                        ledger.activate(dict(self._layer_index_by_name))
+                    # Transfer only after construction/activation succeeds.
+                    scratch._free_slots.clear()
+                    self._native_writeback_ledger = ledger
+                    coordinator._native_writeback_ledger = ledger
+                    scratch._native_writeback_ledger = ledger
+                    # Tensor views do not own the cudaMalloc IPC regions.
+                    coordinator._native_writeback_session = self
+                finally:
+                    self._native_writeback_binding = False
+                    coordinator._native_writeback_binding = False
+                    scratch._native_writeback_binding = False
+
+    def _require_reference_writeback(self, operation: str) -> None:
+        if (
+            getattr(self, "_native_writeback_binding", False)
+            or getattr(self, "_native_writeback_ledger", None) is not None
+        ):
+            raise RuntimeError(
+                f"{operation} is unavailable with a native writeback ledger"
+            )
+        if not getattr(self, "_reference_writeback_bound", False):
+            # First use fixes the mode before a legacy operation can release the GIL.
+            with _WRITEBACK_BINDING_LOCK:
+                if (
+                    getattr(self, "_native_writeback_binding", False)
+                    or getattr(self, "_native_writeback_ledger", None) is not None
+                ):
+                    raise RuntimeError(
+                        f"{operation} is unavailable with a native writeback ledger"
+                    )
+                self._reference_writeback_bound = True
+
     def publish_writeback_entries(
         self,
         *,
@@ -1186,6 +1426,7 @@ class PeerFetchSession:
         Returns None when the ring is saturated; the caller must convert the
         remap to a transient fallback rather than overwrite the victim.
         """
+        self._require_reference_writeback("publish_writeback_entries")
         if not self._writeback_enabled:
             raise RuntimeError("Unified KV writeback is not enabled")
         if not entries:
@@ -1226,6 +1467,7 @@ class PeerFetchSession:
         without a device readback. Returns None on saturation — losing an
         admission opportunity is the designed fallback, not an error.
         """
+        self._require_reference_writeback("reserve_writeback_descriptor")
         if not self._writeback_enabled:
             raise RuntimeError("Unified KV writeback is not enabled")
         if layer_index is not None:
@@ -1252,9 +1494,26 @@ class PeerFetchSession:
         self, descriptor_slot: int, writeback_seq: int
     ) -> None:
         """Cancel a reserved-but-not-published descriptor slot."""
+        self._require_reference_writeback("cancel_writeback_descriptor")
         if self._writeback_inflight.get(descriptor_slot) != writeback_seq:
             return
         self._writeback_inflight.pop(descriptor_slot, None)
+
+    def native_writeback_parameters(
+        self, descriptor_slot: int, writeback_seq: int
+    ) -> dict[str, int]:
+        """Validate a reservation before transferring publication to C++."""
+        self._require_reference_writeback("native_writeback_parameters")
+        if self._closed or not self._writeback_enabled:
+            raise RuntimeError("writeback session is not open")
+        if self._writeback_inflight.get(descriptor_slot) != writeback_seq:
+            raise RuntimeError("writeback descriptor reservation is not active")
+        return {
+            "descriptor_ptr": self._writeback_descriptor_ptr,
+            "descriptor_slots": self._writeback_descriptor_slots,
+            "descriptor_slot": descriptor_slot,
+            "writeback_seq": writeback_seq,
+        }
 
     def publish_reserved_writeback(
         self,
@@ -1266,6 +1525,7 @@ class PeerFetchSession:
         entries: Sequence[Sequence[int]],
     ) -> None:
         """Publish a descriptor previously reserved by the admission worker."""
+        self._require_reference_writeback("publish_reserved_writeback")
         if self._writeback_inflight.get(descriptor_slot) != writeback_seq:
             raise RuntimeError("writeback descriptor reservation is not active")
         self.publish_writeback(
@@ -1280,9 +1540,14 @@ class PeerFetchSession:
         self,
     ) -> tuple[tuple[int, int, int, int], ...]:
         """Return and retire completed descriptor statuses."""
+        self._require_reference_writeback("poll_writeback_completions")
         if not self._writeback_enabled:
             return ()
-        states = self.read_writeback_descriptors()
+        if not self._writeback_inflight:
+            return ()
+        states = self.read_writeback_descriptors_selected(
+            tuple(self._writeback_inflight)
+        )
         completed: list[tuple[int, int, int, int]] = []
         for slot, writeback_seq in tuple(self._writeback_inflight.items()):
             state = states[slot]
@@ -1300,40 +1565,83 @@ class PeerFetchSession:
 
     # --- teardown ------------------------------------------------------ #
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        # Deferred writeback copies still target this session's scratch and
-        # descriptor memory; finish them before the memory is freed.
-        if self._writeback_enabled:
-            from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
+    def close(self, *, remote_stopped: bool = False) -> None:
+        """Release this session's IPC regions, but only with proof of stop.
 
-            worker = get_bg_copy_worker()
-            if worker is not None:
-                worker.drain()
-        self._closed = True
-        self._ready = False
-        # Stop the publish thread before freeing the protocol memory its
-        # queued kernels might still reference.
-        if self._publish_worker is not None:
-            self._publish_worker.stop()
-            self._publish_worker = None
-        for pointer in (self._control_ptr, self._request_ptr):
-            if pointer:
-                self._ext.free_device(pointer)
-        for pointer in (
-            self._writeback_descriptor_ptr,
-            self._writeback_scratch_ptr,
-        ):
-            if pointer:
-                self._ext.free_device(pointer)
-        if self._publish_flags_ptr:
-            self._ext.free_publish_flags(self._publish_flags_ptr)
-        self._publish_flags_ptr = 0
-        self._control_ptr = 0
-        self._request_ptr = 0
-        self._writeback_descriptor_ptr = 0
-        self._writeback_scratch_ptr = 0
+        ``remote_stopped`` must mean the producer's copy engine has exited,
+        not that a transfer was acknowledged. The engine is a persistent
+        kernel: it rescans every descriptor slot each pass and only leaves
+        that loop when its stop flag is set, so it keeps reading the control,
+        request, descriptor and scratch regions long after the last ACK.
+        Freeing them under a running engine is a use-after-free; without the
+        proof this call retains the whole owner group and fails, leaving
+        reclamation to process teardown.
+        """
+        with _WRITEBACK_BINDING_LOCK:
+            if self._closed:
+                return
+            if getattr(self, "_native_writeback_binding", False):
+                raise RuntimeError("native writeback ledger binding is in progress")
+            native_ledger = getattr(self, "_native_writeback_ledger", None)
+            # The proof is checked by the owner of each invariant, not duplicated
+            # here: a bound ledger closes through its worker, and the native
+            # close reports the specific reason it refused (in-flight work,
+            # unretired inputs, missing stop proof). Any refusal leaves every
+            # region allocated and this session unclosed, so a later call with
+            # proof can still finish the teardown.
+            try:
+                if native_ledger is not None:
+                    from vllm.v1.unified_kv.writeback_worker import (
+                        native_ledger_is_bound,
+                    )
+
+                    # Refuse before touching anything: an unbound ledger checks
+                    # its own invariants, a bound one is closed by its worker
+                    # below. Either refusal leaves every region allocated.
+                    if not native_ledger_is_bound(native_ledger) and (
+                        not native_ledger.snapshot().closed
+                    ):
+                        native_ledger.close(remote_stopped=remote_stopped)
+                if self._writeback_enabled:
+                    from vllm.v1.unified_kv.writeback_worker import (
+                        close_bg_copy_worker,
+                    )
+
+                    close_bg_copy_worker(remote_stopped=remote_stopped)
+            except BaseException:
+                logger.exception(
+                    "Unified KV peer fetch session retained its control, "
+                    "request, writeback descriptor and scratch allocations, "
+                    "its native ledger and itself: teardown did not establish "
+                    "that the producer's copy engine stopped reading them. "
+                    "Reclamation is left to process teardown."
+                )
+                raise
+            self._ready = False
+            # Stop the publish thread before freeing the protocol memory its
+            # queued kernels might still reference.
+            if self._publish_worker is not None:
+                self._publish_worker.stop()
+                self._publish_worker = None
+            for pointer in (self._control_ptr, self._request_ptr):
+                if pointer:
+                    self._ext.free_device(pointer)
+            for pointer in (
+                self._writeback_descriptor_ptr,
+                self._writeback_scratch_ptr,
+            ):
+                if pointer:
+                    self._ext.free_device(pointer)
+            if self._publish_flags_ptr:
+                self._ext.free_publish_flags(self._publish_flags_ptr)
+            self._publish_flags_ptr = 0
+            self._control_ptr = 0
+            self._request_ptr = 0
+            self._writeback_descriptor_ptr = 0
+            self._writeback_scratch_ptr = 0
+            # Set last: a throw above must leave the remaining pointers
+            # reachable for a retry rather than stranding them.
+            self._closed = True
 
 
 @dataclass(frozen=True, kw_only=True)

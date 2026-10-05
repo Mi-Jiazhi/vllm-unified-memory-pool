@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -24,6 +25,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.utils import (
+    replace_metadata,
     split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
@@ -672,6 +674,77 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
 
         return attn_metadata
+
+    def supports_steady_decode_refresh(
+        self, metadata: DeepseekV32IndexerMetadata
+    ) -> bool:
+        return (
+            type(self).build is DeepseekV32IndexerMetadataBuilder.build
+            and metadata.prefill is None
+            and metadata.decode is not None
+            and self.num_speculative_tokens == 0
+            and not self.use_flattening
+        )
+
+    def refresh_steady_decode(
+        self,
+        metadata: DeepseekV32IndexerMetadata,
+        common_attn_metadata: CommonAttentionMetadata,
+        step_objects: dict[tuple[str, int], Any],
+    ) -> DeepseekV32IndexerMetadata:
+        """Relaunch the seq_lens-dependent kernels of a single-token decode build.
+
+        Decode lengths and the native-path tensor views depend only on the
+        unchanged query layout.
+        """
+        cm = common_attn_metadata
+        if cm.block_table_by_layer is not None:
+            cm = cm.for_layer(self.layer_names[0])
+        decode = metadata.decode
+        assert decode is not None
+        num_decodes = metadata.num_decodes
+        slot_mapping = metadata.slot_mapping
+        if self.compress_ratio > 1:
+            slot_mapping = get_compressed_slot_mapping(
+                cm.num_actual_tokens,
+                cm.query_start_loc,
+                cm.seq_lens,
+                cm.block_table_tensor,
+                self.kv_cache_spec.storage_block_size,
+                self.compress_ratio,
+                out=self.compressed_slot_mapping_buffer,
+            )
+            self.expanded_seq_lens_buffer[:num_decodes] = (
+                cm.seq_lens[:num_decodes] // self.compress_ratio
+            )
+            self.expanded_seq_lens_buffer[num_decodes : metadata.num_decode_tokens] = 0
+        if current_platform.is_cuda() and has_deep_gemm():
+            self.scheduler_metadata_buffer[:] = get_paged_mqa_logits_metadata(
+                decode.seq_lens,
+                self.kv_cache_spec.storage_block_size,
+                self.num_sms,
+            )
+        prefill_chunk = metadata.unified_kv_prefill_chunk
+        if prefill_chunk is not None:
+            assert cm.unified_kv_request_ids is not None
+            assert cm.unified_kv_prompt_lens is not None
+            assert cm.unified_kv_computed_starts is not None
+            prefill_chunk = build_unified_kv_prefill_chunk_metadata(
+                request_ids=cm.unified_kv_request_ids,
+                prompt_lens=cm.unified_kv_prompt_lens,
+                computed_starts=cm.unified_kv_computed_starts,
+                query_start_locs=tuple(
+                    int(value) for value in cm.query_start_loc_cpu.tolist()
+                ),
+                num_decodes=num_decodes,
+                num_prefills=metadata.num_prefills,
+            )
+        return replace_metadata(
+            metadata,
+            max_seq_len=cm.max_seq_len,
+            slot_mapping=slot_mapping,
+            unified_kv_prefill_chunk=prefill_chunk,
+        )
 
 
 def build_prefill_chunk_metadata(
