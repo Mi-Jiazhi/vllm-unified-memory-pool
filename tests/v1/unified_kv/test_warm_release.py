@@ -15,6 +15,7 @@ from typing import Any
 
 import msgspec
 import pytest
+import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlPackedLayerRegion,
@@ -27,7 +28,18 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.unified_kv_mps_worker imp
     UKV_WARM_DONE,
     UKV_WARM_REJECT,
 )
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.unified_kv.config import reset_unified_kv_config_cache
+
+# DeepSeek V4 C4A: 64-token blocks stored as 16 compressed entries per page.
+_C4A_SPEC = MLAAttentionSpec(
+    block_size=64,
+    num_kv_heads=1,
+    head_size=512,
+    dtype=torch.uint8,
+    compress_ratio=4,
+    model_version="deepseek_v4",
+)
 
 LAYER0 = "model.layers.0.attn"
 LAYER1 = "model.layers.1.attn"
@@ -113,10 +125,7 @@ class _FakeWorker:
                 SimpleNamespace(layer_names=[LAYER1]),
             ]
         )
-        self._layer_specs = {
-            LAYER0: SimpleNamespace(storage_block_size=16),
-            LAYER1: SimpleNamespace(storage_block_size=16),
-        }
+        self._layer_specs = {LAYER0: _C4A_SPEC, LAYER1: _C4A_SPEC}
         self.local_packed_layer_regions = {
             LAYER0: NixlPackedLayerRegion(
                 layer_name=LAYER0,

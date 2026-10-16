@@ -629,7 +629,8 @@ def copy_staged_page_to_persistent(
 
     Args:
         prepared: Worker-local staged fetch and its page/slot ownership table.
-        target_cache: Persistent layer cache shaped ``[blocks, storage, 584]``.
+        target_cache: Persistent layer cache shaped
+            ``[blocks, storage, token_bytes]``.
         target_block_id: Destination persistent physical block id.
         layer_name: Layer targeted by the admission command.
         page_key: Optional ``(request_id, logical_page_id)`` selector.  It is
@@ -652,9 +653,10 @@ def copy_staged_page_to_persistent(
         or target_block_id < 0
     ):
         raise ValueError("target_block_id must be a non-negative integer.")
-    if target_cache.ndim != 3 or target_cache.shape[-1] != 584:
+    if target_cache.ndim != 3:
         raise ValueError(
-            "Persistent Unified KV cache must have shape [blocks, storage, 584]."
+            "Persistent Unified KV cache must have shape "
+            "[blocks, storage, token_bytes]."
         )
     if target_block_id >= target_cache.shape[0]:
         raise ValueError(
@@ -715,9 +717,10 @@ def _copy_staging_slot_to_persistent(
     target_block_id: int,
 ) -> None:
     """Copy one explicit arena slot without consulting token indices."""
-    if target_cache.ndim != 3 or target_cache.shape[-1] != 584:
+    if target_cache.ndim != 3:
         raise ValueError(
-            "Persistent Unified KV cache must have shape [blocks, storage, 584]."
+            "Persistent Unified KV cache must have shape "
+            "[blocks, storage, token_bytes]."
         )
     if (
         isinstance(target_block_id, bool)
@@ -770,9 +773,10 @@ def copy_staging_slots_to_persistent(
         )
     if not source_slots:
         return
-    if target_cache.ndim != 3 or target_cache.shape[-1] != 584:
+    if target_cache.ndim != 3:
         raise ValueError(
-            "Persistent Unified KV cache must have shape [blocks, storage, 584]."
+            "Persistent Unified KV cache must have shape "
+            "[blocks, storage, token_bytes]."
         )
     if staging_cache.shape[1:] != target_cache.shape[1:]:
         raise ValueError(
@@ -1430,10 +1434,16 @@ class UnifiedKVStagingProvider:
         arena_buffer = self._arena.buffer
         if arena_buffer is None:
             return None
-        payload_elements = self._geometry.storage_block_size * 584
+        payload_elements = self._geometry.payload_bytes
         return arena_buffer[:, :payload_elements].view(
-            arena_buffer.shape[0], self._geometry.storage_block_size, 584
+            arena_buffer.shape[0],
+            self._geometry.storage_block_size,
+            self._token_bytes,
         )
+
+    @property
+    def _token_bytes(self) -> int:
+        return self._geometry.payload_bytes // self._geometry.storage_block_size
 
     @property
     def uses_exclusive_workspace(self) -> bool:
@@ -2139,14 +2149,14 @@ class UnifiedKVStagingProvider:
 
             arena_buffer = arena.buffer
             assert arena_buffer is not None
-            payload_elements = storage_block_size * 584
+            payload_elements = storage_block_size * self._token_bytes
             if payload_elements != self._geometry.payload_bytes:
                 raise RuntimeError(
                     f"Unified KV 1 payload {payload_elements} != configured "
                     f"{self._geometry.payload_bytes}."
                 )
             staging_cache = arena_buffer[:, :payload_elements].view(
-                arena_buffer.shape[0], storage_block_size, 584
+                arena_buffer.shape[0], storage_block_size, self._token_bytes
             )
             return PreparedStagingFetch(
                 staging_cache=staging_cache,
@@ -2441,14 +2451,14 @@ class UnifiedKVStagingProvider:
             remote_lens.copy_(compacted_remote_lens)
             arena_buffer = self._arena.buffer
             assert arena_buffer is not None
-            payload_elements = storage_block_size * 584
+            payload_elements = storage_block_size * self._token_bytes
             if payload_elements != self._geometry.payload_bytes:
                 raise RuntimeError(
                     f"Unified KV FlashMLA payload {payload_elements} != configured "
                     f"{self._geometry.payload_bytes}."
                 )
             staging_cache = arena_buffer[:, :payload_elements].view(
-                arena_buffer.shape[0], storage_block_size, 584
+                arena_buffer.shape[0], storage_block_size, self._token_bytes
             )
             assert ticket is not None
             retained_keys = tuple(reused_retained_page_keys)
@@ -2574,7 +2584,9 @@ class UnifiedKVStagingProvider:
             raise RuntimeError("Unified KV staging arena has no backing buffer.")
         payload_elements = self._geometry.payload_bytes
         staging_cache = arena_buffer[:, :payload_elements].view(
-            arena_buffer.shape[0], self._geometry.storage_block_size, 584
+            arena_buffer.shape[0],
+            self._geometry.storage_block_size,
+            self._token_bytes,
         )
         try:
             _copy_staging_slot_to_persistent(

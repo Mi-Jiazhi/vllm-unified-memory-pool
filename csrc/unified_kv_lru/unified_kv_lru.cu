@@ -7137,8 +7137,9 @@ class AdmissionWorker {
       std::lock_guard<std::mutex> lock(mutex_);
       TORCH_CHECK(!stop_, "admission worker stopped");
     }
-    TORCH_CHECK(persistent_cache.dim() == 3 && persistent_cache.size(-1) == 584,
-                "persistent cache must have shape [blocks, storage, 584]");
+    TORCH_CHECK(
+        persistent_cache.dim() == 3,
+        "persistent cache must have shape [blocks, storage, token_bytes]");
     TORCH_CHECK(staging_cache.sizes().slice(1).vec() ==
                     persistent_cache.sizes().slice(1).vec(),
                 "staging and persistent page shapes must match");

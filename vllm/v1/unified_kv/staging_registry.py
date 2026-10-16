@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, Protocol
 
+from vllm.v1.unified_kv.policy import is_sparse_main_mla_spec
 from vllm.v1.unified_kv.replacement import (
     PendingRemapCoordinator,
     ReplacementScratchArena,
@@ -112,6 +113,11 @@ _registered_arena: StagingArena | WorkerStagingWorkspace | None = None
 _registered_scratch: ReplacementScratchArena | None = None
 
 
+def _is_staged_spec(spec) -> bool:
+    """DeepSeek V4 stages every C4 layer; V3.2-style models their main cache."""
+    return getattr(spec, "compress_ratio", 1) == 4 or is_sparse_main_mla_spec(spec)
+
+
 def get_registered_staging_bytes() -> int:
     """Return bytes reserved by registered Unified KV staging arenas."""
     return _registered_arena_bytes
@@ -150,10 +156,8 @@ def estimate_csa_staging_reserved_bytes(
     """
     if partitions < 1:
         raise ValueError(f"partitions must be positive, got {partitions}.")
-    c4a_specs = [
-        spec
-        for spec in kv_cache_specs.values()
-        if getattr(spec, "compress_ratio", 1) == 4
+    c4a_specs: list[Any] = [
+        spec for spec in kv_cache_specs.values() if _is_staged_spec(spec)
     ]
     if not c4a_specs:
         return 0
@@ -170,11 +174,13 @@ def estimate_csa_staging_reserved_bytes(
         staging_max_bytes=staging_max_bytes,
         max_decode_rows=max_decode_rows,
     )
-    scratch_bytes = (
-        replacement_scratch_pages * storage_block_size * 584
-        if replacement_enabled
-        else 0
-    )
+    scratch_bytes = 0
+    if replacement_enabled:
+        token_bytes = max(
+            int(spec.real_page_size_bytes) // int(spec.storage_block_size)
+            for spec in c4a_specs
+        )
+        scratch_bytes = replacement_scratch_pages * storage_block_size * token_bytes
     return geometry.total_bytes * partitions + scratch_bytes
 
 
@@ -422,7 +428,6 @@ def register_csa_staging_providers(
 ) -> int:
     """Register one lightweight provider per C4A layer over one shared arena."""
     from vllm.v1.unified_kv.config import get_unified_kv_config
-
     from vllm.v1.unified_kv.staging_provider import UnifiedKVStagingProvider
 
     if worker_page_placement and retention_enabled:
@@ -431,7 +436,7 @@ def register_csa_staging_providers(
     layer_specs: list[tuple[object, str, object]] = []
     for group in csa_groups:
         spec = group.kv_cache_spec
-        if getattr(spec, "compress_ratio", 1) != 4:
+        if not _is_staged_spec(spec):
             continue
         for layer_name in group.layer_names:
             pool = kv_caches.get(layer_name)

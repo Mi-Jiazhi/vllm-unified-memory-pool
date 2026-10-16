@@ -23,10 +23,7 @@ def transfer_mode_for_kv_cache_spec(
     kv_cache_spec: KVCacheSpec,
 ) -> UnifiedKVTransferMode:
     """Choose full or partial transfer from the layer's cache semantics."""
-    from vllm.v1.kv_cache_interface import (
-        MLAAttentionSpec,
-        UniformTypeKVCacheSpecs,
-    )
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
     if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
         transfer_modes = {
@@ -40,16 +37,30 @@ def transfer_mode_for_kv_cache_spec(
             )
         return transfer_modes.pop()
 
-    # DeepSeek V4 C4A is compressed sparse attention. Its main compressed KV
-    # cache can use partial residency. The C4 indexer cache has model_version
-    # unset and remains full-transfer. C128A/HCA also remains full-transfer.
-    if (
-        isinstance(kv_cache_spec, MLAAttentionSpec)
-        and kv_cache_spec.model_version == "deepseek_v4"
-        and kv_cache_spec.compress_ratio == 4
-    ):
-        return "partial"
-    return "full"
+    return "partial" if is_sparse_main_mla_spec(kv_cache_spec) else "full"
+
+
+def is_sparse_main_mla_spec(kv_cache_spec: KVCacheSpec) -> bool:
+    """Whether the spec is a top-k-selected main MLA cache.
+
+    DeepSeek V4 C4A is compressed sparse attention: its main compressed KV
+    cache can use partial residency, while the C4 indexer cache (model_version
+    unset) and C128A/HCA stay full-transfer. DeepSeek V3.2 (and GLM-5) select
+    raw tokens from an uncompressed main cache stored in the 656-byte
+    ``fp8_ds_mla`` layout; their indexer K caches carry no cache dtype string
+    and stay full-transfer.
+    """
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    if not isinstance(kv_cache_spec, MLAAttentionSpec):
+        return False
+    if kv_cache_spec.model_version == "deepseek_v4":
+        return kv_cache_spec.compress_ratio == 4
+    return (
+        kv_cache_spec.model_version is None
+        and kv_cache_spec.compress_ratio == 1
+        and kv_cache_spec.cache_dtype_str == "fp8_ds_mla"
+    )
 
 
 @dataclass(frozen=True, kw_only=True)

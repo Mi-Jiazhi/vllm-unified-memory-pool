@@ -41,7 +41,8 @@ namespace {
 
 constexpr int32_t UKV_UNSELECTED = -1;
 constexpr int kThreads = 128;
-constexpr int kMaxColsPerThread = 8;
+// 2048 columns covers the DeepSeek V3.2 / GLM-5 token-level top-k.
+constexpr int kMaxColsPerThread = 16;
 constexpr int kFillThreads = 256;
 constexpr int kMaxSlots = 1024;
 

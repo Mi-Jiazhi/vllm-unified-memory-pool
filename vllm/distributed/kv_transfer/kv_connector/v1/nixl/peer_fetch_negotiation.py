@@ -1246,11 +1246,14 @@ class PeerFetchNegotiator:
         # layers (the configured CSA storage page) join the fast path, so the
         # engine's layer-offset table and ordinal map describe those layers only.
         # Full-attention caches at the default page stay on the host path.
+        from vllm.v1.unified_kv.policy import is_sparse_main_mla_spec
+
         ordered = sorted(regions.values(), key=lambda region: region.region_ordinal)
         ordered = [
             region
             for region in ordered
-            if self._storage_block_size(region.layer_name) == target_page
+            if is_sparse_main_mla_spec(self._layer_spec(region.layer_name))
+            and self._storage_block_size(region.layer_name) == target_page
         ]
         if not ordered:
             raise PeerFetchRejected(
@@ -1276,12 +1279,16 @@ class PeerFetchNegotiator:
             },
         )
 
-    def _storage_block_size(self, layer_name: str) -> int:
+    def _layer_spec(self, layer_name: str):
         from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
         spec = self._worker._layer_specs.get(layer_name)
         if isinstance(spec, UniformTypeKVCacheSpecs):
             spec = spec.kv_cache_specs[layer_name]
+        return spec
+
+    def _storage_block_size(self, layer_name: str) -> int:
+        spec = self._layer_spec(layer_name)
         size = getattr(spec, "storage_block_size", None)
         if not size:
             raise PeerFetchRejected(

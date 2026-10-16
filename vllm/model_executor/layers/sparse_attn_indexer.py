@@ -11,7 +11,7 @@ import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -53,11 +53,27 @@ _DSV4_PER_HEAD_TRACE_HEADERS: set[str] = set()
 MXFP4_BLOCK_SIZE = 32
 
 
+_MAIN_LAYER_BY_INDEXER: dict[str, str] = {}
+
+
 def _csa_layer_name_from_indexer(layer_name: str) -> str:
+    """Map an indexer K-cache layer to the main attention cache it selects for.
+
+    DeepSeek V4 registers the attention module itself (the indexer's parent);
+    DeepSeek V3.2 registers its main MLA cache one level below, at ``.attn``.
+    """
+    cached = _MAIN_LAYER_BY_INDEXER.get(layer_name)
+    if cached is not None:
+        return cached
     marker = ".indexer."
-    if marker in layer_name:
-        return layer_name.split(marker, 1)[0]
-    return layer_name
+    name = layer_name.split(marker, 1)[0] if marker in layer_name else layer_name
+    if not is_forward_context_available():
+        return name
+    layers = get_forward_context().no_compile_layers
+    if name not in layers and f"{name}.attn" in layers:
+        name = f"{name}.attn"
+    _MAIN_LAYER_BY_INDEXER[layer_name] = name
+    return name
 
 
 def _collect_dsv4_prefill_warm_metadata(

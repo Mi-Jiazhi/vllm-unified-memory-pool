@@ -606,29 +606,35 @@ class NixlBaseConnectorScheduler:
                 if isinstance(group_spec, UniformTypeKVCacheSpecs)
                 else dict.fromkeys(group.layer_names, group_spec)
             )
-            if config.archive_enabled:
-                for layer_name, spec in layer_specs.items():
-                    if (
-                        layer_name not in partial_layers
-                        or request.num_prompt_tokens % spec.block_size == 0
-                    ):
-                        continue
-                    # Generation appends to the last partial prompt page.
-                    # Protecting it from eviction cannot repair an initial hole.
-                    tail = logical_page_count_by_layer[layer_name] - 1
-                    pages = handoff.warm_pages_by_layer[layer_name]
-                    if tail in pages:
-                        continue
-                    candidate = candidates[layer_name]
-                    scores = aggregate_ranked_page_scores(
-                        candidate.compressed_topk_indices.tolist(),
-                        storage_page_size=storage_page_size_by_layer[layer_name],
-                        num_pages=tail + 1,
-                    )
-                    if pages:
-                        pages.remove(min(pages, key=lambda page: (scores[page], -page)))
-                    pages.append(tail)
-                    pages.sort()
+            for layer_name, spec in layer_specs.items():
+                # Generation appends to the last partial prompt page: while it
+                # is remote those writes are dropped (negative slot) and the
+                # producer copy never has them, so eviction protection cannot
+                # repair an initial hole. DeepSeek V4 keeps its historical
+                # selection unless archiving.
+                pin_tail = config.archive_enabled or (
+                    getattr(spec, "model_version", None) != "deepseek_v4"
+                )
+                if (
+                    not pin_tail
+                    or layer_name not in partial_layers
+                    or request.num_prompt_tokens % spec.block_size == 0
+                ):
+                    continue
+                tail = logical_page_count_by_layer[layer_name] - 1
+                pages = handoff.warm_pages_by_layer[layer_name]
+                if tail in pages:
+                    continue
+                candidate = candidates[layer_name]
+                scores = aggregate_ranked_page_scores(
+                    candidate.compressed_topk_indices.tolist(),
+                    storage_page_size=storage_page_size_by_layer[layer_name],
+                    num_pages=tail + 1,
+                )
+                if pages:
+                    pages.remove(min(pages, key=lambda page: (scores[page], -page)))
+                pages.append(tail)
+                pages.sort()
             if not all(
                 isinstance(spec, SlidingWindowSpec) for spec in layer_specs.values()
             ):

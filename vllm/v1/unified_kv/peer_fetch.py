@@ -160,6 +160,36 @@ def backend_publish_enabled() -> bool:
     return _BACKEND_PUBLISH
 
 
+# Mirrors UKV_PIPELINE_SLOTS in csrc/unified_kv_peer_fetch: the pipelined copy
+# modes keep one 128-byte-pitched page buffer plus an mbarrier per slot in
+# shared memory.
+_COPY_PIPELINE_SLOTS = 24
+
+
+def _resolve_copy_mode(copy_mode: int, *, payload_bytes: int, device: int) -> int:
+    """Fall back to the legacy per-page copy when pipeline slots overflow smem.
+
+    DeepSeek V4 page16 (9344 B) fits 24 slots; DeepSeek V3.2 64-token pages
+    (41984 B) need ~1 MB, beyond any device's opt-in shared memory.
+    """
+    if not 1 <= copy_mode <= 7:
+        return copy_mode
+    pitch = (payload_bytes + 127) & ~127
+    needed = _COPY_PIPELINE_SLOTS * (pitch + 8)
+    limit = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+    if needed <= limit:
+        return copy_mode
+    logger.warning(
+        "Unified KV peer fetch copy_mode %d needs %d B shared memory for "
+        "%d-byte pages (limit %d); using copy_mode 0.",
+        copy_mode,
+        needed,
+        payload_bytes,
+        limit,
+    )
+    return 0
+
+
 class _PublishWaitEventRing:
     """Reusable events for the main-thread record that gates each task.
 
@@ -1884,7 +1914,11 @@ class PeerFetchProducerHost:
             # byte-verified through the exact P/D regression). 5 = the
             # warp-specialized variant that wins at >=16 CTAs, 0 = legacy
             # synchronous per-page copy.
-            "copy_mode": int(os.environ.get("UNIFIED_KV_PEER_FETCH_COPY_MODE", "6")),
+            "copy_mode": _resolve_copy_mode(
+                int(os.environ.get("UNIFIED_KV_PEER_FETCH_COPY_MODE", "6")),
+                payload_bytes=int(layout.payload_bytes),
+                device=self._prefill_device,
+            ),
             "control_bytes": int(registration["control_bytes"]),
             "request_bytes": int(registration["request_bytes"]),
             "writeback_descriptor_bytes": int(
