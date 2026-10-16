@@ -25,6 +25,7 @@ the flow without changing its semantics:
 from __future__ import annotations
 
 import functools
+import itertools
 import os
 import sys
 import threading
@@ -55,6 +56,14 @@ _REQ_KEY_STRIDE = 1 << 32
 
 _DRAIN_TIMING = os.environ.get("UNIFIED_KV_ADMISSION_DRAIN_TIMING") == "1"
 _DRAIN_DEBUG = os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1"
+# Release the staging partition from the admission worker's completion
+# callback. Off by default: the callback needs the GIL, which the model thread
+# holds between layers, so the worker's next task queued behind the callback
+# until the model thread blocked in drain(); drain() releases the partition
+# itself either way.
+_ADMISSION_COMPLETION_CALLBACK = (
+    os.environ.get("UNIFIED_KV_ADMISSION_COMPLETION_CALLBACK", "0") == "1"
+)
 # Two buckets, because the two drain kinds measure unrelated things and a
 # combined average is dominated by the wrong one. "layer" (full=False) waits
 # only until the worker ENQUEUED its copies — host queueing delay, which is what
@@ -911,6 +920,26 @@ class AdmissionPipeline:
         self._one_off_consumed_events: list[torch.cuda.Event] = []
         # The runner's request dict, for the deferred mirror replay below.
         self._mirror_requests: dict | None = None
+        # Per-step request tuples are shared by every layer's submit; their
+        # list conversions are memoized on the source object.
+        self._submit_lists: dict[str, tuple[object, list]] = {}
+        # Workers that accept request_key/pins_key cache the step's request
+        # identity and each group's pins across submits; keys are never reused.
+        submit_doc = getattr(getattr(type(self._worker), "submit", None), "__doc__", "")
+        self._keyed_submit = "request_key" in (submit_doc or "")
+        self._submit_keys = itertools.count(1)
+        self._request_memo: tuple[tuple, int] | None = None
+        self._pins_memo: dict[int, tuple] = {}
+
+    def _submit_list(self, name: str, source, convert) -> list | None:
+        if source is None:
+            return None
+        memo = self._submit_lists.get(name)
+        if memo is not None and memo[0] is source:
+            return memo[1]
+        converted = [convert(value) for value in source]
+        self._submit_lists[name] = (source, converted)
+        return converted
 
     @property
     def has_pending(self) -> bool:
@@ -1472,12 +1501,13 @@ class AdmissionPipeline:
             raise RuntimeError("admission pipeline already has a pending layer")
         self._tag += 1
         mirror_mode = mirror_requests is not None
-        _ddebug(
-            f"submit tag={self._tag} p={partition} "
-            f"ns={getattr(prepared, 'namespace_id', '?')}"
-            f" epoch={getattr(prepared, 'fetch_epoch', '?')} mirror={mirror_mode} "
-            f"pending={sorted(self._pending)}"
-        )
+        if _DRAIN_DEBUG:
+            _ddebug(
+                f"submit tag={self._tag} p={partition}"
+                f" ns={getattr(prepared, 'namespace_id', '?')}"
+                f" epoch={getattr(prepared, 'fetch_epoch', '?')} mirror={mirror_mode} "
+                f"pending={sorted(self._pending)}"
+            )
         # Drain offload: in mirror mode the worker thread owns the whole
         # chain including the Python mirror replay, so it can also do the
         # partition-release bookkeeping at the exact moment it knows the
@@ -1486,11 +1516,70 @@ class AdmissionPipeline:
         # non-mirror path keeps the remaps consumer on the drain, so no
         # callback is registered there.
         on_complete = None
-        if mirror_mode:
+        if mirror_mode and _ADMISSION_COMPLETION_CALLBACK:
             on_complete = functools.partial(
                 self._on_admission_complete, self._tag, partition, prepared, provider
             )
         control_ptr, fetch_seq = _fetch_landed_inputs(prepared, provider)
+        request_sources = (
+            request_ids,
+            request_generations,
+            prompt_lens,
+            access_steps,
+            row_index_map,
+        )
+        request_key = 0
+        reuse_request = False
+        if self._keyed_submit:
+            memo = self._request_memo
+            reuse_request = memo is not None and all(
+                a is b for a, b in zip(memo[0], request_sources)
+            )
+            request_key = memo[1] if reuse_request else next(self._submit_keys)
+        # A warm page stays pinned until the producer ACKs its release, and for
+        # the whole request without conservation: the producer has freed its
+        # block, so the local copy is the only one and must never be a victim.
+        # Pins depend only on the pin revision and the batch's request order,
+        # which usually outlive a step, so they are keyed by content.
+        pin_revision = warm_pin_revision()
+        pins_memo = self._pins_memo.get(group_idx) if self._keyed_submit else None
+        if (
+            pins_memo is not None
+            and pins_memo[0] == pin_revision
+            and pins_memo[1] == request_ids
+            and pins_memo[2] == request_generations
+        ):
+            pins_key = pins_memo[3]
+            pin_kwargs = {"pins_key": pins_key} if pins_key else {}
+        else:
+            pins = warm_pin_groups(group_idx)
+            generations = (
+                request_generations
+                if request_generations is not None
+                else (0,) * len(request_ids)
+            )
+            pinned_by_req = [
+                list(pins.get((rid, int(gen)), ())) if rid is not None else []
+                for rid, gen in zip(request_ids, generations, strict=True)
+            ]
+            pins_key = 0
+            pin_kwargs = {}
+            if any(pinned_by_req):
+                pin_kwargs["pinned_by_req"] = pinned_by_req
+                if self._keyed_submit:
+                    pins_key = next(self._submit_keys)
+                    pin_kwargs["pins_key"] = pins_key
+        # A repeated request_key makes the worker reuse its cached copies.
+        request_args = (
+            ([], None, None, [])
+            if reuse_request
+            else (
+                self._submit_list("request_ids", request_ids, lambda rid: rid),
+                self._submit_list("generations", request_generations, int),
+                self._submit_list("prompt_lens", prompt_lens, int),
+                self._submit_list("access_steps", access_steps, int),
+            )
+        )
         if _RECORD_PATH is not None and not _recorded:
             _record_admission_task(
                 {
@@ -1535,14 +1624,7 @@ class AdmissionPipeline:
             persistent_kv_cache,
             layer_name,
             group_idx,
-            list(request_ids),
-            (
-                [int(g) for g in request_generations]
-                if request_generations is not None
-                else None
-            ),
-            [int(p) for p in prompt_lens] if prompt_lens is not None else None,
-            [int(s) for s in access_steps],
+            *request_args,
             tokens_per_page,
             num_requests,
             staging_slot_base,
@@ -1550,12 +1632,22 @@ class AdmissionPipeline:
             block_table_cpu,
             block_table_gpu,
             block_table_row_lens,
-            row_index_map,
+            None if reuse_request else row_index_map,
             mirror_requests,
             on_complete,
             control_ptr,
             fetch_seq,
+            **pin_kwargs,
+            **({"request_key": request_key} if request_key else {}),
         )
+        if self._keyed_submit:
+            self._request_memo = (request_sources, request_key)
+            self._pins_memo[group_idx] = (
+                pin_revision,
+                request_ids,
+                request_generations,
+                pins_key,
+            )
         self._pending[partition] = (
             self._tag,
             prepared,
@@ -1637,14 +1729,16 @@ class AdmissionPipeline:
         """
         pending = self._pending.pop(partition, None)
         if pending is None:
-            _ddebug(f"drain p={partition} full={full} -> no pending")
+            if _DRAIN_DEBUG:
+                _ddebug(f"drain p={partition} full={full} -> no pending")
             return
-        _ddebug(
-            f"drain p={partition} full={full} tag={pending[0]} "
-            f"ns={getattr(pending[1], 'namespace_id', '?')}"
-            f" epoch={getattr(pending[1], 'fetch_epoch', '?')}"
-            f" released={getattr(pending[1], 'released', '?')}"
-        )
+        if _DRAIN_DEBUG:
+            _ddebug(
+                f"drain p={partition} full={full} tag={pending[0]} "
+                f"ns={getattr(pending[1], 'namespace_id', '?')}"
+                f" epoch={getattr(pending[1], 'fetch_epoch', '?')}"
+                f" released={getattr(pending[1], 'released', '?')}"
+            )
         (
             tag,
             prepared,

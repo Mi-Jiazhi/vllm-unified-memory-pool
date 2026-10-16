@@ -85,7 +85,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    BlockSparseAttentionSpec,
     KVCacheSpec,
     get_kv_quant_mode,
 )
@@ -543,7 +543,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         # Main GQA K/V cache. Block size may change after load, refresh it.
-        return FullAttentionSpec(
+        return BlockSparseAttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
@@ -620,16 +620,18 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         output, _ = self.o_proj(attn_output)
         return output
 
-    @eager_break_during_capture
+    @eager_break_during_capture(always=True)
     def _run_attention(
         self,
         query: torch.Tensor,
         index_query: torch.Tensor,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        # Single eager break around both: their split-K kernels read per-request
-        # metadata and can't be captured into a cudagraph. The indexer writes its
-        # top-k into the shared ``topk_indices_buffer``; the attend reads it back.
+        # Unconditional break: FULL capture otherwise records this method
+        # with ``unified_kv=None`` (see ``build_for_cudagraph_capture``) and
+        # replays the single-source kernel, which treats remote ``block_table``
+        # holes as physical page ids. The indexer writes top-k into the
+        # shared ``topk_indices_buffer``; the attend reads it back.
         self.indexer(index_query)
         return self.impl.forward(self, query, self.kv_cache, output)
 

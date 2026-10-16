@@ -3,7 +3,12 @@
 
 import torch
 
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheTensor,
+    KVQuantMode,
+)
 from vllm.v1.worker.gpu.attn_utils import _reshape_kv_cache
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -127,6 +132,69 @@ def test_reshape_padded_hnd_flash_attention_kv_cache_strides_by_page():
             + 2 * spec.block_size * spec.head_size * 4
         )
         // 4
+    )
+
+
+def test_reshape_packed_hnd_exposes_logical_nhd():
+    """Packed NIXL pages are stored HND; kernels see logical NHD.
+
+    Viewing the packed slot as NHD and then applying the HND inverse
+    permute left FlashAttention with ``k.shape[-2] == block_size``.
+    """
+    num_blocks, block_size, num_kv_heads, head_size = 4, 16, 2, 8
+    spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=torch.float32,
+    )
+    page_bytes = spec.page_size_bytes
+    # Two 64-byte-aligned slots so the layer under test is not at offset 0.
+    slot_pad = 64
+    block_stride = slot_pad + page_bytes
+    offset = slot_pad
+    raw = torch.arange(num_blocks * block_stride, dtype=torch.int8)
+    attn_groups = [
+        AttentionGroup(
+            backend=FakeHNDFlashAttentionBackend,
+            layer_names=["layer"],
+            kv_cache_spec=spec,
+            kv_cache_group_id=0,
+        )
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=raw.numel(),
+                shared_by=["layer"],
+                offset=offset,
+                block_stride=block_stride,
+            )
+        ],
+        kv_cache_groups=[],
+    )
+
+    kv_cache = _reshape_kv_cache(
+        attn_groups,
+        {"layer": raw},
+        "auto",
+        [block_size],
+        {},
+        kv_cache_config,
+    )["layer"]
+
+    assert kv_cache.shape == (num_blocks, 2, block_size, num_kv_heads, head_size)
+    key, value = kv_cache.unbind(1)
+    assert key.shape[-2] == num_kv_heads
+    assert value.shape[-2] == num_kv_heads
+    # Physical HND inside the slot: (2, heads, page, dim). Logical NHD
+    # therefore strides the page axis by one element and the head axis by
+    # a full page.
+    assert kv_cache.stride()[2:] == (
+        1 * head_size,
+        block_size * head_size,
+        1,
     )
 
 

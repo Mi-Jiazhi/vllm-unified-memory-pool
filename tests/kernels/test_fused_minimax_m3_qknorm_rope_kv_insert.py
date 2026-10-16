@@ -374,3 +374,99 @@ def test_sparse_full_fp8_index(num_tokens, block_size):
     # (2) Dequantized e4m3 index outputs match the bf16 reference within fp8 ulp.
     torch.testing.assert_close(iq_fp.float(), iq_bf.float(), rtol=0.13, atol=0.05)
     torch.testing.assert_close(idxc_fp.float(), idxc_bf.float(), rtol=0.13, atol=0.05)
+
+
+# ── Test 4: packed per-block layout ──────────────────────────────────────────
+# Unified KV packs every layer's page of one block into a shared frame, so the
+# block axis of both caches strides by the whole frame and the main cache is an
+# HND page viewed as logical NHD. Inserts must land in their own slots and leave
+# every other byte of the frame untouched.
+
+
+@pytest.mark.parametrize("num_tokens", [1, 64, 300])
+def test_sparse_insert_packed_layout(num_tokens):
+    torch.manual_seed(2)
+    device, dtype, eps = "cuda", torch.bfloat16, 1e-6
+    base, max_pos = 5_000_000.0, 4096
+    num_heads, num_kv_heads, num_idx_heads = 16, 1, 4
+    block_size = 128
+
+    q_w = torch.randn(HEAD_DIM, dtype=dtype, device=device) * 0.1
+    k_w = torch.randn(HEAD_DIM, dtype=dtype, device=device) * 0.1
+    iq_w = torch.randn(HEAD_DIM, dtype=dtype, device=device) * 0.1
+    ik_w = torch.randn(HEAD_DIM, dtype=dtype, device=device) * 0.1
+    cos_sin = make_cos_sin_cache(max_pos, ROTARY_DIM, base, dtype, device)
+    positions = torch.randint(
+        0, max_pos, (num_tokens,), dtype=torch.int64, device=device
+    )
+
+    qsz, kvsz = num_heads * HEAD_DIM, num_kv_heads * HEAD_DIM
+    iqsz, iksz = num_idx_heads * HEAD_DIM, HEAD_DIM
+    qkv = torch.randn(
+        num_tokens, qsz + 2 * kvsz + iqsz + iksz, dtype=dtype, device=device
+    )
+    splits = [qsz, kvsz, kvsz, iqsz, iksz]
+
+    num_blocks = (num_tokens + block_size - 1) // block_size + 2
+    kv_page = 2 * block_size * num_kv_heads * HEAD_DIM
+    index_page = block_size * HEAD_DIM
+    frame = torch.full(
+        (num_blocks, kv_page + index_page + 3 * HEAD_DIM),
+        -7.0,
+        dtype=dtype,
+        device=device,
+    )
+    kv_cache = (
+        frame[:, :kv_page]
+        .view(num_blocks, 2, num_kv_heads, block_size, HEAD_DIM)
+        .permute(0, 1, 3, 2, 4)
+    )
+    index_cache = frame[:, kv_page : kv_page + index_page].view(
+        num_blocks, block_size, HEAD_DIM
+    )
+    slot_mapping = torch.randperm(
+        num_blocks * block_size, dtype=torch.int64, device=device
+    )[:num_tokens]
+    index_slot_mapping = torch.roll(slot_mapping, shifts=1)
+    expected = frame.clone()
+    q_out = torch.empty(num_tokens, qsz, dtype=dtype, device=device)
+    index_q = torch.empty(num_tokens, iqsz, dtype=dtype, device=device)
+
+    ops.fused_minimax_m3_qknorm_rope_kv_insert(
+        qkv,
+        q_w,
+        k_w,
+        cos_sin,
+        positions,
+        num_heads,
+        num_kv_heads,
+        ROTARY_DIM,
+        eps,
+        iq_w,
+        ik_w,
+        num_idx_heads,
+        slot_mapping,
+        index_slot_mapping,
+        kv_cache,
+        index_cache,
+        block_size,
+        q_out,
+        index_q,
+        "auto",
+    )
+
+    _, k_out, v_out, _, index_k = qkv.split(splits, dim=-1)
+    expected_kv = (
+        expected[:, :kv_page]
+        .view(num_blocks, 2, num_kv_heads, block_size, HEAD_DIM)
+        .permute(0, 1, 3, 2, 4)
+    )
+    expected_index = expected[:, kv_page : kv_page + index_page].view(
+        num_blocks, block_size, HEAD_DIM
+    )
+    blocks, pos = slot_mapping // block_size, slot_mapping % block_size
+    expected_kv[blocks, 0, pos] = k_out.view(num_tokens, num_kv_heads, HEAD_DIM)
+    expected_kv[blocks, 1, pos] = v_out.view(num_tokens, num_kv_heads, HEAD_DIM)
+    idx_blocks = index_slot_mapping // block_size
+    expected_index[idx_blocks, index_slot_mapping % block_size] = index_k
+    torch.testing.assert_close(frame, expected, rtol=0, atol=0)

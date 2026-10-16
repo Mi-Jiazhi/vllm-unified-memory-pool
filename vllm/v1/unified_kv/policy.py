@@ -37,21 +37,25 @@ def transfer_mode_for_kv_cache_spec(
             )
         return transfer_modes.pop()
 
-    return "partial" if is_sparse_main_mla_spec(kv_cache_spec) else "full"
+    return "partial" if is_sparse_main_spec(kv_cache_spec) else "full"
 
 
-def is_sparse_main_mla_spec(kv_cache_spec: KVCacheSpec) -> bool:
-    """Whether the spec is a top-k-selected main MLA cache.
+def is_sparse_main_spec(kv_cache_spec: KVCacheSpec) -> bool:
+    """Whether the spec is a top-k-selected main attention cache.
 
     DeepSeek V4 C4A is compressed sparse attention: its main compressed KV
     cache can use partial residency, while the C4 indexer cache (model_version
     unset) and C128A/HCA stay full-transfer. DeepSeek V3.2 (and GLM-5) select
     raw tokens from an uncompressed main cache stored in the 656-byte
     ``fp8_ds_mla`` layout; their indexer K caches carry no cache dtype string
-    and stay full-transfer.
+    and stay full-transfer. Block-sparse GQA (MiniMax M3) selects whole pages
+    of its main K/V cache; its dense layers and indexer caches stay
+    full-transfer.
     """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+    from vllm.v1.kv_cache_interface import BlockSparseAttentionSpec, MLAAttentionSpec
 
+    if isinstance(kv_cache_spec, BlockSparseAttentionSpec):
+        return True
     if not isinstance(kv_cache_spec, MLAAttentionSpec):
         return False
     if kv_cache_spec.model_version == "deepseek_v4":

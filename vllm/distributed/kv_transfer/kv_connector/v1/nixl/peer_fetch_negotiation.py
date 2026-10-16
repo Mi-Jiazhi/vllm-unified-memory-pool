@@ -1243,18 +1243,27 @@ class PeerFetchNegotiator:
 
         target_page = get_unified_kv_config().csa_storage_page_size
         # Mirror the consumer-side geometry filter: only the partial-residency
-        # layers (the configured CSA storage page) join the fast path, so the
-        # engine's layer-offset table and ordinal map describe those layers only.
-        # Full-attention caches at the default page stay on the host path.
-        from vllm.v1.unified_kv.policy import is_sparse_main_mla_spec
+        # layers (the configured CSA storage page, or their own page when none
+        # uses it) join the fast path, so the engine's layer-offset table and
+        # ordinal map describe those layers only. Full-attention caches at the
+        # default page stay on the host path.
+        from vllm.v1.unified_kv.policy import is_sparse_main_spec
 
         ordered = sorted(regions.values(), key=lambda region: region.region_ordinal)
         ordered = [
             region
             for region in ordered
-            if is_sparse_main_mla_spec(self._layer_spec(region.layer_name))
-            and self._storage_block_size(region.layer_name) == target_page
+            if is_sparse_main_spec(self._layer_spec(region.layer_name))
         ]
+        ordered = [
+            region
+            for region in ordered
+            if self._storage_block_size(region.layer_name) == target_page
+        ] or ordered
+        if len({self._storage_block_size(r.layer_name) for r in ordered}) > 1:
+            raise PeerFetchRejected(
+                "partial-residency layers disagree on storage page size"
+            )
         if not ordered:
             raise PeerFetchRejected(
                 "no packed layers match the configured CSA storage page"

@@ -25,6 +25,7 @@ See docs/design/unified-kv-staging-workspace.md.
 
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
@@ -36,6 +37,18 @@ from vllm.utils.math_utils import cdiv
 # Sentinel for "this page has no arena slot". Distinct from a valid slot id,
 # which is always >= 0.
 NO_STAGING_SLOT = -1
+
+# Debug-only: fill fresh KV and staging memory with bf16 30.0 instead of zeros,
+# so attention over a page that was never written is loud garbage rather than
+# a silently diluted softmax.
+_POISON_KV = os.environ.get("UNIFIED_KV_DEBUG_POISON_KV") == "1"
+_POISON_BF16 = 0x41F0
+
+
+def maybe_poison_(tensor: torch.Tensor) -> torch.Tensor:
+    if _POISON_KV:
+        tensor.view(torch.int16).fill_(_POISON_BF16)
+    return tensor
 
 
 class StagingOverflowError(RuntimeError):
@@ -257,10 +270,12 @@ class WorkerStagingWorkspace:
         self.current_partition = 0
         self.buffer: torch.Tensor | None = None
         if allocate:
-            self.buffer = torch.zeros(
-                (geometry.capacity_pages, geometry.page_bytes),
-                dtype=dtype,
-                device=device,
+            self.buffer = maybe_poison_(
+                torch.zeros(
+                    (geometry.capacity_pages, geometry.page_bytes),
+                    dtype=dtype,
+                    device=device,
+                )
             )
 
     @property
@@ -443,10 +458,12 @@ class StagingArena:
         self._pending_release: list[tuple[int, int, torch.cuda.Event]] = []
         self.buffer: torch.Tensor | None = None
         if allocate:
-            self.buffer = torch.zeros(
-                (geometry.capacity_pages, geometry.page_bytes),
-                dtype=dtype,
-                device=device,
+            self.buffer = maybe_poison_(
+                torch.zeros(
+                    (geometry.capacity_pages, geometry.page_bytes),
+                    dtype=dtype,
+                    device=device,
+                )
             )
 
     # -- capacity -----------------------------------------------------------

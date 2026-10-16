@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CUDA graphs of short eager launch sequences, keyed by input layout.
+
+Eager segments of a breakable CUDA graph replay (attention regions that must
+run host code) still launch fixed kernel sequences whose inputs live at stable
+addresses: graph-pool activations, persistent caches and workspaces. Replaying
+such a sequence as a CUDA graph removes its per-launch Python overhead (Triton
+launches cost tens of microseconds each).
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Callable
+
+import torch
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+
+def tensor_layout(tensors: tuple[torch.Tensor, ...], scalars: tuple) -> tuple:
+    """Everything a captured launch sequence bakes in about its inputs."""
+    return scalars + tuple(
+        (t.data_ptr(), t.dtype, tuple(t.shape), tuple(t.stride())) for t in tensors
+    )
+
+
+class LayoutGraphCache:
+    """Per-call-site CUDA graphs of a launch sequence, keyed by input layout.
+
+    A layout seen twice is captured and replayed from then on; the first
+    sighting runs eagerly so every Triton kernel is compiled and autotuned
+    before capture. The callable must read its inputs only through the tensors
+    in the layout (plus the scalars), and must not keep tensors it allocates.
+    Capture is thread-local, so other threads may keep issuing CUDA work.
+    Least recently used layouts are evicted beyond ``max_layouts``.
+    """
+
+    _pool = None
+
+    def __init__(self, name: str, max_layouts: int = 8, enabled: bool = True):
+        self.name = name
+        self.max_layouts = max_layouts
+        self.enabled = enabled
+        self.graphs: OrderedDict[tuple, torch.cuda.CUDAGraph | None] = OrderedDict()
+
+    def run(
+        self,
+        fn: Callable[[], object],
+        tensors: tuple[torch.Tensor, ...],
+        scalars: tuple = (),
+    ) -> None:
+        if not self.enabled:
+            fn()
+            return
+        key = tensor_layout(tensors, scalars)
+        if key in self.graphs:
+            self.graphs.move_to_end(key)
+            graph = self.graphs[key]
+            if graph is None:
+                graph = self._capture(fn, key)
+                if graph is None:
+                    return
+            graph.replay()
+            return
+        self.graphs[key] = None
+        if len(self.graphs) > self.max_layouts:
+            self.graphs.popitem(last=False)
+        fn()
+
+    def _capture(
+        self, fn: Callable[[], object], key: tuple
+    ) -> torch.cuda.CUDAGraph | None:
+        cls = type(self)
+        if cls._pool is None:
+            cls._pool = torch.cuda.graph_pool_handle()
+        current = torch.cuda.current_stream()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(current)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.stream(stream):
+                graph.capture_begin(pool=cls._pool, capture_error_mode="thread_local")
+                try:
+                    fn()
+                finally:
+                    graph.capture_end()
+        except Exception:
+            logger.warning(
+                "Layout graph capture failed for %s; keeping it eager.",
+                self.name,
+                exc_info=True,
+            )
+            self.enabled = False
+            self.graphs.clear()
+            current.wait_stream(stream)
+            fn()
+            return None
+        current.wait_stream(stream)
+        self.graphs[key] = graph
+        return graph

@@ -729,6 +729,8 @@ def test_warm_ack_updates_source_before_unpin_and_publish(freeze_case, monkeypat
     from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
 
     monkeypatch.setattr(warm_pins, "_PINS", {})
+    monkeypatch.setattr(warm_pins, "_BY_GROUP", {})
+    monkeypatch.setattr(warm_pins, "_KEYS", {})
     worker = freeze_case.worker
     worker.engine_id = "consumer"
     worker._peer_fetch_negotiator = object()
@@ -1037,6 +1039,8 @@ def test_s4_terminal_timeout_retains_binding_for_a_non_ledger_backend(monkeypatc
     monkeypatch.setattr(writeback_worker, "_WORKER", None)
     monkeypatch.setattr(replacement, "_ACTIVE_COORDINATORS", [])
     monkeypatch.setattr(warm_pins, "_PINS", {})
+    monkeypatch.setattr(warm_pins, "_BY_GROUP", {})
+    monkeypatch.setattr(warm_pins, "_KEYS", {})
     coordinator, _ = _pending(lambda *args, **kwargs: None)
     replacement.register_pending_coordinator(coordinator)
     assert writeback_worker.reap_native_writebacks() == frozenset()

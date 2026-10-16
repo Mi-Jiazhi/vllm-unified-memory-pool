@@ -1136,6 +1136,31 @@ class _FaultGateTicket:
         pass
 
 
+def test_wait_stream_orders_consumer_after_early_worker_release():
+    """The admission worker can release the arena before the consumer orders
+    its stream (no copies means it never waits for the fetch); the consumer
+    must still be ordered behind the bytes."""
+
+    class _OrderTicket(_FaultGateTicket):
+        def __init__(self):
+            super().__init__()
+            self.orders = 0
+
+        def order_stream(self):
+            self.orders += 1
+
+    provider, _ = _worker_provider()
+    prepared = provider.submit(**_inputs())
+    ticket = _OrderTicket()
+    prepared.ticket = ticket
+    provider.release_after_host_sync(prepared)
+    assert prepared.released
+
+    provider.wait_stream(prepared)
+
+    assert ticket.orders == 1
+
+
 def test_wait_host_skips_fault_check_unless_debug(monkeypatch):
     import vllm.v1.unified_kv.staging_provider as sp
 

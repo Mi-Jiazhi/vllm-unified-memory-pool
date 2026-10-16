@@ -8548,16 +8548,20 @@ class GPUModelRunner(
             dict[str, torch.Tensor]: A map between layer names to their
             corresponding memory buffer for KV cache.
         """
+        from vllm.v1.unified_kv.staging import maybe_poison_
+
         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
         packed_backing: torch.Tensor | None = None
         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
             if kv_cache_tensor.block_stride > 0:
                 # Allocate once; all packed tensors alias the same backing.
                 if packed_backing is None:
-                    packed_backing = torch.zeros(
-                        kv_cache_tensor.size,
-                        dtype=torch.int8,
-                        device=self.device,
+                    packed_backing = maybe_poison_(
+                        torch.zeros(
+                            kv_cache_tensor.size,
+                            dtype=torch.int8,
+                            device=self.device,
+                        )
                     )
                 tensor = packed_backing
             else:
@@ -8940,6 +8944,7 @@ class GPUModelRunner(
         from vllm.v1.unified_kv.config import get_unified_kv_config
         from vllm.v1.unified_kv.staging_registry import (
             register_csa_staging_providers,
+            resolve_staging_index_topk,
         )
 
         unified_config = get_unified_kv_config()
@@ -8960,7 +8965,10 @@ class GPUModelRunner(
             or unified_config.role == "producer"
         ):
             return
-        index_topk = self.vllm_config.model_config.hf_config.index_topk
+        index_topk = resolve_staging_index_topk(
+            self.model_config.hf_text_config,
+            self.parallel_config.tensor_parallel_size,
+        )
         register_csa_staging_providers(
             csa_groups=list(self._attn_group_iterator()),
             kv_caches=kv_caches,

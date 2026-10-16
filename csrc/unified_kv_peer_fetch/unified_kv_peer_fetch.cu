@@ -753,6 +753,15 @@ __global__ void ukv_wait_request_slot_kernel(FetchControl* __restrict__ control,
   }
 }
 
+// Completions are in fetch order on one session, so a fetch has landed once
+// completion_seq reached it. Waiters that run late (the admission worker's
+// fetch-landed edge can trail the main stream by several layers) would never
+// see an exact match after later fetches completed.
+__device__ __forceinline__ bool ukv_completion_reached(uint32_t completed,
+                                                       uint32_t fetch_seq) {
+  return static_cast<int32_t>(completed - fetch_seq) >= 0;
+}
+
 __global__ void ukv_wait_completion_kernel(FetchControl* __restrict__ control,
                                            uint32_t fetch_seq,
                                            int timeout_iters,
@@ -776,7 +785,8 @@ __global__ void ukv_wait_completion_kernel(FetchControl* __restrict__ control,
     if (control->fault_code != UKV_FAULT_NONE) {
       return;
     }
-    if (ukv_acquire_load_u32(&control->completion_seq) == fetch_seq) {
+    if (ukv_completion_reached(ukv_acquire_load_u32(&control->completion_seq),
+                               fetch_seq)) {
       ukv_debug_stamp(debug_ts, 13);
       return;
     }
@@ -859,7 +869,8 @@ __global__ void ukv_wait_completion_in_graph_kernel(
       outcome = 1;
       break;
     }
-    if (ukv_acquire_load_u32(&control->completion_seq) == fetch_seq) {
+    if (ukv_completion_reached(ukv_acquire_load_u32(&control->completion_seq),
+                               fetch_seq)) {
       break;
     }
     if (timeout_iters > 0 && ++iters > timeout_iters) {

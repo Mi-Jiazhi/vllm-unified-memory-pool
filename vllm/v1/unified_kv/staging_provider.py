@@ -1808,6 +1808,7 @@ class UnifiedKVStagingProvider:
         is_valid: torch.Tensor,
         prefill_request_ids: torch.Tensor,
         identity: _TokenIdentity,
+        stage_valid: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Step-memoized uploads for the two layer-invariant publish inputs.
 
@@ -1825,17 +1826,26 @@ class UnifiedKVStagingProvider:
         main stream's reuse of the freed block is the use-after-free hazard
         P0-2 covers. Both are step-invariant, so one upload per step into a
         provider-owned buffer removes it at zero per-layer cost.
+
+        ``stage_valid=False`` (publish on the calling stream) passes
+        ``is_valid`` through: stream order already keeps the allocator from
+        reusing its block under the publish kernels, and with one KV cache
+        group per partial layer each layer brings its own mask, so the copy
+        would otherwise run on every layer.
         """
-        n_tokens = is_valid.numel()
-        key = (device, n_tokens)
-        valid_buf = self._peer_fetch_input_buffers.get(key)
-        if valid_buf is None:
-            valid_buf = torch.empty((n_tokens,), dtype=torch.bool, device=device)
-            self._peer_fetch_input_buffers[key] = valid_buf
-        valid_src = (identity, is_valid.data_ptr())
-        if type(self)._peer_fetch_valid_src != valid_src:
-            valid_buf.copy_(is_valid, non_blocking=True)
-            type(self)._peer_fetch_valid_src = valid_src
+        if stage_valid:
+            n_tokens = is_valid.numel()
+            key = (device, n_tokens)
+            valid_buf = self._peer_fetch_input_buffers.get(key)
+            if valid_buf is None:
+                valid_buf = torch.empty((n_tokens,), dtype=torch.bool, device=device)
+                self._peer_fetch_input_buffers[key] = valid_buf
+            valid_src = (identity, is_valid.data_ptr())
+            if type(self)._peer_fetch_valid_src != valid_src:
+                valid_buf.copy_(is_valid, non_blocking=True)
+                type(self)._peer_fetch_valid_src = valid_src
+        else:
+            valid_buf = is_valid
 
         num_requests = prefill_request_ids.numel()
         id_key = (device, num_requests)
@@ -2006,6 +2016,7 @@ class UnifiedKVStagingProvider:
             is_valid=is_valid,
             prefill_request_ids=prefill_request_ids,
             identity=identity,
+            stage_valid=backend_publish,
         )
         # No is_remote & is_valid precompute: both peer-fetch kernels take
         # the two masks separately and combine them in-kernel.
@@ -2684,8 +2695,13 @@ class UnifiedKVStagingProvider:
         the host first observing fetch completion: the device-side event
         ordering alone protects the reader. Tickets without the split
         interface (test doubles) fall back to a full wait.
+
+        ``released`` does not skip the wait: the admission worker releases the
+        arena from its own thread, without waiting for the fetch when it has
+        nothing to copy, so a release may precede this call while the bytes
+        are still in flight.
         """
-        if prepared.released or prepared.staged:
+        if prepared.staged:
             return
         order_stream = getattr(prepared.ticket, "order_stream", None)
         try:

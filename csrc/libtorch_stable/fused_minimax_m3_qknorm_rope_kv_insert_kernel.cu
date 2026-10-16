@@ -289,7 +289,7 @@ __global__ void fusedMiniMaxM3QNormRopeKVInsertKernel(
     int64_t const* __restrict__ slot_mapping,    // main K/V slots or nullptr
     int64_t const* __restrict__ index_slot_mapping,  // index K slots/nullptr
     cache_t* __restrict__ kv_cache,       // [nb,2,bs,nkv,128] or nullptr
-    out_idx_t* __restrict__ index_cache,  // [nb*bs, 128]; scalar_t or e4m3 byte
+    out_idx_t* __restrict__ index_cache,  // [nb,ibs,128]; scalar_t or e4m3 byte
     float const eps, int const rotary_dim, int const num_tokens, int const nq,
     int const nkv, int const niq, int const block_size,
     // kv_cache strides (in elements) for logical shape [nb, 2, bs, nkv, 128].
@@ -297,7 +297,11 @@ __global__ void fusedMiniMaxM3QNormRopeKVInsertKernel(
     // NHD/HND layout choice is fully captured by these four strides: NHD keeps
     // s_token < s_head, HND swaps them. dim_base addresses head_dim directly.
     int64_t const kv_s_block, int64_t const kv_s_kv, int64_t const kv_s_token,
-    int64_t const kv_s_head) {
+    int64_t const kv_s_head,
+    // index_cache paging and strides (in elements); packed layouts give the
+    // block axis the stride of the whole shared block, not ibs * 128.
+    int const idx_block_size, int64_t const idx_s_block,
+    int64_t const idx_s_token) {
 #if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800) && !defined(USE_ROCM)
   // _typeConvert<BFloat16> is unavailable on pre-Ampere; the M3 kernel only
   // runs with bf16/fp16 inputs in practice.  Discard the bf16 body there.
@@ -432,10 +436,12 @@ __global__ void fusedMiniMaxM3QNormRopeKVInsertKernel(
                              : (isIK ? index_slot_mapping[tokenIdx] : -1);
       if (sm >= 0) {  // skip padded / unscheduled tokens
         if (isIK) {
+          int64_t const off = (sm / idx_block_size) * idx_s_block +
+                              (sm % idx_block_size) * idx_s_token;
           if constexpr (kFp8Idx) {
-            storeElemsFp8(index_cache + sm * kHeadDim + dim_base, elems);
+            storeElemsFp8(index_cache + off + dim_base, elems);
           } else {
-            storeElems<scalar_t>(index_cache + sm * kHeadDim + dim_base, elems);
+            storeElems<scalar_t>(index_cache + off + dim_base, elems);
           }
         } else if (isK || isV) {
           // kv_cache logical shape [num_blocks, 2, block_size, nkv, head_dim].
@@ -475,8 +481,9 @@ void launchFusedMiniMaxM3(
     float const eps, int const rotary_dim, int const num_tokens, int const nq,
     int const nkv, int const niq, int const block_size,
     int64_t const kv_s_block, int64_t const kv_s_kv, int64_t const kv_s_token,
-    int64_t const kv_s_head, bool const has_index, bool const insert_kv,
-    bool const fp8_idx, cudaStream_t stream) {
+    int64_t const kv_s_head, int const idx_block_size,
+    int64_t const idx_s_block, int64_t const idx_s_token, bool const has_index,
+    bool const insert_kv, bool const fp8_idx, cudaStream_t stream) {
   // Index outputs are scalar_t (bf16) or e4m3 bytes (uint8_t); reinterpret the
   // void* pointers per instantiation in the LAUNCH macro.
   // Slot count must match the kernel's compile-time gating.
@@ -517,7 +524,8 @@ void launchFusedMiniMaxM3(
         iq_norm_w, ik_norm_w, cos_sin_cache, positions, slot_mapping,          \
         index_slot_mapping, kv_cache, reinterpret_cast<OUT_T*>(index_cache),   \
         eps, rotary_dim, num_tokens, nq, nkv, niq, block_size, kv_s_block,     \
-        kv_s_kv, kv_s_token, kv_s_head)
+        kv_s_kv, kv_s_token, kv_s_head, idx_block_size, idx_s_block,           \
+        idx_s_token)
 #else
   // ROCm: standard kernel launch syntax (no PDL/stream serialization).
   // clang-format off
@@ -530,7 +538,7 @@ void launchFusedMiniMaxM3(
             slot_mapping, index_slot_mapping, kv_cache,                      \
             reinterpret_cast<OUT_T*>(index_cache), eps, rotary_dim,          \
             num_tokens, nq, nkv, niq, block_size, kv_s_block, kv_s_kv,       \
-            kv_s_token, kv_s_head)
+            kv_s_token, kv_s_head, idx_block_size, idx_s_block, idx_s_token)
   // clang-format on
 #endif
 
@@ -585,7 +593,8 @@ void launchFusedMiniMaxM3(
           : nullptr,                                                           \
       static_cast<float>(eps), static_cast<int>(rotary_dim), num_tokens, nq,   \
       nkv, niq, static_cast<int>(block_size), kv_s_block, kv_s_kv, kv_s_token, \
-      kv_s_head, has_index, insert_kv, fp8_idx, stream)
+      kv_s_head, idx_block_size, idx_s_block, idx_s_token, has_index,          \
+      insert_kv, fp8_idx, stream)
 
 // ────────────────────────────────────────────────────────────────────────────
 // Torch op wrapper
@@ -678,6 +687,8 @@ void fused_minimax_m3_qknorm_rope_kv_insert(
   // backend allocated (NHD: stride order (0,1,2,3,4); HND: (0,1,3,2,4)). No new
   // op argument is needed -- the strides ride along with the tensor itself.
   int64_t kv_s_block = 0, kv_s_kv = 0, kv_s_token = 0, kv_s_head = 0;
+  int idx_block_size = 1;
+  int64_t idx_s_block = 0, idx_s_token = 0;
   torch::stable::Tensor const* effective_index_slot_mapping = nullptr;
   if (insert_kv) {
     STD_TORCH_CHECK(
@@ -714,6 +725,18 @@ void fused_minimax_m3_qknorm_rope_kv_insert(
     kv_s_kv = kv_cache->stride(1);
     kv_s_token = kv_cache->stride(2);
     kv_s_head = kv_cache->stride(3);
+    STD_TORCH_CHECK(
+        (index_cache->dim() == 2 || index_cache->dim() == 3) &&
+            index_cache->size(-1) == kHeadDim && index_cache->stride(-1) == 1,
+        "index_cache must be [nb,bs,128] or [nb*bs,128] with contiguous "
+        "head_dim");
+    if (index_cache->dim() == 3) {
+      idx_block_size = static_cast<int>(index_cache->size(1));
+      idx_s_block = index_cache->stride(0);
+      idx_s_token = index_cache->stride(1);
+    } else {
+      idx_s_block = index_cache->stride(0);
+    }
     effective_index_slot_mapping = index_slot_mapping.has_value()
                                        ? &index_slot_mapping.value()
                                        : &slot_mapping.value();

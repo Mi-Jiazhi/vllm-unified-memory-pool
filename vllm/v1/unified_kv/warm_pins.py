@@ -20,6 +20,13 @@ import threading
 _lock = threading.Lock()
 # (request_id, generation, group_idx) -> pinned logical pages
 _PINS: dict[tuple[str, int, int], tuple[int, ...]] = {}
+# group_idx -> {(request_id, generation): pages}. Replaced, never mutated, on
+# every change, so readers get an immutable snapshot without the lock; decode
+# looks it up once per partial layer.
+_BY_GROUP: dict[int, dict[tuple[str, int], tuple[int, ...]]] = {}
+_EMPTY: dict[tuple[str, int], tuple[int, ...]] = {}
+# (layer_name, group_idx) -> (revision, warm_pin_keys result)
+_KEYS: dict[tuple[str, int], tuple[int, frozenset]] = {}
 _REVISION = 0
 
 
@@ -41,9 +48,12 @@ def register_warm_pins(
     with _lock:
         for group_idx, pages in pages_by_group.items():
             if pages:
-                _PINS[(request_id, int(generation), int(group_idx))] = tuple(
-                    sorted({int(page) for page in pages})
-                )
+                group = int(group_idx)
+                pinned = tuple(sorted({int(page) for page in pages}))
+                _PINS[(request_id, int(generation), group)] = pinned
+                by_req = dict(_BY_GROUP.get(group, _EMPTY))
+                by_req[(request_id, int(generation))] = pinned
+                _BY_GROUP[group] = by_req
                 _REVISION += 1
 
 
@@ -53,17 +63,19 @@ def release_warm_pins(request_id: str) -> None:
     with _lock:
         for key in [key for key in _PINS if key[0] == request_id]:
             del _PINS[key]
+            _, generation, group = key
+            by_req = dict(_BY_GROUP.get(group, _EMPTY))
+            by_req.pop((request_id, generation), None)
+            if by_req:
+                _BY_GROUP[group] = by_req
+            else:
+                _BY_GROUP.pop(group, None)
             _REVISION += 1
 
 
 def warm_pin_groups(group_idx: int) -> dict[tuple[str, int], tuple[int, ...]]:
-    """Snapshot one group's sorted pins without expanding per-page identities."""
-    with _lock:
-        return {
-            (request_id, generation): pages
-            for (request_id, generation, group), pages in _PINS.items()
-            if group == group_idx
-        }
+    """One group's sorted pins, as a read-only snapshot shared by callers."""
+    return _BY_GROUP.get(group_idx, _EMPTY)
 
 
 def warm_pin_keys(
@@ -71,9 +83,15 @@ def warm_pin_keys(
 ) -> frozenset[tuple[str, int, str, int, int]]:
     """Warm pins in one KV group, shaped like pending-remap pin keys."""
     with _lock:
-        return frozenset(
-            (request_id, generation, layer_name, group, page)
-            for (request_id, generation, group), pages in _PINS.items()
-            if group == group_idx
+        cached = _KEYS.get((layer_name, group_idx))
+        if cached is not None and cached[0] == _REVISION:
+            return cached[1]
+        keys = frozenset(
+            (request_id, generation, layer_name, group_idx, page)
+            for (request_id, generation), pages in _BY_GROUP.get(
+                group_idx, _EMPTY
+            ).items()
             for page in pages
         )
+        _KEYS[(layer_name, group_idx)] = (_REVISION, keys)
+        return keys

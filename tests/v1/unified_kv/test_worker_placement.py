@@ -1289,6 +1289,8 @@ def test_warm_pin_groups_reuse_sorted_sequences_and_preserve_old_api(monkeypatch
     from vllm.v1.unified_kv import warm_pins as pins
 
     monkeypatch.setattr(pins, "_PINS", {})
+    monkeypatch.setattr(pins, "_BY_GROUP", {})
+    monkeypatch.setattr(pins, "_KEYS", {})
     pins.register_warm_pins("a", 1, {0: (4, 2, 4), 1: (7,)})
     pins.register_warm_pins("a", 2, {0: (6,)})
     grouped = pins.warm_pin_groups(0)

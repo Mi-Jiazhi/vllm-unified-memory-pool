@@ -1043,6 +1043,183 @@ def test_admission_pipeline_drains_copies_patches_and_releases():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_admission_pipeline_never_evicts_warm_pinned_pages():
+    """Without conservation the producer frees a warm page's block at handoff,
+    so the decode copy is the only one: admission must not pick it as victim."""
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.warm_pins import register_warm_pins, release_warm_pins
+    from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
+
+    torch.accelerator.set_device_index(0)
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    pipeline = AdmissionPipeline(lru)
+    staging = torch.arange(4 * 2 * 584, dtype=torch.float32)
+    staging = staging.reshape(4, 2, 584).cuda()
+    persistent = torch.zeros(32, 2, 584).cuda()
+    prepared = SimpleNamespace(staging_cache=staging)
+    provider = SimpleNamespace(release_after_host_sync=lambda p: None)
+    patch_calls: list[tuple[str, int]] = []
+    bt_cpu = torch.zeros(4, 6, dtype=torch.int32)
+    bt_cpu[0, :6] = torch.tensor([10, -1, -1, 12, 13, 14], dtype=torch.int32)
+    bt_cpu[1, :4] = torch.tensor([20, 21, -1, 23], dtype=torch.int32)
+    bt_row_lens = torch.tensor([6, 4, 0, 0], dtype=torch.int32)
+    # Unpinned, req-a page 0 (block 10) is the first victim (see the test above).
+    register_warm_pins("req-a", 0, {0: (0, 3, 4)})
+    try:
+        pipeline.submit(
+            prepared=prepared,
+            provider=provider,
+            worker_patch=None,
+            worker_patch_batch=lambda remaps: patch_calls.extend(
+                (r.request_id, r.victim_logical_page_id) for r in remaps
+            ),
+            page_ids=torch.tensor(
+                [[1, 2, 3, 5], [0, 2, -1, -1]], dtype=torch.int32
+            ).cuda(),
+            remote_pages=torch.tensor(
+                [[1, 2, -1, -1], [2, -1, -1, -1]], dtype=torch.int32
+            ).cuda(),
+            token_to_req=torch.tensor([0, 1], dtype=torch.int32).cuda(),
+            is_valid=torch.tensor([1, 1], dtype=torch.bool).cuda(),
+            persistent_kv_cache=persistent,
+            layer_name="layer.0",
+            group_idx=0,
+            num_requests=2,
+            request_ids=("req-a", "req-b"),
+            request_generations=(0, 0),
+            prompt_lens=(96, 64),
+            access_steps=(100, 50),
+            block_table_cpu=bt_cpu,
+            block_table_gpu=bt_cpu.clone().cuda(),
+            block_table_row_lens=bt_row_lens,
+            row_index_map={"req-a": 0, "req-b": 1},
+            tokens_per_page=16,
+        )
+        pipeline.signal_consumed(prepared)
+        pipeline.drain(full=True)
+    finally:
+        release_warm_pins("req-a")
+
+    assert ("req-b", 1) in patch_calls
+    assert all(victim not in (0, 3, 4) for rid, victim in patch_calls if rid == "req-a")
+    torch.accelerator.synchronize()
+    assert not persistent[10].any() and not persistent[13].any()
+    state_a = lru.debug_state("req-a", 0, "layer.0", 0)
+    assert {0: 10, 3: 12, 4: 13}.items() <= dict(state_a["logical_to_block"]).items()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_admission_pipeline_reuses_step_requests_and_group_pins(monkeypatch):
+    """Later layers of a step resubmit the cached request identity and pins."""
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv import warm_pins
+    from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
+
+    monkeypatch.setattr(warm_pins, "_PINS", {})
+    monkeypatch.setattr(warm_pins, "_BY_GROUP", {})
+    monkeypatch.setattr(warm_pins, "_KEYS", {})
+    torch.accelerator.set_device_index(0)
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    pipeline = AdmissionPipeline(lru)
+    assert pipeline._keyed_submit
+    worker = pipeline._worker
+    calls: list[tuple[tuple, dict]] = []
+
+    class Spy:
+        def __getattr__(self, name):
+            return getattr(worker, name)
+
+        def submit(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return worker.submit(*args, **kwargs)
+
+    pipeline._worker = Spy()
+    staging = torch.arange(4 * 2 * 584, dtype=torch.float32)
+    staging = staging.reshape(4, 2, 584).cuda()
+    persistent = torch.zeros(64, 2, 584).cuda()
+    provider = SimpleNamespace(release_after_host_sync=lambda p: None)
+    patch_calls: list[tuple[str, str, int]] = []
+    bt_rows = {
+        0: [[10, -1, -1, 12, 13, 14], [20, 21, -1, 23]],
+        1: [[30, -1, -1, 32, 33, 34], [40, 41, -1, 43]],
+    }
+    request_ids = ("req-a", "req-b")
+    generations = (0, 0)
+    prompt_lens = (96, 64)
+    access_steps = (100, 50)
+    row_index_map = {"req-a": 0, "req-b": 1}
+    for group in (0, 1):
+        warm_pins.register_warm_pins("req-a", 0, {group: (0, 3, 4)})
+    for group, layer in ((0, "layer.0"), (1, "layer.1")):
+        bt_cpu = torch.zeros(4, 6, dtype=torch.int32)
+        bt_cpu[0, :6] = torch.tensor(bt_rows[group][0], dtype=torch.int32)
+        bt_cpu[1, :4] = torch.tensor(bt_rows[group][1], dtype=torch.int32)
+        prepared = SimpleNamespace(staging_cache=staging)
+        pipeline.submit(
+            prepared=prepared,
+            provider=provider,
+            worker_patch=None,
+            worker_patch_batch=lambda remaps, layer=layer: patch_calls.extend(
+                (layer, r.request_id, r.victim_logical_page_id) for r in remaps
+            ),
+            page_ids=torch.tensor(
+                [[1, 2, 3, 5], [0, 2, -1, -1]], dtype=torch.int32
+            ).cuda(),
+            remote_pages=torch.tensor(
+                [[1, 2, -1, -1], [2, -1, -1, -1]], dtype=torch.int32
+            ).cuda(),
+            token_to_req=torch.tensor([0, 1], dtype=torch.int32).cuda(),
+            is_valid=torch.tensor([1, 1], dtype=torch.bool).cuda(),
+            persistent_kv_cache=persistent,
+            layer_name=layer,
+            group_idx=group,
+            num_requests=2,
+            request_ids=request_ids,
+            request_generations=generations,
+            prompt_lens=prompt_lens,
+            access_steps=access_steps,
+            block_table_cpu=bt_cpu,
+            block_table_gpu=bt_cpu.clone().cuda(),
+            block_table_row_lens=torch.tensor([6, 4, 0, 0], dtype=torch.int32),
+            row_index_map=row_index_map,
+            tokens_per_page=16,
+        )
+        pipeline.signal_consumed(prepared)
+        pipeline.drain(full=True)
+
+    (first_args, first_kwargs), (second_args, second_kwargs) = calls
+    assert first_args[9] == ["req-a", "req-b"] and second_args[9] == []
+    assert first_args[20] is row_index_map and second_args[20] is None
+    assert first_kwargs["request_key"] == second_kwargs["request_key"]
+    # Each group's first submit ships its pins under a fresh key.
+    assert first_kwargs["pins_key"] != second_kwargs["pins_key"]
+    assert "pinned_by_req" in second_kwargs
+    for layer in ("layer.0", "layer.1"):
+        assert (layer, "req-b", 1) in patch_calls
+        assert all(
+            victim not in (0, 3, 4)
+            for name, rid, victim in patch_calls
+            if name == layer and rid == "req-a"
+        )
+
+    with pytest.raises(RuntimeError, match="pins_key"):
+        worker.submit(
+            99,
+            *second_args[1:9],
+            ["req-a", "req-b"],
+            [0, 0],
+            [96, 64],
+            [100, 50],
+            *second_args[13:20],
+            row_index_map,
+            *second_args[21:],
+            pins_key=10**9,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_admission_pipeline_patches_block_tables_on_worker_thread():
     from types import SimpleNamespace
 
@@ -7479,6 +7656,8 @@ def s4_lifecycle(s4_adapter, monkeypatch):
 
     monkeypatch.setattr(replacement, "_ACTIVE_COORDINATORS", [])
     monkeypatch.setattr(warm_pins, "_PINS", {})
+    monkeypatch.setattr(warm_pins, "_BY_GROUP", {})
+    monkeypatch.setattr(warm_pins, "_KEYS", {})
     providers = []
     monkeypatch.setattr(staging_provider, "_ARCHIVE_STAGING_PROVIDERS", providers)
 

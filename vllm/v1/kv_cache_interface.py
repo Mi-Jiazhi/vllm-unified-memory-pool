@@ -324,6 +324,17 @@ class FullAttentionSpec(AttentionSpec):
         )
 
 
+@dataclass(frozen=True, kw_only=True)
+class BlockSparseAttentionSpec(FullAttentionSpec):
+    """Main K/V cache of a block-sparse attention layer.
+
+    The layer attends only to indexer-selected KV blocks, one block per page,
+    so the page is also the selection unit. The layout is identical to
+    ``FullAttentionSpec``; the type only tells partial residency apart from
+    dense layers of the same shape.
+    """
+
+
 def _apply_alignment_padding(spec: MLAAttentionSpec | SlidingWindowMLASpec):
     if spec.alignment is None:
         return

@@ -97,10 +97,8 @@ def page_sha256(kv_tensor: "torch.Tensor", block_id: int) -> str:
     """
     import hashlib
 
-    page = kv_tensor[block_id]
-    return hashlib.sha256(
-        page.detach().contiguous().cpu().numpy().tobytes()
-    ).hexdigest()[:16]
+    page = kv_tensor[block_id].detach().contiguous().view(torch.uint8)
+    return hashlib.sha256(page.cpu().numpy().tobytes()).hexdigest()[:16]
 
 
 # Bound on NIXL-lease renewals for unified-KV requests: each renewal adds

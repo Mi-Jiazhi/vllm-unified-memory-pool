@@ -14,12 +14,14 @@ main attention.
 ``select_indexer_impl_cls``) and delegates ``forward`` to it.
 """
 
+import os
 from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
 from torch import nn
 
+from vllm.compilation.layout_graph import LayoutGraphCache
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.config.attention import IndexerKVDType
 from vllm.config.cache import CacheDType
@@ -31,12 +33,14 @@ from vllm.platforms import current_platform
 
 if current_platform.is_rocm():
     from vllm.models.minimax_m3.amd.ops.index_topk import (
+        SPARSE_BLOCK_SIZE,
         minimax_m3_index_decode,
         minimax_m3_index_score,
         minimax_m3_index_topk,
     )
 else:
     from vllm.models.minimax_m3.common.ops.index_topk import (
+        SPARSE_BLOCK_SIZE,
         minimax_m3_index_decode,
         minimax_m3_index_score,
         minimax_m3_index_topk,
@@ -56,8 +60,18 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.unified_kv.config import get_unified_kv_config
+from vllm.v1.unified_kv.warm_metadata import (
+    UnifiedKVPrefillChunkMetadata,
+    build_prefill_chunk_metadata,
+    get_unified_kv_warm_page_collector,
+)
 
 logger = init_logger(__name__)
+
+# Replay the Triton indexer's decode launches as CUDA graphs keyed by input
+# layout; "0" keeps them eager.
+_DECODE_GRAPH = os.environ.get("MINIMAX_M3_INDEXER_DECODE_GRAPH", "1") == "1"
 
 
 class MiniMaxM3IndexerBackend(AttentionBackend):
@@ -213,6 +227,8 @@ class MiniMaxM3IndexerMetadata(AttentionMetadata):
 
     prefill: MiniMaxM3IndexerPrefillMetadata | None = None
     decode: MiniMaxM3IndexerDecodeMetadata | None = None
+    # Set on Unified KV producers: final-prompt top-k seeds the warm pages.
+    unified_kv_prefill_chunk: UnifiedKVPrefillChunkMetadata | None = None
 
 
 class MiniMaxM3IndexerMetadataBuilder(
@@ -255,6 +271,36 @@ class MiniMaxM3IndexerMetadataBuilder(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
             device=device,
+        )
+        unified_kv = get_unified_kv_config()
+        self.capture_warm_pages = unified_kv.enabled and unified_kv.role != "consumer"
+
+    def _prefill_chunk(
+        self,
+        cm: CommonAttentionMetadata,
+        num_decodes: int,
+        num_prefills: int,
+    ) -> UnifiedKVPrefillChunkMetadata | None:
+        num_reqs = cm.num_reqs
+        if (
+            not self.capture_warm_pages
+            or num_prefills == 0
+            or cm.unified_kv_request_ids is None
+            or cm.unified_kv_prompt_lens is None
+            or cm.unified_kv_computed_starts is None
+            or len(cm.unified_kv_request_ids) != num_reqs
+            or len(cm.unified_kv_prompt_lens) != num_reqs
+            or len(cm.unified_kv_computed_starts) != num_reqs
+            or cm.query_start_loc_cpu.numel() != num_reqs + 1
+        ):
+            return None
+        return build_prefill_chunk_metadata(
+            request_ids=cm.unified_kv_request_ids,
+            prompt_lens=cm.unified_kv_prompt_lens,
+            computed_starts=cm.unified_kv_computed_starts,
+            query_start_locs=tuple(int(v) for v in cm.query_start_loc_cpu.tolist()),
+            num_decodes=num_decodes,
+            num_prefills=num_prefills,
         )
 
 
@@ -331,6 +377,9 @@ class MiniMaxM3IndexerTritonMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
             num_prefill_tokens=num_prefill_tokens,
             prefill=prefill_metadata,
             decode=decode_metadata,
+            unified_kv_prefill_chunk=self._prefill_chunk(
+                common_attn_metadata, num_decodes, num_prefills
+            ),
         )
 
 
@@ -393,9 +442,43 @@ class MiniMaxM3IndexerImpl(nn.Module):
         """Return ``(decode_topk, prefill_topk)``; implemented per kernel impl."""
         raise NotImplementedError
 
+    def observe_warm_pages(
+        self, index_md: MiniMaxM3IndexerMetadata, prefill_topk: torch.Tensor
+    ) -> None:
+        """Hand the final prompt token's selected pages to Unified KV.
+
+        The collector ranks first-token indices of the main cache's pages, one
+        row per token, so the per-head block ids ``[H, tokens, topk]`` become
+        ``[tokens, H * topk]`` rows of ``block * block_size``.
+        """
+        chunk = index_md.unified_kv_prefill_chunk
+        if chunk is None or not any(chunk.is_final_prefill_chunk):
+            return
+        chunk = chunk.slice(
+            slice(index_md.num_decodes, None),
+            slice(index_md.num_decode_tokens, index_md.num_actual_tokens),
+        )
+        rows = prefill_topk.transpose(0, 1).reshape(prefill_topk.shape[1], -1)
+        rows = torch.where(rows >= 0, rows * self.block_size, rows)
+        get_unified_kv_warm_page_collector().observe(
+            layer_name=self.index_cache.prefix.removesuffix(".index_cache"),
+            chunk_metadata=chunk,
+            topk_indices=rows,
+            storage_page_size=self.block_size,
+        )
+
 
 class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
     """Triton indexer score + top-k for both prefill and decode."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        # The sparse layer runs its indexer in an eager segment of the decode
+        # graph; replay the decode score + top-k launches as a graph instead.
+        self._decode_graphs = LayoutGraphCache(
+            f"{self.index_cache.prefix} decode",
+            enabled=_DECODE_GRAPH and current_platform.is_cuda(),
+        )
 
     def forward(
         self,
@@ -422,20 +505,42 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
         if index_md.num_decodes > 0:
             d = index_md.decode
             assert d is not None
-            decode_topk = minimax_m3_index_decode(
-                iq[:nd],
-                kv,
-                d.block_table,
-                d.seq_lens,
-                d.max_seq_len,
-                self.topk_blocks,
-                self.init_blocks,
-                self.local_blocks,
-                self.num_kv_heads,
-                d.decode_query_len,
-                d.max_decode_query_len,
-                out=buf,
-            )
+            decode_q = iq[:nd]
+
+            def decode() -> torch.Tensor:
+                return minimax_m3_index_decode(
+                    decode_q,
+                    kv,
+                    d.block_table,
+                    d.seq_lens,
+                    d.max_seq_len,
+                    self.topk_blocks,
+                    self.init_blocks,
+                    self.local_blocks,
+                    self.num_kv_heads,
+                    d.decode_query_len,
+                    d.max_decode_query_len,
+                    out=buf,
+                )
+
+            if buf is None:
+                decode_topk = decode()
+            else:
+                # max_seq_len enters the launches only through its block count.
+                self._decode_graphs.run(
+                    decode,
+                    (decode_q, kv, d.block_table, d.seq_lens, buf),
+                    (
+                        -(-d.max_seq_len // SPARSE_BLOCK_SIZE),
+                        self.topk_blocks,
+                        self.init_blocks,
+                        self.local_blocks,
+                        self.num_kv_heads,
+                        d.decode_query_len,
+                        d.max_decode_query_len,
+                    ),
+                )
+                decode_topk = buf[:, :nd, :]
         if index_md.num_prefills > 0:
             p = index_md.prefill
             assert p is not None
@@ -460,6 +565,7 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
                 self.local_blocks,
                 out=buf[:, nd:, :] if buf is not None else None,
             )
+            self.observe_warm_pages(index_md, prefill_topk)
         return decode_topk, prefill_topk
 
 

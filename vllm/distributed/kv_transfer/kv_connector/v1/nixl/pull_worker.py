@@ -541,7 +541,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     continue
                 count = len(transfer.source_block_ids)
                 indices = (
-                    range(count) if _PAGE_HASH_ALL else (0, 1, count - 2, count - 1)
+                    range(count)
+                    if _PAGE_HASH_ALL
+                    else sorted({0, 1, count - 2, count - 1} & set(range(count)))
                 )
                 for idx in indices:
                     src = transfer.source_block_ids[idx]

@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, Protocol
 
-from vllm.v1.unified_kv.policy import is_sparse_main_mla_spec
+from vllm.v1.unified_kv.policy import is_sparse_main_spec
 from vllm.v1.unified_kv.replacement import (
     PendingRemapCoordinator,
     ReplacementScratchArena,
@@ -113,9 +113,33 @@ _registered_arena: StagingArena | WorkerStagingWorkspace | None = None
 _registered_scratch: ReplacementScratchArena | None = None
 
 
+# UKV_MAX_PAGES_PER_REQUEST in the peer-fetch engine and kMaxPages in the
+# worker LRU, which ignores pages beyond it.
+_MAX_PAGES_PER_REQUEST = 8192
+
+
 def _is_staged_spec(spec) -> bool:
-    """DeepSeek V4 stages every C4 layer; V3.2-style models their main cache."""
-    return getattr(spec, "compress_ratio", 1) == 4 or is_sparse_main_mla_spec(spec)
+    """DeepSeek V4 stages every C4 layer; other sparse models their main cache."""
+    return getattr(spec, "compress_ratio", 1) == 4 or is_sparse_main_spec(spec)
+
+
+def resolve_staging_index_topk(hf_text_config, tensor_parallel_size: int) -> int:
+    """Return the most pages one decode query row of a partial layer selects.
+
+    Token-level sparse MLA exposes ``index_topk``; block-sparse attention
+    selects ``sparse_topk_blocks`` pages for each index head local to the rank.
+    """
+    index_topk = getattr(hf_text_config, "index_topk", None)
+    if index_topk is not None:
+        return int(index_topk)
+    sparse_cfg = getattr(hf_text_config, "sparse_attention_config", None)
+    if sparse_cfg is None:
+        raise ValueError(
+            "Unified KV partial residency needs index_topk or "
+            "sparse_attention_config to size the staging arena."
+        )
+    local_heads = max(1, sparse_cfg["sparse_num_index_heads"] // tensor_parallel_size)
+    return int(sparse_cfg["sparse_topk_blocks"]) * local_heads
 
 
 def get_registered_staging_bytes() -> int:
@@ -455,6 +479,13 @@ def register_csa_staging_providers(
     csa_main_block_size = min(
         int(group.kv_cache_spec.block_size) for group, _, _ in layer_specs
     )
+    max_logical_pages = -(-max_model_len // csa_main_block_size)
+    if max_logical_pages > _MAX_PAGES_PER_REQUEST:
+        raise ValueError(
+            f"max_model_len={max_model_len} spans {max_logical_pages} pages of "
+            f"{csa_main_block_size} tokens; Unified KV partial residency tracks "
+            f"at most {_MAX_PAGES_PER_REQUEST} pages per request."
+        )
     geometry = compute_staging_geometry(
         page_bytes=slot_bytes,
         storage_block_size=storage_block_size,

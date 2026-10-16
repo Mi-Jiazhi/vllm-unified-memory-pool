@@ -1063,15 +1063,16 @@ def _get_kv_cache_groups_uniform_type(
     return [KVCacheGroupSpec(list(spec.kv_cache_specs.keys()), spec)]
 
 
-def _split_unified_kv_sparse_mla_groups(
+def _split_unified_kv_partial_groups(
     spec: UniformTypeKVCacheSpecs,
 ) -> list[KVCacheGroupSpec] | None:
-    """Give every partial-residency sparse MLA layer its own KV cache group.
+    """Give every partial-residency sparse layer its own KV cache group.
 
     Each layer selects its own top-k pages, so residency (and therefore the
     block table) is per layer. The full-transfer layers (e.g. the DeepSeek
-    V3.2 indexer K caches) keep one shared group. Grouping depends only on the
-    layer specs, so producer and consumer agree on it.
+    V3.2 indexer K caches, or the MiniMax M3 dense layers and index caches)
+    keep one shared group. Grouping depends only on the layer specs, so
+    producer and consumer agree on it.
     """
     if not get_unified_kv_config().enabled:
         return None
@@ -2143,7 +2144,7 @@ def get_kv_cache_groups(
         # All layers need the same number of token slots (e.g., all layers are
         # full attention, or all layers are sliding window attention with the
         # same window size). Put all layers into one group.
-        if unified_kv_groups := _split_unified_kv_sparse_mla_groups(uniform_spec):
+        if unified_kv_groups := _split_unified_kv_partial_groups(uniform_spec):
             return unified_kv_groups
         return _get_kv_cache_groups_uniform_type(uniform_spec)
     elif grouped_specs := group_and_unify_kv_cache_specs(

@@ -7132,7 +7132,9 @@ class AdmissionWorker {
               int64_t staging_partition, at::Tensor block_table_cpu,
               at::Tensor block_table_gpu, at::Tensor block_table_row_lens,
               py::object row_index_map, py::object mirror_requests,
-              py::object on_complete, int64_t control_ptr, int64_t fetch_seq) {
+              py::object on_complete, int64_t control_ptr, int64_t fetch_seq,
+              std::optional<std::vector<std::vector<int64_t>>> pinned_by_req,
+              int64_t request_key, int64_t pins_key) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       TORCH_CHECK(!stop_, "admission worker stopped");
@@ -7143,8 +7145,35 @@ class AdmissionWorker {
     TORCH_CHECK(staging_cache.sizes().slice(1).vec() ==
                     persistent_cache.sizes().slice(1).vec(),
                 "staging and persistent page shapes must match");
+    // Step-invariant inputs keyed by the caller: a repeated nonzero key reuses
+    // the request identity (and its resolved batch rows) or one group's pins
+    // from the previous submit instead of re-converting them. Only the
+    // submitting thread touches these caches.
+    const bool reuse_request =
+        request_key != 0 && request_key == request_cache_.key;
+    if (reuse_request) {
+      request_ids = request_cache_.request_ids;
+      request_generations = request_cache_.request_generations;
+      prompt_lens = request_cache_.prompt_lens;
+      access_steps = request_cache_.access_steps;
+    }
+    if (pins_key != 0) {
+      auto& cached = pins_cache_[group_idx];
+      if (pinned_by_req.has_value()) {
+        cached.key = pins_key;
+        cached.pins = *pinned_by_req;
+      } else {
+        TORCH_CHECK(cached.key == pins_key,
+                    "pins_key ", pins_key, " is not cached for group ",
+                    group_idx);
+        pinned_by_req = cached.pins;
+      }
+    }
     TORCH_CHECK(static_cast<int64_t>(request_ids.size()) == num_requests,
                 "request_ids must have num_requests entries");
+    TORCH_CHECK(!pinned_by_req.has_value() ||
+                    static_cast<int64_t>(pinned_by_req->size()) == num_requests,
+                "pinned_by_req must have num_requests entries");
     auto task = std::make_shared<AdmissionTask>();
     task->tag = tag;
     task->page_ids = std::move(page_ids);
@@ -7159,6 +7188,7 @@ class AdmissionWorker {
     task->request_generations = std::move(request_generations);
     task->prompt_lens = std::move(prompt_lens);
     task->access_steps = std::move(access_steps);
+    task->pinned_by_req = std::move(pinned_by_req);
     task->tokens_per_page = tokens_per_page;
     task->num_requests = num_requests;
     task->staging_slot_base = staging_slot_base;
@@ -7171,9 +7201,11 @@ class AdmissionWorker {
     task->block_table_cpu = std::move(block_table_cpu);
     task->block_table_gpu = std::move(block_table_gpu);
     task->block_table_row_lens = std::move(block_table_row_lens);
-    // Resolve row indices under the GIL: the dict maps request_id -> row.
-    if (!row_index_map.is_none()) {
-      task->row_indices.reserve(request_ids.size());
+    if (reuse_request) {
+      task->row_indices = request_cache_.row_indices;
+    } else if (!row_index_map.is_none()) {
+      // Resolve row indices under the GIL: the dict maps request_id -> row.
+      task->row_indices.reserve(task->request_ids.size());
       for (const auto& rid : task->request_ids) {
         if (rid.has_value()) {
           py::object row = row_index_map.attr("__getitem__")(*rid);
@@ -7183,7 +7215,15 @@ class AdmissionWorker {
         }
       }
     } else {
-      task->row_indices.assign(request_ids.size(), -1);
+      task->row_indices.assign(task->request_ids.size(), -1);
+    }
+    if (request_key != 0 && !reuse_request) {
+      request_cache_.key = request_key;
+      request_cache_.request_ids = task->request_ids;
+      request_cache_.request_generations = task->request_generations;
+      request_cache_.prompt_lens = task->prompt_lens;
+      request_cache_.access_steps = task->access_steps;
+      request_cache_.row_indices = task->row_indices;
     }
     // Steal the pybind reference (submit runs with the GIL held). With the
     // replay deferred to the main thread the worker never touches the mirror,
@@ -8626,9 +8666,10 @@ class AdmissionWorker {
       // synchronize or destroy here, even on the error path.
       // Release the mirror reference if process() didn't consume it.
       if (task->mirror_requests != nullptr) {
-        // The GIL might not be held here; use the destructor's semantics
-        // (Py_DECREF is safe without the GIL for the final reference when
-        // the object was stolen under the GIL in submit).
+        // A layer without applied remaps leaves the reference unconsumed. The
+        // mirror is the runner's live request dict, whose refcount the main
+        // thread mutates concurrently, so the release needs the GIL.
+        py::gil_scoped_acquire acquire;
         Py_DECREF(task->mirror_requests);
         task->mirror_requests = nullptr;
       }
@@ -8661,7 +8702,9 @@ class AdmissionWorker {
           }
         }
         if (task->on_complete != nullptr) {
-          // Error path: never invoked; release the stolen reference.
+          // Error path: never invoked; release the stolen reference. The task
+          // holds the only reference, so this deallocates and needs the GIL.
+          py::gil_scoped_acquire acquire;
           Py_DECREF(task->on_complete);
           task->on_complete = nullptr;
         }
@@ -9057,7 +9100,7 @@ class AdmissionWorker {
         task.layer_name, task.group_idx, task.request_ids,
         task.request_generations, task.prompt_lens, task.access_steps,
         block_rows, selected64, missed64, task.tokens_per_page,
-        /*want_fallback=*/false, &deferred_plan, std::nullopt, counts64);
+        /*want_fallback=*/false, &deferred_plan, task.pinned_by_req, counts64);
     UKV_NVTX_POP();
     if (trace) {
       t_after_plan = now_ns();
@@ -9086,6 +9129,14 @@ class AdmissionWorker {
       }
     }
 
+    if (slots.empty() && task.control_ptr != 0) {
+      // Nothing below orders copies_done behind the fetch, yet the completion
+      // callback releases the staging partition on that edge, so a copy-free
+      // layer must still observe the bytes landing first.
+      fetch_landed_fn_(task.control_ptr, task.fetch_seq,
+                       completion_wait_iters(),
+                       reinterpret_cast<int64_t>(worker_stream.stream()));
+    }
     if (!slots.empty()) {
       // Bounds-check on the host: a bad index would otherwise trip a
       // device-side assert and poison the whole CUDA context.
@@ -9512,6 +9563,21 @@ class AdmissionWorker {
       std::getenv("UNIFIED_KV_MIRROR_REPLAY_ON_WORKER") == nullptr;
   std::mutex replay_mutex_;
   std::vector<RemapEntry> pending_replay_;
+  // submit()'s keyed step-invariant inputs (submitting thread only).
+  struct RequestContextCache {
+    int64_t key = 0;
+    std::vector<std::optional<std::string>> request_ids;
+    std::optional<std::vector<int64_t>> request_generations;
+    std::optional<std::vector<int64_t>> prompt_lens;
+    std::vector<int64_t> access_steps;
+    std::vector<int64_t> row_indices;
+  };
+  struct PinsCache {
+    int64_t key = 0;
+    std::vector<std::vector<int64_t>> pins;
+  };
+  RequestContextCache request_cache_;
+  std::unordered_map<int64_t, PinsCache> pins_cache_;
   std::vector<std::unique_ptr<Lane>> lanes_;
   mutable std::mutex mutex_;
   std::condition_variable cv_;
@@ -10174,7 +10240,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("row_index_map") = py::none(),
            py::arg("mirror_requests") = py::none(),
            py::arg("on_complete") = py::none(), py::arg("control_ptr") = 0,
-           py::arg("fetch_seq") = 0)
+           py::arg("fetch_seq") = 0, py::arg("pinned_by_req") = std::nullopt,
+           py::arg("request_key") = 0, py::arg("pins_key") = 0)
       .def("submit_prepared_writeback",
            &AdmissionWorker::submit_prepared_writeback, py::arg("worker"),
            py::arg("prepared"), py::arg("source_cache"), py::arg("fetch_seq"),

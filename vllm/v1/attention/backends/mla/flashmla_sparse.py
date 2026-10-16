@@ -44,7 +44,7 @@ from vllm.v1.attention.ops.flashmla import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.unified_kv.config import get_unified_kv_config
-from vllm.v1.unified_kv.policy import is_sparse_main_mla_spec
+from vllm.v1.unified_kv.policy import is_sparse_main_spec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -238,6 +238,26 @@ def get_prefill_workspace_size(max_model_len: int):
     return max_model_len * 5
 
 
+# Under Unified KV every sparse MLA layer is its own KV cache group, and each
+# group builds from the step's one query_start_loc_cpu tensor.
+_req_id_per_token_memo: tuple[torch.Tensor, torch.Tensor] | None = None
+
+
+def _req_id_per_token_host(query_start_loc_cpu: torch.Tensor) -> torch.Tensor:
+    """Pinned per-token request index, computed once per step."""
+    global _req_id_per_token_memo
+    memo = _req_id_per_token_memo
+    if memo is not None and memo[0] is query_start_loc_cpu:
+        return memo[1]
+    starts = np.asarray(query_start_loc_cpu, dtype=np.int32)
+    seg_lengths = np.diff(starts)
+    req_id_per_token = np_to_pinned_tensor(
+        np.repeat(np.arange(seg_lengths.shape[0], dtype=np.int32), seg_lengths)
+    )
+    _req_id_per_token_memo = (query_start_loc_cpu, req_id_per_token)
+    return req_id_per_token
+
+
 class FlashMLASparseMetadataBuilder(AttentionMetadataBuilder[FlashMLASparseMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
 
@@ -323,7 +343,7 @@ class FlashMLASparseMetadataBuilder(AttentionMetadataBuilder[FlashMLASparseMetad
         )
         self.unified_kv_split = (
             get_unified_kv_config().split_attention_enabled
-            and is_sparse_main_mla_spec(kv_cache_spec)
+            and is_sparse_main_spec(kv_cache_spec)
         )
         if self.unified_kv_split:
             self.is_valid_token_buffer = torch.zeros(
@@ -523,15 +543,11 @@ class FlashMLASparseMetadataBuilder(AttentionMetadataBuilder[FlashMLASparseMetad
     ) -> FlashMLASparseMetadata:
         cm = common_attn_metadata
         num_tokens = cm.num_actual_tokens
-        starts = np.asarray(cm.query_start_loc_cpu, dtype=np.int32)
-        seg_lengths = np.diff(starts)
-        req_id_per_token = np.repeat(
-            np.arange(seg_lengths.shape[0], dtype=np.int32), seg_lengths
-        )
+        req_id_per_token_cpu = _req_id_per_token_host(cm.query_start_loc_cpu)
         # Zero-fill for cudagraphs
         self.req_id_per_token_buffer.fill_(0)
-        self.req_id_per_token_buffer[: req_id_per_token.shape[0]].copy_(
-            np_to_pinned_tensor(req_id_per_token), non_blocking=True
+        self.req_id_per_token_buffer[: req_id_per_token_cpu.shape[0]].copy_(
+            req_id_per_token_cpu, non_blocking=True
         )
         req_id_per_token = self.req_id_per_token_buffer[:num_tokens]
 

@@ -12,13 +12,13 @@ import pytest
 import torch
 
 from vllm.v1.core.kv_cache_utils import (
-    _split_unified_kv_sparse_mla_groups,
+    _split_unified_kv_partial_groups,
     is_partial_csa_group,
 )
 from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
 from vllm.v1.unified_kv.config import reset_unified_kv_config_cache
 from vllm.v1.unified_kv.policy import (
-    is_sparse_main_mla_spec,
+    is_sparse_main_spec,
     transfer_mode_for_kv_cache_spec,
 )
 
@@ -60,9 +60,9 @@ def unified_kv(monkeypatch):
 
 def test_only_main_caches_are_partial():
     assert _main_spec().page_size_bytes == 64 * 656
-    assert is_sparse_main_mla_spec(_main_spec())
+    assert is_sparse_main_spec(_main_spec())
     assert transfer_mode_for_kv_cache_spec(_main_spec()) == "partial"
-    assert not is_sparse_main_mla_spec(_indexer_spec())
+    assert not is_sparse_main_spec(_indexer_spec())
     assert transfer_mode_for_kv_cache_spec(_indexer_spec()) == "full"
 
 
@@ -85,7 +85,7 @@ def test_deepseek_v4_partial_layers_unchanged():
 def test_split_gives_each_main_cache_its_own_group(unified_kv):
     uniform = UniformTypeKVCacheSpecs.from_specs(_v32_specs())
     assert uniform is not None
-    groups = _split_unified_kv_sparse_mla_groups(uniform)
+    groups = _split_unified_kv_partial_groups(uniform)
     assert groups is not None
     full, *partial = groups
     assert full.layer_names == [
@@ -104,6 +104,6 @@ def test_split_is_disabled_without_unified_kv(monkeypatch):
     reset_unified_kv_config_cache()
     try:
         uniform = UniformTypeKVCacheSpecs.from_specs(_v32_specs())
-        assert _split_unified_kv_sparse_mla_groups(uniform) is None
+        assert _split_unified_kv_partial_groups(uniform) is None
     finally:
         reset_unified_kv_config_cache()
