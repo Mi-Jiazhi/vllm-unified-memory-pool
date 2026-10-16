@@ -198,7 +198,7 @@ def _gpu_detect(
             LOG2_DECAY,
             cand,
         )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     return {
         "page": page.cpu().numpy(),
         "local": local.cpu().numpy(),
@@ -324,7 +324,7 @@ def _run_fill(s, gpu, detect, remote_indices, remote_lens, kv, staging):
             staging,
         )
     )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
 
 def _reference_fill(s, detect, remote_indices, remote_lens, kv_np, staging_np):
@@ -524,7 +524,7 @@ def test_side_stream_fill_from_candidates_matches_reference(policy):
     args = _fill_args(
         s, gpu, cand, _cuda(detect["mask"]), remote_indices, remote_lens, kv, staging
     )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     # The staged bytes land on the current stream behind a long sleep; only
     # the fork edge keeps the side-stream fill from reading the stale ones.
@@ -533,7 +533,7 @@ def test_side_stream_fill_from_candidates_matches_reference(policy):
     EXT.tokbuf_fill(*args, side.cuda_stream, fork.cuda_event, done.cuda_event)
     EXT.wait_event(done.cuda_event)
     kv_after = kv.clone()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     _reference_fill(
         s, detect, remote_indices, remote_lens, kv_np, final_staging.cpu().numpy()
@@ -595,7 +595,7 @@ def test_merged_detect_and_deferred_fill_match_reference(seed, policy):
         *(fill_args[i] for i in (0, 1, 2, 3, 4, 7, 8)),
         LAYER,
     )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     _reference_fill(
         s, detect, remote_indices, remote_lens, kv_np, staging.cpu().numpy()
@@ -687,7 +687,7 @@ def test_full_size_victim_selection_matches_reference(missing, policy):
             s, gpu, _cuda(topk), _cuda(mask), remote_indices, remote_lens, kv, staging
         )
     )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     reference_fill(
         topk,
         mask,
@@ -741,13 +741,13 @@ def test_side_stream_fill_of_an_empty_batch_still_forks():
     side = torch.cuda.Stream()
     fork, done = _created_event(side), _created_event(side)
     marker = torch.zeros(1, device="cuda")
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     torch.cuda._sleep(20_000_000)
     marker.fill_(1)
     EXT.tokbuf_fill(*args, side.cuda_stream, fork.cuda_event, done.cuda_event)
     with torch.cuda.stream(side):
         seen = marker.clone()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert seen.item() == 1
     assert done.query()
     assert not gpu["stats"].any()

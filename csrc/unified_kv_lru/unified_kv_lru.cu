@@ -796,7 +796,7 @@ std::pair<PageLists, PageLists> group_pages_by_request(
 }
 
 // Parse a Linux cpulist ("0-95,192-287") into a CPU set. Returns false when
-// the file is missing or unparseable.
+// the file is missing or unparsable.
 inline bool read_cpulist(const std::string& path, cpu_set_t* out) {
   std::FILE* file = std::fopen(path.c_str(), "r");
   if (file == nullptr) {
@@ -5450,7 +5450,7 @@ class WritebackWorker {
     //
     // Scoped rather than the bare ++/-- used for capacity_waiters below: those
     // waits carry no predicate and cannot throw out of the wait, whereas this
-    // one's predicate reaches task(), which TORCH_CHECKs the ticket. A leaked
+    // one's predicate reaches task(), which validates the ticket. A leaked
     // count would pin the loop to its floor for the life of the process.
     struct BlockedOnPhase {
       State* s = nullptr;

@@ -1031,7 +1031,7 @@ def test_admission_pipeline_drains_copies_patches_and_releases():
     # One flat batch per layer; the runner's patch buckets per request.
     assert patch_calls == [[(0, 1, 10), (4, 2, 13), (1, 2, 21)]]
     assert released == [prepared]
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert torch.equal(persistent[10], staging[0])
     assert torch.equal(persistent[13], staging[1])
     assert torch.equal(persistent[21], staging[2])
@@ -1098,7 +1098,7 @@ def test_admission_pipeline_patches_block_tables_on_worker_thread():
     pipeline.drain(full=True)
     assert not pipeline.has_pending
 
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     # Victim columns go remote; incoming columns point at the target blocks;
     # untouched columns keep their loaded row content.
     assert bt_cpu[0].tolist() == [-1, 10, 13, 12, -1, 14]
@@ -1823,7 +1823,7 @@ def test_admission_worker_pins_to_one_cpu(monkeypatch):
 
     monkeypatch.delenv("UNIFIED_KV_ADMISSION_CORE", raising=False)
     torch.accelerator.set_device_index(0)
-    pipeline = AdmissionPipeline(CPP.WorkerLru(protected_sink_pages=0))
+    _pipeline = AdmissionPipeline(CPP.WorkerLru(protected_sink_pages=0))
     for _ in range(100):
         affinity = _admission_thread_affinity()
         if affinity is not None:
@@ -1841,7 +1841,7 @@ def test_admission_worker_affinity_can_be_disabled(monkeypatch):
 
     monkeypatch.setenv("UNIFIED_KV_ADMISSION_CORE", "off")
     torch.accelerator.set_device_index(0)
-    pipeline = AdmissionPipeline(CPP.WorkerLru(protected_sink_pages=0))
+    _pipeline = AdmissionPipeline(CPP.WorkerLru(protected_sink_pages=0))
     for _ in range(100):
         affinity = _admission_thread_affinity()
         if affinity is not None:
@@ -1968,9 +1968,9 @@ class _FakeControlBlock:
             self.control_ptr, 0x7FFFFFFF, 2_000_000, warm.cuda_stream
         )
         self.fault_code()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         self._words.zero_()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
 
     def fault_code(self) -> int:
         """Read fault_code, safe to call while a spin may still be in flight."""
@@ -2070,7 +2070,7 @@ def test_admission_copies_order_on_fetch_landed_not_on_attention():
 
     control.release(fetch_seq)
     pipeline.drain(full=True)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     assert control.fault_code() == 0, "the spin timed out instead of landing"
     assert torch.equal(persistent[10], staging[0])
@@ -2107,7 +2107,7 @@ def test_admission_selected_victim_copies_wait_for_attention():
     control.warm_cross_stream_scheduling(ext)
     fetch_seq = 7
     control.release(fetch_seq)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     prepared = SimpleNamespace(
         staging_cache=staging,
         staging_partition=0,
@@ -2150,7 +2150,7 @@ def test_admission_selected_victim_copies_wait_for_attention():
     persistent[10].fill_(-1.0)
     pipeline.signal_consumed(prepared)
     pipeline.drain(full=True)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     assert control.fault_code() == 0
     assert torch.equal(persistent[10], staging[0])
@@ -5413,7 +5413,7 @@ def test_s2_legacy_concurrent_closers_and_waiters_preserve_results(
     if ready:
         worker.wait_host_done_holding_gil_for_test(tickets[-1], timeout_s=5)
         # Complete GPU work without another worker-side event retirement call.
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
     barrier = threading.Barrier(5)
     errors, completed = [], []
 
@@ -5766,7 +5766,7 @@ def test_s3_hot_selected_victim_install_waits_for_attention(s3_native_writeback)
     control.warm_cross_stream_scheduling(ext)
     spec.control_ptr, spec.fetch_seq = control.control_ptr, 9
     control.release(9)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     submission = _s3_submit(case)
     assert submission.status == "accepted"
@@ -5775,7 +5775,7 @@ def test_s3_hot_selected_victim_install_waits_for_attention(s3_native_writeback)
     spec.persistent_cache[0].fill_(7)
     _s3_arm(session, submission.ticket)
     session.worker.wait_native(submission.ticket, phase="gpu_retired", timeout_s=10)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     batch = _s2_result(session, submission.ticket)
     assert [
         (r.victim_logical_page_id, r.logical_page_id, r.victim_selected)
@@ -6130,7 +6130,7 @@ def test_s3_disjoint_stacked_tables_and_packed_pages_submit_before_host_done(
         case.spec.persistent_cache = view
         case.spec.table_cpu, case.table_gpu = tables[index], gpu_tables[index]
     expected.copy_(cache)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     session.planner.pause_plans_for_test(True)
     tickets = []
     try:
@@ -6813,7 +6813,7 @@ def _s4_legacy_retirement(operation):
         assert all(reference() is not None for reference in references.values())
         assert all(finalizer.alive for finalizer in finalizers)
         worker.wait_host_done_holding_gil_for_test(ticket, timeout_s=5)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         assert not finalized and not errors, (finalized, errors)
         if operation == "drain":
             worker.drain(ticket, timeout_s=5)

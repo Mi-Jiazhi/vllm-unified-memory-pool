@@ -176,7 +176,7 @@ transport_pages <= staging_capacity + writeback_scratch_capacity
 writeback CTA 在写字节之前完成全部校验;失败即 fault 15(`UKV_FAULT_WRITEBACK_VALIDATION`),`fault_detail` 高 4 位打包校验点 id(`(case << 28) | (value & 0x0FFFFFFF)`):
 
 | case | 校验 |
-|---|---|
+| --- | --- |
 | 1 | 请求槽位未知/已退役 |
 | 2 | request_generation 不匹配 |
 | 3 | 层/页/目的地边界(victim ≥ prompt 页数等) |
@@ -219,7 +219,7 @@ UNIFIED_KV_WRITEBACK_SCRATCH_PAGES      = 7200  # victim 载荷槽(槽数 × 条
 以"D 是否已覆盖 victim"分界:
 
 | 阶段 | 故障处理 |
-|---|---|
+| --- | --- |
 | 覆盖前(fetch 失败/预留失败/staging 缺数) | B_D/Y 完好;remap 丢弃或转 transient,继续服务 |
 | 覆盖后 | Y 只存在于 scratch;任何 writeback 故障是**终止性**的,走协调的 TP 一致性故障通道整组中止,绝不带旧映射继续;scratch 保留到协调 abort 完成 |
 
@@ -277,7 +277,7 @@ bash pd_dsv4_run/run_unified_kv_pd_longbench.sh      # e2e 回归
 steady = 全准入窗口平均;peak = 最优 10 秒滑窗(更贴近"最高吞吐";steady 受请求完成散布影响):
 
 | 并发 | OFF steady / peak | ON steady / peak | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 16 | 151.3 / **246.5** | 103.6 / 143.3 | 池装得下:OFF 无控制面税,更快 |
 | 32 | 37.1 / 216.7 | 50.6 / 131.8 | OFF 峰值仍在池内 |
 | 64 | 18.8 / 49.0(**17/64 失败**) | 41.8 / 137.9(64/64) | OFF 越过容量墙后 LRU 抖动崩溃 |
@@ -298,7 +298,7 @@ steady = 全准入窗口平均;peak = 最优 10 秒滑窗(更贴近"最高吞吐
 ### 6.1 功能与容量
 
 | 变量 | 默认 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | `UNIFIED_KV_CONSERVE_POOL` | 0(关) | 守恒池总开关;P/D 双侧都要设 |
 | `UNIFIED_KV_WRITEBACK_DESCRIPTOR_SLOTS` | 24 | writeback 描述符环槽数 |
 | `UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC` | 300 | 每描述符 remap 条目数(≤ scratch 页数,≤ 编译期上限 512) |
@@ -313,7 +313,7 @@ steady = 全准入窗口平均;peak = 最优 10 秒滑窗(更贴近"最高吞吐
 ### 6.2 调试开关
 
 | 变量 | 说明 |
-|---|---|
+| --- | --- |
 | `UNIFIED_KV_WB_WATCHDOG=1` | 后台线程,描述符 ready 超过 10s 未退休即打印 required_fetch_seq 与 control completion_seq,区分"门未满足"与"内核停摆" |
 | `UNIFIED_KV_WB_TRACE=<path>` | writeback commit/发布事件写 JSONL(带 pid) |
 | `UNIFIED_KV_BT_PATCH_TRACE=1` | 块表 patch 调用点追踪(gpu_input_batch) |
@@ -323,7 +323,7 @@ steady = 全准入窗口平均;peak = 最优 10 秒滑窗(更贴近"最高吞吐
 ### 6.3 故障码速查
 
 | code | 含义 |
-|---|---|
+| --- | --- |
 | 13 | fetch 打到 D 所有行(`ROW_OWNED_BY_DECODE`,协议错误) |
 | 14 | writeback 描述符格式非法 |
 | 15 | writeback 校验失败;detail 高 4 位是校验点 case(§3.3) |

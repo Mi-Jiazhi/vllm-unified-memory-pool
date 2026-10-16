@@ -606,7 +606,7 @@ def _provider_writeback_case(monkeypatch, device="cpu"):
                 if self.inflight.get(slot) == seq:
                     self.retire(slot)
             if device == "cuda":
-                torch.cuda.synchronize()
+                torch.accelerator.synchronize()
             return statuses
 
         def read_writeback_descriptors(self):
@@ -2165,7 +2165,7 @@ def test_conserved_forward_submits_native_writeback_and_replays(monkeypatch):
     remaps, fallback = lru.plan("req", 0, layer, 0, [1], [1], 2, [])
     assert len(remaps) == 1 and not fallback
     remaps[0].compact_slot = 0
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.accelerator.current_device_index())
     persistent = torch.arange(24, dtype=torch.uint8, device=device).view(3, 2, 4)
     source = torch.full_like(persistent, 99)
     old_victim = persistent[1].clone()
@@ -2241,7 +2241,7 @@ def test_conserved_forward_submits_native_writeback_and_replays(monkeypatch):
         assert coordinator.scratch.free_slots == 1
         worker._native.wait_host_done_holding_gil_for_test(1, 5.0)
         worker.drain()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         assert request.block_ids == [[-1, 1, 2]]
         torch.testing.assert_close(
             cpu_table, torch.tensor([[-1, 1, 2]], dtype=torch.int32)

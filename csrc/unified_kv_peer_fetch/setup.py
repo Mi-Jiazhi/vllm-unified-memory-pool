@@ -72,7 +72,7 @@ def target_architectures() -> set[str]:
         return selected
 
     detected = set()
-    for device in range(torch.cuda.device_count()):
+    for device in range(torch.accelerator.device_count()):
         major, minor = torch.cuda.get_device_capability(device)
         if major < 8:
             raise RuntimeError(

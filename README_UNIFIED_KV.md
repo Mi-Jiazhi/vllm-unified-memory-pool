@@ -74,7 +74,7 @@
 
 ## 系统架构
 
-```
+```text
 ┌──────────────────────────────┐        ┌──────────────────────────────┐
 │  Prefill 角色 (GPU 0-3)       │        │  Decode 角色 (GPU 4-7)        │
 │  UNIFIED_KV_ROLE=producer    │        │  UNIFIED_KV_ROLE=consumer    │
@@ -107,7 +107,7 @@
 ### `vllm/v1/unified_kv/` —— Unified KV 核心
 
 | 模块 | 职责 |
-|---|---|
+| --- | --- |
 | `config.py` | 全局配置(`UnifiedKVConfig`),进程级缓存(`get_unified_kv_config`),全部 `UNIFIED_KV_*` 环境变量解析 |
 | `residency.py` | 后端无关的页驻留元数据;`REMOTE_PAGE_BLOCK_ID = -1` 哨兵 |
 | `miss_detection.py` | 页级 miss 检测(eager 参考 + triton 派发),产生不相交的 local/remote 集合 |
@@ -125,7 +125,7 @@
 ### `vllm/models/deepseek_v4/` —— 模型侧
 
 | 位置 | 职责 |
-|---|---|
+| --- | --- |
 | `nvidia/flashmla.py` | FlashMLA 后端。`forward_mqa`(eager 断点)、`_forward_decode`、`_forward_decode_split`(split 主流程)、`_detect_and_split_remote_pages`、`_admit_worker_pages_fast`、`_pad_request_sequences`(padded replay 一致性) |
 | `common/eager_graph.py` | `EagerSegmentGraph`:eager 段按 bucket 惰性子图捕获 |
 | `common/ops/cache_utils.py` | `compute_global_topk_indices_and_lens` 等索引工具 kernel |
@@ -134,21 +134,21 @@
 ### C++ 扩展(`csrc/`)
 
 | 扩展 | 构建 | 内容 |
-|---|---|---|
+| --- | --- | --- |
 | `csrc/unified_kv_lru/` | `cd csrc/unified_kv_lru && ../../.vllm/bin/python setup.py install` | `group_pages_by_request`(一次 pinned D2H + host 去重排序)、`WorkerLru`、`admit_plan`/`commit_batch`、`AdmissionWorker` 后台线程(event 排序: `inputs_ready`/`consumed`) |
 | `csrc/unified_kv_peer_fetch/` | 同上目录替换 | persistent producer 引擎(`persistent_ctas` CTA、`persistent_threads` 线程、`copy_mode` 0-7 拷贝路径:legacy TMA / warp-specialized / producer-consumer 1D bulk 流水等)、`build_and_publish_plan`、`wait_request_slot(_ordered)`、`wait_completion`、debug 计时 buffer |
 
 ### 编译系统
 
 | 文件 | 职责 |
-|---|---|
+| --- | --- |
 | `vllm/compilation/breakable_cudagraph.py` | 可断点 CUDA graph;`eager_break_during_capture(always=...)` 装饰器;capture/replay 驱动 |
 | `vllm/config/vllm.py` | `_maybe_override_unified_kv_cudagraph_mode`(unified KV 开启时 FULL_AND_PIECEWISE→PIECEWISE 的降级逻辑,受 `UNIFIED_KV_FULL_CUDAGRAPH_DECODE` 控制) |
 
 ### NIXL connector 侧(`vllm/distributed/kv_transfer/kv_connector/v1/nixl/`)
 
 | 文件 | 职责 |
-|---|---|
+| --- | --- |
 | `unified_kv_mps_worker.py` | MPS client 子进程程序;`require_mps_environment()`(硬检查 control socket) |
 | `peer_fetch_negotiation.py` | §9 协商:能力交换、句柄注册、READY 状态机;`resolve_request_ids`(pinned ring buffer + 缓存) |
 
@@ -206,7 +206,7 @@ bash pd_dsv4_run/run_unified_kv_pd_profile_decode.sh --mode pd
 ### 脚本清单(`pd_dsv4_run/`)
 
 | 脚本 | 用途 |
-|---|---|
+| --- | --- |
 | `run_unified_kv_pd_longbench.sh` | P/D LongBench v2 精确回归(不带 profiler) |
 | `run_unified_kv_pd_profile_decode.sh` | 同上,但 decode 侧开 torch profiler(`with_stack=true`) |
 | `run_unified_kv_nsys_prefill.sh` | prefill 侧包 nsys(含 `--gpu-metrics-devices=cuda-visible`;自带 cudart LD_PRELOAD 与引擎超时放大) |
@@ -229,7 +229,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 ### 核心功能开关
 
 | 变量 | 默认 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | `UNIFIED_KV` | — | 总开关(脚本内置为 1) |
 | `UNIFIED_KV_ROLE` | — | `producer`(prefill)/ `consumer`(decode) |
 | `UNIFIED_KV_CSA_STORAGE_PAGE_SIZE` | 16(脚本) | CSA 存储页大小(压缩 token/页) |
@@ -261,7 +261,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 ### 性能/调试开关(本 fork 优化历程引入)
 
 | 变量 | 默认 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | `UNIFIED_KV_PLACEMENT_CPP` | 1 | 0 强制 Python 版 LRU/group(对照用) |
 | `UNIFIED_KV_ADMISSION_ASYNC` | 1 | 0 强制同步准入(无 C++ 后台线程) |
 | `UNIFIED_KV_WORKER_PLACEMENT_FAST_PATH` | 1 | worker placement 快路径 |
@@ -276,7 +276,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 ### 脚本变量(`UNIFIED_KV_PD_*`)
 
 | 变量 | 说明 |
-|---|---|
+| --- | --- |
 | `UNIFIED_KV_PD_MODEL` | 模型路径(默认本地 HF 快照) |
 | `UNIFIED_KV_PD_PREFILL_GPUS` / `UNIFIED_KV_PD_DECODE_GPUS` | 角色→GPU 映射(默认 0,1,2,3 / 4,5,6,7) |
 | `UNIFIED_KV_PD_PREFILL_PORT` / `UNIFIED_KV_PD_DECODE_PORT` / `UNIFIED_KV_PD_PROXY_PORT` | 端口(8100/8200/8192) |
@@ -298,7 +298,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 ### 单元测试(`.vllm/bin/python -m pytest tests/v1/unified_kv/ -q`)
 
 | 文件 | 覆盖 |
-|---|---|
+| --- | --- |
 | `test_miss_detection.py` | miss 检测的集合划分、设备端断言 |
 | `test_split_attention.py` | split/compact/merge/sink 语义(含 disjoint-cover 断言的负例) |
 | `test_split_triton_kernels.py` | 4 个 triton kernel 与 eager 参考的**位级** parity(随机 fuzz + 边界 + 非连续 stride) |
@@ -324,7 +324,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 ### 诊断/复现脚本(`.sisyphus/test/`)
 
 | 脚本 | 用途 |
-|---|---|
+| --- | --- |
 | `repro_fetch_engine_latency.py` | 单进程驱动 persistent 引擎测拷贝延迟;支持 `--trace` 回放、host poll 分相、producer 分阶段计时 |
 | `check_ukv_mps_worker.py` | MPS worker 子进程端到端(init/ready/health/install/shutdown + 字节级校验) |
 | `check_ukv_peer_fetch_copy.py` / `check_ukv_peer_fetch_kernels.py` | 拷贝/kernel 级验证 |
@@ -340,7 +340,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 在 bs=4 decode 路径上的主要已落地优化(均有 profile/单测佐证):
 
 | 优化 | 效果 |
-|---|---|
+| --- | --- |
 | MPS daemon 修复(曾静默回退普通 context) | fetch 自旋 p50 2.1ms → ~100µs,生产 max 200µs |
 | 准入主机路径:哈希表→紧凑槽位算术→C++ 扩展→C++ 后台线程 | ~2.9ms → ~0.25ms/层 |
 | FULL decode graph 恢复(forward_mqa always-break) | 消除全部逐算子 launch 开销帧 |
@@ -372,7 +372,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 ## 设计文档索引
 
 | 文档 | 内容 |
-|---|---|
+| --- | --- |
 | `docs/design/lserve_unified_kv_plan.md` | Unified KV 总体规划(§9 协商、§12-15 fetch 协议编号出处) |
 | `docs/design/unified-kv-conserve-pool-writeback.md` | **守恒池 / writeback**:动机、所有权协议、实现细节、故障语义、验证数据与参数 |
 | `docs/design/generic-unified-kv.md` | 后端无关化设计 |

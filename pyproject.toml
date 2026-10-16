@@ -156,6 +156,7 @@ inverse_std_variences = "inverse_std_variences"
 
 [tool.typos.default.extend-words]
 iy = "iy"
+mis = "mis"
 indx = "indx"
 # intel cpu features
 tme = "tme"

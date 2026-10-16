@@ -68,7 +68,7 @@ class _Fake:
         words[1] = layer_index
         words[2] = 1  # request_count
         words[_PAGE_OFFSETS // 4 + 1] = miss_pages
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
 
     def release(self, fetch_seq):
         self._store(1, fetch_seq, slot=0)  # completion_seq
@@ -84,7 +84,7 @@ class _Fake:
 
 @pytest.fixture(scope="module")
 def timing():
-    device = torch.cuda.current_device()
+    device = torch.accelerator.current_device_index()
     return WaitTiming(ext, device), device
 
 
@@ -105,7 +105,7 @@ def test_pass_through_and_resolution(timing):
     begin = wt.cursor()
     for _ in range(2000):
         fake.launch()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     records, lost = wt.read(begin, wt.cursor())
     assert lost == 0 and records.size == 2000
     assert (records["outcome"] == 0).all()
@@ -176,11 +176,11 @@ def test_graph_captured_before_enable_records_on_replay(timing):
         stream.synchronize()
         with torch.cuda.graph(graph, stream=stream):
             fake.launch()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     before = wt.cursor()
     for _ in range(10):
         graph.replay()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert wt.cursor() == before, "disabled ring must not record"
 
     ext.wait_timing_set_enabled(device, True)
@@ -189,7 +189,7 @@ def test_graph_captured_before_enable_records_on_replay(timing):
     graph.replay()
     time.sleep(0.005)
     fake.release(42)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     records, lost = wt.read(begin, wt.cursor())
     assert lost == 0 and records.size == 1
     assert records[0]["fetch_seq"] == 42 and records[0]["miss_pages"] == 9
@@ -204,7 +204,7 @@ def test_fault_and_timeout_outcomes(timing):
     fake.describe(fetch_seq=9, layer_index=1, miss_pages=0)
     begin = wt.cursor()
     fake.launch(timeout_iters=1000)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     records, _ = wt.read(begin, wt.cursor())
     assert records.size == 1 and records[0]["outcome"] == 2
     assert int(fake.control[2].item()) != 0  # fault raised by the timeout
@@ -212,9 +212,9 @@ def test_fault_and_timeout_outcomes(timing):
     fake = _Fake(device)
     fake.describe(fetch_seq=9, layer_index=1, miss_pages=0)
     fake.fault(4)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     begin = wt.cursor()
     fake.launch()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     records, _ = wt.read(begin, wt.cursor())
     assert records.size == 1 and records[0]["outcome"] == 1

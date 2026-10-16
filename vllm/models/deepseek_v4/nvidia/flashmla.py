@@ -3,10 +3,10 @@
 
 import json
 import os
-import re
 from collections import Counter
 from typing import TYPE_CHECKING, cast
 
+import regex as re
 import torch
 
 from vllm.compilation.breakable_cudagraph import (
@@ -1895,9 +1895,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             return False
         from vllm.v1.unified_kv.config import get_unified_kv_config
 
-        if getattr(get_unified_kv_config(), "conserve_pool", False):
-            return False
-        return True
+        return not getattr(get_unified_kv_config(), "conserve_pool", False)
 
     def _fused_split_prefused(self, num_decode_tokens: int, miss_trace) -> bool:
         """The pre-publish half of the fused-segment eligibility test.
@@ -2288,7 +2286,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     plan_pipeline.mark_inputs_ready(self.prefix)
         if os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
             print(
-                f"ukv-drain {self.prefix}: pipeline={'Y' if admission_pipeline is not None else 'N'} "
+                f"ukv-drain {self.prefix}: "
+                f"pipeline={'Y' if admission_pipeline is not None else 'N'} "
                 f"worker_placement={worker_placement} fast_path={fast_path} "
                 f"worker_lru={'Y' if worker_lru is not None else 'N'}",
                 flush=True,

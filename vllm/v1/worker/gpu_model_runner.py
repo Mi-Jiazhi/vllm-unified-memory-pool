@@ -232,6 +232,9 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        DeepseekSparseSWADecodeGroup,
+    )
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.spec_decode.ngram_proposer import NgramProposer
     from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
@@ -7765,7 +7768,7 @@ class GPUModelRunner(
         self._attention_metadata_static_cache = None
         self._steady_decode_attn_plan = None
         self._slot_mappings_cache = None
-        self._swa_decode_groups = []
+        self._swa_decode_groups: list[DeepseekSparseSWADecodeGroup] = []
         if hasattr(self, "attn_groups"):
             self.attn_groups.clear()
         if hasattr(self, "kv_cache_config"):
@@ -8882,7 +8885,7 @@ class GPUModelRunner(
     def _initialize_swa_decode_groups(self) -> None:
         from vllm.v1.unified_kv.config import get_unified_kv_config
 
-        self._swa_decode_groups: list[DeepseekSparseSWADecodeGroup] = []
+        self._swa_decode_groups = []
         config = get_unified_kv_config()
         if (
             not config.enabled

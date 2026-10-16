@@ -1473,7 +1473,8 @@ class AdmissionPipeline:
         self._tag += 1
         mirror_mode = mirror_requests is not None
         _ddebug(
-            f"submit tag={self._tag} p={partition} ns={getattr(prepared, 'namespace_id', '?')}"
+            f"submit tag={self._tag} p={partition} "
+            f"ns={getattr(prepared, 'namespace_id', '?')}"
             f" epoch={getattr(prepared, 'fetch_epoch', '?')} mirror={mirror_mode} "
             f"pending={sorted(self._pending)}"
         )
@@ -2178,12 +2179,9 @@ def _report_blocked_step(copy_worker) -> None:
         state["worst_ns"] = delta
     if state["count"] % 50 == 0:
         sys.stderr.write(
-            "ukv-writeback blocked: steps=%d mean=%.3fms worst=%.3fms\n"
-            % (
-                state["count"],
-                state["total_ns"] / state["count"] / 1e6,
-                state["worst_ns"] / 1e6,
-            )
+            f"ukv-writeback blocked: steps={state['count']} "
+            f"mean={state['total_ns'] / state['count'] / 1e6:.3f}ms "
+            f"worst={state['worst_ns'] / 1e6:.3f}ms\n"
         )
         sys.stderr.flush()
 

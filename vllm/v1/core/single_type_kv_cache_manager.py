@@ -7,14 +7,6 @@ from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from collections.abc import Sequence
 
-# Debug switch restoring the pre-incremental projection behavior: every
-# allocation re-projects the request's whole block table into the residency
-# store, which doubles as a continuous invariant check at ~100x the steady
-# state cost. Enable to hunt for store/table divergence in tests or repros.
-_VERIFY_FULL_PROJECTION = (
-    os.environ.get("UNIFIED_KV_RESIDENCY_VERIFY_FULL_SYNC", "0") == "1"
-)
-
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool, BlockPoolNamespace
@@ -65,6 +57,14 @@ from vllm.v1.unified_kv.residency import (
     ResidencyTransitionError,
 )
 from vllm.v1.unified_kv.warm_pages import select_warm_pages
+
+# Debug switch restoring the pre-incremental projection behavior: every
+# allocation re-projects the request's whole block table into the residency
+# store, which doubles as a continuous invariant check at ~100x the steady
+# state cost. Enable to hunt for store/table divergence in tests or repros.
+_VERIFY_FULL_PROJECTION = (
+    os.environ.get("UNIFIED_KV_RESIDENCY_VERIFY_FULL_SYNC", "0") == "1"
+)
 
 _LEAK_WINDOW_BLOCKS = os.environ.get("UNIFIED_KV_LEAK_WINDOW_BLOCKS") == "1"
 _FREE_TRACE = os.environ.get("UNIFIED_KV_FREE_TRACE") == "1"

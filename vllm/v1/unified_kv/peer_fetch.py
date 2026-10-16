@@ -709,7 +709,7 @@ class PeerFetchSession:
         import threading
 
         path = f"/tmp/ukv_pf_watchdog_decode_{os.getpid()}.jsonl"
-        out = open(path, "a", buffering=1)
+        out = open(path, "a", buffering=1)  # noqa: SIM115
 
         def _poll() -> None:
             last: tuple | None = None
@@ -909,9 +909,9 @@ class PeerFetchSession:
         self._ext.spin_publish_flag(slot_ptr, 2_000_000, self.publish_fault_word_ptr())
         with torch.cuda.stream(side):
             self._ext.set_publish_flag(slot_ptr)
-        torch.cuda.synchronize(self._device)
+        torch.accelerator.synchronize(self._device)
         self.clear_publish_flags()
-        torch.cuda.synchronize(self._device)
+        torch.accelerator.synchronize(self._device)
 
     def publish_flag_slot_ptr(self, slot: int) -> int:
         """Device address of one layer's publish flag."""
