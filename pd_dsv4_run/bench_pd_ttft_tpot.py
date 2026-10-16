@@ -92,7 +92,10 @@ def load_prompts(num_requests: int, prompt_tokens: int = 0) -> list[str]:
     # back in the streamed usage block).
     token_counts = {}
     sample_ids = SAMPLE_IDS
-    if prompt_tokens > 0:
+    if ids_file := os.environ.get("BENCH_SAMPLE_IDS_FILE"):
+        # Request i uses the i-th listed sample (cycling), untruncated.
+        sample_ids = tuple(json.loads(Path(ids_file).read_text()))
+    elif prompt_tokens > 0:
         counts_path = Path(__file__).with_name("longbench_v2_prompt_tokens.json")
         token_counts = json.loads(counts_path.read_text())
         sample_ids = _sample_ids(prompt_tokens, token_counts)

@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>为什么关掉 BUNDLE_ALLOC 拿不到 40% 容量：图解</title>
+<style>
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1080px;margin:28px auto;padding:0 20px;line-height:1.75;color:#1c2733;background:#fafbfd}
+  h1{font-size:24px}
+  h2{margin-top:46px;border-bottom:2px solid #d8e0ea;padding-bottom:6px;font-size:19px}
+  .box{background:#fff;border:1px solid #dde5ee;border-radius:10px;padding:16px 20px;margin:14px 0}
+  .hero{border-left:5px solid #2f6fd0;background:linear-gradient(90deg,#f1f6ff,#fff)}
+  .good{border-left:5px solid #3a9d4a}
+  .bad{border-left:5px solid #c93a3a}
+  .warn{border-left:5px solid #e69500}
+  .note{font-size:13px;color:#5b6b7c}
+  code{background:#eef2f7;border-radius:4px;padding:1px 6px;font-size:13px;font-family:Menlo,Consolas,monospace}
+  b.r{color:#c93a3a} b.g{color:#2e8b3e} b.b{color:#2f6fd0}
+
+  /* 颜色约定 */
+  .c-main{background:#5b8def}     /* 全注意力区：group0 + indexer */
+  .c-csa{background:#e38b2c}      /* C4A 压缩层槽位 */
+  .c-win{background:#8e6bd1}      /* 滑窗区 */
+  .c-free{background:#e3e9f0;color:#7a8794}
+  .c-waste{background:repeating-linear-gradient(45deg,#f5d0d0,#f5d0d0 4px,#fff 4px,#fff 8px);color:#a33}
+
+  /* 显存条 */
+  .mem{display:flex;height:46px;border:2px solid #33404e;border-radius:6px;overflow:hidden;margin:8px 0}
+  .mem div{border-right:1px solid #fff;display:flex;align-items:center;justify-content:center;font-size:11px;color:#fff;white-space:nowrap;overflow:hidden}
+
+  /* 单个块的放大图 */
+  .blk{display:inline-flex;flex-direction:column;border:2px solid #33404e;border-radius:6px;overflow:hidden;vertical-align:top;margin:4px 10px 4px 0}
+  .blk .seg{color:#fff;font-size:11px;padding:3px 8px;border-bottom:1px solid rgba(255,255,255,.6)}
+  .blk .cap{background:#33404e;color:#fff;font-size:11px;text-align:center;padding:2px}
+
+  /* 层 x 页 网格 */
+  .grid{display:grid;gap:2px;margin:10px 0}
+  .gc{width:26px;height:22px;border-radius:3px;font-size:10px;display:flex;align-items:center;justify-content:center}
+  .gc.w{background:#e38b2c;color:#fff}      /* 该层把这页交给了 D（槽位空出） */
+  .gc.k{background:#f4dfc8;color:#9a6a33}   /* 该层仍持有这页 */
+  .gc.h{background:none;font-weight:700;color:#33404e}
+  .gc.free{background:#3a9d4a;color:#fff;font-weight:700}
+  .gc.pin{background:#c93a3a;color:#fff}
+
+  .bars{margin:10px 0}
+  .bar{display:flex;align-items:center;margin:6px 0;font-size:13px}
+  .bar .lab{width:300px}
+  .bar .fill{height:22px;border-radius:4px;color:#fff;font-size:12px;display:flex;align-items:center;padding-left:8px}
+  table{border-collapse:collapse;margin:10px 0;width:100%}
+  td,th{border:1px solid #ccd6e0;padding:6px 10px;font-size:13.5px;text-align:left}
+  th{background:#eef2f7}
+  .legend span{display:inline-block;width:14px;height:14px;border-radius:3px;margin:0 4px 0 12px;vertical-align:-2px}
+  .flow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13.5px;margin:8px 0}
+  .step{background:#eef2f7;border:1px solid #ccd6e0;border-radius:8px;padding:6px 10px}
+  .step.red{background:#fdeaea;border-color:#c93a3a}
+  .arrow{color:#c93a3a;font-weight:700}
+</style>
+</head>
+<body>
+
+<h1>为什么关掉 <code>UNIFIED_KV_PRODUCER_BUNDLE_ALLOC</code> 拿不到 40% 容量</h1>
+
+<div class="box hero">
+<b>一句话：</b>P 侧有两种"切显存"的方式。
+<b class="b">窄块 + bundle（默认）</b>能切出很多块，但 21 层挤在同一块里，必须 21 层都不要了才能回收；
+<b class="r">宽块 + 按层分池</b>每层能独立回收，但每块太宽，总块数少了约 65%。
+关掉 BUNDLE_ALLOC 就是从前者换到后者：多回收的那点（只是 C4A 部分）远抵不上总块数的损失。
+真正想要的是"窄块 + 块内按层复用槽位"，这需要改分配器，不是改开关。
+</div>
+<div class="legend box note">
+颜色约定：
+<span class="c-main"></span>全注意力区（group 0 + indexer）
+<span class="c-csa"></span>C4A 压缩层槽位（21 层）
+<span class="c-win"></span>滑窗区
+<span class="c-free"></span>空闲
+</div>
+
+<!-- ======================================================= -->
+<h2>第 1 步：显存被切成"块"，块越宽，块越少</h2>
+<div class="box">
+<p>KV cache 显存是一大段连续空间，启动时按固定"块宽"切成若干块。<b>总显存不变，块宽翻倍，块数就减半。</b>
+请求按块申请，所以块数基本等于容量。</p>
+<p><b>宽块</b>（块数少）：</p>
+<div class="mem" id="memWide"></div>
+<p><b>窄块</b>（同样显存，块数多）：</p>
+<div class="mem" id="memNarrow"></div>
+</div>
+
+<!-- ======================================================= -->
+<h2>第 2 步：两种布局里，一个块长什么样</h2>
+<div class="box bad">
+<p><b>布局 ①：宽块 + 按层分池（namespace，两个开关都设 0）</b></p>
+<p>每个块<b>同时</b>给所有内容都留了槽位：全注意力区、21 个 C4A 层、滑窗区。块宽 = 所有槽位宽度<b>之和</b>。</p>
+<div class="blk">
+  <div class="seg c-main">全注意力区</div>
+  <div class="seg c-csa">C4A L1</div>
+  <div class="seg c-csa">C4A L2</div>
+  <div class="seg c-csa">… 共 21 层</div>
+  <div class="seg c-csa">C4A L21</div>
+  <div class="seg c-win">滑窗区</div>
+  <div class="cap">块宽 = 总和（很宽）</div>
+</div>
+<p>每个 C4A 层有自己的分配池，只管自己那一格槽位。所以层 L 释放的槽位，<b>可以马上给层 L 的其他请求用</b> —— 这就是"40% 能回收"的来源。</p>
+<p>代价：块太宽。</p>
+</div>
+
+<div class="box good">
+<p><b>布局 ②：窄块 + bundle（默认，region split + bundle 都开）</b></p>
+<p>块按内容<b>分类</b>：一个块只装一类内容，各类从同一个偏移重新开始排。块宽 = 各类宽度的<b>最大值</b>。</p>
+<div class="blk"><div class="seg c-main" style="height:110px">全注意力块</div><div class="cap">块宽 = max</div></div>
+<div class="blk">
+  <div class="seg c-csa">L1 第 k 页</div>
+  <div class="seg c-csa">L2 第 k 页</div>
+  <div class="seg c-csa">… 共 21 层</div>
+  <div class="seg c-csa">L21 第 k 页</div>
+  <div class="cap">C4A 块（bundle）</div>
+</div>
+<div class="blk"><div class="seg c-win" style="height:110px">滑窗块</div><div class="cap">块宽 = max</div></div>
+<p>因为三类块在字节上互相重叠复用，它们必须共享同一个块编号空间、由<b>同一个分配器</b>发放（否则同一段字节会被发两次）。
+C4A 这一类块的规则是：<b>第 k 个块，装 21 层各自的第 k 页</b>。</p>
+<p>收益：块变窄。报告实测 P 侧块数 <b class="g">93,933 → 264,763</b>（约 2.8 倍）。</p>
+</div>
+
+<!-- ======================================================= -->
+<h2>第 3 步：bundle 的副作用 —— 必须 21 层都不要了，块才能回收</h2>
+<div class="box warn">
+<p>warm handoff 时，<b>每层各自</b>挑 40% 的页交给 D，而且各层挑的页不一样。
+下面用 8 层 × 16 页示意（真实是 21 层 × 185 页）：</p>
+<p class="note">
+<span class="gc w" style="display:inline-flex">✓</span> 该层把这页交给了 D（槽位空出来）
+<span class="gc k" style="display:inline-flex;margin-left:12px">·</span> 该层还在用
+</p>
+<div id="grid" class="grid"></div>
+<div id="gridResult"></div>
+<p>每层确实空出了约 40% 的槽位，但同一列（同一个物理块）里只要还有一层在用，整块就得留着。
+空出来的那些槽位也没法给别人用，因为 bundle 只能整块分配。</p>
+<p><b>复现实测：</b>每层平均交出 74/185 页（40%），但 21 层<b>都</b>交出的页只有 14 个 → 只回收 <b class="r">14/185 ≈ 7.6%</b> 的 C4A 块。</p>
+</div>
+
+<!-- ======================================================= -->
+<h2>第 4 步：只关 BUNDLE_ALLOC 会发生什么</h2>
+<div class="flow">
+  <div class="step">设 <code>BUNDLE_ALLOC=0</code></div><span class="arrow">→</span>
+  <div class="step red">启动报错：窄块要求共享分配器</div><span class="arrow">→</span>
+  <div class="step">只能把 <code>REGION_SPLIT</code> 也设 0</div><span class="arrow">→</span>
+  <div class="step red">退回布局 ①：宽块</div>
+</div>
+<div class="box bad">
+<p><b>得到了什么、失去了什么</b>（同样显存）：</p>
+<div class="bars">
+  <div class="bar"><div class="lab">P 侧总块数 · 默认布局 ②</div><div class="fill" style="width:530px;background:#3a9d4a">264,763</div></div>
+  <div class="bar"><div class="lab">P 侧总块数 · 布局 ①</div><div class="fill" style="width:188px;background:#c93a3a">93,933（−65%）</div></div>
+</div>
+<div class="bars">
+  <div class="bar"><div class="lab">C4A 槽位在解码期间可回收 · 布局 ②</div><div class="fill" style="width:38px;background:#e38b2c">7.6%</div></div>
+  <div class="bar"><div class="lab">C4A 槽位在解码期间可回收 · 布局 ①</div><div class="fill" style="width:200px;background:#e38b2c">40%</div></div>
+</div>
+<p>注意 40% 的口径：<b>只针对 21 个 C4A 层</b>（不含全注意力区、滑窗区），<b>只在 D 解码期间</b>有效。
+用 C4A 子集上多回收的约 32 个百分点，换掉整个块池约 65% 的块 —— <b class="r">净亏</b>。</p>
+<p>雪上加霜：布局 ① 下各层分池的块编号会冲突，写回作废会"打错池"，复现里前缀命中从 512 进一步掉到 <b class="r">0</b>。</p>
+</div>
+
+<table>
+<tr><th></th><th>布局 ② 窄块 + bundle（默认）</th><th>布局 ① 宽块 + 按层分池</th></tr>
+<tr><td>块宽</td><td>各类最大值（窄）</td><td>所有槽位之和（宽）</td></tr>
+<tr><td>P 总块数（报告实测）</td><td><b class="g">264,763</b></td><td><b class="r">93,933</b></td></tr>
+<tr><td>层 L 释放的槽位能否复用</td><td><b class="r">不能</b>，要等 21 层全释放</td><td><b class="g">能</b>，立即给层 L 复用</td></tr>
+<tr><td>C4A 实际可回收</td><td>7.6%</td><td>40%</td></tr>
+<tr><td>前缀命中（复现）</td><td>512</td><td>0</td></tr>
+</table>
+
+<!-- ======================================================= -->
+<h2>第 5 步：真正想要的 —— 窄块 + 块内按层复用槽位</h2>
+<div class="box good">
+<p>保留布局 ② 的窄块，只改 C4A 块内部的分配规则：</p>
+<ul>
+<li>C4A 块仍从共享编号空间<b>整块</b>领取（保住窄块，不会与其他区重叠冲突）；</li>
+<li>块内 21 个槽位，<b>每层维护自己的空闲槽位链</b>：层 L 释放的槽位，可以给<b>任何请求</b>的层 L 页面使用；</li>
+<li>21 个槽位全空时，整块才还给共享池。</li>
+</ul>
+<div id="slab"></div>
+<p class="note">上图：块 3 里，请求 A 的 L2、L5 已交给 D，空出的槽位马上被请求 B 的 L2、L5 页面占用（蓝色）。块没回收，但槽位没浪费。</p>
+<p>这相当于一个"按层分槽位的 slab 分配器"，能同时拿到窄块和按层回收。</p>
+<p><b>代价：</b>现在"第 k 页一定在第 k 块"的位置对应关系要改成显式映射表，而 P/D 握手和换页内核都依赖这个对应关系，所以是一项需要单独规划的改造。</p>
+</div>
+
+<div class="box note">
+说明：93,933 → 264,763 来自 <code>pd_dsv4_run/REPORT_universal_block_session.md</code> 第 7 节当时代码的真机日志，现在的块数可能不同。
+要拿当前代码的对照，用两种配置各起一次 P，看启动日志里的 <code>packed KV layout: bytes_per_block=… num_blocks=…</code>。
+7.6% / 40% 来自 CPU 侧调度器复现（真实分配器代码 + 真实 warm 集合 trace）。
+</div>
+
+<script>
+// 第 1 步：显存条
+function mem(id, n, label){
+  const m=document.getElementById(id);
+  for(let i=0;i<n;i++){const d=document.createElement('div');d.className='c-main';d.style.flex='1';d.textContent=label?('块'+i):'';m.appendChild(d);}
+}
+mem('memWide',4,true); mem('memNarrow',12,true);
+
+// 第 3 步：层 x 页 网格，每层随机选 40% 页（固定种子），第 0 页人为设为全选以示意交集
+let seed=7; const rnd=()=>{seed=(seed*1103515245+12345)%2147483648;return seed/2147483648;};
+const L=8, P=16, pick=Math.round(P*0.4);
+const warm=[];
+for(let l=0;l<L;l++){
+  const s=new Set([0]); // sink 附近的页各层都偏好
+  while(s.size<pick){s.add(Math.floor(rnd()*P));}
+  warm.push(s);
+}
+const g=document.getElementById('grid');
+g.style.gridTemplateColumns='60px repeat('+P+',26px)';
+const head=document.createElement('div');head.className='gc h';head.textContent='';g.appendChild(head);
+for(let p=0;p<P;p++){const h=document.createElement('div');h.className='gc h';h.textContent='块'+p;g.appendChild(h);}
+for(let l=0;l<L;l++){
+  const lab=document.createElement('div');lab.className='gc h';lab.textContent='L'+(l+1);g.appendChild(lab);
+  for(let p=0;p<P;p++){const c=document.createElement('div');c.className='gc '+(warm[l].has(p)?'w':'k');c.textContent=warm[l].has(p)?'✓':'·';g.appendChild(c);}
+}
+const lab2=document.createElement('div');lab2.className='gc h';lab2.textContent='能回收?';g.appendChild(lab2);
+let freed=0;
+for(let p=0;p<P;p++){
+  const all=warm.every(s=>s.has(p)); if(all)freed++;
+  const c=document.createElement('div');c.className='gc '+(all?'free':'pin');c.textContent=all?'✔':'✘';g.appendChild(c);
+}
+document.getElementById('gridResult').innerHTML=
+  '<p>每层都交出 '+pick+'/'+P+' 页（'+Math.round(pick/P*100)+'%），但只有 <b class="g">'+freed+'</b> 个块所有层都交出了 → 只回收 <b class="r">'+freed+'/'+P+'</b> 个块。层数越多，交集越小。</p>';
+
+// 第 5 步：slab 示意
+const slab=document.getElementById('slab');
+const blk=document.createElement('div');blk.className='blk';
+const rows=[['L1','A'],['L2','B'],['L3','A'],['L4','A'],['L5','B'],['…','A'],['L21','A']];
+rows.forEach(([l,o])=>{const s=document.createElement('div');s.className='seg';
+  s.style.background=o==='A'?'#e38b2c':'#2f6fd0';
+  s.textContent=l+(o==='A'?'：请求 A 的页':'：请求 B 的页（复用 A 空出的槽位）');blk.appendChild(s);});
+const cap=document.createElement('div');cap.className='cap';cap.textContent='块 3（C4A，窄块不变）';blk.appendChild(cap);
+slab.appendChild(blk);
+</script>
+</body>
+</html>

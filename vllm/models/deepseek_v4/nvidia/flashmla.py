@@ -39,6 +39,8 @@ from vllm.v1.attention.ops.flashmla import (
 )
 from vllm.v1.unified_kv.config import get_unified_kv_config
 from vllm.v1.unified_kv.detect_kernel import detect_kernel_module
+from vllm.v1.unified_kv import miss_rate_recorder as _miss_rate_recorder
+from vllm.v1.unified_kv import topk_recorder as _topk_recorder
 from vllm.v1.unified_kv.miss_detection import (
     MissDetectionResult,
     detect_remote_pages,
@@ -901,6 +903,31 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                             swa_metadata,
                             num_decodes,
                             block_size,
+                        )
+                    if _topk_recorder.enabled():
+                        _topk_recorder.record(
+                            self.prefix,
+                            self.topk_indices_buffer[:num_decode_tokens],
+                            split_miss.is_remote,
+                            swa_metadata.unified_kv_request_ids,
+                            getattr(swa_metadata, "unified_kv_seq_lens_cpu", None),
+                            getattr(swa_metadata, "unified_kv_prompt_lens", None),
+                            self.compress_ratio,
+                        )
+                    if _miss_rate_recorder.enabled():
+                        _miss_rate_recorder.record(
+                            self.prefix,
+                            self.topk_indices_buffer[:num_decode_tokens],
+                            split_miss.is_remote,
+                            swa_metadata.token_to_req_indices,
+                            sum(
+                                1
+                                for rid in (swa_metadata.unified_kv_request_ids or ())
+                                if rid is not None
+                            ),
+                            block_size,
+                            getattr(swa_metadata, "unified_kv_seq_lens_cpu", None),
+                            getattr(swa_metadata, "unified_kv_prompt_lens", None),
                         )
                     # Partial residency always uses the fixed split dataflow.
                     # Avoid reading a device-side remote count into Python:

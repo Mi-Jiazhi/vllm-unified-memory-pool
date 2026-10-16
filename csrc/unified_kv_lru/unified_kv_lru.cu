@@ -2423,7 +2423,7 @@ struct UkvWritebackCopyArgs {
   UkvPageCopyGeom install;
 };
 
-static_assert(sizeof(UkvWritebackCopyArgs) < 4096,
+static_assert(sizeof(UkvWritebackCopyArgs) < 32764,
               "writeback copy arguments exceed the CUDA parameter limit");
 
 __device__ void ukv_copy_span(uint8_t* dst, const uint8_t* src, int64_t n) {

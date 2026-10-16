@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>离线重放：不跑模型复现 100 步的 KV 拉取与写回</title>
+<style>
+  :root {
+    --bg: #f4f6f9;
+    --card: #fff;
+    --ink: #1c2430;
+    --muted: #5c6b7a;
+    --line: #e3e8ee;
+    --p: #1d6fbf;   /* prefill */
+    --d: #0f8a6a;   /* decode */
+    --r: #c2410c;   /* recorded input */
+    --warn: #92400e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.65 system-ui, -apple-system, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .9em; }
+  a { color: var(--p); }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 36px 22px 80px; }
+  h1 { font-size: 26px; line-height: 1.3; margin: 0 0 8px; }
+  h2 { font-size: 18px; margin: 34px 0 10px; }
+  h3 { font-size: 15px; margin: 18px 0 6px; }
+  .lead { color: var(--muted); margin: 0 0 22px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; margin: 12px 0; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  @media (max-width: 760px) { .grid2, .grid3 { grid-template-columns: 1fr; } }
+  .k { font-size: 12px; color: var(--muted); letter-spacing: .3px; }
+  .v { font-size: 22px; font-weight: 650; margin-top: 2px; }
+  .v small { font-size: 13px; font-weight: 450; color: var(--muted); }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 550; }
+  td.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tag { display: inline-block; font-size: 11.5px; padding: 0 7px; border-radius: 999px; }
+  .tag.p { background: #e4f0fb; color: var(--p); }
+  .tag.d { background: #e3f6f0; color: var(--d); }
+  .tag.r { background: #ffedd5; color: var(--r); }
+  ol.steps { margin: 6px 0 0; padding-left: 22px; }
+  ol.steps li { margin: 7px 0; }
+  .note { font-size: 13px; color: var(--muted); }
+  .warn { background: #fffbeb; border: 1px solid #fde68a; border-radius: 10px; padding: 10px 14px; font-size: 13.5px; color: var(--warn); }
+  svg text { font-family: inherit; }
+  pre { background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 12px 14px; overflow-x: auto; font-size: 12.5px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>离线重放：不跑模型，复现连续 100 步的 KV 拉取与写回</h1>
+<p class="lead">2026-10-06。配套记录见同目录 <a href="README.md">README.md</a>，程序是
+<a href="replay_fetch_writeback.py"><code>replay_fetch_writeback.py</code></a>。</p>
+
+<div class="card">
+<b>一句话。</b>真实运行里，每一步每层要拉哪些页、要写回哪些页，都已经在记录里；重放程序把这些记录原样喂给生产上的拷贝引擎和写回内核，所以不需要模型、不需要选择器、也不需要重新做替换决策。单卡重放 100 步约 20 秒，同一配置重复跑的差异在 0.3% 以内。
+</div>
+
+<h2>为什么可以不跑模型</h2>
+<p>这一段开销由两类设备间传输构成，两者的输入都是有限的、可记录的：</p>
+<div class="grid2">
+  <div class="card">
+    <span class="tag d">拉取</span>
+    <p>稀疏选择器每层选出 512 个压缩词元，其中所在页不在本卡的，从预填充卡经 NVLink 拷进 decode 卡的暂存区。输入只有三样：选了哪些词元、哪些是远端的、落在暂存区的哪个槽位。</p>
+  </div>
+  <div class="card">
+    <span class="tag p">写回</span>
+    <p>为了给换入页腾位置，decode 卡把一个驻留页（驱逐页）拷到暂存页，预填充卡再把它写回自己的池并交换行表所有权。输入是一组四元组：驱逐页、换入页、目标块、暂存源槽位。</p>
+  </div>
+</div>
+<p>关键在于这次负载里<b>传输内容和快慢无关</b>：被拒绝的换页全部卡在“一个写回描述符最多 32 条”这个固定上限上，不是因为来不及。所以按记录原样执行、不让系统重新决策，读写内容就是对的。反过来，如果优化改了“哪些页被换入”，后续步的 miss 集合就会变，这份记录就不再适用——那时需要能模拟替换状态的闭环重放，现在没有做。</p>
+
+<h2>记录从哪来</h2>
+<p>记录发生在真实的 128 请求运行里（关自动全量回收，与实验 5 相同配置），从服务端第一次同时解码 120 个请求开始，连续 100 步、21 个 CSA 层、四张 decode 卡各一份。它分两半，因为驱逐决策只在原生扩展里做，结果不回到 Python：</p>
+<table>
+  <tr><th>一半</th><th>在哪记</th><th>记什么</th></tr>
+  <tr><td>词元级</td><td>模型线程，miss 检测之后<br><span class="note">模型流上只做一次几微秒的设备内拷贝，侧流再异步拷回主机</span></td><td>选择器的 top-k 下标（<code>int32 [请求, 512]</code>，−1 为填充）和每个条目是否远端（<code>uint8</code>）</td></tr>
+  <tr><td>原生侧</td><td>规划线程与写回账本<br><span class="note">模型线程每步打一个步号，提交任务时带进去</span></td><td>PLAN：每请求的选中页、miss 页、LRU 规划的驱逐对、首次出现时的块表行<br>RSVE：每个驱逐对是否真正拿到描述符条目，以及暂存源槽位、写回序号、所需拉取序号</td></tr>
+</table>
+<p class="note">两半对得上：由词元级数据推出的每请求页列表，与规划器实际拿到的列表比对了四卡共 101 万个请求-层，0 处不符。</p>
+
+<h2>重放时两边各做什么</h2>
+<p>生产部署是三个进程：decode worker、MPS 里的拷贝引擎子进程、预填充卡。重放收成两个进程、两块卡，线上的协议不变——常驻内核仍然从一块卡的打包池读、写到另一块卡的暂存区。</p>
+
+<svg viewBox="0 0 940 250" width="100%" role="img" aria-label="重放的两个进程与数据流">
+  <rect x="10" y="16" width="440" height="218" rx="12" fill="#f3f9f7" stroke="#b7e0d4"/>
+  <rect x="490" y="16" width="440" height="218" rx="12" fill="#f3f8fd" stroke="#c5daf3"/>
+  <text x="30" y="42" font-size="14" font-weight="650" fill="#0f8a6a">子进程 · 预填充卡（rank r）</text>
+  <text x="510" y="42" font-size="14" font-weight="650" fill="#1d6fbf">主进程 · decode 卡（rank r+4）</text>
+  <g font-size="13" fill="#1c2430">
+    <text x="30" y="74">常驻拷贝内核（生产代码，守恒模式）</text>
+    <text x="30" y="96" fill="#5c6b7a">4 个拉取 CTA + 1 个写回尾 CTA</text>
+    <text x="30" y="128">打包池：每页一帧，内容是可校验的序号</text>
+    <text x="30" y="150" fill="#5c6b7a">每个请求安装 21 层行表</text>
+    <text x="30" y="182">收到描述符后：校验所有权 → 把</text>
+    <text x="30" y="202">scratch 页拷进打包池 → 交换两行 → 确认</text>
+  </g>
+  <g font-size="13" fill="#1c2430">
+    <text x="510" y="74">按记录逐层：发布拉取计划</text>
+    <text x="510" y="96" fill="#5c6b7a">build_and_publish_plan，生产内核</text>
+    <text x="510" y="128">GPU 上自旋，直到拷贝完成</text>
+    <text x="510" y="160">写回拷贝内核：目标块 → scratch，</text>
+    <text x="510" y="180">再暂存槽 → 目标块（生产内核）</text>
+    <text x="510" y="210">从锁页缓冲发布写回描述符</text>
+  </g>
+</svg>
+
+<p class="note">子进程的角色与生产一致：内核常驻之后，这个进程里不能再发射别的内核（这台机器上会卡住），所以打包池的内容在引擎启动前就填好。两块卡之间的控制块、请求槽、暂存区、描述符环、scratch 都由 decode 侧分配，经 CUDA IPC 映射给子进程，和真实协商时的区域交接相同。</p>
+
+<h2>一层是怎么重放的</h2>
+<p>每一步按层 2、4、…、42 的顺序走。下面每一步用的输入，要么来自记录（<span class="tag r">记录</span>），要么是重放自己维持的状态（<span class="tag d">状态</span>）。</p>
+<div class="card">
+<ol class="steps">
+  <li><b>等这一层上一次的写回确认。</b> <span class="tag d">状态</span> 主机轮询描述符环，看到 <code>ready</code> 清零且完成序号对上才继续。这就是生产里的逐层屏障：不确认就不能用新的驻留视图。</li>
+  <li><b>等暂存分区的上一个读者结束。</b> <span class="tag d">状态</span> 暂存区分 8 个分区轮转，这一层要用的分区可能还被前面某层的写回拷贝读着。</li>
+  <li><b>对齐发射时刻。</b> <span class="tag r">记录</span> 默认按规划线程完成的时间戳发射（相对窗口第一层），这样每次传输面对的空闲间隔和记录时一样。<code>--pace none</code> 则不等，背靠背发射，用来测吞吐。</li>
+  <li><b>发布拉取计划并等待。</b> <span class="tag r">记录</span> 把该层该步的 top-k、remote 标记、每行所属请求发给 <code>build_and_publish_plan</code>，暂存槽位基址用记录里的值。然后在 GPU 上自旋，直到预填充侧把 <code>completion_seq</code> 推进到这一轮。</li>
+  <li><b>执行被预留的换页。</b> <span class="tag r">记录</span> 只取账本标记为“已预留”的那 32 个：写回拷贝内核先把目标块里的驱逐页备份到 scratch，再把暂存槽里的换入页写入目标块。scratch 槽位是重放从 768 个空闲槽里自己分配的。</li>
+  <li><b>发布描述符。</b> 每个条目是（预填充侧请求号、代数、驱逐页、换入页、scratch 槽），带上“必须等这一轮拉取完成”的序号。预填充侧的写回 CTA 校验通过后交换行表并确认；校验失败会直接报错，所以驻留状态一旦偏离真实运行，重放会停下来而不是继续跑。</li>
+</ol>
+</div>
+
+<h2>初始状态怎么重建</h2>
+<div class="grid2">
+  <div class="card">
+    <h3 style="margin-top:0">预填充侧的行表</h3>
+    <p>记录里有每个（请求, 层）<b>第一次出现时</b>的 decode 侧块表行。重放据此安装：那一列当时 ≥ 0，说明页在 decode 侧，行里写成 −2（decode 所有）；当时是 −1，说明页在预填充侧，分配一个打包帧。之后每一次写回都按协议移动这两边的所有权，所以后续步读到的就是记录当时的驻留状态。</p>
+    <p class="note">预填充侧的真实物理块号不在 decode 侧，记录里没有。重放按请求把帧连续排开。实测把帧步长放大 4 倍，拉取只慢 0.6%，地址排布不是速度的主要因素。</p>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">怎么证明状态没偏</h3>
+    <p>写回 CTA 在交换行之前做六点校验，其中一条是“驱逐页必须是 decode 所有、换入页必须是预填充所有”。四卡 × 100 步共 8400 个描述符（每个 32 页）<b>没有一次校验失败</b>。</p>
+    <p class="note">另外，第 0 步的拉取发生在该层第一次写回之前，源帧还是初始内容。抽样检查暂存区里的页（0 号卡 183 页、1 号卡 184 页），与对应帧逐字节一致。</p>
+  </div>
+</div>
+
+<h2>单独运行时测到的时间</h2>
+<p>按记录节奏重放，100 步耗时 5819ms，记录窗口是 5818ms，每层发射零延迟。下表是这种<b>没有别的负载</b>的条件下的数字：</p>
+<table>
+  <tr><th>项目</th><th class="n">数值</th><th>说明</th></tr>
+  <tr><td>每层拉取</td><td class="n">0.383 ms</td><td>约 109 GB/s；21 层合计每步 8.05 ms</td></tr>
+  <tr><td>decode 侧写回拷贝内核</td><td class="n">8.4 µs</td><td>32 页的备份加安装</td></tr>
+  <tr><td>描述符发布到收到确认</td><td class="n">0.49 ms</td><td>主机轮询看到，分辨率约 20 µs</td></tr>
+  <tr><td>同一配置重复跑</td><td class="n">±0.3%</td><td>拉取、写回拷贝、确认三项都在这个范围内</td></tr>
+  <tr><td>四卡同时重放</td><td class="n">+0.8%</td><td>相对单卡的每层拉取</td></tr>
+</table>
+<div class="card">
+<h3 style="margin-top:0">背靠背跑暴露的上限</h3>
+<p>不按节奏、一层接一层发射时，每步要 12.2ms，其中拉取只占 8ms，确认涨到约 11.5ms。原因是只有<b>一个写回 CTA</b>，按槽位串行处理描述符，每个 0.5–0.6ms：校验约 180µs、拷贝 170–200µs、元数据 130–180µs。拷贝阶段 32 × 9344 字节约 170µs，只有约 1.8GB/s。</p>
+<p class="note">真实运行步长约 57ms、层间约 2.7ms，写回来得及，不在关键路径上；把步长压到约 12ms 以下，它才会排队。把连接数设成生产值 32 后数字不变，所以这不是重放配置引入的假依赖。</p>
+</div>
+
+<h2>和真实运行比，时间差在哪</h2>
+<div class="warn">
+重放测到的是传输单独运行的耗时，适合比较内核改动前后；它不等于真实运行里的绝对值。真实窗口里，decode 侧的模型计算和张量并行归约、预填充侧的预填充计算和新请求的 KV 交接，都在和这些传输抢计算资源与链路。此前测过，大块交接并发时单次拉取延迟可膨胀到数倍。真实运行的拉取起止时间当时没有记录，所以还没有可直接对照的真实值。
+</div>
+<table>
+  <tr><th>项目</th><th>重放里的处理</th></tr>
+  <tr><td>发射时刻</td><td>用规划线程完成的时间戳。它比 GPU 上真实的发射时刻晚一个约 1ms 量级、近似恒定的偏移</td></tr>
+  <tr><td>写回确认时刻</td><td>主机轮询描述符环看到的，不是设备侧的确切完成点，分辨率约 20µs</td></tr>
+  <tr><td>预填充侧物理块、scratch 槽、写回序号</td><td>记录里没有，重放自己分配。帧步长放大 4 倍只慢 0.6%</td></tr>
+  <tr><td>写回 CTA 的分阶段耗时</td><td><code>--wb-timing</code> 会换成引擎里带计时的另一个模板实例，测出来的不是生产内核，只用来看阶段占比</td></tr>
+</table>
+
+<h2>拿它做内核对比</h2>
+<p>把改过的扩展编到独立目录，重放时放在 <code>PYTHONPATH</code> 最前面。四卡脚本里，拷贝引擎用 <code>PF_LIB</code>，写回拷贝内核用 <code>EXT_LIB</code>，两边可以单独换。然后用 <code>compare_replay.py 基线.tsv 改后.tsv</code> 比较逐层和总体的拉取、写回拷贝、确认耗时。按上面的重复性，1% 以上的变化可以当真。</p>
+<pre>env PYTHONPATH=/dockerdata/.vllm/lib/python3.12/site-packages TORCH_CUDA_ARCH_LIST=9.0 \
+  .venv/bin/python csrc/unified_kv_peer_fetch/setup.py build_ext \
+  --build-lib /tmp/pf-try/build-lib --build-temp /tmp/pf-try/build-temp
+
+PF_LIB=/tmp/pf-try/build-lib bash run_replay.sh \
+  /dockerdata/ukv-miss-record-20261005/miss-record /tmp/replay/4rank</pre>
+<p class="note">基线是 <a href="results/replay/rank0-paced.tsv"><code>results/replay/rank0-paced.tsv</code></a>。完整命令、选项和输出列见 <a href="README.md">README</a> 的“离线重放”一节；原始记录、全部重放产物和当时用的扩展在 <code>/dockerdata/ukv-miss-record-20261005/</code>。</p>
+
+</div>
+</body>
+</html>

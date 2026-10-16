@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unified KV Persistent Kernel 架构切分与 Atrex 优化可行性全景</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --card-bg: #1e293b;
+    --card-border: #334155;
+    --text-main: #f1f5f9;
+    --text-muted: #94a3b8;
+    --accent-p: #38bdf8;     /* Prefill */
+    --accent-d: #34d399;     /* Decode */
+    --can-opt: #22c55e;      /* Green: Atrex Can Optimize */
+    --warn-opt: #eab308;     /* Yellow: Needs Refactoring / Partial */
+    --no-opt: #ef4444;       /* Red: Cannot / Must Not Optimize */
+    --line: #475569;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text-main);
+    font: 14.5px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  code, .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.9em;
+  }
+  .wrap {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 40px 24px 100px;
+  }
+  h1 { font-size: 28px; font-weight: 700; margin: 0 0 10px; color: #fff; }
+  h2 { font-size: 20px; font-weight: 650; margin: 38px 0 16px; border-bottom: 1px solid var(--card-border); padding-bottom: 8px; color: #e2e8f0; }
+  h3 { font-size: 16px; font-weight: 600; margin: 20px 0 8px; color: #cbd5e1; }
+  .lead { font-size: 15px; color: var(--text-muted); margin-bottom: 24px; line-height: 1.6; }
+  .card {
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    border-radius: 12px;
+    padding: 20px 24px;
+    margin: 16px 0;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.25);
+  }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  @media (max-width: 860px) {
+    .grid2, .grid3, .grid4 { grid-template-columns: 1fr; }
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .pill.can { background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.4); }
+  .pill.warn { background: rgba(234, 179, 8, 0.2); color: #fde047; border: 1px solid rgba(234, 179, 8, 0.4); }
+  .pill.no { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); }
+  .pill.p { background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); }
+  .pill.d { background: rgba(52, 211, 153, 0.15); color: #34d399; border: 1px solid rgba(52, 211, 153, 0.3); }
+
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 13.5px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--card-border); vertical-align: middle; }
+  th { background: #162032; color: #cbd5e1; font-weight: 600; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+
+  .legend-box {
+    display: flex; gap: 20px; align-items: center; flex-wrap: wrap;
+    background: #162032; padding: 12px 18px; border-radius: 8px; border: 1px solid var(--card-border);
+  }
+  .legend-item { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  .dot { width: 12px; height: 12px; border-radius: 3px; }
+  .dot.can { background: var(--can-opt); }
+  .dot.warn { background: var(--warn-opt); }
+  .dot.no { background: var(--no-opt); }
+  svg text { font-family: inherit; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <h1>Unified KV Persistent Kernel 架构解构与 Atrex 适配全景</h1>
+  <p class="lead">
+    解析当前预填充 (Prefill) 与解码 (Decode) 端协同运行的常驻拷贝内核（<code>ukv_peer_fetch_persistent_kernel</code>）。
+    明确哪些模块适合使用 <strong>Atrex Kernel Agent</strong> 进行自动化微架构探索，哪些模块必须由人工系统化设计或保持协议固化。
+  </p>
+
+  <div class="legend-box">
+    <div class="legend-item"><div class="dot can"></div><strong style="color:#4ade80">适合 Atrex 自动优化</strong>：单轮纯数据搬运 / Warp 专业化流水线 / 内部 TMA & Bulk 深度调优</div>
+    <div class="legend-item"><div class="dot warn"></div><strong style="color:#fde047">需重构后介入</strong>：逐页元数据解析链（受限于依赖延迟与 Acquire 序）</div>
+    <div class="legend-item"><div class="dot no"></div><strong style="color:#f87171">不可交由 Atrex 优化</strong>：跨进程常驻生命周期 / 邮箱握手 / 内存一致性协议 / 写回全流程</div>
+  </div>
+
+  <!-- SVG 全景架构图 -->
+  <h2>一、系统整体架构与边界切分 (Architecture Breakdown)</h2>
+  <div class="card" style="padding:16px;">
+    <svg viewBox="0 0 1140 520" width="100%" height="auto" role="img" aria-label="Unified KV Persistent Kernel Architecture">
+      <!-- Background Groups -->
+      <!-- Decode GPU -->
+      <rect x="10" y="10" width="310" height="495" rx="10" fill="#132338" stroke="#0284c7" stroke-width="1.5"/>
+      <text x="25" y="38" fill="#38bdf8" font-size="15" font-weight="700">Decode GPU (rank r+4, Consumer)</text>
+
+      <!-- Interconnect Bus -->
+      <rect x="340" y="10" width="160" height="495" rx="10" fill="#1e1e2f" stroke="#6366f1" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <text x="355" y="38" fill="#a5b4fc" font-size="14" font-weight="700">CUDA IPC / NVLink</text>
+
+      <!-- Prefill GPU -->
+      <rect x="520" y="10" width="605" height="495" rx="10" fill="#112922" stroke="#059669" stroke-width="1.5"/>
+      <text x="535" y="38" fill="#34d399" font-size="15" font-weight="700">Prefill GPU (rank r, Persistent Copy Engine)</text>
+
+      <!-- Decode Components -->
+      <!-- D1: FlashMLA Top-k & Plan -->
+      <rect x="25" y="60" width="280" height="70" rx="8" fill="#1e293b" stroke="#ef4444" stroke-width="1.5"/>
+      <text x="35" y="84" fill="#f87171" font-size="13" font-weight="650">① 稀疏选择器 & 计划发布</text>
+      <text x="35" y="104" fill="#94a3b8" font-size="11.5">Top-k 选词元 (512) → 压缩去重</text>
+      <text x="35" y="120" fill="#94a3b8" font-size="11.5">生成 FetchRequest (跨卡写入)</text>
+
+      <!-- D2: Spin Completion -->
+      <rect x="25" y="145" width="280" height="60" rx="8" fill="#1e293b" stroke="#ef4444" stroke-width="1.5"/>
+      <text x="35" y="170" fill="#f87171" font-size="13" font-weight="650">② 完成轮询 (Spin Wait)</text>
+      <text x="35" y="190" fill="#94a3b8" font-size="11.5">GPU 流上轮询 control->completion_seq</text>
+
+      <!-- D3: Staging Memory -->
+      <rect x="25" y="220" width="280" height="75" rx="8" fill="#1e293b" stroke="#334155"/>
+      <text x="35" y="244" fill="#38bdf8" font-size="13" font-weight="650">暂存区 (Staging Area, 768 slots)</text>
+      <text x="35" y="264" fill="#94a3b8" font-size="11.5">双缓冲分区分派 (staging_slot_base)</text>
+      <text x="35" y="280" fill="#94a3b8" font-size="11.5">对端 TMA / Bulk Store 写入目标</text>
+
+      <!-- D4: Decode Writeback Copy -->
+      <rect x="25" y="310" width="280" height="85" rx="8" fill="#1e293b" stroke="#ef4444" stroke-width="1.5"/>
+      <text x="35" y="334" fill="#f87171" font-size="13" font-weight="650">③ 本地换页拷贝 (D-side Swap)</text>
+      <text x="35" y="354" fill="#94a3b8" font-size="11.5">Victim 块 → Scratch 页 (备份)</text>
+      <text x="35" y="370" fill="#94a3b8" font-size="11.5">Staging 槽 → Victim 块 (换入生效)</text>
+      <text x="35" y="386" fill="#64748b" font-size="10.5">unified_kv_lru enqueue_writeback_copies</text>
+
+      <!-- D5: Writeback Ring -->
+      <rect x="25" y="410" width="280" height="80" rx="8" fill="#1e293b" stroke="#ef4444" stroke-width="1.5"/>
+      <text x="35" y="434" fill="#f87171" font-size="13" font-weight="650">④ 写回描述符发布与轮询</text>
+      <text x="35" y="454" fill="#94a3b8" font-size="11.5">写入 32 槽 WritebackDescriptor 环</text>
+      <text x="35" y="472" fill="#94a3b8" font-size="11.5">CPU 主机轮询 ready 标志作为逐层屏障</text>
+
+      <!-- IPC Middle Lines -->
+      <path d="M 305 95 L 535 95" stroke="#ef4444" stroke-width="2" marker-end="url(#arrow-red)"/>
+      <text x="360" y="88" fill="#fca5a5" font-size="11">写 FetchRequest</text>
+
+      <path d="M 535 175 L 305 175" stroke="#ef4444" stroke-width="2" marker-end="url(#arrow-red)"/>
+      <text x="350" y="168" fill="#fca5a5" font-size="11">推进 completion_seq</text>
+
+      <path d="M 750 310 L 305 260" stroke="#22c55e" stroke-width="2.5" marker-end="url(#arrow-green)"/>
+      <text x="365" y="275" fill="#4ade80" font-size="11" font-weight="700">NVLink Bulk Store</text>
+
+      <path d="M 305 450 L 535 450" stroke="#ef4444" stroke-width="2" marker-end="url(#arrow-red)"/>
+      <text x="355" y="442" fill="#fca5a5" font-size="11">发布写回描述符</text>
+
+      <!-- Prefill Components (The Core Kernel) -->
+      <!-- P1: Host Control & MPS -->
+      <rect x="535" y="55" width="575" height="45" rx="8" fill="#1e293b" stroke="#ef4444" stroke-width="1.5"/>
+      <text x="550" y="76" fill="#f87171" font-size="13" font-weight="650">常驻守护与 IPC 管理 (Control Plane)</text>
+      <text x="550" y="93" fill="#94a3b8" font-size="11.5">prefill_start_worker() / 请求表注册 / 内存区域映射 (不可被 Atrex 触碰)</text>
+
+      <!-- P2: Persistent Kernel Shell -->
+      <rect x="535" y="110" width="575" height="380" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/>
+      <text x="550" y="132" fill="#e2e8f0" font-size="13" font-weight="700">ukv_peer_fetch_persistent_kernel (Grid: 4 Fetch CTAs + 1 Writeback Tail CTA)</text>
+
+      <!-- Sub-block: CTA 0..3 Fetch Engine -->
+      <rect x="545" y="145" width="370" height="330" rx="8" fill="#162032" stroke="#38bdf8" stroke-width="1.2"/>
+      <text x="558" y="168" fill="#38bdf8" font-size="13" font-weight="650">Fetch CTAs (CTA 0..3 · 4×128 线程)</text>
+
+      <!-- Step A: Leader Polling & Snapshot -->
+      <rect x="555" y="180" width="350" height="52" rx="6" fill="#1e293b" stroke="#ef4444" stroke-width="1.2"/>
+      <text x="565" y="200" fill="#f87171" font-size="12" font-weight="600">A. 邮箱唤醒与请求快照 (CTA 0 独占)</text>
+      <text x="565" y="218" fill="#94a3b8" font-size="11">轮询 request_ready → 读远端请求 → 广播 snapshot_seq</text>
+
+      <!-- Step B: Work Stealing & Resolve -->
+      <rect x="555" y="240" width="350" height="60" rx="6" fill="#1e293b" stroke="#eab308" stroke-width="1.2"/>
+      <text x="565" y="260" fill="#fde047" font-size="12" font-weight="600">B. 抢页与元数据解析 (ukv_resolve_page)</text>
+      <text x="565" y="278" fill="#94a3b8" font-size="11">atomicAdd 争抢页号 → CSR 二分所属请求 → 哈希槽位查找</text>
+      <text x="565" y="293" fill="#94a3b8" font-size="11">Seqlock 保护读取物理块号 (跨 Warp / 全局内存序)</text>
+
+      <!-- Step C: Core Pipeline Copy (THE TARGET!) -->
+      <rect x="555" y="310" width="350" height="110" rx="6" fill="#064e3b" stroke="#22c55e" stroke-width="2.5"/>
+      <text x="565" y="332" fill="#4ade80" font-size="13" font-weight="700">★ C. 核心拷贝流水线 (copy_mode 6)</text>
+      <text x="565" y="352" fill="#bbf7d0" font-size="11.5">Warp 0: 元数据解析双缓冲分发 (Producer)</text>
+      <text x="565" y="370" fill="#bbf7d0" font-size="11.5">Warp 1..3: Consumer 驱动 1D Bulk 载入并 Store 到 D 卡</text>
+      <text x="565" y="388" fill="#bbf7d0" font-size="11.5">mbarrier 异步事务同步 · 环形深度节奏控制</text>
+      <text x="565" y="406" fill="#86efac" font-size="11" font-weight="600">>>>【Atrex 自动化微架构与代码变换的完美标的】<<<</text>
+
+      <!-- Step D: Tail Sync & Completion -->
+      <rect x="555" y="428" width="350" height="40" rx="6" fill="#1e293b" stroke="#ef4444" stroke-width="1.2"/>
+      <text x="565" y="446" fill="#f87171" font-size="12" font-weight="600">D. Grid 同步与推进完成序号</text>
+      <text x="565" y="460" fill="#94a3b8" font-size="11">CTA 0 写入 completion_seq 释放 Decode 自旋</text>
+
+      <!-- Sub-block: CTA 4 Writeback Tail -->
+      <rect x="925" y="145" width="175" height="330" rx="8" fill="#1e293b" stroke="#ef4444" stroke-width="1.5"/>
+      <text x="935" y="168" fill="#f87171" font-size="13" font-weight="650">Writeback Tail CTA</text>
+      <text x="935" y="186" fill="#94a3b8" font-size="11">CTA 4 (共驻尾部 CTA)</text>
+
+      <rect x="933" y="200" width="158" height="60" rx="5" fill="#0f172a" stroke="#334155"/>
+      <text x="939" y="218" fill="#cbd5e1" font-size="11.5" font-weight="600">1. 描述符轮询</text>
+      <text x="939" y="234" fill="#94a3b8" font-size="10.5">读 ready 标志</text>
+      <text x="939" y="248" fill="#94a3b8" font-size="10.5">等拉取序号完成</text>
+
+      <rect x="933" y="270" width="158" height="65" rx="5" fill="#0f172a" stroke="#334155"/>
+      <text x="939" y="288" fill="#cbd5e1" font-size="11.5" font-weight="600">2. Scratch 远端写回</text>
+      <text x="939" y="304" fill="#94a3b8" font-size="10.5">从 D 侧 scratch 拷回</text>
+      <text x="939" y="320" fill="#f87171" font-size="10.5">串行处理 32 条目</text>
+
+      <rect x="933" y="345" width="158" height="65" rx="5" fill="#0f172a" stroke="#334155"/>
+      <text x="939" y="363" fill="#cbd5e1" font-size="11.5" font-weight="600">3. 行表所有权互换</text>
+      <text x="939" y="379" fill="#94a3b8" font-size="10.5">Seqlock 偶变奇变偶</text>
+      <text x="939" y="395" fill="#94a3b8" font-size="10.5">写入 APC 淘汰环</text>
+
+      <rect x="933" y="420" width="158" height="48" rx="5" fill="#0f172a" stroke="#334155"/>
+      <text x="939" y="438" fill="#cbd5e1" font-size="11.5" font-weight="600">4. 描述符 Ready 清零</text>
+      <text x="939" y="454" fill="#94a3b8" font-size="10.5">通知 Decode 主机完成</text>
+    </svg>
+  </div>
+
+  <!-- 详细组件拆解表格 -->
+  <h2>二、组件级 Atrex 优化可行性判定矩阵</h2>
+  <div class="card">
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 180px;">模块 / 执行体</th>
+          <th style="width: 200px;">具体行为与实现</th>
+          <th style="width: 110px;">优化属性</th>
+          <th>深度原因与技术细节说明</th>
+          <th style="width: 140px;">推荐治理路径</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>拷贝流水线 (C)</strong><br><span class="mono">ukv_pc_pipeline_copy</span></td>
+          <td>TMA / 1D-Bulk 跨卡搬运；Warp 专业化角色分工；mbarrier 异步等待</td>
+          <td><span class="pill can">Atrex 绝对主力</span></td>
+          <td><strong>纯数据面计算/传输密集型闭环。</strong><br>只要给定输入源偏移与目的偏移数组，其目标函数是在固定 SM 预算下最大化双卡 NVLink 吞吐。Atrex 极其擅长探索 Warp 数量、流水线深度 (depth 4 vs 8 vs 12)、Shared Memory 多缓冲排布与寄存器分配。</td>
+          <td><strong>切出为独立算子</strong>，作为 Atrex 的候选内核进行迭代</td>
+        </tr>
+        <tr>
+          <td><strong>元数据解析链 (B)</strong><br><span class="mono">ukv_resolve_page</span></td>
+          <td>二分查找 CSR 偏移；查找哈希表；Seqlock 保护读 <span class="mono">block_rows</span></td>
+          <td><span class="pill warn">需重构后部分介入</span></td>
+          <td><strong>包含严格的系统级内存序 (<span class="mono">ld.acquire.sys</span>) 与 Seqlock 重试机制。</strong><br>目前单条页解析延迟约 2µs。Atrex 的通用代码生成可能误删 acquire 序或简化重试逻辑，导致在线产生脏读。若要由 Atrex 优化，应把“批量向量化二分 + 预取”切出，内存序逻辑做成宏锁死。</td>
+          <td>人工做向量化预取重构；或提供严格带 Seqlock 的包装接口</td>
+        </tr>
+        <tr>
+          <td><strong>邮箱握手与快照 (A)</strong><br><span class="mono">snapshot & wake</span></td>
+          <td>CTA 0 轮询 <span class="mono">request_ready</span>；逐线程向量化拷回 <span class="mono">FetchRequest</span></td>
+          <td><span class="pill no">严禁交由 Atrex</span></td>
+          <td><strong>双卡跨进程控制协议。</strong><br>包含进程间同步、<span class="mono">__threadfence_system()</span> 和全局轮询间隔。若交给 Agent，可能被“提前伪造快照”作弊，且这部分耗时极低（~几微秒），无微架构探索空间。</td>
+          <td>人工固化，封入评测 Harness 的外部环境</td>
+        </tr>
+        <tr>
+          <td><strong>写回尾 CTA</strong><br><span class="mono">ukv_writeback_main</span></td>
+          <td>CTA 4 轮询描述符；逐条目 Scratch 拷回；Seqlock 换行；写回 APC 环</td>
+          <td><span class="pill no">严禁交由 Atrex</span></td>
+          <td><strong>强状态机与安全守恒逻辑。</strong><br>涉及全局所有权校验（防止写坏 Prefill 内存）、APC 缓存淘汰同步。吞吐低（1.8GB/s）是由于“128 线程串行处理每个 32 字节条目且带屏障”，是体系结构设计问题，人工重构为批量 Warp 并发即可。</td>
+          <td>人工重构为 Warp 并发批量拷贝；在离线重放中回归</td>
+        </tr>
+        <tr>
+          <td><strong>Decode 侧本地调度</strong><br><span class="mono">build_and_publish_plan</span></td>
+          <td>模型层之后位图去重；<span class="mono">completion_seq</span> 自旋等待</td>
+          <td><span class="pill no">不属于被测内核</span></td>
+          <td><strong>属于客户端协议驱动端。</strong><br>这是评测驱动端（Evaluator Harness）的职责，负责发射真实请求并度量吞吐。</td>
+          <td>作为评测器的固有驱动代码</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- SVG Atrex 限制图解 -->
+  <h2>三、Atrex Kernel Agent 面对 Persistent Kernel 的四大现实制约</h2>
+  <div class="card" style="padding:16px;">
+    <svg viewBox="0 0 1140 380" width="100%" height="auto" role="img" aria-label="Atrex Limitations">
+      <!-- Defs for arrows -->
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/>
+        </marker>
+        <marker id="arrow-green" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#22c55e"/>
+        </marker>
+        <marker id="arrow-red" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#ef4444"/>
+        </marker>
+      </defs>
+
+      <!-- 4 Pillars of Limitations -->
+      <!-- Pillar 1: Environment & Topology -->
+      <g transform="translate(15, 20)">
+        <rect width="260" height="340" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
+        <rect width="260" height="40" rx="10" fill="#334155"/>
+        <text x="15" y="26" fill="#f87171" font-size="14" font-weight="700">1. 拓扑与沙箱限制</text>
+        <text x="15" y="65" fill="#f1f5f9" font-size="13" font-weight="600">单卡沙箱隔离 vs 双卡拓扑</text>
+        <text x="15" y="90" fill="#94a3b8" font-size="12">
+          • Atrex 默认假设单卡独立执行
+        </text>
+        <text x="15" y="110" fill="#94a3b8" font-size="12">
+          • SSH 沙箱严格只绑定 1 个 GPU UUID
+        </text>
+        <text x="15" y="130" fill="#94a3b8" font-size="12">
+          • Local Gateway 校验 num_gpus == 1
+        </text>
+        <text x="15" y="150" fill="#94a3b8" font-size="12">
+          • 本机无 root 级 bwrap 容器环境
+        </text>
+
+        <rect x="12" y="180" width="236" height="145" rx="6" fill="#0f172a" stroke="#475569"/>
+        <text x="20" y="202" fill="#38bdf8" font-size="11.5" font-weight="650">【应对方案】</text>
+        <text x="20" y="224" fill="#cbd5e1" font-size="11">• 放弃 SSH 隔离模式</text>
+        <text x="20" y="244" fill="#cbd5e1" font-size="11">• 使用 Local Gateway 绕过</text>
+        <text x="20" y="264" fill="#cbd5e1" font-size="11">• 启动时 export CVD=0,4</text>
+        <text x="20" y="284" fill="#cbd5e1" font-size="11">• 在 input.py 中建立双卡 Peer 映射</text>
+        <text x="20" y="304" fill="#4ade80" font-size="11" font-weight="600">✓ 转化为“单控制进程操控两卡”</text>
+      </g>
+
+      <!-- Pillar 2: Lifecycle -->
+      <g transform="translate(295, 20)">
+        <rect width="260" height="340" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
+        <rect width="260" height="40" rx="10" fill="#334155"/>
+        <text x="15" y="26" fill="#f87171" font-size="14" font-weight="700">2. 常驻生命周期断层</text>
+        <text x="15" y="65" fill="#f1f5f9" font-size="13" font-weight="600">常驻轮询 vs 每次 Launch 返回</text>
+        <text x="15" y="90" fill="#94a3b8" font-size="12">
+          • 生产内核是常驻 while(true)
+        </text>
+        <text x="15" y="110" fill="#94a3b8" font-size="12">
+          • mbarrier 初始化仅在启动执行 1 次
+        </text>
+        <text x="15" y="130" fill="#94a3b8" font-size="12">
+          • Atrex 依赖 kernel 退出返回结果
+        </text>
+        <text x="15" y="150" fill="#94a3b8" font-size="12">
+          • NCU profile 依赖 kernel 退出截断
+        </text>
+
+        <rect x="12" y="180" width="236" height="145" rx="6" fill="#0f172a" stroke="#475569"/>
+        <text x="20" y="202" fill="#38bdf8" font-size="11.5" font-weight="650">【应对方案】</text>
+        <text x="20" y="224" fill="#cbd5e1" font-size="11">• 改造被测入口为单轮退出模式</text>
+        <text x="20" y="244" fill="#cbd5e1" font-size="11">• 单次 Launch 内部完成多层拷贝</text>
+        <text x="20" y="264" fill="#cbd5e1" font-size="11">• 使得 mbarrier 跨轮状态可验证</text>
+        <text x="20" y="284" fill="#cbd5e1" font-size="11">• 使 NCU --kill yes 能正常截断抓取</text>
+        <text x="20" y="304" fill="#4ade80" font-size="11" font-weight="600">✓ 模拟单次调用下的真实多轮状态</text>
+      </g>
+
+      <!-- Pillar 3: Timing & Smem Budget -->
+      <g transform="translate(575, 20)">
+        <rect width="260" height="340" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
+        <rect width="260" height="40" rx="10" fill="#334155"/>
+        <text x="15" y="26" fill="#eab308" font-size="14" font-weight="700">3. 资源预算与干扰度量</text>
+        <text x="15" y="65" fill="#f1f5f9" font-size="13" font-weight="600">贪心独占 SM vs 严格限额 4 CTA</text>
+        <text x="15" y="90" fill="#94a3b8" font-size="12">
+          • 生产严格只占 4 个 CTA (留算力给预填充)
+        </text>
+        <text x="15" y="110" fill="#94a3b8" font-size="12">
+          • Atrex 倾向占满整卡 132 SM 刷高带宽
+        </text>
+        <text x="15" y="130" fill="#94a3b8" font-size="12">
+          • 评测环境没有真实的 Prefill GEMM 竞争
+        </text>
+        <text x="15" y="150" fill="#94a3b8" font-size="12">
+          • 计时器需剥离跨进程排队时间
+        </text>
+
+        <rect x="12" y="180" width="236" height="145" rx="6" fill="#0f172a" stroke="#475569"/>
+        <text x="20" y="202" fill="#38bdf8" font-size="11.5" font-weight="650">【应对方案】</text>
+        <text x="20" y="224" fill="#cbd5e1" font-size="11">• 在 agent_problem 钉死 grid=(4,1,1)</text>
+        <text x="20" y="244" fill="#cbd5e1" font-size="11">• 评测端通过 MPS 限制活动线程 %</text>
+        <text x="20" y="264" fill="#cbd5e1" font-size="11">• 计时锚点限定在数据传输端点之间</text>
+        <text x="20" y="284" fill="#cbd5e1" font-size="11">• 生产接受以离线重放 A/B 为最终判据</text>
+        <text x="20" y="304" fill="#4ade80" font-size="11" font-weight="600">✓ 锁定 CTA 预算，杜绝作弊解</text>
+      </g>
+
+      <!-- Pillar 4: Correctness Verification -->
+      <g transform="translate(855, 20)">
+        <rect width="260" height="340" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
+        <rect width="260" height="40" rx="10" fill="#334155"/>
+        <text x="15" y="26" fill="#eab308" font-size="14" font-weight="700">4. 正确性判定盲区</text>
+        <text x="15" y="65" fill="#f1f5f9" font-size="13" font-weight="600">数值误差容限 vs 严格字节还原</text>
+        <text x="15" y="90" fill="#94a3b8" font-size="12">
+          • Atrex 默认使用 rtol=0.05 容差比对
+        </text>
+        <text x="15" y="110" fill="#94a3b8" font-size="12">
+          • KV Cache 是压缩字节/整型，不能有任何位错
+        </text>
+        <text x="15" y="130" fill="#94a3b8" font-size="12">
+          • 静态对比无法测出缺少 Acquire 的并发撕裂
+        </text>
+        <text x="15" y="150" fill="#94a3b8" font-size="12">
+          • 无法发现越界污染 Staging 填充区
+        </text>
+
+        <rect x="12" y="180" width="236" height="145" rx="6" fill="#0f172a" stroke="#475569"/>
+        <text x="20" y="202" fill="#38bdf8" font-size="11.5" font-weight="650">【应对方案】</text>
+        <text x="20" y="224" fill="#cbd5e1" font-size="11">• 评测器重写为 torch.equal 全等比对</text>
+        <text x="20" y="244" fill="#cbd5e1" font-size="11">• Staging 目标区填充哨兵模式监测越界</text>
+        <text x="20" y="264" fill="#cbd5e1" font-size="11">• 将并发一致性交由外层重放脚本复核</text>
+        <text x="20" y="284" fill="#cbd5e1" font-size="11">• 8400 个换页校验作为第二道闸门</text>
+        <text x="20" y="304" fill="#4ade80" font-size="11" font-weight="600">✓ 逐字节精准比对，外层拦截并发漏洞</text>
+      </g>
+    </svg>
+  </div>
+
+  <!-- 两级闭环解决方案 (The Two-Tier Strategy) -->
+  <h2>四、落地建议：双层闭环协同架构 (Two-Tier Optimization Loop)</h2>
+  <div class="grid2">
+    <div class="card">
+      <h3 style="color:#4ade80; margin-top:0;">内层：Atrex 自动化微架构探索 (Atrex-Bench Native)</h3>
+      <p>将核心拷贝循环抽象为微基准算子 <code>ukv_peer_copy_microbench</code>：</p>
+      <ul style="padding-left:20px; color:#cbd5e1; font-size:13px;">
+        <li><strong>输入驱动</strong>：读取 <code>replay_rank0.npz</code> 中的实际拉取计划与合成物理块布局。</li>
+        <li><strong>算子签名</strong>：<code>run(packed_pool, staging_arena, src_offsets, dst_offsets, ...)</code>。</li>
+        <li><strong>探索杠杆</strong>：TMA 深度、Warp 专业化（分派多少 Warp 做 Resolver、多少做 Consumer）、寄存器与 Smem Bank 冲突消除、<code>cp.async.bulk</code> 发射频率。</li>
+        <li><strong>评测目标</strong>：最大化跨卡有效带宽（GB/s），严格锁定 CTA 数量 ≤ 4。</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3 style="color:#38bdf8; margin-top:0;">外层：端到端真实重放与并发一致性校验 (Production Replay)</h3>
+      <p>把 Atrex 产出的最佳流水线移植回 <code>unified_kv_peer_fetch.cu</code> 作为 <code>copy_mode 8</code>：</p>
+      <ul style="padding-left:20px; color:#cbd5e1; font-size:13px;">
+        <li><strong>环境复现</strong>：运行现有 <code>replay_fetch_writeback.py</code>，完整启动预填充子进程与常驻内核。</li>
+        <li><strong>并发压力</strong>：拉取的同时伴随真实的 32 页逐层写回换页、Seqlock 轮转与行所有权校验。</li>
+        <li><strong>严谨判定</strong>：逐层对齐基线，要求 <code>fetch_ms</code> 稳健降低且 8400 个写回描述符保持 0 Fault。</li>
+        <li><strong>最终归宿</strong>：通过 <code>run_replay.sh</code> 四卡并发验收后，直接合并入生产。</li>
+      </ul>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

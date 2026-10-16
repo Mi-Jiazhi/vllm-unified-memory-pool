@@ -12,7 +12,7 @@
 
 namespace ukv_writeback {
 
-constexpr int UKV_WRITEBACK_MAX_ENTRIES = 32;
+constexpr int UKV_WRITEBACK_MAX_ENTRIES = 2048;
 
 struct WritebackEntry {
   uint64_t prefill_request_id;
@@ -44,7 +44,8 @@ static_assert(offsetof(WritebackEntry, victim_logical_page_id) == 12);
 static_assert(offsetof(WritebackEntry, incoming_logical_page_id) == 16);
 static_assert(offsetof(WritebackEntry, scratch_page_id) == 20);
 static_assert(offsetof(WritebackEntry, reserved) == 24);
-static_assert(sizeof(WritebackDescriptor) == 1152);
+static_assert(sizeof(WritebackDescriptor) ==
+              (48 + 32 * UKV_WRITEBACK_MAX_ENTRIES + 127) / 128 * 128);
 static_assert(alignof(WritebackDescriptor) == 128);
 static_assert(offsetof(WritebackDescriptor, ready) == 0);
 static_assert(offsetof(WritebackDescriptor, entry_count) == 4);

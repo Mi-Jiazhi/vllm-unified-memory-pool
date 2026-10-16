@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Conserve Pool 下 Producer 前缀缓存失效：图解</title>
+<style>
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1060px;margin:28px auto;padding:0 20px;line-height:1.7;color:#1c2733;background:#fafbfd}
+  h1{font-size:24px} h2{margin-top:44px;border-bottom:2px solid #d8e0ea;padding-bottom:6px;font-size:19px}
+  .box{background:#fff;border:1px solid #dde5ee;border-radius:10px;padding:16px 20px;margin:14px 0}
+  .note{font-size:13px;color:#5b6b7c}
+  .hero{background:linear-gradient(90deg,#fff5f5,#fff);border-left:5px solid #c93a3a}
+  .good{border-left:5px solid #3a9d4a}
+  .bad{border-left:5px solid #c93a3a}
+  .warnb{border-left:5px solid #e69500}
+  code{background:#eef2f7;border-radius:4px;padding:1px 6px;font-size:13px;font-family:Menlo,Consolas,monospace}
+
+  /* 页条（P 侧物理块序列） */
+  .pagerow{display:flex;gap:3px;margin:10px 0;flex-wrap:nowrap}
+  .pg{flex:0 0 auto;width:44px;height:56px;border-radius:6px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:11px;color:#fff;position:relative}
+  .pg .n{font-weight:700;font-size:13px}
+  .ok{background:#3a9d4a}          /* 完好且可命中 */
+  .sink{background:#2e7d32}        /* sink 保护页（永不被写回） */
+  .dirty{background:#c93a3a}       /* 被写回覆盖 → 作废 */
+  .gone{background:#9aa7b4}        /* 被释放/重分配 */
+  .pg .tag{font-size:9px;opacity:.9}
+  .hitbar{height:14px;border-radius:7px;background:linear-gradient(90deg,#3a9d4a 90%,#e3e9f0 90%);margin-top:6px;position:relative}
+  .hitbar span{position:absolute;right:4px;top:-2px;font-size:11px;color:#33404e}
+  .cutline{width:2px;background:#c93a3a;height:26px;display:inline-block;vertical-align:middle;margin:0 4px}
+
+  /* bundle 结构示意 */
+  .bundle{display:grid;grid-template-columns:repeat(7,1fr);gap:6px;margin:8px 0}
+  .cell{border:2px solid #33404e;border-radius:8px;padding:6px;background:#eef2f7}
+  .cell h4{margin:0 0 6px;font-size:12px;text-align:center}
+  .cell .slot{font-size:11px;padding:2px 6px;border-radius:4px;margin:2px 0;background:#fff;border:1px solid #cfd8e3}
+  .slot.hit{background:#e8f6ea;border-color:#3a9d4a}
+  .slot.over{background:#fdeaea;border-color:#c93a3a;text-decoration:line-through}
+
+  .arrow{font-size:20px;color:#c93a3a;font-weight:700}
+  table{border-collapse:collapse;margin:10px 0;width:100%}
+  td,th{border:1px solid #ccd6e0;padding:6px 10px;font-size:13.5px;text-align:left}
+  th{background:#eef2f7}
+  .k{font-weight:700}
+  .legend span{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:4px;vertical-align:-2px}
+  .flow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0;font-size:13.5px}
+  .step{background:#eef2f7;border:1px solid #ccd6e0;border-radius:8px;padding:6px 10px}
+  .step.red{background:#fdeaea;border-color:#c93a3a}
+  .step.green{background:#e8f6ea;border-color:#3a9d4a}
+</style>
+</head>
+<body>
+
+<h1>Conserve Pool 开启时，Producer 的前缀缓存为什么"整条断掉"</h1>
+<p class="note">对应复现脚本 <code>repro_producer_prefix_hit.py</code>，数据取自 11817 token 的真实解码 trace。所有数字均为实测。</p>
+
+<div class="box hero">
+<b>一句话：</b>conserve pool 的解码端（D）驱逐页时，会把旧页内容<b>就地写回</b>到 Producer（P）侧一个哈希过的块里。
+每写回一次，P 侧就多一个"哈希还在、字节已变"的块，为了正确性必须作废它的缓存条目。
+因为 21 个压缩注意力层（C4A）<b>共享同一个物理块</b>，作废是整块的；又因为替换策略<b>保护前 10 个页</b>，
+第一个被写回的页永远在第 10 页附近 —— 于是命中长度稳定卡在 <b>512 token</b>，而不是慢慢退化。
+</div>
+
+<!-- ================= 第一幕 ================= -->
+<h2>第一幕：没有 conserve pool 时，一切正常</h2>
+<div class="box good">
+<p><b>P 收到长 prompt，算完 KV 后每个物理块都登记了内容哈希。</b>同一个 prompt 第二次来，就能整条命中：</p>
+<div class="pagerow" id="row1"></div>
+<div class="hitbar" style="width:640px"><span>命中 = 11776 / 11776 token（完整）</span></div>
+<p class="note">绿色 = 哈希完好、字节没变、可以命中。第二条相同 prompt 直接跳过全部计算。</p>
+</div>
+
+<!-- ================= 第二幕 ================= -->
+<h2>第二幕：conserve pool 做了什么</h2>
+<div class="flow">
+  <div class="step">① P 算完 prompt，把 warm 页<b>所有权</b>交给 D（P 不再持有内容）</div><span class="arrow">→</span>
+  <div class="step">② D 拿这些页做<b>解码</b></div><span class="arrow">→</span>
+  <div class="step red">③ D 每需要腾地方，就选一个"victim 页"，把它的旧内容<b>写回 P 侧的块</b>（就地覆盖！）</div><span class="arrow">→</span>
+  <div class="step red">④ 引擎上报被覆盖的块 id → 调度器作废这些块的哈希</div>
+</div>
+<div class="box bad">
+<p><b>关键点 ③：</b>写回的目标块，恰好是 P 刚交出所有权、已登记哈希的块。写回完成后：</p>
+<div class="pagerow" id="row2"></div>
+<div class="hitbar" style="width:640px;background:linear-gradient(90deg,#3a9d4a 40%,#e3e9f0 40%)"><span>命中 = 512 token（只剩前 8 页）</span></div>
+<p class="note">红色 = 字节被写回覆盖，哈希已作废。第 10 页是第一个被写回的页，它之后<b>整条链全部用不了</b>。</p>
+</div>
+
+<h3>为什么恰好卡在 512？</h3>
+<div class="box warnb">
+<table>
+<tr><th>因素</th><th>效果</th></tr>
+<tr><td class="k">sink 保护页 = 10</td><td>LRU 永远不换前 10 页 → 第一个被写回的页 = 第 <b>10</b> 页（实测 <code>first_swapped_page=10</code>）</td></tr>
+<tr><td class="k">每页 64 token</td><td>前 10 页 = 640 token 完好</td></tr>
+<tr><td class="k">命中长度必须对齐 256</td><td>640 向下取整到 256 的倍数 → <b>512</b></td></tr>
+</table>
+<p class="note">实测验证：sink=0/4/10/16 → 命中 = 0/256/512/1024。命中长度 = floor(sink×64 ÷ 256)×256，和写回多少次无关。</p>
+</div>
+
+<!-- ================= 放大器 ================= -->
+<h2>为什么一个层坏了，21 个层全坏</h2>
+<div class="box">
+<p><b>bundle 布局：</b>21 个 C4A 层的同一逻辑页 k，放在<b>同一个物理块</b>里，各占一个字节槽位（省内存）。
+D 的写回只覆盖其中<b>一个层</b>的槽位，但作废上报只带"块 id"，于是整块 21 个 key 全部作废：</p>
+<div class="bundle" id="bundle"></div>
+<p class="note">左：一个物理块里有 21 个层槽位，只有 L7 的字节被写回破坏；右：但作废按整块执行 → 21 个 key 全没。
+即使其余 20 层字节完好，也无法再命中。</p>
+<p>再叠加"多 group 联合查询取交集"：请求命中长度 = 所有 group 命中的<b>最小值</b>。
+任何一个 C4A 层在任何一页断了，整条 prompt 的命中就停在那里。</p>
+</div>
+
+<!-- ================= 额外发现 ================= -->
+<h2>复现还发现了两个"叠加伤口"</h2>
+<div class="box warnb">
+<table>
+<tr><th>问题</th><th>现象（实测）</th><th>原因</th></tr>
+<tr><td class="k">D 还在解码时，P 完全无法命中</td><td>所有场景下 <code>hit_while_live = 0</code>（连 baseline 也是）</td>
+<td>conserve+APC 模式要求"块必须已释放（ref_cnt=0）才能命中"，而 P 要等 D 结束才释放自己的块</td></tr>
+<tr><td class="k">bundle 换 namespace 布局时，作废打错池</td><td>group 0 也被误伤，总命中变 <b>0</b></td>
+<td>各层 namespace 池的块 id 互相冲突，作废按裸 id 撞到别的池</td></tr>
+</table>
+</div>
+
+<!-- ================= 修复 ================= -->
+<h2>修复方案（实测验证）</h2>
+<div class="box good">
+<p><b>核心洞察：prompt 页是只读的。</b>D 驱逐一个 prompt 页时，它的旧字节和 P 侧原本的内容<b>一模一样</b>——
+根本不需要把内容搬去别处，直接把所有权"还回家"就行，零拷贝：</p>
+<div class="flow">
+  <div class="step red">现状：victim 页内容 ──拷贝──→ 覆盖另一个块 ──→ 上报作废</div>
+</div>
+<div class="flow">
+  <div class="step green">方案 A：victim 行直接指向自己的"家"块 ──→ 不拷贝、不作废、P 的哈希全保留</div>
+</div>
+<table>
+<tr><th>方案</th><th>修复后命中</th><th>代价</th></tr>
+<tr><td class="k">A：所有权回家写回（推荐，bundle 布局）</td><td><b>11776（满）</b></td><td>P 多持有约 14 个块，直到 D 结束</td></tr>
+<tr><td class="k">2：作废上报带上层号（任何方案都要做）</td><td>—</td><td>ring 条目加 (layer, block_id)，避免误伤 20 个完好兄弟层</td></tr>
+<tr><td class="k">B′：namespace 布局下 D 结束时"修复回家"</td><td>11776（满）</td><td>约 947 次槽位拷贝；修复完成前不可命中</td></tr>
+<tr><td class="k">4：命中规则从"块已释放"改为"按块标记"</td><td>解码期间 0 → 满</td><td>仅"写回方可能覆盖的块"禁止共享命中</td></tr>
+</table>
+<div class="pagerow" id="row3"></div>
+<div class="hitbar" style="width:640px"><span>方案 A 后：命中 = 11776（与 baseline 相同）</span></div>
+</div>
+
+<div class="box">
+<b>实测数字对照</b>
+<table>
+<tr><th>场景</th><th>总命中</th><th>group 0</th><th>C4A 最小</th><th>丢失 key 数</th></tr>
+<tr><td>baseline（无释放、无写回）</td><td>11776</td><td>11776</td><td>11776</td><td>0</td></tr>
+<tr><td>只做 warm 释放</td><td>11776</td><td>11776</td><td>11776</td><td>0</td></tr>
+<tr><td>只做写回（现状）</td><td><b style="color:#c93a3a">512</b></td><td>11776</td><td><b style="color:#c93a3a">512</b></td><td>2793</td></tr>
+<tr><td>释放 + 写回（现状完整流程）</td><td><b style="color:#c93a3a">512</b></td><td>11776</td><td><b style="color:#c93a3a">512</b></td><td>2793</td></tr>
+<tr><td>方案 A</td><td><b style="color:#3a9d4a">11776</b></td><td>11776</td><td><b style="color:#3a9d4a">11776</b></td><td>0</td></tr>
+<tr><td>方案 B′</td><td><b style="color:#3a9d4a">11776</b></td><td>11776</td><td><b style="color:#3a9d4a">11776</b></td><td>修复后 0</td></tr>
+</table>
+<p class="note">"只做 warm 释放 = 0 损失"这一行直接推翻了原分析文档 2.2 的猜想：<b>释放本身无害，写回覆盖才是根因。</b></p>
+</div>
+
+<div class="legend box" style="font-size:13px">
+图例：<span style="background:#3a9d4a"></span>完好可命中　<span style="background:#2e7d32"></span>sink 保护页　<span style="background:#c93a3a"></span>被写回覆盖（作废）　<span style="background:#9aa7b4"></span>已释放
+</div>
+
+<script>
+// 生成页条：status 数组，sink=绿色深，ok=绿，dirty=红，gone=灰
+function row(el, statuses, labels){
+  const r = document.getElementById(el);
+  statuses.forEach((s,i)=>{
+    const d=document.createElement('div'); d.className='pg '+s;
+    d.innerHTML='<div class="n">'+i+'</div>'+(labels&&labels[i]?'<div class="tag">'+labels[i]+'</div>':'');
+    r.appendChild(d);
+  });
+}
+const sink=(i)=> i<10 ? 'sink' : 'ok';
+const after=(i)=> i<10 ? (i<10?'sink':'ok') : 'dirty';
+// 第一幕：全部完好（前10页也算ok，因为没写回）
+row('row1', Array.from({length:16},()=> 'ok'));
+// 第二幕：10页之后被写回
+row('row2', Array.from({length:16},(_,i)=> i<10?'sink':'dirty'),
+    Array.from({length:16},(_,i)=> i===10?'首个被写回':''));
+// 修复后：全部保留
+row('row3', Array.from({length:16},()=> 'sink'));
+
+// bundle 示意：7 个物理块 x 21 层（只画 8 层示意），第 4 块的 L7 被覆盖
+const b=document.getElementById('bundle');
+const layers=['L1','L2','L3','L4','L5','L6','L7','…'];
+for(let blk=0; blk<7; blk++){
+  const c=document.createElement('div'); c.className='cell';
+  c.innerHTML='<h4>块 '+blk+'</h4>';
+  layers.forEach((L,li)=>{
+    const s=document.createElement('div');
+    s.className='slot '+(blk===3&&L==='L7'?'over':'hit');
+    s.textContent=L;
+    c.appendChild(s);
+  });
+  b.appendChild(c);
+}
+</script>
+</body>
+</html>
