@@ -135,12 +135,26 @@ if (( PROFILE_WAIT_ITERS + PROFILE_WARMUP_ITERS <= 0 || PROFILE_ACTIVE_ITERS <= 
   exit 1
 fi
 
+# Decode-side DeepGEMM dense linears (default on; set UNIFIED_KV_PD_DECODE_DEEP_GEMM=0
+# to fall back to Triton). Cuts the batch-independent dense FP8 GEMM from ~5 ms to
+# ~1.4 ms per step at small decode batches. "relax" warmup keeps the JIT load out
+# of CUDA graph capture; MoE and o_proj stay on Triton.
+if [[ "${UNIFIED_KV_PD_DECODE_DEEP_GEMM:-1}" == "1" ]]; then
+  D_DG_USE=1; D_DG_WARMUP=relax; D_LINEAR_BACKEND=deep_gemm
+else
+  D_DG_USE=0; D_DG_WARMUP=skip; D_LINEAR_BACKEND=triton
+fi
+
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
+VLLM_USE_DEEP_GEMM="$D_DG_USE" \
+VLLM_DEEP_GEMM_WARMUP="$D_DG_WARMUP" \
+CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}" \
 UNIFIED_KV_ROLE=consumer \
 UNIFIED_KV_PAGE_PLACEMENT=worker \
 UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}" \
 VLLM_NIXL_SIDE_CHANNEL_PORT="${UNIFIED_KV_PD_DECODE_SIDE_PORT:-5659}" \
   "${D_NUMA[@]}" "${PY_CMD[@]}" -m vllm.entrypoints.cli.main serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
+  --linear-backend "$D_LINEAR_BACKEND" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.9}" \
   --compilation-config "${UNIFIED_KV_PD_DECODE_COMPILATION_CONFIG:-{\}}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \

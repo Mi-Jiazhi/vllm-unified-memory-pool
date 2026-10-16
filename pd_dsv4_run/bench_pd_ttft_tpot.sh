@@ -105,10 +105,22 @@ if [[ ! -S "$MPS_PIPE_DIR/control" ]]; then
   exit 1
 fi
 
+# Decode-side DeepGEMM dense linears (default on; set UNIFIED_KV_PD_DECODE_DEEP_GEMM=0
+# to fall back to Triton). Cuts the batch-independent dense FP8 GEMM from ~5 ms to
+# ~1.4 ms per step at small decode batches. "relax" warmup keeps the JIT load out
+# of CUDA graph capture; MoE and o_proj stay on Triton.
+if [[ "${UNIFIED_KV_PD_DECODE_DEEP_GEMM:-1}" == "1" ]]; then
+  D_DG_USE=1; D_DG_WARMUP=relax; D_LINEAR_BACKEND=deep_gemm
+else
+  D_DG_USE=0; D_DG_WARMUP=skip; D_LINEAR_BACKEND=triton
+fi
+
 P_ENV=(CUDA_VISIBLE_DEVICES="$ALL_GPUS"
   VLLM_NIXL_SIDE_CHANNEL_PORT="${UNIFIED_KV_PD_PREFILL_SIDE_PORT:-5559}"
   CUDA_MPS_PIPE_DIRECTORY="$MPS_PIPE_DIR" CUDA_MPS_LOG_DIRECTORY="$MPS_LOG_DIR")
 D_ENV=(CUDA_VISIBLE_DEVICES="$ALL_GPUS"
+  VLLM_USE_DEEP_GEMM="$D_DG_USE" VLLM_DEEP_GEMM_WARMUP="$D_DG_WARMUP"
+  CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
   VLLM_NIXL_SIDE_CHANNEL_PORT="${UNIFIED_KV_PD_DECODE_SIDE_PORT:-5659}")
 if [[ "$MODE" == "unified" ]]; then
   # Both sides need the flag: the consumer creates the negotiating session
@@ -207,6 +219,7 @@ DECODE_LAUNCH=("${D_NUMA[@]}" "${DECODE_LAUNCH[@]}")
 env "${D_ENV[@]}" \
   "${DECODE_LAUNCH[@]}" \
   "${PY_CMD[@]}" -m vllm.entrypoints.cli.main serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
+  --linear-backend "$D_LINEAR_BACKEND" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.85}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \
   ${UNIFIED_KV_PD_DECODE_EXTRA_ARGS:-} \

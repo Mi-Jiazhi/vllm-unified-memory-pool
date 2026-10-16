@@ -125,12 +125,26 @@ P_PID=$!
 # what gives capture-time dummy runs real attention metadata, which the fused
 # single-graph split path (local + in-graph wait + remote in one CUDA graph)
 # requires — pinning PIECEWISE-only silently degrades it to the split
-# two-graph fallback. DeepGEMM is disabled via env in this script, so the
-# mid-capture JIT load that motivated the old PIECEWISE pin does not occur.
+# two-graph fallback. Decode runs DeepGEMM dense linears with
+# VLLM_DEEP_GEMM_WARMUP=relax, so the JIT load stays out of graph capture and
+# the old PIECEWISE pin is not needed.
 # The 51-bucket FULL graph set needs ~16 GiB, so the decode memory-utilization
 # default is 0.85 (0.9 OOMs during capture, verified 2026-08-23).
+# Decode-side DeepGEMM dense linears (default on; set UNIFIED_KV_PD_DECODE_DEEP_GEMM=0
+# to fall back to Triton). Cuts the batch-independent dense FP8 GEMM from ~5 ms to
+# ~1.4 ms per step at small decode batches. "relax" warmup keeps the JIT load out
+# of CUDA graph capture; MoE and o_proj stay on Triton.
+if [[ "${UNIFIED_KV_PD_DECODE_DEEP_GEMM:-1}" == "1" ]]; then
+  D_DG_USE=1; D_DG_WARMUP=relax; D_LINEAR_BACKEND=deep_gemm
+else
+  D_DG_USE=0; D_DG_WARMUP=skip; D_LINEAR_BACKEND=triton
+fi
+
 DECODE_CC_DEFAULT='--compilation-config {"max_cudagraph_capture_size":512,"cudagraph_mode":"FULL_AND_PIECEWISE"}'
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
+VLLM_USE_DEEP_GEMM="$D_DG_USE" \
+VLLM_DEEP_GEMM_WARMUP="$D_DG_WARMUP" \
+CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}" \
 UNIFIED_KV_ROLE=consumer \
 UNIFIED_KV_PAGE_PLACEMENT=worker \
 UNIFIED_KV_PRODUCER_APC=0 \
@@ -139,6 +153,7 @@ UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}" \
 VLLM_NIXL_SIDE_CHANNEL_PORT="${UNIFIED_KV_PD_DECODE_SIDE_PORT:-5659}" \
 VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 \
   setsid "${D_NUMA[@]}" "${PY_CMD[@]}" -m vllm.entrypoints.cli.main serve "$MODEL" --port "$D_PORT" "${COMMON_ARGS[@]}" \
+  --linear-backend "$D_LINEAR_BACKEND" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_DECODE_GPU_MEM_UTIL:-0.85}" \
   --device-ids "${UNIFIED_KV_PD_DECODE_GPUS:-4,5,6,7}" \
   ${UNIFIED_KV_PD_DECODE_EXTRA_ARGS:-$DECODE_CC_DEFAULT} \
