@@ -1,5 +1,7 @@
 # LServe Unified KV 构建与 LongBench 测试指南
 
+> **DeepSeek-V4-Flash(CUDA 13 / H20-3e)请改用 [`unified_kv_dsv4_env_setup.md`](unified_kv_dsv4_env_setup.md)。** 本文的 `VLLM_USE_PRECOMPILED=1 ... --torch-backend=auto` 在该分支上会装出 CUDA 12.9 的 torch 与不匹配的预编译二进制。
+
 本文档说明如何从源码构建 vLLM Unified Memory Pool 分支，安装 LServe 相关内核，并运行 LongBench 基准测试。
 
 ## 前置要求
@@ -71,7 +73,7 @@ python setup.py install
 需要准备以下资源：
 
 | 资源 | 说明 |
-|------|------|
+| ------ | ------ |
 | LongBench 数据集 | Hugging Face datasets 格式 |
 | `gradientai/Llama-3-8B-Instruct-Gradient-1048k` | 长上下文 Llama-3 模型 |
 
@@ -102,7 +104,6 @@ ps aux | grep -i 'cuda-mps-control' | grep -v grep
 
 测试脚本位于 `.sisyphus/test/`。**注意**：`submit_lserve_unified_longbench.sh` 内含多处绝对路径（如 `VLLM_ROOT=/dockerdata/vllm-unified-memory-pool`），运行前需修改为当前环境的实际路径。
 
-
 ### 7.1 本地直接运行 Unified KV LongBench
 
 ```bash
@@ -127,7 +128,7 @@ bash submit_lserve_unified_longbench.sh
 ### 7.2 常用环境变量说明
 
 | 变量 | 示例值 | 说明 |
-|------|--------|------|
+| ------ | -------- | ------ |
 | `VLLM_ROOT` | 仓库根目录 | 脚本内默认路径，需按环境修改 |
 | `MODEL_ID` | `gradientai/Llama-3-8B-Instruct-Gradient-1048k` | 模型 ID |
 | `DATA_DIR` | Hugging Face 缓存路径 | LongBench 数据集本地路径 |

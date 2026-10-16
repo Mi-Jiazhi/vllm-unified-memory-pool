@@ -157,6 +157,8 @@
 ## 构建与安装
 
 > 完整指引见 `docs/getting_started/lserve_unified_kv_build.md`。以下是最小路径。
+>
+> DeepSeek-V4-Flash(CUDA 13 / H20-3e)的从零环境配置见 `docs/getting_started/unified_kv_dsv4_env_setup.md`,依赖锁定清单为 `requirements/unified_kv_dsv4_cu130.lock.txt`。
 
 ```bash
 # 1. Python 环境(不要用系统 python3/pip)
