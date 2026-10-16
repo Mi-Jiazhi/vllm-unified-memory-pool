@@ -39,13 +39,13 @@
 - **Producer(prefill 侧)常驻拷贝引擎**:4 个持久 CTA 组成的 persistent kernel(CTA 数可配),运行在独立的 **MPS client 进程**中(与 prefill 计算 kernel 真正并发共享 SM)。
 - **协议**:consumer 把 compact 的 miss-page 计划(CSR-dense:每请求排序去重后的 miss 页列表)发布到 producer 可见的共享内存;producer 按页拷贝读取→写入 consumer 的 staging arena,通过 release/acquire 标志位同步;consumer 的完成等待是 side stream 上的微小自旋 kernel(`ukv_wait_completion_kernel`),不阻塞主机。
 - **拷贝引擎 copy_mode(2026-08-21 起,2026-08-23 默认切 6)**:`prefill_start_worker` 的 `copy_mode` 参数(生产经 env `UNIFIED_KV_PEER_FETCH_COPY_MODE` 透传,**默认 6**;设 `=0` 回退 legacy 同步逐页 TMA,非 sm90 自动回退):
-  - `mode 6`(默认):**producer/consumer 分离**——warp 0 全部 32 lane 专职并行 resolve(双缓冲,批 n+1 的元数据与批 n 的拷贝完全重叠),warps 1..N-1 为拷贝消费者(各认领私有槽环,永不停拍);4 CTAs 118/127 GB/s、single fetch 0.035ms。`mode 5`(warp-specialized 对称版)在 ≥16 CTAs 时更优(251 GB/s)。
-  - 实测(8×H20,GPU0→GPU4,t5 miss 页集,逐字节校验):4 CTAs 下 13.1 → **127 GB/s(9.7×)**,single fetch 0.101 → 0.035ms;`persistent_ctas=8/16` + mode 5 可达 221/251 GB/s(NV18 单向理论 450,纯写聚合实测上限 373 GB/s@≥16 CTAs)。mode 1-4/7 为实验档位(详见 `pd_dsv4_run/REPORT_peer_fetch_engine_optimization.md` §3 八档详解)。
-  - **单 SM 顶棚与剩余空间**(2026-08-26 复测):copy-loop 微基准(load+store 成对,与引擎同形)单 CTA 42 GB/s 且**在途深度 4 之后即饱和**;mode 6 的 32 GB/s/CTA 已达其 76%,剩余 24% 归因于 **round 协议**(leader 11KB 快照、`done_count` 栅栏、`next_page_index` 原子争用)。目的地地址模式(连续分区 vs 共享环交织)同配置 A/B 差异仅 2%,**不是瓶颈**——引擎的 staging 偏移 `(slot_base + page_index) × 9792` 本来就连续,多 CTA 只是把它按 work-stealing 切成交错子序列,9792B 步长远大于缓存行故无伪共享。
-  - `mode 7`(split load/store 发射,**已否决**):warp 1 只发 load、warps 2.. 只发 store + 跨 warp credit 握手,实测 4 CTAs 109/116 GB/s < mode 6。原因是深度早已饱和(见上),而该结构把发射簿记从 7 条 warp 流收窄到 1 条——异步代理下稀缺资源是**发射指令吞吐**,分片必须按页而非按 op 类型。
-  - 基准脚本:`pd_dsv4_run/bench_peer_fetch_bandwidth.py --copy-mode N --ctas M`;通路隔离微基准 `pd_dsv4_run/bench_bulk_store_microbench.py`。
-  - **与 handoff 的链路争用**(2026-08-22,`pd_dsv4_run/REPORT_peer_fetch_link_contention.md`):CE 大块流(真实 handoff 路径)并发时 fetch 单次延迟 5.8×(0.045→0.262ms)、batch 带宽 −47%,handoff 自身仅损 3-8%;SM 并发(双进程挂 MPS)干扰温和(+58%/−15%)。handoff 突发窗口内的 fetch 延迟膨胀是 decode TPOT 的主要风险项。
-  - 正确性:bs=1/bs=4 P/D 精确回归通过(mode 0/5/6),bs=16 仅已知 argmax 平局噪声;全部档位基准逐字节校验通过。
+    - `mode 6`(默认):**producer/consumer 分离**——warp 0 全部 32 lane 专职并行 resolve(双缓冲,批 n+1 的元数据与批 n 的拷贝完全重叠),warps 1..N-1 为拷贝消费者(各认领私有槽环,永不停拍);4 CTAs 118/127 GB/s、single fetch 0.035ms。`mode 5`(warp-specialized 对称版)在 ≥16 CTAs 时更优(251 GB/s)。
+    - 实测(8×H20,GPU0→GPU4,t5 miss 页集,逐字节校验):4 CTAs 下 13.1 → **127 GB/s(9.7×)**,single fetch 0.101 → 0.035ms;`persistent_ctas=8/16` + mode 5 可达 221/251 GB/s(NV18 单向理论 450,纯写聚合实测上限 373 GB/s@≥16 CTAs)。mode 1-4/7 为实验档位(详见 `pd_dsv4_run/REPORT_peer_fetch_engine_optimization.md` §3 八档详解)。
+    - **单 SM 顶棚与剩余空间**(2026-08-26 复测):copy-loop 微基准(load+store 成对,与引擎同形)单 CTA 42 GB/s 且**在途深度 4 之后即饱和**;mode 6 的 32 GB/s/CTA 已达其 76%,剩余 24% 归因于 **round 协议**(leader 11KB 快照、`done_count` 栅栏、`next_page_index` 原子争用)。目的地地址模式(连续分区 vs 共享环交织)同配置 A/B 差异仅 2%,**不是瓶颈**——引擎的 staging 偏移 `(slot_base + page_index) × 9792` 本来就连续,多 CTA 只是把它按 work-stealing 切成交错子序列,9792B 步长远大于缓存行故无伪共享。
+    - `mode 7`(split load/store 发射,**已否决**):warp 1 只发 load、warps 2.. 只发 store + 跨 warp credit 握手,实测 4 CTAs 109/116 GB/s < mode 6。原因是深度早已饱和(见上),而该结构把发射簿记从 7 条 warp 流收窄到 1 条——异步代理下稀缺资源是**发射指令吞吐**,分片必须按页而非按 op 类型。
+    - 基准脚本:`pd_dsv4_run/bench_peer_fetch_bandwidth.py --copy-mode N --ctas M`;通路隔离微基准 `pd_dsv4_run/bench_bulk_store_microbench.py`。
+    - **与 handoff 的链路争用**(2026-08-22,`pd_dsv4_run/REPORT_peer_fetch_link_contention.md`):CE 大块流(真实 handoff 路径)并发时 fetch 单次延迟 5.8×(0.045→0.262ms)、batch 带宽 −47%,handoff 自身仅损 3-8%;SM 并发(双进程挂 MPS)干扰温和(+58%/−15%)。handoff 突发窗口内的 fetch 延迟膨胀是 decode TPOT 的主要风险项。
+    - 正确性:bs=1/bs=4 P/D 精确回归通过(mode 0/5/6),bs=16 仅已知 argmax 平局噪声;全部档位基准逐字节校验通过。
 - 关键事实:**MPS 是硬需求**。只设 `CUDA_MPS_PIPE_DIRECTORY` 而不启动 daemon 时 CUDA 会**静默回退**为普通 context,persistent kernel 与 prefill kernel 被硬件时间片切分(fetch 延迟从 ~100µs 恶化到 ~2.1ms)。启动脚本会自动拉起 daemon 并硬检查。
 
 ### 4. Split attention(分裂注意力)
@@ -249,8 +249,13 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `UNIFIED_KV_STAGING_MAX_BYTES` / `UNIFIED_KV_ROW_METADATA_MAX_BYTES` | — | staging arena / 行元数据容量 |
 | `UNIFIED_KV_STRIDE` | — | 布局 stride |
 | `UNIFIED_KV_WARM_RELEASE_TIMEOUT_MS` | — | warm pin 释放超时 |
-| `UNIFIED_KV_WRITEBACK_*`(4 个) | 8/256/32/2000ms | 守恒 writeback:descriptor 槽数、scratch 页、每描述符条目、drain 超时 |
+| `UNIFIED_KV_WRITEBACK_*`(4 个) | 24/7200/300/2000ms | 守恒 writeback:descriptor 槽数、scratch 页、每描述符条目、drain 超时;每描述符条目上限为编译期 `UKV_WRITEBACK_MAX_ENTRIES`=512(`csrc/unified_kv_writeback.cuh`,改动后两个扩展须一起重编;未显式设置时,旧的 32 上限构建自动回落到 32/768,显式设置超过构建上限则报错);复现旧 32 档用 `UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC=32 UNIFIED_KV_WRITEBACK_SCRATCH_PAGES=768` |
 | `UNIFIED_KV_STAGING_MAX_DECODE_ROWS` | 16 | staging arena 单层事件覆盖的 decode 行数;高并发(>~40)调大到 64/128 |
+| `UNIFIED_KV_EVICTION_POLICY` | `lru` | worker 侧换页策略:`lru`;`hot`=热度分换页(每页分数 = 衰减 × 旧分数 + 本步落在该页的 top-k token 数,把最热的本步 miss 页与最冷的驻留页配对交换) |
+| `UNIFIED_KV_HOT_DECAY` | 0.7 | `hot` 的衰减系数,(0, 1),按每步(每个新 access step)衰减一次 |
+| `UNIFIED_KV_HOT_MAX_SWAPS` | 4 | `hot` 每请求每层每步最多换页数,0=不限;全局仍受每层每步 `UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC` 限制 |
+| `UNIFIED_KV_HOT_THRESHOLD_MODE` / `UNIFIED_KV_HOT_THRESHOLD` | `relative` / 1.5 | 换入条件(总要求换入分数 > 换出分数):`none` 无额外条件;`relative` 换入 ≥ 阈值 × 换出(阈值 ≥ 1);`absolute` 换入 ≥ 阈值 |
+| `UNIFIED_KV_HOT_EVICT_SELECTED` | 1 | `hot` 是否允许换出本步被读的页;开启时这类换页的覆写会等待本层 attention 完成后才执行 |
 | `UNIFIED_KV_HANDOFF_PARAM` | — | handoff 参数覆盖 |
 
 ### 性能/调试开关(本 fork 优化历程引入)

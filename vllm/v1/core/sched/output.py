@@ -254,6 +254,11 @@ class SchedulerOutput:
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
 
+    # Unified KV token buffer: req_id -> the bundle blocks backing its buffer,
+    # for every new or resumed request that holds one. The same ids address
+    # the buffer in every partial CSA layer.
+    unified_kv_tokbuf_block_ids: dict[str, list[int]] | None = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

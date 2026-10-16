@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
+import vllm.envs as envs
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.v1.core.block_pool_types import QualifiedBlockId
@@ -154,6 +155,7 @@ class KVCacheManager:
             max_num_batched_tokens = max_model_len
 
         self.enable_caching = enable_caching
+        self.skip_gpu_prefix_hits = envs.VLLM_PREFIX_CACHE_SKIP_GPU_HITS
         self.use_eagle = use_eagle
         self.log_stats = log_stats
         self.metrics_collector = metrics_collector
@@ -239,6 +241,15 @@ class KVCacheManager:
         # (which happens when the request requires prompt logprobs
         # or calls a pooling model with all pooling).
         if not self.enable_caching or request.skip_reading_prefix_cache:
+            return self.empty_kv_cache_blocks, 0
+        if self.skip_gpu_prefix_hits:
+            if self.log_stats:
+                assert self.prefix_cache_stats is not None
+                self.prefix_cache_stats.record(
+                    num_tokens=request.num_tokens,
+                    num_hits=0,
+                    preempted=request.num_preemptions > 0,
+                )
             return self.empty_kv_cache_blocks, 0
 
         # NOTE: When all tokens hit the cache, we must recompute the last token
@@ -734,6 +745,32 @@ class KVCacheManager:
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""
         return self.get_blocks(request_id).get_block_ids()
+
+    def get_unified_kv_tokbuf_block_ids(self, request_id: str) -> list[int] | None:
+        """Return the token-buffer blocks shared by every partial CSA layer.
+
+        Raises:
+            RuntimeError: If the layers do not hold the same blocks, so one
+                block list cannot address the buffer in every layer.
+        """
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            PartialResidencyManager,
+        )
+
+        block_ids: list[list[int] | None] = [
+            manager.get_tokbuf_block_ids(request_id)
+            for manager in self.coordinator.single_type_managers
+            if isinstance(manager, PartialResidencyManager)
+            and manager.tokbuf_blocks_per_request > 0
+        ]
+        if not block_ids or all(ids is None for ids in block_ids):
+            return None
+        if any(ids != block_ids[0] for ids in block_ids):
+            raise RuntimeError(
+                "Unified KV token-buffer blocks of request "
+                f"{request_id!r} differ across CSA layers: {block_ids!r}."
+            )
+        return block_ids[0]
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         """Cache the blocks for the request, if enabled.

@@ -152,7 +152,12 @@ def _child_main(conn) -> None:
 
         pointers = {}
         for name in (
-            "control", "request", "staging", "descriptor", "scratch", "swapped_ring"
+            "control",
+            "request",
+            "staging",
+            "descriptor",
+            "scratch",
+            "swapped_ring",
         ):
             if name not in setup:
                 continue
@@ -230,16 +235,15 @@ def _child_main(conn) -> None:
                         rows,
                         payload.get("generation", 0),
                     )
-                    conn.send(("installed", (ext.prefill_installed_count(),
-                                             evicted)))
+                    conn.send(("installed", (ext.prefill_installed_count(), evicted)))
                 elif command == "remove":
                     removed = ext.prefill_remove_request(payload)
-                    conn.send(("removed", (removed,
-                                           ext.prefill_installed_count())))
+                    conn.send(("removed", (removed, ext.prefill_installed_count())))
                 elif command == "mark_decode":
                     pages = torch.tensor(payload["pages"], dtype=torch.int32)
                     count = ext.prefill_mark_pages_decode(
-                        payload["request_id"], pages, payload["layer_index"])
+                        payload["request_id"], pages, payload["layer_index"]
+                    )
                     conn.send(("marked", count))
                 elif command == "row_stats":
                     stats = [int(value) for value in ext.row_metadata_stats()]
@@ -251,17 +255,14 @@ def _child_main(conn) -> None:
                     # fill plus an H2D copy stays on the DMA path, and the
                     # stream sync below waits only for that copy.
                     ext.view_bytes(pool_ptr, pool_bytes, device).copy_(
-                        torch.full(
-                            (pool_bytes,), int(payload), dtype=torch.uint8
-                        )
+                        torch.full((pool_bytes,), int(payload), dtype=torch.uint8)
                     )
                     torch.cuda.current_stream(device).synchronize()
                     conn.send(("pool_filled", None))
                 elif command == "pool_read":
                     offset, nbytes = payload
                     view = ext.view_bytes(pool_ptr, pool_bytes, device)
-                    conn.send(("pool_bytes",
-                               view[offset:offset + nbytes].cpu()))
+                    conn.send(("pool_bytes", view[offset : offset + nbytes].cpu()))
                 elif command == "shutdown":
                     if running:
                         ext.prefill_stop_worker()
@@ -278,10 +279,12 @@ def _child_main(conn) -> None:
                 # A rejected command (e.g. a fail-closed install) is host-side
                 # and must not kill the worker: report it and keep serving.
                 with contextlib.suppress(BaseException):
-                    conn.send((
-                        "command_error",
-                        f"{type(error).__name__}: {error}",
-                    ))
+                    conn.send(
+                        (
+                            "command_error",
+                            f"{type(error).__name__}: {error}",
+                        )
+                    )
     except BaseException as error:
         # A device-side trap poisons this context, so the parent has to learn
         # about it from the control block rather than from an exception here.
@@ -337,9 +340,7 @@ class PeerFetchEngine:
         self.staging_bytes = capacity_pages * destination_slot_bytes
         self.conserve_pool = conserve_pool
         self.writeback_slots = writeback_slots
-        self.writeback_entries_per_descriptor = (
-            writeback_entries_per_descriptor
-        )
+        self.writeback_entries_per_descriptor = writeback_entries_per_descriptor
         self.scratch_pages = scratch_pages
         self.row_metadata_max_bytes = row_metadata_max_bytes
         self.swapped_ring_capacity = swapped_ring_capacity
@@ -367,15 +368,11 @@ class PeerFetchEngine:
         self.scratch = None
         regions = {}
         if writeback_slots > 0:
-            self.descriptor_bytes = (
-                ext.writeback_descriptor_bytes() * writeback_slots
-            )
+            self.descriptor_bytes = ext.writeback_descriptor_bytes() * writeback_slots
             self.scratch_bytes = scratch_pages * destination_slot_bytes
             self.descriptor_ptr = ext.alloc_device(self.descriptor_bytes, device)
             self.scratch_ptr = ext.alloc_device(self.scratch_bytes, device)
-            self.scratch = ext.view_bytes(
-                self.scratch_ptr, self.scratch_bytes, device
-            )
+            self.scratch = ext.view_bytes(self.scratch_ptr, self.scratch_bytes, device)
             regions["descriptor"] = ext.export_region(self.descriptor_ptr)[:2]
             regions["scratch"] = ext.export_region(self.scratch_ptr)[:2]
 
@@ -521,9 +518,7 @@ class PeerFetchEngine:
         self._conn.send(("remove", request_id))
         return self._expect("removed")[1][0]
 
-    def mark_decode(
-        self, request_id: int, pages: list[int], layer_index: int
-    ) -> int:
+    def mark_decode(self, request_id: int, pages: list[int], layer_index: int) -> int:
         """Release warm pages one layer at a time (conservation rows)."""
         self._conn.send(
             (
@@ -1520,7 +1515,7 @@ def _pool_frame(layer_index: int, block: int) -> torch.Tensor:
     return pool[begin : begin + WB_PAYLOAD_BYTES]
 
 
-@pytest.mark.parametrize("copy_mode", [0, 1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("copy_mode", [0, 1, 2, 3, 4, 5, 6, 8])
 def test_conserve_copy_modes_resolve_layer_rows(ext, copy_mode):
     """All copy paths resolve ownership and physical blocks per layer."""
     use_tma = ext.has_tma()
@@ -1563,7 +1558,7 @@ def test_conserve_copy_modes_resolve_layer_rows(ext, copy_mode):
         engine.close()
 
 
-@pytest.mark.parametrize("copy_mode", [0, 6])
+@pytest.mark.parametrize("copy_mode", [0, 6, 8])
 @pytest.mark.parametrize("layer_index", [0, 1])
 def test_writeback_completes_and_swaps_rows(
     ext, writeback_capable, copy_mode, layer_index
@@ -1601,6 +1596,72 @@ def test_writeback_completes_and_swaps_rows(
         assert torch.all(slot[WB_PAYLOAD_BYTES:] == CANARY)
 
         state, _ = _fetch_one(engine, fetch_seq=2, layer_index=layer_index, page=5)
+        assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("entries", [300, None])
+def test_writeback_one_descriptor_carries_hundreds_of_entries(
+    ext, writeback_capable, entries
+):
+    """Every entry of a full descriptor commits its payload and row swap."""
+    n = ext.writeback_max_entries() if entries is None else entries
+    pages, layer = 2 * n, 1
+    generator = torch.Generator().manual_seed(n)
+    rows = tuple(
+        tuple(torch.randperm(pages, generator=generator).tolist())
+        for _ in WB_LAYER_OFFSETS
+    )
+    pool_bytes = pages * WB_FRAME_STRIDE_BYTES
+    engine = PeerFetchEngine(
+        ext,
+        0,
+        pool_bytes=pool_bytes,
+        capacity_pages=2,
+        payload_bytes=WB_PAYLOAD_BYTES,
+        frame_stride_bytes=WB_FRAME_STRIDE_BYTES,
+        destination_slot_bytes=WB_SLOT_BYTES,
+        layer_offsets=WB_LAYER_OFFSETS,
+        max_pages_per_request=pages,
+        conserve_pool=True,
+        writeback_slots=2,
+        writeback_entries_per_descriptor=n,
+        scratch_pages=n,
+    )
+    try:
+        engine.install(WB_REQUEST_ID, rows, generation=7)
+        assert engine.mark_decode(WB_REQUEST_ID, list(range(n)), layer) == n
+        payloads = torch.randint(
+            0, 256, (n, WB_PAYLOAD_BYTES), dtype=torch.uint8, generator=generator
+        )
+        scratch = engine.scratch.view(n, WB_SLOT_BYTES)
+        scratch.fill_(CANARY)
+        scratch[:, :WB_PAYLOAD_BYTES].copy_(payloads)
+        torch.accelerator.synchronize()
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=layer,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 7, i, n + i, i) for i in range(n)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+        assert engine.state()[2] == 0, "a clean writeback must not fault"
+
+        expected = pool_pattern(pool_bytes).view(pages, WB_FRAME_STRIDE_BYTES)
+        begin = WB_LAYER_OFFSETS[layer]
+        for index in range(n):
+            frame = expected[rows[layer][n + index]]
+            frame[begin : begin + WB_PAYLOAD_BYTES] = payloads[index]
+        assert torch.equal(engine.pool_read(0, pool_bytes), expected.view(-1))
+
+        state, slot = _fetch_one(engine, fetch_seq=1, layer_index=layer, page=n - 1)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], payloads[n - 1])
+        assert torch.all(slot[WB_PAYLOAD_BYTES:] == CANARY)
+        state, _ = _fetch_one(engine, fetch_seq=2, layer_index=layer, page=pages - 1)
         assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
     finally:
         engine.close()
@@ -1647,9 +1708,7 @@ def test_writeback_swapped_ring_full_drop_and_reuse(
             assert words[2] & 0xFFFFFFFF == initial_cursor
             assert words[3:] == ([25, -1] if seq == 1 else [25, 12])
 
-            state, slot = _fetch_one(
-                engine, fetch_seq=seq, layer_index=0, page=victim
-            )
+            state, slot = _fetch_one(engine, fetch_seq=seq, layer_index=0, page=victim)
             assert state[2] == 0, f"fault {state[2]}/{state[3]}"
             assert torch.equal(slot[:WB_PAYLOAD_BYTES], payload)
             assert torch.all(slot[WB_PAYLOAD_BYTES:] == CANARY)
@@ -1820,9 +1879,7 @@ def test_writeback_wrong_generation_fails(ext, writeback_capable):
         engine.clear_fault()
         state, slot = _fetch_one(engine, fetch_seq=1, layer_index=0, page=5)
         assert state[2] == 0, f"fault {state[2]}/{state[3]}"
-        assert torch.equal(
-            slot[:WB_PAYLOAD_BYTES], _pool_frame(0, WB_BLOCK_ROWS[0][5])
-        )
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], _pool_frame(0, WB_BLOCK_ROWS[0][5]))
 
         state, _ = _fetch_one(engine, fetch_seq=2, layer_index=0, page=2)
         assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
@@ -1861,15 +1918,11 @@ def test_writeback_layer_isolation(ext, writeback_capable):
 
         state, slot = _fetch_one(engine, fetch_seq=2, layer_index=1, page=2)
         assert state[2] == 0, f"fault {state[2]}/{state[3]}"
-        assert torch.equal(
-            slot[:WB_PAYLOAD_BYTES], _pool_frame(1, WB_BLOCK_ROWS[1][2])
-        )
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], _pool_frame(1, WB_BLOCK_ROWS[1][2]))
 
         state, slot = _fetch_one(engine, fetch_seq=3, layer_index=1, page=5)
         assert state[2] == 0, f"fault {state[2]}/{state[3]}"
-        assert torch.equal(
-            slot[:WB_PAYLOAD_BYTES], _pool_frame(1, WB_BLOCK_ROWS[1][5])
-        )
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], _pool_frame(1, WB_BLOCK_ROWS[1][5]))
         assert engine.state()[2] == 0, "layer-1 fetches must not fault"
     finally:
         engine.close()
@@ -2208,9 +2261,7 @@ def test_mark_pages_decode_per_layer(ext):
 
         state, slot = _fetch_one(engine, fetch_seq=1, layer_index=1, page=3)
         assert state[2] == 0, f"fault {state[2]}/{state[3]}"
-        assert torch.equal(
-            slot[:WB_PAYLOAD_BYTES], _pool_frame(1, WB_BLOCK_ROWS[1][3])
-        )
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], _pool_frame(1, WB_BLOCK_ROWS[1][3]))
 
         state, _ = _fetch_one(engine, fetch_seq=2, layer_index=0, page=3)
         assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
@@ -2876,9 +2927,7 @@ def test_writeback_selected_read_matches_full_table(ext, writeback_capable):
         assert selected[1][0] != 0 or selected[1][2] < 2
         assert session.read_writeback_descriptors_selected(()) == {}
         with pytest.raises(IndexError, match="slot out of range"):
-            session.read_writeback_descriptors_selected(
-                (engine.writeback_slots,)
-            )
+            session.read_writeback_descriptors_selected((engine.writeback_slots,))
     finally:
         engine.close()
 
@@ -2909,9 +2958,7 @@ def _s3_native_writeback_planner(ext, state):
 
 def _s3_exchange_inputs(state, case, incoming, step):
     plan = state.cpp.WritebackPlanSpec()
-    plan.page_ids = torch.tensor(
-        [[WB_NUM_PAGES - 1]], dtype=torch.int32, device="cuda"
-    )
+    plan.page_ids = torch.tensor([[WB_NUM_PAGES - 1]], dtype=torch.int32, device="cuda")
     plan.remote_pages = torch.tensor([[incoming]], dtype=torch.int32, device="cuda")
     plan.token_to_req = torch.tensor([0], dtype=torch.int32, device="cuda")
     plan.is_valid = torch.tensor([True], dtype=torch.bool, device="cuda")
@@ -2925,9 +2972,7 @@ def _s3_exchange_inputs(state, case, incoming, step):
 
 
 @pytest.mark.parametrize("layer", [0, 1])
-def test_s3_native_tail_ack_recycles_without_python_reap(
-    ext, writeback_capable, layer
-):
+def test_s3_native_tail_ack_recycles_without_python_reap(ext, writeback_capable, layer):
     """Native planning and real ACK retirement recycle both capacity-one rings."""
     with _s2_native_writeback_engine(ext, capacity=1, completions=1) as state:
         case = _s2_exchange_case(state, layer)

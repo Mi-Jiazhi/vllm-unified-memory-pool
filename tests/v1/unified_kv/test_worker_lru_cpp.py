@@ -12,15 +12,13 @@ every step.
 """
 
 import ctypes
-import random
-
-import pytest
 import os
+import random
 import sys
 import time
-
 from pathlib import Path
 
+import pytest
 import torch
 
 from vllm.v1.unified_kv.worker_lru import (
@@ -49,6 +47,7 @@ def _remap_tuple(remap):
         remap.victim_logical_page_id,
         remap.logical_page_id,
         remap.target_block_id,
+        remap.victim_selected,
     )
 
 
@@ -67,6 +66,10 @@ def _py_state_dump(lru: WorkerKVLRU, request_id, generation, layer_name):
         "row_snapshot": (
             list(state.row_snapshot) if state.row_snapshot is not None else None
         ),
+        "heat": dict(state.heat),
+        "heat_clock": dict(state.heat_clock),
+        "clock": state.clock,
+        "heat_last_step": state.heat_last_step,
     }
 
 
@@ -83,6 +86,10 @@ def _cpp_state_dump(lru, request_id, generation, layer_name):
         "logical_page_count": state["logical_page_count"],
         "version": state["version"],
         "row_snapshot": state["row_snapshot"],
+        "heat": dict(state["heat"]),
+        "heat_clock": dict(state["heat_clock"]),
+        "clock": state["clock"],
+        "heat_last_step": state["heat_last_step"],
     }
 
 
@@ -93,8 +100,21 @@ def test_writeback_specs_batch_construction_owns_vectors_and_keeps_tensor_handle
     source = torch.zeros((4, 2), dtype=torch.uint8)
     persistent = torch.zeros_like(source)
     spec = CPP.WritebackTaskSpec(
-        LAYER_A, 1, 7, 4, 8, True, ids, generations, producers, indices, lengths,
-        [(1, 2)], table, source, persistent,
+        LAYER_A,
+        1,
+        7,
+        4,
+        8,
+        True,
+        ids,
+        generations,
+        producers,
+        indices,
+        lengths,
+        [(1, 2)],
+        table,
+        source,
+        persistent,
     )
     assert spec.layer_name == LAYER_A and spec.group_idx == 1
     assert spec.required_fetch_seq == 7 and spec.staging_slot_base == 4
@@ -109,9 +129,15 @@ def test_writeback_specs_batch_construction_owns_vectors_and_keeps_tensor_handle
     assert spec.row_indices == [0] and spec.row_lens == [3]
     ordinals, prompts, steps = [0], [12], [18]
     plan = CPP.WritebackPlanSpec(
-        page_ids=table, remote_pages=table, token_to_req=table,
-        is_valid=table, num_requests=1, request_ordinals=ordinals,
-        prompt_lens=prompts, access_steps=steps, tokens_per_page=4,
+        page_ids=table,
+        remote_pages=table,
+        token_to_req=table,
+        is_valid=table,
+        num_requests=1,
+        request_ordinals=ordinals,
+        prompt_lens=prompts,
+        access_steps=steps,
+        tokens_per_page=4,
         staging_partition=2,
     )
     assert plan.page_ids.data_ptr() == table.data_ptr()
@@ -409,6 +435,37 @@ def test_cpp_group_pages_matches_torch_reference_cpu():
         assert actual == expected
 
 
+def test_cpp_group_page_token_counts_match_torch_reference():
+    rng = random.Random(20261014)
+    for _ in range(100):
+        page_ids, remote_pages, token_to_req, is_valid, num_requests = (
+            _random_group_case(rng)
+        )
+        num_tokens = token_to_req.shape[0]
+        keep = is_valid & (token_to_req >= 0) & (token_to_req < num_requests)
+        expected_counts: list[list[int]] = []
+        expected_selected = _unique_pages_by_request(
+            page_ids.reshape(num_tokens, -1),
+            token_to_req.to(torch.int64),
+            keep,
+            num_requests,
+            expected_counts,
+        )
+        selected, missed, counts = CPP.group_pages_by_request(
+            page_ids,
+            remote_pages,
+            token_to_req,
+            is_valid,
+            num_requests,
+            with_counts=True,
+        )
+        assert selected == expected_selected
+        assert counts == expected_counts
+        assert (selected, missed) == CPP.group_pages_by_request(
+            page_ids, remote_pages, token_to_req, is_valid, num_requests
+        )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cpp_group_pages_matches_torch_reference_cuda():
     rng = random.Random(20260814)
@@ -597,6 +654,274 @@ def test_admit_plan_matches_python_reference_randomized():
             assert _py_state_dump(
                 py_lru, request_id, generations[req_idx], LAYER_A
             ) == _cpp_state_dump(cpp_lru, request_id, generations[req_idx], LAYER_A)
+
+
+# (max_swaps, threshold_mode, threshold, evict_selected): the study's presets
+# (fixed 1/4 pages, relative 1.5x with and without the cap, absolute >= 10)
+# plus a no-selected-eviction variant.
+_HOT_PRESETS = [
+    (1, "none", 1.5, True),
+    (4, "none", 1.5, True),
+    (0, "relative", 1.5, True),
+    (4, "relative", 1.5, True),
+    (0, "absolute", 10.0, True),
+    (2, "relative", 2.0, False),
+]
+
+
+def _hot_policy_kwargs(preset):
+    max_swaps, mode, threshold, evict_selected = preset
+    return dict(
+        eviction_policy="hot",
+        hot_decay=0.7,
+        hot_max_swaps=max_swaps,
+        hot_threshold_mode=mode,
+        hot_threshold=threshold,
+        hot_evict_selected=evict_selected,
+    )
+
+
+@pytest.mark.parametrize("preset", _HOT_PRESETS)
+def test_cpp_hot_policy_matches_python_reference(preset):
+    rng = random.Random(20261012 + _HOT_PRESETS.index(preset))
+    policy = _hot_policy_kwargs(preset)
+    py_lru = WorkerKVLRU(protected_sink_pages=2, **policy)
+    cpp_lru = CPP.WorkerLru(protected_sink_pages=2, **policy)
+    assert py_lru.wants_token_counts() and cpp_lru.wants_token_counts()
+
+    context_pages = 64
+    request_ids = ["req-a", "req-b"]
+    rows: dict[tuple[str, str], list[int]] = {}
+    steps: dict[tuple[str, str], int] = {}
+    next_block = [0]
+    swaps = 0
+
+    def row_for(request_id, layer):
+        key = (request_id, layer)
+        if key not in rows:
+            rows[key] = [
+                next_block[0] + i if rng.random() < 0.4 else -1
+                for i in range(context_pages)
+            ]
+            next_block[0] += context_pages
+        return rows[key]
+
+    for it in range(400):
+        request_id = rng.choice(request_ids)
+        layer = rng.choice([LAYER_A, LAYER_B])
+        row = row_for(request_id, layer)
+        key = (request_id, layer)
+        # Mostly advance one step; sometimes re-plan the same step (which
+        # must not count twice) or jump ahead (decayed past the table).
+        roll = rng.random()
+        if roll < 0.1 and key in steps:
+            step = steps[key]
+        elif roll < 0.15:
+            step = steps.get(key, 0) + 300
+        else:
+            step = steps.get(key, 0) + 1
+        steps[key] = step
+        kwargs = dict(
+            request_id=request_id,
+            request_generation=0,
+            layer_name=layer,
+            group_idx=0,
+        )
+        for lru in (py_lru, cpp_lru):
+            lru.sync_row(
+                **kwargs,
+                block_row=row,
+                prompt_len=context_pages * 16,
+                tokens_per_page=16,
+                access_step=step,
+            )
+        # A clustered top-k: a hot band plus scattered single-token pages.
+        band = rng.randrange(context_pages - 8)
+        selected = sorted(
+            set(range(band, band + 8))
+            | {rng.randrange(context_pages + 4) for _ in range(rng.randint(0, 16))}
+        )
+        counts = [rng.randint(1, 16) if band <= p < band + 8 else 1 for p in selected]
+        misses = [p for p in selected if p >= context_pages or row[p] < 0]
+        if rng.random() < 0.2 and misses:
+            misses.append(misses[0])
+        pinned = (
+            sorted({rng.randrange(context_pages) for _ in range(3)})
+            if rng.random() < 0.2
+            else []
+        )
+        for lru in (py_lru, cpp_lru):
+            lru.touch(**kwargs, logical_page_ids=selected, access_step=step)
+        py_remaps, py_fallback = py_lru.plan(
+            **kwargs,
+            miss_page_ids=misses,
+            selected_page_ids=selected,
+            access_step=step,
+            pinned_page_ids=pinned,
+            selected_token_counts=counts,
+        )
+        cpp_remaps, cpp_fallback = cpp_lru.plan(
+            **kwargs,
+            miss_page_ids=misses,
+            selected_page_ids=selected,
+            access_step=step,
+            pinned_page_ids=pinned,
+            selected_token_counts=counts,
+        )
+        assert [_remap_tuple(r) for r in py_remaps] == [
+            _remap_tuple(r) for r in cpp_remaps
+        ], f"plan divergence at iteration {it}"
+        assert py_fallback == list(cpp_fallback), f"fallback divergence at {it}"
+        max_swaps, _, _, evict_selected = preset
+        if max_swaps:
+            assert len(py_remaps) <= max_swaps
+        if not evict_selected:
+            assert not any(r.victim_selected for r in py_remaps)
+        swaps += len(py_remaps)
+
+        applied = [i for i in range(len(py_remaps)) if rng.random() < 0.8]
+        py_lru.commit([py_remaps[i] for i in applied], access_step=step)
+        cpp_lru.commit([cpp_remaps[i] for i in applied], access_step=step)
+        for i in applied:
+            remap = py_remaps[i]
+            row[remap.victim_logical_page_id] = -1
+            row[remap.logical_page_id] = remap.target_block_id
+
+        for req in request_ids:
+            for name in (LAYER_A, LAYER_B):
+                assert _py_state_dump(py_lru, req, 0, name) == _cpp_state_dump(
+                    cpp_lru, req, 0, name
+                ), f"state divergence at iteration {it}: {req}/{name}"
+    assert swaps > 0
+
+
+def test_cpp_hot_admit_plan_matches_sequential_plan():
+    rng = random.Random(20261013)
+    policy = _hot_policy_kwargs((4, "relative", 1.5, True))
+    for _ in range(40):
+        num_requests = rng.randint(1, 5)
+        context_pages = rng.randint(8, 40)
+        request_ids = [f"req-{idx}" for idx in range(num_requests)]
+        block_rows = [
+            [
+                rng.randrange(10_000) if rng.random() < 0.4 else -1
+                for _ in range(context_pages)
+            ]
+            for _ in range(num_requests)
+        ]
+        selected = [
+            sorted({rng.randrange(context_pages) for _ in range(rng.randint(0, 16))})
+            for _ in range(num_requests)
+        ]
+        counts = [[rng.randint(1, 9) for _ in sel] for sel in selected]
+        missed = [
+            [p for p in sel if block_rows[r][p] < 0] for r, sel in enumerate(selected)
+        ]
+        access_steps = [rng.randint(1, 500) for _ in range(num_requests)]
+        prompt_lens = [context_pages * 16] * num_requests
+
+        py_lru = WorkerKVLRU(protected_sink_pages=2, **policy)
+        cpp_lru = CPP.WorkerLru(protected_sink_pages=2, **policy)
+        results = cpp_lru.admit_plan(
+            layer_name=LAYER_A,
+            group_idx=0,
+            request_ids=request_ids,
+            request_generations=[0] * num_requests,
+            prompt_lens=prompt_lens,
+            access_steps=access_steps,
+            block_rows=block_rows,
+            selected_by_req=selected,
+            miss_by_req=missed,
+            tokens_per_page=16,
+            selected_counts_by_req=counts,
+        )
+        bases = [sum(len(m) for m in missed[:r]) for r in range(num_requests)]
+        for r, request_id in enumerate(request_ids):
+            kwargs = dict(
+                request_id=request_id,
+                request_generation=0,
+                layer_name=LAYER_A,
+                group_idx=0,
+            )
+            py_lru.sync_row(
+                **kwargs,
+                block_row=block_rows[r],
+                prompt_len=prompt_lens[r],
+                tokens_per_page=16,
+                access_step=access_steps[r],
+            )
+            py_lru.touch(
+                **kwargs, logical_page_ids=selected[r], access_step=access_steps[r]
+            )
+            py_remaps, py_fallback = py_lru.plan(
+                **kwargs,
+                miss_page_ids=missed[r],
+                selected_page_ids=selected[r],
+                access_step=access_steps[r],
+                selected_token_counts=counts[r],
+            )
+            assert [_remap_tuple(x) for x in results[r].remaps] == [
+                _remap_tuple(x) for x in py_remaps
+            ]
+            assert list(results[r].fallback) == py_fallback
+            for remap in results[r].remaps:
+                position = missed[r].index(remap.logical_page_id)
+                assert remap.compact_slot == bases[r] + position
+            assert _py_state_dump(py_lru, request_id, 0, LAYER_A) == (
+                _cpp_state_dump(cpp_lru, request_id, 0, LAYER_A)
+            )
+
+
+def test_cpp_hot_policy_validation():
+    with pytest.raises(ValueError, match="eviction_policy"):
+        CPP.WorkerLru(protected_sink_pages=0, eviction_policy="lfu")
+    for bad in (
+        dict(hot_decay=1.0),
+        dict(hot_max_swaps=-1),
+        dict(hot_threshold_mode="ratio"),
+        dict(hot_threshold=0.5),
+        dict(hot_threshold_mode="absolute", hot_threshold=0.0),
+    ):
+        with pytest.raises(ValueError):
+            CPP.WorkerLru(protected_sink_pages=0, eviction_policy="hot", **bad)
+    # LRU ignores hot parameters entirely.
+    assert not CPP.WorkerLru(protected_sink_pages=0, hot_decay=5.0).wants_token_counts()
+    lru = CPP.WorkerLru(protected_sink_pages=0, eviction_policy="hot")
+    lru.sync_row(
+        request_id="r",
+        request_generation=0,
+        layer_name=LAYER_A,
+        group_idx=0,
+        block_row=[1, -1, 3],
+        prompt_len=48,
+        tokens_per_page=16,
+        access_step=1,
+    )
+    with pytest.raises(ValueError, match="selected_token_counts"):
+        lru.plan(
+            request_id="r",
+            request_generation=0,
+            layer_name=LAYER_A,
+            group_idx=0,
+            miss_page_ids=[1],
+            selected_page_ids=[0, 1],
+            access_step=1,
+            selected_token_counts=[1],
+        )
+    with pytest.raises(RuntimeError, match="selected_counts_by_req"):
+        lru.admit_plan(
+            layer_name=LAYER_A,
+            group_idx=0,
+            request_ids=["r"],
+            request_generations=[0],
+            prompt_lens=[48],
+            access_steps=[2],
+            block_rows=[[1, -1, 3]],
+            selected_by_req=[[0, 1]],
+            miss_by_req=[[1]],
+            tokens_per_page=16,
+            selected_counts_by_req=[[1]],
+        )
 
 
 def test_admit_worker_pages_with_cpp_lru_dict_path():
@@ -1115,6 +1440,93 @@ def test_native_plan_matches_sync_and_reuses_inputs(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("grouping", ["host", "device", "device_without_counts"])
+def test_native_hot_plan_receives_token_counts(grouping):
+    group_addr = counts_addr = 0
+    if grouping != "host":
+        ext = _peer_fetch_ext()
+        if ext is None or not hasattr(ext, "group_pages_counts_waiter_address"):
+            pytest.skip("device grouping with counts unavailable")
+        group_addr = ext.group_pages_waiter_address()
+        if grouping == "device":
+            counts_addr = ext.group_pages_counts_waiter_address()
+    torch.accelerator.set_device_index(0)
+    policy = _hot_policy_kwargs((0, "none", 1.5, True))
+    lru = CPP.WorkerLru(protected_sink_pages=0, **policy)
+    oracle = CPP.WorkerLru(protected_sink_pages=0, **policy)
+    worker = CPP.AdmissionWorker(lru, 0, group_addr, counts_addr)
+    inputs = _native_plan_inputs()
+    inputs["page_ids"] = torch.zeros(4, 16, dtype=torch.int32, device="cuda")
+    inputs["remote_pages"] = torch.zeros(4, 16, dtype=torch.int32, device="cuda")
+    rng = random.Random(20261015)
+    saw_remap = False
+    try:
+        for step in range(8):
+            inputs["access_steps"] = [100 + step, 50 + step, 70 + step]
+            inputs["staging_partition"] = step % 2
+            # Skewed selections so token counts differ from page counts.
+            pages = [
+                [rng.choice([0, 1, 1, 3, 3, 3, 5, 6, 8]) for _ in range(16)]
+                for _ in range(4)
+            ]
+            inputs["page_ids"].copy_(torch.tensor(pages, dtype=torch.int32))
+            inputs["remote_pages"].copy_(inputs["page_ids"])
+            num_tokens = inputs["token_to_req"].shape[0]
+            keep = inputs["is_valid"] & (inputs["token_to_req"] >= 0)
+            counts: list[list[int]] = []
+            selected = _unique_pages_by_request(
+                inputs["page_ids"].reshape(num_tokens, -1),
+                inputs["token_to_req"].to(torch.int64),
+                keep,
+                inputs["num_requests"],
+                counts,
+            )
+            _, missed = _torch_reference_group(
+                inputs["page_ids"],
+                inputs["remote_pages"],
+                inputs["token_to_req"],
+                inputs["is_valid"],
+                inputs["num_requests"],
+            )
+            rows = []
+            for rid in inputs["request_ids"]:
+                if rid is None:
+                    rows.append([])
+                    continue
+                idx = inputs["row_index_map"][rid]
+                length = int(inputs["block_table_row_lens"][idx])
+                rows.append(inputs["block_table_cpu"][idx, :length].tolist())
+            expected = oracle.admit_plan(
+                layer_name=inputs["layer_name"],
+                group_idx=0,
+                request_ids=inputs["request_ids"],
+                request_generations=inputs["request_generations"],
+                prompt_lens=inputs["prompt_lens"],
+                access_steps=inputs["access_steps"],
+                block_rows=rows,
+                selected_by_req=selected,
+                miss_by_req=missed,
+                tokens_per_page=16,
+                pinned_by_req=inputs["pinned_by_req"],
+                selected_counts_by_req=counts,
+            )
+            worker.submit_plan(step + 1, **inputs)
+            actual = worker.wait_plan(step + 1)
+            assert _native_plan_dump(actual) == _native_plan_dump(expected)
+            saw_remap |= any(r.remaps for r in actual)
+            for i, rid in enumerate(inputs["request_ids"]):
+                if rid is None:
+                    continue
+                generation = inputs["request_generations"][i]
+                state = lru.debug_state(rid, generation, LAYER_A, 0)
+                assert state == oracle.debug_state(rid, generation, LAYER_A, 0)
+                assert any(heat > 1.0 for heat in state["heat"].values())
+        assert saw_remap
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_native_plan_noncontiguous_validity_preserves_mask():
     ext = _peer_fetch_ext()
     if ext is None:
@@ -1464,8 +1876,7 @@ def test_admission_pin_core_respects_topology():
 
     # Never a SMT sibling of the main thread's current core.
     siblings = _read_cpulist(
-        f"/sys/devices/system/cpu/cpu{main_cpu}/topology/"
-        "thread_siblings_list"
+        f"/sys/devices/system/cpu/cpu{main_cpu}/topology/thread_siblings_list"
     )
     if siblings:
         assert core not in siblings
@@ -1667,6 +2078,89 @@ def test_admission_copies_order_on_fetch_landed_not_on_attention():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_admission_selected_victim_copies_wait_for_attention():
+    """Evicting a page the step reads adds the consumed-attention edge.
+
+    The fetch has landed before submission, so only the attention edge can
+    hold the copy. The model stream sleeps and then rewrites the victim block
+    (standing in for attention still using it) before signalling consumed;
+    the staged install must land after that write.
+    """
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
+
+    ext = _peer_fetch_ext()
+    if ext is None or not hasattr(ext, "completion_waiter_address"):
+        pytest.skip("peer-fetch extension without the completion waiter")
+
+    torch.accelerator.set_device_index(0)
+    device = torch.device("cuda", 0)
+    lru = CPP.WorkerLru(
+        protected_sink_pages=0, **_hot_policy_kwargs((1, "none", 1.5, True))
+    )
+    pipeline = AdmissionPipeline(lru)
+    staging = torch.arange(4 * 2 * 584, dtype=torch.float32)
+    staging = staging.reshape(4, 2, 584).cuda()
+    persistent = torch.zeros(32, 2, 584).cuda()
+    control = _FakeControlBlock(device)
+    control.warm_cross_stream_scheduling(ext)
+    fetch_seq = 7
+    control.release(fetch_seq)
+    torch.cuda.synchronize()
+    prepared = SimpleNamespace(
+        staging_cache=staging,
+        staging_partition=0,
+        fetch_seq=fetch_seq,
+        ticket=SimpleNamespace(session=control),
+    )
+    provider = SimpleNamespace(release_after_host_sync=lambda p: None)
+    bt_cpu = torch.zeros(4, 6, dtype=torch.int32)
+    bt_cpu[0, :6] = torch.tensor([10, -1, -1, 12, 13, 14], dtype=torch.int32)
+    bt_gpu = bt_cpu.clone().cuda()
+    bt_row_lens = torch.tensor([6, 0, 0, 0], dtype=torch.int32)
+
+    # Page 1 carries three top-k slots, resident pages 0/3/4 one each: the
+    # only swap evicts page 0 (block 10), which this step reads.
+    pipeline.submit(
+        prepared=prepared,
+        provider=provider,
+        worker_patch=None,
+        worker_patch_batch=lambda remaps: None,
+        page_ids=torch.tensor([[1, 1, 1, 0, 3, 4]], dtype=torch.int32).cuda(),
+        remote_pages=torch.tensor([[1, 1, 1, -1, -1, -1]], dtype=torch.int32).cuda(),
+        token_to_req=torch.tensor([0], dtype=torch.int32).cuda(),
+        is_valid=torch.tensor([1], dtype=torch.bool).cuda(),
+        persistent_kv_cache=persistent,
+        layer_name="layer.0",
+        group_idx=0,
+        num_requests=1,
+        request_ids=("req-a",),
+        request_generations=(0,),
+        prompt_lens=(96,),
+        access_steps=(100,),
+        block_table_cpu=bt_cpu,
+        block_table_gpu=bt_gpu,
+        block_table_row_lens=bt_row_lens,
+        row_index_map={"req-a": 0},
+        tokens_per_page=16,
+    )
+    time.sleep(0.05)
+    torch.cuda._sleep(600_000_000)
+    persistent[10].fill_(-1.0)
+    pipeline.signal_consumed(prepared)
+    pipeline.drain(full=True)
+    torch.cuda.synchronize()
+
+    assert control.fault_code() == 0
+    assert torch.equal(persistent[10], staging[0])
+    state = lru.debug_state("req-a", 0, "layer.0", 0)
+    assert state["logical_to_block"].get(1) == 10
+    assert 0 not in state["logical_to_block"]
+    assert not pipeline.has_pending
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_deferred_mirror_replay_preserves_application_order():
     """Same-page remaps must land in the order the workers applied them.
 
@@ -1774,7 +2268,6 @@ def test_admission_discard_unblocks_a_fetch_landed_task():
     pipeline.discard()
     assert not pipeline.has_pending
     assert patch_calls == []
-
 
 
 def test_apply_remap_patches_matches_reference():
@@ -2059,6 +2552,21 @@ def _assert_native_writeback(case, completed=True, published=True):
         assert _cpp_state_dump(case.lru, request_id, generation, LAYER_A) == expected
 
 
+def test_writeback_descriptor_abi_matches_peer_fetch():
+    ext = _peer_fetch_ext()
+    if CPP is None or not hasattr(CPP, "writeback_max_entries") or ext is None:
+        pytest.skip("both writeback descriptor ABI extensions are required")
+    max_entries = CPP.writeback_max_entries()
+    assert max_entries == ext.writeback_max_entries() >= 300
+    assert CPP.writeback_descriptor_bytes() == ext.writeback_descriptor_bytes()
+    header, entry = 48, ext.writeback_entry_bytes()
+    padded = -(-(header + entry * max_entries) // 128) * 128
+    assert ext.writeback_descriptor_bytes() == padded
+    scratch = torch.zeros((1, 2, 4), dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="descriptor entry capacity"):
+        CPP.WritebackLedger(scratch, 128, 1, max_entries + 1)
+
+
 @pytest.mark.parametrize("byte_stride", [1, 2])
 def test_native_writeback_copies_strided_payload_and_publishes(
     native_writeback, byte_stride
@@ -2228,7 +2736,7 @@ def test_native_writeback_submit_validation_has_no_side_effects(
             "row_indices",
             "entries",
         ):
-            bad[field] = [bad[field][0]] * 33
+            bad[field] = [bad[field][0]] * (CPP.writeback_max_entries() + 1)
     with pytest.raises((ValueError, RuntimeError)):
         worker.submit(**bad)
     assert worker.last_submitted == 0
@@ -2675,7 +3183,8 @@ def _s1_snapshot(ledger):
     # "state unchanged" comparison must not include them. Their own units are
     # asserted directly against snapshot().metrics elsewhere.
     metrics = {
-        name: value for name, value in snapshot.metrics.items()
+        name: value
+        for name, value in snapshot.metrics.items()
         if name not in ("bounded_wait_count", "bounded_wait_time_ns")
     }
     return {
@@ -2970,7 +3479,9 @@ def test_s1_predecessor_gate_precedes_row_snapshot(s1_ledger, alias):
 def test_s1_predecessor_checks_table_view_bytes(s1_ledger, layout):
     ledger = s1_ledger()
     first_spec = _s1_spec(request="first", pages=0 if layout == "empty" else 2)
-    next_spec = _s1_spec(layer=LAYER_B, request="next", pages=0 if layout == "empty" else 2)
+    next_spec = _s1_spec(
+        layer=LAYER_B, request="next", pages=0 if layout == "empty" else 2
+    )
     backing = torch.zeros((4, 16), dtype=torch.int32)
     if layout == "stacked":
         first_spec.table_cpu, next_spec.table_cpu = backing[:1], backing[1:2]
@@ -3001,26 +3512,38 @@ def test_s1_predecessor_checks_table_view_bytes(s1_ledger, layout):
 
 @pytest.mark.parametrize(
     "stride_a,stride_b,offset_a,offset_b,inner,disjoint",
-    [(16, 16, 0, 8, (4, 1), True),
-     (16, 16, 8, 0, (4, 1), True),
-     (16, 16, 3, 11, (4, 1), True),
-     (16, 16, 0, 7, (4, 1), False),
-     (16, 16, 0, 16, (4, 1), False),
-     (16, 16, 0, 24, (4, 1), True),
-     (16, 16, 0, 25, (4, 1), False),
-     (16, 16, 0, 0, (4, 1), False),
-     (16, 24, 0, 8, (4, 1), False),
-     (32, 32, 0, 8, (8, 2), False)],
+    [
+        (16, 16, 0, 8, (4, 1), True),
+        (16, 16, 8, 0, (4, 1), True),
+        (16, 16, 3, 11, (4, 1), True),
+        (16, 16, 0, 7, (4, 1), False),
+        (16, 16, 0, 16, (4, 1), False),
+        (16, 16, 0, 24, (4, 1), True),
+        (16, 16, 0, 25, (4, 1), False),
+        (16, 16, 0, 0, (4, 1), False),
+        (16, 24, 0, 8, (4, 1), False),
+        (32, 32, 0, 8, (8, 2), False),
+    ],
 )
 def test_s1_predecessor_checks_packed_page_windows(
-    s1_ledger, stride_a, stride_b, offset_a, offset_b, inner, disjoint,
+    s1_ledger,
+    stride_a,
+    stride_b,
+    offset_a,
+    offset_b,
+    inner,
+    disjoint,
 ):
     ledger = s1_ledger()
     first_spec = _s1_spec(request="first")
     next_spec = _s1_spec(layer=LAYER_B, request="next")
     backing = torch.zeros(256, dtype=torch.uint8)
-    first_spec.persistent_cache = backing.as_strided((3, 2, 4), (stride_a, *inner), offset_a)
-    next_spec.persistent_cache = backing.as_strided((3, 2, 4), (stride_b, *inner), offset_b)
+    first_spec.persistent_cache = backing.as_strided(
+        (3, 2, 4), (stride_a, *inner), offset_a
+    )
+    next_spec.persistent_cache = backing.as_strided(
+        (3, 2, 4), (stride_b, *inner), offset_b
+    )
     first = _s1_submit(ledger, first_spec)
     before = _s1_snapshot(ledger)
     submission = ledger.try_submit(next_spec)
@@ -3057,10 +3580,12 @@ def test_s1_disjoint_cache_proof_matches_enumerated_bytes(s1_ledger):
             strides = (stride, 4, 1) if rng.randrange(3) else (stride, 8, 2)
             offset = rng.randrange(64)
             spec.persistent_cache = backing.as_strided(sizes, strides, offset)
-            byte_sets.append({
-                offset + sum(i * s for i, s in zip(index, strides, strict=True))
-                for index in itertools.product(*(range(size) for size in sizes))
-            })
+            byte_sets.append(
+                {
+                    offset + sum(i * s for i, s in zip(index, strides, strict=True))
+                    for index in itertools.product(*(range(size) for size in sizes))
+                }
+            )
         first = _s1_submit(ledger, specs[0])
         submission = ledger.try_submit(specs[1])
         tickets = [first]
@@ -3751,6 +4276,23 @@ def test_s1_snapshot_plan_matches_single_touch_python_oracle(s1_ledger):
     ledger.close(remote_stopped=True)
 
 
+@pytest.mark.parametrize("entries", [299, 300])
+def test_s1_one_layer_descriptor_reserves_hundreds_of_remaps(s1_ledger, entries):
+    ledger = s1_ledger(slots=300, entries=entries)
+    ticket, batch = _s1_reserve(ledger, _s1_spec(pages=300))
+    assert len(batch.remaps) == len(batch.entries) == entries
+    assert batch.scratch_slots == list(range(entries))
+    assert len(batch.results[0].fallback) == 300 - entries
+    metrics = ledger.snapshot().metrics
+    assert metrics["descriptor_fallbacks"] == 300 - entries
+    assert metrics["transient_fallbacks"] == 0
+    _s1_enqueue(ledger, ticket)
+    _s1_ack(ledger, batch)
+    _s1_replay_all(ledger)
+    assert ledger.snapshot().metrics["committed"] == entries
+    ledger.close(remote_stopped=True)
+
+
 class _S2CudaWords:
     def __init__(self):
         self.driver = ctypes.CDLL("libcuda.so.1")
@@ -3812,8 +4354,15 @@ def s2_native_writeback():
     sessions = []
 
     def create(
-        slots=2, capacity=1, completions=4, entries=32, byte_stride=1, bind=True,
+        slots=2,
+        capacity=1,
+        completions=4,
+        entries=32,
+        byte_stride=1,
+        bind=True,
         descriptor_slots=2,
+        fetch_landed_addr=0,
+        lru_kwargs=None,
     ):
         scratch_storage, scratch, scratch_before = _s2_cache(slots, byte_stride, 3)
         descriptor_bytes = ext.writeback_descriptor_bytes()
@@ -3833,11 +4382,17 @@ def s2_native_writeback():
             task_capacity=capacity,
             completion_capacity=completions,
         )
-        ledger.activate({LAYER_A: 0, LAYER_B: 1, **{
-            f"snapshot-{i}": i for i in range(2, descriptor_slots)
-        }})
-        lru = CPP.WorkerLru(protected_sink_pages=0)
-        worker = CPP.WritebackWorker(lru, 0, capacity=capacity)
+        ledger.activate(
+            {
+                LAYER_A: 0,
+                LAYER_B: 1,
+                **{f"snapshot-{i}": i for i in range(2, descriptor_slots)},
+            }
+        )
+        lru = CPP.WorkerLru(protected_sink_pages=0, **(lru_kwargs or {}))
+        worker = CPP.WritebackWorker(
+            lru, 0, capacity=capacity, fetch_landed_addr=fetch_landed_addr
+        )
         torch.cuda.current_stream().synchronize()
         if bind:
             worker.bind_ledger(ledger, descriptors)
@@ -4182,6 +4737,101 @@ def test_s2_partial_reservation_only_copies_accepted_prefix(
     _s1_replay_all(session.ledger)
 
 
+@pytest.mark.parametrize("entries", [300, None])
+def test_s2_one_layer_descriptor_carries_hundreds_of_entries(
+    s2_native_writeback, entries
+):
+    from types import SimpleNamespace
+
+    n = CPP.writeback_max_entries() if entries is None else entries
+    # n resident pages, n swappable misses, and the protected last prompt page.
+    width = 2 * n + 1
+    session = s2_native_writeback(slots=n, entries=n)
+    source_storage, source, source_before = _s2_cache(n, 1, 11)
+    persistent_storage, persistent, persistent_before = _s2_cache(n, 1, 12)
+    cpu_storage = torch.full((2, 2 * width), -901, dtype=torch.int32, pin_memory=True)
+    table_cpu = cpu_storage[::2, ::2]
+    table_cpu[0] = torch.tensor(list(range(n)) + [-1] * (n + 1), dtype=torch.int32)
+    gpu_storage = cpu_storage.cuda()
+    spec = CPP.WritebackTaskSpec()
+    spec.layer_name = LAYER_A
+    spec.request_ids = ["s2-wide"]
+    spec.request_generations = [7]
+    spec.producer_ids = [(1 << 40) + 1]
+    spec.row_indices = [0]
+    spec.row_lens = [width]
+    spec.table_cpu = table_cpu
+    spec.source_cache = source
+    spec.persistent_cache = persistent
+    spec.staging_slot_base = 0
+    spec.staging_slot_count = n
+    spec.required_fetch_seq = 700
+    spec.compact_slots = True
+    oracle = WorkerKVLRU(protected_sink_pages=0)
+    identity = dict(request_id="s2-wide", layer_name=LAYER_A, group_idx=0)
+    for lru in (session.lru, oracle):
+        lru.sync_row(
+            **identity,
+            request_generation=7,
+            block_row=table_cpu[0].tolist(),
+            prompt_len=width * 16,
+            tokens_per_page=16,
+            access_step=1,
+        )
+    kwargs = dict(
+        **identity,
+        request_generation=7,
+        miss_page_ids=list(range(n, 2 * n)),
+        selected_page_ids=[],
+        access_step=101,
+    )
+    remaps, fallback = session.lru.plan(**kwargs)
+    py_remaps, py_fallback = oracle.plan(**kwargs)
+    assert len(remaps) == n and not fallback and not py_fallback
+    assert [_remap_tuple(r) for r in remaps] == [_remap_tuple(r) for r in py_remaps]
+    for index, remap in enumerate(remaps):
+        remap.compact_slot = index
+    plans = [CPP.AdmitPlanResult("s2-wide", 7, 101, remaps, [], 0, width)]
+    case = SimpleNamespace(session=session, spec=spec)
+
+    ticket = session.worker.submit_native(
+        spec, plans, gpu_storage[::2, ::2], torch.cuda.current_stream().cuda_stream
+    ).ticket
+    session.worker.wait_native(ticket, phase="gpu_retired", timeout_s=30)
+    batch = _s2_result(session, ticket)
+    assert len(batch.remaps) == len(batch.entries) == n
+    assert batch.scratch_slots == batch.source_slots == list(range(n))
+    assert not batch.results[0].fallback
+    assert session.ledger.snapshot().metrics["descriptor_fallbacks"] == 0
+
+    expected_persistent = persistent_before.clone()
+    expected_cpu = cpu_storage.clone()
+    view = slice(1, -1, 2), slice(0, 2), slice(11, 11 + 584)
+    staged = source_before[view]
+    resident = expected_persistent[view]
+    backup = session.expected_scratch[view]
+    for index, remap in enumerate(remaps):
+        backup[index].copy_(resident[remap.target_block_id])
+        resident[remap.target_block_id].copy_(staged[index])
+        expected_cpu[::2, ::2][0, remap.victim_logical_page_id] = -1
+        expected_cpu[::2, ::2][0, remap.logical_page_id] = remap.target_block_id
+    assert torch.equal(source_storage.cpu(), source_before)
+    assert torch.equal(persistent_storage.cpu(), expected_persistent)
+    assert torch.equal(session.scratch_storage.cpu(), session.expected_scratch)
+    assert torch.equal(cpu_storage, expected_cpu)
+    assert torch.equal(gpu_storage.cpu(), expected_cpu)
+    _s2_assert_descriptor(session, case, batch)
+
+    _s2_ack(session, batch.descriptor_slot, batch.writeback_seq).synchronize()
+    session.worker.wait_native_holding_gil_for_test(ticket, timeout_s=5)
+    assert session.ledger.snapshot().metrics["committed"] == n
+    oracle.commit(py_remaps, access_step=101)
+    assert _cpp_state_dump(session.lru, "s2-wide", 7, LAYER_A) == _py_state_dump(
+        oracle, "s2-wide", 7, LAYER_A
+    )
+    _s1_replay_all(session.ledger)
+
+
 def test_s2_combined_retirement_preserves_input_and_ack_ownership(s2_native_writeback):
     session = s2_native_writeback(capacity=1)
     case = _s2_case(session)
@@ -4311,10 +4961,15 @@ def test_s2_bounded_wait_metrics_count_only_calls_that_blocked(s2_native_writeba
     final = session.ledger.snapshot().metrics
     assert final["bounded_wait_count"] == 3
     assert final["bounded_wait_time_ns"] > timed_out["bounded_wait_time_ns"]
-    # The reported units stay the five the reference coordinator publishes.
+    # The reference coordinator's five units plus the native-only count of
+    # swaps refused for descriptor capacity.
     assert set(final) == {
-        "pending", "committed", "transient_fallbacks",
-        "bounded_wait_count", "bounded_wait_time_ns",
+        "pending",
+        "committed",
+        "transient_fallbacks",
+        "descriptor_fallbacks",
+        "bounded_wait_count",
+        "bounded_wait_time_ns",
     }
     batch = _s2_result(session, ticket)
     _s2_ack(session, batch.descriptor_slot, batch.writeback_seq).synchronize()
@@ -4884,9 +5539,7 @@ def _s3_case(session, layer=LAYER_A, padding=False, warm_pins=None, empty=False)
     from types import SimpleNamespace
 
     seed = 4 * len(session.cases)
-    source_storage, source, source_before = _s2_cache(
-        12, session.byte_stride, seed + 1
-    )
+    source_storage, source, source_before = _s2_cache(12, session.byte_stride, seed + 1)
     persistent_storage, persistent, persistent_before = _s2_cache(
         8, session.byte_stride, seed + 2
     )
@@ -5082,6 +5735,56 @@ def _s3_finish(case, ticket):
     return _s2_result(session, ticket)
 
 
+def test_s3_hot_selected_victim_install_waits_for_attention(s3_native_writeback):
+    """A victim the step reads is overwritten only after the layer's attention.
+
+    The fetch has already landed, so the fetch-landed spin alone would let the
+    install run immediately. The model stream instead sleeps, then rewrites
+    the victim block (standing in for attention still using it), then arms:
+    the install must land after that write.
+    """
+    ext = _peer_fetch_ext()
+    if ext is None or not hasattr(ext, "completion_waiter_address"):
+        pytest.skip("peer-fetch extension without the completion waiter")
+    session = s3_native_writeback(
+        fetch_landed_addr=ext.completion_waiter_address(),
+        lru_kwargs=_hot_policy_kwargs((1, "none", 1.5, True)),
+    )
+    case = _s3_case(session)
+    spec, plan = case.spec, case.plan_spec
+    # Page 3 carries three top-k slots and resident pages 0-2 one each, so the
+    # single swap evicts page 0 (block 0), which this step reads.
+    plan.page_ids = torch.tensor(
+        [[0, 1, 2, 3, 3, 3, 4, -1]], dtype=torch.int32, device="cuda"
+    )
+    plan.remote_pages = torch.tensor(
+        [[-1, -1, -1, 3, 3, 3, 4, -1]], dtype=torch.int32, device="cuda"
+    )
+    plan.token_to_req = torch.tensor([0], dtype=torch.int32, device="cuda")
+    plan.is_valid = torch.tensor([True], device="cuda")
+    control = _FakeControlBlock(torch.device("cuda", 0))
+    control.warm_cross_stream_scheduling(ext)
+    spec.control_ptr, spec.fetch_seq = control.control_ptr, 9
+    control.release(9)
+    torch.cuda.synchronize()
+
+    submission = _s3_submit(case)
+    assert submission.status == "accepted"
+    staged = spec.source_cache[spec.staging_slot_base].clone()
+    torch.cuda._sleep(600_000_000)
+    spec.persistent_cache[0].fill_(7)
+    _s3_arm(session, submission.ticket)
+    session.worker.wait_native(submission.ticket, phase="gpu_retired", timeout_s=10)
+    torch.cuda.synchronize()
+    batch = _s2_result(session, submission.ticket)
+    assert [
+        (r.victim_logical_page_id, r.logical_page_id, r.victim_selected)
+        for r in batch.remaps
+    ] == [(0, 3, True)]
+    assert torch.equal(spec.persistent_cache[0], staged)
+    assert control.fault_code() == 0
+
+
 def _s3_assert_planned_state(case, allow_unplanned=False):
     for key, expected in case.planned_states.items():
         actual = _cpp_state_dump(case.session.lru, *key, case.original.layer_name)
@@ -5194,8 +5897,14 @@ def test_s3_plan_and_arm_are_independent_native_tail(
     ack.synchronize()
     state = session.ledger.task_state(ticket)
     for phase in (
-        "plan_ready", "grouping_retired", "plan_delivered", "armed",
-        "inputs_retired", "gpu_retired", "resources_released", "terminal",
+        "plan_ready",
+        "grouping_retired",
+        "plan_delivered",
+        "armed",
+        "inputs_retired",
+        "gpu_retired",
+        "resources_released",
+        "terminal",
     ):
         assert state[phase]
     batch = _s2_result(session, ticket)
@@ -5416,7 +6125,7 @@ def test_s3_disjoint_stacked_tables_and_packed_pages_submit_before_host_done(
     cache = torch.zeros((8, 2 * page_width), dtype=torch.uint8, device="cuda")
     expected = cache.clone()
     for index, case in enumerate(cases):
-        view = cache[:, index * page_width:(index + 1) * page_width].view(8, 2, 584)
+        view = cache[:, index * page_width : (index + 1) * page_width].view(8, 2, 584)
         view.copy_(case.spec.persistent_cache)
         case.spec.persistent_cache = view
         case.spec.table_cpu, case.table_gpu = tables[index], gpu_tables[index]
@@ -5429,8 +6138,9 @@ def test_s3_disjoint_stacked_tables_and_packed_pages_submit_before_host_done(
             submission = _s3_submit(case)
             assert submission.status == "accepted"
             tickets.append(submission.ticket)
-        assert all(not session.ledger.task_state(ticket)["host_enqueued"]
-                   for ticket in tickets)
+        assert all(
+            not session.ledger.task_state(ticket)["host_enqueued"] for ticket in tickets
+        )
         assert session.lru.num_states() == 0
         assert [session.ledger.block_rows(ticket) for ticket in tickets] == [
             case.rows for case in cases
@@ -5442,11 +6152,15 @@ def test_s3_disjoint_stacked_tables_and_packed_pages_submit_before_host_done(
     for index, (case, ticket) in enumerate(zip(cases, tickets, strict=True)):
         batch = _s3_finish(case, ticket)
         assert len(batch.remaps) == 2
-        expected_view = expected[:, index * page_width:(index + 1) * page_width].view(8, 2, 584)
+        expected_view = expected[:, index * page_width : (index + 1) * page_width].view(
+            8, 2, 584
+        )
         for remap, slot in zip(batch.remaps, batch.source_slots, strict=True):
             expected_view[remap.target_block_id].copy_(case.spec.source_cache[slot])
             assert case.spec.table_cpu[2, remap.victim_logical_page_id] == -1
-            assert case.spec.table_cpu[2, remap.logical_page_id] == remap.target_block_id
+            assert (
+                case.spec.table_cpu[2, remap.logical_page_id] == remap.target_block_id
+            )
     assert torch.equal(cache, expected)
     assert torch.equal(gpu_tables.cpu(), tables)
     _s3_replay(session)
@@ -5695,9 +6409,7 @@ def test_s3_sibling_failure_allows_retirement_of_auto_cancelled_unarmed_task(
     session.expected_close_error = error
     try:
         with pytest.raises(RuntimeError, match=error):
-            session.worker.wait_native_holding_gil_for_test(
-                failed_ticket, timeout_s=5
-            )
+            session.worker.wait_native_holding_gil_for_test(failed_ticket, timeout_s=5)
         # Close observes the automatic cancellation but cannot invent an event.
         with pytest.raises(RuntimeError, match="timed out"):
             session.worker.close(timeout_s=0.02, remote_stopped=True)
@@ -6147,9 +6859,7 @@ def test_s4_timed_out_deleter_keeps_the_complete_native_owner(device_grouping):
 
 @pytest.mark.parametrize("use_pthread_key", [False, True], ids=["tls", "pthread-key"])
 def test_s4_shutdown_waits_for_real_thread_tensor_destruction(use_pthread_key):
-    _s4_run_in_subprocess(
-        "_s4_thread_tensor_exit", use_pthread_key=use_pthread_key
-    )
+    _s4_run_in_subprocess("_s4_thread_tensor_exit", use_pthread_key=use_pthread_key)
 
 
 @pytest.mark.parametrize("operation", ["drain", "wait_on_stream", "capacity_submit"])
@@ -6172,12 +6882,16 @@ def s4_adapter(s3_native_writeback, monkeypatch):
     def create(fresh=False, **kwargs):
         session = s3_native_writeback(bind=False, **kwargs)
         scratch = replacement.ReplacementScratchArena(
-            num_slots=session.scratch.size(0), storage_block_size=2,
-            payload_width=584, buffer=session.scratch,
+            num_slots=session.scratch.size(0),
+            storage_block_size=2,
+            payload_width=584,
+            buffer=session.scratch,
         )
         coordinator = replacement.PendingRemapCoordinator(scratch)
         owner = SimpleNamespace(
-            _native_writeback_ledger=session.ledger, _closed=False, ready=True,
+            _native_writeback_ledger=session.ledger,
+            _closed=False,
+            ready=True,
             _writeback_descriptor_ptr=session.descriptors.data_ptr(),
             writeback_descriptor_slots=2,
             _ext=SimpleNamespace(
@@ -6222,23 +6936,29 @@ def _s4_metadata(case):
     requests, indices, archives = {}, {}, {}
     lengths = torch.zeros(spec.table_cpu.size(0), dtype=torch.int32)
     for rid, generation, index, length in zip(
-        spec.request_ids, spec.request_generations, spec.row_indices, spec.row_lens,
+        spec.request_ids,
+        spec.request_generations,
+        spec.row_indices,
+        spec.row_lens,
         strict=True,
     ):
         row = spec.table_cpu[index, :length].tolist()
         requests[rid] = SimpleNamespace(request_generation=generation, block_ids=[row])
         indices[rid], lengths[index] = index, length
         archives[rid] = ArchiveSourceMirror(
-            request_generation=generation, handoff_epoch=1,
+            request_generation=generation,
+            handoff_epoch=1,
             producer_pages_by_layer={
-                spec.layer_name: tuple(100 + page if block < 0 else -1
-                                       for page, block in enumerate(row)),
+                spec.layer_name: tuple(
+                    100 + page if block < 0 else -1 for page, block in enumerate(row)
+                ),
             },
             conserve_pool=True,
         )
         register_archive_source(rid, archives[rid])
     metadata = SimpleNamespace(
-        unified_kv_mirror_requests=requests, unified_kv_row_index_map=indices,
+        unified_kv_mirror_requests=requests,
+        unified_kv_row_index_map=indices,
         unified_kv_block_table_row_lens=lengths,
         unified_kv_block_table_cpu=spec.table_cpu,
         unified_kv_block_table_gpu=case.table_gpu,
@@ -6250,16 +6970,23 @@ def _s4_metadata(case):
 def _s4_adapter_submit(case, planned=True, metadata=None):
     session = case.session
     stream = torch.cuda.current_stream().cuda_stream
-    args = dict(spec=case.spec, table_gpu=case.table_gpu,
-                metadata=_s4_metadata(case) if metadata is None else metadata,
-                stream=stream, timeout_s=5)
+    args = dict(
+        spec=case.spec,
+        table_gpu=case.table_gpu,
+        metadata=_s4_metadata(case) if metadata is None else metadata,
+        stream=stream,
+        timeout_s=5,
+    )
     if planned:
         task = session.adapter.submit_plan(
-            **args, plan=case.plan_spec, planner=session.planner,
+            **args,
+            plan=case.plan_spec,
+            planner=session.planner,
         )
     else:
         task = session.adapter.submit_plans(
-            **args, plans=case.plans,
+            **args,
+            plans=case.plans,
             absolute_source_slots=[] if case.spec.compact_slots else case.source_slots,
         )
     session.s3_jobs[task.ticket.sequence] = (task.ticket, torch.cuda.current_stream())
@@ -6331,7 +7058,9 @@ def test_s4_adapter_real_predecessor_waits_for_host_not_gpu(s4_adapter, monkeypa
 @pytest.mark.parametrize("padding", [False, True])
 @pytest.mark.parametrize("device_grouping", [False, True])
 def test_s4_adapter_planner_to_mirrors_without_python_plan(
-    s4_adapter, padding, device_grouping,
+    s4_adapter,
+    padding,
+    device_grouping,
 ):
     session = s4_adapter(slots=4, device_grouping=device_grouping)
     case = _s3_case(session, padding=padding)
@@ -6346,7 +7075,9 @@ def test_s4_adapter_planner_to_mirrors_without_python_plan(
     session.adapter.arm(task, torch.cuda.current_stream().cuda_stream)
     session.planner.pause_plans_for_test(False)
     session.worker.wait_native_holding_gil_for_test(
-        task.ticket, phase="gpu_retired", timeout_s=5,
+        task.ticket,
+        phase="gpu_retired",
+        timeout_s=5,
     )
     batch = _s2_result(session, task.ticket)
     session.adapter.drain(timeout_s=5)
@@ -6355,7 +7086,9 @@ def test_s4_adapter_planner_to_mirrors_without_python_plan(
     # lists below are only required to be right by then.
     session.adapter.release_finished()
     for rid, row_index in zip(
-        case.spec.request_ids, case.spec.row_indices, strict=True,
+        case.spec.request_ids,
+        case.spec.row_indices,
+        strict=True,
     ):
         request = case.metadata.unified_kv_mirror_requests[rid]
         assert request.block_ids[0] == case.spec.table_cpu[row_index, :6].tolist()
@@ -6438,7 +7171,10 @@ def test_s4_adapter_capacity_wait_cannot_wait_for_its_own_arm(s4_adapter):
     ("directory", "replay"), [(False, False), (False, True), (True, False)]
 )
 def test_s4_adapter_retirement_lands_rows_only_where_read(
-    s4_adapter, monkeypatch, directory, replay,
+    s4_adapter,
+    monkeypatch,
+    directory,
+    replay,
 ):
     """Retiring writes the Python list only when something reads it back.
 
@@ -6462,7 +7198,8 @@ def test_s4_adapter_retirement_lands_rows_only_where_read(
         monkeypatch.setattr(replacement, "_ARCHIVE_SOURCE_MIRRORS", {})
     swaps = []
     monkeypatch.setattr(
-        replacement, "publish_archive_swaps",
+        replacement,
+        "publish_archive_swaps",
         lambda keys, sequence: swaps.extend(keys),
     )
 
@@ -6491,7 +7228,8 @@ def test_s4_adapter_retirement_lands_rows_only_where_read(
 
 
 def test_s4_adapter_replay_retains_independent_confirmed_prefixes(
-    s4_adapter, monkeypatch,
+    s4_adapter,
+    monkeypatch,
 ):
     from vllm.v1.unified_kv import replacement
 
@@ -6543,7 +7281,8 @@ def test_s4_adapter_recovers_unreturned_cancelled_ticket(s4_adapter):
         submission = _s3_submit(case)
         assert submission.status == "accepted"
         session.worker.cancel_native(
-            submission.ticket, torch.cuda.current_stream().cuda_stream,
+            submission.ticket,
+            torch.cuda.current_stream().cuda_stream,
         )
         raise RuntimeError("submission failed after registration")
 
@@ -6552,7 +7291,7 @@ def test_s4_adapter_recovers_unreturned_cancelled_ticket(s4_adapter):
     owner = session.adapter._submission_owner
     assert owner is not None and owner.ticket is None
     assert session.adapter._closing and not session.adapter._native_tasks
-    batch, = session.ledger.results()
+    (batch,) = session.ledger.results()
     assert batch.cancelled and not batch.remaps
     session.worker.wait_native(batch.ticket, phase="terminal", timeout_s=5)
     session.adapter.reap()
@@ -6561,16 +7300,19 @@ def test_s4_adapter_recovers_unreturned_cancelled_ticket(s4_adapter):
     assert session.adapter._submission_owner is None
     assert not session.adapter._native_tasks and not session.coordinator.has_pending
     assert session.ledger.results() == []
-    assert case.metadata.unified_kv_mirror_requests[
-        case.spec.request_ids[0]
-    ].block_ids[0] == case.rows[0]
+    assert (
+        case.metadata.unified_kv_mirror_requests[case.spec.request_ids[0]].block_ids[0]
+        == case.rows[0]
+    )
     session.adapter.close(timeout_s=5, remote_stopped=True)
     assert session.adapter._closed and session.ledger.snapshot().closed
 
 
 @pytest.mark.parametrize("failure_boundary", ["call", "ticket_conversion"])
 def test_s4_adapter_recovers_unreturned_published_ticket(
-    s4_adapter, failure_boundary, monkeypatch,
+    s4_adapter,
+    failure_boundary,
+    monkeypatch,
 ):
     from vllm.v1.unified_kv import replacement
 
@@ -6600,7 +7342,7 @@ def test_s4_adapter_recovers_unreturned_published_ticket(
     owner = session.adapter._submission_owner
     assert owner is not None and owner.ticket is None
     assert session.adapter._closing and not session.adapter._native_tasks
-    batch, = session.ledger.results()
+    (batch,) = session.ledger.results()
     assert batch.published and len(batch.remaps) == 2
     assert batch.request_applied == batch.archive_applied == 0
     publish = replacement.publish_archive_swaps
@@ -6633,7 +7375,9 @@ def test_s4_adapter_recovers_unreturned_published_ticket(
 
 @pytest.mark.parametrize("fault_count", [1, 2])
 def test_s4_adapter_native_fault_replays_all_published_batches(
-    s4_adapter, fault_count, monkeypatch,
+    s4_adapter,
+    fault_count,
+    monkeypatch,
 ):
     from vllm.v1.unified_kv import replacement
 
@@ -6653,7 +7397,10 @@ def test_s4_adapter_native_fault_replays_all_published_batches(
     for index, batch in enumerate(batches):
         failed = index < fault_count
         _s2_ack(
-            session, batch.descriptor_slot, batch.writeback_seq, fault=int(failed),
+            session,
+            batch.descriptor_slot,
+            batch.writeback_seq,
+            fault=int(failed),
         ).synchronize()
         if failed:
             # The second wait can see the first fault before its ACK is read.
@@ -6707,8 +7454,7 @@ def test_s4_adapter_native_fault_replays_all_published_batches(
     assert after.free_scratch_slots == 4 - 2 * fault_count
     assert after.metrics["pending"] == 2 * fault_count
     assert after.descriptors == {
-        key: value for key, value in before.descriptors.items()
-        if key[0] < fault_count
+        key: value for key, value in before.descriptors.items() if key[0] < fault_count
     }
     assert [task.terminal_consumed for task in tasks] == [
         index >= fault_count for index in range(2)
@@ -6748,9 +7494,13 @@ def s4_lifecycle(s4_adapter, monkeypatch):
         provider = object.__new__(staging_provider.UnifiedKVStagingProvider)
         provider._pending_remap_coordinator = session.coordinator
         provider._peer_fetch = session.owner
-        producer_ids = dict(zip(
-            case.spec.request_ids, case.spec.producer_ids, strict=True,
-        ))
+        producer_ids = dict(
+            zip(
+                case.spec.request_ids,
+                case.spec.producer_ids,
+                strict=True,
+            )
+        )
         provider._peer_fetch_request_id_host = producer_ids.get
         provider._pending_descriptor_keys = {}
         providers.append(provider)
@@ -6762,9 +7512,13 @@ def s4_lifecycle(s4_adapter, monkeypatch):
         connector._archive_mirrors = case.archives
         connector._peer_fetch_negotiator = SimpleNamespace(retire_request_owner=Mock())
         connector._pending_warm_releases = {
-            rid: dict(prefill_request_id=71, producer_request_id="producer-request",
-                      request_generation=generation, handoff_epoch=1,
-                      pages_by_group={0: (2,)})
+            rid: dict(
+                prefill_request_id=71,
+                producer_request_id="producer-request",
+                request_generation=generation,
+                handoff_epoch=1,
+                pages_by_group={0: (2,)},
+            )
         }
         connector._warm_release_sent = {rid}
         connector._warm_ack_owner_conflicts = set()
@@ -6780,10 +7534,13 @@ def s4_lifecycle(s4_adapter, monkeypatch):
         connector._demand_terminal_drain_reported = set()
         connector._recving_transfers = {}
         connector._demand_fetch_requests = {
-            rid: SimpleNamespace(remote=SimpleNamespace(
-                engine_id="producer", request_id="producer-request",
-                prefill_request_id=71,
-            ))
+            rid: SimpleNamespace(
+                remote=SimpleNamespace(
+                    engine_id="producer",
+                    request_id="producer-request",
+                    prefill_request_id=71,
+                )
+            )
         }
         connector.tp_mappings = {"producer": SimpleNamespace(all_source_ranks=[0])}
         connector._remote_agents = {"producer": {0: "agent-0"}}
@@ -6828,16 +7585,27 @@ def _s4_pipeline_submit(case, compact=True, prebuild=False):
 
     case.provider.release_after_current_stream = _no_stream_release
     prepared = SimpleNamespace(
-        compact_slots=compact, staging_slot_base=spec.staging_slot_base,
-        staging_slot_count=spec.staging_slot_count, staging_cache=spec.source_cache,
-        staging_partition=plan.staging_partition, fetch_seq=spec.required_fetch_seq,
-        admission_plan_discard=None, released=False,
+        compact_slots=compact,
+        staging_slot_base=spec.staging_slot_base,
+        staging_slot_count=spec.staging_slot_count,
+        staging_cache=spec.source_cache,
+        staging_partition=plan.staging_partition,
+        fetch_seq=spec.required_fetch_seq,
+        admission_plan_discard=None,
+        released=False,
         resolve_page_slots=lambda: [
-            (SimpleNamespace(request_id=remap.request_id,
-                             request_generation=remap.request_generation,
-                             logical_page_id=remap.logical_page_id), source)
+            (
+                SimpleNamespace(
+                    request_id=remap.request_id,
+                    request_generation=remap.request_generation,
+                    logical_page_id=remap.logical_page_id,
+                ),
+                source,
+            )
             for remap, source in zip(
-                case.expected_remaps, case.source_slots, strict=True,
+                case.expected_remaps,
+                case.source_slots,
+                strict=True,
             )
         ],
     )
@@ -6853,42 +7621,81 @@ def _s4_pipeline_submit(case, compact=True, prebuild=False):
     if prebuild:
         assert compact
         session.adapter.bind_session(
-            session.owner, session.coordinator, session.lru,
+            session.owner,
+            session.coordinator,
+            session.lru,
             persistent_cache.device.index,
         )
         revision, pins = warm_pin_snapshot()
         ((native, shared),) = CPP.prepare_writeback_step(
-            spec.request_ids, spec.request_generations, spec.producer_ids,
-            plan.request_ordinals, plan.prompt_lens, plan.access_steps,
-            plan.num_requests, case.metadata.unified_kv_mirror_requests,
-            case.metadata.unified_kv_row_index_map, _ARCHIVE_SOURCE_MIRRORS, pins,
-            [(spec.layer_name, spec.group_idx, plan.tokens_per_page,
-              spec.table_cpu, case.table_gpu,
-              case.metadata.unified_kv_block_table_row_lens, persistent_cache)],
+            spec.request_ids,
+            spec.request_generations,
+            spec.producer_ids,
+            plan.request_ordinals,
+            plan.prompt_lens,
+            plan.access_steps,
+            plan.num_requests,
+            case.metadata.unified_kv_mirror_requests,
+            case.metadata.unified_kv_row_index_map,
+            _ARCHIVE_SOURCE_MIRRORS,
+            pins,
+            [
+                (
+                    spec.layer_name,
+                    spec.group_idx,
+                    plan.tokens_per_page,
+                    spec.table_cpu,
+                    case.table_gpu,
+                    case.metadata.unified_kv_block_table_row_lens,
+                    persistent_cache,
+                )
+            ],
         )
         entry = _PreparedWritebackLayer(
-            spec.layer_name, spec.group_idx, native, shared, case.metadata,
-            case.provider, persistent_cache, pipeline, session.adapter, session.owner,
-            session.ledger, session.ledger.incarnation, revision,
+            spec.layer_name,
+            spec.group_idx,
+            native,
+            shared,
+            case.metadata,
+            case.provider,
+            persistent_cache,
+            pipeline,
+            session.adapter,
+            session.owner,
+            session.ledger,
+            session.ledger.incarnation,
+            revision,
             (ids, generations, prompts, steps),
         )
         token = object()
-        scope = override_forward_context(SimpleNamespace(
-            _unified_kv_step_token=token,
-            additional_kwargs={
-                "unified_kv_prepared_writeback": (token, {spec.layer_name: entry}),
-            },
-        ))
+        scope = override_forward_context(
+            SimpleNamespace(
+                _unified_kv_step_token=token,
+                additional_kwargs={
+                    "unified_kv_prepared_writeback": (token, {spec.layer_name: entry}),
+                },
+            )
+        )
         case.step_entry = entry
     with scope:
         ticket = pipeline.submit_writeback(
-            prepared=prepared, provider=case.provider, writeback_worker=session.adapter,
-            metadata=case.metadata, persistent_kv_cache=persistent_cache,
-            page_ids=plan.page_ids, remote_pages=plan.remote_pages,
-            token_to_req=plan.token_to_req, is_valid=plan.is_valid,
-            layer_name=spec.layer_name, group_idx=spec.group_idx, request_ids=ids,
-            request_generations=generations, prompt_lens=prompts, access_steps=steps,
-            tokens_per_page=plan.tokens_per_page, num_requests=plan.num_requests,
+            prepared=prepared,
+            provider=case.provider,
+            writeback_worker=session.adapter,
+            metadata=case.metadata,
+            persistent_kv_cache=persistent_cache,
+            page_ids=plan.page_ids,
+            remote_pages=plan.remote_pages,
+            token_to_req=plan.token_to_req,
+            is_valid=plan.is_valid,
+            layer_name=spec.layer_name,
+            group_idx=spec.group_idx,
+            request_ids=ids,
+            request_generations=generations,
+            prompt_lens=prompts,
+            access_steps=steps,
+            tokens_per_page=plan.tokens_per_page,
+            num_requests=plan.num_requests,
             block_table_cpu=spec.table_cpu,
             block_table_row_lens=case.metadata.unified_kv_block_table_row_lens,
             row_index_map=case.metadata.unified_kv_row_index_map,
@@ -6896,7 +7703,8 @@ def _s4_pipeline_submit(case, compact=True, prebuild=False):
         )
     if compact:
         session.s3_jobs[ticket.task.ticket.sequence] = (
-            ticket.task.ticket, torch.cuda.current_stream(),
+            ticket.task.ticket,
+            torch.cuda.current_stream(),
         )
     return ticket
 
@@ -6974,7 +7782,9 @@ def test_s4_lifecycle_step_boundary_retires_deferred_writebacks(s4_lifecycle):
 
 @pytest.mark.parametrize("compact", [False, True])
 def test_s4_lifecycle_submit_waits_before_python_row_reads_only(
-    s4_lifecycle, monkeypatch, compact,
+    s4_lifecycle,
+    monkeypatch,
+    compact,
 ):
     # Native planning checks dependencies before its own row snapshot. Only
     # the Python planner reads rows before submission and needs an early wait.
@@ -7010,7 +7820,8 @@ def test_s4_lifecycle_prepared_cancel_waits_for_planner_inputs(s4_lifecycle):
 
 @pytest.mark.parametrize("archive", [False, True])
 def test_s4_lifecycle_terminal_waits_queued_and_replays_acked_tail(
-    s4_lifecycle, archive,
+    s4_lifecycle,
+    archive,
 ):
     from vllm.v1.unified_kv import replacement, warm_pins
 
@@ -7037,7 +7848,8 @@ def test_s4_lifecycle_terminal_waits_queued_and_replays_acked_tail(
     assert task.terminal_consumed and not session.coordinator.has_pending
     assert row == case.spec.table_cpu[2, :6].tolist()
     connector.nixl_wrapper.send_notif.assert_called_once_with(
-        "agent-0", notif_msg=b"producer-request:1",
+        "agent-0",
+        notif_msg=b"producer-request:1",
     )
     connector._peer_fetch_negotiator.retire_request_owner.assert_called_once_with(71)
     assert not connector._demand_terminal_pending
@@ -7102,14 +7914,16 @@ def test_s4_lifecycle_archive_drain_includes_unreplayed_tail(s4_lifecycle, wait)
     assert session.ledger.snapshot().metrics["pending"] == 0
     drain_archive_remaps(wait=wait)
     assert task.terminal_consumed and not session.coordinator.has_pending
-    assert case.metadata.unified_kv_mirror_requests[
-        case.spec.request_ids[0]
-    ].block_ids[0] == case.spec.table_cpu[2, :6].tolist()
+    assert (
+        case.metadata.unified_kv_mirror_requests[case.spec.request_ids[0]].block_ids[0]
+        == case.spec.table_cpu[2, :6].tolist()
+    )
     session.owner.poll_writeback_completions.assert_not_called()
 
 
 def test_s4_lifecycle_warm_ack_replays_before_owner_update_and_unpin(
-    s4_lifecycle, monkeypatch,
+    s4_lifecycle,
+    monkeypatch,
 ):
     from vllm.v1.unified_kv import warm_pins
 
@@ -7143,8 +7957,10 @@ def test_s4_lifecycle_warm_ack_replays_before_owner_update_and_unpin(
     monkeypatch.setattr(mirror, "mark_decode_owned", record_owner)
     monkeypatch.setattr(warm_pins, "release_warm_pins", record_unpin)
     connector.on_unified_kv_warm_ack(
-        prefill_request_id=71, producer_request_id="producer-request",
-        request_generation=case.spec.request_generations[0], handoff_epoch=1,
+        prefill_request_id=71,
+        producer_request_id="producer-request",
+        request_generation=case.spec.request_generations[0],
+        handoff_epoch=1,
     )
     assert events == ["swap", "swap", "owner", "unpin"]
     assert not warm_pins.warm_pin_keys(layer_name=LAYER_A, group_idx=0)

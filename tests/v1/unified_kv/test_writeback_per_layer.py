@@ -97,6 +97,19 @@ def test_per_layer_reservation_wraps_below_slot_count():
     assert session.reserve_writeback_descriptor(7)[0] == 3
 
 
+def test_writeback_capacity_follows_extension_abi():
+    from vllm.v1.unified_kv.peer_fetch import _fit_writeback_capacity
+
+    assert _fit_writeback_capacity(300, 7200, 24, 512, {}) == (300, 7200)
+    # An older 32-entry build keeps its pre-raise 32 / 768 defaults.
+    assert _fit_writeback_capacity(300, 7200, 24, 32, {}) == (32, 768)
+    scratch = {"UNIFIED_KV_WRITEBACK_SCRATCH_PAGES": "7200"}
+    assert _fit_writeback_capacity(300, 7200, 24, 32, scratch) == (32, 7200)
+    explicit = {"UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC": "300"}
+    with pytest.raises(ValueError, match="descriptor capacity 32"):
+        _fit_writeback_capacity(300, 7200, 24, 32, explicit)
+
+
 # --- per-layer drain barrier ------------------------------------------- #
 
 
@@ -217,7 +230,8 @@ def test_native_drain_waits_only_the_named_layer(monkeypatch):
     from vllm.v1.unified_kv.writeback_worker import NativeCopyWorker
 
     monkeypatch.setattr(
-        config, "get_unified_kv_config",
+        config,
+        "get_unified_kv_config",
         lambda: SimpleNamespace(writeback_drain_timeout_ms=0),
     )
     ledger = object()
@@ -230,7 +244,8 @@ def test_native_drain_waits_only_the_named_layer(monkeypatch):
     worker._native_tasks = {1: first, 2: second}
     waits, retires = [], []
     monkeypatch.setattr(
-        worker, "wait",
+        worker,
+        "wait",
         lambda tasks=None, *, phase, timeout_s: waits.append((tasks, phase)),
     )
     monkeypatch.setattr(worker, "reap", lambda: retires.append(True))
@@ -238,7 +253,8 @@ def test_native_drain_waits_only_the_named_layer(monkeypatch):
 
     provider = object.__new__(staging_provider.UnifiedKVStagingProvider)
     provider._pending_remap_coordinator = SimpleNamespace(
-        _native_writeback_ledger=ledger, has_pending=True,
+        _native_writeback_ledger=ledger,
+        has_pending=True,
     )
     provider._peer_fetch = SimpleNamespace()
 
@@ -268,11 +284,13 @@ def _native_submit_case(monkeypatch):
     worker = NativeCopyWorker()
     previous = SimpleNamespace(
         ticket=SimpleNamespace(incarnation=7, sequence=1),
-        layer_name="layer.a", terminal_consumed=False,
+        layer_name="layer.a",
+        terminal_consumed=False,
     )
     unrelated = SimpleNamespace(
         ticket=SimpleNamespace(incarnation=7, sequence=2),
-        layer_name="layer.unrelated", terminal_consumed=False,
+        layer_name="layer.unrelated",
+        terminal_consumed=False,
     )
     worker._native_tasks = {1: previous, 2: unrelated}
     states = {
@@ -290,9 +308,12 @@ def _native_submit_case(monkeypatch):
     )
     worker._native = SimpleNamespace(wait_native=Mock())
     spec = SimpleNamespace(
-        layer_name="layer.b", group_idx=0,
-        request_ids=("req",), request_generations=(0,),
-        row_indices=(0,), row_lens=(3,),
+        layer_name="layer.b",
+        group_idx=0,
+        request_ids=("req",),
+        request_generations=(0,),
+        row_indices=(0,),
+        row_lens=(3,),
     )
     metadata = SimpleNamespace(
         unified_kv_mirror_requests={
@@ -309,13 +330,19 @@ def _native_submit_case(monkeypatch):
         wait_phase="host_enqueued",
     )
     accepted = SimpleNamespace(
-        status="accepted", ticket=SimpleNamespace(incarnation=7, sequence=3),
+        status="accepted",
+        ticket=SimpleNamespace(incarnation=7, sequence=3),
     )
     # A finite response list fails immediately if submission unexpectedly spins.
     submit = Mock(side_effect=[pending, accepted])
     return SimpleNamespace(
-        worker=worker, previous=previous, unrelated=unrelated, states=states,
-        pending=pending, accepted=accepted, submit=submit,
+        worker=worker,
+        previous=previous,
+        unrelated=unrelated,
+        states=states,
+        pending=pending,
+        accepted=accepted,
+        submit=submit,
         run=lambda: worker._submit_ledger(spec, metadata, submit, timeout_s=30.0),
     )
 
@@ -524,12 +551,14 @@ def _provider_writeback_case(monkeypatch, device="cpu"):
     monkeypatch.setattr(replacement, "_ARCHIVE_SOURCE_MIRRORS", {})
     monkeypatch.delenv("UNIFIED_KV_WB_TRACE", raising=False)
     monkeypatch.setattr(
-        config, "get_unified_kv_config",
+        config,
+        "get_unified_kv_config",
         lambda: SimpleNamespace(writeback_drain_timeout_ms=0),
     )
     join = Mock()
     monkeypatch.setattr(
-        writeback_worker, "get_bg_copy_worker",
+        writeback_worker,
+        "get_bg_copy_worker",
         lambda: SimpleNamespace(drain=join),
     )
     scratch_backing = torch.full((6, 2, 6), 239, dtype=torch.uint8, device=device)
@@ -547,9 +576,7 @@ def _provider_writeback_case(monkeypatch, device="cpu"):
     staging_before = {}
     pattern = torch.arange(24, dtype=torch.uint8, device=device).view(3, 2, 4)
     for index, layer in enumerate(("layer.a", "layer.b")):
-        persistent[layer] = torch.full(
-            (5, 2, 6), 233, dtype=torch.uint8, device=device
-        )
+        persistent[layer] = torch.full((5, 2, 6), 233, dtype=torch.uint8, device=device)
         staging[layer] = torch.full_like(persistent[layer], 237)
         persistent[layer][1:-1, :, 1:-1].copy_(pattern + 17 + 41 * index)
         staging[layer][1:-1, :, 1:-1].copy_(pattern + 121 + 41 * index)
@@ -749,9 +776,7 @@ def test_provider_drain_fault_does_not_retire_success_prefix(monkeypatch):
     phases = tuple(item.phase for item in case.items)
     complete_many = Mock(wraps=coordinator.complete_many)
     monkeypatch.setattr(coordinator, "complete_many", complete_many)
-    case.session.polls.append(
-        ((*case.descriptor_a, 0, 0), (*case.descriptor_b, 7, 23))
-    )
+    case.session.polls.append(((*case.descriptor_a, 0, 0), (*case.descriptor_b, 7, 23)))
     with pytest.raises(PeerFetchFault) as error:
         case.provider.drain_pending_remaps(wait=True, layer_name="layer.a")
     assert (error.value.fault_code, error.value.fault_detail) == (7, 23)
@@ -917,9 +942,7 @@ def test_conserved_forward_signals_consumed_before_admission(
     stream = object()
     tensor = torch.zeros((1, 1), dtype=torch.int32)
     session = object()
-    event = SimpleNamespace(
-        record=lambda current: order.append(("consumed", current))
-    )
+    event = SimpleNamespace(record=lambda current: order.append(("consumed", current)))
     prepared = SimpleNamespace(
         consumed_event=event if has_consumed_event else None,
         compact_slots=True,
@@ -1052,8 +1075,10 @@ def test_conserved_admission_copies_partition_bytes_before_commit(
             conserve_pool=True,
         )
         mirror.mark_decode_owned(
-            layer_name, tuple(page for page, block in enumerate(row) if block >= 0),
-            request_generation=generations[request], handoff_epoch=1,
+            layer_name,
+            tuple(page for page, block in enumerate(row) if block >= 0),
+            request_generation=generations[request],
+            handoff_epoch=1,
         )
         mirror.complete_swap = Mock(wraps=mirror.complete_swap)
         mirrors[request] = mirror
@@ -1204,7 +1229,8 @@ def test_conserved_admission_copies_partition_bytes_before_commit(
     monkeypatch.delenv("UNIFIED_KV_WB_TRACE", raising=False)
     error = (
         pytest.raises(RuntimeError, match="injected mirror publish failure")
-        if publish_mode == "mirror-error" else nullcontext()
+        if publish_mode == "mirror-error"
+        else nullcontext()
     )
     with error:
         flashmla.DeepseekV4FlashMLAAttention._admit_worker_pages_fast(
@@ -1548,9 +1574,7 @@ def test_conserved_admission_partial_flush_and_reservation_cleanup(
             # The D-side flip and its LRU commit happen at publish time.
             assert state.version == sum(item[0] == request for item in expected)
             assert state.logical_to_block == {
-                page: block
-                for page, block in enumerate(flipped[request])
-                if block >= 0
+                page: block for page, block in enumerate(flipped[request]) if block >= 0
             }
 
     if accepted_count:
@@ -1861,8 +1885,7 @@ def test_conserved_plan_forward_joins_before_same_layer_release(monkeypatch, pre
     # No "wait_copy_event": the partition-scoped retirement above is already
     # this fetch's wait and release, and the copy worker's global barrier
     # would additionally block on writebacks reading other partitions.
-    expected = ["select_pipeline", "mark", "retire_partition",
-                "prepare", "submit_plan"]
+    expected = ["select_pipeline", "mark", "retire_partition", "prepare", "submit_plan"]
     expected.append("fused_setup")
     if not prefused:
         expected += ["local_attention", "wait_stream"]
@@ -3069,6 +3092,7 @@ def test_s1_native_queries_ignore_python_shadow_state(
         "pending": 0,
         "committed": 0,
         "transient_fallbacks": 0,
+        "descriptor_fallbacks": 0,
         "bounded_wait_count": 0,
         "bounded_wait_time_ns": 0,
     }

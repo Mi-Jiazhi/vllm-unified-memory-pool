@@ -181,8 +181,8 @@ class KVCacheCoordinator(ABC):
         # (policy.py), which would make this set empty there regardless of the
         # switch.
         bundle_alloc = use_c4a_bundle_allocator(unified_kv_config)
-        producer_prefill_window_recycling = (
-            use_producer_prefill_window_recycling(unified_kv_config)
+        producer_prefill_window_recycling = use_producer_prefill_window_recycling(
+            unified_kv_config
         )
         bundled_group_ids = {
             group_policy.group_id
@@ -236,9 +236,7 @@ class KVCacheCoordinator(ABC):
                     if group_policies[i].group_id in bundled_group_ids
                     else None
                 ),
-                producer_prefill_window_recycling=(
-                    producer_prefill_window_recycling
-                ),
+                producer_prefill_window_recycling=(producer_prefill_window_recycling),
                 enable_caching=(
                     enable_caching
                     and (
@@ -475,7 +473,7 @@ class KVCacheCoordinator(ABC):
         for manager in self.single_type_managers:
             num_blocks = sum(
                 not block.is_null for block in manager.req_to_blocks.get(request_id, ())
-            )
+            ) + len(getattr(manager, "req_to_tokbuf_blocks", {}).get(request_id, ()))
             if num_blocks == 0:
                 continue
             if getattr(manager, "bundle_allocator", None) is not None:

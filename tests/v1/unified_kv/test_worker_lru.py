@@ -510,3 +510,187 @@ def test_plan_matches_reference_victim_selection(seed: int):
         (r.victim_logical_page_id, r.logical_page_id, r.target_block_id) for r in remaps
     ] == expected_remaps
     assert fallback == expected_fallback
+
+
+# --------------------------------------------------------------------------
+# Hot (heat-score) replacement policy
+# --------------------------------------------------------------------------
+
+_HOT_KEY = dict(request_id="r0", request_generation=0, layer_name="L", group_idx=0)
+# Pages 0-4 and the protected tail page 9 resident; 5-8 remote.
+_HOT_ROW = [10, 11, 12, 13, 14, -1, -1, -1, -1, 19]
+
+
+def _hot_lru(**policy) -> WorkerKVLRU:
+    lru = WorkerKVLRU(protected_sink_pages=0, eviction_policy="hot", **policy)
+    lru.sync_row(
+        **_HOT_KEY,
+        block_row=list(_HOT_ROW),
+        prompt_len=16 * len(_HOT_ROW),
+        tokens_per_page=16,
+        access_step=1,
+    )
+    return lru
+
+
+def _hot_plan(lru, *, selected, counts, misses, step, pinned=()):
+    return lru.plan(
+        **_HOT_KEY,
+        miss_page_ids=misses,
+        selected_page_ids=selected,
+        selected_token_counts=counts,
+        pinned_page_ids=pinned,
+        access_step=step,
+    )
+
+
+def _pairs(remaps):
+    return [
+        (
+            r.victim_logical_page_id,
+            r.logical_page_id,
+            r.target_block_id,
+            r.victim_selected,
+        )
+        for r in remaps
+    ]
+
+
+def test_hot_heat_decays_lazily_and_counts_each_step_once():
+    lru = _hot_lru(hot_max_swaps=0, hot_threshold_mode="none")
+    state = lru._states[WorkerLRUKey("r0", 0, "L", 0)]
+    _hot_plan(lru, selected=[2, 5], counts=[3, 1], misses=[], step=20)
+    assert state.heat == {2: 3.0, 5: 1.0}
+    assert state.clock == 1
+
+    # A re-plan of the same step (discard + retry) must not add again.
+    _hot_plan(lru, selected=[2, 5], counts=[7, 7], misses=[], step=20)
+    assert state.heat == {2: 3.0, 5: 1.0}
+    assert state.clock == 1
+
+    _hot_plan(lru, selected=[2], counts=[2], misses=[], step=21)
+    assert state.heat[2] == 3.0 * 0.7 + 2.0
+    assert state.heat_clock == {2: 2, 5: 1}
+    assert lru._heat(state, 5) == 0.7
+    # Pages outside the prompt carry no heat.
+    _hot_plan(lru, selected=[12], counts=[5], misses=[], step=22)
+    assert 12 not in state.heat
+
+
+def test_hot_swaps_hottest_misses_for_coldest_residents_up_to_cap():
+    lru = _hot_lru(hot_max_swaps=2, hot_threshold_mode="none")
+    remaps, fallback = _hot_plan(
+        lru, selected=[0, 5, 6, 7], counts=[1, 8, 4, 2], misses=[5, 6, 7], step=5
+    )
+    # Unselected residents 1-4 (heat 0) go first, lowest page first.
+    assert _pairs(remaps) == [(1, 5, 11, False), (2, 6, 12, False)]
+    assert fallback == [7]
+
+
+def test_hot_unlimited_swaps_stop_when_incoming_is_not_hotter():
+    lru = _hot_lru(hot_max_swaps=0, hot_threshold_mode="none")
+    # Every resident page carries heat 2; incoming 3, 2, 1.
+    _hot_plan(lru, selected=[0, 1, 2, 3, 4], counts=[2] * 5, misses=[], step=5)
+    remaps, fallback = _hot_plan(
+        lru,
+        selected=[0, 1, 2, 3, 4, 5, 6, 7],
+        counts=[0, 0, 0, 0, 0, 3, 2, 1],
+        misses=[5, 6, 7],
+        step=6,
+    )
+    # Residents decayed to 1.4: page 5 (3) and 6 (2) win, 7 (1) does not.
+    assert [(r.victim_logical_page_id, r.logical_page_id) for r in remaps] == [
+        (0, 5),
+        (1, 6),
+    ]
+    assert all(r.victim_selected for r in remaps)
+    assert fallback == [7]
+
+
+def test_hot_relative_threshold_adds_hysteresis():
+    lru = _hot_lru(hot_max_swaps=0, hot_threshold_mode="relative", hot_threshold=2.0)
+    _hot_plan(lru, selected=[0, 1, 2, 3, 4], counts=[1] * 5, misses=[], step=5)
+    # Residents decay to 0.7; incoming 2 passes (>= 1.4), 1 does not.
+    remaps, _ = _hot_plan(lru, selected=[5, 6], counts=[2, 1], misses=[5, 6], step=6)
+    assert [r.logical_page_id for r in remaps] == [5]
+
+
+def test_hot_absolute_threshold_requires_minimum_incoming_heat():
+    lru = _hot_lru(hot_max_swaps=0, hot_threshold_mode="absolute", hot_threshold=3.0)
+    remaps, fallback = _hot_plan(
+        lru, selected=[5, 6, 7], counts=[4, 3, 2], misses=[5, 6, 7], step=5
+    )
+    assert [r.logical_page_id for r in remaps] == [5, 6]
+    assert fallback == [7]
+
+
+def test_hot_evict_selected_switch():
+    for evict_selected, expected in ((False, []), (True, [(0, 5, 10, True)])):
+        lru = _hot_lru(
+            hot_max_swaps=1,
+            hot_threshold_mode="none",
+            hot_evict_selected=evict_selected,
+        )
+        remaps, _ = _hot_plan(
+            lru,
+            selected=[0, 1, 2, 3, 4, 5],
+            counts=[1, 2, 2, 2, 2, 5],
+            misses=[5],
+            step=5,
+        )
+        assert _pairs(remaps) == expected
+
+
+def test_hot_excludes_pinned_and_protected_pages_on_both_sides():
+    lru = _hot_lru(hot_max_swaps=0, hot_threshold_mode="none")
+    remaps, fallback = _hot_plan(
+        lru,
+        selected=[5, 6, 9],
+        counts=[4, 4, 1],
+        misses=[5, 6, 6, 12],
+        pinned=[6, 1, 2],
+        step=5,
+    )
+    # Victims skip pinned 1/2 and protected tail 9; incoming skips pinned 6
+    # and out-of-prompt 12. The duplicate pinned miss is reported once.
+    assert [(r.victim_logical_page_id, r.logical_page_id) for r in remaps] == [(0, 5)]
+    assert fallback == [6, 12]
+    lru = _hot_lru(hot_max_swaps=0, hot_threshold_mode="none")
+    remaps, _ = _hot_plan(
+        lru, selected=[5], counts=[4], misses=[5], pinned=[0, 1, 2, 3, 4], step=5
+    )
+    assert remaps == []
+
+
+def test_hot_commit_keeps_heat_for_victim_and_incoming():
+    lru = _hot_lru(hot_max_swaps=1, hot_threshold_mode="none")
+    remaps, _ = _hot_plan(lru, selected=[1, 5], counts=[1, 3], misses=[5], step=5)
+    assert _pairs(remaps) == [(0, 5, 10, False)]
+    lru.commit(remaps, access_step=5)
+    state = lru._states[WorkerLRUKey("r0", 0, "L", 0)]
+    assert state.logical_to_block[5] == 10 and 0 not in state.logical_to_block
+    assert state.heat == {1: 1.0, 5: 3.0}
+
+
+def test_hot_validates_counts_and_policy():
+    lru = _hot_lru()
+    assert lru.wants_token_counts()
+    assert not WorkerKVLRU().wants_token_counts()
+    with pytest.raises(ValueError, match="selected_token_counts"):
+        _hot_plan(lru, selected=[1, 2], counts=[1], misses=[], step=5)
+    for bad in (
+        dict(eviction_policy="lfu"),
+        dict(eviction_policy="hot", hot_decay=1.0),
+        dict(eviction_policy="hot", hot_max_swaps=-1),
+        dict(eviction_policy="hot", hot_threshold_mode="ratio"),
+        dict(eviction_policy="hot", hot_threshold=0.5),
+        dict(eviction_policy="hot", hot_threshold_mode="absolute", hot_threshold=0.0),
+    ):
+        with pytest.raises(ValueError):
+            WorkerKVLRU(**bad)
+
+
+def test_hot_missing_counts_default_to_one_token_per_page():
+    lru = _hot_lru(hot_max_swaps=0, hot_threshold_mode="none")
+    _hot_plan(lru, selected=[2, 6], counts=None, misses=[], step=5)
+    assert lru._states[WorkerLRUKey("r0", 0, "L", 0)].heat == {2: 1.0, 6: 1.0}

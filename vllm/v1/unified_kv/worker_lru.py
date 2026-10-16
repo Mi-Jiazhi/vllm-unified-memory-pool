@@ -20,6 +20,12 @@ from pathlib import Path
 from threading import RLock
 
 REMOTE_PAGE_BLOCK_ID = -1
+# Lazy heat decay reads decay**age from a table built by repeated
+# multiplication, so the C++ planner reproduces every score bit for bit; ages
+# past the table decay to zero.
+HOT_DECAY_TABLE_SIZE = 256
+_EVICTION_POLICIES = ("lru", "hot")
+_HOT_THRESHOLD_MODES = ("none", "relative", "absolute")
 
 
 def _load_cpp_worker_lru():
@@ -59,15 +65,57 @@ def cpp_worker_lru_module():
     return _CPP_WORKER_LRU
 
 
-def make_worker_kv_lru(*, protected_sink_pages: int = 10):
+def make_worker_kv_lru(*, protected_sink_pages: int = 10, **policy):
     """Create the worker-local LRU, preferring the C++ implementation.
 
     Both implementations expose the same duck-typed surface (sync_row /
     touch / plan / commit / clear_request / clear), so callers never branch.
+    ``policy`` takes the replacement-policy keywords of
+    :meth:`UnifiedKVConfig.worker_lru_kwargs`.
     """
     if _CPP_WORKER_LRU is not None:
-        return _CPP_WORKER_LRU.WorkerLru(protected_sink_pages=protected_sink_pages)
-    return WorkerKVLRU(protected_sink_pages=protected_sink_pages)
+        return _CPP_WORKER_LRU.WorkerLru(
+            protected_sink_pages=protected_sink_pages, **policy
+        )
+    return WorkerKVLRU(protected_sink_pages=protected_sink_pages, **policy)
+
+
+@dataclass(frozen=True, slots=True)
+class HotPolicy:
+    """Parameters of the heat-score replacement policy."""
+
+    decay: float = 0.7
+    max_swaps: int = 4
+    threshold_mode: str = "relative"
+    threshold: float = 1.5
+    evict_selected: bool = True
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.decay < 1.0:
+            raise ValueError(f"hot_decay must be in (0, 1), got {self.decay}")
+        if self.max_swaps < 0:
+            raise ValueError(
+                f"hot_max_swaps must be non-negative, got {self.max_swaps}"
+            )
+        if self.threshold_mode not in _HOT_THRESHOLD_MODES:
+            raise ValueError(
+                "hot_threshold_mode must be none, relative or absolute, got "
+                f"{self.threshold_mode!r}"
+            )
+        if self.threshold_mode == "relative" and not self.threshold >= 1.0:
+            raise ValueError(
+                f"relative hot_threshold must be >= 1, got {self.threshold}"
+            )
+        if self.threshold_mode == "absolute" and not self.threshold > 0.0:
+            raise ValueError(
+                f"absolute hot_threshold must be positive, got {self.threshold}"
+            )
+
+    def decay_table(self) -> list[float]:
+        table = [1.0]
+        for _ in range(1, HOT_DECAY_TABLE_SIZE):
+            table.append(table[-1] * self.decay)
+        return table
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +139,9 @@ class WorkerLRURemap:
     victim_logical_page_id: int
     logical_page_id: int
     target_block_id: int
+    # The victim is read by the current step, so its block may only be
+    # overwritten after that step's attention for the layer.
+    victim_selected: bool = False
 
 
 @dataclass
@@ -112,6 +163,14 @@ class WorkerLRUState:
     row_snapshot: list[int] | None = None
     synced_prompt_len: int = -1
     synced_tokens_per_page: int = 0
+    # Hot policy. ``heat`` holds each prompt page's score as of the clock tick
+    # in ``heat_clock``; the live score is heat * decay**(clock - heat_clock).
+    # Keyed by logical page, independent of residency. ``clock`` advances once
+    # per distinct access step, so a re-planned step is not counted twice.
+    heat: dict[int, float] = field(default_factory=dict)
+    heat_clock: dict[int, int] = field(default_factory=dict)
+    clock: int = 0
+    heat_last_step: int | None = None
 
     def resident_pages(self) -> frozenset[int]:
         """Return logical pages currently backed by a local block."""
@@ -125,12 +184,37 @@ class WorkerKVLRU:
         self,
         *,
         protected_sink_pages: int = 10,
+        eviction_policy: str = "lru",
+        hot_decay: float = 0.7,
+        hot_max_swaps: int = 4,
+        hot_threshold_mode: str = "relative",
+        hot_threshold: float = 1.5,
+        hot_evict_selected: bool = True,
     ) -> None:
         if protected_sink_pages < 0:
             raise ValueError("protected_sink_pages must be non-negative")
+        if eviction_policy not in _EVICTION_POLICIES:
+            raise ValueError(
+                f"eviction_policy must be lru or hot, got {eviction_policy!r}"
+            )
         self._protected_sink_pages = protected_sink_pages
+        self._hot: HotPolicy | None = None
+        self._decay_table: list[float] = []
+        if eviction_policy == "hot":
+            self._hot = HotPolicy(
+                decay=float(hot_decay),
+                max_swaps=int(hot_max_swaps),
+                threshold_mode=str(hot_threshold_mode),
+                threshold=float(hot_threshold),
+                evict_selected=bool(hot_evict_selected),
+            )
+            self._decay_table = self._hot.decay_table()
         self._states: dict[WorkerLRUKey, WorkerLRUState] = {}
         self._lock = RLock()
+
+    def wants_token_counts(self) -> bool:
+        """Whether ``plan`` consumes per-page selected-token counts."""
+        return self._hot is not None
 
     def _key(
         self,
@@ -250,8 +334,13 @@ class WorkerKVLRU:
         selected_page_ids: Sequence[int],
         access_step: int,
         pinned_page_ids: Sequence[int] = (),
+        selected_token_counts: Sequence[int] | None = None,
     ) -> tuple[list[WorkerLRURemap], list[int]]:
         """Choose victims without installing replacements.
+
+        Under the hot policy ``selected_token_counts`` gives, per entry of
+        ``selected_page_ids``, how many top-k tokens landed in that page (1
+        each when omitted); the LRU policy ignores it.
 
         Already-resident miss pages get their recency/frequency refreshed in
         the committed state; non-resident misses are only *planned*, with the
@@ -276,6 +365,15 @@ class WorkerKVLRU:
             state = self._states.get(key)
             if state is None:
                 return [], [int(page_id) for page_id in miss_page_ids]
+            if self._hot is not None:
+                return self._plan_hot(
+                    state,
+                    [int(page_id) for page_id in miss_page_ids],
+                    [int(page_id) for page_id in selected_page_ids],
+                    selected_token_counts,
+                    pinned,
+                    step,
+                )
 
             logical_to_block = state.logical_to_block
             last_access = state.last_access_step
@@ -368,6 +466,146 @@ class WorkerKVLRU:
                 installed.add(page_id)
                 selected.add(page_id)
             return remaps, fallback
+
+    def _heat(self, state: WorkerLRUState, page_id: int) -> float:
+        stored = state.heat.get(page_id)
+        if stored is None:
+            return 0.0
+        age = state.clock - state.heat_clock[page_id]
+        if age >= HOT_DECAY_TABLE_SIZE:
+            return 0.0
+        return stored * self._decay_table[age]
+
+    def _update_heat(
+        self,
+        state: WorkerLRUState,
+        selected: list[int],
+        counts: Sequence[int] | None,
+        step: int,
+    ) -> None:
+        if state.heat_last_step == step:
+            return
+        if counts is not None and len(counts) != len(selected):
+            raise ValueError(
+                "selected_token_counts must match selected_page_ids length"
+            )
+        state.heat_last_step = step
+        state.clock += 1
+        prompt_pages = state.prompt_logical_pages
+        for idx, page_id in enumerate(selected):
+            count = 1 if counts is None else int(counts[idx])
+            if page_id < 0 or page_id >= prompt_pages or count <= 0:
+                continue
+            state.heat[page_id] = self._heat(state, page_id) + float(count)
+            state.heat_clock[page_id] = state.clock
+
+    def _plan_hot(
+        self,
+        state: WorkerLRUState,
+        miss: list[int],
+        selected: list[int],
+        counts: Sequence[int] | None,
+        pinned: set[int],
+        step: int,
+    ) -> tuple[list[WorkerLRURemap], list[int]]:
+        """Swap the hottest staged misses against the coldest resident pages.
+
+        Incoming candidates are this step's non-resident misses (only their
+        bytes are staged); victims are resident prompt pages, including pages
+        the step reads when ``evict_selected`` is set. Pairing runs down both
+        orders and stops at the first pair the rule rejects: incoming scores
+        only fall and victim scores only rise, so no later pair can pass.
+        """
+        hot = self._hot
+        assert hot is not None
+        self._update_heat(state, selected, counts, step)
+        key = state.key
+        logical_to_block = state.logical_to_block
+        protected = state.protected_pages
+        prompt_pages = state.prompt_logical_pages
+        selected_set = set(selected)
+
+        incoming: list[int] = []
+        seen: set[int] = set()
+        for page_id in miss:
+            if page_id in seen:
+                continue
+            seen.add(page_id)
+            if (
+                page_id in logical_to_block
+                or page_id in pinned
+                or page_id < 0
+                or page_id >= prompt_pages
+                or page_id in protected
+            ):
+                continue
+            incoming.append(page_id)
+        heat_in = {page_id: self._heat(state, page_id) for page_id in incoming}
+        incoming.sort(key=lambda page_id: (-heat_in[page_id], page_id))
+
+        victims = [
+            page_id
+            for page_id in logical_to_block
+            if page_id < prompt_pages
+            and page_id not in protected
+            and page_id not in pinned
+            and (hot.evict_selected or page_id not in selected_set)
+        ]
+        heat_out = {page_id: self._heat(state, page_id) for page_id in victims}
+        victims.sort(
+            key=lambda page_id: (
+                heat_out[page_id],
+                state.heat_clock.get(page_id, 0),
+                page_id,
+            )
+        )
+
+        limit = min(len(incoming), len(victims))
+        if hot.max_swaps > 0:
+            limit = min(limit, hot.max_swaps)
+        remaps: list[WorkerLRURemap] = []
+        installed: set[int] = set()
+        evicted: set[int] = set()
+        for idx in range(limit):
+            page_id = incoming[idx]
+            victim_page = victims[idx]
+            s_in = heat_in[page_id]
+            s_out = heat_out[victim_page]
+            if not s_in > s_out:
+                break
+            if hot.threshold_mode == "relative" and s_in < hot.threshold * s_out:
+                break
+            if hot.threshold_mode == "absolute" and s_in < hot.threshold:
+                break
+            remaps.append(
+                WorkerLRURemap(
+                    request_id=key.request_id,
+                    request_generation=key.request_generation,
+                    layer_name=key.layer_name,
+                    group_idx=key.group_idx,
+                    victim_logical_page_id=victim_page,
+                    logical_page_id=page_id,
+                    target_block_id=logical_to_block[victim_page],
+                    victim_selected=victim_page in selected_set,
+                )
+            )
+            installed.add(page_id)
+            evicted.add(victim_page)
+
+        # Same tail as the LRU plan: resident misses refresh recency, every
+        # other miss that was not installed stays transient.
+        fallback: list[int] = []
+        for page_id in miss:
+            if page_id in installed:
+                continue
+            if page_id in logical_to_block and page_id not in evicted:
+                state.last_access_step[page_id] = step
+                state.frequency[page_id] = state.frequency.get(page_id, 0) + 1
+                continue
+            fallback.append(page_id)
+            if page_id in pinned:
+                installed.add(page_id)
+        return remaps, fallback
 
     def commit(self, remaps: Sequence[WorkerLRURemap], *, access_step: int) -> None:
         """Commit successful copies and advance the namespace version."""

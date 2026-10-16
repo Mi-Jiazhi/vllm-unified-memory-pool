@@ -78,9 +78,7 @@ _DEFER_STEP_RETIRE = os.environ.get("UNIFIED_KV_DEFER_STEP_RETIRE", "1") == "1"
 # the worker falls back to ordering them behind the consuming attention (the
 # pre-existing behaviour), which is correct but serializes two readers of the
 # same staging bytes.
-_FETCH_LANDED_ORDERING = (
-    os.environ.get("UNIFIED_KV_ADMISSION_FETCH_LANDED", "1") == "1"
-)
+_FETCH_LANDED_ORDERING = os.environ.get("UNIFIED_KV_ADMISSION_FETCH_LANDED", "1") == "1"
 
 # Pull the grouping D2H's ordering edge back to the miss-detection kernel.
 # submit() runs after the peer-fetch publish has queued four more kernels
@@ -113,6 +111,7 @@ def _current_raw_stream(device_index: int) -> int:
     thread. The raw accessor returns the same handle and skips the wrapper.
     """
     return torch._C._cuda_getCurrentRawStream(device_index)
+
 
 # Capture one layer's submit() inputs to a file so the admission worker's host
 # phases can be replayed offline instead of through a full P/D benchmark. Set
@@ -275,7 +274,9 @@ def _record_replay_timing(ns: int, remaps: int) -> None:
         s.update({"calls": 0, "ns": 0, "remaps": 0, "max_ns": 0})
 
 
-def _group_pages_launcher_address() -> int:
+def _group_pages_launcher_address(
+    getter_name: str = "group_pages_waiter_address",
+) -> int:
     """Address of the peer-fetch device-grouping launcher, or 0 if unavailable.
 
     Tier 2: the per-request page grouping the admission worker needs is the
@@ -284,6 +285,9 @@ def _group_pages_launcher_address() -> int:
     cannot link it, so the address is published and called through a pointer --
     the same arrangement as :func:`_fetch_landed_waiter_address`. A zero here
     just leaves the host-side grouping in service.
+
+    ``group_pages_counts_waiter_address`` names the variant that also returns
+    per-page token counts, which a heat-scoring planner needs.
     """
     try:
         from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
@@ -293,7 +297,7 @@ def _group_pages_launcher_address() -> int:
         ext = _mps_worker.load_extension()
     except Exception:
         return 0
-    getter = getattr(ext, "group_pages_waiter_address", None)
+    getter = getattr(ext, getter_name, None)
     if getter is None:
         return 0
     try:
@@ -396,9 +400,8 @@ class AdmissionPlanTicket:
             self.received = not worker.has_plan(self.tag)
             raise
         self.received = True
-        if (
-            worker.plan_completed_count > 0
-            and not getattr(self.pipeline, "_plan_thread_logged", False)
+        if worker.plan_completed_count > 0 and not getattr(
+            self.pipeline, "_plan_thread_logged", False
         ):
             print(
                 f"ukv-admission plan executed: native_tid={worker.plan_worker_tid} "
@@ -539,21 +542,22 @@ def get_prepared_writeback_layer(layer_name, metadata, provider, persistent_cach
         return None
     context = get_forward_context()
     state = context.additional_kwargs.get("unified_kv_prepared_writeback")
-    if (
-        state is None
-        or state[0] is not getattr(context, "_unified_kv_step_token", None)
+    if state is None or state[0] is not getattr(
+        context, "_unified_kv_step_token", None
     ):
         return None
     entry = state[1].get(layer_name)
     if (
-        entry is None or entry.metadata is not metadata
+        entry is None
+        or entry.metadata is not metadata
         or entry.provider is not provider
         or entry.persistent_cache is not persistent_cache
         or entry.pin_revision != warm_pin_revision()
         or entry.worker._ledger is not entry.ledger
         or entry.ledger.incarnation != entry.incarnation
         or entry.session is not provider.peer_fetch_session
-        or entry.session._closed or not entry.session.ready
+        or entry.session._closed
+        or not entry.session.ready
     ):
         return None
     return entry
@@ -615,12 +619,23 @@ def _writeback_provider_key(provider) -> tuple | None:
 
 def prepare_unified_kv_writeback_step() -> None:
     """Prepare native layer descriptors after input updates, before model execution."""
+    # A/B probe (default 0 = off): busy-wait before any prep to measure whether
+    # this phase sits on the decode critical path. If TPOT does not move with
+    # UKV_INJECT_PREP_SPIN_MS=3, the pre-forward host work has slack.
+    spin_ms = float(os.environ.get("UKV_INJECT_PREP_SPIN_MS", "0"))
+    if spin_ms > 0:
+        deadline = time.perf_counter() + spin_ms / 1e3
+        while time.perf_counter() < deadline:
+            pass
+
     from vllm.v1.unified_kv.config import get_unified_kv_config
 
     config = get_unified_kv_config()
     if not (
-        config.split_attention_enabled and config.conserve_pool
-        and config.worker_page_placement and config.worker_placement_fast_path
+        config.split_attention_enabled
+        and config.conserve_pool
+        and config.worker_page_placement
+        and config.worker_placement_fast_path
         and is_forward_context_available()
     ):
         return
@@ -699,7 +714,9 @@ def prepare_unified_kv_writeback_step() -> None:
         session = provider.peer_fetch_session
         ledger = provider.pending_remap_coordinator()._native_writeback_ledger
         worker.bind_session(
-            session, provider.pending_remap_coordinator(), pipeline.worker_lru,
+            session,
+            provider.pending_remap_coordinator(),
+            pipeline.worker_lru,
             first_layer.kv_cache.device.index,
         )
         ids, generations, prompts, steps = sequences
@@ -721,34 +738,55 @@ def prepare_unified_kv_writeback_step() -> None:
         pin_revision, pins = warm_pin_snapshot()
         groups = [
             (
-                layer.prefix, metadata.unified_kv_group_idx,
+                layer.prefix,
+                metadata.unified_kv_group_idx,
                 metadata.block_size // layer.compress_ratio,
                 metadata.unified_kv_block_table_cpu,
                 metadata.unified_kv_block_table_gpu,
-                metadata.unified_kv_block_table_row_lens, layer.kv_cache,
+                metadata.unified_kv_block_table_row_lens,
+                layer.kv_cache,
             )
             for layer, metadata, _, _ in cohort
         ]
         prepared_groups = module.prepare_writeback_step(
-            active_ids, active_generations, producer_ids, ordinals, active_prompts,
-            active_steps, num_requests, first_metadata.unified_kv_mirror_requests,
-            first_metadata.unified_kv_row_index_map, _ARCHIVE_SOURCE_MIRRORS,
-            pins, groups,
+            active_ids,
+            active_generations,
+            producer_ids,
+            ordinals,
+            active_prompts,
+            active_steps,
+            num_requests,
+            first_metadata.unified_kv_mirror_requests,
+            first_metadata.unified_kv_row_index_map,
+            _ARCHIVE_SOURCE_MIRRORS,
+            pins,
+            groups,
         )
         incarnation = ledger.incarnation
         for (layer, metadata, layer_provider, seqs), (native, shared) in zip(
             cohort, prepared_groups, strict=True
         ):
             entries[layer.prefix] = _PreparedWritebackLayer(
-                layer.prefix, metadata.unified_kv_group_idx, native, shared,
-                metadata, layer_provider, layer.kv_cache, pipeline, worker,
-                session, ledger, incarnation, pin_revision, seqs,
+                layer.prefix,
+                metadata.unified_kv_group_idx,
+                native,
+                shared,
+                metadata,
+                layer_provider,
+                layer.kv_cache,
+                pipeline,
+                worker,
+                session,
+                ledger,
+                incarnation,
+                pin_revision,
+                seqs,
             )
     if entries:
         token = getattr(context, "_unified_kv_step_token", None)
         if token is None:
             token = object()
-            setattr(context, "_unified_kv_step_token", token)
+            context._unified_kv_step_token = token
         context.additional_kwargs["unified_kv_prepared_writeback"] = (token, entries)
 
 
@@ -849,9 +887,14 @@ class AdmissionPipeline:
         if module is None or not hasattr(module, "AdmissionWorker"):
             raise RuntimeError("AdmissionWorker extension is not available")
         self.worker_lru = worker_lru
+        wants_counts = getattr(worker_lru, "wants_token_counts", lambda: False)()
         self._worker = module.AdmissionWorker(
-            worker_lru, _fetch_landed_waiter_address(),
+            worker_lru,
+            _fetch_landed_waiter_address(),
             _group_pages_launcher_address(),
+            _group_pages_launcher_address("group_pages_counts_waiter_address")
+            if wants_counts
+            else 0,
         )
         self._tag = 0
         self._pending: dict[int, tuple] = {}
@@ -871,8 +914,8 @@ class AdmissionPipeline:
 
     @property
     def has_pending(self) -> bool:
-        return bool(self._pending) or self._plan_ticket is not None or bool(
-            self._parked
+        return (
+            bool(self._pending) or self._plan_ticket is not None or bool(self._parked)
         )
 
     def _park_writeback(self, ticket) -> None:
@@ -945,16 +988,30 @@ class AdmissionPipeline:
         self._worker.mark_inputs_ready(layer_name)
 
     def _writeback_request_metadata(
-        self, *, provider, metadata, group_idx, request_ids, request_generations,
-        prompt_lens, access_steps, tokens_per_page, num_requests, block_table_cpu,
-        block_table_row_lens, row_index_map,
+        self,
+        *,
+        provider,
+        metadata,
+        group_idx,
+        request_ids,
+        request_generations,
+        prompt_lens,
+        access_steps,
+        tokens_per_page,
+        num_requests,
+        block_table_cpu,
+        block_table_row_lens,
+        row_index_map,
     ) -> _WritebackRequestMetadata:
         context = get_forward_context() if is_forward_context_available() else None
         cache = None
         step_token = None
         owners = (
-            block_table_cpu, block_table_row_lens, row_index_map,
-            metadata.unified_kv_mirror_requests, metadata.unified_kv_block_table_gpu,
+            block_table_cpu,
+            block_table_row_lens,
+            row_index_map,
+            metadata.unified_kv_mirror_requests,
+            metadata.unified_kv_block_table_gpu,
             provider.peer_fetch_session,
             getattr(provider, "_peer_fetch_request_ids", None),
         )
@@ -962,15 +1019,19 @@ class AdmissionPipeline:
             step_token = getattr(context, "_unified_kv_step_token", None)
             if step_token is None:
                 step_token = object()
-                setattr(context, "_unified_kv_step_token", step_token)
+                context._unified_kv_step_token = step_token
             state = context.additional_kwargs.get("unified_kv_writeback_requests")
             if state is None or state[0] is not step_token:
                 state = (step_token, {})
                 context.additional_kwargs["unified_kv_writeback_requests"] = state
             _, cache = state
             key = (
-                id(self), group_idx, tokens_per_page, num_requests,
-                tuple(id(owner) for owner in owners), tuple(request_ids),
+                id(self),
+                group_idx,
+                tokens_per_page,
+                num_requests,
+                tuple(id(owner) for owner in owners),
+                tuple(request_ids),
                 tuple(request_generations) if request_generations is not None else None,
                 tuple(prompt_lens) if prompt_lens is not None else None,
                 tuple(access_steps),
@@ -993,7 +1054,8 @@ class AdmissionPipeline:
                 raise RuntimeError("native admission row index is out of range")
             generation = (
                 int(request_generations[ordinal])
-                if request_generations is not None else 0
+                if request_generations is not None
+                else 0
             )
             length = int(lengths[index])
             ordinals.append(ordinal)
@@ -1003,25 +1065,54 @@ class AdmissionPipeline:
             indices.append(index)
             row_lens.append(length)
             prompts.append(
-                int(prompt_lens[ordinal]) if prompt_lens is not None
+                int(prompt_lens[ordinal])
+                if prompt_lens is not None
                 else length * tokens_per_page
             )
             steps.append(int(access_steps[ordinal]))
             signature.append((rid, generation, index, length))
         result = _WritebackRequestMetadata(
-            group_idx, ordinals, ids, generations, producer_ids, indices, row_lens,
-            prompts, steps, tuple(signature), step_token, owners,
+            group_idx,
+            ordinals,
+            ids,
+            generations,
+            producer_ids,
+            indices,
+            row_lens,
+            prompts,
+            steps,
+            tuple(signature),
+            step_token,
+            owners,
         )
         if cache is not None:
             cache[key] = result
         return result
 
     def submit_writeback(
-        self, *, prepared, provider, writeback_worker, metadata,
-        persistent_kv_cache, page_ids, remote_pages, token_to_req, is_valid,
-        layer_name, group_idx, request_ids, request_generations, prompt_lens,
-        access_steps, tokens_per_page, num_requests, block_table_cpu,
-        block_table_row_lens, row_index_map, prepared_step=None,
+        self,
+        *,
+        prepared,
+        provider,
+        writeback_worker,
+        metadata,
+        persistent_kv_cache,
+        page_ids,
+        remote_pages,
+        token_to_req,
+        is_valid,
+        layer_name,
+        group_idx,
+        request_ids,
+        request_generations,
+        prompt_lens,
+        access_steps,
+        tokens_per_page,
+        num_requests,
+        block_table_cpu,
+        block_table_row_lens,
+        row_index_map,
+        prepared_step=None,
     ):
         if self._plan_ticket is not None or self._pending:
             raise RuntimeError("admission pipeline already has an unretired task")
@@ -1046,8 +1137,13 @@ class AdmissionPipeline:
             prepared.admission_plan_discard = ticket.discard
             try:
                 ticket.task = writeback_worker.submit_prepared_plan(
-                    prepared_step, prepared, self._worker, page_ids, remote_pages,
-                    token_to_req, is_valid,
+                    prepared_step,
+                    prepared,
+                    self._worker,
+                    page_ids,
+                    remote_pages,
+                    token_to_req,
+                    is_valid,
                     _current_raw_stream(persistent_kv_cache.device.index),
                 )
                 return ticket
@@ -1058,7 +1154,9 @@ class AdmissionPipeline:
                 raise
         coordinator = provider.pending_remap_coordinator()
         writeback_worker.bind_session(
-            provider.peer_fetch_session, coordinator, self.worker_lru,
+            provider.peer_fetch_session,
+            coordinator,
+            self.worker_lru,
             persistent_kv_cache.device.index,
         )
         # Native planning snapshots rows only after checking actual predecessor
@@ -1068,12 +1166,18 @@ class AdmissionPipeline:
             writeback_worker.drain(phase="host_enqueued")
         module = cpp_worker_lru_module()
         request_metadata = self._writeback_request_metadata(
-            provider=provider, metadata=metadata, group_idx=group_idx,
-            request_ids=request_ids, request_generations=request_generations,
-            prompt_lens=prompt_lens, access_steps=access_steps,
-            tokens_per_page=tokens_per_page, num_requests=num_requests,
+            provider=provider,
+            metadata=metadata,
+            group_idx=group_idx,
+            request_ids=request_ids,
+            request_generations=request_generations,
+            prompt_lens=prompt_lens,
+            access_steps=access_steps,
+            tokens_per_page=tokens_per_page,
+            num_requests=num_requests,
             block_table_cpu=block_table_cpu,
-            block_table_row_lens=block_table_row_lens, row_index_map=row_index_map,
+            block_table_row_lens=block_table_row_lens,
+            row_index_map=row_index_map,
         )
         ordinals = request_metadata.ordinals
         ids = request_metadata.request_ids
@@ -1085,40 +1189,63 @@ class AdmissionPipeline:
         pins = warm_pin_groups(group_idx)
         warm_pins = [pins.get((rid, gen), ()) for rid, gen in zip(ids, generations)]
         spec = module.WritebackTaskSpec(
-            layer_name, group_idx, int(prepared.fetch_seq or 0),
-            prepared.staging_slot_base, prepared.staging_slot_count,
-            prepared.compact_slots, ids, generations, request_metadata.producer_ids,
-            indices, row_lens, warm_pins, block_table_cpu, prepared.staging_cache,
+            layer_name,
+            group_idx,
+            int(prepared.fetch_seq or 0),
+            prepared.staging_slot_base,
+            prepared.staging_slot_count,
+            prepared.compact_slots,
+            ids,
+            generations,
+            request_metadata.producer_ids,
+            indices,
+            row_lens,
+            warm_pins,
+            block_table_cpu,
+            prepared.staging_cache,
             persistent_kv_cache,
         )
         # Identifies the fetch whose bytes these copies read. Without it the
         # worker falls back to ordering them behind the caller's stream.
-        spec.control_ptr, spec.fetch_seq = _fetch_landed_inputs(
-            prepared, provider
-        )
+        spec.control_ptr, spec.fetch_seq = _fetch_landed_inputs(prepared, provider)
         ticket = AdmissionWritebackTicket(self, prepared, writeback_worker, provider)
         self._plan_ticket = ticket
         prepared.admission_plan_discard = ticket.discard
         try:
             args = dict(
-                spec=spec, table_gpu=metadata.unified_kv_block_table_gpu,
-                metadata=metadata, request_metadata=request_metadata,
+                spec=spec,
+                table_gpu=metadata.unified_kv_block_table_gpu,
+                metadata=metadata,
+                request_metadata=request_metadata,
                 stream=_current_raw_stream(persistent_kv_cache.device.index),
             )
             if prepared.compact_slots:
                 plan = module.WritebackPlanSpec(
-                    page_ids, remote_pages, token_to_req, is_valid, num_requests,
-                    ordinals, prompts, steps, tokens_per_page,
+                    page_ids,
+                    remote_pages,
+                    token_to_req,
+                    is_valid,
+                    num_requests,
+                    ordinals,
+                    prompts,
+                    steps,
+                    tokens_per_page,
                     prepared.staging_partition,
                 )
                 ticket.task = writeback_worker.submit_plan(
-                    **args, plan=plan, planner=self._worker,
+                    **args,
+                    plan=plan,
+                    planner=self._worker,
                 )
             else:
+                counts = [] if _wants_token_counts(self.worker_lru) else None
                 selected, missed = group_pages_by_request(
-                    page_ids=page_ids, remote_pages=remote_pages,
-                    token_to_req=token_to_req, is_valid=is_valid,
+                    page_ids=page_ids,
+                    remote_pages=remote_pages,
+                    token_to_req=token_to_req,
+                    is_valid=is_valid,
                     num_requests=num_requests,
+                    token_counts=counts,
                 )
                 slots = {
                     (key.request_id, key.request_generation, key.logical_page_id): slot
@@ -1128,41 +1255,69 @@ class AdmissionPipeline:
                 plans, sources = [], []
                 for n, ordinal in enumerate(ordinals):
                     rid, generation = ids[n], generations[n]
-                    row = block_table_cpu[indices[n], :row_lens[n]].tolist()
-                    identity = dict(request_id=rid, request_generation=generation,
-                                    layer_name=layer_name, group_idx=group_idx)
+                    row = block_table_cpu[indices[n], : row_lens[n]].tolist()
+                    identity = dict(
+                        request_id=rid,
+                        request_generation=generation,
+                        layer_name=layer_name,
+                        group_idx=group_idx,
+                    )
                     self.worker_lru.sync_row(
-                        **identity, block_row=row, prompt_len=prompts[n],
-                        tokens_per_page=tokens_per_page, access_step=steps[n],
+                        **identity,
+                        block_row=row,
+                        prompt_len=prompts[n],
+                        tokens_per_page=tokens_per_page,
+                        access_step=steps[n],
                     )
                     self.worker_lru.touch(
-                        **identity, logical_page_ids=selected[ordinal],
+                        **identity,
+                        logical_page_ids=selected[ordinal],
                         access_step=steps[n],
                     )
                     pinned = set(spec.warm_pins[n]) | {
-                        page for request, gen, layer, group, page in pending_pins
-                        if (request, gen, layer, group) == (rid, generation,
-                                                           layer_name, group_idx)
+                        page
+                        for request, gen, layer, group, page in pending_pins
+                        if (request, gen, layer, group)
+                        == (rid, generation, layer_name, group_idx)
                     }
                     remaps, fallback = self.worker_lru.plan(
-                        **identity, miss_page_ids=missed[ordinal],
-                        selected_page_ids=selected[ordinal], access_step=steps[n],
+                        **identity,
+                        miss_page_ids=missed[ordinal],
+                        selected_page_ids=selected[ordinal],
+                        access_step=steps[n],
                         pinned_page_ids=sorted(pinned),
+                        **(
+                            {"selected_token_counts": counts[ordinal]}
+                            if counts is not None
+                            else {}
+                        ),
                     )
                     accepted = []
                     for remap in remaps:
                         slot = slots.get((rid, generation, remap.logical_page_id))
-                        if slot is None:
+                        # This submission's writeback edge is recorded before
+                        # the layer's attention, so it cannot order the install
+                        # over a victim that attention still reads.
+                        if slot is None or getattr(remap, "victim_selected", False):
                             fallback.append(remap.logical_page_id)
                         else:
                             accepted.append(remap)
                             sources.append(slot)
-                    plans.append(module.AdmitPlanResult(
-                        rid, generation, steps[n], accepted, fallback,
-                        indices[n], spec.row_lens[n],
-                    ))
+                    plans.append(
+                        module.AdmitPlanResult(
+                            rid,
+                            generation,
+                            steps[n],
+                            accepted,
+                            fallback,
+                            indices[n],
+                            spec.row_lens[n],
+                        )
+                    )
                 ticket.task = writeback_worker.submit_plans(
-                    **args, plans=plans, absolute_source_slots=sources,
+                    **args,
+                    plans=plans,
+                    absolute_source_slots=sources,
                 )
             return ticket
         except BaseException:
@@ -1204,7 +1359,8 @@ class AdmissionPipeline:
         )
         prompts = (
             tuple(int(p) for p in prompt_lens[:num_requests])
-            if prompt_lens is not None else None
+            if prompt_lens is not None
+            else None
         )
         steps = tuple(int(s) for s in access_steps[:num_requests])
         pins = {}
@@ -1607,8 +1763,7 @@ def _record_remap_count(count: int) -> None:
     if s["drains"] % _REMAP_LOG_EVERY == 0:
         n = s["drains"]
         print(
-            f"ukv-admission remaps: n={n} mean={s['remaps'] / n:.1f} "
-            f"max={s['max']}",
+            f"ukv-admission remaps: n={n} mean={s['remaps'] / n:.1f} max={s['max']}",
             flush=True,
         )
 
@@ -1690,8 +1845,7 @@ def _admission_pin_cores(count: int = 1) -> list[int] | None:
     if main_cpu is None or len(allowed) < 2:
         return None
     main_siblings = _read_cpulist(
-        f"/sys/devices/system/cpu/cpu{main_cpu}/topology/"
-        "thread_siblings_list"
+        f"/sys/devices/system/cpu/cpu{main_cpu}/topology/thread_siblings_list"
     )
     if main_siblings is None:
         main_siblings = {main_cpu}
@@ -1716,8 +1870,7 @@ def _admission_pin_cores(count: int = 1) -> list[int] | None:
     by_physical_core: dict[frozenset, int] = {}
     for cpu in sorted(candidates):
         siblings = _read_cpulist(
-            f"/sys/devices/system/cpu/cpu{cpu}/topology/"
-            "thread_siblings_list"
+            f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
         )
         key = frozenset(siblings) if siblings else frozenset({cpu})
         by_physical_core.setdefault(key, cpu)
@@ -1726,8 +1879,7 @@ def _admission_pin_cores(count: int = 1) -> list[int] | None:
 
     def _physical_core_of(cpu: int) -> frozenset:
         siblings = _read_cpulist(
-            f"/sys/devices/system/cpu/cpu{cpu}/topology/"
-            "thread_siblings_list"
+            f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
         )
         return frozenset(siblings) if siblings else frozenset({cpu})
 
@@ -2027,8 +2179,12 @@ def _report_blocked_step(copy_worker) -> None:
     if state["count"] % 50 == 0:
         sys.stderr.write(
             "ukv-writeback blocked: steps=%d mean=%.3fms worst=%.3fms\n"
-            % (state["count"], state["total_ns"] / state["count"] / 1e6,
-               state["worst_ns"] / 1e6))
+            % (
+                state["count"],
+                state["total_ns"] / state["count"] / 1e6,
+                state["worst_ns"] / 1e6,
+            )
+        )
         sys.stderr.flush()
 
 
@@ -2037,6 +2193,7 @@ def _unique_pages_by_request(
     token_to_req: torch.Tensor,
     keep_token: torch.Tensor,
     num_requests: int,
+    token_counts: list[list[int]] | None = None,
 ) -> list[list[int]]:
     """Group distinct non-negative page ids by owning request.
 
@@ -2048,6 +2205,8 @@ def _unique_pages_by_request(
             excluded so stale selections never enter the LRU.
         num_requests: Number of decode requests; out-of-range request
             indices are dropped defensively.
+        token_counts: When given, filled with ``num_requests`` lists holding
+            the number of kept entries per returned page.
 
     Returns:
         ``num_requests`` sorted lists of distinct page ids.
@@ -2058,8 +2217,16 @@ def _unique_pages_by_request(
     mask = keep_token.unsqueeze(1) & (page >= 0) & (req >= 0) & (req < num_requests)
     # ``unique`` sorts by key, i.e. by (request, page), so one host transfer
     # plus C-speed span slicing replaces a per-element Python grouping loop.
-    keys = torch.unique((req * _REQ_KEY_STRIDE + page)[mask]).cpu()
+    flat_keys = (req * _REQ_KEY_STRIDE + page)[mask]
+    if token_counts is not None:
+        keys, key_counts = torch.unique(flat_keys, return_counts=True)
+        keys, flat_counts = keys.cpu(), key_counts.cpu().tolist()
+        token_counts.clear()
+    else:
+        keys, flat_counts = torch.unique(flat_keys).cpu(), None
     if keys.numel() == 0:
+        if token_counts is not None:
+            token_counts.extend([] for _ in range(num_requests))
         return [[] for _ in range(num_requests)]
     key_reqs = torch.div(keys, _REQ_KEY_STRIDE, rounding_mode="floor")
     flat_pages = (keys - key_reqs * _REQ_KEY_STRIDE).tolist()
@@ -2068,6 +2235,8 @@ def _unique_pages_by_request(
     offset = 0
     for count in counts:
         grouped.append(flat_pages[offset : offset + count])
+        if token_counts is not None:
+            token_counts.append(flat_counts[offset : offset + count])
         offset += count
     return grouped
 
@@ -2079,6 +2248,7 @@ def group_pages_by_request(
     token_to_req: torch.Tensor,
     is_valid: torch.Tensor,
     num_requests: int,
+    token_counts: list[list[int]] | None = None,
 ) -> tuple[list[list[int]], list[list[int]]]:
     """Aggregate selected and miss pages per request with one device pass.
 
@@ -2087,23 +2257,41 @@ def group_pages_by_request(
     When the C++ extension is loaded the raw page tensors are copied into
     one pinned staging buffer behind a single stream synchronization and
     the dedup/sort runs on plain integers instead of device-side uniques.
+
+    ``token_counts``, when given, is filled with the number of valid top-k
+    slots per selected page, aligned with the selected lists.
     """
     cpp = cpp_worker_lru_module()
     if cpp is not None:
-        selected, missed = cpp.group_pages_by_request(
-            page_ids, remote_pages, token_to_req, is_valid, num_requests
+        if token_counts is None:
+            selected, missed = cpp.group_pages_by_request(
+                page_ids, remote_pages, token_to_req, is_valid, num_requests
+            )
+            return selected, missed
+        selected, missed, counts = cpp.group_pages_by_request(
+            page_ids,
+            remote_pages,
+            token_to_req,
+            is_valid,
+            num_requests,
+            with_counts=True,
         )
+        token_counts[:] = counts
         return selected, missed
     num_tokens = token_to_req.shape[0]
     keep = is_valid.to(torch.bool) & (token_to_req >= 0) & (token_to_req < num_requests)
     req = token_to_req.to(torch.int64)
     selected = _unique_pages_by_request(
-        page_ids.reshape(num_tokens, -1), req, keep, num_requests
+        page_ids.reshape(num_tokens, -1), req, keep, num_requests, token_counts
     )
     missed = _unique_pages_by_request(
         remote_pages.reshape(num_tokens, -1), req, keep, num_requests
     )
     return selected, missed
+
+
+def _wants_token_counts(worker_lru) -> bool:
+    return bool(getattr(worker_lru, "wants_token_counts", lambda: False)())
 
 
 def accept_worker_remaps(
@@ -2222,12 +2410,14 @@ def admit_worker_pages(
             ``compact_slot_copy`` is None, so conservation writebacks keep
             working on the fallback fetch path.
     """
+    counts_by_req = [] if _wants_token_counts(worker_lru) else None
     selected_by_req, miss_by_req = group_pages_by_request(
         page_ids=page_ids,
         remote_pages=remote_pages,
         token_to_req=token_to_req,
         is_valid=is_valid,
         num_requests=num_requests,
+        token_counts=counts_by_req,
     )
     batched_plan = getattr(worker_lru, "admit_plan", None)
     if (
@@ -2268,6 +2458,11 @@ def admit_worker_pages(
             selected_by_req=selected_by_req,
             miss_by_req=miss_by_req,
             tokens_per_page=tokens_per_page,
+            **(
+                {"selected_counts_by_req": counts_by_req}
+                if counts_by_req is not None
+                else {}
+            ),
         )
         page_key_map: Mapping[tuple[str, int], Any] | None = None
         staged_slots: list[int] = []
@@ -2401,6 +2596,11 @@ def admit_worker_pages(
             selected_page_ids=selected_pages,
             access_step=access_step,
             pinned_page_ids=pinned_pages,
+            **(
+                {"selected_token_counts": counts_by_req[req_idx]}
+                if counts_by_req is not None
+                else {}
+            ),
         )
         if not remaps:
             continue

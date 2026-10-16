@@ -102,6 +102,7 @@ def page_sha256(kv_tensor: "torch.Tensor", block_id: int) -> str:
         page.detach().contiguous().cpu().numpy().tobytes()
     ).hexdigest()[:16]
 
+
 # Bound on NIXL-lease renewals for unified-KV requests: each renewal adds
 # _lease_extension (~20s), so 150 renewals bounds a leaked request's block
 # hold at ~50 minutes — far beyond any decode, short of a process lifetime.
@@ -2362,9 +2363,7 @@ class NixlBaseConnectorWorker:
         """
         raise NotImplementedError
 
-    def _refresh_unified_kv_lease_exempt(
-        self, metadata: NixlConnectorMetadata
-    ) -> None:
+    def _refresh_unified_kv_lease_exempt(self, metadata: NixlConnectorMetadata) -> None:
         """Refresh the live peer-fetch binding set used by the lease expiry.
 
         The producer scheduler republishes the ids each step; an id that was
@@ -3118,6 +3117,8 @@ class NixlBaseConnectorWorker:
             "writeback_pending": totals["pending"],
             "writeback_transient_fallbacks": totals["transient_fallbacks"]
             - last.get("transient_fallbacks", 0),
+            "writeback_descriptor_fallbacks": totals["descriptor_fallbacks"]
+            - last.get("descriptor_fallbacks", 0),
             "writeback_bounded_wait_count": totals["bounded_wait_count"]
             - last.get("bounded_wait_count", 0),
             "writeback_bounded_wait_time_ns": totals["bounded_wait_time_ns"]

@@ -1,0 +1,611 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Token-granular miss buffer for partial-residency CSA decode.
+
+Sparse decode reads a few hundred selected tokens per request and layer, and
+most non-resident pages contribute only one or two of them. Fetching whole
+pages for those tokens costs the producer copy time the decode step waits
+for. The buffer keeps, per request and CSA layer, a small set of individual
+tokens that recently missed; a token found there is read locally, and a page
+is fetched only when one of its selected tokens is in neither the resident
+pool nor the buffer. Prompt KV never changes after prefill, so the buffer is
+a read-only cache: entries are overwritten without any writeback.
+
+Storage: each request owns ``slots / page_size`` bundle blocks (allocated by
+the scheduler with the warm pages). Because the bundle gives every CSA layer
+the same physical blocks at the layer's own byte offset, buffer slot ``j`` of
+any layer is token ``j % page`` of block ``blocks[j // page]`` in that layer's
+KV view, so the ordinary local attention pass reads buffered tokens with no
+kernel change.
+
+Directory, per (buffer id, layer), ``slots`` entries:
+
+* ``tags``: buffered logical compressed-token index, ``-1`` when empty;
+* ``last``: the request's sequence length at the entry's latest hit or fill;
+* ``score``: LRFU score as of ``last`` (``sum(decay ** (now - t))``).
+
+Two device kernels (``csrc/unified_kv_detect``) maintain it inside the step:
+the miss detect resolves buffered tokens to their slots and refreshes their
+entries, and ``tokbuf_fill`` copies this step's still-missing tokens out of
+the staging arena after the remote pass. :func:`reference_detect` and
+:func:`reference_fill` define their semantics exactly.
+
+Fill placement (``fill_mode``) for every CSA layer but the last, which always
+fills inline so no fill outlives its step:
+
+* ``inline``: on the compute stream right after the layer's remote pass;
+* ``stream``: on a side stream forked after the remote pass, overlapping the
+  following o_proj/MoE; the next CSA layer joins it (:meth:`join_fill`)
+  before its fetch can claim a staging partition;
+* ``merged``: deferred into the next CSA layer's detect launch
+  (:meth:`take_deferred_fill`); the staging partition it reads is reused only
+  eight layers later.
+
+Off-line placements run after the next layer's indexer has overwritten the
+top-k buffer shared by all CSA layers, so detect also saves each layer's
+still-missing token ids (:meth:`candidates`).
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+POLICY_LRU = 0
+POLICY_LRFU = 1
+POLICY_IDS = {"lru": POLICY_LRU, "lrfu": POLICY_LRFU}
+
+# Per-layer device counters, in this order.
+STAT_NAMES = (
+    "remote_tokens",  # selected tokens on non-resident pages, before the buffer
+    "hits",
+    "inserts",
+    "evictions",  # inserts that replaced a live entry
+    "invalidations",  # entries dropped because their page became resident
+    "dropped",  # missing tokens not buffered for lack of evictable entries
+    "detect_rows",
+    "fill_mismatch",  # rows whose remote index count disagreed with detect
+)
+NUM_STATS = len(STAT_NAMES)
+
+# fp8_ds_mla paged layout: per page, ``page_block`` value rows of 576 bytes
+# (448 fp8 NoPE + 128 bf16 RoPE) followed by ``page_block`` 8-byte scale rows.
+VALUE_BYTES = 576
+SCALE_BYTES = 8
+TOKEN_BYTES = VALUE_BYTES + SCALE_BYTES
+
+_LAYER_ORDINALS: dict[str, int] = {}
+_TOKEN_BUFFER: TokenBuffer | None = None
+
+
+def register_token_buffer_layer(layer_name: str) -> int:
+    """Return the directory ordinal of a CSA layer, assigning it on first use.
+
+    Layers register in model construction order, which every rank shares.
+    """
+    return _LAYER_ORDINALS.setdefault(layer_name, len(_LAYER_ORDINALS))
+
+
+def num_token_buffer_layers() -> int:
+    return len(_LAYER_ORDINALS)
+
+
+def token_buffer_layer_names() -> list[str]:
+    """Registered CSA layer names, in directory ordinal order."""
+    return sorted(_LAYER_ORDINALS, key=_LAYER_ORDINALS.__getitem__)
+
+
+def get_token_buffer() -> TokenBuffer | None:
+    return _TOKEN_BUFFER
+
+
+def set_token_buffer(buffer: TokenBuffer | None) -> None:
+    global _TOKEN_BUFFER
+    _TOKEN_BUFFER = buffer
+
+
+FILL_MODES = ("inline", "stream", "merged")
+
+
+@dataclass(frozen=True)
+class DeferredFill:
+    """One layer's fill, held until the next CSA layer's detect launch."""
+
+    launch_args: tuple  # tokbuf_fill arguments
+    consumed_event: torch.cuda.Event | None
+
+    @property
+    def merged_args(self) -> tuple:
+        """The fill-only arguments of ``detect_fill_tokbuf``.
+
+        The step metadata and directory tensors come from the detect.
+        """
+        args = self.launch_args
+        return (*args[0:5], args[7], args[8], args[17])
+
+    def record_consumed(self) -> None:
+        if self.consumed_event is not None:
+            self.consumed_event.record(torch.cuda.current_stream())
+
+
+@dataclass(frozen=True)
+class TokenBufferTables:
+    """Device tensors one detect/fill launch reads."""
+
+    tags: torch.Tensor  # int32 [ids, layers, slots]
+    last: torch.Tensor  # int32 [ids, layers, slots]
+    score: torch.Tensor  # float32 [ids, layers, slots]
+    blocks: torch.Tensor  # int32 [ids, slots // page_block]
+    row_ids: torch.Tensor  # int32 [max_rows]; -1 = no buffer
+    stats: torch.Tensor  # int64 [layers, NUM_STATS]
+    slots: int
+    page_block: int
+    policy: int
+    log2_decay: float
+
+
+class TokenBuffer:
+    """Worker-side owner of the buffer directory and buffer-id lifecycle.
+
+    A buffer id follows a request, not a persistent-batch row, so batch
+    reordering never moves directory state; :meth:`sync_rows` publishes the
+    row -> id map for the step's batch.
+    """
+
+    def __init__(
+        self,
+        *,
+        slots: int,
+        page_block: int,
+        max_ids: int,
+        max_rows: int,
+        policy: str,
+        decay: float,
+        device: torch.device,
+        min_batch: int = 0,
+        fill_mode: str = "inline",
+    ) -> None:
+        if slots <= 0 or slots % page_block != 0:
+            raise ValueError(
+                f"token buffer slots {slots} must be a positive multiple of "
+                f"the page size {page_block}."
+            )
+        if policy not in POLICY_IDS:
+            raise ValueError(f"unknown token buffer policy {policy!r}")
+        if fill_mode not in FILL_MODES:
+            raise ValueError(f"unknown token buffer fill mode {fill_mode!r}")
+        self.slots = slots
+        self.page_block = page_block
+        self.blocks_per_id = slots // page_block
+        self.max_ids = max_ids
+        self.max_rows = max_rows
+        self.policy = POLICY_IDS[policy]
+        self.decay = decay
+        self.device = device
+        self.min_batch = min_batch
+        self.fill_mode = fill_mode
+        self._free_ids = list(range(max_ids - 1, -1, -1))
+        self._id_by_req: dict[str, int] = {}
+        self._rows_key: tuple | None = None
+        self._tables: TokenBufferTables | None = None
+        self._exhausted_warned = False
+        self._candidates: dict[tuple[int, int, int], torch.Tensor] = {}
+        self._ext = None
+        self._fill_stream: torch.cuda.Stream | None = None
+        self._fork_event: torch.cuda.Event | None = None
+        self._done_events: list[torch.cuda.Event] = []
+        # (done event, launch arguments) of the newest forked fill. The
+        # arguments stay referenced until the join so the caching allocator
+        # cannot hand their memory to the current stream while the side
+        # stream still reads it.
+        self._pending_fill: tuple[torch.cuda.Event, tuple] | None = None
+        self._deferred_fill: DeferredFill | None = None
+
+    @property
+    def num_layers(self) -> int:
+        return num_token_buffer_layers()
+
+    def active(self, num_decodes: int) -> bool:
+        """Whether a decode step of this batch size looks up and fills.
+
+        Detect and fill of one layer-step must agree: a fill after a detect
+        that skipped lookups would buffer tokens the buffer already holds.
+        """
+        return num_decodes >= self.min_batch
+
+    def tables(self) -> TokenBufferTables:
+        if self._tables is None:
+            num_layers = self.num_layers
+            if num_layers == 0:
+                raise RuntimeError("no CSA layer registered for the token buffer")
+            shape = (self.max_ids, num_layers, self.slots)
+            i32 = dict(dtype=torch.int32, device=self.device)
+            self._tables = TokenBufferTables(
+                tags=torch.full(shape, -1, **i32),
+                last=torch.zeros(shape, **i32),
+                score=torch.zeros(shape, dtype=torch.float32, device=self.device),
+                blocks=torch.zeros((self.max_ids, self.blocks_per_id), **i32),
+                row_ids=torch.full((self.max_rows,), -1, **i32),
+                stats=torch.zeros(
+                    (num_layers, NUM_STATS), dtype=torch.int64, device=self.device
+                ),
+                slots=self.slots,
+                page_block=self.page_block,
+                policy=self.policy,
+                log2_decay=math.log2(self.decay),
+            )
+            logger.info(
+                "Unified KV token buffer: %d slots x %d CSA layers x %d ids, "
+                "policy=%s decay=%s",
+                self.slots,
+                num_layers,
+                self.max_ids,
+                "lrfu" if self.policy == POLICY_LRFU else "lru",
+                self.decay,
+            )
+        return self._tables
+
+    def buffer_id(self, req_id: str) -> int | None:
+        return self._id_by_req.get(req_id)
+
+    def assign(self, req_id: str, block_ids: Sequence[int]) -> int | None:
+        """Bind a request to a fresh buffer id backed by ``block_ids``.
+
+        The directory reset is enqueued on the current stream, ahead of any
+        detect that can read the id.
+        """
+        self.release(req_id)
+        if len(block_ids) != self.blocks_per_id:
+            raise ValueError(
+                f"request {req_id!r} brought {len(block_ids)} token-buffer "
+                f"blocks, expected {self.blocks_per_id}."
+            )
+        if not self._free_ids:
+            if not self._exhausted_warned:
+                self._exhausted_warned = True
+                logger.warning(
+                    "Unified KV token buffer ids exhausted (%d); request %s "
+                    "runs without a buffer.",
+                    self.max_ids,
+                    req_id,
+                )
+            return None
+        buffer_id = self._free_ids.pop()
+        tables = self.tables()
+        tables.blocks[buffer_id].copy_(
+            torch.tensor(list(block_ids), dtype=torch.int32), non_blocking=True
+        )
+        tables.tags[buffer_id].fill_(-1)
+        self._id_by_req[req_id] = buffer_id
+        self._rows_key = None
+        return buffer_id
+
+    def release(self, req_id: str) -> None:
+        buffer_id = self._id_by_req.pop(req_id, None)
+        if buffer_id is not None:
+            self._free_ids.append(buffer_id)
+            self._rows_key = None
+
+    def sync_rows(self, req_ids: Sequence[str | None]) -> None:
+        """Publish the batch row -> buffer id map when the batch changed."""
+        key = tuple(req_ids)
+        if key == self._rows_key:
+            return
+        if len(key) > self.max_rows:
+            raise ValueError(
+                f"batch has {len(key)} rows, token buffer covers {self.max_rows}."
+            )
+        ids = [
+            -1 if req_id is None else self._id_by_req.get(req_id, -1) for req_id in key
+        ]
+        ids.extend([-1] * (self.max_rows - len(ids)))
+        self.tables().row_ids.copy_(
+            torch.tensor(ids, dtype=torch.int32), non_blocking=True
+        )
+        self._rows_key = key
+
+    def candidates(self, layer: int, rows: int, width: int) -> torch.Tensor:
+        """Detect's per-layer copy of the token ids it left remote.
+
+        Only columns detect marks remote are written; the fill reads no other.
+        """
+        key = (layer, rows, width)
+        buffer = self._candidates.get(key)
+        if buffer is None:
+            buffer = torch.empty((rows, width), dtype=torch.int32, device=self.device)
+            self._candidates[key] = buffer
+        return buffer
+
+    @property
+    def saves_candidates(self) -> bool:
+        return self.fill_mode != "inline"
+
+    def _offline(self, layer: int) -> bool:
+        # The last CSA layer fills inline: nothing after it in the step joins.
+        return layer < self.num_layers - 1
+
+    def forks_fill(self, layer: int) -> bool:
+        """Whether ``layer``'s fill runs on the side stream."""
+        return self.fill_mode == "stream" and self._offline(layer)
+
+    def defers_fill(self, layer: int) -> bool:
+        """Whether ``layer``'s fill rides on the next layer's detect launch."""
+        return self.fill_mode == "merged" and self._offline(layer)
+
+    def fork_handles(self, layer: int, ext) -> tuple[int, int, int]:
+        """Raw (side stream, fork event, done event) handles for one fill."""
+        if self._fill_stream is None:
+            # Highest priority: its CTAs take SMs as soon as the long
+            # compute-stream kernels free them, instead of queueing behind.
+            self._fill_stream = torch.cuda.Stream(
+                device=self.device, priority=torch.cuda.Stream.priority_range()[1]
+            )
+            # Raw handles exist only once an event has been recorded.
+            self._fork_event = torch.cuda.Event()
+            self._fork_event.record(self._fill_stream)
+            self._done_events = []
+            for _ in range(self.num_layers):
+                event = torch.cuda.Event()
+                event.record(self._fill_stream)
+                self._done_events.append(event)
+            self._ext = ext
+        assert self._fork_event is not None
+        return (
+            self._fill_stream.cuda_stream,
+            self._fork_event.cuda_event,
+            self._done_events[layer].cuda_event,
+        )
+
+    @property
+    def fill_stream(self) -> torch.cuda.Stream | None:
+        return self._fill_stream
+
+    def fill_forked(self, layer: int, launch_args: tuple) -> None:
+        """Record that ``layer``'s fill is in flight on the side stream.
+
+        Fills serialize on the side stream, so the newest one covers all.
+        """
+        self._pending_fill = (self._done_events[layer], launch_args)
+
+    def join_fill(self) -> None:
+        """Order the current stream behind every fill forked so far."""
+        if self._pending_fill is None:
+            return
+        self._ext.wait_event(self._pending_fill[0].cuda_event)
+        self._pending_fill = None
+
+    def defer_fill(
+        self, ext, launch_args: tuple, consumed_event: torch.cuda.Event | None
+    ) -> None:
+        """Hold one layer's fill (``tokbuf_fill`` arguments) for the next detect.
+
+        ``consumed_event`` (the fetch's staging-consumed edge) is recorded
+        when the fill is finally launched, because the fill reads staging.
+        """
+        assert self._deferred_fill is None, "a deferred fill was never launched"
+        self._ext = ext
+        self._deferred_fill = DeferredFill(launch_args, consumed_event)
+
+    def take_deferred_fill(self) -> DeferredFill | None:
+        deferred, self._deferred_fill = self._deferred_fill, None
+        return deferred
+
+    def drain_fill(self) -> None:
+        """Order work queued next on the current stream after every fill.
+
+        Joins a forked fill, or launches a deferred one inline.
+        """
+        self.join_fill()
+        deferred = self.take_deferred_fill()
+        if deferred is not None:
+            self._ext.tokbuf_fill(*deferred.launch_args)
+            deferred.record_consumed()
+
+    def snapshot_stats(self) -> dict[str, list[int]]:
+        """Per-layer counters (synchronizes the device)."""
+        if self._tables is None:
+            return {name: [] for name in STAT_NAMES}
+        self.drain_fill()
+        values = self._tables.stats.cpu().tolist()
+        return {
+            name: [row[index] for row in values]
+            for index, name in enumerate(STAT_NAMES)
+        }
+
+
+# ---------------------------------------------------------------------------
+# Reference semantics (CPU, numpy). The CUDA kernels must match these
+# element for element; tests compare the two.
+# ---------------------------------------------------------------------------
+
+
+def _decayed(score: float, last: int, now: int, log2_decay: float) -> float:
+    age = max(now - last, 0)
+    return float(np.float32(score) * np.float32(2.0 ** (log2_decay * age)))
+
+
+def reference_detect(
+    topk: np.ndarray,  # int32 [rows, width]
+    block_table: np.ndarray,  # int32 [reqs, pages]
+    token_to_req: np.ndarray,  # int32 [rows]
+    is_valid: np.ndarray,  # bool [rows]
+    page_block: int,
+    *,
+    tags: np.ndarray | None = None,  # int32 [ids, layers, slots], mutated
+    last: np.ndarray | None = None,
+    score: np.ndarray | None = None,
+    blocks: np.ndarray | None = None,  # int32 [ids, slots // page_block]
+    row_ids: np.ndarray | None = None,  # int32 [reqs]
+    seq_lens: np.ndarray | None = None,  # int32 [reqs]
+    layer: int = 0,
+    policy: int = POLICY_LRU,
+    log2_decay: float = math.log2(0.7),
+    stats: np.ndarray | None = None,  # int64 [layers, NUM_STATS], mutated
+) -> dict[str, np.ndarray]:
+    """Miss detect, compaction and slot resolution with buffer lookups."""
+    rows, width = topk.shape
+    max_pages = block_table.shape[1]
+    out = {
+        "page": np.full((rows, width), -1, np.int32),
+        "local": np.full((rows, width), -1, np.int32),
+        "remote": np.full((rows, width), -1, np.int32),
+        "mask": np.zeros((rows, width), np.uint8),
+        "global": np.full((rows, width), -1, np.int32),
+        "lens": np.zeros(rows, np.int32),
+    }
+    use_buffer = tags is not None
+    for row in range(rows):
+        valid_row = bool(is_valid[row])
+        req = int(token_to_req[row]) if valid_row else 0
+        buffer_id = -1
+        lookup: dict[int, int] = {}
+        if use_buffer and valid_row:
+            buffer_id = int(row_ids[req])
+            if buffer_id >= 0:
+                for slot, tag in enumerate(tags[buffer_id, layer]):
+                    if tag >= 0:
+                        lookup[int(tag)] = slot
+                stats[layer, 6] += 1
+        now = int(seq_lens[req]) if use_buffer and valid_row else 0
+        kept: list[int] = []
+        remote_count = 0
+        hits = 0
+        for col in range(width):
+            t = int(topk[row, col])
+            valid = valid_row and t >= 0
+            page = t // page_block if valid else -1
+            clamped = min(max(page, 0), max_pages - 1)
+            block = int(block_table[req, clamped]) if valid else 0
+            remote = valid and block < 0
+            slot_id = -1
+            if remote and buffer_id >= 0:
+                remote_count += 1
+                hit = lookup.get(t)
+                if hit is not None:
+                    hits += 1
+                    remote = False
+                    slot_id = (
+                        int(blocks[buffer_id, hit // page_block]) * page_block
+                        + hit % page_block
+                    )
+                    if policy == POLICY_LRFU:
+                        score[buffer_id, layer, hit] = np.float32(
+                            _decayed(
+                                float(score[buffer_id, layer, hit]),
+                                int(last[buffer_id, layer, hit]),
+                                now,
+                                log2_decay,
+                            )
+                            + 1.0
+                        )
+                    last[buffer_id, layer, hit] = now
+            out["page"][row, col] = page
+            out["local"][row, col] = page if valid and not remote else -1
+            out["remote"][row, col] = page if remote else -1
+            out["mask"][row, col] = 1 if remote else 0
+            if valid and not remote:
+                kept.append(
+                    slot_id if slot_id >= 0 else block * page_block + t % page_block
+                )
+        out["global"][row, : len(kept)] = kept
+        out["lens"][row] = len(kept) if valid_row else 0
+        if buffer_id >= 0:
+            stats[layer, 0] += remote_count
+            stats[layer, 1] += hits
+    return out
+
+
+def reference_fill(
+    topk: np.ndarray,  # int32 [rows, width]
+    is_remote: np.ndarray,  # uint8 [rows, width] (detect output)
+    remote_indices: np.ndarray,  # int32 [rows, width] compacted staging slots
+    remote_lens: np.ndarray,  # int32 [rows]
+    block_table: np.ndarray,
+    token_to_req: np.ndarray,
+    is_valid: np.ndarray,
+    page_block: int,
+    *,
+    tags: np.ndarray,
+    last: np.ndarray,
+    score: np.ndarray,
+    blocks: np.ndarray,
+    row_ids: np.ndarray,
+    seq_lens: np.ndarray,
+    layer: int,
+    policy: int,
+    log2_decay: float,
+    stats: np.ndarray,
+    staging_pages: np.ndarray | None = None,  # uint8 [pages, page_bytes]
+    kv_pages: np.ndarray | None = None,  # uint8 [blocks, page_bytes], mutated
+) -> None:
+    """Buffer this step's still-missing tokens from the staging arena."""
+    rows, width = topk.shape
+    slots = tags.shape[2]
+    for row in range(rows):
+        if not is_valid[row]:
+            continue
+        req = int(token_to_req[row])
+        buffer_id = int(row_ids[req])
+        if buffer_id < 0:
+            continue
+        now = int(seq_lens[req])
+        tag = tags[buffer_id, layer]
+        priority = np.empty(slots, np.float64)
+        was_live = tag >= 0
+        for slot in range(slots):
+            t = int(tag[slot])
+            if t >= 0 and int(block_table[req, t // page_block]) >= 0:
+                tag[slot] = -1
+                stats[layer, 4] += 1
+                t = -1
+            if t < 0:
+                priority[slot] = -math.inf
+            elif int(last[buffer_id, layer, slot]) == now:
+                priority[slot] = math.inf
+            elif policy == POLICY_LRU:
+                priority[slot] = float(np.float32(last[buffer_id, layer, slot]))
+            else:
+                priority[slot] = _decayed(
+                    float(score[buffer_id, layer, slot]),
+                    int(last[buffer_id, layer, slot]),
+                    now,
+                    log2_decay,
+                )
+        candidates = [
+            int(topk[row, col]) for col in range(width) if is_remote[row, col]
+        ]
+        if len(candidates) != int(remote_lens[row]):
+            stats[layer, 7] += 1
+            continue
+        order = sorted(range(slots), key=lambda s: (priority[s], s))
+        evictable = [s for s in order if priority[s] != math.inf]
+        count = min(len(candidates), len(evictable))
+        for index in range(count):
+            slot = evictable[index]
+            if was_live[slot] and tag[slot] >= 0:
+                stats[layer, 3] += 1
+            tag[slot] = candidates[index]
+            last[buffer_id, layer, slot] = now
+            score[buffer_id, layer, slot] = 1.0
+            if kv_pages is not None and staging_pages is not None:
+                src_page, src_off = divmod(int(remote_indices[row, index]), page_block)
+                dst_page = int(blocks[buffer_id, slot // page_block])
+                dst_off = slot % page_block
+                segments = ((0, VALUE_BYTES), (page_block * VALUE_BYTES, SCALE_BYTES))
+                for base, size in segments:
+                    kv_pages[
+                        dst_page, base + dst_off * size : base + (dst_off + 1) * size
+                    ] = staging_pages[
+                        src_page, base + src_off * size : base + (src_off + 1) * size
+                    ]
+        stats[layer, 2] += count
+        stats[layer, 5] += len(candidates) - count

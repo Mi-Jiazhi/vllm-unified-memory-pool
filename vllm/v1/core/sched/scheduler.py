@@ -316,6 +316,7 @@ class Scheduler(SchedulerInterface):
         self.unified_kv_require_handoff = unified_kv_config.require_handoff
         self.unified_kv_archive_enabled = unified_kv_config.archive_enabled
         self.unified_kv_replacement_enabled = unified_kv_config.replacement_enabled
+        self.unified_kv_token_buffer = unified_kv_config.token_buffer_enabled
         unified_kv_policy_map = (
             UnifiedKVPolicyMap.from_kv_cache_config(
                 unified_kv_config,
@@ -1205,6 +1206,16 @@ class Scheduler(SchedulerInterface):
                     self.kv_cache_manager.get_num_common_prefix_blocks(any_request_id)
                 )
 
+        tokbuf_block_ids: dict[str, list[int]] | None = None
+        if self.unified_kv_token_buffer:
+            tokbuf_block_ids = {}
+            for req in itertools.chain(scheduled_new_reqs, scheduled_resumed_reqs):
+                ids = self.kv_cache_manager.get_unified_kv_tokbuf_block_ids(
+                    req.request_id
+                )
+                if ids is not None:
+                    tokbuf_block_ids[req.request_id] = ids
+
         # Construct the scheduler output.
         if self.use_v2_model_runner:
             scheduled_new_reqs.extend(scheduled_resumed_reqs)
@@ -1270,6 +1281,7 @@ class Scheduler(SchedulerInterface):
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
             new_block_ids_to_zero=new_block_ids_to_zero,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+            unified_kv_tokbuf_block_ids=tokbuf_block_ids,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -3457,10 +3469,7 @@ class Scheduler(SchedulerInterface):
                 "Unified KV initial handoff released producer blocks for %s: "
                 "pages=%s recycled=%s",
                 request.request_id,
-                {
-                    group_id: len(blocks)
-                    for group_id, blocks in released_pages.items()
-                },
+                {group_id: len(blocks) for group_id, blocks in released_pages.items()},
                 {
                     group_id: len(blocks)
                     for group_id, blocks in released_recycled.items()

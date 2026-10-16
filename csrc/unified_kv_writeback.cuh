@@ -12,7 +12,10 @@
 
 namespace ukv_writeback {
 
-constexpr int UKV_WRITEBACK_MAX_ENTRIES = 32;
+// Descriptor ABI capacity; UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC picks the
+// runtime count up to this. unified_kv_lru and unified_kv_peer_fetch both embed
+// the layout, so they must be rebuilt together when it changes.
+constexpr int UKV_WRITEBACK_MAX_ENTRIES = 512;
 
 struct WritebackEntry {
   uint64_t prefill_request_id;
@@ -44,7 +47,7 @@ static_assert(offsetof(WritebackEntry, victim_logical_page_id) == 12);
 static_assert(offsetof(WritebackEntry, incoming_logical_page_id) == 16);
 static_assert(offsetof(WritebackEntry, scratch_page_id) == 20);
 static_assert(offsetof(WritebackEntry, reserved) == 24);
-static_assert(sizeof(WritebackDescriptor) == 1152);
+static_assert(sizeof(WritebackDescriptor) == 16512);
 static_assert(alignof(WritebackDescriptor) == 128);
 static_assert(offsetof(WritebackDescriptor, ready) == 0);
 static_assert(offsetof(WritebackDescriptor, entry_count) == 4);
@@ -58,8 +61,8 @@ static_assert(offsetof(WritebackDescriptor, fault_detail) == 44);
 static_assert(offsetof(WritebackDescriptor, entries) == 48);
 
 inline void check_cuda(cudaError_t error) {
-  TORCH_CHECK(error == cudaSuccess, "writeback CUDA error: ",
-              cudaGetErrorString(error));
+  TORCH_CHECK(error == cudaSuccess,
+              "writeback CUDA error: ", cudaGetErrorString(error));
 }
 
 inline void validate_descriptor(int64_t descriptor_ptr,
@@ -67,9 +70,9 @@ inline void validate_descriptor(int64_t descriptor_ptr,
                                 int64_t descriptor_slot, int64_t layer_index,
                                 int64_t required_fetch_seq,
                                 int64_t writeback_seq) {
-  TORCH_CHECK(descriptor_ptr != 0 &&
-                  static_cast<uint64_t>(descriptor_ptr) %
-                          alignof(WritebackDescriptor) == 0,
+  TORCH_CHECK(descriptor_ptr != 0 && static_cast<uint64_t>(descriptor_ptr) %
+                                             alignof(WritebackDescriptor) ==
+                                         0,
               "descriptor_ptr must be non-zero and 128-byte aligned");
   TORCH_CHECK(descriptor_slots > 0 && descriptor_slot >= 0 &&
                   descriptor_slot < descriptor_slots,
@@ -84,9 +87,9 @@ inline void validate_descriptor(int64_t descriptor_ptr,
 inline WritebackEntry make_entry(const int64_t* fields) {
   TORCH_CHECK(fields[0] > 0, "writeback producer id must be positive");
   for (int i = 1; i < 5; ++i) {
-    TORCH_CHECK(fields[i] >= 0 &&
-                    fields[i] <= std::numeric_limits<uint32_t>::max(),
-                "writeback entry fields must fit uint32");
+    TORCH_CHECK(
+        fields[i] >= 0 && fields[i] <= std::numeric_limits<uint32_t>::max(),
+        "writeback entry fields must fit uint32");
   }
   return {static_cast<uint64_t>(fields[0]), static_cast<uint32_t>(fields[1]),
           static_cast<uint32_t>(fields[2]), static_cast<uint32_t>(fields[3]),

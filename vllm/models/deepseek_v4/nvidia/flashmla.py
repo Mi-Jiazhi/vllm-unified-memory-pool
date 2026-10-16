@@ -4,6 +4,7 @@
 import json
 import os
 import re
+from collections import Counter
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -18,12 +19,12 @@ from vllm.forward_context import (
 )
 from vllm.logger import init_logger
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
+from vllm.models.deepseek_v4.common.eager_graph import _max_capture_tokens
 from vllm.models.deepseek_v4.common.ops import (
     combine_topk_swa_indices,
     compute_global_topk_indices_and_lens,
     dequantize_and_gather_k_cache,
 )
-from vllm.models.deepseek_v4.common.eager_graph import _max_capture_tokens
 from vllm.models.deepseek_v4.nvidia.ops.o_proj import (
     compute_fp8_einsum_recipe,
     deep_gemm_fp8_o_proj,
@@ -43,6 +44,7 @@ from vllm.v1.unified_kv.miss_detection import (
     MissDetectionResult,
     detect_remote_pages,
 )
+from vllm.v1.unified_kv.miss_record import get_miss_recorder
 from vllm.v1.unified_kv.peer_fetch import (
     UKV_FAULT_HOST_INELIGIBLE,
     UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT,
@@ -56,6 +58,10 @@ from vllm.v1.unified_kv.split_attention import (
     assert_disjoint_cover,
     fused_merge_and_sink,
     mask_compact_and_resolve_global,
+)
+from vllm.v1.unified_kv.token_buffer import (
+    get_token_buffer,
+    register_token_buffer_layer,
 )
 from vllm.v1.unified_kv.worker_placement import (
     EARLY_INPUTS_READY,
@@ -85,9 +91,7 @@ _ASSERT_PAGE_RANGE = os.environ.get("UNIFIED_KV_ASSERT_PAGE_RANGE", "0") == "1"
 # the stream, so it is only for offline diagnosis, never for benchmarking.
 # (The plain UNIFIED_KV_MISS_TRACE=<path> variable below belongs to the
 # complementary decode-selection trace; the two tools stay separable.)
-_MISS_TRACE_ENABLED = (
-    os.environ.get("UNIFIED_KV_MISS_TRACE_STEADY", "0") == "1"
-)
+_MISS_TRACE_ENABLED = os.environ.get("UNIFIED_KV_MISS_TRACE_STEADY", "0") == "1"
 _MISS_TRACE_STEPS_RAW = os.environ.get("UNIFIED_KV_MISS_TRACE_STEPS", "5").strip()
 _MISS_TRACE_STEPS = (
     None
@@ -112,9 +116,7 @@ _LAYER_ID_RE = re.compile(r"layers\.(\d+)\.")
 # Startup-time graph-path switches, latched at import like the trace knobs
 # above: these are launch-time env vars, and re-reading them on every decode
 # step costs several microseconds of host time on the host-bound fused path.
-_FUSED_SPLIT_GRAPH_ENABLED = (
-    os.environ.get("UNIFIED_KV_FUSED_SPLIT_GRAPH", "1") == "1"
-)
+_FUSED_SPLIT_GRAPH_ENABLED = os.environ.get("UNIFIED_KV_FUSED_SPLIT_GRAPH", "1") == "1"
 _REMOTE_TAIL_GRAPH_MODE = os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1")
 
 # The fused segment's 13 inputs are all address-verified persistent buffers;
@@ -151,9 +153,7 @@ def _log_fused_split_default_path(
         return
     if _fused_split_path_state["degraded"] or miss_trace is not None:
         return
-    if _FUSED_SPLIT_GRAPH_ENABLED is False or (
-        _REMOTE_TAIL_GRAPH_MODE != "1"
-    ):
+    if _FUSED_SPLIT_GRAPH_ENABLED is False or (_REMOTE_TAIL_GRAPH_MODE != "1"):
         return  # explicitly disabled; not a degradation
     if not getattr(ticket, "supports_in_graph_wait", False):
         return  # old extension: expected capability fallback
@@ -191,6 +191,7 @@ def _append_miss_trace(record: dict) -> None:
     except OSError:
         pass
 
+
 # Debug-only decode miss trace: when UNIFIED_KV_MISS_TRACE names a JSONL path,
 # every live CSA decode step appends the layer's selected top-k token indices
 # plus the detect's remote mask to a binary sidecar. Inert (one import-time
@@ -198,6 +199,8 @@ def _append_miss_trace(record: dict) -> None:
 _MISS_TRACE_PATH = os.environ.get("UNIFIED_KV_MISS_TRACE") or None
 _MISS_TRACE_STEPS: dict[str, int] = {}
 _MISS_TRACE_FAILED = False
+# Replay recorder (UNIFIED_KV_MISS_RECORD_DIR); see miss_record.py.
+_MISS_RECORDER = get_miss_recorder()
 
 
 def _trace_decode_miss(
@@ -279,6 +282,7 @@ def _detect_split_and_resolve_local(
     is_valid: torch.Tensor,
     detect_graph=None,
     detect_workspace: dict | None = None,
+    token_buffer_layer: int = -1,
 ):
     """Detect remote pages and resolve the local set to global slots.
 
@@ -288,6 +292,10 @@ def _detect_split_and_resolve_local(
     pages, so the fusion drops a launch, a gather, and the Python-side row
     collect. Falls back to the staged chain permanently on any failure.
 
+    With a token buffer and a ``token_buffer_layer`` ordinal, a selected
+    token on a non-resident page that the buffer holds resolves to its buffer
+    slot and counts as local; only the CUDA extension implements this.
+
     Returns ``(miss, global_local, local_lens)``.
     """
     num_decode_tokens = topk_indices.shape[0]
@@ -295,11 +303,16 @@ def _detect_split_and_resolve_local(
     num_actual = token_to_req.shape[0]
 
     detect_ext = detect_kernel_module()
-    if (
-        detect_ext is not None
-        and detect_workspace is not None
-        and topk_indices.is_cuda
+    token_buffer = get_token_buffer() if token_buffer_layer >= 0 else None
+    if token_buffer is not None and not token_buffer.active(num_decodes):
+        token_buffer = None
+    if token_buffer is not None and (
+        detect_ext is None or detect_workspace is None or not topk_indices.is_cuda
     ):
+        raise RuntimeError(
+            "The Unified KV token buffer requires the CUDA detect extension path."
+        )
+    if detect_ext is not None and detect_workspace is not None and topk_indices.is_cuda:
         # Single fused CUDA kernel: padding rows are masked by is_valid
         # in-kernel and token_to_req stays actual-sized, so the padded-replay
         # preprocessing below is unnecessary on this path — no cat, no clone,
@@ -323,7 +336,7 @@ def _detect_split_and_resolve_local(
             )
             detect_workspace[ws_key] = bufs
         page_ids, local_pages, remote_pages, is_remote_u8, glo, lens = bufs
-        detect_ext.detect_compact_global(
+        detect_args = (
             topk_indices,
             attn_metadata.block_table[:num_decodes],
             token_to_req,
@@ -336,6 +349,34 @@ def _detect_split_and_resolve_local(
             lens,
             block_size,
         )
+        if token_buffer is not None:
+            tables = token_buffer.tables()
+            directory_args = (
+                tables.tags,
+                tables.last,
+                tables.score,
+                tables.blocks,
+                tables.row_ids,
+                swa_metadata.seq_lens,
+                tables.stats,
+                token_buffer_layer,
+                tables.policy,
+                tables.log2_decay,
+                token_buffer.candidates(token_buffer_layer, num_decode_tokens, width)
+                if token_buffer.saves_candidates
+                else None,
+            )
+            deferred = token_buffer.take_deferred_fill()
+            if deferred is None:
+                detect_ext.detect_compact_global_tokbuf(*detect_args, *directory_args)
+            else:
+                # The previous CSA layer's fill shares this launch.
+                detect_ext.detect_fill_tokbuf(
+                    *detect_args, *directory_args, *deferred.merged_args
+                )
+                deferred.record_consumed()
+        else:
+            detect_ext.detect_compact_global(*detect_args)
         miss = MissDetectionResult(
             local_pages=local_pages,
             remote_pages=remote_pages,
@@ -514,14 +555,16 @@ def _pad_request_sequences(swa_metadata, num_decodes, compress_ratio=1):
         step_token = getattr(context, "_unified_kv_step_token", None)
         if step_token is None:
             step_token = object()
-            setattr(context, "_unified_kv_step_token", step_token)
+            context._unified_kv_step_token = step_token
         state = context.additional_kwargs.get("unified_kv_decode_request_sequences")
         if state is None or state[0] is not step_token:
             state = (step_token, {})
             context.additional_kwargs["unified_kv_decode_request_sequences"] = state
         cache = state[1]
         key = (
-            num_decodes, compress_ratio, request_ids,
+            num_decodes,
+            compress_ratio,
+            request_ids,
             tuple(request_generations) if request_generations is not None else None,
             tuple(prompt_lens) if prompt_lens is not None else None,
             tuple(seq_lens_cpu) if seq_lens_cpu is not None else None,
@@ -566,6 +609,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # detect/fetch/admission path and must break out of the decode
         # cudagraph; HCA (128) and ratio-0 layers record into the graph.
         self._ukv_split_layer = self.compress_ratio == 4
+        # Directory ordinal of this layer in the token buffer.
+        self._token_buffer_layer = (
+            register_token_buffer_layer(self.prefix) if self._ukv_split_layer else -1
+        )
         # Remote-tail segment graph (remote flash_mla + merge + output
         # write) and its persistent dummy inputs; created lazily.
         self._remote_tail_graph = None
@@ -775,6 +822,12 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     in_startup_pass = BreakableCUDAGraphCapture.current() is not None
                 if self._split_attention_enabled() and not in_startup_pass:
                     self._resolve_staging_provider()
+                    token_buffer = get_token_buffer()
+                    if token_buffer is not None:
+                        # The previous CSA layer's side-stream fill still reads
+                        # its staging partition; this layer's fetch may be the
+                        # next to claim one.
+                        token_buffer.join_fill()
                     # Barrier for the background block-table patch worker:
                     # patches deferred by earlier layers' admissions must be
                     # applied — Python mirror, numpy row, and the GPU write
@@ -794,6 +847,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         # re-spend the full timeout per remaining layer while
                         # the step is already doomed, turning one producer
                         # stall into a multi-minute silent hang.
+                        if token_buffer is not None:
+                            token_buffer.drain_fill()
                         return
                     # Retire pending writebacks BEFORE the miss detect runs:
                     # detect marks pages by current D residency, so a page
@@ -885,6 +940,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         is_valid,
                         detect_graph=self._detect_graph_for(),
                         detect_workspace=self._detect_ws,
+                        token_buffer_layer=getattr(self, "_token_buffer_layer", -1),
                     )
                     # The admission worker's grouping D2H reads only what
                     # detect just produced, so arm its ordering edge here
@@ -893,6 +949,14 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     # per layer). A marked layer that never reaches submit()
                     # costs nothing: the event ring reuses the slot.
                     self._mark_admission_inputs_ready(attn_metadata)
+                    if _MISS_RECORDER is not None:
+                        _MISS_RECORDER.observe(
+                            self,
+                            self.topk_indices_buffer[:num_decode_tokens],
+                            split_miss.is_remote,
+                            swa_metadata,
+                            block_size,
+                        )
                     if _MISS_TRACE_PATH is not None:
                         _trace_decode_miss(
                             self.prefix,
@@ -1238,9 +1302,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         if not EARLY_INPUTS_READY:
             return
         config = get_unified_kv_config()
-        if (
-            not config.worker_page_placement
-            or not getattr(config, "worker_placement_fast_path", False)
+        if not config.worker_page_placement or not getattr(
+            config, "worker_placement_fast_path", False
         ):
             return
         worker_lru = getattr(attn_metadata, "unified_kv_worker_lru", None)
@@ -1255,9 +1318,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             coordinator_for = getattr(
                 self._remote_staging_provider, "pending_remap_coordinator", None
             )
-            if coordinator_for is not None and getattr(
-                coordinator_for(), "_native_writeback_ledger", None
-            ) is not None:
+            if (
+                coordinator_for is not None
+                and getattr(coordinator_for(), "_native_writeback_ledger", None)
+                is not None
+            ):
                 return
             pipeline = get_conserve_admission_pipeline(worker_lru)
         else:
@@ -1637,9 +1702,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # Device-side wait for this fetch; the request block names it.
             wait_in_stream()
             self._remote_tail(
-                _local_out_buf(q.device, q.shape[2], q.dtype, q.shape[0])[
-                    : q.shape[0]
-                ],
+                _local_out_buf(q.device, q.shape[2], q.dtype, q.shape[0])[: q.shape[0]],
                 local_lse,
                 remote_indices,
                 remote_lens,
@@ -1667,9 +1730,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
         def _skip(reason: str) -> None:
             if os.environ.get("UNIFIED_KV_FUSED_CAPTURE_DEBUG", "0") == "1":
-                logger.info(
-                    "fused split capture skipped (%s): %s", self.prefix, reason
-                )
+                logger.info("fused split capture skipped (%s): %s", self.prefix, reason)
 
         capture = BreakableCUDAGraphCapture.current()
         if capture is None or capture._capturing:
@@ -1743,9 +1804,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
                 session.ensure_publish_flags(publish_flag_slot_count())
                 flag_slot = getattr(provider, "publish_flag_slot", -1)
-            self._fused_split_fn = self._fused_split_segment_factory(
-                session, flag_slot
-            )
+            self._fused_split_fn = self._fused_split_segment_factory(session, flag_slot)
             self._fused_session = session
         zero_lens, swa_indices, out_buf = self._remote_tail_scratch_for(q.device)
         topk_width = self.topk_indices_buffer.shape[-1]
@@ -1762,9 +1821,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 torch.empty((bucket, topk_width), **i32),
                 torch.empty((bucket, topk_width), **i32),
                 torch.empty((bucket, topk_width), **i32),
-                torch.empty(
-                    (bucket, topk_width), dtype=torch.uint8, device=q.device
-                ),
+                torch.empty((bucket, topk_width), dtype=torch.uint8, device=q.device),
                 torch.empty((bucket, topk_width), **i32),
                 torch.empty(bucket, **i32),
             )
@@ -1842,9 +1899,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             return False
         return True
 
-    def _fused_split_prefused(
-        self, num_decode_tokens: int, miss_trace
-    ) -> bool:
+    def _fused_split_prefused(self, num_decode_tokens: int, miss_trace) -> bool:
         """The pre-publish half of the fused-segment eligibility test.
 
         Publishing is irreversible, so the fused decision must be decidable
@@ -1873,8 +1928,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # ``_fused_split_graph is not None`` implies ``_fused_session`` was
         # set alongside it at capture, so the identity check below never
         # collapses to ``None is None``.
-        return session is not None and session is self._fused_session and getattr(
-            session, "supports_in_stream_completion", False
+        return (
+            session is not None
+            and session is self._fused_session
+            and getattr(session, "supports_in_stream_completion", False)
         )
 
     def _collect_miss_trace(
@@ -1941,11 +1998,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     "miss_page_ids": set(),
                 },
             )
-            seq_len = (
-                int(seq_lens_cpu[req_idx])
-                if seq_lens_cpu is not None
-                else None
-            )
+            seq_len = int(seq_lens_cpu[req_idx]) if seq_lens_cpu is not None else None
             requests_out.append(
                 {
                     "request_id": request_id,
@@ -1974,6 +2027,81 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             "device": topk_indices.device.index,
             "requests": requests_out,
         }
+
+    def _fill_token_buffer(
+        self,
+        *,
+        topk_indices: torch.Tensor,
+        split_miss,
+        prepared,
+        attn_metadata: DeepseekV4FlashMLAMetadata,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+        num_decodes: int,
+        num_decode_tokens: int,
+        is_valid: torch.Tensor,
+        persistent_kv_cache: torch.Tensor | None,
+        block_size: int,
+        allow_defer: bool,
+    ) -> tuple[torch.cuda.Stream | None, bool]:
+        """Copy this step's still-missing tokens into the token buffer.
+
+        Returns ``(fill_stream, deferred)``: the side stream the fill was
+        forked onto, and whether it was deferred into the next CSA layer's
+        detect launch, which then also records ``prepared.consumed_event``.
+        Both are falsy when the fill ran (or was skipped) on the current
+        stream. ``allow_defer`` is False when a consumer may wait on the
+        consumed edge before the next layer runs.
+        """
+        token_buffer = get_token_buffer()
+        layer = getattr(self, "_token_buffer_layer", -1)
+        if (
+            token_buffer is None
+            or not token_buffer.active(num_decodes)
+            or layer < 0
+            or persistent_kv_cache is None
+        ):
+            return None, False
+        tables = token_buffer.tables()
+        if token_buffer.saves_candidates:
+            topk_indices = token_buffer.candidates(
+                layer, num_decode_tokens, topk_indices.shape[-1]
+            )
+        # token_to_req stays actual-sized: the kernel reads it only for valid
+        # rows, and the padded-replay concatenation is a stream-local temporary.
+        args = (
+            topk_indices,
+            split_miss.is_remote.view(torch.uint8),
+            prepared.remote_indices.reshape(num_decode_tokens, -1),
+            prepared.remote_lens,
+            attn_metadata.block_table[:num_decodes],
+            swa_metadata.token_to_req_indices,
+            is_valid,
+            persistent_kv_cache,
+            prepared.staging_cache,
+            block_size,
+            tables.tags,
+            tables.last,
+            tables.score,
+            tables.blocks,
+            tables.row_ids,
+            swa_metadata.seq_lens,
+            tables.stats,
+            layer,
+            tables.policy,
+            tables.log2_decay,
+        )
+        ext = detect_kernel_module()
+        if allow_defer and token_buffer.defers_fill(layer):
+            token_buffer.defer_fill(
+                ext, args, getattr(prepared, "consumed_event", None)
+            )
+            return None, True
+        if token_buffer.forks_fill(layer):
+            ext.tokbuf_fill(*args, *token_buffer.fork_handles(layer, ext))
+            token_buffer.fill_forked(layer, args)
+            return token_buffer.fill_stream, False
+        ext.tokbuf_fill(*args)
+        return None, False
 
     def _forward_decode_split(
         self,
@@ -2056,7 +2184,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
         req_ids = attn_metadata.req_id_per_token[:num_decode_tokens]
         prepared_step = get_prepared_writeback_layer(
-            self.prefix, attn_metadata, self._remote_staging_provider,
+            self.prefix,
+            attn_metadata,
+            self._remote_staging_provider,
             persistent_kv_cache,
         )
         (
@@ -2065,7 +2195,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             prompt_lens,
             seq_lens_cpu,
         ) = (
-            prepared_step.request_sequences if prepared_step is not None
+            prepared_step.request_sequences
+            if prepared_step is not None
             else _pad_request_sequences(swa_metadata, num_decodes, self.compress_ratio)
         )
 
@@ -2143,9 +2274,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 coordinator_for = getattr(
                     self._remote_staging_provider, "pending_remap_coordinator", None
                 )
-                native_writeback = coordinator_for is not None and getattr(
-                    coordinator_for(), "_native_writeback_ledger", None
-                ) is not None
+                native_writeback = (
+                    coordinator_for is not None
+                    and getattr(coordinator_for(), "_native_writeback_ledger", None)
+                    is not None
+                )
                 if (
                     plan_pipeline is not None
                     and EARLY_INPUTS_READY
@@ -2173,9 +2306,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             # also refuses to re-own a partition whose event was not released,
             # so this call is what releases it.
             arena = getattr(self._remote_staging_provider, "arena", None)
-            plan_pipeline.retire_staging_partition(
-                getattr(arena, "next_partition", 0)
-            )
+            plan_pipeline.retire_staging_partition(getattr(arena, "next_partition", 0))
         # The background writeback-copy worker's deferred overwrite may still
         # read a staged source slot; order the main stream after its newest
         # submitted job before this fetch claims (and overwrites) the arena.
@@ -2250,9 +2381,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 self.prefix,
                 exc,
             )
-            get_forward_context().additional_kwargs[
-                UKV_PEER_FETCH_FAULT_CTX_KEY
-            ] = (UKV_FAULT_HOST_INELIGIBLE, 0)
+            get_forward_context().additional_kwargs[UKV_PEER_FETCH_FAULT_CTX_KEY] = (
+                UKV_FAULT_HOST_INELIGIBLE,
+                0,
+            )
             return
         try:
             page_fetch_epoch_map = getattr(prepared, "page_fetch_epoch_map", None)
@@ -2276,9 +2408,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 bt_row_lens = getattr(
                     attn_metadata, "unified_kv_block_table_row_lens", None
                 )
-                row_index_map = getattr(
-                    attn_metadata, "unified_kv_row_index_map", None
-                )
+                row_index_map = getattr(attn_metadata, "unified_kv_row_index_map", None)
                 mirror_requests = getattr(
                     attn_metadata, "unified_kv_mirror_requests", None
                 )
@@ -2405,9 +2535,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         swa_metadata.decode_swa_indices,
                         kv_cache,
                         swa_cache,
-                        prepared.remote_indices.view(
-                            num_decode_tokens, 1, -1
-                        ),
+                        prepared.remote_indices.view(num_decode_tokens, 1, -1),
                         prepared.remote_lens,
                         zero_slice,
                         swa_slice,
@@ -2581,18 +2709,50 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     )
                     output.copy_(out_buf[:num_decode_tokens])
 
+            # Buffer the tokens this step still had to fetch. Stream-ordered
+            # after the remote pass (the staged bytes have landed) and before
+            # the consumed edge that lets the staging partition be reused.
+            fill_stream, fill_deferred = None, False
+            if get_token_buffer() is not None:
+                fill_stream, fill_deferred = self._fill_token_buffer(
+                    topk_indices=topk_indices,
+                    split_miss=split_miss,
+                    prepared=prepared,
+                    attn_metadata=attn_metadata,
+                    swa_metadata=swa_metadata,
+                    num_decodes=num_decodes,
+                    num_decode_tokens=num_decode_tokens,
+                    is_valid=is_valid,
+                    persistent_kv_cache=persistent_kv_cache,
+                    block_size=block_size,
+                    # The admission worker blocks on the consumed edge.
+                    allow_defer=not async_admission,
+                )
+            fill_pending = fill_stream is not None or fill_deferred
+
             # Host half of the wait, deferred past the remote-pass launch:
             # observe terminal faults and install the STAGED residency state
             # before any admission/release below. The D2H read completes only
             # after the fetch, so the consumer kernels queued above are never
             # gated on it.
             # Every published fetch needs a consumed edge, including
-            # conservation, whose planner never waits for this event.
-            if getattr(prepared, "consumed_event", None) is not None:
+            # conservation, whose planner never waits for this event. A
+            # forked fill is a staging consumer too; its stream already
+            # trails the remote pass, so the edge is recorded there. A
+            # deferred fill records it when it is launched.
+            if getattr(prepared, "consumed_event", None) is not None and not (
+                fill_deferred
+            ):
                 if async_admission:
-                    admission_pipeline.signal_consumed(prepared)
+                    if fill_stream is None:
+                        admission_pipeline.signal_consumed(prepared)
+                    else:
+                        with torch.cuda.stream(fill_stream):
+                            admission_pipeline.signal_consumed(prepared)
                 else:
-                    prepared.consumed_event.record(torch.cuda.current_stream())
+                    prepared.consumed_event.record(
+                        fill_stream or torch.cuda.current_stream()
+                    )
             wait_host = getattr(self._remote_staging_provider, "wait_host", None)
             if wait_host is not None:
                 wait_host(prepared)
@@ -2628,6 +2788,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         # A deferred native writeback still reads this staging
                         # partition; its retirement releases the space at the
                         # boundary that reuses it.
+                        if fill_pending:
+                            get_token_buffer().drain_fill()
                         self._remote_staging_provider.release_after_current_stream(
                             prepared
                         )
@@ -2642,9 +2804,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         else 0
                     )
                     selected = split_miss.page_ids[token_to_req == req_idx].reshape(-1)
-                    selected_pages = sorted(
-                        {int(page) for page in selected.tolist() if int(page) >= 0}
+                    page_tokens = Counter(
+                        int(page) for page in selected.tolist() if int(page) >= 0
                     )
+                    selected_pages = sorted(page_tokens)
                     miss_pages = split_miss.remote_pages[
                         token_to_req == req_idx
                     ].reshape(-1)
@@ -2695,6 +2858,15 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                             if seq_lens_cpu is not None
                             else int(swa_metadata.seq_lens[req_idx].item())
                         ),
+                        **(
+                            {
+                                "selected_token_counts": [
+                                    page_tokens[page] for page in selected_pages
+                                ]
+                            }
+                            if getattr(worker_lru, "wants_token_counts", bool)()
+                            else {}
+                        ),
                     )
                     for remap in remaps:
                         page_key = next(
@@ -2723,6 +2895,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                             else int(swa_metadata.seq_lens[req_idx].item())
                         ),
                     )
+                if fill_pending:
+                    get_token_buffer().drain_fill()
                 self._remote_staging_provider.release_after_current_stream(prepared)
                 return
 
@@ -2814,6 +2988,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     (key.request_id, key.logical_page_id) for key in fresh_page_keys
                 ),
             )
+            if fill_pending:
+                get_token_buffer().drain_fill()
             self._remote_staging_provider.release_after_current_stream(prepared)
         except PeerFetchFault as fault:
             # A peer-fetch fault is terminal (no fallback), but raising here
@@ -2897,24 +3073,39 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
                 pipeline = get_conserve_admission_pipeline(worker_lru)
                 if pipeline is None:
-                    raise RuntimeError("native writeback requires its admission pipeline")
+                    raise RuntimeError(
+                        "native writeback requires its admission pipeline"
+                    )
                 ids, generations, prompts, seq_lens = _pad_request_sequences(
-                    swa_metadata, num_decodes,
+                    swa_metadata,
+                    num_decodes,
                 )
                 if prompts is not None:
-                    prompts = tuple((int(p) + self.compress_ratio - 1)
-                                    // self.compress_ratio for p in prompts)
+                    prompts = tuple(
+                        (int(p) + self.compress_ratio - 1) // self.compress_ratio
+                        for p in prompts
+                    )
                 admission_plan = pipeline.submit_writeback(
-                    prepared=prepared, provider=provider,
-                    writeback_worker=get_bg_copy_worker(), metadata=attn_metadata,
+                    prepared=prepared,
+                    provider=provider,
+                    writeback_worker=get_bg_copy_worker(),
+                    metadata=attn_metadata,
                     persistent_kv_cache=persistent_kv_cache,
-                    page_ids=split_miss.page_ids, remote_pages=split_miss.remote_pages,
-                    token_to_req=token_to_req, is_valid=is_valid,
-                    layer_name=self.prefix, group_idx=worker_group_idx,
-                    num_requests=num_decodes, request_ids=ids,
-                    request_generations=generations, prompt_lens=prompts,
-                    access_steps=(list(seq_lens) if seq_lens is not None
-                                  else swa_metadata.seq_lens[:num_decodes].tolist()),
+                    page_ids=split_miss.page_ids,
+                    remote_pages=split_miss.remote_pages,
+                    token_to_req=token_to_req,
+                    is_valid=is_valid,
+                    layer_name=self.prefix,
+                    group_idx=worker_group_idx,
+                    num_requests=num_decodes,
+                    request_ids=ids,
+                    request_generations=generations,
+                    prompt_lens=prompts,
+                    access_steps=(
+                        list(seq_lens)
+                        if seq_lens is not None
+                        else swa_metadata.seq_lens[:num_decodes].tolist()
+                    ),
                     tokens_per_page=block_size,
                     block_table_cpu=attn_metadata.unified_kv_block_table_cpu,
                     block_table_row_lens=attn_metadata.unified_kv_block_table_row_lens,
@@ -3001,10 +3192,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
 
             bg_worker = get_bg_copy_worker()
-            native_writeback = (
-                getattr(bg_worker, "is_native", False)
-                and bg_worker.supports(worker_lru, persistent_kv_cache)
-            )
+            native_writeback = getattr(
+                bg_worker, "is_native", False
+            ) and bg_worker.supports(worker_lru, persistent_kv_cache)
             # One writeback batch per layer admission: the slot is the
             # layer's own descriptor slot, entries/thunks/keys accumulate
             # per remap, and pending_flush publishes them together. The
@@ -3126,9 +3316,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 # GPU writes on the forward stream so they stay stream-ordered
                 # ahead of every later reader, exactly like an inline patch.
                 flip_stream = (
-                    torch.cuda.current_stream()
-                    if torch.cuda.is_available()
-                    else None
+                    torch.cuda.current_stream() if torch.cuda.is_available() else None
                 )
                 batch["slot"] = None
                 batch["flips"] = []
@@ -3176,9 +3364,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     if flips:
                         by_step: dict[int, list] = {}
                         for flip_remap, flip_access_step in flips:
-                            by_step.setdefault(flip_access_step, []).append(
-                                flip_remap
-                            )
+                            by_step.setdefault(flip_access_step, []).append(flip_remap)
                         if worker_patch_native is not None:
                             # Native path: the mirror update plus the
                             # persistent-table writes run inside the runner

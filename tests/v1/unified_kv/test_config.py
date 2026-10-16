@@ -327,6 +327,31 @@ def test_conservation_rejects_default_page_geometry_and_bad_capacity():
         )
 
 
+def test_conservation_writeback_capacity_defaults_and_legacy_override():
+    env = {
+        "UNIFIED_KV": "1",
+        "UNIFIED_KV_ROLE": "producer",
+        "UNIFIED_KV_PEER_FETCH": "1",
+        "UNIFIED_KV_CONSERVE_POOL": "1",
+        "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": "16",
+        "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+    }
+    config = get_unified_kv_config(env)
+    assert config.writeback_descriptor_slots == 24
+    assert config.writeback_entries_per_desc == 300
+    assert config.writeback_scratch_pages == 24 * 300
+
+    config = get_unified_kv_config(
+        {
+            **env,
+            "UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC": "32",
+            "UNIFIED_KV_WRITEBACK_SCRATCH_PAGES": "768",
+        }
+    )
+    assert config.writeback_entries_per_desc == 32
+    assert config.writeback_scratch_pages == 768
+
+
 def test_replacement_requires_scratch_pages():
     with pytest.raises(ValueError, match="replacement_scratch_pages"):
         get_unified_kv_config({"UNIFIED_KV_REPLACEMENT_ENABLED": "1"})
@@ -474,6 +499,166 @@ def test_invalid_boolean_raises_clear_error():
 def test_invalid_budget_raises_clear_error():
     with pytest.raises(ValueError, match="UNIFIED_KV_WARM_PAGE_BUDGET"):
         get_unified_kv_config({"UNIFIED_KV_WARM_PAGE_BUDGET": "-1"})
+
+
+_HOT_CONSUMER_ENV = {
+    "UNIFIED_KV": "1",
+    "UNIFIED_KV_CONSERVE_POOL": "0",
+    "UNIFIED_KV_ROLE": "consumer",
+    "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+    "UNIFIED_KV_EVICTION_POLICY": "hot",
+}
+
+
+def test_eviction_policy_defaults_to_lru():
+    config = get_unified_kv_config({"UNIFIED_KV_CONSERVE_POOL": "0"})
+    assert config.eviction_policy == "lru"
+    assert config.hot_decay == 0.7
+    assert config.hot_max_swaps == 4
+    assert config.hot_threshold_mode == "relative"
+    assert config.hot_threshold == 1.5
+    assert config.hot_evict_selected
+    assert config.worker_lru_kwargs()["eviction_policy"] == "lru"
+
+
+def test_parse_hot_eviction_policy():
+    config = get_unified_kv_config(
+        {
+            **_HOT_CONSUMER_ENV,
+            "UNIFIED_KV_HOT_DECAY": "0.5",
+            "UNIFIED_KV_HOT_MAX_SWAPS": "0",
+            "UNIFIED_KV_HOT_THRESHOLD_MODE": "Absolute",
+            "UNIFIED_KV_HOT_THRESHOLD": "10",
+            "UNIFIED_KV_HOT_EVICT_SELECTED": "0",
+        }
+    )
+    assert config.worker_lru_kwargs() == {
+        "eviction_policy": "hot",
+        "hot_decay": 0.5,
+        "hot_max_swaps": 0,
+        "hot_threshold_mode": "absolute",
+        "hot_threshold": 10.0,
+        "hot_evict_selected": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"UNIFIED_KV_EVICTION_POLICY": "lfu"}, "UNIFIED_KV_EVICTION_POLICY"),
+        ({"UNIFIED_KV_HOT_THRESHOLD_MODE": "ratio"}, "UNIFIED_KV_HOT_THRESHOLD_MODE"),
+        ({"UNIFIED_KV_HOT_DECAY": "1"}, "UNIFIED_KV_HOT_DECAY"),
+        ({"UNIFIED_KV_HOT_DECAY": "0"}, "UNIFIED_KV_HOT_DECAY"),
+        ({"UNIFIED_KV_HOT_DECAY": "nan"}, "UNIFIED_KV_HOT_DECAY"),
+        ({"UNIFIED_KV_HOT_MAX_SWAPS": "-1"}, "UNIFIED_KV_HOT_MAX_SWAPS"),
+        ({"UNIFIED_KV_HOT_THRESHOLD": "0.9"}, "UNIFIED_KV_HOT_THRESHOLD"),
+        ({"UNIFIED_KV_HOT_THRESHOLD": "inf"}, "UNIFIED_KV_HOT_THRESHOLD"),
+        (
+            {
+                "UNIFIED_KV_HOT_THRESHOLD_MODE": "absolute",
+                "UNIFIED_KV_HOT_THRESHOLD": "0",
+            },
+            "UNIFIED_KV_HOT_THRESHOLD",
+        ),
+        ({"UNIFIED_KV_PAGE_PLACEMENT": "scheduler"}, "worker page placement"),
+        ({"UNIFIED_KV": "0"}, "requires UNIFIED_KV=1"),
+    ],
+)
+def test_invalid_hot_eviction_policy_raises(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        get_unified_kv_config({**_HOT_CONSUMER_ENV, **overrides})
+
+
+_TOKEN_BUFFER_CONSUMER_ENV = {
+    "UNIFIED_KV": "1",
+    "UNIFIED_KV_ROLE": "consumer",
+    "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+    "UNIFIED_KV_PEER_FETCH": "1",
+    "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": "16",
+    "UNIFIED_KV_WARM_POLICY": "score_topk",
+    "UNIFIED_KV_TOKEN_BUFFER_SLOTS": "128",
+}
+
+
+def test_token_buffer_defaults_to_disabled():
+    config = get_unified_kv_config({"UNIFIED_KV_CONSERVE_POOL": "0"})
+    assert config.token_buffer_slots == 0
+    assert config.token_buffer_policy == "lru"
+    assert config.token_buffer_decay == 0.7
+    assert not config.token_buffer_enabled
+    assert config.token_buffer_blocks_per_request == 0
+
+
+def test_parse_token_buffer():
+    config = get_unified_kv_config(
+        {
+            **_TOKEN_BUFFER_CONSUMER_ENV,
+            "UNIFIED_KV_TOKEN_BUFFER_POLICY": "LRFU",
+            "UNIFIED_KV_TOKEN_BUFFER_DECAY": "0.5",
+        }
+    )
+    assert config.token_buffer_enabled
+    assert config.token_buffer_slots == 128
+    assert config.token_buffer_policy == "lrfu"
+    assert config.token_buffer_decay == 0.5
+    assert config.token_buffer_blocks_per_request == 8
+    assert config.token_buffer_min_batch == 0
+    config = get_unified_kv_config(
+        {**_TOKEN_BUFFER_CONSUMER_ENV, "UNIFIED_KV_TOKEN_BUFFER_MIN_BATCH": "64"}
+    )
+    assert config.token_buffer_min_batch == 64
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"UNIFIED_KV_TOKEN_BUFFER_SLOTS": "-16"}, "UNIFIED_KV_TOKEN_BUFFER_SLOTS"),
+        ({"UNIFIED_KV_TOKEN_BUFFER_SLOTS": "24"}, "multiple"),
+        ({"UNIFIED_KV_TOKEN_BUFFER_SLOTS": "2048"}, "<= 1024"),
+        ({"UNIFIED_KV_TOKEN_BUFFER_POLICY": "lfu"}, "UNIFIED_KV_TOKEN_BUFFER_POLICY"),
+        ({"UNIFIED_KV_TOKEN_BUFFER_DECAY": "1"}, "UNIFIED_KV_TOKEN_BUFFER_DECAY"),
+        (
+            {"UNIFIED_KV_TOKEN_BUFFER_MIN_BATCH": "-1"},
+            "UNIFIED_KV_TOKEN_BUFFER_MIN_BATCH",
+        ),
+        ({"UNIFIED_KV_WARM_POLICY": "all"}, "partial warm policy"),
+        ({"UNIFIED_KV_PAGE_PLACEMENT": "scheduler"}, "worker page placement"),
+        ({"UNIFIED_KV_PEER_FETCH": "0"}, "UNIFIED_KV_PEER_FETCH=1"),
+        ({"UNIFIED_KV_C4A_BUNDLE_LAYOUT": "0"}, "BUNDLE_LAYOUT"),
+    ],
+)
+def test_invalid_token_buffer_raises(overrides, match):
+    env = {**_TOKEN_BUFFER_CONSUMER_ENV, **overrides}
+    if env["UNIFIED_KV_PEER_FETCH"] == "0" or env["UNIFIED_KV_PAGE_PLACEMENT"] != (
+        "worker"
+    ):
+        env["UNIFIED_KV_CONSERVE_POOL"] = "0"
+    with pytest.raises(ValueError, match=match):
+        get_unified_kv_config(env)
+
+
+def test_token_buffer_is_inert_on_producer():
+    config = get_unified_kv_config(
+        {
+            **_TOKEN_BUFFER_CONSUMER_ENV,
+            "UNIFIED_KV_ROLE": "producer",
+            "UNIFIED_KV_TOKEN_BUFFER_SLOTS": "24",
+        }
+    )
+    assert config.token_buffer_slots == 24
+    assert not config.token_buffer_enabled
+    assert config.token_buffer_blocks_per_request == 0
+
+
+def test_hot_eviction_policy_is_inert_on_producer():
+    config = get_unified_kv_config(
+        {
+            **_HOT_CONSUMER_ENV,
+            "UNIFIED_KV_ROLE": "producer",
+            "UNIFIED_KV_PAGE_PLACEMENT": "scheduler",
+        }
+    )
+    assert config.eviction_policy == "hot"
 
 
 def test_partial_policy_requires_guard_without_dry_run_or_backend_support():

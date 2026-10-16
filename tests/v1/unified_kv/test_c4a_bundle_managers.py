@@ -42,7 +42,13 @@ def _spec() -> FullAttentionSpec:
     )
 
 
-def _policy(group_id: int, *, warm_policy: str, page_ratio: float | None):
+def _policy(
+    group_id: int,
+    *,
+    warm_policy: str,
+    page_ratio: float | None,
+    token_buffer_blocks: int = 0,
+):
     layer = f"layer{group_id}"
     return UnifiedKVGroupPolicy(
         group_id=group_id,
@@ -51,6 +57,7 @@ def _policy(group_id: int, *, warm_policy: str, page_ratio: float | None):
         dry_run=True,
         warm_policy=warm_policy,
         local_page_ratio=page_ratio,
+        token_buffer_blocks=token_buffer_blocks,
     )
 
 
@@ -60,6 +67,7 @@ def _bundle_managers(
     num_gpu_blocks: int = 512,
     warm_policy: str = "all",
     page_ratio: float | None = None,
+    token_buffer_blocks: int = 0,
 ):
     pool = BlockPool(
         num_gpu_blocks=num_gpu_blocks,
@@ -71,7 +79,10 @@ def _bundle_managers(
         PartialResidencyManager(
             _spec(),
             unified_kv_policy=_policy(
-                group_id, warm_policy=warm_policy, page_ratio=page_ratio
+                group_id,
+                warm_policy=warm_policy,
+                page_ratio=page_ratio,
+                token_buffer_blocks=token_buffer_blocks,
             ),
             block_pool=pool,
             bundle_allocator=allocator,
@@ -486,6 +497,133 @@ def test_full_transfer_layers_also_share_the_bundle_blocks():
     for manager in managers[1:]:
         assert _table(manager) == reference
     assert pool.get_num_free_blocks() == free_before - NUM_PAGES
+
+
+TOKBUF_BLOCKS = 2
+
+
+def _tokbuf_managers(num_layers: int = NUM_LAYERS, **kwargs):
+    return _bundle_managers(num_layers, token_buffer_blocks=TOKBUF_BLOCKS, **kwargs)
+
+
+def _tokbuf_ids(manager, request_id: str = "req"):
+    return manager.get_tokbuf_block_ids(request_id)
+
+
+def test_token_buffer_blocks_are_shared_and_outside_the_table():
+    pool, allocator, managers = _tokbuf_managers()
+    free_before = pool.get_num_free_blocks()
+    for manager in managers:
+        _allocate_prompt(manager)
+
+    reference = _tokbuf_ids(managers[0])
+    assert reference is not None and len(reference) == TOKBUF_BLOCKS
+    for manager in managers[1:]:
+        assert _tokbuf_ids(manager) == reference
+    # The logical table still maps only logical pages.
+    assert not set(reference) & set(_table(managers[0]))
+    assert len(_table(managers[0])) == NUM_PAGES
+    assert pool.get_num_free_blocks() == free_before - NUM_PAGES - TOKBUF_BLOCKS
+    for block in managers[0].req_to_tokbuf_blocks["req"]:
+        assert block.ref_cnt == NUM_LAYERS
+
+
+def test_token_buffer_blocks_are_counted_at_admission():
+    _, _, managers = _tokbuf_managers(num_layers=1)
+    manager = managers[0]
+    # External prompt: warm pages plus the buffer.
+    assert (
+        manager.get_num_blocks_to_allocate("req", PROMPT_TOKENS, [], PROMPT_TOKENS, 0)
+        == NUM_PAGES + TOKBUF_BLOCKS
+    )
+    # No computed prompt: nothing triggers the buffer allocation.
+    assert (
+        manager.get_num_blocks_to_allocate("req", PROMPT_TOKENS, [], 0, 0) == NUM_PAGES
+    )
+    _allocate_prompt(manager)
+    assert (
+        manager.get_num_blocks_to_allocate("req", PROMPT_TOKENS + BLOCK_SIZE, [], 0, 0)
+        == 1
+    )
+
+
+def test_token_buffer_blocks_return_with_the_request():
+    pool, allocator, managers = _tokbuf_managers()
+    free_before = pool.get_num_free_blocks()
+    for manager in managers:
+        _allocate_prompt(manager)
+    for manager in managers:
+        manager.free("req")
+        assert _tokbuf_ids(manager) is None
+    assert pool.get_num_free_blocks() == free_before
+    assert allocator.bundle_size("req") == 0
+
+
+def test_decode_growth_after_token_buffer_stays_bundled():
+    pool, _, managers = _tokbuf_managers(
+        num_layers=3, warm_policy="score_topk", page_ratio=0.4
+    )
+    warm_sets = [(0, 1, 5, 9), (2, 3, 4, 8), (1, 4, 6, 7)]
+    for manager, pages in zip(managers, warm_sets, strict=True):
+        manager.set_static_warm_pages("req", pages, logical_page_count=NUM_PAGES)
+        _allocate_prompt(manager)
+    assert (
+        _tokbuf_ids(managers[0]) == _tokbuf_ids(managers[1]) == _tokbuf_ids(managers[2])
+    )
+    for manager in managers:
+        manager.allocate_new_blocks("req", PROMPT_TOKENS + BLOCK_SIZE, 0)
+    tails = {_table(manager)[-1] for manager in managers}
+    assert len(tails) == 1
+    assert not tails & set(_tokbuf_ids(managers[0]))
+
+
+def test_token_buffer_blocks_count_as_held_and_return_after_preemption():
+    from types import SimpleNamespace
+
+    from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+
+    pool, allocator, managers = _tokbuf_managers(num_layers=3)
+    coordinator = SimpleNamespace(single_type_managers=managers)
+    free_before = pool.get_num_free_blocks()
+    for manager in managers:
+        _allocate_prompt(manager)
+    assert KVCacheCoordinator.get_num_held_blocks_by_pool(coordinator, "req") == {
+        None: NUM_PAGES + TOKBUF_BLOCKS
+    }
+
+    # Preemption frees the request through the same path as completion.
+    for manager in managers:
+        manager.free("req")
+    assert KVCacheCoordinator.get_num_held_blocks_by_pool(coordinator, "req") == {}
+    assert pool.get_num_free_blocks() == free_before
+
+    # Resumption allocates a fresh, still layer-aligned buffer.
+    for manager in managers:
+        _allocate_prompt(manager)
+    resumed = [_tokbuf_ids(manager) for manager in managers]
+    assert resumed[0] is not None and resumed.count(resumed[0]) == 3
+    assert allocator.occupancy("req", NUM_PAGES) == 3
+
+
+def test_kv_cache_manager_returns_one_tokbuf_list_and_rejects_misalignment():
+    from types import SimpleNamespace
+
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    _, _, managers = _tokbuf_managers(num_layers=3)
+    kv_manager = KVCacheManager.__new__(KVCacheManager)
+    kv_manager.coordinator = SimpleNamespace(single_type_managers=managers)
+    assert kv_manager.get_unified_kv_tokbuf_block_ids("req") is None
+
+    for manager in managers:
+        _allocate_prompt(manager)
+    assert kv_manager.get_unified_kv_tokbuf_block_ids("req") == _tokbuf_ids(managers[0])
+
+    managers[2].req_to_tokbuf_blocks["req"] = list(
+        reversed(managers[2].req_to_tokbuf_blocks["req"])
+    )
+    with pytest.raises(RuntimeError, match="differ across CSA layers"):
+        kv_manager.get_unified_kv_tokbuf_block_ids("req")
 
 
 def test_bundle_manager_rejects_a_namespace_pool():

@@ -189,10 +189,12 @@ writeback CTA 在写字节之前完成全部校验;失败即 fault 15(`UKV_FAULT
 描述符容量与 scratch 容量分离,启动校验 `entries_per_desc <= scratch_pages`:
 
 ```text
-UNIFIED_KV_WRITEBACK_DESCRIPTOR_SLOTS   = 8    # 环记录数
-UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC   = 32   # 每条目一个 remap
-UNIFIED_KV_WRITEBACK_SCRATCH_PAGES      = 256  # victim 载荷槽
+UNIFIED_KV_WRITEBACK_DESCRIPTOR_SLOTS   = 24    # 环记录数(每 CSA 层一槽)
+UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC   = 300   # 每条目一个 remap(≤ 512)
+UNIFIED_KV_WRITEBACK_SCRATCH_PAGES      = 7200  # victim 载荷槽(槽数 × 条目)
 ```
+
+每描述符条目的编译期上限是 `UKV_WRITEBACK_MAX_ENTRIES = 512`(`csrc/unified_kv_writeback.cuh`),描述符 16512 B;两个扩展都内嵌该布局,改动后必须一起重编(`bind_ledger` 以描述符区精确字节数校验)。P 侧单个 writeback CTA 逐条串行处理条目,每条约 16 µs,所以条目数直接计入 decode 的层间等待。
 
 一个描述符可装同一层/同一 fetch 序号下的多个 remap;一个大层批可用多个描述符。worker 每轮最多准入"当前可预留"的 remap 数,其余转 transient。内存占用 = `scratch_pages × destination_slot_bytes + 描述符/控制字节`,按**在途 remap 数**而不是层数配置。槽位存活在 host 侧记账(`_writeback_inflight`),只有观察到完成后才回环——预留无需设备读回。
 
@@ -298,9 +300,9 @@ steady = 全准入窗口平均;peak = 最优 10 秒滑窗(更贴近"最高吞吐
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `UNIFIED_KV_CONSERVE_POOL` | 0(关) | 守恒池总开关;P/D 双侧都要设 |
-| `UNIFIED_KV_WRITEBACK_DESCRIPTOR_SLOTS` | 8 | writeback 描述符环槽数 |
-| `UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC` | 32 | 每描述符 remap 条目数(≤ scratch 页数) |
-| `UNIFIED_KV_WRITEBACK_SCRATCH_PAGES` | 256 | victim 载荷 scratch 页数 |
+| `UNIFIED_KV_WRITEBACK_DESCRIPTOR_SLOTS` | 24 | writeback 描述符环槽数 |
+| `UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC` | 300 | 每描述符 remap 条目数(≤ scratch 页数,≤ 编译期上限 512) |
+| `UNIFIED_KV_WRITEBACK_SCRATCH_PAGES` | 7200 | victim 载荷 scratch 页数(默认 = 槽数 × 条目) |
 | `UNIFIED_KV_WRITEBACK_DRAIN_TIMEOUT_MS` | 2000 | 层复用边界有界等待;超时 → fault 1001 |
 | `UNIFIED_KV_ROW_METADATA_MAX_BYTES` | 64MiB | 行元数据 arena 字节帽(0=不封顶 legacy) |
 | `UNIFIED_KV_WARM_RELEASE_TIMEOUT_MS` | 5000 | warm 标记命令的同步 ACK 超时 |

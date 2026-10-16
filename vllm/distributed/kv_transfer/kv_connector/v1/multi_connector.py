@@ -647,6 +647,30 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 overflowed = overflowed or child_overflowed
         return blocks, overflowed
 
+    def get_unified_kv_producer_handoff(self, request_id: str):
+        for connector in self._connectors:
+            get_handoff = getattr(connector, "get_unified_kv_producer_handoff", None)
+            if get_handoff is not None:
+                handoff = get_handoff(request_id)
+                if handoff is not None:
+                    return handoff
+        return None
+
+    def pop_pending_peer_fetch_installs(self):
+        for connector in self._connectors:
+            pop_pending = getattr(connector, "pop_pending_peer_fetch_installs", None)
+            if pop_pending is not None:
+                pending = pop_pending()
+                if pending is not None:
+                    return pending
+        return None
+
+    def apply_peer_fetch_installs_now(self, installs, removals) -> None:
+        for connector in self._connectors:
+            apply_now = getattr(connector, "apply_peer_fetch_installs_now", None)
+            if apply_now is not None:
+                apply_now(installs, removals)
+
     def advance_unified_kv_archives(
         self, kv_cache_manager, requests, reserved_blocks
     ) -> None:

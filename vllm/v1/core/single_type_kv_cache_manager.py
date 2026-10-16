@@ -40,6 +40,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request
 from vllm.v1.unified_kv.admission import AdmissionResult
+from vllm.v1.unified_kv.bundle_allocator import C4ABundleAllocator
 from vllm.v1.unified_kv.decode_cache import (
     AdmissionCandidate,
     AdmissionPlan,
@@ -63,7 +64,6 @@ from vllm.v1.unified_kv.residency import (
     ResidencyStateStore,
     ResidencyTransitionError,
 )
-from vllm.v1.unified_kv.bundle_allocator import C4ABundleAllocator
 from vllm.v1.unified_kv.warm_pages import select_warm_pages
 
 _LEAK_WINDOW_BLOCKS = os.environ.get("UNIFIED_KV_LEAK_WINDOW_BLOCKS") == "1"
@@ -130,16 +130,14 @@ class SingleTypeKVCacheManager(ABC):
         # pool is shared.
         self.namespace_id = kv_cache_group_id
         self._max_admission_blocks_per_request = max_admission_blocks_per_request
-        self.producer_prefill_window_recycling = (
-            producer_prefill_window_recycling
-        )
+        self.producer_prefill_window_recycling = producer_prefill_window_recycling
         if self.producer_prefill_window_recycling and self.enable_caching:
             raise ValueError(
                 "Region-local sliding-window recycling requires prefix caching "
                 "to be disabled."
             )
-        self._local_recycled_blocks: defaultdict[str, list[KVCacheBlock]] = (
-            defaultdict(list)
+        self._local_recycled_blocks: defaultdict[str, list[KVCacheBlock]] = defaultdict(
+            list
         )
         self.new_block_ids: list[int] = []
 
@@ -508,9 +506,7 @@ class SingleTypeKVCacheManager(ABC):
             blocks.extend(self.block_pool.get_new_blocks(remaining))
         else:
             blocks.extend(
-                self.bundle_allocator.acquire(
-                    request_id, self.namespace_id, remaining
-                )
+                self.bundle_allocator.acquire(request_id, self.namespace_id, remaining)
             )
         if _ALLOC_ID_TRACE and blocks:
             logger.info(
@@ -522,9 +518,7 @@ class SingleTypeKVCacheManager(ABC):
             )
         return blocks
 
-    def _release_blocks(
-        self, request_id: str, blocks: Sequence[KVCacheBlock]
-    ) -> None:
+    def _release_blocks(self, request_id: str, blocks: Sequence[KVCacheBlock]) -> None:
         """Return blocks to the pool and drop this group's bundle claim."""
         if self.bundle_allocator is not None:
             self.bundle_allocator.release(request_id, self.namespace_id, blocks)
@@ -590,9 +584,7 @@ class SingleTypeKVCacheManager(ABC):
         # out-of-window positions, and re-releasing one of those is the same
         # end state. Warm releases race that recycling, so they must skip
         # rather than fail on nulls.
-        return tuple(
-            page_id for page_id in page_ids if not blocks[page_id].is_null
-        )
+        return tuple(page_id for page_id in page_ids if not blocks[page_id].is_null)
 
     @abstractmethod
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
@@ -907,6 +899,13 @@ class PartialResidencyManager(FullAttentionManager):
         self.req_to_prompt_logical_pages: dict[str, int] = {}
         self.req_to_static_warm_pages: dict[str, tuple[int, ...]] = {}
         self.req_to_protected_pages: dict[str, set[int]] = {}
+        # Token-buffer blocks back no logical page, so they stay outside the
+        # logical table. They are acquired right after the warm pages, which
+        # gives every bundled CSA layer the same physical blocks.
+        self.req_to_tokbuf_blocks: dict[str, list[KVCacheBlock]] = {}
+        self.tokbuf_blocks_per_request = (
+            unified_kv_policy.token_buffer_blocks if bundle_allocator is not None else 0
+        )
         # Admission metadata is deliberately manager-local.  It is a CPU
         # projection only; block tables and the residency store remain the
         # source of truth for physical ownership and state transitions.
@@ -1239,9 +1238,7 @@ class PartialResidencyManager(FullAttentionManager):
         try:
             # Absent pages are the steady-state decode case: create the
             # LOCAL_READY record without a prior snapshot round trip.
-            self.residency_store.initialize_local(
-                key, block_id, reason="manager_local"
-            )
+            self.residency_store.initialize_local(key, block_id, reason="manager_local")
             return
         except ResidencyTransitionError:
             record = self.residency_store.snapshot(key)
@@ -1380,7 +1377,14 @@ class PartialResidencyManager(FullAttentionManager):
             num_required_pages,
         )
         num_warm_pages = len(self._select_warm_pages(request_id, num_computed_pages))
-        return num_warm_pages + max(num_required_pages - num_computed_pages, 0)
+        num_tokbuf_blocks = (
+            self.tokbuf_blocks_per_request if num_computed_pages > 0 else 0
+        )
+        return (
+            num_warm_pages
+            + num_tokbuf_blocks
+            + max(num_required_pages - num_computed_pages, 0)
+        )
 
     def add_local_computed_blocks(
         self,
@@ -1431,6 +1435,10 @@ class PartialResidencyManager(FullAttentionManager):
         req_blocks.extend([self._remote_block] * num_logical_pages)
         for logical_page_id, block in zip(warm_page_ids, allocated_blocks):
             req_blocks[logical_page_id] = block
+        if self.tokbuf_blocks_per_request > 0:
+            self.req_to_tokbuf_blocks[request_id] = self._acquire_blocks(
+                request_id, self.tokbuf_blocks_per_request
+            )
 
         self.req_to_prompt_logical_pages[request_id] = num_logical_pages
         self.req_to_protected_pages[request_id] = set(warm_page_ids)
@@ -1479,6 +1487,11 @@ class PartialResidencyManager(FullAttentionManager):
         )
         self.new_block_ids.extend(block.block_id for block in new_blocks)
         return new_blocks
+
+    def get_tokbuf_block_ids(self, request_id: str) -> list[int] | None:
+        """Return the request's token-buffer block ids, if it holds any."""
+        blocks = self.req_to_tokbuf_blocks.get(request_id)
+        return None if not blocks else [block.block_id for block in blocks]
 
     def get_local_blocks_by_logical_page(
         self,
@@ -2053,6 +2066,7 @@ class PartialResidencyManager(FullAttentionManager):
                 )
 
         blocks = super().pop_blocks_for_free(request_id)
+        blocks.extend(self.req_to_tokbuf_blocks.pop(request_id, ()))
         for record in records:
             if record.state == PageResidencyState.LOCAL_READY:
                 self.residency_store.transition(
@@ -3035,9 +3049,7 @@ def get_manager_for_kv_cache_spec(
         kv_cache_spec,
         (SlidingWindowSpec, ChunkedLocalAttentionSpec),
     ):
-        kwargs["producer_prefill_window_recycling"] = (
-            producer_prefill_window_recycling
-        )
+        kwargs["producer_prefill_window_recycling"] = producer_prefill_window_recycling
         kwargs["max_admission_blocks_per_request"] = (
             kv_cache_spec.max_admission_blocks_per_request(
                 max_num_batched_tokens=max_num_batched_tokens,

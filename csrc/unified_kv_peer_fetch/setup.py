@@ -130,7 +130,10 @@ setuptools.setup(
         CUDAExtension(
             name="unified_kv_peer_fetch",
             sources=[os.path.join(ROOT_DIR, "unified_kv_peer_fetch.cu")],
-            depends=[os.path.join(ROOT_DIR, "..", "unified_kv_writeback.cuh")],
+            depends=[
+                os.path.join(ROOT_DIR, "..", "unified_kv_writeback.cuh"),
+                os.path.join(ROOT_DIR, "ukv_copy_candidate.cuh"),
+            ],
             libraries=["cuda"],
             library_dirs=library_dirs,
             extra_compile_args={"cxx": CXX_FLAGS, "nvcc": NVCC_FLAGS},

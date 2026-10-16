@@ -92,7 +92,14 @@ def load_prompts(num_requests: int, prompt_tokens: int = 0) -> list[str]:
     # back in the streamed usage block).
     token_counts = {}
     sample_ids = SAMPLE_IDS
-    if prompt_tokens > 0:
+    if ids_file := os.environ.get("BENCH_SAMPLE_IDS_FILE"):
+        # Explicit documents, served whole: request i reads ids[i % len(ids)].
+        if prompt_tokens > 0:
+            raise SystemExit(
+                "BENCH_SAMPLE_IDS_FILE serves whole documents; use --prompt-tokens 0."
+            )
+        sample_ids = tuple(json.loads(Path(ids_file).read_text()))
+    elif prompt_tokens > 0:
         counts_path = Path(__file__).with_name("longbench_v2_prompt_tokens.json")
         token_counts = json.loads(counts_path.read_text())
         sample_ids = _sample_ids(prompt_tokens, token_counts)
@@ -393,9 +400,7 @@ async def tokenize_prompt(
             "add_special_tokens": False,
             "chat_template_kwargs": {"thinking": False},
         }
-    async with session.post(
-        f"{prefill_url}/tokenize", json=payload
-    ) as response:
+    async with session.post(f"{prefill_url}/tokenize", json=payload) as response:
         response.raise_for_status()
         data = await response.json()
     tokens = _token_ids(data.get("tokens"))

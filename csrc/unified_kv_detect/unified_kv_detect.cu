@@ -16,6 +16,13 @@
  * Semantics mirror split_triton_kernels._detect_compact_global_kernel
  * element-for-element: UNSELECTED sentinels, stable left-compaction of local
  * entries, and global-slot resolution block * page_block + offset.
+ *
+ * The token-buffer variants (vllm/v1/unified_kv/token_buffer.py) add a
+ * per-request, per-layer directory of individually cached tokens: detect
+ * resolves a buffered token on a non-resident page to its buffer slot and
+ * treats it as local, and tokbuf_fill copies the step's still-missing tokens
+ * from the staging arena into buffer slots after the remote pass.
+ * token_buffer.reference_detect / reference_fill define the semantics.
  */
 
 #include <cuda_runtime.h>
@@ -23,7 +30,10 @@
 
 #include <ATen/cuda/CUDAContext.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <optional>
 
 namespace py = pybind11;
 
@@ -32,23 +42,151 @@ namespace {
 constexpr int32_t UKV_UNSELECTED = -1;
 constexpr int kThreads = 128;
 constexpr int kMaxColsPerThread = 8;
+constexpr int kFillThreads = 256;
+constexpr int kMaxSlots = 1024;
+
+// fp8_ds_mla paged layout: page_block value rows, then page_block scale rows.
+constexpr int kValueBytes = 576;
+constexpr int kScaleBytes = 8;
+constexpr int kTokenBytes = kValueBytes + kScaleBytes;
+
+constexpr int kPolicyLru = 0;
+constexpr int kPolicyLrfu = 1;
+
+// Per-layer counters, in token_buffer.STAT_NAMES order.
+constexpr int kStatRemoteTokens = 0;
+constexpr int kStatHits = 1;
+constexpr int kStatInserts = 2;
+constexpr int kStatEvictions = 3;
+constexpr int kStatInvalidations = 4;
+constexpr int kStatDropped = 5;
+constexpr int kStatDetectRows = 6;
+constexpr int kStatFillMismatch = 7;
+constexpr int kNumStats = 8;
+
+struct TokbufArgs {
+  int32_t* tags;              // [ids, layers, slots]
+  int32_t* last;              // [ids, layers, slots]
+  float* score;               // [ids, layers, slots]
+  const int32_t* blocks;      // [ids, blocks_per_id]
+  const int32_t* row_ids;     // [max_rows]
+  const int32_t* seq_lens;    // [reqs]
+  unsigned long long* stats;  // [layers, kNumStats]
+  int layer;
+  int num_layers;
+  int slots;
+  int blocks_per_id;
+  int hash_bits;
+  int policy;
+  float log2_decay;
+};
+
+__device__ __forceinline__ int64_t tokbuf_entry_base(const TokbufArgs& tb,
+                                                     int buffer_id) {
+  return (static_cast<int64_t>(buffer_id) * tb.num_layers + tb.layer) *
+         tb.slots;
+}
+
+__device__ __forceinline__ uint32_t tokbuf_hash(int32_t token, int bits) {
+  return (static_cast<uint32_t>(token) * 2654435761u) >> (32 - bits);
+}
+
+__device__ __forceinline__ float tokbuf_decayed(float score, int32_t last,
+                                                int32_t now, float log2_decay) {
+  const int32_t age = max(now - last, 0);
+  return score * exp2f(log2_decay * static_cast<float>(age));
+}
+
+__device__ __forceinline__ unsigned char* dynamic_smem() {
+  extern __shared__ __align__(16) unsigned char s_dynamic[];
+  return s_dynamic;
+}
+
+struct DetectArgs {
+  const int32_t* topk;
+  const int32_t* block_table;
+  const int32_t* token_to_req;
+  const uint8_t* is_valid;
+  int32_t* page_out;
+  int32_t* local_out;
+  int32_t* remote_out;
+  uint8_t* mask_out;
+  int32_t* global_out;
+  int32_t* len_out;
+  // Optional (token-buffer variant): the token id of every column left
+  // remote, so a fill can run after the shared top-k buffer was overwritten
+  // by a later layer's indexer.
+  int32_t* cand_out;
+  int width;
+  int max_pages;
+  int64_t block_table_stride;
+  int64_t topk_stride;
+  int page_block;
+};
 
 // One block per token row. Each thread owns a contiguous chunk of columns so
 // the stable left-compaction reduces to a block scan over per-thread counts.
-__global__ void __launch_bounds__(kThreads) ukv_detect_compact_global_kernel(
-    const int32_t* __restrict__ topk, const int32_t* __restrict__ block_table,
-    const int32_t* __restrict__ token_to_req,
-    const uint8_t* __restrict__ is_valid, int32_t* __restrict__ page_out,
-    int32_t* __restrict__ local_out, int32_t* __restrict__ remote_out,
-    uint8_t* __restrict__ mask_out, int32_t* __restrict__ global_out,
-    int32_t* __restrict__ len_out, int width, int max_pages,
-    int64_t block_table_stride, int64_t topk_stride, int page_block) {
-  const int row = blockIdx.x;
-  const bool row_valid = is_valid[row] != 0;
+template <bool kTokbuf, int kBlock>
+__device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
+                                           const TokbufArgs& tb) {
+  const int32_t* __restrict__ topk = a.topk;
+  const int32_t* __restrict__ block_table = a.block_table;
+  int32_t* __restrict__ page_out = a.page_out;
+  int32_t* __restrict__ local_out = a.local_out;
+  int32_t* __restrict__ remote_out = a.remote_out;
+  uint8_t* __restrict__ mask_out = a.mask_out;
+  int32_t* __restrict__ global_out = a.global_out;
+  int32_t* __restrict__ cand_out = a.cand_out;
+  const int width = a.width;
+  const int max_pages = a.max_pages;
+  const int page_block = a.page_block;
+  int32_t* s_hash_keys = reinterpret_cast<int32_t*>(dynamic_smem());
+  const bool row_valid = a.is_valid[row] != 0;
   // Padding rows must not read token_to_req: it is actual-sized.
-  const int32_t req = row_valid ? token_to_req[row] : 0;
+  const int32_t req = row_valid ? a.token_to_req[row] : 0;
 
-  const int cols_per_thread = (width + kThreads - 1) / kThreads;
+  // Buffer directory of this row's request, staged as an open-addressing
+  // hash table (token -> slot) in shared memory. buffer_id is block-uniform.
+  int buffer_id = -1;
+  int32_t now = 0;
+  int64_t entry_base = 0;
+  int16_t* s_hash_vals = nullptr;
+  const int hash_size = kTokbuf ? (1 << tb.hash_bits) : 0;
+  if constexpr (kTokbuf) {
+    if (row_valid) {
+      buffer_id = tb.row_ids[req];
+    }
+    if (buffer_id >= 0) {
+      now = tb.seq_lens[req];
+      entry_base = tokbuf_entry_base(tb, buffer_id);
+      s_hash_vals = reinterpret_cast<int16_t*>(s_hash_keys + hash_size);
+      for (int i = threadIdx.x; i < hash_size; i += blockDim.x) {
+        s_hash_keys[i] = -1;
+      }
+      __syncthreads();
+      for (int slot = threadIdx.x; slot < tb.slots; slot += blockDim.x) {
+        const int32_t token = tb.tags[entry_base + slot];
+        if (token < 0) {
+          continue;
+        }
+        uint32_t h = tokbuf_hash(token, tb.hash_bits);
+        while (true) {
+          const int32_t prev = atomicCAS(&s_hash_keys[h], -1, token);
+          if (prev == -1) {
+            s_hash_vals[h] = static_cast<int16_t>(slot);
+            break;
+          }
+          if (prev == token) {
+            break;
+          }
+          h = (h + 1) & (hash_size - 1);
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  const int cols_per_thread = (width + kBlock - 1) / kBlock;
   const int col_begin = threadIdx.x * cols_per_thread;
   const int col_end = min(col_begin + cols_per_thread, width);
 
@@ -57,9 +195,11 @@ __global__ void __launch_bounds__(kThreads) ukv_detect_compact_global_kernel(
   int32_t slots[kMaxColsPerThread];
   uint8_t keep[kMaxColsPerThread];
   int32_t count = 0;
+  int32_t remote_seen = 0;
+  int32_t hits = 0;
 
-  const int64_t row_base = static_cast<int64_t>(row) * topk_stride;
-  const int64_t bt_row = static_cast<int64_t>(req) * block_table_stride;
+  const int64_t row_base = static_cast<int64_t>(row) * a.topk_stride;
+  const int64_t bt_row = static_cast<int64_t>(req) * a.block_table_stride;
 #pragma unroll
   for (int i = 0; i < kMaxColsPerThread; ++i) {
     keep[i] = 0;
@@ -73,7 +213,45 @@ __global__ void __launch_bounds__(kThreads) ukv_detect_compact_global_kernel(
     const int32_t page = valid ? t / page_block : UKV_UNSELECTED;
     const int32_t clamped = min(max(page, 0), max_pages - 1);
     const int32_t block = valid ? block_table[bt_row + clamped] : 0;
-    const bool remote = valid && (block < 0);
+    bool remote = valid && (block < 0);
+    int32_t slot = block * page_block + (t % page_block);
+
+    if constexpr (kTokbuf) {
+      if (remote && buffer_id >= 0) {
+        ++remote_seen;
+        uint32_t h = tokbuf_hash(t, tb.hash_bits);
+        int hit = -1;
+        for (int n = 0; n < hash_size; ++n) {
+          const int32_t key = s_hash_keys[h];
+          if (key == t) {
+            hit = s_hash_vals[h];
+            break;
+          }
+          if (key == -1) {
+            break;
+          }
+          h = (h + 1) & (hash_size - 1);
+        }
+        if (hit >= 0) {
+          ++hits;
+          remote = false;
+          slot = tb.blocks[static_cast<int64_t>(buffer_id) * tb.blocks_per_id +
+                           hit / page_block] *
+                     page_block +
+                 hit % page_block;
+          const int64_t entry = entry_base + hit;
+          if (tb.policy == kPolicyLrfu) {
+            tb.score[entry] = tokbuf_decayed(tb.score[entry], tb.last[entry],
+                                             now, tb.log2_decay) +
+                              1.0f;
+          }
+          tb.last[entry] = now;
+        }
+      }
+      if (remote && cand_out != nullptr) {
+        cand_out[row_base + c] = t;
+      }
+    }
 
     page_out[row_base + c] = page;
     local_out[row_base + c] = (valid && !remote) ? page : UKV_UNSELECTED;
@@ -83,26 +261,50 @@ __global__ void __launch_bounds__(kThreads) ukv_detect_compact_global_kernel(
     // x = remote ? UNSELECTED : t; resolve = x >= 0.
     if (valid && !remote) {
       keep[i] = 1;
-      slots[i] = block * page_block + (t % page_block);
+      slots[i] = slot;
       ++count;
     }
   }
 
-  // Block scan over per-thread keep counts.
-  __shared__ int32_t s_counts[kThreads];
-  __shared__ int32_t s_total;
-  s_counts[threadIdx.x] = count;
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    int32_t sum = 0;
-    for (int t = 0; t < kThreads; ++t) {
-      sum += s_counts[t];
+  // Exclusive block scan of the per-thread keep counts: warp shuffles, then
+  // one pass over the per-warp totals.
+  constexpr int kWarps = kBlock / 32;
+  __shared__ int32_t s_warp_counts[kWarps];
+  __shared__ int32_t s_remote_seen;
+  __shared__ int32_t s_hits;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  int32_t inclusive = count;
+#pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const int32_t up = __shfl_up_sync(0xffffffffu, inclusive, offset);
+    if (lane >= offset) {
+      inclusive += up;
     }
-    s_total = sum;
   }
-  int32_t base = 0;
-  for (int t = 0; t < threadIdx.x; ++t) {
-    base += s_counts[t];
+  if (lane == 31) {
+    s_warp_counts[warp] = inclusive;
+  }
+  if constexpr (kTokbuf) {
+    if (threadIdx.x == 0) {
+      s_remote_seen = 0;
+      s_hits = 0;
+    }
+  }
+  __syncthreads();
+  if constexpr (kTokbuf) {
+    if (buffer_id >= 0 && (remote_seen | hits) != 0) {
+      atomicAdd(&s_remote_seen, remote_seen);
+      atomicAdd(&s_hits, hits);
+    }
+  }
+  int32_t pos = inclusive - count;
+  int32_t total = 0;
+#pragma unroll
+  for (int w = 0; w < kWarps; ++w) {
+    const int32_t value = s_warp_counts[w];
+    pos += w < warp ? value : 0;
+    total += value;
   }
 
   // Fill the tail with the sentinel, then scatter the compacted prefix.
@@ -110,8 +312,6 @@ __global__ void __launch_bounds__(kThreads) ukv_detect_compact_global_kernel(
     global_out[row_base + c] = UKV_UNSELECTED;
   }
   __syncthreads();
-  const int32_t total = s_total;
-  int32_t pos = base;
 #pragma unroll
   for (int i = 0; i < kMaxColsPerThread; ++i) {
     if (keep[i]) {
@@ -120,11 +320,356 @@ __global__ void __launch_bounds__(kThreads) ukv_detect_compact_global_kernel(
     }
   }
   if (threadIdx.x == 0) {
-    len_out[row] = row_valid ? total : 0;
+    a.len_out[row] = row_valid ? total : 0;
+    if constexpr (kTokbuf) {
+      if (buffer_id >= 0) {
+        unsigned long long* stats = tb.stats + tb.layer * kNumStats;
+        atomicAdd(&stats[kStatRemoteTokens],
+                  static_cast<unsigned long long>(s_remote_seen));
+        atomicAdd(&stats[kStatHits], static_cast<unsigned long long>(s_hits));
+        atomicAdd(&stats[kStatDetectRows], 1ull);
+      }
+    }
   }
 }
 
-void ukv_detect_compact_global(
+template <bool kTokbuf>
+__global__ void __launch_bounds__(kThreads)
+    ukv_detect_compact_global_kernel(DetectArgs a, TokbufArgs tb) {
+  detect_row<kTokbuf, kThreads>(blockIdx.x, a, tb);
+}
+
+__device__ __forceinline__ bool tokbuf_greater(float a, int ia, float b,
+                                               int ib) {
+  return a > b || (a == b && ia > ib);
+}
+
+// (priority, slot) as one integer with the same order as tokbuf_greater.
+// Priorities are never NaN; + 0.0f folds -0.0 into +0.0, which compare equal.
+__device__ __forceinline__ uint64_t tokbuf_key(float priority, int slot) {
+  uint32_t bits = __float_as_uint(priority + 0.0f);
+  bits = (bits & 0x80000000u) != 0 ? ~bits : (bits | 0x80000000u);
+  return (static_cast<uint64_t>(bits) << 32) | static_cast<uint32_t>(slot);
+}
+
+// Number of keys below `key` in an ascending run of 32.
+__device__ __forceinline__ int tokbuf_count_below(const uint64_t* run,
+                                                  uint64_t key) {
+  int below = 0;
+#pragma unroll
+  for (int step = 16; step > 0; step >>= 1) {
+    below += run[below + step - 1] < key ? step : 0;
+  }
+  return below + (run[below] < key ? 1 : 0);
+}
+
+struct FillArgs {
+  const int32_t* topk;  // or detect's cand_out: only remote columns are read
+  int64_t topk_stride;
+  const uint8_t* is_remote;
+  int64_t mask_stride;
+  const int32_t* remote_indices;
+  int64_t remote_stride;
+  const int32_t* remote_lens;
+  const int32_t* block_table;
+  int64_t block_table_stride;
+  int max_pages;
+  const int32_t* token_to_req;
+  const uint8_t* is_valid;
+  int width;
+  int page_block;
+  uint8_t* kv_base;
+  int64_t kv_block_stride;
+  const uint8_t* staging_base;
+  int64_t staging_block_stride;
+  int sort_size;
+};
+
+// One block per token row: refresh the request-layer directory, then copy
+// this step's still-missing tokens from their staging pages into the
+// lowest-priority entries. Entries hit this step are never evicted.
+__device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
+                                         const TokbufArgs& tb) {
+  const int32_t* __restrict__ topk = f.topk;
+  const int64_t topk_stride = f.topk_stride;
+  const uint8_t* __restrict__ is_remote = f.is_remote;
+  const int64_t mask_stride = f.mask_stride;
+  const int32_t* __restrict__ remote_indices = f.remote_indices;
+  const int64_t remote_stride = f.remote_stride;
+  const int32_t* __restrict__ block_table = f.block_table;
+  const int max_pages = f.max_pages;
+  const int width = f.width;
+  const int page_block = f.page_block;
+  uint8_t* __restrict__ kv_base = f.kv_base;
+  const uint8_t* __restrict__ staging_base = f.staging_base;
+  const int sort_size = f.sort_size;
+  if (f.is_valid[row] == 0) {
+    return;
+  }
+  const int32_t req = f.token_to_req[row];
+  const int buffer_id = tb.row_ids[req];
+  if (buffer_id < 0) {
+    return;
+  }
+  const int32_t now = tb.seq_lens[req];
+  const int64_t entry_base = tokbuf_entry_base(tb, buffer_id);
+  const int slots = tb.slots;
+
+  unsigned char* s_raw = dynamic_smem();
+  int32_t* s_tag = reinterpret_cast<int32_t*>(s_raw);
+  int32_t* s_last = s_tag + slots;
+  float* s_score = reinterpret_cast<float*>(s_last + slots);
+  float* s_prio = s_score + slots;
+  int32_t* s_idx = reinterpret_cast<int32_t*>(s_prio + sort_size);
+  int32_t* s_cand_tok = s_idx + sort_size;
+  int32_t* s_cand_src = s_cand_tok + width;
+  uint8_t* s_live = reinterpret_cast<uint8_t*>(s_cand_src + width);
+
+  __shared__ int32_t s_warp_counts[kFillThreads / 32];
+  __shared__ int32_t s_invalidated;
+  __shared__ int32_t s_protected;
+  __shared__ int32_t s_evicted;
+  // Fast victim selection (sort_size <= kFillThreads, inserts <= 32): every
+  // warp sorts its 32 keys in registers, then the leading entries rank
+  // themselves against the other warps' sorted runs.
+  __shared__ uint64_t s_runs[kFillThreads];
+  __shared__ int32_t s_victims[32];
+  if (threadIdx.x == 0) {
+    s_invalidated = 0;
+    s_protected = 0;
+    s_evicted = 0;
+  }
+  __syncthreads();
+
+  // Threads past sort_size keep a unique key above every real one.
+  uint64_t my_key = (0xffffffffull << 32) | threadIdx.x;
+  const int64_t bt_row = static_cast<int64_t>(req) * f.block_table_stride;
+  for (int slot = threadIdx.x; slot < sort_size; slot += blockDim.x) {
+    if (slot >= slots) {
+      s_prio[slot] = INFINITY;
+      s_idx[slot] = slot;
+      my_key = tokbuf_key(INFINITY, slot);
+      continue;
+    }
+    int32_t token = tb.tags[entry_base + slot];
+    const int32_t last = tb.last[entry_base + slot];
+    const float score = tb.score[entry_base + slot];
+    if (token >= 0) {
+      const int32_t page = token / page_block;
+      if (page < max_pages && block_table[bt_row + page] >= 0) {
+        token = -1;
+        atomicAdd(&s_invalidated, 1);
+      }
+    }
+    float prio;
+    if (token < 0) {
+      prio = -INFINITY;
+    } else if (last == now) {
+      prio = INFINITY;
+      atomicAdd(&s_protected, 1);
+    } else if (tb.policy == kPolicyLru) {
+      prio = static_cast<float>(last);
+    } else {
+      prio = tokbuf_decayed(score, last, now, tb.log2_decay);
+    }
+    s_tag[slot] = token;
+    s_last[slot] = last;
+    s_score[slot] = score;
+    s_live[slot] = token >= 0 ? 1 : 0;
+    s_prio[slot] = prio;
+    s_idx[slot] = slot;
+    my_key = tokbuf_key(prio, slot);
+  }
+
+  // Stable compaction of the still-missing tokens, in column order: the k-th
+  // one was staged at remote_indices[row, k] by the staging index map.
+  const int cols_per_thread = (width + kFillThreads - 1) / kFillThreads;
+  const int col_begin = threadIdx.x * cols_per_thread;
+  const int col_end = min(col_begin + cols_per_thread, width);
+  const int64_t mask_row = static_cast<int64_t>(row) * mask_stride;
+  int32_t count = 0;
+  for (int c = col_begin; c < col_end; ++c) {
+    count += is_remote[mask_row + c] != 0 ? 1 : 0;
+  }
+  // Exclusive block scan of the per-thread counts: warp shuffles, then one
+  // pass over the per-warp totals.
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  constexpr int kWarps = kFillThreads / 32;
+  int32_t inclusive = count;
+#pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const int32_t up = __shfl_up_sync(0xffffffffu, inclusive, offset);
+    if (lane >= offset) {
+      inclusive += up;
+    }
+  }
+  if (lane == 31) {
+    s_warp_counts[warp] = inclusive;
+  }
+  __syncthreads();
+  int32_t pos = inclusive - count;
+  int32_t num_candidates = 0;
+#pragma unroll
+  for (int w = 0; w < kWarps; ++w) {
+    const int32_t value = s_warp_counts[w];
+    pos += w < warp ? value : 0;
+    num_candidates += value;
+  }
+  const int64_t topk_row = static_cast<int64_t>(row) * topk_stride;
+  const int64_t remote_row = static_cast<int64_t>(row) * remote_stride;
+  for (int c = col_begin; c < col_end; ++c) {
+    if (is_remote[mask_row + c] != 0) {
+      s_cand_tok[pos] = topk[topk_row + c];
+      s_cand_src[pos] = remote_indices[remote_row + pos];
+      ++pos;
+    }
+  }
+  const bool consistent = num_candidates == f.remote_lens[row];
+  // s_protected is final: the scan above synchronized after the directory
+  // pass. Victims are the `inserts` lowest (priority, slot) entries, in order.
+  const int evictable = slots - s_protected;
+  const int inserts = consistent ? min(num_candidates, evictable) : 0;
+  const bool fast_select = sort_size <= kFillThreads && inserts <= 32;
+
+  if (fast_select) {
+    if (inserts > 0) {
+#pragma unroll
+      for (int k = 2; k <= 32; k <<= 1) {
+#pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+          const uint64_t other = __shfl_xor_sync(0xffffffffu, my_key, j);
+          const bool keep_min = ((lane & j) == 0) == ((lane & k) == 0);
+          my_key = (other < my_key) == keep_min ? other : my_key;
+        }
+      }
+      s_runs[threadIdx.x] = my_key;
+      __syncthreads();
+      // The `inserts` lowest keys lie within every run's first `inserts`.
+      const int runs = (sort_size + 31) / 32;
+      if (warp < runs && lane < inserts) {
+        int rank = lane;
+        for (int w = 0; w < runs; ++w) {
+          if (w != warp) {
+            rank += tokbuf_count_below(s_runs + w * 32, my_key);
+          }
+        }
+        if (rank < inserts) {
+          s_victims[rank] = static_cast<int32_t>(my_key & 0xffffffffu);
+        }
+      }
+      __syncthreads();
+    }
+  } else {
+    // Bitonic sort of (priority, slot), ascending; padding sorts last.
+    for (int k = 2; k <= sort_size; k <<= 1) {
+      for (int j = k >> 1; j > 0; j >>= 1) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < sort_size; i += blockDim.x) {
+          const int partner = i ^ j;
+          if (partner <= i) {
+            continue;
+          }
+          const float a = s_prio[i];
+          const float b = s_prio[partner];
+          const int ia = s_idx[i];
+          const int ib = s_idx[partner];
+          const bool ascending = (i & k) == 0;
+          if (tokbuf_greater(a, ia, b, ib) == ascending) {
+            s_prio[i] = b;
+            s_prio[partner] = a;
+            s_idx[i] = ib;
+            s_idx[partner] = ia;
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  constexpr int kValueVecs = kValueBytes / 16;
+  const int64_t blocks_base =
+      static_cast<int64_t>(buffer_id) * tb.blocks_per_id;
+  for (int i = warp; i < inserts; i += kWarps) {
+    const int slot = fast_select ? s_victims[i] : s_idx[i];
+    const int32_t src = s_cand_src[i];
+    const int32_t dst_block = tb.blocks[blocks_base + slot / page_block];
+    const int src_off = src % page_block;
+    const int dst_off = slot % page_block;
+    const uint8_t* src_page =
+        staging_base +
+        static_cast<int64_t>(src / page_block) * f.staging_block_stride;
+    uint8_t* dst_page =
+        kv_base + static_cast<int64_t>(dst_block) * f.kv_block_stride;
+    const uint4* src_value =
+        reinterpret_cast<const uint4*>(src_page + src_off * kValueBytes);
+    uint4* dst_value =
+        reinterpret_cast<uint4*>(dst_page + dst_off * kValueBytes);
+    for (int v = lane; v < kValueVecs; v += 32) {
+      dst_value[v] = src_value[v];
+    }
+    if (lane == 0) {
+      const int64_t scale_base = static_cast<int64_t>(page_block) * kValueBytes;
+      *reinterpret_cast<uint2*>(dst_page + scale_base + dst_off * kScaleBytes) =
+          *reinterpret_cast<const uint2*>(src_page + scale_base +
+                                          src_off * kScaleBytes);
+      if (s_live[slot]) {
+        atomicAdd(&s_evicted, 1);
+      }
+      s_tag[slot] = s_cand_tok[i];
+      s_last[slot] = now;
+      s_score[slot] = 1.0f;
+    }
+  }
+  __syncthreads();
+
+  for (int slot = threadIdx.x; slot < slots; slot += blockDim.x) {
+    tb.tags[entry_base + slot] = s_tag[slot];
+    tb.last[entry_base + slot] = s_last[slot];
+    tb.score[entry_base + slot] = s_score[slot];
+  }
+  if (threadIdx.x == 0) {
+    unsigned long long* stats = tb.stats + tb.layer * kNumStats;
+    atomicAdd(&stats[kStatInserts], static_cast<unsigned long long>(inserts));
+    atomicAdd(&stats[kStatEvictions],
+              static_cast<unsigned long long>(s_evicted));
+    atomicAdd(&stats[kStatInvalidations],
+              static_cast<unsigned long long>(s_invalidated));
+    if (consistent) {
+      atomicAdd(&stats[kStatDropped],
+                static_cast<unsigned long long>(num_candidates - inserts));
+    } else {
+      atomicAdd(&stats[kStatFillMismatch], 1ull);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kFillThreads)
+    ukv_tokbuf_fill_kernel(FillArgs f, TokbufArgs tb) {
+  fill_row(blockIdx.x, f, tb);
+}
+
+// Blocks [0, detect_rows) run the next layer's detect, the rest the previous
+// layer's deferred fill: two latency-bound passes share one launch and the
+// SMs. They touch disjoint directory layers, outputs, and statistics rows.
+__global__ void __launch_bounds__(kFillThreads)
+    ukv_tokbuf_detect_fill_kernel(DetectArgs d, TokbufArgs detect_tb,
+                                  int detect_rows, FillArgs f,
+                                  TokbufArgs fill_tb) {
+  if (static_cast<int>(blockIdx.x) < detect_rows) {
+    detect_row<true, kFillThreads>(blockIdx.x, d, detect_tb);
+  } else {
+    fill_row(blockIdx.x - detect_rows, f, fill_tb);
+  }
+}
+
+void check_i32_2d(const torch::Tensor& t, const char* name) {
+  TORCH_CHECK(t.is_cuda() && t.scalar_type() == torch::kInt32 && t.dim() == 2,
+              name, " must be a CUDA int32 2-D tensor");
+  TORCH_CHECK(t.stride(1) == 1, name, " rows must be contiguous");
+}
+
+void check_detect_args(
     const torch::Tensor& topk, const torch::Tensor& block_table,
     const torch::Tensor& token_to_req, const torch::Tensor& is_valid,
     const torch::Tensor& page_out, const torch::Tensor& local_out,
@@ -150,14 +695,13 @@ void ukv_detect_compact_global(
   const int width = static_cast<int>(topk.size(1));
   TORCH_CHECK(is_valid.numel() >= num_tokens,
               "is_valid must cover every token row (padding included)");
-  TORCH_CHECK(width <= kThreads * 8,
-              "width ", width, " exceeds the kernel's per-row maximum ",
-              kThreads * 8);
+  TORCH_CHECK(width <= kThreads * kMaxColsPerThread, "width ", width,
+              " exceeds the kernel's per-row maximum ",
+              kThreads * kMaxColsPerThread);
   for (const auto& out : {page_out, local_out, remote_out, global_out}) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous() &&
-                    out.scalar_type() == torch::kInt32 &&
-                    out.dim() == 2 && out.size(0) >= num_tokens &&
-                    out.size(1) >= width,
+                    out.scalar_type() == torch::kInt32 && out.dim() == 2 &&
+                    out.size(0) >= num_tokens && out.size(1) >= width,
                 "int32 outputs must be CUDA [tokens, width] workspaces");
   }
   TORCH_CHECK(mask_out.is_cuda() && mask_out.is_contiguous() &&
@@ -169,30 +713,392 @@ void ukv_detect_compact_global(
                   len_out.scalar_type() == torch::kInt32 &&
                   len_out.numel() >= num_tokens,
               "len_out must be a CUDA int32 [tokens] workspace");
+}
+
+int hash_bits_for(int slots) {
+  int bits = 1;
+  while ((1 << bits) < 2 * slots) {
+    ++bits;
+  }
+  return bits;
+}
+
+TokbufArgs make_tokbuf_args(
+    const torch::Tensor& tags, const torch::Tensor& last,
+    const torch::Tensor& score, const torch::Tensor& blocks,
+    const torch::Tensor& row_ids, const torch::Tensor& seq_lens,
+    const torch::Tensor& stats, int64_t layer, int64_t policy,
+    double log2_decay, int64_t page_block) {
+  for (const auto* t : {&tags, &last}) {
+    TORCH_CHECK(t->is_cuda() && t->is_contiguous() &&
+                    t->scalar_type() == torch::kInt32 && t->dim() == 3,
+                "tags/last must be contiguous CUDA int32 [ids, layers, slots]");
+  }
+  TORCH_CHECK(
+      score.is_cuda() && score.is_contiguous() &&
+          score.scalar_type() == torch::kFloat32 &&
+          score.sizes() == tags.sizes(),
+      "score must be a contiguous CUDA float32 tensor shaped like tags");
+  TORCH_CHECK(last.sizes() == tags.sizes(), "last must be shaped like tags");
+  TORCH_CHECK(blocks.is_cuda() && blocks.is_contiguous() &&
+                  blocks.scalar_type() == torch::kInt32 && blocks.dim() == 2 &&
+                  blocks.size(0) == tags.size(0),
+              "blocks must be a contiguous CUDA int32 [ids, blocks_per_id]");
+  TORCH_CHECK(row_ids.is_cuda() && row_ids.is_contiguous() &&
+                  row_ids.scalar_type() == torch::kInt32,
+              "row_ids must be a contiguous CUDA int32 tensor");
+  TORCH_CHECK(seq_lens.is_cuda() && seq_lens.is_contiguous() &&
+                  seq_lens.scalar_type() == torch::kInt32,
+              "seq_lens must be a contiguous CUDA int32 tensor");
+  TORCH_CHECK(stats.is_cuda() && stats.is_contiguous() &&
+                  stats.scalar_type() == torch::kInt64 && stats.dim() == 2 &&
+                  stats.size(0) == tags.size(1) && stats.size(1) == kNumStats,
+              "stats must be a contiguous CUDA int64 [layers, ", kNumStats,
+              "] tensor");
+  const int slots = static_cast<int>(tags.size(2));
+  TORCH_CHECK(slots > 0 && slots <= kMaxSlots && slots % page_block == 0,
+              "slots must be a positive multiple of page_block, at most ",
+              kMaxSlots);
+  TORCH_CHECK(blocks.size(1) == slots / page_block,
+              "blocks must hold slots / page_block ids per buffer");
+  TORCH_CHECK(layer >= 0 && layer < tags.size(1), "layer out of range");
+  TORCH_CHECK(policy == kPolicyLru || policy == kPolicyLrfu,
+              "policy must be 0 (lru) or 1 (lrfu)");
+  TokbufArgs tb;
+  tb.tags = tags.data_ptr<int32_t>();
+  tb.last = last.data_ptr<int32_t>();
+  tb.score = score.data_ptr<float>();
+  tb.blocks = blocks.const_data_ptr<int32_t>();
+  tb.row_ids = row_ids.const_data_ptr<int32_t>();
+  tb.seq_lens = seq_lens.const_data_ptr<int32_t>();
+  tb.stats = reinterpret_cast<unsigned long long*>(stats.data_ptr<int64_t>());
+  tb.layer = static_cast<int>(layer);
+  tb.num_layers = static_cast<int>(tags.size(1));
+  tb.slots = slots;
+  tb.blocks_per_id = static_cast<int>(blocks.size(1));
+  tb.hash_bits = hash_bits_for(slots);
+  tb.policy = static_cast<int>(policy);
+  tb.log2_decay = static_cast<float>(log2_decay);
+  return tb;
+}
+
+DetectArgs make_detect_args(
+    const torch::Tensor& topk, const torch::Tensor& block_table,
+    const torch::Tensor& token_to_req, const torch::Tensor& is_valid,
+    const torch::Tensor& page_out, const torch::Tensor& local_out,
+    const torch::Tensor& remote_out, const torch::Tensor& mask_out,
+    const torch::Tensor& global_out, const torch::Tensor& len_out,
+    int64_t page_block, const std::optional<torch::Tensor>& cand_out) {
+  check_detect_args(topk, block_table, token_to_req, is_valid, page_out,
+                    local_out, remote_out, mask_out, global_out, len_out,
+                    page_block);
+  DetectArgs a;
+  a.cand_out = nullptr;
+  if (cand_out.has_value()) {
+    const torch::Tensor& cand = *cand_out;
+    TORCH_CHECK(cand.is_cuda() && cand.is_contiguous() &&
+                    cand.scalar_type() == torch::kInt32 && cand.dim() == 2 &&
+                    cand.size(0) >= topk.size(0) &&
+                    cand.size(1) == topk.size(1),
+                "cand_out must be a contiguous CUDA int32 [tokens, width] "
+                "workspace");
+    a.cand_out = cand.data_ptr<int32_t>();
+  }
+  a.topk = topk.const_data_ptr<int32_t>();
+  a.block_table = block_table.const_data_ptr<int32_t>();
+  a.token_to_req = token_to_req.const_data_ptr<int32_t>();
+  a.is_valid = reinterpret_cast<const uint8_t*>(is_valid.const_data_ptr());
+  a.page_out = page_out.data_ptr<int32_t>();
+  a.local_out = local_out.data_ptr<int32_t>();
+  a.remote_out = remote_out.data_ptr<int32_t>();
+  a.mask_out = mask_out.data_ptr<uint8_t>();
+  a.global_out = global_out.data_ptr<int32_t>();
+  a.len_out = len_out.data_ptr<int32_t>();
+  a.width = static_cast<int>(topk.size(1));
+  a.max_pages = static_cast<int>(block_table.size(1));
+  a.block_table_stride = block_table.stride(0);
+  a.topk_stride = topk.stride(0);
+  a.page_block = static_cast<int>(page_block);
+  return a;
+}
+
+size_t detect_smem_bytes(const TokbufArgs& tb) {
+  return (static_cast<size_t>(1) << tb.hash_bits) *
+         (sizeof(int32_t) + sizeof(int16_t));
+}
+
+void ukv_detect_compact_global(
+    const torch::Tensor& topk, const torch::Tensor& block_table,
+    const torch::Tensor& token_to_req, const torch::Tensor& is_valid,
+    const torch::Tensor& page_out, const torch::Tensor& local_out,
+    const torch::Tensor& remote_out, const torch::Tensor& mask_out,
+    const torch::Tensor& global_out, const torch::Tensor& len_out,
+    int64_t page_block) {
+  const DetectArgs a = make_detect_args(
+      topk, block_table, token_to_req, is_valid, page_out, local_out,
+      remote_out, mask_out, global_out, len_out, page_block, std::nullopt);
+  const int num_tokens = static_cast<int>(topk.size(0));
   if (num_tokens == 0) {
     return;
   }
-
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  ukv_detect_compact_global_kernel<<<num_tokens, kThreads, 0, stream>>>(
-      topk.const_data_ptr<int32_t>(), block_table.const_data_ptr<int32_t>(),
-      token_to_req.const_data_ptr<int32_t>(),
-      reinterpret_cast<const uint8_t*>(is_valid.const_data_ptr()),
-      page_out.data_ptr<int32_t>(), local_out.data_ptr<int32_t>(),
-      remote_out.data_ptr<int32_t>(), mask_out.data_ptr<uint8_t>(),
-      global_out.data_ptr<int32_t>(), len_out.data_ptr<int32_t>(), width,
-      static_cast<int>(block_table.size(1)), block_table.stride(0),
-      topk.stride(0), static_cast<int>(page_block));
+  ukv_detect_compact_global_kernel<false>
+      <<<num_tokens, kThreads, 0, stream>>>(a, TokbufArgs{});
   TORCH_CHECK(cudaGetLastError() == cudaSuccess, "detect kernel launch failed");
+}
+
+void ukv_detect_compact_global_tokbuf(
+    const torch::Tensor& topk, const torch::Tensor& block_table,
+    const torch::Tensor& token_to_req, const torch::Tensor& is_valid,
+    const torch::Tensor& page_out, const torch::Tensor& local_out,
+    const torch::Tensor& remote_out, const torch::Tensor& mask_out,
+    const torch::Tensor& global_out, const torch::Tensor& len_out,
+    int64_t page_block, const torch::Tensor& tags, const torch::Tensor& last,
+    const torch::Tensor& score, const torch::Tensor& blocks,
+    const torch::Tensor& row_ids, const torch::Tensor& seq_lens,
+    const torch::Tensor& stats, int64_t layer, int64_t policy,
+    double log2_decay, const std::optional<torch::Tensor>& cand_out) {
+  const DetectArgs a = make_detect_args(
+      topk, block_table, token_to_req, is_valid, page_out, local_out,
+      remote_out, mask_out, global_out, len_out, page_block, cand_out);
+  const TokbufArgs tb =
+      make_tokbuf_args(tags, last, score, blocks, row_ids, seq_lens, stats,
+                       layer, policy, log2_decay, page_block);
+  const int num_tokens = static_cast<int>(topk.size(0));
+  if (num_tokens == 0) {
+    return;
+  }
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  ukv_detect_compact_global_kernel<true>
+      <<<num_tokens, kThreads, detect_smem_bytes(tb), stream>>>(a, tb);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+              "token-buffer detect kernel launch failed");
+}
+
+void check_paged_cache(const torch::Tensor& cache, const char* name,
+                       int64_t page_block) {
+  TORCH_CHECK(cache.is_cuda() && cache.scalar_type() == torch::kUInt8 &&
+                  cache.dim() == 3,
+              name, " must be a CUDA uint8 [blocks, page_block, 584] view");
+  TORCH_CHECK(cache.size(1) == page_block && cache.size(2) == kTokenBytes, name,
+              " must be shaped [blocks, ", page_block, ", ", kTokenBytes, "]");
+  TORCH_CHECK(cache.stride(2) == 1 && cache.stride(1) == kTokenBytes, name,
+              " pages must be dense");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(cache.data_ptr()) % 16 == 0 &&
+                  cache.stride(0) % 16 == 0,
+              name, " pages must be 16-byte aligned");
+}
+
+FillArgs make_fill_args(
+    const torch::Tensor& topk, const torch::Tensor& is_remote,
+    const torch::Tensor& remote_indices, const torch::Tensor& remote_lens,
+    const torch::Tensor& block_table, const torch::Tensor& token_to_req,
+    const torch::Tensor& is_valid, const torch::Tensor& kv_cache,
+    const torch::Tensor& staging_cache, int64_t page_block, int slots) {
+  check_i32_2d(topk, "topk");
+  TORCH_CHECK(is_remote.is_cuda() && is_remote.dim() == 2 &&
+                  is_remote.element_size() == 1 && is_remote.stride(1) == 1,
+              "is_remote must be a CUDA 1-byte [tokens, width] tensor");
+  check_i32_2d(remote_indices, "remote_indices");
+  TORCH_CHECK(remote_lens.is_cuda() && remote_lens.is_contiguous() &&
+                  remote_lens.scalar_type() == torch::kInt32,
+              "remote_lens must be a contiguous CUDA int32 tensor");
+  check_i32_2d(block_table, "block_table");
+  TORCH_CHECK(token_to_req.is_cuda() && token_to_req.is_contiguous() &&
+                  token_to_req.scalar_type() == torch::kInt32,
+              "token_to_req must be a contiguous CUDA int32 tensor");
+  TORCH_CHECK(is_valid.is_cuda() && is_valid.is_contiguous() &&
+                  is_valid.element_size() == 1,
+              "is_valid must be a contiguous CUDA 1-byte tensor");
+  check_paged_cache(kv_cache, "kv_cache", page_block);
+  check_paged_cache(staging_cache, "staging_cache", page_block);
+  const int num_tokens = static_cast<int>(topk.size(0));
+  const int width = static_cast<int>(topk.size(1));
+  TORCH_CHECK(is_remote.size(0) >= num_tokens && is_remote.size(1) >= width &&
+                  remote_indices.size(0) >= num_tokens &&
+                  remote_indices.size(1) >= width &&
+                  remote_lens.numel() >= num_tokens &&
+                  is_valid.numel() >= num_tokens,
+              "fill inputs must cover every token row");
+  FillArgs f;
+  f.topk = topk.const_data_ptr<int32_t>();
+  f.topk_stride = topk.stride(0);
+  f.is_remote = reinterpret_cast<const uint8_t*>(is_remote.const_data_ptr());
+  f.mask_stride = is_remote.stride(0);
+  f.remote_indices = remote_indices.const_data_ptr<int32_t>();
+  f.remote_stride = remote_indices.stride(0);
+  f.remote_lens = remote_lens.const_data_ptr<int32_t>();
+  f.block_table = block_table.const_data_ptr<int32_t>();
+  f.block_table_stride = block_table.stride(0);
+  f.max_pages = static_cast<int>(block_table.size(1));
+  f.token_to_req = token_to_req.const_data_ptr<int32_t>();
+  f.is_valid = reinterpret_cast<const uint8_t*>(is_valid.const_data_ptr());
+  f.width = width;
+  f.page_block = static_cast<int>(page_block);
+  f.kv_base = reinterpret_cast<uint8_t*>(kv_cache.data_ptr());
+  f.kv_block_stride = kv_cache.stride(0);
+  f.staging_base =
+      reinterpret_cast<const uint8_t*>(staging_cache.const_data_ptr());
+  f.staging_block_stride = staging_cache.stride(0);
+  f.sort_size = 2;
+  while (f.sort_size < slots) {
+    f.sort_size <<= 1;
+  }
+  return f;
+}
+
+size_t fill_smem_bytes(const FillArgs& f, int slots) {
+  return static_cast<size_t>(slots) *
+             (sizeof(int32_t) * 2 + sizeof(float) + 1) +
+         static_cast<size_t>(f.sort_size) * (sizeof(float) + sizeof(int32_t)) +
+         static_cast<size_t>(f.width) * sizeof(int32_t) * 2;
+}
+
+void ukv_tokbuf_fill(
+    const torch::Tensor& topk, const torch::Tensor& is_remote,
+    const torch::Tensor& remote_indices, const torch::Tensor& remote_lens,
+    const torch::Tensor& block_table, const torch::Tensor& token_to_req,
+    const torch::Tensor& is_valid, const torch::Tensor& kv_cache,
+    const torch::Tensor& staging_cache, int64_t page_block,
+    const torch::Tensor& tags, const torch::Tensor& last,
+    const torch::Tensor& score, const torch::Tensor& blocks,
+    const torch::Tensor& row_ids, const torch::Tensor& seq_lens,
+    const torch::Tensor& stats, int64_t layer, int64_t policy,
+    double log2_decay, int64_t side_stream, int64_t fork_event,
+    int64_t done_event) {
+  const TokbufArgs tb =
+      make_tokbuf_args(tags, last, score, blocks, row_ids, seq_lens, stats,
+                       layer, policy, log2_decay, page_block);
+  const FillArgs f = make_fill_args(
+      topk, is_remote, remote_indices, remote_lens, block_table, token_to_req,
+      is_valid, kv_cache, staging_cache, page_block, tb.slots);
+  const int num_tokens = static_cast<int>(topk.size(0));
+  TORCH_CHECK(side_stream == 0 || fork_event != 0,
+              "a side-stream fill needs a fork event");
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  if (side_stream != 0) {
+    // Fork even for an empty batch: done_event must still trail the work
+    // queued on the current stream so far.
+    const cudaStream_t current = stream;
+    stream = reinterpret_cast<cudaStream_t>(side_stream);
+    const auto fork = reinterpret_cast<cudaEvent_t>(fork_event);
+    TORCH_CHECK(cudaEventRecord(fork, current) == cudaSuccess,
+                "fork event record failed");
+    TORCH_CHECK(cudaStreamWaitEvent(stream, fork, 0) == cudaSuccess,
+                "side-stream fork wait failed");
+  }
+  if (num_tokens > 0) {
+    ukv_tokbuf_fill_kernel<<<num_tokens, kFillThreads,
+                             fill_smem_bytes(f, tb.slots), stream>>>(f, tb);
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+                "token-buffer fill kernel launch failed");
+  }
+  if (done_event != 0) {
+    TORCH_CHECK(cudaEventRecord(reinterpret_cast<cudaEvent_t>(done_event),
+                                stream) == cudaSuccess,
+                "fill done event record failed");
+  }
+}
+
+// The next layer's token-buffer detect and the previous layer's deferred
+// fill in one launch. The fill shares the step metadata (token_to_req,
+// is_valid, seq_lens, row_ids) and the directory tensors with the detect.
+void ukv_detect_fill_tokbuf(
+    const torch::Tensor& topk, const torch::Tensor& block_table,
+    const torch::Tensor& token_to_req, const torch::Tensor& is_valid,
+    const torch::Tensor& page_out, const torch::Tensor& local_out,
+    const torch::Tensor& remote_out, const torch::Tensor& mask_out,
+    const torch::Tensor& global_out, const torch::Tensor& len_out,
+    int64_t page_block, const torch::Tensor& tags, const torch::Tensor& last,
+    const torch::Tensor& score, const torch::Tensor& blocks,
+    const torch::Tensor& row_ids, const torch::Tensor& seq_lens,
+    const torch::Tensor& stats, int64_t layer, int64_t policy,
+    double log2_decay, const std::optional<torch::Tensor>& cand_out,
+    const torch::Tensor& fill_topk, const torch::Tensor& fill_is_remote,
+    const torch::Tensor& fill_remote_indices,
+    const torch::Tensor& fill_remote_lens,
+    const torch::Tensor& fill_block_table, const torch::Tensor& fill_kv_cache,
+    const torch::Tensor& fill_staging_cache, int64_t fill_layer) {
+  const DetectArgs d = make_detect_args(
+      topk, block_table, token_to_req, is_valid, page_out, local_out,
+      remote_out, mask_out, global_out, len_out, page_block, cand_out);
+  const TokbufArgs detect_tb =
+      make_tokbuf_args(tags, last, score, blocks, row_ids, seq_lens, stats,
+                       layer, policy, log2_decay, page_block);
+  const TokbufArgs fill_tb =
+      make_tokbuf_args(tags, last, score, blocks, row_ids, seq_lens, stats,
+                       fill_layer, policy, log2_decay, page_block);
+  TORCH_CHECK(fill_layer != layer,
+              "a merged detect/fill must target two different layers");
+  const FillArgs f = make_fill_args(
+      fill_topk, fill_is_remote, fill_remote_indices, fill_remote_lens,
+      fill_block_table, token_to_req, is_valid, fill_kv_cache,
+      fill_staging_cache, page_block, fill_tb.slots);
+  TORCH_CHECK(
+      static_cast<int>(topk.size(1)) <= kFillThreads * kMaxColsPerThread,
+      "top-k width exceeds the merged detect's per-row maximum");
+  const int detect_rows = static_cast<int>(topk.size(0));
+  const int fill_rows = static_cast<int>(fill_topk.size(0));
+  if (detect_rows + fill_rows == 0) {
+    return;
+  }
+  const size_t smem =
+      std::max(detect_smem_bytes(detect_tb), fill_smem_bytes(f, fill_tb.slots));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  ukv_tokbuf_detect_fill_kernel<<<detect_rows + fill_rows, kFillThreads, smem,
+                                  stream>>>(d, detect_tb, detect_rows, f,
+                                            fill_tb);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+              "merged token-buffer detect/fill kernel launch failed");
+}
+
+// Order the current stream behind a raw CUDA event (one host call per join).
+void ukv_wait_event(int64_t event) {
+  TORCH_CHECK(event != 0, "wait_event needs a created CUDA event");
+  TORCH_CHECK(cudaStreamWaitEvent(at::cuda::getCurrentCUDAStream(),
+                                  reinterpret_cast<cudaEvent_t>(event),
+                                  0) == cudaSuccess,
+              "cudaStreamWaitEvent failed");
 }
 
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "Unified KV split-attention detect/compact/resolve kernel";
-  m.def("detect_compact_global", &ukv_detect_compact_global,
+  m.def("detect_compact_global", &ukv_detect_compact_global, py::arg("topk"),
+        py::arg("block_table"), py::arg("token_to_req"), py::arg("is_valid"),
+        py::arg("page_out"), py::arg("local_out"), py::arg("remote_out"),
+        py::arg("mask_out"), py::arg("global_out"), py::arg("len_out"),
+        py::arg("page_block"));
+  m.def("detect_compact_global_tokbuf", &ukv_detect_compact_global_tokbuf,
         py::arg("topk"), py::arg("block_table"), py::arg("token_to_req"),
         py::arg("is_valid"), py::arg("page_out"), py::arg("local_out"),
         py::arg("remote_out"), py::arg("mask_out"), py::arg("global_out"),
-        py::arg("len_out"), py::arg("page_block"));
+        py::arg("len_out"), py::arg("page_block"), py::arg("tags"),
+        py::arg("last"), py::arg("score"), py::arg("blocks"),
+        py::arg("row_ids"), py::arg("seq_lens"), py::arg("stats"),
+        py::arg("layer"), py::arg("policy"), py::arg("log2_decay"),
+        py::arg("cand_out") = py::none());
+  m.def("tokbuf_fill", &ukv_tokbuf_fill, py::arg("topk"), py::arg("is_remote"),
+        py::arg("remote_indices"), py::arg("remote_lens"),
+        py::arg("block_table"), py::arg("token_to_req"), py::arg("is_valid"),
+        py::arg("kv_cache"), py::arg("staging_cache"), py::arg("page_block"),
+        py::arg("tags"), py::arg("last"), py::arg("score"), py::arg("blocks"),
+        py::arg("row_ids"), py::arg("seq_lens"), py::arg("stats"),
+        py::arg("layer"), py::arg("policy"), py::arg("log2_decay"),
+        py::arg("side_stream") = 0, py::arg("fork_event") = 0,
+        py::arg("done_event") = 0);
+  m.def("detect_fill_tokbuf", &ukv_detect_fill_tokbuf, py::arg("topk"),
+        py::arg("block_table"), py::arg("token_to_req"), py::arg("is_valid"),
+        py::arg("page_out"), py::arg("local_out"), py::arg("remote_out"),
+        py::arg("mask_out"), py::arg("global_out"), py::arg("len_out"),
+        py::arg("page_block"), py::arg("tags"), py::arg("last"),
+        py::arg("score"), py::arg("blocks"), py::arg("row_ids"),
+        py::arg("seq_lens"), py::arg("stats"), py::arg("layer"),
+        py::arg("policy"), py::arg("log2_decay"), py::arg("cand_out"),
+        py::arg("fill_topk"), py::arg("fill_is_remote"),
+        py::arg("fill_remote_indices"), py::arg("fill_remote_lens"),
+        py::arg("fill_block_table"), py::arg("fill_kv_cache"),
+        py::arg("fill_staging_cache"), py::arg("fill_layer"));
+  m.def("wait_event", &ukv_wait_event, py::arg("event"));
 }

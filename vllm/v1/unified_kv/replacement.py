@@ -463,9 +463,7 @@ class PendingRemapCoordinator:
         self._require_reference_writeback("complete")
         self.complete_many(((key, success),))
 
-    def complete_many(
-        self, completed: Sequence[tuple[PendingRemapKey, bool]]
-    ) -> None:
+    def complete_many(self, completed: Sequence[tuple[PendingRemapKey, bool]]) -> None:
         """Retire producer-confirmed remaps in order, stopping on the first error.
 
         Callbacks run under both the coordinator and scratch locks.
@@ -586,9 +584,7 @@ class PendingRemapCoordinator:
             with self._lock:
                 if layer_name is None:
                     return bool(self._pending)
-                return any(
-                    key.layer_name == layer_name for key in self._pending
-                )
+                return any(key.layer_name == layer_name for key in self._pending)
 
         completed = tuple(poll())
         self.complete_many(completed)
@@ -610,8 +606,7 @@ class PendingRemapCoordinator:
                         stuck = [
                             key
                             for key in self._pending
-                            if layer_name is None
-                            or key.layer_name == layer_name
+                            if layer_name is None or key.layer_name == layer_name
                         ]
                     raise RuntimeError(
                         "Unified KV writebacks did not complete within the "
@@ -645,9 +640,7 @@ _ACTIVE_COORDINATORS: list[weakref.ReferenceType[PendingRemapCoordinator]] = []
 _ARCHIVE_SOURCE_MIRRORS: dict[str, object] = {}
 
 
-def publish_archive_swaps(
-    keys: Sequence[PendingRemapKey], writeback_seq: int
-) -> None:
+def publish_archive_swaps(keys: Sequence[PendingRemapKey], writeback_seq: int) -> None:
     """Record source locations before publishing the producer descriptor.
 
     Pending page pins and scratch remain completion-gated. Archive readers
@@ -710,6 +703,9 @@ def pending_writeback_metrics() -> dict[str, int]:
         "pending": 0,
         "committed": 0,
         "transient_fallbacks": 0,
+        # Native ledger only: planned swaps refused because the layer's
+        # descriptor was busy or already held entries_per_desc entries.
+        "descriptor_fallbacks": 0,
         "bounded_wait_count": 0,
         "bounded_wait_time_ns": 0,
     }

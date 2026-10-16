@@ -67,6 +67,8 @@ class UnifiedKVLayerPolicy:
     dry_run: bool = False
     allow_remote_blocks: bool = False
     supports_remote_fetch: bool = False
+    # Blocks per request backing the token-granular miss buffer.
+    token_buffer_blocks: int = 0
 
     def __post_init__(self) -> None:
         if self.local_page_budget < 0:
@@ -80,6 +82,8 @@ class UnifiedKVLayerPolicy:
             )
         if self.stride <= 0:
             raise ValueError("stride must be positive.")
+        if self.token_buffer_blocks < 0:
+            raise ValueError("token_buffer_blocks must be non-negative.")
 
     @classmethod
     def from_config(
@@ -113,6 +117,11 @@ class UnifiedKVLayerPolicy:
             dry_run=config.dry_run,
             allow_remote_blocks=config.allow_remote_blocks,
             supports_remote_fetch=supports_remote_fetch,
+            token_buffer_blocks=(
+                config.token_buffer_blocks_per_request
+                if transfer_mode == "partial"
+                else 0
+            ),
         )
 
 
@@ -132,6 +141,7 @@ class UnifiedKVGroupPolicy:
     dry_run: bool = False
     allow_remote_blocks: bool = False
     supports_remote_fetch: bool = False
+    token_buffer_blocks: int = 0
 
     def __post_init__(self) -> None:
         if self.local_page_budget < 0:
@@ -145,6 +155,8 @@ class UnifiedKVGroupPolicy:
             )
         if self.stride <= 0:
             raise ValueError("stride must be positive.")
+        if self.token_buffer_blocks < 0:
+            raise ValueError("token_buffer_blocks must be non-negative.")
         if not set(self.enabled_layer_names).issubset(self.layer_names):
             raise ValueError("enabled_layer_names must belong to layer_names.")
 
@@ -176,6 +188,7 @@ class UnifiedKVGroupPolicy:
             "stride",
             "dry_run",
             "allow_remote_blocks",
+            "token_buffer_blocks",
         )
         if any(
             any(
@@ -203,6 +216,7 @@ class UnifiedKVGroupPolicy:
             supports_remote_fetch=all(
                 policy.supports_remote_fetch for policy in enabled_policies
             ),
+            token_buffer_blocks=first.token_buffer_blocks,
         )
 
 

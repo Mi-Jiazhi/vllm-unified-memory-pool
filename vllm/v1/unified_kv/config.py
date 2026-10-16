@@ -22,12 +22,22 @@ logger = init_logger(__name__)
 UnifiedKVRole = Literal["auto", "producer", "consumer"]
 UnifiedKVPagePlacement = Literal["scheduler", "worker"]
 UnifiedKVCSAStoragePageSize = Literal[16, 32, 64]
+UnifiedKVEvictionPolicy = Literal["lru", "hot"]
+UnifiedKVHotThresholdMode = Literal["none", "relative", "absolute"]
+UnifiedKVTokenBufferPolicy = Literal["lru", "lrfu"]
+UnifiedKVTokenBufferFill = Literal["inline", "stream", "merged"]
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off", ""}
 _WARM_POLICIES = {"all", "stride", "recent", "score_topk"}
 _ROLES = {"auto", "producer", "consumer"}
 _PAGE_PLACEMENTS = {"scheduler", "worker"}
+_EVICTION_POLICIES = {"lru", "hot"}
+_HOT_THRESHOLD_MODES = {"none", "relative", "absolute"}
+_TOKEN_BUFFER_POLICIES = {"lru", "lrfu"}
+_TOKEN_BUFFER_FILLS = {"inline", "stream", "merged"}
+# The detect kernel stages one request-layer directory in shared memory.
+_TOKEN_BUFFER_MAX_SLOTS = 1024
 _CSA_STORAGE_PAGE_SIZES = {16, 32, 64}
 _DEFAULT_STAGING_MAX_BYTES = 512 * 1024 * 1024
 # Per-event partitions the worker staging workspace is multi-buffered into. A
@@ -46,7 +56,11 @@ _DEFAULT_RETAINED_PAGE_BUDGET = 0
 _DEFAULT_RETAINED_TTL_EVENTS = 0
 _DEFAULT_REPLACEMENT_ENABLED = False
 _DEFAULT_REPLACEMENT_SCRATCH_PAGES = 0
-_DEFAULT_WRITEBACK_ENTRIES_PER_DESC = 32
+# Per-layer swaps per step, below the 512-entry descriptor ABI ceiling
+# (UKV_WRITEBACK_MAX_ENTRIES). 32 refused ~92% of the hot policy's ~424
+# planned swaps per layer-step at bs=128. The producer applies entries
+# serially, so every accepted entry adds producer writeback time.
+_DEFAULT_WRITEBACK_ENTRIES_PER_DESC = 300
 # Writeback defaults follow per-layer slot semantics: one descriptor slot
 # per CSA layer (negotiated ordinals are 0..20 for DSV4's 21 CSA layers; 24
 # leaves margin), with the per-layer drain barrier bounding each layer to at
@@ -162,6 +176,17 @@ def _parse_ratio(env: Mapping[str, str]) -> float:
     return value
 
 
+def _parse_choice(
+    env: Mapping[str, str], name: str, default: str, choices: set[str]
+) -> str:
+    raw = _get(env, name, default).lower()
+    if raw not in choices:
+        raise ValueError(
+            f"Invalid {name}={raw!r}. Expected one of: {', '.join(sorted(choices))}."
+        )
+    return raw
+
+
 def _parse_float(env: Mapping[str, str], name: str, default: float) -> float:
     raw = _get(env, name, str(default))
     try:
@@ -256,6 +281,39 @@ class UnifiedKVConfig:
     archive_timeout_s: float = 3.0
     archive_max_inflight: int = 1
     archive_max_blocks: int = 8192
+    # Worker page replacement. "lru" is the recency planner; "hot" scores each
+    # page with a decayed count of top-k tokens landing in it and swaps the
+    # hottest staged miss pages against the coldest resident pages.
+    eviction_policy: UnifiedKVEvictionPolicy = "lru"
+    hot_decay: float = 0.7
+    # Per request, per layer, per step; 0 = unlimited.
+    hot_max_swaps: int = 4
+    hot_threshold_mode: UnifiedKVHotThresholdMode = "relative"
+    # relative: incoming score >= threshold * victim score;
+    # absolute: incoming score >= threshold.
+    hot_threshold: float = 1.5
+    # Pages read by the current step may be evicted; their install then waits
+    # for the layer's attention instead of only the fetch.
+    hot_evict_selected: bool = True
+    # Token-granular miss buffer: per request and CSA layer, this many slots
+    # cache the selected tokens of non-resident pages, so a page whose
+    # selected tokens are all buffered is not fetched. 0 disables it. Only a
+    # consumer uses it; the producer parses the same environment and ignores it.
+    token_buffer_slots: int = 0
+    token_buffer_policy: UnifiedKVTokenBufferPolicy = "lru"
+    # lrfu: an entry's score is sum(decay ** (now - t)) over its hits.
+    token_buffer_decay: float = 0.7
+    # Decode batches smaller than this skip buffer lookups and fills. Their
+    # cost is per layer and nearly batch-independent, while the fetch wait it
+    # removes only reaches the critical path at larger batches. The directory
+    # stays valid while skipped.
+    token_buffer_min_batch: int = 0
+    # Where each CSA layer's fill runs (the last layer always fills inline):
+    # inline: on the compute stream right after the layer's remote pass;
+    # stream: on a side stream the next CSA layer joins (overlaps o_proj/MoE);
+    # merged: deferred into the next CSA layer's detect launch, so the two
+    # latency-bound passes share one launch and the SMs.
+    token_buffer_fill: UnifiedKVTokenBufferFill = "inline"
 
     def __post_init__(self) -> None:
         if self.page_placement not in _PAGE_PLACEMENTS:
@@ -277,8 +335,7 @@ class UnifiedKVConfig:
             )
         if self.staging_partitions <= 0:
             raise ValueError(
-                "staging_partitions must be positive, got "
-                f"{self.staging_partitions}."
+                f"staging_partitions must be positive, got {self.staging_partitions}."
             )
         if self.retained_page_budget < 0:
             raise ValueError(
@@ -327,6 +384,8 @@ class UnifiedKVConfig:
             )
         if self.archive_max_inflight <= 0 or self.archive_max_blocks <= 0:
             raise ValueError("Archive in-flight and block budgets must be positive.")
+        self._validate_eviction_policy()
+        self._validate_token_buffer()
         if self.producer_apc and self.role != "producer":
             # Not an error: the producer scheduler legitimately builds a
             # consumer-view copy via replace(role="consumer") when deriving
@@ -404,6 +463,136 @@ class UnifiedKVConfig:
                     "kernels have not been validated for CSA storage pages "
                     "16/32."
                 )
+
+    def _validate_eviction_policy(self) -> None:
+        if self.eviction_policy not in _EVICTION_POLICIES:
+            raise ValueError(
+                f"eviction_policy must be lru or hot, got {self.eviction_policy!r}."
+            )
+        if self.hot_threshold_mode not in _HOT_THRESHOLD_MODES:
+            raise ValueError(
+                "hot_threshold_mode must be none, relative or absolute, got "
+                f"{self.hot_threshold_mode!r}."
+            )
+        if not (math.isfinite(self.hot_decay) and 0.0 < self.hot_decay < 1.0):
+            raise ValueError(
+                f"UNIFIED_KV_HOT_DECAY must be in (0, 1), got {self.hot_decay}."
+            )
+        if self.hot_max_swaps < 0:
+            raise ValueError(
+                f"UNIFIED_KV_HOT_MAX_SWAPS must be non-negative, got "
+                f"{self.hot_max_swaps}."
+            )
+        if not math.isfinite(self.hot_threshold):
+            raise ValueError(
+                f"UNIFIED_KV_HOT_THRESHOLD must be finite, got {self.hot_threshold}."
+            )
+        if self.hot_threshold_mode == "relative" and self.hot_threshold < 1.0:
+            raise ValueError(
+                "UNIFIED_KV_HOT_THRESHOLD must be >= 1 in relative mode, got "
+                f"{self.hot_threshold}."
+            )
+        if self.hot_threshold_mode == "absolute" and self.hot_threshold <= 0.0:
+            raise ValueError(
+                "UNIFIED_KV_HOT_THRESHOLD must be positive in absolute mode, got "
+                f"{self.hot_threshold}."
+            )
+        if self.eviction_policy != "hot":
+            return
+        if not self.enabled:
+            raise ValueError("UNIFIED_KV_EVICTION_POLICY=hot requires UNIFIED_KV=1.")
+        if self.role == "consumer" and self.page_placement != "worker":
+            raise ValueError(
+                "UNIFIED_KV_EVICTION_POLICY=hot requires worker page placement."
+            )
+
+    def _validate_token_buffer(self) -> None:
+        if self.token_buffer_slots < 0:
+            raise ValueError(
+                "UNIFIED_KV_TOKEN_BUFFER_SLOTS must be non-negative, got "
+                f"{self.token_buffer_slots}."
+            )
+        if self.token_buffer_policy not in _TOKEN_BUFFER_POLICIES:
+            raise ValueError(
+                "token_buffer_policy must be lru or lrfu, got "
+                f"{self.token_buffer_policy!r}."
+            )
+        if not (
+            math.isfinite(self.token_buffer_decay)
+            and 0.0 < self.token_buffer_decay < 1.0
+        ):
+            raise ValueError(
+                "UNIFIED_KV_TOKEN_BUFFER_DECAY must be in (0, 1), got "
+                f"{self.token_buffer_decay}."
+            )
+        if self.token_buffer_min_batch < 0:
+            raise ValueError(
+                "UNIFIED_KV_TOKEN_BUFFER_MIN_BATCH must be non-negative, got "
+                f"{self.token_buffer_min_batch}."
+            )
+        if self.token_buffer_fill not in _TOKEN_BUFFER_FILLS:
+            raise ValueError(
+                "token_buffer_fill must be inline, stream or merged, got "
+                f"{self.token_buffer_fill!r}."
+            )
+        if self.token_buffer_slots == 0 or self.role != "consumer":
+            return
+        if self.token_buffer_slots > _TOKEN_BUFFER_MAX_SLOTS:
+            raise ValueError(
+                f"UNIFIED_KV_TOKEN_BUFFER_SLOTS must be <= {_TOKEN_BUFFER_MAX_SLOTS}, "
+                f"got {self.token_buffer_slots}."
+            )
+        if not self.uses_partial_warm_policy:
+            raise ValueError(
+                "UNIFIED_KV_TOKEN_BUFFER_SLOTS requires UNIFIED_KV=1 with a "
+                "partial warm policy."
+            )
+        if self.page_placement != "worker" or not self.peer_fetch_enabled:
+            raise ValueError(
+                "UNIFIED_KV_TOKEN_BUFFER_SLOTS requires worker page placement "
+                "and UNIFIED_KV_PEER_FETCH=1."
+            )
+        if not self.c4a_bundle_layout:
+            # One block id list must address the buffer in every CSA layer.
+            raise ValueError(
+                "UNIFIED_KV_TOKEN_BUFFER_SLOTS requires UNIFIED_KV_C4A_BUNDLE_LAYOUT=1."
+            )
+        if (
+            self.csa_storage_page_size == 64
+            or self.token_buffer_slots % self.csa_storage_page_size != 0
+        ):
+            raise ValueError(
+                "UNIFIED_KV_TOKEN_BUFFER_SLOTS must be a multiple of a 16/32 "
+                f"UNIFIED_KV_CSA_STORAGE_PAGE_SIZE, got {self.token_buffer_slots} "
+                f"with page size {self.csa_storage_page_size}."
+            )
+
+    @property
+    def token_buffer_enabled(self) -> bool:
+        """Whether this consumer keeps a token-granular miss buffer."""
+        return (
+            self.token_buffer_slots > 0
+            and self.role == "consumer"
+            and self.split_attention_enabled
+        )
+
+    @property
+    def token_buffer_blocks_per_request(self) -> int:
+        """Bundle blocks one request holds for its token buffer."""
+        if not self.token_buffer_enabled:
+            return 0
+        return self.token_buffer_slots // self.csa_storage_page_size
+
+    def worker_lru_kwargs(self) -> dict[str, object]:
+        """Return the replacement-policy arguments for ``make_worker_kv_lru``."""
+        return {
+            "eviction_policy": self.eviction_policy,
+            "hot_decay": self.hot_decay,
+            "hot_max_swaps": self.hot_max_swaps,
+            "hot_threshold_mode": self.hot_threshold_mode,
+            "hot_threshold": self.hot_threshold,
+            "hot_evict_selected": self.hot_evict_selected,
+        }
 
     @property
     def csa_main_block_size(self) -> int:
@@ -798,5 +987,40 @@ def _parse_unified_kv_config(
         ),
         archive_max_blocks=_parse_positive_int(
             env, "UNIFIED_KV_ARCHIVE_MAX_BLOCKS", 8192
+        ),
+        eviction_policy=cast(
+            UnifiedKVEvictionPolicy,
+            _parse_choice(env, "UNIFIED_KV_EVICTION_POLICY", "lru", _EVICTION_POLICIES),
+        ),
+        hot_decay=_parse_float(env, "UNIFIED_KV_HOT_DECAY", 0.7),
+        hot_max_swaps=_parse_nonnegative_int(env, "UNIFIED_KV_HOT_MAX_SWAPS", 4),
+        hot_threshold_mode=cast(
+            UnifiedKVHotThresholdMode,
+            _parse_choice(
+                env, "UNIFIED_KV_HOT_THRESHOLD_MODE", "relative", _HOT_THRESHOLD_MODES
+            ),
+        ),
+        hot_threshold=_parse_float(env, "UNIFIED_KV_HOT_THRESHOLD", 1.5),
+        hot_evict_selected=_parse_bool(
+            env, "UNIFIED_KV_HOT_EVICT_SELECTED", default=True
+        ),
+        token_buffer_slots=_parse_nonnegative_int(
+            env, "UNIFIED_KV_TOKEN_BUFFER_SLOTS", 0
+        ),
+        token_buffer_policy=cast(
+            UnifiedKVTokenBufferPolicy,
+            _parse_choice(
+                env, "UNIFIED_KV_TOKEN_BUFFER_POLICY", "lru", _TOKEN_BUFFER_POLICIES
+            ),
+        ),
+        token_buffer_decay=_parse_float(env, "UNIFIED_KV_TOKEN_BUFFER_DECAY", 0.7),
+        token_buffer_min_batch=_parse_nonnegative_int(
+            env, "UNIFIED_KV_TOKEN_BUFFER_MIN_BATCH", 0
+        ),
+        token_buffer_fill=cast(
+            UnifiedKVTokenBufferFill,
+            _parse_choice(
+                env, "UNIFIED_KV_TOKEN_BUFFER_FILL", "inline", _TOKEN_BUFFER_FILLS
+            ),
         ),
     )

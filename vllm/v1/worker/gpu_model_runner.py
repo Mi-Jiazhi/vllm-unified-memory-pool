@@ -154,8 +154,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheSpec,
-    MLAAttentionSpec,
     MambaSpec,
+    MLAAttentionSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -682,6 +682,8 @@ class GPUModelRunner(
         # Request states.
         self.requests: dict[str, CachedRequestState] = {}
         self._unified_kv_worker_lru = None
+        self._unified_kv_token_buffer = None
+        self._unified_kv_token_buffer_resolved = False
         # Admission error deferred from the start-of-step drain to the
         # post-forward TP consensus (see _drain_unified_kv_admission).
         self._unified_kv_deferred_admission_error: tuple[str, str] | None = None
@@ -1198,10 +1200,23 @@ class GPUModelRunner(
     def _get_unified_kv_worker_lru(self):
         """Return the lazily created worker-side Unified KV LRU manager."""
         if self._unified_kv_worker_lru is None:
+            from vllm.v1.unified_kv.config import get_unified_kv_config
             from vllm.v1.unified_kv.worker_lru import make_worker_kv_lru
 
-            self._unified_kv_worker_lru = make_worker_kv_lru()
-            from vllm.v1.unified_kv.config import get_unified_kv_config
+            unified_config = get_unified_kv_config()
+            self._unified_kv_worker_lru = make_worker_kv_lru(
+                **unified_config.worker_lru_kwargs()
+            )
+            if unified_config.eviction_policy == "hot":
+                logger.info(
+                    "Unified KV hot page replacement: decay=%s max_swaps=%d "
+                    "threshold=%s:%s evict_selected=%s",
+                    unified_config.hot_decay,
+                    unified_config.hot_max_swaps,
+                    unified_config.hot_threshold_mode,
+                    unified_config.hot_threshold,
+                    unified_config.hot_evict_selected,
+                )
             from vllm.v1.unified_kv.worker_lru import cpp_worker_lru_module
             from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
 
@@ -1217,6 +1232,72 @@ class GPUModelRunner(
                     # live fetch kernels can wait on this worker's output.
                     worker.initialize(self._unified_kv_worker_lru, self.device.index)
         return self._unified_kv_worker_lru
+
+    def _get_unified_kv_token_buffer(self):
+        """Return the token-granular miss buffer, or None when disabled."""
+        if self._unified_kv_token_buffer_resolved:
+            return self._unified_kv_token_buffer
+        self._unified_kv_token_buffer_resolved = True
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        unified_config = get_unified_kv_config()
+        if not unified_config.token_buffer_enabled:
+            return None
+        from vllm.v1.unified_kv.detect_kernel import detect_kernel_module
+        from vllm.v1.unified_kv.token_buffer import TokenBuffer, set_token_buffer
+
+        if self.speculative_config is not None:
+            # Detect and fill assume one decode row per request.
+            raise ValueError(
+                "UNIFIED_KV_TOKEN_BUFFER_SLOTS does not support speculative decoding."
+            )
+        detect_ext = detect_kernel_module()
+        if detect_ext is None or not hasattr(detect_ext, "tokbuf_fill"):
+            raise RuntimeError(
+                "UNIFIED_KV_TOKEN_BUFFER_SLOTS requires the unified_kv_detect "
+                "extension built with the token-buffer kernels."
+            )
+        fill_mode = unified_config.token_buffer_fill
+        required = {"stream": "wait_event", "merged": "detect_fill_tokbuf"}
+        if fill_mode in required and not hasattr(detect_ext, required[fill_mode]):
+            logger.warning(
+                "unified_kv_detect predates the %s token-buffer fill; filling inline.",
+                fill_mode,
+            )
+            fill_mode = "inline"
+        self._unified_kv_token_buffer = TokenBuffer(
+            slots=unified_config.token_buffer_slots,
+            page_block=unified_config.csa_storage_page_size,
+            max_ids=self.max_num_reqs,
+            max_rows=self.max_num_reqs,
+            policy=unified_config.token_buffer_policy,
+            decay=unified_config.token_buffer_decay,
+            device=self.device,
+            min_batch=unified_config.token_buffer_min_batch,
+            fill_mode=fill_mode,
+        )
+        set_token_buffer(self._unified_kv_token_buffer)
+        return self._unified_kv_token_buffer
+
+    def _update_unified_kv_token_buffer(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> None:
+        """Bind and release buffer ids along the scheduler's request events."""
+        token_buffer = self._get_unified_kv_token_buffer()
+        if token_buffer is None:
+            return
+        # A step that faulted out mid-forward can leave a fill unjoined or
+        # unlaunched; it reads metadata this step is about to overwrite.
+        token_buffer.drain_fill()
+        # The scheduler already freed these requests' buffer blocks.
+        for req_id in scheduler_output.finished_req_ids:
+            token_buffer.release(req_id)
+        for req_id in scheduler_output.preempted_req_ids or ():
+            token_buffer.release(req_id)
+        for req_id, block_ids in (
+            scheduler_output.unified_kv_tokbuf_block_ids or {}
+        ).items():
+            token_buffer.assign(req_id, block_ids)
 
     def _drain_unified_kv_admission(
         self, scheduler_output: "SchedulerOutput | None" = None
@@ -1426,6 +1507,8 @@ class GPUModelRunner(
             get_kv_transfer_group().prepare_unified_kv_archives(
                 scheduler_output.kv_connector_metadata, archive_snapshot
             )
+
+        self._update_unified_kv_token_buffer(scheduler_output)
 
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
@@ -2960,9 +3043,9 @@ class GPUModelRunner(
             cpp = cpp_worker_lru_module()
             by_request: dict[tuple[str, int], list] = {}
             for remap in remaps:
-                by_request.setdefault(
-                    (remap.request_id, remap.group_idx), []
-                ).append(remap)
+                by_request.setdefault((remap.request_id, remap.group_idx), []).append(
+                    remap
+                )
             if cpp is None:
                 # Extension absent: run the established inline patch.
                 for (request_id, group_idx), group in by_request.items():
@@ -2989,9 +3072,7 @@ class GPUModelRunner(
                 req_index = self.input_batch.req_id_to_index.get(request.req_id)
                 for remap in group:
                     if not (
-                        0
-                        <= remap.victim_logical_page_id
-                        < len(mirror_row)
+                        0 <= remap.victim_logical_page_id < len(mirror_row)
                     ) or not (0 <= remap.logical_page_id < len(mirror_row)):
                         raise IndexError(
                             f"remap columns must be in [0, {len(mirror_row)}), "
@@ -3028,7 +3109,12 @@ class GPUModelRunner(
                     stream=stream,
                 )
 
-        cm_base = CommonAttentionMetadata(            query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
+        token_buffer = self._get_unified_kv_token_buffer()
+        if token_buffer is not None:
+            token_buffer.sync_rows(self.input_batch.req_ids[:num_reqs])
+
+        cm_base = CommonAttentionMetadata(
+            query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
             query_start_loc_cpu=self.query_start_loc.cpu[: num_reqs_padded + 1],
             seq_lens=self.seq_lens[:num_reqs_padded],
             _seq_lens_cpu=seq_lens_cpu,
@@ -8289,9 +8375,10 @@ class GPUModelRunner(
         for gid, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
             spec = kv_cache_group.kv_cache_spec
             layer_spec = None
-            if isinstance(spec, UniformTypeKVCacheSpecs) and len(
-                spec.kv_cache_specs
-            ) == 1:
+            if (
+                isinstance(spec, UniformTypeKVCacheSpecs)
+                and len(spec.kv_cache_specs) == 1
+            ):
                 layer_spec = next(iter(spec.kv_cache_specs.values()))
             eligible = (
                 isinstance(layer_spec, MLAAttentionSpec)

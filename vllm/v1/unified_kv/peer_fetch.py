@@ -150,9 +150,7 @@ _COMPLETION_WAIT_ITERS = int(
 # legitimately slow producer trips the flag timeout (misread as a local
 # failure) before the slot timeout it should have surfaced as.
 _FLAG_SPIN_ITERS = int(
-    os.environ.get(
-        "VLLM_UKV_PEER_FETCH_FLAG_SPIN_ITERS", max(2 * _SLOT_WAIT_ITERS, 1)
-    )
+    os.environ.get("VLLM_UKV_PEER_FETCH_FLAG_SPIN_ITERS", max(2 * _SLOT_WAIT_ITERS, 1))
 )
 # Phase B-1 kill switch (plan §8): publish+map on the backend publish thread.
 _BACKEND_PUBLISH = os.environ.get("UNIFIED_KV_BACKEND_PUBLISH", "0") == "1"
@@ -267,6 +265,43 @@ class PeerFetchGeometry:
             )
 
 
+def _fit_writeback_capacity(
+    entries_per_desc: int,
+    scratch_pages: int,
+    descriptor_slots: int,
+    max_entries: int,
+    env: Mapping[str, str],
+) -> tuple[int, int]:
+    """Fit the writeback capacity to the extension's descriptor ABI.
+
+    An explicit entry count above the ABI is an error. The default instead
+    follows a smaller ABI, and so does the default scratch, so an older build
+    runs exactly as it did before the default was raised.
+
+    Returns:
+        The (entries per descriptor, scratch pages) the session uses.
+    """
+    if entries_per_desc <= max_entries:
+        return entries_per_desc, scratch_pages
+    if "UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC" in env:
+        raise ValueError(
+            f"UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC={entries_per_desc} exceeds "
+            f"this peer-fetch build's descriptor capacity {max_entries}; rebuild "
+            "unified_kv_peer_fetch and unified_kv_lru together or lower it"
+        )
+    logger.warning(
+        "Unified KV writeback default of %d entries per descriptor exceeds this "
+        "peer-fetch build's capacity %d; using %d. Rebuild unified_kv_peer_fetch "
+        "and unified_kv_lru for the larger default.",
+        entries_per_desc,
+        max_entries,
+        max_entries,
+    )
+    if "UNIFIED_KV_WRITEBACK_SCRATCH_PAGES" not in env:
+        scratch_pages = descriptor_slots * max_entries
+    return max_entries, scratch_pages
+
+
 # WritebackDescriptor header layout (csrc/unified_kv_peer_fetch): four uint32
 # (ready, entry_count, layer_index, reserved), three uint64 (writeback_seq,
 # required_fetch_seq, completion_seq), then two int32 (fault_code,
@@ -362,6 +397,20 @@ class PeerFetchSession:
         self._writeback_entries_per_desc = (
             int(config.writeback_entries_per_desc) if self._writeback_enabled else 0
         )
+        try:
+            self._writeback_entries_per_desc, self._writeback_scratch_pages = (
+                _fit_writeback_capacity(
+                    self._writeback_entries_per_desc,
+                    self._writeback_scratch_pages,
+                    self._writeback_descriptor_slots,
+                    int(self._ext.writeback_max_entries()),
+                    os.environ,
+                )
+            )
+        except ValueError:
+            self._ext.free_device(self._request_ptr)
+            self._ext.free_device(self._control_ptr)
+            raise
         self._writeback_descriptor_ptr = 0
         self._writeback_scratch_ptr = 0
         self._conserve_pool = bool(config.conserve_pool)
@@ -825,9 +874,7 @@ class PeerFetchSession:
         cover every publishing layer.
         """
         if self._publish_flags_ptr == 0:
-            self._publish_flags_ptr = int(
-                self._ext.alloc_publish_flags(int(num_slots))
-            )
+            self._publish_flags_ptr = int(self._ext.alloc_publish_flags(int(num_slots)))
             self._publish_flags_num = int(num_slots)
             self._warm_publish_flag_scheduling()
             if backend_publish_enabled():
@@ -859,9 +906,7 @@ class PeerFetchSession:
         """
         slot_ptr = self.publish_flag_slot_ptr(0)
         side = torch.cuda.Stream(device=self._device)
-        self._ext.spin_publish_flag(
-            slot_ptr, 2_000_000, self.publish_fault_word_ptr()
-        )
+        self._ext.spin_publish_flag(slot_ptr, 2_000_000, self.publish_fault_word_ptr())
         with torch.cuda.stream(side):
             self._ext.set_publish_flag(slot_ptr)
         torch.cuda.synchronize(self._device)
@@ -910,8 +955,7 @@ class PeerFetchSession:
             self._publish_wait_ring = _PublishWaitEventRing()
             self._publish_worker.wait_ready()
             logger.info(
-                "Unified KV backend publish worker ready (device=%d, "
-                "flag_slots=%d)",
+                "Unified KV backend publish worker ready (device=%d, flag_slots=%d)",
                 self._device,
                 self._publish_flags_num,
             )
@@ -1238,9 +1282,7 @@ class PeerFetchSession:
         with torch.cuda.stream(stream):
             for row, slot in enumerate(selected_slots):
                 if not 0 <= slot < self._writeback_descriptor_slots:
-                    raise IndexError(
-                        f"writeback descriptor slot out of range: {slot}"
-                    )
+                    raise IndexError(f"writeback descriptor slot out of range: {slot}")
                 pinned[row].copy_(headers[slot], non_blocking=True)
         stream.synchronize()
         states: dict[int, tuple[int, ...]] = {}
@@ -1249,13 +1291,13 @@ class PeerFetchSession:
             row32 = pinned_row.view(torch.int32)
             row64 = pinned_row.view(torch.int64)
             states[slot] = (
-                int(row32[0]),   # ready
-                int(row64[2]),   # writeback_seq
-                int(row64[4]),   # completion_seq
+                int(row32[0]),  # ready
+                int(row64[2]),  # writeback_seq
+                int(row64[4]),  # completion_seq
                 int(row32[10]),  # fault_code
                 int(row32[11]),  # fault_detail
-                int(row64[3]),   # required_fetch_seq
-                int(row32[2]),   # layer_index
+                int(row64[3]),  # required_fetch_seq
+                int(row32[2]),  # layer_index
             )
         return states
 
@@ -1740,8 +1782,9 @@ class PeerFetchProducerHost:
 
     # Producer APC eviction-ring capacity. One scheduler step can retire at
     # most descriptor_slots * entries_per_desc writeback entries per rank, so
-    # this is >20 steps of headroom against a stalled drain.
-    SWAPPED_RING_CAPACITY = 16384
+    # this is >20 steps of headroom (24 slots * 512 entries) against a stalled
+    # drain.
+    SWAPPED_RING_CAPACITY = 1 << 18
 
     @property
     def ready(self) -> bool:
@@ -1841,9 +1884,7 @@ class PeerFetchProducerHost:
             # byte-verified through the exact P/D regression). 5 = the
             # warp-specialized variant that wins at >=16 CTAs, 0 = legacy
             # synchronous per-page copy.
-            "copy_mode": int(
-                os.environ.get("UNIFIED_KV_PEER_FETCH_COPY_MODE", "6")
-            ),
+            "copy_mode": int(os.environ.get("UNIFIED_KV_PEER_FETCH_COPY_MODE", "6")),
             "control_bytes": int(registration["control_bytes"]),
             "request_bytes": int(registration["request_bytes"]),
             "writeback_descriptor_bytes": int(
@@ -1909,9 +1950,7 @@ class PeerFetchProducerHost:
             torch.cuda.current_stream(ring.device).synchronize()
             self._swapped_block_ring = ring
             self._swapped_ring_read = 0
-            ring_handle, ring_offset, _ = self._ext.export_region(
-                int(ring.data_ptr())
-            )
+            ring_handle, ring_offset, _ = self._ext.export_region(int(ring.data_ptr()))
             payload["swapped_block_ring"] = {
                 "handle": ring_handle,
                 "offset": int(ring_offset),

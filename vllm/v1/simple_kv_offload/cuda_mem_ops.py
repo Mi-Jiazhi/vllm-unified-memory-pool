@@ -3,6 +3,7 @@
 """Low-level CUDA/HIP memory helpers: pinning and batch DMA transfers."""
 
 import ctypes
+import fcntl
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -27,7 +28,11 @@ def pin_tensor(tensor: torch.Tensor) -> None:
     every ``pin_memory=True`` allocation up to the next power of 2
     (e.g. 100 GB becomes 128 GB).
     """
-    err = torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), tensor.nbytes, 0)
+    # Concurrent registrations from several MPS clients on one host fail with
+    # cudaErrorInvalidValue; serialize them across processes.
+    with open("/tmp/vllm_cuda_host_register.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        err = torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), tensor.nbytes, 0)
     if err.value != 0:
         raise RuntimeError(f"cudaHostRegister failed: {err}")
 
