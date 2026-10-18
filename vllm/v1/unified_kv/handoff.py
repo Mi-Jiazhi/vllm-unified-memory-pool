@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import msgspec
@@ -89,8 +89,13 @@ def build_unified_kv_request_handoff(
     remote_owner_by_layer: Mapping[str, str | None] | None = None,
     request_generation: int = 0,
     handoff_epoch: int = 0,
+    partial_warm_pages: Mapping[str, Sequence[int]] | None = None,
 ) -> UnifiedKVRequestHandoff:
-    """Build one connector-neutral request handoff."""
+    """Build one connector-neutral request handoff.
+
+    ``partial_warm_pages``, when given, supplies already-finalized partial
+    warm sets and ``candidates`` is not consulted.
+    """
     layer_names = set(layer_policies)
     if set(logical_page_count_by_layer) != layer_names:
         raise ValueError("logical_page_count_by_layer must cover every layer.")
@@ -99,14 +104,21 @@ def build_unified_kv_request_handoff(
     if not set(candidates).issubset(layer_names):
         raise ValueError("Warm candidates contain an unknown layer.")
 
-    selected_partial_pages = select_warm_pages_by_layer(
-        candidates,
-        {
-            layer_name: policy
-            for layer_name, policy in layer_policies.items()
-            if layer_name in candidates
-        },
-    )
+    if partial_warm_pages is not None:
+        if not set(partial_warm_pages).issubset(layer_names):
+            raise ValueError("Warm pages contain an unknown layer.")
+        selected_partial_pages = {
+            layer_name: list(pages) for layer_name, pages in partial_warm_pages.items()
+        }
+    else:
+        selected_partial_pages = select_warm_pages_by_layer(
+            candidates,
+            {
+                layer_name: policy
+                for layer_name, policy in layer_policies.items()
+                if layer_name in candidates
+            },
+        )
     warm_pages_by_layer: dict[str, list[int]] = {}
     transfer_mode_by_layer: dict[str, str] = {}
     owners: dict[str, str | None] = {}

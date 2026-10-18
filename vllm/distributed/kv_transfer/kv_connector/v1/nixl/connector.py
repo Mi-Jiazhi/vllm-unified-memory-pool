@@ -216,7 +216,7 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
             return ()
         return self.connector_scheduler.take_unified_kv_warm_releases()
 
-    def take_unified_kv_swapped_blocks(self) -> tuple[set[int], bool]:
+    def take_unified_kv_swapped_blocks(self) -> tuple[set[tuple[int, int]], bool]:
         if self.connector_scheduler is None:
             return set(), False
         return self.connector_scheduler.take_unified_kv_swapped_blocks()
@@ -239,6 +239,30 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is None:
             return None
         return self.connector_scheduler.get_unified_kv_producer_handoff(request_id)
+
+    @property
+    def unified_kv_c4a_permute_enabled(self) -> bool:
+        return (
+            self.connector_scheduler is not None
+            and self.connector_scheduler.unified_kv_c4a_permute_enabled
+        )
+
+    def queue_unified_kv_c4a_permute(self, request_id: str, **kwargs: Any):
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.queue_unified_kv_c4a_permute(
+            request_id, **kwargs
+        )
+
+    def discard_unified_kv_c4a_permute(self, request_id: str):
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.discard_unified_kv_c4a_permute(request_id)
+
+    def plan_unified_kv_producer_layout(self, request: "Request"):
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.plan_unified_kv_producer_layout(request)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
@@ -403,7 +427,14 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def build_connector_worker_meta(self):
         if self.connector_worker is None:
             return None
-        warm_meta = self.connector_worker.build_connector_worker_meta()
+        metadata = getattr(self, "_connector_metadata", None)
+        c4a_permutes = getattr(metadata, "unified_kv_c4a_permutes", None)
+        if c4a_permutes:
+            warm_meta = self.connector_worker.build_connector_worker_meta(
+                c4a_permutes=c4a_permutes
+            )
+        else:
+            warm_meta = self.connector_worker.build_connector_worker_meta()
         build_admission_meta = getattr(
             self.connector_worker, "build_unified_kv_admission_worker_meta", None
         )

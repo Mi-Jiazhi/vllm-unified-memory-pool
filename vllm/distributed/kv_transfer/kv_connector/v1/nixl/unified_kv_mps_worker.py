@@ -157,6 +157,8 @@ def _validate_extension_abi(ext) -> None:
         "prefill_install_request",
         "prefill_remove_request",
         "prefill_mark_pages_decode",
+        # Also marks the build whose APC ring entries carry the layer ordinal.
+        "prefill_request_rows",
         "prefill_stop_worker",
         "prefill_worker_running",
         "row_metadata_stats",
@@ -556,6 +558,9 @@ def run_mps_worker_main(conn: Connection) -> None:
             elif cmd == "mark_pages_decode":
                 marked = _mark_pages_decode(ext, msg)
                 conn.send({"type": "ack", "cmd": cmd, "marked": marked})
+            elif cmd == "request_rows":
+                rows = ext.prefill_request_rows(int(msg["prefill_request_id"]))
+                conn.send({"type": "ack", "cmd": cmd, "rows": rows.numpy()})
             elif cmd == "health":
                 conn.send(
                     {

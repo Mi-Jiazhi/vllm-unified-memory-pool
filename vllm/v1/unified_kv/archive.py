@@ -91,6 +91,10 @@ class ArchivePlan:
     hash_block_size: int
     hash_fingerprint: str
     pages: tuple[ArchivePage, ...]
+    # "archive" copies a generated-token prefix into fresh producer blocks;
+    # "restore" copies displaced prompt pages back into their home blocks and
+    # carries no tokens or hashes (the producer keys its own request).
+    kind: str = "archive"
 
     def to_wire(self) -> dict[str, Any]:
         self.validate()
@@ -110,20 +114,23 @@ class ArchivePlan:
 
     @classmethod
     def from_wire(cls, payload: dict[str, Any]) -> ArchivePlan:
-        if type(payload) is not dict or set(payload) != {
-            field.name for field in fields(cls)
-        }:
+        if type(payload) is not dict or payload.keys() != _PLAN_FIELDS:
             raise ValueError("invalid archive plan fields")
         for name in ("token_ids", "block_hashes", "pages"):
             if type(payload[name]) not in (list, tuple):
                 raise ValueError(f"{name} must be an array")
         pages = []
         for page in payload["pages"]:
-            if type(page) is not dict or set(page) != {
-                field.name for field in fields(ArchivePage)
-            }:
+            if type(page) is not dict or page.keys() != _PAGE_FIELDS:
                 raise ValueError("invalid archive page fields")
-            pages.append(ArchivePage(**page))
+            pages.append(
+                ArchivePage(
+                    page["layer_name"],
+                    page["logical_page"],
+                    page["source"],
+                    page["block_id"],
+                )
+            )
         plan = cls(
             **{
                 **payload,
@@ -159,6 +166,31 @@ class ArchivePlan:
             raise ValueError("tp_rank must be less than tp_size")
         if self.num_prompt_tokens > self.num_tokens:
             raise ValueError("num_prompt_tokens must not exceed num_tokens")
+        if self.kind == "restore":
+            if (
+                self.num_tokens != self.num_prompt_tokens
+                or self.token_ids != ()
+                or self.block_hashes != ()
+                or type(self.pages) is not tuple
+            ):
+                raise ValueError("restore plans cover the prompt and carry no tokens")
+        elif self.kind == "archive":
+            self._validate_tokens()
+            if not self.pages:
+                raise ValueError("pages must be a non-empty tuple")
+        else:
+            raise ValueError("kind must be 'archive' or 'restore'")
+        seen = set()
+        for page in self.pages:
+            if type(page) is not ArchivePage:
+                raise ValueError("pages must contain ArchivePage values")
+            page.validate()
+            identity = (page.layer_name, page.logical_page)
+            if identity in seen:
+                raise ValueError("duplicate archive layer/page")
+            seen.add(identity)
+
+    def _validate_tokens(self) -> None:
         if self.num_tokens % self.hash_block_size:
             raise ValueError("num_tokens must align to hash_block_size")
         if type(self.token_ids) is not tuple or len(self.token_ids) != self.num_tokens:
@@ -172,17 +204,12 @@ class ArchivePlan:
             raise ValueError("block_hashes length must match the archive boundary")
         if any(type(value) is not bytes or not value for value in self.block_hashes):
             raise ValueError("block_hashes must contain non-empty bytes")
-        if type(self.pages) is not tuple or not self.pages:
-            raise ValueError("pages must be a non-empty tuple")
-        seen = set()
-        for page in self.pages:
-            if type(page) is not ArchivePage:
-                raise ValueError("pages must contain ArchivePage values")
-            page.validate()
-            identity = (page.layer_name, page.logical_page)
-            if identity in seen:
-                raise ValueError("duplicate archive layer/page")
-            seen.add(identity)
+        if type(self.pages) is not tuple:
+            raise ValueError("pages must be a tuple")
+
+
+_PLAN_FIELDS = frozenset(field.name for field in fields(ArchivePlan))
+_PAGE_FIELDS = frozenset(field.name for field in fields(ArchivePage))
 
 
 def plan_archive_pages(

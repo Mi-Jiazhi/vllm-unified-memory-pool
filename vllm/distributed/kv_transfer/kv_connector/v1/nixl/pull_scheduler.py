@@ -53,13 +53,22 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         from vllm.v1.unified_kv.config import get_unified_kv_config
 
+        config = get_unified_kv_config()
         self._archive = None
-        if get_unified_kv_config().archive_enabled:
+        if config.archive_transport_enabled:
             from vllm.distributed.kv_transfer.kv_connector.v1.nixl.archive_scheduler import (  # noqa: E501
                 NixlArchiveScheduler,
             )
 
             self._archive = NixlArchiveScheduler(self)
+        # Advertised per request so a consumer starts restores only here.
+        self._serves_apc_restore = (
+            self._archive is not None
+            and config.role == "producer"
+            and config.apc_restore
+            and config.producer_apc
+            and vllm_config.cache_config.enable_prefix_caching
+        )
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -395,6 +404,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             self.record_peer_fetch_page_table(
                 request.request_id, prefill_request_id, complete_remote_block_ids
             )
+            if getattr(self, "_serves_apc_restore", False):
+                output_params["apc_restore"] = True
         if UNIFIED_KV_HANDOFF_PARAM in params and not is_p_node:
             output_params[UNIFIED_KV_HANDOFF_PARAM] = params[UNIFIED_KV_HANDOFF_PARAM]
         return delay_free_blocks, output_params
