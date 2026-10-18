@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Conserve Pool 下 Producer 前缀缓存修复：实现与效果</title>
+<style>
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1000px;margin:32px auto;padding:0 20px;color:#1f2328;line-height:1.7}
+  h1{font-size:26px;border-bottom:2px solid #d0d7de;padding-bottom:10px}
+  h2{font-size:20px;margin-top:38px;border-left:5px solid #0969da;padding-left:10px}
+  h3{font-size:16px;margin-top:22px}
+  table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14px}
+  th,td{border:1px solid #d0d7de;padding:6px 10px;text-align:left;vertical-align:top}
+  th{background:#f6f8fa}
+  code{background:#eff1f3;padding:1px 5px;border-radius:4px;font-size:13px}
+  pre{background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;padding:12px;overflow:auto;font-size:13px;line-height:1.5}
+  .box{background:#ddf4ff;border:1px solid #54aeff;border-radius:6px;padding:10px 14px;margin:14px 0}
+  .warn{background:#fff8c5;border-color:#d4a72c}
+  .good{color:#1a7f37;font-weight:600}
+  .bar{display:flex;align-items:center;margin:4px 0;font-size:13px}
+  .bar span.l{width:230px}
+  .bar div{height:16px;border-radius:3px}
+  .bar b{margin-left:8px;font-weight:500}
+  .a{background:#cf222e}.b{background:#0969da}.c{background:#1a7f37}.d{background:#8250df}
+</style>
+</head>
+<body>
+
+<h1>Conserve Pool 下 Producer 前缀缓存修复：实现与效果</h1>
+<p>状态：T1–T8 全部完成；代码均未提交（待人工 review，拆分建议见文末）。完整记录见 <code>pd_dsv4_run/PLAN_producer_prefix_cache_fix.md</code>。</p>
+
+<h2>1. 问题的本质（通用原理）</h2>
+<p>系统为节省显存，让 Prefill 端（P）与 Decode 端（D）<b>合起来只保留一份 KV</b>（单副本）。D 解码时按 LRU 换页：把换出页写进 P 上"即将换入页"原来所在的槽位。于是该槽位的字节变了，而<b>缓存索引（前缀哈希 → 物理位置）仍指向旧内容</b>，这是典型的"索引与数据脱节"问题。直接后果有两个：</p>
+<ol>
+  <li><b>作废粒度太粗</b>：一个物理块里打包了 21 层各一页（共享布局），一次写回只改一个槽位，却把 21 个 key 全部作废。</li>
+  <li><b>被挤走的页回不来</b>：D 结束时这些页随 D 的块一起释放，P 上对应位置的 key 已被作废。多组命中取最小值，导致命中被截断在约 512 token。</li>
+</ol>
+<div class="box">设计原则：① 不违背单副本（不让 P 长期留整份副本）；② 索引必须如实描述字节位置——只作废真正被改写的槽位，字节恢复后再登记；③ 在 D 结束、P 释放前，把被挤走的页搬回原位并补登记；④ 以持有真实状态的一方（P 自己的引擎行表）为准制定搬运计划，任何不一致一律 fail-closed（只丢命中，不产生错误命中）。</div>
+
+<h2>2. 具体实现</h2>
+
+<h3>2.1 两步修复</h3>
+<table>
+  <tr><th>步骤</th><th>做法</th><th>代码位置</th></tr>
+  <tr><td><b>PC1 精确作废</b></td><td>写回环形缓冲的条目携带层号；调度器只作废 <code>(group, block)</code> 这一个槽位的 key，并保护 bundle 的兄弟 key</td>
+      <td><code>unified_kv_peer_fetch.cu</code>、<code>block_pool.evict_block_group_keys</code>、<code>peer_fetch.decode_swapped_ring_entry</code></td></tr>
+  <tr><td><b>Restore 搬回</b></td><td>D 请求结束时，把被挤走的 prompt 页搬回 P 的原位置（home），再对整块补登记缺失的 key，然后 P 正常释放</td>
+      <td><code>archive_*.py</code>（<code>kind="restore"</code> 事务）、<code>restore_block_keys</code></td></tr>
+</table>
+
+<h3>2.2 Restore 协议（最终版：P 按行表规划）</h3>
+<pre>D 请求结束（STOPPED / LENGTH_CAPPED，且 P 声明 apc_restore）
+  D worker：写回全部落地 → 报出"本 rank 本地持有的整页清单"（不需要 P 状态的镜像）
+  P 调度器：校验身份/长度/epoch → prepare(homes, held)     # 不经手逐页计划
+  P worker：读引擎真实行表（numpy），按层分类
+      行 == home            → 原位
+      行 == 另一个块         → 本地搬移（源必须在 held 中）
+      行 == D 拥有          → 由 D 写回（必须在 D 清单内）
+      其他 / 别名           → fail-closed，取消事务，不登记 key
+    move_packed_slots：Triton 先收集到暂存区、再写回 home（可处理环形互换）
+    本地拷贝完成后才发 ACCEPT（带 writes）
+  D worker：按 writes 经 NIXL WRITE 写进 P 的 home
+  P：全部 rank done → 补登记 key → ACK → D 释放 → P 释放（块带完整 key 入空闲队列）</pre>
+
+<h3>2.3 关键工程决策与优化</h3>
+<table>
+  <tr><th>问题</th><th>根因 / 做法</th></tr>
+  <tr><td>开 restore 后 TPOT +25–30%</td>
+      <td>D 为每个请求注册 P 行表镜像 → 写回 worker 被迫逐条回放 remap、并关闭 step 末尾延迟退役。<br>
+          <b>改为 P 按自己的行表规划，D 只报持有页，不再注册镜像</b>（PX3 注入关闭镜像证实根因）。</td></tr>
+  <tr><td>P 本地拷贝慢</td><td>逐页 <code>copy_</code> → 一个 Triton kernel 批量 gather/scatter；启动时预编译，避免首次 JIT 0.3–0.5 s</td></tr>
+  <tr><td>调度器 CPU 约 40 ms</td><td>逐页计划不再经过调度器；缓存 wire 计划；<code>from_wire</code> 快路径；worker 路径按层用 numpy；<code>request_rows</code> 直接回 numpy</td></tr>
+  <tr><td>并发下 restore 排队 &gt;3 s</td><td>独立超时 <code>UNIFIED_KV_APC_RESTORE_TIMEOUT_S</code>（默认 10 s）</td></tr>
+  <tr><td>被 restore 持有的请求每步排空 / reap</td><td>持有期间跳过写回排空和终止通知 reap</td></tr>
+</table>
+
+<h3>2.4 开关与默认值</h3>
+<ul>
+  <li><code>UNIFIED_KV_APC_RESTORE</code> 三态：未设置时，conserve 的 consumer 默认开；producer 在 <code>UNIFIED_KV_PRODUCER_APC=1</code> 时默认开；其余关。</li>
+  <li>P 只有在 restore、producer APC、<code>--enable-prefix-caching</code> 三者都开时，才在 <code>kv_transfer_params</code> 里声明 <code>apc_restore</code>；D 只对带标志的请求发起，否则静默返回。</li>
+  <li>启动脚本：<code>UNIFIED_KV_PD_PREFILL_PREFIX_CACHING=1</code>。</li>
+</ul>
+
+<h2>3. 最终效果</h2>
+
+<h3>3.1 命中恢复（离线复现，11817-token trace）</h3>
+<table>
+  <tr><th>场景</th><th>丢失 key</th><th>第二次命中</th></tr>
+  <tr><td>修复前（按块作废）</td><td>2793</td><td>512</td></tr>
+  <tr><td>仅 PC1</td><td>947（恰为被改写槽位数）</td><td>512</td></tr>
+  <tr><td class="good">PC1 + restore</td><td>947 个全部补登记</td><td class="good">11776（满）</td></tr>
+</table>
+<p>端到端（8×H20，P/D 各 TP=4）：12K / 32K / 44K 的第二次请求 P 侧命中为 12032 / 32000 / 43264（满，与 conserve 关闭的对照一致），命中范围内 114,576 个 C4A 页与首次 prefill <b>逐字节一致（0 不同）</b>。</p>
+
+<h3>3.2 Restore 延迟（44K，4 rank）</h3>
+<div class="bar"><span class="l">P 侧 10-17 初版</span><div class="a" style="width:260px"></div><b>240–280 ms</b></div>
+<div class="bar"><span class="l">P 侧 批量拷贝</span><div class="d" style="width:115px"></div><b>113–117 ms</b></div>
+<div class="bar"><span class="l">P 侧 最终</span><div class="c" style="width:49px"></div><b>43–55 ms</b></div>
+<div class="bar"><span class="l">D 侧 初版 → 最终</span><div class="a" style="width:350px"></div><b>340–365 → 81–89 ms</b></div>
+<p>P 调度器每次 restore 的 CPU：约 40 ms → 约 2.6 ms；prepare 命令：1.1 MB → 86 KB。</p>
+
+<h3>3.3 TTFT / TPOT / 吞吐（restore 开 / 关 ABAB，并发 8）</h3>
+<table>
+  <tr><th>负载</th><th>指标</th><th>restore 关</th><th>restore 开（最终）</th><th>变化</th></tr>
+  <tr><td rowspan="3">无复用（16K × 48）</td><td>TPOT</td><td>13.73–13.79 ms</td><td>13.71 ms</td><td class="good">持平</td></tr>
+  <tr><td>TTFT</td><td>12.49–12.51 s</td><td>12.61 s</td><td>+1%</td></tr>
+  <tr><td>吞吐</td><td>0.530–0.532 req/s</td><td>0.527</td><td>−0.8%</td></tr>
+  <tr><td rowspan="3">有复用（12 条 × 4 遍）</td><td>P 侧命中</td><td>1.7–2.5%</td><td>33.3%</td><td class="good">↑</td></tr>
+  <tr><td>TTFT</td><td>12.1 s</td><td>8.39 s</td><td class="good">−31%</td></tr>
+  <tr><td>吞吐</td><td>0.545 req/s</td><td>0.724</td><td class="good">+33%</td></tr>
+</table>
+<p>TPOT 排查历程：初版 17.2 ms → 两次局部修复仍 16.5–18.1 ms → 定位镜像为根因 → 重构后回到 13.71 ms。</p>
+
+<h3>3.4 精度（T1）</h3>
+<ul>
+  <li>restore 不引入额外偏差：R1/R2 重复请求与 C0 重复请求的 TV 为 0.07–0.18，落在命中请求自身 A/A 噪声（0.07–0.17）内。</li>
+  <li><b>额外发现</b>：前缀命中本身会系统性改变输出分布（首 token TV ≈ 0.25–0.40，噪声 ≈ 0.1）；单机原生 vLLM 同样如此，与 restore / unified KV 无关，也已排除一般的 chunk 边界效应，需单独排查。</li>
+</ul>
+
+<h3>3.5 并发与健壮性（T3，最终版）</h3>
+<table>
+  <tr><th>运行</th><th>结果</th></tr>
+  <tr><td>CC6（无诊断）</td><td>81/81 提交；第二轮命中 distinct bs=4 99.1%、bs=16 98.0%、multi-turn 97.8%</td></tr>
+  <tr><td>CC5（全页哈希）</td><td>243,440 页逐字节核对 <b class="good">0 不同</b>；8 个超时由诊断哈希卡顿造成</td></tr>
+  <tr><td>全部运行合计</td><td>超时、取消、in-flight 拒绝、abort、注入不一致下合计 583,440 页，<b class="good">0 错误命中</b></td></tr>
+</table>
+
+<h3>3.6 其他结论</h3>
+<ul>
+  <li><b>T4 内存压力</b>：淘汰曲线与 conserve 关闭时完全一致（P 侧命中全有或全无），无需"合并到新块"修复。</li>
+  <li><b>T6（PC4）</b>：同前缀并发请求只命中约 37%（P 只允许命中无人持有的块）。已给出冻结协议设计，估计 5–8 天，未实现。</li>
+  <li><b>T7（PC5）</b>：CPU offload 命中为 0 的主因是 offloader 只读块的第一个 key，其余 20 个 C4A 层的兄弟 key 丢失；另有 CPU coordinator 不认 bundle、eager 模式漏存最后一个 chunk。未修。</li>
+</ul>
+
+<h2>4. 验证与提交</h2>
+<table>
+  <tr><th>项目</th><th>结果</th></tr>
+  <tr><td>CPU 回归</td><td>1854 通过；失败集合与 HEAD 的 88 个原有失败完全相同</td></tr>
+  <tr><td>GPU 内核测试</td><td>48 个通过</td></tr>
+  <tr><td>lint（ruff 0.14.0）</td><td>无新增报错</td></tr>
+</table>
+<div class="box warn">
+  <b>提交注意</b>：本分支是私有特性分支，不应向上游开 PR。按 AGENTS.md，提交前须由人逐行 review，提交说明标注 AI 协助（<code>Co-authored-by: Claude</code>）。<br>
+  建议按依赖拆三份：① C4A 页置换（方案 B）→ ② 按 <code>(group, block)</code> 精确作废（需与重编译的扩展一同发布）→ ③ restore。
+</div>
+
+</body>
+</html>
