@@ -2,10 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Producer-APC eviction ring reservation and drain protocol."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
-from vllm.v1.unified_kv.peer_fetch import PeerFetchProducerHost
+from vllm.v1.unified_kv.peer_fetch import (
+    SWAPPED_RING_BLOCK_BITS,
+    PeerFetchProducerHost,
+    decode_swapped_ring_entry,
+)
 
 CAPACITY = 16
 
@@ -161,3 +167,40 @@ def test_drain_rejects_non_power_of_two_capacity(host):
     host._swapped_block_ring = host._swapped_block_ring[:-1]
     with pytest.raises(RuntimeError, match="capacity is invalid"):
         host.drain_swapped_block_ring()
+
+
+@pytest.mark.parametrize("layer,block", [(0, 0), (0, 25), (3, 7), (31, (1 << 26) - 1)])
+def test_ring_entry_round_trips_layer_and_block(layer, block):
+    entry = (layer << SWAPPED_RING_BLOCK_BITS) | block
+    assert 0 <= entry < 1 << 31
+    assert decode_swapped_ring_entry(entry) == (layer, block)
+
+
+def test_worker_maps_ring_ordinals_to_kv_cache_groups():
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        NixlBaseConnectorWorker,
+    )
+
+    worker = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=["indexer.0", "indexer.1"]),
+                SimpleNamespace(layer_names=["c4a.2"]),
+                SimpleNamespace(layer_names=["c4a.4"]),
+            ]
+        )
+    )
+    negotiator = SimpleNamespace(
+        packed_layout=lambda: SimpleNamespace(
+            layer_index_by_name={"c4a.2": 0, "c4a.4": 1}
+        )
+    )
+    map_slots = NixlBaseConnectorWorker._swapped_slot_groups
+
+    assert map_slots(worker, negotiator, ()) == ((), False)
+    assert map_slots(worker, negotiator, ((1, 9), (0, 9), (1, 9))) == (
+        ((1, 9), (2, 9)),
+        False,
+    )
+    # An ordinal the layout does not know cannot be evicted precisely.
+    assert map_slots(worker, negotiator, ((0, 3), (5, 3))) == (((1, 3),), True)

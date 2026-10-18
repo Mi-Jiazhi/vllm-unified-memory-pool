@@ -254,7 +254,13 @@ def test_invalidated_sources_never_return_stale_pages():
 
 @pytest.fixture
 def freeze_case(monkeypatch):
-    archive = SimpleNamespace(events=[], offer=Mock(), start=Mock(), poll=Mock())
+    archive = SimpleNamespace(
+        events=[],
+        offer=Mock(),
+        start=Mock(),
+        poll=Mock(),
+        holds_request=Mock(return_value=False),
+    )
     worker = object.__new__(NixlPullConnectorWorker)
     worker.shutdown = Mock()
     worker._warm_ack_owner_conflicts = set()
@@ -476,6 +482,28 @@ def test_archive_poll_only_drains_for_pending_terminal_requests(freeze_case):
     worker._poll_archives()
     assert freeze_case.calls == [("drain", False)]
     assert worker._archive.poll.call_count == 2
+    # A restore holding the request already drained its writebacks at freeze.
+    worker._archive.holds_request.return_value = True
+    worker._poll_archives()
+    assert freeze_case.calls == [("drain", False)]
+
+
+def test_terminal_notifications_skip_the_reap_while_an_archive_holds_them(
+    freeze_case, monkeypatch
+):
+    from vllm.v1.unified_kv import writeback_worker
+
+    reap = Mock(side_effect=RuntimeError("stop after the reap"))
+    monkeypatch.setattr(writeback_worker, "reap_native_writebacks", reap)
+    worker = freeze_case.worker
+    worker._demand_terminal_pending = {"finished-request"}
+    worker._archive.holds_request.return_value = True
+    worker._send_demand_terminal_notifications()
+    reap.assert_not_called()
+    worker._archive.holds_request.return_value = False
+    with pytest.raises(RuntimeError, match="stop after the reap"):
+        worker._send_demand_terminal_notifications()
+    reap.assert_called_once()
 
 
 def test_cancel_pending_freeze_waits_for_event_without_sending_offer(freeze_case):
@@ -525,6 +553,21 @@ def test_track_archive_sources_use_local_generation_and_per_layer_rows(freeze_ca
     assert mirror.handoff_epoch == 7
     assert mirror.snapshot() == {"full": (31, 32), "swa": (41, 42)}
     assert replacement._ARCHIVE_SOURCE_MIRRORS["new-request"] is mirror
+
+
+def test_restore_only_consumer_registers_no_source_mirror(freeze_case):
+    # A registered mirror makes every writeback retire by replaying remaps.
+    worker = freeze_case.worker
+    worker._archive_tracks_sources = False
+    meta = SimpleNamespace(
+        remote=SimpleNamespace(block_ids=((31, 32), (41, 42))),
+        local_request_generation=6,
+        request_generation=9,
+        handoff_epoch=7,
+    )
+    worker._track_archive_source("restore-only", meta)
+    assert "restore-only" not in worker._archive_mirrors
+    assert "restore-only" not in replacement._ARCHIVE_SOURCE_MIRRORS
 
 
 @pytest.mark.parametrize(

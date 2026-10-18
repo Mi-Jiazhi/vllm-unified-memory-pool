@@ -51,17 +51,35 @@ class _RequestBundle:
     holders: list[set[int]] = field(default_factory=list)
     cursors: dict[int, int] = field(default_factory=dict)
     index_by_block_id: dict[int, int] = field(default_factory=dict)
+    # External-hit mode: the leading indices every layer filled with its own
+    # cache-hit blocks, which the bundle neither pairs nor tracks.
+    hit_prefix: int | None = None
 
     def __len__(self) -> int:
         return len(self.blocks)
 
 
 class C4ABundleAllocator:
-    """Hand out bundle-aligned blocks to the partial CSA layers of a request."""
+    """Hand out bundle-aligned blocks to the partial CSA layers of a request.
 
-    def __init__(self, block_pool: BlockPool) -> None:
+    With ``external_hits`` a prefix-cache hit is installed per layer instead of
+    into the bundle. The producer's C4A permutation leaves a retired request's
+    blocks holding different pages for different layers, so a later hit on
+    that prefix resolves page k to a different block in every layer; only the
+    request's own suffix keeps the positional pairing.
+    """
+
+    def __init__(self, block_pool: BlockPool, *, external_hits: bool = False) -> None:
         self.block_pool = block_pool
+        self.external_hits = external_hits
         self._bundles: dict[str, _RequestBundle] = {}
+
+    def hit_prefix(self, request_id: str) -> int:
+        """Return how many leading indices hold external cache-hit blocks."""
+        bundle = self._bundles.get(request_id)
+        if bundle is None or bundle.hit_prefix is None:
+            return 0
+        return bundle.hit_prefix
 
     def bundle_size(self, request_id: str) -> int:
         """Return how many bundle indices the request currently spans."""
@@ -158,6 +176,8 @@ class C4ABundleAllocator:
         while this bundle's occupancy counts only this request's, so the two
         legitimately diverge for concurrent hits on the same prefix.
         """
+        if self.external_hits:
+            return self._install_external_hit_blocks(request_id, namespace_id, blocks)
         bundle = self._bundles.setdefault(request_id, _RequestBundle())
         index = bundle.cursors.get(namespace_id, 0)
         installed: list[KVCacheBlock] = []
@@ -195,6 +215,38 @@ class C4ABundleAllocator:
             index += 1
         if index != bundle.cursors.get(namespace_id, 0):
             bundle.cursors[namespace_id] = index
+        return installed
+
+    def _install_external_hit_blocks(
+        self,
+        request_id: str,
+        namespace_id: int,
+        blocks: Iterable[KVCacheBlock],
+    ) -> list[KVCacheBlock]:
+        """Take one layer's own hit blocks and start its cursor after them.
+
+        Every sibling must report the same hit length: the joint prefix lookup
+        guarantees it, and the suffix pairing depends on it.
+        """
+        bundle = self._bundles.setdefault(request_id, _RequestBundle())
+        if namespace_id in bundle.cursors:
+            raise BundleConsistencyError(
+                f"Layer {namespace_id} of request {request_id!r} installed "
+                "cache hits after it had already allocated."
+            )
+        installed = [block for block in blocks if not block.is_null]
+        if bundle.hit_prefix is None:
+            bundle.hit_prefix = len(installed)
+        elif bundle.hit_prefix != len(installed):
+            raise BundleConsistencyError(
+                f"Layer {namespace_id} of request {request_id!r} hit "
+                f"{len(installed)} pages but a sibling hit {bundle.hit_prefix}."
+            )
+        self.block_pool.touch(installed)
+        while len(bundle) < bundle.hit_prefix:
+            bundle.blocks.append(None)
+            bundle.holders.append(set())
+        bundle.cursors[namespace_id] = bundle.hit_prefix
         return installed
 
     def release(

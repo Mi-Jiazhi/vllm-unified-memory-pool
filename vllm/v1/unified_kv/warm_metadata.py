@@ -116,11 +116,11 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
     # carried only candidates still joins the union, so counting it would
     # record a release that rank never validated.
     release_ranks: tuple[tuple[int, ...], ...] = ()
-    # Producer APC: block ids whose bytes a completed conservation writeback
-    # replaced on this worker's engine; the scheduler evicts their stale
-    # prefix-cache entries. Union semantics across ranks (any rank's report
-    # poisons the shared logical block).
-    swapped_block_ids: tuple[int, ...] = ()
+    # Producer APC: ``(group_id, block_id)`` slots whose bytes a completed
+    # conservation writeback replaced on this worker's engine; the scheduler
+    # evicts their stale prefix-cache keys. Union semantics across ranks (any
+    # rank's report poisons the shared logical slot).
+    swapped_blocks: tuple[tuple[int, int], ...] = ()
     # A ring overflow means some swapped ids were lost; the scheduler must
     # then conservatively clear the producer-side prefix cache instead of
     # evicting individual blocks.
@@ -128,6 +128,9 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
     # Each event carries its reporting rank; concatenation cannot manufacture
     # completion for a rank that only reported another archive's event.
     archive_events: tuple[dict, ...] = ()
+    # Producer C4A permutations applied this step, one
+    # ``(request_id, epoch, rank, digest)`` per request and rank.
+    c4a_permutations: tuple[tuple[str, int, int, int], ...] = ()
 
     @classmethod
     def from_candidates(
@@ -137,9 +140,10 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
         releases: tuple[UnifiedKVWarmRelease, ...] = (),
         worker_ranks: tuple[int, ...] = (0,),
         expected_workers: int = 1,
-        swapped_block_ids: tuple[int, ...] = (),
+        swapped_blocks: tuple[tuple[int, int], ...] = (),
         swapped_ring_overflowed: bool = False,
         archive_events: tuple[dict, ...] = (),
+        c4a_permutations: tuple[tuple[str, int, int, int], ...] = (),
     ) -> UnifiedKVWarmPageWorkerMetadata:
         return cls(
             candidates={
@@ -153,9 +157,10 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
             worker_ranks=worker_ranks,
             expected_workers=expected_workers,
             release_ranks=tuple(tuple(worker_ranks) for _ in releases),
-            swapped_block_ids=swapped_block_ids,
+            swapped_blocks=swapped_blocks,
             swapped_ring_overflowed=swapped_ring_overflowed,
             archive_events=archive_events,
+            c4a_permutations=c4a_permutations,
         )
 
     def release_rank_sets(self) -> dict[tuple, frozenset[int]]:
@@ -248,13 +253,16 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
             release_ranks=tuple(
                 tuple(sorted(rank_map[release.identity])) for release in ordered
             ),
-            swapped_block_ids=tuple(
-                sorted(set(self.swapped_block_ids) | set(other.swapped_block_ids))
+            swapped_blocks=tuple(
+                sorted(set(self.swapped_blocks) | set(other.swapped_blocks))
             ),
             swapped_ring_overflowed=(
                 self.swapped_ring_overflowed or other.swapped_ring_overflowed
             ),
             archive_events=self.archive_events + other.archive_events,
+            c4a_permutations=tuple(
+                sorted(set(self.c4a_permutations) | set(other.c4a_permutations))
+            ),
         )
 
     def to_candidates(

@@ -587,9 +587,29 @@ class KVConnectorBase_V1(ABC):
         """Take producer-side warm ownership acknowledgements."""
         return ()
 
-    def take_unified_kv_swapped_blocks(self) -> tuple[set[int], bool]:
-        """Take producer-APC writeback-swapped blocks pending eviction."""
+    def take_unified_kv_swapped_blocks(self) -> tuple[set[tuple[int, int]], bool]:
+        """Take producer-APC overwritten ``(group, block)`` slots to evict."""
         return set(), False
+
+    @property
+    def unified_kv_c4a_permute_enabled(self) -> bool:
+        """Whether producer C4A pages are regrouped before publication."""
+        return False
+
+    def queue_unified_kv_c4a_permute(self, request_id: str, **kwargs: Any):
+        """Ask this step's workers to regroup a request's private C4A pages."""
+        del request_id, kwargs
+        return None
+
+    def discard_unified_kv_c4a_permute(self, request_id: str):
+        """Forget a pending C4A permutation; return its spec if one was sent."""
+        del request_id
+        return None
+
+    def plan_unified_kv_producer_layout(self, request: "Request"):
+        """Return the verified C4A permutation the workers applied, if any."""
+        del request
+        return None
 
     def advance_unified_kv_archives(
         self, kv_cache_manager, requests, reserved_blocks

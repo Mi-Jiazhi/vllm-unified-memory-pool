@@ -196,7 +196,8 @@ def pair(monkeypatch):
         }
         local.remote_packed_layer_xfer_handles[remote.engine_id] = {0: remote.engine_id}
     producer, decode = aw.NixlArchiveWorker(p), aw.NixlArchiveWorker(d)
-    producer._max_inflight = decode._max_inflight = 1
+    producer._max_inflight = {"archive": 1, "restore": 1}
+    decode._max_inflight = {"archive": 1, "restore": 1}
     network.workers.update(p=producer, d=decode)
     plan = ArchivePlan(
         archive_id="archive",
@@ -249,7 +250,7 @@ def command(pair, kind, **kwargs):
     return {
         "kind": kind,
         "archive_id": pair.plan.archive_id,
-        "plans": {pair.plan.tp_rank: pair.plan.to_wire()},
+        "plans": {pair.plan.tp_rank: aw._scheduler_plan(pair.plan).to_wire()},
         **kwargs,
     }
 
@@ -845,7 +846,8 @@ def test_retries_and_tombstones_are_bounded(pair):
 
 
 def test_configured_inflight_limit_counts_pending_and_cancelled_transactions(pair):
-    pair.p._max_inflight = pair.d._max_inflight = 2
+    pair.p._max_inflight = {"archive": 2, "restore": 1}
+    pair.d._max_inflight = {"archive": 2, "restore": 1}
     offered(pair)
     second = replace(pair.plan, archive_id="second", consumer_request_id="second")
     pair.d.offer(second)
@@ -858,6 +860,159 @@ def test_configured_inflight_limit_counts_pending_and_cancelled_transactions(pai
     pair.net.pump()
     with pytest.raises(ValueError, match="slots are occupied"):
         pair.d.offer(third)
+
+
+def _restore_pair(pair, rows):
+    """Turn the fixture into a restore of homes a=(2, 3) and b=(4, 6).
+
+    The producer rows say layer a's two pages swapped homes and layer b's
+    page 0 is owned by the consumer. The consumer offers every page it holds:
+    b0 in block 5 and b1 in block 7, which the producer, whose row puts b1
+    at home, does not need.
+    """
+    pair.plan = replace(
+        pair.plan,
+        kind="restore",
+        num_tokens=2,
+        token_ids=(),
+        block_hashes=(),
+        hash_block_size=1,
+        pages=(ArchivePage("b", 0, "decode", 5), ArchivePage("b", 1, "decode", 7)),
+    )
+    pair.homes = {"a": (2, 3), "b": (4, 6)}
+    pair.held = {"a": (2, 3), "b": (4, 6)}
+    caches = pair.p.worker.device_kv_caches
+    caches["a"][2, :4] = 61  # page 1's bytes in page 0's home
+    caches["a"][3, :4] = 60  # page 0's bytes in page 1's home
+    caches["b"][4, :4] = 59  # a victim the consumer wrote over page 0's home
+    pair.p.worker._peer_fetch_negotiator = SimpleNamespace(
+        request_rows=lambda prefill_request_id: rows
+    )
+
+
+def restore_prepare(pair):
+    pair.p.start(
+        (
+            command(
+                pair,
+                "prepare",
+                homes=pair.homes,
+                held=pair.held,
+                request_id=pair.plan.producer_request_id,
+            ),
+        )
+    )
+
+
+def test_restore_events_carry_no_pages_but_the_offer_does(pair):
+    _restore_pair(pair, {"a": [3, 2], "b": [-2, 6]})
+    pair.d.offer(pair.plan)
+    [offered_event] = pair.d.take_events()
+    assert offered_event["payload"]["pages"] == []
+    pair.net.pump()
+    [offer_event] = pair.p.take_events()
+    assert offer_event["payload"] == offered_event["payload"]
+    assert pair.p._transfers[pair.plan.archive_id].plan == pair.plan
+
+
+def test_restore_rehomes_a_swap_cycle_and_consumer_pages(pair):
+    _restore_pair(pair, {"a": [3, 2], "b": [-2, 6]})
+    offered(pair)
+    restore_prepare(pair)
+    pair.events[-1].ready = True
+    pair.p.poll()
+    pair.net.pump()
+    transport = pair.d.worker.nixl_wrapper
+    _, _, source_ids, _, target_ids, _ = transport.transfers[1]
+    # Only b0 is written: b1's row is its home, so its offer goes unused.
+    assert (source_ids, target_ids) == ([12 + 5], [4])
+    transport.complete()
+    pair.net.pump()
+    pair.d.poll()
+    pair.net.pump()
+    [done] = pair.p.take_events()
+    assert done["kind"] == "done"
+    assert (done["payload"]["local_copy_bytes"], done["payload"]["write_bytes"]) == (
+        8,
+        4,
+    )
+    caches = pair.p.worker.device_kv_caches
+    assert caches["a"][2, :4].tolist() == [60] * 4
+    assert caches["a"][3, :4].tolist() == [61] * 4
+    assert caches["b"][4, :4].tolist() == [82] * 4
+
+
+@pytest.mark.parametrize(
+    "rows,offer,reason",
+    [
+        ({"a": [3, 2], "b": [5, 6]}, None, "restore_source_not_held"),
+        ({"a": [3, 2], "b": [-2, 9]}, None, "restore_source_not_held"),
+        ({"a": [3, 3], "b": [-2, 6]}, None, "alias"),
+        ({"a": [3, 2], "b": [-1, 6]}, None, "has no source"),
+        ({"a": [3, 2], "b": [-2, 6]}, (), "misses consumer-owned pages"),
+    ],
+)
+def test_restore_refuses_rows_it_cannot_rehome(pair, rows, offer, reason):
+    _restore_pair(pair, rows)
+    if offer is not None:
+        pair.plan = replace(pair.plan, pages=offer)
+    offered(pair)
+    before = pair.p.worker.device_kv_caches["a"].clone()
+    restore_prepare(pair)
+    [event] = pair.p.take_events()
+    assert event["kind"] == "failed"
+    assert reason in event["payload"]["reason"]
+    assert torch.equal(pair.p.worker.device_kv_caches["a"], before)
+    assert not any(n.startswith(aw.UKV_ARCHIVE_ACCEPT) for _, n in pair.net.sent)
+
+
+@pytest.mark.parametrize(
+    "mutation,reason",
+    [("unheld_source", "restore_source_not_held"), ("shared_home", "alias")],
+)
+def test_restore_rejects_unsafe_homes_before_any_copy(pair, mutation, reason):
+    _restore_pair(pair, {"a": [3, 2], "b": [-2, 6]})
+    if mutation == "unheld_source":
+        pair.held["a"] = (2,)
+    else:
+        pair.homes["a"] = (5, 5)
+        pair.held["a"] = (2, 3, 5)
+    offered(pair)
+    before = pair.p.worker.device_kv_caches["a"].clone()
+    restore_prepare(pair)
+    [event] = pair.p.take_events()
+    assert event["kind"] == "failed"
+    assert reason in event["payload"]["reason"]
+    assert torch.equal(pair.p.worker.device_kv_caches["a"], before)
+    assert not pair.events
+
+
+def test_restore_consumer_refuses_a_payload_size_mismatch(pair):
+    _restore_pair(pair, {"a": [3, 2], "b": [-2, 6]})
+    pair.d.worker.local_packed_layer_regions["b"].payload_bytes = 3
+    offered(pair)
+    restore_prepare(pair)
+    pair.events[-1].ready = True
+    pair.p.poll()
+    pair.net.pump()
+    assert not pair.d.worker.nixl_wrapper.transfers
+    [event] = pair.d.take_events()
+    assert event["kind"] == "failed"
+    assert "payload sizes differ" in event["payload"]["reason"]
+
+
+def test_restore_with_nothing_displaced_completes_without_copies(pair):
+    _restore_pair(pair, {"a": [2, 3], "b": [4, 6]})
+    pair.plan = replace(pair.plan, pages=())
+    offered(pair)
+    restore_prepare(pair)
+    pair.events[-1].ready = True
+    pair.p.poll()
+    pair.net.pump()
+    pair.d.poll()
+    pair.net.pump()
+    assert [e["kind"] for e in pair.p.take_events()] == ["done"]
+    assert not pair.d.worker.nixl_wrapper.transfers
 
 
 def test_unregistered_or_wrong_rank_offer_never_creates_transaction(pair):

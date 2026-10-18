@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import TYPE_CHECKING, Literal, overload
 
 import vllm.envs as envs
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
@@ -22,6 +22,9 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.unified_kv.handoff import UnifiedKVRequestHandoff
 from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
+
+if TYPE_CHECKING:
+    from vllm.v1.unified_kv.c4a_permutation import C4APermutationPlan
 
 logger = init_logger(__name__)
 
@@ -584,6 +587,15 @@ class KVCacheManager:
         """
         self.block_pool.evict_blocks(block_ids)
 
+    def evict_block_keys(self, slots: Iterable[tuple[int, int]]) -> int:
+        """Evict one KV cache group's key per overwritten ``(group, block)``."""
+        return self.coordinator.evict_block_keys(slots)
+
+    def restore_block_keys(self, request: Request, group_ids: Sequence[int]) -> int:
+        """Re-register keys of a request's held full prompt blocks once the
+        caller has proven every such block holds its page again."""
+        return self.coordinator.restore_block_keys(request, group_ids)
+
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
         flows to invalidate prefix caching after the weights are updated,
@@ -741,6 +753,26 @@ class KVCacheManager:
     ) -> dict[int, list[KVCacheBlock]]:
         """Release request-private window history after initial handoff."""
         return self.coordinator.release_producer_prefill_recycled_blocks(request_id)
+
+    def get_unified_kv_c4a_layout(
+        self, request_id: str, num_prompt_tokens: int
+    ) -> tuple[int, int, tuple[int, ...]] | None:
+        """Return ``(h, n, block_ids)`` of a request's private C4A bundle."""
+        return self.coordinator.get_unified_kv_c4a_layout(request_id, num_prompt_tokens)
+
+    def permute_unified_kv_pages(
+        self, request: Request, plan: "C4APermutationPlan"
+    ) -> None:
+        """Mirror a worker-applied C4A permutation in tables and hash keys."""
+        self.coordinator.permute_unified_kv_pages(request, plan)
+
+    def evict_unified_kv_c4a_keys(
+        self, request_id: str, first_page: int, end_page: int
+    ) -> int:
+        """Drop prefix-cache keys of C4A bundle positions whose bytes moved."""
+        return self.coordinator.evict_unified_kv_c4a_keys(
+            request_id, first_page, end_page
+        )
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""
