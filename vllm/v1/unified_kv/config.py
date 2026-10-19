@@ -356,15 +356,6 @@ class UnifiedKVConfig:
         """Whether the decode-to-producer archive channel must run."""
         return self.archive_enabled or self.apc_restore
 
-    @property
-    def writable_prompt_tail(self) -> bool:
-        """Whether generated tokens in a partial last prompt page must land.
-
-        The consumer appends them to that page, which only a warm page keeps;
-        archival and store exports read them back from it.
-        """
-        return self.archive_enabled or self.store_export
-
     def __post_init__(self) -> None:
         if self.page_placement not in _PAGE_PLACEMENTS:
             raise ValueError(

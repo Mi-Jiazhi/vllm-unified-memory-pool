@@ -76,8 +76,6 @@ def _finalize_producer_warm_pages(
     owner: Any, request: "Request", candidates: dict[str, Any]
 ) -> dict[str, np.ndarray]:
     """Finalize a producer request's partial warm sets from its candidates."""
-    from vllm.v1.unified_kv.config import get_unified_kv_config
-
     geometry = _producer_layer_geometry(owner)
     missing = geometry.partial_layers - set(candidates)
     if missing:
@@ -91,7 +89,6 @@ def _finalize_producer_warm_pages(
             for layer_name in geometry.partial_layers
         },
         num_prompt_tokens=request.num_prompt_tokens,
-        writable_tail=get_unified_kv_config().writable_prompt_tail,
     )
 
 
