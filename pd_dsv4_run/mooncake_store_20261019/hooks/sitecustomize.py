@@ -22,9 +22,25 @@ UKV_LOOKUP_TRACE=light  the same lookups, but only the state of three pages
                   (group 0 and group 1 page 0, the first window group's tail
                   page at the prompt boundary), so scheduling timing barely
                   changes.
+UKV_EVICT_TRACE=1  who removes the prefix-cache keys a follow-up request needs.
+                  When a long request's prefill completes, its replay keys
+                  (page 0 and the last page of every full-attention group, the
+                  window tail of every window group at the 256-aligned prompt
+                  boundary) are watched: UKVWATCH. Every later removal that
+                  leaves a watched key with no block is logged with its cause
+                  (the stack of tagged entry points: alloc:<request>,
+                  writeback, copy_src, c4a_regroup, dedup, quota, overflow,
+                  evict_blocks, or the calling function): UKVEVICT. Each long
+                  request's free logs its footprint, surviving watched keys and
+                  cumulative removal counts per cause: UKVFREE. With
+                  UKV_LOOKUP_TRACE=light, each lookup line also names the
+                  watched request sharing its group-0 page 0 and which of
+                  that request's keys are absent or held.
+UKV_TRACE_MIN_TOKENS  prompt length from which requests are traced (4096).
 """
 
 import bisect
+import collections
 import hashlib
 import importlib.abc
 import importlib.util
@@ -39,7 +55,7 @@ _LAYOUT = os.environ.get("UKV_MC_LAYOUT") == "1"
 _SHA_DIR = os.environ.get("UKV_MC_SHA", "")
 _LOOKUP_TRACE = os.environ.get("UKV_LOOKUP_TRACE") in ("1", "light")
 _LOOKUP_LIGHT = os.environ.get("UKV_LOOKUP_TRACE") == "light"
-_LOOKUP_MIN_TOKENS = 4096
+_LOOKUP_MIN_TOKENS = int(os.environ.get("UKV_TRACE_MIN_TOKENS", "4096"))
 _ALIGN = 256
 
 
@@ -212,6 +228,45 @@ def _patch(module):
         module.KVCacheStoreSendingThread._handle_request = _handle_request
 
 
+def _victim_state(managers, request):
+    """With UKV_EVICT_TRACE: the watched request whose group-0 page 0 this
+    request shares, and which of its replay keys are absent or held now."""
+    if not _Evict.req_keys or not managers:
+        return ""
+    from vllm.v1.core.kv_cache_utils import (
+        BlockHashListWithBlockSize,
+        make_block_hash_with_group_id,
+    )
+
+    manager = managers[0]
+    pool = manager.block_pool
+    hashes = (
+        request.block_hashes
+        if manager.block_size == pool.hash_block_size
+        else BlockHashListWithBlockSize(
+            request.block_hashes, pool.hash_block_size, manager.block_size
+        )
+    )
+    if not len(hashes):
+        return ""
+    watched = _Evict.watch.get(make_block_hash_with_group_id(hashes[0], 0))
+    if watched is None:
+        return " victim=-"
+    victim = watched[0]
+    dead, busy = [], []
+    for key, group_id, page, key_pool in _Evict.req_keys.get(victim, ()):
+        blocks = key_pool.cached_block_hash_to_block.get_all_blocks(key)
+        if not blocks:
+            dead.append((group_id, page))
+        elif all(block.ref_cnt > 0 for block in blocks):
+            busy.append((group_id, page))
+    total = len(_Evict.req_keys.get(victim, ()))
+    return (
+        f" victim={victim} dead={len(dead)}/{total} first_dead={dead[:6]}"
+        f" busy={len(busy)} first_busy={busy[:3]}"
+    )
+
+
 def _patch_lookup(module):
     from vllm.logger import init_logger
     from vllm.v1.core.kv_cache_utils import (
@@ -267,11 +322,12 @@ def _patch_lookup(module):
                     status = page_status(coordinator, manager, group_id, hashes, page)
                     probes.append((group_id, page, status or "free"))
             logger.info(
-                "UKVLOOKUP req=%s prompt=%d hit=%d probes=%s",
+                "UKVLOOKUP req=%s prompt=%d hit=%d probes=%s%s",
                 request.request_id,
                 request.num_prompt_tokens,
                 hit,
                 probes,
+                _victim_state(managers, request),
             )
             return result
         stops, windowed = [], []
@@ -351,21 +407,289 @@ def _patch_tail_add(module):
     module._score_topk_batch = _score_topk_batch
 
 
-_TARGETS = {}
+class _Evict:
+    """State of UKV_EVICT_TRACE (scheduler thread only)."""
+
+    ctx: list[tuple[str, str | None]] = []
+    # Watched key -> (request id, group id, page).
+    watch: dict = {}
+    # Request id -> [(key, group id, page, pool)] of its watched keys.
+    req_keys: dict = {}
+    # Cause -> keys removed with no block left under them.
+    counts: collections.Counter = collections.Counter()
+    root_pool = None
+    logger = None
+
+
+def _evict_cause():
+    ctx = _Evict.ctx
+    if ctx:
+        actor = next((a for _, a in reversed(ctx) if a is not None), "-")
+        return "/".join(tag for tag, _ in ctx), actor
+    frame = sys._getframe(2)
+    while frame is not None and frame.f_code.co_filename.endswith(
+        ("block_pool.py", "sitecustomize.py", "bundle_allocator.py")
+    ):
+        frame = frame.f_back
+    if frame is None:
+        return "unknown", "-"
+    code = frame.f_code
+    return f"{code.co_name}@{os.path.basename(code.co_filename)}:{frame.f_lineno}", "-"
+
+
+def _evict_record(pool, keys, block_id):
+    cache = pool.cached_block_hash_to_block._cache
+    gone = [key for key in keys if key not in cache]
+    if not gone:
+        return
+    cause, actor = _evict_cause()
+    _Evict.counts[cause] += len(gone)
+    watch = _Evict.watch
+    hits = [(key, watch[key]) for key in gone if key in watch]
+    if not hits:
+        return
+    now = time.time()
+    root = _Evict.root_pool
+    free = root.get_num_free_blocks() if root is not None else -1
+    for _, (victim, group_id, page) in hits:
+        _Evict.logger.info(
+            "UKVEVICT victim=%s g=%d page=%d by=%s actor=%s block=%d free=%d t=%.3f",
+            victim,
+            group_id,
+            page,
+            cause,
+            actor,
+            block_id,
+            free,
+            now,
+        )
+
+
+def _evict_ctx(tag, actor_of=None):
+    def wrap(fn):
+        def wrapper(*args, **kwargs):
+            _Evict.ctx.append((tag, actor_of(*args, **kwargs) if actor_of else None))
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _Evict.ctx.pop()
+
+        return wrapper
+
+    return wrap
+
+
+def _patch_evict_pool(module):
+    from vllm.logger import init_logger
+    from vllm.v1.core.kv_cache_utils import get_group_id
+
+    _Evict.logger = init_logger("vllm.ukv_evict_diag")
+    pool_cls = module.BlockPool
+    remove = pool_cls._remove_cached_block_hashes
+
+    def _remove_cached_block_hashes(self, block):
+        removed = remove(self, block)
+        if removed:
+            _evict_record(self, removed, block.block_id)
+        return removed
+
+    evict_group = pool_cls.evict_block_group_keys
+
+    def evict_block_group_keys(self, block_id, group_id):
+        block = self.blocks[block_id]
+        keys = [
+            key
+            for key in (block.block_hash, *self.cached_block_hashes_by_block.get(block_id, ()))
+            if key is not None and get_group_id(key) == group_id
+        ]
+        result = evict_group(self, block_id, group_id)
+        if keys:
+            _evict_record(self, keys, block_id)
+        return result
+
+    pool_cls._remove_cached_block_hashes = _remove_cached_block_hashes
+    pool_cls.evict_block_group_keys = evict_block_group_keys
+    pool_cls.evict_all_cached_blocks = _evict_ctx("overflow")(
+        pool_cls.evict_all_cached_blocks
+    )
+    pool_cls._enforce_cache_quota = _evict_ctx("quota")(pool_cls._enforce_cache_quota)
+    pool_cls.evict_blocks = _evict_ctx("evict_blocks")(pool_cls.evict_blocks)
+
+
+def _evict_class_counts(coordinator, request_id):
+    """Non-null blocks the request holds: group 0, first C4A, SWA, state."""
+    managers = coordinator.single_type_managers
+    held = []
+    for group_id in (0, 1, 22, 32):
+        if group_id < len(managers):
+            blocks = managers[group_id].req_to_blocks.get(request_id, ())
+            held.append(sum(not block.is_null for block in blocks))
+    return held
+
+
+def _patch_evict_manager(module):
+    manager_cls = module.KVCacheManager
+    allocate = manager_cls.allocate_slots
+
+    def allocate_slots(self, request, *args, **kwargs):
+        if _Evict.root_pool is None and self.enable_caching:
+            _Evict.root_pool = self.block_pool
+        _Evict.ctx.append(("alloc", request.request_id))
+        try:
+            return allocate(self, request, *args, **kwargs)
+        finally:
+            _Evict.ctx.pop()
+
+    manager_cls.allocate_slots = allocate_slots
+    manager_cls.evict_block_keys = _evict_ctx("writeback")(manager_cls.evict_block_keys)
+    free = manager_cls.free
+
+    def free_request(self, request):
+        rid = request.request_id
+        if not self.enable_caching or request.num_prompt_tokens < _LOOKUP_MIN_TOKENS:
+            return free(self, request)
+        try:
+            held = _evict_class_counts(self.coordinator, rid)
+        except Exception:
+            held = None
+        before = self.block_pool.get_num_free_blocks()
+        free(self, request)
+        keys = _Evict.req_keys.get(rid, ())
+        dead = [
+            (group_id, page)
+            for key, group_id, page, pool in keys
+            if key not in pool.cached_block_hash_to_block._cache
+        ]
+        _Evict.logger.info(
+            "UKVFREE req=%s prompt=%d tokens=%d held=%s watched_alive=%d/%d "
+            "first_dead=%s free=%d->%d cached=%d t=%.3f counts=%s",
+            rid,
+            request.num_prompt_tokens,
+            request.num_tokens,
+            held,
+            len(keys) - len(dead),
+            len(keys),
+            dead[:8],
+            before,
+            self.block_pool.get_num_free_blocks(),
+            self.block_pool.cached_block_count,
+            time.time(),
+            dict(_Evict.counts.most_common(8)),
+        )
+
+    manager_cls.free = free_request
+
+
+def _patch_evict_coordinator(module):
+    from vllm.v1.core.kv_cache_utils import (
+        BlockHashListWithBlockSize,
+        make_block_hash_with_group_id,
+    )
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpecs
+
+    def watch(coordinator, request):
+        rid = request.request_id
+        _Evict.req_keys[rid] = keys = []
+        boundary = request.num_prompt_tokens // _ALIGN * _ALIGN
+        for group_id, manager in enumerate(coordinator.single_type_managers):
+            spec = manager.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = next(iter(spec.kv_cache_specs.values()))
+            pool = manager.block_pool
+            block_size = manager.block_size
+            hashes = (
+                request.block_hashes
+                if block_size == pool.hash_block_size
+                else BlockHashListWithBlockSize(
+                    request.block_hashes, pool.hash_block_size, block_size
+                )
+            )
+            end = min(boundary // block_size, len(hashes))
+            if isinstance(spec, FullAttentionSpec):
+                pages = sorted({0, end - 1})
+            else:
+                window = getattr(manager, "sliding_window", block_size + 1)
+                need = max(1, -(-(window - 1) // block_size))
+                pages = range(max(0, end - need), end)
+            for page in pages:
+                if not 0 <= page < end:
+                    continue
+                key = make_block_hash_with_group_id(hashes[page], group_id)
+                _Evict.watch[key] = (rid, group_id, page)
+                keys.append((key, group_id, page, pool))
+        present = sum(
+            key in pool.cached_block_hash_to_block._cache for key, _, _, pool in keys
+        )
+        root = _Evict.root_pool
+        _Evict.logger.info(
+            "UKVWATCH req=%s prompt=%d boundary=%d keys=%d present=%d free=%d t=%.3f",
+            rid,
+            request.num_prompt_tokens,
+            boundary,
+            len(keys),
+            present,
+            root.get_num_free_blocks() if root is not None else -1,
+            time.time(),
+        )
+
+    for cls in (module.KVCacheCoordinator, module.HybridKVCacheCoordinator):
+        cache = cls.__dict__.get("cache_blocks")
+        if cache is None:
+            continue
+
+        def cache_blocks(self, request, num_computed_tokens, _cache=cache):
+            _cache(self, request, num_computed_tokens)
+            rid = request.request_id
+            if (
+                num_computed_tokens >= request.num_prompt_tokens >= _LOOKUP_MIN_TOKENS
+                and rid not in _Evict.req_keys
+                and not rid.startswith("ukv-")
+            ):
+                try:
+                    watch(self, request)
+                except Exception:
+                    _Evict.logger.exception("UKVWATCH failed for %s", rid)
+
+        cls.cache_blocks = cache_blocks
+
+    base = module.KVCacheCoordinator
+    base.evict_unified_kv_c4a_keys = _evict_ctx(
+        "c4a_regroup", lambda self, request_id, *a, **k: request_id
+    )(base.evict_unified_kv_c4a_keys)
+    base.uncache_duplicate_blocks = _evict_ctx(
+        "dedup", lambda self, request_id, *a, **k: request_id
+    )(base.uncache_duplicate_blocks)
+
+
+def _patch_evict_archive(module):
+    cls = module.NixlArchiveScheduler
+    cls._invalidate_copy_sources = _evict_ctx(
+        "copy_src", lambda self, txn: txn.request_id
+    )(cls._invalidate_copy_sources)
+
+
+_TARGETS: dict[str, list] = collections.defaultdict(list)
 if _LAYOUT or _SHA_DIR:
-    _TARGETS[_MODULE] = _patch
+    _TARGETS[_MODULE].append(_patch)
 if _LOOKUP_TRACE:
-    _TARGETS[_MANAGER_MODULE] = _patch_lookup
+    _TARGETS[_MANAGER_MODULE].append(_patch_lookup)
 if os.environ.get("UKV_FORCE_TAIL_COLD") == "1":
-    _TARGETS["vllm.v1.unified_kv.config"] = _patch_tail_cold
+    _TARGETS["vllm.v1.unified_kv.config"].append(_patch_tail_cold)
 if os.environ.get("UKV_TAIL_WARM_ADD") == "1":
-    _TARGETS["vllm.v1.unified_kv.c4a_permutation"] = _patch_tail_add
+    _TARGETS["vllm.v1.unified_kv.c4a_permutation"].append(_patch_tail_add)
+if os.environ.get("UKV_EVICT_TRACE") == "1":
+    _TARGETS["vllm.v1.core.block_pool"].append(_patch_evict_pool)
+    _TARGETS[_MANAGER_MODULE].append(_patch_evict_manager)
+    _TARGETS["vllm.v1.core.kv_cache_coordinator"].append(_patch_evict_coordinator)
+    _TARGETS[
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.archive_scheduler"
+    ].append(_patch_evict_archive)
 
 
 class _Finder(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path, target=None):
-        patch = _TARGETS.pop(name, None)
-        if patch is None:
+        patches = _TARGETS.pop(name, None)
+        if patches is None:
             return None
         if not _TARGETS:
             sys.meta_path.remove(self)
@@ -374,7 +698,8 @@ class _Finder(importlib.abc.MetaPathFinder):
 
         def patched(module):
             exec_module(module)
-            patch(module)
+            for patch in patches:
+                patch(module)
 
         spec.loader.exec_module = patched
         return spec

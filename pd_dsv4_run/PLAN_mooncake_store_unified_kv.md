@@ -2,7 +2,7 @@
 
 2026-10-19 起草，同日按用户决定更新（§7）。前置工作：`pd_dsv4_run/PLAN_producer_prefix_cache_fix.md`（PC1 精确作废 + restore，已完成，未提交）。本文自包含，供新 session 接手执行。
 
-**执行现状（2026-10-19，详见 §9）**：M1（T0–T6）已实现并在 8×H20 上端到端验证：store 命中长度与本地 APC 相同，同实例与跨实例的字节核对 0 不同，精度在 A/A 内，TPOT 不变、TTFT/吞吐代价 <1%，store 命中的 TTFT 比重算低 79–86%；导出率在常规与顺序压力下 100%，并发压力下约 55%。实现与本文原设计有三处有意的偏离（§9.2）。M2（T7–T10）未开始，§9.7 记录了 M1 对它的影响。
+**执行现状（2026-10-19，详见 §9）**：M1（T0–T6）已实现并在 8×H20 上端到端验证：store 命中长度与本地 APC 相同，同实例与跨实例的字节核对 0 不同，精度在 A/A 内，TPOT 不变、TTFT/吞吐代价 <1%，store 命中的 TTFT 比重算低 79–86%；导出率在常规与顺序压力下 100%，并发压力下约 55%。实现与本文原设计有三处有意的偏离（§9.2）。M2（T7–T10）已实现并验证，见 §9.7、交接见 §9.9。2026-10-20：压力下第二轮本地复用消失的根因已查清（dense 窗口尾块保留 + prefill 临时分配的 LRU 驱逐，不是尾页强制 warm），见 §9.10。
 
 **目标**：P/D 分离 + unified KV（conserve pool）下，把一个请求结束后的完整前缀（prompt，以及可复用的生成内容）写进 Mooncake store，使后续请求（包括其他 P 实例，含 TP 规模不同的实例，§3.9）从 store 命中，减少 prefill 计算。
 
@@ -583,8 +583,9 @@ chat 第二轮首 token 是"I / The"的近似平局，只复用 prompt 也有同
 | `combo_driver.py` | 一次启动里依次跑多个 driver |
 | `analyze_export.py <run> [<base_run>]` | 命中表、导出/restore 统计、字节核对（可跨实例）、store 往返、TV |
 | `bench_store_keys.py` | Mooncake 传输的离线微基准（TCP/RDMA、批大小、混合值大小） |
-| `hooks/sitecustomize.py` | `UKV_MC_LAYOUT=1` 打印布局；`UKV_MC_SHA=<dir>` 记录 put/get 的 SHA（带时间戳）；`UKV_MC_RANKSHA=1` 各 rank 全量哈希；`UKV_LOOKUP_TRACE=1` / `light` 记录 P 本地 lookup 断在哪一页、为什么（`light` 只看三页，几乎不改变调度时序）；实验开关 `UKV_FORCE_TAIL_COLD=1`、`UKV_TAIL_WARM_ADD=1` |
-| `queue_*.sh` | 本轮的排队脚本 |
+| `hooks/sitecustomize.py` | `UKV_MC_LAYOUT=1` 打印布局；`UKV_MC_SHA=<dir>` 记录 put/get 的 SHA（带时间戳）；`UKV_MC_RANKSHA=1` 各 rank 全量哈希；`UKV_LOOKUP_TRACE=1` / `light` 记录 P 本地 lookup 断在哪一页、为什么（`light` 只看三页，几乎不改变调度时序）；`UKV_EVICT_TRACE=1` 记录长请求的 replay key 被哪条路径、哪个请求去掉（`UKVWATCH` / `UKVEVICT` / `UKVFREE`，lookup 行带上对应的第一轮请求与它死掉的 key），`UKV_TRACE_MIN_TOKENS` 改长请求阈值（单测用）；实验开关 `UKV_FORCE_TAIL_COLD=1`、`UKV_TAIL_WARM_ADD=1` |
+| `analyze_evict.py <run>...` | `UKV_EVICT_TRACE` 运行的汇总：各轮命中、第二轮每个 lookup 对应的第一轮请求与死掉的 key、第一轮 replay key 按（时段、路径、发起方、key 类）的移除计数、释放时的空闲块 |
+| `queue_*.sh` | 本轮的排队脚本（`queue_ev.sh`、`queue_ev2.sh` 是 §9.10 的 EV1–EV7） |
 
 注意：运行中不要原地编辑正在执行的 bash 脚本（bash 按偏移增量读取，M1b 第一次就因此作废）；启动前确认 shell 里没有残留的 `CUDA_VISIBLE_DEVICES`（MPS 守护进程会继承它，客户端只看到一张卡）；`PAGE_HASH_ALL` 会让 TTFT 数字失真，只用于字节核对（`UNIFIED_KV_PAGE_HASH=1` 与 `_ALL` 要同时开）。
 
@@ -606,13 +607,9 @@ chat 第二轮首 token 是"I / The"的近似平局，只复用 prompt 也有同
 
 **下一步（按顺序）**：
 
-1. **压力下第二轮 P 本地复用消失的根因**（§9.7.5 的表）。已知：是驱逐（第二轮 lookup 全是 `absent`，没有 `busy`），全有或全无来自级联，触发条件是强制 partial 尾页 warm。待查：第一轮 prompt 的块是被哪条路径去掉的。两条路径各加计数并记下块所属的请求 / 页：
-   - P 的新分配复用空闲块时驱逐 key：`BlockPool.get_new_blocks` → `_maybe_evict_cached_block`（`block_pool.py` 约 850–890 行）；
-   - D writeback 换掉 P 的槽位后去掉 key：`Scheduler._apply_unified_kv_swapped_block_evictions` → `KVCacheManager.evict_block_keys` → `BlockPool.evict_block_group_keys`。
-   
-   对照组用诊断钩子的 `UKV_FORCE_TAIL_COLD=1`（只关掉尾页强制，其余同 M2）。结果对时序敏感，每组至少跑两次；记录尽量轻（`UKV_LOOKUP_TRACE=light` 的做法），否则会改变结局。
-2. **结构性修复候选**：P 在 handoff 后继续持有 prompt 边界的 g0 页与窗口尾块，直到 restore 结束（现在 handoff 后就释放，只留作可驱逐的缓存）。预期同时改善导出率（压力下放弃的 7–9 个全是 `repair_window_tail_lost`）和第 1 条的驱逐；代价是 P 的有效容量，需要量。
-3. 第 1 条查清之后，再决定 partial 尾页是否对所有部署强制 warm（§9.6 的基础问题：不开 archive / store export 时，D 写进冷尾页的生成 KV 被丢弃）。
+1. ~~压力下第二轮 P 本地复用消失的根因~~：已查清（2026-10-20），见 §9.10。不是尾页强制 warm，而是 dense 窗口尾块保留把 LRU 灌满、prefill 的临时分配按 LRU 挤掉第一轮 handoff 时释放的尾块，再级联。后续步骤以 §9.10 末尾的列表为准。
+2. **结构性修复候选**：P 在 handoff 后继续持有 prompt 边界的 g0 页与窗口尾块，直到 restore 结束（现在 handoff 后就释放，只留作可驱逐的缓存）。预期同时改善导出率（压力下放弃的 7–9 个全是 `repair_window_tail_lost`）和第 1 条的驱逐；代价是 P 的有效容量，需要量。（§9.10：稀疏保留下这类放弃已从 24–32 降到 3，是否还需要待定。）
+3. partial 尾页是否对所有部署强制 warm（§9.6 的基础问题：不开 archive / store export 时，D 写进冷尾页的生成 KV 被丢弃）。§9.10 表明它与压力下的本地复用无关，可以按正确性单独决定。
 4. 跨 TP 验证需要多于 8 卡的环境。
 
 **复现**（在 `pd_dsv4_run/mooncake_store_20261019/` 下；`APC=../apc_restore_20261018`）：
@@ -633,4 +630,63 @@ UKV_DRIVER=$PWD/combo_driver.py bash run_pd.sh <name> 1 1 0 1 1 UKV_STORE_FRESH=
 
 压力运行的汇总（导出覆盖率、第二轮命中）可以照 §9.7.5 的方式从 `prefill.log` 的 `status=committed ... reason=` 行与 `run.log` 的 `UKV_CC ... "summary": true` 行统计。
 
-**踩过的坑**：store 跨启动保留，不清空会让上一轮的 key 混进命中（m2_mt2 的 thinking 32K）；启动中途不要改 `vllm/` 下的代码（engine 在启动时导入）；排队脚本里的 `wait_free` 等 3 分钟就放行，不能用来等一个还在跑的任务；单元测试 CPU 回归的失败基线是 `apc_restore_20261017/tools/cpu_regress_preexisting_failures.txt`（88 个）。
+**踩过的坑**：store 跨启动保留，不清空会让上一轮的 key 混进命中（m2_mt2 的 thinking 32K）；启动中途不要改 `vllm/` 下的代码（engine 在启动时导入）；排队脚本里的 `wait_free` 等 3 分钟就放行，不能用来等一个还在跑的任务；单元测试 CPU 回归的失败基线是 `apc_restore_20261017/tools/cpu_regress_preexisting_failures.txt`（88 个）；单测要用 `regress.sh` 的环境（`UNIFIED_KV_CONSERVE_POOL=0 CUDA_VISIBLE_DEVICES=""`），否则 `test_native_allocator_skips_window_heads_and_hashes_only_after_done` 会因 "pool conservation requires UNIFIED_KV=1" 失败。
+
+### 9.10 压力下本地复用消失的根因（2026-10-20，§9.9 第 1 条）
+
+运行 EV1–EV7（`queue_ev.sh`、`queue_ev2.sh`）：PR3 的负载（distinct 16×8K、multiturn 8×12K、abort 8×12K，各两轮；EV5–EV7 末尾再加 shared 8×16K），`UKV_P_BLOCKS=38000`，置换开，`UKV_EVICT_TRACE=1` 加 `UKV_LOOKUP_TRACE=light`，汇总用 `analyze_evict.py`。
+
+**原理**。LRU 前缀缓存里，一个空闲缓存块能活多久，取决于每次分配要从缓存里挖走多少块、以及缓存里排在它前面的块有多少。P 上两者都被滑动窗口类 group 放大了：
+
+- **每个 prefill 步的临时需求很大**。P 的 chunk 是 8192 token；压缩器 state 组的块只有 4 / 8 token（group 32–37 块 4，38–41 块 8），一个 chunk 要 6×2048 + 4×1024 ≈ 16K 块，加上 SWA（10 组 × 128）和 C4A，一步约 20K 块，超过池子（38,000）的一半，步后大部分归还。EV2 中第一轮最后两个请求的一步把空闲块从 20,092 压到 536。
+- **dense 保留把 LRU 灌满**。`VLLM_PREFIX_CACHE_RETENTION_INTERVAL` 未设时，每个 SWA / state 组在每个 256 边界都登记窗口尾块：一个 12K prompt 留下约 47 × 96 ≈ 4.5K 个带 key 的尾块，对多轮有用的只有 prompt 末尾那一组。空闲队列里的缓存块因此有 21–27K，未缓存的空闲块盖不住一步的临时需求，每个 prefill 步都要按 LRU 驱逐几千个最旧的缓存块。
+- **handoff 时释放的块最先被挤掉**。第一轮的请求在 handoff 时就释放了 g0、SWA / state 尾块和 warm 的 C4A 页（只留 key），比它在 D 上结束早几秒（EV2：mt1#2 早 7 s）。同一轮后面请求的 prefill 步会把较早 handoff 的请求的这些块挤掉。
+
+**移除路径**（只计"移除后这个 key 下已没有任何块"的 key）：
+
+| 运行 | 保留 | 分配路径（`get_new_blocks` → `_maybe_evict_cached_block`） | writeback | 其他路径 |
+|---|---|---|---|---|
+| EV1–EV4、EV7 | dense | 167K–225K | 37K–42K | 0 |
+| EV5、EV6 | 只留 replay 边界（`=0`） | 37K–53K | 40K–42K | 0 |
+
+"其他路径"指 restore 的 copy source 失效、C4A regroup、去重复 key、quota、ring overflow（各运行均无 overflow）。writeback 去掉的是 D 换入页在 P 上的 home 槽位，由 restore 补回；第一轮请求的 replay key 只有 0–2 个死于 writeback。
+
+**第一轮的 replay key 何时、被谁去掉**（每个请求监视 140 个 key：每个 full-attention 组的第 0 页与最后一页、每个窗口组在 prompt 边界的尾块）：
+
+| 运行 | 尾页 | mt 第一轮命中 | 第二轮命中的请求 | D 上未结束时被第一轮其他请求的分配去掉 | 被第二轮 miss 的 prefill 去掉 |
+|---|---|---|---|---|---|
+| EV1 | warm | 23,040 | 8/8 | 0 | 0 |
+| EV2 | cold | 0 | 0/8 | 251 | 686 |
+| EV3 | warm | 14,848 | 7/8 | 33 | 0 |
+| EV4 | cold | 0 | 0/8 | 230 | 686 |
+
+（另有 writeback 去掉的 C4A key：EV2 2 个、EV4 2 个。）
+
+- EV2：mt1#2、#0、#3、#1（最早 handoff 的四个）的 251 个 key（state 168、C4A 41、SWA 40、g0 2）都在同一个 0.1 s 窗口内被 mt1#6、#7 的 prefill 分配去掉，释放时分别只剩 9 / 44 / 124 / 132 个。
+- 第二轮先到的 mt2#1、#2、#3 对应的第一轮前缀已不完整，miss；它们的整段 12K prefill 把空闲块压到约 6.5K，挤掉 mt1#4–#7 释放时还完整的全部 key，之后的 5 个请求也 miss。
+- EV3：只有 mt1#2 丢了 33 个窗口尾 key，mt2#2 miss，但其余 7 个在同一秒内 lookup、赶在 miss 的分配之前，全部命中。
+
+**跨运行规律**：21 次 dense 运行（§9.7.5 的 PR3–PR19 加 EV1–EV4、EV7）里，第一轮命中与第二轮命中完全对应：第一轮为 0 的 10 次，第二轮都是 0；第一轮 > 0 的 11 次，第二轮为 58K–94K。第一轮的命中来自 distinct 轮留下的、同一文档前 8K 的前缀；它命中得越多，第一轮的 prefill 步越少，较早 handoff 的请求的尾块就越能活过这一轮。第一轮能否命中，又是同一机制在 distinct 轮上的结果。
+
+**尾页强制 warm 不是原因**：带追踪的四次里 warm 为 8/8、7/8，cold 为 0/8、0/8，与 §9.7.5 的相关性相反；全部 21 次里第一轮有命中的比例 warm 5/12、cold 5/7，样本内不显著。之前的相关性来自小样本与时序（追踪本身也会改变时序）。
+
+**验证：只保留 replay 边界的窗口尾块**（`VLLM_PREFIX_CACHE_RETENTION_INTERVAL=0`，尾页 warm，其余同 EV7）：
+
+| 运行 | 保留 | distinct 第二轮 | mt 第一轮 | mt 第二轮 | abort 第二轮 | shared 一 / 二轮 | 最大缓存块 | 原请求导出放弃 |
+|---|---|---|---|---|---|---|---|---|
+| EV7 | dense | 0（14.9 s） | 14,080（9.9 s） | 59,136（6.3 s） | 23,296 | 0 / 31,232 | 23.0K | 32 |
+| EV5 | 0 | 84,736（6.5 s） | 60,928（6.6 s） | 93,184（3.7 s） | 35,328 | 0 / 31,232 | 8.3K | 3 |
+| EV6 | 0 | 39,168（6.9 s） | 60,928（6.6 s） | 93,184（3.8 s） | 11,520 | 0 / 31,232 | 8.8K | 3 |
+
+- 第一轮 replay key 在 D 上未结束时被去掉的个数：dense 33–252，稀疏 0；第二轮 8/8 命中。distinct 第二轮（重发同样的 16 条）在所有 dense 运行里都是 0，稀疏下为 39K–85K。
+- 原请求的 Mooncake 导出放弃从 24–32 降到 3（压力下 g0 / SWA 尾块钉不住的那一类）。
+- shared（同一文档的 8 个问题并发）两种保留结果相同：并发到达时谁都来不及命中别人的中间边界。顺序到达的共享文档负载会损失中间边界命中，本测试没有覆盖。
+
+**稀疏保留暴露的问题：生成导出在 B 处没有窗口尾块**。生成导出的合成请求的 prompt 就是 prompt + 生成到 B（长度恰好是 B，B 是 256 的倍数）；稀疏保留把 replay 尾块放在 `(num_prompt_tokens − 1) // 256 × 256 = B − 256`，B 处的窗口尾块不登记。EV5 / EV6 的 49 个生成导出在 restore 里全部填满，但 Mooncake 钉住时 47–49 个报 `unpinnable_page:group=22`；第二轮本地也只命中到 prompt 边界（mt2#5 11,264、mt2#7 11,776；dense 的 EV1 是回答边界 11,520 / 12,032）。普通请求的 prompt 恰好是 256 倍数时也一样：后续扩展这个 prompt 的请求命中不到它的末尾。修法：稀疏保留的 replay 尾块在 `num_prompt_tokens % 256 == 0` 时同时保留 `num_prompt_tokens` 处的一组（`SlidingWindowManager` 与 `MambaManager` 的 `reachable_block_mask`）。
+
+**下一步**（替代 §9.9 的第 1–3 条）：
+
+1. 修上面的 B 处尾块，再把 store export 部署的默认保留改为稀疏（`0`，或粗粒度如 4096），重跑 EV5 的负载。验收：生成导出不再放弃、第二轮命中到回答边界、第一轮 replay key 在 D 结束前不被去掉。
+2. 量稀疏保留的代价：顺序到达的共享文档负载（需要给 driver 加场景）、无复用负载的 TTFT / 吞吐（`perf_driver.py`，与 PA11 对照）。
+3. §9.9 第 2 条（P 在 handoff 后持有边界尾块直到 restore）是否还需要，等第 1 条的结果再定。
+4. partial 尾页是否对所有部署强制 warm，与压力下的本地复用无关，可以按 §9.6 的正确性问题单独决定。
