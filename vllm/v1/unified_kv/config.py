@@ -343,6 +343,13 @@ class UnifiedKVConfig:
     # restore: more producer work, and under memory pressure it evicts the
     # prompt blocks other requests released at their handoff.
     store_export_share: bool = True
+    # A store-exporting producer caches window tails only at replay
+    # boundaries unless VLLM_PREFIX_CACHE_RETENTION_INTERVAL is set. A prefill
+    # step transiently takes about half the pool for the small-block window
+    # groups; dense tails (one per aligned boundary of every prompt) fill the
+    # free queue, so every step evicts the oldest cached blocks: the prompt
+    # boundary tails other requests released at their handoff.
+    store_export_sparse_tails: bool = True
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -966,6 +973,18 @@ def use_producer_prefill_window_recycling(config: UnifiedKVConfig) -> bool:
     return config.role == "producer" and use_packed_region_split(config)
 
 
+def default_prefix_cache_retention_interval(config: UnifiedKVConfig) -> int | None:
+    """Window-tail retention when VLLM_PREFIX_CACHE_RETENTION_INTERVAL is unset.
+
+    Returns:
+        ``0`` (replay boundaries only) for a store-exporting producer with
+        ``store_export_sparse_tails``, else ``None`` (dense).
+    """
+    if config.producer_apc and config.store_export and config.store_export_sparse_tails:
+        return 0
+    return None
+
+
 def reset_unified_kv_config_cache() -> None:
     """Drop the cached production config (test isolation only)."""
     global _CACHED_CONFIG
@@ -1143,5 +1162,8 @@ def _parse_unified_kv_config(
         ),
         store_export_share=_parse_bool(
             env, "UNIFIED_KV_STORE_EXPORT_SHARE", default=True
+        ),
+        store_export_sparse_tails=_parse_bool(
+            env, "UNIFIED_KV_STORE_EXPORT_SPARSE_TAILS", default=True
         ),
     )

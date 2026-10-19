@@ -9,6 +9,7 @@ from vllm.config import CompilationConfig, CUDAGraphMode
 from vllm.config.vllm import VllmConfig
 from vllm.v1.unified_kv.config import (
     UnifiedKVConfig,
+    default_prefix_cache_retention_interval,
     get_unified_kv_config,
     use_c4a_bundle_allocator,
     use_packed_region_split,
@@ -86,6 +87,35 @@ def test_store_export_keeps_the_consumer_prompt_tail_writable(env, expected):
         {**_CONSERVE_ENV, "UNIFIED_KV_ROLE": "consumer", **env}
     )
     assert config.writable_prompt_tail is expected
+
+
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        ({"UNIFIED_KV_ROLE": "producer", "UNIFIED_KV_PRODUCER_APC": "1"}, None),
+        (
+            {
+                "UNIFIED_KV_ROLE": "producer",
+                "UNIFIED_KV_PRODUCER_APC": "1",
+                "UNIFIED_KV_STORE_EXPORT": "1",
+            },
+            0,
+        ),
+        (
+            {
+                "UNIFIED_KV_ROLE": "producer",
+                "UNIFIED_KV_PRODUCER_APC": "1",
+                "UNIFIED_KV_STORE_EXPORT": "1",
+                "UNIFIED_KV_STORE_EXPORT_SPARSE_TAILS": "0",
+            },
+            None,
+        ),
+        ({"UNIFIED_KV_ROLE": "consumer", "UNIFIED_KV_STORE_EXPORT": "1"}, None),
+    ],
+)
+def test_store_export_producer_defaults_to_sparse_window_tails(env, expected):
+    config = get_unified_kv_config({**_CONSERVE_ENV, **env})
+    assert default_prefix_cache_retention_interval(config) == expected
 
 
 def test_explicit_apc_restore_requires_conservation():
