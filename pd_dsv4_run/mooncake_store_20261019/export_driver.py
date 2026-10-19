@@ -35,7 +35,7 @@ PROXY = os.environ["UNIFIED_KV_PD_PROXY_URL"]
 PREFILL = os.environ["UNIFIED_KV_PD_PREFILL_URL"]
 MODEL = os.environ["UNIFIED_KV_PD_MODEL"]
 PREFILL_LOG = Path(os.environ["UNIFIED_KV_PD_PREFILL_LOG"])
-OUT = os.environ["UKV_EXPORT_OUT"]
+OUT = os.environ.get("UKV_EXPORT_OUT", "")
 PHASES = os.environ.get("UKV_EXPORT_PHASES", "miss reset store local").split()
 MAX_TOKENS = int(os.environ.get("UKV_EXPORT_MAX_TOKENS", "128"))
 SETTLE_S = float(os.environ.get("UKV_EXPORT_SETTLE_S", "3"))
@@ -123,40 +123,51 @@ def send(prompt: str) -> dict:
     }
 
 
-LENGTHS = [
-    int(x) for x in os.environ.get("UKV_EXPORT_LENGTHS", "12000 32000 44000").split()
-]
-picked = samples.pick_samples(LENGTHS)
-with open(OUT, "a", encoding="utf-8") as fh:
-    for attempt, phase in enumerate(PHASES, start=1):
-        if phase == "reset":
-            # Pinned export blocks would make the reset fail.
-            wait_exports(None)
-            requests.post(
-                f"{PREFILL}/reset_prefix_cache", timeout=60, proxies=NO_PROXY
-            ).raise_for_status()
-            print("UKV_EXPORT reset", flush=True)
-            continue
-        for sample_id, length, prompt in picked:
-            before = export_state()
-            row = {"sample_id": sample_id, "length": length, "attempt": attempt,
-                   "phase": phase, **send(prompt)}
-            row["export_wait_s"] = wait_exports(before) if phase == "miss" else 0.0
-            waited = row["export_wait_s"]
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-            fh.flush()
-            print(
-                "UKV_EXPORT",
-                phase,
-                sample_id,
-                length,
-                row["prompt_tokens"],
-                row["local_hit_tokens"],
-                row["external_hit_tokens"],
-                row["completion_tokens"],
-                row["seconds"],
-                row["ttft_s"],
-                waited,
-                repr(row["text"][-50:]),
-                flush=True,
-            )
+def main() -> None:
+    lengths = [
+        int(x)
+        for x in os.environ.get("UKV_EXPORT_LENGTHS", "12000 32000 44000").split()
+    ]
+    picked = samples.pick_samples(lengths)
+    with open(OUT, "a", encoding="utf-8") as fh:
+        for attempt, phase in enumerate(PHASES, start=1):
+            if phase == "reset":
+                # Pinned export blocks would make the reset fail.
+                wait_exports(None)
+                requests.post(
+                    f"{PREFILL}/reset_prefix_cache", timeout=60, proxies=NO_PROXY
+                ).raise_for_status()
+                print("UKV_EXPORT reset", flush=True)
+                continue
+            for sample_id, length, prompt in picked:
+                before = export_state()
+                row = {
+                    "sample_id": sample_id,
+                    "length": length,
+                    "attempt": attempt,
+                    "phase": phase,
+                    **send(prompt),
+                }
+                waited = wait_exports(before) if phase == "miss" else 0.0
+                row["export_wait_s"] = waited
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                fh.flush()
+                print(
+                    "UKV_EXPORT",
+                    phase,
+                    sample_id,
+                    length,
+                    row["prompt_tokens"],
+                    row["local_hit_tokens"],
+                    row["external_hit_tokens"],
+                    row["completion_tokens"],
+                    row["seconds"],
+                    row["ttft_s"],
+                    waited,
+                    repr(row["text"][-50:]),
+                    flush=True,
+                )
+
+
+if __name__ == "__main__":
+    main()

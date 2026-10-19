@@ -4,9 +4,9 @@ Put this directory first on PYTHONPATH.
 
 UKV_MC_LAYOUT=1   log every registered KV storage (shape, stride, layers,
                   inferred page size) and the KV cache groups, per rank.
-UKV_MC_SHA=<dir>  append "op key sha256 nbytes" for every key put to or got
-                  from the store to <dir>/tp<rank>_pid<pid>.tsv, so put and get
-                  bytes can be compared per key afterwards.
+UKV_MC_SHA=<dir>  append "op key sha256 nbytes unix_time" for every key put to
+                  or got from the store to <dir>/tp<rank>_pid<pid>.tsv, so put
+                  and get bytes can be compared per key afterwards.
 UKV_MC_RANKSHA=1  with UKV_MC_SHA: every rank also logs "frame key sha" for
                   every key of each save request, not only its striped share,
                   so ranks can be compared per key (are pages replicated?).
@@ -19,6 +19,7 @@ import importlib.util
 import os
 import sys
 import threading
+import time
 
 _MODULE = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker"
 _LAYOUT = os.environ.get("UKV_MC_LAYOUT") == "1"
@@ -48,8 +49,9 @@ class _ShaStore:
         return h.hexdigest()
 
     def _log(self, op, keys, addrs, sizes, ok):
+        now = time.time()
         lines = [
-            f"{op}\t{k}\t{self._digest(a, s)}\t{sum(s)}\n"
+            f"{op}\t{k}\t{self._digest(a, s)}\t{sum(s)}\t{now:.6f}\n"
             for k, a, s, good in zip(keys, addrs, sizes, ok)
             if good
         ]

@@ -4,7 +4,8 @@
 #   run_pd.sh <name> <conserve 0|1> <apc 0|1> <permute 0|1> <restore 0|1> \
 #             <store 0|1> [VAR=val...]
 # store=1: P runs MultiConnector[NixlConnector, MooncakeStoreConnector with
-# save_on_finalize]; the store (master + pool owner) is started if absent.
+# save_on_finalize] and both engines get UNIFIED_KV_STORE_EXPORT=1; the store
+# (master + pool owner) is started if absent, or restarted with UKV_STORE_FRESH=1.
 # The driver defaults to export_driver.py; override with UKV_DRIVER=<path>.
 set -uo pipefail
 NAME="$1"; CONSERVE="$2"; APC="$3"; PERMUTE="$4"; RESTORE="$5"; STORE="$6"
@@ -31,20 +32,24 @@ if [[ "$APC" == "1" ]]; then
 fi
 export UNIFIED_KV_APC_RESTORE="$RESTORE"
 export UNIFIED_KV_PRODUCER_C4A_PERMUTE="$PERMUTE"
-for var in UKV_EXPORT_OUT UKV_ACC_OUT UKV_CC_OUT UKV_PERF_OUT UKV_PR_OUT; do
+for var in UKV_EXPORT_OUT UKV_ACC_OUT UKV_CC_OUT UKV_PERF_OUT UKV_PR_OUT UKV_MT_OUT; do
   export "$var=$OUT/outputs.jsonl"
 done
 export UNIFIED_KV_PD_PREFILL_LOG="$OUT/prefill.log"
 export UNIFIED_KV_PD_DECODE_LOG="$OUT/decode.log"
 export UNIFIED_KV_PD_PROXY_LOG="$OUT/proxy.log"
+for assignment in "$@"; do export "$assignment"; done
 if [[ "$STORE" == "1" ]]; then
+  # P builds generated / repaired prefixes in its restores; D keeps the
+  # window tails of the latest generated boundary and offers extra pages.
+  export UNIFIED_KV_STORE_EXPORT="${UNIFIED_KV_STORE_EXPORT:-1}"
   export MOONCAKE_CONFIG_PATH="${MOONCAKE_CONFIG_PATH:-$HERE/mooncake_rdma.json}"
   export UNIFIED_KV_PD_PREFILL_KV_TRANSFER_CONFIG='{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer"},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"save_on_finalize":true,"lookup_rpc_port":11}}]}}'
-  if ! (exec 3<>/dev/tcp/127.0.0.1/50052) 2>/dev/null; then
+  # The store outlives launches; UKV_STORE_FRESH=1 starts this run empty.
+  if [[ "${UKV_STORE_FRESH:-0}" == "1" ]] || ! (exec 3<>/dev/tcp/127.0.0.1/50052) 2>/dev/null; then
     bash "$HERE/master.sh" "$OUT/store" "64 GB" rdma || exit 1
   fi
 fi
-for assignment in "$@"; do export "$assignment"; done
 if [[ -n "${UKV_P_BLOCKS:-}" ]]; then
   export UNIFIED_KV_PD_PREFILL_EXTRA_ARGS="${UNIFIED_KV_PD_PREFILL_EXTRA_ARGS:-} --num-gpu-blocks-override $UKV_P_BLOCKS"
 fi

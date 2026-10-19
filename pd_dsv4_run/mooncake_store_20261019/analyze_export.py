@@ -115,10 +115,10 @@ records = [
     for path in glob.glob(str(run / "sha" / "*.tsv"))
     for line in Path(path).read_text().splitlines()
 ]
-puts = {key: sha for op, key, sha, _ in records if op == "put"}
+puts = {key: sha for op, key, sha, *_ in records if op == "put"}
 gets = Counter(
     "same" if puts.get(key) == sha else "no_put" if key not in puts else "differ"
-    for op, key, sha, _ in records
+    for op, key, sha, *_ in records
     if op == "get"
 )
 if puts:
