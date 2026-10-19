@@ -132,7 +132,7 @@ class NixlArchiveScheduler:
         self._tp_size = self.owner.vllm_config.parallel_config.tensor_parallel_size
         self._fingerprint = (
             archive_hash_fingerprint(self.owner.vllm_config)
-            if self._archive_enabled or self.cfg.store_export
+            if self._archive_enabled
             else None
         )
         # (Assistant, </think>): how a non-thinking chat prompt ends; () when
@@ -377,7 +377,7 @@ class NixlArchiveScheduler:
         except (ValueError, TypeError, KeyError) as exc:
             return str(exc)
         archive_id = f"{self.owner.engine_id}:{uuid.uuid4().hex}"
-        export = self._export_fields(request, params)
+        export = self._export_fields(request, params, set(block_sizes))
         spec = dict(
             kind="restore",
             archive_id=archive_id,
@@ -396,6 +396,7 @@ class NixlArchiveScheduler:
             block_hashes=(),
             hash_block_size=1,
             hash_fingerprint="restore",
+            group_layers=(),
             restore_layers=block_sizes,
             scheduler_blocks=tuple(map(tuple, rows)),
         )
@@ -421,14 +422,15 @@ class NixlArchiveScheduler:
         return None
 
     def _export_fields(
-        self, request: Request, params: dict[str, Any]
+        self, request: Request, params: dict[str, Any], restore_layers: set[str]
     ) -> dict[str, Any]:
         """Restore spec fields for a producer that exports to a store.
 
         The consumer then offers every page it holds that an exported prefix
-        needs, and, when the generated tokens are worth storing, extends the
-        plan to their last aligned boundary (``num_tokens``) with tokens and
-        hashes.
+        needs (once per layer group where the restore covers none of its
+        layers), and, when the generated tokens are worth storing, extends
+        the plan to their last aligned boundary (``num_tokens``) with the
+        tokens past the prompt.
         """
         if not (self.cfg.store_export and params.get("ukv_export") is True):
             return {}
@@ -454,6 +456,12 @@ class NixlArchiveScheduler:
                 for group in groups
             ),
             scheduler_block_size=alignment,
+            group_layers=tuple(
+                group.layer_names
+                for group in groups
+                if len(group.layer_names) > 1
+                and not restore_layers.intersection(group.layer_names)
+            ),
         )
         # Under async scheduling the finished request's discarded next step is
         # still in flight. It writes the last sampled token's KV steps before
@@ -468,20 +476,16 @@ class NixlArchiveScheduler:
             // alignment
             * alignment
         )
-        hashes = tuple(request.block_hashes[: boundary // hash_size])
         if (
             boundary > request.num_prompt_tokens
-            and self._fingerprint is not None
             and self._unsupported(request, in_flight_ok=True) is None
-            and len(hashes) == boundary // hash_size
             and self._stores_generated(request, params)
         ):
             fields_.update(
                 num_tokens=boundary,
-                token_ids=tuple(request.all_token_ids[:boundary]),
-                block_hashes=hashes,
-                hash_block_size=hash_size,
-                hash_fingerprint=self._fingerprint,
+                token_ids=tuple(
+                    request.all_token_ids[request.num_prompt_tokens : boundary]
+                ),
             )
         return fields_
 
@@ -587,6 +591,7 @@ class NixlArchiveScheduler:
             block_hashes=hashes,
             hash_block_size=hash_size,
             hash_fingerprint=self._fingerprint,
+            group_layers=(),
             computed_tokens=computed,
             scheduler_block_size=alignment,
             use_eagle=False,
@@ -1215,11 +1220,11 @@ class NixlArchiveScheduler:
 
         A consumer that kept a generated boundary extends the export to it
         ("generated"); otherwise a prompt whose pages cannot all be pinned
-        any more is rebuilt ("repair"). With ``store_export_share`` and every
-        prompt page still pinned, a generated export shares the original's
-        pages below its replay boundary and gets fresh blocks only from there
-        on; otherwise every page gets one. Workers fill each fresh page from
-        where its bytes are:
+        any more is rebuilt ("repair"). With ``store_export_share`` (the
+        default) and every prompt page still pinned, a generated export
+        shares the original's pages below its replay boundary and gets fresh
+        blocks only from there on; otherwise every page gets one. Workers
+        fill each fresh page from where its bytes are:
         a restore layer's page from its engine row, another prompt page from
         the producer block in ``sources`` (pinned until the transaction ends),
         anything else from the consumer, which offered it.
@@ -1238,19 +1243,11 @@ class NixlArchiveScheduler:
         )
         num_prompt = original.num_prompt_tokens
         if plan.num_tokens > num_prompt:
-            if (
-                plan.hash_fingerprint != self._fingerprint
-                or plan.hash_block_size != hash_size
-                or plan.num_tokens % alignment
-                or tuple(original.prompt_token_ids) != plan.token_ids[:num_prompt]
-            ):
-                raise ValueError("generated_tail_identity")
-            boundary, token_ids = plan.num_tokens, plan.token_ids
-            block_hashes, replay, kind = (
-                plan.block_hashes,
-                plan.num_tokens + 1,
-                "generated",
-            )
+            if plan.num_tokens % alignment:
+                raise ValueError("generated_tail_boundary")
+            boundary = plan.num_tokens
+            token_ids = tuple(original.prompt_token_ids) + plan.token_ids
+            block_hashes, replay, kind = None, plan.num_tokens + 1, "generated"
         else:
             boundary = (num_prompt - 1) // alignment * alignment
             token_ids = tuple(original.prompt_token_ids[:boundary])
@@ -1297,12 +1294,6 @@ class NixlArchiveScheduler:
             if kind == "generated" and not unresolved and self.cfg.store_export_share
             else 0
         )
-        hasher = get_request_block_hasher(
-            hash_size,
-            get_hash_fn_by_name(
-                self.owner.vllm_config.cache_config.prefix_caching_hash_algo
-            ),
-        )
         synthetic = Request(
             request_id=f"ukv-export:{txn.archive_id}",
             prompt_token_ids=list(token_ids),
@@ -1311,16 +1302,21 @@ class NixlArchiveScheduler:
             block_hasher=None,
             cache_salt=original.cache_salt,
         )
-        # The prompt's chain is the original's; hash only the tokens after it.
-        known = min(len(original.block_hashes), len(block_hashes))
-        synthetic.block_hashes = list(block_hashes[:known])
-        if tuple(synthetic.block_hashes) != tuple(
-            original.block_hashes[:known]
-        ) or tuple(hasher(synthetic)) != tuple(block_hashes[known:]):
-            raise ValueError("export_hash_chain_mismatch")
+        if block_hashes is None:
+            # The prompt's chain is the original's; hash only what follows.
+            known = min(len(original.block_hashes), num_prompt // hash_size)
+            synthetic.block_hashes = list(original.block_hashes[:known])
+            hasher = get_request_block_hasher(
+                hash_size,
+                get_hash_fn_by_name(
+                    self.owner.vllm_config.cache_config.prefix_caching_hash_algo
+                ),
+            )
+            synthetic.block_hashes.extend(hasher(synthetic))
+        else:
+            synthetic.block_hashes = list(block_hashes)
         from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 
-        synthetic.block_hashes = list(block_hashes)
         managers = self._manager.coordinator.single_type_managers
         null = self._manager.coordinator.block_pool.null_block
         if (

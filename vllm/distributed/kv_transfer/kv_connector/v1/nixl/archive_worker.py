@@ -233,7 +233,6 @@ class NixlArchiveWorker:
         )
 
     def _validate_endpoint(self, plan: ArchivePlan, role: str) -> None:
-        plan.validate()
         engine = (
             plan.consumer_engine_id if role == "decode" else plan.producer_engine_id
         )
@@ -289,6 +288,7 @@ class NixlArchiveWorker:
 
     def offer(self, plan: ArchivePlan) -> None:
         """Offer an already frozen and pinned decode-side snapshot."""
+        plan.validate()
         self._validate_endpoint(plan, "decode")
         if plan.archive_id in self._tombstones:
             return
@@ -548,6 +548,7 @@ class NixlArchiveWorker:
         if type(raw_targets) not in (list, tuple) or type(sources) is not dict:
             raise ValueError("invalid export targets")
         offered = {(page.layer_name, page.logical_page) for page in plan.pages}
+        listed_under = plan.representatives()
         copies: dict[str, tuple[list[int], list[int]]] = {}
         writes: dict[str, tuple[list[int], list[int]]] = {}
         seen = set()
@@ -578,7 +579,7 @@ class NixlArchiveWorker:
                 source = sources[layer][page]
             if source > 0:
                 entry = copies.setdefault(layer, ([], []))
-            elif (layer, page) in offered:
+            elif (listed_under.get(layer, layer), page) in offered:
                 entry = writes.setdefault(layer, ([], []))
             else:
                 return [], {}, f"{layer}:{page}:source"
@@ -861,6 +862,7 @@ class NixlArchiveWorker:
         offered: dict[str, dict[int, int]] = {}
         for page in plan.pages:
             offered.setdefault(page.layer_name, {})[page.logical_page] = page.block_id
+        listed_under = plan.representatives()
         resolved = {}
         for layer, entry in writes.items():
             if type(entry) not in (list, tuple) or len(entry) != 2:
@@ -873,7 +875,7 @@ class NixlArchiveWorker:
                 or not pages
             ):
                 raise ValueError("invalid restore write entry")
-            blocks = offered.get(layer, {})
+            blocks = offered.get(listed_under.get(layer, layer), {})
             if any(type(page) is not int or page not in blocks for page in pages):
                 raise ValueError(
                     "restore write names a page this consumer did not offer"

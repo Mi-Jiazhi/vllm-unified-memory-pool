@@ -734,12 +734,17 @@ def test_restore_plan_may_carry_a_generated_tail():
         kind="restore",
         num_prompt_tokens=4,
         num_tokens=8,
-        token_ids=tuple(range(8)),
-        block_hashes=(b"h0", b"h1"),
-        hash_block_size=4,
-        hash_fingerprint="fingerprint",
+        token_ids=(4, 5, 6, 7),
+        block_hashes=(),
+        group_layers=(("layer.0", "layer.1"),),
     )
     wire = msgspec.msgpack.decode(msgspec.msgpack.encode(plan.to_wire()))
     assert ArchivePlan.from_wire(wire) == plan
-    with pytest.raises(ValueError, match="block_hashes"):
-        replace(plan, block_hashes=(b"h0",)).validate()
+    assert plan.representatives() == {"layer.0": "layer.0", "layer.1": "layer.0"}
+    # Only the tokens past the prompt, and no hashes: the producer hashes them.
+    with pytest.raises(ValueError, match="past the prompt"):
+        replace(plan, token_ids=tuple(range(8))).validate()
+    with pytest.raises(ValueError, match="no hashes"):
+        replace(plan, block_hashes=(b"h0", b"h1")).validate()
+    with pytest.raises(ValueError, match="one layer group"):
+        replace(plan, group_layers=(("layer.0",), ("layer.0", "layer.1"))).validate()

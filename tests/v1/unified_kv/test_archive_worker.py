@@ -1011,8 +1011,8 @@ def _export_pair(pair, offer):
         kind="restore",
         num_prompt_tokens=4,
         num_tokens=6,
-        token_ids=tuple(range(1, 7)),
-        block_hashes=(b"h1", b"h2", b"h3"),
+        token_ids=(5, 6),
+        block_hashes=(),
         pages=offer,
     )
     caches = pair.p.worker.device_kv_caches
@@ -1089,6 +1089,33 @@ def test_restore_skips_an_export_page_without_a_source(pair):
     assert caches["a"][2, :4].tolist() == [60] * 4
     assert torch.equal(caches["b"][14], before)
     assert not pair.d.worker.nixl_wrapper.transfers
+
+
+def test_a_layer_group_offered_once_covers_all_its_layers(pair):
+    plan = replace(
+        pair.plan,
+        kind="restore",
+        num_prompt_tokens=4,
+        num_tokens=4,
+        token_ids=(),
+        block_hashes=(),
+        group_layers=(("g.0", "g.1"),),
+        pages=(ArchivePage("g.0", 0, "decode", 7),),
+    )
+    targets = [
+        dict(layer_name=layer, logical_page=0, block_id=block)
+        for layer, block in (("g.0", 13), ("g.1", 14))
+    ]
+    copies, writes, missing = aw.NixlArchiveWorker._export_plan(
+        plan, targets, {}, {}, {}
+    )
+    assert (copies, missing) == ([], None)
+    assert writes == {"g.0": ([0], [13]), "g.1": ([0], [14])}
+    resolved = aw.NixlArchiveWorker._restore_writes(plan, writes)
+    assert {layer: blocks.tolist() for layer, (blocks, _) in resolved.items()} == {
+        "g.0": [7],
+        "g.1": [7],
+    }
 
 
 def test_restore_with_nothing_displaced_completes_without_copies(pair):

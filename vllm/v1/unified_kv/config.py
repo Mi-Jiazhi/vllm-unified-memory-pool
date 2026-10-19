@@ -339,9 +339,10 @@ class UnifiedKVConfig:
     # request's ukv_store_generated flag, else the prompt's chat template end.
     store_generated: str = "auto"
     # A generated export shares the original's prompt pages instead of
-    # copying them: less producer work per restore, but the export then pins
-    # the original's blocks, which local prefix hits cannot use meanwhile.
-    store_export_share: bool = False
+    # copying them. A copy allocates the whole prompt again during the
+    # restore: more producer work, and under memory pressure it evicts the
+    # prompt blocks other requests released at their handoff.
+    store_export_share: bool = True
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -1141,6 +1142,6 @@ def _parse_unified_kv_config(
             env, "UNIFIED_KV_STORE_GENERATED", "auto", _STORE_GENERATED
         ),
         store_export_share=_parse_bool(
-            env, "UNIFIED_KV_STORE_EXPORT_SHARE", default=False
+            env, "UNIFIED_KV_STORE_EXPORT_SHARE", default=True
         ),
     )

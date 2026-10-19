@@ -1525,9 +1525,10 @@ def test_consumer_restore_carries_the_generated_boundary_for_an_export(
     assert spec["scheduler_block_size"] == 4
     assert [g["group_id"] for g in spec["groups"]] == [0, 1]
     assert (spec["num_prompt_tokens"], spec["num_tokens"]) == (4, 8)
-    assert spec["token_ids"] == tuple(range(8))
-    assert spec["block_hashes"] == tuple(state.consumer.block_hashes[:2])
-    assert spec["hash_fingerprint"] == state.controller._fingerprint
+    # Only the tokens past the prompt; the producer hashes them.
+    assert spec["token_ids"] == tuple(range(4, 8))
+    assert spec["block_hashes"] == ()
+    assert spec["group_layers"] == ()
 
 
 @pytest.mark.parametrize(
@@ -1585,6 +1586,7 @@ def test_consumer_offers_what_an_export_needs_beyond_the_restore():
             ),
             dict(group_id=1, layer_names=("window",), block_size=4, sliding_window=5),
         ),
+        group_layers=(),
     )
     rows = ((20, 21, 22, 23, 24), (0, 0, 0, 31, 32))
     held = [{20, 21, 22, 23}, {31}]
@@ -1601,3 +1603,20 @@ def test_consumer_offers_what_an_export_needs_beyond_the_restore():
         # The window tail ending at the boundary.
         ("window", 3, 31),
     }
+
+    # A group the restore does not touch lists its pages once.
+    spec.update(restore_layers={}, group_layers=(("full", "indexer"),))
+    pages = NixlPullConnectorWorker._export_offer(spec, rows, held)
+    assert {p.layer_name for p in pages if p.layer_name != "window"} == {"full"}
+
+
+def test_consumer_restore_lists_an_untouched_layer_group_once(factory, monkeypatch):
+    state = factory(
+        role="consumer", apc_restore=True, archive_enabled=False, store_export=True
+    )
+    full, window = state.controller._groups()
+    grouped = replace(window, layer_names=("window", "window.b"))
+    monkeypatch.setattr(state.controller, "_groups", lambda: (full, grouped))
+    spec = _export_spec(state, ukv_store_generated=True)
+    # The restore covers "full" only.
+    assert spec["group_layers"] == (("window", "window.b"),)

@@ -634,12 +634,11 @@ def _export_controller(monkeypatch, manager):
     return controller, txn
 
 
-def _tail_plan(controller, tokens):
+def _tail_plan(tokens, num_prompt):
+    # block_hashes is the chain the producer should arrive at, for checks.
     return SimpleNamespace(
         num_tokens=len(tokens),
-        hash_fingerprint=controller._fingerprint,
-        hash_block_size=BLOCK_SIZE,
-        token_ids=tuple(tokens),
+        token_ids=tuple(tokens[num_prompt:]),
         block_hashes=tuple(_request("hashes", 0, tokens=tokens).block_hashes),
     )
 
@@ -659,8 +658,10 @@ def _generated_export(monkeypatch, *, share, lost_indexer_page=None):
         pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
         indexer_row[lost_indexer_page] = 0
     tokens = prompt + list(range(1000, 1000 + 7 * BLOCK_SIZE - len(prompt)))
-    plan = _tail_plan(controller, tokens)
+    plan = _tail_plan(tokens, len(prompt))
     fields = controller._prepare_export(txn, original, plan, set(LAYERS))
+    # The producer hashed the tokens past the prompt itself.
+    assert tuple(txn.synthetic.block_hashes) == plan.block_hashes
     # Only the indexer's full prompt pages come from producer blocks; the rest
     # follow engine rows (restore layers) or come from the consumer.
     assert fields["sources"] == {"indexer": (*indexer_row, 0, 0, 0)}
@@ -728,18 +729,17 @@ def test_export_of_generated_tokens_copies_the_prompt(monkeypatch, share, lost, 
     assert hit == 448
 
 
-def test_export_rejects_a_generated_tail_with_a_foreign_hash_chain(monkeypatch):
+def test_export_rejects_a_generated_tail_off_the_hit_alignment(monkeypatch):
     manager = _manager(monkeypatch, caching=True, permute=False)
     controller, txn = _export_controller(monkeypatch, manager)
     prompt = list(range(4 * BLOCK_SIZE + 9))
     original = _request("A", 0, tokens=prompt)
     _admit(manager, original)
-    tokens = prompt + list(range(1000, 1000 + 7 * BLOCK_SIZE - len(prompt)))
-    plan = _tail_plan(controller, tokens)
-    plan.block_hashes = plan.block_hashes[:-1] + (plan.block_hashes[0],)
-    with pytest.raises(ValueError, match="export_hash_chain_mismatch"):
-        controller._prepare_export(txn, original, plan, set(LAYERS))
-    controller._drop_export(txn)
+    tokens = prompt + list(range(1000, 1000 + 7 * BLOCK_SIZE + 1 - len(prompt)))
+    with pytest.raises(ValueError, match="generated_tail_boundary"):
+        controller._prepare_export(
+            txn, original, _tail_plan(tokens, len(prompt)), set(LAYERS)
+        )
     assert txn.synthetic is None and not txn.export_pins
 
 
@@ -749,7 +749,7 @@ def test_export_repairs_a_prompt_only_when_a_page_cannot_be_pinned(monkeypatch):
     prompt = list(range(4 * BLOCK_SIZE + 9))
     original = _request("A", 0, tokens=prompt)
     _admit(manager, original)
-    plan = _tail_plan(controller, prompt)
+    plan = _tail_plan(prompt, len(prompt))
     assert controller._prepare_export(txn, original, plan, set(LAYERS)) == {}
     assert txn.synthetic is None and not txn.export_pins
 

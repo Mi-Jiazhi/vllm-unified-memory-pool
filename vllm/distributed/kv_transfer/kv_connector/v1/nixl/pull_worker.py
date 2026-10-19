@@ -317,13 +317,17 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         producer may have released them after the handoff), and, for a
         generated boundary, every page past the prompt up to it (window tails
         only for sliding-window groups). Only pages the scheduler still holds
-        are offered; the producer judges coverage.
+        are offered, and a ``group_layers`` group's only under its first
+        layer; the producer judges coverage.
         """
         from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
         from vllm.v1.unified_kv.archive import ArchivePage
 
         num_prompt = spec["num_prompt_tokens"]
         boundary = spec["num_tokens"]
+        listed_elsewhere = {
+            layer for group in spec["group_layers"] for layer in group[1:]
+        }
         pages = []
         for group in spec["groups"]:
             group_id, block_size = group["group_id"], group["block_size"]
@@ -343,6 +347,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 )
                 ranges.append((max(0, end - need), end, False))
             for layer_name in group["layer_names"]:
+                if layer_name in listed_elsewhere:
+                    continue
                 for start, end, prompt_only in ranges:
                     if prompt_only and layer_name in spec["restore_layers"]:
                         continue
