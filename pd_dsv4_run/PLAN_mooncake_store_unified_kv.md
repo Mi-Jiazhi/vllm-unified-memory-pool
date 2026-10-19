@@ -413,12 +413,12 @@ M2 由四部分组成：D 侧保留生成边界的窗口尾块（T7a）、restor
 
 1. P 在 handoff 的 `kv_transfer_params` 里声明 `ukv_export`；D 只对这样的 P 扩展 restore。
 2. 生成边界 B = `min(num_computed_tokens, num_tokens)` 按 lcm（256）向下对齐，且 B > prompt 长度。异步调度下，结束的请求还有一步在途（`num_output_placeholders` = 1，`num_computed_tokens` 含这一步）。这一步的 KV 一定在 D 写出之前落盘：批队列深度为 2，ACCEPT 最早在第 N+3 步处理，此时第 N+1 步的输出（以及 GPU 工作）已经回收。D 的窗口尾块保留用的也是同一个计数。
-3. spec 里带上 groups、对齐、`num_tokens=B`、token_ids、哈希链、fingerprint；D 的 offer 增加三类页：restore 层以外的 full-attention prompt 页（g0）、prompt 之后到 B 的页、窗口组在 B 处的尾块。
+3. spec 里带上 groups、对齐、`num_tokens=B` 和 prompt 之后的 token（不带哈希，P 自己算）；D 的 offer 增加三类页：restore 层以外的 full-attention prompt 页（g0，按 group 只列一次）、prompt 之后到 B 的页、窗口组在 B 处的尾块。
 4. **窗口尾块保留（T7a）**：consumer 开 store export 时，SWA / 压缩器 state 组在 decode 中保留"最新一个超过 prompt 的对齐边界"的窗口尾块（被新边界取代时逐块释放旧尾块，因为 `_remove_blocks_in_range` 遇到第一个 null 就停）。
 
 **P 侧**（`archive_scheduler._prepare_export` / `_commit_export`、`archive_worker._export_plan`）：
 
-1. 校验：fingerprint、哈希块大小、对齐、prompt token 一致；哈希链的 prompt 部分与原请求比较，只对生成部分重新哈希（16K prompt 下从约 4,000 次 SHA-256 降到几十次）。
+1. 边界须对齐；合成请求的 token = 原请求的 prompt + D 给的生成 token，哈希链接着原请求 prompt 的链只算生成部分（16K prompt 下几十次 SHA-256，而不是约 4,000 次）。
 2. 来源钉住：非 restore、非窗口组（g0）的整页 prompt 页用 `pin_export_blocks(allow_missing=True)` 解析并钉到事务结束。
 3. 合成请求 `ukv-export:<archive_id>`：`allocate_slots(num_external_computed_tokens=B, delay_cache_blocks=True)`，窗口组只分到 B 处的尾块。每个 worker 逐页选来源：restore 层的页按引擎行（P 的块本地复制，或 D 持有则由 D 写），其他 prompt 页按钉住的 P 块复制，其余由 D 写。复制与 restore 的移动合并在同一次 gather 里（复制可能读到 restore 马上要覆盖的 home）。任一页没有来源，该 rank 报 `export_ok=False` 和第一个缺失页，整个合成请求不登记。
 4. 提交：所有 rank 都填满时 `cache_blocks(synthetic, B)`，产生 finalize（`replay_tokens=B+1`，让更长的 prompt 在 B 处命中）。合成请求在下一步释放，释放前对"每个 key 都还有别的块持有"的块去掉 key（`uncache_duplicate_blocks`），避免 prompt 部分在 LRU 里占双份。原请求的 prompt 导出（M1 路径）照常进行，所以"生成部分失败、prompt 已提交"自然退化为只导出 prompt。
@@ -429,13 +429,17 @@ M2 由四部分组成：D 侧保留生成边界的窗口尾块（T7a）、restor
 
 #### 9.7.2 与原设计的偏离、执行中发现并修正的问题
 
-1. **合成请求默认复制 prompt，而不是共享原请求的块**（§3.4 第 2 条）。共享版本已实现（`UNIFIED_KV_STORE_EXPORT_SHARE=1`）：prompt replay 边界以下的页留空，导出时以原请求为 co-owner 钉住它的块，只为 [PB, B) 分配新块；不需要 `require_free_cache_hits` 的例外（合成请求不走 cache lookup）。实测（§9.7.5）：共享在无复用负载下 TTFT 少约 0.7 个百分点（PA5 vs PA4/PA7）；但它的导出要经原请求钉住 prompt 块（导出期间本地命中用不了这些块），压力下有 2 个导出因页已被重新分配而钉不住；复制把 handoff 后不在 P 上的 prompt 页由 D 写进新块，导出不依赖原请求的块，压力下 0 个钉不住。两者在压力下的下一轮本地命中同样不稳定。默认取更稳的复制。另试过让合成请求直接接管 g0 块（释放后回到 LRU 新端），结果原请求自己的导出因 g0 块被占而大量钉不住（PR9：46 个），已撤回。
+1. **合成请求默认共享原请求的 prompt 页**（§3.4 第 2 条的设计；`UNIFIED_KV_STORE_EXPORT_SHARE=0` 改回复制）：prompt replay 边界以下的页留空，导出时以原请求为 co-owner 钉住它的块，只为 [PB, B) 分配新块；不需要 `require_free_cache_hits` 的例外（合成请求不走 cache lookup）。只要有 prompt 页钉不住，就退回复制，由 D 补写。最初默认是复制，改成共享的原因（§9.7.5）：复制每次 restore 都要再分配整个 prompt，调度器准备时间多一倍以上；在内存压力下，这些分配会把别的请求在 handoff 后释放、仍带 key 的 prompt 块挤掉（PR11 的 lookup 记录里第二轮多数是 group 0 第 0 页 `absent`）。代价是压力下有 2–3 个合成导出在派发时钉不住（页已被重新分配），复制为 0。另试过让合成请求直接接管 g0 块，结果原请求自己的导出因 g0 块被占而大量钉不住（PR9：46 个），已撤回。
 2. **T10 的对象**是 g0 与 SWA 尾块（M1 PR3 的放弃原因），不是 C4A warm 页。
 3. **异步调度**：D 侧原先用 `_unsupported` 拒绝 `num_output_placeholders > 0` 的请求，导致所有生成边界被丢掉（第一次端到端 m2_mt1 命中只到 prompt 边界）。改为对导出放行在途的最后一步（`in_flight_ok`），理由见 §9.7.1 D 侧第 2 条。
 4. **partial 尾页**：handoff 原来只在 archive 开启时强制 partial 尾页 warm。restore-only 部署下尾页可能是冷页，D 写进去的生成 KV 被丢弃，合成请求在这一页没有来源（PR5：33 个生成导出中 31 个 unfilled，缺失页全部是 `prompt // 64` 那一页）。现在 store export 开启时同样强制（`UnifiedKVConfig.writable_prompt_tail`，scheduler 的 handoff 与 worker 的 permutation 共用）；修正后 PR6 33/33 填满。archive 与 store export 都关时的行为未改（§9.6）。
 5. **合成请求的重复 key**：修正第 4 条后合成请求大量登记成功，复制出来的 prompt 页与原请求的块共享 key，释放后在 LRU 里占双份，压力下本地缓存抖动（PR6：多轮两轮本地命中都是 0）。释放前去掉重复 key 后恢复（PR7）。
 6. **诊断**：restore 日志的 `export=<kind>:<B>:unfilled:<layer>:<page>:<row|source>` 给出第一个缺失页；`UKV export ... skipped: <原因>` 给出放弃原因。
-7. P 侧 restore 准备时间（调度器线程）：复制版本 16K prompt 约 23 ms（每个 C4A 层 253 页的 bundle 分配 + 5,544 个 target）；哈希链只算生成部分后，端到端中位数见 §9.7.5。
+7. P 侧 restore 准备时间（调度器线程）：复制版本 16K prompt 约 23 ms（每个 C4A 层 253 页的 bundle 分配 + 5,544 个 target），共享版本约 8 ms（66 个 target）。
+8. **restore 计划的大小**（性能的主要来源，py-spy 定位，§9.7.5）。P 的 worker 主线程在 `get_finished` 里解码、校验 D 的 OFFER，这一步挡在 prefill 的步进路径上；M2 的计划比 M1 大一倍以上，worker 主线程在这里的时间从 2.6% 升到 8.3%。三处改动：
+   - 计划只带 prompt 之后的生成 token，不带哈希链；P 用原请求 prompt 的链接着算生成部分（16K prompt：约 1.6 万个 token 与 4 千个哈希 → 几百个 token）。D 不再需要 hash fingerprint。
+   - restore 不覆盖的多层 group（g0，41 层共用一张块表）的页只列一次，挂在第一层名下；计划的 `group_layers` 说明这一点，P 的 `_export_plan` 与 D 的 `_restore_writes` 按它映射（16K prompt：约 2,500 页 → 62 页）。
+   - P 收到的计划只校验一次（原来 `from_wire` 与 `_validate_endpoint` 各一次）。
 
 #### 9.7.3 代码改动
 
@@ -447,11 +451,11 @@ M2 由四部分组成：D 侧保留生成边界的窗口尾块（T7a）、restor
 | `vllm/v1/core/kv_cache_coordinator.py` | consumer 开 store export 时设置尾块对齐；`pin_export_blocks(allow_missing, co_owner)`；`uncache_duplicate_blocks` |
 | `vllm/v1/core/block_pool.py` | `uncache_if_duplicate`：每个 key 都有别的块持有时去掉这个块的 key（不发 removed 事件） |
 | `vllm/v1/core/kv_cache_manager.py` | 上述两个方法的转发 |
-| `vllm/v1/unified_kv/archive.py` | restore plan 可以带生成尾部（`num_tokens > num_prompt_tokens` 时校验 token 与哈希） |
+| `vllm/v1/unified_kv/archive.py` | restore plan 可以带生成尾部（`token_ids` 只是 prompt 之后的 token，`block_hashes` 为空）；`group_layers` 与 `representatives()` |
 | `vllm/v1/unified_kv/finalize.py` | `replay_tokens`、`co_owner` |
 | `nixl/archive_scheduler.py` | D：`_export_fields`、`_stores_generated`、`_unsupported(in_flight_ok)`；P：`_prepare_export`、`_replay_mask`、`_drop_export`、`_commit_export`、`_free_synthetics`；事务的 `export` / `export_pins` |
-| `nixl/archive_worker.py` | `_export_plan`（逐页选来源，返回第一个缺失页）、`_prepare` 合并复制与 restore 移动、`_slot_moves` 按 payload 分组、done 里的 `export_ok` / `export_missing` |
-| `nixl/pull_scheduler.py`、`nixl/pull_worker.py` | P 声明 `ukv_export`；D 的 `_export_offer` |
+| `nixl/archive_worker.py` | `_export_plan`（逐页选来源，返回第一个缺失页）、`_prepare` 合并复制与 restore 移动、`_slot_moves` 按 payload 分组、done 里的 `export_ok` / `export_missing`；`group_layers` 映射；收到的计划只校验一次 |
+| `nixl/pull_scheduler.py`、`nixl/pull_worker.py` | P 声明 `ukv_export`；D 的 `_export_offer`（`group_layers` 里的 group 只列第一层） |
 | `tests/v1/kv_connector/nixl_integration/toy_proxy_server.py` | `ukv_store_generated` 请求标志 |
 
 #### 9.7.4 测试
@@ -509,23 +513,43 @@ chat 第二轮首 token 是"I / The"的近似平局，只复用 prompt 也有同
 | PR5 | + 缺失页诊断 | 2/33（31 个缺 partial 尾页） | 31/56（55%） | 58,624 / 6.5 s |
 | PR6 | + 尾页 warm | 33/33 | 47/56（84%） | 0 / 8.7 s |
 | PR7 | + 去重复 key | 33/33 | 49/56（88%） | 82,176 / 5.1 s |
-| PR8 | 共享（`_SHARE=1`） | 33/33，2 个导出钉不住 | 47/56（84%） | 0 / 8.6 s |
-| PR10 | 最终（复制） | 33/33 | 46/56（82%） | 0 / 8.6 s |
+| PR8 | 共享 | 33/33，2 个导出钉不住 | 47/56（84%） | 0 / 8.6 s |
+| PR10 | 复制 | 33/33 | 46/56（82%） | 0 / 8.6 s |
+| PR14、PR15 | 最终（共享 + 计划瘦身） | 33/33，各 3 个导出钉不住 | 47/56（84%） | 0 / 8.4–8.6 s |
 
-- 剩下导不出的全部是"没有生成边界、prompt 边界的 SWA 尾块已被重新分配"（`repair_window_tail_lost`，7–9 个），D 无法补写（§9.6）。
-- **生成导出大量填满后，压力下下一轮的 P 本地命中经常消失**（PR6、PR8、PR10 为 0；PR7 例外；M1 与生成导出多数未填满的 PR4/PR5 都保留）。这些运行里外部命中率在 15–30%，store 补回了一部分。复制与共享都出现，原因未查清；去重复 key 修掉了其中一个机制（LRU 双份），但不是全部。需要按请求记录本地 lookup 结果再查。
+剩下导不出的全部是"没有生成边界、prompt 边界的 SWA 尾块已被重新分配"（`repair_window_tail_lost`，7–9 个），D 无法补写（§9.6）。
+
+**压力下第二轮的 P 本地命中**（这个负载里第二轮的 8 个请求要么命中整段 prompt，要么完全不中，下面记"命中的请求数 / 8"）：
+
+| partial 尾页 | 运行（含 lookup 记录的标 *） | 第二轮命中 |
+|---|---|---|
+| 不强制 warm（M1；M2 修正前；M2 + `UKV_FORCE_TAIL_COLD=1`） | PR3、PR13*、PR4、PR5、PR17* | 7、5、8、5、5 |
+| 强制 warm，替换最低分页（当前代码） | PR6、PR7、PR8、PR10、PR11*、PR12*、PR14、PR15、PR16* | 0、7、0、0、0、7、0、0、0 |
+| 强制 warm，额外加一页（实验，`UKV_TAIL_WARM_ADD=1`） | PR18*、PR19 | 6、0 |
+
+查到的：
+
+- 不是"块正被占用"：第二轮的 lookup 里没有一次是 `busy`（被持有或被导出钉住）。全部是 `absent`：第一轮 prompt 的 g0、C4A 第 0 页或 prompt 边界的窗口尾块已经不在 P 的缓存里。
+- 全有或全无来自级联：第二轮第一个到的请求只要不中，就做一次完整的 12K prefill，分配挤掉其余请求的前缀，后面的全部不中。
+- 复制版本的整段 prompt 分配是一个来源（PR11 里多数是 g0 第 0 页被挤掉），共享版本去掉了它，但没有解决问题。
+- 与"partial 尾页强制 warm"强相关（上表），与复制 / 共享、替换 / 额外无关。强制 warm 时 P 的 C4A permutation 统计也变了（同样 64 个请求：private pages 5,468 → 7,155、released blocks 2,005 → 2,635），但这更像是本地命中变少的结果而不是原因。具体是哪一步让第一轮的 prompt 块更早被挤掉，还没有定位；下一步需要记录每次驱逐的发起方（新分配，还是 D 的 writeback 让 P 去掉 key）。
+- 结果对调度时序敏感：加 lookup 记录（多花几毫秒调度时间）就能改变个别运行的结局（PR12、PR18），所以单次运行的结论不可靠，上表每组都至少两次。
 
 **性能**（`perf_driver.py` distinct：32 条不同的 16K prompt，并发 8，128 token；无复用，单次启动）：
 
-| 启动 | 代码 | TTFT 均值 | TPOT 均值 / p90 | 吞吐 | 合成请求准备（调度器，中位数 / p90） |
+| 启动 | 代码 | TTFT 均值 | TPOT 均值 / p90 | 吞吐 | restore 准备（调度器，中位数 / p90） |
 |---|---|---|---|---|---|
 | PB2 | store 关 | 12.52 s | 12.18 / 12.73 ms | 0.522 req/s | — |
 | PA2 | M1 | 12.62 s | 11.89 / 12.34 ms | 0.520 req/s | 5.9 / 7.5 ms |
-| PA4 | M2 复制 | 12.89 s | 12.23 / 13.04 ms | 0.508 req/s | 22.8 / 39.0 ms |
-| PA5 | M2 共享 | 12.81 s | 12.11 / 13.15 ms | 0.512 req/s | 12.5 / 18.5 ms |
-| PA7 | 最终（复制） | 12.89 s | 12.21 / 12.64 ms | 0.509 req/s | — |
+| PA9 | 当前代码，`UNIFIED_KV_STORE_EXPORT=0` | 12.63 s | 11.85 / 12.89 ms | 0.519 req/s | — |
+| PA4 / PA7 | M2 复制 | 12.89 s | 12.21–12.23 ms | 0.508 req/s | 22.8 / 39.0 ms |
+| PA5 / PA8 | M2 共享 | 12.81 s | 12.11 ms | 0.512 req/s | 12.5 / 18.5 ms |
+| **PA11** | **最终（共享 + 计划瘦身）** | **12.75 s** | **11.77 / 12.78 ms** | **0.514 req/s** | — |
 
-最终代码相对 store 关：TTFT +3.0%、吞吐 −2.5%，TPOT 在 A/A 范围边上；相对 M1：TTFT +2.1%、吞吐 −2.1%。共享版本 TTFT +2.3%。42 个 restore 里只有 16 个带生成边界，其余的开销来自 repair 检查（对 g0 与窗口尾块提前钉一次）、D offer 里多出的 g0 prompt 页（每 rank 每次约 2,500 页）和两次导出的钉住。单请求 TTFT 与 M1 相同（store 命中 0.39 / 0.73 / 0.95 s，本地 0.34 / 0.57 / 0.72 s）。
+- PA9 与 PA2 相同：export 关时 M2 的代码没有开销。
+- 最终代码相对 store 关：TTFT +1.9%、吞吐 −1.6%，TPOT 在 A/A 范围内，满足 2% 的目标；相对 M1：TTFT +1.0%、吞吐 −1.1%。
+- 剖析（py-spy，200 Hz，P 的 EngineCore 与 TP0 worker 各 50 s）：EngineCore 上 M2 多出约 0.8 个百分点（archive 的 advance 与导出钉住）；worker 主线程上处理 D 的 OFFER 从 2.6% 升到 8.3%（`from_wire` + `validate` 占大头），是此前开销的主因，由 §9.7.2 第 8 条消除。
+- 单请求 TTFT 与 M1 相同（store 命中 0.38 / 0.71 / 0.90 s，本地 0.33 / 0.57 / 0.72 s）。
 
 #### 9.7.6 验收对照
 
@@ -536,15 +560,14 @@ chat 第二轮首 token 是"I / The"的近似平局，只复用 prompt 也有同
 | 内存压力下导出率接近 100% | 部分：55% → 82–88%；剩余为 SWA prompt 尾块丢失，D 无法补写 |
 | 字节核对 0 不同 | 达到（store 往返、加载页 vs 首次 prefill） |
 | 精度在 A/A 内 | 与"只复用 prompt"同一噪声范围，样本小 |
-| TPOT 不变；TTFT / 吞吐代价 2% 以内 | 未达到：TTFT +3.0%、吞吐 −2.5%（相对 store 关） |
+| TPOT 不变；TTFT / 吞吐代价 2% 以内 | 达到：TTFT +1.9%、吞吐 −1.6%（相对 store 关，PA11） |
 | 跨 TP | 未测（单机 8 卡限制，同 M1） |
 
 未完成项与下一步：
 
-1. 性能：把 D offer 改成按 group 而不是按层列页（g0 有 41 层），repair 检查与原请求导出共用同一次钉住；或者在无压力时只走共享。
-2. 压力下下一轮本地命中消失：按请求记录本地 lookup 的结果（命中长度、被占用的块），确认是 `require_free_cache_hits` 遇到导出钉住，还是驱逐顺序。
-3. 导出率：P 在 handoff 后继续持有 prompt 边界的窗口尾块直到 restore（g0 / SWA 尾块是并发压力下放弃的全部来源）。
-4. partial 尾页：决定是否对所有部署强制 warm（§9.6）。
+1. 压力下下一轮的 P 本地命中（§9.7.5）：记录每次驱逐的发起方，查清强制 partial 尾页 warm 为什么让第一轮的 prompt 块更早被挤掉。在查清之前，这类部署需要在"生成内容可导出"（要求尾页 warm）与"压力下的本地多轮复用"之间取舍。
+2. 导出率：P 在 handoff 后继续持有 prompt 边界的窗口尾块直到 restore（g0 / SWA 尾块是并发压力下放弃的全部来源），也会减少上一条里的驱逐。
+3. partial 尾页：决定是否对所有部署强制 warm（§9.6）；做之前先解决第 1 条。
 
 ### 9.8 运行手册
 
@@ -560,7 +583,7 @@ chat 第二轮首 token 是"I / The"的近似平局，只复用 prompt 也有同
 | `combo_driver.py` | 一次启动里依次跑多个 driver |
 | `analyze_export.py <run> [<base_run>]` | 命中表、导出/restore 统计、字节核对（可跨实例）、store 往返、TV |
 | `bench_store_keys.py` | Mooncake 传输的离线微基准（TCP/RDMA、批大小、混合值大小） |
-| `hooks/sitecustomize.py` | `UKV_MC_LAYOUT=1` 打印布局；`UKV_MC_SHA=<dir>` 记录 put/get 的 SHA；`UKV_MC_RANKSHA=1` 各 rank 全量哈希 |
+| `hooks/sitecustomize.py` | `UKV_MC_LAYOUT=1` 打印布局；`UKV_MC_SHA=<dir>` 记录 put/get 的 SHA（带时间戳）；`UKV_MC_RANKSHA=1` 各 rank 全量哈希；`UKV_LOOKUP_TRACE=1` / `light` 记录 P 本地 lookup 断在哪一页、为什么（`light` 只看三页，几乎不改变调度时序）；实验开关 `UKV_FORCE_TAIL_COLD=1`、`UKV_TAIL_WARM_ADD=1` |
 | `queue_*.sh` | 本轮的排队脚本 |
 
 注意：运行中不要原地编辑正在执行的 bash 脚本（bash 按偏移增量读取，M1b 第一次就因此作废）；启动前确认 shell 里没有残留的 `CUDA_VISIBLE_DEVICES`（MPS 守护进程会继承它，客户端只看到一张卡）；`PAGE_HASH_ALL` 会让 TTFT 数字失真，只用于字节核对。

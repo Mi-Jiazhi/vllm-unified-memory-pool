@@ -10,6 +10,18 @@ UKV_MC_SHA=<dir>  append "op key sha256 nbytes unix_time" for every key put to
 UKV_MC_RANKSHA=1  with UKV_MC_SHA: every rank also logs "frame key sha" for
                   every key of each save request, not only its striped share,
                   so ranks can be compared per key (are pages replicated?).
+UKV_LOOKUP_TRACE=1  log each long request's producer-local prefix lookup:
+                  the hit, and per full-attention group where its chain stops
+                  (key absent, or cached only in blocks still referenced, with
+                  their export pins), plus the window tails at that boundary.
+UKV_FORCE_TAIL_COLD=1  experiment: UnifiedKVConfig.writable_prompt_tail is
+                  False, so a partial last prompt page is not forced warm.
+UKV_TAIL_WARM_ADD=1  experiment: a forced-warm partial last page is added to
+                  the warm set instead of replacing its lowest-score page.
+UKV_LOOKUP_TRACE=light  the same lookups, but only the state of three pages
+                  (group 0 and group 1 page 0, the first window group's tail
+                  page at the prompt boundary), so scheduling timing barely
+                  changes.
 """
 
 import bisect
@@ -22,8 +34,13 @@ import threading
 import time
 
 _MODULE = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker"
+_MANAGER_MODULE = "vllm.v1.core.kv_cache_manager"
 _LAYOUT = os.environ.get("UKV_MC_LAYOUT") == "1"
 _SHA_DIR = os.environ.get("UKV_MC_SHA", "")
+_LOOKUP_TRACE = os.environ.get("UKV_LOOKUP_TRACE") in ("1", "light")
+_LOOKUP_LIGHT = os.environ.get("UKV_LOOKUP_TRACE") == "light"
+_LOOKUP_MIN_TOKENS = 4096
+_ALIGN = 256
 
 
 class _ShaStore:
@@ -195,21 +212,173 @@ def _patch(module):
         module.KVCacheStoreSendingThread._handle_request = _handle_request
 
 
+def _patch_lookup(module):
+    from vllm.logger import init_logger
+    from vllm.v1.core.kv_cache_utils import (
+        BlockHashListWithBlockSize,
+        make_block_hash_with_group_id,
+    )
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpecs
+
+    logger = init_logger("vllm.ukv_lookup_diag")
+    original = module.KVCacheManager.get_computed_blocks
+    logged: dict[str, int] = {}
+
+    def page_status(coordinator, manager, group_id, hashes, page):
+        key = make_block_hash_with_group_id(hashes[page], group_id)
+        blocks = manager.block_pool.cached_block_hash_to_block.get_all_blocks(key)
+        if not blocks:
+            return "absent"
+        if any(block.ref_cnt == 0 for block in blocks):
+            return None
+        refs = [block.ref_cnt for block in blocks]
+        pins = [coordinator._export_pins.get(id(block), 0) for block in blocks]
+        return f"busy(ref={refs},pins={pins})"
+
+    def get_computed_blocks(self, request):
+        result = original(self, request)
+        hit = result[1]
+        if (
+            request.num_prompt_tokens < _LOOKUP_MIN_TOKENS
+            or logged.get(request.request_id) == hit
+        ):
+            return result
+        logged[request.request_id] = hit
+        coordinator = self.coordinator
+        limit = request.num_tokens - 1
+        if _LOOKUP_LIGHT:
+            managers = coordinator.single_type_managers
+            boundary = limit // _ALIGN * _ALIGN
+            probes = []
+            for group_id in (0, 1, 22):
+                if group_id >= len(managers):
+                    continue
+                manager = managers[group_id]
+                pool = manager.block_pool
+                hashes = (
+                    request.block_hashes
+                    if manager.block_size == pool.hash_block_size
+                    else BlockHashListWithBlockSize(
+                        request.block_hashes, pool.hash_block_size, manager.block_size
+                    )
+                )
+                page = 0 if group_id < 22 else boundary // manager.block_size - 1
+                if 0 <= page < len(hashes):
+                    status = page_status(coordinator, manager, group_id, hashes, page)
+                    probes.append((group_id, page, status or "free"))
+            logger.info(
+                "UKVLOOKUP req=%s prompt=%d hit=%d probes=%s",
+                request.request_id,
+                request.num_prompt_tokens,
+                hit,
+                probes,
+            )
+            return result
+        stops, windowed = [], []
+        for group_id, manager in enumerate(coordinator.single_type_managers):
+            spec = manager.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = next(iter(spec.kv_cache_specs.values()))
+            pool = manager.block_pool
+            hashes = (
+                request.block_hashes
+                if manager.block_size == pool.hash_block_size
+                else BlockHashListWithBlockSize(
+                    request.block_hashes, pool.hash_block_size, manager.block_size
+                )
+            )
+            if not isinstance(spec, FullAttentionSpec):
+                windowed.append((group_id, manager, hashes))
+                continue
+            stop, status = min(len(hashes), limit // manager.block_size), "ok"
+            for page in range(stop):
+                status = page_status(coordinator, manager, group_id, hashes, page)
+                if status is not None:
+                    stop = page
+                    break
+            else:
+                status = "ok"
+            stops.append((stop * manager.block_size, group_id, status))
+        stops.sort()
+        reach = stops[0][0] // _ALIGN * _ALIGN if stops else 0
+        tails = []
+        for group_id, manager, hashes in windowed:
+            need = max(1, -(-(manager.sliding_window - 1) // manager.block_size))
+            end = reach // manager.block_size
+            for page in range(max(0, end - need), min(end, len(hashes))):
+                status = page_status(coordinator, manager, group_id, hashes, page)
+                if status is not None:
+                    tails.append((group_id, page, status))
+                    break
+        logger.info(
+            "UKVLOOKUP req=%s prompt=%d tokens=%d hit=%d full_attn_reach=%d "
+            "first_stops=%s window_tail_misses=%d first_tail_miss=%s",
+            request.request_id,
+            request.num_prompt_tokens,
+            request.num_tokens,
+            hit,
+            reach,
+            stops[:3],
+            len(tails),
+            tails[:1],
+        )
+        return result
+
+    module.KVCacheManager.get_computed_blocks = get_computed_blocks
+
+
+def _patch_tail_cold(module):
+    module.UnifiedKVConfig.writable_prompt_tail = property(lambda self: False)
+
+
+def _patch_tail_add(module):
+    import numpy as np
+
+    original = module._score_topk_batch
+
+    def _score_topk_batch(topks, num_pages, storage_page_size, *, tail_warm, **kw):
+        selections = original(
+            topks, num_pages, storage_page_size, tail_warm=False, **kw
+        )
+        if not tail_warm or num_pages <= 0:
+            return selections
+        tail = num_pages - 1
+        return [
+            pages if tail in pages else np.append(pages, tail).astype(np.int64)
+            for pages in selections
+        ]
+
+    module._score_topk_batch = _score_topk_batch
+
+
+_TARGETS = {}
+if _LAYOUT or _SHA_DIR:
+    _TARGETS[_MODULE] = _patch
+if _LOOKUP_TRACE:
+    _TARGETS[_MANAGER_MODULE] = _patch_lookup
+if os.environ.get("UKV_FORCE_TAIL_COLD") == "1":
+    _TARGETS["vllm.v1.unified_kv.config"] = _patch_tail_cold
+if os.environ.get("UKV_TAIL_WARM_ADD") == "1":
+    _TARGETS["vllm.v1.unified_kv.c4a_permutation"] = _patch_tail_add
+
+
 class _Finder(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path, target=None):
-        if name != _MODULE:
+        patch = _TARGETS.pop(name, None)
+        if patch is None:
             return None
-        sys.meta_path.remove(self)
+        if not _TARGETS:
+            sys.meta_path.remove(self)
         spec = importlib.util.find_spec(name)
         exec_module = spec.loader.exec_module
 
         def patched(module):
             exec_module(module)
-            _patch(module)
+            patch(module)
 
         spec.loader.exec_module = patched
         return spec
 
 
-if _LAYOUT or _SHA_DIR:
+if _TARGETS:
     sys.meta_path.insert(0, _Finder())
