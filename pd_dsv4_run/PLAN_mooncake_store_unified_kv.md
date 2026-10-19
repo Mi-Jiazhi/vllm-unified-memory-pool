@@ -586,4 +586,51 @@ chat 第二轮首 token 是"I / The"的近似平局，只复用 prompt 也有同
 | `hooks/sitecustomize.py` | `UKV_MC_LAYOUT=1` 打印布局；`UKV_MC_SHA=<dir>` 记录 put/get 的 SHA（带时间戳）；`UKV_MC_RANKSHA=1` 各 rank 全量哈希；`UKV_LOOKUP_TRACE=1` / `light` 记录 P 本地 lookup 断在哪一页、为什么（`light` 只看三页，几乎不改变调度时序）；实验开关 `UKV_FORCE_TAIL_COLD=1`、`UKV_TAIL_WARM_ADD=1` |
 | `queue_*.sh` | 本轮的排队脚本 |
 
-注意：运行中不要原地编辑正在执行的 bash 脚本（bash 按偏移增量读取，M1b 第一次就因此作废）；启动前确认 shell 里没有残留的 `CUDA_VISIBLE_DEVICES`（MPS 守护进程会继承它，客户端只看到一张卡）；`PAGE_HASH_ALL` 会让 TTFT 数字失真，只用于字节核对。
+注意：运行中不要原地编辑正在执行的 bash 脚本（bash 按偏移增量读取，M1b 第一次就因此作废）；启动前确认 shell 里没有残留的 `CUDA_VISIBLE_DEVICES`（MPS 守护进程会继承它，客户端只看到一张卡）；`PAGE_HASH_ALL` 会让 TTFT 数字失真，只用于字节核对（`UNIFIED_KV_PAGE_HASH=1` 与 `_ALL` 要同时开）。
+
+### 9.9 当前进度与交接（2026-10-19 晚，下一个 session 从这里继续）
+
+**提交**（全部在当前分支，未推送）：
+
+| commit | 内容 |
+|---|---|
+| `33a2946a9a`、`8a95bfa0f7` | M1：finalize 导出、Mooncake `save_on_finalize`、实验与 §9.1–9.6 |
+| `24062a9f41`、`585fbe9bff` | M2：D 侧窗口尾块保留、restore 尾部扩展与合成请求、保存策略、补写、partial 尾页强制 warm、去重复 key；实验与 §9.7 |
+| `599b1a85ab`、`1b4b6975c9` | M2 性能：默认共享 prompt 页、计划只带生成 token、按 group 列页、只校验一次；本地复用问题的排查记录 |
+
+工作区没有未提交的代码；运行目录（`mooncake_store_20261019/` 下的 `PR*`、`PA*`、`m2_*`）只在本地。GPU 空闲，没有在跑的任务；Mooncake master / pool owner 可能还在 :50051 / :50052（`run_pd.sh` 带 `UKV_STORE_FRESH=1` 会重启它们）。
+
+**当前默认行为**（store=1 的 `run_pd.sh`）：两端 `UNIFIED_KV_STORE_EXPORT=1`；`UNIFIED_KV_STORE_GENERATED=auto`（proxy 标志 > 模板启发式）；`UNIFIED_KV_STORE_EXPORT_SHARE=1`（共享，钉不住时退回复制）；store export 开启时 partial 尾页在 warm 预算内强制 warm（`writable_prompt_tail`）。
+
+**验收**：见 §9.7.6。达到：多轮 / 工具第二轮命中到回答边界、思考模式不保存生成部分、字节一致、精度在只复用 prompt 的噪声范围内、性能 2% 以内。未达到：压力下导出率 82–88%（不是接近 100%）、压力下第二轮的 P 本地复用、跨 TP。
+
+**下一步（按顺序）**：
+
+1. **压力下第二轮 P 本地复用消失的根因**（§9.7.5 的表）。已知：是驱逐（第二轮 lookup 全是 `absent`，没有 `busy`），全有或全无来自级联，触发条件是强制 partial 尾页 warm。待查：第一轮 prompt 的块是被哪条路径去掉的。两条路径各加计数并记下块所属的请求 / 页：
+   - P 的新分配复用空闲块时驱逐 key：`BlockPool.get_new_blocks` → `_maybe_evict_cached_block`（`block_pool.py` 约 850–890 行）；
+   - D writeback 换掉 P 的槽位后去掉 key：`Scheduler._apply_unified_kv_swapped_block_evictions` → `KVCacheManager.evict_block_keys` → `BlockPool.evict_block_group_keys`。
+   
+   对照组用诊断钩子的 `UKV_FORCE_TAIL_COLD=1`（只关掉尾页强制，其余同 M2）。结果对时序敏感，每组至少跑两次；记录尽量轻（`UKV_LOOKUP_TRACE=light` 的做法），否则会改变结局。
+2. **结构性修复候选**：P 在 handoff 后继续持有 prompt 边界的 g0 页与窗口尾块，直到 restore 结束（现在 handoff 后就释放，只留作可驱逐的缓存）。预期同时改善导出率（压力下放弃的 7–9 个全是 `repair_window_tail_lost`）和第 1 条的驱逐；代价是 P 的有效容量，需要量。
+3. 第 1 条查清之后，再决定 partial 尾页是否对所有部署强制 warm（§9.6 的基础问题：不开 archive / store export 时，D 写进冷尾页的生成 KV 被丢弃）。
+4. 跨 TP 验证需要多于 8 卡的环境。
+
+**复现**（在 `pd_dsv4_run/mooncake_store_20261019/` 下；`APC=../apc_restore_20261018`）：
+
+```bash
+# 多轮对话（正确性 + store 往返）
+UKV_DRIVER=$PWD/multiturn_driver.py bash run_pd.sh <name> 1 1 1 1 1 UKV_STORE_FRESH=1 \
+  UKV_MC_SHA=$PWD/<name>/sha "UKV_MT_LENGTHS=12000 32000 44000" "UKV_MT_MODES=chat thinking tools"
+.venv/bin/python analyze_multiturn.py <name>        # 在仓库根目录用 ../../.venv/bin/python
+# 并发 + 内存压力（导出率、第二轮本地复用）
+UKV_DRIVER=$APC/concurrency_driver.py bash run_pd.sh <name> 1 1 1 1 1 UKV_STORE_FRESH=1 \
+  UKV_P_BLOCKS=38000 "UKV_CC_SCENARIOS=distinct:16:8000 multiturn:8:12000 abort:8:12000"
+# 性能（无复用，与 PA2/PB2/PA11 对比；置换关）
+UKV_DRIVER=$PWD/combo_driver.py bash run_pd.sh <name> 1 1 0 1 1 UKV_STORE_FRESH=1 \
+  "UKV_COMBO_DRIVERS=$APC/perf_driver.py $PWD/export_driver.py" UKV_PERF_OUT=$PWD/<name>/perf.jsonl \
+  UKV_PERF_WORKLOADS=distinct:32:1:16000 UKV_PERF_CONCURRENCY=8 "UKV_EXPORT_LENGTHS=12000 32000 44000" UKV_EXPORT_WAIT_S=60
+```
+
+压力运行的汇总（导出覆盖率、第二轮命中）可以照 §9.7.5 的方式从 `prefill.log` 的 `status=committed ... reason=` 行与 `run.log` 的 `UKV_CC ... "summary": true` 行统计。
+
+**踩过的坑**：store 跨启动保留，不清空会让上一轮的 key 混进命中（m2_mt2 的 thinking 32K）；启动中途不要改 `vllm/` 下的代码（engine 在启动时导入）；排队脚本里的 `wait_free` 等 3 分钟就放行，不能用来等一个还在跑的任务；单元测试 CPU 回归的失败基线是 `apc_restore_20261017/tools/cpu_regress_preexisting_failures.txt`（88 个）。
