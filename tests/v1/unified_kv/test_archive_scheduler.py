@@ -169,6 +169,9 @@ def factory(monkeypatch):
             apc_restore=False,
             apc_restore_max_inflight=4,
             apc_restore_timeout_s=10.0,
+            store_export=False,
+            store_generated="auto",
+            store_export_share=False,
         )
         for name, value in config.items():
             setattr(cfg, name, value)
@@ -1497,3 +1500,104 @@ def test_consumer_restore_offers_the_pages_it_holds():
     worker._archive_peer_restore = {}
     with pytest.raises(ValueError, match="does not support restore"):
         plan(worker, spec, ((20, 21, 22),))
+
+
+def _export_spec(state, **params):
+    state.consumer.kv_transfer_params.update(ukv_export=True, **params)
+    held = state.manager.get_block_ids("d-request")
+    assert state.controller.request_finished(state.consumer, held)
+    [freeze] = state.controller.take_commands()
+    return freeze["spec"]
+
+
+@pytest.mark.parametrize("computed,in_flight", [(8, 0), (9, 1)])
+def test_consumer_restore_carries_the_generated_boundary_for_an_export(
+    factory, computed, in_flight
+):
+    state = factory(
+        role="consumer", apc_restore=True, archive_enabled=False, store_export=True
+    )
+    # Async scheduling finishes a request with its next step already scheduled.
+    state.consumer.num_computed_tokens = computed
+    state.consumer.num_output_placeholders = in_flight
+    spec = _export_spec(state, ukv_store_generated=True)
+    assert spec["export"] is True
+    assert spec["scheduler_block_size"] == 4
+    assert [g["group_id"] for g in spec["groups"]] == [0, 1]
+    assert (spec["num_prompt_tokens"], spec["num_tokens"]) == (4, 8)
+    assert spec["token_ids"] == tuple(range(8))
+    assert spec["block_hashes"] == tuple(state.consumer.block_hashes[:2])
+    assert spec["hash_fingerprint"] == state.controller._fingerprint
+
+
+@pytest.mark.parametrize(
+    "mode,params,chat_end,tail",
+    [
+        ("auto", dict(ukv_store_generated=False), (2, 3), False),
+        ("auto", {}, (2, 3), True),
+        ("auto", {}, (0, 1), False),
+        ("0", dict(ukv_store_generated=True), (2, 3), False),
+        ("1", dict(ukv_store_generated=False), (), True),
+    ],
+)
+def test_generated_tokens_follow_flag_then_template_then_switch(
+    factory, mode, params, chat_end, tail
+):
+    state = factory(
+        role="consumer",
+        apc_restore=True,
+        archive_enabled=False,
+        store_export=True,
+        store_generated=mode,
+    )
+    # The prompt is tokens 0..3; a chat-mode prompt would end (Assistant, </think>).
+    state.controller._chat_prompt_end = chat_end
+    spec = _export_spec(state, **params)
+    assert spec["export"] is True
+    assert spec["num_tokens"] == (8 if tail else 4)
+
+
+def test_consumer_restore_exports_only_for_a_producer_that_asks(factory):
+    state = factory(
+        role="consumer", apc_restore=True, archive_enabled=False, store_export=True
+    )
+    held = state.manager.get_block_ids("d-request")
+    assert state.controller.request_finished(state.consumer, held)
+    [freeze] = state.controller.take_commands()
+    assert "export" not in freeze["spec"]
+
+
+def test_consumer_offers_what_an_export_needs_beyond_the_restore():
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
+        NixlPullConnectorWorker,
+    )
+
+    spec = dict(
+        num_prompt_tokens=9,
+        num_tokens=16,
+        restore_layers={"full": 4},
+        groups=(
+            dict(
+                group_id=0,
+                layer_names=("full", "indexer"),
+                block_size=4,
+                sliding_window=None,
+            ),
+            dict(group_id=1, layer_names=("window",), block_size=4, sliding_window=5),
+        ),
+    )
+    rows = ((20, 21, 22, 23, 24), (0, 0, 0, 31, 32))
+    held = [{20, 21, 22, 23}, {31}]
+    pages = NixlPullConnectorWorker._export_offer(spec, rows, held)
+    assert {(p.layer_name, p.logical_page, p.block_id) for p in pages} == {
+        # Prompt pages of the layer the restore does not cover.
+        ("indexer", 0, 20),
+        ("indexer", 1, 21),
+        # Pages past the prompt up to the boundary (24 is not held any more).
+        ("full", 2, 22),
+        ("full", 3, 23),
+        ("indexer", 2, 22),
+        ("indexer", 3, 23),
+        # The window tail ending at the boundary.
+        ("window", 3, 31),
+    }

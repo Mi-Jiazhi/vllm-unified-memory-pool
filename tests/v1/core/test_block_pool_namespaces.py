@@ -171,6 +171,36 @@ def test_namespace_cached_hits_respect_ownership(
     assert namespace.cached_block_count == num_copies
 
 
+def test_only_a_duplicate_copy_is_uncached(cached_prefix_request):
+    pool = make_pool()
+    namespace = pool.get_or_create_namespace(2, enable_caching=True)
+    blocks = namespace.get_new_blocks(2)
+    for block in blocks:
+        namespace.cache_full_blocks(
+            request=cached_prefix_request,
+            blocks=[block],
+            num_cached_blocks=0,
+            num_full_blocks=1,
+            block_size=16,
+            kv_cache_group_id=2,
+        )
+    qualified_hash = make_block_hash_with_group_id(
+        cached_prefix_request.block_hashes[0], 2
+    )
+
+    assert namespace.uncache_if_duplicate(blocks[1])
+    assert blocks[1].block_hash is None
+    # The last copy keeps the key.
+    assert not namespace.uncache_if_duplicate(blocks[0])
+    assert namespace.cached_block_hash_to_block.get_all_blocks(qualified_hash) == [
+        blocks[0]
+    ]
+    assert namespace.cached_block_count == 1
+    # Uncached, the copy is the first block reused once freed.
+    namespace.free_blocks(blocks[::-1])
+    assert namespace.free_block_queue.get_all_free_blocks()[0] is blocks[1]
+
+
 @pytest.mark.parametrize("group_ids", [[0, 2], [2, 4]])
 @pytest.mark.parametrize("busy_index", [0, 1])
 def test_cross_group_busy_cache_miss_does_not_mutate_pool(

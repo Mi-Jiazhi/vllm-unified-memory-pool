@@ -69,6 +69,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             and config.producer_apc
             and vllm_config.cache_config.enable_prefix_caching
         )
+        self._serves_store_export = self._serves_apc_restore and config.store_export
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -406,6 +407,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             )
             if getattr(self, "_serves_apc_restore", False):
                 output_params["apc_restore"] = True
+                if getattr(self, "_serves_store_export", False):
+                    output_params["ukv_export"] = True
         if UNIFIED_KV_HANDOFF_PARAM in params and not is_p_node:
             output_params[UNIFIED_KV_HANDOFF_PARAM] = params[UNIFIED_KV_HANDOFF_PARAM]
         return delay_free_blocks, output_params

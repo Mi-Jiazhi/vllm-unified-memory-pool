@@ -924,6 +924,27 @@ class BlockPool:
         self._emit_block_removed_events(evicted_hashes)
         return True
 
+    def uncache_if_duplicate(self, block: KVCacheBlock) -> bool:
+        """Uncache ``block`` if another block is cached under each of its keys.
+
+        Its hashes stay cached, so no removal events are emitted.
+
+        Returns:
+            True if the block was uncached.
+        """
+        keys = [
+            *((block.block_hash,) if block.block_hash is not None else ()),
+            *self.cached_block_hashes_by_block.get(block.block_id, ()),
+        ]
+        if not keys or any(
+            len(self.cached_block_hash_to_block.get_all_blocks(key)) < 2 for key in keys
+        ):
+            return False
+        if self.metrics_collector:
+            self.metrics_collector.on_block_evicted(block, self.namespace_id)
+        self._remove_cached_block_hashes(block)
+        return True
+
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
         """Touch a block increases its reference count by 1, and may remove
         the block from the free queue. This is used when a block is hit by

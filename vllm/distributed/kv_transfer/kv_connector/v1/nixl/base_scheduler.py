@@ -91,7 +91,7 @@ def _finalize_producer_warm_pages(
             for layer_name in geometry.partial_layers
         },
         num_prompt_tokens=request.num_prompt_tokens,
-        archive_enabled=get_unified_kv_config().archive_enabled,
+        writable_tail=get_unified_kv_config().writable_prompt_tail,
     )
 
 

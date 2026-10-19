@@ -726,3 +726,20 @@ def test_restore_plan_carries_no_tokens_and_may_be_empty():
             replace(plan, **change).validate()
     with pytest.raises(ValueError, match="non-empty"):
         replace(_plan(), pages=()).validate()
+
+
+def test_restore_plan_may_carry_a_generated_tail():
+    plan = replace(
+        _plan(),
+        kind="restore",
+        num_prompt_tokens=4,
+        num_tokens=8,
+        token_ids=tuple(range(8)),
+        block_hashes=(b"h0", b"h1"),
+        hash_block_size=4,
+        hash_fingerprint="fingerprint",
+    )
+    wire = msgspec.msgpack.decode(msgspec.msgpack.encode(plan.to_wire()))
+    assert ArchivePlan.from_wire(wire) == plan
+    with pytest.raises(ValueError, match="block_hashes"):
+        replace(plan, block_hashes=(b"h0",)).validate()

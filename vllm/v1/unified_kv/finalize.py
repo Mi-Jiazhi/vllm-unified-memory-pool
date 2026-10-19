@@ -55,6 +55,14 @@ class UnifiedKVFinalizedPrefix:
     request: Request
     num_tokens: int
     kv_cache_manager: KVCacheManager
+    # Prompt length whose replay the export serves: a replay hit stops before
+    # the last prompt token, so windowed groups keep the tail of the boundary
+    # below it. An exported generated prefix sets ``num_tokens + 1`` so longer
+    # prompts hit at ``num_tokens`` itself.
+    replay_tokens: int | None = None
+    # The finished request a synthetic request shares its prompt pages with;
+    # its blocks count as the exporter's own when pinning.
+    co_owner: Request | None = None
 
     @property
     def request_id(self) -> str:
@@ -62,6 +70,8 @@ class UnifiedKVFinalizedPrefix:
 
     @property
     def num_prompt_tokens(self) -> int:
+        if self.replay_tokens is not None:
+            return self.replay_tokens
         return self.request.num_prompt_tokens
 
     @property
@@ -79,6 +89,6 @@ class UnifiedKVFinalizedPrefix:
         if not 0 < num_tokens <= self.num_tokens:
             raise ValueError("beyond_finalized_prefix")
         block_ids, pins, relocated = self.kv_cache_manager.pin_export_blocks(
-            self.request, num_tokens, page_masks
+            self.request, num_tokens, page_masks, co_owner=self.co_owner
         )
         return UnifiedKVExportLease(block_ids, relocated, self.kv_cache_manager, pins)

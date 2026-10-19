@@ -93,7 +93,9 @@ class ArchivePlan:
     pages: tuple[ArchivePage, ...]
     # "archive" copies a generated-token prefix into fresh producer blocks;
     # "restore" copies displaced prompt pages back into their home blocks and
-    # carries no tokens or hashes (the producer keys its own request).
+    # carries no tokens or hashes (the producer keys its own request), unless
+    # it also exports a generated prefix: then ``num_tokens`` is that boundary
+    # and the tokens and hashes cover it.
     kind: str = "archive"
 
     def to_wire(self) -> dict[str, Any]:
@@ -167,12 +169,11 @@ class ArchivePlan:
         if self.num_prompt_tokens > self.num_tokens:
             raise ValueError("num_prompt_tokens must not exceed num_tokens")
         if self.kind == "restore":
-            if (
-                self.num_tokens != self.num_prompt_tokens
-                or self.token_ids != ()
-                or self.block_hashes != ()
-                or type(self.pages) is not tuple
-            ):
+            if type(self.pages) is not tuple:
+                raise ValueError("pages must be a tuple")
+            if self.num_tokens > self.num_prompt_tokens:
+                self._validate_tokens()
+            elif self.token_ids != () or self.block_hashes != ():
                 raise ValueError("restore plans cover the prompt and carry no tokens")
         elif self.kind == "archive":
             self._validate_tokens()

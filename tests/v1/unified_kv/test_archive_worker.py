@@ -1001,6 +1001,96 @@ def test_restore_consumer_refuses_a_payload_size_mismatch(pair):
     assert "payload sizes differ" in event["payload"]["reason"]
 
 
+def _export_pair(pair, offer):
+    """A restore of layer a (a swap cycle on the producer) that also fills a
+    synthetic request: a's pages and generated page a2, and pages of layer b,
+    which the restore does not cover, from producer block 4 or the consumer.
+    """
+    pair.plan = replace(
+        pair.plan,
+        kind="restore",
+        num_prompt_tokens=4,
+        num_tokens=6,
+        token_ids=tuple(range(1, 7)),
+        block_hashes=(b"h1", b"h2", b"h3"),
+        pages=offer,
+    )
+    caches = pair.p.worker.device_kv_caches
+    caches["a"][2, :4] = 61
+    caches["a"][3, :4] = 60
+    caches["b"][4, :4] = 59
+    pair.d.worker.device_kv_caches["a"][9, :4] = 91
+    pair.d.worker.device_kv_caches["b"][7, :4] = 92
+    pair.p.worker._peer_fetch_negotiator = SimpleNamespace(
+        request_rows=lambda prefill_request_id: {"a": [3, 2]}
+    )
+    offered(pair)
+    pair.p.start(
+        (
+            command(
+                pair,
+                "prepare",
+                homes={"a": (2, 3)},
+                held={"a": (2, 3)},
+                targets=tuple(
+                    dict(layer_name=layer, logical_page=page, block_id=block)
+                    for layer, page, block in (
+                        ("a", 0, 10),
+                        ("a", 1, 11),
+                        ("a", 2, 12),
+                        ("b", 0, 13),
+                        ("b", 1, 14),
+                    )
+                ),
+                sources={"b": (4, 0)},
+                request_id=pair.plan.producer_request_id,
+            ),
+        )
+    )
+    pair.events[-1].ready = True
+    pair.p.poll()
+    pair.net.pump()
+    for handle in pair.d.worker.nixl_wrapper.transfers:
+        pair.d.worker.nixl_wrapper.complete(handle)
+    pair.net.pump()
+    pair.d.poll()
+    pair.net.pump()
+    [done] = pair.p.take_events()
+    assert done["kind"] == "done"
+    return done["payload"], caches
+
+
+def test_restore_fills_an_export_from_producer_rows_sources_and_consumer(pair):
+    payload, caches = _export_pair(
+        pair, (ArchivePage("a", 2, "decode", 9), ArchivePage("b", 1, "decode", 7))
+    )
+    assert payload["export_ok"] is True
+    # The restore still re-homes the swap cycle ...
+    assert caches["a"][2, :4].tolist() == [60] * 4
+    assert caches["a"][3, :4].tolist() == [61] * 4
+    # ... and every export page got its own bytes, read before the re-homing.
+    for layer, block, value in (
+        ("a", 10, 60),
+        ("a", 11, 61),
+        ("a", 12, 91),
+        ("b", 13, 59),
+        ("b", 14, 92),
+    ):
+        assert caches[layer][block, :4].tolist() == [value] * 4
+    assert (payload["local_copy_bytes"], payload["write_bytes"]) == (20, 8)
+
+
+def test_restore_skips_an_export_page_without_a_source(pair):
+    caches = pair.p.worker.device_kv_caches
+    before = caches["b"][14].clone()
+    payload, caches = _export_pair(pair, (ArchivePage("a", 2, "decode", 9),))
+    assert payload["export_ok"] is False
+    assert payload["export_missing"] == "b:1:source"
+    assert caches["a"][2, :4].tolist() == [60] * 4
+    assert torch.equal(caches["b"][14], before)
+    assert not pair.d.worker.nixl_wrapper.transfers
+
+
 def test_restore_with_nothing_displaced_completes_without_copies(pair):
     _restore_pair(pair, {"a": [2, 3], "b": [4, 6]})
     pair.plan = replace(pair.plan, pages=())
