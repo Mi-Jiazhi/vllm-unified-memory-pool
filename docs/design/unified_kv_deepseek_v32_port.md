@@ -259,10 +259,16 @@ Also apply the GIL fix in §6 while you are here.
   9. On `PeerFetchFault`: discard + abort + record; other errors: discard + raise.
   10. Return `merged.squeeze(1)[:, :num_heads]`.
 
-**Critical FlashMLA detail:** V3.2 sparse FP8 decode does **not** support
-`topk_length`. Rely on **-1 padding** of indices (detect/map kernels already
-produce this). Passing `topk_length` crashes with
-"V3.2 does not support dynamic topk length".
+**Critical FlashMLA detail:** both index sets are left-compacted with **-1
+padding** (detect/map kernels already produce this). Stock FlashMLA rejects
+`topk_length` for the V3.2 sparse FP8 decode ("V3.2 does not support dynamic
+topk length"); `cmake/external_projects/patches/flashmla-sm90-v32-topk-length.patch`
+lets the SM90 kernel take it. The decoder then passes each pass's valid
+counts (`local_lens`, `prepared.remote_lens`) against the one shared plan per
+shape, which is made without lengths: the kernel spreads each row's
+`ceil(len / 64)` blocks over that full-width plan instead of masking all
+`topk / 64` blocks. A startup probe falls back to -1 masking on builds that
+reject it; `UNIFIED_KV_MLA_TOPK_LENGTH=0` forces the fallback.
 
 **File:** `vllm/v1/attention/backends/mla/flashmla_sparse.py`
 

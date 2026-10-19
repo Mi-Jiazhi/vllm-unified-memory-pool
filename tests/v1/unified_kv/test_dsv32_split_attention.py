@@ -5,9 +5,10 @@
 V3.2 stores 656 B/token (512 fp8 NoPE + 4 fp32 scales + 64 bf16 RoPE) in
 64-token pages and attends one main cache with token-granular top-k indices.
 Unified KV runs that attention as a local pass over the resident pages plus a
-remote pass over a staging copy of the missing pages, merged by LSE. The V3.2
-decode kernel has no ``topk_length``: both index sets are left-compacted with
-``-1`` tails, and a pass may be entirely empty for a token.
+remote pass over a staging copy of the missing pages, merged by LSE. Both index
+sets are left-compacted with ``-1`` tails, and a pass may be entirely empty for
+a token. The decode passes their valid counts as ``topk_length`` against one
+plan made without lengths, which lets the kernel skip the tails.
 """
 
 import pytest
@@ -45,17 +46,23 @@ def _fill_cache(num_blocks: int, device) -> torch.Tensor:
     return cache
 
 
-def _attend(fm, q, cache, indices):
+def _attend(fm, q, cache, indices, sched_meta=None):
+    """Attend ``indices``; with ``sched_meta`` (planned without lengths), pass
+    their valid counts as ``topk_length``, as the split decode does."""
+    lengths = None
+    if sched_meta is not None and sched_meta.have_initialized:
+        lengths = (indices >= 0).sum(-1).view(-1).to(torch.int32)
     return fm.flash_mla_with_kvcache(
         q=q,
         k_cache=cache.unsqueeze(-2),
         block_table=None,
         cache_seqlens=None,
         head_dim_v=512,
-        tile_scheduler_metadata=fm.get_mla_metadata()[0],
+        tile_scheduler_metadata=sched_meta or fm.get_mla_metadata()[0],
         is_fp8_kvcache=True,
         indices=indices,
         softmax_scale=576**-0.5,
+        topk_length=lengths,
     )
 
 
@@ -67,8 +74,9 @@ def _compact(rows: list[list[int]], device) -> torch.Tensor:
     return out.to(device)
 
 
-@pytest.mark.parametrize("remote_fraction", [0.0, 0.3, 1.0])
-def test_split_attention_matches_single_pass(remote_fraction: float):
+@pytest.mark.parametrize("remote_fraction", [0.0, 0.03, 0.3, 1.0])
+@pytest.mark.parametrize("lengths", [False, True])
+def test_split_attention_matches_single_pass(remote_fraction: float, lengths: bool):
     fm = _flashmla()
     from vllm.v1.unified_kv.split_attention import fused_merge_and_sink
 
@@ -107,8 +115,14 @@ def test_split_attention_matches_single_pass(remote_fraction: float):
                 if s // PAGE in remote_pages
             ]
         )
-    local_out, local_lse = _attend(fm, q, cache, _compact(local_rows, device))
-    remote_out, remote_lse = _attend(fm, q, staging, _compact(remote_rows, device))
+    meta = None
+    if lengths:
+        meta = fm.get_mla_metadata()[0]
+        _attend(fm, q, cache, _compact(selected, device), meta)
+    local_out, local_lse = _attend(fm, q, cache, _compact(local_rows, device), meta)
+    remote_out, remote_lse = _attend(
+        fm, q, staging, _compact(remote_rows, device), meta
+    )
     merged = fused_merge_and_sink(local_out, local_lse, remote_out, remote_lse, None)
 
     assert torch.isfinite(merged.float()).all()

@@ -176,7 +176,7 @@ comm -13 /tmp/ukv_ut/before_failed.txt /tmp/ukv_ut/after_failed.txt   # 新增�
 
 按 V3.2 指南 Step H 新建 `vllm/v1/unified_kv/sparse_mla_split.py` 并修改 `flashmla_sparse.py`
 （`supports_unified_kv_remote_blocks = True`、metadata 的 `unified_kv` 字段、`build_for_cudagraph_capture` 强制 `unified_kv = None`、
-`forward_mqa` 在 `unified_kv is not None and use_fp8_cache` 时分派给 decoder；sparse FP8 decode **不支持 `topk_length`**，只能依赖 -1 padding；
+`forward_mqa` 在 `unified_kv is not None and use_fp8_cache` 时分派给 decoder；原版 FlashMLA 的 V3.2 sparse FP8 decode **不支持 `topk_length`**，只能依赖 -1 padding（打上 `cmake/external_projects/patches/flashmla-sm90-v32-topk-length.patch` 后，两遍按各自有效长度跳过尾部，见 V3.2 port 文档）；
 传给准入的是原始 cache 张量，不能是 InferenceMode 下建的 `.view(uint8)`；混合 prefill/decode batch 先 `NotImplementedError`）。
 
 **接口契约**（M3 的 `sparse_gqa_split.py` 直接 import 这些，Phase 2 的 hunk 也以下面的原文为锚点；照写可以省去 Phase 2 的手工合并）：
@@ -450,7 +450,7 @@ S5–S8 若在 Phase 2 才落地），所以 V3.2 的 Gate 1 结果不能直接�
 | V2 | V3.2 | 准入里 `PyObject_GC_Del` 段错误 | 无 GIL 时 DECREF | S2 |
 | V3 | V3.2 | "Inplace update to inference tensor" | 把 InferenceMode 下的 view 传给准入 | S3 |
 | V4 | V3.2 | decode 写入丢失 | 尾页不在暖页集 | S4 |
-| V5 | V3.2 | `"V3.2 does not support dynamic topk length"` | 给 sparse FP8 decode 传了 `topk_length` | 只用 -1 padding |
+| V5 | V3.2 | `"V3.2 does not support dynamic topk length"` | 给未打补丁的 sparse FP8 decode 传了 `topk_length` | 启动探测失败时只用 -1 padding |
 | V6 | V3.2 | copy mode 6 启动失败 / 共享内存不足 | 41,984 B 页 × 24 槽 | mode 6 在启动时按页大小缩环（V3.2 5 槽）；其余流水模式仍退 mode 0 |
 | M1 | M3 | 短 warmup 通过，第一条长请求 decode 非法访存 | FULL graph capture 时 `unified_kv=None`，单源 kernel 被录进图；回放把块表里远端页的 `-1` 当物理页号 | `@eager_break_during_capture(always=True)` |
 | M2 | M3 | decode CUDA graph profiling 报 Q/KV head 数不整除 | packed 路径先 view 逻辑形状再 permute，HND 页仍是 HND，FlashAttention 把 page 轴当 `num_heads_k` | 先 view 物理布局再 permute |
@@ -483,6 +483,7 @@ S5–S8 若在 Phase 2 才落地），所以 V3.2 的 Gate 1 结果不能直接�
 | `UNIFIED_KV_DEBUG_CHECK_FAULT=1` | producer 故障与 source bounds 检查（默认关时故障表现为垃圾数据而非报错） | **会**（每层 host 同步） |
 | `UNIFIED_KV_DEBUG_VERIFY_PAGES=1` | 页校验和；打印首次 remap 与 pin 数 | **会**（每层同步） |
 | `UNIFIED_KV_SPLIT_STATS_EVERY=N` | 每 N 次 decode 打印本地/远端条目数 | 会 |
+| `UNIFIED_KV_MLA_TOPK_LENGTH=0` | V3.2 split decode 两遍不传 `topk_length`，回到 -1 掩码（切分归约顺序随之改变） | 会（远端一遍变慢） |
 | `UNIFIED_KV_PAGE_HASH(_ALL)=1` | producer 页哈希 | 会 |
 | `UNIFIED_KV_DEBUG_POISON_KV=1` | KV 池与 staging 初始化为 bf16 30.0 | 否 |
 | `UNIFIED_KV_WORKER_PLACEMENT_FAST_PATH=0` | 关准入快路径 | 行为变化 |

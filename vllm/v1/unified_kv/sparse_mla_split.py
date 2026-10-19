@@ -69,9 +69,15 @@ _SPLIT_STATS_EVERY = int(os.environ.get("UNIFIED_KV_SPLIT_STATS_EVERY", "0"))
 _SEGMENT_GRAPH = os.environ.get("UNIFIED_KV_MLA_SEGMENT_GRAPH", "1") == "1"
 # Replay recorder (UNIFIED_KV_MISS_RECORD_DIR); see miss_record.py.
 _MISS_RECORDER = get_miss_recorder()
+# Hand each pass's per-row valid count to FlashMLA as topk_length, so the
+# decode kernel skips the -1 tail instead of masking it; "0" keeps the padded
+# launch.
+_TOPK_LENGTH = os.environ.get("UNIFIED_KV_MLA_TOPK_LENGTH", "1") == "1"
+_topk_length_supported: bool | None = None
 
-# FlashMLA's tile schedule depends only on the shapes here (no cache_seqlens or
-# topk_length), so every layer and both split passes share one per shape.
+# Every layer and both split passes share one tile schedule per shape. Its
+# first call plans it without topk_length, so it spans the full top-k width;
+# the kernel spreads each row's valid prefix over that plan.
 _SCHED_METAS: dict[tuple, Any] = {}
 
 
@@ -82,6 +88,37 @@ def _shared_sched_meta(num_tokens: int, num_heads: int, topk: int, device) -> An
         meta = get_mla_metadata()[0]
         _SCHED_METAS[key] = meta
     return meta
+
+
+def _kernel_takes_topk_length(device: torch.device) -> bool:
+    """Whether this FlashMLA build accepts topk_length for the V3.2 layout.
+
+    Older builds reject it, and the split decode then masks the -1 tails.
+    """
+    global _topk_length_supported
+    if _topk_length_supported is None:
+        if not _TOPK_LENGTH or torch.cuda.is_current_stream_capturing():
+            return False
+        try:
+            flash_mla_with_kvcache(
+                q=torch.zeros((1, 1, 64, 576), dtype=torch.bfloat16, device=device),
+                k_cache=torch.zeros((1, 64, 1, 656), dtype=torch.uint8, device=device),
+                block_table=None,
+                cache_seqlens=None,
+                head_dim_v=512,
+                tile_scheduler_metadata=get_mla_metadata()[0],
+                is_fp8_kvcache=True,
+                indices=torch.full((1, 1, 64), -1, dtype=torch.int32, device=device),
+                topk_length=torch.zeros(1, dtype=torch.int32, device=device),
+            )
+            _topk_length_supported = True
+        except RuntimeError:
+            logger.warning(
+                "This FlashMLA build rejects topk_length for the V3.2 sparse "
+                "decode layout; Unified KV split decode masks the -1 tails."
+            )
+            _topk_length_supported = False
+    return _topk_length_supported
 
 
 @dataclass
@@ -552,21 +589,22 @@ class SparseMLAUnifiedKVDecoder:
         q: torch.Tensor,
         cache: torch.Tensor,
         indices: torch.Tensor,
+        lengths: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # The V3.2-layout sparse decode kernel rejects topk_length; both index
-        # sets are left-compacted with UNSELECTED (-1) tails instead.
+        # Both index sets are left-compacted with UNSELECTED (-1) tails, so
+        # ``lengths`` (their valid counts) only lets the kernel skip the tail.
+        meta = _shared_sched_meta(q.shape[0], q.shape[2], indices.shape[-1], q.device)
         return flash_mla_with_kvcache(
             q=q,
             k_cache=cache.unsqueeze(-2),
             block_table=None,
             cache_seqlens=None,
             head_dim_v=512,
-            tile_scheduler_metadata=_shared_sched_meta(
-                q.shape[0], q.shape[2], indices.shape[-1], q.device
-            ),
+            tile_scheduler_metadata=meta,
             is_fp8_kvcache=True,
             indices=indices.view(q.shape[0], 1, -1),
             softmax_scale=self.softmax_scale,
+            topk_length=lengths if meta.have_initialized else None,
         )
 
     def _q_pad_views(
@@ -764,7 +802,7 @@ class SparseMLAUnifiedKVDecoder:
             if token_buffer_args is None
             else self._fill_candidates(token_buffer_args, topk_indices)
         )
-        miss, local_indices, _ = self._detect(
+        miss, local_indices, local_lens = self._detect(
             topk_indices,
             block_table,
             ukv.token_to_req,
@@ -773,6 +811,7 @@ class SparseMLAUnifiedKVDecoder:
             token_buffer_args,
             candidates,
         )
+        use_lengths = _kernel_takes_topk_length(q.device)
         if _MISS_RECORDER is not None:
             from vllm.v1.unified_kv.staging_registry import staging_provider_names
 
@@ -922,6 +961,8 @@ class SparseMLAUnifiedKVDecoder:
             if self._local_cache is None or self._local_cache[0] is not kv_cache:
                 self._local_cache = (kv_cache, kv_cache.view(torch.uint8))
             local_cache = self._local_cache[1]
+            local_lengths = local_lens if use_lengths else None
+            remote_lengths = prepared.remote_lens if use_lengths else None
             result = None
             session = getattr(prepared.ticket, "session", None)
             protocol = (
@@ -934,11 +975,14 @@ class SparseMLAUnifiedKVDecoder:
                 or None in protocol
             ):
                 local_out, local_lse = self._attend(
-                    q_padded, local_cache, local_indices
+                    q_padded, local_cache, local_indices, local_lengths
                 )
                 provider.wait_stream(prepared)
                 remote_out, remote_lse = self._attend(
-                    q_padded, prepared.staging_cache, prepared.remote_indices
+                    q_padded,
+                    prepared.staging_cache,
+                    prepared.remote_indices,
+                    remote_lengths,
                 )
                 merged = fused_merge_and_sink(
                     local_out, local_lse, remote_out, remote_lse, None
@@ -955,10 +999,15 @@ class SparseMLAUnifiedKVDecoder:
                 merged, result = self._out_views(q_padded, num_heads)
 
                 def segment() -> None:
-                    local = self._attend(q_padded, local_cache, local_indices)
+                    local = self._attend(
+                        q_padded, local_cache, local_indices, local_lengths
+                    )
                     session.wait_completion_in_stream()
                     remote = self._attend(
-                        q_padded, prepared.staging_cache, prepared.remote_indices
+                        q_padded,
+                        prepared.staging_cache,
+                        prepared.remote_indices,
+                        remote_lengths,
                     )
                     merged.copy_(fused_merge_and_sink(*local, *remote, None))
 
@@ -968,11 +1017,13 @@ class SparseMLAUnifiedKVDecoder:
                         q_padded,
                         local_cache,
                         local_indices,
+                        local_lens,
                         prepared.staging_cache,
                         prepared.remote_indices,
+                        prepared.remote_lens,
                         merged,
                     ),
-                    (protocol, self.softmax_scale),
+                    (protocol, self.softmax_scale, use_lengths),
                 )
                 prepared.ticket.mark_ordered_in_graph()
 
