@@ -977,6 +977,11 @@ class NixlBaseConnectorScheduler:
         """Return the producer-local handoff contract for one retained request."""
         return self._unified_kv_producer_handoffs.get(request_id)
 
+    def take_unified_kv_finalized_prefixes(self) -> tuple[Any, ...]:
+        """Take prefixes whose producer restore committed this step."""
+        archive = getattr(self, "_archive", None)
+        return archive.take_finalized() if archive is not None else ()
+
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
         """Consume worker metadata and stop heartbeating completed requests."""
         self.update_connector_worker_meta(connector_output.kv_connector_worker_meta)

@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """External-store cache-hit coordinator for MooncakeStoreConnector."""
 
+import dataclasses
 from collections.abc import Sequence
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
+import vllm.envs as envs
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
     chunk_hashes_for_block_size,
 )
@@ -19,11 +21,15 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
+    KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 
 class ExternalCachedBlockPool:
@@ -120,6 +126,14 @@ class MooncakeStoreCoordinator:
         }
         if self.use_eagle and not self.eagle_attn_group_indices:
             self.eagle_attn_group_indices = set(range(len(self.attention_groups)))
+        # Groups whose every hit includes chunk 0 (full attention hits are
+        # contiguous prefixes); a missing chunk-0 key there means no hit.
+        self.prefix_group_ids: tuple[int, ...] = tuple(
+            gid
+            for spec, group_ids, _ in self.attention_groups
+            if isinstance(spec, FullAttentionSpec)
+            for gid in group_ids
+        )
 
     def find_longest_cache_hit(
         self,
@@ -190,6 +204,20 @@ class MooncakeStoreCoordinator:
             aligned_token_len,
             start_token,
             retention_interval=self.retention_interval,
+            num_prompt_tokens=num_prompt_tokens,
+        )
+
+    def replay_mask(
+        self,
+        aligned_token_len: int,
+        num_prompt_tokens: int,
+    ) -> tuple[list[bool] | None, ...]:
+        """Per-group masks of the chunks a hit at the prompt's replay boundary
+        needs: windowed groups keep only that boundary's tail."""
+        return self._reachable_masks(
+            aligned_token_len,
+            0,
+            retention_interval=0,
             num_prompt_tokens=num_prompt_tokens,
         )
 
@@ -348,6 +376,42 @@ class MooncakeStoreCoordinator:
             tuple(blks if blks is not None else [] for blks in hit_blocks_by_group),
             hit_length,
         )
+
+
+def make_store_coordinator(
+    vllm_config: "VllmConfig",
+    kv_cache_config: KVCacheConfig,
+    scheduler_block_size: int,
+    hash_block_size: int,
+) -> MooncakeStoreCoordinator:
+    """The coordinator both connector roles derive store/load masks from."""
+    # Single-group + PCP/DCP > 1: scale the lone group's spec.block_size to
+    # the scheduler block size so the coordinator's
+    # ``block_size % hash_block_size == 0`` invariant holds.
+    groups = list(kv_cache_config.kv_cache_groups)
+    if len(groups) == 1 and groups[0].kv_cache_spec.block_size != scheduler_block_size:
+        group = groups[0]
+        groups = [
+            dataclasses.replace(
+                group,
+                kv_cache_spec=dataclasses.replace(
+                    group.kv_cache_spec, block_size=scheduler_block_size
+                ),
+            )
+        ]
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    use_eagle = bool(
+        spec_cfg.use_eagle()
+        if spec_cfg is not None and callable(getattr(spec_cfg, "use_eagle", None))
+        else False
+    )
+    return MooncakeStoreCoordinator(
+        groups,
+        scheduler_block_size=scheduler_block_size,
+        hash_block_size=hash_block_size,
+        use_eagle=use_eagle,
+        retention_interval=envs.VLLM_PREFIX_CACHE_RETENTION_INTERVAL,
+    )
 
 
 def _unwrap_spec(spec: KVCacheSpec) -> KVCacheSpec:

@@ -560,6 +560,10 @@ class Scheduler(SchedulerInterface):
                 self.requests,
                 self._inflight_prefill_reserved_blocks(),
             )
+            # Exporters pin in this step: a restored request keeps its blocks
+            # only until the consumer's terminal notification lands.
+            for prefix in self.connector.take_unified_kv_finalized_prefixes():
+                self.connector.on_unified_kv_finalized(prefix)
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.

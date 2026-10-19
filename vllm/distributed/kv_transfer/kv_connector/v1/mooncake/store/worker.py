@@ -43,12 +43,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator import (  # noqa: E501
     ExternalCachedBlockPool,
     MooncakeStoreCoordinator,
+    make_store_coordinator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (  # noqa: E501
     BlobBlockHashes,
     ChunkedTokenDatabase,
     KeyMetadata,
     MooncakeStoreConnectorMetadata,
+    MooncakeStoreWorkerMetadata,
     PoolKey,
     ReqMeta,
 )
@@ -75,6 +77,7 @@ DEFAULT_GLOBAL_SEGMENT_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
+DEFAULT_MAX_KEYS_PER_BATCH = 512
 _T = TypeVar("_T")
 
 
@@ -360,9 +363,13 @@ class KVTransferThread(threading.Thread):
         name: str,
         record_operation: Callable[..., None] | None = None,
         request_queue: queue.Queue[Any] | None = None,
+        max_keys_per_batch: int = DEFAULT_MAX_KEYS_PER_BATCH,
     ):
         super().__init__(daemon=True, name=name)
         self.store = store
+        # Mooncake transports queue one transfer per key; thousands of keys in
+        # one call overflow the TCP lane queue and fail the whole batch.
+        self.max_keys_per_batch = max_keys_per_batch
         self.ready_event = ready_event
         self.block_size = block_size
         self.tp_rank = tp_rank
@@ -453,6 +460,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         enable_kv_event: bool = False,
         replicate_config: Any = None,
         record_operation: Callable[..., None] | None = None,
+        max_keys_per_batch: int = DEFAULT_MAX_KEYS_PER_BATCH,
     ):
         super().__init__(
             store,
@@ -462,6 +470,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             ready_event,
             name="KVCacheStoreSendingThread",
             record_operation=record_operation,
+            max_keys_per_batch=max_keys_per_batch,
         )
         self.put_step = put_step
         self.coord = coord
@@ -554,11 +563,15 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
             # Within each lcm region only per-spec relevant chunks are loaded
             # (e.g., SWA or linear attn), so mask out irrelevant chunks
-            store_masks = self.coord.store_mask(
-                token_len,
-                save_start,
-                num_prompt_tokens=req_meta.num_prompt_tokens,
-            )
+            if req_meta.page_masks is not None:
+                assert save_start == 0
+                store_masks = req_meta.page_masks
+            else:
+                store_masks = self.coord.store_mask(
+                    token_len,
+                    save_start,
+                    num_prompt_tokens=req_meta.num_prompt_tokens,
+                )
 
             starts: list[int] = []
             ends: list[int] = []
@@ -673,12 +686,17 @@ class KVCacheStoreSendingThread(KVTransferThread):
             batch_bytes = _sum_batch_bytes(sizes)
             put_start = time.perf_counter()
             try:
-                res = self.store.batch_put_from_multi_buffers(
-                    keys,
-                    addrs,
-                    sizes,
-                    self.replicate_config,
-                )
+                res = []
+                for lo in range(0, len(keys), self.max_keys_per_batch):
+                    hi = lo + self.max_keys_per_batch
+                    res.extend(
+                        self.store.batch_put_from_multi_buffers(
+                            keys[lo:hi],
+                            addrs[lo:hi],
+                            sizes[lo:hi],
+                            self.replicate_config,
+                        )
+                    )
                 failed = [i for i, v in enumerate(res) if v < 0]
                 self._record_operation(
                     "save_put",
@@ -751,6 +769,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         disk_offload_buffer_budget_bytes: int | None = None,
         record_operation: Callable[..., None] | None = None,
         request_queue: queue.Queue[Any] | None = None,
+        max_keys_per_batch: int = DEFAULT_MAX_KEYS_PER_BATCH,
     ):
         super().__init__(
             store,
@@ -761,6 +780,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             name="KVCacheStoreRecvingThread",
             record_operation=record_operation,
             request_queue=request_queue,
+            max_keys_per_batch=max_keys_per_batch,
         )
         # _invalid_block_ids can be access by both the Worker and RecvingThread
         self._invalid_block_ids_lock = threading.Lock()
@@ -871,11 +891,35 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     )
                     block_id_offset = next_block_id_offset
 
+        load_batches = [
+            (
+                batch_keys[lo : lo + self.max_keys_per_batch],
+                batch_addrs[lo : lo + self.max_keys_per_batch],
+                batch_sizes[lo : lo + self.max_keys_per_batch],
+                batch_block_ids[lo : lo + self.max_keys_per_batch],
+            )
+            for batch_keys, batch_addrs, batch_sizes, batch_block_ids in load_batches
+            for lo in range(0, len(batch_keys), self.max_keys_per_batch)
+        ]
+
+        def unloaded_after(index: int) -> list[int]:
+            # Blocks of sub-batches never attempted: rank rotation can put
+            # earlier prefix positions there, so they must be reported too.
+            return [
+                block_id for batch in load_batches[index + 1 :] for block_id in batch[3]
+            ]
+
         current_batch_keys: list[str] = key_list_c
         current_batch_block_ids: list[int] = block_id_list_c
+        batch_index = 0
         batch_bytes = 0
         try:
-            for batch_keys, batch_addrs, batch_sizes, batch_block_ids in load_batches:
+            for batch_index, (
+                batch_keys,
+                batch_addrs,
+                batch_sizes,
+                batch_block_ids,
+            ) in enumerate(load_batches):
                 current_batch_keys = batch_keys
                 current_batch_block_ids = batch_block_ids
                 batch_bytes = _sum_batch_bytes(batch_sizes)
@@ -909,6 +953,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 if failed:
                     self._add_load_error_block_ids(
                         [block_id for _, _, block_id in failed]
+                        + unloaded_after(batch_index)
                     )
                     logger.warning(
                         "Failed to get %d Mooncake keys from sub-batch "
@@ -919,7 +964,9 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     )
                     break
         except Exception as e:
-            self._add_load_error_block_ids(current_batch_block_ids)
+            self._add_load_error_block_ids(
+                current_batch_block_ids + unloaded_after(batch_index)
+            )
             self._record_operation(
                 "load_get",
                 load_get_start,
@@ -1053,6 +1100,9 @@ class MooncakeStoreWorker:
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment
+        self.max_keys_per_batch = int(
+            extra_config.get("max_keys_per_batch", DEFAULT_MAX_KEYS_PER_BATCH)
+        )
         self.store_replicate_config = ReplicateConfig()
         if preferred_segment is not None:
             self.store_replicate_config.preferred_segment = preferred_segment
@@ -1113,34 +1163,14 @@ class MooncakeStoreWorker:
         self.kv_connector_stats = MooncakeStoreConnectorStats()
 
         self._kv_cache_config = kv_cache_config
-        # Single-group + PCP/DCP > 1: scale the lone group's spec.block_size to
-        # self.block_size (= scheduler_block_size) so the coordinator's
-        # ``block_size % hash_block_size == 0`` invariant holds.
-        groups = list(kv_cache_config.kv_cache_groups)
-        if len(groups) == 1 and groups[0].kv_cache_spec.block_size != self.block_size:
-            g = groups[0]
-            groups = [
-                dataclasses.replace(
-                    g,
-                    kv_cache_spec=dataclasses.replace(
-                        g.kv_cache_spec, block_size=self.block_size
-                    ),
-                )
-            ]
-        self._kv_cache_groups: list[KVCacheGroupSpec] = groups
-        spec_cfg = getattr(vllm_config, "speculative_config", None)
-        use_eagle = bool(
-            spec_cfg.use_eagle()
-            if spec_cfg is not None and callable(getattr(spec_cfg, "use_eagle", None))
-            else False
+        self.coord = make_store_coordinator(
+            vllm_config, kv_cache_config, self.block_size, self.hash_block_size
         )
-        self.coord = MooncakeStoreCoordinator(
-            self._kv_cache_groups,
-            scheduler_block_size=self.block_size,
-            hash_block_size=self.hash_block_size,
-            use_eagle=use_eagle,
-            retention_interval=envs.VLLM_PREFIX_CACHE_RETENTION_INTERVAL,
-        )
+        self._kv_cache_groups: list[KVCacheGroupSpec] = self.coord.kv_cache_groups
+        # Finalized-prefix exports queued to the send thread / finished since
+        # the last worker metadata.
+        self._export_ids: set[str] = set()
+        self._finished_exports: list[str] = []
         # One ChunkedTokenDatabase per group; addresses populated in
         # register_kv_caches once the kv-cache layout is known.
         self.token_dbs: list[ChunkedTokenDatabase] = [
@@ -1224,6 +1254,8 @@ class MooncakeStoreWorker:
         seen_ptrs: set[int] = set()
         addrs: list[int] = []
         block_lens: list[int] = []
+        # Blocks-first storages only: storage address -> per-block frame bytes.
+        frames: dict[int, int] = {}
 
         for value in kv_caches.values():
             cache = _repr_tensor(value)
@@ -1256,6 +1288,7 @@ class MooncakeStoreWorker:
                 # Blocks-first layout (FlashInfer / MLA): one segment.
                 addrs.append(base_addr)
                 block_lens.append(page_size_bytes)
+                frames[base_addr] = page_size_bytes
             else:
                 # K/V-first layout (FlashAttn / ROCm): split segments.
                 seg_stride = cache.stride(outer_dims[0]) * el
@@ -1263,16 +1296,23 @@ class MooncakeStoreWorker:
                     addrs.append(base_addr + idx * seg_stride)
                     block_lens.append(seg_stride // self.num_blocks)
 
+        layer_slices = self._layer_slices(kv_caches, frames)
         logger.info(
-            "Registered KV caches: num_groups=%d, num_segments=%d, num_blocks=%d",
+            "Registered KV caches: num_groups=%d, num_segments=%d, num_blocks=%d, "
+            "addressing=%s",
             len(self.token_dbs),
             len(addrs),
             self.num_blocks,
+            "frames"
+            if layer_slices is None
+            else "layer slices, bytes per group block "
+            + str([sum(n for _, _, n in group) for group in layer_slices]),
         )
 
-        for db in self.token_dbs:
+        for g_idx, db in enumerate(self.token_dbs):
             db.set_kv_caches_base_addr(addrs)
             db.set_block_len(block_lens)
+            db.set_layer_slices(None if layer_slices is None else layer_slices[g_idx])
 
         # Start transfer threads
         if self.kv_role in ["kv_producer", "kv_both"]:
@@ -1289,6 +1329,7 @@ class MooncakeStoreWorker:
                 self.enable_kv_events,
                 self.store_replicate_config,
                 record_operation=self._record_kv_connector_operation,
+                max_keys_per_batch=self.max_keys_per_batch,
             )
             self.kv_send_thread.start()
 
@@ -1306,6 +1347,7 @@ class MooncakeStoreWorker:
                 disk_offload_buffer_budget_bytes=self.disk_offload_buffer_budget_bytes,
                 record_operation=self._record_kv_connector_operation,
                 request_queue=self.recv_request_queue,
+                max_keys_per_batch=self.max_keys_per_batch,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
@@ -1316,6 +1358,56 @@ class MooncakeStoreWorker:
         logger.info(
             "Started %d Mooncake KV-load receive thread(s)", self.num_recv_threads
         )
+
+    def _layer_slices(
+        self,
+        kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
+        frames: dict[int, int],
+    ) -> list[list[tuple[int, int, int]]] | None:
+        """Per group, the ``(block 0 address, block stride, bytes)`` of its pages.
+
+        A blocks-first storage frame holds every layer that can own the block:
+        under hybrid allocation the largest group's page, and under the Unified
+        KV packed layout one slot per layer (a C4A bundle block carries 21
+        layers, each its own group). Keying a group's whole frame would store
+        other layers' slots, so each group addresses only its own layers'
+        pages. Returns None (whole frames) unless every layer is a page-
+        contiguous blocks-first view of a registered storage.
+        """
+        result: list[list[tuple[int, int, int]]] = []
+        for group in self._kv_cache_groups:
+            segments: list[tuple[int, int, int]] = []
+            for name in group.layer_names:
+                tensor = kv_caches.get(name)
+                if not isinstance(tensor, torch.Tensor) or tensor.ndim < 2:
+                    return None
+                storage_ptr = tensor.untyped_storage().data_ptr()
+                frame = frames.get(storage_ptr)
+                element_size = tensor.element_size()
+                if (
+                    frame is None
+                    or tensor.shape[0] != self.num_blocks
+                    or tensor.stride(0) * element_size != frame
+                    or not tensor[0].is_contiguous()
+                ):
+                    return None
+                offset = tensor.data_ptr() - storage_ptr
+                nbytes = tensor[0].numel() * element_size
+                if offset < 0 or offset + nbytes > frame:
+                    return None
+                segments.append((tensor.data_ptr(), frame, nbytes))
+            merged: list[tuple[int, int, int]] = []
+            for base, stride, nbytes in sorted(set(segments)):
+                if merged:
+                    last_base, last_stride, last_nbytes = merged[-1]
+                    if last_stride == stride and last_base + last_nbytes == base:
+                        merged[-1] = (last_base, stride, last_nbytes + nbytes)
+                        continue
+                    if last_stride == stride and base < last_base + last_nbytes:
+                        return None
+                merged.append((base, stride, nbytes))
+            result.append(merged)
+        return result
 
     def start_load_kv(
         self,
@@ -1366,6 +1458,8 @@ class MooncakeStoreWorker:
                     continue
                 request.current_event = current_event
                 assert self.kv_send_thread is not None
+                if request.is_export:
+                    self._export_ids.add(request.req_id)
                 self.kv_send_thread.add_stored_request(request.req_id)
                 self.kv_send_thread.add_request(request)
 
@@ -1394,6 +1488,13 @@ class MooncakeStoreWorker:
         for recv_thread in self.kv_recv_threads:
             block_ids |= recv_thread.get_and_clear_block_ids_with_load_errors()
         return block_ids
+
+    def build_connector_worker_meta(self) -> MooncakeStoreWorkerMetadata | None:
+        if not self._finished_exports:
+            return None
+        finished = dict.fromkeys(self._finished_exports, 1)
+        self._finished_exports.clear()
+        return MooncakeStoreWorkerMetadata(finished)
 
     def _record_kv_connector_operation(
         self,
@@ -1431,6 +1532,14 @@ class MooncakeStoreWorker:
         assert self.kv_send_thread is not None
         finished_sending: set[str] = set()
 
+        # A failed put still counts as done: the scheduler only waits for the
+        # send thread to stop reading the pinned blocks.
+        for export_id in tuple(self._export_ids):
+            if self.kv_send_thread.stored_requests.get(export_id) == 0:
+                self._export_ids.discard(export_id)
+                self.kv_send_thread.delete_finished_stored_request(export_id)
+                self._finished_exports.append(export_id)
+
         for req_id in meta.preempted_req_ids:
             self.kv_send_thread.delete_finished_stored_request(req_id)
 
@@ -1463,6 +1572,9 @@ class MooncakeStoreWorker:
 
         # Build per-(group, hash) candidate keys expanded across rank namespaces.
         # candidate_meta stores the (group, hash_bytes) for key slice.
+        if not self._first_chunks_exist(token_len, block_hashes):
+            return 0
+
         candidate_keys: list[str] = []
         candidate_meta: list[tuple[int, bytes]] = []
         lookup_masks = self.coord.lookup_mask(token_len)
@@ -1525,6 +1637,36 @@ class MooncakeStoreWorker:
             block_hashes, token_len, ExternalCachedBlockPool(exists_set)
         )
         return hit_length
+
+    def _first_chunks_exist(
+        self, token_len: int, block_hashes: Sequence[BlockHash]
+    ) -> bool:
+        """Probe the chunk-0 keys every hit needs before the full lookup.
+
+        A miss (the common case for fresh prompts) then costs a handful of
+        keys instead of one per (group, chunk).
+        """
+        keys: list[str] = []
+        for g_idx in self.coord.prefix_group_ids:
+            db = self.token_dbs[g_idx]
+            hashes = self.coord.block_hashes_for_spec(
+                block_hashes, self._kv_cache_groups[g_idx].kv_cache_spec
+            )
+            if token_len < db.block_size or not hashes:
+                continue
+            hash_hex = hashes[0].hex()
+            keys.extend(
+                PoolKey.build_key_string(prefix, hash_hex)
+                for prefix in self._lookup_key_prefixes[g_idx]
+            )
+        if not keys:
+            return True
+        try:
+            exists = self.store.batch_is_exist(keys)
+            return all(value == 1 for _, value in zip(keys, exists))
+        except Exception as e:
+            logger.error("Remote connection failed in lookup probe: %s", e)
+            return False
 
     def get_kv_events(self) -> list[BlockStored]:
         if self.enable_kv_events and self.kv_send_thread is not None:

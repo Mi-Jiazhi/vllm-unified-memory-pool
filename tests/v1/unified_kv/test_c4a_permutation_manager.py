@@ -508,3 +508,89 @@ def test_overwritten_slot_loses_only_its_key_until_restored(
         probe.block_hashes, num_tokens - 1
     )
     assert hit_tokens == (20 if restore else 7) * BLOCK_SIZE
+
+
+def _all_pages(manager):
+    return [None] * len(manager.coordinator.single_type_managers)
+
+
+@pytest.mark.parametrize("whole_bundle", [True, False])
+def test_export_pins_surviving_warm_pages_once_per_block(monkeypatch, whole_bundle):
+    manager = _manager(monkeypatch, caching=True, permute=False)
+    num_pages = 20
+    request = _request("A", num_pages * BLOCK_SIZE + 9)
+    _admit(manager, request)
+    warm_block = _rows(manager, "A")[0][3]
+    # A page handed to the consumer leaves the table but keeps its keyed block:
+    # free when every layer released it, else held by the sibling layers.
+    released_groups = C4A_GROUPS if whole_bundle else (0,)
+    manager.release_unified_kv_pages("A", {group: [3] for group in released_groups})
+    assert _rows(manager, "A")[0][3].is_null
+    assert warm_block.ref_cnt == (0 if whole_bundle else NUM_LAYERS - 1)
+
+    block_ids, pins, relocated = manager.pin_export_blocks(
+        request, num_pages * BLOCK_SIZE, _all_pages(manager)
+    )
+    assert relocated == len(released_groups)
+    assert all(block_ids[group][3] == warm_block.block_id for group in C4A_GROUPS)
+    # One pin per physical block: the shared bundle blocks plus the indexer's.
+    assert len(pins) == 2 * num_pages
+    manager.free(request)
+    assert warm_block.ref_cnt == 1
+    manager.release_export_blocks(pins)
+    assert warm_block.ref_cnt == 0
+    probe = _request("B", num_pages * BLOCK_SIZE + 9)
+    _, hit_tokens = manager.coordinator.find_longest_cache_hit(
+        probe.block_hashes, num_pages * BLOCK_SIZE
+    )
+    assert hit_tokens == num_pages * BLOCK_SIZE
+
+
+def test_export_refuses_a_page_whose_block_was_reallocated(monkeypatch):
+    manager = _manager(monkeypatch, caching=True, permute=False)
+    pool = manager.block_pool
+    request = _request("A", 8 * BLOCK_SIZE + 9)
+    _admit(manager, request)
+    manager.release_unified_kv_pages("A", {group: [3] for group in C4A_GROUPS})
+    # Reallocation evicts the released block's keys.
+    taken = pool.get_new_blocks(pool.get_num_free_blocks())
+    refs = [block.ref_cnt for row in _rows(manager, "A") for block in row]
+    with pytest.raises(ValueError, match="unpinnable_page"):
+        manager.pin_export_blocks(request, 8 * BLOCK_SIZE, _all_pages(manager))
+    assert [block.ref_cnt for row in _rows(manager, "A") for block in row] == refs
+    # Pages outside the mask are not needed.
+    masks = [[page != 3 for page in range(8)] for _ in _all_pages(manager)]
+    block_ids, pins, relocated = manager.pin_export_blocks(
+        request, 8 * BLOCK_SIZE, masks
+    )
+    assert relocated == 0
+    assert all(ids[3] == 0 for ids in block_ids)
+    manager.release_export_blocks(pins)
+    pool.free_blocks(taken)
+    manager.free(request)
+
+
+def test_export_pins_only_blocks_no_writer_can_reach(monkeypatch):
+    manager = _manager(monkeypatch, caching=True, permute=False)
+    pool = manager.block_pool
+    request = _request("A", 8 * BLOCK_SIZE + 9)
+    _admit(manager, request)
+    warm_block = _rows(manager, "A")[0][3]
+    manager.release_unified_kv_pages("A", {group: [3] for group in C4A_GROUPS})
+    # Another holder (e.g. a live request that hit it) may have it rewritten.
+    pool.touch([warm_block])
+    with pytest.raises(ValueError, match="unpinnable_page"):
+        manager.pin_export_blocks(request, 8 * BLOCK_SIZE, _all_pages(manager))
+    pool.free_blocks([warm_block])
+    # A concurrent export of the same prefix only reads.
+    _, first, _ = manager.pin_export_blocks(
+        request, 8 * BLOCK_SIZE, _all_pages(manager)
+    )
+    _, second, _ = manager.pin_export_blocks(
+        request, 8 * BLOCK_SIZE, _all_pages(manager)
+    )
+    assert warm_block.ref_cnt == 2
+    manager.release_export_blocks(first)
+    manager.release_export_blocks(second)
+    assert warm_block.ref_cnt == 0
+    manager.free(request)

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -117,6 +118,8 @@ class KVCacheCoordinator(ABC):
         self.kv_cache_config = kv_cache_config
         self.max_model_len = max_model_len
         self.enable_caching = enable_caching
+        # References held on blocks by in-flight prefix exports, by block object.
+        self._export_pins: Counter[int] = Counter()
         # The scheduling granularity (LCM of all group block sizes), must be a multiple
         # of the hash_block_size and the block size of each group.
         assert scheduler_block_size % hash_block_size == 0 and all(
@@ -927,6 +930,105 @@ class KVCacheCoordinator(ABC):
                 )
                 restored += sum(mask)
         return restored
+
+    def pin_export_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        page_masks: Sequence[Sequence[bool] | None],
+    ) -> tuple[tuple[list[int], ...], list[tuple[BlockPool, KVCacheBlock]], int]:
+        """Pin the blocks holding a finished request's prefix for an export.
+
+        ``page_masks[g][i]`` selects page ``i`` of group ``g`` below
+        ``num_tokens`` (``None`` selects every page). A page resolves to the
+        request's own block when it carries the page's key; otherwise (e.g. a
+        warm page released to the consumer) to any block keyed for the page
+        whose bytes nothing can change: referenced only by this request (a
+        bundle block whose sibling layers it still holds) and by other exports.
+        Each physical block is pinned once.
+
+        Returns:
+            Per group the block id of every page (0 where unselected), the
+            pins to pass to :meth:`release_export_blocks`, and how many
+            selected pages resolved to a block outside the request's table.
+
+        Raises:
+            ValueError: If a selected page has no such block; nothing is pinned.
+        """
+        rows = [
+            manager.req_to_blocks.get(request.request_id, [])
+            for manager in self.single_type_managers
+        ]
+        if not any(rows):
+            raise ValueError("request_released")
+        own = Counter(id(block) for row in rows for block in row if not block.is_null)
+
+        def stable(block: KVCacheBlock) -> bool:
+            return not block.is_null and block.ref_cnt == (
+                own[id(block)] + self._export_pins[id(block)]
+            )
+
+        chosen: dict[int, tuple[BlockPool, KVCacheBlock]] = {}
+        block_ids: list[list[int]] = []
+        relocated = 0
+        for group_id, (manager, row, mask) in enumerate(
+            zip(self.single_type_managers, rows, page_masks, strict=True)
+        ):
+            pool = manager.block_pool
+            num_pages = num_tokens // manager.block_size
+            hashes = (
+                request.block_hashes
+                if manager.block_size == pool.hash_block_size
+                else BlockHashListWithBlockSize(
+                    request.block_hashes, pool.hash_block_size, manager.block_size
+                )
+            )
+            if len(hashes) < num_pages:
+                raise ValueError("incomplete_hash_chain")
+            ids = [0] * num_pages
+            for page in range(num_pages):
+                if mask is not None and not mask[page]:
+                    continue
+                key = make_block_hash_with_group_id(hashes[page], group_id)
+                block = row[page] if page < len(row) else None
+                if not (
+                    block is not None
+                    and stable(block)
+                    and pool.cached_block_hash_to_block.contain(key, block.block_id)
+                ):
+                    block = next(
+                        (
+                            candidate
+                            for candidate in (
+                                pool.cached_block_hash_to_block.get_all_blocks(key)
+                            )
+                            if stable(candidate)
+                        ),
+                        None,
+                    )
+                    if block is None:
+                        raise ValueError(f"unpinnable_page:group={group_id}")
+                    relocated += 1
+                ids[page] = block.block_id
+                chosen.setdefault(id(block), (pool, block))
+            block_ids.append(ids)
+        pins = list(chosen.values())
+        for pool, block in pins:
+            pool.touch([block])
+            self._export_pins[id(block)] += 1
+        return tuple(block_ids), pins, relocated
+
+    def release_export_blocks(
+        self, pins: Iterable[tuple[BlockPool, KVCacheBlock]]
+    ) -> None:
+        """Drop the references :meth:`pin_export_blocks` took."""
+        for pool, block in pins:
+            remaining = self._export_pins[id(block)] - 1
+            if remaining:
+                self._export_pins[id(block)] = remaining
+            else:
+                del self._export_pins[id(block)]
+            pool.free_blocks([block])
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         """

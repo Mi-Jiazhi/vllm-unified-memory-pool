@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.unified_kv.archive import ArchiveGroupSpec, ArchivePlan, plan_archive_pages
 from vllm.v1.unified_kv.config import get_unified_kv_config
+from vllm.v1.unified_kv.finalize import UnifiedKVFinalizedPrefix
 from vllm.v1.unified_kv.handoff import get_unified_kv_request_handoff
 
 if TYPE_CHECKING:
@@ -117,6 +118,7 @@ class NixlArchiveScheduler:
         self._transactions: dict[str, _Transaction] = {}
         self._commands: list[dict[str, Any]] = []
         self._events: list[dict[str, Any]] = []
+        self._finalized: list[UnifiedKVFinalizedPrefix] = []
         self._tombstones: OrderedDict[str, tuple[bool, bytes]] = OrderedDict()
         # Unlike the bounded tombstones, this guard lives as long as its original
         # request. An evicted tombstone cannot resurrect a still-held request.
@@ -1075,6 +1077,17 @@ class NixlArchiveScheduler:
         group_ids = {group_id for group_id, _ in self._restore_groups(handoff).values()}
         restored = self._manager.restore_block_keys(original, sorted(group_ids))
         txn.reason = f"restored_keys={restored}"
+        self._finalized.append(
+            UnifiedKVFinalizedPrefix(
+                original, original.num_prompt_tokens, self._manager
+            )
+        )
+
+    def take_finalized(self) -> tuple[UnifiedKVFinalizedPrefix, ...]:
+        """Prefixes whose restore committed since the last call."""
+        finalized = tuple(self._finalized)
+        self._finalized.clear()
+        return finalized
 
     def _cancel(self, txn: _Transaction, reason: str) -> None:
         if txn.cancelled:

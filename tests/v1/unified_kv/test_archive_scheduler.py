@@ -1358,11 +1358,19 @@ def test_producer_restore_targets_homes_per_rank_and_rekeys_after_all_done(facto
     assert not state.manager.allocations and not state.manager.invalidated
     _send(state, "done", ranks=(0,))
     assert not state.manager.restored
+    assert not state.controller.take_finalized()
     _send(state, "done", ranks=(1,))
     assert state.manager.restored == [("p-request", (0,))]
     [ack] = state.controller.take_commands()
     assert (ack["kind"], ack["committed"], ack["no_transfer"]) == ("ack", True, False)
     assert not state.controller.pending
+    # The committed prompt is now stable and keyed: offered for export once.
+    [finalized] = state.controller.take_finalized()
+    original = state.controller._requests["p-request"]
+    assert finalized.request is original
+    assert finalized.num_tokens == original.num_prompt_tokens
+    assert finalized.kv_cache_manager is state.manager
+    assert not state.controller.take_finalized()
 
 
 @pytest.mark.parametrize(
@@ -1382,6 +1390,7 @@ def test_producer_restore_rejects_when_it_cannot_rekey(factory, config, reason):
     ]
     assert reason in commands[0]["reason"]
     assert not state.manager.restored
+    assert not state.controller.take_finalized()
 
 
 def test_consumer_restores_when_archive_is_disabled(factory):
