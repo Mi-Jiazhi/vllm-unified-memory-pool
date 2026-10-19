@@ -2,6 +2,8 @@
 
 2026-10-19 起草，同日按用户决定更新（§7）。前置工作：`pd_dsv4_run/PLAN_producer_prefix_cache_fix.md`（PC1 精确作废 + restore，已完成，未提交）。本文自包含，供新 session 接手执行。
 
+**执行现状（2026-10-19，详见 §9）**：M1（T0–T6）已实现并在 8×H20 上端到端验证：store 命中长度与本地 APC 相同，同实例与跨实例的字节核对 0 不同，精度在 A/A 内，TPOT 不变、TTFT/吞吐代价 <1%，store 命中的 TTFT 比重算低 79–86%；导出率在常规与顺序压力下 100%，并发压力下约 55%。实现与本文原设计有三处有意的偏离（§9.2）。M2（T7–T10）未开始，§9.7 记录了 M1 对它的影响。
+
 **目标**：P/D 分离 + unified KV（conserve pool）下，把一个请求结束后的完整前缀（prompt，以及可复用的生成内容）写进 Mooncake store，使后续请求（包括其他 P 实例，含 TP 规模不同的实例，§3.9）从 store 命中，减少 prefill 计算。
 
 **非目标**：
@@ -268,3 +270,153 @@ prompt 部分无条件保存（只要 finalize 成功）。
 - 端到端要固定 `PYTHONHASHSEED`（P、D、所有 P 实例都要一致，否则 store 的哈希链对不上；archive 也要求这一点）。
 - `/tmp/decode_reuse/check.py` 在 `/tmp` 下，可能被清理；正式开工时先拷到 `pd_dsv4_run/` 下的运行目录。
 - 本计划的所有改动都属于 fork 上的私有特性，不向上游开 PR；提交前由人逐行 review，提交说明写明 AI 协助。
+
+---
+
+## 9. 执行记录（2026-10-19）
+
+运行目录：`pd_dsv4_run/mooncake_store_20261019/`（脚本说明见 §9.8）。
+
+### 9.1 T0 结果
+
+**① 环境**。PyPI 的 `mooncake-transfer-engine` 链接 CUDA 12（`libcudart.so.12`），本环境是 CUDA 13，导入失败；改装 `mooncake-transfer-engine-cuda13==0.3.13.post1`。store 用独立的 pool owner（`mooncake_client`，64 GB）承载数据，vLLM 各 rank 只做请求方（`standalone-store`，`global_segment_size=0`），这样数据在实例退出后仍在，才能做跨实例、跨 TP 的验证。
+
+**② 不开 unified KV 的基线**（单机 TP=4，`MooncakeStoreConnector` 作为 `kv_both`）：
+
+| 场景 | 结果 |
+|---|---|
+| A 计算并按步保存，B（另一实例，本地 APC 关）加载 | 12K/32K 外部命中 12032/31232，与 A 的本地 APC 命中长度相同 |
+| A 重启后加载上一次启动存的 key | 同上，满命中 |
+| store 往返 | 213 个 key 的 put/get SHA 全部相同 |
+| B 的 store 命中 vs A 的本地命中 | 32K 128 token 完全相同（平均 TV 0.012）；12K（已知近似平局）在第 29 个 token 分叉，TV 0.069 |
+
+同时发现**上游按步保存有一个写后竞态**（与 unified KV 无关）：分块 prefill 中，滑动窗口类 group（SWA、压缩器 state）在窗口外的块会被回收并分给下一个 chunk，而上一个 chunk 的异步 put 可能还没读完。delay-free 只覆盖请求结束，不覆盖 prefill 中途的回收。在 put 前后各取一次 SHA，SWA group 约 37% 的 key 字节已变（压缩 KV/indexer 所在的 group 0 一直不变）；变了的值仍以正确的哈希写进 store，形成错误命中，T0b→T0c 的 20K/24K 首 token TV 达到 0.89/0.62 就是这个原因（诊断钩子拖慢了 put，放大了窗口）。这正是 §1.1 "边算边存不安全" 的直接证据；M1 的结束时导出不走按步保存，不受影响。非 unified 的按步保存路径本身未修。
+
+**③ 布局**。非 unified：一个 57 GB storage、块在最外层，帧 1,039,680 B，5 个 group 共用（HMA：一个块只属于一个 group，帧尾是小 group 的 padding）。unified KV 的 P：一个 storage，帧 216,000 B（`bytes_per_block`），42 个 group：group 0 为 indexer（41 层，块 256），1–21 为单层 C4A（bundle，共用物理块），22–31 为 SWA，32–41 为压缩器 state（块 4/8）。原地址模式（整帧）下，21 个 bundle group 每个 key 都存同一整帧，44K prompt 光 C4A 就约 3 GB；按层切片后每个 C4A key 只有 9,344 B（约 140 MB）。
+
+**④ warm 页存活**（M1c 与压力测试）：每次导出有 1,718（12K）/ 4,295（32K）/ 6,022（44K）个页不在原请求的块表里（warm 页交给 D 后表项变成远端哨兵），全部解析到仍带 key 的稳定块上。permutation 关时，这些块多半仍被同一请求的兄弟层持有；开时整块空闲但仍带 key。常规负载与顺序内存压力（P 容量约 100K token）下导出率均为 100%；并发压力下约 55%，放弃的全是 group 0 与 SWA 尾块，不是 C4A warm 页（§9.5 PR3）。
+
+**⑤ 跨 TP**（非 unified 布局）：TP=8 实例加载 TP=4 实例存入的 12K/32K/20K/24K，全部满命中（`put_step` 去重使 key 统一落在 `@tp_rank:0`，帧大小相同）。各 rank 字节比较：group 0（压缩 KV + indexer，从不回收）TP=4 下 337/337、TP=8 下 508/508 个 key 各 rank 完全一致；SWA/state group 有少量 key 各 rank 不同，但这些 key 正是被 ② 的竞态污染的（各 rank 取样时刻不同），不能据此判断是否复制。unified KV 下跨 TP 在单机上做不了：DSV4 放不进 2 卡，TP=8 的 P 会占满 8 卡、没有 D。key 的 TP 无关性与 TP 规模无关，结论同非 unified。
+
+### 9.2 实现与原设计的偏离
+
+1. **释放用"导出租约"，不用 delay-free + finalize 超时**（§3.2 第 3–5 条）。finalize 事件在 restore 提交的同一个调度步内交给 Mooncake；Mooncake 当场对要导出的块 `touch`（钉住），把块号写进导出的 `ReqMeta`；各 worker 都报告存完（worker metadata 跨 rank 聚合，不走 `finished_sending`）后释放。原请求的生命周期完全不变（Nixl 照常等 D 的终止通知再释放）。好处：没有 finalize 事件时（abort、D 拒绝 restore、超时）Mooncake 什么都不持有，不需要超时；导出慢也不拖住原请求。安全性来自"同一步钉住"：D 的终止通知在 restore ACK 之后才发，原请求在这一步一定还持有它的块。
+2. **只导出 replay 边界**（§3.3 的语义，掩码改为显式）。store 的默认掩码（dense retention）要求 SWA/state group 在每个 256 token 边界都有窗口尾块，而这些块在 prefill 中途就回收了，只剩空闲队列里带 key 的块；按默认掩码导出，任一中间尾块被重新分配就会放弃整个导出。改为只要求 prompt 最后一个对齐边界需要的页（`MooncakeStoreCoordinator.replay_mask`），并把掩码随 `ReqMeta.page_masks` 发给 worker，worker 只存钉住的页。DSV4 的 P 侧命中本来就是全有或全无，这与本地 APC 的行为一致。44K 的钉住块数从 17,372 降到 956。
+3. **按层切片对非 unified 布局也生效**。group 的值只包含它自己各层的页（合并相邻段），整帧模式只在 K/V 在外层等无法切片的布局下保留。
+
+另外两处为验证中发现的问题而加：
+
+- **每次 put/get 最多 512 个 key**（`max_keys_per_batch`）。TCP 传输一次几千个小 key 会溢出 lane 队列、整批失败（离线复现：8000 个 9 KB key 一次 put 必失败，分 512 一批全部成功）。端到端里即使分批，TCP 在 4 个 rank 并发时仍会断（两个 rank 的 lane 挂 67 s 后一直失败），最终改用 RDMA（GPUDirect，`nvidia_peermem` 已加载）：4 rank 并发 put 约 1.1 GB/s/rank、get 约 1.8 GB/s/rank，0 失败。分批同时修了加载路径原有的一个问题：某个子批失败后，后面没尝试的子批的块既没加载也没报错（rank 轮转可能让它们排在失败块之前），现在一并报告。
+- **lookup 先探测 chunk 0**。PA/PB 显示开 store 后 TTFT +3.3%、吞吐 −3%，主要来自 P 调度器线程上的同步 lookup：每个请求约 1.1 万个 key 的存在性查询（RPC 6–20 ms，p90 50 ms，加上 rank 0 上的 Python 拼 key 与命中计算）。full attention 类 group 的命中一定包含 chunk 0，所以先只查这些 group 的 chunk 0（约 40 个 key），缺任一个就返回 0；新 prompt 的 lookup 因此几乎不花时间。效果见 PA2/PB2（§9.5）。
+
+### 9.3 代码改动
+
+| 位置 | 改动 |
+|---|---|
+| `vllm/v1/unified_kv/finalize.py`（新） | `UnifiedKVFinalizedPrefix`（`pin(num_tokens, page_masks)`）与 `UnifiedKVExportLease`（`release()`） |
+| `nixl/archive_scheduler.py` | `_restore_keys` 补登记 key 后产生 finalize 事件；`take_finalized()` |
+| `nixl/base_scheduler.py`、`nixl/connector.py`、`base.py`、`multi_connector.py` | `take_unified_kv_finalized_prefixes()`、`on_unified_kv_finalized()`（base 默认空实现，Multi 汇总/广播） |
+| `vllm/v1/core/sched/scheduler.py` | `advance_unified_kv_archives` 之后、同一步内把 finalize 事件交给 connector |
+| `kv_cache_coordinator.py` / `kv_cache_manager.py` | `pin_export_blocks` / `release_export_blocks`：页先用原请求自己的块（须带该页的 key 且稳定），否则按 `(hash, group)` 找带 key 的稳定块；稳定 = `ref_cnt` 等于原请求持有数 + 其他导出的钉住数；每个物理块只钉一次；任一必需页找不到就整个放弃、不钉任何块 |
+| `block_pool.py` | `BlockHashToBlockMap.get_all_blocks` |
+| `mooncake/store/scheduler.py` | `save_on_finalize`：不按步保存、`request_finished` 不延迟释放、`on_unified_kv_finalized`（replay 掩码 + 钉住 + 导出 `ReqMeta`）、按 worker 数聚合完成后释放、`has_pending_exports` |
+| `mooncake/store/worker.py` | 按层切片地址（`_layer_slices`）；导出完成走 `MooncakeStoreWorkerMetadata`，不进 `finished_sending`；`page_masks`；`max_keys_per_batch` 分批与未尝试子批的错误报告；lookup 的 chunk-0 探测 |
+| `mooncake/store/data.py` | `ChunkedTokenDatabase.layer_slices`、`ReqMeta.is_export` / `page_masks`、`MooncakeStoreWorkerMetadata` |
+| `mooncake/store/coordinator.py` | `make_store_coordinator`（两端共用）、`replay_mask`、`prefix_group_ids` |
+| `mooncake/store/connector.py` | 转发 `on_unified_kv_finalized`、`update_connector_worker_meta`、`build_connector_worker_meta`、`has_pending_push_work` |
+| `pd_dsv4_run/run_unified_kv_pd_longbench.sh` | `UNIFIED_KV_PD_PREFILL_KV_TRANSFER_CONFIG` 可替换 P 的 connector 配置 |
+
+P 的 connector 配置：`MultiConnector[NixlConnector(kv_producer), MooncakeStoreConnector(kv_both, save_on_finalize=true, lookup_rpc_port=11)]`，`MOONCAKE_CONFIG_PATH` 指向 `mooncake_rdma.json`，`PYTHONHASHSEED=0`。D 不变。
+
+### 9.4 测试
+
+- 新增 `tests/v1/kv_connector/unit/test_mooncake_store_export.py`（13 个）：切片地址；packed storage 按 group 切片与 K/V 在外层时回退整帧；worker metadata 聚合；导出一次、所有 worker 报完才释放；钉不住时不导出；不延迟释放；未开 `save_on_finalize` 时忽略；worker 不把导出报成 `finished_sending`；导出只存钉住的页；put 分批；get 子批失败时报告未尝试的块；新 prompt 的 lookup 只探测 chunk 0。
+- `tests/v1/unified_kv/test_c4a_permutation_manager.py` 新增 4 个（真实 producer KVCacheManager + bundle）：warm 页整块释放 / 被兄弟层持有两种情况都解析到原块且每块只钉一次、释放后 key 仍可命中；块被重新分配时拒绝且不改任何引用计数、掩码外的页不需要；被其他持有者引用的块不算稳定、并发导出可以共享钉住。
+- `tests/v1/unified_kv/test_archive_scheduler.py`：restore 全部 rank 完成后才产生 finalize 事件且只产生一次；restore 被拒时不产生。
+- `test_mooncake_store_worker.py`：一个原有测试的期望改为同时报告未尝试的子批（行为有意改变）。
+- Mooncake 四个测试文件 116 个全部通过；CPU 回归 `tests/v1/unified_kv` + `tests/v1/core` 的失败集合与基线完全相同（88 个原有失败），1928 个通过。
+
+### 9.5 端到端结果（8×H20，P、D 各 TP=4+EP，NIXL PULL + peer fetch + conserve + restore，置换关，store 走 RDMA）
+
+**M1c：导出 → 清空 P 本地缓存 → 从 store 加载**（`UNIFIED_KV_PAGE_HASH_ALL=1`）：
+
+| prompt | 首次（miss） | 清空后（store） | 再发（本地） | 导出耗时 | 钉住块 |
+|---|---|---|---|---|---|
+| 12K | 0 | 外部 12032 | 本地 12032 | 0.15 s | 331 |
+| 32K | 0 | 外部 31232 | 本地 31232 | 0.34 s | 706 |
+| 44K | 0 | 外部 44032 | 本地 44032 | 0.47 s | 956 |
+
+- 字节：store 命中范围内全部 42 个 group、4 个 rank 的页与首次 prefill 逐字节一致：119,756 / 310,856 / 438,256 页，0 不同。store 往返 29,273 个 key，117,092 次 get 全部一致。
+- 已存在的前缀再次导出只做存在性检查，16–63 ms。
+- 精度（首个不同 token 之前的 top-5 TV 均值）：store vs 本地 32K 0.048、44K 0.047，与 miss vs 本地（0.049、0.044）同一水平；12K 是已知近似平局的 prompt（miss vs 本地同样 0.46）。
+
+**M1d：跨实例**（新启动的 P/D，store 保留 M1c 的数据）：首次请求即外部满命中 12032/31232/44032；加载的页与 M1c 首次 prefill 逐字节一致（同上页数，0 不同）。跨实例 store 命中 vs store 命中的 TV 0.028/0.045/0.036。
+
+**性能**（无诊断；`perf_driver.py` distinct 负载：32 条不同的 16K prompt，并发 8，128 token；之后用流式请求测单请求 TTFT）：
+
+| 启动 | store | TPOT 均值 / p90 | TTFT 均值 | 吞吐 |
+|---|---|---|---|---|
+| PA | 开 | 11.83 / 12.61 ms | 12.95 s | 0.508 req/s |
+| PB | 关 | 11.87 / 12.48 ms | 12.54 s | 0.523 req/s |
+| PA2（+ chunk-0 探测） | 开 | 11.89 / 12.34 ms | 12.62 s | 0.520 req/s |
+| PB2 | 关 | 12.18 / 12.73 ms | 12.52 s | 0.522 req/s |
+
+store 关的两次启动（PB、PB2）给出 A/A 范围：TTFT 12.52–12.54 s，吞吐 0.522–0.523，TPOT 11.87–12.18 ms。加上 chunk-0 探测后，store 开（PA2）的 TTFT 高 0.7%、吞吐低 0.5%，TPOT 在 A/A 范围内，满足 §5 "TPOT 不变、TTFT/吞吐代价 2% 以内"。没有探测时（PA）分别是 +3.3% / −3.0%。
+
+单请求 TTFT（PA，空载）：
+
+| prompt | miss | store 命中 | 本地命中 |
+|---|---|---|---|
+| 12K | 1.87 s | 0.39 s | 0.33 s |
+| 32K | 4.29 s | 0.71 s | 0.57 s |
+| 44K | 6.45 s | 0.91 s | 0.72 s |
+
+**内存压力**（`UKV_P_BLOCKS=38000`，P 约 100K token；先发 A，再发 X 条 20K 填充，再发 A）：
+
+| X（填充 token） | PR1 置换关：A 第二次 | PR2 置换开：A 第二次 |
+|---|---|---|
+| 0 | 本地 19456，TTFT 0.42 s | 本地 19456，0.46 s |
+| 3（58K） | 本地 19712，0.42 s | 本地 19712，0.42 s |
+| 5（99K） | 本地 0，**store 19200**，0.52 s | 本地 0，**store 19200**，0.53 s |
+
+两次运行各 14 个导出、0 放弃（第 15 个 restore 是不足一个 256 边界的 warmup 请求，没有可导出的内容）。本地缓存被挤掉之后，store 以接近本地命中的 TTFT 补回了前缀（miss 约 2.6 s）。
+
+**PR3：并发 + 内存压力 + 置换开**（`concurrency_driver.py`：distinct 16×8K、multiturn 8×12K、abort 8×12K，各两轮）：
+
+- 57 个 restore 全部提交（56 个请求 + warmup；abort 第一轮的 8 个请求不 restore，也不导出）。
+- 导出 31 个、放弃 25 个，导出率约 55%。放弃原因：18 个 `unpinnable_page:group=0`，7 个 `unpinnable_page:group=22`；**没有一个是 C4A warm 页**。group 0（indexer / 压缩 KV，full 传输）和 SWA 窗口尾块在 handoff 后由 P 释放（D 持有副本），并发 prefill 在 restore 提交前把这些块重新分配掉了。
+- 第二轮从 store 加载 114,296 个 key（240 个子批），0 失败。
+
+结论：常规与顺序压力下导出率 100%，并发压力下 55%。放弃的页 D 上都有副本，所以 T10 的"restore 事务里由 D 补写"仍然适用，只是对象不是原计划设想的 C4A warm 页，而是 group 0 和 SWA 尾块。
+
+### 9.6 已知问题
+
+- 非 unified 的按步保存竞态（§9.1 ②）未修。修法是把 prefill 中途回收的窗口块也纳入 delay-free，或者同样改成结束时导出。
+- Mooncake TCP 传输在 vLLM worker 内多 rank 并发时不可靠，生产上需用 RDMA。
+- unified KV 下的跨 TP 验证受单机 8 卡限制（§9.1 ⑤）。
+- 12K 测试 prompt 是近似平局，不能作为精度回归证据（前置计划 §5.5 同）。
+
+### 9.7 M2 状态
+
+M2（T7 restore 尾部扩展、T8 保存策略、T10 补写）未开始。M1 的经验对它的影响：
+
+- T10（补写）在并发压力下仍然需要（PR3 导出率 55%），但对象要改：放弃全部来自 group 0 和 SWA 尾块（handoff 后由 P 释放、D 持有副本），C4A warm 页的块在 restore 提交时都还在。补写只需让 D 在 restore 事务里多写这几类页。
+- T7 的前提成立：`worker_lru` 只在 prompt 页里选 victim（`victim_page < prompt_logical_pages`），生成页不会被写回 P，§3.4 "生成页都由 D 持有" 成立。
+- T7 可以直接复用 M1 的导出路径：合并请求提交后产生一个覆盖 prompt + 生成的 finalize 事件，`pin` 解析块、Mooncake 导出；replay 掩码换成合并请求的边界即可。
+
+### 9.8 运行手册
+
+| 脚本（`mooncake_store_20261019/`） | 用途 |
+|---|---|
+| `master.sh <log_dir> [pool] [tcp\|rdma] [device]` | 重启 master（:50051）与 pool owner（:50052）；会杀掉旧的二进制（`bin/` 下的入口会 exec 包目录里的真二进制） |
+| `serve.sh`、`store_driver.py` | 非 unified 的单机基线（T0） |
+| `run_pd.sh <name> <conserve> <apc> <permute> <restore> <store> [VAR=val...]` | unified P/D；store=1 时 P 用 MultiConnector，必要时启动 store（RDMA） |
+| `export_driver.py` | miss → reset → store → local 四个阶段，记录本地/外部命中、TTFT、logprobs |
+| `pressure_store_driver.py` | 内存压力：A、X 条填充、A |
+| `combo_driver.py` | 一次启动里依次跑多个 driver |
+| `analyze_export.py <run> [<base_run>]` | 命中表、导出/restore 统计、字节核对（可跨实例）、store 往返、TV |
+| `bench_store_keys.py` | Mooncake 传输的离线微基准（TCP/RDMA、批大小、混合值大小） |
+| `hooks/sitecustomize.py` | `UKV_MC_LAYOUT=1` 打印布局；`UKV_MC_SHA=<dir>` 记录 put/get 的 SHA；`UKV_MC_RANKSHA=1` 各 rank 全量哈希 |
+| `queue_*.sh` | 本轮的排队脚本 |
+
+注意：运行中不要原地编辑正在执行的 bash 脚本（bash 按偏移增量读取，M1b 第一次就因此作废）；启动前确认 shell 里没有残留的 `CUDA_VISIBLE_DEVICES`（MPS 守护进程会继承它，客户端只看到一张卡）；`PAGE_HASH_ALL` 会让 TTFT 数字失真，只用于字节核对。
