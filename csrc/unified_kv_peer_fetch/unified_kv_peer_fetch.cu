@@ -282,6 +282,9 @@ struct UkvPersistentArgs {
   uint32_t* done_count;
   int use_tma;
   int copy_mode;
+  // Page slots in the pipelined engines' shared-memory ring. Mode 6 fits it
+  // to the page size; the other pipelined modes use UKV_PIPELINE_SLOTS.
+  uint32_t pipeline_slots;
   UkvCopyArgs copy;
   uint32_t tma_tile_columns;
   // Optional per-stage cycle counters (UKV_DEBUG_TIMING); nullptr in
@@ -478,36 +481,13 @@ __global__ void ukv_mark_miss_pages_kernel(
   }
 }
 
-__global__ void ukv_count_miss_pages_kernel(
-    const uint32_t* __restrict__ page_bitmap, int num_requests,
-    int32_t* __restrict__ request_counts) {
-  const int request_index = blockIdx.x;
-  if (request_index >= num_requests) {
-    return;
-  }
-  const uint32_t* words = page_bitmap + static_cast<int64_t>(request_index) *
-                                            UKV_BITMAP_WORDS_PER_REQUEST;
-  int local = 0;
-  for (int w = threadIdx.x; w < UKV_BITMAP_WORDS_PER_REQUEST; w += blockDim.x) {
-    local += __popc(words[w]);
-  }
-  __shared__ int s_total;
-  if (threadIdx.x == 0) {
-    s_total = 0;
-  }
-  __syncthreads();
-  atomicAdd(&s_total, local);
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    request_counts[request_index] = s_total;
-  }
-}
-
-// Prefix-sum the counts, wait for the shared slot, emit the payload, publish.
+// Count, prefix-sum, wait for the shared slot, emit the payload, publish.
 // A single block keeps the CSR scan and the release store trivially ordered.
+// One warp per request counts and later emits that request's pages: each lane
+// owns a contiguous run of bitmap words, so a warp scan of the lanes'
+// popcounts places every lane's pages in ascending order.
 __global__ void ukv_publish_miss_pages_kernel(
     uint32_t* __restrict__ page_bitmap,
-    const int32_t* __restrict__ request_counts,
     const uint64_t* __restrict__ prefill_request_ids, int num_requests,
     uint32_t fetch_seq, uint32_t layer_index, uint32_t staging_slot_base,
     FetchRequest* __restrict__ request, FetchControl* __restrict__ control,
@@ -515,17 +495,43 @@ __global__ void ukv_publish_miss_pages_kernel(
     int32_t* __restrict__ page_ids_out,  // [max_miss_pages], decode-local
     int32_t* __restrict__ total_out, int max_miss_pages, int slot_wait_iters,
     int publish, uint64_t* debug_ts) {
+  constexpr int kWordsPerLane = UKV_BITMAP_WORDS_PER_REQUEST / 32;
+  static_assert(UKV_BITMAP_WORDS_PER_REQUEST % 32 == 0,
+                "bitmap rows must split evenly across a warp");
   __shared__ int32_t s_offsets[UKV_MAX_BATCH_REQUESTS + 1];
   // A fault here means "this round produces nothing usable" rather than a
   // trap: trapping would tear down the whole CUDA context for a condition
   // that is local to one decode step's miss-page batch.
   __shared__ int s_skip_wire;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int num_warps = static_cast<int>(blockDim.x) >> 5;
+
+  for (int r = warp; r < num_requests; r += num_warps) {
+    const uint32_t* words =
+        page_bitmap + static_cast<int64_t>(r) * UKV_BITMAP_WORDS_PER_REQUEST +
+        lane * kWordsPerLane;
+    int32_t count = 0;
+#pragma unroll
+    for (int k = 0; k < kWordsPerLane; ++k) {
+      count += __popc(words[k]);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      count += __shfl_down_sync(0xffffffffu, count, offset);
+    }
+    if (lane == 0) {
+      s_offsets[r] = count;
+    }
+  }
+  __syncthreads();
 
   if (threadIdx.x == 0) {
     int32_t running = 0;
     for (int r = 0; r < num_requests; ++r) {
+      const int32_t count = s_offsets[r];
       s_offsets[r] = running;
-      running += request_counts[r];
+      running += count;
     }
     s_offsets[num_requests] = running;
     const bool overflow = running > max_miss_pages;
@@ -567,25 +573,43 @@ __global__ void ukv_publish_miss_pages_kernel(
     }
   }
 
-  // One thread per request emits that request's pages in ascending order.
-  // On overflow every s_offsets[r] was zeroed above, so this loop is a no-op.
-  for (int r = threadIdx.x; r < num_requests; r += blockDim.x) {
-    const uint32_t* words =
-        page_bitmap + static_cast<int64_t>(r) * UKV_BITMAP_WORDS_PER_REQUEST;
-    int32_t cursor = s_offsets[r];
+  // Emit, then clear each lane's own words for the ring slot's next reuse.
+  // On overflow every s_offsets[r] was zeroed above, so nothing is emitted.
+  for (int r = warp; r < num_requests; r += num_warps) {
+    uint32_t* words = page_bitmap +
+                      static_cast<int64_t>(r) * UKV_BITMAP_WORDS_PER_REQUEST +
+                      lane * kWordsPerLane;
+    uint32_t bits[kWordsPerLane];
+    int32_t count = 0;
+#pragma unroll
+    for (int k = 0; k < kWordsPerLane; ++k) {
+      bits[k] = words[k];
+      count += __popc(bits[k]);
+    }
+    int32_t inclusive = count;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const int32_t up = __shfl_up_sync(0xffffffffu, inclusive, offset);
+      if (lane >= offset) {
+        inclusive += up;
+      }
+    }
+    int32_t cursor = s_offsets[r] + inclusive - count;
     const int32_t end = s_offsets[r + 1];
-    for (int w = 0; w < UKV_BITMAP_WORDS_PER_REQUEST && cursor < end; ++w) {
-      uint32_t bits = words[w];
-      while (bits != 0u) {
-        const int bit = __ffs(static_cast<int>(bits)) - 1;
-        bits &= bits - 1u;
-        const int32_t page_id = w * 32 + bit;
+#pragma unroll
+    for (int k = 0; k < kWordsPerLane; ++k) {
+      uint32_t word = bits[k];
+      while (word != 0u && cursor < end) {
+        const int bit = __ffs(static_cast<int>(word)) - 1;
+        word &= word - 1u;
+        const int32_t page_id = (lane * kWordsPerLane + k) * 32 + bit;
         page_ids_out[cursor] = page_id;
         if (publish_wire) {
           request->logical_page_ids[cursor] = static_cast<uint32_t>(page_id);
         }
         ++cursor;
       }
+      words[k] = 0u;
     }
   }
   __syncthreads();
@@ -599,15 +623,6 @@ __global__ void ukv_publish_miss_pages_kernel(
     __threadfence_system();
     ukv_release_store_u32(&control->request_ready, 1u);
     ukv_debug_stamp(debug_ts, 9);
-  }
-
-  // Clear the bitmap for the ring slot's next reuse. The emit loop above
-  // finished before the __syncthreads() at its end, so no thread is still
-  // reading it. This removes a host-side zero_() fill launch per call.
-  const int64_t bitmap_words =
-      static_cast<int64_t>(num_requests) * UKV_BITMAP_WORDS_PER_REQUEST;
-  for (int64_t i = threadIdx.x; i < bitmap_words; i += blockDim.x) {
-    page_bitmap[i] = 0u;
   }
 }
 
@@ -690,6 +705,147 @@ __global__ void ukv_map_staging_token_indices_kernel(
   if (lane == 0) {
     staging_token_counts[row] = written;
   }
+}
+
+// Same mapping, one block per token row. The warp-per-row kernel walks a
+// 2048-wide row in 64 dependent steps on one warp, and a decode batch of a
+// few rows leaves almost every SM idle. Here warp w owns a contiguous run of
+// 32-column chunks, so the stable compaction is a ballot rank inside each
+// chunk plus a block scan over the per-warp totals, and the request's page
+// list is staged in shared memory for the binary searches.
+constexpr int kMapRowWarps = 16;
+constexpr int kMapRowMaxChunks = 8;  // per warp: top-k up to 16 * 8 * 32
+constexpr int kMapRowSmemPages = 4096;
+
+__global__ void __launch_bounds__(kMapRowWarps * 32)
+    ukv_map_staging_token_indices_row_kernel(
+        const int32_t* __restrict__ topk_indices,
+        const bool* __restrict__ is_remote, const bool* __restrict__ is_valid,
+        const int32_t* __restrict__ token_to_request,
+        const int32_t* __restrict__ request_page_offsets,
+        const int32_t* __restrict__ logical_page_ids, int topk,
+        int storage_block_size, int32_t staging_slot_base,
+        int32_t* __restrict__ staging_token_indices,
+        int32_t* __restrict__ staging_token_counts,
+        FetchControl* __restrict__ control) {
+  __shared__ int32_t s_pages[kMapRowSmemPages];
+  __shared__ int32_t s_warp_totals[kMapRowWarps];
+  const int row = blockIdx.x;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const bool row_valid = (is_valid == nullptr) || is_valid[row];
+  int32_t begin = 0;
+  int32_t num_pages = 0;
+  if (row_valid) {
+    const int32_t request_index = token_to_request[row];
+    begin = request_page_offsets[request_index];
+    num_pages = request_page_offsets[request_index + 1] - begin;
+  }
+  const bool staged = num_pages <= kMapRowSmemPages;
+  if (staged) {
+    for (int i = threadIdx.x; i < num_pages; i += blockDim.x) {
+      s_pages[i] = logical_page_ids[begin + i];
+    }
+  }
+  __syncthreads();
+  const int32_t* pages = staged ? s_pages : logical_page_ids + begin;
+
+  const int64_t row_base = static_cast<int64_t>(row) * topk;
+  const int chunks = (topk + 31) / 32;
+  const int chunks_per_warp = (chunks + kMapRowWarps - 1) / kMapRowWarps;
+  const int first_chunk = warp * chunks_per_warp;
+  int32_t values[kMapRowMaxChunks];
+  uint32_t kept[kMapRowMaxChunks];
+  int32_t warp_total = 0;
+#pragma unroll
+  for (int k = 0; k < kMapRowMaxChunks; ++k) {
+    values[k] = UKV_UNSELECTED_SLOT;
+    kept[k] = 0u;
+    const int chunk = first_chunk + k;
+    // Warp-uniform: every lane reaches the ballot below or none does.
+    if (k >= chunks_per_warp || chunk >= chunks) {
+      continue;
+    }
+    const int col = chunk * 32 + lane;
+    bool keep = false;
+    if (row_valid && col < topk && is_remote[row_base + col]) {
+      const int32_t token_index = topk_indices[row_base + col];
+      if (token_index >= 0) {
+        const int32_t logical_page = token_index / storage_block_size;
+        int32_t lo = 0;
+        int32_t hi = num_pages;
+        while (lo < hi) {
+          const int32_t mid = (lo + hi) >> 1;
+          if (pages[mid] < logical_page) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+        if (lo >= num_pages || pages[lo] != logical_page) {
+          ukv_raise_fault(control, UKV_FAULT_PAGE_NOT_IN_PLAN, logical_page);
+        } else {
+          values[k] = (staging_slot_base + begin + lo) * storage_block_size +
+                      token_index % storage_block_size;
+          keep = true;
+        }
+      }
+    }
+    kept[k] = __ballot_sync(0xffffffffu, keep);
+    warp_total += __popc(kept[k]);
+  }
+  if (lane == 0) {
+    s_warp_totals[warp] = warp_total;
+  }
+  __syncthreads();
+  int32_t base = 0;
+  int32_t total = 0;
+#pragma unroll
+  for (int w = 0; w < kMapRowWarps; ++w) {
+    const int32_t value = s_warp_totals[w];
+    base += w < warp ? value : 0;
+    total += value;
+  }
+  const uint32_t below = (1u << lane) - 1u;
+#pragma unroll
+  for (int k = 0; k < kMapRowMaxChunks; ++k) {
+    if ((kept[k] >> lane) & 1u) {
+      staging_token_indices[row_base + base + __popc(kept[k] & below)] =
+          values[k];
+    }
+    base += __popc(kept[k]);
+  }
+  for (int col = total + threadIdx.x; col < topk; col += blockDim.x) {
+    staging_token_indices[row_base + col] = UKV_UNSELECTED_SLOT;
+  }
+  if (threadIdx.x == 0) {
+    staging_token_counts[row] = total;
+  }
+}
+
+void ukv_launch_map_staging_token_indices(
+    const int32_t* topk_indices, const bool* is_remote, const bool* is_valid,
+    const int32_t* token_to_request, const int32_t* request_page_offsets,
+    const int32_t* logical_page_ids, int num_tokens, int topk,
+    int storage_block_size, int32_t staging_slot_base,
+    int32_t* staging_token_indices, int32_t* staging_token_counts,
+    FetchControl* control, cudaStream_t stream) {
+  if (topk <= kMapRowWarps * kMapRowMaxChunks * 32) {
+    ukv_map_staging_token_indices_row_kernel<<<num_tokens, kMapRowWarps * 32,
+                                               0, stream>>>(
+        topk_indices, is_remote, is_valid, token_to_request,
+        request_page_offsets, logical_page_ids, topk, storage_block_size,
+        staging_slot_base, staging_token_indices, staging_token_counts,
+        control);
+    return;
+  }
+  constexpr int kThreads = 128;
+  const int warps_per_block = kThreads / 32;
+  const int blocks = (num_tokens + warps_per_block - 1) / warps_per_block;
+  ukv_map_staging_token_indices_kernel<<<blocks, kThreads, 0, stream>>>(
+      topk_indices, is_remote, is_valid, token_to_request, request_page_offsets,
+      logical_page_ids, num_tokens, topk, storage_block_size, staging_slot_base,
+      staging_token_indices, staging_token_counts, control);
 }
 
 // ---------------------------------------------------------------------------
@@ -1566,9 +1722,10 @@ __device__ void ukv_pc_pipeline_copy(const UkvPersistentArgs& args,
                                      uint32_t* __restrict__ phase) {
   extern __shared__ __align__(128) uint8_t ukv_smem[];
   const uint32_t slot_pitch = (args.payload_bytes + 127u) & ~127u;
+  const uint32_t num_slots = args.pipeline_slots;
   uint8_t* const bufs = ukv_smem;
   uint64_t* const mbars =
-      reinterpret_cast<uint64_t*>(ukv_smem + UKV_PIPELINE_SLOTS * slot_pitch);
+      reinterpret_cast<uint64_t*>(ukv_smem + num_slots * slot_pitch);
   __shared__ uint64_t s_dst_offs[UKV_PIPELINE_SLOTS];
   constexpr uint32_t kBatch = 32;  // one entry per producer-warp lane
   // Double-buffered resolve entries; consumers read `parity` while the
@@ -1583,8 +1740,7 @@ __device__ void ukv_pc_pipeline_copy(const UkvPersistentArgs& args,
   const uint32_t lane = tid % 32u;
   const uint32_t kWorkers = blockDim.x / 32u - 1u;  // warps 1..N-1 consume
   const uint32_t worker = warp - 1u;
-  const uint32_t kRing =
-      (UKV_PIPELINE_SLOTS - worker + kWorkers - 1u) / kWorkers;
+  const uint32_t kRing = (num_slots - worker + kWorkers - 1u) / kWorkers;
   const bool is_producer = (warp == 0u);
   const bool is_consumer = !is_producer && lane == 0u;
   (void)layer_index;
@@ -2668,8 +2824,8 @@ __global__ __launch_bounds__(320) void ukv_peer_fetch_persistent_kernel(
     if (threadIdx.x == 0) {
       const uint32_t slot_pitch = (args.payload_bytes + 127u) & ~127u;
       uint64_t* mbars = reinterpret_cast<uint64_t*>(
-          ukv_smem + UKV_PIPELINE_SLOTS * slot_pitch);
-      for (uint32_t j = 0; j < static_cast<uint32_t>(UKV_PIPELINE_SLOTS); ++j) {
+          ukv_smem + args.pipeline_slots * slot_pitch);
+      for (uint32_t j = 0; j < args.pipeline_slots; ++j) {
         ukv_mbarrier_init(&mbars[j], 1u);
         s_tma_phase[j] = 0u;
       }
@@ -2829,6 +2985,10 @@ __global__ __launch_bounds__(320) void ukv_peer_fetch_persistent_kernel(
           ukv_split_pipeline_copy(args, snapshot, request_count, total_pages,
                                   layer_index, layer_offset, s_tma_phase);
         }
+        // Modes 5-7 drain their stores from several warps; each issuer has
+        // waited on its own bulk groups, and the CTA joins before thread 0
+        // counts it complete.
+        __syncthreads();
       } else if ((args.copy_mode == 2 || args.copy_mode == 4) &&
                  args.use_tma != 0) {
         ukv_hybrid_pipeline_copy(args, snapshot, request_count, total_pages,
@@ -3568,7 +3728,6 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
   // num_requests rows of each buffer.
   struct PublishBuffers {
     torch::Tensor page_bitmap;
-    torch::Tensor request_counts;
     torch::Tensor request_page_offsets;
     torch::Tensor logical_page_ids;
     torch::Tensor total_pages;
@@ -3588,7 +3747,6 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
       for (auto& set : ring_sets) {
         set.page_bitmap = torch::zeros(
             {UKV_MAX_BATCH_REQUESTS, UKV_BITMAP_WORDS_PER_REQUEST}, options);
-        set.request_counts = torch::empty({UKV_MAX_BATCH_REQUESTS}, options);
         set.request_page_offsets =
             torch::empty({UKV_MAX_BATCH_REQUESTS + 1}, options);
         set.logical_page_ids = torch::empty({UKV_MAX_MISS_PAGES}, options);
@@ -3602,7 +3760,6 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
     // writes total_pages unconditionally, so a reused set is already clean.
   }
   auto& page_bitmap = buffers->page_bitmap;
-  auto& request_counts = buffers->request_counts;
   auto& request_page_offsets = buffers->request_page_offsets;
   auto& logical_page_ids = buffers->logical_page_ids;
   auto& total_pages = buffers->total_pages;
@@ -3624,13 +3781,8 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
         static_cast<int>(num_requests), static_cast<int>(storage_block_size),
         reinterpret_cast<uint32_t*>(page_bitmap.data_ptr<int32_t>()), control);
   }
-  ukv_count_miss_pages_kernel<<<static_cast<int>(num_requests), 256, 0,
-                                stream>>>(
-      reinterpret_cast<const uint32_t*>(page_bitmap.const_data_ptr<int32_t>()),
-      static_cast<int>(num_requests), request_counts.data_ptr<int32_t>());
   ukv_publish_miss_pages_kernel<<<1, 256, 0, stream>>>(
       reinterpret_cast<uint32_t*>(page_bitmap.data_ptr<int32_t>()),
-      request_counts.const_data_ptr<int32_t>(),
       reinterpret_cast<const uint64_t*>(prefill_request_ids.const_data_ptr()),
       static_cast<int>(num_requests), static_cast<uint32_t>(fetch_seq),
       static_cast<uint32_t>(layer_index),
@@ -3949,11 +4101,7 @@ std::tuple<torch::Tensor, torch::Tensor> ukv_map_staging_token_indices(
     return {staging_token_indices, staging_token_counts};
   }
 
-  constexpr int kThreads = 128;
-  const int warps_per_block = kThreads / 32;
-  const int blocks = (num_tokens + warps_per_block - 1) / warps_per_block;
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  ukv_map_staging_token_indices_kernel<<<blocks, kThreads, 0, stream>>>(
+  ukv_launch_map_staging_token_indices(
       topk_indices.const_data_ptr<int32_t>(), is_remote.const_data_ptr<bool>(),
       is_valid_ptr, token_to_request.const_data_ptr<int32_t>(),
       request_page_offsets.const_data_ptr<int32_t>(),
@@ -3962,7 +4110,8 @@ std::tuple<torch::Tensor, torch::Tensor> ukv_map_staging_token_indices(
       static_cast<int32_t>(staging_slot_base),
       staging_token_indices.data_ptr<int32_t>(),
       staging_token_counts.data_ptr<int32_t>(),
-      reinterpret_cast<FetchControl*>(control_ptr));
+      reinterpret_cast<FetchControl*>(control_ptr),
+      at::cuda::getCurrentCUDAStream());
   CHECK_CUDA(cudaGetLastError());
   return {staging_token_indices, staging_token_counts};
 }
@@ -4012,11 +4161,7 @@ void ukv_map_staging_token_indices_out(
   }
   const bool* is_valid_ptr = ukv_optional_mask(is_valid, num_tokens);
 
-  constexpr int kThreads = 128;
-  const int warps_per_block = kThreads / 32;
-  const int blocks = (num_tokens + warps_per_block - 1) / warps_per_block;
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  ukv_map_staging_token_indices_kernel<<<blocks, kThreads, 0, stream>>>(
+  ukv_launch_map_staging_token_indices(
       topk_indices.const_data_ptr<int32_t>(), is_remote.const_data_ptr<bool>(),
       is_valid_ptr, token_to_request.const_data_ptr<int32_t>(),
       request_page_offsets.const_data_ptr<int32_t>(),
@@ -4025,7 +4170,8 @@ void ukv_map_staging_token_indices_out(
       static_cast<int32_t>(staging_slot_base),
       staging_token_indices.data_ptr<int32_t>(),
       staging_token_counts.data_ptr<int32_t>(),
-      reinterpret_cast<FetchControl*>(control_ptr));
+      reinterpret_cast<FetchControl*>(control_ptr),
+      at::cuda::getCurrentCUDAStream());
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -4477,6 +4623,26 @@ void ukv_collect_writeback_timing(bool stopped) {
   snapshot.counts = *host_counts;
 }
 
+// Most page slots (each with its mbarrier) the persistent kernel's dynamic
+// shared memory holds next to its static allocation, capped at
+// UKV_PIPELINE_SLOTS.
+uint32_t ukv_fit_pipeline_slots(size_t slot_pitch, bool timing, int device) {
+  int optin = 0;
+  CHECK_CUDA(cudaDeviceGetAttribute(
+      &optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+  cudaFuncAttributes attr{};
+  CHECK_CUDA(cudaFuncGetAttributes(
+      &attr, timing ? reinterpret_cast<const void*>(
+                          &ukv_peer_fetch_persistent_kernel<true, false>)
+                    : reinterpret_cast<const void*>(
+                          &ukv_peer_fetch_persistent_kernel<false, false>)));
+  const size_t limit = static_cast<size_t>(optin);
+  const size_t available =
+      limit > attr.sharedSizeBytes ? limit - attr.sharedSizeBytes : 0;
+  return static_cast<uint32_t>(std::min<size_t>(
+      UKV_PIPELINE_SLOTS, available / (slot_pitch + sizeof(uint64_t))));
+}
+
 template <bool Timing, bool CandidateEngine>
 void ukv_launch_persistent_instance(const UkvPersistentArgs& args, int blocks,
                                     int threads, size_t shared_bytes,
@@ -4869,6 +5035,7 @@ void ukv_prefill_start_worker(
   g_worker.stamp = 0;
 
   size_t shared_bytes = 0;
+  uint32_t pipeline_slots = UKV_PIPELINE_SLOTS;
   g_worker.use_tma = 0;
   g_worker.tma_tile_columns = 0;
 #if defined(UKV_ENABLE_TMA)
@@ -4921,9 +5088,23 @@ void ukv_prefill_start_worker(
       // mbarrier per slot after the buffers.
       const size_t slot_pitch =
           (static_cast<size_t>(payload_bytes) + 127u) & ~size_t{127u};
-      shared_bytes = UKV_PIPELINE_SLOTS * slot_pitch;
+      if (copy_mode == 6) {
+        // Large pages get fewer, larger slots: the bytes in flight, not the
+        // slot count, set the copy throughput.
+        pipeline_slots = ukv_fit_pipeline_slots(
+            slot_pitch, writeback_timing_capacity > 0,
+            static_cast<int>(prefill_device));
+        const uint32_t consumers =
+            static_cast<uint32_t>(persistent_threads) / 32u - 1u;
+        TORCH_CHECK(pipeline_slots >= consumers, "copy_mode 6 fits ",
+                    pipeline_slots, " slots of ", payload_bytes,
+                    "-byte pages in shared memory but needs one per consumer "
+                    "warp (",
+                    consumers, ")");
+      }
+      shared_bytes = pipeline_slots * slot_pitch;
       if (copy_mode == 1 || copy_mode == 3 || copy_mode >= 5) {
-        shared_bytes += UKV_PIPELINE_SLOTS * sizeof(uint64_t);
+        shared_bytes += pipeline_slots * sizeof(uint64_t);
       }
     } else {
       shared_bytes =
@@ -5023,6 +5204,7 @@ void ukv_prefill_start_worker(
   args.swapped_block_ring_capacity = g_worker.swapped_block_ring_capacity;
   args.use_tma = g_worker.use_tma;
   args.copy_mode = static_cast<int>(copy_mode);
+  args.pipeline_slots = pipeline_slots;
   args.copy = UkvCopyArgs{args.packed_base,
                           args.staging_base,
                           args.packed_bytes,

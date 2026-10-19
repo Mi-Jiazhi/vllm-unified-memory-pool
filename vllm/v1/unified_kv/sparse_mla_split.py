@@ -10,6 +10,11 @@ missing ones into the staging arena, attends those in a second pass, and
 merges both passes by log-sum-exp. There is no sliding window and no
 attention sink, so the remote pass sees only staged pages and the merge is
 the whole epilogue.
+
+With the token buffer on, a selected token of a non-resident page that the
+buffer holds is attended locally from its buffer slot, and after the remote
+pass the step's still-missing tokens are copied from staging into the buffer
+(inline only; see :mod:`vllm.v1.unified_kv.token_buffer`).
 """
 
 from __future__ import annotations
@@ -28,8 +33,10 @@ from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache, get_mla_metad
 from vllm.v1.unified_kv.config import get_unified_kv_config
 from vllm.v1.unified_kv.detect_kernel import detect_kernel_module
 from vllm.v1.unified_kv.miss_detection import MissDetectionResult
+from vllm.v1.unified_kv.miss_record import get_miss_recorder
 from vllm.v1.unified_kv.peer_fetch import (
     UKV_FAULT_HOST_INELIGIBLE,
+    UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT,
     UKV_PEER_FETCH_FAULT_CTX_KEY,
     PeerFetchFault,
     PeerFetchUnavailable,
@@ -38,19 +45,30 @@ from vllm.v1.unified_kv.split_attention import (
     assert_disjoint_cover,
     fused_merge_and_sink,
 )
+from vllm.v1.unified_kv.staging import bucketed_rows
+from vllm.v1.unified_kv.token_buffer import (
+    STAT_NAMES,
+    get_token_buffer,
+    token_buffer_layer_ordinal,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.unified_kv.staging_registry import StagingProviderProtocol
 
 logger = init_logger(__name__)
 
-# Debug-only: every N-th split decode of the first layer logs how many selected
-# tokens were attended locally vs. from fetched staging pages. Synchronizes the
-# stream; never enable for benchmarking.
+# Debug-only: every N-th split decode of the first layer logs, over the last N
+# steps, how many selected tokens were attended locally vs. from fetched pages,
+# how many (request, page) pairs were fetched and how many selected tokens each
+# carried, and which share of a step's remote tokens was remote the step
+# before; with the token buffer on, also its counters summed over all layers.
+# Synchronizes the stream every step; never enable for benchmarking.
 _SPLIT_STATS_EVERY = int(os.environ.get("UNIFIED_KV_SPLIT_STATS_EVERY", "0"))
 # Replay each layer's local attention + in-stream fetch wait + remote attention
 # + merge as one CUDA graph per input layout; "0" keeps the segment eager.
 _SEGMENT_GRAPH = os.environ.get("UNIFIED_KV_MLA_SEGMENT_GRAPH", "1") == "1"
+# Replay recorder (UNIFIED_KV_MISS_RECORD_DIR); see miss_record.py.
+_MISS_RECORDER = get_miss_recorder()
 
 # FlashMLA's tile schedule depends only on the shapes here (no cache_seqlens or
 # topk_length), so every layer and both split passes share one per shape.
@@ -74,6 +92,8 @@ class SparseMLAUnifiedKVMetadata:
     num_decode_tokens: int
     token_to_req: torch.Tensor
     is_valid: torch.Tensor
+    # [num_decodes] int32: the token buffer's recency clock.
+    seq_lens: torch.Tensor
     request_ids: tuple[str | None, ...]
     request_generations: tuple[int, ...]
     prompt_lens: tuple[int, ...]
@@ -87,6 +107,53 @@ class SparseMLAUnifiedKVMetadata:
     block_table_cpu: Any
     block_table_gpu: Any
     block_table_row_lens: Any
+
+    # The native writeback path reads these under the attention-metadata names.
+    @property
+    def unified_kv_mirror_requests(self) -> Any:
+        return self.mirror_requests
+
+    @property
+    def unified_kv_row_index_map(self) -> Any:
+        return self.row_index_map
+
+    @property
+    def unified_kv_block_table_cpu(self) -> Any:
+        return self.block_table_cpu
+
+    @property
+    def unified_kv_block_table_gpu(self) -> Any:
+        return self.block_table_gpu
+
+    @property
+    def unified_kv_block_table_row_lens(self) -> Any:
+        return self.block_table_row_lens
+
+    # The miss recorder reads these under the DeepSeek V4 SWA-metadata names.
+    @property
+    def token_to_req_indices(self) -> torch.Tensor:
+        return self.token_to_req
+
+    @property
+    def num_prefills(self) -> int:
+        # Split decode metadata covers decode rows only.
+        return 0
+
+    @property
+    def unified_kv_request_ids(self) -> tuple[str | None, ...]:
+        return self.request_ids
+
+    @property
+    def unified_kv_request_generations(self) -> tuple[int, ...]:
+        return self.request_generations
+
+    @property
+    def unified_kv_prompt_lens(self) -> tuple[int, ...]:
+        return self.prompt_lens
+
+    @property
+    def unified_kv_seq_lens_cpu(self) -> tuple[int, ...]:
+        return self.seq_lens_cpu
 
 
 @dataclass(frozen=True)
@@ -168,6 +235,7 @@ def build_sparse_mla_unified_kv_metadata(
         num_decode_tokens=num_decode_tokens,
         token_to_req=req_id_per_token[:num_decode_tokens],
         is_valid=is_valid,
+        seq_lens=cm.seq_lens[:num_decodes],
         request_ids=identity.request_ids,
         request_generations=identity.request_generations,
         prompt_lens=identity.prompt_lens,
@@ -191,48 +259,80 @@ def detect_split_misses(
     token_to_req: torch.Tensor,
     is_valid: torch.Tensor,
     page_block: int,
+    token_buffer_args: tuple | None = None,
+    candidates: torch.Tensor | None = None,
 ) -> tuple[MissDetectionResult, torch.Tensor, torch.Tensor]:
     """Classify each selected token as local or remote and resolve the locals.
 
     Returns the miss classification plus the left-compacted global slots
     (``block * page_block + offset``) of the local entries and their counts.
-    ``workspaces`` caches the output buffers per shape across steps.
+    ``workspaces`` keeps the output buffers across steps.
+
+    With ``token_buffer_args`` (the directory arguments ``tokbuf_fill`` takes
+    after ``page_block``), a selected token on a non-resident page that the
+    token buffer holds resolves to its buffer slot and counts as local, and
+    ``candidates`` (when given) receives the token id of every column left
+    remote.
     """
     num_tokens, width = topk_indices.shape
     detect_ext = detect_kernel_module()
+    if token_buffer_args is not None and detect_ext is None:
+        raise RuntimeError(
+            "The Unified KV token buffer requires the CUDA detect extension."
+        )
     if detect_ext is not None:
-        key = (num_tokens, width, topk_indices.device.index)
-        bufs = workspaces.get(key)
-        if bufs is None:
-            i32 = dict(dtype=torch.int32, device=topk_indices.device)
-            bufs = (
-                torch.empty((num_tokens, width), **i32),
-                torch.empty((num_tokens, width), **i32),
-                torch.empty((num_tokens, width), **i32),
-                torch.empty(
-                    (num_tokens, width),
-                    dtype=torch.uint8,
-                    device=topk_indices.device,
-                ),
-                torch.empty((num_tokens, width), **i32),
-                torch.empty(num_tokens, **i32),
+        device = topk_indices.device
+        # The row views of the persistent workspaces, and the result built on
+        # them, only depend on the row count.
+        views_key = ("views", num_tokens, width, device.index)
+        views = workspaces.get(views_key)
+        if views is None:
+
+            def workspace(name: str, dtype: torch.dtype, *tail: int) -> torch.Tensor:
+                return bucketed_rows(
+                    workspaces,
+                    (name, device.index, *tail),
+                    num_tokens,
+                    lambda rows: torch.empty((rows, *tail), dtype=dtype, device=device),
+                )
+
+            page_ids = workspace("page_ids", torch.int32, width)
+            local_pages = workspace("local_pages", torch.int32, width)
+            remote_pages = workspace("remote_pages", torch.int32, width)
+            is_remote = workspace("is_remote", torch.uint8, width)
+            miss = MissDetectionResult(
+                local_pages=local_pages,
+                remote_pages=remote_pages,
+                page_ids=page_ids,
+                is_remote=is_remote.view(torch.bool),
             )
-            workspaces[key] = bufs
-        page_ids, local_pages, remote_pages, is_remote, glo, lens = bufs
-        detect_ext.detect_compact_global(
+            views = (
+                miss,
+                is_remote,
+                workspace("global", torch.int32, width),
+                workspace("lens", torch.int32),
+            )
+            workspaces[views_key] = views
+        miss, is_remote, glo, lens = views
+        detect_args = (
             topk_indices,
             block_table,
             token_to_req,
             is_valid,
-            page_ids,
-            local_pages,
-            remote_pages,
+            miss.page_ids,
+            miss.local_pages,
+            miss.remote_pages,
             is_remote,
             glo,
             lens,
             page_block,
         )
-        is_remote = is_remote.view(torch.bool)
+        if token_buffer_args is None:
+            detect_ext.detect_compact_global(*detect_args)
+        else:
+            detect_ext.detect_compact_global_tokbuf(
+                *detect_args, *token_buffer_args, cand_out=candidates
+            )
     else:
         from vllm.v1.unified_kv.miss_detection import detect_remote_pages
         from vllm.v1.unified_kv.split_attention import (
@@ -275,12 +375,12 @@ def detect_split_misses(
         ) = run_detect_compact_global(
             topk_indices, block_table, token_to_req, is_valid, page_block, _chained
         )
-    miss = MissDetectionResult(
-        local_pages=local_pages,
-        remote_pages=remote_pages,
-        page_ids=page_ids,
-        is_remote=is_remote,
-    )
+        miss = MissDetectionResult(
+            local_pages=local_pages,
+            remote_pages=remote_pages,
+            page_ids=page_ids,
+            is_remote=is_remote,
+        )
     assert_disjoint_cover(miss.page_ids, miss.local_pages, miss.remote_pages)
     return miss, glo, lens
 
@@ -295,13 +395,18 @@ class SparseMLAUnifiedKVDecoder:
         self._provider: StagingProviderProtocol | None = None
         self._detect_ws: dict = {}
         self._stats_calls = 0
+        self._stats_window: dict[str, Any] = {}
+        self._prev_remote: dict[str, set[int]] = {}
         self._ticket_kinds: set[str] = set()
         self._stats_enabled = _SPLIT_STATS_EVERY > 0 and ".layers.0." in layer_name
         self._log_ticket_kind = ".layers.0." in layer_name
-        # Persistent padded-Q and merged-output buffers per shape: the fused
-        # segment graph bakes their addresses.
-        self._q_pad: dict[tuple, torch.Tensor] = {}
-        self._out: dict[tuple, torch.Tensor] = {}
+        # Persistent padded-Q and merged-output buffers (bucketed_rows): the
+        # fused segment graph bakes their addresses.
+        # Persistent buckets plus their per-row-count views.
+        self._q_pad: dict[tuple, Any] = {}
+        self._out: dict[tuple, Any] = {}
+        self._candidates: dict[tuple, torch.Tensor] = {}
+        self._local_cache: tuple[torch.Tensor, torch.Tensor] | None = None
         self._segment_graphs = LayoutGraphCache(
             f"{layer_name} split segment", enabled=_SEGMENT_GRAPH
         )
@@ -324,6 +429,8 @@ class SparseMLAUnifiedKVDecoder:
         token_to_req: torch.Tensor,
         is_valid: torch.Tensor,
         page_block: int,
+        token_buffer_args: tuple | None = None,
+        candidates: torch.Tensor | None = None,
     ) -> tuple[MissDetectionResult, torch.Tensor, torch.Tensor]:
         return detect_split_misses(
             self._detect_ws,
@@ -332,7 +439,113 @@ class SparseMLAUnifiedKVDecoder:
             token_to_req,
             is_valid,
             page_block,
+            token_buffer_args,
+            candidates,
         )
+
+    def _token_buffer_args(self, ukv: SparseMLAUnifiedKVMetadata) -> tuple | None:
+        """Directory arguments this layer-step's detect and fill share.
+
+        None when the step does not use the token buffer. Detect and fill
+        must agree on this: a fill after a detect that skipped lookups would
+        buffer tokens the buffer already holds.
+        """
+        token_buffer = get_token_buffer()
+        if token_buffer is None or not token_buffer.active(ukv.num_decodes):
+            return None
+        layer = token_buffer_layer_ordinal(self.layer_name)
+        if layer < 0:
+            raise RuntimeError(
+                f"Unified KV token buffer has no directory for {self.layer_name!r}."
+            )
+        if token_buffer.fill_mode == "merged":
+            logger.warning_once(
+                "The sparse MLA split decoder fills the Unified KV token buffer "
+                "inline or on the side stream; UNIFIED_KV_TOKEN_BUFFER_FILL="
+                "merged applies to DeepSeek V4."
+            )
+        tables = token_buffer.tables()
+        return (
+            tables.tags,
+            tables.last,
+            tables.score,
+            tables.blocks,
+            tables.row_ids,
+            ukv.seq_lens,
+            tables.stats,
+            layer,
+            tables.policy,
+            tables.log2_decay,
+        )
+
+    def _fill_candidates(self, token_buffer_args: tuple, topk_indices: torch.Tensor):
+        """Detect's copy of the remote token ids when the fill leaves the stream.
+
+        A side-stream fill may run after the next layer's indexer has
+        overwritten the shared top-k buffer, so it reads this copy instead.
+        """
+        token_buffer = get_token_buffer()
+        assert token_buffer is not None
+        if not token_buffer.forks_fill(token_buffer_args[7]):
+            return None
+        rows, width = topk_indices.shape
+        key = ("view", rows, width, topk_indices.device)
+        view = self._candidates.get(key)
+        if view is None:
+            view = bucketed_rows(
+                self._candidates,
+                (width, topk_indices.device),
+                rows,
+                lambda n: torch.empty(
+                    (n, width), dtype=torch.int32, device=topk_indices.device
+                ),
+            )
+            self._candidates[key] = view
+        return view
+
+    def _fill_token_buffer(
+        self,
+        token_buffer_args: tuple,
+        *,
+        topk_indices: torch.Tensor,
+        candidates: torch.Tensor | None = None,
+        miss: MissDetectionResult,
+        prepared,
+        block_table: torch.Tensor,
+        ukv: SparseMLAUnifiedKVMetadata,
+        local_cache: torch.Tensor,
+        page_block: int,
+    ) -> None:
+        """Copy this step's still-missing tokens from staging into the buffer.
+
+        With ``candidates`` the fill forks onto the token buffer's side stream;
+        the next split layer joins it before its fetch claims a staging
+        partition.
+        """
+        token_buffer = get_token_buffer()
+        assert token_buffer is not None
+        tables = token_buffer.tables()
+        ext = detect_kernel_module()
+        args = (
+            topk_indices if candidates is None else candidates,
+            miss.is_remote.view(torch.uint8),
+            prepared.remote_indices.reshape(topk_indices.shape[0], -1),
+            prepared.remote_lens,
+            block_table,
+            ukv.token_to_req,
+            ukv.is_valid,
+            local_cache,
+            prepared.staging_cache,
+            page_block,
+            *token_buffer_args,
+        )
+        layout = dict(value_bytes=tables.value_bytes, scale_bytes=tables.scale_bytes)
+        if candidates is None:
+            ext.tokbuf_fill(*args, **layout)
+            return
+        layer = token_buffer_args[7]
+        ext.tokbuf_fill(*args, *token_buffer.fork_handles(layer, ext), **layout)
+        token_buffer.fill_forked(layer, args)
 
     def _attend(
         self,
@@ -356,42 +569,134 @@ class SparseMLAUnifiedKVDecoder:
             softmax_scale=self.softmax_scale,
         )
 
+    def _q_pad_views(
+        self,
+        num_tokens: int,
+        num_heads: int,
+        dim: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``([tokens, 1, padded_heads, dim]`` padded Q, its real-head view)."""
+        key = ("views", num_tokens, num_heads, dim, dtype, device)
+        views = self._q_pad.get(key)
+        if views is None:
+            buf = bucketed_rows(
+                self._q_pad,
+                (dim, dtype, device),
+                num_tokens,
+                lambda rows: torch.zeros(
+                    (rows, self.padded_heads, dim), dtype=dtype, device=device
+                ),
+            )
+            views = (buf.unsqueeze(1), buf[:, :num_heads])
+            self._q_pad[key] = views
+        return views
+
+    def padded_q_target(
+        self,
+        num_tokens: int,
+        num_heads: int,
+        dim: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """The real-head view of the padded-Q buffer, for the Q concat to fill.
+
+        :meth:`forward` then pads ``q`` without a copy. None when no padding
+        is needed.
+        """
+        if num_heads >= self.padded_heads:
+            return None
+        return self._q_pad_views(num_tokens, num_heads, dim, dtype, device)[1]
+
     def _padded_q(self, q: torch.Tensor) -> torch.Tensor:
-        """``[tokens, 1, padded_heads, dim]`` copy of ``q`` with zero pad heads."""
+        """``[tokens, 1, padded_heads, dim]`` ``q`` with zero pad heads."""
         num_tokens, num_heads, dim = q.shape
         if num_heads >= self.padded_heads:
             return q.unsqueeze(1)
-        key = (num_tokens, dim, q.dtype, q.device)
-        buf = self._q_pad.get(key)
-        if buf is None:
-            buf = q.new_zeros((num_tokens, self.padded_heads, dim))
-            self._q_pad[key] = buf
-        buf[:, :num_heads].copy_(q)
-        return buf.unsqueeze(1)
+        padded, target = self._q_pad_views(
+            num_tokens, num_heads, dim, q.dtype, q.device
+        )
+        if q.data_ptr() != target.data_ptr() or q.stride() != target.stride():
+            target.copy_(q)
+        return padded
 
-    def _out_buffer(self, like: torch.Tensor) -> torch.Tensor:
-        key = (tuple(like.shape), like.dtype, like.device)
-        buf = self._out.get(key)
-        if buf is None:
-            buf = torch.empty_like(like)
-            self._out[key] = buf
-        return buf
+    def _out_views(
+        self, q_padded: torch.Tensor, num_heads: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(merged-output buffer shaped like ``q_padded``, its real-head result)."""
+        rows, _, heads, _ = q_padded.shape
+        key = ("views", rows, heads, num_heads, q_padded.dtype, q_padded.device)
+        views = self._out.get(key)
+        if views is None:
+            tail = (1, heads, 512)
+            merged = bucketed_rows(
+                self._out,
+                (tail, q_padded.dtype, q_padded.device),
+                rows,
+                lambda n: torch.empty(
+                    (n, *tail), dtype=q_padded.dtype, device=q_padded.device
+                ),
+            )
+            views = (merged, merged.squeeze(1)[:, :num_heads])
+            self._out[key] = views
+        return views
 
-    def _log_split_stats(self, local_indices, prepared, remote_lse) -> None:
+    def _log_split_stats(
+        self, local_indices, prepared, remote_lse, topk_indices, miss, ukv
+    ) -> None:
         self._stats_calls += 1
+        window = self._stats_window
+        if not window:
+            # Fetched pages by selected-token count: 1, 2, 3-4, ..., 33-64.
+            window.update(local=0, staged=0, pages=0, hist=[0] * 7, reused=0, remote=0)
+        window["local"] += int((local_indices >= 0).sum().item())
+        window["staged"] += int((prepared.remote_indices >= 0).sum().item())
+        rows = torch.arange(miss.remote_pages.shape[0], device=topk_indices.device)
+        keys = (rows.unsqueeze(1).to(torch.int64) << 32) | miss.remote_pages
+        _, tokens_per_page = torch.unique(
+            keys[miss.remote_pages >= 0], return_counts=True
+        )
+        window["pages"] += tokens_per_page.numel()
+        buckets = torch.ceil(torch.log2(tokens_per_page.float())).long().clamp(0, 6)
+        for bucket, count in enumerate(torch.bincount(buckets, minlength=7).tolist()):
+            window["hist"][bucket] += count
+        topk_cpu, remote_cpu = topk_indices.cpu(), miss.is_remote.cpu()
+        current: dict[str, set[int]] = {}
+        for row, request_id in enumerate(ukv.token_request_ids):
+            if request_id is not None:
+                current[request_id] = set(topk_cpu[row][remote_cpu[row]].tolist())
+        for request_id, tokens in current.items():
+            window["reused"] += len(tokens & self._prev_remote.get(request_id, set()))
+            window["remote"] += len(tokens)
+        self._prev_remote = current
         if self._stats_calls % _SPLIT_STATS_EVERY:
             return
-        remote_indices = prepared.remote_indices
-        staged = (remote_indices >= 0).sum().item()
+        token_buffer = get_token_buffer()
+        # Cumulative over every layer, unlike the per-window counts above.
+        buffer_stats = (
+            token_buffer.tables().stats.sum(0).tolist()
+            if token_buffer is not None and token_buffer.num_layers > 0
+            else None
+        )
         logger.info(
-            "UKV split stats %s call=%d: local_tokens=%d remote_tokens=%d "
-            "remote_lse_finite=%d",
+            "UKV split stats %s call=%d over %d steps: local_tokens=%d "
+            "remote_tokens=%d fetched_pages=%d tokens_per_fetched_page"
+            "[1,2,3-4,5-8,9-16,17-32,33-64]=%s remote_reuse=%.4f "
+            "remote_lse_finite=%d token_buffer_all_layers=%s",
             self.layer_name,
             self._stats_calls,
-            (local_indices >= 0).sum().item(),
-            staged,
+            _SPLIT_STATS_EVERY,
+            window["local"],
+            window["staged"],
+            window["pages"],
+            window["hist"],
+            window["reused"] / max(window["remote"], 1),
             torch.isfinite(remote_lse).sum().item(),
+            None if buffer_stats is None else dict(zip(STAT_NAMES, buffer_stats)),
         )
+        window.clear()
 
     def forward(
         self,
@@ -428,27 +733,97 @@ class SparseMLAUnifiedKVDecoder:
 
         flush_patches()
 
+        config = get_unified_kv_config()
+        if config.conserve_pool:
+            # This layer's previous writebacks must have landed on the
+            # producer before detect reads the block table: a page whose swap
+            # is still in flight reads as remote, and fetching it names a row
+            # the producer already released to us.
+            try:
+                provider.drain_pending_remaps(wait=True, layer_name=self.layer_name)
+            except Exception as error:
+                logger.exception("UKV writeback drain failed on %s", self.layer_name)
+                if context is not None:
+                    context.additional_kwargs[UKV_PEER_FETCH_FAULT_CTX_KEY] = (
+                        getattr(
+                            error, "fault_code", UKV_FAULT_HOST_WRITEBACK_DRAIN_TIMEOUT
+                        ),
+                        getattr(error, "fault_detail", 0),
+                    )
+                return None
+
         num_tokens, num_heads, _ = q.shape
         num_decodes = ukv.num_decodes
-        topk_indices = topk_indices[:num_tokens]
+        if topk_indices.shape[0] != num_tokens:
+            topk_indices = topk_indices[:num_tokens]
+        if block_table.shape[0] != num_decodes:
+            block_table = block_table[:num_decodes]
+        token_buffer_args = self._token_buffer_args(ukv)
+        candidates = (
+            None
+            if token_buffer_args is None
+            else self._fill_candidates(token_buffer_args, topk_indices)
+        )
         miss, local_indices, _ = self._detect(
             topk_indices,
-            block_table[:num_decodes],
+            block_table,
             ukv.token_to_req,
             ukv.is_valid,
             page_block,
+            token_buffer_args,
+            candidates,
         )
+        if _MISS_RECORDER is not None:
+            from vllm.v1.unified_kv.staging_registry import staging_provider_names
+
+            _MISS_RECORDER.observe_layer(
+                self.layer_name,
+                staging_provider_names,
+                topk_indices,
+                miss.is_remote,
+                ukv,
+                page_block,
+            )
 
         q_padded = self._padded_q(q)
 
-        config = get_unified_kv_config()
-        admission_pipeline = None
-        if config.worker_page_placement and config.worker_placement_fast_path:
-            from vllm.v1.unified_kv.worker_placement import get_admission_pipeline
+        from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
 
-            admission_pipeline = get_admission_pipeline(ukv.worker_lru)
+        bg_copy_worker = get_bg_copy_worker() if config.conserve_pool else None
+        admission_pipeline = None
+        plan_pipeline = None
+        if config.worker_page_placement and config.worker_placement_fast_path:
+            if not config.conserve_pool:
+                # A peer-fetched request's static warm set is decode-owned
+                # and, with no writeback path, pinned in the worker LRU for
+                # the request's lifetime; it is every resident prompt page of
+                # this layer, so admission could never find a victim.
+                if not config.peer_fetch_enabled:
+                    from vllm.v1.unified_kv.worker_placement import (
+                        get_admission_pipeline,
+                    )
+
+                    admission_pipeline = get_admission_pipeline(ukv.worker_lru)
+            elif getattr(getattr(provider, "_peer_fetch", None), "ready", False):
+                from vllm.v1.unified_kv.worker_placement import (
+                    get_conserve_admission_pipeline,
+                )
+
+                plan_pipeline = get_conserve_admission_pipeline(ukv.worker_lru)
+        next_partition = getattr(provider.arena, "next_partition", 0)
         if admission_pipeline is not None:
-            admission_pipeline.drain(getattr(provider.arena, "next_partition", 0))
+            admission_pipeline.drain(next_partition)
+        if plan_pipeline is not None:
+            # Parked writebacks of the partition this fetch claims still read
+            # its staging slots; retiring them is also what releases it.
+            plan_pipeline.retire_staging_partition(next_partition)
+        elif bg_copy_worker is not None:
+            bg_copy_worker.wait_event_on_current_stream()
+        token_buffer = get_token_buffer()
+        if token_buffer is not None:
+            # The previous split layer's side-stream fill still reads its
+            # staging partition.
+            token_buffer.join_fill()
 
         try:
             prepared = provider.submit(
@@ -482,13 +857,43 @@ class SparseMLAUnifiedKVDecoder:
                 logger.info(
                     "UKV split fetch path on %s: %s", self.layer_name, ticket_kind
                 )
-        async_pipeline = (
-            admission_pipeline
-            if ukv.worker_lru is not None and getattr(prepared, "compact_slots", False)
-            else None
+        admits = ukv.worker_lru is not None and getattr(
+            prepared, "compact_slots", False
         )
+        async_pipeline = admission_pipeline if admits else None
+        admission_plan = None
         try:
-            if async_pipeline is not None:
+            if plan_pipeline is not None and admits:
+                if bg_copy_worker is None:
+                    raise RuntimeError(
+                        "Unified KV conservation requires the native writeback "
+                        "copy worker."
+                    )
+                # Victims go to scratch and are written back to the producer;
+                # the plan overlaps attention and its copies wait for arm().
+                admission_plan = plan_pipeline.submit_writeback(
+                    prepared=prepared,
+                    provider=provider,
+                    writeback_worker=bg_copy_worker,
+                    metadata=ukv,
+                    persistent_kv_cache=kv_cache,
+                    page_ids=miss.page_ids,
+                    remote_pages=miss.remote_pages,
+                    token_to_req=ukv.token_to_req,
+                    is_valid=ukv.is_valid,
+                    layer_name=self.layer_name,
+                    group_idx=ukv.group_idx,
+                    request_ids=ukv.request_ids,
+                    request_generations=ukv.request_generations,
+                    prompt_lens=ukv.prompt_lens,
+                    access_steps=ukv.seq_lens_cpu,
+                    tokens_per_page=page_block,
+                    num_requests=num_decodes,
+                    block_table_cpu=ukv.block_table_cpu,
+                    block_table_row_lens=ukv.block_table_row_lens,
+                    row_index_map=ukv.row_index_map,
+                )
+            elif async_pipeline is not None:
                 async_pipeline.submit(
                     prepared=prepared,
                     provider=provider,
@@ -514,7 +919,10 @@ class SparseMLAUnifiedKVDecoder:
                     mirror_requests=ukv.mirror_requests,
                 )
 
-            local_cache = kv_cache.view(torch.uint8)
+            if self._local_cache is None or self._local_cache[0] is not kv_cache:
+                self._local_cache = (kv_cache, kv_cache.view(torch.uint8))
+            local_cache = self._local_cache[1]
+            result = None
             session = getattr(prepared.ticket, "session", None)
             protocol = (
                 getattr(session, "_control_ptr", None),
@@ -536,13 +944,15 @@ class SparseMLAUnifiedKVDecoder:
                     local_out, local_lse, remote_out, remote_lse, None
                 )
                 if self._stats_enabled:
-                    self._log_split_stats(local_indices, prepared, remote_lse)
+                    self._log_split_stats(
+                        local_indices, prepared, remote_lse, topk_indices, miss, ukv
+                    )
             else:
                 # One segment: local attention overlaps the fetch, the in-stream
                 # spin (it reads the current fetch sequence from the request
                 # block) orders the remote pass behind the bytes, and the merge
                 # lands in a persistent buffer.
-                merged = self._out_buffer(q_padded[..., :512])
+                merged, result = self._out_views(q_padded, num_heads)
 
                 def segment() -> None:
                     local = self._attend(q_padded, local_cache, local_indices)
@@ -566,23 +976,44 @@ class SparseMLAUnifiedKVDecoder:
                 )
                 prepared.ticket.mark_ordered_in_graph()
 
+            if token_buffer_args is not None:
+                # Stream-ordered after the remote pass (the staged bytes have
+                # landed) and before the consumed edge that lets the staging
+                # partition be reused.
+                self._fill_token_buffer(
+                    token_buffer_args,
+                    topk_indices=topk_indices,
+                    candidates=candidates,
+                    miss=miss,
+                    prepared=prepared,
+                    block_table=block_table,
+                    ukv=ukv,
+                    local_cache=local_cache,
+                    page_block=page_block,
+                )
+
             if getattr(prepared, "consumed_event", None) is not None:
                 if async_pipeline is not None:
                     async_pipeline.signal_consumed(prepared)
                 else:
                     prepared.consumed_event.record(torch.cuda.current_stream())
             provider.wait_host(prepared)
-            if async_pipeline is None:
+            if admission_plan is not None:
+                # Parks the writeback until the next fetch reuses this staging
+                # partition; that retirement releases it.
+                admission_plan.arm()
+                if getattr(prepared, "admission_plan_discard", None) is None:
+                    provider.release_after_current_stream(prepared)
+            elif async_pipeline is None:
                 # Without admission the misses stay remote and are fetched
-                # again on their next selection.
-                provider.release_after_current_stream(prepared)
+                # again on their next selection. Every staging reader is on
+                # this stream, or (the side-stream fill) joined into it before
+                # the next split layer publishes.
+                provider.release_after_current_stream(
+                    prepared, stream_ordered_reuse=True
+                )
         except PeerFetchFault as fault:
-            try:
-                if async_pipeline is not None:
-                    async_pipeline.discard()
-            finally:
-                torch.accelerator.synchronize()
-                provider.abort(prepared)
+            self._abandon(prepared, provider, async_pipeline, bg_copy_worker)
             if context is not None:
                 context.additional_kwargs[UKV_PEER_FETCH_FAULT_CTX_KEY] = (
                     fault.fault_code,
@@ -590,11 +1021,30 @@ class SparseMLAUnifiedKVDecoder:
                 )
             return None
         except BaseException:
-            try:
-                if async_pipeline is not None:
-                    async_pipeline.discard()
-            finally:
-                torch.accelerator.synchronize()
-                provider.abort(prepared)
+            self._abandon(prepared, provider, async_pipeline, bg_copy_worker)
             raise
-        return merged.squeeze(1)[:, :num_heads]
+        if result is None:
+            result = merged.squeeze(1)[:, :num_heads]
+        return result
+
+    @staticmethod
+    def _abandon(prepared, provider, async_pipeline, bg_copy_worker) -> None:
+        """Retire every reader of a failed layer's staging, then release it."""
+        # A retained native writeback guard forbids recycling the arena, so
+        # discarding it must precede the abort below.
+        plan_discard = getattr(prepared, "admission_plan_discard", None)
+        if plan_discard is not None:
+            plan_discard()
+        try:
+            if async_pipeline is not None:
+                async_pipeline.discard()
+            token_buffer = get_token_buffer()
+            if token_buffer is not None:
+                # A fill still to run or join reads the staging partition.
+                token_buffer.drain_fill()
+        finally:
+            if bg_copy_worker is not None:
+                # A partial accept may have queued jobs not yet on the GPU.
+                bg_copy_worker.drain()
+            torch.accelerator.synchronize()
+            provider.abort(prepared)

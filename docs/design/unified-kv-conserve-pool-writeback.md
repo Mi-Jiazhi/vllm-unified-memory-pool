@@ -246,7 +246,7 @@ export UNIFIED_KV_CONSERVE_POOL=1
 bash pd_dsv4_run/run_unified_kv_pd_longbench.sh      # e2e 回归
 ```
 
-配置校验(fail-closed,启动即报错):必须 `UNIFIED_KV=1` + 显式 producer/consumer 角色;必须 `UNIFIED_KV_PEER_FETCH=1`;必须非默认存储页(`UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16/32`,64 拒绝);consumer 必须 `UNIFIED_KV_PAGE_PLACEMENT=worker` 且 fast path 开启;producer 前缀缓存必须关闭;P/D TP 相等。高并发(e2e 长度下 >~40 并发)需调大 `UNIFIED_KV_STAGING_MAX_DECODE_ROWS`(bs=64 建议 64,bs=128 建议 128)。
+配置校验(fail-closed,启动即报错):必须 `UNIFIED_KV=1` + 显式 producer/consumer 角色;必须 `UNIFIED_KV_PEER_FETCH=1`;每个部分驻留层必须独占一个 KV cache group(建 KV cache 配置时校验:DeepSeek V4 需 `UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16/32`,默认 64 下 C4A 层共用一个 group 会被拒绝;DeepSeek V3.2 原生 64-token 页本就逐层分组);consumer 必须 `UNIFIED_KV_PAGE_PLACEMENT=worker` 且 fast path 开启;producer 前缀缓存必须关闭;P/D TP 相等。高并发(e2e 长度下 >~40 并发)需调大 `UNIFIED_KV_STAGING_MAX_DECODE_ROWS`(bs=64 建议 64,bs=128 建议 128)。
 
 ---
 

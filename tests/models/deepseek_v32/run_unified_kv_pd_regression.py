@@ -32,7 +32,10 @@ SAMPLE_IDS = (
     "66f41348821e116aacb30c89",
     "66f6bcf3bb02136c067c2703",
 )
-FIXTURE_DIR = Path(__file__).parent / "fixtures"
+# DSV32_REGRESSION_FIXTURE_DIR keeps another checkpoint's fixtures apart.
+FIXTURE_DIR = Path(
+    os.environ.get("DSV32_REGRESSION_FIXTURE_DIR", Path(__file__).parent / "fixtures")
+)
 # DSV32_REGRESSION_IGNORE_EOS=1 decodes the full max_tokens budget, which keeps
 # miss fetches and admissions running long after the answer token.
 IGNORE_EOS = os.environ.get("DSV32_REGRESSION_IGNORE_EOS", "0") == "1"

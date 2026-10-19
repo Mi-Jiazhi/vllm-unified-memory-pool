@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Which peer-fetch copy modes fit a page geometry in shared memory."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from vllm.v1.unified_kv import peer_fetch
+
+H20_OPTIN_SMEM = 232448
+DSV4_PAGE = 16 * 584
+DSV32_PAGE = 64 * 656
+
+
+@pytest.fixture
+def h20(monkeypatch):
+    monkeypatch.setattr(
+        peer_fetch.torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(shared_memory_per_block_optin=H20_OPTIN_SMEM),
+    )
+
+
+@pytest.mark.parametrize("copy_mode", [1, 3, 5, 6, 7])
+def test_deepseek_v4_page_keeps_every_pipelined_mode(h20, copy_mode):
+    assert (
+        peer_fetch._resolve_copy_mode(copy_mode, payload_bytes=DSV4_PAGE, device=0)
+        == copy_mode
+    )
+
+
+def test_deepseek_v32_page_keeps_mode6(h20):
+    assert peer_fetch._resolve_copy_mode(6, payload_bytes=DSV32_PAGE, device=0) == 6
+
+
+@pytest.mark.parametrize("copy_mode", [1, 3, 5, 7])
+def test_deepseek_v32_page_falls_back_for_fixed_ring_modes(h20, copy_mode):
+    assert (
+        peer_fetch._resolve_copy_mode(copy_mode, payload_bytes=DSV32_PAGE, device=0)
+        == 0
+    )
+
+
+def test_mode6_falls_back_when_consumer_slots_do_not_fit(h20):
+    page = (H20_OPTIN_SMEM - peer_fetch._PERSISTENT_STATIC_SMEM_RESERVE) // 2
+    assert peer_fetch._resolve_copy_mode(6, payload_bytes=page, device=0) == 0
+
+
+@pytest.mark.parametrize("copy_mode", [0, 8])
+def test_non_pipelined_modes_pass_through(h20, copy_mode):
+    assert (
+        peer_fetch._resolve_copy_mode(copy_mode, payload_bytes=DSV32_PAGE, device=0)
+        == copy_mode
+    )

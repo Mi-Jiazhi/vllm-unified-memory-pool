@@ -198,6 +198,13 @@ class SparseGQAUnifiedKVDecoder:
 
     def __init__(self, layer_name: str, page_block: int):
         global _stats_layer
+        if get_unified_kv_config().conserve_pool:
+            # Admission here never writes victims back, which conservation
+            # needs: the producer has already released the warm pages.
+            raise NotImplementedError(
+                "UNIFIED_KV_CONSERVE_POOL=1 is not supported for block-sparse "
+                "GQA split decode."
+            )
         self.layer_name = layer_name
         self.page_block = page_block
         self._provider: Any = None

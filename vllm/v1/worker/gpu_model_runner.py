@@ -1247,7 +1247,11 @@ class GPUModelRunner(
         if not unified_config.token_buffer_enabled:
             return None
         from vllm.v1.unified_kv.detect_kernel import detect_kernel_module
-        from vllm.v1.unified_kv.token_buffer import TokenBuffer, set_token_buffer
+        from vllm.v1.unified_kv.token_buffer import (
+            TokenBuffer,
+            set_token_buffer,
+            token_buffer_row_layout,
+        )
 
         if self.speculative_config is not None:
             # Detect and fill assume one decode row per request.
@@ -1268,6 +1272,9 @@ class GPUModelRunner(
                 fill_mode,
             )
             fill_mode = "inline"
+        value_bytes, scale_bytes = token_buffer_row_layout(
+            self.kv_cache_config.kv_cache_groups
+        )
         self._unified_kv_token_buffer = TokenBuffer(
             slots=unified_config.token_buffer_slots,
             page_block=unified_config.csa_storage_page_size,
@@ -1278,6 +1285,8 @@ class GPUModelRunner(
             device=self.device,
             min_batch=unified_config.token_buffer_min_batch,
             fill_mode=fill_mode,
+            value_bytes=value_bytes,
+            scale_bytes=scale_bytes,
         )
         set_token_buffer(self._unified_kv_token_buffer)
         return self._unified_kv_token_buffer
@@ -1328,12 +1337,17 @@ class GPUModelRunner(
         consensus), and clearing here would drop that error before the
         next step's consensus can read it.
         """
+        from vllm.v1.unified_kv.token_buffer import get_token_buffer
         from vllm.v1.unified_kv.worker_placement import (
             assert_no_pending_admission_plan,
             drain_admission_pipeline,
         )
         from vllm.v1.unified_kv.writeback_worker import reap_native_writebacks
 
+        token_buffer = get_token_buffer()
+        if token_buffer is not None:
+            # A side-stream fill reads step tensors the next step rewrites.
+            token_buffer.drain_fill()
         # Unlike ordinary deferred copies, plan-only may not cross a layer.
         # Do not defer this invariant until after rows have been reassigned.
         assert_no_pending_admission_plan()

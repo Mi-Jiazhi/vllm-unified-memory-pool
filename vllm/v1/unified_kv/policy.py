@@ -67,6 +67,21 @@ def is_sparse_main_spec(kv_cache_spec: KVCacheSpec) -> bool:
     )
 
 
+def is_token_sparse_mla_spec(kv_cache_spec: KVCacheSpec) -> bool:
+    """Whether the spec is a token-level sparse MLA main cache.
+
+    These are the DeepSeek V3.2 / GLM-5 layers the sparse MLA split decoder
+    serves, as opposed to DeepSeek V4 C4A and block-sparse GQA main caches.
+    """
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    return (
+        isinstance(kv_cache_spec, MLAAttentionSpec)
+        and kv_cache_spec.model_version is None
+        and is_sparse_main_spec(kv_cache_spec)
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class UnifiedKVLayerPolicy:
     """Unified KV policy for one layer, kept separate from its KVCacheSpec."""

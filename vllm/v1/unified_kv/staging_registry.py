@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, Protocol
 
-from vllm.v1.unified_kv.policy import is_sparse_main_spec
+from vllm.v1.unified_kv.policy import is_sparse_main_spec, is_token_sparse_mla_spec
 from vllm.v1.unified_kv.replacement import (
     PendingRemapCoordinator,
     ReplacementScratchArena,
@@ -301,6 +301,11 @@ def publish_flag_slot_count() -> int:
     return len(_registry)
 
 
+def staging_provider_names() -> list[str]:
+    """Layer names with a staging provider, in registration order."""
+    return list(_registry)
+
+
 def has_staging_provider(layer_name: str) -> bool:
     return layer_name in _registry
 
@@ -403,11 +408,13 @@ def _create_pending_remap_coordinator(
             raise RuntimeError("session already has a reference writeback coordinator")
         if getattr(session, "_closed", False):
             raise RuntimeError("writeback session is not open")
+        buffer = session.writeback_scratch_cache()
         scratch = ReplacementScratchArena(
             num_slots=session.writeback_scratch_pages,
             storage_block_size=storage_block_size,
+            payload_width=int(buffer.shape[-1]),
             device=device,
-            buffer=session.writeback_scratch_cache(),
+            buffer=buffer,
         )
         coordinator = PendingRemapCoordinator(scratch)
         if native_ledger:
@@ -674,6 +681,15 @@ def register_csa_staging_providers(
             )
         register_staging_provider(layer_name, provider)
         registered += 1
+    if get_unified_kv_config().token_buffer_enabled:
+        from vllm.v1.unified_kv.token_buffer import register_token_buffer_layer
+
+        # DeepSeek V4 registers its CSA layers at model construction. The
+        # sparse MLA split decoder is built on its first decode, after the
+        # buffer directory is sized, so its layers register here.
+        for group, layer_name, _ in layer_specs:
+            if is_token_sparse_mla_spec(group.kv_cache_spec):
+                register_token_buffer_layer(layer_name)
     # Registration is repeated during profiling/warmup.  The registry owns
     # one shared arena for the current KV-cache initialization, so account the
     # current allocation rather than accumulating stale generations.

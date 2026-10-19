@@ -39,6 +39,38 @@ class _StackedFamily:
         self.block_buffer: CpuGpuBuffer | None = None
         # [num_groups, max_num_batched_tokens], int64 (GPU side only)
         self.slot_buffer: torch.Tensor | None = None
+        # Pinned staging for a commit of fewer rows than a whole member, and
+        # the event after the H2D copy that last read it.
+        self._commit_staging: torch.Tensor | None = None
+        self._commit_fence: torch.cuda.Event | None = None
+
+    def commit_rows(self, start: int, end: int) -> None:
+        """Upload rows ``[start, end)`` of every member in one H2D copy."""
+        assert self.block_buffer is not None
+        src = self.block_buffer.cpu[:, start:end]
+        dst = self.block_buffer.gpu[:, start:end]
+        if src.is_contiguous() or not src.is_pinned():
+            dst.copy_(src, non_blocking=True)
+            return
+        # A strided pinned source would be staged through a pageable buffer,
+        # which blocks the host until the stream drains: gather it into
+        # contiguous pinned memory first.
+        numel = src.numel()
+        staging = self._commit_staging
+        if staging is None or staging.numel() < numel:
+            staging = torch.empty(
+                1 << max(numel - 1, 0).bit_length(), dtype=src.dtype, pin_memory=True
+            )
+            self._commit_staging = staging
+            self._commit_fence = torch.cuda.Event()
+        else:
+            assert self._commit_fence is not None
+            # The previous step's copy; done long before this commit.
+            self._commit_fence.synchronize()
+        staged = staging[:numel].view(src.shape)
+        staged.copy_(src)
+        dst.copy_(staged, non_blocking=True)
+        self._commit_fence.record()
 
 
 class _StackedBufferView:
@@ -864,9 +896,7 @@ class MultiGroupBlockTable:
             gpu = family.block_buffer.gpu
             if start < end:
                 # Keep a single family copy, including unchanged intervening rows.
-                gpu[:, start:end].copy_(
-                    family.block_buffer.cpu[:, start:end], non_blocking=True
-                )
+                family.commit_rows(start, end)
             offsets: list[np.ndarray] = []
             values: list[np.ndarray] = []
             for table in tables:

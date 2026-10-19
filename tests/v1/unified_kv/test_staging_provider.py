@@ -151,6 +151,29 @@ def _inputs(req_ids=(0,), indices=(48,), valid=None, remote=None):
     )
 
 
+def test_persistent_remote_index_buffers_are_stable_pairs(monkeypatch):
+    from vllm.v1.unified_kv.config import reset_unified_kv_config_cache
+
+    monkeypatch.setenv("UNIFIED_KV_CONSERVE_POOL", "0")
+    reset_unified_kv_config_cache()
+    provider, _ = _worker_provider()
+    reset_unified_kv_config_cache()
+    shape = dict(device=torch.device("cpu"), dtype=torch.int32, topk_shape=(3, 8))
+    indices, lens = provider.persistent_remote_index_buffers(**shape)
+    assert indices.shape == (3, 8) and lens.shape == (3,)
+    again = provider.persistent_remote_index_buffers(**shape)
+    assert len(again) == 2
+    assert again[0] is indices and again[1] is lens
+    # Another row count of the same bucket shares its storage.
+    other, _ = provider.persistent_remote_index_buffers(
+        **{**shape, "topk_shape": (4, 8)}
+    )
+    assert other.data_ptr() == indices.data_ptr()
+    unsqueezed = provider._unsqueezed(indices)
+    assert unsqueezed.shape == (3, 1, 8)
+    assert provider._unsqueezed(indices) is unsqueezed
+
+
 @pytest.mark.parametrize("partitions", [1, 2, 3])
 @pytest.mark.parametrize("remote", [False, True])
 def test_s4_prepared_host_fetch_snapshots_physical_partition(partitions, remote):

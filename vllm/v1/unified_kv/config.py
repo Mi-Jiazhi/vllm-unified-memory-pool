@@ -406,10 +406,6 @@ class UnifiedKVConfig:
                 )
             if not self.peer_fetch_enabled:
                 raise ValueError("pool conservation requires UNIFIED_KV_PEER_FETCH=1")
-            if self.csa_storage_page_size == 64:
-                raise ValueError(
-                    "pool conservation requires non-default per-layer storage pages"
-                )
             if self.role == "consumer" and self.page_placement != "worker":
                 raise ValueError("pool conservation requires worker page placement")
             if self.role == "consumer" and not self.worker_placement_fast_path:
@@ -557,12 +553,11 @@ class UnifiedKVConfig:
             raise ValueError(
                 "UNIFIED_KV_TOKEN_BUFFER_SLOTS requires UNIFIED_KV_C4A_BUNDLE_LAYOUT=1."
             )
-        if (
-            self.csa_storage_page_size == 64
-            or self.token_buffer_slots % self.csa_storage_page_size != 0
-        ):
+        # Whether each partial layer owns its group and stores this page is
+        # checked on the final KV cache groups (check_token_buffer_groups).
+        if self.token_buffer_slots % self.csa_storage_page_size != 0:
             raise ValueError(
-                "UNIFIED_KV_TOKEN_BUFFER_SLOTS must be a multiple of a 16/32 "
+                "UNIFIED_KV_TOKEN_BUFFER_SLOTS must be a multiple of "
                 f"UNIFIED_KV_CSA_STORAGE_PAGE_SIZE, got {self.token_buffer_slots} "
                 f"with page size {self.csa_storage_page_size}."
             )

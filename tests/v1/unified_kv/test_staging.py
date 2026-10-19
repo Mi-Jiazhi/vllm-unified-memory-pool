@@ -810,6 +810,36 @@ def test_worker_staging_workspace_release_waits_once():
     assert workspace.free_pages == workspace.capacity_pages
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA events")
+@pytest.mark.parametrize("stream_ordered", [True, False])
+def test_worker_staging_workspace_stream_release_fences_the_next_claim(
+    stream_ordered,
+):
+    geometry = _geometry(max_model_len=4 * 64)
+    workspace = WorkerStagingWorkspace(geometry, device="cpu", partitions=2)
+    readers = torch.cuda.Stream()
+    epoch = workspace.begin_event(0)
+    with torch.cuda.stream(readers):
+        torch.cuda._sleep(200_000_000)
+    workspace.release_after_stream(0, epoch, readers)
+    fence = workspace._fence_events[0]
+    # Released without a host wait: the readers are still running.
+    assert fence is not None and not fence.query()
+    workspace.release_event(0, workspace.begin_event(0))  # partition 1
+
+    workspace.begin_event(0, stream_ordered=stream_ordered)  # partition 0 again
+    if stream_ordered:
+        assert not fence.query()
+        claimed = torch.cuda.Event()
+        claimed.record(torch.cuda.current_stream())
+        # The claiming stream waits for the readers on the device.
+        assert not claimed.query()
+    else:
+        assert fence.query()
+    torch.cuda.synchronize()
+    assert not workspace._fence_pending[0]
+
+
 def test_worker_staging_workspace_zero_page_event_releases_owner():
     workspace = _workspace()
     epoch = workspace.begin_event(0)

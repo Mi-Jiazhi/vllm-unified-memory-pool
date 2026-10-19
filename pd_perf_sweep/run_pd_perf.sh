@@ -195,7 +195,7 @@ env CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' \
   --profiler-config.profiler torch \
   --profiler-config.torch_profiler_dir "$TRACE_TMP" \
-  --profiler-config.torch_profiler_with_stack=false \
+  --profiler-config.torch_profiler_with_stack="${PERF_PROFILE_WITH_STACK:-false}" \
   --profiler-config.torch_profiler_dump_cuda_time_total=false \
   --profiler-config.max_iterations "${PERF_PROFILE_STEPS:-5}" \
   --profiler-config.ignore_frontend=true \

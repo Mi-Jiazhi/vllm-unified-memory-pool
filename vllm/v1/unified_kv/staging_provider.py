@@ -41,6 +41,7 @@ from vllm.v1.unified_kv.staging import (
     RetainedStagingEntry,
     StagingArena,
     WorkerStagingWorkspace,
+    bucketed_rows,
 )
 from vllm.v1.unified_kv.staging_fetch import (
     StagingFetchTicket,
@@ -910,6 +911,9 @@ class UnifiedKVStagingProvider:
         self._remote_lens_buffers: dict[
             tuple[torch.device, tuple[int, ...]], torch.Tensor
         ] = {}
+        # Row views of the two persistent plan buffers, per topk shape.
+        self._remote_index_views: dict[tuple, tuple[torch.Tensor, ...]] = {}
+        self._staging_cache_view: tuple[torch.Tensor, int, torch.Tensor] | None = None
         # §14: the GPU fast path is opt-in and only ever installed on an
         # exclusive workspace, because the compact array position defines the
         # staging block and a shared arena's slot allocator would contradict it.
@@ -935,19 +939,60 @@ class UnifiedKVStagingProvider:
         can read the live ``prepared.remote_indices`` / ``prepared.remote_lens``
         — these very buffers — without a staging copy.
         """
-        buffer_key = (device, dtype, tuple(topk_shape))
-        remote_indices = self._remote_index_buffers.get(buffer_key)
-        if remote_indices is None:
-            remote_indices = torch.empty(topk_shape, dtype=dtype, device=device)
-            self._remote_index_buffers[buffer_key] = remote_indices
-        lens_key = (device, (topk_shape[0],))
-        remote_lens = self._remote_lens_buffers.get(lens_key)
-        if remote_lens is None:
-            remote_lens = torch.empty(
-                topk_shape[0], dtype=torch.int32, device=device
-            )
-            self._remote_lens_buffers[lens_key] = remote_lens
+        key = (device, dtype, topk_shape)
+        views = self._remote_index_views.get(key)
+        if views is not None:
+            return views[0], views[1]
+        rows, *tail = topk_shape
+        remote_indices = bucketed_rows(
+            self._remote_index_buffers,
+            (device, dtype, tuple(tail)),
+            rows,
+            lambda n: torch.empty((n, *tail), dtype=dtype, device=device),
+        )
+        remote_lens = bucketed_rows(
+            self._remote_lens_buffers,
+            (device, torch.int32, ()),
+            rows,
+            lambda n: torch.empty(n, dtype=torch.int32, device=device),
+        )
+        # The FlashMLA view ``[tokens, 1, width]`` of the indices, built once.
+        self._remote_index_views[key] = (
+            remote_indices,
+            remote_lens,
+            remote_indices.unsqueeze(1),
+        )
         return remote_indices, remote_lens
+
+    def _peer_fetch_staging_cache(self, storage_block_size: int) -> torch.Tensor:
+        """The staging arena as ``[slots, storage_block_size, token_bytes]``."""
+        arena_buffer = self._arena.buffer
+        assert arena_buffer is not None
+        cached = self._staging_cache_view
+        if (
+            cached is not None
+            and cached[0] is arena_buffer
+            and cached[1] == storage_block_size
+        ):
+            return cached[2]
+        payload_elements = storage_block_size * self._token_bytes
+        if payload_elements != self._geometry.payload_bytes:
+            raise RuntimeError(
+                f"Unified KV 1 payload {payload_elements} != configured "
+                f"{self._geometry.payload_bytes}."
+            )
+        view = arena_buffer[:, :payload_elements].view(
+            arena_buffer.shape[0], storage_block_size, self._token_bytes
+        )
+        self._staging_cache_view = (arena_buffer, storage_block_size, view)
+        return view
+
+    def _unsqueezed(self, plan_indices: torch.Tensor) -> torch.Tensor:
+        """``plan_indices.unsqueeze(1)``, reused for persistent plan buffers."""
+        for indices, _, unsqueezed in self._remote_index_views.values():
+            if indices is plan_indices:
+                return unsqueezed
+        return plan_indices.unsqueeze(1)
 
     def set_peer_fetch(
         self,
@@ -2022,7 +2067,13 @@ class UnifiedKVStagingProvider:
         # the two masks separately and combine them in-kernel.
 
         arena = self._arena
-        fetch_epoch = arena.begin_event(self._namespace_id)
+        # The producer writes this event's staging only once it observes the
+        # request the current stream publishes below.
+        fetch_epoch = (
+            arena.begin_event(self._namespace_id, stream_ordered=True)
+            if isinstance(arena, WorkerStagingWorkspace)
+            else arena.begin_event(self._namespace_id)
+        )
         # Double-buffered workspaces alternate the half an event writes; the
         # producer needs the absolute slot base to address the right half.
         slot_base = (
@@ -2158,20 +2209,9 @@ class UnifiedKVStagingProvider:
                 except Exception:
                     logger.debug("fetch trace write failed", exc_info=True)
 
-            arena_buffer = arena.buffer
-            assert arena_buffer is not None
-            payload_elements = storage_block_size * self._token_bytes
-            if payload_elements != self._geometry.payload_bytes:
-                raise RuntimeError(
-                    f"Unified KV 1 payload {payload_elements} != configured "
-                    f"{self._geometry.payload_bytes}."
-                )
-            staging_cache = arena_buffer[:, :payload_elements].view(
-                arena_buffer.shape[0], storage_block_size, self._token_bytes
-            )
             return PreparedStagingFetch(
-                staging_cache=staging_cache,
-                staging_token_indices=staging_token_indices.unsqueeze(1),
+                staging_cache=self._peer_fetch_staging_cache(storage_block_size),
+                staging_token_indices=self._unsqueezed(staging_token_indices),
                 staging_token_counts=staging_token_counts,
                 ticket=_PeerFetchStagingTicket(session, fetch_seq),
                 namespace_id=self._namespace_id,
@@ -2419,15 +2459,15 @@ class UnifiedKVStagingProvider:
                 else _CompletedStagingFetchTicket()
             )
 
-            buffer_key = (
-                topk_indices.device,
-                topk_indices.dtype,
-                tuple(topk_indices.shape),
+            rows, *tail = topk_indices.shape
+            buffer_key = (topk_indices.device, topk_indices.dtype, tuple(tail))
+
+            def alloc_rows(n: int) -> torch.Tensor:
+                return topk_indices.new_empty((n, *tail))
+
+            slot_ids = bucketed_rows(
+                self._slot_id_buffers, buffer_key, rows, alloc_rows
             )
-            slot_ids = self._slot_id_buffers.get(buffer_key)
-            if slot_ids is None:
-                slot_ids = torch.empty_like(topk_indices)
-                self._slot_id_buffers[buffer_key] = slot_ids
             slot_ids.fill_(UNSELECTED_SLOT)
             page_slots = tuple(zip(page_key_list, page_slot_ids, strict=True))
             if selected_token_pages.shape[0]:
@@ -2446,19 +2486,17 @@ class UnifiedKVStagingProvider:
                 )
                 slot_ids[remote_rows, remote_cols] = slot_bases + offsets
             compacted_slot_ids, compacted_remote_lens = compact_selected_slots(slot_ids)
-            remote_indices = self._remote_index_buffers.get(buffer_key)
-            if remote_indices is None:
-                remote_indices = torch.empty_like(compacted_slot_ids)
-                self._remote_index_buffers[buffer_key] = remote_indices
-            remote_indices.copy_(compacted_slot_ids)
-            lens_key = (
-                topk_indices.device,
-                tuple(compacted_remote_lens.shape),
+            remote_indices = bucketed_rows(
+                self._remote_index_buffers, buffer_key, rows, alloc_rows
             )
-            remote_lens = self._remote_lens_buffers.get(lens_key)
-            if remote_lens is None:
-                remote_lens = torch.empty_like(compacted_remote_lens)
-                self._remote_lens_buffers[lens_key] = remote_lens
+            remote_indices.copy_(compacted_slot_ids)
+            lens_tail = tuple(compacted_remote_lens.shape[1:])
+            remote_lens = bucketed_rows(
+                self._remote_lens_buffers,
+                (topk_indices.device, compacted_remote_lens.dtype, lens_tail),
+                rows,
+                lambda n: compacted_remote_lens.new_empty((n, *lens_tail)),
+            )
             remote_lens.copy_(compacted_remote_lens)
             arena_buffer = self._arena.buffer
             assert arena_buffer is not None
@@ -2817,16 +2855,37 @@ class UnifiedKVStagingProvider:
             arena._release_event_locked(prepared.namespace_id, prepared.fetch_epoch)
             prepared.released = True
 
-    def release_after_current_stream(self, prepared: PreparedStagingFetch) -> None:
+    def release_after_current_stream(
+        self, prepared: PreparedStagingFetch, *, stream_ordered_reuse: bool = False
+    ) -> None:
+        """Release the fetch's staging once the current stream consumed it.
+
+        ``stream_ordered_reuse``: the caller guarantees every reader of the
+        staging bytes is queued on, or joined into, the current stream before
+        the next fetch is published from it. A peer fetch then releases
+        without a host wait; its partition's next claim orders on the device.
+        """
         if prepared.admission_plan_discard is not None:
             raise RuntimeError(
                 "Unified KV: cannot release staging with a pending admission plan."
             )
         if prepared.released:
             return
+        arena = self._arena
+        if (
+            stream_ordered_reuse
+            and prepared.fetch_seq is not None
+            and isinstance(arena, WorkerStagingWorkspace)
+        ):
+            arena.release_after_stream(
+                prepared.namespace_id,
+                prepared.fetch_epoch,
+                torch.cuda.current_stream(),
+            )
+            prepared.released = True
+            return
         event = torch.cuda.Event()
         event.record(torch.cuda.current_stream())
-        arena = self._arena
         arena.release_after_event(prepared.namespace_id, event, prepared.fetch_epoch)
         if isinstance(arena, WorkerStagingWorkspace):
             prepared.released = True

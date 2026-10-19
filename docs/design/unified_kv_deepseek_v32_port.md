@@ -78,8 +78,9 @@ export PYTORCH_CUDA_ALLOC_CONF=pinned_use_cuda_host_register:True,pinned_num_reg
 echo quit | nvidia-cuda-mps-control; sleep 2; nvidia-cuda-mps-control -d
 # Prefill may set CUDA_MPS_PIPE_DIRECTORY; decode must unset it.
 
-# Pool conservation defaults reject page_size==64. For V3.2 e2e:
+# Pool conservation is optional; with it on, give each of the 61 layers a slot:
 export UNIFIED_KV_CONSERVE_POOL=0
+# export UNIFIED_KV_CONSERVE_POOL=1 UNIFIED_KV_WRITEBACK_DESCRIPTOR_SLOTS=64
 ```
 
 Model path used in the session (adjust if needed):
@@ -452,12 +453,12 @@ Session results after §6 fixes (for calibration, not a guarantee):
 
 | Item | Why |
 | --- | --- |
-| **Pool conservation / writeback** | Still DSV4-shaped: scratch last-dim 584, descriptor slots 24 (need ≥61), writeback discovery `compress_ratio==4`, and conserve rejects `page_size==64`. Keep `UNIFIED_KV_CONSERVE_POOL=0`. |
+| **Pool conservation / writeback** | Supported since the split decoder joined the native writeback admission (scratch rows sized from the page payload, 656 B). Set `UNIFIED_KV_WRITEBACK_DESCRIPTOR_SLOTS>=61` (one slot per layer); the default 24 makes layers share slots and lose admissions. |
 | **Indexer packing / capacity** | Current 61-layer bundle wastes ~80% of indexer stride. HiSparse (upstream `vllm/v1/hisparse/layout.py`) packs sparse-MLA layers into families whose page sum ≤ indexer group width (~13 layers/family @ 545792 B after page-align). Reuse the **idea**, not the HiSparse classes (`HiSparseHotSpec` / host source group). Suggested follow-up: per-family regions + one `C4ABundleAllocator` per family. Expected consumer bytes/token at r=0.4: ~25.6 KB vs baseline ~48 KB (~0.53×). |
 | **GLM 5.1** | IndexCache skip patterns need candidates for all partial layers; not attempted. |
 | **Mixed prefill in split path** | NotImplemented for first port. |
 | **Full cudagraph decode** | PIECEWISE only. |
-| **copy_mode pipeline for 41k pages** | Needs a block-split pipeline; mode 0 is correctness OK, bandwidth worse. |
+| **copy_mode pipeline for 41k pages** | Done for mode 6: its slot ring is fitted to the page at launch (5 slots of 41,984 B). Modes 1/3/5/7 keep 24 slots and fall back to mode 0. |
 
 ---
 

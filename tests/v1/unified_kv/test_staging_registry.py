@@ -182,9 +182,11 @@ def test_conserve_pool_registration_binds_the_native_writeback_ledger(monkeypatc
     from vllm.v1.unified_kv import config, staging_registry
 
     monkeypatch.setattr(
-        config, "get_unified_kv_config",
+        config,
+        "get_unified_kv_config",
         lambda: SimpleNamespace(
-            conserve_pool=True, split_attention_enabled=True,
+            conserve_pool=True,
+            split_attention_enabled=True,
             csa_storage_page_size=16,
             # Worker placement sizes the workspace from this, and the registry
             # reads it here rather than from the environment so that the
@@ -198,9 +200,7 @@ def test_conserve_pool_registration_binds_the_native_writeback_ledger(monkeypatc
         recorded.update(kwargs, session=session, device=device)
         raise RuntimeError("stop after recording the ledger choice")
 
-    monkeypatch.setattr(
-        staging_registry, "_create_pending_remap_coordinator", record
-    )
+    monkeypatch.setattr(staging_registry, "_create_pending_remap_coordinator", record)
     c4a = _Spec(4, 16)
     groups = [_group(["layer.0"], c4a, 3)]
     caches = {"layer.0": torch.zeros((64, 16, 584), dtype=torch.uint8)}
@@ -264,6 +264,77 @@ def test_repeated_registration_rejects_placement_mode_mismatch(
             retention_enabled=first_worker_placement,
             worker_page_placement=not first_worker_placement,
         )
+
+
+@pytest.fixture
+def token_buffer_consumer(monkeypatch):
+    from vllm.v1.unified_kv import token_buffer as tb_module
+    from vllm.v1.unified_kv.config import reset_unified_kv_config_cache
+
+    for name, value in {
+        "UNIFIED_KV": "1",
+        "UNIFIED_KV_ROLE": "consumer",
+        "UNIFIED_KV_PEER_FETCH": "1",
+        "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+        "UNIFIED_KV_WARM_POLICY": "score_topk",
+        "UNIFIED_KV_CONSERVE_POOL": "0",
+        "UNIFIED_KV_TOKEN_BUFFER_SLOTS": "128",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(tb_module, "_LAYER_ORDINALS", {})
+    reset_unified_kv_config_cache()
+    yield tb_module
+    reset_unified_kv_config_cache()
+
+
+def _register_worker_placement(groups, caches):
+    return register_csa_staging_providers(
+        csa_groups=groups,
+        kv_caches=caches,
+        connector=_Connector(),
+        max_model_len=4096,
+        index_topk=64,
+        staging_max_bytes=512 * 1024 * 1024,
+        retention_enabled=False,
+        worker_page_placement=True,
+    )
+
+
+def test_token_buffer_orders_sparse_mla_layers_at_registration(
+    token_buffer_consumer,
+):
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    main = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8_ds_mla",
+    )
+    names = [f"model.layers.{layer}.self_attn.attn" for layer in range(3)]
+    groups = [_group([name], main, 1 + i) for i, name in enumerate(names)]
+    caches = {name: torch.zeros((8, 64, 656), dtype=torch.uint8) for name in names}
+
+    assert _register_worker_placement(groups, caches) == 3
+    assert token_buffer_consumer.token_buffer_layer_names() == names
+    # Re-registration (profiling, warmup) keeps the ordinals.
+    clear_staging_providers()
+    _register_worker_placement(groups[::-1], caches)
+    assert token_buffer_consumer.token_buffer_layer_names() == names
+
+
+def test_token_buffer_leaves_deepseek_v4_layers_to_model_construction(
+    token_buffer_consumer,
+):
+    c4a = _Spec(4, 16)
+    groups = [_group(["layer.0"], c4a, 3), _group(["layer.1"], c4a, 4)]
+    caches = {
+        name: torch.zeros((64, 16, 584), dtype=torch.uint8)
+        for name in ("layer.0", "layer.1")
+    }
+    assert _register_worker_placement(groups, caches) == 2
+    assert token_buffer_consumer.num_token_buffer_layers() == 0
 
 
 def test_worker_placement_requires_retention_disabled():

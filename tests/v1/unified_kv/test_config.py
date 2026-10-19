@@ -300,17 +300,20 @@ def test_conservation_requires_explicit_runtime_role_and_peer_fetch():
         )
 
 
-def test_conservation_rejects_default_page_geometry_and_bad_capacity():
-    with pytest.raises(ValueError, match="non-default per-layer"):
-        get_unified_kv_config(
-            {
-                "UNIFIED_KV": "1",
-                "UNIFIED_KV_ROLE": "producer",
-                "UNIFIED_KV_PEER_FETCH": "1",
-                "UNIFIED_KV_CONSERVE_POOL": "1",
-                "UNIFIED_KV_PAGE_PLACEMENT": "worker",
-            }
-        )
+def test_conservation_accepts_default_page_and_rejects_bad_capacity():
+    # Whether layers own their KV cache group is checked on the final groups
+    # (check_conserve_pool_groups); DeepSeek V3.2's native 64-token pages do.
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_ROLE": "producer",
+            "UNIFIED_KV_PEER_FETCH": "1",
+            "UNIFIED_KV_CONSERVE_POOL": "1",
+            "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+        }
+    )
+    assert config.conserve_pool
+    assert config.csa_storage_page_size == 64
 
     with pytest.raises(ValueError, match="entries_per_desc"):
         get_unified_kv_config(
@@ -635,6 +638,19 @@ def test_invalid_token_buffer_raises(overrides, match):
         env["UNIFIED_KV_CONSERVE_POOL"] = "0"
     with pytest.raises(ValueError, match=match):
         get_unified_kv_config(env)
+
+
+def test_token_buffer_accepts_the_default_64_token_page():
+    # Whether partial layers own their groups at this page (DeepSeek V3.2
+    # does, DeepSeek V4 does not) is checked on the final KV cache groups.
+    env = {**_TOKEN_BUFFER_CONSUMER_ENV, "UNIFIED_KV_TOKEN_BUFFER_SLOTS": "256"}
+    del env["UNIFIED_KV_CSA_STORAGE_PAGE_SIZE"]
+    config = get_unified_kv_config(env)
+    assert config.csa_storage_page_size == 64
+    assert config.token_buffer_enabled
+    assert config.token_buffer_blocks_per_request == 4
+    with pytest.raises(ValueError, match="multiple"):
+        get_unified_kv_config({**env, "UNIFIED_KV_TOKEN_BUFFER_SLOTS": "96"})
 
 
 def test_token_buffer_is_inert_on_producer():

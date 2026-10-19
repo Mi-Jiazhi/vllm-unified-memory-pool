@@ -404,7 +404,7 @@ M3 的改动按原理归类（详细说明见 `REBUILD_CHECKLIST.md` §5）：
   ```
 
   关键用例：`test_two_source_decode_is_bitwise_identical`（双源与单源逐位相同）、`test_sparse_attention_eager_break_is_unconditional`。
-- [ ] `python pd_minimax_m3_run/check_peer_fetch_m3_geometry.py`（双卡，57 层）。copy mode 6 的 24 个槽放不进共享内存，会自动退到 mode 0，日志里 `copy_mode` 为 0 属正常。
+- [ ] `python pd_minimax_m3_run/check_peer_fetch_m3_geometry.py`（双卡，57 层），加 `--copy-mode 6` 校验默认拷贝模式：64 KiB 页下 mode 6 的槽环缩到 3 个（每个消费者 warp 一个）。
 - [ ] e2e 矩阵（生产配置，不开调试开关）：
 
   ```bash
@@ -451,7 +451,7 @@ S5–S8 若在 Phase 2 才落地），所以 V3.2 的 Gate 1 结果不能直接�
 | V3 | V3.2 | "Inplace update to inference tensor" | 把 InferenceMode 下的 view 传给准入 | S3 |
 | V4 | V3.2 | decode 写入丢失 | 尾页不在暖页集 | S4 |
 | V5 | V3.2 | `"V3.2 does not support dynamic topk length"` | 给 sparse FP8 decode 传了 `topk_length` | 只用 -1 padding |
-| V6 | V3.2 | copy mode 6 启动失败 / 共享内存不足 | 41,984 B 页 × 24 槽 | Step E 退 mode 0 |
+| V6 | V3.2 | copy mode 6 启动失败 / 共享内存不足 | 41,984 B 页 × 24 槽 | mode 6 在启动时按页大小缩环（V3.2 5 槽）；其余流水模式仍退 mode 0 |
 | M1 | M3 | 短 warmup 通过，第一条长请求 decode 非法访存 | FULL graph capture 时 `unified_kv=None`，单源 kernel 被录进图；回放把块表里远端页的 `-1` 当物理页号 | `@eager_break_during_capture(always=True)` |
 | M2 | M3 | decode CUDA graph profiling 报 Q/KV head 数不整除 | packed 路径先 view 逻辑形状再 permute，HND 页仍是 HND，FlashAttention 把 page 轴当 `num_heads_k` | 先 view 物理布局再 permute |
 | M3 | M3 | bs=1 argmax 对但 margin 偏（5.75 vs 2.75），另一条在 token 0 翻转，越跑越坏 | 融合 kernel 写 index K 按连续 `sm*128` 寻址；packed 下块 stride 是整帧（1,867,776 个 bf16 元素），index K 全部写错位置并踩坏其他层 | 按 `(sm / ibs) * s_block + (sm % ibs) * s_token` 寻址，重编 `_C_stable_libtorch` |
@@ -495,10 +495,10 @@ S5–S8 若在 Phase 2 才落地），所以 V3.2 的 Gate 1 结果不能直接�
 
 | 项 | 说明 |
 | --- | --- |
-| 守恒池 / writeback | 仍是 DSV4 形状（scratch 584、描述符槽 24 < 61、writeback 发现靠 `compress_ratio==4`、拒绝 page 64）。代价：守恒关闭时暖页全部 pin，准入基本不发生，miss 每步重取 |
+| 守恒池 / writeback | V3.2 已支持（拆分解码走原生 writeback 准入，scratch 按 656 B/token，需 `UNIFIED_KV_WRITEBACK_DESCRIPTOR_SLOTS>=61`）；M3 的拆分解码仍不写回，开守恒在首个部分驻留 decode 时报错 |
 | indexer / index cache 容量 | V3.2 单一 61 层 bundle，indexer 区按同一 stride 补齐，约 80% 浪费（后续可参考 HiSparse 的分 family 思路，不直接复用其类）；M3 的 packed full region 同样有浪费 |
-| peer-fetch 大页流水 copy mode | V3.2 / M3 都退到 mode 0，正确但带宽差 |
-| DSV4 copy mode 5/6/7 的发布顺序 | 发 TMA store 的 lane 与发布 `completion_seq` 的 thread 0 不同，中间没有块级同步和 `fence.proxy.async`；V3.2 / M3 用 mode 0 不受影响，DSV4 默认 mode 6，值得复核 |
+| peer-fetch 大页流水 copy mode | mode 6 的槽环在启动时按页大小缩小（V3.2 5 槽、M3 3 槽，在途字节与 DSV4 的 24 槽相当），V3.2 / M3 默认走 mode 6；mode 1/3/5/7 仍是固定 24 槽，大页退 mode 0 |
+| copy mode 5/6/7 的发布顺序 | 已修复：流水拷贝返回后 CTA 先同步，再由 thread 0 计完成并发布 `completion_seq`（与 mode 8 相同），各发 store 的 warp 此前已等完自己的 bulk group |
 | 混合 prefill/decode 进入拆分路径 | `NotImplementedError` |
 | V3.2 FULL cudagraph decode | 只做 PIECEWISE |
 | M3 TP8 | 4 个 KV head 会复制，可能重复取页或准入，第一版固定 TP4 |

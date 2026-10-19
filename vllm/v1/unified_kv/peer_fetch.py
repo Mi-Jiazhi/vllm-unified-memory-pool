@@ -164,19 +164,28 @@ def backend_publish_enabled() -> bool:
 # modes keep one 128-byte-pitched page buffer plus an mbarrier per slot in
 # shared memory.
 _COPY_PIPELINE_SLOTS = 24
+# Mode 6 fits its ring to the page size at launch and needs one slot per
+# consumer warp of the default 128-thread CTA; the reserve covers the
+# persistent kernel's static shared memory.
+_COPY_MODE6_MIN_SLOTS = 3
+_PERSISTENT_STATIC_SMEM_RESERVE = 16 * 1024
 
 
 def _resolve_copy_mode(copy_mode: int, *, payload_bytes: int, device: int) -> int:
     """Fall back to the legacy per-page copy when pipeline slots overflow smem.
 
-    DeepSeek V4 page16 (9344 B) fits 24 slots; DeepSeek V3.2 64-token pages
-    (41984 B) need ~1 MB, beyond any device's opt-in shared memory.
+    DeepSeek V4 page16 (9344 B) fits 24 slots in every pipelined mode.
+    DeepSeek V3.2 64-token pages (41984 B) fit only mode 6, which shrinks its
+    ring to the five slots that fit.
     """
     if not 1 <= copy_mode <= 7:
         return copy_mode
     pitch = (payload_bytes + 127) & ~127
-    needed = _COPY_PIPELINE_SLOTS * (pitch + 8)
     limit = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+    if copy_mode == 6:
+        needed = _COPY_MODE6_MIN_SLOTS * (pitch + 8) + _PERSISTENT_STATIC_SMEM_RESERVE
+    else:
+        needed = _COPY_PIPELINE_SLOTS * (pitch + 8)
     if needed <= limit:
         return copy_mode
     logger.warning(
@@ -711,6 +720,17 @@ class PeerFetchSession:
             self._layer_index_by_name = {
                 str(name): int(index) for name, index in layer_index_by_name.items()
             }
+            if self._writeback_enabled and (
+                len(self._layer_index_by_name) > self._writeback_descriptor_slots
+            ):
+                logger.warning(
+                    "Unified KV writeback has %d descriptor slots for %d layers; "
+                    "layers sharing a slot lose admissions while it is in flight. "
+                    "Set UNIFIED_KV_WRITEBACK_DESCRIPTOR_SLOTS >= %d.",
+                    self._writeback_descriptor_slots,
+                    len(self._layer_index_by_name),
+                    len(self._layer_index_by_name),
+                )
             self._rejected = None
             self._ready = True
             logger.info(
@@ -1356,6 +1376,7 @@ class PeerFetchSession:
             self._writeback_scratch_pages * self._geometry.destination_slot_bytes,
             self._device,
         )
+        token_bytes = self.writeback_token_bytes
         return torch.as_strided(
             raw,
             (
@@ -1368,14 +1389,26 @@ class PeerFetchSession:
             (
                 self._writeback_scratch_pages,
                 self._geometry.storage_block_size,
-                584,
+                token_bytes,
             ),
             (
                 self._geometry.destination_slot_bytes,
-                584,
+                token_bytes,
                 1,
             ),
         )
+
+    @property
+    def writeback_token_bytes(self) -> int:
+        """Bytes of one token row in a scratch page."""
+        storage_block_size = self._geometry.storage_block_size
+        payload_bytes = self._geometry.payload_bytes
+        if payload_bytes % storage_block_size:
+            raise RuntimeError(
+                f"page payload {payload_bytes} B is not a whole number of "
+                f"{storage_block_size}-token rows"
+            )
+        return payload_bytes // storage_block_size
 
     def _bind_native_writeback_ledger(
         self, coordinator, *, task_capacity, completion_capacity

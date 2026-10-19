@@ -1095,6 +1095,81 @@ def _split_unified_kv_partial_groups(
     return groups
 
 
+def _partial_layer_specs(group: KVCacheGroupSpec) -> list[KVCacheSpec]:
+    spec = group.kv_cache_spec
+    layer_specs = (
+        list(spec.kv_cache_specs.values())
+        if isinstance(spec, UniformTypeKVCacheSpecs)
+        else [spec]
+    )
+    return [
+        layer_spec
+        for layer_spec in layer_specs
+        if transfer_mode_for_kv_cache_spec(layer_spec) == "partial"
+    ]
+
+
+def _check_partial_group_per_layer(group: KVCacheGroupSpec, feature: str) -> None:
+    if _partial_layer_specs(group) and len(group.layer_names) > 1:
+        raise ValueError(
+            f"{feature} requires one KV cache group per "
+            f"partial-residency layer, but {len(group.layer_names)} layers "
+            f"share one ({group.layer_names[0]!r}, ...). DeepSeek V4 needs "
+            "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16 or 32."
+        )
+
+
+def check_conserve_pool_groups(kv_cache_groups: list[KVCacheGroupSpec]) -> None:
+    """Fail closed unless every partial-residency layer owns its KV cache group.
+
+    Pool conservation tracks page ownership per layer, and each layer's LRU
+    swaps diverge its physical blocks from every other layer's, so a group
+    shared by several partial layers cannot hold their block tables.
+
+    Raises:
+        ValueError: If pool conservation is on and a partial-transfer group
+            holds more than one layer.
+    """
+    if not get_unified_kv_config().conserve_pool:
+        return
+    for group in kv_cache_groups:
+        _check_partial_group_per_layer(group, "pool conservation")
+
+
+def check_token_buffer_groups(kv_cache_groups: list[KVCacheGroupSpec]) -> None:
+    """Fail closed unless the token buffer can address every partial layer.
+
+    The buffer runs under worker page placement, whose per-layer LRU diverges
+    each partial layer's block table, so every such layer must own its KV
+    cache group. Buffer slot ``j`` is token ``j % page`` of block
+    ``blocks[j // page]``, with the page the scheduler sizes the buffer blocks
+    by, so each partial layer must store ``csa_storage_page_size`` tokens per
+    block, in a row layout the fill kernel copies.
+
+    Raises:
+        ValueError: If the token buffer is on and a partial-transfer group
+            holds more than one layer, stores another number of tokens per
+            block, or has a KV row layout the fill cannot copy.
+    """
+    config = get_unified_kv_config()
+    if not config.token_buffer_enabled:
+        return
+    from vllm.v1.unified_kv.token_buffer import token_buffer_row_layout
+
+    page = config.csa_storage_page_size
+    for group in kv_cache_groups:
+        _check_partial_group_per_layer(group, "the Unified KV token buffer")
+        for spec in _partial_layer_specs(group):
+            if spec.storage_block_size != page:
+                raise ValueError(
+                    "the Unified KV token buffer needs every partial-residency "
+                    f"layer to store UNIFIED_KV_CSA_STORAGE_PAGE_SIZE={page} "
+                    f"tokens per block, but {group.layer_names[0]!r} stores "
+                    f"{spec.storage_block_size}."
+                )
+    token_buffer_row_layout(kv_cache_groups)
+
+
 def is_kv_cache_page_size_uniform(kv_cache_spec: dict[str, KVCacheSpec]) -> bool:
     """
     Whether all layers in the given KVCacheSpec have the same page size.
@@ -2503,6 +2578,8 @@ def get_kv_cache_configs(
     # hybrid models when disable_hybrid_kv_cache_manager is enabled.
     # After this call, merged_kv_cache_specs may be modified in-place.
     global_kv_cache_groups = get_kv_cache_groups(vllm_config, merged_kv_cache_specs)
+    check_conserve_pool_groups(global_kv_cache_groups)
+    check_token_buffer_groups(global_kv_cache_groups)
 
     # If original_max_model_len was -1, automatically
     # determine the maximum model length that fits in available GPU memory.

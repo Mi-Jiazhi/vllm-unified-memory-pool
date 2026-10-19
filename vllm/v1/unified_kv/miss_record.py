@@ -5,8 +5,8 @@
 Debug only. ``UNIFIED_KV_MISS_RECORD_DIR=<dir>`` records
 ``UNIFIED_KV_MISS_RECORD_STEPS`` (default 100) consecutive decode steps,
 starting at the first step whose batch holds at least
-``UNIFIED_KV_MISS_RECORD_MIN_BS`` (default 120) requests. Per step and CSA
-layer it keeps:
+``UNIFIED_KV_MISS_RECORD_MIN_BS`` (default 120) requests. Per step and
+partial-residency layer (DeepSeek V4 CSA, DeepSeek V3.2 main MLA) it keeps:
 
 * the selector's top-k compressed-token indices and the miss detect's
   per-entry remote flag (the selector buffer is reused by the next layer, so
@@ -28,6 +28,7 @@ import json
 import os
 import threading
 import time
+from collections.abc import Callable
 
 import numpy as np
 import torch
@@ -106,12 +107,39 @@ class MissRecorder:
         }
 
     def observe(self, module, topk, is_remote, swa_metadata, block_size) -> None:
-        """Called once per CSA layer per live decode step, right after detect."""
+        """DeepSeek V4: called once per CSA layer per live decode step."""
+
+        def csa_layers() -> list[str]:
+            context = get_forward_context()
+            return [
+                name
+                for name, layer in context.no_compile_layers.items()
+                if isinstance(layer, type(module)) and layer.compress_ratio == 4
+            ]
+
+        self.observe_layer(
+            module.prefix, csa_layers, topk, is_remote, swa_metadata, block_size
+        )
+
+    def observe_layer(
+        self,
+        layer: str,
+        layer_names: Callable[[], list[str]],
+        topk,
+        is_remote,
+        swa_metadata,
+        block_size,
+    ) -> None:
+        """Called once per recorded layer per live decode step, right after detect.
+
+        ``layer_names`` lists the recorded layers in model order; it is called
+        once, when the recorder arms. ``swa_metadata`` exposes the step's decode
+        identity under the DeepSeek V4 SWA attention-metadata names.
+        """
         if self._state == "done":
             return
         if self._state == "idle":
-            self._arm(module, topk, block_size)
-        layer = module.prefix
+            self._arm(layer_names(), topk, block_size)
         if layer == self._layers[0]:
             self._begin_step(swa_metadata, topk)
         if self._state != "recording":
@@ -150,13 +178,8 @@ class MissRecorder:
         drained.record(self._side)
         self._drained[slot] = drained
 
-    def _arm(self, module, topk, block_size) -> None:
-        context = get_forward_context()
-        self._layers = [
-            name
-            for name, layer in context.no_compile_layers.items()
-            if isinstance(layer, type(module)) and layer.compress_ratio == 4
-        ]
+    def _arm(self, layers: list[str], topk, block_size) -> None:
+        self._layers = layers
         self._slot = {name: i for i, name in enumerate(self._layers)}
         self._storage_block_size = int(block_size)
         width = topk.shape[-1]

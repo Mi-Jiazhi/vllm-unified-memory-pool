@@ -43,6 +43,7 @@ NO_STAGING_SLOT = -1
 # a silently diluted softmax.
 _POISON_KV = os.environ.get("UNIFIED_KV_DEBUG_POISON_KV") == "1"
 _POISON_BF16 = 0x41F0
+_DRAIN_DEBUG = os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1"
 
 
 def maybe_poison_(tensor: torch.Tensor) -> torch.Tensor:
@@ -176,6 +177,28 @@ def compute_staging_geometry(
     )
 
 
+def bucketed_rows(
+    buffers: dict,
+    key: tuple,
+    rows: int,
+    alloc: Callable[[int], torch.Tensor],
+) -> torch.Tensor:
+    """The first ``rows`` rows of a persistent per-call-site buffer.
+
+    Decode batch sizes change from step to step, and a buffer per exact row
+    count keeps one allocation per batch size ever seen. Row counts share one
+    ``alloc(capacity)`` buffer per power-of-two bucket instead. Buffers are
+    never freed: captured CUDA graphs keep their addresses.
+    """
+    capacity = 1 << max(rows - 1, 0).bit_length()
+    bucket_key = (*key, capacity)
+    buffer = buffers.get(bucket_key)
+    if buffer is None:
+        buffer = alloc(capacity)
+        buffers[bucket_key] = buffer
+    return buffer[:rows]
+
+
 @dataclass(frozen=True, kw_only=True)
 class StagingEntry:
     """One occupied arena slot.
@@ -260,6 +283,12 @@ class WorkerStagingWorkspace:
         self._epochs: dict[int, int] = {}
         self._active_owners: list[tuple[int, int] | None] = [None] * partitions
         self._cursors: list[int] = [0] * partitions
+        # Per-partition device fence of a stream-ordered release: the last
+        # reader of the partition on the releasing stream (see
+        # release_after_stream). Reused, re-recorded only after the next
+        # begin_event of the partition consumed it.
+        self._fence_events: list[torch.cuda.Event | None] = [None] * partitions
+        self._fence_pending: list[bool] = [False] * partitions
         self._next_partition = 0
         # Guards owner/cursor state against the release race between the main
         # thread's drain and the admission worker's completion callback: the
@@ -306,8 +335,13 @@ class WorkerStagingWorkspace:
         base = self.partition_slot_base(partition)
         return self.event_capacity_pages - (self._cursors[partition] - base)
 
-    def begin_event(self, namespace_id: int) -> int:
-        """Claim the next partition for a new event; return its epoch."""
+    def begin_event(self, namespace_id: int, *, stream_ordered: bool = False) -> int:
+        """Claim the next partition for a new event; return its epoch.
+
+        ``stream_ordered``: every write of the new event is ordered behind the
+        current stream (a peer fetch published from it), so a pending release
+        fence of the partition becomes a stream wait instead of a host wait.
+        """
         with self._lock:
             partition = self._next_partition
             if self.partitions > 1:
@@ -319,14 +353,20 @@ class WorkerStagingWorkspace:
                     f"(begin ns={namespace_id} epochs={self._epochs} "
                     f"owners={self._active_owners})."
                 )
+            if self._fence_pending[partition]:
+                fence = self._fence_events[partition]
+                assert fence is not None
+                if stream_ordered:
+                    torch.cuda.current_stream().wait_event(fence)
+                else:
+                    fence.synchronize()
+                self._fence_pending[partition] = False
             epoch = self._epochs.get(namespace_id, 0) + 1
             self._epochs[namespace_id] = epoch
             self._active_owners[partition] = (namespace_id, epoch)
             self._cursors[partition] = self.partition_slot_base(partition)
             self.current_partition = partition
-            import os as _os
-
-            if _os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
+            if _DRAIN_DEBUG:
                 print(
                     f"ukv-drain: begin ns={namespace_id} epoch={epoch} "
                     f"p={partition}",
@@ -380,9 +420,7 @@ class WorkerStagingWorkspace:
         released = self._cursors[partition]
         self._cursors[partition] = self.partition_slot_base(partition)
         self._active_owners[partition] = None
-        import os as _os
-
-        if _os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
+        if _DRAIN_DEBUG:
             print(
                 f"ukv-drain: release ns={namespace_id} epoch={epoch} p={partition}",
                 flush=True,
@@ -398,6 +436,33 @@ class WorkerStagingWorkspace:
         """Wait for device consumption, then reset the matching event."""
         event.synchronize()
         self.release_event(namespace_id, epoch)
+
+    def release_after_stream(
+        self, namespace_id: int, epoch: int, stream: torch.cuda.Stream
+    ) -> None:
+        """Reset the matching event now; its readers are queued on ``stream``.
+
+        The partition's next :meth:`begin_event` orders behind them: on the
+        device when that event's writes are stream-ordered, else on the host.
+        """
+        with self._lock:
+            owner = (namespace_id, epoch)
+            partition = next(
+                (p for p in range(self.partitions) if self._active_owners[p] == owner),
+                None,
+            )
+            if partition is None:
+                raise RuntimeError(
+                    "Unified KV worker staging release does not own the arena: "
+                    f"expected owner {owner} (owners={self._active_owners})."
+                )
+            fence = self._fence_events[partition]
+            if fence is None:
+                fence = torch.cuda.Event()
+                self._fence_events[partition] = fence
+            fence.record(stream)
+            self._fence_pending[partition] = True
+            self._release_event_locked(namespace_id, epoch)
 
 
 class StagingArena:

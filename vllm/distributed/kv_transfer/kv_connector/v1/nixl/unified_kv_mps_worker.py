@@ -363,6 +363,11 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
         if int(payload["writeback_scratch_bytes_total"]) <= 0:
             raise RuntimeError("writeback scratch region must be non-empty")
 
+    # Fetch bandwidth scales with the copy engine's CTAs, which it takes
+    # from the producer GPU's SMs for as long as it is resident.
+    persistent_ctas = int(
+        os.environ.get("UNIFIED_KV_PERSISTENT_CTAS", ext.persistent_ctas())
+    )
     ext.prefill_start_worker(
         prefill_device=prefill_device,
         decode_device=decode_device,
@@ -382,6 +387,7 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
         # Pipelined copy modes are TMA-only; a non-sm90 pairing falls back
         # to the legacy synchronous loop rather than faulting at start.
         copy_mode=int(payload.get("copy_mode", 0)) if use_tma else 0,
+        persistent_ctas=persistent_ctas,
         conserve_pool=conserve_pool,
         writeback_descriptor_ptr=(
             int(resolve(payload["writeback_descriptor"]))
@@ -418,7 +424,7 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
             "pid": os.getpid(),
             "use_tma": use_tma,
             "opened_allocations": len(opened),
-            "persistent_ctas": int(ext.persistent_ctas()),
+            "persistent_ctas": persistent_ctas,
             "capabilities": capabilities,
             "launch": dict(_launch_info),
         }
