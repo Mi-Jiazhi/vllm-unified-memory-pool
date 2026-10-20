@@ -412,7 +412,7 @@ def make_store_coordinator(
     retention_interval = envs.VLLM_PREFIX_CACHE_RETENTION_INTERVAL
     if retention_interval is None:
         retention_interval = default_prefix_cache_retention_interval(
-            get_unified_kv_config()
+            get_unified_kv_config(), scheduler_block_size
         )
     return MooncakeStoreCoordinator(
         groups,

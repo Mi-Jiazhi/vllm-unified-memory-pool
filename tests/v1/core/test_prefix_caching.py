@@ -3838,17 +3838,18 @@ def test_hybrid_local_kv_retention_mtp_reuses_latest_boundary(monkeypatch):
 @pytest.mark.parametrize(
     "interval, extra_env, expected",
     [
-        (None, {}, 0),
+        (None, {}, 4096),
         (None, {"UNIFIED_KV_STORE_EXPORT_SPARSE_TAILS": "0"}, None),
         (None, {"UNIFIED_KV_STORE_EXPORT": "0"}, None),
         ("64", {}, 64),
+        ("0", {}, 0),
     ],
 )
-def test_store_export_producer_defaults_to_replay_boundary_tails(
+def test_store_export_producer_defaults_to_sparse_window_tails(
     monkeypatch, interval, extra_env, expected
 ):
-    """A store-exporting producer keeps window tails only at replay boundaries
-    unless VLLM_PREFIX_CACHE_RETENTION_INTERVAL is set."""
+    """A store-exporting producer keeps window tails at replay boundaries and
+    every 4096 tokens unless VLLM_PREFIX_CACHE_RETENTION_INTERVAL is set."""
     from vllm.v1.unified_kv.config import get_unified_kv_config
 
     if interval is None:

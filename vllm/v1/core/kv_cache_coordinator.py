@@ -282,7 +282,7 @@ class KVCacheCoordinator(ABC):
         )
         if self.retention_interval is None:
             self.retention_interval = default_prefix_cache_retention_interval(
-                unified_kv_config
+                unified_kv_config, self.scheduler_block_size
             )
 
         # Packed regions reuse one block's byte range and rely on block

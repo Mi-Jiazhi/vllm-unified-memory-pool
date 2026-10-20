@@ -37,6 +37,7 @@ _HOT_THRESHOLD_MODES = {"none", "relative", "absolute"}
 _TOKEN_BUFFER_POLICIES = {"lru", "lrfu"}
 _TOKEN_BUFFER_FILLS = {"inline", "stream", "merged"}
 _STORE_GENERATED = {"auto", "0", "1"}
+STORE_EXPORT_TAIL_INTERVAL = 4096
 # The detect kernel stages one request-layer directory in shared memory.
 _TOKEN_BUFFER_MAX_SLOTS = 1024
 _CSA_STORAGE_PAGE_SIZES = {16, 32, 64}
@@ -344,11 +345,12 @@ class UnifiedKVConfig:
     # prompt blocks other requests released at their handoff.
     store_export_share: bool = True
     # A store-exporting producer caches window tails only at replay
-    # boundaries unless VLLM_PREFIX_CACHE_RETENTION_INTERVAL is set. A prefill
-    # step transiently takes about half the pool for the small-block window
-    # groups; dense tails (one per aligned boundary of every prompt) fill the
-    # free queue, so every step evicts the oldest cached blocks: the prompt
-    # boundary tails other requests released at their handoff.
+    # boundaries and every STORE_EXPORT_TAIL_INTERVAL tokens unless
+    # VLLM_PREFIX_CACHE_RETENTION_INTERVAL is set. A prefill step transiently
+    # takes about half the pool for the small-block window groups; dense tails
+    # (one per aligned boundary of every prompt) fill the free queue, so every
+    # step evicts the oldest cached blocks: the prompt boundary tails other
+    # requests released at their handoff.
     store_export_sparse_tails: bool = True
 
     @property
@@ -964,16 +966,27 @@ def use_producer_prefill_window_recycling(config: UnifiedKVConfig) -> bool:
     return config.role == "producer" and use_packed_region_split(config)
 
 
-def default_prefix_cache_retention_interval(config: UnifiedKVConfig) -> int | None:
+def default_prefix_cache_retention_interval(
+    config: UnifiedKVConfig, scheduler_block_size: int
+) -> int | None:
     """Window-tail retention when VLLM_PREFIX_CACHE_RETENTION_INTERVAL is unset.
 
+    A tail every ``STORE_EXPORT_TAIL_INTERVAL`` tokens lets a prompt that shares
+    only a prefix with an earlier one (the same document, a different
+    question) hit at most that many tokens short of the shared length.
+
     Returns:
-        ``0`` (replay boundaries only) for a store-exporting producer with
-        ``store_export_sparse_tails``, else ``None`` (dense).
+        For a store-exporting producer with ``store_export_sparse_tails``,
+        ``STORE_EXPORT_TAIL_INTERVAL``, or ``0`` (replay boundaries only) if it
+        is not a multiple of ``scheduler_block_size``; else ``None`` (dense).
     """
-    if config.producer_apc and config.store_export and config.store_export_sparse_tails:
+    if not (
+        config.producer_apc and config.store_export and config.store_export_sparse_tails
+    ):
+        return None
+    if STORE_EXPORT_TAIL_INTERVAL % scheduler_block_size:
         return 0
-    return None
+    return STORE_EXPORT_TAIL_INTERVAL
 
 
 def reset_unified_kv_config_cache() -> None:
