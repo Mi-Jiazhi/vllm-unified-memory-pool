@@ -79,16 +79,23 @@ class UnifiedKVFinalizedPrefix:
         return self.request.block_hashes
 
     def pin(
-        self, num_tokens: int, page_masks: Sequence[Sequence[bool] | None]
+        self,
+        num_tokens: int,
+        page_masks: Sequence[Sequence[bool] | None],
+        allow_missing: bool = False,
     ) -> UnifiedKVExportLease:
         """Pin the pages ``page_masks`` selects below ``num_tokens``.
 
+        With ``allow_missing``, pages that have no stable keyed block are
+        skipped (their block id is 0) instead of failing the pin.
+
         Raises:
-            ValueError: If a selected page has no stable keyed block.
+            ValueError: If a selected page has no stable keyed block and not
+                ``allow_missing``.
         """
         if not 0 < num_tokens <= self.num_tokens:
             raise ValueError("beyond_finalized_prefix")
         block_ids, pins, relocated = self.kv_cache_manager.pin_export_blocks(
-            self.request, num_tokens, page_masks, co_owner=self.co_owner
+            self.request, num_tokens, page_masks, allow_missing, self.co_owner
         )
         return UnifiedKVExportLease(block_ids, relocated, self.kv_cache_manager, pins)

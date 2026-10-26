@@ -5,6 +5,7 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
+import os
 import time
 import uuid
 from dataclasses import dataclass
@@ -104,6 +105,15 @@ class MooncakeStoreScheduler:
             else None
         )
         self._num_workers = vllm_config.parallel_config.world_size
+        # How many trailing retention segments' checkpoint tails an export
+        # pins best-effort on top of the replay boundary; < 0 exports every
+        # checkpoint tail.
+        self._export_tail_segments = int(
+            kvc_extra_config.get(
+                "export_tail_segments",
+                os.environ.get("UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS", "2"),
+            )
+        )
         self._exports: dict[str, _Export] = {}
         self._pending_exports: list[ReqMeta] = []
 
@@ -207,12 +217,28 @@ class MooncakeStoreScheduler:
         num_tokens = prefix.num_tokens // lcm_block_size * lcm_block_size
         if num_tokens == 0:
             return
-        # Only the replay boundary: DSV4-style windowed groups keep no earlier
-        # boundary tails in the producer cache either, and those blocks are
-        # recycled during prefill.
-        masks = self._export_coord.replay_mask(num_tokens, prefix.num_prompt_tokens)
+        # Strict: the replay boundary is the export's minimum usable unit;
+        # a prefix whose replay tail is gone is dropped whole, as before.
+        strict_masks = self._export_coord.replay_mask(
+            num_tokens, prefix.num_prompt_tokens
+        )
+        # Best effort: also store the trailing checkpoint tails the retention
+        # interval keeps locally, so a follow-up turn that diverges before
+        # the replay boundary can still hit the last covered checkpoints.
+        # Under pressure some tails are already evicted; pinning is
+        # all-or-nothing, so requiring them would amplify a per-page
+        # eviction rate into whole-export failures. Pin what survives and
+        # shrink the export mask to the resolved pages instead. The tail set
+        # is capped to the trailing segments: pins hold blocks until the
+        # store copy finishes, and exporting every checkpoint under load
+        # costs more pool residency than the reuse it recovers.
+        wanted_masks = self._export_coord.tail_mask(
+            num_tokens,
+            prefix.num_prompt_tokens,
+            self._export_tail_segments,
+        )
         try:
-            lease = prefix.pin(num_tokens, masks)
+            lease = prefix.pin(num_tokens, wanted_masks, allow_missing=True)
         except ValueError as exc:
             logger.info(
                 "Mooncake export skipped: request=%s tokens=%d reason=%s",
@@ -221,6 +247,36 @@ class MooncakeStoreScheduler:
                 exc,
             )
             return
+        page_masks: list[list[bool] | None] = []
+        dropped_tails = 0
+        for group_id, (wanted, strict, ids) in enumerate(
+            zip(wanted_masks, strict_masks, lease.block_ids, strict=True)
+        ):
+            resolved = [block_id != 0 for block_id in ids]
+            if strict is None:
+                strict_ok = all(resolved)
+            else:
+                strict_ok = all(
+                    r for s, r in zip(strict, resolved, strict=True) if s
+                )
+            if not strict_ok:
+                lease.release()
+                logger.info(
+                    "Mooncake export skipped: request=%s tokens=%d "
+                    "reason=unpinnable_page:group=%d",
+                    prefix.request_id,
+                    num_tokens,
+                    group_id,
+                )
+                return
+            if wanted is None:
+                page_masks.append(None)
+            else:
+                page_masks.append(resolved)
+                dropped_tails += sum(
+                    w and not r for w, r in zip(wanted, resolved, strict=True)
+                )
+        masks = tuple(page_masks)
         export_id = f"ukv-export:{prefix.request_id}:{uuid.uuid4().hex[:12]}"
         self._exports[export_id] = _Export(
             lease, prefix.request_id, num_tokens, time.monotonic()
@@ -240,12 +296,13 @@ class MooncakeStoreScheduler:
         )
         logger.info(
             "Mooncake export queued: request=%s export=%s tokens=%d "
-            "pinned_blocks=%d relocated_pages=%d",
+            "pinned_blocks=%d relocated_pages=%d dropped_tails=%d",
             prefix.request_id,
             export_id,
             num_tokens,
             lease.num_pinned_blocks,
             lease.relocated_pages,
+            dropped_tails,
         )
 
     def has_pending_exports(self) -> bool:
