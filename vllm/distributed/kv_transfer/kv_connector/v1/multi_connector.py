@@ -698,6 +698,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             queued = connector.on_unified_kv_handoff(prefix) or queued
         return queued
 
+    def on_unified_kv_checkpoint_tail(self, tail: object) -> bool:
+        # The first taker owns the lease.
+        return any(
+            connector.on_unified_kv_checkpoint_tail(tail)
+            for connector in self._connectors
+        )
+
     def hold_peer_fetch_binding(self, request_id: str) -> None:
         for connector in self._connectors:
             connector.hold_peer_fetch_binding(request_id)

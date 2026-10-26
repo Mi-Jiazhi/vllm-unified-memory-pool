@@ -639,6 +639,17 @@ class KVConnectorBase_V1(ABC):
         del prefix
         return False
 
+    def on_unified_kv_checkpoint_tail(self, tail: object) -> bool:
+        """Offer a prompt checkpoint's pinned window tails
+        (``UnifiedKVCheckpointTail``) for export.
+
+        Called in the step that scheduled their computation. Returns whether
+        the connector took ``tail.lease``, which it must then release once its
+        copy stopped reading; the caller releases a declined tail.
+        """
+        del tail
+        return False
+
     def hold_peer_fetch_binding(self, request_id: str) -> None:
         """Withhold a producer request's owner binding until its handoff export
         stopped reading; travels with the request's page-table install."""

@@ -210,6 +210,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return False
         return self.connector_scheduler.on_unified_kv_handoff(prefix)  # type: ignore[arg-type]
 
+    def on_unified_kv_checkpoint_tail(self, tail: object) -> bool:
+        if self.connector_scheduler is None:
+            return False
+        return self.connector_scheduler.on_unified_kv_checkpoint_tail(tail)  # type: ignore[arg-type]
+
     def pop_pending_handoff_exports(self) -> list[ReqMeta] | None:
         if self.connector_scheduler is None:
             return None

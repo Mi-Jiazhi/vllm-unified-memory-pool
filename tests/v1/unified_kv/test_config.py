@@ -74,6 +74,39 @@ def test_apc_restore_timeout_default_and_validation():
             get_unified_kv_config({**base, "UNIFIED_KV_APC_RESTORE_TIMEOUT_S": value})
 
 
+def test_swapped_ring_capacity_default_and_validation():
+    base = {"UNIFIED_KV_CONSERVE_POOL": "0"}
+    assert get_unified_kv_config(base).swapped_ring_capacity == 1 << 23
+    config = get_unified_kv_config(
+        {**base, "UNIFIED_KV_SWAPPED_RING_CAPACITY": str(1 << 18)}
+    )
+    assert config.swapped_ring_capacity == 1 << 18
+    for value in ("0", "-4", "3", "1000", str(1 << 32)):
+        with pytest.raises(ValueError, match="SWAPPED_RING_CAPACITY"):
+            get_unified_kv_config({**base, "UNIFIED_KV_SWAPPED_RING_CAPACITY": value})
+
+
+def test_row_metadata_cap_defaults_to_the_request_table():
+    from vllm.v1.unified_kv.peer_fetch import row_metadata_arena_bytes
+
+    base = {"UNIFIED_KV_CONSERVE_POOL": "0"}
+    assert get_unified_kv_config(base).row_metadata_max_bytes is None
+    for raw, expected in (("0", 0), (str(64 << 20), 64 << 20)):
+        config = get_unified_kv_config(
+            {**base, "UNIFIED_KV_ROW_METADATA_MAX_BYTES": raw}
+        )
+        assert config.row_metadata_max_bytes == expected
+    with pytest.raises(ValueError, match="ROW_METADATA_MAX_BYTES"):
+        get_unified_kv_config({**base, "UNIFIED_KV_ROW_METADATA_MAX_BYTES": "-1"})
+
+    # DSV4 at 256K: 4096 pages x 21 layers per chunk; 64 MiB held 97 requests.
+    geometry = dict(max_requests=256, max_pages_per_request=4096, num_layers=21)
+    chunk = 4096 * 21 * 8
+    assert row_metadata_arena_bytes(None, **geometry) // chunk == 256
+    assert row_metadata_arena_bytes(64 << 20, **geometry) // chunk == 97
+    assert row_metadata_arena_bytes(0, **geometry) == 0
+
+
 _STORE_EXPORT_PRODUCER_ENV = {
     "UNIFIED_KV_ROLE": "producer",
     "UNIFIED_KV_PRODUCER_APC": "1",
@@ -103,6 +136,112 @@ def test_store_export_producer_defaults_to_sparse_window_tails(
         default_prefix_cache_retention_interval(config, scheduler_block_size)
         == expected
     )
+
+
+def test_store_export_at_handoff_defaults_and_requirements():
+    producer = {**_CONSERVE_ENV, **_STORE_EXPORT_PRODUCER_ENV}
+    config = get_unified_kv_config(producer)
+    assert not config.store_export_at_handoff
+    assert config.store_export_tail_segments == 2
+    assert config.store_export_gate_expect_timeout_s == 60.0
+    config = get_unified_kv_config(
+        {
+            **producer,
+            "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF": "1",
+            "UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS": "-1",
+            "UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S": "5",
+        }
+    )
+    assert config.store_export_at_handoff
+    assert config.store_export_tail_segments == -1
+    assert config.store_export_gate_expect_timeout_s == 5.0
+
+    handoff = {
+        **producer,
+        "UNIFIED_KV_APC_RESTORE": "1",
+        "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF": "1",
+    }
+    for name in ("UNIFIED_KV_STORE_EXPORT", "UNIFIED_KV_PRODUCER_APC"):
+        with pytest.raises(ValueError, match=f"AT_HANDOFF requires {name}$"):
+            get_unified_kv_config({**handoff, name: "0"})
+    with pytest.raises(ValueError, match="AT_HANDOFF requires .*CONSERVE_POOL"):
+        get_unified_kv_config(
+            {
+                **handoff,
+                "UNIFIED_KV_CONSERVE_POOL": "0",
+                "UNIFIED_KV_APC_RESTORE": "0",
+                "UNIFIED_KV_STORE_EXPORT": "0",
+            }
+        )
+    with pytest.raises(ValueError, match="incompatible with .*C4A_PERMUTE"):
+        get_unified_kv_config({**handoff, "UNIFIED_KV_PRODUCER_C4A_PERMUTE": "1"})
+    # Inert on a consumer that shares the producer's environment.
+    consumer = get_unified_kv_config(
+        {
+            **_CONSERVE_ENV,
+            "UNIFIED_KV_ROLE": "consumer",
+            "UNIFIED_KV_STORE_EXPORT": "1",
+            "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF": "1",
+        }
+    )
+    assert consumer.store_export_at_handoff and not consumer.producer_apc
+
+
+def test_checkpoint_step_write_config():
+    producer = {**_CONSERVE_ENV, **_STORE_EXPORT_PRODUCER_ENV}
+    assert not get_unified_kv_config(producer).store_checkpoint_step_write
+    step_write = {
+        **producer,
+        "UNIFIED_KV_APC_RESTORE": "1",
+        "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE": "1",
+    }
+    config = get_unified_kv_config(step_write)
+    assert config.store_checkpoint_step_write
+    assert not config.store_export_at_handoff
+    for name in ("UNIFIED_KV_STORE_EXPORT", "UNIFIED_KV_PRODUCER_APC"):
+        with pytest.raises(ValueError, match=f"STEP_WRITE requires {name}$"):
+            get_unified_kv_config({**step_write, name: "0"})
+    with pytest.raises(ValueError, match="STEP_WRITE requires .*CONSERVE_POOL"):
+        get_unified_kv_config(
+            {
+                **step_write,
+                "UNIFIED_KV_CONSERVE_POOL": "0",
+                "UNIFIED_KV_APC_RESTORE": "0",
+                "UNIFIED_KV_STORE_EXPORT": "0",
+            }
+        )
+    # Inert on a consumer that shares the producer's environment.
+    consumer = get_unified_kv_config(
+        {
+            **_CONSERVE_ENV,
+            "UNIFIED_KV_ROLE": "consumer",
+            "UNIFIED_KV_STORE_EXPORT": "1",
+            "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE": "1",
+        }
+    )
+    assert consumer.store_checkpoint_step_write and not consumer.producer_apc
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "300", "301", "nan", "inf"])
+def test_store_export_gate_timeout_stays_below_the_binding_deadline(value):
+    with pytest.raises(ValueError, match="GATE_EXPECT_TIMEOUT_S"):
+        get_unified_kv_config(
+            {
+                "UNIFIED_KV_CONSERVE_POOL": "0",
+                "UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S": value,
+            }
+        )
+
+
+@pytest.mark.parametrize("value", ["-2", "x"])
+def test_store_export_tail_segments_validation(value):
+    with pytest.raises(ValueError, match="TAIL_SEGMENTS"):
+        get_unified_kv_config(
+            {
+                "UNIFIED_KV_CONSERVE_POOL": "0",
+                "UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS": value,
+            }
+        )
 
 
 def test_explicit_apc_restore_requires_conservation():

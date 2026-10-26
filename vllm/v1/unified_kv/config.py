@@ -375,6 +375,10 @@ class UnifiedKVConfig:
     # restore: the producer withholds the consumer's owner binding (and so
     # every writeback) on each rank until that rank's copy has read the pages.
     store_export_at_handoff: bool = False
+    # Pin each checkpoint tail of the window and state groups in the step
+    # that computes it, and export it to the store right away: a tail is
+    # freed as soon as the window slides past it, long before the handoff.
+    store_checkpoint_step_write: bool = False
     # Fuse for a handoff export that never starts: past it, the binding is
     # released and the export dropped. Must stay below the consumer's 300 s
     # owner-binding deadline.
@@ -499,6 +503,23 @@ class UnifiedKVConfig:
                 raise ValueError(
                     "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF is incompatible with "
                     "UNIFIED_KV_PRODUCER_C4A_PERMUTE."
+                )
+        if self.store_checkpoint_step_write and self.role == "producer":
+            # Inert on a consumer, which may share the producer's environment.
+            missing = [
+                name
+                for name, enabled in (
+                    ("UNIFIED_KV_STORE_EXPORT", self.store_export),
+                    ("UNIFIED_KV_PRODUCER_APC", self.producer_apc),
+                    ("UNIFIED_KV_CONSERVE_POOL", self.conserve_pool),
+                    ("UNIFIED_KV_PEER_FETCH", self.peer_fetch_enabled),
+                )
+                if not enabled
+            ]
+            if missing:
+                raise ValueError(
+                    "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE requires "
+                    + ", ".join(missing)
                 )
         if not (
             math.isfinite(self.store_export_gate_expect_timeout_s)
@@ -1254,5 +1275,8 @@ def _parse_unified_kv_config(
         ),
         store_export_gate_expect_timeout_s=_parse_float(
             env, "UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S", 60.0
+        ),
+        store_checkpoint_step_write=_parse_bool(
+            env, "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE", default=False
         ),
     )

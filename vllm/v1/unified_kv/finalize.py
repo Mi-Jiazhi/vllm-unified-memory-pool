@@ -29,12 +29,16 @@ if TYPE_CHECKING:
 class UnifiedKVExportLease:
     """Blocks pinned for one export, held until the export stops reading them."""
 
-    block_ids: tuple[list[int], ...]
+    # Per group the block id of each page; a checkpoint tail's maps only the
+    # pages it pinned.
+    block_ids: tuple[list[int], ...] | tuple[dict[int, int], ...]
     # Selected pages served by a block outside the request's table (a warm
     # page released to the consumer whose keyed block survived).
     relocated_pages: int
     kv_cache_manager: KVCacheManager
     pins: list[tuple[BlockPool, KVCacheBlock]] = field(default_factory=list)
+    # Pinned by pin_checkpoint_tails, whose pins are released separately.
+    checkpoint: bool = False
 
     @property
     def num_pinned_blocks(self) -> int:
@@ -42,7 +46,11 @@ class UnifiedKVExportLease:
 
     def release(self) -> None:
         pins, self.pins = self.pins, []
-        if pins:
+        if not pins:
+            return
+        if self.checkpoint:
+            self.kv_cache_manager.release_checkpoint_blocks(pins)
+        else:
             self.kv_cache_manager.release_export_blocks(pins)
 
 
@@ -162,3 +170,29 @@ class UnifiedKVHandoffPrefix:
         return _pin_export(
             self.kv_cache_manager, self.request, num_tokens, page_masks, allow_missing
         )
+
+
+@dataclass(eq=False)
+class UnifiedKVCheckpointTail:
+    """The window and state tails of one prompt checkpoint, pinned in the step
+    whose forward computes them.
+
+    The window frees these blocks a chunk later, long before the handoff, but
+    nothing on the producer rewrites them, so a store copy that reads after
+    that forward needs no gate. Whoever takes the tail owns ``lease``.
+    """
+
+    request: Request
+    # The checkpoint boundary, in tokens.
+    segment: int
+    lease: UnifiedKVExportLease
+    # Selected pages that had no block to pin; the store copy lacks them.
+    missing_pages: int = 0
+
+    @property
+    def request_id(self) -> str:
+        return self.request.request_id
+
+    @property
+    def block_hashes(self) -> list[BlockHash]:
+        return self.request.block_hashes

@@ -93,6 +93,9 @@ logger = init_logger(__name__)
 # step at which a producer releases a request's prompt KV.
 _PREEMPT_TRACE = os.environ.get("UNIFIED_KV_PREEMPT_TRACE") == "1"
 _ALLOC_TRACE = os.environ.get("UNIFIED_KV_ALLOC_TRACE") == "1"
+# UNIFIED_KV_HIT_PROBE=1 logs, per new request, its local and external hits
+# and what blocks a longer local hit (see KVCacheCoordinator.probe_cache_hit).
+_HIT_PROBE = os.environ.get("UNIFIED_KV_HIT_PROBE") == "1"
 
 
 class Scheduler(SchedulerInterface):
@@ -915,6 +918,12 @@ class Scheduler(SchedulerInterface):
                             continue
 
                         num_external_computed_tokens = ext_tokens
+                        if _HIT_PROBE:
+                            self._log_hit_probe(
+                                request,
+                                num_new_local_computed_tokens,
+                                num_external_computed_tokens,
+                            )
 
                         connector_prefix_cache_queries = (
                             request.num_tokens - num_new_local_computed_tokens
@@ -1304,6 +1313,8 @@ class Scheduler(SchedulerInterface):
         # 1. Plan the KV cache store
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
+        if self.kv_cache_manager.checkpoint_step_write_enabled:
+            self._offer_unified_kv_checkpoint_tails()
         if self.connector is not None:
             self._queue_unified_kv_c4a_permutations(num_scheduled_tokens)
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
@@ -3362,6 +3373,36 @@ class Scheduler(SchedulerInterface):
         )
         if self.connector.on_unified_kv_handoff(prefix):
             self.connector.hold_peer_fetch_binding(request.request_id)
+
+    def _log_hit_probe(
+        self, request: Request, num_local: int, num_external: int
+    ) -> None:
+        probe = self.kv_cache_manager.coordinator.probe_cache_hit(request, num_local)
+        if probe is None:
+            return
+        reach, holders = probe
+        logger.info(
+            "UKV hit probe: request=%s prompt=%d local=%d local_if_held=%d "
+            "external=%d held_by=%s",
+            request.request_id,
+            request.num_prompt_tokens,
+            num_local,
+            reach,
+            num_external,
+            ",".join(f"{k}:{v}" for k, v in sorted(holders.items())) or "-",
+        )
+
+    def _offer_unified_kv_checkpoint_tails(self) -> None:
+        """Hand the checkpoint tails this step computes to an exporter.
+
+        They are pinned by now, so the window may free them in later steps;
+        a request preempted within this step already dropped its own.
+        """
+        for tail in self.kv_cache_manager.take_checkpoint_tails():
+            if self.connector is None or not (
+                self.connector.on_unified_kv_checkpoint_tail(tail)
+            ):
+                tail.lease.release()
 
     def _request_remaining_blocks(
         self,

@@ -3,7 +3,7 @@
 """Block pool for KV cache blocks with optional prefix-cache quota."""
 
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -36,6 +36,10 @@ logger = init_logger(__name__)
 _POOL_TRACE = os.environ.get("UNIFIED_KV_POOL_TRACE") == "1"
 
 
+def _held_only_by(block: KVCacheBlock, readers: Mapping[int, int] | None) -> bool:
+    return block.ref_cnt == (readers.get(id(block), 0) if readers else 0)
+
+
 class BlockHashToBlockMap:
     """
     Cache of blocks that are used for prefix caching. It caches blocks
@@ -65,16 +69,31 @@ class BlockHashToBlockMap:
         ] = {}
 
     def get_one_block(
-        self, key: BlockHashWithGroupId, *, require_free: bool = False
+        self,
+        key: BlockHashWithGroupId,
+        *,
+        require_free: bool = False,
+        readers: Mapping[int, int] | None = None,
     ) -> KVCacheBlock | None:
-        """Get the first eligible block with the given block hash key."""
+        """Get the first eligible block with the given block hash key.
+
+        With ``require_free``, a block is eligible only if nothing but the
+        references counted in ``readers`` (by block object) holds it.
+        """
         blocks = self._cache.get(key)
         if blocks is not None:
             if isinstance(blocks, KVCacheBlock):
-                return blocks if not require_free or blocks.ref_cnt == 0 else None
+                return (
+                    blocks
+                    if not require_free or _held_only_by(blocks, readers)
+                    else None
+                )
             if isinstance(blocks, dict):
                 if require_free:
-                    return next((b for b in blocks.values() if b.ref_cnt == 0), None)
+                    return next(
+                        (b for b in blocks.values() if _held_only_by(b, readers)),
+                        None,
+                    )
                 return next(iter(blocks.values()))
             self._unexpected_blocks_type(blocks)
         return None
@@ -219,6 +238,10 @@ class BlockPool:
         self.num_gpu_blocks = num_gpu_blocks
         self.enable_caching = enable_caching
         self.require_free_cache_hits = require_free_cache_hits
+        # References that only read a block (export pins), by block object.
+        # With require_free_cache_hits, a block nothing else holds has no
+        # writer either, so it may still serve a hit.
+        self.reader_pins: Mapping[int, int] | None = None
         self.hash_block_size = hash_block_size
         self._prefix_cache_ratio = prefix_cache_ratio
         # Blocks whose bytes back live prefix-cache entries, counted once per
@@ -342,6 +365,7 @@ class BlockPool:
             block = group_pool.cached_block_hash_to_block.get_one_block(
                 block_hash_with_group_id,
                 require_free=group_pool.require_free_cache_hits,
+                readers=self.reader_pins,
             )
             if not block:
                 return None
@@ -356,7 +380,9 @@ class BlockPool:
             for group_id in self.bundle_group_ids
         ]
         for block in cache.get_all_blocks(keys[0]):
-            if self.require_free_cache_hits and block.ref_cnt != 0:
+            if self.require_free_cache_hits and not _held_only_by(
+                block, self.reader_pins
+            ):
                 continue
             if all(cache.contain(key, block.block_id) for key in keys[1:]):
                 return block

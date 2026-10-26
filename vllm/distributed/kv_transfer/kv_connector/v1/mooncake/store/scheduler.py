@@ -24,6 +24,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (  
     MooncakeStoreWorkerMetadata,
     ReqMeta,
     RequestTracker,
+    SparseBlockHashes,
+    SparsePageMask,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -38,6 +40,7 @@ from vllm.v1.unified_kv.config import get_unified_kv_config
 
 if TYPE_CHECKING:
     from vllm.v1.unified_kv.finalize import (
+        UnifiedKVCheckpointTail,
         UnifiedKVExportLease,
         UnifiedKVFinalizedPrefix,
         UnifiedKVHandoffPrefix,
@@ -48,6 +51,10 @@ logger = init_logger(__name__)
 # A handoff export's coverage record outlives a restore that never commits
 # (failure, abort) only this long.
 _HANDOFF_RECORD_TTL_S = 3600.0
+# A checkpoint export normally finishes within seconds; one that holds its
+# pins this long is leaked and gets force-released.
+_CHECKPOINT_PIN_TTL_S = 300.0
+_CHECKPOINT_MAX_ATTEMPTS = 3
 
 
 @dataclass
@@ -56,10 +63,25 @@ class _Export:
     request_id: str
     num_tokens: int
     started: float
-    # "handoff": the prompt at its handoff; "full": a finalized prefix.
+    # "handoff": the prompt at its handoff; "full": a finalized prefix;
+    # "step": a checkpoint's window tails, in the step that computed them.
     phase: str = "full"
     finished_workers: int = 0
     failed: bool = False
+    # A step export is retried with its pins held until it succeeds.
+    req_meta: ReqMeta | None = None
+    attempts: int = 1
+
+
+@dataclass
+class _CheckpointStats:
+    """Per request, how its prompt checkpoints fared."""
+
+    segments: int = 0
+    written: int = 0
+    failed: int = 0
+    outstanding: int = 0
+    finished: bool = False
 
 
 def resolve_export_masks(
@@ -167,6 +189,8 @@ class MooncakeStoreScheduler:
         self._pending_handoff_exports: list[ReqMeta] = []
         self._handoff_exports: dict[str, tuple[int, float]] = {}
         self._next_handoff_sweep = 0.0
+        self._checkpoint_stats: dict[str, _CheckpointStats] = {}
+        self._next_checkpoint_sweep = 0.0
 
     def get_num_new_matched_tokens(
         self,
@@ -279,6 +303,127 @@ class MooncakeStoreScheduler:
             return False
         self._handoff_exports[prefix.request_id] = (num_tokens, time.monotonic())
         return True
+
+    def on_unified_kv_checkpoint_tail(self, tail: "UnifiedKVCheckpointTail") -> bool:
+        """Queue the store copy of a checkpoint's pinned window tails.
+
+        Takes ``tail.lease``: its pins are released only once every worker
+        stored the pages, or after the last retry. The workers read after this
+        step's forward (they wait on the step's event), which computes them.
+        """
+        if self._export_coord is None:
+            return False
+        request_id = tail.request_id
+        stats = self._checkpoint_stats.setdefault(request_id, _CheckpointStats())
+        stats.segments += 1
+        lease = tail.lease
+        if tail.missing_pages or not lease.pins:
+            # A hit at the checkpoint needs each group's whole tail.
+            lease.release()
+            stats.failed += 1
+            logger.warning(
+                "Mooncake checkpoint skipped: request=%s segment=%d "
+                "missing_pages=%d phase=step",
+                request_id,
+                tail.segment,
+                tail.missing_pages,
+            )
+            return True
+        hash_block_size = self._hash_block_size
+        block_hashes = tail.block_hashes
+        hashes = {}
+        page_masks = []
+        for group, block_ids in zip(
+            self._export_coord.kv_cache_groups, lease.block_ids, strict=True
+        ):
+            block_size = group.kv_cache_spec.block_size
+            page_masks.append(SparsePageMask(tail.segment // block_size, block_ids))
+            for page in block_ids:
+                index = (page + 1) * block_size // hash_block_size - 1
+                hashes[index] = block_hashes[index]
+        export_id = (
+            f"ukv-export:{request_id}:ckpt{tail.segment}:{uuid.uuid4().hex[:12]}"
+        )
+        req_meta = ReqMeta(
+            req_id=export_id,
+            token_len_chunk=tail.segment,
+            block_ids=lease.block_ids,  # type: ignore[arg-type]
+            block_hashes=SparseBlockHashes(  # type: ignore[arg-type]
+                tail.segment // hash_block_size, hashes
+            ),
+            can_save=True,
+            is_last_chunk=True,
+            num_prompt_tokens=tail.request.num_prompt_tokens,
+            is_export=True,
+            page_masks=tuple(page_masks),  # type: ignore[arg-type]
+        )
+        self._exports[export_id] = _Export(
+            lease,
+            request_id,
+            tail.segment,
+            time.monotonic(),
+            "step",
+            req_meta=req_meta,
+        )
+        stats.outstanding += 1
+        self._pending_exports.append(req_meta)
+        self._log_checkpoint_queued(request_id, tail.segment, req_meta, 1)
+        return True
+
+    @staticmethod
+    def _log_checkpoint_queued(
+        request_id: str, segment: int, req_meta: ReqMeta, attempt: int
+    ) -> None:
+        assert req_meta.page_masks is not None
+        logger.info(
+            "Mooncake checkpoint queued: request=%s segment=%d pages=%d "
+            "attempt=%d phase=step",
+            request_id,
+            segment,
+            sum(len(mask.pages) for mask in req_meta.page_masks),  # type: ignore[union-attr]
+            attempt,
+        )
+
+    def _finish_checkpoint(self, export: _Export, written: bool) -> None:
+        stats = self._checkpoint_stats.get(export.request_id)
+        if stats is None:
+            return
+        stats.outstanding -= 1
+        if written:
+            stats.written += 1
+        else:
+            stats.failed += 1
+        self._maybe_log_checkpoint_summary(export.request_id)
+
+    def _maybe_log_checkpoint_summary(self, request_id: str) -> None:
+        stats = self._checkpoint_stats.get(request_id)
+        if stats is None or not stats.finished or stats.outstanding:
+            return
+        del self._checkpoint_stats[request_id]
+        logger.info(
+            "Mooncake checkpoint summary: request=%s segments=%d written=%d "
+            "failed=%d phase=step",
+            request_id,
+            stats.segments,
+            stats.written,
+            stats.failed,
+        )
+
+    def _expire_checkpoint_exports(self, now: float) -> None:
+        for export_id, export in list(self._exports.items()):
+            if export.phase != "step" or now - export.started < _CHECKPOINT_PIN_TTL_S:
+                continue
+            del self._exports[export_id]
+            export.lease.release()
+            logger.error(
+                "Mooncake checkpoint expired: request=%s segment=%d "
+                "seconds=%.1f attempts=%d phase=step",
+                export.request_id,
+                export.num_tokens,
+                now - export.started,
+                export.attempts,
+            )
+            self._finish_checkpoint(export, written=False)
 
     def pop_pending_handoff_exports(self) -> list[ReqMeta] | None:
         """Drain the handoff exports queued since the last drain."""
@@ -423,6 +568,9 @@ class MooncakeStoreScheduler:
             export.finished_workers += count
             if export.finished_workers < self._num_workers:
                 continue
+            if export.phase == "step":
+                self._finish_step_export(export_id, export)
+                continue
             del self._exports[export_id]
             export.lease.release()
             if export.failed:
@@ -445,6 +593,39 @@ class MooncakeStoreScheduler:
                 time.monotonic() - export.started,
                 export.phase,
             )
+
+    def _finish_step_export(self, export_id: str, export: _Export) -> None:
+        if export.failed and export.attempts < _CHECKPOINT_MAX_ATTEMPTS:
+            # Keep the pins: once released, the window's freed blocks may be
+            # reused, and nothing else can store this checkpoint.
+            assert export.req_meta is not None
+            export.attempts += 1
+            export.finished_workers = 0
+            export.failed = False
+            self._pending_exports.append(export.req_meta)
+            self._log_checkpoint_queued(
+                export.request_id, export.num_tokens, export.req_meta, export.attempts
+            )
+            return
+        del self._exports[export_id]
+        export.lease.release()
+        if export.failed:
+            logger.error(
+                "Mooncake checkpoint gave up: request=%s segment=%d attempts=%d "
+                "phase=step",
+                export.request_id,
+                export.num_tokens,
+                export.attempts,
+            )
+        else:
+            logger.info(
+                "Mooncake checkpoint done: request=%s segment=%d seconds=%.3f "
+                "phase=step",
+                export.request_id,
+                export.num_tokens,
+                time.monotonic() - export.started,
+            )
+        self._finish_checkpoint(export, written=not export.failed)
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -647,6 +828,9 @@ class MooncakeStoreScheduler:
                 for request_id, record in self._handoff_exports.items()
                 if now - record[1] < _HANDOFF_RECORD_TTL_S
             }
+        if self._checkpoint_stats and now >= self._next_checkpoint_sweep:
+            self._next_checkpoint_sweep = now + 10.0
+            self._expire_checkpoint_exports(now)
         return meta
 
     def request_finished(
@@ -655,6 +839,10 @@ class MooncakeStoreScheduler:
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Determine whether to delay freeing blocks for async save."""
+        stats = self._checkpoint_stats.get(request.request_id)
+        if stats is not None:
+            stats.finished = True
+            self._maybe_log_checkpoint_summary(request.request_id)
         if self.kv_role == "kv_consumer" or self._save_on_finalize:
             return False, None
         tracker = self._request_trackers.get(request.request_id)
