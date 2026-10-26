@@ -734,7 +734,10 @@ class Worker(WorkerBase):
         return self.model_runner.get_kv_cache_spec()
 
     def apply_peer_fetch_installs_now(
-        self, installs: dict[int, tuple], removals: tuple[int, ...]
+        self,
+        installs: dict[int, tuple],
+        removals: tuple[int, ...],
+        export_holds: dict[int, str] | None = None,
     ) -> None:
         """Apply queued NIXL peer-fetch page-table installs out of band.
 
@@ -746,7 +749,13 @@ class Worker(WorkerBase):
         connector = get_kv_transfer_group()
         apply_now = getattr(connector, "apply_peer_fetch_installs_now", None)
         if apply_now is not None:
-            apply_now(installs, removals)
+            apply_now(installs, removals, export_holds)
+
+    def submit_handoff_exports_now(self, exports: object) -> None:
+        """Start the connector's handoff exports out of band (see
+        ``apply_peer_fetch_installs_now``)."""
+        if has_kv_transfer_group():
+            get_kv_transfer_group().submit_handoff_exports_now(exports)
 
     def update_max_model_len(self, max_model_len: int) -> None:
         """Update max_model_len after auto-fit to GPU memory.

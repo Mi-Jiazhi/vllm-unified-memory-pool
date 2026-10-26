@@ -609,19 +609,25 @@ class EngineCore:
         consumer in this same step's outputs. Left to the normal per-step
         cadence, that install would not even be dispatched to the producer's
         workers until next step, racing the id's arrival at the consumer.
-        Flushing eagerly via collective_rpc closes that gap.
+        Flushing eagerly via collective_rpc closes that gap. The same holds
+        for handoff exports: the consumer's first decode step waits for them
+        (their gate holds travel with the installs), so they are submitted
+        right after.
         """
         connector = self.scheduler.connector
         if connector is None:
             return
         pop_pending = getattr(connector, "pop_pending_peer_fetch_installs", None)
-        if pop_pending is None:
-            return
-        pending = pop_pending()
-        if pending is None:
-            return
-        installs, removals = pending
-        self.collective_rpc("apply_peer_fetch_installs_now", args=(installs, removals))
+        pending = pop_pending() if pop_pending is not None else None
+        if pending is not None:
+            installs, removals, export_holds = pending
+            self.collective_rpc(
+                "apply_peer_fetch_installs_now",
+                args=(installs, removals, export_holds),
+            )
+        exports = connector.pop_pending_handoff_exports()
+        if exports is not None:
+            self.collective_rpc("submit_handoff_exports_now", args=(exports,))
 
     def post_step(self, model_executed: bool) -> None:
         # When using async scheduling we can't get draft token ids in advance,

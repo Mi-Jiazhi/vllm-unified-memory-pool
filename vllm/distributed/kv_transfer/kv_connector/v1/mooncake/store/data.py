@@ -346,6 +346,9 @@ class ReqMeta:
     # Per-group chunks to save (None: all), replacing the store mask; an
     # export saves exactly the chunks it pinned.
     page_masks: tuple[list[bool] | None, ...] | None = None
+    # The request whose handoff this export copies: the copy may only read
+    # while it holds the request's owner binding (see export_gate).
+    handoff_of: str | None = None
 
     @staticmethod
     def from_request_tracker(
@@ -430,10 +433,13 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
     """Exports that workers finished storing, counted per worker."""
 
     finished_exports: dict[str, int]
+    # Finished exports some key of which a worker did not store.
+    failed_exports: tuple[str, ...] = ()
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, MooncakeStoreWorkerMetadata)
         merged = dict(self.finished_exports)
         for export_id, count in other.finished_exports.items():
             merged[export_id] = merged.get(export_id, 0) + count
-        return MooncakeStoreWorkerMetadata(merged)
+        failed = tuple(dict.fromkeys(self.failed_exports + other.failed_exports))
+        return MooncakeStoreWorkerMetadata(merged, failed)

@@ -77,6 +77,7 @@ from vllm.v1.unified_kv.c4a_permutation import (
 )
 from vllm.v1.unified_kv.config import get_unified_kv_config
 from vllm.v1.unified_kv.decode_cache import AdmissionPlan
+from vllm.v1.unified_kv.finalize import UnifiedKVHandoffPrefix
 from vllm.v1.unified_kv.handoff import get_unified_kv_request_handoff
 from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
 from vllm.v1.unified_kv.replacement import (
@@ -319,6 +320,10 @@ class Scheduler(SchedulerInterface):
         unified_kv_config = get_unified_kv_config()
         self.unified_kv_require_handoff = unified_kv_config.require_handoff
         self.unified_kv_archive_enabled = unified_kv_config.archive_transport_enabled
+        self.unified_kv_store_export_at_handoff = (
+            unified_kv_config.store_export_at_handoff
+            and unified_kv_config.role == "producer"
+        )
         self.unified_kv_replacement_enabled = unified_kv_config.replacement_enabled
         self.unified_kv_token_buffer = unified_kv_config.token_buffer_enabled
         unified_kv_policy_map = (
@@ -2924,6 +2929,8 @@ class Scheduler(SchedulerInterface):
             request.request_id, request.request_generation
         )
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
+        if connector_delay_free_blocks and self.unified_kv_store_export_at_handoff:
+            self._offer_unified_kv_handoff(request)
         self.encoder_cache_manager.free(request)
         request_id = request.request_id
         self._admission_result_identities = {
@@ -3332,6 +3339,29 @@ class Scheduler(SchedulerInterface):
             return self.connector.request_finished(request, block_ids[0])
 
         return self.connector.request_finished_all_groups(request, block_ids)
+
+    def _offer_unified_kv_handoff(self, request: Request) -> None:
+        """Let exporters copy a handed-off prompt before its consumer decodes.
+
+        The connector just built the handoff and queued the request's page
+        table; an exporter that pins the prompt here queues the binding hold
+        right behind it, so both reach the producer workers in one flush.
+        """
+        assert self.connector is not None
+        if request.status not in (
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_STOPPED,
+        ):
+            return
+        get_handoff = getattr(self.connector, "get_unified_kv_producer_handoff", None)
+        handoff = get_handoff(request.request_id) if get_handoff is not None else None
+        if handoff is None:
+            return
+        prefix = UnifiedKVHandoffPrefix(
+            request, request.num_prompt_tokens, self.kv_cache_manager, handoff
+        )
+        if self.connector.on_unified_kv_handoff(prefix):
+            self.connector.hold_peer_fetch_binding(request.request_id)
 
     def _request_remaining_blocks(
         self,

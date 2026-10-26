@@ -111,16 +111,20 @@ def _parse_optional_bool(
     )
 
 
+def _parse_int(env: Mapping[str, str], name: str, default: int) -> int:
+    raw = _get(env, name, str(default))
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer value for {name}: {raw!r}.") from exc
+
+
 def _parse_nonnegative_int(
     env: Mapping[str, str],
     name: str,
     default: int,
 ) -> int:
-    raw = _get(env, name, str(default))
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"Invalid integer value for {name}: {raw!r}.") from exc
+    value = _parse_int(env, name, default)
     if value < 0:
         raise ValueError(f"{name} must be non-negative, got {value}.")
     return value
@@ -364,6 +368,17 @@ class UnifiedKVConfig:
     # step evicts the oldest cached blocks: the prompt boundary tails other
     # requests released at their handoff.
     store_export_sparse_tails: bool = True
+    # How many trailing retention segments' checkpoint tails an export pins
+    # best-effort on top of the replay boundary; < 0 exports every one.
+    store_export_tail_segments: int = 2
+    # Export each prompt to the store at its handoff instead of after the
+    # restore: the producer withholds the consumer's owner binding (and so
+    # every writeback) on each rank until that rank's copy has read the pages.
+    store_export_at_handoff: bool = False
+    # Fuse for a handoff export that never starts: past it, the binding is
+    # released and the export dropped. Must stay below the consumer's 300 s
+    # owner-binding deadline.
+    store_export_gate_expect_timeout_s: float = 60.0
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -457,6 +472,43 @@ class UnifiedKVConfig:
             raise ValueError("UNIFIED_KV_APC_RESTORE_MAX_INFLIGHT must be positive.")
         if self.store_export and not self.apc_restore:
             raise ValueError("UNIFIED_KV_STORE_EXPORT requires UNIFIED_KV_APC_RESTORE.")
+        if self.store_export_tail_segments < -1:
+            raise ValueError(
+                "UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS must be >= -1, got "
+                f"{self.store_export_tail_segments}."
+            )
+        if self.store_export_at_handoff and self.role == "producer":
+            # Inert on a consumer, which may share the producer's environment.
+            missing = [
+                name
+                for name, enabled in (
+                    ("UNIFIED_KV_STORE_EXPORT", self.store_export),
+                    ("UNIFIED_KV_PRODUCER_APC", self.producer_apc),
+                    ("UNIFIED_KV_CONSERVE_POOL", self.conserve_pool),
+                    ("UNIFIED_KV_PEER_FETCH", self.peer_fetch_enabled),
+                )
+                if not enabled
+            ]
+            if missing:
+                raise ValueError(
+                    "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF requires " + ", ".join(missing)
+                )
+            if self.producer_c4a_permute:
+                # The permutation moves prompt bytes after the final prefill
+                # chunk, under a handoff export's reads.
+                raise ValueError(
+                    "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF is incompatible with "
+                    "UNIFIED_KV_PRODUCER_C4A_PERMUTE."
+                )
+        if not (
+            math.isfinite(self.store_export_gate_expect_timeout_s)
+            and 0 < self.store_export_gate_expect_timeout_s < 300
+        ):
+            raise ValueError(
+                "UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S must be in (0, 300) "
+                "(the consumer's owner-binding deadline), got "
+                f"{self.store_export_gate_expect_timeout_s}."
+            )
         if self.store_generated not in _STORE_GENERATED:
             raise ValueError(
                 "UNIFIED_KV_STORE_GENERATED must be auto, 0 or 1, got "
@@ -1193,5 +1245,14 @@ def _parse_unified_kv_config(
         ),
         store_export_sparse_tails=_parse_bool(
             env, "UNIFIED_KV_STORE_EXPORT_SPARSE_TAILS", default=True
+        ),
+        store_export_tail_segments=_parse_int(
+            env, "UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS", 2
+        ),
+        store_export_at_handoff=_parse_bool(
+            env, "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF", default=False
+        ),
+        store_export_gate_expect_timeout_s=_parse_float(
+            env, "UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S", 60.0
         ),
     )

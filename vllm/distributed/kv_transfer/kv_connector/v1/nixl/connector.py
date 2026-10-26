@@ -303,19 +303,28 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def pop_pending_peer_fetch_installs(
         self,
-    ) -> tuple[dict[int, BlockIds], tuple[int, ...]] | None:
+    ) -> tuple[dict[int, BlockIds], tuple[int, ...], dict[int, str]] | None:
         if self.connector_scheduler is None:
             return None
         return self.connector_scheduler.pop_pending_peer_fetch_installs()
+
+    def hold_peer_fetch_binding(self, request_id: str) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.hold_peer_fetch_binding(request_id)
 
     ############################################################
     # Worker Side Methods
     ############################################################
     def apply_peer_fetch_installs_now(
-        self, installs: dict[int, BlockIds], removals: tuple[int, ...]
+        self,
+        installs: dict[int, BlockIds],
+        removals: tuple[int, ...],
+        export_holds: dict[int, str] | None = None,
     ) -> None:
         if self.connector_worker is not None:
-            self.connector_worker.apply_peer_fetch_installs_now(installs, removals)
+            self.connector_worker.apply_peer_fetch_installs_now(
+                installs, removals, export_holds
+            )
 
     def bind_unified_kv_admission_commands(self, metadata) -> None:
         super().bind_unified_kv_admission_commands(metadata)

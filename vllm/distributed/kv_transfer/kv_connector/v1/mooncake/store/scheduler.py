@@ -5,9 +5,9 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
-import os
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -34,14 +34,20 @@ from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request
+from vllm.v1.unified_kv.config import get_unified_kv_config
 
 if TYPE_CHECKING:
     from vllm.v1.unified_kv.finalize import (
         UnifiedKVExportLease,
         UnifiedKVFinalizedPrefix,
+        UnifiedKVHandoffPrefix,
     )
 
 logger = init_logger(__name__)
+
+# A handoff export's coverage record outlives a restore that never commits
+# (failure, abort) only this long.
+_HANDOFF_RECORD_TTL_S = 3600.0
 
 
 @dataclass
@@ -50,7 +56,49 @@ class _Export:
     request_id: str
     num_tokens: int
     started: float
+    # "handoff": the prompt at its handoff; "full": a finalized prefix.
+    phase: str = "full"
     finished_workers: int = 0
+    failed: bool = False
+
+
+def resolve_export_masks(
+    wanted_masks: Sequence[Sequence[bool] | None],
+    strict_masks: Sequence[Sequence[bool] | None],
+    block_ids: Sequence[Sequence[int]],
+) -> tuple[bool, tuple[list[bool] | None, ...], int, dict[int, int]]:
+    """Shrink an export's masks to the pages its pin resolved.
+
+    ``wanted_masks`` selected the pinned pages (None: all), ``strict_masks``
+    the ones the export cannot do without; a 0 block id is unresolved.
+
+    Returns:
+        Whether every strict page resolved; per group the pages to store
+        (None: all); how many wanted pages beyond the strict ones are
+        dropped; and per group how many strict pages are missing.
+    """
+    page_masks: list[list[bool] | None] = []
+    dropped = 0
+    missing: dict[int, int] = {}
+    for group_id, (wanted, strict, ids) in enumerate(
+        zip(wanted_masks, strict_masks, block_ids, strict=True)
+    ):
+        resolved = [block_id != 0 for block_id in ids]
+        selected = wanted if wanted is not None else [True] * len(resolved)
+        required = strict if strict is not None else [True] * len(resolved)
+        lost = sum(s and not r for s, r in zip(required, resolved, strict=True))
+        if lost:
+            missing[group_id] = lost
+        dropped += sum(
+            w and not s and not r
+            for w, s, r in zip(selected, required, resolved, strict=True)
+        )
+        page_masks.append(None if wanted is None and all(resolved) else resolved)
+    return not missing, tuple(page_masks), dropped, missing
+
+
+def _format_missing(missing: dict[int, int]) -> str:
+    return ",".join(f"{g}:{n}" for g, n in sorted(missing.items())) or "-"
 
 
 def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
@@ -105,17 +153,20 @@ class MooncakeStoreScheduler:
             else None
         )
         self._num_workers = vllm_config.parallel_config.world_size
-        # How many trailing retention segments' checkpoint tails an export
-        # pins best-effort on top of the replay boundary; < 0 exports every
-        # checkpoint tail.
         self._export_tail_segments = int(
             kvc_extra_config.get(
                 "export_tail_segments",
-                os.environ.get("UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS", "2"),
+                get_unified_kv_config().store_export_tail_segments,
             )
         )
         self._exports: dict[str, _Export] = {}
         self._pending_exports: list[ReqMeta] = []
+        # Handoff exports not yet sent to the workers, and per request the
+        # boundary (and monotonic time) a handoff export queued for, which
+        # its finalize then need not export again.
+        self._pending_handoff_exports: list[ReqMeta] = []
+        self._handoff_exports: dict[str, tuple[int, float]] = {}
+        self._next_handoff_sweep = 0.0
 
     def get_num_new_matched_tokens(
         self,
@@ -209,6 +260,33 @@ class MooncakeStoreScheduler:
 
         self.load_specs[request.request_id].can_load = True
 
+    def on_unified_kv_handoff(self, prefix: "UnifiedKVHandoffPrefix") -> bool:
+        """Pin a prompt at its handoff and queue its export.
+
+        Returns whether an export was queued. The caller must then withhold
+        the request's owner binding: until it is acknowledged no consumer
+        writeback can rewrite the pinned pages, and the gate only lets it
+        through once the copy stopped reading (see export_gate).
+        """
+        if self._export_coord is None:
+            return False
+        lcm_block_size = self._export_coord.lcm_block_size
+        num_tokens = prefix.num_tokens // lcm_block_size * lcm_block_size
+        if num_tokens == 0:
+            return False
+        export_id = self._queue_export(prefix, num_tokens, "handoff")
+        if export_id is None:
+            return False
+        self._handoff_exports[prefix.request_id] = (num_tokens, time.monotonic())
+        return True
+
+    def pop_pending_handoff_exports(self) -> list[ReqMeta] | None:
+        """Drain the handoff exports queued since the last drain."""
+        if not self._pending_handoff_exports:
+            return None
+        exports, self._pending_handoff_exports = self._pending_handoff_exports, []
+        return exports
+
     def on_unified_kv_finalized(self, prefix: "UnifiedKVFinalizedPrefix") -> None:
         """Pin a finalized producer prefix and queue its export."""
         if self._export_coord is None:
@@ -217,6 +295,25 @@ class MooncakeStoreScheduler:
         num_tokens = prefix.num_tokens // lcm_block_size * lcm_block_size
         if num_tokens == 0:
             return
+        covered = self._handoff_exports.pop(prefix.request_id, None)
+        if covered is not None and covered[0] == num_tokens:
+            logger.info(
+                "Mooncake export skipped: request=%s tokens=%d "
+                "reason=covered_at_handoff phase=finalize missing_by_group=-",
+                prefix.request_id,
+                num_tokens,
+            )
+            return
+        self._queue_export(prefix, num_tokens, "full")
+
+    def _queue_export(
+        self,
+        prefix: "UnifiedKVFinalizedPrefix | UnifiedKVHandoffPrefix",
+        num_tokens: int,
+        phase: str,
+    ) -> str | None:
+        """Pin ``prefix`` below ``num_tokens``; queue and return its export."""
+        assert self._export_coord is not None
         # Strict: the replay boundary is the export's minimum usable unit;
         # a prefix whose replay tail is gone is dropped whole, as before.
         strict_masks = self._export_coord.replay_mask(
@@ -240,69 +337,72 @@ class MooncakeStoreScheduler:
         try:
             lease = prefix.pin(num_tokens, wanted_masks, allow_missing=True)
         except ValueError as exc:
-            logger.info(
-                "Mooncake export skipped: request=%s tokens=%d reason=%s",
+            self._log_skipped(prefix.request_id, num_tokens, str(exc), phase, {})
+            return None
+        ok, masks, dropped_tails, missing = resolve_export_masks(
+            wanted_masks, strict_masks, lease.block_ids
+        )
+        if not ok:
+            lease.release()
+            # The first missing group names the reason, as before; the
+            # counts cover every group, since that one can mask the others.
+            self._log_skipped(
                 prefix.request_id,
                 num_tokens,
-                exc,
+                f"unpinnable_page:group={min(missing)}",
+                phase,
+                missing,
             )
-            return
-        page_masks: list[list[bool] | None] = []
-        dropped_tails = 0
-        for group_id, (wanted, strict, ids) in enumerate(
-            zip(wanted_masks, strict_masks, lease.block_ids, strict=True)
-        ):
-            resolved = [block_id != 0 for block_id in ids]
-            if strict is None:
-                strict_ok = all(resolved)
-            else:
-                strict_ok = all(
-                    r for s, r in zip(strict, resolved, strict=True) if s
-                )
-            if not strict_ok:
-                lease.release()
-                logger.info(
-                    "Mooncake export skipped: request=%s tokens=%d "
-                    "reason=unpinnable_page:group=%d",
-                    prefix.request_id,
-                    num_tokens,
-                    group_id,
-                )
-                return
-            if wanted is None:
-                page_masks.append(None)
-            else:
-                page_masks.append(resolved)
-                dropped_tails += sum(
-                    w and not r for w, r in zip(wanted, resolved, strict=True)
-                )
-        masks = tuple(page_masks)
+            return None
         export_id = f"ukv-export:{prefix.request_id}:{uuid.uuid4().hex[:12]}"
         self._exports[export_id] = _Export(
-            lease, prefix.request_id, num_tokens, time.monotonic()
+            lease, prefix.request_id, num_tokens, time.monotonic(), phase
         )
-        self._pending_exports.append(
-            ReqMeta(
-                req_id=export_id,
-                token_len_chunk=num_tokens,
-                block_ids=lease.block_ids,
-                block_hashes=list(prefix.block_hashes),
-                can_save=True,
-                is_last_chunk=True,
-                num_prompt_tokens=prefix.num_prompt_tokens,
-                is_export=True,
-                page_masks=masks,
-            )
+        req_meta = ReqMeta(
+            req_id=export_id,
+            token_len_chunk=num_tokens,
+            block_ids=lease.block_ids,
+            block_hashes=list(prefix.block_hashes),
+            can_save=True,
+            is_last_chunk=True,
+            num_prompt_tokens=prefix.num_prompt_tokens,
+            is_export=True,
+            page_masks=masks,
+            handoff_of=prefix.request_id if phase == "handoff" else None,
         )
+        if phase == "handoff":
+            self._pending_handoff_exports.append(req_meta)
+        else:
+            self._pending_exports.append(req_meta)
         logger.info(
             "Mooncake export queued: request=%s export=%s tokens=%d "
-            "pinned_blocks=%d relocated_pages=%d dropped_tails=%d",
+            "pinned_blocks=%d relocated_pages=%d dropped_tails=%d phase=%s",
             prefix.request_id,
             export_id,
             num_tokens,
             lease.num_pinned_blocks,
             lease.relocated_pages,
             dropped_tails,
+            phase,
+        )
+        return export_id
+
+    @staticmethod
+    def _log_skipped(
+        request_id: str,
+        num_tokens: int,
+        reason: str,
+        phase: str,
+        missing: dict[int, int],
+    ) -> None:
+        logger.info(
+            "Mooncake export skipped: request=%s tokens=%d reason=%s phase=%s "
+            "missing_by_group=%s",
+            request_id,
+            num_tokens,
+            reason,
+            phase,
+            _format_missing(missing),
         )
 
     def has_pending_exports(self) -> bool:
@@ -312,6 +412,10 @@ class MooncakeStoreScheduler:
         """Release an export's pins once every worker stopped reading them."""
         if not isinstance(worker_meta, MooncakeStoreWorkerMetadata):
             return
+        for export_id in worker_meta.failed_exports:
+            export = self._exports.get(export_id)
+            if export is not None:
+                export.failed = True
         for export_id, count in worker_meta.finished_exports.items():
             export = self._exports.get(export_id)
             if export is None:
@@ -321,12 +425,25 @@ class MooncakeStoreScheduler:
                 continue
             del self._exports[export_id]
             export.lease.release()
+            if export.failed:
+                # Some key never reached the store: let the finalize export
+                # the prefix again instead of trusting the handoff.
+                if export.phase == "handoff":
+                    self._handoff_exports.pop(export.request_id, None)
+                logger.warning(
+                    "Mooncake export incomplete: request=%s export=%s phase=%s",
+                    export.request_id,
+                    export_id,
+                    export.phase,
+                )
             logger.info(
-                "Mooncake export done: request=%s export=%s tokens=%d seconds=%.3f",
+                "Mooncake export done: request=%s export=%s tokens=%d "
+                "seconds=%.3f phase=%s",
                 export.request_id,
                 export_id,
                 export.num_tokens,
                 time.monotonic() - export.started,
+                export.phase,
             )
 
     def build_connector_meta(
@@ -516,9 +633,20 @@ class MooncakeStoreScheduler:
                 if req_meta is not None:
                     meta.add_request(req_meta)
 
-        for req_meta in self._pending_exports:
+        # Handoff exports nobody submitted eagerly go with this step; their
+        # gate holds stay EXPECTED until the workers start them.
+        for req_meta in self._pending_handoff_exports + self._pending_exports:
             meta.add_request(req_meta)
+        self._pending_handoff_exports = []
         self._pending_exports = []
+        now = time.monotonic()
+        if self._handoff_exports and now >= self._next_handoff_sweep:
+            self._next_handoff_sweep = now + 60.0
+            self._handoff_exports = {
+                request_id: record
+                for request_id, record in self._handoff_exports.items()
+                if now - record[1] < _HANDOFF_RECORD_TTL_S
+            }
         return meta
 
     def request_finished(
