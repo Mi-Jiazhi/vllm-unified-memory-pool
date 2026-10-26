@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Unified KV 支持 PP 的两条设计原则：图解</title>
+<style>
+  :root {
+    --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --bg-soft: #f6f8fa;
+    --hostA: #0969da; --hostA-bg: #ddf4ff; --hostB: #bc4c00; --hostB-bg: #fff1e5;
+    --hostC: #8250df; --hostC-bg: #fbefff; --ok: #1a7f37; --ok-bg: #dafbe1;
+    --bad: #cf222e; --bad-bg: #ffebe9; --warn-bg: #fff8c5; --warn: #9a6700;
+  }
+  body { font: 15px/1.75 -apple-system, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+         color: var(--fg); max-width: 1100px; margin: 0 auto; padding: 28px 32px 90px; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  h2 { font-size: 21px; margin: 46px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+  h3 { font-size: 17px; margin: 26px 0 8px; }
+  .meta { color: var(--muted); font-size: 13px; }
+  code { font: 12.5px/1.4 SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg-soft);
+         padding: 1px 5px; border-radius: 4px; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0 14px; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 6px 9px; text-align: left; vertical-align: top; }
+  th { background: var(--bg-soft); font-weight: 600; }
+  .tldr { background: var(--warn-bg); border: 1px solid #d4a72c; border-radius: 8px; padding: 14px 20px; margin: 18px 0; }
+  .tldr ol { margin: 6px 0 0; padding-left: 22px; }
+  .note { background: var(--bg-soft); border-left: 4px solid var(--line); padding: 10px 16px; margin: 12px 0; }
+  .warn { background: var(--bad-bg); border-left: 4px solid var(--bad); padding: 10px 16px; margin: 12px 0; }
+  .good { background: var(--ok-bg); border-left: 4px solid var(--ok); padding: 10px 16px; margin: 12px 0; }
+  .step { display: inline-block; background: #24292f; color: #fff; border-radius: 4px; padding: 0 8px;
+          font-size: 12.5px; margin-right: 6px; }
+  .panel { border: 1px solid var(--line); border-radius: 10px; padding: 14px 18px 16px; margin: 16px 0; }
+  .panel h4 { margin: 0 0 8px; font-size: 15px; }
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; }
+  button { font: inherit; font-size: 13.5px; border: 1px solid var(--line); background: #fff; border-radius: 6px;
+           padding: 4px 12px; cursor: pointer; }
+  button:hover { background: var(--bg-soft); }
+  button.on { background: #24292f; color: #fff; border-color: #24292f; }
+  .legend { display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px; margin: 4px 0 10px; color: var(--muted); }
+  .legend i { display: inline-block; width: 13px; height: 13px; border-radius: 3px; margin-right: 5px; vertical-align: -2px; }
+
+  /* deployment grid */
+  .deploy { display: grid; grid-template-columns: 120px 1fr 1fr; gap: 6px; font-size: 13.5px; margin: 10px 0; }
+  .deploy > div { border-radius: 6px; padding: 8px 10px; }
+  .deploy .hd { background: #24292f; color: #fff; font-weight: 600; text-align: center; }
+  .deploy .rh { background: var(--bg-soft); font-weight: 600; display: flex; align-items: center; }
+  .deploy .a { background: var(--hostA-bg); border-left: 5px solid var(--hostA); }
+  .deploy .b { background: var(--hostB-bg); border-left: 5px solid var(--hostB); }
+
+  /* layer strips */
+  .strip-row { display: grid; grid-template-columns: 92px 1fr; align-items: center; margin: 3px 0; }
+  .strip-row .lab { font-size: 13px; font-weight: 600; }
+  .strip { display: grid; grid-template-columns: repeat(61, 1fr); gap: 2px; }
+  .cell { height: 26px; border-radius: 3px; position: relative; font-size: 9px; color: #fff;
+          display: flex; align-items: center; justify-content: center; }
+  .cell.A { background: var(--hostA); } .cell.B { background: var(--hostB); } .cell.C { background: var(--hostC); }
+  .cell.c128 { opacity: .42; }
+  .chk { height: 20px; border-radius: 3px; font-size: 11px; display: flex; align-items: center; justify-content: center; }
+  .chk.ok { background: var(--ok-bg); color: var(--ok); }
+  .chk.bad { background: var(--bad); color: #fff; font-weight: 700; }
+  .chk.na { color: #afb8c1; }
+  .axis { display: grid; grid-template-columns: repeat(61, 1fr); gap: 2px; font-size: 10px; color: var(--muted); }
+  .axis span { text-align: center; }
+  .verdict { margin-top: 12px; padding: 10px 14px; border-radius: 8px; font-size: 14.5px; }
+  .verdict.ok { background: var(--ok-bg); border: 1px solid var(--ok); }
+  .verdict.bad { background: var(--bad-bg); border: 1px solid var(--bad); }
+  .slider { display: flex; align-items: center; gap: 12px; font-size: 13.5px; margin: 6px 0; }
+  .slider input { flex: 1; }
+
+  /* block shards */
+  .shards { display: grid; grid-template-columns: 110px repeat(4, 1fr); gap: 6px; font-size: 13px; margin: 10px 0; }
+  .shards > div { border-radius: 6px; padding: 8px 10px; text-align: center; }
+  .shards .hd { background: #24292f; color: #fff; font-weight: 600; }
+  .shards .rh { background: var(--bg-soft); font-weight: 600; text-align: left; }
+  .shards .a { background: var(--hostA-bg); border: 1px solid var(--hostA); }
+  .shards .b { background: var(--hostB-bg); border: 1px solid var(--hostB); }
+
+  /* quorum sim */
+  .workers { display: grid; grid-template-columns: 140px repeat(4, 1fr); gap: 8px; margin: 8px 0 4px; }
+  .workers .rh { font-size: 13px; font-weight: 600; display: flex; align-items: center; }
+  .w { border: 2px solid var(--line); border-radius: 8px; padding: 8px 6px; text-align: center; cursor: pointer;
+       font-size: 13px; user-select: none; background: #fff; transition: all .15s; }
+  .w.a { border-color: var(--hostA); } .w.b { border-color: var(--hostB); }
+  .w.done { background: var(--ok-bg); border-color: var(--ok); }
+  .w .id { font: 12px SFMono-Regular, Menlo, Consolas, monospace; color: var(--muted); }
+  .w .st { font-weight: 600; }
+  .judges { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 12px; }
+  .judge { border-radius: 8px; padding: 10px 14px; border: 1px solid var(--line); }
+  .judge .title { font-weight: 700; margin-bottom: 4px; }
+  .judge .big { font-size: 20px; font-weight: 700; }
+  .judge.release { background: var(--ok-bg); border-color: var(--ok); }
+  .judge.wait { background: var(--bg-soft); }
+  .judge.danger { background: var(--bad-bg); border-color: var(--bad); }
+  .tags span { display: inline-block; font: 12px SFMono-Regular, Menlo, Consolas, monospace; background: #fff;
+               border: 1px solid var(--line); border-radius: 4px; padding: 0 6px; margin: 2px 3px 2px 0; }
+  .race { display: none; }
+  .race.show { display: block; }
+  .timeline { list-style: none; padding: 0; margin: 8px 0 0; }
+  .timeline li { position: relative; padding: 4px 0 4px 26px; }
+  .timeline li::before { content: ""; position: absolute; left: 8px; top: 12px; width: 9px; height: 9px;
+                         border-radius: 50%; background: var(--bad); }
+  .timeline li.calm::before { background: var(--muted); }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; }
+  .card h4 { margin: 0 0 6px; font-size: 14.5px; }
+</style>
+</head>
+<body>
+
+<h1>Unified KV 支持 PP 的两条设计原则：图解</h1>
+<div class="meta">配合 <code>PLAN_unified_kv_pipeline_parallel.md</code> 阅读 · 2026-10-26 · 以 DeepSeek V4 Pro（61 层）PP2 × TP4 为例 · 图中的按钮和滑块都可以操作</div>
+
+<div class="tldr">
+<b>两句话版本</b>
+<ol>
+  <li><b>为什么要对称分段</b>：守恒池里，同一层 KV 的"P 份"和"D 份"在解码的<b>每一步</b>都要互相搬页，这个搬运只能在机器内部完成（CUDA IPC 跨不了机）。所以每一层的 P 份和 D 份必须在同一台机器上，两边只能按完全相同的方式切层，并且把同一段放在同一台机器上。普通 PD 只在交接时拷一次 KV，走网络就行，所以没有这个要求。</li>
+  <li><b>为什么要收齐 PP × TP 个确认</b>：调度器眼里的"一个块"，实际上散落在 8 个 GPU 上，是 8 块碎片。"可以把这个块交给别人"这个决定，必须等 8 块碎片都处理完。现在的代码只看 <code>tp_rank</code>，两段里同号的 worker 被当成同一个人，于是收到 4 份就以为齐了，另一段可能还在读写这个块。</li>
+</ol>
+</div>
+
+<h2>0. 先认识部署长什么样</h2>
+
+<p><b>一般原理。</b>张量并行（TP）把<b>每一层</b>的计算切给几张卡同时算；流水线并行（PP）把<b>模型的层</b>切成前后几段，每段放在不同的卡上，激活值从前一段传到后一段。PP2 × TP4 一共 8 个 worker 进程，每个 worker 用二元组 <code>(pp, tp)</code> 标识：pp 表示第几段，tp 表示段内第几张卡。</p>
+
+<div class="deploy">
+  <div class="hd"></div><div class="hd">主机 A：第 0 段（层 0–30）</div><div class="hd">主机 B：第 1 段（层 31–60）</div>
+  <div class="rh">P 实例</div><div class="a">GPU 0–3：P(0,0) P(0,1) P(0,2) P(0,3)</div><div class="b">GPU 0–3：P(1,0) P(1,1) P(1,2) P(1,3)</div>
+  <div class="rh">D 实例</div><div class="a">GPU 4–7：D(0,0) D(0,1) D(0,2) D(0,3)</div><div class="b">GPU 4–7：D(1,0) D(1,1) D(1,2) D(1,3)</div>
+</div>
+
+<p><b>守恒池复习。</b>普通 PD 里，P 算完 prompt 后把整份 KV 拷给 D，此后两边各存一份。守恒池为了省 D 的显存，让 P 和 D <b>合起来只存一份</b>：D 只留常用的页（热页），其余页（冷页）留在 P 上。解码时 D 每一步都要做两件事：缺页时去 P 的显存里取（peer fetch）；自己显存紧张时，把换下来的页写回 P 的显存（写回）。这两件事都靠 CUDA IPC 加 NVLink，只能在同一台机器内进行。</p>
+
+<div class="note">只有 C4A 层（DeepSeek V4 的压缩稀疏注意力层，Pro 共 30 层）参与这种"只存一份、按需取页"。其余层在交接时整份拷给 D，之后不再往来。下面的图里，C4A 层用实色表示，其余层用浅色表示。</div>
+
+<h2>1. 原则一：为什么分段必须对称</h2>
+
+<h3>1.1 一般原理</h3>
+
+<p>把一份数据拆给两方<b>共同持有</b>，并且要求两方<b>持续、高频</b>地交换其中的片段，这时两方必须离得足够近。交换的链路决定了"近"的标准：这里的链路是机内的 CUDA IPC 和 NVLink，标准就是"在同一台机器上"。</p>
+
+<p>放到 PP 上：一层 KV 的"P 份"和"D 份"由谁持有，取决于各自引擎把这一层分到了哪一段，而这一段又放在哪台机器上。只有 P 和 D <b>用同样的切法</b>，并且<b>同号的段放在同一台机器</b>，才能保证每一层的两份都在一起。</p>
+
+<table>
+  <tr><th></th><th>普通 PD</th><th>Unified KV 守恒池</th></tr>
+  <tr><td>P → D 传 KV 的时机</td><td>交接时一次</td><td>交接时一次，之后解码每一步都可能取页、写回</td></tr>
+  <tr><td>用的链路</td><td>网络 RDMA 即可，跨机没问题</td><td>机内 CUDA IPC + NVLink，不能跨机</td></tr>
+  <tr><td>对两边切层方式的要求</td><td>没有要求（上游已经支持 P 用 PP2、D 用 PP1）</td><td>每一层的 P 份和 D 份必须在同一台机器上</td></tr>
+</table>
+
+<h3>1.2 动手看：改变 D 的切法会发生什么</h3>
+
+<div class="panel">
+  <h4>P 固定用默认切法：第 0 段 = 层 0–30（主机 A），第 1 段 = 层 31–60（主机 B）</h4>
+  <div class="btns" id="p1-presets">
+    <button data-mode="pp2" data-split="31" class="on">对称：D 也在 30 | 31 之间切</button>
+    <button data-mode="pp2" data-split="36">不对称：D 在 35 | 36 之间切</button>
+    <button data-mode="pp2" data-split="26">不对称：D 在 25 | 26 之间切</button>
+    <button data-mode="pp1">D 用 PP1 × TP8，整台放在主机 C</button>
+  </div>
+  <div class="slider" id="p1-slider-wrap">
+    <span>D 第 1 段从第几层开始：</span>
+    <input type="range" id="p1-slider" min="1" max="60" value="31">
+    <b id="p1-slider-val">31</b>
+  </div>
+  <div class="legend">
+    <span><i style="background:var(--hostA)"></i>在主机 A</span>
+    <span><i style="background:var(--hostB)"></i>在主机 B</span>
+    <span><i style="background:var(--hostC)"></i>在主机 C</span>
+    <span><i style="background:var(--hostA);opacity:.42"></i>浅色 = 非 C4A 层（交接后不再往来，不受影响）</span>
+    <span><i style="background:var(--bad)"></i>✗ = 这个 C4A 层的 P 份和 D 份不在同一台机器</span>
+  </div>
+  <div class="strip-row"><div class="lab">P 的层</div><div class="strip" id="p1-p"></div></div>
+  <div class="strip-row"><div class="lab">D 的层</div><div class="strip" id="p1-d"></div></div>
+  <div class="strip-row"><div class="lab">同机吗</div><div class="strip" id="p1-chk"></div></div>
+  <div class="strip-row"><div class="lab"></div><div class="axis" id="p1-axis"></div></div>
+  <div class="verdict" id="p1-verdict"></div>
+</div>
+
+<h3>1.3 三种不对称各自坏在哪里</h3>
+
+<div class="two">
+  <div class="card">
+    <h4>切点不同（两边都是 PP2）</h4>
+    比如 D 在 35 | 36 之间切。层 31–35 在 D 上属于第 0 段（主机 A），在 P 上属于第 1 段（主机 B）。其中的 C4A 层 32、34 解码时要跨机取页、写回，CUDA IPC 做不到，守恒池建立不起来。
+    <br>这种情况很容易<b>无意中发生</b>：两边设置的 <code>VLLM_PP_LAYER_PARTITION</code> 不一样，或者一边设了一边没设。
+  </div>
+  <div class="card">
+    <h4>PP 段数不同</h4>
+    比如 P 用 PP2 分在主机 A、B 上，D 用 PP1 × TP8 整个放在主机 C 上。这时没有任何一层的两份在同一台机器上，守恒池整个不能用。普通 PD 却可以这样部署（上游就是这么做的），因为它只在交接时通过网络拷一次 KV。
+  </div>
+  <div class="card">
+    <h4>TP 不同</h4>
+    守恒池要求一个 D worker 恰好对应一个 P worker，一对一地共用同一份页（这是现有代码就有的要求，见 <code>validate_conservation_runtime</code>）。TP 不同时，一个 D worker 要对应半个或两个 P worker，一份页的归属就说不清了。
+  </div>
+  <div class="card">
+    <h4>对称带来的额外好处</h4>
+    对称时，<code>D(k,i)</code> 和 <code>P(k,i)</code> 注册的层集合完全一样，层的编号、内存布局都天然对齐。每一段内部的行为，就是现在 PP=1 时的行为只作用在一半的层上，现有代码几乎都能复用。不对称时，一个 D worker 要同时和两个段的 P worker 打交道，每一层都要换算对应关系。
+  </div>
+</div>
+
+<h3>1.4 落到代码</h3>
+<ul>
+  <li>同机检查：P 收到 D 的注册时会比对内核 boot id，不同机就拒绝（<code>vllm/v1/unified_kv/peer_fetch.py:1840-1844</code>）。这是"必须同机"的直接来源。</li>
+  <li>TP 相等：守恒池启动校验 <code>UnifiedKVConfig.validate_conservation_runtime</code> 已要求 P、D 的 TP 相等。</li>
+  <li>默认切法：<code>vllm/distributed/utils.py</code> 的 <code>get_pp_indices</code> 把余数分给前面的段，61 层切两段就是 31 + 30；<code>VLLM_PP_LAYER_PARTITION</code> 可以覆盖默认切法。</li>
+  <li>计划里的做法（§4.1、§4.3）：握手时比对两边的 PP、TP 和层切分指纹，不一致就拒绝启动，避免"跑起来但某几层不同机"。</li>
+</ul>
+
+<h2>2. 原则二：为什么必须收齐 PP × TP 个确认</h2>
+
+<h3>2.1 一般原理</h3>
+
+<p>一个逻辑对象如果被拆成 N 块碎片、分给 N 个参与者各管一块，那么关于这个对象的决定分两类：</p>
+<ul>
+  <li><b>"可以交出去 / 可以复用"类</b>（释放、放钉、提交）：必须<b>所有 N 个</b>参与者都确认自己那块处理完了才能做。少一个，就可能有人还在读写时，对象已经被交给别人。这是"与"（AND）的关系。</li>
+  <li><b>"已经脏了 / 要作废"类</b>：<b>任意一个</b>参与者报告就够了。哪怕只有一块碎片被改过，整个对象也不能再当作原样使用。这是"或"（OR）的关系。</li>
+</ul>
+<p>"与"类判定还有一个前提：每个参与者的<b>身份必须唯一</b>。如果两个参与者共用一个编号，按编号去重计数时就会少算，于是"还差人"被误判成"到齐了"。</p>
+
+<h3>2.2 一个块其实是 8 块碎片</h3>
+
+<p>调度器只有一个，块池也只有一个。调度器说"块 17"时，它是一个编号；但在物理上，块 17 在 8 个 GPU 上各有一块：</p>
+
+<div class="shards">
+  <div class="hd">块 17</div><div class="hd">tp = 0</div><div class="hd">tp = 1</div><div class="hd">tp = 2</div><div class="hd">tp = 3</div>
+  <div class="rh">第 0 段（主机 A）</div>
+  <div class="a">P(0,0) 上<br>层 0–30 的页</div><div class="a">P(0,1) 上<br>层 0–30 的页</div><div class="a">P(0,2) 上<br>层 0–30 的页</div><div class="a">P(0,3) 上<br>层 0–30 的页</div>
+  <div class="rh">第 1 段（主机 B）</div>
+  <div class="b">P(1,0) 上<br>层 31–60 的页</div><div class="b">P(1,1) 上<br>层 31–60 的页</div><div class="b">P(1,2) 上<br>层 31–60 的页</div><div class="b">P(1,3) 上<br>层 31–60 的页</div>
+</div>
+
+<p>当 D 要接手块 17 里的 warm 页时，8 个 D worker 各自从自己的搭档（同号的 P worker）那里拷走自己那一块。<b>只有 8 个都拷完</b>，P 的调度器才能把块 17 释放，交给别的请求用。第 0 段拷完了，不代表第 1 段也拷完了，所以也不能"每段各收齐 4 个就算完"：调度器释放的是整个块 17，两段一起释放。</p>
+
+<p>问题出在现在的代码<b>只用 <code>tp_rank</code> 识别是谁报告的</b>，阈值是 TP 大小 4。PP=1 时没问题，tp_rank 本来就唯一。到了 PP2，<code>(0,2)</code> 和 <code>(1,2)</code> 都报告自己是"2 号"，被当成同一个人。打个比方：8 个人要在一份合同上签字，前台只核对工号的后半截，两个部门各有 0、1、2、3 号。第 0 部门 4 个人签完，前台看到 0、1、2、3 都齐了，就放行了，而第 1 部门一个人都还没签。</p>
+
+<h3>2.3 动手试：点击 worker，标记"已拷完块 17 的 warm 页"</h3>
+
+<div class="panel">
+  <div class="btns" id="p2-presets">
+    <button data-preset="reset">全部重置</button>
+    <button data-preset="stage0">第 0 段先拷完</button>
+    <button data-preset="mixed">两段交错，各拷完一半</button>
+    <button data-preset="all">8 个都拷完</button>
+  </div>
+  <div class="workers" id="p2-workers"></div>
+  <div class="judges">
+    <div class="judge" id="p2-old"></div>
+    <div class="judge" id="p2-new"></div>
+  </div>
+  <div class="warn race" id="p2-race">
+    <b>危险：旧逻辑已经放行，但还有 worker 没拷完。</b>接下来可能发生：
+    <ol class="timeline" id="p2-timeline"></ol>
+  </div>
+</div>
+
+<h3>2.4 哪些判定属于"必须收齐"，哪些"一个就够"</h3>
+
+<table>
+  <tr><th>判定</th><th>意思</th><th>规则</th><th>现在的代码</th></tr>
+  <tr><td>warm release</td><td>D 已经拷走的 warm 页，P 可以释放</td><td>全部 8 个（与）</td><td><b style="color:var(--bad)">按 tp_rank 去重、阈值 4：PP 下会提前放行</b></td></tr>
+  <tr><td>restore 提交</td><td>被换走的页都搬回原位了，可以重新登记前缀 key</td><td>全部 8 个（与）</td><td><b style="color:var(--bad)">按 <code>range(tp_size)</code> 收齐；目前遇到 PP 直接拒绝</b></td></tr>
+  <tr><td>prompt KV 发送完成</td><td>D 读完了交接的 KV，P 可以释放块</td><td>全部 8 个（与）</td><td style="color:var(--ok)">已按 world_size = 8 收齐，正确</td></tr>
+  <tr><td>store 导出放钉</td><td>写 store 的拷贝读完了，可以放开块</td><td>全部 8 个（与）</td><td style="color:var(--ok)">已按 world_size = 8 收齐，正确</td></tr>
+  <tr><td>换页环（块被 D 改写）</td><td>块里有页被换成了别的内容，它的前缀 key 要作废</td><td>任意 1 个（或）</td><td style="color:var(--ok)">已取各 worker 报告的并集，正确</td></tr>
+</table>
+
+<div class="note">后果为什么严重：如果提前放行时恰好在做 store 导出，错误的字节会以正确的 key 写进 Mooncake store。store 没有作废通道，之后所有实例都会命中这份错误数据。这类错误不报错、不崩溃，只是输出悄悄变差，所以计划把它列为硬约束，并要求为每个"与"类判定写一个"只到一段就不放行"的反例单测。</div>
+
+<h3>2.5 落到代码</h3>
+<ul>
+  <li>warm release 的收齐逻辑：<code>nixl/base_scheduler.py:927-956</code>。rank 集合里放的是 worker 报告的 <code>worker_ranks</code>，阈值是 <code>expected_tp_size</code>。</li>
+  <li>worker 上报身份：<code>nixl/base_worker.py:3237</code> 等处写的是 <code>worker_ranks=(self.tp_rank,)</code>，没有 pp。</li>
+  <li>restore 事务：<code>nixl/archive_scheduler.py:1096,1111-1112</code> 按 <code>range(self._tp_size)</code> 检查是否收齐；<code>:236-245</code> 目前遇到 PP 直接拒绝。</li>
+  <li>已经正确的参照：store 导出按 <code>parallel_config.world_size</code> 收齐（<code>mooncake/store/scheduler.py:177,560-575</code>）；换页环取并集（<code>nixl/base_scheduler.py:917-926</code>，注释原话是"any rank's report poisons the shared logical slot"）。</li>
+  <li>计划里的改法（§4.4、§4.5）：worker 上报 <code>(pp, tp)</code>，阈值改成 PP × TP，调度器按二元组去重。PP=1 时 PP × TP 就等于 TP，行为不变。</li>
+</ul>
+
+<script>
+(function () {
+  // ---------- Principle 1 ----------
+  const N = 61, P_SPLIT = 31;
+  const isC4A = (i) => i >= 2 && i % 2 === 0;
+  let mode = "pp2", dSplit = 31;
+  const pEl = document.getElementById("p1-p"), dEl = document.getElementById("p1-d");
+  const cEl = document.getElementById("p1-chk"), axEl = document.getElementById("p1-axis");
+  const vEl = document.getElementById("p1-verdict");
+  const slider = document.getElementById("p1-slider"), sliderVal = document.getElementById("p1-slider-val");
+  const sliderWrap = document.getElementById("p1-slider-wrap");
+
+  for (let i = 0; i < N; i++) {
+    const s = document.createElement("span");
+    s.textContent = (i % 5 === 0 || i === 60) ? i : "";
+    axEl.appendChild(s);
+  }
+  const hostOfP = (i) => (i < P_SPLIT ? "A" : "B");
+  const hostOfD = (i) => (mode === "pp1" ? "C" : (i < dSplit ? "A" : "B"));
+
+  function cell(host, i) {
+    const d = document.createElement("div");
+    d.className = "cell " + host + (isC4A(i) ? "" : " c128");
+    d.title = "层 " + i + (isC4A(i) ? "（C4A）" : "（非 C4A）") + " · 主机 " + host;
+    return d;
+  }
+  function render1() {
+    pEl.innerHTML = ""; dEl.innerHTML = ""; cEl.innerHTML = "";
+    const bad = [];
+    for (let i = 0; i < N; i++) {
+      pEl.appendChild(cell(hostOfP(i), i));
+      dEl.appendChild(cell(hostOfD(i), i));
+      const c = document.createElement("div");
+      if (!isC4A(i)) { c.className = "chk na"; c.textContent = "·"; }
+      else if (hostOfP(i) === hostOfD(i)) { c.className = "chk ok"; c.textContent = "✓"; }
+      else { c.className = "chk bad"; c.textContent = "✗"; bad.push(i); }
+      c.title = "层 " + i;
+      cEl.appendChild(c);
+    }
+    const total = 30;
+    if (bad.length === 0) {
+      vEl.className = "verdict ok";
+      vEl.innerHTML = "<b>可以工作。</b>30 个 C4A 层全部和自己的搭档在同一台机器上：主机 A 上 D(0,i) ↔ P(0,i)，主机 B 上 D(1,i) ↔ P(1,i)，取页和写回都在机内完成。";
+    } else {
+      const list = bad.length > 12 ? bad.slice(0, 12).join("、") + " 等" : bad.join("、");
+      const why = mode === "pp1"
+        ? "D 的所有层都在主机 C，P 的层在主机 A、B，没有任何一层同机。"
+        : "这些层在 P 上和在 D 上被分到了不同的段，而不同的段在不同的机器上。";
+      vEl.className = "verdict bad";
+      vEl.innerHTML = "<b>守恒池建立不起来。</b>30 个 C4A 层里有 <b>" + bad.length + "</b> 个（层 " + list +
+        "）的 P 份和 D 份不在同一台机器。" + why + "这些层解码时要跨机取页、写回，CUDA IPC 做不到。";
+    }
+    sliderWrap.style.opacity = mode === "pp1" ? 0.35 : 1;
+    slider.disabled = mode === "pp1";
+    sliderVal.textContent = dSplit;
+  }
+  document.querySelectorAll("#p1-presets button").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#p1-presets button").forEach((x) => x.classList.remove("on"));
+      b.classList.add("on");
+      mode = b.dataset.mode;
+      if (b.dataset.split) { dSplit = +b.dataset.split; slider.value = dSplit; }
+      render1();
+    });
+  });
+  slider.addEventListener("input", () => {
+    mode = "pp2"; dSplit = +slider.value;
+    document.querySelectorAll("#p1-presets button").forEach((x) => {
+      x.classList.toggle("on", x.dataset.mode === "pp2" && +x.dataset.split === dSplit);
+    });
+    render1();
+  });
+  render1();
+
+  // ---------- Principle 2 ----------
+  const done = new Set();
+  const wEl = document.getElementById("p2-workers");
+  const oldEl = document.getElementById("p2-old"), newEl = document.getElementById("p2-new");
+  const raceEl = document.getElementById("p2-race"), tlEl = document.getElementById("p2-timeline");
+  const key = (pp, tp) => pp + "," + tp;
+
+  for (let pp = 0; pp < 2; pp++) {
+    const rh = document.createElement("div");
+    rh.className = "rh";
+    rh.textContent = "第 " + pp + " 段（主机 " + (pp ? "B" : "A") + "）";
+    wEl.appendChild(rh);
+    for (let tp = 0; tp < 4; tp++) {
+      const w = document.createElement("div");
+      w.className = "w " + (pp ? "b" : "a");
+      w.dataset.k = key(pp, tp);
+      w.addEventListener("click", () => {
+        done.has(w.dataset.k) ? done.delete(w.dataset.k) : done.add(w.dataset.k);
+        render2();
+      });
+      wEl.appendChild(w);
+    }
+  }
+  function render2() {
+    wEl.querySelectorAll(".w").forEach((w) => {
+      const [pp, tp] = w.dataset.k.split(",");
+      const ok = done.has(w.dataset.k);
+      w.classList.toggle("done", ok);
+      w.innerHTML = '<div class="id">D(' + pp + "," + tp + ") ← P(" + pp + "," + tp + ")</div>" +
+        '<div class="st">' + (ok ? "已拷完 ✓" : "拷贝中…") + "</div>";
+    });
+    const tpSet = new Set([...done].map((k) => k.split(",")[1]));
+    const oldRelease = tpSet.size >= 4;
+    const newRelease = done.size >= 8;
+    const danger = oldRelease && !newRelease;
+
+    oldEl.className = "judge " + (danger ? "danger" : oldRelease ? "release" : "wait");
+    oldEl.innerHTML = '<div class="title">现在的逻辑：只看 tp_rank，收齐 4 个就放行</div>' +
+      '<div class="tags">收到的编号：' + ([...tpSet].sort().map((t) => "<span>" + t + "</span>").join("") || "（无）") + "</div>" +
+      '<div class="big">' + tpSet.size + " / 4 → " + (oldRelease ? "放行，释放块 17" : "继续等") + "</div>";
+
+    newEl.className = "judge " + (newRelease ? "release" : "wait");
+    newEl.innerHTML = '<div class="title">计划的逻辑：看 (pp, tp)，收齐 8 个才放行</div>' +
+      '<div class="tags">收到的编号：' + ([...done].sort().map((k) => "<span>(" + k + ")</span>").join("") || "（无）") + "</div>" +
+      '<div class="big">' + done.size + " / 8 → " + (newRelease ? "放行，释放块 17" : "继续等") + "</div>";
+
+    raceEl.classList.toggle("show", danger);
+    if (danger) {
+      const pending = [];
+      for (let pp = 0; pp < 2; pp++) for (let tp = 0; tp < 4; tp++)
+        if (!done.has(key(pp, tp))) pending.push("D(" + pp + "," + tp + ")");
+      const stages = [...new Set(pending.map((s) => s[2]))];
+      const layers = stages.map((s) => (s === "0" ? "层 0–30" : "层 31–60")).join("、");
+      tlEl.innerHTML =
+        '<li class="calm">P 调度器认为块 17 已经没人用了，把它分给新请求 R2。</li>' +
+        "<li>R2 的 prefill 开始往块 17 写自己的 KV，两段的层都会写，包括" + layers + "。</li>" +
+        "<li>" + pending.join("、") + " 还没拷完，接下来读到的是 R2 的字节，而不是原请求的。</li>" +
+        "<li>原请求的输出悄悄出错；没有任何报错。如果这时正在做 store 导出，错字节会以正确的 key 永久写进 store。</li>";
+    }
+  }
+  document.querySelectorAll("#p2-presets button").forEach((b) => {
+    b.addEventListener("click", () => {
+      done.clear();
+      const p = b.dataset.preset;
+      if (p === "stage0") for (let tp = 0; tp < 4; tp++) done.add(key(0, tp));
+      if (p === "mixed") [[0, 0], [1, 1], [0, 2], [1, 3]].forEach(([a, c]) => done.add(key(a, c)));
+      if (p === "all") for (let pp = 0; pp < 2; pp++) for (let tp = 0; tp < 4; tp++) done.add(key(pp, tp));
+      render2();
+    });
+  });
+  render2();
+})();
+</script>
+</body>
+</html>
