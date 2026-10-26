@@ -281,7 +281,7 @@ export UNIFIED_KV_CONSERVE_POOL=1
 bash pd_dsv4_run/run_unified_kv_pd_longbench.sh      # e2e 回归
 ```
 
-配置校验(fail-closed,启动即报错):必须 `UNIFIED_KV=1` + 显式 producer/consumer 角色;必须 `UNIFIED_KV_PEER_FETCH=1`;必须非默认存储页(`UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16/32`,64 拒绝);consumer 必须 `UNIFIED_KV_PAGE_PLACEMENT=worker` 且 fast path 开启;producer 前缀缓存必须关闭;P/D TP 相等。高并发(e2e 长度下 >~40 并发)需调大 `UNIFIED_KV_STAGING_MAX_DECODE_ROWS`(bs=64 建议 64,bs=128 建议 128)。
+配置校验(fail-closed,启动即报错):必须 `UNIFIED_KV=1` + 显式 producer/consumer 角色;必须 `UNIFIED_KV_PEER_FETCH=1`;必须非默认存储页(`UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16/32`,64 拒绝);consumer 必须 `UNIFIED_KV_PAGE_PLACEMENT=worker` 且 fast path 开启;producer 前缀缓存必须关闭;P/D TP 相等。staging arena 按 D 的 `--max-num-seqs` 自动定容,`UNIFIED_KV_STAGING_MAX_BYTES` 显式设得不够时启动即报错。
 
 ---
 
@@ -343,10 +343,11 @@ steady = 全准入窗口平均;peak = 最优 10 秒滑窗(更贴近"最高吞吐
 | `UNIFIED_KV_SWAPPED_RING_CAPACITY` | 2^23 | producer APC 驱逐环条目数(每 rank,int32);溢出会清空 P 的整个前缀缓存 |
 | `UNIFIED_KV_STORE_EXPORT_AT_HANDOFF` | 0 | P 在 handoff 时把完整 prompt 导出到 store,并持有 D 的属主绑定直到本 rank 写完(§3.10);要求 `STORE_EXPORT`、`PRODUCER_APC`、守恒池与 peer fetch,与 `PRODUCER_C4A_PERMUTE` 互斥 |
 | `UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS` | 2 | 导出在 replay 边界之外尽力钉住的末尾 checkpoint 尾段数;-1 = 全部 |
-| `UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE` | 0 | P 在计算每个 checkpoint 尾的那一步钉住滑窗 / state 组的段尾并立即写入 store,写完才释放(§3.11);仅 producer 校验,要求同 `STORE_EXPORT_AT_HANDOFF` 的前三项与 peer fetch |
+| `UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE` | 未设=条件满足即开 | P 在计算每个 checkpoint 尾的那一步钉住滑窗 / state 组的段尾并立即写入 store,写完才释放(§3.11);未设时 producer 在 `STORE_EXPORT`、`PRODUCER_APC`、守恒池与 peer fetch 齐备时自动开启,否则关;显式 1 缺条件即报错,显式 0 关闭 |
 | `UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S` | 60 | 闸门 EXPECTED(写入未开始)的保险丝,须 < 300 s;IN_FLIGHT 永不因超时放行 |
 | `UNIFIED_KV_WARM_RELEASE_TIMEOUT_MS` | 5000 | warm 标记命令的同步 ACK 超时 |
-| `UNIFIED_KV_STAGING_MAX_DECODE_ROWS` | 16 | staging arena 单层事件须覆盖的 decode 行数;高并发调大(64/128) |
+| `UNIFIED_KV_STAGING_MAX_DECODE_ROWS` | 0 | staging arena 单层事件须覆盖的 decode 行数;0 = 按 `--max-num-seqs`(× (1 + 投机 token 数),补齐到 CUDA graph 档位)自动推算 |
+| `UNIFIED_KV_STAGING_MAX_BYTES` | 未设 | 每份 staging 分区的字节上限;未设时恰好按上述行数分配(行数 × min(index_topk, 页数) × 页字节),设了但不够则启动即报错 |
 
 配套(非本功能新增但必须满足):`UNIFIED_KV_PEER_FETCH=1`、`UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16`、`UNIFIED_KV_PAGE_PLACEMENT=worker`(consumer)、producer 关前缀缓存。
 

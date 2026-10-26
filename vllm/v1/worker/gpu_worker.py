@@ -544,6 +544,7 @@ class Worker(WorkerBase):
             from vllm.v1.unified_kv.config import get_unified_kv_config
             from vllm.v1.unified_kv.staging_registry import (
                 estimate_csa_staging_reserved_bytes,
+                resolve_staging_decode_rows,
             )
 
             unified_config = get_unified_kv_config()
@@ -553,9 +554,7 @@ class Worker(WorkerBase):
                     max_model_len=self.model_config.max_model_len,
                     index_topk=self.model_config.hf_config.index_topk,
                     staging_max_bytes=unified_config.staging_max_bytes,
-                    # 0 = auto: same budget-driven row count the registry
-                    # computes; the estimate must match it exactly.
-                    max_decode_rows=unified_config.staging_max_decode_rows,
+                    max_decode_rows=resolve_staging_decode_rows(self.vllm_config),
                     replacement_enabled=unified_config.replacement_enabled,
                     replacement_scratch_pages=(
                         unified_config.replacement_scratch_pages

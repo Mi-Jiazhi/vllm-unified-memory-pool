@@ -41,7 +41,6 @@ STORE_EXPORT_TAIL_INTERVAL = 4096
 # The detect kernel stages one request-layer directory in shared memory.
 _TOKEN_BUFFER_MAX_SLOTS = 1024
 _CSA_STORAGE_PAGE_SIZES = {16, 32, 64}
-_DEFAULT_STAGING_MAX_BYTES = 512 * 1024 * 1024
 # Per-event partitions the worker staging workspace is multi-buffered into. A
 # layer's event only waits for the event N layers back -- the previous user of
 # the same partition -- so this bounds how far the model thread can run ahead
@@ -50,9 +49,9 @@ _DEFAULT_STAGING_MAX_BYTES = 512 * 1024 * 1024
 # the TPOT median from 19.7 to 18.6 ms and the GPU idle between steps from 2.9
 # to 2.4 ms; 6 landed in between. (An older bs=16 series, bound elsewhere on
 # the host, had 3-8 level with 4, and 2 -> 4 at 28.7 -> 22.1 ms.) Arena bytes
-# scale linearly with this -- about 2 GiB of KV cache per GPU at 8 on DeepSeek
-# V4 Flash TP4 -- and estimate_csa_staging_reserved_bytes must be told the same
-# number or the reservation under-counts.
+# scale linearly with this -- 8 x 612 MiB per GPU on DeepSeek V4 Flash TP4 at
+# max_num_seqs=128 -- and estimate_csa_staging_reserved_bytes must be told the
+# same number or the reservation under-counts.
 _DEFAULT_STAGING_PARTITIONS = 8
 _DEFAULT_RETAINED_PAGE_BUDGET = 0
 _DEFAULT_RETAINED_TTL_EVENTS = 0
@@ -237,7 +236,9 @@ class UnifiedKVConfig:
     allow_remote_blocks: bool = False
     require_handoff: bool = False
     csa_storage_page_size: UnifiedKVCSAStoragePageSize = 64
-    staging_max_bytes: int = _DEFAULT_STAGING_MAX_BYTES
+    # Byte cap on one staging partition; None sizes it to the decode rows
+    # (staging_max_decode_rows). A cap below that fails startup.
+    staging_max_bytes: int | None = None
     staging_partitions: int = _DEFAULT_STAGING_PARTITIONS
     retained_page_budget: int = _DEFAULT_RETAINED_PAGE_BUDGET
     retained_ttl_events: int = _DEFAULT_RETAINED_TTL_EVENTS
@@ -262,11 +263,10 @@ class UnifiedKVConfig:
     writeback_entries_per_desc: int = _DEFAULT_WRITEBACK_ENTRIES_PER_DESC
     warm_release_timeout_ms: int = 5000
     writeback_drain_timeout_ms: int = 2000
-    # Decode rows the staging arena must cover in one layer event. Sized from
-    # the largest decode batch the scheduler may admit; 0 = auto-size from
-    # the staging byte budget (see compute_staging_geometry). A batch whose
-    # static miss-page bound exceeds the arena fails closed with
-    # StagingOverflowError naming the required bytes.
+    # Decode rows the staging arena must cover in one layer event; 0 = the
+    # largest decode batch the scheduler may admit (max_num_seqs, padded to
+    # its CUDA graph size; see resolve_staging_decode_rows). A step with more
+    # rows than the arena covers faults the peer fetch.
     staging_max_decode_rows: int = 0
     # Universal block layout: partial-residency CSA layers move out of the
     # main packed region into their own region, so a block carries either the
@@ -378,6 +378,8 @@ class UnifiedKVConfig:
     # Pin each checkpoint tail of the window and state groups in the step
     # that computes it, and export it to the store right away: a tail is
     # freed as soon as the window slides past it, long before the handoff.
+    # When UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE is unset, a producer
+    # enables it whenever its requirements hold.
     store_checkpoint_step_write: bool = False
     # Fuse for a handoff export that never starts: past it, the binding is
     # released and the export dropped. Must stay below the consumer's 300 s
@@ -403,7 +405,7 @@ class UnifiedKVConfig:
                 "fixed page budget, got "
                 f"{self.resident_page_ratio}."
             )
-        if self.staging_max_bytes <= 0:
+        if self.staging_max_bytes is not None and self.staging_max_bytes <= 0:
             raise ValueError(
                 f"staging_max_bytes must be positive, got {self.staging_max_bytes}."
             )
@@ -1095,6 +1097,8 @@ def _parse_unified_kv_config(
     role = _parse_role(env)
     conserve_pool = _parse_bool(env, "UNIFIED_KV_CONSERVE_POOL", default=True)
     producer_apc = _parse_bool(env, "UNIFIED_KV_PRODUCER_APC", default=False)
+    peer_fetch_enabled = _parse_bool(env, "UNIFIED_KV_PEER_FETCH", default=False)
+    store_export = _parse_bool(env, "UNIFIED_KV_STORE_EXPORT", default=False)
     apc_restore = _parse_optional_bool(env, "UNIFIED_KV_APC_RESTORE")
     if apc_restore is None:
         # A conserving consumer restores only toward producers that serve
@@ -1104,6 +1108,19 @@ def _parse_unified_kv_config(
             enabled
             and conserve_pool
             and (role == "consumer" or (role == "producer" and producer_apc))
+        )
+    store_checkpoint_step_write = _parse_optional_bool(
+        env, "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE"
+    )
+    if store_checkpoint_step_write is None:
+        # A tail no connector takes is released in the step that pinned it,
+        # so a producer without a store connector only pays the pin.
+        store_checkpoint_step_write = (
+            role == "producer"
+            and store_export
+            and producer_apc
+            and conserve_pool
+            and peer_fetch_enabled
         )
     return UnifiedKVConfig(
         enabled=enabled,
@@ -1119,8 +1136,10 @@ def _parse_unified_kv_config(
         ),
         require_handoff=_parse_bool(env, "UNIFIED_KV_REQUIRE_HANDOFF", default=False),
         csa_storage_page_size=_parse_csa_storage_page_size(env),
-        staging_max_bytes=_parse_positive_int(
-            env, "UNIFIED_KV_STAGING_MAX_BYTES", _DEFAULT_STAGING_MAX_BYTES
+        staging_max_bytes=(
+            _parse_positive_int(env, "UNIFIED_KV_STAGING_MAX_BYTES", 1)
+            if _get(env, "UNIFIED_KV_STAGING_MAX_BYTES", "")
+            else None
         ),
         staging_partitions=_parse_positive_int(
             env, "UNIFIED_KV_STAGING_PARTITIONS", _DEFAULT_STAGING_PARTITIONS
@@ -1143,7 +1162,7 @@ def _parse_unified_kv_config(
             "UNIFIED_KV_REPLACEMENT_SCRATCH_PAGES",
             _DEFAULT_REPLACEMENT_SCRATCH_PAGES,
         ),
-        peer_fetch_enabled=_parse_bool(env, "UNIFIED_KV_PEER_FETCH", default=False),
+        peer_fetch_enabled=peer_fetch_enabled,
         peer_fetch_use_tma=_parse_optional_bool(
             env, "UNIFIED_KV_PEER_FETCH_USE_TMA", default=True
         ),
@@ -1183,10 +1202,9 @@ def _parse_unified_kv_config(
         writeback_drain_timeout_ms=_parse_positive_int(
             env, "UNIFIED_KV_WRITEBACK_DRAIN_TIMEOUT_MS", 2000
         ),
-        # 0 = auto: as many decode rows as the staging byte budget covers
-        # (compute_staging_geometry); a fixed cap smaller than the live
-        # decode concurrency made the eligibility check reject servable
-        # steps (silent host-path fallback, or a fault under strict mode).
+        # 0 = auto from the scheduler's largest decode batch: a fixed cap
+        # smaller than the live decode concurrency made the eligibility check
+        # reject servable steps (a fault under strict mode).
         staging_max_decode_rows=_parse_nonnegative_int(
             env, "UNIFIED_KV_STAGING_MAX_DECODE_ROWS", 0
         ),
@@ -1257,7 +1275,7 @@ def _parse_unified_kv_config(
         apc_restore_timeout_s=_parse_float(
             env, "UNIFIED_KV_APC_RESTORE_TIMEOUT_S", 10.0
         ),
-        store_export=_parse_bool(env, "UNIFIED_KV_STORE_EXPORT", default=False),
+        store_export=store_export,
         store_generated=_parse_choice(
             env, "UNIFIED_KV_STORE_GENERATED", "auto", _STORE_GENERATED
         ),
@@ -1276,7 +1294,5 @@ def _parse_unified_kv_config(
         store_export_gate_expect_timeout_s=_parse_float(
             env, "UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S", 60.0
         ),
-        store_checkpoint_step_write=_parse_bool(
-            env, "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE", default=False
-        ),
+        store_checkpoint_step_write=store_checkpoint_step_write,
     )

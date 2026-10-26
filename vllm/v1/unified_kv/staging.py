@@ -89,6 +89,23 @@ class StagingArenaGeometry:
         return self.capacity_pages * self.page_bytes
 
 
+def max_decode_rows_per_step(
+    *,
+    max_num_seqs: int,
+    max_num_batched_tokens: int,
+    decode_query_len: int = 1,
+    cudagraph_capture_sizes: Sequence[int] = (),
+) -> int:
+    """Return the most decode query rows one step hands the remote pass.
+
+    A CUDA graph replay pads the batch to the next capture size and the
+    padding rows count against the arena like real ones; a batch above the
+    largest capture size runs unpadded.
+    """
+    rows = min(max_num_seqs * decode_query_len, max_num_batched_tokens)
+    return min((size for size in cudagraph_capture_sizes if size >= rows), default=rows)
+
+
 def compute_staging_geometry(
     *,
     page_bytes: int,
@@ -96,7 +113,7 @@ def compute_staging_geometry(
     csa_main_block_size: int,
     max_model_len: int,
     index_topk: int,
-    staging_max_bytes: int,
+    staging_max_bytes: int | None,
     max_decode_rows: int = 1,
     num_speculative_tokens: int = 0,
 ) -> StagingArenaGeometry:
@@ -108,8 +125,12 @@ def compute_staging_geometry(
     request actually has. Speculative decode submits ``1 + num_speculative_
     tokens`` query rows per request and each row carries its own top-k.
 
+    Args:
+        staging_max_bytes: Byte cap on the arena; None sizes it to the
+            requirement of ``max_decode_rows``.
+
     Raises:
-        StagingOverflowError: If the byte cap cannot cover one request.
+        StagingOverflowError: If the byte cap cannot cover ``max_decode_rows``.
         ValueError: On non-positive geometry.
     """
     for name, value in (
@@ -118,32 +139,28 @@ def compute_staging_geometry(
         ("csa_main_block_size", csa_main_block_size),
         ("max_model_len", max_model_len),
         ("index_topk", index_topk),
-        ("staging_max_bytes", staging_max_bytes),
+        ("max_decode_rows", max_decode_rows),
     ):
         if value <= 0:
             raise ValueError(f"{name} must be positive, got {value}.")
+    if staging_max_bytes is not None and staging_max_bytes <= 0:
+        raise ValueError(
+            f"staging_max_bytes must be positive, got {staging_max_bytes}."
+        )
     if num_speculative_tokens < 0:
         raise ValueError(
             f"num_speculative_tokens must be non-negative, got "
             f"{num_speculative_tokens}."
         )
-    if max_decode_rows < 0:
-        raise ValueError(f"max_decode_rows must be non-negative, got {max_decode_rows}.")
 
-    cap_pages = staging_max_bytes // page_bytes
     max_logical_pages = cdiv(max_model_len, csa_main_block_size)
-    per_request_cap = min(index_topk, max_logical_pages)
-    if max_decode_rows == 0:
-        # Auto: as many decode rows as the byte budget covers. A fixed row
-        # cap smaller than the live decode concurrency makes the eligibility
-        # check reject steps the arena was meant to serve (silent host-path
-        # fallback, or a fault under strict mode); the byte budget remains
-        # the real constraint.
-        max_decode_rows = max(1, cap_pages // max(per_request_cap, 1))
     max_query_rows = max_decode_rows * (1 + num_speculative_tokens)
     required_pages = min(
         index_topk * max_query_rows,
         max_logical_pages * max_decode_rows,
+    )
+    cap_pages = (
+        required_pages if staging_max_bytes is None else staging_max_bytes // page_bytes
     )
 
     if required_pages > cap_pages:
@@ -154,7 +171,7 @@ def compute_staging_geometry(
         )
 
     return StagingArenaGeometry(
-        capacity_pages=min(cap_pages, max(required_pages, 1)),
+        capacity_pages=required_pages,
         page_bytes=page_bytes,
         storage_block_size=storage_block_size,
         required_pages=required_pages,

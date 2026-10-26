@@ -74,6 +74,20 @@ def test_apc_restore_timeout_default_and_validation():
             get_unified_kv_config({**base, "UNIFIED_KV_APC_RESTORE_TIMEOUT_S": value})
 
 
+def test_staging_cap_is_unset_unless_configured():
+    base = {"UNIFIED_KV_CONSERVE_POOL": "0"}
+    config = get_unified_kv_config(base)
+    assert config.staging_max_bytes is None
+    assert config.staging_max_decode_rows == 0
+    config = get_unified_kv_config(
+        {**base, "UNIFIED_KV_STAGING_MAX_BYTES": str(640 << 20)}
+    )
+    assert config.staging_max_bytes == 640 << 20
+    for value in ("0", "-1"):
+        with pytest.raises(ValueError, match="STAGING_MAX_BYTES"):
+            get_unified_kv_config({**base, "UNIFIED_KV_STAGING_MAX_BYTES": value})
+
+
 def test_swapped_ring_capacity_default_and_validation():
     base = {"UNIFIED_KV_CONSERVE_POOL": "0"}
     assert get_unified_kv_config(base).swapped_ring_capacity == 1 << 23
@@ -189,7 +203,19 @@ def test_store_export_at_handoff_defaults_and_requirements():
 
 def test_checkpoint_step_write_config():
     producer = {**_CONSERVE_ENV, **_STORE_EXPORT_PRODUCER_ENV}
-    assert not get_unified_kv_config(producer).store_checkpoint_step_write
+    # Unset: on wherever the requirements hold, off (not an error) elsewhere.
+    assert get_unified_kv_config(producer).store_checkpoint_step_write
+    for name in ("UNIFIED_KV_STORE_EXPORT", "UNIFIED_KV_PRODUCER_APC"):
+        config = get_unified_kv_config(
+            {**producer, "UNIFIED_KV_APC_RESTORE": "1", name: "0"}
+        )
+        assert not config.store_checkpoint_step_write
+    consumer = get_unified_kv_config(
+        {**_CONSERVE_ENV, "UNIFIED_KV_ROLE": "consumer", "UNIFIED_KV_STORE_EXPORT": "1"}
+    )
+    assert not consumer.store_checkpoint_step_write
+    off = {**producer, "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE": "0"}
+    assert not get_unified_kv_config(off).store_checkpoint_step_write
     step_write = {
         **producer,
         "UNIFIED_KV_APC_RESTORE": "1",

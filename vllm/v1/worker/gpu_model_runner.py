@@ -8940,6 +8940,7 @@ class GPUModelRunner(
         from vllm.v1.unified_kv.config import get_unified_kv_config
         from vllm.v1.unified_kv.staging_registry import (
             register_csa_staging_providers,
+            resolve_staging_decode_rows,
         )
 
         unified_config = get_unified_kv_config()
@@ -8968,7 +8969,7 @@ class GPUModelRunner(
             max_model_len=self.max_model_len,
             index_topk=index_topk,
             staging_max_bytes=unified_config.staging_max_bytes,
-            max_decode_rows=unified_config.staging_max_decode_rows,
+            max_decode_rows=resolve_staging_decode_rows(self.vllm_config),
             retained_page_budget=unified_config.retained_page_budget,
             retained_ttl_events=unified_config.retained_ttl_events,
             replacement_enabled=unified_config.replacement_enabled,

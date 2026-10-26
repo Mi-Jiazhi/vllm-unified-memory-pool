@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from vllm.v1.unified_kv.replacement import (
     PendingRemapCoordinator,
@@ -21,8 +21,12 @@ from vllm.v1.unified_kv.staging import (
     StagingArena,
     WorkerStagingWorkspace,
     compute_staging_geometry,
+    max_decode_rows_per_step,
 )
 from vllm.v1.unified_kv.staging_fetch import StagingPageGeometry
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 logger = logging.getLogger(__name__)
 
@@ -122,12 +126,35 @@ def get_registered_replacement_scratch_bytes() -> int:
     return _registered_scratch_bytes
 
 
+def resolve_staging_decode_rows(vllm_config: VllmConfig) -> int:
+    """Return the decode rows the staging arena must cover.
+
+    UNIFIED_KV_STAGING_MAX_DECODE_ROWS when set, else the largest decode batch
+    the scheduler may admit. The memory reservation and the registered arena
+    must both size from this, or the reservation under-counts.
+    """
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    configured = get_unified_kv_config().staging_max_decode_rows
+    if configured:
+        return configured
+    scheduler_config = vllm_config.scheduler_config
+    return max_decode_rows_per_step(
+        max_num_seqs=scheduler_config.max_num_seqs,
+        max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
+        decode_query_len=1 + vllm_config.num_speculative_tokens,
+        cudagraph_capture_sizes=(
+            vllm_config.compilation_config.cudagraph_capture_sizes or ()
+        ),
+    )
+
+
 def estimate_csa_staging_reserved_bytes(
     *,
     kv_cache_specs: Mapping[str, object],
     max_model_len: int,
     index_topk: int,
-    staging_max_bytes: int,
+    staging_max_bytes: int | None,
     max_decode_rows: int = 16,
     replacement_enabled: bool = False,
     replacement_scratch_pages: int = 0,
@@ -400,7 +427,7 @@ def register_csa_staging_providers(
     connector,
     max_model_len: int,
     index_topk: int,
-    staging_max_bytes: int,
+    staging_max_bytes: int | None,
     max_decode_rows: int = 16,
     retained_page_budget: int = 0,
     retained_ttl_events: int = 0,
@@ -650,8 +677,12 @@ def register_csa_staging_providers(
             lambda entry: _registry[entry.key.layer_name].evict_retained(entry)
         )
     logger.info(
-        "Registered %d Unified KV C4A staging providers over one %d-byte arena.",
+        "Registered %d Unified KV C4A staging providers over one arena: "
+        "%d decode rows x %d pages, %.1f MiB per event, %.1f MiB total.",
         registered,
-        geometry.total_bytes,
+        max_decode_rows,
+        geometry.max_pages_per_request,
+        geometry.total_bytes / (1 << 20),
+        arena.total_bytes / (1 << 20),
     )
     return registered

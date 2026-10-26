@@ -15,6 +15,7 @@ from vllm.v1.unified_kv.staging_registry import (
     register_csa_staging_providers,
     register_staging_provider,
     release_retained_staging_requests,
+    resolve_staging_decode_rows,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -293,6 +294,28 @@ def test_estimate_csa_staging_bytes_matches_runtime_geometry():
     )
 
     assert estimated == 128 * 9792
+
+
+@pytest.mark.parametrize("configured,expected", [(0, 120), (48, 48)])
+def test_staging_decode_rows_follow_max_num_seqs_unless_set(
+    monkeypatch, configured, expected
+):
+    from vllm.v1.unified_kv import config
+
+    monkeypatch.setattr(
+        config,
+        "get_unified_kv_config",
+        lambda: SimpleNamespace(staging_max_decode_rows=configured),
+    )
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=115, max_num_batched_tokens=8192),
+        num_speculative_tokens=0,
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[1, 2, 4, *range(8, 129, 8)]
+        ),
+    )
+
+    assert resolve_staging_decode_rows(vllm_config) == expected
 
 
 def test_skips_layer_without_kv_cache_entry():
