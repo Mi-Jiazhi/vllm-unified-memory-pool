@@ -70,7 +70,12 @@ _DEFAULT_WRITEBACK_ENTRIES_PER_DESC = 300
 # sizing of slots * entries.
 _DEFAULT_WRITEBACK_DESCRIPTOR_SLOTS = 24
 _DEFAULT_WRITEBACK_SCRATCH_PAGES = 24 * _DEFAULT_WRITEBACK_ENTRIES_PER_DESC
-_DEFAULT_ROW_METADATA_MAX_BYTES = 64 * 1024 * 1024
+# Producer-APC eviction ring entries (int32) per producer rank. The host drains
+# it once per producer step while consumer writebacks keep landing: 21 layers
+# x 300 entries per decode step is ~50K entries/s, and loaded producer steps
+# take seconds. 2^18 overflowed every few minutes on AgentX p128 (each overflow
+# clears the whole producer prefix cache); 2^23 (32 MiB) covers minutes.
+_DEFAULT_SWAPPED_RING_CAPACITY = 1 << 23
 
 
 def _get(env: Mapping[str, str], name: str, default: str) -> str:
@@ -243,7 +248,11 @@ class UnifiedKVConfig:
     # instead of being downgraded to PIECEWISE.
     full_cudagraph_decode: bool = True
     conserve_pool: bool = True
-    row_metadata_max_bytes: int = _DEFAULT_ROW_METADATA_MAX_BYTES
+    # Byte cap on the producer's row-metadata arena, which holds one chunk per
+    # installed request sized for max_model_len; a full arena fails the
+    # handoff and the engine. None sizes it to the producer's request table
+    # (a fixed 64 MiB held only 97 requests at 256K); 0 leaves it uncapped.
+    row_metadata_max_bytes: int | None = None
     writeback_descriptor_slots: int = _DEFAULT_WRITEBACK_DESCRIPTOR_SLOTS
     writeback_scratch_pages: int = _DEFAULT_WRITEBACK_SCRATCH_PAGES
     writeback_entries_per_desc: int = _DEFAULT_WRITEBACK_ENTRIES_PER_DESC
@@ -276,6 +285,9 @@ class UnifiedKVConfig:
     # behavior: the conservation prefix-caching rejection is waived, and
     # producer window recycling yields to the APC free-queue semantics.
     producer_apc: bool = False
+    # Capacity of the eviction ring through which the producer learns which
+    # cached slots consumer writebacks overwrote; a power of two up to 2^31.
+    swapped_ring_capacity: int = _DEFAULT_SWAPPED_RING_CAPACITY
     # Soft cap on prefix-cache residency as a fraction of the pool's blocks:
     # registrations beyond the cap evict the oldest cached free blocks first.
     # 0 = unlimited (native APC behavior). Allocation pressure always wins —
@@ -409,6 +421,12 @@ class UnifiedKVConfig:
             )
         if self.producer_apc and not self.enabled:
             raise ValueError("UNIFIED_KV_PRODUCER_APC requires UNIFIED_KV=1.")
+        capacity = self.swapped_ring_capacity
+        if not 0 < capacity <= 1 << 31 or capacity & (capacity - 1):
+            raise ValueError(
+                "UNIFIED_KV_SWAPPED_RING_CAPACITY must be a power of two in "
+                f"[1, 2^31], got {capacity}."
+            )
         if not (0.0 <= self.prefix_cache_ratio <= 1.0):
             raise ValueError(
                 "UNIFIED_KV_PREFIX_CACHE_RATIO must be in [0, 1], got "
@@ -493,7 +511,8 @@ class UnifiedKVConfig:
             "writeback_drain_timeout_ms",
             "staging_max_decode_rows",
         ):
-            if getattr(self, name) < 0:
+            value = getattr(self, name)
+            if value is not None and value < 0:
                 raise ValueError(f"{name} must be non-negative")
         if self.conserve_pool and (
             self.writeback_descriptor_slots == 0
@@ -1065,8 +1084,10 @@ def _parse_unified_kv_config(
             env, "UNIFIED_KV_FULL_CUDAGRAPH_DECODE", default=True
         ),
         conserve_pool=conserve_pool,
-        row_metadata_max_bytes=_parse_nonnegative_int(
-            env, "UNIFIED_KV_ROW_METADATA_MAX_BYTES", _DEFAULT_ROW_METADATA_MAX_BYTES
+        row_metadata_max_bytes=(
+            _parse_nonnegative_int(env, "UNIFIED_KV_ROW_METADATA_MAX_BYTES", 0)
+            if _get(env, "UNIFIED_KV_ROW_METADATA_MAX_BYTES", "")
+            else None
         ),
         writeback_descriptor_slots=_parse_positive_int(
             env,
@@ -1109,6 +1130,9 @@ def _parse_unified_kv_config(
             env, "UNIFIED_KV_PRODUCER_C4A_PERMUTE", default=False
         ),
         producer_apc=producer_apc,
+        swapped_ring_capacity=_parse_positive_int(
+            env, "UNIFIED_KV_SWAPPED_RING_CAPACITY", _DEFAULT_SWAPPED_RING_CAPACITY
+        ),
         prefix_cache_ratio=_parse_float(env, "UNIFIED_KV_PREFIX_CACHE_RATIO", 0.0),
         archive_enabled=_parse_bool(env, "UNIFIED_KV_ARCHIVE_ENABLED", default=False),
         archive_timeout_s=_parse_float(env, "UNIFIED_KV_ARCHIVE_TIMEOUT_S", 3.0),

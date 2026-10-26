@@ -1415,7 +1415,10 @@ class PeerFetchNegotiator:
         overflowed = False
         for host in hosts:
             entries, host_overflowed = host.drain_swapped_block_ring()
-            slots.extend(decode_swapped_ring_entry(entry) for entry in entries)
+            # A slot overwritten again between drains needs one eviction.
+            slots.extend(
+                decode_swapped_ring_entry(entry) for entry in dict.fromkeys(entries)
+            )
             overflowed = overflowed or host_overflowed
         return tuple(slots), overflowed
 
