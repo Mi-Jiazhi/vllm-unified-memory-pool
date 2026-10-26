@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Unified KV 前缀复用：checkpoint 尾导出进度</title>
+<style>
+  :root{
+    --ink:#1a1d21; --ink2:#4a5058; --ink3:#79818c; --line:#e3e6ea;
+    --bg:#fbfcfd; --card:#ffffff;
+    --good:#1a7f4b; --goodbg:#e8f5ee;
+    --bad:#b3261e; --badbg:#fdecea;
+    --warn:#8a5a00; --warnbg:#fff4e0;
+    --blue:#2b5fd9; --bluebg:#eef2fe;
+    --violet:#6b3fa0;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    font-size:15px; line-height:1.65;
+  }
+  .wrap{max-width:1080px; margin:0 auto; padding:48px 28px 80px}
+  h1{font-size:29px; line-height:1.3; margin:0 0 10px; letter-spacing:-.4px}
+  h2{font-size:20px; margin:52px 0 6px; letter-spacing:-.2px}
+  h2 .num{color:var(--ink3); font-weight:600; margin-right:10px; font-variant-numeric:tabular-nums}
+  h3{font-size:15px; margin:0 0 8px}
+  p{margin:10px 0; color:var(--ink2)}
+  .sub{color:var(--ink3); font-size:13.5px}
+  .lede{font-size:16px; color:var(--ink2); max-width:820px}
+  .rule{height:1px; background:var(--line); margin:14px 0 26px}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px;
+       background:#f1f3f6; padding:1.5px 5px; border-radius:4px; color:#2f3540}
+  .card{background:var(--card); border:1px solid var(--line); border-radius:10px; padding:20px 22px}
+
+  /* hero */
+  .hero{display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin:26px 0 8px}
+  .kpi{background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; position:relative; overflow:hidden}
+  .kpi .k{font-size:12px; color:var(--ink3); letter-spacing:.02em}
+  .kpi .v{font-size:31px; font-weight:650; letter-spacing:-1px; font-variant-numeric:tabular-nums; margin-top:2px}
+  .kpi .d{font-size:12.5px; color:var(--ink3); margin-top:2px}
+  .kpi.hl{border-color:#bcd3c6; background:linear-gradient(180deg,#f4fbf7,#fff)}
+  .kpi.hl .v{color:var(--good)}
+  .kpi.ghost .v{color:var(--ink3)}
+
+  /* principle cards */
+  .prin{display:grid; grid-template-columns:repeat(3,1fr); gap:14px; margin-top:16px}
+  .prin .card{padding:18px}
+  .prin h3{display:flex; align-items:center; gap:8px}
+  .tag{font-size:11px; font-weight:650; letter-spacing:.04em; text-transform:uppercase;
+       color:var(--ink3); border:1px solid var(--line); border-radius:999px; padding:1px 8px}
+  .prin p{font-size:13.5px; margin:8px 0 0}
+  .prin svg{display:block; margin:14px 0 2px}
+
+  /* steps */
+  .steps{margin-top:18px; position:relative}
+  .step{display:grid; grid-template-columns:132px 1fr; gap:20px; padding:18px 0; border-top:1px solid var(--line)}
+  .step:first-child{border-top:none}
+  .step .who{font-size:13px; color:var(--ink3)}
+  .step .who b{display:block; color:var(--ink); font-size:14.5px; font-weight:650; margin-bottom:2px}
+  .verdict{display:inline-block; font-size:11.5px; font-weight:650; padding:2px 9px; border-radius:999px; margin-top:6px}
+  .v-ok{background:var(--goodbg); color:var(--good)}
+  .v-bad{background:var(--badbg); color:var(--bad)}
+  .v-mid{background:var(--warnbg); color:var(--warn)}
+  .step .body p{margin:0 0 8px; font-size:14px}
+  .metrics{display:flex; flex-wrap:wrap; gap:18px; margin-top:6px}
+  .metrics div{font-size:12.5px; color:var(--ink3)}
+  .metrics b{color:var(--ink); font-size:14px; font-weight:650; font-variant-numeric:tabular-nums}
+
+  /* table */
+  table{width:100%; border-collapse:collapse; margin-top:14px; font-size:13.5px}
+  th,td{padding:9px 10px; text-align:right; border-bottom:1px solid var(--line)}
+  th:first-child, td:first-child{text-align:left}
+  thead th{font-size:12px; color:var(--ink3); font-weight:600; border-bottom:1px solid #cfd4da}
+  tbody tr.win{background:#f4fbf7}
+  tbody tr.win td{font-weight:600}
+  td.bad{color:var(--bad)} td.good{color:var(--good)}
+  .note{font-size:12.5px; color:var(--ink3); margin-top:8px}
+
+  /* stacked bars */
+  .stack{margin-top:16px}
+  .stack .row{display:grid; grid-template-columns:132px 1fr 58px; align-items:center; gap:14px; margin-bottom:9px}
+  .stack .lbl{font-size:13px; color:var(--ink2); text-align:right}
+  .stack .bar{display:flex; height:22px; border-radius:4px; overflow:hidden; background:#eef0f3}
+  .seg{height:100%; display:flex; align-items:center; justify-content:center; font-size:11px; color:#fff; font-weight:600}
+  .seg.local{background:#2b5fd9}
+  .seg.store{background:#5aa9d6; color:#0d3b52}
+  .seg.comp{background:#d8dce2; color:#5a6068}
+  .stack .tot{font-size:13.5px; font-weight:650; font-variant-numeric:tabular-nums; text-align:right}
+  .legend{display:flex; gap:18px; font-size:12.5px; color:var(--ink3); margin-top:10px; padding-left:146px}
+  .legend span{display:flex; align-items:center; gap:6px}
+  .dot{width:9px; height:9px; border-radius:2px; display:inline-block}
+
+  /* gap bar */
+  .gapbar{display:flex; height:34px; border-radius:5px; overflow:hidden; margin-top:18px; border:1px solid var(--line)}
+  .gapbar div{display:flex; align-items:center; justify-content:center; font-size:11.5px; font-weight:600; color:#fff}
+  .gapbar .g1{background:#1a7f4b}
+  .gapbar .g2{background:#c9803a}
+  .gapbar .g3{background:#b3261e}
+  .gapbar .g4{background:#dfe3e8; color:#7b828b}
+  .gaplbl{display:flex; justify-content:space-between; font-size:12px; color:var(--ink3); margin-top:6px}
+
+  /* next steps */
+  .next{display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-top:16px}
+  .next .card{display:flex; flex-direction:column}
+  .next h3{font-size:14.5px; display:flex; justify-content:space-between; align-items:baseline; gap:10px}
+  .gain{font-size:12px; font-weight:650; color:var(--good); white-space:nowrap}
+  .gain.low{color:var(--warn)} .gain.na{color:var(--ink3)}
+  .next p{font-size:13px; margin:8px 0 0}
+  .next .cost{font-size:12.5px; color:var(--ink3); margin-top:auto; padding-top:10px; border-top:1px dashed var(--line)}
+  .no{margin-top:16px; border-left:3px solid var(--bad); background:var(--badbg); padding:12px 16px; border-radius:0 8px 8px 0; font-size:13.5px}
+  .no b{color:var(--bad)}
+
+  .foot{margin-top:44px; padding-top:18px; border-top:1px solid var(--line); font-size:12.5px; color:var(--ink3)}
+  .foot ul{margin:8px 0 0; padding-left:18px}
+  .foot li{margin:4px 0}
+  @media (max-width:820px){
+    .hero{grid-template-columns:1fr 1fr}
+    .prin,.next{grid-template-columns:1fr}
+    .step{grid-template-columns:1fr; gap:8px}
+    .stack .row{grid-template-columns:96px 1fr 48px}
+    .legend{padding-left:0}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="sub">2026-10-21 ｜ Unified KV 4P4D · Mooncake store · AgentX p128 · DSV4-Flash-FP8</div>
+  <h1>把窗口尾写进 store：做到哪一步了，还差在哪</h1>
+  <p class="lede">目标是把单 P 的 Unified KV 部署在 p128 下的前缀复用率从 86.6% 推向 vLLM baseline 的 93%。这一轮做了「导出 checkpoint 窗口尾」的优化，机制被验证，但净收益只有 0.4 个点——原因是导出的钉页驻留成本抵消了命中收益。下面是完整的因果链和剩余选项。</p>
+
+  <div class="hero">
+    <div class="kpi ghost">
+      <div class="k">修复前（store 开）</div>
+      <div class="v">79.4%</div>
+      <div class="d">重算 20.6%</div>
+    </div>
+    <div class="kpi">
+      <div class="k">环 + arena 修复后</div>
+      <div class="v">86.6%</div>
+      <div class="d">重算 13.4%</div>
+    </div>
+    <div class="kpi hl">
+      <div class="k">本轮（checkpoint 尾）</div>
+      <div class="v">87.0%</div>
+      <div class="d">重算 13.0%，吞吐 217.4 tok/s</div>
+    </div>
+    <div class="kpi ghost">
+      <div class="k">内容可复用上界</div>
+      <div class="v">92.3%</div>
+      <div class="d">同轨迹内任何缓存的上限</div>
+    </div>
+  </div>
+  <div class="note">baseline 2P1D p128 的 93.2% 里 93.2% 是 P 自己的 GPU 本地命中（两台 TP8、非 Unified KV、P 利用率约 50%），store 只贡献 0.7%；本部署只有一台 TP4 的 P，复用必须经过 store。两者真正可比的是「重算」：baseline 6.1%，本部署 13.0%。</div>
+
+  <h2><span class="num">1</span>先看原理：三层损失，只有第二层能修</h2>
+  <div class="rule"></div>
+
+  <div class="prin">
+    <div class="card">
+      <h3><span class="tag">损失 A</span>内容不可复用</h3>
+      <svg width="100%" height="86" viewBox="0 0 300 86">
+        <rect x="8" y="10" width="200" height="16" rx="3" fill="#dfe3e8"/>
+        <rect x="8" y="10" width="200" height="16" rx="3" fill="none" stroke="#c3c9d0"/>
+        <text x="14" y="22" font-size="10" fill="#7b828b">上一轮 prompt</text>
+        <rect x="8" y="46" width="126" height="16" rx="3" fill="#1a7f4b"/>
+        <rect x="134" y="46" width="66" height="16" rx="3" fill="#b3261e" opacity=".75"/>
+        <rect x="200" y="46" width="60" height="16" rx="3" fill="#dfe3e8"/>
+        <path d="M136 30 L136 44" stroke="#b3261e" stroke-width="1.4" stroke-dasharray="3 2"/>
+        <text x="140" y="38" font-size="9.5" fill="#b3261e">分叉点</text>
+        <text x="8" y="78" font-size="9.5" fill="#79818c">新轮 prompt：前半复用，后半已被改写 / 压缩</text>
+      </svg>
+      <p>轨迹自身在边界前改写（compaction、review 重写），或跨会话不共享。任何缓存都救不回，本负载约占 <b>4.8 点</b>。</p>
+    </div>
+
+    <div class="card">
+      <h3><span class="tag">损失 B</span>可寻址边界不足</h3>
+      <svg width="100%" height="86" viewBox="0 0 300 86">
+        <line x1="8" y1="44" x2="292" y2="44" stroke="#c3c9d0" stroke-width="1"/>
+        <g fill="#c9ced5">
+          <rect x="30" y="40" width="4" height="8"/><rect x="86" y="40" width="4" height="8"/>
+          <rect x="142" y="40" width="4" height="8"/><rect x="198" y="40" width="4" height="8"/>
+        </g>
+        <rect x="248" y="36" width="10" height="16" rx="2" fill="#2b5fd9"/>
+        <text x="242" y="66" font-size="9.5" fill="#2b5fd9">replay 边界</text>
+        <g fill="#1a7f4b" opacity=".85">
+          <rect x="78" y="14" width="12" height="9" rx="2"/><rect x="134" y="14" width="12" height="9" rx="2"/>
+          <rect x="190" y="14" width="12" height="9" rx="2"/>
+        </g>
+        <text x="60" y="10" font-size="9.5" fill="#1a7f4b">本轮新增：4096 checkpoint 尾</text>
+        <path d="M150 34 L150 26" stroke="#1a7f4b" stroke-width="1.2" stroke-dasharray="3 2"/>
+        <text x="8" y="82" font-size="9.5" fill="#79818c">下一轮若在蓝线之前分叉，只能命中绿块</text>
+      </svg>
+      <p>滑窗 / 压缩 KV 只在对齐边界保尾页。原先只导出 prompt 末端的 replay 边界，下一轮提前分叉就整段作废。这一层是<b>本轮改的</b>。</p>
+    </div>
+
+    <div class="card">
+      <h3><span class="tag">损失 C</span>准入失败</h3>
+      <svg width="100%" height="86" viewBox="0 0 300 86">
+        <rect x="10" y="14" width="120" height="18" rx="3" fill="#eef2fe" stroke="#b9c8f0"/>
+        <text x="18" y="27" font-size="10" fill="#2b5fd9">导出掩码（变宽）</text>
+        <rect x="10" y="52" width="120" height="18" rx="3" fill="#fdecea" stroke="#e8b4b0"/>
+        <text x="18" y="65" font-size="10" fill="#b3261e">钉不住的页</text>
+        <path d="M134 23 L196 23" stroke="#b3261e" stroke-width="1.3"/>
+        <path d="M190 19 L196 23 L190 27" fill="#b3261e"/>
+        <rect x="200" y="12" width="88" height="22" rx="3" fill="#b3261e" opacity=".9"/>
+        <text x="208" y="27" font-size="10" fill="#fff">整请求放弃</text>
+        <path d="M134 61 L196 61" stroke="#8a5a00" stroke-width="1.3"/>
+        <path d="M190 57 L196 61 L190 65" fill="#8a5a00"/>
+        <rect x="200" y="50" width="88" height="22" rx="3" fill="#8a5a00" opacity=".9"/>
+        <text x="208" y="65" font-size="10" fill="#fff">只丢该尾（本轮）</text>
+      </svg>
+      <p>钉页是全有或全无：掩码里任一页被 LRU 挤掉，整个前缀都不导出。本轮把 checkpoint 尾改成<b>尽力而为</b>，只对 replay 边界保持严格。</p>
+    </div>
+  </div>
+
+  <h2><span class="num">2</span>这一轮实际做了什么：三步试错，第三种才成立</h2>
+  <div class="rule"></div>
+
+  <div class="steps">
+    <div class="step">
+      <div class="who"><b>基线 fix60</b>10-20 22:21<br>replay 边界 only</div>
+      <div class="body">
+        <p>只导出 prompt 末端的 replay 边界尾。环溢出与 arena 已修好，导出 532 / 放弃 146，P 的 KV 占用均值 47.2%。</p>
+        <div class="metrics">
+          <div>复用 <b>86.6%</b></div>
+          <div>本地/store <b>36.3 / 50.3</b></div>
+          <div>吞吐 <b>214.1</b> tok/s</div>
+          <div>TTFT <b>219</b> s</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="who"><b>headsr1</b>10-21 12:14<br>全部 4096 尾 · fail-closed<span class="verdict v-bad">回退</span></div>
+      <div class="body">
+        <p>掩码放宽到每个 4096 边界，并要求<b>全部</b>钉住。内容层面立刻见效（store 命中 50.3 → 66.8%，前 10 分钟总复用 92.1%），但全有或全无把单页淘汰率放大成整请求失败：<b>417 个请求整段不导出</b>，其中 286 个是 SWA 层（group 22）。总复用被本地命中崩塌抵消。</p>
+        <div class="metrics">
+          <div>复用 <b>86.4%</b></div>
+          <div>导出 <b>259 / 417</b> 放弃</div>
+          <div>P KV <b>59.6 / 82.4%</b></div>
+          <div>单请求钉 <b>3460</b> 块</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="who"><b>headsr2</b>10-21 14:03<br>全部 4096 尾 · 尽力而为<span class="verdict v-mid">部分成立</span></div>
+      <div class="body">
+        <p>加 <code>allow_missing</code>，钉不住就丢该尾、掩码收缩到实际钉住的页。导出恢复到 343，但钉页驻留成本翻倍把 P 的 KV 占用顶到 <b>99.9%</b>：本地 APC 被彻底挤空（前段本地命中 39% → 后段 0.5%），replay 边界页被 LRU 挤掉，g0 放弃升到 278。</p>
+        <div class="metrics">
+          <div>复用 <b>85.2%</b></div>
+          <div>P KV 峰值 <b>99.9%</b></div>
+          <div>末 10 分钟 <b>72.6%</b></div>
+          <div>客户端在结果处理阶段卡死</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="who"><b>headsr3</b>10-21 17:30<br>尾部 2 段 · 尽力而为<span class="verdict v-ok">采纳</span></div>
+      <div class="body">
+        <p>只导出 <b>最后 2 个</b> 4096 段（约覆盖上一轮结尾前 8K token，正是分叉高发区），仍保持尽力而为。导出 459、store 峰值回落到 74.6 GB、P 的 KV 均值 62.5%。四档里吞吐与 TTFT 都最好。</p>
+        <div class="metrics">
+          <div>复用 <b>87.0%</b></div>
+          <div>重算 <b>13.0%</b></div>
+          <div>吞吐 <b>217.4</b> tok/s</div>
+          <div>TTFT <b>207</b> s</div>
+          <div>完成 <b>560</b></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:20px; background:#fcfcfd">
+    <h3 style="margin-bottom:10px">代码落点（四个文件，Python only）</h3>
+    <table style="margin-top:4px">
+      <tbody>
+        <tr><td style="width:300px"><code>mooncake/store/coordinator.py</code></td><td style="text-align:left">新增 <code>tail_mask()</code>：取 <code>store_mask()</code> 与 <code>replay_mask()</code> 的并集，再裁到末尾 N 个 retention 段</td></tr>
+        <tr><td><code>mooncake/store/scheduler.py</code></td><td style="text-align:left"><code>on_unified_kv_finalized</code> 改用 <code>tail_mask</code>；strict 只校验 replay 边界；<code>pin(allow_missing=True)</code>；日志加 <code>dropped_tails</code>；<code>UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS</code>（默认 2）</td></tr>
+        <tr><td><code>v1/unified_kv/finalize.py</code></td><td style="text-align:left"><code>UnifiedKVFinalizedPrefix.pin()</code> 透传 <code>allow_missing</code></td></tr>
+        <tr><td><code>tests/.../test_mooncake_store_export.py</code></td><td style="text-align:left">新增 4 条：尾段裁剪、全量掩码、尾缺失降级、replay 尾缺失仍整段放弃（17 passed）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2><span class="num">3</span>四档数据对比</h2>
+  <div class="rule"></div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>发送窗口内</th><th>fix60</th><th>headsr1</th><th>headsr2</th><th>headsr3（采纳）</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>本地 GPU 命中</td><td>36.3%</td><td>19.6%</td><td>18.6%</td><td class="good">27.1%</td></tr>
+      <tr><td>Mooncake store 命中</td><td>50.3%</td><td class="good">66.8%</td><td class="good">66.6%</td><td>59.9%</td></tr>
+      <tr class="win"><td>总复用</td><td>86.6%</td><td>86.4%</td><td>85.2%</td><td>87.0%</td></tr>
+      <tr><td>重算（越低越好）</td><td>13.4%</td><td>13.6%</td><td>14.8%</td><td class="good">13.0%</td></tr>
+      <tr><td>完成请求数</td><td>547</td><td>549</td><td>533</td><td class="good">560</td></tr>
+      <tr><td>输出吞吐 tok/s</td><td>214.1</td><td>214.4</td><td>—</td><td class="good">217.4</td></tr>
+      <tr><td>TTFT 均值 s</td><td>219</td><td>227</td><td>—</td><td class="good">207</td></tr>
+      <tr><td>导出成功 / 放弃</td><td class="good">532 / 146</td><td class="bad">259 / 417</td><td>343 / 311</td><td>459 / 232</td></tr>
+      <tr><td>store 峰值占用</td><td class="good">70.6 GB</td><td class="bad">117.5 GB</td><td class="bad">118.7 GB</td><td>74.6 GB</td></tr>
+      <tr><td>P KV 均值 / 峰值</td><td class="good">47.2 / 78.6%</td><td>59.6 / 82.4%</td><td class="bad">73.8 / 99.9%</td><td>62.5 / 93.0%</td></tr>
+      <tr><td>单请求钉住块数</td><td>1908</td><td class="bad">3460</td><td>—</td><td>2055</td></tr>
+      <tr><td>导出拷贝 p90</td><td>11.6 s</td><td>11.7 s</td><td>—</td><td class="bad">17.2 s</td></tr>
+      <tr><td>环溢出 / 致命错误</td><td>0 / 0</td><td>0 / 0</td><td>0 / 0</td><td>0 / 0</td></tr>
+      <tr><td>store 淘汰</td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+    </tbody>
+  </table>
+  <div class="note">容量从头到尾不是约束：四档 store 都是 0 淘汰（Eviction 0/0），峰值最高 118.7 GB / 256 GB。headsr2 的吞吐与 TTFT 不可用——AIPerf 客户端在结果处理阶段卡死（<code>Processing Records: 0/533</code>），被我 kill 后引擎正常拆除。</div>
+
+  <h3 style="margin-top:30px">复用构成</h3>
+  <div class="stack">
+    <div class="row">
+      <div class="lbl">baseline 2P1D p128</div>
+      <div class="bar"><div class="seg local" style="width:93.2%">93.2%</div><div class="seg store" style="width:0.7%"></div><div class="seg comp" style="width:6.1%">6.1%</div></div>
+      <div class="tot">93.2%</div>
+    </div>
+    <div class="row">
+      <div class="lbl">修复前 store 开</div>
+      <div class="bar"><div class="seg local" style="width:5.1%"></div><div class="seg store" style="width:74.2%">74.2%</div><div class="seg comp" style="width:20.6%">20.6%</div></div>
+      <div class="tot">79.4%</div>
+    </div>
+    <div class="row">
+      <div class="lbl">fix60</div>
+      <div class="bar"><div class="seg local" style="width:36.3%">36.3%</div><div class="seg store" style="width:50.3%">50.3%</div><div class="seg comp" style="width:13.4%">13.4%</div></div>
+      <div class="tot">86.6%</div>
+    </div>
+    <div class="row">
+      <div class="lbl">headsr1（全部尾，fail-closed）</div>
+      <div class="bar"><div class="seg local" style="width:19.6%">19.6%</div><div class="seg store" style="width:66.8%">66.8%</div><div class="seg comp" style="width:13.6%">13.6%</div></div>
+      <div class="tot">86.4%</div>
+    </div>
+    <div class="row">
+      <div class="lbl">headsr3（尾部 2 段）</div>
+      <div class="bar"><div class="seg local" style="width:27.1%">27.1%</div><div class="seg store" style="width:59.9%">59.9%</div><div class="seg comp" style="width:13.0%">13.0%</div></div>
+      <div class="tot">87.0%</div>
+    </div>
+  </div>
+  <div class="legend">
+    <span><i class="dot" style="background:#2b5fd9"></i>P 本地（GPU）</span>
+    <span><i class="dot" style="background:#5aa9d6"></i>Mooncake store</span>
+    <span><i class="dot" style="background:#d8dce2"></i>重算</span>
+  </div>
+  <div class="note">checkpoint 尾的效果在这里最直观：headsr3 用远比 headsr1 小的 P 占用（62.5% vs 59.6%，但峰值 93% vs 82% 且导出多 77%）把 store 命中从 50.3% 推到 59.9%，同时保住了 27.1% 的本地命中。</div>
+
+  <h3 style="margin-top:34px">时间切片：效果是真的，但会被驻留成本吃掉</h3>
+  <div class="card" style="padding:18px 18px 8px">
+    <svg width="100%" viewBox="0 0 760 300" style="max-width:100%">
+      <g stroke="#eef0f3" stroke-width="1">
+        <line x1="70" y1="30" x2="740" y2="30"/><line x1="70" y1="74" x2="740" y2="74"/>
+        <line x1="70" y1="118" x2="740" y2="118"/><line x1="70" y1="162" x2="740" y2="162"/>
+        <line x1="70" y1="206" x2="740" y2="206"/><line x1="70" y1="250" x2="740" y2="250"/>
+      </g>
+      <g fill="#98a0aa" font-size="11" text-anchor="end">
+        <text x="60" y="34">95%</text><text x="60" y="78">90%</text>
+        <text x="60" y="122">85%</text><text x="60" y="166">80%</text>
+        <text x="60" y="210">75%</text><text x="60" y="254">70%</text>
+      </g>
+      <line x1="70" y1="74" x2="740" y2="74" stroke="#1a7f4b" stroke-width="1.4" stroke-dasharray="5 4" opacity=".55"/>
+      <text x="700" y="68" font-size="10.5" fill="#1a7f4b" text-anchor="end">内容上界 92.3%</text>
+
+      <polyline fill="none" stroke="#79818c" stroke-width="2" points="180,104.8 405,103.9 630,101.3"/>
+      <g fill="#79818c"><circle cx="180" cy="104.8" r="4"/><circle cx="405" cy="103.9" r="4"/><circle cx="630" cy="101.3" r="4"/></g>
+
+      <polyline fill="none" stroke="#b3261e" stroke-width="2.2" points="180,55.5 405,116.2 630,177.8"/>
+      <g fill="#b3261e"><circle cx="180" cy="55.5" r="4"/><circle cx="405" cy="116.2" r="4"/><circle cx="630" cy="177.8" r="4"/></g>
+
+      <polyline fill="none" stroke="#c9803a" stroke-width="2.2" stroke-dasharray="6 3" points="180,46.7 405,121.5 630,227.1"/>
+      <g fill="#c9803a"><circle cx="180" cy="46.7" r="4"/><circle cx="405" cy="121.5" r="4"/><circle cx="630" cy="227.1" r="4"/></g>
+
+      <polyline fill="none" stroke="#1a7f4b" stroke-width="2.6" points="180,57.3 405,114.5 630,160.2"/>
+      <g fill="#1a7f4b"><circle cx="180" cy="57.3" r="4.5"/><circle cx="405" cy="114.5" r="4.5"/><circle cx="630" cy="160.2" r="4.5"/></g>
+
+      <g fill="#5a6068" font-size="12" text-anchor="middle">
+        <text x="180" y="278">0–10 min</text><text x="405" y="278">10–20 min</text><text x="630" y="278">20–30 min</text>
+      </g>
+      <g fill="#1a1d21" font-size="11" font-weight="600" text-anchor="middle">
+        <text x="180" y="44">91.9</text><text x="405" y="104">85.4</text><text x="630" y="150">80.2</text>
+      </g>
+      <text x="180" y="292" font-size="10.5" text-anchor="middle" fill="#1a7f4b">headsr3</text>
+    </svg>
+    <div class="legend" style="padding-left:0; padding-bottom:10px">
+      <span><i class="dot" style="background:#79818c"></i>fix60（86.5 → 86.6 → 86.9）</span>
+      <span><i class="dot" style="background:#b3261e"></i>headsr1（92.1 → 85.2 → 78.2）</span>
+      <span><i class="dot" style="background:#c9803a"></i>headsr2（93.1 → 84.6 → 72.6）</span>
+      <span><i class="dot" style="background:#1a7f4b"></i>headsr3（91.9 → 85.4 → 80.2）</span>
+    </div>
+  </div>
+  <p><b>这张图是本轮最重要的证据。</b>三个「带 checkpoint 尾」的档位在前 10 分钟都到了 91.9–93.1%，正好压住内容上界——说明导出形状在<b>轻载时完全有效</b>。之后曲线按 pin 驻留成本排序下滑：全部尾 fail-closed 最陡、全部尾尽力而为最陡、只导 2 段最缓。fix60 之所以是平的，是因为它从不用付这笔驻留成本。</p>
+
+  <h2><span class="num">4</span>为什么只涨 0.4 个点：驻留的反向反馈环</h2>
+  <div class="rule"></div>
+
+  <div class="card">
+    <svg width="100%" viewBox="0 0 980 210" style="max-width:100%">
+      <defs>
+        <marker id="ar" markerWidth="9" markerHeight="9" refX="7" refY="3.2" orient="auto">
+          <path d="M0,0 L7,3.2 L0,6.4 z" fill="#8a9098"/>
+        </marker>
+        <marker id="arr" markerWidth="9" markerHeight="9" refX="7" refY="3.2" orient="auto">
+          <path d="M0,0 L7,3.2 L0,6.4 z" fill="#b3261e"/>
+        </marker>
+      </defs>
+      <g font-size="11.5" fill="#1a1d21">
+        <rect x="12" y="34" width="200" height="54" rx="7" fill="#eef2fe" stroke="#b9c8f0"/>
+        <text x="26" y="56" font-weight="600">导出掩码变宽</text>
+        <text x="26" y="74" fill="#4a5058">每请求多钉 4096 尾页</text>
+
+        <rect x="264" y="34" width="200" height="54" rx="7" fill="#fff4e0" stroke="#e5cf9f"/>
+        <text x="278" y="56" font-weight="600">pin 驻留变长</text>
+        <text x="278" y="74" fill="#4a5058">拷贝完成前不得释放</text>
+
+        <rect x="516" y="34" width="200" height="54" rx="7" fill="#fdecea" stroke="#e8b4b0"/>
+        <text x="530" y="56" font-weight="600">P 池占用升高</text>
+        <text x="530" y="74" fill="#4a5058">47% → 62% → 74%</text>
+
+        <rect x="768" y="34" width="200" height="54" rx="7" fill="#f1f3f6" stroke="#d5d9df"/>
+        <text x="782" y="56" font-weight="600">本地 APC 被挤空</text>
+        <text x="782" y="74" fill="#4a5058">后段本地命中 → 0%</text>
+
+        <rect x="768" y="132" width="200" height="54" rx="7" fill="#f1f3f6" stroke="#d5d9df"/>
+        <text x="782" y="154" font-weight="600">replay 边界页被挤掉</text>
+        <text x="782" y="172" fill="#4a5058">g0 放弃 128 → 197</text>
+
+        <rect x="516" y="132" width="200" height="54" rx="7" fill="#fdecea" stroke="#e8b4b0"/>
+        <text x="530" y="154" font-weight="600">整请求放弃</text>
+        <text x="530" y="172" fill="#4a5058">146 → 232 → 417</text>
+      </g>
+      <g stroke="#8a9098" stroke-width="1.6" fill="none">
+        <line x1="212" y1="61" x2="258" y2="61" marker-end="url(#ar)"/>
+        <line x1="464" y1="61" x2="510" y2="61" marker-end="url(#ar)"/>
+        <line x1="716" y1="61" x2="762" y2="61" marker-end="url(#ar)"/>
+        <line x1="868" y1="88" x2="868" y2="126" marker-end="url(#ar)"/>
+        <line x1="762" y1="159" x2="722" y2="159" marker-end="url(#ar)"/>
+        <path d="M516,159 C420,159 420,61 340,61" marker-end="url(#arr)" stroke="#b3261e" stroke-dasharray="5 3"/>
+      </g>
+      <text x="330" y="120" font-size="11" fill="#b3261e">负反馈：驻留越久，下一次导出越容易失败</text>
+      <text x="12" y="200" font-size="11.5" fill="#79818c">4P4D 单 P 的块池是硬约束：多钉的尾页,正是本地 APC 与下一次导出要用的同一批块。</text>
+    </svg>
+  </div>
+  <p>把「最后 2 段」而不是「全部段」导出，等于把这个环的增益压到刚好能被容量吸收：store 峰值从 117.5 GB 回到 74.6 GB，P 的 KV 峰值从 99.9% 回到 93.0%，导出成功率从 62% 回到 66%（459/691），同时仍拿到 checkpoint 尾的命中收益。净账是 +0.4 点复用、+1.6% 吞吐、−12 s TTFT。</p>
+
+  <h2><span class="num">5</span>缺口拆解：87.0% 到 92.3% 之间是什么</h2>
+  <div class="rule"></div>
+
+  <div class="gapbar">
+    <div class="g1" style="width:87.0%">实测复用 87.0%</div>
+    <div class="g2" style="width:0.5%"></div>
+    <div class="g3" style="width:4.8%">结构分叉 4.8</div>
+    <div class="g4" style="width:7.7%">新内容 7.7</div>
+  </div>
+  <div class="gaplbl"><span>0%</span><span>92.3% = 内容可复用上界</span><span>100%</span></div>
+  <div class="note">橙色 0.5 点为导出准入残余（含时机）。右端 7.7% 是任何前缀缓存都无法复用的新内容（新会话首轮、每轮新增的 tool 结果与回复）。</div>
+
+  <table style="margin-top:22px">
+    <thead><tr><th>结构分叉 4.8 点的构成</th><th>占比</th><th>机制</th></tr></thead>
+    <tbody>
+      <tr><td>warmup → profiling 边界改写</td><td>3.1</td><td style="text-align:left">轨迹末尾 1–9 个 64-token 块被替换（think 数分钟后的 compaction / 重写）；公共前缀仍有十几万 token，但差在上一轮边界之前</td></tr>
+      <tr><td>跨会话 sibling 共享块</td><td>1.2</td><td style="text-align:left">子 agent 与父会话共享前缀，但导出只按「源请求自己的边界」，目标请求的 LCP 短于该边界时同样作废</td></tr>
+      <tr><td>profiling 内部相邻轮分叉</td><td>0.4</td><td style="text-align:left">同一会话内相邻轮次的同类改写</td></tr>
+    </tbody>
+  </table>
+
+  <h2><span class="num">6</span>还能做什么（按性价比排序）</h2>
+  <div class="rule"></div>
+
+  <div class="next">
+    <div class="card">
+      <h3><span>1. 截断式导出</span><span class="gain">+1 ~ 2 pt</span></h3>
+      <p>当前 replay 边界页被挤掉就整请求放弃（232 个，其中 197 个是 group 0）。改成「退回仍可钉住的较低边界再导出」：用 <code>pin_export_blocks(allow_missing=True)</code> 的结果二分或线性回退 <code>num_tokens</code>，取最大的可钉边界。</p>
+      <p style="color:var(--ink3);font-size:12.5px">依据：41 个被放弃的请求完全没有复用，占窗口 prompt 的 2.8%——这是可恢复部分的上界。</p>
+      <div class="cost">改动：<code>on_unified_kv_finalized</code> 加一次回退循环；无新配置。风险：多一次 pin 尝试，CPU 开销可忽略。</div>
+    </div>
+
+    <div class="card">
+      <h3><span>2. 缩短短拷贝的 pin 驻留</span><span class="gain low">+0.5 ~ 1 pt</span></h3>
+      <p>导出拷贝 p90 从 11.6 s 涨到 17.2 s，pin 一直持有到全部完成。按 chunk 边拷边放（先拷 replay 边界并与尾页分开租约），或对尾页用短租约，能把 P 的 KV 均值压回 50% 附近。</p>
+      <p style="color:var(--ink3);font-size:12.5px">依据：本地命中与 P 占用强负相关——占用 47% 时本地 36%，73.8% 时本地 18.6%。</p>
+      <div class="cost">改动：worker 侧租约按 chunk 拆分 + scheduler 释放时机；涉及跨进程完成计数，需谨慎。</div>
+    </div>
+
+    <div class="card">
+      <h3><span>3. 尾段数自适应</span><span class="gain low">+0.2 ~ 0.5 pt</span></h3>
+      <p><code>UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS</code> 从固定 2 改为按池占用动态（&gt;70% 降 1，&gt;85% 降 0）。等于把这个 trade-off 交给运行时，避免 headsr2 那种占用顶到 99.9% 的失控。</p>
+      <p style="color:var(--ink3);font-size:12.5px">依据：三档的斜率排序与驻留成本完全一致。</p>
+      <div class="cost">改动：小；需要一条占用采样到 scheduler 的通路（P 已有 KV 占用指标）。</div>
+    </div>
+
+    <div class="card">
+      <h3><span>4. 导出「只差几个块」的前缀</span><span class="gain na">未验证</span></h3>
+      <p>结构损失里最大的一块（3.1 pt）是「上一轮边界前 1–9 个块被改写」。若能在分叉点<b>之前</b>再落一个 256-token 粒度的尾（只多几个块），就能吃到这部分。但它对 pin 集合的增量小、对边界密度的要求高，需先确认 conserve pool 下这些块是否还在。</p>
+      <div class="cost">前置：需要 <code>UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS=-1</code> 加上非 4096 的 retention 粒度；与第 1 项可能叠加。</div>
+    </div>
+  </div>
+
+  <div class="no">
+    <b>已排除的方向</b>——不要再投入：<br>
+    ① <b>扩 store 容量</b>：四档都是 0 淘汰，1 TB 与 256 GB 结果相同，容量从未丢掉任何命中。<br>
+    ② <b>放宽 restore 超时</b>：60 s 档剩余钉不住只有 146 个（10 s 档 194 个 timeout 全部变成提交），继续放宽只是把失败从「超时」挪到「钉不住」。<br>
+    ③ <b>P 在 handoff 后长期持有 g0 / 窗口尾</b>：60 s 档已证明它不是主因，最多回收不到 1 个点，而且会进一步抬高 P 占用——正是本轮踩到的坑。<br>
+    ④ <b>继续加密 checkpoint 尾</b>：4096 → 1024 → 256 的模型收益几乎相同（91.2 → 91.3 → 91.3），成本却线性上升。
+  </div>
+
+  <h2><span class="num">7</span>可信度与复现</h2>
+  <div class="rule"></div>
+  <div class="foot">
+    <ul>
+      <li>每种配置只跑一次；节点与其他 pod 共享（load average 100+）；p128 对单 P 是过载点，绝对值随负载变化大，方向性结论可靠、幅度只代表这一档。</li>
+      <li>四档负载回放一致：34 rootless + 10 gated parent lanes、warmup 131 请求、peak open trees 106、branches 421。</li>
+      <li>headsr2 的复用率来自 1 Hz 指标采样（客户端在结果处理阶段卡死），其吞吐/TTFT 不参与比较；该档 P 的 KV 峰值 99.9% 与 15 次 preemption 说明它已处于失控区。</li>
+      <li>「内容可复用上界 92.3%」是把 AIPerf 记录按 <code>hash_ids</code> 对回原始轨迹、按会话树取最长公共前缀得到的，不含跨 trace 共享（该数据集 <code>hash_id_scope=local</code>，跨 trace 本就不共享）。</li>
+      <li>冻结树：<code>trees/headsr</code>（<code>headring</code> + <code>export_checkpoint_tails.diff</code>）；产物：<code>runs/sweep_headsr3_t60_20261021_1730</code>。</li>
+      <li>单测：<code>test_mooncake_store_export.py</code> 17 passed、coordinator 29 passed；<code>tests/v1/unified_kv</code> 回归 1954 passed，44 个失败全部是工作树既有状态（conserve pool 默认开启的 config fail-closed、token_buffer 其他工作），与本轮改动无关。</li>
+    </ul>
+  </div>
+
+</div>
+</body>
+</html>

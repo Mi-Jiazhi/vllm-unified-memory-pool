@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AgentX 4P4D：Unified KV + Mooncake store 开 / 关（p128）</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 32px auto; max-width: 1180px; color: #1f2328; background: #fafbfc; line-height: 1.6; }
+  h1 { font-size: 22px; margin-bottom: 4px; }
+  h2 { font-size: 18px; margin: 34px 0 8px; border-left: 4px solid #4c8bf5; padding-left: 8px; }
+  h3 { font-size: 15px; margin: 18px 0 8px; }
+  p, li { font-size: 14px; }
+  code { background: #eff1f3; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
+  pre { background: #f6f8fa; border: 1px solid #e3e6ea; border-radius: 6px; padding: 10px 14px; font-size: 12.5px; overflow-x: auto; line-height: 1.45; }
+  .meta { color: #57606a; font-size: 13px; }
+  .sub { color: #57606a; font-size: 12.5px; margin: 4px 0 10px; }
+  table { border-collapse: collapse; width: 100%; background: #fff; font-size: 13px; box-shadow: 0 1px 3px rgba(0,0,0,.06); margin: 8px 0; }
+  th, td { border: 1px solid #e3e6ea; padding: 6px 10px; text-align: right; vertical-align: top; }
+  th { background: #f0f3f6; }
+  td:first-child, th:first-child { text-align: left; }
+  table.text td, table.text th { text-align: left; }
+  td.off { background: #fdf6ec; } th.off { background: #f6e3c5; }
+  td.on { background: #eef7ee; } th.on { background: #cde8cd; }
+  td.big { background: #f3effa; } th.big { background: #ddd2f2; }
+  .delta { font-size: 11px; display: block; }
+  .good { color: #1a7f37; } .bad { color: #cf222e; } .neutral { color: #9a6700; }
+  .cards { display: flex; gap: 14px; flex-wrap: wrap; margin: 16px 0; }
+  .card { background: #fff; border: 1px solid #e3e6ea; border-radius: 8px; padding: 12px 16px; min-width: 200px; flex: 1; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  .card .t { font-size: 12px; color: #57606a; }
+  .card .v { font-size: 19px; font-weight: 600; margin-top: 4px; }
+  .card .s { font-size: 12px; color: #57606a; margin-top: 2px; }
+  .charts { display: flex; gap: 22px; flex-wrap: wrap; margin: 12px 0; }
+  .chart { background: #fff; border: 1px solid #e3e6ea; border-radius: 8px; padding: 14px 18px; min-width: 440px; flex: 1; }
+  .bar-row { display: flex; align-items: center; margin: 5px 0; font-size: 12px; }
+  .bar-label { width: 150px; flex: none; color: #57606a; }
+  .bar { color: #fff; padding: 3px 8px; border-radius: 3px; min-width: 46px; white-space: nowrap; }
+  .stack { display: flex; width: 100%; height: 22px; border-radius: 3px; overflow: hidden; }
+  .seg { color: #fff; font-size: 11px; line-height: 22px; text-align: center; white-space: nowrap; overflow: hidden; }
+  .seg.local { background: #4c8bf5; } .seg.ext { background: #3f9e4d; } .seg.cpu { background: #cf6a4e; } .seg.other { background: #8c959f; }
+  .legend { font-size: 12px; color: #57606a; margin: 6px 0; }
+  .legend span { display: inline-block; margin-right: 14px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .note { background: #fff8e6; border: 1px solid #f0d48a; border-radius: 6px; padding: 10px 14px; font-size: 13.5px; margin: 14px 0; }
+  .tldr { background: #eef4ff; border: 1px solid #b6cdf5; border-radius: 6px; padding: 10px 16px; margin: 14px 0; }
+  .tldr li { margin: 4px 0; }
+  .principle { background: #fff; border: 1px solid #e3e6ea; border-radius: 8px; padding: 6px 18px; margin: 10px 0; }
+  svg text { font-family: inherit; }
+  .toc { font-size: 13px; columns: 2; background: #fff; border: 1px solid #e3e6ea; border-radius: 8px; padding: 10px 24px; }
+</style>
+</head>
+<body>
+<h1>AgentX 256K 单机 4P4D：Unified KV 接入 Mooncake store 的效果（p128，store 开 / 关）</h1>
+<p class="meta">生成时间：2026-10-20 ｜ 模型 DeepSeek-V4-Flash-FP8 ｜ 单机 8 × H20-3e：P = GPU 0–3（TP4+EP），D = GPU 4–7（TP4+EP）｜ AIPerf 0.12.0 <code>inferencex-agentx-mvp</code>，数据集 <code>cc-traces-weka-062126-256k</code>，seed=42，代理注入 thinking-high，1800 s 发送窗口 + 600 s grace，每档重启 P / D / 代理 / store。<br>store 关 = <code>runs/sweep_store_20261020_1152/ukv_head_p128</code>；store 开 = <code>runs/sweep_store_20261020_1152/ukv_store_p128</code>；1 TB + 60 s 复跑 = <code>runs/sweep_store1t_t60_20261020_1802/ukv_store_p128</code>（均在 <code>/dockerdata/agentx_repro/</code> 下）。代码：<code>c7664ddd04</code> + 本次的 bundle 命中修复（冻结树 <code>trees/headfix</code>）。每种配置各跑一次。</p>
+<div class="cards">
+<div class="card"><div class="t">完成请求（profiling）</div><div class="v">202 → 462</div><span class="delta good">+129%</span></div>
+<div class="card"><div class="t">AIPerf 输出吞吐</div><div class="v">91.2 → 182.4 tok/s</div><span class="delta good">+100%</span></div>
+<div class="card"><div class="t">TTFT 均值 / p90</div><div class="v">699 / 1,213 s → 293 / 417 s</div><span class="delta good">-58%</span></div>
+<div class="card"><div class="t">P 前缀复用（本地 + store）</div><div class="v">34.2% → 79.4%</div><span class="delta neutral">重算 65.8% → 20.6%</span></div>
+<div class="card"><div class="t">P 服务的 prompt token/s</div><div class="v">8,560 → 19,218</div><span class="delta good">×2.25</span></div>
+<div class="card"><div class="t">1 TB + 60 s 复跑的复用率</div><div class="v">79.5%</div><span class="delta neutral">store 峰值 60.8 GB / 1 TB，0 淘汰</span></div>
+</div>
+<div class="tldr"><b>结论速览</b><ol>
+<li>在 p128 下，接入 Mooncake store 后完成请求 202 → 462、输出吞吐翻倍、TTFT 均值降 58%。收益来自 P 本地缓存装不下的会话前缀改为从 store 加载：窗口内重算的 prompt token 从 65.8% 降到 20.6%。</li>
+<li>要让这组对比跑起来，先修了 P 前缀命中路径上一个会让 EngineCore 崩溃的 bug（<code>BundleConsistencyError</code>）。它与 store 无关，两档都用修复后的代码。</li>
+<li>store 开时的复用率 79.4% 低于 vLLM baseline 2P1D 的 92–94%，<b>原因不是 store 容量</b>：两次 store 都是 0 淘汰，容量放大 4 倍（1 TB）后复用率仍是 79.5%。主要缺口是只有约 43% 的请求把 prompt 成功导出进 store；每轮都导出成功时的理论上限约 91.5%。</li>
+<li>p128 对这套单 P 部署是过载点，两档 P 都持续满载、TTFT 仍是分钟级；结论的方向可靠，幅度只代表这一档负载。</li>
+</ol></div>
+<div class="toc"><b>目录</b><br>一、原理<br>二、实验设计与在本仓库中的实现<br>三、P 端崩溃：bundle 前缀命中不一致与修复<br>四、结果：store 关 vs 开<br>五、为什么复用率是 79% 而 baseline 是 93%（含 1 TB 复跑）<br>六、结论与下一步<br>附录：产物、复现与改动清单</div>
+<h2>一、原理</h2>
+<div class="principle">
+<h3>1.1 Agent 负载的前缀复用与工作集</h3>
+<p>多轮 agent 会话每一轮都把完整历史重新发给模型，新一轮的 prompt 是"上一轮 prompt + 上一轮回答 + 工具结果 / 新消息"。理想的前缀缓存只需计算每轮新增的尾部，其余都能复用。缓存要承载的工作集是所有活跃会话上下文之和：本负载的 warmup 阶段就灌入 131 个会话、每个约十几万 token，合计约 2000 万 token；这远超单个 prefill 节点 GPU 上的前缀缓存容量（本部署约 300 万 token），因此一个会话的下一轮到来时，它的前缀多半已被 LRU 淘汰，只能整段重算。</p>
+<h3>1.2 分级 KV 缓存：用一次远端读替代一次长上下文预填充</h3>
+<p>外部 KV 池（主机内存 + RDMA）在 GPU 缓存之下再加一层容量。命中时，prefill 节点把已算好的 KV 字节直接读进显存，代替对长上下文的重新计算。当 prefill 节点是瓶颈时，这直接转化为更高的 prompt 服务速率和更短的排队；代价是：查找本身有开销；更多请求能进入解码阶段，解码批更大，单请求的逐 token 延迟上升（吞吐–延迟的正常交换）。</p>
+<h3>1.3 写入点：为什么要在请求结束后、于稳定点导出</h3>
+<p>在"prefill 与 decode 共享同一份物理 KV、decode 换页时会覆写 prefill 侧槽位"的设计中，若在预填充期间边算边写外部池，写入可能落后于覆写，把"哈希正确、字节已变"的页存进去；外部池没有作废通道，这会成为错误命中。安全的做法是在请求解码结束、被换走的页已搬回原位之后整体导出。代价是导出依赖这次"恢复事务"成功，且导出所需的每一页在提交时仍能被定位并钉住——任一条件不满足，这个请求就整体不导出，下一轮只能退回到更早的已导出前缀。</p>
+<h3>1.4 容量未命中与准入未命中</h3>
+<p>缓存因"太小"丢失的命中只以<b>淘汰</b>的形式出现：已写入的条目被挤出，再来找时不在了。若整段运行淘汰数为 0，剩下的未命中只能是"内容第一次出现"（任何缓存都无能为力）或"条目从未写入"（准入失败）。此时扩容不会增加任何命中，要提高命中率只能提高准入覆盖率。</p>
+<h3>1.5 一帧多键的共置约束</h3>
+<p>当一个物理块（帧）同时承载多层在同一位置上的页，而前缀索引按"层 + 内容哈希"分别建键时，存在一个隐含约束：同一位置上各层的键必须解析到同一个物理块。若同一内容存在多个副本（并发请求各算了一份），而某些操作只删除或重建其中一层的键，各层键的副本集合或顺序就会不同；各层独立解析时会落到不同的块，违反约束。正确的做法是联合解析：只接受同时带有全部兄弟层键的块，找不到就在该位置截断命中——更短的命中总是安全的。</p>
+</div>
+<h2>二、实验设计与在本仓库中的实现</h2>
+<h3>2.1 部署：两档只差 store</h3>
+<table class="text"><tr><th>项目</th><th>两档相同</th><th>只在 store 开时</th></tr>
+<tr><td>P（GPU 0–3）</td><td>Unified KV producer：<code>UNIFIED_KV=1</code>、conserve pool、peer fetch、producer APC（<code>--enable-prefix-caching</code>）+ restore，NIXL pull，<code>--enforce-eager</code>，<code>--gpu-memory-utilization 0.90</code>，fp8 KV，Triton MoE / linear；<code>VLLM_PREFIX_CACHE_RETENTION_INTERVAL=4096</code>，<code>PYTHONHASHSEED=0</code></td><td><code>MultiConnector[NixlConnector(kv_producer), MooncakeStoreConnector(kv_both, save_on_finalize=true, lookup_rpc_port=11)]</code>，<code>MOONCAKE_CONFIG_PATH=scripts/mooncake_rdma.json</code>（standalone-store，RDMA <code>mlx5_bond_1</code>），<code>UNIFIED_KV_STORE_EXPORT=1</code></td></tr>
+<tr><td>D（GPU 4–7）</td><td>Unified KV consumer：resident ratio 0.4、score_topk、<code>FULL_AND_PIECEWISE</code> CUDA graph，<code>--gpu-memory-utilization 0.85</code></td><td><code>UNIFIED_KV_STORE_EXPORT=1</code>（restore 时补报 P 可能缺的页、保留生成边界的窗口尾块）</td></tr>
+<tr><td>store</td><td>—</td><td><code>mooncake_master</code>（:50051）+ 独立 pool owner <code>mooncake_client</code>（:50052），每档前清空重启；默认 256 GB，复跑 1 TB</td></tr>
+<tr><td>公共参数</td><td colspan="2"><code>--max-model-len 262144 --max-num-batched-tokens 8192 --max-num-seqs 128 --seed 42 --reasoning-parser deepseek_v4</code>；代理 <code>scripts/ukv_proxy.py</code>（先 P 后 D，注入 thinking-high）；AIPerf 命令与指南逐项一致</td></tr></table>
+<p class="sub">为什么固定 <code>VLLM_PREFIX_CACHE_RETENTION_INTERVAL=4096</code>：不设时只有开 store export 的 producer 才稀疏保留窗口尾块（每 4096 token 一处），store 关时会回到稠密保留；稠密保留在压力下本身就会改变 P 的本地复用（计划文档 §9.10）。固定后两档保留同样的页，差别只剩 store。</p>
+<h3>2.2 store 在数据通路上的位置</h3>
+<ol><li><b>查找（同步）</b>：P 调度器为待调度请求调用 <code>MooncakeStoreScheduler.get_num_new_matched_tokens</code>，经 <code>LookupKeyClient</code> RPC 到 worker 的 <code>lookup</code>：先探测 chunk 0，再对整段 prompt 的 (group, hash) key 做一次 <code>batch_is_exist</code>，用 coordinator 的 <code>find_longest_cache_hit</code> 算出命中长度。本地 APC 命中的部分不从 store 读。</li><li><b>加载（异步）</b>：<code>load_async=True</code>，命中部分分配新块后由 worker 接收线程 <code>batch_get</code> 读入；等待期间请求处于 "Deferred"。DSV4 只有 1 个 KV 头，4 个 TP rank 各读一份相同的数据。</li><li><b>导出</b>：D 结束后 P 的 <code>archive_scheduler</code> 提交 restore，同一步产生 finalize 事件；<code>on_unified_kv_finalized</code> 用 <code>pin_export_blocks</code> 钉住 replay 边界所需的页（任一页钉不住就整体放弃），worker 按层切片 <code>batch_put</code>，全部 rank 报完后释放租约。</li></ol>
+<h3>2.3 脚本与产物（<code>/dockerdata/agentx_repro/</code>）</h3>
+<table class="text"><tr><th>文件</th><th>作用</th></tr><tr><td><code>scripts/run_case.py</code></td><td>新增部署 <code>ukv-head</code>（store 关）/ <code>ukv-store</code>（store 开）；store 开时每档先清空并启动 store，日志落到 <code>&lt;case&gt;/store</code>，拆除时停掉；<code>UKV_STORE_POOL</code>、<code>UKV_APC_RESTORE_TIMEOUT_S</code> 可覆盖 store 大小与 restore 超时</td></tr><tr><td><code>scripts/start_ukv_4p4d.sh</code></td><td>新增变体 <code>head</code> / <code>headfix</code> 与 <code>UKV_STORE</code> 开关，组装 P 的 connector 配置与环境</td></tr><tr><td><code>scripts/store_master.sh</code>、<code>mooncake_rdma.json</code></td><td>启动 master + pool owner（等待放宽到 600 s：1 TB 的 pool owner 注册 RDMA 内存要 98 s）</td></tr><tr><td><code>gate_store.sh</code></td><td>两种部署各跑 p2 smoke（240 s），按指南 §5.1 加"store 有导出"判定，通过后接正式档位</td></tr><tr><td><code>scripts/kv_sampler.py</code></td><td>额外采集 <code>vllm:mooncake_store_operation_*</code>（各操作的次数、key 数、字节数、耗时）</td></tr><tr><td><code>scripts/store_report.py</code></td><td>窗口内 P 的 token 构成（本地 / store / 重算）、store 操作、导出与 restore 统计、store 占用</td></tr><tr><td><code>scripts/export_loss.py</code></td><td>按 prompt 长度把 P 请求对上 AIPerf 的会话轮次，拆出"相对上一轮新增"与"因未导出而多算"的 token</td></tr><tr><td><code>scripts/render_store_report.py</code></td><td>生成本文档</td></tr><tr><td><code>trees/head</code>、<code>trees/headfix</code></td><td>冻结代码树：HEAD 原样 / HEAD + bundle 修复（<code>trees/headfix/bundle_fix.diff</code>）</td></tr></table>
+<h3>2.4 执行时间线（2026-10-20）</h3>
+<table class="text"><tr><th>时间</th><th>内容</th><th>结果</th></tr>
+<tr><td>08:54–09:13</td><td>p2 smoke：store 关 / 开</td><td>均通过：15 / 14 个请求、0 错误，TTFT 1.61 / 1.60 s，P 本地命中 96.8% / 96.8%；store 开 16 次导出、0 放弃</td></tr>
+<tr><td>09:13–10:12</td><td>p128 store 关（HEAD 原样）</td><td>warmup 正常；profiling 开始 1 分钟后（10:08:20）P 的 EngineCore 因 <code>BundleConsistencyError</code> 崩溃，该档作废</td></tr>
+<tr><td>10:15–11:50</td><td>定位根因、修复、单测与 CPU 回归</td><td>见第三节</td></tr>
+<tr><td>11:52–13:30</td><td>p128 store 关（headfix）</td><td>完成，0 错误</td></tr>
+<tr><td>13:30–15:05</td><td>p128 store 开（256 GB，restore 超时 10 s）</td><td>完成，0 错误</td></tr>
+<tr><td>18:02–19:40</td><td>p128 store 开（1 TB，restore 超时 60 s），验证容量假设</td><td>完成，0 错误</td></tr></table>
+<h2>三、P 端崩溃：bundle 前缀命中不一致与修复</h2>
+<p><b>现象</b>：<code>vllm.v1.unified_kv.bundle_allocator.BundleConsistencyError: Sibling group 2 hit block 145582 at bundle index 388 of request ..., but an earlier sibling installed block ... The per-group hash chains diverged.</code> P 的 EngineCore 退出，后续请求全部失败。10-19 那次 agentx gate 中 ukv-post（p2）的失败也是同一个错误，说明它与负载强度关系不大，只是 agentx 的真实流量更容易触发。</p>
+<p><b>机制（对应 1.5 的共置约束）</b>：</p><ol><li>Unified KV 的 bundle 布局让 DSV4 的 21 个 C4A 层共用一个物理块（<code>C4ABundleAllocator</code>），每层在同一个块上各登记一个 <code>(hash, group_id)</code> key。</li><li>conserve pool 下带 APC 的 producer 设置 <code>require_free_cache_hits=True</code>：只能命中引用计数为 0 的块。同一前缀被并发请求时（agentx 的并行 subagent、同一会话的相邻轮次），后来的请求命中不了还被持有的块，只能各算一份，于是 <code>BlockHashToBlockMap</code> 里每层的 key 都有多个副本。</li><li>D 的写回只覆盖某个块里某一层的页，<code>evict_block_group_keys(block, group)</code> 只删这一层的 key；之后 <code>restore_block_keys</code> 把它重新登记到副本列表末尾。这一层的副本集合或顺序从此与兄弟层不同。</li><li>命中时 <code>BlockPool.get_cached_block</code> 对每层各自调用 <code>get_one_block(require_free=...)</code> 取"第一个可用副本"，兄弟层落到不同的块；<code>install_hit_blocks</code> 检测到同一 bundle 位置两个块不同，抛出异常。</li></ol>
+<p><b>修复</b>（<code>vllm/v1/core/block_pool.py</code>、<code>vllm/v1/core/kv_cache_coordinator.py</code>）：</p>
+<pre># block_pool.py
+def set_bundle_group_ids(self, group_ids): ...   # 由 coordinator 声明哪些 group 共用物理块
+
+def get_cached_block(self, block_hash, kv_cache_group_ids):
+    for group_id in kv_cache_group_ids:
+        if group_id in self._bundle_group_set:          # bundle 兄弟层：联合解析
+            bundle_block = bundle_block or self._get_bundle_block(block_hash)
+            if bundle_block is None:
+                return None                              # 该位置不命中（命中截断）
+            ...
+
+def _get_bundle_block(self, block_hash):
+    &quot;&quot;&quot;Return the first eligible block keyed for every bundle group.&quot;&quot;&quot;
+    keys = [(block_hash, g) for g in self.bundle_group_ids]
+    for block in cache.get_all_blocks(keys[0]):
+        if self.require_free_cache_hits and block.ref_cnt != 0:
+            continue
+        if all(cache.contain(key, block.block_id) for key in keys[1:]):
+            return block
+    return None
+
+# kv_cache_coordinator.py：只在需要位置一致的 bundle 模式下开启
+if self.bundle_allocator is not None and not self.bundle_allocator.external_hits:
+    self.block_pool.set_bundle_group_ids(bundled_group_ids)</pre>
+<p>行为变化：以前各层恰好选中同一块的情况结果不变；以前会崩溃的情况，现在要么选中一个同时带有全部兄弟层 key 的副本（满命中），要么在该位置截断命中。C4A 置换开启时（<code>external_hits</code>）各层本来就允许落在不同块，不受影响。</p>
+<p><b>验证</b>：<code>tests/v1/unified_kv/test_c4a_permutation_manager.py</code> 新增 <code>test_bundle_hit_resolves_divergent_sibling_copies_to_one_block[restore=False/True]</code>（两个并发副本 + 覆盖一层 + 可选 restore），修复前精确复现线上报错（"Sibling group 2 hit block 34 at bundle index 7 ... diverged"），修复后通过；原来断言"按层置换的前缀命中时抛错"的用例改为 <code>test_bundle_hit_stops_at_the_first_permuted_page</code>（命中截断到第一个被置换的页，且读到的字节正确）。CPU 回归（<code>tests/v1/unified_kv</code> + <code>tests/v1/core</code>）：1958 通过，失败集合与 88 个已知失败完全相同；ruff 通过。<b>这三处改动尚未提交</b>，需人工 review。修复后三次 p128 都没有再出现崩溃。</p>
+<h2>四、结果：store 关 vs 开（p128）</h2>
+<div class="charts">
+<div class="chart"><h3>AIPerf 输出吞吐（tok/s，越高越好）</h3><div class="bar-row"><span class="bar-label">store 关</span><div class="bar" style="width:50.0%;background:#d4a24e">91.2</div></div><div class="bar-row"><span class="bar-label">store 开</span><div class="bar" style="width:100.0%;background:#3f9e4d">182.4</div></div><div class="bar-row"><span class="bar-label">1 TB + 60 s</span><div class="bar" style="width:89.9%;background:#7a5cc4">164.0</div></div><div class="sub">含 grace 阶段；来源 profile_export_aiperf.json</div></div>
+<div class="chart"><h3>TTFT 均值（秒，越低越好）</h3><div class="bar-row"><span class="bar-label">store 关</span><div class="bar" style="width:100.0%;background:#d4a24e">699</div></div><div class="bar-row"><span class="bar-label">store 开</span><div class="bar" style="width:42.0%;background:#3f9e4d">293</div></div><div class="bar-row"><span class="bar-label">1 TB + 60 s</span><div class="bar" style="width:50.8%;background:#7a5cc4">355</div></div><div class="sub">客户端测得的首 token 时间（含 P 排队）</div></div>
+<div class="chart"><h3>完成请求数（profiling 阶段）</h3><div class="bar-row"><span class="bar-label">store 关</span><div class="bar" style="width:43.7%;background:#d4a24e">202</div></div><div class="bar-row"><span class="bar-label">store 开</span><div class="bar" style="width:100.0%;background:#3f9e4d">462</div></div><div class="bar-row"><span class="bar-label">1 TB + 60 s</span><div class="bar" style="width:88.7%;background:#7a5cc4">410</div></div><div class="sub">grace 截止时仍在飞的请求被取消，不计入</div></div>
+</div>
+<h3>4.1 主要指标</h3>
+<table><tr><th>指标（发送窗口内，除注明）</th><th class="off">store 关</th><th class="on">store 开（256 GB，restore 超时 10 s）</th><th class="big">store 开（1 TB，restore 超时 60 s）</th></tr>
+<tr><td>完成请求数</td><td class="off">202</td><td class="on">462<span class="delta good">+129%</span></td><td class="big">410<span class="delta good">+103%</span></td></tr>
+<tr><td>grace 截止时取消</td><td class="off">78</td><td class="on">14<span class="delta good">-82%</span></td><td class="big">12<span class="delta good">-85%</span></td></tr>
+<tr><td>错误</td><td class="off">0</td><td class="on">0</td><td class="big">0</td></tr>
+<tr><td>AIPerf 输出吞吐 tok/s</td><td class="off">91.2</td><td class="on">182.4<span class="delta good">+100%</span></td><td class="big">164.0<span class="delta good">+80%</span></td></tr>
+<tr><td>AIPerf 请求吞吐 req/s</td><td class="off">0.084</td><td class="on">0.192<span class="delta good">+129%</span></td><td class="big">0.170<span class="delta good">+103%</span></td></tr>
+<tr><td>TTFT 均值 s</td><td class="off">699</td><td class="on">293<span class="delta good">-58%</span></td><td class="big">355<span class="delta good">-49%</span></td></tr>
+<tr><td>TTFT p50 s</td><td class="off">734</td><td class="on">312<span class="delta good">-58%</span></td><td class="big">381<span class="delta good">-48%</span></td></tr>
+<tr><td>TTFT p90 s</td><td class="off">1,213</td><td class="on">417<span class="delta good">-66%</span></td><td class="big">533<span class="delta good">-56%</span></td></tr>
+<tr><td>请求延迟均值 s</td><td class="off">767</td><td class="on">409<span class="delta good">-47%</span></td><td class="big">466<span class="delta good">-39%</span></td></tr>
+<tr><td>ITL 均值 ms</td><td class="off">60.7</td><td class="on">121.4<span class="delta bad">+100%</span></td><td class="big">116.2<span class="delta bad">+91%</span></td></tr>
+<tr><td>客户端在飞均值</td><td class="off">79.7</td><td class="on">91.0<span class="delta neutral">+14%</span></td><td class="big">91.8<span class="delta neutral">+15%</span></td></tr>
+<tr><td>P 排队均值（capacity）</td><td class="off">90.8</td><td class="on">60.9<span class="delta good">-33%</span></td><td class="big">66.2<span class="delta good">-27%</span></td></tr>
+<tr><td>P 等 store 加载均值（deferred）</td><td class="off">0.0</td><td class="on">2.9</td><td class="big">3.3</td></tr>
+<tr><td>P GPU 利用率均值 %</td><td class="off">100.0</td><td class="on">100.0<span class="delta neutral">+0%</span></td><td class="big">100.0<span class="delta neutral">+0%</span></td></tr>
+<tr><td>D 同时运行均值</td><td class="off">7.5</td><td class="on">28.0<span class="delta neutral">+271%</span></td><td class="big">23.2<span class="delta neutral">+207%</span></td></tr>
+<tr><td>D KV 占用峰值 %</td><td class="off">11.9</td><td class="on">26.6<span class="delta neutral">+124%</span></td><td class="big">24.9<span class="delta neutral">+109%</span></td></tr>
+<tr><td>D 远端命中率</td><td class="off">1.000</td><td class="on">1.000<span class="delta neutral">+0%</span></td><td class="big">1.000<span class="delta neutral">+0%</span></td></tr>
+<tr><td>P 处理的 prompt token（百万）</td><td class="off">15.41</td><td class="on">34.59<span class="delta good">+125%</span></td><td class="big">30.17<span class="delta good">+96%</span></td></tr>
+<tr><td>P 服务的 prompt token/s</td><td class="off">8,560</td><td class="on">19,218<span class="delta good">+125%</span></td><td class="big">16,762<span class="delta good">+96%</span></td></tr>
+<tr><td>P 新算 token/s</td><td class="off">5,632</td><td class="on">3,963<span class="delta neutral">-30%</span></td><td class="big">3,435<span class="delta neutral">-39%</span></td></tr>
+</table>
+<p class="sub">变化百分比相对 store 关；绿色为改善、红色为变差、黄色为无好坏之分。"P 新算 token/s"下降不代表 P 变慢：store 命中后只需算长上下文的尾部，每个 token 要关注的历史更长，单 token 成本更高。</p>
+<h3>4.2 P 的 prompt token 来源</h3>
+<div class="chart">
+<div class="bar-row"><span class="bar-label">store 关</span><div class="stack"><div class="seg local" style="width:34.2%" title="本地 34.2%">本地 34.2%</div><div class="seg cpu" style="width:65.8%" title="重算 65.8%">重算 65.8%</div></div></div>
+<div class="bar-row"><span class="bar-label">store 开</span><div class="stack"><div class="seg local" style="width:5.1%" title="本地 5.1%">本地 5.1%</div><div class="seg ext" style="width:74.2%" title="store 74.2%">store 74.2%</div><div class="seg cpu" style="width:20.6%" title="重算 20.6%">重算 20.6%</div></div></div>
+<div class="bar-row"><span class="bar-label">1 TB + 60 s</span><div class="stack"><div class="seg local" style="width:6.1%" title="本地 6.1%">本地 6.1%</div><div class="seg ext" style="width:73.4%" title="store 73.4%">store 73.4%</div><div class="seg cpu" style="width:20.5%" title="重算 20.5%">重算 20.5%</div></div></div>
+<div class="bar-row"><span class="bar-label">baseline 2P1D p128 开</span><div class="stack"><div class="seg local" style="width:93.2%" title="GPU 93.2%">GPU 93.2%</div><div class="seg ext" style="width:0.7%" title="store 0.7%"></div><div class="seg cpu" style="width:6.1%" title="算 6.1%">算 6.1%</div></div></div>
+<div class="bar-row"><span class="bar-label">baseline 2P1D p512 开</span><div class="stack"><div class="seg local" style="width:69.7%" title="GPU 69.7%">GPU 69.7%</div><div class="seg ext" style="width:22.6%" title="store 22.6%">store 22.6%</div><div class="seg cpu" style="width:7.7%" title="算 7.7%">算 7.7%</div></div></div>
+<div class="legend"><span><i style="background:#4c8bf5"></i>P 本地（GPU）前缀命中</span><span><i style="background:#3f9e4d"></i>外部命中（Mooncake store）</span><span><i style="background:#cf6a4e"></i>P 重新计算</span></div>
+<div class="sub">发送窗口内 P 的 <code>vllm:prefix_cache_queries/hits</code> 与 <code>external_prefix_cache_hits</code> 计数器差分。处理的 prompt token：store 关 15.41 M，store 开 34.59 M，复跑 30.17 M。baseline 两行取自上传的 compare_2p1d_store_on_off_p128_p256.html（两台 TP8 的 P，非 Unified KV 布局），仅作口径参考。</div>
+</div>
+<h3>4.3 分时段：新请求与 P 排队</h3>
+<div class="charts">
+<div class="chart"><h3>每 5 分钟新发出的请求数</h3><svg viewBox="0 0 520 230" width="100%" role="img"><line x1="52" x2="508" y1="190.0" y2="190.0" stroke="#eaeef2"/><text x="46" y="194.0" font-size="10" text-anchor="end" fill="#57606a">0</text><line x1="52" x2="508" y1="146.0" y2="146.0" stroke="#eaeef2"/><text x="46" y="150.0" font-size="10" text-anchor="end" fill="#57606a">40</text><line x1="52" x2="508" y1="102.0" y2="102.0" stroke="#eaeef2"/><text x="46" y="106.0" font-size="10" text-anchor="end" fill="#57606a">80</text><line x1="52" x2="508" y1="58.0" y2="58.0" stroke="#eaeef2"/><text x="46" y="62.0" font-size="10" text-anchor="end" fill="#57606a">120</text><line x1="52" x2="508" y1="14.0" y2="14.0" stroke="#eaeef2"/><text x="46" y="18.0" font-size="10" text-anchor="end" fill="#57606a">160</text><text x="90.0" y="206" font-size="10" text-anchor="middle" fill="#57606a">0–5</text><text x="166.0" y="206" font-size="10" text-anchor="middle" fill="#57606a">5–10</text><text x="242.0" y="206" font-size="10" text-anchor="middle" fill="#57606a">10–15</text><text x="318.0" y="206" font-size="10" text-anchor="middle" fill="#57606a">15–20</text><text x="394.0" y="206" font-size="10" text-anchor="middle" fill="#57606a">20–25</text><text x="470.0" y="206" font-size="10" text-anchor="middle" fill="#57606a">25–30</text><text x="280.0" y="224" font-size="11" text-anchor="middle" fill="#57606a">profiling 开始后的分钟数</text><text x="12" y="102.0" font-size="11" text-anchor="middle" fill="#57606a" transform="rotate(-90 12 102.0)">新请求数 / 5 分钟</text><rect x="59.6" y="65.7" width="19.3" height="124.3" fill="#d4a24e"/><text x="69.7" y="62.7" font-size="9" text-anchor="middle" fill="#57606a">113</text><rect x="135.6" y="142.7" width="19.3" height="47.3" fill="#d4a24e"/><text x="145.7" y="139.7" font-size="9" text-anchor="middle" fill="#57606a">43</text><rect x="211.6" y="153.7" width="19.3" height="36.3" fill="#d4a24e"/><text x="221.7" y="150.7" font-size="9" text-anchor="middle" fill="#57606a">33</text><rect x="287.6" y="175.7" width="19.3" height="14.3" fill="#d4a24e"/><text x="297.7" y="172.7" font-size="9" text-anchor="middle" fill="#57606a">13</text><rect x="363.6" y="190.0" width="19.3" height="0.0" fill="#d4a24e"/><text x="373.7" y="187.0" font-size="9" text-anchor="middle" fill="#57606a">0</text><rect x="439.6" y="190.0" width="19.3" height="0.0" fill="#d4a24e"/><text x="449.7" y="187.0" font-size="9" text-anchor="middle" fill="#57606a">0</text><rect x="79.9" y="40.4" width="19.3" height="149.6" fill="#3f9e4d"/><text x="90.0" y="37.4" font-size="9" text-anchor="middle" fill="#57606a">136</text><rect x="155.9" y="121.8" width="19.3" height="68.2" fill="#3f9e4d"/><text x="166.0" y="118.8" font-size="9" text-anchor="middle" fill="#57606a">62</text><rect x="231.9" y="105.3" width="19.3" height="84.7" fill="#3f9e4d"/><text x="242.0" y="102.3" font-size="9" text-anchor="middle" fill="#57606a">77</text><rect x="307.9" y="108.6" width="19.3" height="81.4" fill="#3f9e4d"/><text x="318.0" y="105.6" font-size="9" text-anchor="middle" fill="#57606a">74</text><rect x="383.9" y="130.6" width="19.3" height="59.4" fill="#3f9e4d"/><text x="394.0" y="127.6" font-size="9" text-anchor="middle" fill="#57606a">54</text><rect x="459.9" y="125.1" width="19.3" height="64.9" fill="#3f9e4d"/><text x="470.0" y="122.1" font-size="9" text-anchor="middle" fill="#57606a">59</text><rect x="100.1" y="39.3" width="19.3" height="150.7" fill="#7a5cc4"/><text x="110.3" y="36.3" font-size="9" text-anchor="middle" fill="#57606a">137</text><rect x="176.1" y="127.3" width="19.3" height="62.7" fill="#7a5cc4"/><text x="186.3" y="124.3" font-size="9" text-anchor="middle" fill="#57606a">57</text><rect x="252.1" y="117.4" width="19.3" height="72.6" fill="#7a5cc4"/><text x="262.3" y="114.4" font-size="9" text-anchor="middle" fill="#57606a">66</text><rect x="328.1" y="126.2" width="19.3" height="63.8" fill="#7a5cc4"/><text x="338.3" y="123.2" font-size="9" text-anchor="middle" fill="#57606a">58</text><rect x="404.1" y="135.0" width="19.3" height="55.0" fill="#7a5cc4"/><text x="414.3" y="132.0" font-size="9" text-anchor="middle" fill="#57606a">50</text><rect x="480.1" y="143.8" width="19.3" height="46.2" fill="#7a5cc4"/><text x="490.3" y="140.8" font-size="9" text-anchor="middle" fill="#57606a">42</text></svg><div class="legend"><span><i style="background:#d4a24e"></i>store 关</span><span><i style="background:#3f9e4d"></i>store 开</span><span><i style="background:#7a5cc4"></i>1 TB + 60 s</span></div><div class="sub">来源：AIPerf profile_export 的 request_start。store 关时第 20 分钟后所有 lane 都在等 P，一个新请求都发不出去。</div></div>
+<div class="chart"><h3>P 排队请求数（5 分钟均值）</h3><svg viewBox="0 0 520 230" width="100%" role="img"><line x1="52" x2="508" y1="190.0" y2="190.0" stroke="#eaeef2"/><text x="46" y="194.0" font-size="10" text-anchor="end" fill="#57606a">0</text><line x1="52" x2="508" y1="146.0" y2="146.0" stroke="#eaeef2"/><text x="46" y="150.0" font-size="10" text-anchor="end" fill="#57606a">30</text><line x1="52" x2="508" y1="102.0" y2="102.0" stroke="#eaeef2"/><text x="46" y="106.0" font-size="10" text-anchor="end" fill="#57606a">60</text><line x1="52" x2="508" y1="58.0" y2="58.0" stroke="#eaeef2"/><text x="46" y="62.0" font-size="10" text-anchor="end" fill="#57606a">90</text><line x1="52" x2="508" y1="14.0" y2="14.0" stroke="#eaeef2"/><text x="46" y="18.0" font-size="10" text-anchor="end" fill="#57606a">120</text><text x="90.0" y="206" font-size="10" text-anchor="middle" fill="#57606a">0–5</text><text x="166.0" y="206" font-size="10" text-anchor="middle" fill="#57606a">5–10</text><text x="242.0" y="206" font-size="10" text-anchor="middle" fill="#57606a">10–15</text><text x="318.0" y="206" font-size="10" text-anchor="middle" fill="#57606a">15–20</text><text x="394.0" y="206" font-size="10" text-anchor="middle" fill="#57606a">20–25</text><text x="470.0" y="206" font-size="10" text-anchor="middle" fill="#57606a">25–30</text><text x="280.0" y="224" font-size="11" text-anchor="middle" fill="#57606a">profiling 开始后的分钟数</text><text x="12" y="102.0" font-size="11" text-anchor="middle" fill="#57606a" transform="rotate(-90 12 102.0)">P 排队请求数</text><polyline points="90.0,110.1 166.0,84.0 242.0,64.5 318.0,35.7 394.0,24.3 470.0,22.4" fill="none" stroke="#d4a24e" stroke-width="2.2"/><circle cx="90.0" cy="110.1" r="3" fill="#d4a24e"/><circle cx="166.0" cy="84.0" r="3" fill="#d4a24e"/><circle cx="242.0" cy="64.5" r="3" fill="#d4a24e"/><circle cx="318.0" cy="35.7" r="3" fill="#d4a24e"/><circle cx="394.0" cy="24.3" r="3" fill="#d4a24e"/><circle cx="470.0" cy="22.4" r="3" fill="#d4a24e"/><polyline points="90.0,132.7 166.0,115.8 242.0,107.9 318.0,85.0 394.0,78.8 470.0,84.2" fill="none" stroke="#3f9e4d" stroke-width="2.2"/><circle cx="90.0" cy="132.7" r="3" fill="#3f9e4d"/><circle cx="166.0" cy="115.8" r="3" fill="#3f9e4d"/><circle cx="242.0" cy="107.9" r="3" fill="#3f9e4d"/><circle cx="318.0" cy="85.0" r="3" fill="#3f9e4d"/><circle cx="394.0" cy="78.8" r="3" fill="#3f9e4d"/><circle cx="470.0" cy="84.2" r="3" fill="#3f9e4d"/><polyline points="90.0,134.5 166.0,110.2 242.0,94.0 318.0,76.6 394.0,69.0 470.0,72.7" fill="none" stroke="#7a5cc4" stroke-width="2.2"/><circle cx="90.0" cy="134.5" r="3" fill="#7a5cc4"/><circle cx="166.0" cy="110.2" r="3" fill="#7a5cc4"/><circle cx="242.0" cy="94.0" r="3" fill="#7a5cc4"/><circle cx="318.0" cy="76.6" r="3" fill="#7a5cc4"/><circle cx="394.0" cy="69.0" r="3" fill="#7a5cc4"/><circle cx="470.0" cy="72.7" r="3" fill="#7a5cc4"/></svg><div class="legend"><span><i style="background:#d4a24e"></i>store 关</span><span><i style="background:#3f9e4d"></i>store 开</span><span><i style="background:#7a5cc4"></i>1 TB + 60 s</span></div><div class="sub">来源：P 的 num_requests_waiting{reason="capacity"}，1 Hz 采样。三档 P GPU 利用率都是 100%。</div></div>
+</div>
+<h3>4.4 ITL 为什么翻倍：比较相同 D 并发下的 ITL</h3>
+<table><tr><th>D 并发（请求解码期间的均值）</th><th class="off">store 关：ITL 中位数 ms（请求数）</th><th class="on">store 开：ITL 中位数 ms（请求数）</th><th class="big">1 TB + 60 s：ITL 中位数 ms（请求数）</th></tr>
+<tr><td>0–7</td><td class="off">38（105）</td><td class="on">54（4）</td><td class="big">44（6）</td></tr>
+<tr><td>8–15</td><td class="off">87（90）</td><td class="on">85（26）</td><td class="big">94（27）</td></tr>
+<tr><td>16–23</td><td class="off">99（6）</td><td class="on">115（34）</td><td class="big">112（102）</td></tr>
+<tr><td>24–31</td><td class="off">—</td><td class="on">123（257）</td><td class="big">120（229）</td></tr>
+<tr><td>32–39</td><td class="off">—</td><td class="on">129（133）</td><td class="big">132（40）</td></tr>
+<tr><td>≥ 40</td><td class="off">—</td><td class="on">135（6）</td><td class="big">125（6）</td></tr>
+</table>
+<p class="sub">同一 D 并发下三档 ITL 相当（例如 8–15 并发时 store 关 / 开分别约 87 / 85 ms）；ITL 均值翻倍来自 store 开启后 D 同时解码的请求多了 3–4 倍，不是 store 给每步解码增加了开销。Unified KV 的 D 读冷页要经 peer fetch 在 P 的 GPU 上执行，P 满载时这部分也会变慢。</p>
+<h3>4.5 store 与 restore 统计（整档）</h3>
+<table><tr><th>项目</th><th class="off">store 关</th><th class="on">store 开</th><th class="big">1 TB + 60 s</th></tr>
+<tr><td>restore 提交 / 失败</td><td class="off">334 / 0</td><td class="on">466 / 128（remote_cancelled 87，timeout 41）</td><td class="big">542 / 0</td></tr>
+<tr><td>restore 耗时 p50 / p90 / 最长 s</td><td class="off">3.2 / 5.3 / 9.6</td><td class="on">3.6 / 7.1 / 10.1</td><td class="big">4.9 / 13.0 / 31.1</td></tr>
+<tr><td>超过 10 s 才提交的 restore</td><td class="off">0</td><td class="on">1</td><td class="big">100</td></tr>
+<tr><td>prompt 成功导出（原请求）</td><td class="off">—</td><td class="on">250</td><td class="big">232</td></tr>
+<tr><td>导出放弃：g0 页钉不住</td><td class="off">—</td><td class="on">208</td><td class="big">304</td></tr>
+<tr><td>导出放弃：其他</td><td class="off">—</td><td class="on">2</td><td class="big">0</td></tr>
+<tr><td>repair 合成请求导出</td><td class="off">—</td><td class="on">5</td><td class="big">5</td></tr>
+<tr><td>store 读：次数 / 数据量 / 均值</td><td class="off">—</td><td class="on">81,424 / 497 GB / 5.0 ms</td><td class="big">72,252 / 441 GB / 5.3 ms</td></tr>
+<tr><td>store 写：次数 / 数据量 / 均值</td><td class="off">—</td><td class="on">1,016 / 66 GB / 69.6 ms</td><td class="big">936 / 65 GB / 91.5 ms</td></tr>
+<tr><td>store 查询（调度器线程同步）：次数 / 均值</td><td class="off">—</td><td class="on">386 / 96 ms</td><td class="big">340 / 127 ms</td></tr>
+<tr><td>store 失败 key</td><td class="off">—</td><td class="on">0</td><td class="big">0</td></tr>
+<tr><td>store 峰值占用 / 容量 / 淘汰</td><td class="off">—</td><td class="on">61.5 GB / 256 GB / 0</td><td class="big">60.8 GB / 1 TB / 0</td></tr>
+</table>
+<p class="sub">store 读的数据量约为写的 7 倍：一份前缀写一次，被多次命中，且每次命中 4 个 rank 各读一份。"remote_cancelled" 是 D 侧在自己的 restore 超时后放弃；两类失败都由 <code>UNIFIED_KV_APC_RESTORE_TIMEOUT_S</code> 控制。</p>
+<div class="note"><b>解读</b>：store 关时，各 lane 下一轮到来时前缀大多已被挤出 P 的 GPU 缓存，窗口内 65.8% 的 prompt token 要重算，P 排队从约 54 涨到 114，第 20 分钟后整个系统停滞。store 开时这些前缀从 store 加载，P 在同样满载的情况下服务了 2.25 倍的 prompt token，新请求持续进入，D 平均同时解码的请求从 7.5 增加到 28.0。同步查询每次约 0.1 s，整档合计约 37 s，没有成为瓶颈。</div>
+<h2>五、为什么复用率是 79% 而 baseline 是 93%（含 1 TB 复跑）</h2>
+<h3>5.1 两边的 93% 与 79% 不是同一种构成</h3>
+<table><tr><th>部署（store 开）</th><th>P GPU 本地命中</th><th>外部 / store 命中</th><th>需计算</th><th>store 窗口末占用 / 淘汰</th></tr><tr><td>baseline 2P1D p128</td><td>93.2%</td><td>0.7%</td><td>6.1%</td><td>233 / 4608 GiB / 0</td></tr><tr><td>baseline 2P1D p256</td><td>91.1%</td><td>2.3%</td><td>6.6%</td><td>383 / 4608 GiB / 0</td></tr><tr><td>baseline 2P1D p512</td><td>69.7%</td><td>22.6%</td><td>7.7%</td><td>548 / 4608 GiB / 0</td></tr><tr><td>本次 Unified KV 4P4D p128</td><td>5.1%</td><td>74.2%</td><td>20.6%</td><td>61.5 GB / 256 GB / 0</td></tr><tr><td>本次复跑（1 TB + 60 s）</td><td>6.1%</td><td>73.4%</td><td>20.5%</td><td>60.8 GB / 1 TB / 0</td></tr></table>
+<p>baseline 的 93% 主要是 P 自己的 GPU 缓存：两台 TP8 的 P、非 Unified KV 布局，p128 时 P 的 GPU 利用率只有约 52–55%，工作集基本留在 GPU 里；它的 store 也从未被写满。本次只有一台 TP4 的 P，conserve pool 还要分空间给 D 的冷页，GPU 缓存约 300 万 token，复用主要靠 store。两者真正可比的是"需计算"那一列：baseline 6–8%，本次约 20%。</p>
+<h3>5.2 容量：两次都是 0 淘汰，放大 4 倍后复用率不变</h3>
+<p>Mooncake master 每 10 s 输出一次指标，两次 store 开的整档采样里 <code>Eviction: Success/Attempts=0/0</code> 与 <code>Mem Eviction: Success/Attempts=0/0</code> 始终不变，key 数只增不减；峰值占用 61.5 GB / 256 GB 与 60.8 GB / 1 TB。按 1.4 的原理，容量没有丢掉任何命中；1 TB 复跑的复用率 79.5% 与 256 GB 时的 79.4% 相同，实测印证了这一点。</p>
+<h3>5.3 缺口拆解：新增内容、未导出、其余</h3>
+<p><code>export_loss.py</code> 用 restore 日志里的 prompt 长度把每个 P 请求对上 AIPerf 记录（两次运行均 100% 对上），再按会话轮次推算：第 i 轮最多能复用"同一会话已导出的最长前缀"，每轮都导出成功时则能复用到上一轮的 prompt。</p>
+<div class="chart">
+<div class="bar-row"><span class="bar-label">store 开</span><div class="stack"><div class="seg ext" style="width:79.4%" title="复用 79.4%">复用 79.4%</div><div class="seg other" style="width:6.5%" title="其余 6.5%">其余 6.5%</div><div class="seg cpu" style="width:5.7%" title="未导出 5.7%">未导出 5.7%</div><div class="seg local" style="width:8.5%" title="新增 8.5%">新增 8.5%</div></div></div>
+<div class="bar-row"><span class="bar-label">1 TB + 60 s</span><div class="stack"><div class="seg ext" style="width:79.5%" title="复用 79.5%">复用 79.5%</div><div class="seg other" style="width:6.6%" title="其余 6.6%">其余 6.6%</div><div class="seg cpu" style="width:5.5%" title="未导出 5.5%">未导出 5.5%</div><div class="seg local" style="width:8.4%" title="新增 8.4%">新增 8.4%</div></div></div>
+<div class="legend"><span><i style="background:#3f9e4d"></i>实测复用（本地 + store）</span><span><i style="background:#8c959f"></i>其余（未归因）</span><span><i style="background:#cf6a4e"></i>因前面某轮未导出而多算</span><span><i style="background:#4c8bf5"></i>相对上一轮新增（含新会话首轮）</span></div>
+<div class="sub">"新增"与"未导出"按 profiling 请求的全部 prompt 计算（含 grace 阶段才预填充的请求），"实测复用"按发送窗口内的计数器，两者口径略有差别，"其余"为差值。"新增"把新会话首轮整段都算作新增，没有计入跨会话共享的 system prompt，是上限估计。</div></div>
+<table><tr><th>项目</th><th class="on">store 开</th><th class="big">1 TB + 60 s</th></tr><tr><td>profiling 请求 / 其中新会话首轮</td><td class="on">462 / 92</td><td class="big">410 / 85</td></tr><tr><td>prompt token 合计</td><td class="on">40.53 M</td><td class="big">36.25 M</td></tr><tr><td>相对上一轮新增</td><td class="on">3.43 M（8.5%）</td><td class="big">3.05 M（8.4%）</td></tr><tr><td>因未导出而多算</td><td class="on">2.29 M（5.7%）</td><td class="big">1.98 M（5.5%）</td></tr><tr><td>每轮都导出成功时的复用上限</td><td class="on">≈ 91.5%</td><td class="big">≈ 91.6%</td></tr></table>
+<h3>5.4 为什么放宽 restore 超时没有用</h3>
+<p>restore 超时从 10 s 放宽到 60 s 后，restore 全部提交（542 / 0 失败），但有 100 次超过 10 s 才提交（最长 31 s），中位数也从 3.6 s 升到 4.9 s。导出所需的 g0 页（indexer / 压缩 KV）在 handoff 时就由 P 释放了（D 持有副本），只留作可被淘汰的缓存；restore 拖得越久，这些页越可能在提交前被别的请求重新分配。于是导出放弃中的 g0 一类从 208 增加到 304，成功导出的比例仍约 43%：失败只是从 restore 环节挪到了钉页环节。吞吐低约 10%，可能与 restore 更久地占着 P 的块有关，也可能是单次运行的波动。</p>
+<h2>六、结论与下一步</h2>
+<ol><li><b>store 的收益是确定的</b>：p128 下吞吐 ×2、TTFT −58%、完成请求 ×2.3，复用率 34.2% → 79.4%，store 读写 0 失败。p2 smoke 下两档 TTFT 相同，说明收益只在 P 本地缓存装不下工作集时出现。</li><li><b>容量不是瓶颈</b>：0 淘汰，1 TB 与 256 GB 结果相同；不建议为提高命中率继续扩容。</li><li><b>主要缺口是导出覆盖率（约 43%）</b>：g0 页在 handoff 后被 P 释放、在 restore 提交前被重新分配。可选方案：(a) P 在 handoff 后继续持有导出所需的 g0 页（及窗口尾块）直到 restore 结束（计划文档 §9.9 第 2 条），需评估 P 有效容量的损失；(b) 查清 T10 的 repair（由 D 在 restore 中补写 g0 页）为什么在这种负载下几乎不生效（两次合计只有 10 个合成导出）。预计最多可收回约 5.5 个点的复用率。</li><li><b>剩余约 6 个点需要逐请求日志</b>：给 P 记录每个请求的本地命中、store 命中与期望命中（上一轮已导出前缀），区分轨迹自身分叉、命中粒度与统计口径。</li><li><b>restore 超时保持默认 10 s</b>：放宽到 60 s 没有提高导出，restore 普遍变慢、吞吐略降。</li><li><b>修复待提交</b>：bundle 命中联合解析（block_pool.py、kv_cache_coordinator.py 与测试）需人工逐行 review 后提交；它同样影响所有开启 producer APC 的 Unified KV 部署。</li><li><b>负载层面</b>：p128 对单 P 的 Unified KV 已过载；若要看非过载状态下的收益，可在 p32 / p64 再各跑一对 store 关 / 开。</li></ol>
+<div class="note"><b>可信度</b>：每种配置只跑了一次；节点与其他 pod 共享（load average 100+）；p128 为过载点，绝对值随负载变化大。两档的确定性检查一致（34 rootless + 10 gated-parent lanes，warmup 131 个请求），说明负载回放本身相同。</div>
+<h2>附录：产物、复现与改动清单</h2>
+<h3>产物</h3><ul><li>每档目录：<code>prefill.log</code> / <code>decode.log</code> / <code>proxy.log</code>、<code>metrics.jsonl</code>（1 Hz）、<code>perf_out/aiperf/</code>、<code>status.json</code>（实际命令与环境覆盖）、<code>store/</code>（master 与 pool owner 日志）。</li><li>汇总：<code>runs/sweep_store_20261020_1152/{summary.json, compare.md, store_report.json}</code>、<code>runs/sweep_store1t_t60_20261020_1802/{summary.json, compare3.md, store_report.json}</code>。</li><li>崩溃那次：<code>runs/sweep_store_20261020_0854_aborted_bundle_crash</code>；smoke：<code>runs/gate_store_20261020_0854</code>。</li></ul>
+<h3>复现</h3><pre>cd /dockerdata/agentx_repro
+# store 关 / 开（各约 1.6 小时，独占 8 卡）
+tmux new -d -s agentx_store &quot;bash scripts/run_sweep.sh $PWD/runs/sweep_store_$(date +%Y%m%d_%H%M) &#x27;ukv-head ukv-store&#x27; 128&quot;
+# 1 TB store + restore 超时 60 s
+tmux new -d -s agentx_store &quot;env UKV_STORE_POOL=&#x27;1024 GB&#x27; UKV_APC_RESTORE_TIMEOUT_S=60 \
+  bash scripts/run_sweep.sh $PWD/runs/sweep_store1t_t60_$(date +%Y%m%d_%H%M) ukv-store 128&quot;
+# 分析
+aiperf-venv/bin/python scripts/compare.py runs/&lt;sweep&gt;/summary.json
+aiperf-venv/bin/python scripts/store_report.py runs/&lt;sweep&gt;/&lt;case&gt;/&lt;case&gt;
+aiperf-venv/bin/python scripts/export_loss.py runs/&lt;sweep&gt;/&lt;case&gt;/&lt;case&gt;
+aiperf-venv/bin/python scripts/render_store_report.py --output report.html</pre>
+<h3>代码改动（仓库 <code>/dockerdata/vllm-unified-memory-pool</code>，未提交）</h3><table class="text"><tr><th>文件</th><th>改动</th></tr><tr><td><code>vllm/v1/core/block_pool.py</code></td><td><code>set_bundle_group_ids</code>、<code>_get_bundle_block</code>；<code>get_cached_block</code> 对 bundle 兄弟层联合解析</td></tr><tr><td><code>vllm/v1/core/kv_cache_coordinator.py</code></td><td>非 external-hits 的 bundle 模式下向 block pool 声明兄弟层</td></tr><tr><td><code>tests/v1/unified_kv/test_c4a_permutation_manager.py</code></td><td>新增分歧副本回归测试（2 个参数化用例）；置换前缀用例改为断言命中截断</td></tr></table>
+<h3>与指南参考环境的差异</h3><ul><li>部署是 Unified KV（NIXL pull + peer fetch + conserve pool），不是指南的 Mooncake <code>nvlink_intra</code> + 512 GiB CPU offload；没有 CPU offload。</li><li>代理为 NIXL 式（先 P 后 D），TTFT 由客户端测得。</li><li>torch 2.13.0+cu130、Mooncake <code>mooncake-transfer-engine-cuda13==0.3.13.post1</code>（store 走 RDMA）。</li></ul>
+</body>
+</html>

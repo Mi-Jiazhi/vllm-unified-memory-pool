@@ -87,6 +87,10 @@ D 请求结束 (STOPPED / LENGTH_CAPPED)，且 kv_transfer_params 带 apc_restor
     → offer：UKV_ARCHIVE_OFFER 通知把这份"持有页清单"发给 P worker；
       给 D 调度器的 offered 事件只带去掉页的计划摘要（_scheduler_plan）
   P worker 收到 OFFER → offer 事件（同样只带摘要）
+    （D 在收到答复前每 0.1 s 重发同一份 OFFER，最多 64 次；P 每步才读一次通知。
+      2026-10-25 起 P 按内容摘要识别已收下的同字节副本，只重发待发答复，
+      不再逐份解码校验清单——否则一步慢了积压的副本更多、下一步更慢，
+      见 PLAN_mooncake_store_unified_kv.md §9.16）
   P 调度器 _prepare_restore（凑齐所有 rank 的摘要后）
     校验原请求、prefill id、handoff epoch、prompt 长度
     homes[层] = 原请求块表中持有的整页块（warm 已释放的页为 0）；held[层] = 该层持有的全部块

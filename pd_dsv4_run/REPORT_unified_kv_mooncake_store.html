@@ -1,0 +1,633 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unified KV × Mooncake store：实现方式、实验结论与提醒（2026-10-26）</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f9f9f7;
+  --surface-1: #fcfcfb;
+  --text-primary: #0b0b0b;
+  --text-secondary: #52514e;
+  --text-muted: #898781;
+  --grid: #e1e0d9;
+  --axis: #c3c2b7;
+  --border: rgba(11,11,11,0.10);
+  --wash: #f0efec;
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
+  --series-3: #1baf7a;
+  --series-4: #eda100;
+  --good: #006300;
+  --critical: #d03b3b;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface-1: #1a1a19;
+    --text-primary: #ffffff; --text-secondary: #c3c2b7; --text-muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10); --wash: #262624;
+    --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500;
+    --good: #0ca30c; --critical: #e66767;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --page: #0d0d0d; --surface-1: #1a1a19;
+  --text-primary: #ffffff; --text-secondary: #c3c2b7; --text-muted: #898781;
+  --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10); --wash: #262624;
+  --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500;
+  --good: #0ca30c; --critical: #e66767;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root {
+  background: var(--page); color: var(--text-primary);
+  font: 15px/1.7 system-ui, -apple-system, "Segoe UI", "Noto Sans CJK SC", "PingFang SC", sans-serif;
+  min-height: 100vh;
+}
+.wrap { max-width: 1180px; margin: 0 auto; padding: 32px 28px 64px; }
+h1 { font-size: 26px; line-height: 1.35; margin: 0 0 6px; }
+h2 { font-size: 21px; margin: 44px 0 12px; padding-top: 8px; border-top: 1px solid var(--grid); }
+h3 { font-size: 17px; margin: 26px 0 8px; }
+.sub { color: var(--text-secondary); margin: 0 0 20px; }
+.muted { color: var(--text-muted); font-size: 13px; }
+code { font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--wash); padding: 1px 5px; border-radius: 4px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin: 14px 0; }
+.tldr { border-left: 4px solid var(--series-1); }
+.tldr ul { margin: 6px 0 0; padding-left: 20px; }
+.tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 16px 0 8px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+.tile .label { color: var(--text-secondary); font-size: 13px; }
+.tile .value { font-size: 28px; font-weight: 600; line-height: 1.25; margin-top: 4px; }
+.tile .from { color: var(--text-muted); font-size: 13px; }
+.tile .delta { font-size: 13px; color: var(--good); font-weight: 600; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+th { color: var(--text-secondary); font-weight: 600; background: var(--wash); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hl { font-weight: 600; }
+.diagram svg { width: 100%; height: auto; display: block; }
+.diagram text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif; }
+.gloss { display: grid; grid-template-columns: 150px 1fr; gap: 6px 14px; font-size: 14px; }
+.gloss dt { font-weight: 600; }
+.gloss dd { margin: 0; color: var(--text-secondary); }
+.charts { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.chart-card h4 { margin: 0 0 2px; font-size: 15px; }
+.chart-card .cap { color: var(--text-secondary); font-size: 13px; margin: 0 0 8px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; color: var(--text-secondary); margin: 4px 0 6px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { display: inline-block; width: 16px; height: 2px; border-radius: 1px; }
+.chart svg { width: 100%; height: auto; display: block; overflow: visible; }
+details { margin-top: 6px; font-size: 13px; }
+summary { cursor: pointer; color: var(--text-secondary); }
+#tip { position: fixed; pointer-events: none; z-index: 10; background: var(--surface-1); color: var(--text-primary);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; line-height: 1.5;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.12); display: none; min-width: 170px; }
+#tip .row { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+#tip .row b { font-weight: 600; font-variant-numeric: tabular-nums; }
+#tip .key { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); }
+#tip i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.warn { border-left: 4px solid var(--critical); }
+ol li, ul li { margin: 3px 0; }
+.toc { font-size: 14px; color: var(--text-secondary); }
+.toc a { color: var(--text-secondary); }
+@media (max-width: 860px) { .tiles { grid-template-columns: 1fr 1fr; } .charts { grid-template-columns: 1fr; } .gloss { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="viz-root">
+<div class="wrap">
+
+<h1>Unified KV × Mooncake store：实现方式、实验结论与提醒</h1>
+<p class="sub">2026-10-26 · DeepSeek-V4-Flash · 单机 8 卡（4 卡 prefill + 4 卡 decode）· 汇总自 <code>PLAN_mooncake_store_unified_kv.md</code> §1–§9.16、<code>REPORT_store_export_at_handoff.md</code> 与本轮实验</p>
+
+<div class="card tldr">
+<b>一句话</b>：prompt 的 KV 只在"字节保证不会再被改动"的时刻写进 Mooncake store。主路径是 prefill 引擎把请求交给 decode 引擎的那一刻，用一道"闸门"保证写的时候 decode 端还不能改这些页；decode 结束后的回收时刻负责补写，聊天 / 工具模式下的回答也在这时写入。在 AgentX 256K、128 并发的负载上，总复用达到 <b>92.1%</b>，与这个请求序列的理论上限（92.8%）和原生 PD + store（92.4%）基本持平。
+<ul>
+<li>本轮最大的收获不是 store 本身，而是顺带发现并修掉的一个性能问题：prefill 引擎对 decode 引擎反复重发的同一条"回收请求"，每一份都从头完整解码一遍。修好后，相对修复前的 E1，吞吐 +35%，首 token 平均时间从 184 s 降到 34 s。</li>
+<li>计划里要做的"按步写段尾"实现了，机制上完全达标；但在这个负载上只多 0.3 个点复用（在噪声内），store 写入量却多了 23%，所以<b>建议保持默认关闭</b>。</li>
+<li>全部代码改动都<b>未提交</b>，需要人工逐行 review。去重修复独立、改动小，建议优先看。</li>
+</ul>
+</div>
+
+<div class="tiles" aria-label="修复前后关键指标">
+  <div class="tile"><div class="label">总复用（发送窗口内）</div><div class="value">92.1%</div><div class="from">修复前 E1：88.7%</div><div class="delta">+3.4 个点</div></div>
+  <div class="tile"><div class="label">输出吞吐</div><div class="value">316 tok/s</div><div class="from">修复前 E1：234 tok/s</div><div class="delta">+35%</div></div>
+  <div class="tile"><div class="label">首 token 平均时间</div><div class="value">34 s</div><div class="from">修复前 E1：184 s</div><div class="delta">−82%</div></div>
+  <div class="tile"><div class="label">prefill 端显存占用（均值）</div><div class="value">46%</div><div class="from">修复前 E1：63%</div><div class="delta">−17 个点</div></div>
+</div>
+<p class="muted">"修复后"取按步写开的两次运行均值（按步写关的两次结果几乎相同，见第 3 节）。E1 = 交接时导出 + 闸门、去重修复之前的版本（2026-10-24）。</p>
+
+<p class="toc">目录：<a href="#s1">1. 实现方式全景图</a> · <a href="#s2">2. 具体实现</a> · <a href="#s3">3. 实验数据与结论</a> · <a href="#s4">4. 其它提醒</a></p>
+
+<!-- ============================================================ -->
+<h2 id="s1">1. 实现方式全景图</h2>
+<p>下图按时间从左到右，画出一个请求经过 prefill 引擎（下称 P）、decode 引擎（下称 D）和 Mooncake store 的一生。<b>蓝色箭头是写进 store，绿色箭头是从 store 读回，橙色箭头是 D 改写 P 上的页</b>——store 写入的全部难点，都在于避开橙色箭头。</p>
+
+<div class="card diagram">
+<svg viewBox="0 0 1160 600" role="img" aria-label="一个请求在 P、D、Mooncake store 之间的时间线">
+  <defs>
+    <marker id="ah-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--series-1)"/></marker>
+    <marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--series-3)"/></marker>
+    <marker id="ah-orange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--series-2)"/></marker>
+    <marker id="ah-ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--text-muted)"/></marker>
+  </defs>
+  <style>
+    .lane { fill: var(--surface-1); stroke: var(--border); }
+    .lanelab { font-size: 15px; font-weight: 600; fill: var(--text-primary); }
+    .lanesub { font-size: 12px; fill: var(--text-muted); }
+    .ph { font-size: 13px; font-weight: 600; fill: var(--text-secondary); }
+    .sep { stroke: var(--grid); stroke-width: 1; }
+    .t { font-size: 12.5px; fill: var(--text-primary); }
+    .t2 { font-size: 12px; fill: var(--text-secondary); }
+    .box { fill: var(--wash); stroke: var(--border); }
+    .chunk { fill: var(--wash); stroke: var(--axis); }
+    .pin { fill: var(--surface-1); stroke: var(--series-1); stroke-width: 2; }
+    .wblue { stroke: var(--series-1); stroke-width: 2.2; fill: none; }
+    .wblue2 { stroke: var(--series-1); stroke-width: 2.2; fill: none; stroke-opacity: 0.55; }
+    .rgreen { stroke: var(--series-3); stroke-width: 2.2; fill: none; }
+    .worange { stroke: var(--series-2); stroke-width: 2.2; fill: none; }
+    .ink { stroke: var(--text-muted); stroke-width: 1.6; fill: none; }
+    .gate { fill: var(--surface-1); stroke: var(--text-primary); stroke-width: 1.6; }
+    .fix { fill: var(--surface-1); stroke: var(--good); stroke-width: 1.6; }
+    .tag { fill: var(--surface-1); stroke: var(--border); }
+  </style>
+
+  <text class="ph" x="268" y="22" text-anchor="middle">① 分块 prefill</text>
+  <text class="ph" x="452" y="22" text-anchor="middle">② 交接</text>
+  <text class="ph" x="628" y="22" text-anchor="middle">③ D 解码</text>
+  <text class="ph" x="842" y="22" text-anchor="middle">④ D 结束 → 回收</text>
+  <text class="ph" x="1045" y="22" text-anchor="middle">⑤ 下一轮请求</text>
+  <line class="sep" x1="400" y1="32" x2="400" y2="590"/>
+  <line class="sep" x1="505" y1="32" x2="505" y2="590"/>
+  <line class="sep" x1="752" y1="32" x2="752" y2="590"/>
+  <line class="sep" x1="935" y1="32" x2="935" y2="590"/>
+
+  <rect class="lane" x="8" y="36" width="1144" height="196" rx="10"/>
+  <text class="lanelab" x="22" y="62">P</text>
+  <text class="lanesub" x="22" y="80">prefill 引擎</text>
+  <text class="lanesub" x="22" y="96">4 卡</text>
+
+  <rect class="lane" x="8" y="244" width="1144" height="140" rx="10"/>
+  <text class="lanelab" x="22" y="270">D</text>
+  <text class="lanesub" x="22" y="288">decode 引擎</text>
+  <text class="lanesub" x="22" y="304">4 卡</text>
+
+  <rect class="lane" x="8" y="396" width="1144" height="196" rx="10"/>
+  <text class="lanelab" x="22" y="422">store</text>
+  <text class="lanesub" x="22" y="440">Mooncake</text>
+  <text class="lanesub" x="22" y="456">256 GB</text>
+  <text class="lanesub" x="22" y="472">RDMA</text>
+
+  <!-- store writes / read: drawn under the boxes so they pass behind them -->
+  <path class="wblue2" d="M253,232 C253,300 253,380 253,492" marker-end="url(#ah-blue)"/>
+  <path class="wblue" d="M440,232 C440,330 440,420 440,492" marker-end="url(#ah-blue)"/>
+  <path class="wblue" d="M820,232 C820,330 820,420 820,492" marker-end="url(#ah-blue)"/>
+  <path class="rgreen" d="M1040,492 C1040,400 1040,300 1040,128" marker-end="url(#ah-green)"/>
+
+  <!-- P: prefill -->
+  <rect class="chunk" x="140" y="52" width="58" height="28" rx="4"/><text class="t2" x="169" y="71" text-anchor="middle">块 1</text>
+  <rect class="chunk" x="203" y="52" width="58" height="28" rx="4"/><text class="t2" x="232" y="71" text-anchor="middle">块 2</text>
+  <rect class="chunk" x="266" y="52" width="58" height="28" rx="4"/><text class="t2" x="295" y="71" text-anchor="middle">块 3</text>
+  <rect class="chunk" x="329" y="52" width="58" height="28" rx="4"/><text class="t2" x="358" y="71" text-anchor="middle">块 4</text>
+  <text class="t2" x="140" y="98">每块 8192 token；窗口 / 状态类层算完</text>
+  <text class="t2" x="140" y="114">就释放旧块，每 4096 token 的"段尾"</text>
+  <text class="t2" x="140" y="130">也随之进入空闲队列，可能被别人拿走</text>
+  <circle class="pin" cx="190" cy="152" r="6"/><circle class="pin" cx="253" cy="152" r="6"/><circle class="pin" cx="316" cy="152" r="6"/>
+  <text class="t2" x="140" y="178">（可选）算出段尾的那一步就钉住，</text>
+  <text class="t2" x="140" y="194">写进 store 后才放开 —— 按步写，默认关</text>
+
+  <!-- P: handoff -->
+  <rect class="box" x="410" y="50" width="88" height="62" rx="6"/>
+  <text class="t" x="454" y="72" text-anchor="middle">钉住整个</text>
+  <text class="t" x="454" y="90" text-anchor="middle">prompt 的页</text>
+  <text class="t2" x="454" y="106" text-anchor="middle">（加一次引用）</text>
+  <rect class="gate" x="425" y="130" width="58" height="44" rx="6"/>
+  <path d="M442,138 v-6 a12,12 0 0 1 24,0 v6" style="stroke:var(--text-primary);stroke-width:1.6;fill:none"/>
+  <text class="t" x="454" y="158" text-anchor="middle">闸门</text>
+  <text class="t2" x="454" y="196" text-anchor="middle">本卡拷完才确认</text>
+  <text class="t2" x="454" y="212" text-anchor="middle">D 的"所有权"</text>
+
+  <!-- P: decode period -->
+  <rect class="box" x="520" y="50" width="220" height="54" rx="6"/>
+  <text class="t" x="630" y="72" text-anchor="middle">冷页留在 P；P 上的槽位会被</text>
+  <text class="t" x="630" y="91" text-anchor="middle">D 换出来的别的页覆盖</text>
+  <text class="t2" x="630" y="132" text-anchor="middle">→ 这段时间 P 上的字节不稳定，</text>
+  <text class="t2" x="630" y="148" text-anchor="middle">不能读来写 store</text>
+
+  <!-- P: restore -->
+  <rect class="box" x="762" y="50" width="164" height="72" rx="6"/>
+  <text class="t" x="844" y="72" text-anchor="middle">把被换走的页搬回原位，</text>
+  <text class="t" x="844" y="91" text-anchor="middle">重新登记前缀 key</text>
+  <text class="t2" x="844" y="110" text-anchor="middle">（可带上回答的 KV）</text>
+  <rect class="fix" x="762" y="140" width="164" height="70" rx="6"/>
+  <text class="t" x="844" y="161" text-anchor="middle">本轮修复：D 每 0.1 s</text>
+  <text class="t" x="844" y="179" text-anchor="middle">重发的回收请求，P 认出</text>
+  <text class="t" x="844" y="197" text-anchor="middle">重复副本直接答复</text>
+
+  <!-- P: next turn -->
+  <rect class="box" x="945" y="50" width="198" height="72" rx="6"/>
+  <text class="t" x="1044" y="72" text-anchor="middle">先用 P 本地前缀缓存命中，</text>
+  <text class="t" x="1044" y="91" text-anchor="middle">剩下的部分查 store 补齐，</text>
+  <text class="t" x="1044" y="110" text-anchor="middle">最后只算没命中的尾巴</text>
+
+  <!-- D lane -->
+  <rect class="box" x="410" y="262" width="88" height="56" rx="6"/>
+  <text class="t" x="454" y="285" text-anchor="middle">收下一部分</text>
+  <text class="t" x="454" y="303" text-anchor="middle">"热页"</text>
+  <rect class="box" x="520" y="262" width="220" height="56" rx="6"/>
+  <text class="t" x="630" y="284" text-anchor="middle">逐字生成；缺的冷页按需去 P 读，</text>
+  <text class="t" x="630" y="302" text-anchor="middle">显存不够时把页换出、写回 P</text>
+  <rect class="box" x="762" y="262" width="164" height="56" rx="6"/>
+  <text class="t" x="844" y="284" text-anchor="middle">生成结束：冻结，</text>
+  <text class="t" x="844" y="302" text-anchor="middle">发起"回收"</text>
+
+  <!-- arrows P <-> D -->
+  <path class="ink" d="M454,232 L454,258" marker-end="url(#ah-ink)"/>
+  <text class="t2" x="462" y="250">NIXL 传热页</text>
+  <path class="worange" d="M568,262 L568,166" marker-end="url(#ah-orange)"/>
+  <path class="worange" d="M692,262 L692,166" marker-end="url(#ah-orange)"/>
+  <text class="t2" x="630" y="226" text-anchor="middle" style="fill:var(--text-primary)">换页写回</text>
+  <text class="t2" x="630" y="244" text-anchor="middle">闸门放行后才发生</text>
+  <path class="ink" d="M844,262 L844,214" marker-end="url(#ah-ink)"/>
+
+  <!-- store content -->
+  <rect class="box" x="140" y="500" width="1004" height="80" rx="6"/>
+  <text class="t" x="156" y="524">key = 前缀 token 的哈希链 + KV 组号 + tp_rank:0（DSV4 只有 1 个 KV 头，各卡字节相同 → 不同 TP 规模的实例共用一份 key）</text>
+  <text class="t" x="156" y="546">值 = 一层的一页（按层切片，避免 21 个共享物理块的层把整块重复写 21 遍）</text>
+  <text class="t" x="156" y="568" style="font-weight:600">store 没有作废通道：一旦写进"A 的 key + B 的字节"，所有实例都会命中这份错数据 → 只能在字节不会再变的时刻写</text>
+
+  <!-- write / read labels -->
+  <rect class="tag" x="190" y="420" width="128" height="38" rx="5"/>
+  <text class="t" x="254" y="436" text-anchor="middle">A 按步写段尾</text>
+  <text class="t2" x="254" y="452" text-anchor="middle">（新增，默认关）</text>
+
+  <rect class="tag" x="360" y="404" width="160" height="56" rx="5"/>
+  <text class="t" x="440" y="422" text-anchor="middle" style="font-weight:600">B 交接时导出</text>
+  <text class="t2" x="440" y="438" text-anchor="middle">主路径：完整 prompt</text>
+  <text class="t2" x="440" y="453" text-anchor="middle">+ 末尾 2 个段尾</text>
+
+  <rect class="tag" x="744" y="404" width="168" height="56" rx="5"/>
+  <text class="t" x="828" y="422" text-anchor="middle">C 回收后导出</text>
+  <text class="t2" x="828" y="438" text-anchor="middle">补交接时没覆盖的部分</text>
+  <text class="t2" x="828" y="453" text-anchor="middle">+ 聊天 / 工具模式的回答</text>
+
+  <rect class="tag" x="966" y="404" width="148" height="56" rx="5"/>
+  <text class="t" x="1040" y="422" text-anchor="middle">P 从 store 读回</text>
+  <text class="t2" x="1040" y="438" text-anchor="middle">先探测第 1 块；</text>
+  <text class="t2" x="1040" y="453" text-anchor="middle">命中则按掩码加载</text>
+</svg>
+<p class="muted" style="margin:6px 0 0">图中 B 是推荐配置下的主路径；C 只在 B 没覆盖到时才真正写（例如交接导出失败），以及写回答部分；A 是本轮新增的可选路径。每次写入完成后，P 才放开为这次拷贝钉住的块。</p>
+</div>
+
+<div class="card">
+<b>名词对照</b>（报告后文出现时都指这里的意思）
+<dl class="gloss" style="margin-top:8px">
+  <dt>P / D</dt><dd>做 prefill（把整段 prompt 算一遍）的引擎 / 做 decode（逐字生成）的引擎，各占 4 张卡。</dd>
+  <dt>守恒池（Unified KV）</dt><dd>P 和 D 合起来只存一份 prompt 的 KV。D 只放一部分页（热页），其余页（冷页）留在 P，D 需要时去 P 上读；D 显存紧时把自己的页换出，写回到 P 上某个槽位。</dd>
+  <dt>交接（handoff）</dt><dd>P 算完 prompt、把请求交给 D 的那一刻。</dd>
+  <dt>回收（restore）</dt><dd>D 生成结束后，把被换走的 prompt 页搬回 P 上它原来的位置，并重新登记前缀 key，让 P 的本地前缀缓存能再次命中这个 prompt。代码里是 archive / restore 事务。</dd>
+  <dt>窗口类 / 状态类层</dt><dd>DSV4 的滑动窗口注意力层和压缩器状态层，计算时只需要最近一小段 token，所以前面的块算完就释放。要在某个位置命中，只需要这个位置之前的一小段块，称为"尾块"。</dd>
+  <dt>段尾（checkpoint 尾）</dt><dd>每 4096 token 边界前的那段尾块。有了它，只共享前半段 prompt 的新请求也能在这个边界命中。</dd>
+  <dt>钉住 / 钉页</dt><dd>给一个块多加一次引用，防止它在拷贝期间被分配给别的请求；拷完再减回去。</dd>
+  <dt>本地命中 / store 命中</dt><dd>新请求的前缀在 P 显存里的前缀缓存中找到 / 从 Mooncake store 加载回来。两者之和除以 prefill 查询的 token 数 = 总复用。</dd>
+</dl>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="s2">2. 具体实现方式</h2>
+
+<h3>2.1 核心难题：守恒池下 P 上的槽位会被改写</h3>
+<p>上游 vLLM 的 Mooncake 连接器是"边算边存"：prefill 每算完一块就异步写进 store。在守恒池下这不安全，原因有两层：</p>
+<ul>
+<li><b>D 会改写 P 上的槽位。</b> D 解码时把换出的页写回 P 上另一页原来的位置，所以 P 上一个物理槽位装的是谁的字节，在请求的一生里会变。异步写入如果在这期间读这个槽位，store 就存下了"A 的 key + B 的字节"。</li>
+<li><b>store 没有作废通道。</b> key 只由内容哈希决定，写错的值会被之后所有实例当成正确前缀命中——这是"错误命中"，不只是少命中。</li>
+</ul>
+<p>上游写法本身还有一个与 Unified KV 无关的竞态：窗口类层的块在 prefill 中途就被回收、分给下一块，上一块的异步写入可能还没读完。实测这类层约 37% 的 key 字节已经变了（§9.1②）。所以本方案只在"字节保证不会再变"的时刻写。</p>
+
+<h3>2.2 三个写入时机</h3>
+<div class="card" style="padding:0;overflow:hidden">
+<table>
+<thead><tr><th style="width:150px">时机</th><th>写什么</th><th>为什么那一刻的字节是稳定的</th><th style="width:230px">开关</th></tr></thead>
+<tbody>
+<tr><td class="hl">B 交接时导出（主路径）</td>
+<td>完整 prompt：全注意力类层的全部页；窗口 / 状态类层在"重放边界"和末尾 2 个段边界的尾块</td>
+<td>D 必须先拿到 P 的"所有权确认"才会开始换页写回。P 每张卡在本卡这次拷贝读完之前不发确认（闸门）。闸门只有"拷贝还没开始"这一种状态带 60 s 超时；拷贝一旦开始，超时也绝不放行</td>
+<td><code>UNIFIED_KV_STORE_EXPORT_AT_HANDOFF=1</code>（推荐开）；尾段数 <code>…_TAIL_SEGMENTS=2</code></td></tr>
+<tr><td class="hl">C 回收后导出</td>
+<td>交接导出没覆盖的 prompt；聊天模式和带工具的请求还会写"prompt + 回答"（P 建一个"合成请求"，回答部分由 D 在回收时一并写来）</td>
+<td>D 已结束，不再写回；被换走的页已搬回原位，key 已重新登记</td>
+<td><code>UNIFIED_KV_STORE_EXPORT=1</code> + <code>UNIFIED_KV_APC_RESTORE=1</code>；回答部分看 <code>UNIFIED_KV_STORE_GENERATED</code> 与代理传入的请求级标志</td></tr>
+<tr><td class="hl">A 按步写段尾（本轮新增）</td>
+<td>窗口 / 状态类层在每 4096 token 边界的尾块，每段约 96 页</td>
+<td>这些块在 P 上算完后没有任何写者（D 的写回只落在另一类层上），唯一风险是被重新分配；所以在算出它的那一步就钉住，写完才放</td>
+<td><code>UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE</code>（<b>默认关</b>）</td></tr>
+</tbody>
+</table>
+</div>
+<p class="muted">"重放边界"：同一个 prompt 再发一次时能命中的位置（prompt 长度减 1 后向下对齐到 256），以及 prompt 恰好落在边界上时的 prompt 末尾（下一轮在它后面接着写时命中的位置）。</p>
+
+<h3>2.3 store 里存什么、怎么查</h3>
+<ul>
+<li><b>key</b> = 前缀 token 的哈希链 + KV 组号 + <code>tp_rank:0</code>。DSV4 只有一个 KV 头，每张卡存的是同一份 KV，所以各卡分摊写不同的 key，TP=4 与 TP=8 的实例算出的 key 完全相同（非 Unified 布局下实测 TP=8 加载 TP=4 写的前缀全部满命中）。前提：所有实例 <code>PYTHONHASHSEED</code> 一致。</li>
+<li><b>值</b> = 一层的一页。Unified KV 让 21 个压缩注意力层共享同一个物理块，原来的整块地址会让每个 key 都存同一整块，44K prompt 光这部分约 3 GB；改成按层切片后约 140 MB。</li>
+<li><b>窗口类层只在两类位置留尾块</b>：重放边界 + 每 4096 token 一处。在每个 256 边界都留（原默认）会把 P 的空闲队列塞满带 key 的尾块，压力下每步都要驱逐，反而挤掉别的请求交接时留下的前缀（§9.10）。每 4096 留一处，共享前缀最多少命中 4,095 token。</li>
+<li><b>查询</b>：新请求先查 P 本地前缀缓存，剩下的部分再查 store。先只探测第 1 块（约 40 个 key），不在就直接返回；否则每个新 prompt 都要同步查约 1.1 万个 key，开 store 会让首 token 时间 +3.3%（加探测后 +0.7%，§9.2）。</li>
+<li><b>传输</b>：RDMA；每次 put / get 最多 512 个 key。TCP 在 4 张卡并发时会断，一次几千个小 key 也会整批失败（§9.2）。</li>
+<li><b>去重</b>：worker 写之前先按 key 查存在性，已有的不再写字节，所以交接导出、回收导出、按步写写到同一页时不会重复传数据。</li>
+</ul>
+
+<h3>2.4 钉页与释放</h3>
+<p>每次导出在调度器里给要读的块加一次引用（钉住），把块号随元数据发给 4 张卡的 worker。worker 读完把"已完成"随每步输出报回，调度器收齐 4 张卡才减回引用。失败处理：</p>
+<ul>
+<li>交接导出写失败：删掉"已覆盖"记录，回收时由 C 路径重新导出完整 prompt。</li>
+<li>按步写失败：保留钉页、下一步重发同一份写入，最多 3 次；300 s 没完成视为泄漏，强制释放并报错（实测从未触发）。</li>
+<li>abort、抢占、回收失败：不导出；交接时已导出的不受影响。</li>
+</ul>
+
+<h3>2.5 本轮的两项代码改动</h3>
+<div class="card">
+<p style="margin-top:0"><b>(1) 按步写段尾</b>（<code>kv_cache_coordinator.py</code>、<code>kv_cache_manager.py</code>、<code>mooncake/store/scheduler.py</code> 等 11 个文件）</p>
+<ul>
+<li>prefill 每步登记前缀缓存之后，对本步前向要算的 token 范围里新越过的 4096 边界，钉住窗口 / 状态类层的尾块，同一步就生成写 store 的任务。worker 读之前先等本步计算完成的 CUDA 事件，所以读到的一定是算完的字节；同一步内被抢占的请求，钉页在释放时一并丢弃。</li>
+<li>只钉"本步自己算的"范围：从 store 加载进来的范围，中间段尾不一定有字节，钉了反而会把未初始化的数据以正确的 key 写进去。</li>
+<li>每个写入任务只携带被钉的几十页（稀疏页掩码 / 块号 / 哈希），不随 prompt 长度增长；否则 4 token 一块的状态层，一个 8 万 token 的段就是 2 万项 × 10 组。</li>
+<li>附带改动：被段尾钉页"持有"的块仍允许本地命中（<code>BlockPool.reader_pins</code>）。P 默认只命中没有任何持有者的块，钉页会把它挡住；窗口 / 状态类块没有写者，所以放行是安全的。只对段尾钉页放行，其他导出的钉页仍算持有者。</li>
+</ul>
+<p style="margin-top:12px"><b>(2) 重复回收请求去重</b>（<code>nixl/archive_worker.py</code>，1 个文件，约 30 行）</p>
+<ul>
+<li><b>问题</b>：D 结束后向 P 发"回收请求"（附带整份逐页清单）。P 答复之前，D 每 0.1 s 重发一次，最多 64 次；而 P 每一步才读一次消息。原来 P 对每一份副本——哪怕早已收下——都要先把清单完整解码、校验一遍才发现是重复的。一步慢了积压的副本更多，下一步更慢，形成正反馈。</li>
+<li><b>证据</b>：在发送窗口开头对 P 的进程做非阻塞栈采样，P 卡上主线程 30% 的时间花在解码这些重复副本上，调度进程 46% 的时间在等 worker 回话。</li>
+<li><b>修复</b>：按内容摘要识别已收下的同字节副本，直接重发待发的答复后返回。内容不同的同名请求仍走原来的完整校验。效果：主线程花在这上面的时间 30% → 0.6%；客户端收到回复到 P 回收完成的中位时间 36 s → 5–9 s。</li>
+</ul>
+</div>
+
+<h3>2.6 开关与部署参数一览</h3>
+<div class="card" style="padding:0;overflow:hidden">
+<table>
+<thead><tr><th>变量</th><th>推荐值</th><th>作用 / 说明</th></tr></thead>
+<tbody>
+<tr><td><code>UNIFIED_KV_STORE_EXPORT</code></td><td>1（P、D 都开）</td><td>启用回收后导出；D 端为回答部分保留最新边界的窗口尾块</td></tr>
+<tr><td><code>UNIFIED_KV_APC_RESTORE</code></td><td>1</td><td>D 结束后把被换走的页搬回 P，是回收后导出的前提</td></tr>
+<tr><td><code>UNIFIED_KV_STORE_EXPORT_AT_HANDOFF</code></td><td>1（只给 P）</td><td>交接时导出 + 闸门；与 P 端的 C4A 置换（<code>PRODUCER_C4A_PERMUTE</code>）互斥</td></tr>
+<tr><td><code>UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS</code></td><td>2</td><td>交接导出额外带上的末尾段尾数；−1 = 全部（实测复用 77%，不可用）</td></tr>
+<tr><td><code>UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE</code></td><td>0（默认）</td><td>按步写段尾；本负载上无净收益，见第 3 节</td></tr>
+<tr><td><code>UNIFIED_KV_APC_RESTORE_TIMEOUT_S</code></td><td>60</td><td>回收超时；10 s 在高负载下会让一部分回收失败</td></tr>
+<tr><td><code>UNIFIED_KV_STAGING_MAX_BYTES</code>（D）</td><td><b>671088640（640 MiB）</b></td><td>D 端每份取页暂存区；默认 512 MiB 只够约 107 个同时解码的请求，修复后 D 并发可到 115，不调大会崩（见第 4 节）</td></tr>
+<tr><td><code>UNIFIED_KV_SWAPPED_RING_CAPACITY</code></td><td>2^23（默认）</td><td>P 记录"哪些块被 D 改写"的环；原 2^18 会溢出，溢出就清空 P 的整个前缀缓存（§9.14）</td></tr>
+<tr><td><code>PYTHONHASHSEED</code></td><td>所有实例相同</td><td>前缀哈希链依赖它；不同则跨实例永远不命中</td></tr>
+<tr><td><code>UNIFIED_KV_HIT_PROBE</code></td><td>0</td><td>诊断用：逐请求记录本地 / store 命中，以及"挡住更长本地命中的块由谁持有"</td></tr>
+</tbody>
+</table>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="s3">3. 实验数据与结论</h2>
+<p><b>负载与口径</b>：AgentX 256K 多轮 agent 负载，P 用卡 0–3、D 用卡 4–7（各 TP=4 + EP），128 并发，30 分钟发送窗口，store 256 GB / RDMA。"总复用" = 发送窗口内（本地命中 + store 命中）÷ prefill 查询的 token 数。<b>单次运行的噪声 ≥ 2 个点</b>（同一份代码两次差过 2.1 个点），所以本轮最终对照每档跑两次、开关交替执行。</p>
+
+<div class="charts">
+  <div class="card chart-card">
+    <h4>各版本的总复用</h4>
+    <p class="cap">每个点是一次 p128 运行（最后两行是两次运行的均值）；竖线是原生 PD + store 的参照</p>
+    <div class="chart" id="chart-evo"></div>
+    <details><summary>表格视图</summary><div id="table-evo"></div></details>
+  </div>
+  <div class="card chart-card">
+    <h4>修复前后的关键指标对比</h4>
+    <p class="cap">去重修复前（E1）与修复后按步写开 / 关（各两次均值）</p>
+    <div style="overflow:hidden;border:1px solid var(--border);border-radius:8px">
+    <table>
+      <thead><tr><th></th><th class="num">E1 修复前</th><th class="num">修复后 · 开</th><th class="num">修复后 · 关</th></tr></thead>
+      <tbody>
+        <tr><td>总复用</td><td class="num">88.7%</td><td class="num hl">92.1%</td><td class="num">91.8%</td></tr>
+        <tr><td>其中本地 / store</td><td class="num">26.4 / 62.3%</td><td class="num">37.4 / 54.8%</td><td class="num">38.7 / 53.2%</td></tr>
+        <tr><td>完成请求（30 分钟）</td><td class="num">588</td><td class="num">896</td><td class="num">885</td></tr>
+        <tr><td>输出吞吐</td><td class="num">234 tok/s</td><td class="num">316 tok/s</td><td class="num">311 tok/s</td></tr>
+        <tr><td>首 token 平均时间</td><td class="num">184 s</td><td class="num">34 s</td><td class="num">34 s</td></tr>
+        <tr><td>P 显存占用 均值 / 峰值</td><td class="num">63 / 99%</td><td class="num">46 / 65%</td><td class="num">45 / 64%</td></tr>
+        <tr><td>回收 提交 / 被拒</td><td class="num">709 / 10</td><td class="num">1,027 / 0</td><td class="num">1,016 / 0</td></tr>
+        <tr><td>写入 store 的数据量</td><td class="num">26.8 GB</td><td class="num">51.6 GB</td><td class="num">41.8 GB</td></tr>
+        <tr><td>D 传输时间 中位 / p90</td><td class="num">168 / 393 ms</td><td class="num">197 / 421 ms</td><td class="num">202 / 436 ms</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </div>
+</div>
+
+<div class="charts">
+  <div class="card chart-card">
+    <h4>总复用随时间的变化（每 4 分钟）</h4>
+    <div class="legend" id="leg-total"></div>
+    <div class="chart" id="chart-total"></div>
+    <details><summary>表格视图</summary><div id="table-total"></div></details>
+  </div>
+  <div class="card chart-card">
+    <h4>其中本地命中的份额（每 4 分钟）</h4>
+    <div class="legend" id="leg-local"></div>
+    <div class="chart" id="chart-local"></div>
+    <details><summary>表格视图</summary><div id="table-local"></div></details>
+  </div>
+</div>
+<p class="muted">按步写开 / 关的两条线几乎重合，这正是结论：差别来自去重修复，不来自按步写。修复前，本地命中在第 10–12 分钟就掉到 0：P 回收太慢，下一轮到达时上一轮的页还没回到 P 的前缀缓存，只能从 store 加载，加载又要另占新块，P 越来越满。修复后本地命中一直维持在 10–60%，P 不再被填满，最后 10 分钟复用反而最高。</p>
+
+<h3>3.1 正确性验证（smoke，均通过）</h3>
+<ul>
+<li><b>字节核对</b>：store 加载回来的页与第一次 prefill 写下的页逐字节比对，12K / 32K / 44K 三个 prompt 共 868,868 页，0 差异；store 读回 117,092 次，全部与写入时一致。</li>
+<li><b>闸门是必要的</b>：故意关掉闸门、让写入落在 D 解码期间，store 里出现 23,876 个错误页，全部在 D 写回会落到的那类层；闸门开时同样条件 0 差异。</li>
+<li><b>中间分叉</b>：A 约 44K token，B = A 的前 21K + 新问题，先清空 P 本地缓存。按步写开时 B 从 store 命中 16,384 / 20,480 token（等于期望），关时为 0；P 池加压后结果相同。</li>
+<li><b>精度</b>：store 命中与从头计算的输出分布差（前 5 候选的总变差均值）为 0.04–0.08，与两次从头计算之间的差同量级。</li>
+<li><b>测试</b>：本轮新增单测 23 项全过；完整 CPU 回归 2,004 项通过，失败的 86 项 + 2 个错误与改动前完全相同（已在改动前代码上复跑确认）。</li>
+</ul>
+
+<h3>3.2 结论</h3>
+<ol>
+<li><b>store 适配本身已到天花板附近。</b> 修复后实测总复用 91.7–92.1%，与"这个请求序列在 store 上理论能拿到的"（92.1–92.3%）只差 0–0.4 个点，与理想值（任何更早请求的最长公共前缀，92.7–92.9%）差 0.6–1.1 个点。修复前 E1 与它自己的理论值差 3.3 个点，差在 P 回收慢。</li>
+<li><b>本轮的大幅改善来自重复回收请求去重。</b> 按步写开 / 关两组里同样出现：完成请求 588 → 约 890，吞吐 +35%，首 token 时间 −82%，回收被拒 10 → 0。</li>
+<li><b>按步写在这个负载上没有净收益。</b> 两轮"开减关"分别为 +0.3 / +0.4 个点，在噪声内；store 写入多 23%（约 10 GB / 30 分钟）。原因：AgentX 的下一轮几乎都在上一轮 prompt 的最后两段里分叉，交接导出已经覆盖；模型给出"全部段尾"比"末尾 2 段尾"只多 0.1–0.2 个点。它的价值在"中途分叉多"或"P 长期满载、交接前段尾大量被挤掉"的负载上，而本负载修复后 P 只用到约 45%。</li>
+<li><b>建议</b>：去重修复保留并优先 review；按步写代码保留、开关默认关；AgentX 部署把 D 的暂存区调到 640 MiB。</li>
+</ol>
+
+<!-- ============================================================ -->
+<h2 id="s4">4. 其它值得注意的事</h2>
+
+<div class="card warn">
+<b>需要你处理或决定的</b>
+<ol>
+<li><b>所有改动都未提交。</b> 本轮相对上一版冻结树改了 12 个文件，新增约 620 行代码，外加测试与脚本。按 AGENTS.md 要求需要人工逐行 review。建议拆成两个提交：去重修复（<code>archive_worker.py</code> + 1 项单测）独立先进；按步写及其附属改动（钉页不挡命中、命中探针）其次。</li>
+<li><b>部署参数必须改</b>：D 的 <code>UNIFIED_KV_STAGING_MAX_BYTES</code> 默认值只够约 107 个同时解码的请求。去重修复让 P 变快后，D 并发升到 105–115，两次运行都在第 20–24 分钟因此崩溃（取页时报"暂存区装不下本步最多可能缺的页"，故障码 1002）——与按步写无关，开 / 关两档都崩。调到 640 MiB（多占约 1 GB / 卡）后四次运行都没再出现。harness 已加 <code>UKV_D_STAGING_MAX_BYTES</code>；更好的做法是让引擎按 <code>--max-num-seqs</code> 自动算出所需大小。</li>
+<li><b>一个未定位的致命错误</b>：有一次运行里 P 在交接时报"缺 warm 候选页"后退出（<code>nixl/base_scheduler.py:82</code>）。出事的请求 25 万 token 中有 250,880 个是从 store 加载的，只现算了最后 1,836 个。之前所有运行都没出现过，之后 7 次 p128 运行也没再出现；它发生在本轮没改动过的代码路径上，但在定位前不能断定与按步写无关。建议单独追踪：构造"几乎整段从 store 加载、只算一小段尾巴"的长请求来复现。</li>
+</ol>
+</div>
+
+<div class="card">
+<b>与原生 PD + store 的差距</b>
+<p style="margin:6px 0 0">同一负载下原生 PD（不开 Unified KV，P 开本地前缀缓存 + store）：总复用 92.3–92.4%（本地 84.5% + store 7.9%），完成约 2,250 个请求，吞吐 933–956 tok/s，首 token 平均 18 s。<b>复用率已经追平，但吞吐仍约为原生的三分之一。</b>两边的算子配置不同（原生用 DeepGEMM / FlashMLA，Unified KV 用 Triton），吞吐和首 token 不能直接归因到 store；Unified KV 的设计目标是省 D 端显存，P 端前缀缓存天然被守恒池挤占（原生 P 显存只用 16–17%，这里约 45%）。</p>
+</div>
+
+<div class="card">
+<b>方法上的教训</b>
+<ul>
+<li>这次复用下降，我前后两次从指标推原因并改代码，都被证伪：先以为是"段尾钉页挡住了本地命中"，修了没用；又加了逐请求探针，只看到"上一轮还没回收"，仍不知道为什么。最后在运行中对 P 进程做一次非阻塞栈采样（<code>py-spy record --nonblocking --idle --threads</code>），几分钟就定位到重复解码。<b>以后性能问题先采样，再推机制。</b></li>
+<li><b>单次运行噪声 ≥ 2 个点</b>，±2 点内的差异必须重复运行，并交替执行对照组，避免机器状态影响结果。</li>
+<li><b>指标口径陷阱</b>：<code>store_report.py</code> 的"发送窗口"统计在 P 满载时会被反复调度的查询计数灌大（一次运行最后 2 分钟查询数是正常的 15 倍），分时段分析请用 <code>gap_analysis</code> 的前 28 分钟。<code>kv_cache_usage_perc</code> 在多组布局下取的是各池里占用最高的那个，只能看同一引擎内的趋势。</li>
+</ul>
+</div>
+
+<div class="card">
+<b>已知遗留（与本轮无关，仍然成立）</b>
+<ul>
+<li>非 Unified KV 部署下上游"边算边存"的竞态没修（窗口类块在 prefill 中途回收时，异步写入可能读到新字节），那条路径不要直接用于 DSV4。</li>
+<li>Mooncake 的 TCP 传输在多卡并发时不可靠，生产必须走 RDMA。</li>
+<li>Unified KV 下的跨 TP 共享只在非 Unified 布局上实测过（单机 8 卡放不下 TP=8 的 P 加 D）。</li>
+<li>思考模式默认不复用回答（下一轮会删掉上一轮的思考内容）；带工具的思考模式要求客户端把上一轮的 reasoning 与回答分开回传。</li>
+<li>修复后 D 的传输时间中位数比 E1 高约 30 ms（开 / 关相同，随 D 并发上升），未深究。</li>
+</ul>
+</div>
+
+<div class="card">
+<b>复现与文件位置</b>
+<ul>
+<li>设计与完整记录：<code>pd_dsv4_run/PLAN_mooncake_store_unified_kv.md</code> §9.16（本轮）、§9.1–§9.15（历史）；设计文档 <code>docs/design/unified-kv-conserve-pool-writeback.md</code> §3.10–§3.11。</li>
+<li>冻结代码树：<code>/dockerdata/agentx_repro/trees/headck4</code>（最终版本，含去重修复）；各层改动的 diff 在对应树下（<code>checkpoint_step_write.diff</code>、<code>checkpoint_hit_readers.diff</code>、<code>hit_probe.diff</code>、<code>offer_dedup.diff</code>），重建脚本 <code>pd_dsv4_run/mooncake_store_20261019/freeze_headck*.sh</code>。</li>
+<li>最终对照运行：<code>/dockerdata/agentx_repro/runs/sweep_headck4_final_ck{1,0}_20261025_2346_r{1,2}</code>，脚本 <code>/dockerdata/agentx_repro/sweep_final_ab.sh</code>；栈采样数据在 <code>runs/sweep_headck3_ck1_spy_20261025_1853.spy</code>。</li>
+<li>smoke：<code>pd_dsv4_run/mooncake_store_20261019/queue_ck.sh</code>（中间分叉驱动 <code>midfork_driver.py</code>），结果目录 <code>CK_*</code>、<code>CK2_*</code>。</li>
+<li>所有执行过的命令与结果：仓库根目录 <code>history_command</code>。</li>
+</ul>
+</div>
+
+<div id="tip" role="tooltip"></div>
+</div>
+</div>
+
+<script>
+(function () {
+  const root = document.querySelector('.viz-root');
+  const css = (v) => getComputedStyle(root).getPropertyValue(v).trim();
+  const tip = document.getElementById('tip');
+  function showTip(html, x, y) {
+    tip.innerHTML = html; tip.style.display = 'block';
+    const r = tip.getBoundingClientRect();
+    let left = x + 14, top = y + 14;
+    if (left + r.width > window.innerWidth - 8) left = x - r.width - 14;
+    if (top + r.height > window.innerHeight - 8) top = y - r.height - 14;
+    tip.style.left = left + 'px'; tip.style.top = top + 'px';
+  }
+  function hideTip() { tip.style.display = 'none'; }
+  const NS = 'http://www.w3.org/2000/svg';
+  function el(tag, attrs, parent) {
+    const e = document.createElementNS(NS, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+  function txt(parent, x, y, s, attrs) {
+    const t = el('text', Object.assign({ x, y }, attrs || {}), parent);
+    t.textContent = s; return t;
+  }
+  function table(hostId, head, rows) {
+    let s = '<table><thead><tr>' + head.map((c, i) => `<th class="${i ? 'num' : ''}">${c}</th>`).join('') + '</tr></thead><tbody>';
+    for (const r of rows) s += '<tr>' + r.map((c, i) => `<td class="${i ? 'num' : ''}">${c}</td>`).join('') + '</tr>';
+    document.getElementById(hostId).innerHTML = s + '</tbody></table>';
+  }
+
+  const evo = [
+    ['首版：回收后导出（10 s 超时）', 79.4, '2026-10-20'],
+    ['修驱逐环 + 行元数据（60 s 超时）', 86.6, '2026-10-21'],
+    ['加交接时导出 + 闸门（E1）', 88.7, '2026-10-24'],
+    ['再加按步写，去重修复前（C1）', 84.7, '2026-10-25'],
+    ['去重修复，按步写关（2 次均值）', 91.8, '2026-10-26'],
+    ['去重修复，按步写开（2 次均值）', 92.1, '2026-10-26'],
+  ];
+  const REF = 92.4;
+  function drawEvo() {
+    const host = document.getElementById('chart-evo'); host.innerHTML = '';
+    const W = 540, rowH = 34, top = 26, left = 222, right = 40, bottom = 30;
+    const H = top + evo.length * rowH + bottom;
+    const lo = 75, hi = 95;
+    const x = (v) => left + (v - lo) / (hi - lo) * (W - left - right);
+    const svg = el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': '各版本总复用点图' }, host);
+    for (let t = lo; t <= hi; t += 5) {
+      el('line', { x1: x(t), x2: x(t), y1: top - 4, y2: H - bottom, stroke: css('--grid'), 'stroke-width': 1 }, svg);
+      txt(svg, x(t), H - bottom + 18, t + '%', { 'text-anchor': 'middle', 'font-size': 12, fill: css('--text-muted') });
+    }
+    el('line', { x1: x(REF), x2: x(REF), y1: top - 8, y2: H - bottom, stroke: css('--text-secondary'), 'stroke-width': 1.5 }, svg);
+    txt(svg, x(REF) + 4, top - 12, '原生 PD + store 92.4%', { 'text-anchor': 'end', 'font-size': 11.5, fill: css('--text-secondary') });
+    evo.forEach((d, i) => {
+      const cy = top + i * rowH + rowH / 2;
+      txt(svg, left - 12, cy + 4, d[0], { 'text-anchor': 'end', 'font-size': 12.5, fill: css('--text-primary') });
+      el('line', { x1: x(lo), x2: x(d[1]), y1: cy, y2: cy, stroke: css('--axis'), 'stroke-width': 1 }, svg);
+      el('circle', { cx: x(d[1]), cy, r: 5.5, fill: css('--series-1'), stroke: css('--surface-1'), 'stroke-width': 2 }, svg);
+      const after = d[1] < 88;
+      txt(svg, after ? x(d[1]) + 12 : x(d[1]) - 12, cy + 4, d[1].toFixed(1) + '%',
+        { 'text-anchor': after ? 'start' : 'end', 'font-size': 12.5, 'font-weight': 600, fill: css('--text-primary') });
+      const hit = el('rect', { x: 0, y: cy - rowH / 2, width: W, height: rowH, fill: 'transparent' }, svg);
+      hit.addEventListener('mousemove', (e) => showTip(`<div style="font-weight:600;margin-bottom:2px">${d[0]}</div><div class="row"><span class="key"><i style="background:${css('--series-1')}"></i>总复用</span><b>${d[1].toFixed(1)}%</b></div><div class="muted">${d[2]}</div>`, e.clientX, e.clientY));
+      hit.addEventListener('mouseleave', hideTip);
+    });
+    table('table-evo', ['版本', '总复用', '日期'], evo.map((d) => [d[0], d[1].toFixed(1) + '%', d[2]]));
+  }
+
+  const slices = ['0–4', '4–8', '8–12', '12–16', '16–20', '20–24', '24–28', '28–30'];
+  const series = [
+    { key: 'E1 修复前（按步写关）', color: '--series-1',
+      total: [90.4, 91.4, 95.4, 90.5, 89.7, 85.9, 82.3, 79.2], local: [60.9, 63.0, 46.8, 4.9, 1.6, 0.0, 0.0, 0.0] },
+    { key: 'C1 修复前（按步写开）', color: '--series-2',
+      total: [93.1, 90.9, 95.2, 84.3, 73.7, 83.3, 77.6, 58.5], local: [41.0, 17.7, 12.8, 0.0, 0.0, 0.0, 0.0, 0.0] },
+    { key: '修复后 · 按步写开（2 次均值）', color: '--series-3',
+      total: [92.7, 93.9, 91.1, 91.7, 86.3, 94.5, 92.2, 93.6], local: [56.4, 54.2, 42.9, 29.8, 38.1, 31.1, 20.5, 10.6] },
+    { key: '修复后 · 按步写关（2 次均值）', color: '--series-4',
+      total: [90.7, 93.7, 91.0, 91.5, 84.6, 94.6, 92.2, 93.6], local: [61.4, 54.9, 45.4, 34.8, 39.9, 26.8, 17.6, 16.4] },
+  ];
+  function legend(id) {
+    document.getElementById(id).innerHTML = series.map((s) => `<span><i style="background:${css(s.color)}"></i>${s.key}</span>`).join('');
+  }
+  function drawLine(hostId, field, lo, hi, step) {
+    const host = document.getElementById(hostId); host.innerHTML = '';
+    const W = 540, H = 270, left = 44, right = 14, top = 12, bottom = 36;
+    const x = (i) => left + i * (W - left - right) / (slices.length - 1);
+    const y = (v) => top + (hi - v) / (hi - lo) * (H - top - bottom);
+    const svg = el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': '分时段折线图' }, host);
+    for (let t = lo; t <= hi; t += step) {
+      el('line', { x1: left, x2: W - right, y1: y(t), y2: y(t), stroke: t === lo ? css('--axis') : css('--grid'), 'stroke-width': 1 }, svg);
+      txt(svg, left - 8, y(t) + 4, t + '%', { 'text-anchor': 'end', 'font-size': 12, fill: css('--text-muted') });
+    }
+    slices.forEach((s, i) => txt(svg, x(i), H - bottom + 17, s, { 'text-anchor': 'middle', 'font-size': 12, fill: css('--text-muted') }));
+    txt(svg, W - right, H - 2, '发送窗口内的分钟', { 'text-anchor': 'end', 'font-size': 11.5, fill: css('--text-muted') });
+    const cross = el('line', { x1: 0, x2: 0, y1: top, y2: H - bottom, stroke: css('--axis'), 'stroke-width': 1, visibility: 'hidden' }, svg);
+    for (const s of series) {
+      const d = s[field].map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(Math.max(lo, v)).toFixed(1)}`).join(' ');
+      el('path', { d, fill: 'none', stroke: css(s.color), 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, svg);
+      const last = s[field].length - 1;
+      el('circle', { cx: x(last), cy: y(Math.max(lo, s[field][last])), r: 4, fill: css(s.color), stroke: css('--surface-1'), 'stroke-width': 2 }, svg);
+    }
+    const dots = series.map((s) => el('circle', { r: 4.5, fill: css(s.color), stroke: css('--surface-1'), 'stroke-width': 2, visibility: 'hidden' }, svg));
+    const hit = el('rect', { x: left, y: top, width: W - left - right, height: H - top - bottom, fill: 'transparent' }, svg);
+    hit.addEventListener('mousemove', (e) => {
+      const pt = svg.createSVGPoint(); pt.x = e.clientX; pt.y = e.clientY;
+      const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+      const i = Math.max(0, Math.min(slices.length - 1, Math.round((p.x - left) / ((W - left - right) / (slices.length - 1)))));
+      cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
+      series.forEach((s, k) => { dots[k].setAttribute('cx', x(i)); dots[k].setAttribute('cy', y(Math.max(lo, s[field][i]))); dots[k].setAttribute('visibility', 'visible'); });
+      const rows = series.map((s) => `<div class="row"><span class="key"><i style="background:${css(s.color)}"></i>${s.key}</span><b>${s[field][i].toFixed(1)}%</b></div>`).join('');
+      showTip(`<div style="font-weight:600;margin-bottom:2px">第 ${slices[i]} 分钟</div>${rows}`, e.clientX, e.clientY);
+    });
+    hit.addEventListener('mouseleave', () => { hideTip(); cross.setAttribute('visibility', 'hidden'); dots.forEach((d) => d.setAttribute('visibility', 'hidden')); });
+  }
+  function drawAll() {
+    drawEvo();
+    legend('leg-total'); legend('leg-local');
+    drawLine('chart-total', 'total', 55, 100, 5);
+    drawLine('chart-local', 'local', 0, 70, 10);
+    const head = ['分钟', ...series.map((s) => s.key)];
+    table('table-total', head, slices.map((sl, i) => [sl, ...series.map((s) => s.total[i].toFixed(1) + '%')]));
+    table('table-local', head, slices.map((sl, i) => [sl, ...series.map((s) => s.local[i].toFixed(1) + '%')]));
+  }
+  drawAll();
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', drawAll);
+})();
+</script>
+</body>
+</html>

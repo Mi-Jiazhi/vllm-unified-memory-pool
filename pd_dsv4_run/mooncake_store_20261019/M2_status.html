@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Mooncake Store × Unified KV：M2 完成状态（2026-10-20）</title>
+<style>
+  :root {
+    --bg: #0f1420; --card: #1a2233; --line: #2b3a55;
+    --ok: #3fb970; --warn: #e6a23c; --bad: #e0504d; --info: #4a9eff;
+    --txt: #dbe4f0; --dim: #8fa0bd; --accent: #7c5cff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--txt);
+         font: 14px/1.7 "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 32px 20px 80px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  h2 { font-size: 19px; margin: 40px 0 14px; padding-left: 12px;
+       border-left: 4px solid var(--accent); }
+  h3 { font-size: 15px; margin: 22px 0 8px; color: var(--dim); }
+  .sub { color: var(--dim); margin-bottom: 24px; }
+  .card { background: var(--card); border: 1px solid var(--line);
+          border-radius: 10px; padding: 18px 20px; margin: 12px 0; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; }
+  th, td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--line); }
+  th { color: var(--dim); font-weight: 600; white-space: nowrap; }
+  td { font-variant-numeric: tabular-nums; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); }
+  .bad { color: var(--bad); } .info { color: var(--info); }
+  .dim { color: var(--dim); }
+  code { background: #101828; padding: 1px 6px; border-radius: 4px;
+         color: #9ecbff; font-size: 12.5px; }
+  .tag { display: inline-block; padding: 1px 9px; border-radius: 20px;
+         font-size: 12px; border: 1px solid; margin-right: 6px; }
+  .tag.ok { border-color: var(--ok); } .tag.warn { border-color: var(--warn); }
+  .tag.bad { border-color: var(--bad); } .tag.info { border-color: var(--info); }
+  .grid { display: grid; gap: 14px; }
+  .g3 { grid-template-columns: repeat(3, 1fr); }
+  .g2 { grid-template-columns: repeat(2, 1fr); }
+  .stat { text-align: center; padding: 14px; }
+  .stat .n { font-size: 30px; font-weight: 700; }
+  .stat .l { color: var(--dim); font-size: 12.5px; }
+  .bar { height: 10px; border-radius: 5px; background: #101828;
+         position: relative; margin: 4px 0; }
+  .bar > i { position: absolute; inset: 0; border-radius: 5px;
+             background: var(--info); }
+  .bar > i.ok { background: var(--ok); } .bar > i.warn { background: var(--warn); }
+  .bar > i.bad { background: var(--bad); } .bar > i.accent { background: var(--accent); }
+  .flow { display: flex; align-items: stretch; gap: 0; margin: 16px 0;
+          flex-wrap: wrap; }
+  .node { background: #101828; border: 1px solid var(--line); border-radius: 8px;
+          padding: 10px 14px; flex: 1; min-width: 130px; text-align: center; }
+  .node b { display: block; margin-bottom: 4px; }
+  .node small { color: var(--dim); display: block; line-height: 1.5; }
+  .arrow { align-self: center; color: var(--accent); font-size: 22px;
+           padding: 0 10px; font-weight: 700; }
+  .commit { font-family: monospace; font-size: 12.5px; color: #9ecbff; }
+  ol.steps > li { margin: 14px 0; }
+  .note { background: #12233b; border: 1px solid #1f3f66; border-radius: 8px;
+          padding: 12px 16px; margin: 12px 0; font-size: 13px; }
+  .alert { background: #331d1d; border: 1px solid #5c2a2a; border-radius: 8px;
+           padding: 12px 16px; margin: 12px 0; font-size: 13px; }
+  .krow { display: flex; gap: 10px; align-items: baseline; margin: 3px 0; }
+  .krow .k { min-width: 120px; color: var(--dim); font-size: 12.5px; }
+  svg { display: block; margin: 8px auto; max-width: 100%; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Mooncake Store × Unified KV P/D：M2 完成状态</h1>
+<div class="sub">2026-10-20 · 仓库 <code>vllm-unified-memory-pool</code> · 计划文档 <code>pd_dsv4_run/PLAN_mooncake_store_unified_kv.md</code> §9</div>
+
+<h2>1. 一句话总览</h2>
+<div class="card">
+  <b>M1（prompt 导出）与 M2（生成内容导出 + 补写）均已完成并提交。</b>
+  多轮聊天 / 带工具的对话，第二轮可以从 store 命中到<b>第一轮回答的结尾</b>；
+  思考模式按设计只保存 prompt。性能代价 TTFT <b class="ok">+1.9%</b>（预算 2%）。
+  两项未完成：内存压力下导出率 84%（非 ~100%）、压力下第二轮 P 本地复用经常消失（根因查到一半）。
+</div>
+<div class="grid g3">
+  <div class="card stat"><div class="n ok">7 项</div><div class="l">§5 M2 验收中达成 5 项</div></div>
+  <div class="card stat"><div class="n ok">0 页</div><div class="l">字节不一致（约 120K–440K 页 × 3 次）</div></div>
+  <div class="card stat"><div class="n warn">2 项</div><div class="l">未达标（导出率、压力下本地复用）</div></div>
+</div>
+
+<h2>2. 系统架构与导出流程</h2>
+<div class="card">
+  <div class="flow">
+    <div class="node"><b class="info">P（prefill）</b>
+      <small>MultiConnector[Nixl, MooncakeStore]<br>conserve pool · 按层切片地址<br>restore 提交点 = 稳定导出点</small></div>
+    <div class="arrow">⇄</div>
+    <div class="node"><b class="info">D（decode）</b>
+      <small>生成 KV 只在这里<br>保留窗口尾块（最新生成边界）<br>restore 时多写生成页 + g0 补写页</small></div>
+    <div class="arrow">→</div>
+    <div class="node"><b class="warn">restore 事务</b>
+      <small>OFFER → prepare → P 本地复制<br>→ ACCEPT(writes) → D NIXL 写<br>→ done → cache_blocks → finalize</small></div>
+    <div class="arrow">→</div>
+    <div class="node"><b class="ok">合成请求</b>
+      <small>ukv-export:&lt;id&gt;<br>共享原请求 prompt 页（默认）<br>replay_tokens = 边界 + 1</small></div>
+    <div class="arrow">→</div>
+    <div class="node"><b class="ok">Mooncake store</b>
+      <small>RDMA · 独立 pool owner<br>key = (group, hash)@tp_rank:0<br>只存 replay 边界的页</small></div>
+  </div>
+  <div class="krow"><span class="k">保存策略</span><span>全局开关 <code>UNIFIED_KV_STORE_GENERATED</code> ＞ proxy 请求标志 <code>ukv_store_generated</code> ＞ prompt 结尾启发式</span></div>
+  <div class="krow"><span class="k">T10 补写</span><span>钉不住的 g0 prompt 页由 D 在 restore 内写入新块；SWA prompt 尾块 D 不持有，无法补写</span></div>
+  <div class="krow"><span class="k">partial 尾页</span><span>store export 开启时强制 warm（否则 D 追加进该页的生成 KV 被丢弃）</span></div>
+</div>
+
+<h2>3. 端到端验证结果</h2>
+
+<h3>3.1 多轮对话：第二轮 store 命中（每段对话后清空 store，第二轮前清空 P 本地缓存）</h3>
+<div class="card">
+<table>
+  <tr><th>prompt</th><th>模式</th><th>第一轮 prompt / 生成</th><th>第二轮命中</th>
+      <th>只到 prompt 边界（M1）</th><th>回答边界（M2 目标）</th></tr>
+  <tr><td>12K</td><td>chat</td><td>12090 / 494</td><td class="ok">12544 ✓</td><td class="dim">12032</td><td>12544</td></tr>
+  <tr><td>12K</td><td>thinking</td><td>12090 / 512</td><td>12032</td><td class="dim">12032</td><td class="dim">不保存（设计）</td></tr>
+  <tr><td>12K</td><td>tools</td><td>12361 / 104</td><td>12288</td><td class="dim">12288</td><td>12288</td></tr>
+  <tr><td>32K</td><td>chat</td><td>31354 / 467</td><td class="ok">31744 ✓</td><td class="dim">31232</td><td>31744</td></tr>
+  <tr><td>32K</td><td>thinking</td><td>31354 / 512</td><td>31232</td><td class="dim">31232</td><td class="dim">不保存（设计）</td></tr>
+  <tr><td>32K</td><td>tools</td><td>31625 / 512</td><td class="ok">32000 ✓</td><td class="dim">31488</td><td>32000</td></tr>
+  <tr><td>44K</td><td>chat</td><td>44132 / 421</td><td class="ok">44544 ✓</td><td class="dim">44032</td><td>44544</td></tr>
+  <tr><td>44K</td><td>thinking</td><td>44132 / 512</td><td>44032</td><td class="dim">44032</td><td class="dim">不保存（设计）</td></tr>
+  <tr><td>44K</td><td>tools</td><td>44403 / 140</td><td>44288</td><td class="dim">44288</td><td>44288</td></tr>
+</table>
+<div class="dim">回答长度按 256 对齐向下取整；tools 12K/44K 的回答不足以跨过下一个边界，与 M1 相等。</div>
+</div>
+
+<h3>3.2 字节与精度</h3>
+<div class="grid g2">
+  <div class="card">
+    <b>字节一致</b><br>
+    <span class="ok">store 往返约 355K 次 get × 3 次运行，全部 = 最近一次 put；</span><br>
+    <span class="ok">store 加载的 prompt 页 vs 首次 prefill：119,820 / 311,556 / 438,788 页，0 不同。</span>
+  </div>
+  <div class="card">
+    <b>精度（top-5 TV，store 命中 vs 同实例完整 prefill）</b><br>
+    与"只复用 prompt"同一噪声范围（chat 首 token 是近似平局，只复用 prompt 时 TV 也达 0.50–0.72）；样本每组 3 段对话。
+  </div>
+</div>
+
+<h3>3.3 性能（无复用负载：32 条不同 16K prompt，并发 8，128 token）</h3>
+<div class="card">
+<table>
+  <tr><th>运行</th><th>代码</th><th>TTFT 均值</th><th>吞吐</th><th>TPOT 均值 / p90</th><th>TTFT 相对 store 关</th></tr>
+  <tr><td>PB2</td><td>store 关</td><td>12.52 s</td><td>0.522 req/s</td><td>12.18 / 12.73 ms</td><td class="dim">基准</td></tr>
+  <tr><td>PA2</td><td>M1</td><td>12.62 s</td><td>0.520 req/s</td><td>11.89 / 12.34 ms</td><td class="ok">+0.9%</td></tr>
+  <tr><td>PA9</td><td>M2 代码，export 关</td><td>12.63 s</td><td>0.519 req/s</td><td>11.85 / 12.89 ms</td><td class="ok">+0.9%</td></tr>
+  <tr><td>PA4 / PA7</td><td>M2 初版（复制）</td><td>12.89 s</td><td>0.508 req/s</td><td>12.21 ms</td><td class="warn">+3.0%</td></tr>
+  <tr><td><b>PA11</b></td><td><b>最终（共享 + 计划瘦身）</b></td><td><b>12.75 s</b></td><td><b>0.514 req/s</b></td><td><b>11.77 / 12.78 ms</b></td><td class="ok"><b>+1.9% ✓</b></td></tr>
+</table>
+<svg width="720" height="180" viewBox="0 0 720 180">
+  <text x="10" y="18" fill="#8fa0bd" font-size="12">TTFT 均值（秒）与相对 store 关的增幅</text>
+  <g font-size="11.5" fill="#dbe4f0">
+    <text x="0" y="55">PB2 store 关</text>
+    <text x="0" y="85">PA2 M1</text>
+    <text x="0" y="115">PA4 M2 初版</text>
+    <text x="0" y="145">PA11 最终</text>
+  </g>
+  <g>
+    <rect x="110" y="42" width="501" height="18" rx="3" fill="#4a9eff"/>
+    <rect x="110" y="72" width="505" height="18" rx="3" fill="#3fb970"/>
+    <rect x="110" y="102" width="516" height="18" rx="3" fill="#e6a23c"/>
+    <rect x="110" y="132" width="510" height="18" rx="3" fill="#3fb970"/>
+    <line x1="610" y1="30" x2="610" y2="165" stroke="#e0504d" stroke-dasharray="4 3" stroke-width="1.5"/>
+    <text x="616" y="38" fill="#e0504d" font-size="11">+2% 预算线</text>
+  </g>
+  <g font-size="11.5" fill="#dbe4f0" text-anchor="end">
+    <text x="601" y="56">12.52</text><text x="605" y="86">12.62</text>
+    <text x="616" y="116">12.89</text><text x="610" y="146">12.75</text>
+  </g>
+</svg>
+<div class="note">开销主因经 py-spy 定位：P 的 worker 主线程解码、校验 D 的 restore 计划从 2.6% 升到 8.3%。
+修复：计划只带生成 token 不带哈希链（P 自算）；41 层 group 的页只列一次；只校验一次；合成请求默认共享原请求 prompt 页。</div>
+</div>
+
+<h3>3.4 内存压力（PR3 负载：distinct 16×8K + multiturn 8×12K + abort 8×12K 各两轮，P ≈ 100K token）</h3>
+<div class="card">
+<table>
+  <tr><th>运行</th><th>代码阶段</th><th>生成导出填满</th><th>有 store 前缀的请求</th><th>第二轮 P 本地命中</th></tr>
+  <tr><td>PR3</td><td>M1</td><td class="dim">—</td><td>31/56（55%）</td><td>7/8</td></tr>
+  <tr><td>PR4</td><td>M2 初版</td><td class="bad">3/33（异步调度边界 bug）</td><td>34/56（61%）</td><td>8/8</td></tr>
+  <tr><td>PR5</td><td>+缺失页诊断</td><td class="bad">2/33（partial 尾页无来源）</td><td>31/56（55%）</td><td>5/8</td></tr>
+  <tr><td>PR6</td><td>+尾页强制 warm</td><td>33/33</td><td>47/56（84%）</td><td class="bad">0/8</td></tr>
+  <tr><td>PR7</td><td>+去重复 key</td><td>33/33</td><td>49/56（88%）</td><td>7/8</td></tr>
+  <tr><td>PR14/15</td><td>最终</td><td>33/33（各 3 个钉不住）</td><td>47/56（84%）</td><td class="bad">0/8</td></tr>
+</table>
+<div class="bar" style="margin:10px 0 2px"><i class="warn" style="width:55%"></i></div><div class="dim">M1 导出率 55%</div>
+<div class="bar" style="margin:2px 0 10px"><i class="ok" style="width:84%"></i></div><div class="dim">M2 最终 84%（剩 12% 全是 SWA prompt 尾块丢失，D 无法补写）</div>
+</div>
+
+<h2>4. 遗留问题：压力下第二轮的 P 本地命中</h2>
+<div class="alert">
+<b>现象：</b>生成导出大量填满后，第二轮（12K 多轮）在 P 上的本地命中经常 0/8；M1 与导出大多没填满时为 5–8/8。
+已排除"块被占用"——第二轮 lookup 全是 <b>absent</b>（块已被驱逐），没有一次 busy。
+全有或全无来自级联：第一个请求不中 → 做完整 12K prefill → 挤掉其余请求的前缀。
+</div>
+<div class="card">
+<table>
+  <tr><th>partial 尾页策略</th><th>运行（≥2 次 / 组）</th><th>第二轮命中（请求数 / 8）</th></tr>
+  <tr><td>不强制 warm（M1 / M2 修正前 / 实验关闭）</td><td>PR3、PR13、PR4、PR5、PR17</td><td class="ok">8、7、5、5、5</td></tr>
+  <tr><td>强制 warm（替换或额外加一页）</td><td>PR6–PR8、PR10–PR12、PR14–PR16、PR18–19</td><td class="bad">9 次 0、2 次 7</td></tr>
+</table>
+<div class="dim">复制 / 共享、替换 / 额外加页都不改变这个相关性；单次运行对调度时序极敏感（加几毫秒就能翻转），故每组至少两次。下一步要记录每次驱逐的发起方。</div>
+</div>
+
+<h2>5. 提交清单</h2>
+<div class="card">
+<table>
+  <tr><th>commit</th><th>内容</th></tr>
+  <tr><td class="commit">33a2946a9a<br>8a95bfa0f7</td><td>M1：finalize 事件导出、Mooncake save_on_finalize、实验记录（§9.1–9.6）</td></tr>
+  <tr><td class="commit">24062a9f41<br>585fbe9bff</td><td>M2：窗口尾块保留、restore 尾部扩展 + 合成请求、保存策略、T10 补写、partial 尾页强制 warm、去重复 key；实验记录（§9.7）</td></tr>
+  <tr><td class="commit">599b1a85ab<br>1b4b6975c9</td><td>M2 性能：共享 prompt 页、计划瘦身、只校验一次；本地复用排查记录</td></tr>
+  <tr><td class="commit">8a0ddb1105</td><td>交接文档（§9.9：默认值、验收、下一步、复现命令、坑）</td></tr>
+</table>
+<div class="dim">工作区无未提交代码；GPU 空闲；CPU 回归 2,099 通过 / 88 个失败与既有基线完全一致。</div>
+</div>
+
+<h2>6. 下一步（按优先级）</h2>
+<div class="card">
+<ol class="steps">
+  <li><b class="warn">【根因，进行中】压力下第二轮 P 本地复用消失。</b>
+    已知：驱逐（非占用）；触发条件是强制 partial 尾页 warm。
+    待做：在两条驱逐路径上加计数并记录块归属——
+    ① P 新分配复用空闲块：<code>BlockPool.get_new_blocks → _maybe_evict_cached_block</code>；
+    ② D writeback 换掉 P 槽位后去 key：<code>_apply_unified_kv_swapped_block_evictions → evict_block_keys</code>。
+    对照组用 <code>UKV_FORCE_TAIL_COLD=1</code>；每组至少跑两次；记录要轻（参考 <code>UKV_LOOKUP_TRACE=light</code>）。</li>
+  <li><b>【结构性修复候选】P 在 handoff 后持有 prompt 边界的 g0 页与窗口尾块直到 restore。</b>
+    预期同时提高导出率（压力下放弃的 7–9 个全是 <code>repair_window_tail_lost</code>）并缓解第 1 条；代价是 P 有效容量，需量化。</li>
+  <li><b>【依赖 1】partial 尾页是否对所有部署强制 warm。</b>
+    restore-only 部署下 D 写进冷尾页的生成 KV（≤63 token）被丢弃，之后稀疏注意力可能读到旧字节——这是 M2 中发现的基础问题，先解决第 1 条再定。</li>
+  <li><b>【环境受限】跨 TP 共享验证。</b> 需要多于 8 卡；DSV4 单 KV 头，key 已与 TP 无关，预期可直接命中，待验证。</li>
+</ol>
+</div>
+
+<h2>7. 复现速查（<code>pd_dsv4_run/mooncake_store_20261019/</code>）</h2>
+<div class="card">
+<pre style="white-space:pre-wrap;font-size:12.5px;line-height:1.9"># 多轮对话（正确性 + store 往返）
+UKV_DRIVER=$PWD/multiturn_driver.py bash run_pd.sh &lt;name&gt; 1 1 1 1 1 UKV_STORE_FRESH=1 \
+  UKV_MC_SHA=$PWD/&lt;name&gt;/sha "UKV_MT_LENGTHS=12000 32000 44000" "UKV_MT_MODES=chat thinking tools"
+
+# 并发 + 内存压力（导出率、第二轮本地复用）
+UKV_DRIVER=$APC/concurrency_driver.py bash run_pd.sh &lt;name&gt; 1 1 1 1 1 UKV_STORE_FRESH=1 \
+  UKV_P_BLOCKS=38000 "UKV_CC_SCENARIOS=distinct:16:8000 multiturn:8:12000 abort:8:12000"
+
+# 性能（无复用，与 PA2/PB2/PA11 对比；置换关）
+UKV_DRIVER=$PWD/combo_driver.py bash run_pd.sh &lt;name&gt; 1 1 0 1 1 UKV_STORE_FRESH=1 \
+  "UKV_COMBO_DRIVERS=$APC/perf_driver.py $PWD/export_driver.py" UKV_PERF_OUT=$PWD/&lt;name&gt;/perf.jsonl \
+  UKV_PERF_WORKLOADS=distinct:32:1:16000 UKV_PERF_CONCURRENCY=8 "UKV_EXPORT_LENGTHS=12000 32000 44000"</pre>
+<div class="dim">坑：store 跨启动保留（不清空会混入旧 key，记得 UKV_STORE_FRESH=1）；引擎启动中不要改 vllm/ 代码；
+排队脚本的 GPU 空闲等待只等 3 分钟；CPU 回归失败基线 88 个（apc_restore_20261017/tools/cpu_regress_preexisting_failures.txt）。</div>
+</div>
+
+</div>
+</body>
+</html>
