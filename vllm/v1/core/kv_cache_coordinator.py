@@ -211,6 +211,13 @@ class KVCacheCoordinator(ABC):
             if bundled_group_ids
             else None
         )
+        if (
+            self.bundle_allocator is not None
+            and not self.bundle_allocator.external_hits
+        ):
+            # install_hit_blocks requires every sibling's hit at a position to
+            # be the same block; with external hits each layer keeps its own.
+            self.block_pool.set_bundle_group_ids(bundled_group_ids)
         manager_block_pools = tuple(
             self.block_pool.get_or_create_namespace(
                 group_policy.group_id,

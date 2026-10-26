@@ -254,6 +254,22 @@ class BlockPool:
         self.metrics_collector = metrics_collector
         self.namespace_pools: dict[int, BlockPoolNamespace] = {}
         self._namespace_owner_by_block_object: dict[int, BlockPoolNamespace] = {}
+        # Groups whose pages at one position live in one physical block, so a
+        # hit must resolve all of them to that block (see set_bundle_group_ids).
+        self.bundle_group_ids: tuple[int, ...] = ()
+        self._bundle_group_set: frozenset[int] = frozenset()
+
+    def set_bundle_group_ids(self, group_ids: Iterable[int]) -> None:
+        """Make prefix hits resolve these groups to one shared block.
+
+        Each group registers its own ``(hash, group_id)`` key on the shared
+        block, and a key can have duplicate copies (the same prefix computed
+        by concurrent requests). A slot overwrite drops one group's key and a
+        restore re-registers it, so the groups' copies can differ in set and
+        order; resolving each key on its own may then pick different blocks.
+        """
+        self.bundle_group_ids = tuple(sorted(group_ids))
+        self._bundle_group_set = frozenset(self.bundle_group_ids)
 
     def get_or_create_namespace(
         self,
@@ -308,7 +324,15 @@ class BlockPool:
             The cached blocks if exists, or None.
         """
         cached_blocks = []
+        bundle_block: KVCacheBlock | None = None
         for group_id in kv_cache_group_ids:
+            if group_id in self._bundle_group_set:
+                if bundle_block is None:
+                    bundle_block = self._get_bundle_block(block_hash)
+                    if bundle_block is None:
+                        return None
+                cached_blocks.append(bundle_block)
+                continue
             block_hash_with_group_id = make_block_hash_with_group_id(
                 block_hash, group_id
             )
@@ -323,6 +347,20 @@ class BlockPool:
                 return None
             cached_blocks.append(block)
         return cached_blocks
+
+    def _get_bundle_block(self, block_hash: BlockHash) -> KVCacheBlock | None:
+        """Return the first eligible block keyed for every bundle group."""
+        cache = self.cached_block_hash_to_block
+        keys = [
+            make_block_hash_with_group_id(block_hash, group_id)
+            for group_id in self.bundle_group_ids
+        ]
+        for block in cache.get_all_blocks(keys[0]):
+            if self.require_free_cache_hits and block.ref_cnt != 0:
+                continue
+            if all(cache.contain(key, block.block_id) for key in keys[1:]):
+                return block
+        return None
 
     def cache_full_blocks(
         self,
