@@ -956,14 +956,13 @@ class PeerFetchSession:
             **masks,
         )
         # Step 5: the side stream may only start waiting for completion after
-        # the request is visible, so it waits on an event recorded here.
-        # current_stream is queried once: the Stream object construction is
-        # ~1us of host time this hot path pays per layer otherwise.
-        stream = torch.cuda.current_stream(self._device)
+        # the request is visible, so it waits on an event recorded here. The
+        # native recorder takes the raw handle, which skips building a Stream
+        # wrapper (~9us per layer under stack profiling).
         if self._ordered_events:
-            self._ext.record_published(stream.cuda_stream)
+            self._ext.record_published(torch._C._cuda_getCurrentRawStream(self._device))
         else:
-            self._published.record(stream)
+            self._published.record(torch.cuda.current_stream(self._device))
         return offsets, page_ids, total, fetch_seq
 
     # --- Phase B-1: backend publish (plan §6) ------------------------------ #

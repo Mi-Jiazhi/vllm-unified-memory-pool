@@ -976,6 +976,125 @@ def test_dsv32_split_decoder_pads_q_written_into_its_buffer_in_place(dsv32_decod
     assert decoder.padded_q_target(rows, 64, dim, q.dtype, q.device) is None
 
 
+@pytest.mark.parametrize("with_io", [False, True])
+@pytest.mark.parametrize("segment_fill", [False, True])
+def test_dsv32_split_segment_graph_replays_io_and_fill(
+    dsv32_decoder, monkeypatch, segment_fill, with_io
+):
+    """The segment graph (with the caller's pre/post and the inline fill when
+    folded in) replays bit-exactly what the same launches do eagerly."""
+    from vllm.v1.unified_kv import sparse_mla_split
+
+    monkeypatch.setattr(sparse_mla_split, "_SEGMENT_FILL", segment_fill)
+    decoder, buffer = dsv32_decoder
+    s = Scenario(DSV32, 21, POLICY_LRU)
+    tables = buffer.tables()
+    for name in ("tags", "last", "score", "blocks", "row_ids"):
+        getattr(tables, name).copy_(_cuda(getattr(s, name)))
+    ukv = SimpleNamespace(
+        num_decodes=DSV32.num_reqs,
+        token_to_req=_cuda(s.token_to_req),
+        is_valid=_cuda(s.is_valid),
+        seq_lens=_cuda(s.seq_lens),
+    )
+    topk, block_table = _cuda(s.topk), _cuda(s.block_table)
+    args = decoder._token_buffer_args(ukv)
+    miss, glob, lens = decoder._detect(
+        topk, block_table, ukv.token_to_req, ukv.is_valid, DSV32.page, args
+    )
+    remote_indices, remote_lens = _staging_plan(s, miss.is_remote.cpu().numpy())
+    kv, staging = _fill_buffers(DSV32, np.random.default_rng(22))
+    kv_cache = _layer_view(DSV32, kv, LAYER * DSV32.kv_page_bytes, DSV32.kv_stride)
+    session = SimpleNamespace(
+        _control_ptr=1, _request_ptr=2, wait_completion_in_stream=lambda: None
+    )
+    prepared = SimpleNamespace(
+        ticket=SimpleNamespace(
+            session=session,
+            supports_in_graph_wait=True,
+            mark_ordered_in_graph=lambda: None,
+        ),
+        remote_indices=_cuda(remote_indices).unsqueeze(1),
+        remote_lens=_cuda(remote_lens),
+        staging_cache=_layer_view(DSV32, staging, 0, DSV32.staging_stride),
+        consumed_event=None,
+    )
+    fetch = sparse_mla_split._SplitFetch(
+        context=None,
+        provider=SimpleNamespace(
+            wait_host=lambda prepared: None,
+            release_after_current_stream=lambda prepared, **_: None,
+        ),
+        kv_cache=kv_cache,
+        topk_indices=topk,
+        block_table=block_table,
+        page_block=DSV32.page,
+        ukv=ukv,
+        token_buffer_args=args,
+        candidates=None,
+        miss=miss,
+        local_indices=glob,
+        local_lens=lens,
+        use_lengths=True,
+        bg_copy_worker=None,
+        prepared=prepared,
+        async_pipeline=None,
+        admission_plan=None,
+    )
+
+    def attend(q, cache, indices, lengths):
+        # A capturable stand-in for FlashMLA that reads every input it gets.
+        rows = q.shape[0]
+        width = (indices.view(rows, -1).clamp(min=0) % 7).sum(-1).float()
+        width += lengths.float() + cache[0, 0, :64].float().sum()
+        out = q[..., :512] * 0.5 + width.view(rows, 1, 1, 1).to(q.dtype)
+        lse = q[:, 0, :, :1].float() + width.view(rows, 1, 1) * 1e-3
+        return out, lse
+
+    monkeypatch.setattr(decoder, "_attend", attend)
+    if segment_fill:
+        monkeypatch.setattr(
+            decoder,
+            "_fill_token_buffer",
+            lambda *a, **k: pytest.fail("the fill must run inside the segment"),
+        )
+    rows, heads, dim = DSV32.num_rows, 32, 576
+    q_src = torch.empty(rows, heads, dim, dtype=torch.bfloat16, device="cuda")
+    q = decoder.padded_q_target(rows, heads, dim, q_src.dtype, q_src.device)
+    out = torch.empty(rows, heads, 512, dtype=torch.bfloat16, device="cuda")
+    io = sparse_mla_split.SegmentIO(
+        pre=lambda: torch.mul(q_src, 2, out=q),
+        post=lambda result: torch.mul(result, 3, out=out),
+        tensors=(q_src, out),
+    )
+    state = [tables.tags, tables.last, tables.score, tables.stats, kv]
+    initial = [t.clone() for t in state]
+
+    def run(graphed: bool):
+        for t, init in zip(state, initial):
+            t.copy_(init)
+        out.zero_()
+        decoder._segment_graphs.enabled = graphed
+        if with_io:
+            result = decoder._finish(q, fetch, io)
+        else:
+            io.pre()
+            result = decoder._finish(q, fetch)
+            io.post(result)
+        torch.accelerator.synchronize()
+        return [t.clone() for t in (result, out, *state)]
+
+    for step in range(4):
+        q_src.copy_(torch.randn_like(q_src, dtype=torch.float32) + step)
+        want = run(graphed=False)
+        got = run(graphed=True)
+        for i, (g, w) in enumerate(zip(got, want)):
+            assert torch.equal(g, w), f"step {step} output {i}"
+    graphs = list(decoder._segment_graphs.graphs.values())
+    assert len(graphs) == 1 and graphs[0] is not None
+    assert want[5][LAYER, 2] > 0, "the scenario must fill the buffer"
+
+
 def test_dsv32_split_stats_count_fetched_pages_and_reuse(dsv32_decoder, monkeypatch):
     from vllm.v1.unified_kv import sparse_mla_split
 

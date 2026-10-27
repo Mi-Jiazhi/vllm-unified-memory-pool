@@ -20,13 +20,14 @@ pass the step's still-missing tokens are copied from staging into the buffer
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
 
-from vllm.compilation.layout_graph import LayoutGraphCache
+from vllm.compilation.layout_graph import LayoutGraphCache, tensor_layout
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache, get_mla_metadata
@@ -68,6 +69,9 @@ _SPLIT_STATS_EVERY = int(os.environ.get("UNIFIED_KV_SPLIT_STATS_EVERY", "0"))
 # Replay each layer's local attention + in-stream fetch wait + remote attention
 # + merge as one CUDA graph per input layout; "0" keeps the segment eager.
 _SEGMENT_GRAPH = os.environ.get("UNIFIED_KV_MLA_SEGMENT_GRAPH", "1") == "1"
+# Record the inline token-buffer fill as that graph's last node; "0" launches
+# it eagerly after the replay.
+_SEGMENT_FILL = os.environ.get("UNIFIED_KV_MLA_SEGMENT_FILL", "1") == "1"
 # Replay recorder (UNIFIED_KV_MISS_RECORD_DIR); see miss_record.py.
 _MISS_RECORDER = get_miss_recorder()
 # Hand each pass's per-row valid count to FlashMLA as topk_length, so the
@@ -89,6 +93,25 @@ def _shared_sched_meta(num_tokens: int, num_heads: int, topk: int, device) -> An
         meta = get_mla_metadata()[0]
         _SCHED_METAS[key] = meta
     return meta
+
+
+_stream_memo: dict[int, tuple[int, torch.cuda.Stream]] = {}
+
+
+def _current_stream(device_index: int) -> torch.cuda.Stream:
+    """``torch.cuda.current_stream(device_index)``, reusing its wrapper.
+
+    Building the wrapper costs a lazy-init check and a Python object per call
+    (~26us per layer under stack profiling). The memo is keyed on the raw
+    handle, so a ``torch.cuda.stream`` switch or another thread's current
+    stream still resolves correctly.
+    """
+    raw = torch._C._cuda_getCurrentRawStream(device_index)
+    memo = _stream_memo.get(device_index)
+    if memo is None or memo[0] != raw:
+        memo = (raw, torch.cuda.current_stream(device_index))
+        _stream_memo[device_index] = memo
+    return memo[1]
 
 
 def _kernel_takes_topk_length(device: torch.device) -> bool:
@@ -471,6 +494,20 @@ class _SplitFetch(NamedTuple):
     admission_plan: Any
 
 
+class SegmentIO(NamedTuple):
+    """The caller's launches around the split attention, replayed with it.
+
+    ``pre`` writes the query :meth:`SparseMLAUnifiedKVDecoder.forward`
+    attends (the MLA Q absorption); ``post`` consumes the merged result (the
+    V up-projection). Besides the query and the result they may only touch
+    ``tensors``, which join the segment graph's layout.
+    """
+
+    pre: Callable[[], None]
+    post: Callable[[torch.Tensor], None]
+    tensors: tuple[torch.Tensor, ...]
+
+
 class SparseMLAUnifiedKVDecoder:
     """Split decode of one partial-residency sparse MLA layer."""
 
@@ -495,6 +532,8 @@ class SparseMLAUnifiedKVDecoder:
         self._out: dict[tuple, Any] = {}
         self._candidates: dict[tuple, torch.Tensor] = {}
         self._local_cache: tuple[torch.Tensor, torch.Tensor] | None = None
+        # (token-buffer tags tensor, layout of the directory tensors).
+        self._tables_layout: tuple[torch.Tensor, tuple] | None = None
         self._segment_graphs = LayoutGraphCache(
             f"{layer_name} split segment", enabled=_SEGMENT_GRAPH
         )
@@ -612,12 +651,41 @@ class SparseMLAUnifiedKVDecoder:
         """
         token_buffer = get_token_buffer()
         assert token_buffer is not None
-        tables = token_buffer.tables()
-        ext = detect_kernel_module()
-        args = (
+        args, layout = self._fill_args(
+            token_buffer_args,
             topk_indices if candidates is None else candidates,
+            miss,
+            prepared,
+            block_table,
+            ukv,
+            local_cache,
+            page_block,
+        )
+        ext = detect_kernel_module()
+        if candidates is None:
+            ext.tokbuf_fill(*args, **layout)
+            return
+        layer = token_buffer_args[7]
+        ext.tokbuf_fill(*args, *token_buffer.fork_handles(layer, ext), **layout)
+        token_buffer.fill_forked(layer, args)
+
+    @staticmethod
+    def _fill_args(
+        token_buffer_args: tuple,
+        topk: torch.Tensor,
+        miss: MissDetectionResult,
+        prepared,
+        block_table: torch.Tensor,
+        ukv: SparseMLAUnifiedKVMetadata,
+        local_cache: torch.Tensor,
+        page_block: int,
+    ) -> tuple[tuple, dict[str, int]]:
+        """``tokbuf_fill``'s positional arguments and its row-layout keywords."""
+        tables = get_token_buffer().tables()
+        args = (
+            topk,
             miss.is_remote.view(torch.uint8),
-            prepared.remote_indices.reshape(topk_indices.shape[0], -1),
+            prepared.remote_indices.reshape(topk.shape[0], -1),
             prepared.remote_lens,
             block_table,
             ukv.token_to_req,
@@ -627,13 +695,23 @@ class SparseMLAUnifiedKVDecoder:
             page_block,
             *token_buffer_args,
         )
-        layout = dict(value_bytes=tables.value_bytes, scale_bytes=tables.scale_bytes)
-        if candidates is None:
-            ext.tokbuf_fill(*args, **layout)
-            return
-        layer = token_buffer_args[7]
-        ext.tokbuf_fill(*args, *token_buffer.fork_handles(layer, ext), **layout)
-        token_buffer.fill_forked(layer, args)
+        return args, dict(
+            value_bytes=tables.value_bytes, scale_bytes=tables.scale_bytes
+        )
+
+    def _fill_layout(self, args: tuple, layout: dict[str, int]) -> tuple:
+        """What a segment graph recording ``tokbuf_fill(*args, **layout)``
+        bakes beyond the segment's own tensors (the two caches)."""
+        # args[10:15] and args[16] are the directory tensors, allocated once
+        # with the buffer: their layout is computed once per tables object.
+        memo = self._tables_layout
+        if memo is None or memo[0] is not args[10]:
+            memo = (args[10], tensor_layout((*args[10:15], args[16]), ()))
+            self._tables_layout = memo
+        # args[0:7]: topk, is_remote, remote_indices, remote_lens, block_table,
+        # token_to_req, is_valid; args[15]: seq_lens.
+        scalars = (args[9], *args[17:], layout["value_bytes"], layout["scale_bytes"])
+        return scalars + memo[1] + tensor_layout((*args[0:7], args[15]), ())
 
     def _attend(
         self,
@@ -699,15 +777,20 @@ class SparseMLAUnifiedKVDecoder:
             return None
         return self._q_pad_views(num_tokens, num_heads, dim, dtype, device)[1]
 
-    def _padded_q(self, q: torch.Tensor) -> torch.Tensor:
-        """``[tokens, 1, padded_heads, dim]`` ``q`` with zero pad heads."""
+    def _padded_q(self, q: torch.Tensor, copy: bool = True) -> torch.Tensor:
+        """``[tokens, 1, padded_heads, dim]`` ``q`` with zero pad heads.
+
+        ``copy=False`` only resolves the buffer, for a ``q`` written later.
+        """
         num_tokens, num_heads, dim = q.shape
         if num_heads >= self.padded_heads:
             return q.unsqueeze(1)
         padded, target = self._q_pad_views(
             num_tokens, num_heads, dim, q.dtype, q.device
         )
-        if q.data_ptr() != target.data_ptr() or q.stride() != target.stride():
+        if copy and (
+            q.data_ptr() != target.data_ptr() or q.stride() != target.stride()
+        ):
             target.copy_(q)
         return padded
 
@@ -841,6 +924,7 @@ class SparseMLAUnifiedKVDecoder:
         req_id_per_token: torch.Tensor,
         page_block: int,
         ukv: SparseMLAUnifiedKVMetadata,
+        io: SegmentIO | None = None,
     ) -> torch.Tensor | None:
         """Attend ``q`` (decode tokens) over local + fetched remote pages.
 
@@ -848,9 +932,13 @@ class SparseMLAUnifiedKVDecoder:
         worker copies into it from another thread, outside inference mode,
         where in-place writes to views created under inference mode fail.
 
+        With ``io``, ``io.pre`` writes ``q`` first and ``io.post`` consumes
+        the result, inside the segment graph when it replays.
+
         Returns ``(num_decode_tokens, num_heads, 512)``, or None when a
         peer-fetch fault was recorded for this step (the runner aborts the
-        step on every rank together after the forward pass).
+        step on every rank together after the forward pass); ``io`` then
+        may not have run.
         """
         begun = self._begun
         if begun is not None and begun[0] is ukv and begun[1] is kv_cache:
@@ -869,7 +957,7 @@ class SparseMLAUnifiedKVDecoder:
             )
         if fetch is None:
             return None
-        return self._finish(q, fetch)
+        return self._finish(q, fetch, io)
 
     def _begin(
         self,
@@ -1140,7 +1228,9 @@ class SparseMLAUnifiedKVDecoder:
             admission_plan=admission_plan,
         )
 
-    def _finish(self, q: torch.Tensor, fetch: _SplitFetch) -> torch.Tensor | None:
+    def _finish(
+        self, q: torch.Tensor, fetch: _SplitFetch, io: SegmentIO | None = None
+    ) -> torch.Tensor | None:
         (
             context,
             provider,
@@ -1161,8 +1251,9 @@ class SparseMLAUnifiedKVDecoder:
             admission_plan,
         ) = fetch
         num_heads = q.shape[1]
+        fill = None
+        post_done = False
         try:
-            q_padded = self._padded_q(q)
             if self._local_cache is None or self._local_cache[0] is not kv_cache:
                 self._local_cache = (kv_cache, kv_cache.view(torch.uint8))
             local_cache = self._local_cache[1]
@@ -1179,6 +1270,9 @@ class SparseMLAUnifiedKVDecoder:
                 or not getattr(prepared.ticket, "supports_in_graph_wait", False)
                 or None in protocol
             ):
+                if io is not None:
+                    io.pre()
+                q_padded = self._padded_q(q)
                 local_out, local_lse = self._attend(
                     q_padded, local_cache, local_indices, local_lengths
                 )
@@ -1200,10 +1294,30 @@ class SparseMLAUnifiedKVDecoder:
                 # One segment: local attention overlaps the fetch, the in-stream
                 # spin (it reads the current fetch sequence from the request
                 # block) orders the remote pass behind the bytes, and the merge
-                # lands in a persistent buffer.
+                # lands in a persistent buffer. The caller's Q absorption and
+                # V up-projection, and an inline fill, ride along.
+                q_padded = self._padded_q(q, copy=io is None)
                 merged, result = self._out_views(q_padded, num_heads)
+                if (
+                    _SEGMENT_FILL
+                    and token_buffer_args is not None
+                    and candidates is None
+                ):
+                    fill = self._fill_args(
+                        token_buffer_args,
+                        topk_indices,
+                        miss,
+                        prepared,
+                        block_table,
+                        ukv,
+                        local_cache,
+                        page_block,
+                    )
 
                 def segment() -> None:
+                    if io is not None:
+                        io.pre()
+                        self._padded_q(q)
                     local = self._attend(
                         q_padded, local_cache, local_indices, local_lengths
                     )
@@ -1215,24 +1329,37 @@ class SparseMLAUnifiedKVDecoder:
                         remote_lengths,
                     )
                     merged.copy_(fused_merge_and_sink(*local, *remote, None))
+                    if fill is not None:
+                        detect_kernel_module().tokbuf_fill(*fill[0], **fill[1])
+                    if io is not None:
+                        io.post(result)
 
-                self._segment_graphs.run(
-                    segment,
-                    (
-                        q_padded,
-                        local_cache,
-                        local_indices,
-                        local_lens,
-                        prepared.staging_cache,
-                        prepared.remote_indices,
-                        prepared.remote_lens,
-                        merged,
-                    ),
-                    (protocol, self.softmax_scale, use_lengths),
+                tensors = (
+                    q_padded,
+                    local_cache,
+                    local_indices,
+                    local_lens,
+                    prepared.staging_cache,
+                    prepared.remote_indices,
+                    prepared.remote_lens,
+                    merged,
                 )
+                scalars = (
+                    protocol,
+                    self.softmax_scale,
+                    use_lengths,
+                    fill is not None,
+                    io is not None,
+                )
+                if fill is not None:
+                    scalars += self._fill_layout(*fill)
+                if io is not None:
+                    tensors += (q, *io.tensors)
+                self._segment_graphs.run(segment, tensors, scalars)
                 prepared.ticket.mark_ordered_in_graph()
+                post_done = io is not None
 
-            if token_buffer_args is not None:
+            if token_buffer_args is not None and fill is None:
                 # Stream-ordered after the remote pass (the staged bytes have
                 # landed) and before the consumed edge that lets the staging
                 # partition be reused.
@@ -1252,7 +1379,7 @@ class SparseMLAUnifiedKVDecoder:
                 if async_pipeline is not None:
                     async_pipeline.signal_consumed(prepared)
                 else:
-                    prepared.consumed_event.record(torch.cuda.current_stream())
+                    prepared.consumed_event.record(_current_stream(q.get_device()))
             provider.wait_host(prepared)
             if admission_plan is not None:
                 # Parks the writeback until the next fetch reuses this staging
@@ -1281,6 +1408,8 @@ class SparseMLAUnifiedKVDecoder:
             raise
         if result is None:
             result = merged.squeeze(1)[:, :num_heads]
+        if io is not None and not post_done:
+            io.post(result)
         return result
 
     @staticmethod

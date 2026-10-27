@@ -253,7 +253,9 @@ def _staged_decoder(monkeypatch):
 
     monkeypatch.setattr(decoder, "_begin", begin)
     monkeypatch.setattr(
-        decoder, "_finish", lambda q, fetch: calls.append(("finish", fetch.ukv))
+        decoder,
+        "_finish",
+        lambda q, fetch, io=None: calls.append(("finish", fetch.ukv)),
     )
     monkeypatch.setattr(
         decoder, "_abandon", lambda prepared, *_: calls.append(("abandon", prepared))

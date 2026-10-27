@@ -261,6 +261,50 @@ def test_decorator_breaks_when_invoked_inside_capture(cuda_capture_stream):
     assert torch.equal(x, torch.full((4,), 15.0, device="cuda"))
 
 
+def test_full_mode_breaks_follow_always(cuda_capture_stream, monkeypatch):
+    """Under a FULL runtime mode only ``always`` breaks stay eager; a callable
+    ``always`` is evaluated at capture time."""
+    from types import SimpleNamespace
+
+    from vllm.compilation import breakable_cudagraph as bc
+    from vllm.config import CUDAGraphMode
+
+    monkeypatch.setattr(bc, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        bc,
+        "get_forward_context",
+        lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL),
+    )
+    breaks = {"on": False}
+
+    @bc.eager_break_during_capture
+    def plain(t: torch.Tensor) -> None:
+        t.add_(1.0)
+
+    @bc.eager_break_during_capture(always=True)
+    def forced(t: torch.Tensor) -> None:
+        t.add_(1.0)
+
+    @bc.eager_break_during_capture(always=lambda: breaks["on"])
+    def gated(t: torch.Tensor) -> None:
+        t.add_(1.0)
+
+    x = torch.zeros(4, device="cuda")
+    for on, eager_breaks in ((False, 1), (True, 2)):
+        breaks["on"] = on
+        cap = bc.BreakableCUDAGraphCapture()
+        with cap:
+            plain(x)
+            forced(x)
+            gated(x)
+        assert cap.num_eager_breaks == eager_breaks
+        x.zero_()
+        cap.replay()
+        torch.accelerator.synchronize()
+        assert torch.equal(x, torch.full((4,), 3.0, device="cuda"))
+        x.zero_()
+
+
 # ---------------------------------------------------------------------------
 # Replay ordering
 # ---------------------------------------------------------------------------

@@ -749,45 +749,50 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             mqa_output_slice = output[:num_mqa_tokens]
 
             q_target = self._decode_q_target(mqa_q, attn_metadata, fp8_attention)
-            if q_target is not None:
-                self._decode_graphs[0].run(
-                    lambda: self._absorb_q_into(mqa_q, q_target),
-                    (mqa_q, self.W_UK_T, q_target),
+            if q_target is None or not self._forward_mqa_fused(
+                mqa_q, q_target, mqa_output_slice, kv_cache, attn_metadata
+            ):
+                if q_target is not None:
+                    self._decode_graphs[0].run(
+                        lambda: self._absorb_q_into(mqa_q, q_target),
+                        (mqa_q, self.W_UK_T, q_target),
+                    )
+                    mqa_q = q_target
+                else:
+                    mqa_q = self._absorb_q(mqa_q, fp8_attention)
+
+                # call decode attn
+                if not is_sparse_impl:
+                    assert attn_metadata.decode is not None
+                attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
+                    mqa_q, kv_cache, attn_metadata, self
                 )
-                mqa_q = q_target
-            else:
-                mqa_q = self._absorb_q(mqa_q, fp8_attention)
 
-            # call decode attn
-            if not is_sparse_impl:
-                assert attn_metadata.decode is not None
-            attn_out, lse = self.impl.forward_mqa(mqa_q, kv_cache, attn_metadata, self)  # type: ignore[attr-defined]
+                # correct dcp attn_out with lse.
+                if self.impl.dcp_world_size > 1:
+                    if self.dcp_a2a:
+                        attn_out = dcp_a2a_lse_reduce(
+                            attn_out,
+                            lse,
+                            get_dcp_group(),
+                            is_lse_base_on_e=True,
+                        )
+                    else:
+                        attn_out = cp_lse_ag_out_rs(
+                            attn_out,
+                            lse,
+                            get_dcp_group(),
+                            is_lse_base_on_e=True,
+                        )
 
-            # correct dcp attn_out with lse.
-            if self.impl.dcp_world_size > 1:
-                if self.dcp_a2a:
-                    attn_out = dcp_a2a_lse_reduce(
-                        attn_out,
-                        lse,
-                        get_dcp_group(),
-                        is_lse_base_on_e=True,
+                # v_up projection
+                if q_target is not None:
+                    self._decode_graphs[1].run(
+                        lambda: self._v_up_proj(attn_out, out=mqa_output_slice),
+                        (attn_out, self.W_UV, mqa_output_slice),
                     )
                 else:
-                    attn_out = cp_lse_ag_out_rs(
-                        attn_out,
-                        lse,
-                        get_dcp_group(),
-                        is_lse_base_on_e=True,
-                    )
-
-            # v_up projection
-            if q_target is not None:
-                self._decode_graphs[1].run(
-                    lambda: self._v_up_proj(attn_out, out=mqa_output_slice),
-                    (attn_out, self.W_UV, mqa_output_slice),
-                )
-            else:
-                self._v_up_proj(attn_out, out=mqa_output_slice)
+                    self._v_up_proj(attn_out, out=mqa_output_slice)
 
         if quant_key is not None:
             quant_idx = num_mqa_tokens if mha_use_quant_output else num_actual_toks
@@ -999,6 +1004,31 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
         return target
 
+    def _forward_mqa_fused(
+        self,
+        mqa_q: torch.Tensor,
+        q_target: torch.Tensor,
+        out: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata,
+    ) -> bool:
+        """Hand the absorption into ``q_target`` and the V up-projection into
+        ``out`` to an impl that replays them with its decode attention.
+
+        False, with nothing run, when the impl does not."""
+        fused = getattr(self.impl, "forward_mqa_fused", None)
+        if fused is None:
+            return False
+        return fused(
+            q_target,
+            kv_cache,
+            attn_metadata,
+            self,
+            pre=lambda: self._absorb_q_into(mqa_q, q_target),
+            post=lambda attn_out: self._v_up_proj(attn_out, out=out),
+            tensors=(mqa_q, self.W_UK_T, self.W_UV, out),
+        )
+
     def _absorb_q_into(self, mqa_q: torch.Tensor, q_out: torch.Tensor) -> None:
         """W_UK absorption of ``mqa_q``, concatenated with its rope part into
         ``q_out``: what ``forward_mqa`` gets from :meth:`_absorb_q`."""
@@ -1149,7 +1179,15 @@ direct_register_custom_op(
 )
 
 
-@eager_break_during_capture
+def _unified_kv_split_decode() -> bool:
+    """The Unified KV split decode runs host-side fetch and admission work in
+    attention, so its break stays eager inside FULL decode graphs too."""
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    return get_unified_kv_config().split_attention_enabled
+
+
+@eager_break_during_capture(always=_unified_kv_split_decode)
 @maybe_transfer_kv_layer
 def unified_mla_attention_with_output(
     q: torch.Tensor,

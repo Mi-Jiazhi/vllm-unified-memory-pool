@@ -57,7 +57,10 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 
 def eager_break_during_capture(
-    fn: F | None = None, *, always: bool = False, attr: str | None = None
+    fn: F | None = None,
+    *,
+    always: bool | Callable[[], bool] = False,
+    attr: str | None = None,
 ):
     """Decorator that turns a custom-op Python kernel into a "break point"
     for the breakable cudagraph capture.
@@ -72,7 +75,9 @@ def eager_break_during_capture(
     With ``always=True`` the break happens even when the runtime mode is
     FULL — used for regions whose host-side work may never be recorded
     (e.g. the Unified KV fetch/admission inside ``forward_mqa``), while the
-    surrounding decode forward is still captured as a full graph.
+    surrounding decode forward is still captured as a full graph. A callable
+    ``always`` is evaluated at capture time, for conditions only known once
+    the configuration is loaded.
 
     With ``attr`` set, the break only happens when ``getattr(args[0], attr)``
     is truthy; other instances record into the graph. This lets per-layer
@@ -117,7 +122,8 @@ def eager_break_during_capture(
                 # host-side machinery the break exists for, so its kernels
                 # record into the graph like any other op.
                 return fn(*args, **kwargs)
-            if not always and is_forward_context_available():
+            breaks_full = always() if callable(always) else always
+            if not breaks_full and is_forward_context_available():
                 mode = get_forward_context().cudagraph_runtime_mode
                 if mode == CUDAGraphMode.FULL:
                     return fn(*args, **kwargs)

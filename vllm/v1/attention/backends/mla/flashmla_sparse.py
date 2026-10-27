@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -63,6 +64,8 @@ logger = init_logger(__name__)
 _UKV_EARLY_FETCH = os.environ.get("UNIFIED_KV_SPLIT_EARLY_FETCH", "1") == "1"
 # Replay the split decode's Q absorption and V up-projection as layout graphs.
 _UKV_DECODE_GRAPHS = os.environ.get("UNIFIED_KV_MLA_DECODE_GRAPHS", "1") == "1"
+# Record both inside the split decode's segment graph instead of their own.
+_UKV_FUSED_SEGMENT = os.environ.get("UNIFIED_KV_MLA_FUSED_SEGMENT", "1") == "1"
 
 # (step key, batch-shaped decode metadata) of the step's first partial-residency
 # group build; see FlashMLASparseMetadataBuilder.build.
@@ -1157,6 +1160,46 @@ class FlashMLASparseImpl(SparseMLAAttentionImpl[FlashMLASparseMetadata]):
             num_tokens, num_heads, dim, dtype, device
         )
         return self.q_concat_buffer[:num_tokens] if q_out is None else q_out
+
+    def forward_mqa_fused(
+        self,
+        q: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: FlashMLASparseMetadata,
+        layer: AttentionLayer,
+        *,
+        pre: Callable[[], None],
+        post: Callable[[torch.Tensor], None],
+        tensors: tuple[torch.Tensor, ...],
+    ) -> bool:
+        """Split-decode ``q`` with the caller's ``pre`` (writes ``q``) and
+        ``post`` (consumes the attention output) in one segment graph.
+
+        ``q`` is the :meth:`unified_kv_decode_q_target` buffer; ``pre`` and
+        ``post`` touch only ``tensors`` besides it and the output. Returns
+        False, having run nothing, when the split decode keeps them apart.
+        """
+        if not _UKV_FUSED_SEGMENT:
+            return False
+        from vllm.v1.unified_kv.sparse_mla_split import SegmentIO
+
+        assert self.topk_indices_buffer is not None
+        num_tokens = q.shape[0]
+        out = self._unified_kv_decoder_for(layer).forward(
+            q,
+            kv_c_and_k_pe_cache,
+            self.topk_indices_buffer[:num_tokens],
+            attn_metadata.block_table,
+            attn_metadata.req_id_per_token,
+            attn_metadata.block_size,
+            attn_metadata.unified_kv,
+            io=SegmentIO(pre, post, tensors),
+        )
+        if out is None:
+            # A peer-fetch fault aborts this step on every rank after the
+            # forward pass; the output is discarded.
+            post(q.new_zeros((num_tokens, self.num_heads, self.kv_lora_rank)))
+        return True
 
     def forward_mqa(
         self,

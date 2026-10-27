@@ -20,6 +20,8 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+_UNSEEN = object()
+
 
 def tensor_layout(tensors: tuple[torch.Tensor, ...], scalars: tuple) -> tuple:
     """Everything a captured launch sequence bakes in about its inputs."""
@@ -60,9 +62,10 @@ class LayoutGraphCache:
             fn()
             return
         key = tensor_layout(tensors, scalars)
-        if key in self.graphs:
-            self.graphs.move_to_end(key)
-            graph = self.graphs[key]
+        graph = self.graphs.get(key, _UNSEEN)
+        if graph is not _UNSEEN:
+            if len(self.graphs) > 1:
+                self.graphs.move_to_end(key)
             if graph is None:
                 graph = self._capture(fn, key)
                 if graph is None:
