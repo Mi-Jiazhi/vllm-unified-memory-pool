@@ -872,6 +872,58 @@ def test_cpp_hot_admit_plan_matches_sequential_plan():
             )
 
 
+def _admit_partial(lru, admissible, *, counts=None):
+    # Pages 0-4 resident, misses 5-7 staged; admissible flags whole pages.
+    return lru.admit_plan(
+        layer_name=LAYER_A,
+        group_idx=0,
+        request_ids=["r"],
+        request_generations=[0],
+        prompt_lens=[16 * 9],
+        access_steps=[5],
+        block_rows=[[10, 11, 12, 13, 14, -1, -1, -1, 18]],
+        selected_by_req=[[5, 6, 7]],
+        miss_by_req=[[5, 6, 7]],
+        tokens_per_page=16,
+        selected_counts_by_req=counts,
+        admissible_by_req=admissible,
+    )[0]
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        dict(),
+        dict(
+            eviction_policy="hot",
+            hot_max_swaps=0,
+            hot_threshold_mode="none",
+        ),
+    ],
+)
+def test_cpp_admit_plan_admits_only_whole_staged_pages(policy):
+    counts = [[8, 4, 2]] if policy else None
+    full = _admit_partial(
+        CPP.WorkerLru(protected_sink_pages=0, **policy), None, counts=counts
+    )
+    assert sorted(r.logical_page_id for r in full.remaps) == [5, 6, 7]
+
+    lru = CPP.WorkerLru(protected_sink_pages=0, **policy)
+    result = _admit_partial(lru, [[1, 0, 1]], counts=counts)
+    assert sorted(r.logical_page_id for r in result.remaps) == [5, 7]
+    assert list(result.fallback) == [6]
+    slots = {r.logical_page_id: r.compact_slot for r in result.remaps}
+    assert slots == {5: 0, 7: 2}
+
+
+def test_cpp_admit_plan_validates_admissible_shape():
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    with pytest.raises(RuntimeError, match="admissible_by_req must match"):
+        _admit_partial(lru, [[1, 1]])
+    with pytest.raises(RuntimeError, match="admissible_by_req must match"):
+        _admit_partial(lru, [[1, 1, 1], []])
+
+
 def test_cpp_hot_policy_validation():
     with pytest.raises(ValueError, match="eviction_policy"):
         CPP.WorkerLru(protected_sink_pages=0, eviction_policy="lfu")
@@ -1529,7 +1581,7 @@ def _native_plan_dump(results):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("device_grouping", [False, True])
+@pytest.mark.parametrize("device_grouping", [False, True, "packed"])
 @pytest.mark.parametrize(
     "dtype,valid_dtype",
     [(torch.int32, torch.bool), (torch.int64, torch.bool), (torch.int32, torch.int32)],
@@ -1537,17 +1589,23 @@ def _native_plan_dump(results):
 def test_native_plan_matches_sync_and_reuses_inputs(
     device_grouping, dtype, valid_dtype
 ):
-    group_addr = 0
+    group_addr = packed_addr = 0
     if device_grouping:
         ext = _peer_fetch_ext()
         if ext is None:
             pytest.skip("device grouping extension unavailable")
         group_addr = ext.group_pages_waiter_address()
         assert group_addr
+        if device_grouping == "packed":
+            if not hasattr(ext, "group_pages_packed_waiter_address"):
+                pytest.skip("packed device grouping unavailable")
+            packed_addr = ext.group_pages_packed_waiter_address()
     torch.accelerator.set_device_index(0)
     lru = CPP.WorkerLru(protected_sink_pages=0)
     oracle = CPP.WorkerLru(protected_sink_pages=0)
-    worker = CPP.AdmissionWorker(lru, 0, group_addr)
+    worker = CPP.AdmissionWorker(
+        lru, 0, group_addr, group_pages_packed_addr=packed_addr
+    )
     inputs = _native_plan_inputs(dtype)
     inputs["is_valid"] = inputs["is_valid"].to(valid_dtype)
     payload = torch.arange(32 * 2 * 584, device="cuda").reshape(32, 2, 584)
@@ -1617,21 +1675,29 @@ def test_native_plan_matches_sync_and_reuses_inputs(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("grouping", ["host", "device", "device_without_counts"])
+@pytest.mark.parametrize(
+    "grouping", ["host", "device", "device_without_counts", "device_packed"]
+)
 def test_native_hot_plan_receives_token_counts(grouping):
-    group_addr = counts_addr = 0
+    group_addr = counts_addr = packed_addr = 0
     if grouping != "host":
         ext = _peer_fetch_ext()
         if ext is None or not hasattr(ext, "group_pages_counts_waiter_address"):
             pytest.skip("device grouping with counts unavailable")
         group_addr = ext.group_pages_waiter_address()
-        if grouping == "device":
+        if grouping in ("device", "device_packed"):
             counts_addr = ext.group_pages_counts_waiter_address()
+        if grouping == "device_packed":
+            if not hasattr(ext, "group_pages_packed_waiter_address"):
+                pytest.skip("packed device grouping unavailable")
+            packed_addr = ext.group_pages_packed_waiter_address()
     torch.accelerator.set_device_index(0)
     policy = _hot_policy_kwargs((0, "none", 1.5, True))
     lru = CPP.WorkerLru(protected_sink_pages=0, **policy)
     oracle = CPP.WorkerLru(protected_sink_pages=0, **policy)
-    worker = CPP.AdmissionWorker(lru, 0, group_addr, counts_addr)
+    worker = CPP.AdmissionWorker(
+        lru, 0, group_addr, counts_addr, group_pages_packed_addr=packed_addr
+    )
     inputs = _native_plan_inputs()
     inputs["page_ids"] = torch.zeros(4, 16, dtype=torch.int32, device="cuda")
     inputs["remote_pages"] = torch.zeros(4, 16, dtype=torch.int32, device="cuda")
@@ -7880,6 +7946,10 @@ def _s4_pipeline_submit(case, compact=True, prebuild=False):
             row_index_map=case.metadata.unified_kv_row_index_map,
             prepared_step=entry,
         )
+    # These helpers stand in for the model thread and inspect the registered
+    # task immediately, so join the possibly async submission up front; arm
+    # and discard still exercise their own join paths on a joined ticket.
+    ticket._join_pending_submit()
     if compact:
         session.s3_jobs[ticket.task.ticket.sequence] = (
             ticket.task.ticket,

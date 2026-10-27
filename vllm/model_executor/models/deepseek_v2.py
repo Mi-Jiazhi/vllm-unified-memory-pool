@@ -48,6 +48,10 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention, RSWAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+    fused_allreduce_rms_norm,
+    init_fused_allreduce_norm_workspace,
+)
 from vllm.model_executor.layers.fused_moe import (
     FusedMoE,
     GateLinear,
@@ -1151,6 +1155,41 @@ class DeepseekV2MLAAttention(nn.Module):
         return self.mla_attn(positions, hidden_states, llama_4_scaling)
 
 
+def _eager_allreduce_norm_fusion(vllm_config: VllmConfig) -> bool:
+    """Whether to fuse each TP all-reduce into the following RMSNorm by hand.
+
+    The compiled pipeline gets this from the allreduce_rms pass. The breakable
+    CUDA graph runs the model eagerly, so no pass ever sees the graph and the
+    all-reduce and RMSNorm stay two kernels each. The partial-sum hand-off
+    needs a late MoE all-reduce (no all2all combine), a single PP stage and no
+    drafter reading the per-layer hidden states.
+    Set VLLM_EAGER_FUSED_ALLREDUCE_RMS=0 to opt out.
+    """
+    import os
+
+    import vllm.envs as envs
+
+    parallel_config = vllm_config.parallel_config
+    if (
+        os.environ.get("VLLM_EAGER_FUSED_ALLREDUCE_RMS", "1") != "1"
+        or not envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+        or not current_platform.is_cuda()
+        or get_tensor_model_parallel_world_size() == 1
+        or parallel_config.pipeline_parallel_size != 1
+        or parallel_config.data_parallel_size != 1
+        or parallel_config.use_sequence_parallel_moe
+        or vllm_config.speculative_config is not None
+    ):
+        return False
+    hf_config = vllm_config.model_config.hf_config
+    if not init_fused_allreduce_norm_workspace(
+        hf_config.hidden_size, vllm_config.model_config.dtype
+    ):
+        return False
+    logger.info_once("Fusing TP all-reduce into RMSNorm for the eager model path.")
+    return True
+
+
 class DeepseekV2DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -1158,6 +1197,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         prefix: str,
         config: DeepseekV2Config | None = None,
         topk_indices_buffer: torch.Tensor | None = None,
+        fuse_allreduce_norm: bool = False,
     ) -> None:
         super().__init__()
 
@@ -1168,6 +1208,10 @@ class DeepseekV2DecoderLayer(nn.Module):
         quant_config = vllm_config.quant_config
         parallel_config = vllm_config.parallel_config
 
+        # Attention and MLP/MoE outputs stay per-rank partial sums; their TP
+        # all-reduce is fused into the RMSNorm that follows them (the next
+        # layer's input_layernorm, or the model's final norm).
+        self.fuse_allreduce_norm = fuse_allreduce_norm
         self.hidden_size = config.hidden_size
         max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
         moe_layer_freq = getattr(config, "moe_layer_freq", 1)
@@ -1220,7 +1264,7 @@ class DeepseekV2DecoderLayer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
             topk_indices_buffer=topk_indices_buffer,
-            reduce_results=not self.use_sequence_parallel_moe,
+            reduce_results=not (self.use_sequence_parallel_moe or fuse_allreduce_norm),
         )
 
         if is_moe_layer:
@@ -1230,12 +1274,15 @@ class DeepseekV2DecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
             )
+            if fuse_allreduce_norm:
+                self.mlp.experts.moe_config.skip_final_all_reduce = True
         else:
             self.mlp = DeepseekV2MLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
+                reduce_results=not fuse_allreduce_norm,
                 prefix=f"{prefix}.mlp",
             )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1262,6 +1309,10 @@ class DeepseekV2DecoderLayer(nn.Module):
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
+        elif self.fuse_allreduce_norm:
+            hidden_states, residual = fused_allreduce_rms_norm(
+                hidden_states, residual, self.input_layernorm
+            )
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
@@ -1305,7 +1356,14 @@ class DeepseekV2DecoderLayer(nn.Module):
                 residual = sequence_parallel_chunk(residual)
 
         # Fully Connected
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        if self.fuse_allreduce_norm:
+            hidden_states, residual = fused_allreduce_rms_norm(
+                hidden_states, residual, self.post_attention_layernorm
+            )
+        else:
+            hidden_states, residual = self.post_attention_layernorm(
+                hidden_states, residual
+            )
         if self.use_sequence_parallel_moe:
             hidden_states = self.mlp(
                 hidden_states,
@@ -1359,12 +1417,14 @@ class DeepseekV2Model(nn.Module):
             )
         else:
             self.embed_tokens = PPMissingLayer()
+        self.fuse_allreduce_norm = _eager_allreduce_norm_fusion(vllm_config)
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: DeepseekV2DecoderLayer(
                 vllm_config=vllm_config,
                 prefix=prefix,
                 topk_indices_buffer=topk_indices_buffer,
+                fuse_allreduce_norm=self.fuse_allreduce_norm,
             ),
             prefix=f"{prefix}.layers",
         )
@@ -1470,7 +1530,12 @@ class DeepseekV2Model(nn.Module):
                 [self.hidden_size, self.hidden_size], dim=-1
             )
 
-        hidden_states, _ = self.norm(hidden_states, residual)
+        if self.fuse_allreduce_norm:
+            hidden_states, _ = fused_allreduce_rms_norm(
+                hidden_states, residual, self.norm
+            )
+        else:
+            hidden_states, _ = self.norm(hidden_states, residual)
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
         return hidden_states

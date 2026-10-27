@@ -106,6 +106,11 @@ def freeze_gc_heap() -> None:
     gc.collect(2)
     # Freeze all GC tracked objects
     gc.freeze()
+    if envs.VLLM_GC_DISABLE_FULL_COLLECTIONS:
+        # Young generations still collect; cyclic garbage that reaches the
+        # oldest generation is no longer reclaimed.
+        threshold0, threshold1, _ = gc.get_threshold()
+        gc.set_threshold(threshold0, threshold1, 2**31 - 1)
 
 
 def maybe_attach_gc_debug_callback() -> None:

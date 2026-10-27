@@ -626,6 +626,379 @@ def _writeback_provider_key(provider) -> tuple | None:
     return id(session), id(ledger), lookup_owner
 
 
+_SPLIT_MLA_WRITEBACK_LAYERS: tuple[tuple, list] | None = None
+
+
+def _split_mla_writeback_layers(no_compile_layers, attn_metadata) -> list:
+    """Sparse MLA split-decode ``(name, layer)`` in ``attn_metadata`` order.
+
+    The layers whose FlashMLA sparse impl serves Unified KV split decode
+    (DeepSeek V3.2); the scan runs once per layout like the C4A one.
+    """
+    global _SPLIT_MLA_WRITEBACK_LAYERS
+    names = tuple(attn_metadata)
+    cached = _SPLIT_MLA_WRITEBACK_LAYERS
+    if cached is not None:
+        layers_dict, size, cached_names = cached[0]
+        if (
+            layers_dict is no_compile_layers
+            and size == len(no_compile_layers)
+            and cached_names == names
+        ):
+            return cached[1]
+    layers = []
+    for name in names:
+        layer = no_compile_layers.get(name)
+        impl = getattr(layer, "impl", None)
+        if (
+            callable(getattr(impl, "_unified_kv_decoder_for", None))
+            and getattr(impl, "kv_cache_dtype", None) == "fp8_ds_mla"
+        ):
+            layers.append((name, layer))
+    _SPLIT_MLA_WRITEBACK_LAYERS = (
+        (no_compile_layers, len(no_compile_layers), names),
+        layers,
+    )
+    return layers
+
+
+class _WritebackCandidate(NamedTuple):
+    """One decode layer the step preparation builds native descriptors for."""
+
+    layer_name: str
+    metadata: Any
+    worker_lru: Any
+    group_idx: int
+    provider: Any
+    persistent_cache: torch.Tensor
+    request_sequences: tuple
+    num_requests: int
+    tokens_per_page: int
+
+
+def _c4a_writeback_candidates(no_compile_layers, attn_metadata) -> list:
+    from vllm.models.deepseek_v4.nvidia.flashmla import (
+        DeepseekV4FlashMLAAttention,
+        _pad_request_sequences,
+    )
+
+    # C4A layers share SWA metadata objects, so their request sequences are
+    # padded once per distinct object.
+    sequences_by_swa: dict[int, tuple] = {}
+    candidates = []
+    for name, layer, swa_prefix in _c4a_writeback_layers(
+        no_compile_layers, attn_metadata, DeepseekV4FlashMLAAttention
+    ):
+        metadata = attn_metadata[name]
+        if metadata is None:
+            continue
+        swa = attn_metadata.get(swa_prefix)
+        if swa is None or swa.num_decodes == 0 or swa.num_prefills:
+            continue
+        if getattr(swa, "unified_kv_seq_lens_cpu", None) is None:
+            continue
+        layer._resolve_staging_provider()
+        sequences = sequences_by_swa.get(id(swa))
+        if sequences is None:
+            sequences = _pad_request_sequences(
+                swa, swa.num_decodes, layer.compress_ratio
+            )
+            sequences_by_swa[id(swa)] = sequences
+        candidates.append(
+            _WritebackCandidate(
+                layer.prefix,
+                metadata,
+                metadata.unified_kv_worker_lru,
+                metadata.unified_kv_group_idx,
+                layer._remote_staging_provider,
+                layer.kv_cache,
+                sequences,
+                swa.num_decodes,
+                metadata.block_size // layer.compress_ratio,
+            )
+        )
+    return candidates
+
+
+def _split_mla_writeback_candidates(no_compile_layers, attn_metadata) -> list:
+    from vllm.v1.unified_kv.staging_registry import (
+        get_staging_provider,
+        has_staging_provider,
+    )
+
+    candidates = []
+    for name, layer in _split_mla_writeback_layers(no_compile_layers, attn_metadata):
+        layer_metadata = attn_metadata[name]
+        ukv = getattr(layer_metadata, "unified_kv", None)
+        if ukv is None or ukv.num_decodes == 0 or not has_staging_provider(name):
+            continue
+        candidates.append(
+            _WritebackCandidate(
+                name,
+                ukv,
+                ukv.worker_lru,
+                ukv.group_idx,
+                get_staging_provider(name),
+                layer.kv_cache,
+                (
+                    ukv.request_ids,
+                    ukv.request_generations,
+                    ukv.prompt_lens,
+                    ukv.seq_lens_cpu,
+                ),
+                ukv.num_decodes,
+                layer_metadata.block_size,
+            )
+        )
+    return candidates
+
+
+class _WritebackStepCohort(NamedTuple):
+    """One cohort's scanned inputs and native descriptors for a step."""
+
+    candidates: list
+    worker_lru: Any
+    provider: Any
+    session: Any
+    ledger: Any
+    prepared_groups: list
+    pin_revision: int
+
+
+def _scan_writeback_step_cohorts(no_compile_layers, attn_metadata) -> list:
+    """Per-cohort native writeback descriptors for this step.
+
+    Pure host work (no CUDA calls) on state that is quiescent between the
+    step-start admission drain and the forward pass — request mirrors, CPU
+    block tables, warm pins — and it touches nothing with model-thread
+    affinity (the pipeline, the copy worker, its session bind), so it may
+    run on the helper thread started by
+    :func:`start_unified_kv_writeback_step_prepare`.
+    :func:`_bind_writeback_step_cohorts` finishes the model-thread half.
+    """
+    module = cpp_worker_lru_module()
+    if module is None or not hasattr(module, "prepare_writeback_step"):
+        return []
+    from vllm.v1.unified_kv.replacement import _ARCHIVE_SOURCE_MIRRORS
+
+    candidates = _c4a_writeback_candidates(no_compile_layers, attn_metadata)
+    candidates += _split_mla_writeback_candidates(no_compile_layers, attn_metadata)
+    cohorts = {}
+    # Layers share request sequences (and may share a provider), so those
+    # parts of the cohort key are resolved once per distinct object.
+    sequence_keys: dict[int, tuple] = {}
+    provider_parts: dict[int, tuple | None] = {}
+    for candidate in candidates:
+        provider = candidate.provider
+        provider_part = provider_parts.get(id(provider), _UNRESOLVED)
+        if provider_part is _UNRESOLVED:
+            provider_part = _writeback_provider_key(provider)
+            provider_parts[id(provider)] = provider_part
+        if provider_part is None:
+            continue
+        sequences = candidate.request_sequences
+        sequences_key = sequence_keys.get(id(sequences))
+        if sequences_key is None:
+            sequences_key = tuple(
+                tuple(v) if v is not None else None for v in sequences
+            )
+            sequence_keys[id(sequences)] = sequences_key
+        metadata = candidate.metadata
+        session_id, ledger_id, lookup_owner = provider_part
+        key = (
+            id(candidate.worker_lru),
+            session_id,
+            ledger_id,
+            id(metadata.unified_kv_mirror_requests),
+            id(metadata.unified_kv_row_index_map),
+            lookup_owner,
+            candidate.num_requests,
+            sequences_key,
+        )
+        cohorts.setdefault(key, []).append(candidate)
+    scanned = []
+    for cohort in cohorts.values():
+        first = cohort[0]
+        provider = first.provider
+        session = provider.peer_fetch_session
+        ledger = provider.pending_remap_coordinator()._native_writeback_ledger
+        ids, generations, prompts, steps = first.request_sequences
+        num_requests = first.num_requests
+        ordinals, active_ids, active_generations, producer_ids = [], [], [], []
+        active_prompts = [] if prompts is not None else None
+        active_steps = []
+        for ordinal, rid in enumerate(ids[:num_requests]):
+            if rid is None:
+                continue
+            ordinals.append(ordinal)
+            active_ids.append(rid)
+            active_generations.append(int(generations[ordinal]) if generations else 0)
+            producer_ids.append(provider.peer_fetch_request_id(rid))
+            if active_prompts is not None:
+                active_prompts.append(int(prompts[ordinal]))
+            active_steps.append(int(steps[ordinal]))
+        pin_revision, pins = warm_pin_snapshot()
+        groups = [
+            (
+                c.layer_name,
+                c.group_idx,
+                c.tokens_per_page,
+                c.metadata.unified_kv_block_table_cpu,
+                c.metadata.unified_kv_block_table_gpu,
+                c.metadata.unified_kv_block_table_row_lens,
+                c.persistent_cache,
+            )
+            for c in cohort
+        ]
+        prepared_groups = module.prepare_writeback_step(
+            active_ids,
+            active_generations,
+            producer_ids,
+            ordinals,
+            active_prompts,
+            active_steps,
+            num_requests,
+            first.metadata.unified_kv_mirror_requests,
+            first.metadata.unified_kv_row_index_map,
+            _ARCHIVE_SOURCE_MIRRORS,
+            pins,
+            groups,
+        )
+        scanned.append(
+            _WritebackStepCohort(
+                cohort,
+                first.worker_lru,
+                provider,
+                session,
+                ledger,
+                prepared_groups,
+                pin_revision,
+            )
+        )
+    return scanned
+
+
+def _bind_writeback_step_cohorts(scanned: list[_WritebackStepCohort]) -> dict:
+    """Package scanned cohorts into per-layer entries (model thread only).
+
+    The pipeline and the native copy worker are thread-affine, so their
+    lookup and the session bind run here, on the model thread, whether the
+    scan ran inline or on the prepare helper thread.
+    """
+    from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
+
+    entries = {}
+    for cohort in scanned:
+        pipeline = get_conserve_admission_pipeline(cohort.worker_lru)
+        worker = get_bg_copy_worker()
+        if pipeline is None or worker is None:
+            continue
+        worker.bind_session(
+            cohort.session,
+            cohort.provider.pending_remap_coordinator(),
+            pipeline.worker_lru,
+            cohort.candidates[0].persistent_cache.device.index,
+        )
+        incarnation = cohort.ledger.incarnation
+        for c, (native, shared) in zip(
+            cohort.candidates, cohort.prepared_groups, strict=True
+        ):
+            entries[c.layer_name] = _PreparedWritebackLayer(
+                c.layer_name,
+                c.group_idx,
+                native,
+                shared,
+                c.metadata,
+                c.provider,
+                c.persistent_cache,
+                pipeline,
+                worker,
+                cohort.session,
+                cohort.ledger,
+                incarnation,
+                cohort.pin_revision,
+                c.request_sequences,
+            )
+    return entries
+
+
+def _build_writeback_step_entries(no_compile_layers, attn_metadata) -> dict:
+    """Inline (model-thread) scan + bind of the step's writeback descriptors."""
+    return _bind_writeback_step_cohorts(
+        _scan_writeback_step_cohorts(no_compile_layers, attn_metadata)
+    )
+
+
+# Set UNIFIED_KV_WRITEBACK_ASYNC_PREPARE=1 to overlap the step-boundary
+# writeback prepare with input preprocessing. Off by default: on a decode
+# step whose model thread saturates the GIL, the helper's per-request Python
+# churn steals model-thread time and costs more than the overlap saves
+# (24K bs16 A/B: +0.3-1.3ms ITL).
+_ASYNC_PREPARE = os.environ.get("UNIFIED_KV_WRITEBACK_ASYNC_PREPARE", "0") == "1"
+# Set UNIFIED_KV_WRITEBACK_ASYNC_SUBMIT=0 to run the per-layer native
+# writeback submission on the model thread (A/B and debugging).
+_ASYNC_SUBMIT = os.environ.get("UNIFIED_KV_WRITEBACK_ASYNC_SUBMIT", "1") == "1"
+# (attn_metadata identity, thread, result slot) of the in-flight helper.
+_pending_writeback_prepare: tuple[object, threading.Thread, dict] | None = None
+
+
+def _run_writeback_step_prepare(no_compile_layers, attn_metadata, slot) -> None:
+    try:
+        slot["cohorts"] = _scan_writeback_step_cohorts(
+            no_compile_layers, attn_metadata
+        )
+    except BaseException as error:
+        slot["error"] = error
+
+
+def start_unified_kv_writeback_step_prepare(no_compile_layers, attn_metadata) -> None:
+    """Overlap the step-boundary writeback prepare with input preprocessing.
+
+    The prepare is ~1 ms of pure host work on the steady-decode critical
+    path; everything it reads is quiescent until the forward pass starts, so
+    a helper thread can build the descriptors while the model thread stages
+    this step's inputs. prepare_unified_kv_writeback_step joins the helper
+    inside the forward context and publishes the result exactly as the
+    inline path would; any mismatch or failure falls back to inline.
+    """
+    global _pending_writeback_prepare
+    pending = _pending_writeback_prepare
+    if pending is not None:
+        # A step aborted between start and join; never leave a stale helper.
+        _pending_writeback_prepare = None
+        pending[1].join()
+    if not _ASYNC_PREPARE:
+        return
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    config = get_unified_kv_config()
+    if not (
+        config.split_attention_enabled
+        and config.conserve_pool
+        and config.worker_page_placement
+        and config.worker_placement_fast_path
+    ):
+        return
+    if not isinstance(attn_metadata, dict) or not attn_metadata:
+        return
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+    if BreakableCUDAGraphCapture.current() is not None:
+        return
+    module = cpp_worker_lru_module()
+    if module is None or not hasattr(module, "prepare_writeback_step"):
+        return
+    slot: dict = {}
+    thread = threading.Thread(
+        target=_run_writeback_step_prepare,
+        args=(no_compile_layers, attn_metadata, slot),
+        name="ukv-wb-prepare",
+        daemon=True,
+    )
+    _pending_writeback_prepare = (attn_metadata, thread, slot)
+    thread.start()
+
+
 def prepare_unified_kv_writeback_step() -> None:
     """Prepare native layer descriptors after input updates, before model execution."""
     # A/B probe (default 0 = off): busy-wait before any prep to measure whether
@@ -653,150 +1026,58 @@ def prepare_unified_kv_writeback_step() -> None:
     if context.is_profile or not isinstance(context.attn_metadata, dict):
         return
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
-    from vllm.models.deepseek_v4.nvidia.flashmla import (
-        DeepseekV4FlashMLAAttention,
-        _pad_request_sequences,
-    )
-    from vllm.v1.unified_kv.replacement import _ARCHIVE_SOURCE_MIRRORS
-    from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
 
     if BreakableCUDAGraphCapture.current() is not None:
         return
     module = cpp_worker_lru_module()
     if module is None or not hasattr(module, "prepare_writeback_step"):
         return
-    attn_metadata = context.attn_metadata
-    cohorts = {}
-    # C4A layers share SWA metadata objects (and may share a provider), so
-    # those parts of the cohort key are resolved once per distinct object.
-    swa_parts: dict[int, tuple] = {}
-    provider_parts: dict[int, tuple | None] = {}
-    for name, layer, swa_prefix in _c4a_writeback_layers(
-        context.no_compile_layers, attn_metadata, DeepseekV4FlashMLAAttention
-    ):
-        metadata = attn_metadata[name]
-        if metadata is None:
-            continue
-        swa = attn_metadata.get(swa_prefix)
-        if swa is None or swa.num_decodes == 0 or swa.num_prefills:
-            continue
-        if getattr(swa, "unified_kv_seq_lens_cpu", None) is None:
-            continue
-        layer._resolve_staging_provider()
-        provider = layer._remote_staging_provider
-        provider_part = provider_parts.get(id(provider), _UNRESOLVED)
-        if provider_part is _UNRESOLVED:
-            provider_part = _writeback_provider_key(provider)
-            provider_parts[id(provider)] = provider_part
-        if provider_part is None:
-            continue
-        swa_part = swa_parts.get(id(swa))
-        if swa_part is None:
-            sequences = _pad_request_sequences(
-                swa, swa.num_decodes, layer.compress_ratio
+    global _pending_writeback_prepare
+    pending, _pending_writeback_prepare = _pending_writeback_prepare, None
+    entries = None
+    if pending is not None:
+        token, thread, slot = pending
+        thread.join()
+        if slot.get("error") is not None:
+            # The inline rerun below deterministically raises the same error
+            # with the model thread's stack if it was not a helper-only race.
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "async Unified KV writeback prepare failed; retrying inline",
+                exc_info=slot["error"],
             )
-            swa_part = (
-                sequences,
-                tuple(tuple(v) if v is not None else None for v in sequences),
-            )
-            swa_parts[id(swa)] = swa_part
-        sequences, sequences_key = swa_part
-        session_id, ledger_id, lookup_owner = provider_part
-        key = (
-            id(metadata.unified_kv_worker_lru),
-            session_id,
-            ledger_id,
-            id(metadata.unified_kv_mirror_requests),
-            id(metadata.unified_kv_row_index_map),
-            lookup_owner,
-            swa.num_decodes,
-            sequences_key,
+        elif token is context.attn_metadata:
+            entries = _bind_writeback_step_cohorts(slot.get("cohorts", []))
+    if entries is None:
+        entries = _build_writeback_step_entries(
+            context.no_compile_layers, context.attn_metadata
         )
-        cohorts.setdefault(key, []).append((layer, metadata, provider, sequences))
-    entries = {}
-    for cohort in cohorts.values():
-        first_layer, first_metadata, provider, sequences = cohort[0]
-        pipeline = get_conserve_admission_pipeline(first_metadata.unified_kv_worker_lru)
-        worker = get_bg_copy_worker()
-        if pipeline is None or worker is None:
-            continue
-        session = provider.peer_fetch_session
-        ledger = provider.pending_remap_coordinator()._native_writeback_ledger
-        worker.bind_session(
-            session,
-            provider.pending_remap_coordinator(),
-            pipeline.worker_lru,
-            first_layer.kv_cache.device.index,
-        )
-        ids, generations, prompts, steps = sequences
-        first_swa = context.attn_metadata[first_layer.swa_cache_layer.prefix]
-        num_requests = first_swa.num_decodes
-        ordinals, active_ids, active_generations, producer_ids = [], [], [], []
-        active_prompts = [] if prompts is not None else None
-        active_steps = []
-        for ordinal, rid in enumerate(ids[:num_requests]):
-            if rid is None:
-                continue
-            ordinals.append(ordinal)
-            active_ids.append(rid)
-            active_generations.append(int(generations[ordinal]) if generations else 0)
-            producer_ids.append(provider.peer_fetch_request_id(rid))
-            if active_prompts is not None:
-                active_prompts.append(int(prompts[ordinal]))
-            active_steps.append(int(steps[ordinal]))
-        pin_revision, pins = warm_pin_snapshot()
-        groups = [
-            (
-                layer.prefix,
-                metadata.unified_kv_group_idx,
-                metadata.block_size // layer.compress_ratio,
-                metadata.unified_kv_block_table_cpu,
-                metadata.unified_kv_block_table_gpu,
-                metadata.unified_kv_block_table_row_lens,
-                layer.kv_cache,
-            )
-            for layer, metadata, _, _ in cohort
-        ]
-        prepared_groups = module.prepare_writeback_step(
-            active_ids,
-            active_generations,
-            producer_ids,
-            ordinals,
-            active_prompts,
-            active_steps,
-            num_requests,
-            first_metadata.unified_kv_mirror_requests,
-            first_metadata.unified_kv_row_index_map,
-            _ARCHIVE_SOURCE_MIRRORS,
-            pins,
-            groups,
-        )
-        incarnation = ledger.incarnation
-        for (layer, metadata, layer_provider, seqs), (native, shared) in zip(
-            cohort, prepared_groups, strict=True
-        ):
-            entries[layer.prefix] = _PreparedWritebackLayer(
-                layer.prefix,
-                metadata.unified_kv_group_idx,
-                native,
-                shared,
-                metadata,
-                layer_provider,
-                layer.kv_cache,
-                pipeline,
-                worker,
-                session,
-                ledger,
-                incarnation,
-                pin_revision,
-                seqs,
-            )
     if entries:
         token = getattr(context, "_unified_kv_step_token", None)
         if token is None:
             token = object()
             context._unified_kv_step_token = token
         context.additional_kwargs["unified_kv_prepared_writeback"] = (token, entries)
+
+
+def drain_pending_writeback_submit() -> None:
+    """Join an in-flight async writeback submission before stream capture.
+
+    CUDA graph capture with the global error mode is invalidated by CUDA
+    calls from other threads, and the helper's native submit records events;
+    thread_local mode instead fails the helper's own calls. Capture entry
+    points call this first. The join is bounded by the submission itself
+    (~100us) and is a no-op outside the submit-to-arm window.
+    """
+    from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
+
+    worker = get_bg_copy_worker()
+    if worker is None:
+        return
+    join = worker._pending_submit_join
+    if join is not None:
+        join()
 
 
 class AdmissionWritebackTicket:
@@ -808,14 +1089,28 @@ class AdmissionWritebackTicket:
         self.pipeline, self.prepared, self.worker = pipeline, prepared, worker
         self.provider = provider
         self.task = None
+        self._pending_submit = None
         self.owner_thread = threading.get_ident()
 
     def _check_thread(self):
         if threading.get_ident() != self.owner_thread:
             raise RuntimeError("native admission requires its model thread")
 
+    def _join_pending_submit(self):
+        pending = self._pending_submit
+        if pending is None:
+            return
+        self._pending_submit = None
+        worker, parked, resubmit = pending
+        try:
+            self.task = worker.join_prepared_plan(parked, resubmit)
+        finally:
+            if worker._pending_submit_join == self._join_pending_submit:
+                worker._pending_submit_join = None
+
     def arm(self, timeout_s=30.0):
         self._check_thread()
+        self._join_pending_submit()
         if self.prepared.compact_slots:
             self.worker.arm(self.task, _current_raw_stream(self.worker._device))
         # Retirement is deferred to the boundary that actually reuses this
@@ -829,6 +1124,7 @@ class AdmissionWritebackTicket:
 
     def retire(self, timeout_s=30.0, *, release=True):
         self._check_thread()
+        self._join_pending_submit()
         self.worker.retire(self.task, timeout_s=timeout_s)
         self._finish_retired()
         if release and self.provider is not None and not self.prepared.released:
@@ -842,6 +1138,7 @@ class AdmissionWritebackTicket:
 
     def finish(self):
         self._check_thread()
+        self._join_pending_submit()
         if self.task is None:
             raise RuntimeError("native admission registration has no retirement proof")
         if not self.task.terminal_consumed:
@@ -861,6 +1158,7 @@ class AdmissionWritebackTicket:
 
     def discard(self):
         self._check_thread()
+        self._join_pending_submit()
         if self.task is None:
             raise RuntimeError("native admission registration failed before retirement")
         if not self.task.terminal_consumed:
@@ -897,6 +1195,15 @@ class AdmissionPipeline:
             raise RuntimeError("AdmissionWorker extension is not available")
         self.worker_lru = worker_lru
         wants_counts = getattr(worker_lru, "wants_token_counts", lambda: False)()
+        # The packed grouping returns everything in one D2H; set
+        # UNIFIED_KV_GROUPING_PACKED=0 to keep the per-array copies.
+        packed_addr = (
+            _group_pages_launcher_address("group_pages_packed_waiter_address")
+            if os.environ.get("UNIFIED_KV_GROUPING_PACKED", "1") == "1"
+            else 0
+        )
+        # Builds predating the packed grouping lack the keyword.
+        packed = {"group_pages_packed_addr": packed_addr} if packed_addr else {}
         self._worker = module.AdmissionWorker(
             worker_lru,
             _fetch_landed_waiter_address(),
@@ -904,6 +1211,7 @@ class AdmissionPipeline:
             _group_pages_launcher_address("group_pages_counts_waiter_address")
             if wants_counts
             else 0,
+            **packed,
         )
         self._tag = 0
         self._pending: dict[int, tuple] = {}
@@ -1164,8 +1472,13 @@ class AdmissionPipeline:
             )
             self._plan_ticket = ticket
             prepared.admission_plan_discard = ticket.discard
-            try:
-                ticket.task = writeback_worker.submit_prepared_plan(
+            whole_pages = getattr(prepared, "whole_pages", None)
+            masks = {} if whole_pages is None else {"whole_pages": whole_pages}
+            landed = _fetch_landed_inputs(prepared, provider)
+            stream = _current_raw_stream(persistent_kv_cache.device.index)
+
+            def sync_submit():
+                return writeback_worker.submit_prepared_plan(
                     prepared_step,
                     prepared,
                     self._worker,
@@ -1173,8 +1486,49 @@ class AdmissionPipeline:
                     remote_pages,
                     token_to_req,
                     is_valid,
-                    _current_raw_stream(persistent_kv_cache.device.index),
+                    stream,
+                    landed=landed,
+                    **masks,
                 )
+
+            try:
+                if _ASYNC_SUBMIT:
+                    from vllm.compilation.breakable_cudagraph import (
+                        BreakableCUDAGraphCapture,
+                    )
+
+                    # CUDA capture is per-thread: a helper-thread submission
+                    # records its events outside the graph and its concurrent
+                    # CUDA calls invalidate the in-flight capture, so capture
+                    # regions keep the submission on the capturing thread.
+                    if (
+                        BreakableCUDAGraphCapture.current() is None
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        # Only the native crossing moves off-thread; the
+                        # ledger registration lands at arm/discard, which this
+                        # layer always reaches before the next submission.
+                        ticket._pending_submit = (
+                            writeback_worker,
+                            writeback_worker.submit_prepared_plan_async(
+                                prepared_step,
+                                prepared,
+                                self._worker,
+                                page_ids,
+                                remote_pages,
+                                token_to_req,
+                                is_valid,
+                                stream,
+                                landed=landed,
+                                **masks,
+                            ),
+                            sync_submit,
+                        )
+                        writeback_worker._pending_submit_join = (
+                            ticket._join_pending_submit
+                        )
+                        return ticket
+                ticket.task = sync_submit()
                 return ticket
             except BaseException:
                 if not writeback_worker._closing:
@@ -1261,12 +1615,21 @@ class AdmissionPipeline:
                     tokens_per_page,
                     prepared.staging_partition,
                 )
+                whole_pages = getattr(prepared, "whole_pages", None)
+                if whole_pages is not None:
+                    # The planner admits only pages staged whole.
+                    plan.whole_pages = whole_pages
                 ticket.task = writeback_worker.submit_plan(
                     **args,
                     plan=plan,
                     planner=self._worker,
                 )
             else:
+                if getattr(prepared, "partial_rows", False):
+                    raise RuntimeError(
+                        "the host writeback planner cannot admit from a fetch "
+                        "that staged pages in part"
+                    )
                 counts = [] if _wants_token_counts(self.worker_lru) else None
                 selected, missed = group_pages_by_request(
                     page_ids=page_ids,

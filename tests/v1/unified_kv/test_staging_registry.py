@@ -192,6 +192,7 @@ def test_conserve_pool_registration_binds_the_native_writeback_ledger(monkeypatc
             # reads it here rather than from the environment so that the
             # memory reservation can be told the same number.
             staging_partitions=4,
+            staging_units=0,
         ),
     )
     recorded = {}
@@ -364,6 +365,22 @@ def test_estimate_csa_staging_bytes_matches_runtime_geometry():
     )
 
     assert estimated == 128 * 9792
+
+
+def test_estimate_counts_unit_rounding_of_the_worker_workspace():
+    def estimate(**partitioning):
+        return estimate_csa_staging_reserved_bytes(
+            kv_cache_specs={"layer.0": _Spec(4, 16)},
+            max_model_len=4096,
+            index_topk=8,
+            staging_max_bytes=512 * 1024 * 1024,
+            max_decode_rows=16,
+            **partitioning,
+        )
+
+    # Finer units hold the same 8 events of 128 pages; 3 units round up.
+    assert estimate(partitions=8, units=16) == estimate(partitions=8) == 1024 * 9792
+    assert estimate(partitions=8, units=3) == 1026 * 9792
 
 
 def test_skips_layer_without_kv_cache_entry():

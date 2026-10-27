@@ -49,6 +49,9 @@ RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
 # piecewise splitting op under Unified KV) as CUDA graphs keyed by input
 # layout, one cache per indexer layer; "0" keeps them eager.
 _DECODE_GRAPH = os.environ.get("SPARSE_ATTN_INDEXER_DECODE_GRAPH", "1") == "1"
+# On decode-only steps, also replay the k-cache insert and the top-k buffer
+# clear inside the decode graph.
+_DECODE_STEP_GRAPH = os.environ.get("SPARSE_ATTN_INDEXER_DECODE_STEP_GRAPH", "1") == "1"
 _DECODE_GRAPHS: dict[str, LayoutGraphCache] = {}
 _DSV4_TOPK_TRACE_DECODE_STEPS: dict[str, int] = {}
 _DSV4_TOPK_TRACE_REQUEST_INDICES: dict[str, int] = {}
@@ -576,26 +579,44 @@ def sparse_attn_indexer(
     num_tokens = slot_mapping.shape[0]
     if k is not None:
         k = k[:num_tokens]
+    insert_cache = kv_cache
+    num_clear_rows = hidden_states.shape[0]
 
-    if not skip_k_cache_insert:
-        # scale_fmt can be None, but the function expects str
-        assert scale_fmt is not None
-        assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
-        ops.indexer_k_quant_and_cache(
-            k,
-            kv_cache,
-            slot_mapping,
-            quant_block_size,
-            scale_fmt,
-        )
+    def insert_and_clear() -> None:
+        if not skip_k_cache_insert:
+            # scale_fmt can be None, but the function expects str
+            assert scale_fmt is not None
+            assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
+            ops.indexer_k_quant_and_cache(
+                k,
+                insert_cache,
+                slot_mapping,
+                quant_block_size,
+                scale_fmt,
+            )
+        # The buffer must be pre-filled with -1 (the "no token" sentinel) before
+        # the top-k kernels scatter valid indices into it. On the fused
+        # deepseek_v32 nvidia path, _fused_norm_rope_kernel already cleared the
+        # same [:num_tokens, :topk] region earlier in this forward, so skip the
+        # redundant fill.
+        if not skip_topk_buffer_clear:
+            topk_indices_buffer[:num_clear_rows].fill_(-1)
 
-    # The buffer must be pre-filled with -1 (the "no token" sentinel) before the
-    # top-k kernels scatter valid indices into it. On the fused deepseek_v32
-    # nvidia path, _fused_norm_rope_kernel already cleared the same
-    # [:num_tokens, :topk] region earlier in this forward, so skip the redundant
-    # fill.
-    if not skip_topk_buffer_clear:
-        topk_indices_buffer[: hidden_states.shape[0]] = -1
+    # Up to 32 rows the top-k kernels ignore max_seq_len (persistent_topk,
+    # used above that, reads it), so the decode launches depend on the layout
+    # only. A decode-only step folds the cache insert and the clear into the
+    # same graph.
+    use_decode_graph = (
+        has_decode
+        and _DECODE_GRAPH
+        and current_platform.is_cuda()
+        and not attn_metadata_narrowed.decode.requires_padding
+        and num_decode_tokens <= 32
+        and not torch.cuda.is_current_stream_capturing()
+    )
+    fuse_decode_step = use_decode_graph and _DECODE_STEP_GRAPH and not has_prefill
+    if not fuse_decode_step:
+        insert_and_clear()
     if has_prefill:
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
@@ -802,39 +823,43 @@ def sparse_attn_indexer(
                     topk_tokens,
                 )
 
-        # Up to 32 rows the top-k kernels ignore max_seq_len (persistent_topk,
-        # used above that, reads it), so the launches depend on the layout only.
-        if (
-            _DECODE_GRAPH
-            and current_platform.is_cuda()
-            and not decode_metadata.requires_padding
-            and num_padded_tokens <= 32
-            and not torch.cuda.is_current_stream_capturing()
-        ):
+        if use_decode_graph:
             graphs = _DECODE_GRAPHS.get(k_cache_prefix)
             if graphs is None:
                 graphs = _DECODE_GRAPHS[k_cache_prefix] = LayoutGraphCache(
                     f"{k_cache_prefix} indexer decode"
                 )
-            graphs.run(
-                decode_topk,
-                tuple(
-                    t
-                    for t in (
-                        padded_q_quant_cast,
-                        padded_q_scale,
-                        kv_cache,
-                        weights[:num_padded_tokens],
-                        seq_lens,
-                        decode_metadata.block_table,
-                        decode_metadata.schedule_metadata,
-                        topk_indices,
-                        topk_workspace,
-                    )
-                    if t is not None
-                ),
-                (max_model_len, topk_tokens, next_n, padded_q_scale is None),
+            tensors = (
+                padded_q_quant_cast,
+                padded_q_scale,
+                kv_cache,
+                weights[:num_padded_tokens],
+                seq_lens,
+                decode_metadata.block_table,
+                decode_metadata.schedule_metadata,
+                topk_indices,
+                topk_workspace,
             )
+            scalars = (max_model_len, topk_tokens, next_n, padded_q_scale is None)
+            if fuse_decode_step:
+
+                def decode_step() -> None:
+                    insert_and_clear()
+                    decode_topk()
+
+                fn = decode_step
+                tensors += (k, insert_cache, slot_mapping, topk_indices_buffer)
+                scalars += (
+                    "step",
+                    quant_block_size,
+                    scale_fmt,
+                    skip_k_cache_insert,
+                    skip_topk_buffer_clear,
+                    num_clear_rows,
+                )
+            else:
+                fn = decode_topk
+            graphs.run(fn, tuple(t for t in tensors if t is not None), scalars)
         else:
             decode_topk()
 

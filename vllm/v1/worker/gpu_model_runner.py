@@ -443,6 +443,11 @@ class _AttentionMetadataStaticCache(NamedTuple):
     stacked_family_candidates: list[_StackedFamilyBuildInfo]
 
 
+# A/B escape hatch: VLLM_STEADY_DECODE_REFRESH=0 pins every decode step to a
+# full attention-metadata build (the pre-refresh behavior).
+_STEADY_DECODE_REFRESH = os.environ.get("VLLM_STEADY_DECODE_REFRESH", "1") == "1"
+
+
 class _SteadyDecodeAttnPlan(NamedTuple):
     """How to refresh the last single-token decode build of one batch layout."""
 
@@ -2752,6 +2757,7 @@ class GPUModelRunner(
         steady_layout = None
         if (
             steady_decode_reuse
+            and _STEADY_DECODE_REFRESH
             and ubatch_slices is None
             and not use_spec_decode
             and not for_cudagraph_capture
@@ -5442,6 +5448,17 @@ class GPUModelRunner(
                     slot_mappings=slot_mappings_by_group,
                     steady_decode_reuse=True,
                 )
+            )
+
+            # The writeback step prepare is ~1 ms of pure host work; overlap
+            # it with input preprocessing. prepare_unified_kv_writeback_step
+            # joins the helper inside the forward context below.
+            from vllm.v1.unified_kv.worker_placement import (
+                start_unified_kv_writeback_step_prepare,
+            )
+
+            start_unified_kv_writeback_step_prepare(
+                self.compilation_config.static_forward_context, attn_metadata
             )
 
             (
@@ -8523,6 +8540,12 @@ class GPUModelRunner(
         from vllm.models.deepseek_v4.sparse_mla import (
             DeepseekV4FlashMLAMetadataBuilder,
         )
+        from vllm.v1.attention.backends.mla.flashmla_sparse import (
+            FlashMLASparseMetadataBuilder,
+        )
+        from vllm.v1.attention.backends.mla.indexer import (
+            DeepseekV32IndexerMetadataBuilder,
+        )
         from vllm.v1.attention.backends.mla.sparse_swa import (
             DeepseekSparseSWAMetadataBuilder,
         )
@@ -8533,21 +8556,31 @@ class GPUModelRunner(
         audited_builders = (
             DeepseekV4FlashMLAMetadataBuilder,
             DeepseekSparseSWAMetadataBuilder,
+            FlashMLASparseMetadataBuilder,
         )
+
+        def audited(builder) -> bool:
+            if type(builder) is DeepseekV32IndexerMetadataBuilder:
+                # Only the uncompressed (V3.2) indexer path has been audited.
+                return builder.compress_ratio == 1
+            return type(builder) in audited_builders
+
         for table, groups in zip(tables, self.attn_groups):
             enabled = (
                 not table.use_hybrid_blocks
                 and bool(groups)
                 and all(
                     group.metadata_builders
-                    and all(
-                        type(builder) in audited_builders
-                        for builder in group.metadata_builders
-                    )
+                    and all(audited(builder) for builder in group.metadata_builders)
                     for group in groups
                 )
             )
             table.set_incremental_commit(enabled)
+        logger.info(
+            "Unified KV incremental block-table commit on %d of %d KV cache groups.",
+            sum(table.incremental_commit for table in tables),
+            len(tables),
+        )
 
     def _allocate_kv_cache_tensors(
         self, kv_cache_config: KVCacheConfig

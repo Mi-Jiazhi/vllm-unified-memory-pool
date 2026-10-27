@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -31,6 +32,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
 from vllm.v1.attention.backends.utils import (
+    replace_metadata,
     reshape_attn_output_for_spec_decode,
     reshape_query_for_spec_decode,
     split_decodes_and_prefills,
@@ -55,6 +57,12 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+# Set UNIFIED_KV_SPLIT_EARLY_FETCH=0 to publish the split decode's fetch only
+# once the query is ready (after the Q absorption and concat).
+_UKV_EARLY_FETCH = os.environ.get("UNIFIED_KV_SPLIT_EARLY_FETCH", "1") == "1"
+# Replay the split decode's Q absorption and V up-projection as layout graphs.
+_UKV_DECODE_GRAPHS = os.environ.get("UNIFIED_KV_MLA_DECODE_GRAPHS", "1") == "1"
 
 # (step key, batch-shaped decode metadata) of the step's first partial-residency
 # group build; see FlashMLASparseMetadataBuilder.build.
@@ -637,8 +645,8 @@ class FlashMLASparseMetadataBuilder(AttentionMetadataBuilder[FlashMLASparseMetad
         metadata = FlashMLASparseMetadata(
             num_reqs=cm.num_reqs,
             max_query_len=cm.max_query_len,
-            max_seq_len=cm.max_seq_len,
             num_actual_tokens=cm.num_actual_tokens,
+            max_seq_len=cm.max_seq_len,
             query_start_loc=cm.query_start_loc,
             slot_mapping=cm.slot_mapping,
             block_table=cm.block_table_tensor,
@@ -651,6 +659,79 @@ class FlashMLASparseMetadataBuilder(AttentionMetadataBuilder[FlashMLASparseMetad
         )
 
         return metadata
+
+    def supports_steady_decode_refresh(self, metadata: FlashMLASparseMetadata) -> bool:
+        """Only a pure single-token decode build is reproducible by refresh.
+
+        Everything a decode build derives from the batch shape is constant
+        across steady steps: the req-id-per-token buffer contents, the
+        FlashMLA scheduler metadata (planned lazily from topk, token and head
+        counts, with constant cache lengths) and the mixed/separate decode
+        layout. The per-step inputs it reads — seq_lens, slot_mapping and the
+        block table — are views of persistent buffers the runner updates in
+        place, so last step's views already see this step's values.
+        """
+        cls = type(self)
+        if cls.build is not FlashMLASparseMetadataBuilder.build:
+            return False
+        if metadata.max_query_len != 1 or (
+            metadata.num_actual_tokens != metadata.num_reqs
+        ):
+            return False
+        fp8 = metadata.fp8_extra_metadata
+        if isinstance(fp8, FlashMLASparseMetadata.FP8SeparatePrefillDecode):
+            if fp8.num_prefills > 0 or fp8.decode is None:
+                return False
+        elif fp8 is not None and not isinstance(
+            fp8, FlashMLASparseMetadata.FP8KernelMetadata
+        ):
+            return False
+        if self.unified_kv_split:
+            ukv = metadata.unified_kv
+            if ukv is None or ukv.num_decodes != metadata.num_reqs:
+                return False
+        elif metadata.unified_kv is not None:
+            return False
+        return True
+
+    def refresh_steady_decode(
+        self,
+        metadata: FlashMLASparseMetadata,
+        common_attn_metadata: CommonAttentionMetadata,
+        step_objects: dict[tuple[str, int], Any],
+    ) -> FlashMLASparseMetadata | None:
+        """Renew the per-step fields; the decode device work needs no relaunch.
+
+        The only per-step device work of a pure decode build is the
+        req-id-per-token upload and the is_valid compare, and the former is
+        identical for an unchanged batch layout, so the refresh only re-runs
+        the compare (the slot-mapping buffer carries this step's values) and
+        rebuilds the split-decode identity tuples (this step's sequence
+        lengths feed the LRU plan and the token buffer's recency clock).
+        """
+        cm = common_attn_metadata
+        unified_kv = metadata.unified_kv
+        if self.unified_kv_split:
+            if unified_kv is None:
+                return None
+            from vllm.v1.unified_kv.sparse_mla_split import (
+                build_sparse_mla_unified_kv_metadata,
+            )
+
+            unified_kv = build_sparse_mla_unified_kv_metadata(
+                cm,
+                num_decodes=unified_kv.num_decodes,
+                num_decode_tokens=unified_kv.num_decode_tokens,
+                req_id_per_token=metadata.req_id_per_token,
+                is_valid_buffer=self.is_valid_token_buffer,
+            )
+            if unified_kv is None:
+                return None
+        return replace_metadata(
+            metadata,
+            max_seq_len=cm.max_seq_len,
+            unified_kv=unified_kv,
+        )
 
 
 class FlashMLASparseImpl(SparseMLAAttentionImpl[FlashMLASparseMetadata]):
@@ -1018,6 +1099,64 @@ class FlashMLASparseImpl(SparseMLAAttentionImpl[FlashMLASparseMetadata]):
             # forward pass; the output is discarded.
             return q.new_zeros((q.shape[0], self.num_heads, self.kv_lora_rank))
         return out
+
+    def begin_mqa(
+        self,
+        num_tokens: int,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: FlashMLASparseMetadata,
+        layer: AttentionLayer,
+    ) -> None:
+        """Publish the Unified KV split decode's fetch before the Q projection.
+
+        The fetch needs only the indexer's top-k, so issuing it here lets the
+        Q absorption and concat overlap the transfer.
+        """
+        ukv = attn_metadata.unified_kv
+        if (
+            not _UKV_EARLY_FETCH
+            or ukv is None
+            or self.kv_cache_dtype != "fp8_ds_mla"
+            or ukv.num_decode_tokens != num_tokens
+        ):
+            return
+        assert self.topk_indices_buffer is not None
+        self._unified_kv_decoder_for(layer).begin(
+            num_tokens,
+            kv_c_and_k_pe_cache,
+            self.topk_indices_buffer[:num_tokens],
+            attn_metadata.block_table,
+            attn_metadata.req_id_per_token,
+            attn_metadata.block_size,
+            ukv,
+        )
+
+    def unified_kv_decode_q_target(
+        self,
+        num_tokens: int,
+        num_heads: int,
+        dim: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        attn_metadata: FlashMLASparseMetadata,
+        layer: AttentionLayer,
+    ) -> torch.Tensor | None:
+        """The persistent buffer :meth:`forward_mqa` concats a split-decode Q into.
+
+        None outside the Unified KV split decode.
+        """
+        ukv = attn_metadata.unified_kv
+        if (
+            not _UKV_DECODE_GRAPHS
+            or ukv is None
+            or self.kv_cache_dtype != "fp8_ds_mla"
+            or ukv.num_decode_tokens != num_tokens
+        ):
+            return None
+        q_out = self._unified_kv_decoder_for(layer).padded_q_target(
+            num_tokens, num_heads, dim, dtype, device
+        )
+        return self.q_concat_buffer[:num_tokens] if q_out is None else q_out
 
     def forward_mqa(
         self,

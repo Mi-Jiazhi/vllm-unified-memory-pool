@@ -572,6 +572,11 @@ class Worker(WorkerBase):
                         if unified_config.worker_page_placement
                         else 1
                     ),
+                    units=(
+                        unified_config.staging_units
+                        if unified_config.worker_page_placement
+                        else 0
+                    ),
                 )
         self.available_kv_cache_memory_bytes = (
             self.requested_memory

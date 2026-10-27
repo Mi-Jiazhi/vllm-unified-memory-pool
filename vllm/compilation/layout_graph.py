@@ -40,6 +40,9 @@ class LayoutGraphCache:
     """
 
     _pool = None
+    # cuBLAS keeps a workspace per (handle, stream) for the life of the
+    # process, so every capture shares one stream per device.
+    _streams: dict[int, torch.cuda.Stream] = {}
 
     def __init__(self, name: str, max_layouts: int = 8, enabled: bool = True):
         self.name = name
@@ -78,9 +81,18 @@ class LayoutGraphCache:
         if cls._pool is None:
             cls._pool = torch.cuda.graph_pool_handle()
         current = torch.cuda.current_stream()
-        stream = torch.cuda.Stream()
+        stream = cls._streams.get(current.device_index)
+        if stream is None:
+            stream = cls._streams[current.device_index] = torch.cuda.Stream()
         stream.wait_stream(current)
         graph = torch.cuda.CUDAGraph()
+        from vllm.v1.unified_kv.worker_placement import (
+            drain_pending_writeback_submit,
+        )
+
+        # thread_local capture fails the writeback helper's own CUDA calls
+        # while it is active; join any in-flight submission first.
+        drain_pending_writeback_submit()
         try:
             with torch.cuda.stream(stream):
                 graph.capture_begin(pool=cls._pool, capture_error_mode="thread_local")

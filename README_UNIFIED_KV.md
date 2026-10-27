@@ -38,9 +38,10 @@
 
 - **Producer(prefill 侧)常驻拷贝引擎**:4 个持久 CTA 组成的 persistent kernel(CTA 数可配),运行在独立的 **MPS client 进程**中(与 prefill 计算 kernel 真正并发共享 SM)。
 - **协议**:consumer 把 compact 的 miss-page 计划(CSR-dense:每请求排序去重后的 miss 页列表)发布到 producer 可见的共享内存;producer 按页拷贝读取→写入 consumer 的 staging arena,通过 release/acquire 标志位同步;consumer 的完成等待是 side stream 上的微小自旋 kernel(`ukv_wait_completion_kernel`),不阻塞主机。
-- **拷贝引擎 copy_mode(2026-08-21 起,2026-08-23 默认切 6)**:`prefill_start_worker` 的 `copy_mode` 参数(生产经 env `UNIFIED_KV_PEER_FETCH_COPY_MODE` 透传,**默认 6**;设 `=0` 回退 legacy 同步逐页 TMA,非 sm90 自动回退):
+- **拷贝引擎 copy_mode(2026-08-21 起,2026-08-23 默认切 6,2026-10-20 默认切 9)**:`prefill_start_worker` 的 `copy_mode` 参数(生产经 env `UNIFIED_KV_PEER_FETCH_COPY_MODE` 透传,**默认 9**,非 64×656 B 页几何自动退回 6;设 `=6` 回到整页拷贝,`=0` 回退 legacy 同步逐页 TMA,非 sm90 自动回退):
+    - `mode 9`(默认,仅 DeepSeek V3.2 / GLM-5 的 64 词元 × 656 B 页):**按行掩码拷贝**——请求块为每个缺页带一个 64 位行掩码,P 端只拷贝掩码选中的行并紧凑排在暂存槽开头,D 端按行在掩码中的秩寻址;每请求被选词元最多的 `UNIFIED_KV_HOT_MAX_SWAPS` 个缺页(hot 策略)扩成整页,只有整页暂存的页参与换入(`lru`/不限换页数时全部整页)。请求块布局变化,`UKV_PEER_FETCH_ABI_VERSION`=4,P/D 必须加载同一份 `unified_kv_peer_fetch`,并与 `unified_kv_lru` 一起重编。整页时与 mode 6 持平(每轮 4096 页、P 端 kernel 内计时,mode 9 342 vs mode 6 339 GB/s,与上面 127 GB/s 的端到端口径不同),32K·bs=128 每步 P 端拉取 52.8 → 7.6 ms(`profile_analysis/dsv32_hybrid_peer_fetch.html`)。
     - **大页**:mode 6 的槽环在启动时按页大小缩到放得下的槽数(上限 24,至少每个消费者 warp 一个),DeepSeek V3.2 41,984 B 页为 5 槽、MiniMax M3 64 KiB 页为 3 槽;mode 1/3/5/7 仍是固定 24 槽,放不下时退 mode 0。
-    - `mode 6`(默认):**producer/consumer 分离**——warp 0 全部 32 lane 专职并行 resolve(双缓冲,批 n+1 的元数据与批 n 的拷贝完全重叠),warps 1..N-1 为拷贝消费者(各认领私有槽环,永不停拍);4 CTAs 118/127 GB/s、single fetch 0.035ms。`mode 5`(warp-specialized 对称版)在 ≥16 CTAs 时更优(251 GB/s)。
+    - `mode 6`(mode 9 之前的默认,非 V3.2 页几何的实际档位):**producer/consumer 分离**——warp 0 全部 32 lane 专职并行 resolve(双缓冲,批 n+1 的元数据与批 n 的拷贝完全重叠),warps 1..N-1 为拷贝消费者(各认领私有槽环,永不停拍);4 CTAs 118/127 GB/s、single fetch 0.035ms。`mode 5`(warp-specialized 对称版)在 ≥16 CTAs 时更优(251 GB/s)。
     - 实测(8×H20,GPU0→GPU4,t5 miss 页集,逐字节校验):4 CTAs 下 13.1 → **127 GB/s(9.7×)**,single fetch 0.101 → 0.035ms;`persistent_ctas=8/16` + mode 5 可达 221/251 GB/s(NV18 单向理论 450,纯写聚合实测上限 373 GB/s@≥16 CTAs)。mode 1-4/7 为实验档位(详见 `pd_dsv4_run/REPORT_peer_fetch_engine_optimization.md` §3 八档详解)。
     - **单 SM 顶棚与剩余空间**(2026-08-26 复测):copy-loop 微基准(load+store 成对,与引擎同形)单 CTA 42 GB/s 且**在途深度 4 之后即饱和**;mode 6 的 32 GB/s/CTA 已达其 76%,剩余 24% 归因于 **round 协议**(leader 11KB 快照、`done_count` 栅栏、`next_page_index` 原子争用)。目的地地址模式(连续分区 vs 共享环交织)同配置 A/B 差异仅 2%,**不是瓶颈**——引擎的 staging 偏移 `(slot_base + page_index) × 9792` 本来就连续,多 CTA 只是把它按 work-stealing 切成交错子序列,9792B 步长远大于缓存行故无伪共享。
     - `mode 7`(split load/store 发射,**已否决**):warp 1 只发 load、warps 2.. 只发 store + 跨 warp credit 握手,实测 4 CTAs 109/116 GB/s < mode 6。原因是深度早已饱和(见上),而该结构把发射簿记从 7 条 warp 流收窄到 1 条——异步代理下稀缺资源是**发射指令吞吐**,分片必须按页而非按 op 类型。
@@ -247,9 +248,12 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `UNIFIED_KV_DRY_RUN` | — | 干跑(不真正迁移页,用于验证控制面) |
 | `UNIFIED_KV_ALLOW_REMOTE_BLOCKS` | — | 允许 block table 出现远端哨兵 |
 | `UNIFIED_KV_PEER_FETCH` / `UNIFIED_KV_PEER_FETCH_USE_TMA` | — | peer fetch 快路径 / TMA 拷贝 |
-| `UNIFIED_KV_PEER_FETCH_COPY_MODE` | 6 | persistent 引擎拷贝路径:6=producer/consumer 分离(127 GB/s@4CTAs,legacy 的 9.7×;≥16 CTAs 极限场景可设 5),0=legacy 同步逐页(回退开关);1-4/7 为实验档;非 sm90 无 TMA 时自动回退 0 |
+| `UNIFIED_KV_PEER_FETCH_COPY_MODE` | 9 | persistent 引擎拷贝路径(只在 P 端读取):9=按行掩码拷贝(仅 64×656 B 页,其他页几何自动退回 6;与 `unified_kv_peer_fetch` ABI 4 绑定,P/D 须同一份扩展),6=producer/consumer 分离(127 GB/s@4CTAs,legacy 的 9.7×;≥16 CTAs 极限场景可设 5),0=legacy 同步逐页(回退开关);1-4/7 为实验档;非 sm90 无 TMA 时自动回退 0 |
 | `UNIFIED_KV_FULL_CUDAGRAPH_DECODE` | 1 | 0 则退回 PIECEWISE 降级 |
 | `UNIFIED_KV_STAGING_MAX_BYTES` / `UNIFIED_KV_ROW_METADATA_MAX_BYTES` | — | staging arena / 行元数据容量 |
+| `UNIFIED_KV_STAGING_PARTITIONS` | 8 | worker staging 能容纳的最坏情况事件数;显存按它线性增长 |
+| `UNIFIED_KV_STAGING_UNITS` | 0(自动) | 把 worker staging 均分成的份数,显存不变。DeepSeek V3.2 稀疏 MLA decode 按本步缺页上界(各请求 `min(行数×top-k, 页数)` 之和)只占用所需的份数,所以小步能有更多层同时在途;自动档对 V3.2 取分区数的 2 倍,其他模型取分区数;V3.2 以外的模型设得比分区数大会在启动时报错 |
+| `VLLM_GC_DISABLE_FULL_COLLECTIONS` | 0 | 冻结启动堆后不再自动做最老一代(全量)回收。全量回收一次会让该进程停几十到几百毫秒,TP decode 的其他卡在下一次 all-reduce 上空等;代价是进入最老一代的循环垃圾不再回收,长时间运行需观察内存 |
 | `UNIFIED_KV_STRIDE` | — | 布局 stride |
 | `UNIFIED_KV_WARM_RELEASE_TIMEOUT_MS` | — | warm pin 释放超时 |
 | `UNIFIED_KV_WRITEBACK_*`(4 个) | 24/7200/300/2000ms | 守恒 writeback:descriptor 槽数、scratch 页、每描述符条目、drain 超时;每描述符条目上限为编译期 `UKV_WRITEBACK_MAX_ENTRIES`=512(`csrc/unified_kv_writeback.cuh`,改动后两个扩展须一起重编;未显式设置时,旧的 32 上限构建自动回落到 32/768,显式设置超过构建上限则报错);复现旧 32 档用 `UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC=32 UNIFIED_KV_WRITEBACK_SCRATCH_PAGES=768` |

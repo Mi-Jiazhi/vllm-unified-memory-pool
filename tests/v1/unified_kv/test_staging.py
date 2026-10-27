@@ -17,7 +17,9 @@ from vllm.v1.unified_kv.staging import (
     WorkerStagingWorkspace,
     chunk_requests_to_capacity,
     compute_staging_geometry,
+    worker_workspace_layout,
 )
+from vllm.v1.unified_kv.staging_provider import step_miss_page_bound
 
 pytestmark = pytest.mark.cpu_test
 
@@ -838,6 +840,46 @@ def test_worker_staging_workspace_stream_release_fences_the_next_claim(
         assert fence.query()
     torch.cuda.synchronize()
     assert not workspace._fence_pending[0]
+
+
+def test_worker_workspace_layout_keeps_the_event_budget():
+    assert worker_workspace_layout(6, 2) == (12, 2)
+    # Finer units hold the same events, rounded up to whole units.
+    assert worker_workspace_layout(6, 2, 4) == (12, 4)
+    assert worker_workspace_layout(6, 2, 5) == (15, 5)
+
+
+def test_worker_staging_workspace_claims_spans_of_partitions():
+    geometry = _geometry(max_model_len=8 * 64)
+    workspace = WorkerStagingWorkspace(geometry, device="cpu", partitions=4)
+    assert workspace.event_capacity_pages == 2
+    assert workspace.units_for_pages(0) == 1
+    assert workspace.units_for_pages(3) == 2
+    assert workspace.units_for_pages(99) == 4
+
+    first = workspace.begin_event(0, units=2)
+    assert workspace.current_partition == 0
+    assert workspace.span_pages(0) == 4
+    assert workspace.reserve(0, first, 4) == range(0, 4)
+    with pytest.raises(StagingOverflowError):
+        workspace.reserve(0, first, 1)
+    assert workspace.next_partition == 2
+
+    workspace.release_event(0, workspace.begin_event(0))  # partition 2
+    # Two partitions from 3 would run past the end: the span starts over.
+    assert workspace.next_span(2) == range(0, 2)
+    with pytest.raises(RuntimeError, match="already owned"):
+        workspace.begin_event(1, units=2)
+    assert workspace.release_event(0, first) == 4
+    assert workspace.begin_event(1, units=2) == 1
+    assert workspace.partition_slot_base(workspace.current_partition) == 0
+    assert workspace.next_partition == 2
+
+
+def test_step_miss_page_bound_caps_each_request_by_its_pages():
+    # 130 tokens span 3 pages; 2000 tokens span 32, capped by the selections.
+    assert step_miss_page_bound([130, 2000], 1, 4, 64) == 3 + 4
+    assert step_miss_page_bound([130, 2000], 2, 4, 64) == 3 + 8
 
 
 def test_worker_staging_workspace_zero_page_event_releases_owner():

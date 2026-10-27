@@ -189,10 +189,10 @@ async def sweep_one(args, label: str, prompts: list[list[int]]) -> dict:
         await asyncio.sleep(args.settle_secs)
 
         m0 = await get_metrics(ctl, args.decode_url)
-        tw0 = time.monotonic()
+        tw0, ww0 = time.monotonic(), time.time()
         await asyncio.sleep(args.window_secs)
         m1 = await get_metrics(ctl, args.decode_url)
-        tw1 = time.monotonic()
+        tw1, ww1 = time.monotonic(), time.time()
         dt = tw1 - tw0
         itl = (m1["itl_sum"] - m0["itl_sum"]) / max(
             m1["itl_count"] - m0["itl_count"], 1
@@ -208,7 +208,7 @@ async def sweep_one(args, label: str, prompts: list[list[int]]) -> dict:
         if args.profile:
             tmp = Path(args.trace_tmp)
             before = {p.name for p in tmp.glob("*")}
-            tp = time.monotonic()
+            tp, wp0 = time.monotonic(), time.time()
             await post(ctl, f"{args.decode_url}/start_profile")
             ctx = [r.prompt_len + len(r.stamps) for r in reqs if r.t_first is not None]
             m_prof = await get_metrics(ctl, args.decode_url)
@@ -227,9 +227,11 @@ async def sweep_one(args, label: str, prompts: list[list[int]]) -> dict:
                 shutil.move(str(p), dst)
                 traces.append(str(dst))
             prof_secs = time.monotonic() - tp
+            profile_wall = [wp0, time.time()]
         else:
             m_prof = m1
             prof_secs = 0.0
+            profile_wall = None
 
         for t in tasks:
             t.cancel()
@@ -255,6 +257,8 @@ async def sweep_one(args, label: str, prompts: list[list[int]]) -> dict:
         "prefill_backlog_at_fill": prefill_backlog,
         "fill_secs": t_fill,
         "window_secs": dt,
+        "window_wall": [ww0, ww1],
+        "profile_wall": profile_wall,
         "itl_ms": itl * 1000,
         "gen_tok_per_s": (m1["gen_tokens"] - m0["gen_tokens"]) / dt,
         "client_tok_per_s_per_req_median": statistics.median(per_req) if per_req else 0,

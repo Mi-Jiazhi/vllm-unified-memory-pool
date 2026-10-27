@@ -1667,6 +1667,211 @@ def test_writeback_one_descriptor_carries_hundreds_of_entries(
         engine.close()
 
 
+def _wide_writeback_engine(
+    ext, pool_pages: int, entries: int, pages_per_request: int, timing: int = 0
+) -> PeerFetchEngine:
+    return PeerFetchEngine(
+        ext,
+        0,
+        pool_bytes=pool_pages * WB_FRAME_STRIDE_BYTES,
+        capacity_pages=2,
+        payload_bytes=WB_PAYLOAD_BYTES,
+        frame_stride_bytes=WB_FRAME_STRIDE_BYTES,
+        destination_slot_bytes=WB_SLOT_BYTES,
+        layer_offsets=WB_LAYER_OFFSETS,
+        max_pages_per_request=pages_per_request,
+        conserve_pool=True,
+        writeback_slots=2,
+        writeback_entries_per_descriptor=entries,
+        scratch_pages=entries,
+        writeback_timing_capacity=timing,
+    )
+
+
+def test_writeback_swap_back_within_one_descriptor(ext, writeback_capable):
+    """A later entry validates against the rows an earlier entry swapped.
+
+    The second entry evicts the page the first one admitted and re-admits the
+    first one's victim, which only holds after the first swap: against the
+    installed rows its victim is producer-owned.
+    """
+    engine = _conserve_engine(ext)
+    try:
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=0)
+        first, second = _scratch_payload(11), _scratch_payload(12)
+        _write_scratch(engine, 0, first)
+        _write_scratch(engine, 1, second)
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 0), (WB_REQUEST_ID, 0, 5, 2, 1)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+        block = WB_BLOCK_ROWS[0][5]
+        frame = engine.pool_read(block * WB_FRAME_STRIDE_BYTES, WB_PAYLOAD_BYTES)
+        assert torch.equal(frame, second)
+
+        state, slot = _fetch_one(engine, fetch_seq=1, layer_index=0, page=5)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], second)
+        state, _ = _fetch_one(engine, fetch_seq=2, layer_index=0, page=2)
+        assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
+    finally:
+        engine.close()
+
+
+def test_writeback_fault_commits_only_the_prefix(ext, writeback_capable):
+    """Entries before a failing one commit; it and every later one do not.
+
+    The failing entry sits past the first warp of entries and fails the
+    ownership check: its victim was never released to decode.
+    """
+    n, bad, layer = 48, 37, 1
+    pages = 2 * n
+    generator = torch.Generator().manual_seed(n)
+    rows = tuple(
+        tuple(torch.randperm(pages, generator=generator).tolist())
+        for _ in WB_LAYER_OFFSETS
+    )
+    engine = _wide_writeback_engine(ext, pages, n, pages, timing=4)
+    try:
+        engine.install(WB_REQUEST_ID, rows, generation=7)
+        victims = [i for i in range(n) if i != bad]
+        assert engine.mark_decode(WB_REQUEST_ID, victims, layer) == n - 1
+        payloads = torch.randint(
+            0, 256, (n, WB_PAYLOAD_BYTES), dtype=torch.uint8, generator=generator
+        )
+        scratch = engine.scratch.view(n, WB_SLOT_BYTES)
+        scratch.fill_(CANARY)
+        scratch[:, :WB_PAYLOAD_BYTES].copy_(payloads)
+        torch.accelerator.synchronize()
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=layer,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 7, i, n + i, i) for i in range(n)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == UKV_FAULT_WRITEBACK_VALIDATION, f"row {row}"
+        assert row[4] == (4 << 28) | rows[layer][bad], f"row {row}"
+
+        pool_bytes = pages * WB_FRAME_STRIDE_BYTES
+        expected = pool_pattern(pool_bytes).view(pages, WB_FRAME_STRIDE_BYTES)
+        begin = WB_LAYER_OFFSETS[layer]
+        for index in range(bad):
+            frame = expected[rows[layer][n + index]]
+            frame[begin : begin + WB_PAYLOAD_BYTES] = payloads[index]
+        assert torch.equal(engine.pool_read(0, pool_bytes), expected.view(-1))
+
+        engine.clear_fault()
+        state, slot = _fetch_one(engine, fetch_seq=1, layer_index=layer, page=0)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], payloads[0])
+        untouched = n + bad + 1
+        state, slot = _fetch_one(engine, fetch_seq=2, layer_index=layer, page=untouched)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(
+            slot[:WB_PAYLOAD_BYTES],
+            expected[rows[layer][untouched], begin : begin + WB_PAYLOAD_BYTES],
+        )
+
+        engine.stop()
+        timing = engine.writeback_timing()
+        record = dict(zip(timing["columns"], timing["records"][0], strict=True))
+        assert record["copied_entries"] == record["committed_entries"] == bad
+        assert (record["fault_code"], record["fault_detail"]) == (row[3], row[4])
+    finally:
+        engine.close()
+
+
+def test_writeback_interleaved_requests_commit_together(ext, writeback_capable):
+    """Entries of two requests interleave in one descriptor and all commit."""
+    n, layer = 12, 0
+    pages = 2 * n
+    generator = torch.Generator().manual_seed(n)
+    request_ids = (WB_REQUEST_ID, WB_REQUEST_ID + 1)
+    blocks = torch.randperm(2 * pages, generator=generator).tolist()
+    rows = {
+        request_id: (tuple(blocks[k * pages : (k + 1) * pages]),) * 2
+        for k, request_id in enumerate(request_ids)
+    }
+    engine = _wide_writeback_engine(ext, 2 * pages, 2 * n, pages)
+    try:
+        for generation, request_id in enumerate(request_ids, 1):
+            engine.install(request_id, rows[request_id], generation=generation)
+            assert engine.mark_decode(request_id, list(range(n)), layer) == n
+        payloads = torch.randint(
+            0, 256, (2 * n, WB_PAYLOAD_BYTES), dtype=torch.uint8, generator=generator
+        )
+        scratch = engine.scratch.view(2 * n, WB_SLOT_BYTES)
+        scratch[:, :WB_PAYLOAD_BYTES].copy_(payloads)
+        torch.accelerator.synchronize()
+        entries = [
+            (request_id, generation, i, n + i, 2 * i + k)
+            for i in range(n)
+            for k, (generation, request_id) in enumerate(enumerate(request_ids, 1))
+        ]
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=layer,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=entries,
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+
+        pool_bytes = 2 * pages * WB_FRAME_STRIDE_BYTES
+        expected = pool_pattern(pool_bytes).view(2 * pages, WB_FRAME_STRIDE_BYTES)
+        begin = WB_LAYER_OFFSETS[layer]
+        for request_id, generation, _, incoming, scratch_page in entries:
+            frame = expected[rows[request_id][layer][incoming]]
+            frame[begin : begin + WB_PAYLOAD_BYTES] = payloads[scratch_page]
+        assert torch.equal(engine.pool_read(0, pool_bytes), expected.view(-1))
+        state, slot = _fetch_one(
+            engine,
+            fetch_seq=1,
+            layer_index=layer,
+            page=n - 1,
+            request_id=request_ids[1],
+        )
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], payloads[2 * n - 1])
+    finally:
+        engine.close()
+
+
+def test_writeback_payloads_for_one_block_land_in_order(ext, writeback_capable):
+    """Two entries whose incoming pages share a block leave the later payload."""
+    rows = tuple(list(layer_rows) for layer_rows in WB_BLOCK_ROWS)
+    rows[0][5] = rows[0][4]
+    engine = _conserve_engine(ext)
+    try:
+        engine.install(WB_REQUEST_ID, tuple(map(tuple, rows)))
+        engine.mark_decode(WB_REQUEST_ID, [2, 3], layer_index=0)
+        first, second = _scratch_payload(13), _scratch_payload(14)
+        _write_scratch(engine, 0, first)
+        _write_scratch(engine, 1, second)
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=0,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 4, 0), (WB_REQUEST_ID, 0, 3, 5, 1)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+        frame = engine.pool_read(rows[0][4] * WB_FRAME_STRIDE_BYTES, WB_PAYLOAD_BYTES)
+        assert torch.equal(frame, second)
+    finally:
+        engine.close()
+
+
 @pytest.mark.parametrize("initial_cursor", [0, 0x7FFFFFFE, 0xFFFFFFFE])
 def test_writeback_swapped_ring_full_drop_and_reuse(
     ext, writeback_capable, initial_cursor
@@ -2293,7 +2498,7 @@ def test_native_plan_exchange_waits_for_producer_completion(
     monkeypatch.setattr(
         worker_placement,
         "_group_pages_launcher_address",
-        ext.group_pages_waiter_address,
+        lambda name="group_pages_waiter_address": getattr(ext, name)(),
     )
     monkeypatch.setattr(writeback_worker, "get_bg_copy_worker", lambda: None)
     monkeypatch.delenv("UNIFIED_KV_WB_TRACE", raising=False)
@@ -3304,3 +3509,322 @@ def test_s3_native_real_producer_fault_preserves_resources(ext, writeback_capabl
                 planner.submit_writeback(
                     worker, case.spec, case.table_gpu, inputs, stream.cuda_stream
                 )
+
+
+# ---------------------------------------------------------------------------
+# copy_mode 9: row-masked pages (DeepSeek V3.2 geometry)
+# ---------------------------------------------------------------------------
+
+RM_ROW_BYTES = 656
+RM_PAGE_ROWS = 64
+RM_PAYLOAD_BYTES = RM_ROW_BYTES * RM_PAGE_ROWS
+RM_LAYER_OFFSETS = (0, RM_PAYLOAD_BYTES)
+RM_FRAME_STRIDE_BYTES = 2 * RM_PAYLOAD_BYTES
+RM_NUM_BLOCKS = 24
+RM_POOL_BYTES = RM_NUM_BLOCKS * RM_FRAME_STRIDE_BYTES
+RM_CAPACITY_PAGES = 16
+RM_LAYER = 1
+RM_WHOLE = -1  # int64 view of an all-ones mask
+RM_BLOCK_ROWS = {
+    9201: [17, 3, 22, 8, 11, 0, 19, 5, 14, 2],
+    9202: [6, 21, 1, 13, 9, 23, 4, 16],
+}
+# Per request: logical page -> (remote rows, rows selected but already local).
+# Page 4 of 9201 and page 7 of 9202 carry the most selected tokens of their
+# request, page 6 of 9201 is remote in full.
+RM_SELECTION = {
+    9201: {
+        1: ([3, 5, 63], []),
+        2: ([], [0, 1, 2, 3, 4, 5]),
+        4: ([0], list(range(10, 30))),
+        6: (list(range(64)), []),
+        9: (list(range(10, 18)), []),
+    },
+    9202: {
+        0: ([1, 2], []),
+        3: ([5], []),
+        7: (list(range(40, 48)), list(range(48, 61))),
+    },
+}
+
+
+def _mask(rows) -> int:
+    mask = 0
+    for row in rows:
+        mask |= 1 << row
+    return mask - (1 << 64) if mask >= 1 << 63 else mask
+
+
+def _row_mask_selection(device: int):
+    """One query row per request: remote tokens first, then local ones."""
+    rows, flags = [], []
+    for selection in RM_SELECTION.values():
+        tokens, remote = [], []
+        for page, (remote_rows, local_rows) in selection.items():
+            for row in remote_rows:
+                tokens.append(page * RM_PAGE_ROWS + row)
+                remote.append(True)
+            for row in local_rows:
+                tokens.append(page * RM_PAGE_ROWS + row)
+                remote.append(False)
+        rows.append(tokens)
+        flags.append(remote)
+    width = max(len(row) for row in rows)
+    topk = torch.full((len(rows), width), -1, dtype=torch.int32)
+    is_remote = torch.zeros((len(rows), width), dtype=torch.bool)
+    for index, (tokens, remote) in enumerate(zip(rows, flags)):
+        topk[index, : len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
+        is_remote[index, : len(remote)] = torch.tensor(remote)
+    return topk.cuda(device), is_remote.cuda(device)
+
+
+def _expected_row_masks(full_pages: int) -> list[int]:
+    masks = []
+    for selection in RM_SELECTION.values():
+        fetched = sorted(
+            page for page, (remote_rows, _) in selection.items() if remote_rows
+        )
+        page_masks = {page: _mask(selection[page][0]) for page in fetched}
+        if full_pages < 0:
+            page_masks = dict.fromkeys(fetched, RM_WHOLE)
+        else:
+            counts = {page: sum(map(len, selection[page])) for page in fetched}
+            ranked = sorted(
+                (page for page in fetched if page_masks[page] != RM_WHOLE),
+                key=lambda page: (-counts[page], page),
+            )
+            for page in ranked[:full_pages]:
+                page_masks[page] = RM_WHOLE
+        masks.extend(page_masks[page] for page in fetched)
+    return masks
+
+
+def _staged_rows(mask: int) -> list[int]:
+    return [row for row in range(RM_PAGE_ROWS) if (mask >> row) & 1]
+
+
+@pytest.fixture(scope="module")
+def row_mask_engine(ext):
+    if not ext.has_tma():
+        pytest.skip("copy_mode 9 requires TMA support")
+    engine = PeerFetchEngine(
+        ext,
+        0,
+        pool_bytes=RM_POOL_BYTES,
+        capacity_pages=RM_CAPACITY_PAGES,
+        payload_bytes=RM_PAYLOAD_BYTES,
+        frame_stride_bytes=RM_FRAME_STRIDE_BYTES,
+        destination_slot_bytes=RM_PAYLOAD_BYTES,
+        layer_offsets=RM_LAYER_OFFSETS,
+        use_tma=True,
+        copy_mode=9,
+        max_requests=8,
+        max_pages_per_request=32,
+    )
+    try:
+        for request_id, rows in RM_BLOCK_ROWS.items():
+            engine.install(request_id, rows)
+        yield engine
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("full_pages", [0, 1, -1])
+def test_row_mask_copy_stages_rows_packed(ext, row_mask_engine, full_pages):
+    """copy_mode 9 stages each page's masked rows packed and maps tokens to them.
+
+    The decode kernels widen the most-selected partial pages to whole pages;
+    the producer copies exactly the masked rows to the start of each slot and
+    leaves the rest of the slot untouched; the map addresses a token by its
+    row's rank in the mask.
+    """
+    engine = row_mask_engine
+    device = engine.device
+    fetch_seq = {0: 11, 1: 12, -1: 13}[full_pages]
+    topk, is_remote = _row_mask_selection(device)
+    token_to_request = torch.arange(len(RM_BLOCK_ROWS), dtype=torch.int32).cuda(device)
+    prefill_ids = torch.tensor(list(RM_BLOCK_ROWS), dtype=torch.int64).cuda(device)
+    masks = torch.zeros(RM_CAPACITY_PAGES, dtype=torch.int64, device=f"cuda:{device}")
+    whole = torch.full(
+        (RM_CAPACITY_PAGES,), 7, dtype=torch.uint8, device=f"cuda:{device}"
+    )
+    engine.arm_staging()
+    offsets, page_ids, total = ext.build_and_publish_plan(
+        topk,
+        is_remote,
+        None,
+        token_to_request,
+        prefill_ids,
+        len(RM_BLOCK_ROWS),
+        RM_PAGE_ROWS,
+        fetch_seq,
+        RM_LAYER,
+        engine.control_ptr,
+        engine.request_ptr,
+        20_000_000,
+        0,
+        0,
+        row_masks_out=masks,
+        full_pages_per_request=full_pages,
+        whole_pages_out=whole,
+    )
+    state = engine.wait_completion(fetch_seq)
+    assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+
+    total = int(total.item())
+    expected = _expected_row_masks(full_pages)
+    assert masks[:total].cpu().tolist() == expected
+    assert whole[:total].cpu().tolist() == [int(m == RM_WHOLE) for m in expected]
+
+    pool = pool_pattern(RM_POOL_BYTES)
+    staging = engine.staging_host()
+    offsets_host = offsets.cpu().tolist()
+    pages_host = page_ids[:total].cpu().tolist()
+    for request, request_id in enumerate(RM_BLOCK_ROWS):
+        for compact in range(offsets_host[request], offsets_host[request + 1]):
+            block = RM_BLOCK_ROWS[request_id][pages_host[compact]]
+            frame = block * RM_FRAME_STRIDE_BYTES + RM_LAYER_OFFSETS[RM_LAYER]
+            slot = compact * RM_PAYLOAD_BYTES
+            rows = _staged_rows(expected[compact])
+            for rank, row in enumerate(rows):
+                begin = frame + row * RM_ROW_BYTES
+                assert torch.equal(
+                    staging[
+                        slot + rank * RM_ROW_BYTES : slot + (rank + 1) * RM_ROW_BYTES
+                    ],
+                    pool[begin : begin + RM_ROW_BYTES],
+                ), f"page {compact} row {row} (rank {rank})"
+            tail = staging[slot + len(rows) * RM_ROW_BYTES : slot + RM_PAYLOAD_BYTES]
+            assert torch.all(tail == CANARY), f"page {compact} wrote past its rows"
+
+    indices, counts = ext.map_staging_token_indices(
+        topk,
+        is_remote,
+        None,
+        token_to_request,
+        offsets,
+        page_ids,
+        RM_PAGE_ROWS,
+        engine.control_ptr,
+        0,
+        row_masks=masks,
+    )
+    assert engine.state()[2] == 0
+    for request, (request_id, selection) in enumerate(RM_SELECTION.items()):
+        remote_tokens = [
+            page * RM_PAGE_ROWS + row
+            for page, (remote_rows, _) in selection.items()
+            for row in remote_rows
+        ]
+        assert int(counts[request]) == len(remote_tokens)
+        for column, token in enumerate(remote_tokens):
+            staged = int(indices[request, column])
+            block = RM_BLOCK_ROWS[request_id][token // RM_PAGE_ROWS]
+            begin = (
+                block * RM_FRAME_STRIDE_BYTES
+                + RM_LAYER_OFFSETS[RM_LAYER]
+                + (token % RM_PAGE_ROWS) * RM_ROW_BYTES
+            )
+            assert torch.equal(
+                staging[staged * RM_ROW_BYTES : (staged + 1) * RM_ROW_BYTES],
+                pool[begin : begin + RM_ROW_BYTES],
+            ), f"request {request_id} token {token}"
+
+
+def test_row_mask_widening_counts_every_row_of_a_request(ext):
+    """Pages rank by all of a request's rows, not only the row that fetches.
+
+    Each request's remote tokens go to one row and its local ones to another,
+    so a fetched page's local selections sit in a row that fetches nothing.
+    """
+    device = torch.cuda.current_device()
+    topk, is_remote = _row_mask_selection(device)
+    rows, flags = [], []
+    for row in range(topk.shape[0]):
+        remote = is_remote[row]
+        rows += [torch.where(remote, topk[row], -1), torch.where(remote, -1, topk[row])]
+        flags += [remote, torch.zeros_like(remote)]
+    num_requests = topk.shape[0]
+    token_to_request = torch.arange(
+        num_requests, dtype=torch.int32, device=topk.device
+    ).repeat_interleave(2)
+    prefill_ids = torch.tensor(list(RM_BLOCK_ROWS), dtype=torch.int64).cuda(device)
+    masks = torch.zeros(RM_CAPACITY_PAGES, dtype=torch.int64, device=topk.device)
+    whole = torch.zeros(RM_CAPACITY_PAGES, dtype=torch.uint8, device=topk.device)
+    _, _, total = ext.build_and_publish_plan(
+        torch.stack(rows).contiguous(),
+        torch.stack(flags).contiguous(),
+        None,
+        token_to_request,
+        prefill_ids,
+        num_requests,
+        RM_PAGE_ROWS,
+        4242,
+        RM_LAYER,
+        row_masks_out=masks,
+        full_pages_per_request=1,
+        whole_pages_out=whole,
+    )
+    total = int(total.item())
+    assert masks[:total].cpu().tolist() == _expected_row_masks(1)
+
+
+def test_publish_faults_past_the_event_slots(ext, row_mask_engine):
+    """``max_miss_pages`` turns a round past the event's slots into a fault."""
+    engine = row_mask_engine
+    device = engine.device
+    topk, is_remote = _row_mask_selection(device)
+    token_to_request = torch.arange(len(RM_BLOCK_ROWS), dtype=torch.int32).cuda(device)
+    prefill_ids = torch.tensor(list(RM_BLOCK_ROWS), dtype=torch.int64).cuda(device)
+    masks = torch.zeros(RM_CAPACITY_PAGES, dtype=torch.int64, device=f"cuda:{device}")
+    whole = torch.zeros(RM_CAPACITY_PAGES, dtype=torch.uint8, device=f"cuda:{device}")
+    pages = len(_expected_row_masks(0))
+    engine.clear_fault()
+    _, _, total = ext.build_and_publish_plan(
+        topk,
+        is_remote,
+        None,
+        token_to_request,
+        prefill_ids,
+        len(RM_BLOCK_ROWS),
+        RM_PAGE_ROWS,
+        14,
+        RM_LAYER,
+        engine.control_ptr,
+        0,
+        row_masks_out=masks,
+        full_pages_per_request=0,
+        whole_pages_out=whole,
+        max_miss_pages=pages - 1,
+    )
+    assert int(total.item()) == 0
+    assert engine.state()[2] != 0
+    engine.clear_fault()
+
+
+def test_row_mask_map_rejects_unstaged_rows(ext, row_mask_engine):
+    """A token whose row the mask lacks faults instead of reading garbage."""
+    engine = row_mask_engine
+    device = engine.device
+    topk = torch.tensor([[1 * RM_PAGE_ROWS + 3]], dtype=torch.int32).cuda(device)
+    is_remote = torch.ones_like(topk, dtype=torch.bool)
+    offsets = torch.tensor([0, 1], dtype=torch.int32).cuda(device)
+    page_ids = torch.tensor([1], dtype=torch.int32).cuda(device)
+    masks = torch.tensor([_mask([4])], dtype=torch.int64).cuda(device)
+    engine.clear_fault()
+    ext.map_staging_token_indices(
+        topk,
+        is_remote,
+        None,
+        torch.zeros(1, dtype=torch.int32).cuda(device),
+        offsets,
+        page_ids,
+        RM_PAGE_ROWS,
+        engine.control_ptr,
+        0,
+        row_masks=masks,
+    )
+    torch.accelerator.synchronize()
+    state = engine.state()
+    engine.clear_fault()
+    assert state[2] == 12, f"expected UKV_FAULT_PAGE_NOT_IN_PLAN, got {state}"

@@ -227,3 +227,76 @@ def test_apply_attn_sink_none_is_noop():
     out = torch.randn((b, s_q, h, d))
     lse = torch.zeros((b, h, s_q))
     assert apply_attn_sink(out, lse, None) is out
+
+
+def _staged_decoder(monkeypatch):
+    """A sparse MLA split decoder whose two halves are recorded, not run."""
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.sparse_mla_split import SparseMLAUnifiedKVDecoder
+
+    decoder = SparseMLAUnifiedKVDecoder("model.layers.3.self_attn.attn", 1.0, 64)
+    calls = []
+
+    def begin(num_tokens, kv_cache, *args):
+        ukv = args[-1]
+        calls.append(("begin", num_tokens, ukv))
+        if getattr(ukv, "faults", False):
+            return None
+        return SimpleNamespace(
+            ukv=ukv,
+            prepared=ukv,
+            provider=None,
+            async_pipeline=None,
+            bg_copy_worker=None,
+        )
+
+    monkeypatch.setattr(decoder, "_begin", begin)
+    monkeypatch.setattr(
+        decoder, "_finish", lambda q, fetch: calls.append(("finish", fetch.ukv))
+    )
+    monkeypatch.setattr(
+        decoder, "_abandon", lambda prepared, *_: calls.append(("abandon", prepared))
+    )
+    return decoder, calls
+
+
+def _decode_args(ukv, kv_cache):
+    return (kv_cache, None, None, None, 64, ukv)
+
+
+def test_split_forward_resumes_the_fetch_begun_for_its_step(monkeypatch):
+    from types import SimpleNamespace
+
+    decoder, calls = _staged_decoder(monkeypatch)
+    ukv, kv_cache = SimpleNamespace(), torch.empty(1)
+    decoder.begin(2, *_decode_args(ukv, kv_cache))
+    decoder.forward(torch.empty(2, 4, 8), *_decode_args(ukv, kv_cache))
+    assert calls == [("begin", 2, ukv), ("finish", ukv)]
+    assert decoder._begun is None
+
+
+def test_split_forward_drops_a_fetch_begun_for_other_metadata(monkeypatch):
+    from types import SimpleNamespace
+
+    decoder, calls = _staged_decoder(monkeypatch)
+    stale, ukv, kv_cache = SimpleNamespace(), SimpleNamespace(), torch.empty(1)
+    decoder.begin(2, *_decode_args(stale, kv_cache))
+    decoder.forward(torch.empty(3, 4, 8), *_decode_args(ukv, kv_cache))
+    # The stale fetch still owned staging; the step's own fetch runs inline.
+    assert calls == [
+        ("begin", 2, stale),
+        ("abandon", stale),
+        ("begin", 3, ukv),
+        ("finish", ukv),
+    ]
+
+
+def test_split_forward_returns_none_after_a_faulted_begin(monkeypatch):
+    from types import SimpleNamespace
+
+    decoder, calls = _staged_decoder(monkeypatch)
+    ukv, kv_cache = SimpleNamespace(faults=True), torch.empty(1)
+    decoder.begin(2, *_decode_args(ukv, kv_cache))
+    assert decoder.forward(torch.empty(2, 4, 8), *_decode_args(ukv, kv_cache)) is None
+    assert calls == [("begin", 2, ukv)]

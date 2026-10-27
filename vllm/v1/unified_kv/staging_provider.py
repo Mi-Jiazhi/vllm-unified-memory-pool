@@ -103,6 +103,18 @@ def _publish_batch_step_enabled() -> bool:
     return _publish_batch_step
 
 
+def step_miss_page_bound(
+    seq_lens: Sequence[int], rows_per_request: int, topk: int, page_block: int
+) -> int:
+    """Most distinct pages one layer of a decode step can miss.
+
+    A request's rows select at most ``rows_per_request * topk`` tokens, all
+    below its sequence length, so never more pages than the request has.
+    """
+    per_request = rows_per_request * topk
+    return sum(min(per_request, -(-int(n) // page_block)) for n in seq_lens)
+
+
 def _fault_check_debug_enabled() -> bool:
     global _fault_check_debug
     if _fault_check_debug is None:
@@ -251,6 +263,17 @@ class PreparedStagingFetch:
     admission_plan_discard: Callable[[], None] | None = field(
         default=None, repr=False, compare=False
     )
+    # copy_mode 9: each compact page's staged rows (int64, packed at the start
+    # of its slot), and whether any page may be staged only in part. A partly
+    # staged page must never be copied or retained as a whole page.
+    row_masks: torch.Tensor | None = field(
+        default=None, repr=False, compare=False
+    )
+    # uint8, 1 where the page was staged whole (the only pages admission takes).
+    whole_pages: torch.Tensor | None = field(
+        default=None, repr=False, compare=False
+    )
+    partial_rows: bool = False
 
     @property
     def fetch_seq(self) -> int | None:
@@ -924,6 +947,40 @@ class UnifiedKVStagingProvider:
         # Publish-flag slot assigned at registry insertion (registration
         # order); -1 until registered. Consumer-local and capture-stable.
         self.publish_flag_slot: int = -1
+        # copy_mode 9 row masks, one buffer per arena partition: a partition
+        # is reused only once its admission has retired, and the admission
+        # planner reads its fetch's masks.
+        self._row_mask_buffers: dict[
+            tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+
+    def _row_mask_buffer(
+        self, device: torch.device, slot_base: int, capacity: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The event's (row masks int64, whole-page flags uint8).
+
+        One pair spans the whole arena, so events in disjoint slot ranges get
+        disjoint views and no event size allocates on the fetch path.
+        """
+        key = (device, 0)
+        buffers = self._row_mask_buffers.get(key)
+        total = self._arena.capacity_pages
+        if buffers is None or buffers[0].numel() < total:
+            buffers = (
+                torch.zeros(total, dtype=torch.int64, device=device),
+                torch.zeros(total, dtype=torch.uint8, device=device),
+            )
+            self._row_mask_buffers[key] = buffers
+        end = slot_base + capacity
+        return buffers[0][slot_base:end], buffers[1][slot_base:end]
+
+    @staticmethod
+    def _check_whole_pages(prepared: PreparedStagingFetch, operation: str) -> None:
+        if getattr(prepared, "partial_rows", False):
+            raise RuntimeError(
+                f"Cannot {operation}: this fetch staged some pages only in part "
+                "(copy_mode 9 row masks)."
+            )
 
     def persistent_remote_index_buffers(
         self,
@@ -1526,6 +1583,7 @@ class UnifiedKVStagingProvider:
         """
         if not self._retention_enabled:
             return ()
+        self._check_whole_pages(prepared, "retain staged pages")
         if prepared.released:
             raise RuntimeError("Cannot retain a released Unified KV staging fetch.")
         if not prepared.staged:
@@ -1913,6 +1971,7 @@ class UnifiedKVStagingProvider:
         identity: _TokenIdentity,
         num_requests: int,
         miss_page_bound: int,
+        staging_units: int = 1,
     ) -> tuple[torch.Tensor | None, str | None]:
         """One §14 evaluation: (prefill_request_ids, None) or (ids, reason).
 
@@ -1940,11 +1999,14 @@ class UnifiedKVStagingProvider:
         except PeerFetchUnavailable as reason:
             return prefill_request_ids, str(reason)
         arena = self._arena
-        event_capacity = getattr(arena, "event_capacity_pages", arena.capacity_pages)
+        event_capacity = (
+            getattr(arena, "event_capacity_pages", arena.capacity_pages)
+            * staging_units
+        )
         if event_capacity < miss_page_bound:
             return prefill_request_ids, (
-                "staging workspace cannot cover this step's static miss-page "
-                f"upper bound (capacity={event_capacity} pages, "
+                "staging workspace cannot cover this step's miss-page upper "
+                f"bound (capacity={event_capacity} pages, "
                 f"bound={miss_page_bound} pages)"
             )
         return prefill_request_ids, None
@@ -1958,6 +2020,9 @@ class UnifiedKVStagingProvider:
         storage_block_size: int,
         identity: _TokenIdentity,
         backend_publish: bool = False,
+        full_pages_per_request: int = -1,
+        step_page_bound: int | None = None,
+        staging_units: int = 1,
     ) -> PreparedStagingFetch | None:
         """Publish this layer's misses to the peer copy engine (§12.1, §13).
 
@@ -1971,6 +2036,14 @@ class UnifiedKVStagingProvider:
         decided this layer replays the fused split graph — the graph's flag
         spin is the only consumer-side ordering for a backend-published
         fetch (§5.1 hard precondition).
+
+        ``full_pages_per_request`` applies when the session copies row masks
+        (copy_mode 9): that many of each request's most-selected pages are
+        staged whole, all of them when negative, none when zero.
+
+        ``step_page_bound`` is the caller's tighter miss-page bound for this
+        step (see :func:`step_miss_page_bound`) and ``staging_units`` the
+        worker-workspace partitions the event claims to cover it.
         """
         session = self._peer_fetch
         assert session is not None
@@ -1998,6 +2071,8 @@ class UnifiedKVStagingProvider:
             miss_page_bound = min(
                 miss_page_bound, topk_indices.shape[0] * per_request_cap
             )
+        if step_page_bound is not None:
+            miss_page_bound = min(miss_page_bound, step_page_bound)
         memo = self._peer_fetch_step_memo
         use_memo = _publish_batch_step_enabled()
         if use_memo and not memo.matches(identity, session, lookup):
@@ -2011,7 +2086,7 @@ class UnifiedKVStagingProvider:
                 layer_index = session.layer_index(self._layer_name)
                 if use_memo:
                     memo.layer_indices[self._layer_name] = layer_index
-            eligibility_key = (num_requests, miss_page_bound)
+            eligibility_key = (num_requests, miss_page_bound, staging_units)
             if use_memo and memo.eligibility_key == eligibility_key:
                 prefill_request_ids = memo.prefill_ids
                 reason = memo.eligibility_error
@@ -2022,6 +2097,7 @@ class UnifiedKVStagingProvider:
                     identity=identity,
                     num_requests=num_requests,
                     miss_page_bound=miss_page_bound,
+                    staging_units=staging_units,
                 )
                 if use_memo:
                     memo.prefill_ids = prefill_request_ids
@@ -2069,22 +2145,25 @@ class UnifiedKVStagingProvider:
         arena = self._arena
         # The producer writes this event's staging only once it observes the
         # request the current stream publishes below.
+        worker_workspace = isinstance(arena, WorkerStagingWorkspace)
         fetch_epoch = (
-            arena.begin_event(self._namespace_id, stream_ordered=True)
-            if isinstance(arena, WorkerStagingWorkspace)
+            arena.begin_event(
+                self._namespace_id, stream_ordered=True, units=staging_units
+            )
+            if worker_workspace
             else arena.begin_event(self._namespace_id)
         )
         # Double-buffered workspaces alternate the half an event writes; the
         # producer needs the absolute slot base to address the right half.
-        slot_base = (
-            arena.partition_slot_base(arena.current_partition)
-            if isinstance(arena, WorkerStagingWorkspace)
-            else 0
+        partition = arena.current_partition if worker_workspace else 0
+        slot_base = arena.partition_slot_base(partition) if worker_workspace else 0
+        slot_count = (
+            arena.span_pages(partition) if worker_workspace else arena.capacity_pages
         )
-        partition = (
-            arena.current_partition
-            if isinstance(arena, WorkerStagingWorkspace)
-            else 0
+        row_masks, whole_pages = (
+            self._row_mask_buffer(device, slot_base, slot_count)
+            if session.row_masks
+            else (None, None)
         )
         try:
             # Step 4's outputs live in persistent per-shape buffers so
@@ -2116,6 +2195,9 @@ class UnifiedKVStagingProvider:
                     flag_slot_ptr=session.publish_flag_slot_ptr(
                         self.publish_flag_slot
                     ),
+                    row_masks_out=row_masks,
+                    full_pages_per_request=full_pages_per_request,
+                    whole_pages_out=whole_pages,
                 )
                 staging_token_indices = plan_indices
                 staging_token_counts = plan_counts
@@ -2153,6 +2235,16 @@ class UnifiedKVStagingProvider:
                     num_requests=num_requests,
                     layer_index=layer_index,
                     staging_slot_base=slot_base,
+                    row_masks_out=row_masks,
+                    full_pages_per_request=full_pages_per_request,
+                    whole_pages_out=whole_pages,
+                    # A step bound is tighter than the arena's sizing bound,
+                    # so the device enforces the event's slots as well.
+                    **(
+                        {"max_miss_pages": slot_count}
+                        if step_page_bound is not None
+                        else {}
+                    ),
                 )
                 # Step 4: the same compact positions become staging token
                 # indices.
@@ -2167,6 +2259,7 @@ class UnifiedKVStagingProvider:
                         staging_slot_base=slot_base,
                         out_indices=plan_indices,
                         out_counts=plan_counts,
+                        row_masks=row_masks,
                     )
                 )
                 # Steps 5-8, legacy path: the side-stream completion spin is
@@ -2223,9 +2316,12 @@ class UnifiedKVStagingProvider:
                 page_slot_resolver=page_slot_resolver,
                 compact_slots=True,
                 staging_slot_base=slot_base,
-                staging_slot_count=arena.event_capacity_pages,
+                staging_slot_count=slot_count,
                 staging_partition=partition,
                 consumed_event=self._consumed_event_ring.next(device),
+                row_masks=row_masks,
+                whole_pages=whole_pages,
+                partial_rows=row_masks is not None and full_pages_per_request >= 0,
             )
         except Exception:
             # A failure after publication cannot be unwound, but the arena event
@@ -2246,6 +2342,9 @@ class UnifiedKVStagingProvider:
         token_request_ids: tuple[str | None, ...] | None = None,
         token_request_generations: tuple[int, ...] | None = None,
         backend_publish: bool = False,
+        full_pages_per_request: int = -1,
+        step_page_bound: int | None = None,
+        staging_units: int = 1,
     ) -> PreparedStagingFetch:
         if storage_block_size != self._geometry.storage_block_size:
             raise ValueError(
@@ -2281,6 +2380,9 @@ class UnifiedKVStagingProvider:
                 storage_block_size=storage_block_size,
                 identity=identity,
                 backend_publish=backend_publish,
+                full_pages_per_request=full_pages_per_request,
+                step_page_bound=step_page_bound,
+                staging_units=staging_units,
             )
             if prepared is not None:
                 return prepared
@@ -2332,12 +2434,13 @@ class UnifiedKVStagingProvider:
         self._record_duplicate_read(duplicate_count)
 
         arena = self._arena
-        fetch_epoch = arena.begin_event(self._namespace_id)
         if isinstance(arena, WorkerStagingWorkspace):
+            fetch_epoch = arena.begin_event(self._namespace_id, units=staging_units)
             partition = arena.current_partition
             slot_base = arena.partition_slot_base(partition)
-            slot_count = arena.event_capacity_pages
+            slot_count = arena.span_pages(partition)
         else:
+            fetch_epoch = arena.begin_event(self._namespace_id)
             partition = 0
             slot_base = 0
             slot_count = arena.capacity_pages
@@ -2555,6 +2658,7 @@ class UnifiedKVStagingProvider:
         page_key: ResidencyKey | tuple[str, int] | None = None,
     ) -> None:
         """Copy a selected staged page into this provider's layer cache."""
+        self._check_whole_pages(prepared, "copy a staged page")
         try:
             copy_staged_page_to_persistent(
                 prepared,
@@ -2588,6 +2692,7 @@ class UnifiedKVStagingProvider:
             raise ValueError(
                 "Slot-indexed copy requires a compact-layout staging fetch."
             )
+        self._check_whole_pages(prepared, "copy staging slots")
         if prepared.released:
             raise RuntimeError("Cannot copy a released Unified KV staging fetch.")
         if prepared.layer_name and prepared.layer_name != self._layer_name:

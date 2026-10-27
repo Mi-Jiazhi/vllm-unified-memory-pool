@@ -52,6 +52,14 @@ _DEFAULT_STAGING_MAX_BYTES = 512 * 1024 * 1024
 # V4 Flash TP4 -- and estimate_csa_staging_reserved_bytes must be told the same
 # number or the reservation under-counts.
 _DEFAULT_STAGING_PARTITIONS = 8
+# Equal partitions the worker workspace is split into. The arena still holds
+# UNIFIED_KV_STAGING_PARTITIONS worst-case events, but a sparse MLA fetch
+# claims only the partitions its step's miss-page bound needs, so a smaller
+# step keeps more layers in flight in the same memory. 0 = auto: two per event
+# for the DeepSeek V3.2 sparse MLA decoder, one per event otherwise. On REAP
+# ctx 4096, 16 against 8 took ITL from 40.80 to 40.02 ms at bs 16 and from
+# 54.24 to 52.72 ms at bs 32.
+_DEFAULT_STAGING_UNITS = 0
 _DEFAULT_RETAINED_PAGE_BUDGET = 0
 _DEFAULT_RETAINED_TTL_EVENTS = 0
 _DEFAULT_REPLACEMENT_ENABLED = False
@@ -228,6 +236,7 @@ class UnifiedKVConfig:
     csa_storage_page_size: UnifiedKVCSAStoragePageSize = 64
     staging_max_bytes: int = _DEFAULT_STAGING_MAX_BYTES
     staging_partitions: int = _DEFAULT_STAGING_PARTITIONS
+    staging_units: int = _DEFAULT_STAGING_UNITS
     retained_page_budget: int = _DEFAULT_RETAINED_PAGE_BUDGET
     retained_ttl_events: int = _DEFAULT_RETAINED_TTL_EVENTS
     replacement_enabled: bool = _DEFAULT_REPLACEMENT_ENABLED
@@ -336,6 +345,10 @@ class UnifiedKVConfig:
         if self.staging_partitions <= 0:
             raise ValueError(
                 f"staging_partitions must be positive, got {self.staging_partitions}."
+            )
+        if self.staging_units < 0:
+            raise ValueError(
+                f"staging_units must be non-negative, got {self.staging_units}."
             )
         if self.retained_page_budget < 0:
             raise ValueError(
@@ -900,6 +913,9 @@ def _parse_unified_kv_config(
         ),
         staging_partitions=_parse_positive_int(
             env, "UNIFIED_KV_STAGING_PARTITIONS", _DEFAULT_STAGING_PARTITIONS
+        ),
+        staging_units=_parse_nonnegative_int(
+            env, "UNIFIED_KV_STAGING_UNITS", _DEFAULT_STAGING_UNITS
         ),
         retained_page_budget=_parse_nonnegative_int(
             env,

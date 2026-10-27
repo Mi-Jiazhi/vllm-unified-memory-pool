@@ -193,6 +193,15 @@ def enable_mla_dual_rms_norm_fusion(cfg: "VllmConfig") -> bool:
     return rocm_aiter_ops.is_enabled() and check_aiter_fused_qk_rmsnorm()
 
 
+def _unified_kv_split_decode() -> bool:
+    """Whether this process runs Unified KV local/remote split decode."""
+    if os.environ.get("UNIFIED_KV", "0") != "1":
+        return False
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    return get_unified_kv_config(os.environ).split_attention_enabled
+
+
 OPTIMIZATION_LEVEL_00 = {
     "compilation_config": {
         "pass_config": {
@@ -1115,18 +1124,26 @@ class VllmConfig:
         # For model classes don't carry @support_torch_compile —
         # the breakable cudagraph is the supported PIECEWISE path. Auto-enable
         # it unless the user has explicitly opted out via the env var.
+        # DeepSeek V3.2 opts in only for Unified KV split decode, the one
+        # configuration it was validated on.
         if (
             self.model_config is not None
             and "VLLM_USE_BREAKABLE_CUDAGRAPH" not in os.environ
-            and any(
-                a
-                in (
-                    "DeepseekV4ForCausalLM",
-                    "DeepSeekV4MTPModel",
-                    "MiniMaxM3SparseForCausalLM",
-                    "MiniMaxM3SparseForConditionalGeneration",
+            and (
+                any(
+                    a
+                    in (
+                        "DeepseekV4ForCausalLM",
+                        "DeepSeekV4MTPModel",
+                        "MiniMaxM3SparseForCausalLM",
+                        "MiniMaxM3SparseForConditionalGeneration",
+                    )
+                    for a in self.model_config.architectures
                 )
-                for a in self.model_config.architectures
+                or (
+                    "DeepseekV32ForCausalLM" in self.model_config.architectures
+                    and _unified_kv_split_decode()
+                )
             )
         ):
             os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "1"

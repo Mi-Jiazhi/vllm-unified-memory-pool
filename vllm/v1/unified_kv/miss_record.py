@@ -16,10 +16,16 @@ partial-residency layer (DeepSeek V4 CSA, DeepSeek V3.2 main MLA) it keeps:
   and miss pages, the LRU plan (victim, incoming, target block), and which of
   those swaps the writeback ledger actually reserved;
 * with a token buffer, its per-layer counters over the window. The remote
-  flags are then the tokens still fetched after buffer hits.
+  flags are then the tokens still fetched after buffer hits;
+* when the caller passes its block table, a per-entry non-resident flag
+  (the page's block-table entry is negative), i.e. the miss before any
+  token-buffer hit.
 
 Each TP rank writes ``<dir>/rank<r>/`` once the window closes, from a
-background thread.
+background thread. With ``UNIFIED_KV_MISS_RECORD_WINDOWS=N`` (N > 1) the
+recorder re-arms after each dump and window ``k`` goes to
+``<dir>/w<kk>/rank<r>/``; a re-armed window only opens on a batch holding none
+of the requests an earlier window recorded.
 """
 
 from __future__ import annotations
@@ -50,6 +56,7 @@ _DIR = os.environ.get("UNIFIED_KV_MISS_RECORD_DIR") or None
 _STEPS = int(os.environ.get("UNIFIED_KV_MISS_RECORD_STEPS", "100"))
 _MIN_BS = int(os.environ.get("UNIFIED_KV_MISS_RECORD_MIN_BS", "120"))
 _MAX_ROWS = int(os.environ.get("UNIFIED_KV_MISS_RECORD_MAX_ROWS", "128"))
+_WINDOWS = int(os.environ.get("UNIFIED_KV_MISS_RECORD_WINDOWS", "1"))
 # Native records of the window's last step are appended by the planner and
 # ledger threads shortly after that step; the dump waits this long for them.
 _NATIVE_SETTLE_S = 3.0
@@ -63,8 +70,12 @@ class MissRecorder:
         self._slot: dict[str, int] = {}
         self._step = -1
         self._steps: list[dict] = []
+        self._window = 0
+        self._recorded_ids: set[str] = set()
         self._topk: torch.Tensor | None = None
         self._remote: torch.Tensor | None = None
+        self._nonresident: torch.Tensor | None = None
+        self._has_nonresident = False
         self._token_to_req: torch.Tensor | None = None
         self._side: torch.cuda.Stream | None = None
         self._drained: list[torch.cuda.Event | None] = []
@@ -129,12 +140,15 @@ class MissRecorder:
         is_remote,
         swa_metadata,
         block_size,
+        block_table: torch.Tensor | None = None,
     ) -> None:
         """Called once per recorded layer per live decode step, right after detect.
 
         ``layer_names`` lists the recorded layers in model order; it is called
         once, when the recorder arms. ``swa_metadata`` exposes the step's decode
         identity under the DeepSeek V4 SWA attention-metadata names.
+        ``block_table`` holds one row per decode request, indexed through
+        ``token_to_req_indices``; negative entries are non-resident pages.
         """
         if self._state == "done":
             return
@@ -162,6 +176,14 @@ class MissRecorder:
             self._dev_token_to_req[:rows].copy_(
                 swa_metadata.token_to_req_indices[:rows]
             )
+        if block_table is not None:
+            self._has_nonresident = True
+            selected = topk[:rows]
+            page = torch.div(selected, self._storage_block_size, rounding_mode="floor")
+            page = page.clamp_(0, block_table.shape[1] - 1).long()
+            rows_table = block_table[swa_metadata.token_to_req_indices[:rows].long()]
+            nonresident = (rows_table.gather(1, page) < 0) & (selected >= 0)
+            self._dev_nonresident[slot, :rows].copy_(nonresident)
         self._side.wait_stream(main)
         with torch.cuda.stream(self._side):
             self._topk[s, slot, :rows].copy_(
@@ -170,6 +192,10 @@ class MissRecorder:
             self._remote[s, slot, :rows].copy_(
                 self._dev_remote[slot, :rows], non_blocking=True
             )
+            if block_table is not None:
+                self._nonresident[s, slot, :rows].copy_(
+                    self._dev_nonresident[slot, :rows], non_blocking=True
+                )
             if slot == 0:
                 self._token_to_req[s, :rows].copy_(
                     self._dev_token_to_req[:rows], non_blocking=True
@@ -187,6 +213,7 @@ class MissRecorder:
         shape = (_STEPS, num_layers, _MAX_ROWS, width)
         self._topk = torch.full(shape, -1, dtype=torch.int32, pin_memory=True)
         self._remote = torch.zeros(shape, dtype=torch.uint8, pin_memory=True)
+        self._nonresident = torch.zeros(shape, dtype=torch.uint8, pin_memory=True)
         self._token_to_req = torch.full(
             (_STEPS, _MAX_ROWS), -1, dtype=torch.int32, pin_memory=True
         )
@@ -195,6 +222,9 @@ class MissRecorder:
             (num_layers, _MAX_ROWS, width), dtype=torch.int32, device=device
         )
         self._dev_remote = torch.empty(
+            (num_layers, _MAX_ROWS, width), dtype=torch.uint8, device=device
+        )
+        self._dev_nonresident = torch.empty(
             (num_layers, _MAX_ROWS, width), dtype=torch.uint8, device=device
         )
         self._dev_token_to_req = torch.empty(
@@ -220,19 +250,35 @@ class MissRecorder:
             logger.exception("UKV wait kernel timing could not start")
         self._state = "armed"
         logger.info(
-            "UKV miss record armed: %d CSA layers, width %d, window %d steps "
-            "from the first batch >= %d, out=%s",
+            "UKV miss record armed: %d CSA layers, width %d, %d window(s) of %d "
+            "steps from the first batch >= %d, out=%s",
             len(self._layers),
             width,
+            _WINDOWS,
             _STEPS,
             _MIN_BS,
             self._out_dir,
         )
 
+    def _rearm(self) -> None:
+        """Reuse the buffers for the next window; the dump is done with them."""
+        self._step = -1
+        self._steps = []
+        self._drained = [None] * len(self._layers)
+        self._wait_cursor = [0, 0]
+        self._tokbuf_stats = [None, None]
+        self._state = "armed"
+        logger.info("UKV miss record re-armed for window %d", self._window)
+
     def _begin_step(self, swa_metadata, topk) -> None:
         n = min(swa_metadata.token_to_req_indices.shape[0], topk.shape[0])
+        request_ids = list(swa_metadata.unified_kv_request_ids or ())
+        live_ids = {rid for rid in request_ids if rid is not None}
         if self._state == "armed":
             if n < _MIN_BS or swa_metadata.num_prefills:
+                return
+            # A re-armed window waits for requests no earlier window recorded.
+            if not self._recorded_ids.isdisjoint(live_ids):
                 return
             self._state = "recording"
             self._step = 0
@@ -246,7 +292,7 @@ class MissRecorder:
                 return
         if self._ext is not None:
             self._ext.miss_record_set_step(self._step)
-        request_ids = list(swa_metadata.unified_kv_request_ids or ())
+        self._recorded_ids.update(live_ids)
         generations = swa_metadata.unified_kv_request_generations
         prompt_lens = swa_metadata.unified_kv_prompt_lens
         seq_lens = swa_metadata.unified_kv_seq_lens_cpu
@@ -294,13 +340,22 @@ class MissRecorder:
             self._write()
         except Exception:  # noqa: BLE001 - a debug dump must not kill decode
             logger.exception("UKV miss record dump failed")
+        self._window += 1
+        if self._window < _WINDOWS:
+            self._rearm()
 
     def _write(self) -> None:
-        out = os.path.join(self._out_dir, f"rank{self._rank}")
+        window = f"w{self._window:02d}" if _WINDOWS > 1 else ""
+        out = os.path.join(self._out_dir, window, f"rank{self._rank}")
         os.makedirs(out, exist_ok=True)
         steps = len(self._steps)
         np.save(os.path.join(out, "topk.npy"), self._topk[:steps].numpy())
         np.save(os.path.join(out, "remote.npy"), self._remote[:steps].numpy())
+        if self._has_nonresident:
+            np.save(
+                os.path.join(out, "nonresident.npy"),
+                self._nonresident[:steps].numpy(),
+            )
         np.save(
             os.path.join(out, "token_to_req.npy"), self._token_to_req[:steps].numpy()
         )
@@ -330,6 +385,7 @@ class MissRecorder:
         meta = {
             "rank": self._rank,
             "pid": os.getpid(),
+            "window": self._window,
             "layers": self._layers,
             "storage_block_size": self._storage_block_size,
             "max_rows": _MAX_ROWS,

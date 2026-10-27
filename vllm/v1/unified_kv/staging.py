@@ -245,6 +245,26 @@ class _NamespaceState:
     by_slot: dict[int, StagingEntry] = field(default_factory=dict)
 
 
+def worker_workspace_layout(
+    event_pages: int, partitions: int, units: int = 0
+) -> tuple[int, int]:
+    """``(capacity_pages, partitions)`` of a multi-buffered worker workspace.
+
+    The workspace holds ``partitions`` events of ``event_pages`` (the worst
+    case one event needs) and is split into ``units`` equal partitions (0:
+    ``partitions``). Finer units let a smaller event claim fewer slots, so
+    more events fit in flight in the same memory; the capacity is rounded up
+    to a multiple of ``units``.
+    """
+    units = units or partitions
+    if units < 1 or partitions < 1:
+        raise ValueError(
+            f"partitions ({partitions}) and units ({units}) must be positive."
+        )
+    unit_pages = -(-event_pages * partitions // units)
+    return unit_pages * units, units
+
+
 class WorkerStagingWorkspace:
     """Cursor allocator for one worker's sequential staging events.
 
@@ -260,6 +280,11 @@ class WorkerStagingWorkspace:
     absolute over the whole buffer, so registered regions (NIXL descriptors,
     the peer-fetch IPC region) and every consumer of ``buffer`` keep working
     unchanged; only the producer's write base moves per event.
+
+    An event may claim several consecutive partitions (``units``) when one
+    partition cannot hold its miss pages. A span never wraps: one that would
+    run past the last partition starts over at partition 0. The span's first
+    partition identifies the event.
     """
 
     def __init__(
@@ -289,6 +314,8 @@ class WorkerStagingWorkspace:
         # begin_event of the partition consumed it.
         self._fence_events: list[torch.cuda.Event | None] = [None] * partitions
         self._fence_pending: list[bool] = [False] * partitions
+        # Partitions claimed by the event whose span starts here.
+        self._span_units: list[int] = [1] * partitions
         self._next_partition = 0
         # Guards owner/cursor state against the release race between the main
         # thread's drain and the admission worker's completion callback: the
@@ -325,6 +352,26 @@ class WorkerStagingWorkspace:
         """Partition the next begin_event will claim (peek, no side effect)."""
         return self._next_partition
 
+    def units_for_pages(self, page_count: int) -> int:
+        """Partitions an event with ``page_count`` miss pages claims.
+
+        At most every partition: a larger event is rejected by the fetch's
+        capacity check, not here.
+        """
+        units = -(-page_count // self.event_capacity_pages)
+        return min(self.partitions, max(1, units))
+
+    def next_span(self, units: int = 1) -> range:
+        """Partitions begin_event(units=units) will claim (peek)."""
+        first = self._next_partition
+        if first + units > self.partitions:
+            first = 0
+        return range(first, first + units)
+
+    def span_pages(self, partition: int) -> int:
+        """Slots of the event whose span starts at ``partition``."""
+        return self._span_units[partition] * self.event_capacity_pages
+
     def partition_slot_base(self, partition: int) -> int:
         return partition * self.event_capacity_pages
 
@@ -335,35 +382,42 @@ class WorkerStagingWorkspace:
         base = self.partition_slot_base(partition)
         return self.event_capacity_pages - (self._cursors[partition] - base)
 
-    def begin_event(self, namespace_id: int, *, stream_ordered: bool = False) -> int:
-        """Claim the next partition for a new event; return its epoch.
+    def begin_event(
+        self, namespace_id: int, *, stream_ordered: bool = False, units: int = 1
+    ) -> int:
+        """Claim the next ``units`` partitions for a new event; return its epoch.
 
         ``stream_ordered``: every write of the new event is ordered behind the
         current stream (a peer fetch published from it), so a pending release
         fence of the partition becomes a stream wait instead of a host wait.
         """
         with self._lock:
-            partition = self._next_partition
+            span = self.next_span(units)
+            partition = span.start
+            for unit in span:
+                if self._active_owners[unit] is not None:
+                    raise RuntimeError(
+                        f"Unified KV worker staging workspace partition {unit} "
+                        f"is already owned by event {self._active_owners[unit]} "
+                        f"(begin ns={namespace_id} epochs={self._epochs} "
+                        f"owners={self._active_owners})."
+                    )
             if self.partitions > 1:
-                self._next_partition = (self._next_partition + 1) % self.partitions
-            if self._active_owners[partition] is not None:
-                raise RuntimeError(
-                    f"Unified KV worker staging workspace partition {partition} "
-                    f"is already owned by event {self._active_owners[partition]} "
-                    f"(begin ns={namespace_id} epochs={self._epochs} "
-                    f"owners={self._active_owners})."
-                )
-            if self._fence_pending[partition]:
-                fence = self._fence_events[partition]
-                assert fence is not None
-                if stream_ordered:
-                    torch.cuda.current_stream().wait_event(fence)
-                else:
-                    fence.synchronize()
-                self._fence_pending[partition] = False
+                self._next_partition = span.stop % self.partitions
+            for unit in span:
+                if self._fence_pending[unit]:
+                    fence = self._fence_events[unit]
+                    assert fence is not None
+                    if stream_ordered:
+                        torch.cuda.current_stream().wait_event(fence)
+                    else:
+                        fence.synchronize()
+                    self._fence_pending[unit] = False
             epoch = self._epochs.get(namespace_id, 0) + 1
             self._epochs[namespace_id] = epoch
-            self._active_owners[partition] = (namespace_id, epoch)
+            for unit in span:
+                self._active_owners[unit] = (namespace_id, epoch)
+            self._span_units[partition] = units
             self._cursors[partition] = self.partition_slot_base(partition)
             self.current_partition = partition
             if _DRAIN_DEBUG:
@@ -388,7 +442,7 @@ class WorkerStagingWorkspace:
             )
         partition = matches[0]
         stop = self._cursors[partition] + page_count
-        if stop > self.partition_slot_base(partition) + self.event_capacity_pages:
+        if stop > self.partition_slot_base(partition) + self.span_pages(partition):
             raise StagingOverflowError(
                 required_pages=stop,
                 capacity_pages=self.capacity_pages,
@@ -419,7 +473,8 @@ class WorkerStagingWorkspace:
         partition = matches[0]
         released = self._cursors[partition]
         self._cursors[partition] = self.partition_slot_base(partition)
-        self._active_owners[partition] = None
+        for unit in matches:
+            self._active_owners[unit] = None
         if _DRAIN_DEBUG:
             print(
                 f"ukv-drain: release ns={namespace_id} epoch={epoch} p={partition}",
@@ -447,21 +502,21 @@ class WorkerStagingWorkspace:
         """
         with self._lock:
             owner = (namespace_id, epoch)
-            partition = next(
-                (p for p in range(self.partitions) if self._active_owners[p] == owner),
-                None,
-            )
-            if partition is None:
+            span = [
+                p for p in range(self.partitions) if self._active_owners[p] == owner
+            ]
+            if not span:
                 raise RuntimeError(
                     "Unified KV worker staging release does not own the arena: "
                     f"expected owner {owner} (owners={self._active_owners})."
                 )
-            fence = self._fence_events[partition]
-            if fence is None:
-                fence = torch.cuda.Event()
-                self._fence_events[partition] = fence
-            fence.record(stream)
-            self._fence_pending[partition] = True
+            for unit in span:
+                fence = self._fence_events[unit]
+                if fence is None:
+                    fence = torch.cuda.Event()
+                    self._fence_events[unit] = fence
+                fence.record(stream)
+                self._fence_pending[unit] = True
             self._release_event_locked(namespace_id, epoch)
 
 

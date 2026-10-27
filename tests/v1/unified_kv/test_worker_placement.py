@@ -790,7 +790,7 @@ def _plan_pipeline_case(monkeypatch):
     monkeypatch.setattr(wp, "_ADMISSION_PIPELINE_LRU", None)
     monkeypatch.setattr(wp, "_configure_admission_pin", lambda: None)
     monkeypatch.setattr(wp, "_fetch_landed_waiter_address", lambda: 0)
-    monkeypatch.setattr(wp, "_group_pages_launcher_address", lambda: 0)
+    monkeypatch.setattr(wp, "_group_pages_launcher_address", lambda *_: 0)
     pipeline = wp.get_conserve_admission_pipeline(NativeLru())
     prepared = SimpleNamespace(staging_partition=1, admission_plan_discard=None)
     pipeline._worker.prepared = prepared
@@ -1563,6 +1563,8 @@ def test_step_prepared_layer_has_no_request_traversal(prepared_step_case, monkey
             remote_pages=page_ids, token_to_req=page_ids, is_valid=page_ids,
             layer_name=entry.layer_name, prepared_step=entry,
         )
+        # With the async submit the registration lands at join (arm) time.
+        ticket._join_pending_submit()
         assert ticket.task.rows is entry.shared_rows[0]
         assert case.submissions[-1][3] == index+11
         assert case.submissions[-1][6] is page_ids
@@ -1617,6 +1619,110 @@ def test_step_preparation_skips_unsupported_forward(prepared_step_case, mode):
     wp.prepare_unified_kv_writeback_step()
     assert "unified_kv_prepared_writeback" not in case.context.additional_kwargs
     assert case.batch.call_count == 1
+
+
+def test_step_preparation_covers_split_mla_layers(prepared_step_case, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.unified_kv import staging_registry
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    case = prepared_step_case
+    context, inputs = case.context, case.inputs
+    provider = inputs.kwargs["provider"]
+    monkeypatch.setattr(staging_registry, "has_staging_provider", lambda _: True)
+    monkeypatch.setattr(staging_registry, "get_staging_provider", lambda _: provider)
+    monkeypatch.setattr(wp, "_SPLIT_MLA_WRITEBACK_LAYERS", None)
+    for layer in case.layers:
+        del context.no_compile_layers[layer.prefix]
+        del context.attn_metadata[layer.prefix]
+    decoder = NS(_unified_kv_decoder_for=lambda layer: None)
+    impl = NS(**vars(decoder), kv_cache_dtype="fp8_ds_mla")
+    sequences = (("host-a", None, "host-b"), (1, 0, 2), (48, 0, 60), (18, 0, 21))
+    layers, ukvs = {}, {}
+    for group in (0, 1):
+        name = f"model.layers.{group}.self_attn.attn"
+        layers[name] = NS(impl=impl, kv_cache=torch.zeros((3, 4), dtype=torch.uint8))
+        table = inputs.metadata.unified_kv_block_table_cpu.clone()
+        ukvs[name] = NS(
+            num_decodes=3,
+            request_ids=sequences[0],
+            request_generations=sequences[1],
+            prompt_lens=sequences[2],
+            seq_lens_cpu=sequences[3],
+            worker_lru=case.pipeline.worker_lru,
+            group_idx=group,
+            unified_kv_mirror_requests=inputs.metadata.unified_kv_mirror_requests,
+            unified_kv_row_index_map=inputs.metadata.unified_kv_row_index_map,
+            unified_kv_block_table_cpu=table,
+            unified_kv_block_table_gpu=table.clone(),
+            unified_kv_block_table_row_lens=(
+                inputs.metadata.unified_kv_block_table_row_lens.clone()
+            ),
+        )
+        context.no_compile_layers[name] = layers[name]
+        context.attn_metadata[name] = NS(unified_kv=ukvs[name], block_size=64)
+    # A non-fp8_ds_mla impl never reaches split decode.
+    other = NS(impl=NS(**vars(decoder), kv_cache_dtype="auto"))
+    context.no_compile_layers["other"] = other
+    context.attn_metadata["other"] = NS(unified_kv=ukvs[name], block_size=64)
+
+    wp.prepare_unified_kv_writeback_step()
+
+    entries = context.additional_kwargs["unified_kv_prepared_writeback"][1]
+    assert set(entries) == set(layers)
+    assert case.batch.call_count == 2
+    requests = inputs.metadata.unified_kv_mirror_requests
+    for group, (name, entry) in enumerate(entries.items()):
+        assert entry.metadata is ukvs[name] and entry.group_idx == group
+        assert entry.persistent_cache is layers[name].kv_cache
+        assert entry.request_sequences == sequences
+        assert entry.shared_rows[0]["host-a"] is requests["host-a"].block_ids[group]
+        assert (
+            wp.get_prepared_writeback_layer(
+                name, ukvs[name], provider, layers[name].kv_cache
+            )
+            is entry
+        )
+    name, entry = next(iter(entries.items()))
+    prepared = NS(compact_slots=True, staging_cache=entry.persistent_cache,
+                  fetch_seq=7, staging_slot_base=0, staging_slot_count=4,
+                  staging_partition=0, admission_plan_discard=None, released=False)
+    page_ids = torch.tensor([[0]], dtype=torch.int32)
+    kwargs = dict(inputs.kwargs)
+    kwargs.update(metadata=entry.metadata, group_idx=entry.group_idx)
+    ticket = case.pipeline.submit_writeback(
+        **kwargs, prepared=prepared, writeback_worker=case.worker,
+        persistent_kv_cache=entry.persistent_cache, page_ids=page_ids,
+        remote_pages=page_ids, token_to_req=page_ids, is_valid=page_ids,
+        layer_name=name, prepared_step=entry,
+    )
+    # With the async submit the native call lands when the ticket is joined.
+    ticket._join_pending_submit()
+    assert case.submissions[-1][3] == 7
+
+
+def test_split_mla_writeback_layer_scan_follows_layout(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    def layer(dtype):
+        return NS(impl=NS(_unified_kv_decoder_for=lambda _: None, kv_cache_dtype=dtype))
+
+    monkeypatch.setattr(wp, "_SPLIT_MLA_WRITEBACK_LAYERS", None)
+    split, other = layer("fp8_ds_mla"), layer("auto")
+    layers = {"a": split, "b": other, "c": NS(), "d": object()}
+    metadata = {"b": 0, "a": 0, "c": 0, "d": 0}
+    scanned = wp._split_mla_writeback_layers(layers, metadata)
+    assert scanned == [("a", split)]
+    assert wp._split_mla_writeback_layers(layers, dict(metadata)) is scanned
+    later = layer("fp8_ds_mla")
+    layers["e"] = later
+    assert wp._split_mla_writeback_layers(layers, {**metadata, "e": 0}) == [
+        ("a", split),
+        ("e", later),
+    ]
 
 
 def test_c4a_writeback_layer_scan_follows_layout(monkeypatch):

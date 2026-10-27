@@ -261,6 +261,28 @@ class _NativeWritebackTask:
             self.archives[rid] = _ARCHIVE_SOURCE_MIRRORS.get(rid)
 
 
+class _PendingLedgerSubmit:
+    """One native prepared-writeback submission parked on a helper thread.
+
+    The native submit crossing (~65us under load, and jittery across ranks)
+    sits between this layer's fetch and its attention on the model thread,
+    so the whole per-layer critical path pays it serially. The model thread
+    builds the ledger task and hands only the bare native call to a helper;
+    the helper blocks in the pybind (GIL released) while the model thread
+    dispatches attention. Every ledger-state mutation — task registration,
+    the uncertain-submission error policy, the retry loop — still happens on
+    the model thread, at join time (arm/discard of the same layer).
+    """
+
+    __slots__ = ("task", "submission", "error", "done")
+
+    def __init__(self, task) -> None:
+        self.task = task
+        self.submission = None
+        self.error = None
+        self.done = threading.Event()
+
+
 class NativeCopyWorker:
     """Submit native work; replay Python-owned mirrors only on the caller.
 
@@ -279,6 +301,7 @@ class NativeCopyWorker:
         self._ledger = None
         self._coordinator = None
         self._native_tasks: dict[int, _NativeWritebackTask] = {}
+        self._layer_tasks: dict[str, set[int]] = {}
         self._step_rows: dict[tuple, tuple[dict, dict, dict]] = {}
         self._step_token = None
         self._step_incarnation = None
@@ -287,6 +310,12 @@ class NativeCopyWorker:
         self._failure: BaseException | None = None
         self._closed = False
         self._closing = False
+        self._submit_helper = None
+        self._submit_helper_queue = None
+        # Set while a helper-thread submission is in flight; capture entry
+        # points join it before capture_begin (global capture error mode is
+        # invalidated by the helper's CUDA calls).
+        self._pending_submit_join = None
 
     @staticmethod
     def supports(lru, cache) -> bool:
@@ -462,7 +491,7 @@ class NativeCopyWorker:
                 status = submission.status
                 if status == "accepted":
                     task.ticket = submission.ticket
-                    self._native_tasks[task.ticket.sequence] = task
+                    self._track_task(task)
                     self._submission_owner = None
                     return task
                 if status not in (
@@ -525,20 +554,113 @@ class NativeCopyWorker:
             timeout_s, request_metadata=request_metadata,
         )
 
+    def _prepared_plan_submit(
+        self, entry, prepared, planner, page_ids, remote_pages, token_to_req,
+        is_valid, stream, whole_pages, landed,
+    ):
+        # Builds predating row masks or fetch-landed inputs lack the keywords;
+        # only callers that have them pass them.
+        extra = {} if whole_pages is None else {"whole_pages": whole_pages}
+        if landed[0]:
+            extra.update(control_ptr=landed[0], landed_fetch_seq=landed[1])
+        return lambda: planner.submit_prepared_writeback(
+            self._native, entry.native, prepared.staging_cache,
+            int(prepared.fetch_seq or 0), prepared.staging_slot_base,
+            prepared.staging_slot_count, page_ids, remote_pages, token_to_req,
+            is_valid, prepared.staging_partition, stream, timeout_s=0.0,
+            **extra,
+        )
+
     def submit_prepared_plan(
         self, entry, prepared, planner, page_ids, remote_pages, token_to_req,
-        is_valid, stream, timeout_s=30.0,
+        is_valid, stream, timeout_s=30.0, whole_pages=None, landed=(0, 0),
     ):
         return self._submit_ledger(
             entry, entry.metadata,
-            lambda: planner.submit_prepared_writeback(
-                self._native, entry.native, prepared.staging_cache,
-                int(prepared.fetch_seq or 0), prepared.staging_slot_base,
-                prepared.staging_slot_count, page_ids, remote_pages, token_to_req,
-                is_valid, prepared.staging_partition, stream, timeout_s=0.0,
+            self._prepared_plan_submit(
+                entry, prepared, planner, page_ids, remote_pages, token_to_req,
+                is_valid, stream, whole_pages, landed,
             ),
             timeout_s, shared_rows=entry.shared_rows,
         )
+
+    def _submit_helper_main(self) -> None:
+        while True:
+            item = self._submit_helper_queue.get()
+            if item is None:
+                return
+            pending, submit = item
+            try:
+                pending.submission = submit()
+            except BaseException as error:
+                pending.error = error
+            pending.done.set()
+
+    def submit_prepared_plan_async(
+        self, entry, prepared, planner, page_ids, remote_pages, token_to_req,
+        is_valid, stream, whole_pages=None, landed=(0, 0),
+    ):
+        """Park the native submission on the helper thread; join at arm.
+
+        Runs the ``_submit_ledger`` preamble (acceptance checks, task
+        creation, owner retention) on the model thread, then hands only the
+        native call over. The caller must pair this with exactly one
+        :meth:`join_prepared_plan` before the next submission, which the
+        layer flow guarantees (arm or discard of the same layer).
+        """
+        self._check_ledger_thread()
+        self._check_error()
+        if self._ledger is None or self._closing or self._closed:
+            raise RuntimeError("native writeback ledger is not accepting")
+        task = _NativeWritebackTask(
+            entry, entry.metadata, shared_rows=entry.shared_rows
+        )
+        self._submission_owner = task
+        pending = _PendingLedgerSubmit(task)
+        if self._submit_helper is None:
+            import queue
+
+            self._submit_helper_queue = queue.Queue()
+            self._submit_helper = threading.Thread(
+                target=self._submit_helper_main,
+                name="ukv-wb-submit",
+                daemon=True,
+            )
+            self._submit_helper.start()
+        self._submit_helper_queue.put((
+            pending,
+            self._prepared_plan_submit(
+                entry, prepared, planner, page_ids, remote_pages, token_to_req,
+                is_valid, stream, whole_pages, landed,
+            ),
+        ))
+        return pending
+
+    def join_prepared_plan(self, pending, resubmit):
+        """Apply the ``_submit_ledger`` outcome policy to a parked submission.
+
+        ``resubmit`` is the synchronous prepared-plan call, used when the
+        helper's attempt came back unaccepted (replay/predecessor/capacity):
+        that attempt registered nothing, so the ordinary submit loop simply
+        runs inline and owns the retry/wait policy as before.
+        """
+        self._check_ledger_thread()
+        pending.done.wait()
+        if pending.error is not None:
+            # Same policy as a ``submit()`` that raised inside
+            # ``_submit_ledger``: acceptance is uncertain, so the mirrors stay
+            # retained and the worker closes for coordinated shutdown.
+            self._closing = True
+            raise pending.error
+        submission = pending.submission
+        if submission.status == "accepted":
+            task = pending.task
+            task.ticket = submission.ticket
+            self._track_task(task)
+            self._submission_owner = None
+            return task
+        self._submission_owner = None
+        return resubmit()
 
     def submit_plans(
         self, *, spec, plans, table_gpu, metadata, stream,
@@ -562,6 +684,22 @@ class NativeCopyWorker:
         if not task.terminal_consumed:
             self._native.cancel_native(task.ticket, stream)
 
+    def _track_task(self, task) -> None:
+        sequence = task.ticket.sequence
+        self._native_tasks[sequence] = task
+        self._layer_tasks.setdefault(task.layer_name, set()).add(sequence)
+
+    def _untrack_task(self, sequence: int):
+        task = self._native_tasks.pop(sequence, None)
+        if task is None:
+            return None
+        layer = self._layer_tasks.get(task.layer_name)
+        if layer is not None:
+            layer.discard(sequence)
+            if not layer:
+                del self._layer_tasks[task.layer_name]
+        return task
+
     def tasks_for_layer(self, layer_name: str) -> tuple:
         """Tracked tasks of one layer, for the per-layer drain barrier.
 
@@ -572,10 +710,10 @@ class NativeCopyWorker:
         untracked, and completions of any layer still retire in ``reap``.
         """
         self._check_ledger_thread()
-        return tuple(
-            task for task in self._native_tasks.values()
-            if task.layer_name == layer_name
-        )
+        layer = self._layer_tasks.get(layer_name)
+        if not layer:
+            return ()
+        return tuple(self._native_tasks[sequence] for sequence in layer)
 
     def wait(self, tasks=None, *, phase="gpu_retired", timeout_s=30.0) -> None:
         import math
@@ -685,9 +823,8 @@ class NativeCopyWorker:
             released, native_error = self._ledger.release_finished_bulk()
             if released:
                 incarnation = self._ledger.incarnation
-                tasks = self._native_tasks
                 for sequence in released:
-                    task = tasks.pop(sequence, None)
+                    task = self._untrack_task(sequence)
                     if task is None or task.ticket.incarnation != incarnation:
                         raise RuntimeError(
                             "native writeback release has no tracked owner"
@@ -736,7 +873,7 @@ class NativeCopyWorker:
                 # Acceptance can precede a failed return conversion. Such a task
                 # may already be published, so replay with its retained owners.
                 owner.ticket = untracked[0].ticket
-                self._native_tasks[owner.ticket.sequence] = owner
+                self._track_task(owner)
                 self._submission_owner = None
             native_error = None
             for batch in batches:
@@ -804,7 +941,7 @@ class NativeCopyWorker:
                 )
                 if batch.terminal:
                     task.terminal_consumed = True
-                    del self._native_tasks[batch.ticket.sequence]
+                    self._untrack_task(batch.ticket.sequence)
                 if batch.failed and native_error is None:
                     native_error = RuntimeError(batch.error)
             # Executor faults do not invalidate later published mirror updates.
@@ -1053,6 +1190,13 @@ class NativeCopyWorker:
         if self._closed:
             return
         self._closing = True
+        if self._submit_helper is not None:
+            # Drain a possibly un-joined submission first: an accepted one is
+            # reconciled by the closing reap through ``_submission_owner``.
+            self._submit_helper_queue.put(None)
+            self._submit_helper.join(timeout=timeout_s)
+            self._submit_helper = None
+            self._submit_helper_queue = None
         if self._native is not None:
             # The caller must first stop planners, retire tasks and prove that
             # the peer no longer scans IPC. A failed close retains every owner.

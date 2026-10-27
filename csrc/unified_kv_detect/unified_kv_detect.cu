@@ -556,9 +556,15 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
   // pass. Victims are the `inserts` lowest (priority, slot) entries, in order.
   const int evictable = slots - s_protected;
   const int inserts = consistent ? min(num_candidates, evictable) : 0;
+  // With one key per thread, every warp first sorts its 32 keys in registers.
+  // Up to 32 inserts the leading keys rank themselves against the other runs
+  // and the victims fit in s_victims; otherwise the runs are merged pairwise
+  // (each key binary-searches its rank in the partner run) and the victims
+  // land in s_idx, as the bitonic sort (several keys per thread) leaves them.
   const bool fast_select = sort_size <= kBlock && inserts <= 32;
+  const bool merge_select = sort_size <= kBlock && !fast_select;
 
-  if (fast_select) {
+  if (fast_select || merge_select) {
     if (inserts > 0) {
 #pragma unroll
       for (int k = 2; k <= 32; k <<= 1) {
@@ -571,20 +577,56 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
       }
       s_runs[threadIdx.x] = my_key;
       __syncthreads();
-      // The `inserts` lowest keys lie within every run's first `inserts`.
-      const int runs = (sort_size + 31) / 32;
-      if (warp < runs && lane < inserts) {
-        int rank = lane;
-        for (int w = 0; w < runs; ++w) {
-          if (w != warp) {
-            rank += tokbuf_count_below(s_runs + w * 32, my_key);
+      if (fast_select) {
+        // The `inserts` lowest keys lie within every run's first `inserts`.
+        const int runs = (sort_size + 31) / 32;
+        if (warp < runs && lane < inserts) {
+          int rank = lane;
+          for (int w = 0; w < runs; ++w) {
+            if (w != warp) {
+              rank += tokbuf_count_below(s_runs + w * 32, my_key);
+            }
+          }
+          if (rank < inserts) {
+            s_victims[rank] = static_cast<int32_t>(my_key & 0xffffffffu);
           }
         }
-        if (rank < inserts) {
-          s_victims[rank] = static_cast<int32_t>(my_key & 0xffffffffu);
+        __syncthreads();
+      } else {
+        // sort_size keys (a power of two >= 64; the rest are sentinels)
+        // ping-pong between s_runs and the s_prio/s_idx pair, which is
+        // exactly sort_size 8-byte words.
+        uint64_t* bufs[2] = {s_runs, reinterpret_cast<uint64_t*>(s_prio)};
+        int cur = 0;
+        for (int len = 32; len < sort_size; len <<= 1) {
+          const uint64_t* in = bufs[cur];
+          uint64_t* out = bufs[cur ^ 1];
+          const int p = threadIdx.x;
+          if (p < sort_size) {
+            const uint64_t key = in[p];
+            const int run = p / len;
+            const uint64_t* partner = in + (run ^ 1) * len;
+            int below = 0;
+            for (int step = len >> 1; step > 0; step >>= 1) {
+              below += partner[below + step - 1] < key ? step : 0;
+            }
+            below += partner[below] < key ? 1 : 0;
+            out[(run & ~1) * len + (p - run * len) + below] = key;
+          }
+          __syncthreads();
+          cur ^= 1;
         }
+        // The merged keys may alias s_idx: read every victim before writing.
+        int32_t victim = 0;
+        if (threadIdx.x < inserts) {
+          victim = static_cast<int32_t>(bufs[cur][threadIdx.x] & 0xffffffffu);
+        }
+        __syncthreads();
+        if (threadIdx.x < inserts) {
+          s_idx[threadIdx.x] = victim;
+        }
+        __syncthreads();
       }
-      __syncthreads();
     }
   } else {
     // Bitonic sort of (priority, slot), ascending; padding sorts last.
@@ -621,39 +663,87 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
   const int64_t scale_base = static_cast<int64_t>(page_block) * value_bytes;
   const int64_t blocks_base =
       static_cast<int64_t>(buffer_id) * tb.blocks_per_id;
-  for (int i = warp; i < inserts; i += kWarps) {
-    const int slot = fast_select ? s_victims[i] : s_idx[i];
+  // Per-insert victim slot and buffer block, in the sort arrays the victim
+  // selection is done with (inserts <= slots <= sort_size).
+  int32_t* s_ins_slot = reinterpret_cast<int32_t*>(s_prio);
+  int32_t* s_ins_block = s_idx;
+  for (int i = threadIdx.x; i < inserts; i += kBlock) {
+    s_ins_slot[i] = fast_select ? s_victims[i] : s_idx[i];
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < inserts; i += kBlock) {
+    const int slot = s_ins_slot[i];
+    s_ins_block[i] = tb.blocks[blocks_base + slot / page_block];
+    if (s_live[slot]) {
+      atomicAdd(&s_evicted, 1);
+    }
+    s_tag[slot] = s_cand_tok[i];
+    s_last[slot] = now;
+    s_score[slot] = 1.0f;
+  }
+  __syncthreads();
+  // The copy is latency-bound: a warp per token leaves one or two loads in
+  // flight per lane. A warp takes kCopyTokens tokens at a time and issues all
+  // their loads (two 512-byte rounds each) before the stores.
+  constexpr int kCopyTokens = 4;
+  constexpr int kCopyRounds = 2;
+  for (int first = warp * kCopyTokens; first < inserts;
+       first += kWarps * kCopyTokens) {
+    const uint4* srcs[kCopyTokens];
+    uint4* dsts[kCopyTokens];
+#pragma unroll
+    for (int t = 0; t < kCopyTokens; ++t) {
+      const int i = min(first + t, inserts - 1);
+      const int32_t src = s_cand_src[i];
+      const int slot = s_ins_slot[i];
+      srcs[t] = reinterpret_cast<const uint4*>(
+          staging_base +
+          static_cast<int64_t>(src / page_block) * f.staging_block_stride +
+          (src % page_block) * value_bytes);
+      dsts[t] = reinterpret_cast<uint4*>(
+          kv_base + static_cast<int64_t>(s_ins_block[i]) * f.kv_block_stride +
+          (slot % page_block) * value_bytes);
+    }
+    const int tokens = min(kCopyTokens, inserts - first);
+    for (int v0 = 0; v0 < value_vecs; v0 += 32 * kCopyRounds) {
+      uint4 vals[kCopyTokens][kCopyRounds];
+#pragma unroll
+      for (int t = 0; t < kCopyTokens; ++t) {
+#pragma unroll
+        for (int r = 0; r < kCopyRounds; ++r) {
+          const int v = v0 + r * 32 + lane;
+          if (t < tokens && v < value_vecs) {
+            vals[t][r] = srcs[t][v];
+          }
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < kCopyTokens; ++t) {
+#pragma unroll
+        for (int r = 0; r < kCopyRounds; ++r) {
+          const int v = v0 + r * 32 + lane;
+          if (t < tokens && v < value_vecs) {
+            dsts[t][v] = vals[t][r];
+          }
+        }
+      }
+    }
+  }
+  const int scale_items = inserts * scale_vecs;
+  for (int item = threadIdx.x; item < scale_items; item += kBlock) {
+    const int i = item / scale_vecs;
+    const int v = item - i * scale_vecs;
     const int32_t src = s_cand_src[i];
-    const int32_t dst_block = tb.blocks[blocks_base + slot / page_block];
-    const int src_off = src % page_block;
-    const int dst_off = slot % page_block;
+    const int slot = s_ins_slot[i];
     const uint8_t* src_page =
         staging_base +
         static_cast<int64_t>(src / page_block) * f.staging_block_stride;
     uint8_t* dst_page =
-        kv_base + static_cast<int64_t>(dst_block) * f.kv_block_stride;
-    const uint4* src_value =
-        reinterpret_cast<const uint4*>(src_page + src_off * value_bytes);
-    uint4* dst_value =
-        reinterpret_cast<uint4*>(dst_page + dst_off * value_bytes);
-    for (int v = lane; v < value_vecs; v += 32) {
-      dst_value[v] = src_value[v];
-    }
-    const uint2* src_scale = reinterpret_cast<const uint2*>(
-        src_page + scale_base + src_off * scale_bytes);
-    uint2* dst_scale =
-        reinterpret_cast<uint2*>(dst_page + scale_base + dst_off * scale_bytes);
-    for (int v = lane; v < scale_vecs; v += 32) {
-      dst_scale[v] = src_scale[v];
-    }
-    if (lane == 0) {
-      if (s_live[slot]) {
-        atomicAdd(&s_evicted, 1);
-      }
-      s_tag[slot] = s_cand_tok[i];
-      s_last[slot] = now;
-      s_score[slot] = 1.0f;
-    }
+        kv_base + static_cast<int64_t>(s_ins_block[i]) * f.kv_block_stride;
+    reinterpret_cast<uint2*>(dst_page + scale_base +
+                             (slot % page_block) * scale_bytes)[v] =
+        reinterpret_cast<const uint2*>(src_page + scale_base +
+                                       (src % page_block) * scale_bytes)[v];
   }
   __syncthreads();
 

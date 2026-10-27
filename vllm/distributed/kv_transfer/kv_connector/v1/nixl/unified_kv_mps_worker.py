@@ -49,7 +49,8 @@ UKV_WARM_REJECT = b"UKV_WARM_REJECT:"
 # build is rejected before any handle is opened.
 # 2: FetchRequest.reserved became staging_slot_base (double-buffered staging).
 # 3: conservation writeback engine args and payload fields.
-UKV_PEER_FETCH_ABI_VERSION = 3
+# 4: FetchRequest.row_masks (copy_mode 9); READY reports the copy mode.
+UKV_PEER_FETCH_ABI_VERSION = 4
 
 _extension = None
 _launch_info: dict[str, Any] = {}
@@ -368,6 +369,11 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
     persistent_ctas = int(
         os.environ.get("UNIFIED_KV_PERSISTENT_CTAS", ext.persistent_ctas())
     )
+    # Pipelined copy modes are TMA-only; a non-sm90 pairing falls back to the
+    # legacy synchronous loop rather than faulting at start. The decode side
+    # publishes row masks exactly when this reports copy_mode 9.
+    copy_mode = int(payload.get("copy_mode", 0)) if use_tma else 0
+    capabilities["copy_mode"] = copy_mode
     ext.prefill_start_worker(
         prefill_device=prefill_device,
         decode_device=decode_device,
@@ -384,9 +390,7 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
         max_requests=int(payload["max_requests"]),
         max_pages_per_request=int(payload["max_pages_per_request"]),
         use_tma=use_tma,
-        # Pipelined copy modes are TMA-only; a non-sm90 pairing falls back
-        # to the legacy synchronous loop rather than faulting at start.
-        copy_mode=int(payload.get("copy_mode", 0)) if use_tma else 0,
+        copy_mode=copy_mode,
         persistent_ctas=persistent_ctas,
         conserve_pool=conserve_pool,
         writeback_descriptor_ptr=(

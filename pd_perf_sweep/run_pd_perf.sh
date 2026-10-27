@@ -163,6 +163,11 @@ pd_numa_launch D_NUMA decode "" "4,5,6,7"
 TRACE_TMP="$OUT/trace_tmp"
 mkdir -p "$TRACE_TMP"
 
+# A driver that holds prefilled requests before decoding them needs a longer
+# producer lease, e.g. via kv_connector_extra_config.kv_lease_duration.
+P_KV_CONFIG='{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
+P_KV_CONFIG="${PERF_PREFILL_KV_CONFIG:-$P_KV_CONFIG}"
+
 # shellcheck disable=SC2086
 env CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
   UNIFIED_KV_ROLE=producer \
@@ -174,7 +179,7 @@ env CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
   --gpu-memory-utilization "${PERF_PREFILL_GPU_MEM_UTIL:-0.9}" \
   --device-ids 0,1,2,3 \
   --enforce-eager \
-  --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}' \
+  --kv-transfer-config "$P_KV_CONFIG" \
   >"$P_LOG" 2>&1 &
 P_PID=$!
 
@@ -198,6 +203,8 @@ env CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
   --profiler-config.torch_profiler_with_stack="${PERF_PROFILE_WITH_STACK:-false}" \
   --profiler-config.torch_profiler_dump_cuda_time_total=false \
   --profiler-config.max_iterations "${PERF_PROFILE_STEPS:-5}" \
+  --profiler-config.warmup_iterations "${PERF_PROFILE_WARMUP:-0}" \
+  --profiler-config.active_iterations "${PERF_PROFILE_STEPS:-5}" \
   --profiler-config.ignore_frontend=true \
   >"$D_LOG" 2>&1 &
 D_PID=$!

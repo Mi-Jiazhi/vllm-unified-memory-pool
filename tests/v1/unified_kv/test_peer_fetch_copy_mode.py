@@ -53,3 +53,31 @@ def test_non_pipelined_modes_pass_through(h20, copy_mode):
         peer_fetch._resolve_copy_mode(copy_mode, payload_bytes=DSV32_PAGE, device=0)
         == copy_mode
     )
+
+
+def test_deepseek_v32_page_keeps_row_masks(h20):
+    assert (
+        peer_fetch._resolve_copy_mode(
+            peer_fetch.COPY_MODE_ROW_MASKS, payload_bytes=DSV32_PAGE, device=0
+        )
+        == peer_fetch.COPY_MODE_ROW_MASKS
+    )
+
+
+def test_row_masks_fall_back_to_mode6_for_other_pages(h20):
+    assert (
+        peer_fetch._resolve_copy_mode(
+            peer_fetch.COPY_MODE_ROW_MASKS, payload_bytes=DSV4_PAGE, device=0
+        )
+        == 6
+    )
+
+
+def test_row_mask_fallback_still_fits_shared_memory(h20):
+    page = (H20_OPTIN_SMEM - peer_fetch._PERSISTENT_STATIC_SMEM_RESERVE) // 2
+    assert (
+        peer_fetch._resolve_copy_mode(
+            peer_fetch.COPY_MODE_ROW_MASKS, payload_bytes=page, device=0
+        )
+        == 0
+    )

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -46,6 +46,7 @@ from vllm.v1.unified_kv.split_attention import (
     fused_merge_and_sink,
 )
 from vllm.v1.unified_kv.staging import bucketed_rows
+from vllm.v1.unified_kv.staging_provider import step_miss_page_bound
 from vllm.v1.unified_kv.token_buffer import (
     STAT_NAMES,
     get_token_buffer,
@@ -289,6 +290,32 @@ def build_sparse_mla_unified_kv_metadata(
     )
 
 
+_claim_memo: tuple | None = None
+
+
+def _staging_claim(
+    arena, ukv: SparseMLAUnifiedKVMetadata, topk: int, page_block: int
+) -> tuple[int | None, int]:
+    """``(step miss-page bound, partitions)`` this layer's fetch claims.
+
+    Every layer of a step shares the same request tuples, so the result is
+    memoized on them. ``(None, 1)`` for arenas without partition spans.
+    """
+    global _claim_memo
+    if getattr(arena, "next_span", None) is None or ukv.num_decodes == 0:
+        return None, 1
+    seq_lens = ukv.seq_lens_cpu
+    memo = _claim_memo
+    if memo is not None and memo[0] is seq_lens and memo[1] == (topk, id(arena)):
+        return memo[2]
+    bound = step_miss_page_bound(
+        seq_lens, ukv.num_decode_tokens // ukv.num_decodes, topk, page_block
+    )
+    claim = (bound, arena.units_for_pages(bound))
+    _claim_memo = (seq_lens, (topk, id(arena)), claim)
+    return claim
+
+
 def detect_split_misses(
     workspaces: dict,
     topk_indices: torch.Tensor,
@@ -422,6 +449,28 @@ def detect_split_misses(
     return miss, glo, lens
 
 
+class _SplitFetch(NamedTuple):
+    """A layer's published fetch, carried from detect to its attention."""
+
+    context: Any
+    provider: Any
+    kv_cache: torch.Tensor
+    topk_indices: torch.Tensor
+    block_table: torch.Tensor
+    page_block: int
+    ukv: Any
+    token_buffer_args: tuple | None
+    candidates: torch.Tensor | None
+    miss: Any
+    local_indices: torch.Tensor
+    local_lens: torch.Tensor
+    use_lengths: bool
+    bg_copy_worker: Any
+    prepared: Any
+    async_pipeline: Any
+    admission_plan: Any
+
+
 class SparseMLAUnifiedKVDecoder:
     """Split decode of one partial-residency sparse MLA layer."""
 
@@ -430,6 +479,8 @@ class SparseMLAUnifiedKVDecoder:
         self.softmax_scale = softmax_scale
         self.padded_heads = padded_heads
         self._provider: StagingProviderProtocol | None = None
+        # (step metadata, kv cache, fetch) of a begin() not yet attended.
+        self._begun: tuple[Any, torch.Tensor, _SplitFetch | None] | None = None
         self._detect_ws: dict = {}
         self._stats_calls = 0
         self._stats_window: dict[str, Any] = {}
@@ -736,6 +787,51 @@ class SparseMLAUnifiedKVDecoder:
         )
         window.clear()
 
+    def begin(
+        self,
+        num_tokens: int,
+        kv_cache: torch.Tensor,
+        topk_indices: torch.Tensor,
+        block_table: torch.Tensor,
+        req_id_per_token: torch.Tensor,
+        page_block: int,
+        ukv: SparseMLAUnifiedKVMetadata,
+    ) -> None:
+        """Detect this layer's misses and publish their fetch, ahead of Q.
+
+        Nothing up to the publish reads the query, so the caller runs this
+        before the Q absorption and concat: those kernels then overlap the
+        fetch instead of delaying its start. :meth:`forward` resumes from the
+        published fetch of the same step metadata.
+        """
+        self._drop_begun()
+        self._begun = (
+            ukv,
+            kv_cache,
+            self._begin(
+                num_tokens,
+                kv_cache,
+                topk_indices,
+                block_table,
+                req_id_per_token,
+                page_block,
+                ukv,
+            ),
+        )
+
+    def _drop_begun(self) -> None:
+        begun, self._begun = self._begun, None
+        if begun is not None and begun[2] is not None:
+            # The layer never reached its attention (the step raised in
+            # between); its fetch still owns staging and writeback state.
+            fetch = begun[2]
+            self._abandon(
+                fetch.prepared,
+                fetch.provider,
+                fetch.async_pipeline,
+                fetch.bg_copy_worker,
+            )
+
     def forward(
         self,
         q: torch.Tensor,
@@ -756,6 +852,35 @@ class SparseMLAUnifiedKVDecoder:
         peer-fetch fault was recorded for this step (the runner aborts the
         step on every rank together after the forward pass).
         """
+        begun = self._begun
+        if begun is not None and begun[0] is ukv and begun[1] is kv_cache:
+            self._begun = None
+            fetch = begun[2]
+        else:
+            self._drop_begun()
+            fetch = self._begin(
+                q.shape[0],
+                kv_cache,
+                topk_indices,
+                block_table,
+                req_id_per_token,
+                page_block,
+                ukv,
+            )
+        if fetch is None:
+            return None
+        return self._finish(q, fetch)
+
+    def _begin(
+        self,
+        num_tokens: int,
+        kv_cache: torch.Tensor,
+        topk_indices: torch.Tensor,
+        block_table: torch.Tensor,
+        req_id_per_token: torch.Tensor,
+        page_block: int,
+        ukv: SparseMLAUnifiedKVMetadata,
+    ) -> _SplitFetch | None:
         provider = self._staging_provider()
         if provider is None:
             raise RuntimeError(
@@ -790,7 +915,6 @@ class SparseMLAUnifiedKVDecoder:
                     )
                 return None
 
-        num_tokens, num_heads, _ = q.shape
         num_decodes = ukv.num_decodes
         if topk_indices.shape[0] != num_tokens:
             topk_indices = topk_indices[:num_tokens]
@@ -811,7 +935,7 @@ class SparseMLAUnifiedKVDecoder:
             token_buffer_args,
             candidates,
         )
-        use_lengths = _kernel_takes_topk_length(q.device)
+        use_lengths = _kernel_takes_topk_length(topk_indices.device)
         if _MISS_RECORDER is not None:
             from vllm.v1.unified_kv.staging_registry import staging_provider_names
 
@@ -822,9 +946,8 @@ class SparseMLAUnifiedKVDecoder:
                 miss.is_remote,
                 ukv,
                 page_block,
+                block_table=block_table,
             )
-
-        q_padded = self._padded_q(q)
 
         from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
 
@@ -849,20 +972,39 @@ class SparseMLAUnifiedKVDecoder:
                 )
 
                 plan_pipeline = get_conserve_admission_pipeline(ukv.worker_lru)
-        next_partition = getattr(provider.arena, "next_partition", 0)
-        if admission_pipeline is not None:
-            admission_pipeline.drain(next_partition)
-        if plan_pipeline is not None:
-            # Parked writebacks of the partition this fetch claims still read
-            # its staging slots; retiring them is also what releases it.
-            plan_pipeline.retire_staging_partition(next_partition)
-        elif bg_copy_worker is not None:
+        arena = provider.arena
+        step_page_bound, staging_units = _staging_claim(
+            arena, ukv, topk_indices.shape[1], page_block
+        )
+        claimed = (
+            arena.next_span(staging_units)
+            if step_page_bound is not None
+            else (getattr(arena, "next_partition", 0),)
+        )
+        for partition in claimed:
+            if admission_pipeline is not None:
+                admission_pipeline.drain(partition)
+            if plan_pipeline is not None:
+                # Parked writebacks of the partitions this fetch claims still
+                # read their staging slots; retiring them is also what
+                # releases them.
+                plan_pipeline.retire_staging_partition(partition)
+        if plan_pipeline is None and bg_copy_worker is not None:
             bg_copy_worker.wait_event_on_current_stream()
         token_buffer = get_token_buffer()
         if token_buffer is not None:
             # The previous split layer's side-stream fill still reads its
             # staging partition.
             token_buffer.join_fill()
+        # With row-masked fetches (copy_mode 9) only the pages admission may
+        # install need to be staged whole: the hot planner only ever takes
+        # the hot_max_swaps hottest misses, the LRU planner any of them.
+        if plan_pipeline is None and admission_pipeline is None:
+            full_pages_per_request = 0
+        elif config.eviction_policy == "hot" and config.hot_max_swaps > 0:
+            full_pages_per_request = config.hot_max_swaps
+        else:
+            full_pages_per_request = -1
 
         try:
             prepared = provider.submit(
@@ -875,6 +1017,9 @@ class SparseMLAUnifiedKVDecoder:
                 request_generations=ukv.request_generations,
                 token_request_ids=ukv.token_request_ids,
                 token_request_generations=ukv.token_request_generations,
+                full_pages_per_request=full_pages_per_request,
+                step_page_bound=step_page_bound,
+                staging_units=staging_units,
             )
         except PeerFetchUnavailable as exc:
             logger.error(
@@ -908,6 +1053,10 @@ class SparseMLAUnifiedKVDecoder:
                         "Unified KV conservation requires the native writeback "
                         "copy worker."
                     )
+                from vllm.v1.unified_kv.worker_placement import (
+                    get_prepared_writeback_layer,
+                )
+
                 # Victims go to scratch and are written back to the producer;
                 # the plan overlaps attention and its copies wait for arm().
                 admission_plan = plan_pipeline.submit_writeback(
@@ -931,6 +1080,9 @@ class SparseMLAUnifiedKVDecoder:
                     block_table_cpu=ukv.block_table_cpu,
                     block_table_row_lens=ukv.block_table_row_lens,
                     row_index_map=ukv.row_index_map,
+                    prepared_step=get_prepared_writeback_layer(
+                        self.layer_name, ukv, provider, kv_cache
+                    ),
                 )
             elif async_pipeline is not None:
                 async_pipeline.submit(
@@ -957,7 +1109,60 @@ class SparseMLAUnifiedKVDecoder:
                     staging_partition=getattr(prepared, "staging_partition", 0),
                     mirror_requests=ukv.mirror_requests,
                 )
+        except PeerFetchFault as fault:
+            self._abandon(prepared, provider, async_pipeline, bg_copy_worker)
+            if context is not None:
+                context.additional_kwargs[UKV_PEER_FETCH_FAULT_CTX_KEY] = (
+                    fault.fault_code,
+                    fault.fault_detail,
+                )
+            return None
+        except BaseException:
+            self._abandon(prepared, provider, async_pipeline, bg_copy_worker)
+            raise
+        return _SplitFetch(
+            context=context,
+            provider=provider,
+            kv_cache=kv_cache,
+            topk_indices=topk_indices,
+            block_table=block_table,
+            page_block=page_block,
+            ukv=ukv,
+            token_buffer_args=token_buffer_args,
+            candidates=candidates,
+            miss=miss,
+            local_indices=local_indices,
+            local_lens=local_lens,
+            use_lengths=use_lengths,
+            bg_copy_worker=bg_copy_worker,
+            prepared=prepared,
+            async_pipeline=async_pipeline,
+            admission_plan=admission_plan,
+        )
 
+    def _finish(self, q: torch.Tensor, fetch: _SplitFetch) -> torch.Tensor | None:
+        (
+            context,
+            provider,
+            kv_cache,
+            topk_indices,
+            block_table,
+            page_block,
+            ukv,
+            token_buffer_args,
+            candidates,
+            miss,
+            local_indices,
+            local_lens,
+            use_lengths,
+            bg_copy_worker,
+            prepared,
+            async_pipeline,
+            admission_plan,
+        ) = fetch
+        num_heads = q.shape[1]
+        try:
+            q_padded = self._padded_q(q)
             if self._local_cache is None or self._local_cache[0] is not kv_cache:
                 self._local_cache = (kv_cache, kv_cache.view(torch.uint8))
             local_cache = self._local_cache[1]

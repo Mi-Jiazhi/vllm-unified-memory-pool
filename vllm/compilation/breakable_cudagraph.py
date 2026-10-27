@@ -198,6 +198,13 @@ class BreakableCUDAGraphCapture:
 
     def _begin_segment(self) -> None:
         assert not self._capturing
+        from vllm.v1.unified_kv.worker_placement import (
+            drain_pending_writeback_submit,
+        )
+
+        # Default (global) capture error mode is invalidated by other
+        # threads' CUDA calls; the writeback helper's submit records events.
+        drain_pending_writeback_submit()
         g = torch.cuda.CUDAGraph()
         if self.pool is not None:
             g.capture_begin(pool=self.pool)

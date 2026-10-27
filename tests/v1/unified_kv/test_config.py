@@ -780,3 +780,35 @@ def test_full_local_policy_keeps_default_full_cudagraph(
     VllmConfig._maybe_override_unified_kv_cudagraph_mode(config)
 
     assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, False),
+        ({"UNIFIED_KV": "1", "UNIFIED_KV_ROLE": "consumer"}, True),
+        ({"UNIFIED_KV": "1", "UNIFIED_KV_ROLE": "producer"}, False),
+        (
+            {
+                "UNIFIED_KV": "1",
+                "UNIFIED_KV_ROLE": "consumer",
+                "UNIFIED_KV_WARM_POLICY": "all",
+            },
+            False,
+        ),
+    ],
+)
+def test_dsv32_breakable_cudagraph_follows_split_decode(monkeypatch, env, expected):
+    import vllm.config.vllm as vllm_config
+
+    for name in ("UNIFIED_KV", "UNIFIED_KV_ROLE", "UNIFIED_KV_WARM_POLICY"):
+        monkeypatch.delenv(name, raising=False)
+    env = {
+        "UNIFIED_KV_PEER_FETCH": "1",
+        "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+        "UNIFIED_KV_WARM_POLICY": "score_topk",
+        **env,
+    }
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert vllm_config._unified_kv_split_decode() is expected

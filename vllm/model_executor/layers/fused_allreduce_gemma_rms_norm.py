@@ -22,7 +22,7 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 
 MiB = 1024 * 1024
 
@@ -100,21 +100,33 @@ def _can_use_flashinfer(hidden_states: torch.Tensor, tp_size: int) -> tuple[bool
     return True, max_token_num
 
 
-def fused_allreduce_gemma_rms_norm(
-    hidden_states: torch.Tensor,
-    residual: torch.Tensor,
-    norm: GemmaRMSNorm,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """All-reduce ``hidden_states`` + add ``residual`` + GemmaRMSNorm, fused.
+def init_fused_allreduce_norm_workspace(hidden_size: int, dtype: torch.dtype) -> bool:
+    """Create the flashinfer fused all-reduce workspace now, on every TP rank.
 
-    ``hidden_states`` is the per-rank *partial* (un-reduced) output of a
-    row-parallel linear; ``norm`` is the GemmaRMSNorm applied right after.
-    Returns ``(normed_output, new_residual)``, equivalent to
-    ``norm(all_reduce(hidden_states), residual)``.
+    Creation is collective over the TP group, so eager callers must not leave
+    it to the first eligible forward, which may run inside CUDA graph capture.
+    Returns whether the fused path is usable on every TP rank: a rank that
+    took the fused kernel while a peer took the plain all-reduce would hang.
     """
     tp_size = get_tensor_model_parallel_world_size()
+    if tp_size == 1 or dtype not in _FI_SUPPORTED_DTYPES:
+        return False
+    probe = torch.empty((1, hidden_size), dtype=dtype, device="cuda")
+    ok = torch.tensor([int(_can_use_flashinfer(probe, tp_size)[0])])
+    torch.distributed.all_reduce(
+        ok, op=torch.distributed.ReduceOp.MIN, group=get_tp_group().cpu_group
+    )
+    return bool(ok.item())
+
+
+def _fused_allreduce_norm(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    norm: RMSNorm | GemmaRMSNorm,
+    weight_bias: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    tp_size = get_tensor_model_parallel_world_size()
     if tp_size == 1:
-        # No all-reduce needed; identical to the unfused path.
         return norm(hidden_states, residual)
 
     ok, max_token_num = _can_use_flashinfer(hidden_states, tp_size)
@@ -129,7 +141,7 @@ def fused_allreduce_gemma_rms_norm(
             rms_gamma=norm.weight,
             rms_eps=norm.variance_epsilon,
             world_size=tp_size,
-            weight_bias=1.0,  # GemmaRMSNorm-style
+            weight_bias=weight_bias,
             launch_with_pdl=True,
             fp32_acc=True,
             max_token_num=max_token_num,
@@ -138,6 +150,34 @@ def fused_allreduce_gemma_rms_norm(
         )
         return norm_out, hidden_states
 
-    # Fallback: explicit all-reduce + GemmaRMSNorm (matches the unfused model).
     reduced = tensor_model_parallel_all_reduce(hidden_states)
     return norm(reduced, residual)
+
+
+def fused_allreduce_rms_norm(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    norm: RMSNorm,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """All-reduce ``hidden_states`` + add ``residual`` + standard RMSNorm, fused.
+
+    Same contract as :func:`fused_allreduce_gemma_rms_norm` for a plain
+    ``RMSNorm``: returns ``(normed_output, new_residual)``, equivalent to
+    ``norm(all_reduce(hidden_states), residual)``.
+    """
+    return _fused_allreduce_norm(hidden_states, residual, norm, weight_bias=0.0)
+
+
+def fused_allreduce_gemma_rms_norm(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    norm: GemmaRMSNorm,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """All-reduce ``hidden_states`` + add ``residual`` + GemmaRMSNorm, fused.
+
+    ``hidden_states`` is the per-rank *partial* (un-reduced) output of a
+    row-parallel linear; ``norm`` is the GemmaRMSNorm applied right after.
+    Returns ``(normed_output, new_residual)``, equivalent to
+    ``norm(all_reduce(hidden_states), residual)``.
+    """
+    return _fused_allreduce_norm(hidden_states, residual, norm, weight_bias=1.0)

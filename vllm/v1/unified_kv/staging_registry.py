@@ -22,6 +22,7 @@ from vllm.v1.unified_kv.staging import (
     StagingArena,
     WorkerStagingWorkspace,
     compute_staging_geometry,
+    worker_workspace_layout,
 )
 from vllm.v1.unified_kv.staging_fetch import StagingPageGeometry
 
@@ -123,6 +124,20 @@ def _is_staged_spec(spec) -> bool:
     return getattr(spec, "compress_ratio", 1) == 4 or is_sparse_main_spec(spec)
 
 
+def _resolve_staging_units(units: int, partitions: int, staged_specs) -> int:
+    """Worker workspace partitions for ``UNIFIED_KV_STAGING_UNITS`` (0: auto).
+
+    Only the sparse MLA split decoder sizes its claims to the step, so only
+    it gets finer partitions by default: two per event, which keeps a typical
+    step's run-ahead at twice the event count in the same memory.
+    """
+    if units:
+        return units
+    if partitions > 1 and all(is_token_sparse_mla_spec(s) for s in staged_specs):
+        return 2 * partitions
+    return partitions
+
+
 def resolve_staging_index_topk(hf_text_config, tensor_parallel_size: int) -> int:
     """Return the most pages one decode query row of a partial layer selects.
 
@@ -162,6 +177,7 @@ def estimate_csa_staging_reserved_bytes(
     replacement_enabled: bool = False,
     replacement_scratch_pages: int = 0,
     partitions: int = 1,
+    units: int = 0,
 ) -> int:
     """Estimate Unified KV staging bytes before KV-cache allocation.
 
@@ -177,6 +193,8 @@ def estimate_csa_staging_reserved_bytes(
             reservation is subtracted from the KV-cache budget, so the
             unreserved remainder was taken from memory already handed to the
             KV cache.
+        units: Partitions the worker workspace is split into (0: auto, see
+            :func:`_resolve_staging_units`).
     """
     if partitions < 1:
         raise ValueError(f"partitions must be positive, got {partitions}.")
@@ -205,7 +223,14 @@ def estimate_csa_staging_reserved_bytes(
             for spec in c4a_specs
         )
         scratch_bytes = replacement_scratch_pages * storage_block_size * token_bytes
-    return geometry.total_bytes * partitions + scratch_bytes
+    if partitions == 1 and not units:
+        return geometry.total_bytes + scratch_bytes
+    workspace_pages, _ = worker_workspace_layout(
+        geometry.capacity_pages,
+        partitions,
+        _resolve_staging_units(units, partitions, c4a_specs),
+    )
+    return workspace_pages * geometry.page_bytes + scratch_bytes
 
 
 def register_staging_provider(
@@ -528,14 +553,29 @@ def register_csa_staging_providers(
         # estimate_csa_staging_reserved_bytes below reserves against the same
         # number; reading it twice from two places is how the reservation came
         # to under-count by (N-1) arenas.
-        partitions = get_unified_kv_config().staging_partitions
-        workspace_geometry = replace(
-            geometry, capacity_pages=geometry.capacity_pages * partitions
+        config = get_unified_kv_config()
+        staged_specs = [group.kv_cache_spec for group, _, _ in layer_specs]
+        workspace_pages, units = worker_workspace_layout(
+            geometry.capacity_pages,
+            config.staging_partitions,
+            _resolve_staging_units(
+                config.staging_units, config.staging_partitions, staged_specs
+            ),
         )
+        if units * geometry.capacity_pages > workspace_pages and not all(
+            is_token_sparse_mla_spec(spec) for spec in staged_specs
+        ):
+            # Only the sparse MLA split decoder sizes its claims; the other
+            # staged decoders assume one partition holds any event.
+            raise ValueError(
+                "UNIFIED_KV_STAGING_UNITS above UNIFIED_KV_STAGING_PARTITIONS "
+                "is supported by the DeepSeek V3.2 sparse MLA decoder only."
+            )
+        workspace_geometry = replace(geometry, capacity_pages=workspace_pages)
         _registered_arena = WorkerStagingWorkspace(
             workspace_geometry,
             device=first_pool.device,
-            partitions=partitions,
+            partitions=units,
         )
     else:
         _registered_arena = StagingArena(
@@ -702,8 +742,10 @@ def register_csa_staging_providers(
             lambda entry: _registry[entry.key.layer_name].evict_retained(entry)
         )
     logger.info(
-        "Registered %d Unified KV C4A staging providers over one %d-byte arena.",
+        "Registered %d Unified KV C4A staging providers over one %d-byte arena "
+        "(%d partitions).",
         registered,
-        geometry.total_bytes,
+        arena.total_bytes,
+        getattr(arena, "partitions", 1),
     )
     return registered
