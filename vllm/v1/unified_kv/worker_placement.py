@@ -1450,6 +1450,7 @@ class AdmissionPipeline:
         block_table_row_lens,
         row_index_map,
         prepared_step=None,
+        fused_grouping=None,
     ):
         if self._plan_ticket is not None or self._pending:
             raise RuntimeError("admission pipeline already has an unretired task")
@@ -1474,6 +1475,8 @@ class AdmissionPipeline:
             prepared.admission_plan_discard = ticket.discard
             whole_pages = getattr(prepared, "whole_pages", None)
             masks = {} if whole_pages is None else {"whole_pages": whole_pages}
+            if fused_grouping is not None:
+                masks["fused_grouping"] = fused_grouping
             landed = _fetch_landed_inputs(prepared, provider)
             stream = _current_raw_stream(persistent_kv_cache.device.index)
 

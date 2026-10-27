@@ -39,6 +39,10 @@ class LayoutGraphCache:
     in the layout (plus the scalars), and must not keep tensors it allocates.
     Capture is thread-local, so other threads may keep issuing CUDA work.
     Least recently used layouts are evicted beyond ``max_layouts``.
+
+    With ``keep_graphs`` each graph keeps its ``cudaGraph_t`` after
+    instantiation, so a ``before_replay`` callback can update kernel node
+    parameters of the instantiated graph before every replay.
     """
 
     _pool = None
@@ -46,10 +50,17 @@ class LayoutGraphCache:
     # process, so every capture shares one stream per device.
     _streams: dict[int, torch.cuda.Stream] = {}
 
-    def __init__(self, name: str, max_layouts: int = 8, enabled: bool = True):
+    def __init__(
+        self,
+        name: str,
+        max_layouts: int = 8,
+        enabled: bool = True,
+        keep_graphs: bool = False,
+    ):
         self.name = name
         self.max_layouts = max_layouts
         self.enabled = enabled
+        self.keep_graphs = keep_graphs
         self.graphs: OrderedDict[tuple, torch.cuda.CUDAGraph | None] = OrderedDict()
 
     def run(
@@ -57,6 +68,7 @@ class LayoutGraphCache:
         fn: Callable[[], object],
         tensors: tuple[torch.Tensor, ...],
         scalars: tuple = (),
+        before_replay: Callable[[torch.cuda.CUDAGraph], None] | None = None,
     ) -> None:
         if not self.enabled:
             fn()
@@ -70,6 +82,8 @@ class LayoutGraphCache:
                 graph = self._capture(fn, key)
                 if graph is None:
                     return
+            if before_replay is not None:
+                before_replay(graph)
             graph.replay()
             return
         self.graphs[key] = None
@@ -88,7 +102,7 @@ class LayoutGraphCache:
         if stream is None:
             stream = cls._streams[current.device_index] = torch.cuda.Stream()
         stream.wait_stream(current)
-        graph = torch.cuda.CUDAGraph()
+        graph = torch.cuda.CUDAGraph(keep_graph=self.keep_graphs)
         from vllm.v1.unified_kv.worker_placement import (
             drain_pending_writeback_submit,
         )
@@ -115,5 +129,7 @@ class LayoutGraphCache:
             fn()
             return None
         current.wait_stream(stream)
+        if self.keep_graphs:
+            graph.instantiate()
         self.graphs[key] = graph
         return graph

@@ -145,6 +145,8 @@ _SLOT_WAIT_ITERS = int(
 _COMPLETION_WAIT_ITERS = int(
     os.environ.get("VLLM_UKV_PEER_FETCH_COMPLETION_WAIT_ITERS", 200_000_000)
 )
+# UkvFault in csrc/unified_kv_mark.cuh.
+_UKV_FAULT_DECODE_COMPLETION_TIMEOUT = 10
 # plan.md §4 hard constraint: the flag spin waits on a local host thread, so
 # its bound must exceed the publish kernel's in-kernel slot wait — otherwise a
 # legitimately slow producer trips the flag timeout (misread as a local
@@ -965,6 +967,102 @@ class PeerFetchSession:
             self._published.record(torch.cuda.current_stream(self._device))
         return offsets, page_ids, total, fetch_seq
 
+    # --- fused publish (UNIFIED_KV_FUSED_PUBLISH) -------------------------- #
+
+    @property
+    def supports_fused_publish(self) -> bool:
+        return hasattr(self._ext, "publish_and_map")
+
+    def reserve_fetch_seq(self) -> int:
+        """Allocate the next fetch sequence ahead of its publish."""
+        self._fetch_seq += 1
+        return self._fetch_seq
+
+    def publish_and_map(
+        self,
+        *,
+        reservation,
+        topk_indices: torch.Tensor,
+        is_remote: torch.Tensor,
+        is_valid: torch.Tensor,
+        staging_slot_base: int,
+        offsets_out: torch.Tensor,
+        page_ids_out: torch.Tensor,
+        total_out: torch.Tensor,
+        out_indices: torch.Tensor,
+        out_counts: torch.Tensor,
+        row_masks_out: torch.Tensor | None = None,
+        whole_pages_out: torch.Tensor | None = None,
+        max_miss_pages: int = 0,
+        grouping: tuple[torch.Tensor, int] | None = None,
+    ) -> None:
+        """Steps 3-4 of a :class:`PublishReservation` marked by detect_mark.
+
+        With ``grouping`` (packed buffer, flag length) it also writes the
+        admission worker's page grouping for the reservation's pages cap.
+
+        Fills the plan buffers and the staging token indices exactly as
+        :meth:`publish` followed by :meth:`map_staging_token_indices`, and
+        release-stores ``request_ready=1``. Terminal on error from here on.
+        """
+        if self.row_masks != reservation.row_masks:
+            raise RuntimeError("the reservation's row-mask mode is stale")
+        if self.row_masks and (row_masks_out is None or whole_pages_out is None):
+            raise ValueError(
+                "a copy_mode 9 publish needs row_masks_out and whole_pages_out"
+            )
+        acc = reservation.acc
+        self._ext.publish_and_map(
+            acc.bitmap,
+            acc.row_mask_acc if reservation.row_masks else None,
+            acc.selected_counts if reservation.counts else None,
+            acc.sync,
+            acc.page_stride,
+            offsets_out,
+            page_ids_out,
+            total_out,
+            row_masks_out if reservation.row_masks else None,
+            reservation.full_pages_per_request,
+            whole_pages_out if reservation.row_masks else None,
+            reservation.prefill_request_ids,
+            reservation.num_requests,
+            reservation.fetch_seq,
+            reservation.layer_index,
+            int(staging_slot_base),
+            self._control_ptr,
+            self._request_ptr,
+            _SLOT_WAIT_ITERS,
+            0,
+            int(max_miss_pages),
+            topk_indices,
+            is_remote,
+            is_valid,
+            reservation.token_to_request,
+            self._geometry.storage_block_size,
+            out_indices,
+            out_counts,
+            **(
+                {}
+                if grouping is None
+                else dict(
+                    selected=acc.selected,
+                    packed=grouping[0],
+                    packed_pages_cap=reservation.grouping_pages_cap,
+                    packed_flag_len=grouping[1],
+                    packed_counts=reservation.grouping_counts,
+                )
+            ),
+        )
+        reservation.published = True
+        # Only the side-stream completion wait consumes the published event.
+        if not self._in_stream_completion:
+            if self._ordered_events:
+                self._ext.record_published(
+                    torch._C._cuda_getCurrentRawStream(self._device)
+                )
+            else:
+                self._published.record(torch.cuda.current_stream(self._device))
+
     # --- Phase B-1: backend publish (plan §6) ------------------------------ #
 
     def ensure_publish_flags(self, num_slots: int) -> int:
@@ -1261,6 +1359,20 @@ class PeerFetchSession:
         """
         self._ext.wait_completion_stream(
             self._control_ptr, self._request_ptr, _COMPLETION_WAIT_ITERS
+        )
+
+    def completion_wait_words(self) -> tuple[int, int, int, int, int]:
+        """FlashMLA's ``extra_kv_wait`` for the in-kernel form of
+        :meth:`wait_completion_in_stream`: FetchControl's completion_seq
+        (+4) and fault_code (+8), FetchRequest's fetch_seq (+0), its spin
+        bound and UKV_FAULT_DECODE_COMPLETION_TIMEOUT. Capture-stable for the
+        same reason."""
+        return (
+            self._control_ptr + 4,
+            self._request_ptr,
+            self._control_ptr + 8,
+            _COMPLETION_WAIT_ITERS,
+            _UKV_FAULT_DECODE_COMPLETION_TIMEOUT,
         )
 
     def snapshot_control_in_stream(self) -> None:

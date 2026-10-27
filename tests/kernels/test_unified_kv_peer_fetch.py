@@ -3671,6 +3671,28 @@ def test_row_mask_copy_stages_rows_packed(ext, row_mask_engine, full_pages):
     state = engine.wait_completion(fetch_seq)
     assert state[2] == 0, f"fault {state[2]}/{state[3]}"
 
+    staging = _check_row_mask_staging(
+        engine, offsets, page_ids, total, masks, whole, full_pages
+    )
+    indices, counts = ext.map_staging_token_indices(
+        topk,
+        is_remote,
+        None,
+        token_to_request,
+        offsets,
+        page_ids,
+        RM_PAGE_ROWS,
+        engine.control_ptr,
+        0,
+        row_masks=masks,
+    )
+    assert engine.state()[2] == 0
+    _check_row_mask_map(staging, indices, counts)
+
+
+def _check_row_mask_staging(engine, offsets, page_ids, total, masks, whole, full_pages):
+    """The plan's masks are the expected ones and staging holds their rows
+    packed; returns the staging contents."""
     total = int(total.item())
     expected = _expected_row_masks(full_pages)
     assert masks[:total].cpu().tolist() == expected
@@ -3696,20 +3718,12 @@ def test_row_mask_copy_stages_rows_packed(ext, row_mask_engine, full_pages):
                 ), f"page {compact} row {row} (rank {rank})"
             tail = staging[slot + len(rows) * RM_ROW_BYTES : slot + RM_PAYLOAD_BYTES]
             assert torch.all(tail == CANARY), f"page {compact} wrote past its rows"
+    return staging
 
-    indices, counts = ext.map_staging_token_indices(
-        topk,
-        is_remote,
-        None,
-        token_to_request,
-        offsets,
-        page_ids,
-        RM_PAGE_ROWS,
-        engine.control_ptr,
-        0,
-        row_masks=masks,
-    )
-    assert engine.state()[2] == 0
+
+def _check_row_mask_map(staging, indices, counts):
+    """Every remote token maps to the staged copy of its own row."""
+    pool = pool_pattern(RM_POOL_BYTES)
     for request, (request_id, selection) in enumerate(RM_SELECTION.items()):
         remote_tokens = [
             page * RM_PAGE_ROWS + row
@@ -3828,3 +3842,123 @@ def test_row_mask_map_rejects_unstaged_rows(ext, row_mask_engine):
     state = engine.state()
     engine.clear_fault()
     assert state[2] == 12, f"expected UKV_FAULT_PAGE_NOT_IN_PLAN, got {state}"
+
+
+@pytest.mark.parametrize("full_pages", [0, 1, -1])
+def test_fused_publish_stages_rows_packed(ext, row_mask_engine, full_pages):
+    """detect_mark + publish_and_map drive the copy_mode 9 engine as the chain.
+
+    A mixed page's local rows sit in the token buffer, so the fused detect
+    counts them toward widening exactly as the counted mark does.
+    """
+    from vllm.v1.unified_kv.detect_kernel import detect_kernel_module
+
+    det = detect_kernel_module()
+    if det is None or not hasattr(det, "detect_mark_tokbuf"):
+        pytest.skip("detect extension predates detect_mark")
+    if not hasattr(ext, "publish_and_map"):
+        pytest.skip("peer-fetch extension predates publish_and_map")
+    engine = row_mask_engine
+    dev = f"cuda:{engine.device}"
+    i32 = dict(dtype=torch.int32, device=dev)
+    topk, _ = _row_mask_selection(engine.device)
+    rows, width = topk.shape
+    num_requests = len(RM_BLOCK_ROWS)
+    block_table = torch.full((num_requests, 32), -1, dtype=torch.int32)
+    tags = torch.full((num_requests, 1, RM_PAGE_ROWS), -1, dtype=torch.int32)
+    held = 0
+    for request, selection in enumerate(RM_SELECTION.values()):
+        buffered = []
+        for page, (remote_rows, local_rows) in selection.items():
+            if remote_rows:
+                buffered += [page * RM_PAGE_ROWS + row for row in local_rows]
+            else:
+                block_table[request, page] = 100 + page
+        tags[request, 0, : len(buffered)] = torch.tensor(buffered, dtype=torch.int32)
+        held += len(buffered)
+    workspace = (
+        *(torch.empty((rows, width), **i32) for _ in range(3)),
+        torch.empty((rows, width), dtype=torch.uint8, device=dev),
+        torch.empty((rows, width), **i32),
+        torch.empty(rows, **i32),
+    )
+    stride = 32
+    bitmap = torch.zeros((num_requests, stride // 32), **i32)
+    acc = torch.zeros((num_requests, stride), dtype=torch.int64, device=dev)
+    counts_acc = torch.zeros((num_requests, stride), **i32) if full_pages > 0 else None
+    token_to_request = torch.arange(num_requests, **i32)
+    is_valid = torch.ones(rows, dtype=torch.bool, device=dev)
+    stats = torch.zeros((1, 8), dtype=torch.int64, device=dev)
+    engine.arm_staging()
+    det.detect_mark_tokbuf(
+        topk,
+        block_table.to(dev),
+        token_to_request,
+        is_valid,
+        *workspace,
+        RM_PAGE_ROWS,
+        tags.to(dev),
+        torch.zeros(tags.shape, **i32),
+        torch.ones(tags.shape, dtype=torch.float32, device=dev),
+        torch.arange(num_requests, **i32).view(-1, 1) + 50,
+        torch.arange(num_requests, **i32),
+        torch.full((num_requests,), 1000, **i32),
+        stats,
+        0,
+        0,
+        0.0,
+        token_to_request,
+        num_requests,
+        stride,
+        bitmap,
+        acc,
+        counts_acc,
+        engine.control_ptr,
+        False,
+    )
+    assert int(stats[0, 1]) == held, "the mixed pages' local rows must hit"
+    fetch_seq = {0: 31, 1: 32, -1: 33}[full_pages]
+    masks = torch.zeros(RM_CAPACITY_PAGES, dtype=torch.int64, device=dev)
+    whole = torch.full((RM_CAPACITY_PAGES,), 7, dtype=torch.uint8, device=dev)
+    offsets = torch.zeros(num_requests + 1, **i32)
+    page_ids = torch.zeros(RM_CAPACITY_PAGES, **i32)
+    total = torch.zeros(1, **i32)
+    indices = torch.empty_like(topk)
+    counts = torch.empty(rows, **i32)
+    ext.publish_and_map(
+        bitmap,
+        acc,
+        counts_acc,
+        torch.zeros(1, **i32),
+        stride,
+        offsets,
+        page_ids,
+        total,
+        masks,
+        full_pages,
+        whole,
+        torch.tensor(list(RM_BLOCK_ROWS), dtype=torch.int64, device=dev),
+        num_requests,
+        fetch_seq,
+        RM_LAYER,
+        0,
+        engine.control_ptr,
+        engine.request_ptr,
+        20_000_000,
+        0,
+        0,
+        topk,
+        workspace[3].view(torch.bool),
+        is_valid,
+        token_to_request,
+        RM_PAGE_ROWS,
+        indices,
+        counts,
+    )
+    state = engine.wait_completion(fetch_seq)
+    assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+    staging = _check_row_mask_staging(
+        engine, offsets, page_ids, total, masks, whole, full_pages
+    )
+    _check_row_mask_map(staging, indices, counts)
+    assert not bitmap.any() and not acc.any()

@@ -35,6 +35,8 @@
 #include <cstdint>
 #include <optional>
 
+#include "../unified_kv_mark.cuh"
+
 namespace py = pybind11;
 
 namespace {
@@ -133,11 +135,31 @@ struct DetectArgs {
   int page_block;
 };
 
+// The peer-fetch mark fused into detect (detect_mark): every row also counts
+// its selected tokens' pages and marks the pages it fetches, exactly as
+// ukv_mark_miss_pages_counted_kernel does. The accumulators hold
+// ``page_stride`` pages per request; the selected counts are plain sums,
+// zeroed by the publish that reads them (publish_and_map). With
+// ``selected`` the admission grouping's selected pages are marked too, and
+// every selected page's count is flushed.
+struct MarkArgs {
+  const int32_t* token_to_request;  // [tokens] request ordinals
+  uint32_t* bitmap;                 // [requests, page_stride / 32]
+  uint32_t* selected;               // [requests, page_stride / 32] or null
+  unsigned long long* row_masks;    // [requests, page_stride] or null
+  uint32_t* selected_counts;        // [requests, page_stride] or null
+  FetchControl* control;
+  int num_requests;
+  int page_stride;
+  bool flush_all;
+};
+
 // One block per token row. Each thread owns a contiguous chunk of columns so
 // the stable left-compaction reduces to a block scan over per-thread counts.
-template <bool kTokbuf, int kBlock>
+template <bool kTokbuf, int kBlock, bool kMark = false>
 __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
-                                           const TokbufArgs& tb) {
+                                           const TokbufArgs& tb,
+                                           const MarkArgs& m = MarkArgs{}) {
   const int32_t* __restrict__ topk = a.topk;
   const int32_t* __restrict__ block_table = a.block_table;
   int32_t* __restrict__ page_out = a.page_out;
@@ -193,6 +215,25 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
       }
       __syncthreads();
     }
+  }
+
+  // The mark's per-page counters follow the buffer directory's hash table.
+  uint32_t* s_counts = nullptr;
+  int32_t mark_request = 0;
+  bool mark_request_ok = false;
+  if constexpr (kMark) {
+    s_counts = reinterpret_cast<uint32_t*>(
+        dynamic_smem() + (kTokbuf ? static_cast<size_t>(hash_size) *
+                                        (sizeof(int32_t) + sizeof(int16_t))
+                                  : 0));
+    for (int p = threadIdx.x; p < m.page_stride; p += blockDim.x) {
+      s_counts[p] = 0u;
+    }
+    if (row_valid) {
+      mark_request = m.token_to_request[row];
+      mark_request_ok = mark_request >= 0 && mark_request < m.num_requests;
+    }
+    __syncthreads();
   }
 
   const int cols_per_thread = (width + kBlock - 1) / kBlock;
@@ -259,6 +300,13 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
       }
       if (remote && cand_out != nullptr) {
         cand_out[row_base + c] = t;
+      }
+    }
+    if constexpr (kMark) {
+      if (valid) {
+        ukv_mark_select(s_counts, t, remote, mark_request, mark_request_ok,
+                        m.num_requests, page_block, m.page_stride, m.row_masks,
+                        m.control);
       }
     }
 
@@ -340,12 +388,32 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
       }
     }
   }
+  if constexpr (kMark) {
+    __syncthreads();
+    if (mark_request_ok) {
+      const int64_t words = m.page_stride / 32;
+      ukv_mark_flush<false>(
+          s_counts, m.page_stride, m.bitmap + mark_request * words,
+          m.selected_counts == nullptr
+              ? nullptr
+              : m.selected_counts +
+                    static_cast<int64_t>(mark_request) * m.page_stride,
+          0u, m.flush_all || m.selected != nullptr,
+          m.selected == nullptr ? nullptr : m.selected + mark_request * words);
+    }
+  }
 }
 
 template <bool kTokbuf, int kBlock>
 __global__ void __launch_bounds__(kBlock)
     ukv_detect_compact_global_kernel(DetectArgs a, TokbufArgs tb) {
   detect_row<kTokbuf, kBlock>(blockIdx.x, a, tb);
+}
+
+template <bool kTokbuf, int kBlock>
+__global__ void __launch_bounds__(kBlock)
+    ukv_detect_mark_kernel(DetectArgs a, TokbufArgs tb, MarkArgs m) {
+  detect_row<kTokbuf, kBlock, true>(blockIdx.x, a, tb, m);
 }
 
 template <bool kTokbuf>
@@ -998,6 +1066,133 @@ void ukv_detect_compact_global_tokbuf(
               "token-buffer detect kernel launch failed");
 }
 
+void check_i32_buffer(const torch::Tensor& t, int64_t numel, const char* name) {
+  TORCH_CHECK(t.is_cuda() && t.is_contiguous() &&
+                  t.scalar_type() == torch::kInt32 && t.numel() >= numel,
+              name, " must be a contiguous CUDA int32 buffer of at least ",
+              numel, " entries");
+}
+
+MarkArgs make_mark_args(const torch::Tensor& topk,
+                        const torch::Tensor& token_to_request,
+                        int64_t num_requests, int64_t page_stride,
+                        const torch::Tensor& bitmap,
+                        const std::optional<torch::Tensor>& row_masks,
+                        const std::optional<torch::Tensor>& selected_counts,
+                        int64_t control_ptr, bool flush_all,
+                        int64_t page_block,
+                        const std::optional<torch::Tensor>& selected) {
+  TORCH_CHECK(num_requests > 0 && num_requests <= UKV_MAX_BATCH_REQUESTS,
+              "num_requests must be in (0, ", UKV_MAX_BATCH_REQUESTS, "]");
+  TORCH_CHECK(page_stride >= 32 && page_stride % 32 == 0 &&
+                  page_stride <= UKV_MAX_PAGES_PER_REQUEST,
+              "page_stride must be a multiple of 32 in [32, ",
+              UKV_MAX_PAGES_PER_REQUEST, "]");
+  TORCH_CHECK(topk.size(0) > 0, "the fused mark needs at least one row");
+  check_i32_buffer(token_to_request, topk.size(0), "token_to_request");
+  check_i32_buffer(bitmap, num_requests * page_stride / 32, "bitmap");
+  MarkArgs m;
+  m.token_to_request = token_to_request.const_data_ptr<int32_t>();
+  m.bitmap = reinterpret_cast<uint32_t*>(bitmap.data_ptr<int32_t>());
+  m.selected = nullptr;
+  if (selected.has_value()) {
+    check_i32_buffer(*selected, num_requests * page_stride / 32, "selected");
+    m.selected = reinterpret_cast<uint32_t*>(selected->data_ptr<int32_t>());
+  }
+  m.row_masks = nullptr;
+  if (row_masks.has_value()) {
+    TORCH_CHECK(row_masks->is_cuda() && row_masks->is_contiguous() &&
+                    row_masks->scalar_type() == torch::kInt64 &&
+                    row_masks->numel() >= num_requests * page_stride,
+                "row_masks must be a contiguous CUDA int64 [requests, "
+                "page_stride] accumulator");
+    TORCH_CHECK(page_block <= 64, "row masks need pages of at most 64 rows");
+    m.row_masks =
+        reinterpret_cast<unsigned long long*>(row_masks->data_ptr<int64_t>());
+  }
+  m.selected_counts = nullptr;
+  if (selected_counts.has_value()) {
+    check_i32_buffer(*selected_counts, num_requests * page_stride,
+                     "selected_counts");
+    m.selected_counts =
+        reinterpret_cast<uint32_t*>(selected_counts->data_ptr<int32_t>());
+  }
+  m.control = reinterpret_cast<FetchControl*>(control_ptr);
+  m.num_requests = static_cast<int>(num_requests);
+  m.page_stride = static_cast<int>(page_stride);
+  m.flush_all = flush_all;
+  return m;
+}
+
+template <bool kTokbuf>
+void launch_detect_mark(const DetectArgs& a, const TokbufArgs& tb,
+                        const MarkArgs& m, int num_tokens) {
+  const size_t smem = (kTokbuf ? detect_smem_bytes(tb) : 0) +
+                      static_cast<size_t>(m.page_stride) * sizeof(uint32_t);
+  TORCH_CHECK(smem <= 48 * 1024, "detect_mark needs ", smem,
+              " bytes of shared memory");
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  if (a.width >= kWideMinWidth) {
+    ukv_detect_mark_kernel<kTokbuf, kWideThreads>
+        <<<num_tokens, kWideThreads, smem, stream>>>(a, tb, m);
+  } else {
+    ukv_detect_mark_kernel<kTokbuf, kThreads>
+        <<<num_tokens, kThreads, smem, stream>>>(a, tb, m);
+  }
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+              "detect_mark kernel launch failed");
+}
+
+// detect_compact_global plus the peer-fetch mark of the same selection (see
+// MarkArgs): the publish's bitmap, row masks and selected counts.
+void ukv_detect_mark(
+    const torch::Tensor& topk, const torch::Tensor& block_table,
+    const torch::Tensor& token_to_req, const torch::Tensor& is_valid,
+    const torch::Tensor& page_out, const torch::Tensor& local_out,
+    const torch::Tensor& remote_out, const torch::Tensor& mask_out,
+    const torch::Tensor& global_out, const torch::Tensor& len_out,
+    int64_t page_block, const torch::Tensor& token_to_request,
+    int64_t num_requests, int64_t page_stride, const torch::Tensor& bitmap,
+    const std::optional<torch::Tensor>& row_masks,
+    const std::optional<torch::Tensor>& selected_counts, int64_t control_ptr,
+    bool flush_all, const std::optional<torch::Tensor>& selected) {
+  const DetectArgs a = make_detect_args(
+      topk, block_table, token_to_req, is_valid, page_out, local_out,
+      remote_out, mask_out, global_out, len_out, page_block, std::nullopt);
+  const MarkArgs m = make_mark_args(
+      topk, token_to_request, num_requests, page_stride, bitmap, row_masks,
+      selected_counts, control_ptr, flush_all, page_block, selected);
+  launch_detect_mark<false>(a, TokbufArgs{}, m, static_cast<int>(topk.size(0)));
+}
+
+void ukv_detect_mark_tokbuf(
+    const torch::Tensor& topk, const torch::Tensor& block_table,
+    const torch::Tensor& token_to_req, const torch::Tensor& is_valid,
+    const torch::Tensor& page_out, const torch::Tensor& local_out,
+    const torch::Tensor& remote_out, const torch::Tensor& mask_out,
+    const torch::Tensor& global_out, const torch::Tensor& len_out,
+    int64_t page_block, const torch::Tensor& tags, const torch::Tensor& last,
+    const torch::Tensor& score, const torch::Tensor& blocks,
+    const torch::Tensor& row_ids, const torch::Tensor& seq_lens,
+    const torch::Tensor& stats, int64_t layer, int64_t policy,
+    double log2_decay, const torch::Tensor& token_to_request,
+    int64_t num_requests, int64_t page_stride, const torch::Tensor& bitmap,
+    const std::optional<torch::Tensor>& row_masks,
+    const std::optional<torch::Tensor>& selected_counts, int64_t control_ptr,
+    bool flush_all, const std::optional<torch::Tensor>& cand_out,
+    const std::optional<torch::Tensor>& selected) {
+  const DetectArgs a = make_detect_args(
+      topk, block_table, token_to_req, is_valid, page_out, local_out,
+      remote_out, mask_out, global_out, len_out, page_block, cand_out);
+  const TokbufArgs tb =
+      make_tokbuf_args(tags, last, score, blocks, row_ids, seq_lens, stats,
+                       layer, policy, log2_decay, page_block);
+  const MarkArgs m = make_mark_args(
+      topk, token_to_request, num_requests, page_stride, bitmap, row_masks,
+      selected_counts, control_ptr, flush_all, page_block, selected);
+  launch_detect_mark<true>(a, tb, m, static_cast<int>(topk.size(0)));
+}
+
 void check_paged_cache(const torch::Tensor& cache, const char* name,
                        int64_t page_block, int64_t token_bytes) {
   TORCH_CHECK(cache.is_cuda() && cache.scalar_type() == torch::kUInt8 &&
@@ -1223,6 +1418,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("row_ids"), py::arg("seq_lens"), py::arg("stats"),
         py::arg("layer"), py::arg("policy"), py::arg("log2_decay"),
         py::arg("cand_out") = py::none());
+  m.def("detect_mark", &ukv_detect_mark, py::arg("topk"),
+        py::arg("block_table"), py::arg("token_to_req"), py::arg("is_valid"),
+        py::arg("page_out"), py::arg("local_out"), py::arg("remote_out"),
+        py::arg("mask_out"), py::arg("global_out"), py::arg("len_out"),
+        py::arg("page_block"), py::arg("token_to_request"),
+        py::arg("num_requests"), py::arg("page_stride"), py::arg("bitmap"),
+        py::arg("row_masks"), py::arg("selected_counts"),
+        py::arg("control_ptr"), py::arg("flush_all"),
+        py::arg("selected") = py::none());
+  m.def("detect_mark_tokbuf", &ukv_detect_mark_tokbuf, py::arg("topk"),
+        py::arg("block_table"), py::arg("token_to_req"), py::arg("is_valid"),
+        py::arg("page_out"), py::arg("local_out"), py::arg("remote_out"),
+        py::arg("mask_out"), py::arg("global_out"), py::arg("len_out"),
+        py::arg("page_block"), py::arg("tags"), py::arg("last"),
+        py::arg("score"), py::arg("blocks"), py::arg("row_ids"),
+        py::arg("seq_lens"), py::arg("stats"), py::arg("layer"),
+        py::arg("policy"), py::arg("log2_decay"), py::arg("token_to_request"),
+        py::arg("num_requests"), py::arg("page_stride"), py::arg("bitmap"),
+        py::arg("row_masks"), py::arg("selected_counts"),
+        py::arg("control_ptr"), py::arg("flush_all"),
+        py::arg("cand_out") = py::none(), py::arg("selected") = py::none());
   m.def("tokbuf_fill", &ukv_tokbuf_fill, py::arg("topk"), py::arg("is_remote"),
         py::arg("remote_indices"), py::arg("remote_lens"),
         py::arg("block_table"), py::arg("token_to_req"), py::arg("is_valid"),

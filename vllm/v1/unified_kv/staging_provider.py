@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import threading
@@ -19,6 +20,12 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.unified_kv.fused_publish import (
+    FUSED_PUBLISH_CHECK_EVERY,
+    FusedPublishLaunch,
+    PublishReservation,
+    fused_publish_accumulators,
+)
 from vllm.v1.unified_kv.peer_fetch import PeerFetchUnavailable, peer_fetch_strict
 from vllm.v1.unified_kv.replacement import (
     PendingRemapCoordinator,
@@ -274,6 +281,16 @@ class PreparedStagingFetch:
         default=None, repr=False, compare=False
     )
     partial_rows: bool = False
+    # UNIFIED_KV_MLA_GRAPH_FRONT: the publish is not launched yet; the
+    # consumer launches it from its segment graph.
+    fused_launch: FusedPublishLaunch | None = field(
+        default=None, repr=False, compare=False
+    )
+    # UNIFIED_KV_FUSED_GROUPING: (device pointer, pages cap, flag length,
+    # token counts) of the admission grouping the fused publish wrote.
+    fused_grouping: tuple[int, int, int, bool] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @property
     def fetch_seq(self) -> int | None:
@@ -854,6 +871,10 @@ class UnifiedKVStagingProvider:
     # Source identity of the is_valid upload (layer-invariant within a
     # step): (identity, data_ptr) of the tensor last copied in.
     _peer_fetch_valid_src: tuple | None = None
+    # UNIFIED_KV_FUSED_PUBLISH_CHECK totals: [checks, mismatched].
+    _fused_check_stats = [0, 0]
+    # (identity, verdict) of the last _rows_are_ordinals check.
+    _rows_are_ordinals_memo: tuple | None = None
 
     def __init__(
         self,
@@ -953,6 +974,11 @@ class UnifiedKVStagingProvider:
         self._row_mask_buffers: dict[
             tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor]
         ] = {}
+        # Fused publish (UNIFIED_KV_FUSED_PUBLISH): this layer's plan outputs
+        # and its check counter.
+        self._fused_plan: tuple[torch.Tensor, ...] | None = None
+        self._fused_grouping: torch.Tensor | None = None
+        self._fused_checks = 0
 
     def _row_mask_buffer(
         self, device: torch.device, slot_base: int, capacity: int
@@ -1949,7 +1975,16 @@ class UnifiedKVStagingProvider:
                 type(self)._peer_fetch_valid_src = valid_src
         else:
             valid_buf = is_valid
+        return valid_buf, self._peer_fetch_stage_prefill_ids(
+            device, prefill_request_ids, identity
+        )
 
+    def _peer_fetch_stage_prefill_ids(
+        self,
+        device: torch.device,
+        prefill_request_ids: torch.Tensor,
+        identity: _TokenIdentity,
+    ) -> torch.Tensor:
         num_requests = prefill_request_ids.numel()
         id_key = (device, num_requests)
         id_buf = self._peer_fetch_prefill_id_bufs.get(id_key)
@@ -1961,7 +1996,7 @@ class UnifiedKVStagingProvider:
         if self._peer_fetch_prefill_id_src.get(id_key) is not identity:
             id_buf.copy_(prefill_request_ids, non_blocking=True)
             self._peer_fetch_prefill_id_src[id_key] = identity
-        return valid_buf, id_buf
+        return id_buf
 
     def _peer_fetch_eligibility(
         self,
@@ -2023,6 +2058,7 @@ class UnifiedKVStagingProvider:
         full_pages_per_request: int = -1,
         step_page_bound: int | None = None,
         staging_units: int = 1,
+        reservation: PublishReservation | None = None,
     ) -> PreparedStagingFetch | None:
         """Publish this layer's misses to the peer copy engine (§12.1, §13).
 
@@ -2030,6 +2066,10 @@ class UnifiedKVStagingProvider:
         been published and the caller runs the host-mediated path. Once the
         request is published the fetch is owned by the producer, so every error
         from that point on is terminal rather than a fallback.
+
+        With ``reservation`` (see :meth:`reserve_publish`) the preconditions
+        already passed and detect_mark already marked the pages, so the
+        publish and the map are the one ``publish_and_map`` launch.
 
         ``backend_publish`` moves the publish+map launch pair to the backend
         publish thread (plan §6); it may only be set when the caller already
@@ -2047,6 +2087,58 @@ class UnifiedKVStagingProvider:
         """
         session = self._peer_fetch
         assert session is not None
+        if reservation is not None:
+            num_requests = reservation.num_requests
+            layer_index = reservation.layer_index
+            prefill_request_ids = reservation.prefill_request_ids
+            token_to_request = reservation.token_to_request
+        else:
+            preamble = self._peer_fetch_preamble(
+                identity=identity,
+                topk_shape=tuple(topk_indices.shape),
+                step_page_bound=step_page_bound,
+                staging_units=staging_units,
+            )
+            if preamble is None:
+                return None
+            num_requests, layer_index, prefill_request_ids = preamble
+            token_to_request = self._peer_fetch_token_to_request(
+                identity, topk_indices.device
+            )
+        return self._publish_peer_fetch(
+            session=session,
+            is_valid=is_valid,
+            topk_indices=topk_indices,
+            is_remote=is_remote,
+            storage_block_size=storage_block_size,
+            identity=identity,
+            num_requests=num_requests,
+            layer_index=layer_index,
+            prefill_request_ids=prefill_request_ids,
+            token_to_request=token_to_request,
+            backend_publish=backend_publish,
+            full_pages_per_request=full_pages_per_request,
+            step_page_bound=step_page_bound,
+            staging_units=staging_units,
+            reservation=reservation,
+        )
+
+    def _peer_fetch_preamble(
+        self,
+        *,
+        identity: _TokenIdentity,
+        topk_shape: tuple[int, int],
+        step_page_bound: int | None,
+        staging_units: int,
+    ) -> tuple[int, int, torch.Tensor] | None:
+        """``(num_requests, layer_index, prefill_request_ids)`` of a fetch
+        that passed every §14 precondition, or None for the host path.
+
+        Strict mode raises instead of returning None once the session is
+        READY. Nothing is launched.
+        """
+        session = self._peer_fetch
+        assert session is not None
         lookup = self._peer_fetch_request_ids
         if lookup is None:
             if peer_fetch_strict() and session.ready:
@@ -2057,20 +2149,17 @@ class UnifiedKVStagingProvider:
             return None
 
         num_requests = len(identity.ordinal_to_request)
-        device = topk_indices.device
         # One query row can select at most ``topk`` distinct pages, and every row
         # of every request in the batch could miss — but never more pages than
         # a request has. The arena was sized with that capped per-request
         # bound, so the check must use it too: the uncapped index_topk bound
         # would reject batches the arena was deliberately built to serve.
-        miss_page_bound = topk_indices.shape[0] * topk_indices.shape[1]
+        miss_page_bound = topk_shape[0] * topk_shape[1]
         per_request_cap = getattr(
             getattr(self._arena, "geometry", None), "max_pages_per_request", 0
         )
         if per_request_cap:
-            miss_page_bound = min(
-                miss_page_bound, topk_indices.shape[0] * per_request_cap
-            )
+            miss_page_bound = min(miss_page_bound, topk_shape[0] * per_request_cap)
         if step_page_bound is not None:
             miss_page_bound = min(miss_page_bound, step_page_bound)
         memo = self._peer_fetch_step_memo
@@ -2119,8 +2208,251 @@ class UnifiedKVStagingProvider:
                 reason,
             )
             return None
+        return num_requests, layer_index, prefill_request_ids
 
+    def reserve_publish(
+        self,
+        *,
+        req_ids: torch.Tensor,
+        topk_indices: torch.Tensor,
+        page_stride: int | None,
+        request_ids: tuple[str | None, ...] | None = None,
+        request_generations: tuple[int, ...] | None = None,
+        token_request_ids: tuple[str | None, ...] | None = None,
+        token_request_generations: tuple[int, ...] | None = None,
+        full_pages_per_request: int = -1,
+        step_page_bound: int | None = None,
+        staging_units: int = 1,
+        grouping: tuple[int, int, bool] | None = None,
+    ) -> PublishReservation | None:
+        """Set up this layer's fused publish ahead of its detect.
+
+        ``grouping`` is ``(num_requests, pages_cap, token_counts)`` of the
+        admission grouping the fused pair should also produce; it is dropped
+        unless the batch's request ordinals are its rows.
+
+        Runs every host-side precondition :meth:`submit` would and allocates
+        the fetch sequence, so the detect can mark the fetched pages
+        (detect_mark) and :meth:`submit` with the returned reservation
+        publishes and maps them in one launch. None leaves the layer on the
+        unfused path; strict mode raises like :meth:`submit`.
+        """
+        session = self._peer_fetch
+        if (
+            session is None
+            or page_stride is None
+            or not session.ready
+            or not getattr(session, "supports_fused_publish", False)
+        ):
+            return None
+        n_tokens, width = topk_indices.shape
+        if n_tokens == 0 or width > 2048 or req_ids.shape != (n_tokens,):
+            return None
+        identity = self._resolve_token_identity(
+            req_ids=req_ids,
+            n_tokens=n_tokens,
+            request_ids=request_ids,
+            request_generations=request_generations,
+            token_request_ids=token_request_ids,
+            token_request_generations=token_request_generations,
+        )
+        preamble = self._peer_fetch_preamble(
+            identity=identity,
+            topk_shape=(n_tokens, width),
+            step_page_bound=step_page_bound,
+            staging_units=staging_units,
+        )
+        if preamble is None:
+            return None
+        num_requests, layer_index, prefill_request_ids = preamble
+        device = topk_indices.device
         token_to_request = self._peer_fetch_token_to_request(identity, device)
+        prefill_request_ids = self._peer_fetch_stage_prefill_ids(
+            device, prefill_request_ids, identity
+        )
+        # The admission groups by batch row and the publish by request
+        # ordinal; they coincide when every request has exactly one row.
+        group_rows, group_cap, group_counts = grouping or (0, 0, False)
+        if group_cap and not (
+            num_requests == group_rows and self._rows_are_ordinals(identity)
+        ):
+            group_cap = 0
+        return PublishReservation(
+            grouping_pages_cap=group_cap,
+            grouping_counts=bool(group_cap) and group_counts,
+            acc=fused_publish_accumulators(device, page_stride),
+            session=session,
+            identity=identity,
+            fetch_seq=session.reserve_fetch_seq(),
+            layer_index=layer_index,
+            num_requests=num_requests,
+            token_to_request=token_to_request,
+            prefill_request_ids=prefill_request_ids,
+            full_pages_per_request=full_pages_per_request,
+            row_masks=bool(session.row_masks),
+            flush_all=n_tokens != num_requests,
+        )
+
+    def _rows_are_ordinals(self, identity: _TokenIdentity) -> bool:
+        """Whether request ordinal i is token row i for every request (one
+        row each); memoized with the step's identity."""
+        memo = UnifiedKVStagingProvider._rows_are_ordinals_memo
+        if memo is None or memo[0] is not identity:
+            ordinals = identity.token_request_ordinals
+            n = len(identity.ordinal_to_request)
+            memo = (
+                identity,
+                ordinals.numel() >= n
+                and torch.equal(ordinals[:n], torch.arange(n, dtype=ordinals.dtype)),
+            )
+            UnifiedKVStagingProvider._rows_are_ordinals_memo = memo
+        return memo[1]
+
+    def _fused_grouping_buffer(
+        self, device: torch.device, words: int
+    ) -> torch.Tensor:
+        """This layer's admission grouping block for the fused publish; the
+        worker copies it back a few layers later at most."""
+        buffer = self._fused_grouping
+        if buffer is None or buffer.device != device or buffer.numel() < words:
+            buffer = torch.zeros(words, dtype=torch.int32, device=device)
+            self._fused_grouping = buffer
+        return buffer
+
+    def _fused_plan_buffers(
+        self, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """This layer's (offsets, page ids, total) for the fused publish.
+
+        Per layer, so a deferred page-slot resolver still reads its own
+        fetch's plan; the page ids cover the whole arena, the most any event
+        can stage.
+        """
+        buffers = self._fused_plan
+        if buffers is None or buffers[1].device != device:
+            i32 = dict(dtype=torch.int32, device=device)
+            buffers = (
+                torch.zeros(self._peer_fetch.max_batch_requests + 1, **i32),
+                torch.zeros(max(1, self._arena.capacity_pages), **i32),
+                torch.zeros(1, **i32),
+            )
+            self._fused_plan = buffers
+        return buffers
+
+    def _check_fused_publish(
+        self,
+        *,
+        reservation: PublishReservation,
+        topk_indices: torch.Tensor,
+        is_remote: torch.Tensor,
+        is_valid: torch.Tensor,
+        slot_base: int,
+        slot_count: int,
+        max_miss_pages: int,
+        plan: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        row_masks: torch.Tensor | None,
+        whole_pages: torch.Tensor | None,
+        indices: torch.Tensor,
+        counts: torch.Tensor,
+    ) -> None:
+        """UNIFIED_KV_FUSED_PUBLISH_CHECK: every N-th fused publish, rerun the
+        four-kernel chain without the wire and count differing outputs."""
+        self._fused_checks += 1
+        if self._fused_checks % FUSED_PUBLISH_CHECK_EVERY:
+            return
+        session = reservation.session
+        ext = session._ext
+        block = session.geometry.storage_block_size
+        masks: dict[str, Any] = {}
+        if reservation.row_masks:
+            assert row_masks is not None and whole_pages is not None
+            masks = dict(
+                row_masks_out=torch.zeros_like(row_masks),
+                full_pages_per_request=reservation.full_pages_per_request,
+                whole_pages_out=torch.zeros_like(whole_pages),
+            )
+        offsets, page_ids, total = ext.build_and_publish_plan(
+            topk_indices,
+            is_remote,
+            is_valid,
+            reservation.token_to_request,
+            reservation.prefill_request_ids,
+            reservation.num_requests,
+            block,
+            reservation.fetch_seq,
+            reservation.layer_index,
+            max_miss_pages=max_miss_pages,
+            staging_slot_base=slot_base,
+            **masks,
+        )
+        shadow_indices, shadow_counts = ext.map_staging_token_indices(
+            topk_indices,
+            is_remote,
+            is_valid,
+            reservation.token_to_request,
+            offsets,
+            page_ids,
+            block,
+            staging_slot_base=slot_base,
+            row_masks=masks.get("row_masks_out"),
+        )
+        fused_offsets, fused_pages, fused_total = plan
+        pages = int(total.item())
+        differs = []
+        if int(fused_total.item()) != pages:
+            differs.append("total")
+        if not torch.equal(fused_offsets, offsets):
+            differs.append("offsets")
+        if not torch.equal(fused_pages[:pages], page_ids[:pages]):
+            differs.append("page_ids")
+        if masks:
+            if not torch.equal(row_masks[:pages], masks["row_masks_out"][:pages]):
+                differs.append("row_masks")
+            if not torch.equal(
+                whole_pages[:pages], masks["whole_pages_out"][:pages]
+            ):
+                differs.append("whole_pages")
+        if not torch.equal(indices, shadow_indices):
+            differs.append("staging_indices")
+        if not torch.equal(counts, shadow_counts):
+            differs.append("staging_counts")
+        stats = UnifiedKVStagingProvider._fused_check_stats
+        stats[0] += 1
+        stats[1] += bool(differs)
+        if differs:
+            logger.warning(
+                "UKV fused publish check %s fetch_seq=%d differs: %s",
+                self._layer_name,
+                reservation.fetch_seq,
+                ",".join(differs),
+            )
+        if stats[0] % 200 == 1 or differs:
+            logger.info(
+                "UKV fused publish check: checks=%d mismatched=%d",
+                stats[0],
+                stats[1],
+            )
+
+    def _publish_peer_fetch(
+        self,
+        *,
+        session,
+        is_valid: torch.Tensor,
+        topk_indices: torch.Tensor,
+        is_remote: torch.Tensor,
+        storage_block_size: int,
+        identity: _TokenIdentity,
+        num_requests: int,
+        layer_index: int,
+        prefill_request_ids: torch.Tensor,
+        token_to_request: torch.Tensor,
+        backend_publish: bool,
+        full_pages_per_request: int,
+        step_page_bound: int | None,
+        staging_units: int,
+        reservation: PublishReservation | None,
+    ) -> PreparedStagingFetch:
+        device = topk_indices.device
         topk_i32 = (
             topk_indices
             if topk_indices.dtype == torch.int32
@@ -2132,15 +2464,18 @@ class UnifiedKVStagingProvider:
         # protocol itself (detect(i+1) follows graph(i) whose spin exits only
         # after the release that follows publish(i)'s reads — plan §1).
         # Only the two step-invariant, allocator-owned inputs are staged.
-        is_valid, prefill_request_ids = self._peer_fetch_stage_publish_inputs(
-            device=device,
-            is_valid=is_valid,
-            prefill_request_ids=prefill_request_ids,
-            identity=identity,
-            stage_valid=backend_publish,
-        )
+        if reservation is None:
+            is_valid, prefill_request_ids = self._peer_fetch_stage_publish_inputs(
+                device=device,
+                is_valid=is_valid,
+                prefill_request_ids=prefill_request_ids,
+                identity=identity,
+                stage_valid=backend_publish,
+            )
         # No is_remote & is_valid precompute: both peer-fetch kernels take
         # the two masks separately and combine them in-kernel.
+        fused_launch = None
+        fused_grouping = None
 
         arena = self._arena
         # The producer writes this event's staging only once it observes the
@@ -2212,6 +2547,152 @@ class UnifiedKVStagingProvider:
                     generation_by_ordinal=identity.generation_by_ordinal,
                     session=session,
                     task_id=task_id,
+                    staging_slot_base=slot_base,
+                )
+            elif reservation is not None:
+                # Steps 3-4 in one launch over detect_mark's marks; it waits
+                # for the slot itself, as the unfused publish does.
+                request_page_offsets, logical_page_ids, total_pages = (
+                    self._fused_plan_buffers(device)
+                )
+                offsets_buffer = request_page_offsets
+                request_page_offsets = request_page_offsets[: num_requests + 1]
+                fetch_seq = reservation.fetch_seq
+                max_miss_pages = slot_count if step_page_bound is not None else 0
+                grouping = None
+                if reservation.grouping_pages_cap:
+                    cap = reservation.grouping_pages_cap
+                    flag_len = 0 if whole_pages is None else min(slot_count, cap)
+                    words = (
+                        2
+                        + 2 * (num_requests + 1)
+                        + (3 if reservation.grouping_counts else 2) * cap
+                        + (flag_len + 3) // 4
+                    )
+                    grouping = (self._fused_grouping_buffer(device, words), flag_len)
+                    fused_grouping = (
+                        grouping[0].data_ptr(),
+                        cap,
+                        flag_len,
+                        reservation.grouping_counts,
+                    )
+                publish_args = dict(
+                    reservation=reservation,
+                    topk_indices=topk_i32,
+                    is_remote=is_remote,
+                    is_valid=is_valid,
+                    staging_slot_base=slot_base,
+                    offsets_out=request_page_offsets,
+                    page_ids_out=logical_page_ids,
+                    total_out=total_pages,
+                    out_indices=plan_indices,
+                    out_counts=plan_counts,
+                    row_masks_out=row_masks,
+                    whole_pages_out=whole_pages,
+                    max_miss_pages=max_miss_pages,
+                    grouping=grouping,
+                )
+                if reservation.deferred:
+                    mask_buffers = (
+                        self._row_mask_buffers[(device, 0)]
+                        if row_masks is not None
+                        else ()
+                    )
+                    acc = reservation.acc
+                    fused_launch = FusedPublishLaunch(
+                        launch=lambda: session.publish_and_map(**publish_args),
+                        tensors=(
+                            acc.bitmap,
+                            acc.row_mask_acc,
+                            acc.selected_counts,
+                            acc.sync,
+                            offsets_buffer,
+                            logical_page_ids,
+                            total_pages,
+                            reservation.prefill_request_ids,
+                            reservation.token_to_request,
+                            plan_indices,
+                            plan_counts,
+                            *mask_buffers,
+                            *(() if grouping is None else (acc.selected, grouping[0])),
+                        ),
+                        scalars=(
+                            "publish",
+                            num_requests,
+                            layer_index,
+                            reservation.full_pages_per_request,
+                            reservation.row_masks,
+                            reservation.counts,
+                            reservation.grouping_pages_cap,
+                            reservation.grouping_counts,
+                            session.control_ptr,
+                        ),
+                        update=(
+                            fetch_seq,
+                            slot_base,
+                            max_miss_pages,
+                            logical_page_ids.numel(),
+                            0 if row_masks is None else row_masks.data_ptr(),
+                            0 if whole_pages is None else whole_pages.data_ptr(),
+                            0 if row_masks is None else row_masks.numel(),
+                            0 if grouping is None else grouping[1],
+                        ),
+                        ext=session._ext,
+                        reservation=reservation,
+                        check=(
+                            functools.partial(
+                                self._check_fused_publish,
+                                reservation=reservation,
+                                topk_indices=topk_i32,
+                                is_remote=is_remote,
+                                is_valid=is_valid,
+                                slot_base=slot_base,
+                                slot_count=slot_count,
+                                max_miss_pages=max_miss_pages,
+                                plan=(
+                                    request_page_offsets,
+                                    logical_page_ids,
+                                    total_pages,
+                                ),
+                                row_masks=row_masks,
+                                whole_pages=whole_pages,
+                                indices=plan_indices,
+                                counts=plan_counts,
+                            )
+                            if FUSED_PUBLISH_CHECK_EVERY > 0
+                            else None
+                        ),
+                    )
+                else:
+                    session.publish_and_map(**publish_args)
+                staging_token_indices = plan_indices
+                staging_token_counts = plan_counts
+                if FUSED_PUBLISH_CHECK_EVERY > 0 and not reservation.deferred:
+                    self._check_fused_publish(
+                        reservation=reservation,
+                        topk_indices=topk_i32,
+                        is_remote=is_remote,
+                        is_valid=is_valid,
+                        slot_base=slot_base,
+                        slot_count=slot_count,
+                        max_miss_pages=(
+                            slot_count if step_page_bound is not None else 0
+                        ),
+                        plan=(request_page_offsets, logical_page_ids, total_pages),
+                        row_masks=row_masks,
+                        whole_pages=whole_pages,
+                        indices=plan_indices,
+                        counts=plan_counts,
+                    )
+                if not getattr(session, "supports_in_stream_completion", False):
+                    session.enqueue_completion_wait(fetch_seq)
+                page_slot_resolver = _PeerFetchPageSlots(
+                    namespace_id=self._namespace_id,
+                    ordinal_to_request=identity.ordinal_to_request,
+                    generation_by_ordinal=identity.generation_by_ordinal,
+                    request_page_offsets=request_page_offsets,
+                    logical_page_ids=logical_page_ids,
+                    total_pages=total_pages,
                     staging_slot_base=slot_base,
                 )
             else:
@@ -2303,6 +2784,8 @@ class UnifiedKVStagingProvider:
                     logger.debug("fetch trace write failed", exc_info=True)
 
             return PreparedStagingFetch(
+                fused_launch=fused_launch,
+                fused_grouping=fused_grouping,
                 staging_cache=self._peer_fetch_staging_cache(storage_block_size),
                 staging_token_indices=self._unsqueezed(staging_token_indices),
                 staging_token_counts=staging_token_counts,
@@ -2345,6 +2828,7 @@ class UnifiedKVStagingProvider:
         full_pages_per_request: int = -1,
         step_page_bound: int | None = None,
         staging_units: int = 1,
+        reservation: PublishReservation | None = None,
     ) -> PreparedStagingFetch:
         if storage_block_size != self._geometry.storage_block_size:
             raise ValueError(
@@ -2361,13 +2845,17 @@ class UnifiedKVStagingProvider:
         if req_ids.shape != (n_tokens,):
             raise ValueError(f"req_ids shape {tuple(req_ids.shape)} != {(n_tokens,)}")
 
-        identity = self._resolve_token_identity(
-            req_ids=req_ids,
-            n_tokens=n_tokens,
-            request_ids=request_ids,
-            request_generations=request_generations,
-            token_request_ids=token_request_ids,
-            token_request_generations=token_request_generations,
+        identity = (
+            reservation.identity
+            if reservation is not None
+            else self._resolve_token_identity(
+                req_ids=req_ids,
+                n_tokens=n_tokens,
+                request_ids=request_ids,
+                request_generations=request_generations,
+                token_request_ids=token_request_ids,
+                token_request_generations=token_request_generations,
+            )
         )
         ordinal_to_request = identity.ordinal_to_request
         generation_by_ordinal = identity.generation_by_ordinal
@@ -2383,9 +2871,12 @@ class UnifiedKVStagingProvider:
                 full_pages_per_request=full_pages_per_request,
                 step_page_bound=step_page_bound,
                 staging_units=staging_units,
+                reservation=reservation,
             )
             if prepared is not None:
                 return prepared
+        if reservation is not None:
+            raise RuntimeError("a reserved fused publish fell back to the host path")
 
         remote_valid = is_remote & is_valid.unsqueeze(1) & (topk_indices >= 0)
         remote_rows, remote_cols = torch.where(remote_valid)

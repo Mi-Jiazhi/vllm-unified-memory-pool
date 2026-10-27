@@ -3171,6 +3171,13 @@ struct WritebackPlanSpec {
   // was staged whole; only such a page may be admitted. Undefined: every page
   // is whole.
   at::Tensor whole_pages;
+  // The grouping already produced on the main stream (unified_kv_peer_fetch
+  // publish_and_map), in ukv_group_pages_packed_on_device_c's layout with the
+  // given pages cap, token counts and flag length; 0 when absent.
+  int64_t fused_packed = 0;
+  int64_t fused_packed_pages_cap = 0;
+  int64_t fused_packed_flag_len = 0;
+  bool fused_packed_counts = false;
 };
 
 struct PreparedWritebackGroup {
@@ -7493,9 +7500,15 @@ class AdmissionWorker {
       const at::Tensor& token_to_req, const at::Tensor& is_valid,
       int64_t partition, int64_t stream, double timeout_s = 0.0,
       const std::optional<at::Tensor>& whole_pages = std::nullopt,
-      int64_t control_ptr = 0, int64_t landed_fetch_seq = 0) {
+      int64_t control_ptr = 0, int64_t landed_fetch_seq = 0,
+      int64_t fused_packed = 0, int64_t fused_packed_pages_cap = 0,
+      int64_t fused_packed_flag_len = 0, bool fused_packed_counts = false) {
     WritebackTaskSpec spec = prepared.spec;
     WritebackPlanSpec plan = prepared.plan;
+    plan.fused_packed = fused_packed;
+    plan.fused_packed_pages_cap = fused_packed_pages_cap;
+    plan.fused_packed_flag_len = fused_packed_flag_len;
+    plan.fused_packed_counts = fused_packed_counts;
     spec.control_ptr = control_ptr;
     spec.fetch_seq = landed_fetch_seq;
     plan.whole_pages = whole_pages.has_value() ? *whole_pages : at::Tensor();
@@ -7584,6 +7597,10 @@ class AdmissionWorker {
     task->tokens_per_page = plan.tokens_per_page;
     task->staging_partition = plan.staging_partition;
     task->whole_pages = std::move(plan.whole_pages);
+    task->fused_packed = plan.fused_packed;
+    task->fused_packed_pages_cap = plan.fused_packed_pages_cap;
+    task->fused_packed_flag_len = plan.fused_packed_flag_len;
+    task->fused_packed_counts = plan.fused_packed_counts;
     task->native_ordinals = std::move(plan.request_ordinals);
     task->native_results.reserve(n);
     task->request_ids.resize(plan.num_requests);
@@ -7894,6 +7911,9 @@ class AdmissionWorker {
   }
   int64_t marks_self_recorded() const {
     return marks_self_recorded_.load(std::memory_order_relaxed);
+  }
+  int64_t fused_groupings() const {
+    return fused_groupings_.load(std::memory_order_relaxed);
   }
 
   // Record that the staging-consuming kernels (attention) have been queued on
@@ -8247,6 +8267,11 @@ class AdmissionWorker {
     std::vector<at::Tensor> grouping_keepalive;
     // See WritebackPlanSpec::whole_pages.
     at::Tensor whole_pages;
+    // See WritebackPlanSpec::fused_packed.
+    int64_t fused_packed = 0;
+    int64_t fused_packed_pages_cap = 0;
+    int64_t fused_packed_flag_len = 0;
+    bool fused_packed_counts = false;
     // Fatal CUDA errors can leave reads unprovably retired. This self-hold
     // deliberately quarantines their storage even beyond worker destruction.
     std::shared_ptr<AdmissionTask> unretired_hold;
@@ -8878,7 +8903,13 @@ class AdmissionWorker {
     // the grouping's inputs are ready the moment it is queued) those calls
     // land right among the launches.
     const int32_t* packed = nullptr;
-    if (group_pages_packed_fn_ != nullptr) {
+    if (task.fused_packed != 0 && task.fused_packed_pages_cap == pages_cap &&
+        task.fused_packed_flag_len == flag_len &&
+        task.fused_packed_counts == with_counts) {
+      // Already grouped on the main stream, ordered before inputs_ready.
+      packed = reinterpret_cast<const int32_t*>(task.fused_packed);
+      fused_groupings_.fetch_add(1, std::memory_order_relaxed);
+    } else if (group_pages_packed_fn_ != nullptr) {
       const int rc = group_pages_packed_fn_(
           task.page_ids.const_data_ptr<int32_t>(),
           task.remote_pages.const_data_ptr<int32_t>(), valid_ptr,
@@ -9731,6 +9762,8 @@ class AdmissionWorker {
   GroupPagesFn group_pages_fn_ = nullptr;
   GroupPagesCountsFn group_pages_counts_fn_ = nullptr;
   GroupPagesPackedFn group_pages_packed_fn_ = nullptr;
+  // Groupings taken from the main stream's fused publish instead of launched.
+  std::atomic<int64_t> fused_groupings_{0};
   // Inputs-ready event ring and the slot the last mark_inputs_ready() armed.
   static constexpr int kInputsReadyRing = 16;
   std::mutex ring_mutex_;
@@ -10443,6 +10476,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("is_valid"), py::arg("partition"), py::arg("stream"),
            py::arg("timeout_s") = 0.0, py::arg("whole_pages") = std::nullopt,
            py::arg("control_ptr") = 0, py::arg("landed_fetch_seq") = 0,
+           py::arg("fused_packed") = 0, py::arg("fused_packed_pages_cap") = 0,
+           py::arg("fused_packed_flag_len") = 0,
+           py::arg("fused_packed_counts") = false,
            py::call_guard<py::gil_scoped_release>())
       .def(
           "submit_writeback",
@@ -10529,6 +10565,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("mark_inputs_ready", &AdmissionWorker::mark_inputs_ready,
            py::arg("layer_name"))
       .def_property_readonly("marks_claimed", &AdmissionWorker::marks_claimed)
+      .def_property_readonly("fused_groupings",
+                             &AdmissionWorker::fused_groupings)
       .def_property_readonly("marks_self_recorded",
                              &AdmissionWorker::marks_self_recorded)
       .def("signal_consumed", &AdmissionWorker::signal_consumed, py::arg("tag"),

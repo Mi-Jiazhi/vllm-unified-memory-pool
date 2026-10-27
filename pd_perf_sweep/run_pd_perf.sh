@@ -71,7 +71,7 @@ case "$PERF_MODEL" in
       --tokenizer-mode deepseek_v32
       --kv-cache-dtype fp8
     )
-    if [[ "$UKV" == "1" && "${PERF_DSV32_FULL_DECODE:-0}" == "1" ]]; then
+    if [[ "$UKV" == "1" && "${PERF_DSV32_FULL_DECODE:-1}" == "1" ]]; then
       # FULL decode graphs: the indexer records into them and only the MLA
       # attention (an unconditional break under split decode) stays eager.
       export UNIFIED_KV_FULL_CUDAGRAPH_DECODE=1

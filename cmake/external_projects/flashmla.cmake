@@ -16,15 +16,19 @@ if(FLASH_MLA_SRC_DIR)
         BUILD_COMMAND ""
   )
 else()
-  # Lets the SM90 V3.2 sparse decode kernel honor per-row topk_length.
-  set(FLASHMLA_PATCH
+  # Lets the SM90 V3.2 sparse decode kernel honor per-row topk_length, then
+  # attend Unified KV's fetched tokens in the same launch (extra_kv_wait).
+  # The single-pass patch applies on top of the topk-length one.
+  set(FLASHMLA_TOPK_PATCH
       "${CMAKE_CURRENT_LIST_DIR}/patches/flashmla-sm90-v32-topk-length.patch")
+  set(FLASHMLA_SINGLE_PASS_PATCH
+      "${CMAKE_CURRENT_LIST_DIR}/patches/flashmla-sm90-v32-single-pass.patch")
   FetchContent_Declare(
         flashmla
         GIT_REPOSITORY https://github.com/vllm-project/FlashMLA
         GIT_TAG a6ec2ba7bd0a7dff98b3f4d3e6b52b159c48d78b
         GIT_PROGRESS TRUE
-        PATCH_COMMAND sh -c "git apply --reverse --check ${FLASHMLA_PATCH} 2>/dev/null || git apply ${FLASHMLA_PATCH}"
+        PATCH_COMMAND sh -c "git apply --reverse --check ${FLASHMLA_SINGLE_PASS_PATCH} 2>/dev/null || ( ( git apply --reverse --check ${FLASHMLA_TOPK_PATCH} 2>/dev/null || git apply ${FLASHMLA_TOPK_PATCH} ) && git apply ${FLASHMLA_SINGLE_PASS_PATCH} )"
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
   )

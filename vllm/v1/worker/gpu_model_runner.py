@@ -1269,7 +1269,14 @@ class GPUModelRunner(
                 "UNIFIED_KV_TOKEN_BUFFER_SLOTS requires the unified_kv_detect "
                 "extension built with the token-buffer kernels."
             )
+        value_bytes, scale_bytes = token_buffer_row_layout(
+            self.kv_cache_config.kv_cache_groups
+        )
         fill_mode = unified_config.token_buffer_fill
+        if fill_mode == "auto":
+            # Separate scale rows: DeepSeek V4, whose side-stream fill is
+            # unmeasured.
+            fill_mode = "stream" if scale_bytes == 0 else "inline"
         required = {"stream": "wait_event", "merged": "detect_fill_tokbuf"}
         if fill_mode in required and not hasattr(detect_ext, required[fill_mode]):
             logger.warning(
@@ -1277,9 +1284,6 @@ class GPUModelRunner(
                 fill_mode,
             )
             fill_mode = "inline"
-        value_bytes, scale_bytes = token_buffer_row_layout(
-            self.kv_cache_config.kv_cache_groups
-        )
         self._unified_kv_token_buffer = TokenBuffer(
             slots=unified_config.token_buffer_slots,
             page_block=unified_config.csa_storage_page_size,

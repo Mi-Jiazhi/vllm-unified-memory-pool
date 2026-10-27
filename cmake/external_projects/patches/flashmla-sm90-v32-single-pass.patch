@@ -1,0 +1,662 @@
+diff --git a/csrc/api/sparse_decode.h b/csrc/api/sparse_decode.h
+index be4b9e7..f53bcec 100644
+--- a/csrc/api/sparse_decode.h
++++ b/csrc/api/sparse_decode.h
+@@ -194,7 +194,14 @@ sparse_attn_decode_interface(
+     const std::optional<at::Tensor> &extra_topk_length,
+     int d_v,
+     float sm_scale,
+-    const std::optional<at::Tensor> &out_
++    const std::optional<at::Tensor> &out_,
++    // V3.2 extra KV on sm90: wait for it before the first extra block (see
++    // SparseAttnDecodeParams::wait_counter); 0 wait_counter: no wait.
++    int64_t wait_counter,
++    int64_t wait_target,
++    int64_t wait_fault,
++    int64_t wait_timeout_iters,
++    int64_t wait_timeout_code
+ ) {
+     using bf16 = cutlass::bfloat16_t;
+ 
+@@ -392,6 +399,12 @@ sparse_attn_decode_interface(
+ 
+     DecodeImplMeta impl_meta = impl->get_meta(h_q, s_q);
+ 
++    // The sm90 V3.2 kernel walks the extra KV after the planned (non-extra)
++    // blocks, in segments with split slots of their own (extra_segments.h).
++    const bool extra_two_phase = have_extra_kcache && model_type == ModelType::V32 && arch.is_sm90a();
++    TORCH_CHECK(wait_counter == 0 || extra_two_phase, "a wait needs V3.2 extra KV on sm90");
++    TORCH_CHECK(wait_counter == 0 || (wait_target != 0 && wait_fault != 0), "a wait needs its target and fault words");
++
+     SparseAttnDecodeParams params = {
+         b, s_q, h_q, h_kv, d_qk, d_v,
+         sm_scale, sm_scale * LOG_2_E,
+@@ -437,9 +450,9 @@ sparse_attn_decode_interface(
+             impl_meta.block_size_topk,
+             impl_meta.fixed_overhead_num_blocks,
+             topk,
+-            extra_topk,
++            extra_two_phase ? 0 : extra_topk,
+             ku::get_optional_tensor_ptr<int>(topk_length),
+-            ku::get_optional_tensor_ptr<int>(extra_topk_length),
++            extra_two_phase ? nullptr : ku::get_optional_tensor_ptr<int>(extra_topk_length),
+             nullptr,
+             (DecodingSchedMeta*)tile_scheduler_metadata->data_ptr(),
+             num_splits->data_ptr<int>(),
+@@ -462,7 +475,14 @@ sparse_attn_decode_interface(
+     params.num_sm_parts = impl_meta.num_sm_parts;
+ 
+     // Allocate intermediate buffers for split-KV
+-    const int total_num_splits = b + impl_meta.num_sm_parts;
++    const int planned_num_splits = b + impl_meta.num_sm_parts;
++    const int total_num_splits = planned_num_splits * (extra_two_phase ? 2 : 1);
++    params.extra_split_base = extra_two_phase ? planned_num_splits : 0;
++    params.wait_counter = reinterpret_cast<const uint32_t*>(wait_counter);
++    params.wait_target = reinterpret_cast<const uint32_t*>(wait_target);
++    params.wait_fault = reinterpret_cast<int*>(wait_fault);
++    params.wait_timeout_iters = wait_timeout_iters;
++    params.wait_timeout_code = static_cast<int>(wait_timeout_code);
+     lse_accum = torch::empty({total_num_splits, s_q, h_q}, opts.dtype(at::kFloat));
+     o_accum = torch::empty({total_num_splits, s_q, h_q, d_v}, opts.dtype(at::kFloat));
+     KU_CHECK_CONTIGUOUS(lse_accum);
+@@ -495,7 +515,11 @@ sparse_attn_decode_interface(
+         params.num_sm_parts,
+ 
+         ku::get_optional_tensor_ptr<float>(attn_sink),
+-        at::cuda::getCurrentCUDAStream().stream()
++        at::cuda::getCurrentCUDAStream().stream(),
++
++        params.extra_split_base,
++        params.extra_topk_length,
++        params.extra_topk
+     };
+     smxx::decode::run_flash_mla_combine_kernel<bf16>(combine_params);
+ 
+diff --git a/csrc/extra_segments.h b/csrc/extra_segments.h
+new file mode 100644
+index 0000000..f3b84f1
+--- /dev/null
++++ b/csrc/extra_segments.h
+@@ -0,0 +1,106 @@
++#pragma once
++
++// V3.2 extra KV in the sm90 split-KV decode.
++//
++// The extra tokens (e.g. fetched into a staging cache while the planned
++// tokens are attended) are walked after each partition's planned work. All
++// rows' extra blocks are laid end to end, row r owning [E_r, E_r + n_r) with
++// n_r = ceil(extra length / BLOCK); partition p of P takes the even share
++// [p*K, min((p+1)*K, E)) with K = ceil(E / P), one segment per row it touches.
++// A segment is a split of its own at slot base + r + p: for a fixed row the
++// partitions are consecutive and a later row starts at or past the partition
++// where the previous one ended, so slots strictly increase along the list,
++// never collide, and stay below base + b + P. The combine finds a row's
++// segments from the same prefix sums.
++//
++// The warp helpers are collective: all 32 lanes, the same result on each.
++
++#include <cstdint>
++
++namespace extra_segments {
++
++static constexpr int BLOCK = 64;
++
++__device__ __forceinline__ int num_blocks(const int* lengths, int fixed_length,
++                                          int row) {
++    const int length = lengths != nullptr ? __ldg(lengths + row) : fixed_length;
++    return (length + BLOCK - 1) / BLOCK;
++}
++
++__device__ __forceinline__ int warp_sum(int value) {
++    #pragma unroll
++    for (int offset = 16; offset >= 1; offset /= 2) {
++        value += __shfl_xor_sync(0xffffffffu, value, offset);
++    }
++    return value;
++}
++
++// Extra blocks of rows [0, end).
++__device__ __forceinline__ int blocks_before(const int* lengths,
++                                             int fixed_length, int end) {
++    int sum = 0;
++    for (int row = threadIdx.x % 32; row < end; row += 32) {
++        sum += num_blocks(lengths, fixed_length, row);
++    }
++    return warp_sum(sum);
++}
++
++struct Share {
++    int lo, hi;     // [lo, hi) of the blocks laid end to end
++};
++
++__device__ __forceinline__ Share share_of(int total, int num_parts, int part) {
++    const int per = (total + num_parts - 1) / num_parts;
++    const int lo = min(part * per, total);
++    return {lo, min(lo + per, total)};
++}
++
++// The row whose blocks hold position `pos` (< total), and its E_r.
++__device__ __forceinline__ void row_at(const int* lengths, int fixed_length,
++                                       int b, int pos, int &row, int &row_begin) {
++    const int lane = threadIdx.x % 32;
++    int base = 0;
++    row = -1;
++    row_begin = 0;
++    for (int first = 0; first < b; first += 32) {
++        const int r = first + lane;
++        const int n = r < b ? num_blocks(lengths, fixed_length, r) : 0;
++        int inclusive = n;
++        #pragma unroll
++        for (int offset = 1; offset < 32; offset *= 2) {
++            const int up = __shfl_up_sync(0xffffffffu, inclusive, offset);
++            if (lane >= offset) {
++                inclusive += up;
++            }
++        }
++        const uint32_t past = __ballot_sync(0xffffffffu, n > 0 && base + inclusive > pos);
++        if (past != 0u) {
++            const int hit = __ffs(past) - 1;
++            row = first + hit;
++            row_begin = base + __shfl_sync(0xffffffffu, inclusive - n, hit);
++            return;
++        }
++        base += __shfl_sync(0xffffffffu, inclusive, 31);
++    }
++}
++
++// A row's segments: `count` splits from slot `first_slot` on.
++__device__ __forceinline__ void row_segments(const int* lengths,
++                                             int fixed_length, int b, int row,
++                                             int num_parts, int base_slot,
++                                             int &first_slot, int &count) {
++    const int total = blocks_before(lengths, fixed_length, b);
++    const int begin = blocks_before(lengths, fixed_length, row);
++    const int n = num_blocks(lengths, fixed_length, row);
++    count = 0;
++    first_slot = 0;
++    if (n > 0) {
++        const int per = (total + num_parts - 1) / num_parts;
++        const int p_first = begin / per;
++        const int p_last = (begin + n - 1) / per;
++        count = p_last - p_first + 1;
++        first_slot = base_slot + row + p_first;
++    }
++}
++
++}  // namespace extra_segments
+diff --git a/csrc/params.h b/csrc/params.h
+index 1ec95ea..31ea56b 100644
+--- a/csrc/params.h
++++ b/csrc/params.h
+@@ -100,6 +100,20 @@ struct SparseAttnDecodeParams {
+     DecodingSchedMeta* __restrict__ tile_scheduler_metadata_ptr; // [num_sm_parts, ], contiguous
+     int* __restrict__ num_splits_ptr; // [batch_size+1, ], contiguous
+     int num_sm_parts;
++
++    // V3.2 extra KV on sm90 (see extra_segments.h): the extra blocks are
++    // walked after the planned ones, and a segment of row r on partition p is
++    // the split at extra_split_base + r + p. 0 when there is no extra KV.
++    int extra_split_base;
++    // Optional wait before the first extra block: spin until
++    // (int32_t)(*wait_counter - *wait_target) >= 0 or *wait_fault != 0. Past
++    // wait_timeout_iters polls (0: no limit) *wait_fault becomes
++    // wait_timeout_code. Null wait_counter: no wait.
++    const uint32_t* wait_counter;
++    const uint32_t* wait_target;
++    int* wait_fault;
++    int64_t wait_timeout_iters;
++    int wait_timeout_code;
+ };
+ 
+ struct CombineParams {
+@@ -122,6 +136,11 @@ struct CombineParams {
+     float* attn_sink;  // [h_q], may be nullptr
+ 
+     cudaStream_t stream;
++
++    // The extra KV segments of SparseAttnDecodeParams::extra_split_base.
++    int extra_split_base;
++    int* __restrict__ extra_topk_length;  // [b], may be nullptr
++    int extra_topk;
+ };
+ 
+ struct GetDecodeSchedMetaParams {
+diff --git a/csrc/sm90/decode/sparse_fp8/config.h b/csrc/sm90/decode/sparse_fp8/config.h
+index e5631f3..f7e2296 100644
+--- a/csrc/sm90/decode/sparse_fp8/config.h
++++ b/csrc/sm90/decode/sparse_fp8/config.h
+@@ -137,7 +137,8 @@ enum NamedBarriers : uint32_t {
+     oBuf_free_and_sL_ready = 2,
+     epilogue_r2s_ready = 3,
+     batch_loop_sync = 4,
+-    warpgroup0_sync = 5
++    warpgroup0_sync = 5,
++    extra_kv_ready = 6
+ };
+ 
+ 
+diff --git a/csrc/sm90/decode/sparse_fp8/splitkv_mla.cuh b/csrc/sm90/decode/sparse_fp8/splitkv_mla.cuh
+index 0b30f3e..f633220 100644
+--- a/csrc/sm90/decode/sparse_fp8/splitkv_mla.cuh
++++ b/csrc/sm90/decode/sparse_fp8/splitkv_mla.cuh
+@@ -12,6 +12,7 @@
+ #include <kerutils/kerutils.cuh>
+ 
+ #include "utils.h"
++#include "extra_segments.h"
+ #include "components/dequant.h"
+ #include "components/helpers.h"
+ #include "config.h"
+@@ -141,11 +142,53 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+     
+     DecodingSchedMeta sched_meta = params.tile_scheduler_metadata_ptr[partition_idx];
+ 
+-    if (sched_meta.begin_req_idx >= params.b) return;
++    // V3.2 extra KV: this partition's share of all rows' extra blocks, walked
++    // after its planned rows (extra_segments.h).
++    const bool two_phase = MODEL_TYPE == ModelType::V32 && params.extra_split_base > 0;
++    extra_segments::Share extra_share = {0, 0};
++    if (two_phase) {
++        extra_share = extra_segments::share_of(
++            extra_segments::blocks_before(params.extra_topk_length, params.extra_topk, params.b),
++            params.num_sm_parts, partition_idx);
++    }
++
++    // The partition's work items. Every helper below is warp-collective.
++    struct WorkItem {
++        int kind;           // 0: a planned row, 1: an extra segment, -1: none
++        int batch_idx;
++        int extra_begin;    // E_r of an extra segment's row
++    };
++    auto extra_blocks_of = [&](int row) {
++        return extra_segments::num_blocks(params.extra_topk_length, params.extra_topk, row);
++    };
++    auto first_extra_item = [&]() -> WorkItem {
++        if (extra_share.lo >= extra_share.hi) return {-1, 0, 0};
++        int row, row_begin;
++        extra_segments::row_at(params.extra_topk_length, params.extra_topk, params.b, extra_share.lo, row, row_begin);
++        return {1, row, row_begin};
++    };
++    auto next_item = [&](const WorkItem &item) -> WorkItem {
++        if (item.kind == 0) {
++            if (item.batch_idx < sched_meta.end_req_idx) return {0, item.batch_idx + 1, 0};
++            return first_extra_item();
++        }
++        const int begin = item.extra_begin + extra_blocks_of(item.batch_idx);
++        if (begin < extra_share.hi) {
++            for (int row = item.batch_idx + 1; row < params.b; ++row) {
++                if (extra_blocks_of(row) > 0) return {1, row, begin};
++            }
++        }
++        return {-1, 0, 0};
++    };
++    const WorkItem first_work_item = sched_meta.begin_req_idx < params.b
++        ? WorkItem{0, sched_meta.begin_req_idx, 0}
++        : first_extra_item();
++
++    if (first_work_item.kind < 0) return;
+ 
+     if (warp_idx == 0 && elect_one_sync()) {
+         Tensor gQ = flat_divide(
+-            tma_params.tma_Q.get_tma_tensor(tma_params.shape_Q)(_, _, s_q_idx, sched_meta.begin_req_idx),
++            tma_params.tma_Q.get_tma_tensor(tma_params.shape_Q)(_, _, s_q_idx, first_work_item.batch_idx),
+             Tile<Int<BLOCK_M>, Int<HEAD_DIM_K>>{}
+         )(_, _, head_block_idx, _0{});
+         launch_tma_copy(tma_params.tma_Q, gQ, sQ, plan.bar_q, TMA::CacheHintSm90::EVICT_FIRST);
+@@ -159,8 +202,12 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+         bool is_no_split;
+ 
+         int topk_length;
+-        // The following fields are only valid for MODEL1
++        // The following fields are only valid for MODEL1, and for V3.2 extra segments
+         int extra_topk_length, num_orig_kv_blocks;
++
++        int batch_idx;
++        int split_idx;      // The o_accum slot when !is_no_split
++        bool is_extra;      // V3.2: an extra segment, whose blocks index the extra KV cache
+     };
+     auto get_cur_req_info = [&](int batch_idx) -> MainloopArgs {
+         MainloopArgs args;
+@@ -200,6 +247,30 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+ 
+         return args;
+     };
++    auto item_args = [&](const WorkItem &item) -> MainloopArgs {
++        MainloopArgs args;
++        if (item.kind == 0) {
++            args = get_cur_req_info(item.batch_idx);
++            const int n_split_idx = item.batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_split_idx : 0;
++            args.split_idx = __ldg(params.num_splits_ptr + item.batch_idx) + n_split_idx;
++            args.is_extra = false;
++            if (two_phase && extra_blocks_of(item.batch_idx) > 0) {
++                args.is_no_split = false;   // The row's extra segments still follow
++            }
++        } else {
++            const int num_blocks = extra_blocks_of(item.batch_idx);
++            args.start_block_idx = max(extra_share.lo, item.extra_begin) - item.extra_begin;
++            args.end_block_idx = min(extra_share.hi, item.extra_begin + num_blocks) - item.extra_begin;
++            args.is_no_split = false;
++            args.topk_length = 0;
++            args.extra_topk_length = params.extra_topk_length ? __ldg(params.extra_topk_length + item.batch_idx) : params.extra_topk;
++            args.num_orig_kv_blocks = 0;
++            args.split_idx = params.extra_split_base + item.batch_idx + partition_idx;
++            args.is_extra = true;
++        }
++        args.batch_idx = item.batch_idx;
++        return args;
++    };
+ 
+     if (warpgroup_idx == 0) {
+         cutlass::arch::warpgroup_reg_alloc<192>();
+@@ -222,16 +293,19 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+             }
+         }
+ 
++        int item_idx = 0;
+         #pragma unroll 1
+-        for (int batch_idx = sched_meta.begin_req_idx; batch_idx <= sched_meta.end_req_idx; ++batch_idx) {
+-            MainloopArgs args = get_cur_req_info(batch_idx);
++        for (WorkItem item = first_work_item; item.kind >= 0; ++item_idx) {
++            MainloopArgs args = item_args(item);
++            const int batch_idx = item.batch_idx;
++            const WorkItem next = next_item(item);
+ 
+             rL[0] = rL[1] = 0.0f;
+             rM[0] = rM[1] = MAX_INIT_VAL;
+             cute::fill(rO, 0.);
+ 
+             // Wait for Q
+-            plan.bar_q.wait((sched_meta.begin_req_idx-batch_idx)&1);
++            plan.bar_q.wait(item_idx&1);
+ 
+             CUTE_NO_UNROLL
+             for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; block_idx++) {
+@@ -289,9 +363,9 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+ 
+             // Copy the next q
+             if (threadIdx.x/32 == 0 && elect_one_sync()) {
+-                if (batch_idx != sched_meta.end_req_idx) {
++                if (next.kind >= 0) {
+                     Tensor gQ = flat_divide(
+-                        tma_params.tma_Q.get_tma_tensor(tma_params.shape_Q)(_, _, s_q_idx, batch_idx+1),
++                        tma_params.tma_Q.get_tma_tensor(tma_params.shape_Q)(_, _, s_q_idx, next.batch_idx),
+                         Tile<Int<BLOCK_M>, Int<HEAD_DIM_K>>{}
+                     )(_, _, head_block_idx, _0{});
+                     launch_tma_copy(tma_params.tma_Q, gQ, sQ, plan.bar_q, TMA::CacheHintSm90::EVICT_FIRST);
+@@ -360,8 +434,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+ 
+                 cute::tma_store_wait<0>();
+             } else {
+-                int n_split_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_split_idx : 0;
+-                int split_idx = __ldg(params.num_splits_ptr+batch_idx) + n_split_idx;
++                int split_idx = args.split_idx;
+                 float* oaccum_ptr = (float*)params.o_accum + split_idx*params.stride_o_accum_split + s_q_idx*params.stride_o_accum_s_q + start_head_idx*params.stride_o_accum_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_accum_h_q, 1)
+                 float* gSoftmaxLseAccum = (float*)params.lse_accum + split_idx*params.stride_lse_accum_split + s_q_idx*params.stride_lse_accum_s_q + start_head_idx;	// (BLOCK_M) : (1)
+                 Tensor gOAccum = make_tensor(make_gmem_ptr(oaccum_ptr), make_layout(
+@@ -380,6 +453,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+             }
+             
+             sync_all_threads_in_cluster();
++            item = next;
+         }
+     } else if (warpgroup_idx == 1) {
+         cutlass::arch::warpgroup_reg_dealloc<160>();
+@@ -389,8 +463,10 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+         Tensor rO = partition_fragment_C(tiled_mma_PV, Shape<Int<BLOCK_M>, Int<HEAD_DIM_V/2>>{});
+ 
+         #pragma unroll 1
+-        for (int batch_idx = sched_meta.begin_req_idx; batch_idx <= sched_meta.end_req_idx; ++batch_idx) {
+-            MainloopArgs args = get_cur_req_info(batch_idx);
++        for (WorkItem item = first_work_item; item.kind >= 0; ) {
++            MainloopArgs args = item_args(item);
++            const int batch_idx = item.batch_idx;
++            const WorkItem next = next_item(item);
+             cute::fill(rO, 0.);
+ 
+             CUTE_NO_UNROLL
+@@ -455,8 +531,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+ 
+                 cute::tma_store_wait<0>();
+             } else {
+-                int n_split_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_split_idx : 0;
+-                int split_idx = __ldg(params.num_splits_ptr+batch_idx) + n_split_idx;
++                int split_idx = args.split_idx;
+                 float* oaccum_ptr = (float*)params.o_accum + split_idx*params.stride_o_accum_split + s_q_idx*params.stride_o_accum_s_q + start_head_idx*params.stride_o_accum_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_accum_h_q, 1)
+                 Tensor gOAccum = make_tensor(make_gmem_ptr(oaccum_ptr), make_layout(
+                     Shape<Int<BLOCK_M>, Int<HEAD_DIM_V>>{},
+@@ -468,6 +543,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+             }
+ 
+             sync_all_threads_in_cluster();
++            item = next;
+         }
+     } else {
+         // Producer warpgroup
+@@ -479,17 +555,43 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+         int warp_idx = __shfl_sync(0xffffffff, idx_in_warpgroup / 32, 0);
+         int lane_idx = idx_in_warpgroup % 32;
+         int my_token_idx_base = warp_idx*8 + lane_idx%8;
++
++        // The extra KV may still be in flight when the planned work is done:
++        // the first extra segment waits for it (see SparseAttnDecodeParams).
++        bool extra_kv_ready = params.wait_counter == nullptr;
++        auto wait_for_extra_kv = [&]() {
++            if (idx_in_warpgroup == 0) {
++                const uint32_t target = *reinterpret_cast<const volatile uint32_t*>(params.wait_target);
++                int64_t iters = 0;
++                while (*reinterpret_cast<volatile int*>(params.wait_fault) == 0) {
++                    uint32_t done;
++                    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(done) : "l"(params.wait_counter) : "memory");
++                    if (static_cast<int32_t>(done - target) >= 0) {
++                        break;
++                    }
++                    if (params.wait_timeout_iters > 0 && ++iters > params.wait_timeout_iters) {
++                        atomicCAS(params.wait_fault, 0, params.wait_timeout_code);
++                        __threadfence_system();
++                        break;
++                    }
++                    __nanosleep(64);
++                }
++            }
++            NamedBarrier::arrive_and_wait(128, NamedBarriers::extra_kv_ready);
++        };
+         
+         CUTE_NO_UNROLL
+-        for (int batch_idx = sched_meta.begin_req_idx; batch_idx <= sched_meta.end_req_idx; ++batch_idx) {
+-            MainloopArgs args = get_cur_req_info(batch_idx);
++        for (WorkItem item = first_work_item; item.kind >= 0; ) {
++            MainloopArgs args = item_args(item);
++            const int batch_idx = item.batch_idx;
++            const WorkItem next = next_item(item);
+             int* gIndices = params.indices + batch_idx*params.stride_indices_b + s_q_idx*params.stride_indices_s_q; // (topk) : (1)
+             int* gExtraIndices = params.extra_indices + batch_idx*params.stride_extra_indices_b + s_q_idx*params.stride_extra_indices_s_q; // (extra_topk) : (1)
+             
+             int nxt_token_indexs[NUM_TOKENS_PER_THREAD];
+             CUTE_UNROLL
+             for (int round = 0; round < NUM_TOKENS_PER_THREAD; ++round) {
+-                if (args.start_block_idx < (MODEL_TYPE == ModelType::V32 ? args.end_block_idx : args.num_orig_kv_blocks))
++                if (!args.is_extra && args.start_block_idx < (MODEL_TYPE == ModelType::V32 ? args.end_block_idx : args.num_orig_kv_blocks))
+                     nxt_token_indexs[round] = __ldg(gIndices + args.start_block_idx*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + round*NUM_TOKENS_PER_ROUND + my_token_idx_base);
+             }
+ 
+@@ -659,9 +761,21 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+             };
+ 
+             if constexpr (MODEL_TYPE == ModelType::V32) {
+-                CUTE_NO_UNROLL
+-                for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; ++block_idx) {
+-                    process_one_block(block_idx, IsOrigBlock{}, IsNotFirstExtraBlock{});
++                if (!args.is_extra) {
++                    CUTE_NO_UNROLL
++                    for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; ++block_idx) {
++                        process_one_block(block_idx, IsOrigBlock{}, IsNotFirstExtraBlock{});
++                    }
++                } else {
++                    if (!extra_kv_ready) {
++                        wait_for_extra_kv();
++                        extra_kv_ready = true;
++                    }
++                    process_one_block(args.start_block_idx, IsExtraBlock{}, IsFirstExtraBlock{});
++                    CUTE_NO_UNROLL
++                    for (int block_idx = args.start_block_idx+1; block_idx < args.end_block_idx; ++block_idx) {
++                        process_one_block(block_idx, IsExtraBlock{}, IsNotFirstExtraBlock{});
++                    }
+                 }
+             } else {
+                 CUTE_NO_UNROLL
+@@ -679,6 +793,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+             }
+ 
+             sync_all_threads_in_cluster();
++            item = next;
+         }
+     }
+ #else
+@@ -709,8 +824,14 @@ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::run(const SparseAttnDecodeParams &pa
+             KU_ASSERT(params.stride_extra_kv_row == BYTES_PER_TOKEN, "Each page block in extra KV cache must be contiguous for head64 sparse fp8 decoding attention in MODEL1");  // Each block must be contiguous
+         }
+     } else {
+-        KU_ASSERT(params.extra_kv == nullptr, "V3.2 does not support extra KV cache");
++        KU_ASSERT(params.extra_kv == nullptr || params.extra_split_base > 0, "V3.2 extra KV needs its split slots");
+         KU_ASSERT(params.stride_kv_row == 656);  // number of bytes per token (512 fp8 + 4 float32 + 64 bfloat16)
++        if (params.extra_kv != nullptr) {
++            KU_ASSERT(params.stride_extra_kv_row == 656);
++        }
++    }
++    if (params.wait_counter != nullptr) {
++        KU_ASSERT(params.wait_target != nullptr && params.wait_fault != nullptr);
+     }
+ 
+     auto shape_Q = make_shape(params.h_q, params.d_qk, params.s_q, params.b);
+diff --git a/csrc/smxx/decode/combine/combine.cu b/csrc/smxx/decode/combine/combine.cu
+index 7f23874..80bfb27 100644
+--- a/csrc/smxx/decode/combine/combine.cu
++++ b/csrc/smxx/decode/combine/combine.cu
+@@ -10,6 +10,7 @@
+ 
+ #include "params.h"
+ #include "utils.h"
++#include "extra_segments.h"
+ 
+ using namespace cute;
+ 
+@@ -34,18 +35,24 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const CombineParams params) {
+ 
+     const int start_split_idx = __ldg(params.num_splits_ptr + batch_idx);
+     const int end_split_idx = __ldg(params.num_splits_ptr + batch_idx + 1);
+-    const int my_num_splits = end_split_idx - start_split_idx;
+-    if (my_num_splits <= 1) {
++    const int num_planned_splits = end_split_idx - start_split_idx;
++    // V3.2 extra KV: the row's extra segments follow its planned splits.
++    int extra_slot = 0, num_extra_splits = 0;
++    if (params.extra_split_base > 0) {
++        extra_segments::row_segments(params.extra_topk_length, params.extra_topk, params.b, batch_idx,
++                                     params.num_sm_parts, params.extra_split_base, extra_slot, num_extra_splits);
++    }
++    const int my_num_splits = num_planned_splits + num_extra_splits;
++    if (my_num_splits <= 1 && num_extra_splits == 0) {
+         return;
+     }
++    auto split_slot = [&](int split) {
++        return split < num_planned_splits ? start_split_idx + split : extra_slot + (split - num_planned_splits);
++    };
+     
+     FLASH_DEVICE_ASSERT(my_num_splits <= MAX_SPLITS);
+     
+-    Tensor gLseAccum = make_tensor(
+-        make_gmem_ptr((float*)params.lse_accum + start_split_idx*params.stride_lse_accum_split + s_q_idx*params.stride_lse_accum_s_q + h_block_idx*BLOCK_SIZE_M),
+-        Shape<Int<MAX_SPLITS>, Int<BLOCK_SIZE_M>>{},
+-        make_stride(params.stride_lse_accum_split, _1{})
+-    );
++    const float* lse_accum_ptr = (float*)params.lse_accum + s_q_idx*params.stride_lse_accum_s_q + h_block_idx*BLOCK_SIZE_M + warp_idx;
+     Tensor gLse = make_tensor(
+         make_gmem_ptr((float*)params.lse + batch_idx*params.stride_lse_b + s_q_idx*params.stride_lse_s_q + h_block_idx*BLOCK_SIZE_M),
+         Shape<Int<BLOCK_SIZE_M>>{},
+@@ -60,11 +67,11 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const CombineParams params) {
+     // Prefetch
+     static_assert(HEAD_DIM_V % (32*4) == 0);
+     constexpr int ELEMS_PER_THREAD = HEAD_DIM_V / (32*4);
+-    float* oaccum_ptr = params.o_accum + start_split_idx*params.stride_o_accum_split + s_q_idx*params.stride_o_accum_s_q + (h_block_idx*BLOCK_SIZE_M + warp_idx)*params.stride_o_accum_h_q;
++    float* oaccum_ptr = params.o_accum + s_q_idx*params.stride_o_accum_s_q + (h_block_idx*BLOCK_SIZE_M + warp_idx)*params.stride_o_accum_h_q;
+     float4 datas[ELEMS_PER_THREAD];
+     CUTLASS_PRAGMA_UNROLL
+     for (int i = 0; i < ELEMS_PER_THREAD; ++i) {
+-        datas[i] = *(float4*)(oaccum_ptr + lane_idx*4 + i*128); // NOTE We don't use __ldg here since it is incompatible with PDL
++        datas[i] = *(float4*)(oaccum_ptr + (int64_t)split_slot(0)*params.stride_o_accum_split + lane_idx*4 + i*128); // NOTE We don't use __ldg here since it is incompatible with PDL
+     }
+ 
+     // Warp #i gathers LseAccum for seq #i
+@@ -74,7 +81,7 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const CombineParams params) {
+         CUTLASS_PRAGMA_UNROLL
+         for (int i = 0; i < NUM_LSE_PER_THREAD; ++i) {
+             const int split_idx = i*32 + lane_idx;
+-            local_lse[i] = split_idx < my_num_splits ? gLseAccum(split_idx, warp_idx) : -INFINITY;
++            local_lse[i] = split_idx < my_num_splits ? lse_accum_ptr[split_slot(split_idx)*params.stride_lse_accum_split] : -INFINITY;
+         }
+ 
+         float max_lse = -INFINITY;
+@@ -137,7 +144,7 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const CombineParams params) {
+                 result[i].z += lse_scale * datas[i].z;
+                 result[i].w += lse_scale * datas[i].w;
+                 if (split != my_num_splits-1) {
+-                    datas[i] = *(float4*)(oaccum_ptr + (split+1)*params.stride_o_accum_split + lane_idx*4 + i*128);
++                    datas[i] = *(float4*)(oaccum_ptr + (int64_t)split_slot(split+1)*params.stride_o_accum_split + lane_idx*4 + i*128);
+                 }
+             }
+             // }
+@@ -178,6 +185,12 @@ flash_fwd_mla_combine_kernel(__grid_constant__ const CombineParams params) {
+         } else if (NUM_SPLITS <= 160) {                    \
+             constexpr static int NAME = 160;               \
+             return __VA_ARGS__();                          \
++        } else if (NUM_SPLITS <= 192) {                    \
++            constexpr static int NAME = 192;               \
++            return __VA_ARGS__();                          \
++        } else if (NUM_SPLITS <= 288) {                    \
++            constexpr static int NAME = 288;               \
++            return __VA_ARGS__();                          \
+         } else {                                           \
+             FLASH_ASSERT(false);                           \
+         }                                                  \
+@@ -188,7 +201,9 @@ template<typename ElementT>
+ void run_flash_mla_combine_kernel(CombineParams &params) {
+     static constexpr int HEAD_DIM_V = 512;  // Since only this head dimension is supported by Flash MLA
+     FLASH_ASSERT(params.d_v == HEAD_DIM_V);
+-    MLA_NUM_SPLITS_SWITCH(params.num_sm_parts, NUM_SPLITS, [&] {
++    // A row has at most num_sm_parts planned splits, and as many extra segments.
++    const int max_splits = params.num_sm_parts * (params.extra_split_base > 0 ? 2 : 1);
++    MLA_NUM_SPLITS_SWITCH(max_splits, NUM_SPLITS, [&] {
+         constexpr int BLOCK_SIZE_M = 8;
+         constexpr int NUM_THREADS = BLOCK_SIZE_M*32;
+         constexpr size_t smem_size = BLOCK_SIZE_M*(NUM_SPLITS+1)*sizeof(float);
+diff --git a/flash_mla/flash_mla_interface.py b/flash_mla/flash_mla_interface.py
+index 0cc87f4..5096abe 100644
+--- a/flash_mla/flash_mla_interface.py
++++ b/flash_mla/flash_mla_interface.py
+@@ -67,7 +67,8 @@ def flash_mla_with_kvcache(
+     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
+     topk_length: Optional[torch.Tensor] = None,
+     extra_topk_length: Optional[torch.Tensor] = None,
+-    out: Optional[torch.Tensor] = None
++    out: Optional[torch.Tensor] = None,
++    extra_kv_wait: Optional[Tuple[int, int, int, int, int]] = None,
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     """
+     Arguments:
+@@ -90,6 +91,7 @@ def flash_mla_with_kvcache(
+         extra_k_cache and extra_indices_in_kvcache: If provided, will attend to these extra tokens in addition to those in k_cache and indices_in_kvcache. Their format requirements are the same as k_cache and indices_in_kvcache respectively.
+         topk_length/extra_topk_length: (batch_size, ), torch.int32. If provided, only the leftmost topk_length indices will be processed. Useful when the actual topk for different queries are different so that we can save some computation, compared to masking.
+         out: Optional pre-allocated output tensor with shape (batch_size, seq_len_q, num_heads_q, head_dim_v), same dtype as q, and contiguous. If provided, the result will be written into this buffer to avoid allocation. For dense attention, only num_heads_k == 1 (MLA) is supported.
++        extra_kv_wait: V3.2 extra KV on sm90 only. (counter_ptr, target_ptr, fault_ptr, timeout_iters, timeout_code): the kernel attends the extra tokens after the others and, before the first of them, spins until the uint32 at counter_ptr reaches the one at target_ptr (wrapping compare) or the int32 at fault_ptr is non-zero; past timeout_iters polls (0: none) it stores timeout_code there. The words are read at every launch, so a captured graph waits on their values at replay.
+ 
+     For DeepSeek V3, DeepSeek V3.1, and DeepSeek V3.2:
+         head_dim should be 576 while head_dim_v should be 512.
+@@ -158,7 +160,8 @@ def flash_mla_with_kvcache(
+             q, k_cache, indices_in_kvcache, topk_length, attn_sink,
+             sched_meta.tile_scheduler_metadata, sched_meta.num_splits,
+             extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
+-            head_dim_v, softmax_scale, out
++            head_dim_v, softmax_scale, out,
++            *(extra_kv_wait or (0, 0, 0, 0, 0))
+         )
+     else:
+         # Dense attention

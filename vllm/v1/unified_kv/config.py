@@ -25,7 +25,7 @@ UnifiedKVCSAStoragePageSize = Literal[16, 32, 64]
 UnifiedKVEvictionPolicy = Literal["lru", "hot"]
 UnifiedKVHotThresholdMode = Literal["none", "relative", "absolute"]
 UnifiedKVTokenBufferPolicy = Literal["lru", "lrfu"]
-UnifiedKVTokenBufferFill = Literal["inline", "stream", "merged"]
+UnifiedKVTokenBufferFill = Literal["auto", "inline", "stream", "merged"]
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off", ""}
@@ -35,7 +35,7 @@ _PAGE_PLACEMENTS = {"scheduler", "worker"}
 _EVICTION_POLICIES = {"lru", "hot"}
 _HOT_THRESHOLD_MODES = {"none", "relative", "absolute"}
 _TOKEN_BUFFER_POLICIES = {"lru", "lrfu"}
-_TOKEN_BUFFER_FILLS = {"inline", "stream", "merged"}
+_TOKEN_BUFFER_FILLS = {"auto", "inline", "stream", "merged"}
 # The detect kernel stages one request-layer directory in shared memory.
 _TOKEN_BUFFER_MAX_SLOTS = 1024
 _CSA_STORAGE_PAGE_SIZES = {16, 32, 64}
@@ -322,7 +322,9 @@ class UnifiedKVConfig:
     # stream: on a side stream the next CSA layer joins (overlaps o_proj/MoE);
     # merged: deferred into the next CSA layer's detect launch, so the two
     # latency-bound passes share one launch and the SMs.
-    token_buffer_fill: UnifiedKVTokenBufferFill = "inline"
+    # auto: stream for one-row-per-token layouts (DeepSeek V3.2 / GLM-5),
+    # inline for DeepSeek V4.
+    token_buffer_fill: UnifiedKVTokenBufferFill = "auto"
 
     def __post_init__(self) -> None:
         if self.page_placement not in _PAGE_PLACEMENTS:
@@ -541,7 +543,7 @@ class UnifiedKVConfig:
             )
         if self.token_buffer_fill not in _TOKEN_BUFFER_FILLS:
             raise ValueError(
-                "token_buffer_fill must be inline, stream or merged, got "
+                "token_buffer_fill must be auto, inline, stream or merged, got "
                 f"{self.token_buffer_fill!r}."
             )
         if self.token_buffer_slots == 0 or self.role != "consumer":
@@ -1031,7 +1033,7 @@ def _parse_unified_kv_config(
         token_buffer_fill=cast(
             UnifiedKVTokenBufferFill,
             _parse_choice(
-                env, "UNIFIED_KV_TOKEN_BUFFER_FILL", "inline", _TOKEN_BUFFER_FILLS
+                env, "UNIFIED_KV_TOKEN_BUFFER_FILL", "auto", _TOKEN_BUFFER_FILLS
             ),
         ),
     )

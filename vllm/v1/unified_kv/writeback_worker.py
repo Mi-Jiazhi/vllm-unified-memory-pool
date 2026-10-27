@@ -556,13 +556,21 @@ class NativeCopyWorker:
 
     def _prepared_plan_submit(
         self, entry, prepared, planner, page_ids, remote_pages, token_to_req,
-        is_valid, stream, whole_pages, landed,
+        is_valid, stream, whole_pages, landed, fused_grouping=None,
     ):
         # Builds predating row masks or fetch-landed inputs lack the keywords;
         # only callers that have them pass them.
         extra = {} if whole_pages is None else {"whole_pages": whole_pages}
         if landed[0]:
             extra.update(control_ptr=landed[0], landed_fetch_seq=landed[1])
+        if fused_grouping is not None:
+            pointer, pages_cap, flag_len, counts = fused_grouping
+            extra.update(
+                fused_packed=pointer,
+                fused_packed_pages_cap=pages_cap,
+                fused_packed_flag_len=flag_len,
+                fused_packed_counts=counts,
+            )
         return lambda: planner.submit_prepared_writeback(
             self._native, entry.native, prepared.staging_cache,
             int(prepared.fetch_seq or 0), prepared.staging_slot_base,
@@ -574,12 +582,13 @@ class NativeCopyWorker:
     def submit_prepared_plan(
         self, entry, prepared, planner, page_ids, remote_pages, token_to_req,
         is_valid, stream, timeout_s=30.0, whole_pages=None, landed=(0, 0),
+        fused_grouping=None,
     ):
         return self._submit_ledger(
             entry, entry.metadata,
             self._prepared_plan_submit(
                 entry, prepared, planner, page_ids, remote_pages, token_to_req,
-                is_valid, stream, whole_pages, landed,
+                is_valid, stream, whole_pages, landed, fused_grouping,
             ),
             timeout_s, shared_rows=entry.shared_rows,
         )
@@ -598,7 +607,7 @@ class NativeCopyWorker:
 
     def submit_prepared_plan_async(
         self, entry, prepared, planner, page_ids, remote_pages, token_to_req,
-        is_valid, stream, whole_pages=None, landed=(0, 0),
+        is_valid, stream, whole_pages=None, landed=(0, 0), fused_grouping=None,
     ):
         """Park the native submission on the helper thread; join at arm.
 
@@ -631,7 +640,7 @@ class NativeCopyWorker:
             pending,
             self._prepared_plan_submit(
                 entry, prepared, planner, page_ids, remote_pages, token_to_req,
-                is_valid, stream, whole_pages, landed,
+                is_valid, stream, whole_pages, landed, fused_grouping,
             ),
         ))
         return pending

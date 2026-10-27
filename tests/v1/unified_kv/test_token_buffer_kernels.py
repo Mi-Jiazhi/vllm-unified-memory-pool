@@ -976,16 +976,29 @@ def test_dsv32_split_decoder_pads_q_written_into_its_buffer_in_place(dsv32_decod
     assert decoder.padded_q_target(rows, 64, dim, q.dtype, q.device) is None
 
 
+@pytest.mark.parametrize("remote", ["two_pass", "triton", "single"])
 @pytest.mark.parametrize("with_io", [False, True])
 @pytest.mark.parametrize("segment_fill", [False, True])
 def test_dsv32_split_segment_graph_replays_io_and_fill(
-    dsv32_decoder, monkeypatch, segment_fill, with_io
+    dsv32_decoder, monkeypatch, segment_fill, with_io, remote
 ):
-    """The segment graph (with the caller's pre/post and the inline fill when
-    folded in) replays bit-exactly what the same launches do eagerly."""
+    """The segment graph (with the caller's pre/post, the inline fill when
+    folded in, and the fused Triton remote pass or the single pass when on)
+    replays bit-exactly what the same launches do eagerly."""
     from vllm.v1.unified_kv import sparse_mla_split
 
+    remote_triton = remote == "triton"
     monkeypatch.setattr(sparse_mla_split, "_SEGMENT_FILL", segment_fill)
+    monkeypatch.setattr(sparse_mla_split, "REMOTE_ATTN_TRITON", remote_triton)
+    monkeypatch.setattr(sparse_mla_split, "_SINGLE_PASS", remote == "single")
+    monkeypatch.setattr(sparse_mla_split, "_single_pass_available", lambda: True)
+    triton_calls = []
+    remote_attn_merge = sparse_mla_split.remote_attn_merge
+    monkeypatch.setattr(
+        sparse_mla_split,
+        "remote_attn_merge",
+        lambda *a, **k: triton_calls.append(1) or remote_attn_merge(*a, **k),
+    )
     decoder, buffer = dsv32_decoder
     s = Scenario(DSV32, 21, POLICY_LRU)
     tables = buffer.tables()
@@ -1004,9 +1017,33 @@ def test_dsv32_split_segment_graph_replays_io_and_fill(
     )
     remote_indices, remote_lens = _staging_plan(s, miss.is_remote.cpu().numpy())
     kv, staging = _fill_buffers(DSV32, np.random.default_rng(22))
+    staging_cache = _layer_view(DSV32, staging, 0, DSV32.staging_stride)
+    if remote_triton:
+        # The Triton pass really attends the staged tokens: give them valid
+        # fp8_ds_mla contents (finite fp8 values, positive scales).
+        g = torch.Generator(device="cuda").manual_seed(23)
+        shape = staging_cache.shape[:2]
+        staging_cache[..., :512] = (
+            (torch.randn((*shape, 512), generator=g, device="cuda") * 0.5)
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+        staging_cache[..., 512:528] = torch.full((*shape, 4), 0.05, device="cuda").view(
+            torch.uint8
+        )
+        staging_cache[..., 528:] = (
+            (torch.randn((*shape, 64), generator=g, device="cuda") * 0.1)
+            .to(torch.bfloat16)
+            .view(torch.uint8)
+        )
     kv_cache = _layer_view(DSV32, kv, LAYER * DSV32.kv_page_bytes, DSV32.kv_stride)
+    wait_words = (11, 12, 13, 0, 10)
+    in_stream_waits = []
     session = SimpleNamespace(
-        _control_ptr=1, _request_ptr=2, wait_completion_in_stream=lambda: None
+        _control_ptr=1,
+        _request_ptr=2,
+        wait_completion_in_stream=lambda: in_stream_waits.append(1),
+        completion_wait_words=lambda: wait_words,
     )
     prepared = SimpleNamespace(
         ticket=SimpleNamespace(
@@ -1016,7 +1053,7 @@ def test_dsv32_split_segment_graph_replays_io_and_fill(
         ),
         remote_indices=_cuda(remote_indices).unsqueeze(1),
         remote_lens=_cuda(remote_lens),
-        staging_cache=_layer_view(DSV32, staging, 0, DSV32.staging_stride),
+        staging_cache=staging_cache,
         consumed_event=None,
     )
     fetch = sparse_mla_split._SplitFetch(
@@ -1051,7 +1088,19 @@ def test_dsv32_split_segment_graph_replays_io_and_fill(
         lse = q[:, 0, :, :1].float() + width.view(rows, 1, 1) * 1e-3
         return out, lse
 
+    single_calls = []
+
+    def attend_single(
+        q, cache, indices, lengths, staging, r_indices, r_lens, wait, out
+    ):
+        assert wait == wait_words
+        single_calls.append(1)
+        local, _ = attend(q, cache, indices, lengths)
+        remote, _ = attend(q, staging, r_indices, r_lens)
+        torch.add(local, remote, out=out)
+
     monkeypatch.setattr(decoder, "_attend", attend)
+    monkeypatch.setattr(decoder, "_attend_single", attend_single)
     if segment_fill:
         monkeypatch.setattr(
             decoder,
@@ -1093,6 +1142,292 @@ def test_dsv32_split_segment_graph_replays_io_and_fill(
     graphs = list(decoder._segment_graphs.graphs.values())
     assert len(graphs) == 1 and graphs[0] is not None
     assert want[5][LAYER, 2] > 0, "the scenario must fill the buffer"
+    assert bool(triton_calls) == remote_triton
+    assert bool(single_calls) == (remote == "single")
+    assert bool(in_stream_waits) == (remote != "single")
+
+
+@pytest.mark.parametrize("remote_triton", [False, True])
+def test_dsv32_front_segment_publishes_from_the_graph(
+    dsv32_decoder, monkeypatch, remote_triton
+):
+    """UNIFIED_KV_MLA_GRAPH_FRONT: detect_mark and publish_and_map run as the
+    segment graph's first nodes, and each replay publishes with its round's
+    fetch sequence and staging slot base, exactly as the eager run does."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+        unified_kv_mps_worker,
+    )
+    from vllm.v1.unified_kv import sparse_mla_split
+    from vllm.v1.unified_kv.fused_publish import (
+        FusedPublishLaunch,
+        PublishReservation,
+        fused_publish_accumulators,
+        page_stride_for,
+    )
+
+    ext = unified_kv_mps_worker.load_extension()
+    if not hasattr(ext, "update_fused_publish"):
+        pytest.skip("peer-fetch extension predates update_fused_publish")
+    monkeypatch.setattr(sparse_mla_split, "_SEGMENT_FILL", True)
+    monkeypatch.setattr(sparse_mla_split, "REMOTE_ATTN_TRITON", remote_triton)
+    decoder, buffer = dsv32_decoder
+    decoder._segment_graphs.keep_graphs = True
+    s = Scenario(DSV32, 24, POLICY_LRU)
+    tables = buffer.tables()
+    for name in ("tags", "last", "score", "blocks", "row_ids"):
+        getattr(tables, name).copy_(_cuda(getattr(s, name)))
+    ukv = SimpleNamespace(
+        num_decodes=DSV32.num_reqs,
+        token_to_req=_cuda(s.token_to_req),
+        is_valid=_cuda(s.is_valid),
+        seq_lens=_cuda(s.seq_lens),
+    )
+    topk, block_table = _cuda(s.topk), _cuda(s.block_table)
+    args = decoder._token_buffer_args(ukv)
+    kv, staging = _fill_buffers(DSV32, np.random.default_rng(25))
+    staging_cache = _layer_view(DSV32, staging, 0, DSV32.staging_stride)
+    g = torch.Generator(device="cuda").manual_seed(26)
+    shape = staging_cache.shape[:2]
+    staging_cache[..., :512] = (
+        (torch.randn((*shape, 512), generator=g, device="cuda") * 0.5)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    staging_cache[..., 512:528] = torch.full((*shape, 4), 0.05, device="cuda").view(
+        torch.uint8
+    )
+    staging_cache[..., 528:] = (
+        (torch.randn((*shape, 64), generator=g, device="cuda") * 0.1)
+        .to(torch.bfloat16)
+        .view(torch.uint8)
+    )
+    kv_cache = _layer_view(DSV32, kv, LAYER * DSV32.kv_page_bytes, DSV32.kv_stride)
+
+    i32 = dict(dtype=torch.int32, device="cuda")
+    rows = DSV32.num_rows
+    control = torch.zeros(ext.control_bytes() // 4, **i32)
+    request = torch.zeros(ext.request_bytes(), dtype=torch.uint8, device="cuda")
+    session = SimpleNamespace(
+        _control_ptr=control.data_ptr(),
+        _request_ptr=request.data_ptr(),
+        control_ptr=control.data_ptr(),
+        wait_completion_in_stream=lambda: None,
+    )
+    token_to_request = torch.zeros(rows, **i32)
+    token_to_request[: DSV32.num_reqs] = _cuda(s.token_to_req)
+    prefill_ids = torch.arange(1, DSV32.num_reqs + 1, dtype=torch.int64).cuda()
+    masks = torch.zeros(STAGING_PAGES, dtype=torch.int64, device="cuda")
+    whole = torch.zeros(STAGING_PAGES, dtype=torch.uint8, device="cuda")
+    offsets = torch.zeros(DSV32.num_reqs + 1, **i32)
+    page_ids = torch.zeros(STAGING_PAGES, **i32)
+    total = torch.zeros(1, **i32)
+    plan_indices = torch.zeros((rows, DSV32.width), **i32)
+    plan_counts = torch.zeros(rows, **i32)
+    acc = fused_publish_accumulators(topk.device, page_stride_for(block_table.shape[1]))
+
+    def fetch_for(fetch_seq: int, slot_base: int):
+        reservation = PublishReservation(
+            acc=acc,
+            session=session,
+            identity=None,
+            fetch_seq=fetch_seq,
+            layer_index=LAYER,
+            num_requests=DSV32.num_reqs,
+            token_to_request=token_to_request,
+            prefill_request_ids=prefill_ids,
+            full_pages_per_request=2,
+            row_masks=True,
+            flush_all=False,
+            deferred=True,
+        )
+        miss, glob, lens, launch, written = sparse_mla_split.detect_split_launch(
+            decoder._detect_ws,
+            topk,
+            block_table,
+            ukv.token_to_req,
+            ukv.is_valid,
+            DSV32.page,
+            args,
+            None,
+            reservation,
+        )
+        front = decoder._front_detect(
+            launch,
+            written,
+            topk,
+            block_table,
+            ukv,
+            args,
+            None,
+            reservation,
+            DSV32.page,
+        )
+        capacity = STAGING_PAGES - slot_base
+        mask_slice = masks[slot_base:]
+        whole_slice = whole[slot_base:]
+
+        def publish():
+            ext.publish_and_map(
+                acc.bitmap,
+                acc.row_mask_acc,
+                acc.selected_counts,
+                acc.sync,
+                acc.page_stride,
+                offsets,
+                page_ids,
+                total,
+                mask_slice,
+                2,
+                whole_slice,
+                prefill_ids,
+                DSV32.num_reqs,
+                fetch_seq,
+                LAYER,
+                slot_base,
+                control.data_ptr(),
+                request.data_ptr(),
+                2000,
+                0,
+                capacity,
+                topk,
+                miss.is_remote,
+                ukv.is_valid,
+                token_to_request,
+                DSV32.page,
+                plan_indices,
+                plan_counts,
+            )
+            reservation.published = True
+
+        fused_launch = FusedPublishLaunch(
+            launch=publish,
+            tensors=(
+                acc.bitmap,
+                acc.row_mask_acc,
+                acc.selected_counts,
+                acc.sync,
+                offsets,
+                page_ids,
+                total,
+                prefill_ids,
+                token_to_request,
+                plan_indices,
+                plan_counts,
+                masks,
+                whole,
+            ),
+            scalars=("publish", DSV32.num_reqs, LAYER, 2, True, True),
+            update=(
+                fetch_seq,
+                slot_base,
+                capacity,
+                page_ids.numel(),
+                mask_slice.data_ptr(),
+                whole_slice.data_ptr(),
+                capacity,
+            ),
+            ext=ext,
+            reservation=reservation,
+        )
+        prepared = SimpleNamespace(
+            ticket=SimpleNamespace(
+                session=session,
+                supports_in_graph_wait=True,
+                mark_ordered_in_graph=lambda: None,
+            ),
+            remote_indices=plan_indices.unsqueeze(1),
+            remote_lens=plan_counts,
+            staging_cache=staging_cache,
+            consumed_event=None,
+            fused_launch=fused_launch,
+        )
+        return sparse_mla_split._SplitFetch(
+            context=None,
+            provider=SimpleNamespace(
+                wait_host=lambda prepared: None,
+                release_after_current_stream=lambda prepared, **_: None,
+            ),
+            kv_cache=kv_cache,
+            topk_indices=topk,
+            block_table=block_table,
+            page_block=DSV32.page,
+            ukv=ukv,
+            token_buffer_args=args,
+            candidates=None,
+            miss=miss,
+            local_indices=glob,
+            local_lens=lens,
+            use_lengths=True,
+            bg_copy_worker=None,
+            prepared=prepared,
+            async_pipeline=None,
+            admission_plan=None,
+            front=front,
+            admission_submit=None,
+        )
+
+    def attend(q, cache, indices, lengths):
+        rows = q.shape[0]
+        width = (indices.view(rows, -1).clamp(min=0) % 7).sum(-1).float()
+        width += lengths.float() + cache[0, 0, :64].float().sum()
+        out = q[..., :512] * 0.5 + width.view(rows, 1, 1, 1).to(q.dtype)
+        lse = q[:, 0, :, :1].float() + width.view(rows, 1, 1) * 1e-3
+        return out, lse
+
+    monkeypatch.setattr(decoder, "_attend", attend)
+    heads, dim = 32, 576
+    q_src = torch.empty(rows, heads, dim, dtype=torch.bfloat16, device="cuda")
+    q = decoder.padded_q_target(rows, heads, dim, q_src.dtype, q_src.device)
+    out = torch.empty(rows, heads, 512, dtype=torch.bfloat16, device="cuda")
+    io = sparse_mla_split.SegmentIO(
+        pre=lambda: torch.mul(q_src, 2, out=q),
+        post=lambda result: torch.mul(result, 3, out=out),
+        tensors=(q_src, out),
+    )
+    state = [tables.tags, tables.last, tables.score, tables.stats, kv]
+    initial = [t.clone() for t in state]
+
+    def run(graphed: bool, fetch_seq: int, slot_base: int):
+        for t, init in zip(state, initial):
+            t.copy_(init)
+        out.zero_()
+        control.zero_()
+        request.zero_()
+        decoder._segment_graphs.enabled = graphed
+        result = decoder._finish(q, fetch_for(fetch_seq, slot_base), io)
+        torch.accelerator.synchronize()
+        assert int(control[0]) == 1 and int(control[2]) == 0
+        header = request[:16].view(torch.int32).tolist()
+        assert header[0] == fetch_seq and header[3] == slot_base
+        return [
+            t.clone()
+            for t in (
+                result,
+                out,
+                offsets,
+                page_ids,
+                total,
+                plan_indices,
+                plan_counts,
+                masks,
+                whole,
+                request,
+                *state,
+            )
+        ]
+
+    first = run(False, 100, 0)
+    room = STAGING_PAGES - int(first[4].item())
+    assert room > 8
+    for step, slot_base in enumerate((room, 5, room // 2, 0)):
+        q_src.copy_(torch.randn_like(q_src, dtype=torch.float32) + step)
+        want = run(False, 200 + step, slot_base)
+        got = run(True, 200 + step, slot_base)
+        for i, (gt, wt) in enumerate(zip(got, want)):
+            assert torch.equal(gt, wt), f"step {step} output {i}"
+    graphs = list(decoder._segment_graphs.graphs.values())
+    assert len(graphs) == 1 and graphs[0] is not None
+    assert not acc.bitmap.any() and not acc.row_mask_acc.any()
 
 
 def test_dsv32_split_stats_count_fetched_pages_and_reuse(dsv32_decoder, monkeypatch):
