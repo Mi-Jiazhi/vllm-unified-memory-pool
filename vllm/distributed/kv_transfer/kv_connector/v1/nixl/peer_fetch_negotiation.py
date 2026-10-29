@@ -53,6 +53,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.unified_kv_mps_worker imp
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.unified_kv.export_gate import (
+    get_handoff_export_gate,
+    peek_handoff_export_gate,
+)
 from vllm.v1.unified_kv.peer_fetch import (
     PeerFetchGeometry,
     PeerFetchPackedLayout,
@@ -718,6 +722,7 @@ class PeerFetchNegotiator:
         agent_name = self._consumer_agent(payload)
         if agent_name is None:
             return
+        export_gate = peek_handoff_export_gate()
         with self._hosts_lock:
             host = self._hosts.get(consumer_engine_id)
             if host is None or not host.ready:
@@ -785,6 +790,11 @@ class PeerFetchNegotiator:
                     # kernel cannot resolve (UKV_FAULT_UNKNOWN_REQUEST_ID
                     # after its retry budget); leaving the id unbound makes
                     # the consumer stay on the host path and retry next step.
+                    continue
+                if export_gate is not None and not export_gate.may_bind(request_id):
+                    # A handoff export is still reading this request's pages
+                    # on this rank, and the binding is what lets writebacks
+                    # rewrite them. The consumer retries next step.
                     continue
                 self._request_owners[request_id] = (
                     consumer_engine_id,
@@ -1323,7 +1333,10 @@ class PeerFetchNegotiator:
         return int(size)
 
     def apply_page_table_updates(
-        self, installs: dict[int, Any], removals: tuple[int, ...]
+        self,
+        installs: dict[int, Any],
+        removals: tuple[int, ...],
+        export_holds: dict[int, str] | None = None,
     ) -> None:
         """Push §5.2 request-table updates into every hosted engine.
 
@@ -1331,10 +1344,19 @@ class PeerFetchNegotiator:
         applies to every consumer this worker serves. Updates are also folded
         into the shadow table: installs are drained from the scheduler exactly
         once, so a host built later (or still building) only ever sees them
-        via the shadow replay in ``_build_host``.
+        via the shadow replay in ``_build_host``. ``export_holds`` (producer
+        id -> engine request id) withhold owner bindings until the request's
+        handoff export on this rank stopped reading.
         """
-        if not installs and not removals:
+        if not installs and not removals and not export_holds:
             return
+        if export_holds:
+            gate = get_handoff_export_gate()
+            for prefill_request_id, request_id in export_holds.items():
+                gate.hold(int(prefill_request_id), request_id)
+        if removals and (gate := peek_handoff_export_gate()) is not None:
+            for prefill_request_id in removals:
+                gate.forget(int(prefill_request_id))
         with self._hosts_lock:
             for prefill_request_id, block_ids in installs.items():
                 self._page_table[int(prefill_request_id)] = block_ids
@@ -1443,7 +1465,10 @@ class PeerFetchNegotiator:
         overflowed = False
         for host in hosts:
             entries, host_overflowed = host.drain_swapped_block_ring()
-            slots.extend(decode_swapped_ring_entry(entry) for entry in entries)
+            # A slot overwritten again between drains needs one eviction.
+            slots.extend(
+                decode_swapped_ring_entry(entry) for entry in dict.fromkeys(entries)
+            )
             overflowed = overflowed or host_overflowed
         return tuple(slots), overflowed
 

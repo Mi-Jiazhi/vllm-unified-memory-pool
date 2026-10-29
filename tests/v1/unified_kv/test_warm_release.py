@@ -24,6 +24,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.peer_fetch_negotiation im
     PeerFetchNegotiator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.unified_kv_mps_worker import (
+    UKV_GPU_OWNER_BIND,
+    UKV_GPU_OWNER_BOUND,
     UKV_WARM_ACK,
     UKV_WARM_DONE,
     UKV_WARM_REJECT,
@@ -581,3 +583,61 @@ def test_owner_bind_waits_for_page_table_rows(conserve_env):
     assert len(host.installs) == 1
     repeated = _msgspec.msgpack.decode(prefixes[2][2][len(UKV_GPU_OWNER_BOUND) :])
     assert repeated == payload
+
+
+def test_owner_bind_withheld_until_export_finishes(conserve_env):
+    """A handoff export holds the binding: nothing is owned until it ends."""
+    from vllm.v1.unified_kv.export_gate import (
+        get_handoff_export_gate,
+        reset_handoff_export_gate,
+    )
+
+    reset_handoff_export_gate()
+    worker = _FakeWorker()
+    sent: list[dict[str, Any]] = []
+
+    class _Nixl:
+        def send_notif(self, agent_name, notif_msg):
+            assert notif_msg.startswith(UKV_GPU_OWNER_BOUND)
+            sent.append(msgspec.msgpack.decode(notif_msg[len(UKV_GPU_OWNER_BOUND) :]))
+
+    worker.nixl_wrapper = _Nixl()
+    negotiator = _negotiator(worker)
+    host = _FakeHost()
+    negotiator._hosts[CONSUMER] = host
+    rows = [[10, 11], [20, 21]]
+    # The hold travels with the page-table install.
+    negotiator.apply_page_table_updates({7: rows}, (), {7: "req-1"})
+    bind = _encode(
+        UKV_GPU_OWNER_BIND,
+        {
+            "consumer_engine_id": CONSUMER,
+            "consumer_tp_rank": 0,
+            "consumer_tp_size": 1,
+            "bindings": [{"prefill_request_id": 7, "request_generation": 5}],
+        },
+    )
+    bound = [{"prefill_request_id": 7, "request_generation": 5}]
+    try:
+        gate = get_handoff_export_gate()
+        for step in ("expected", "in_flight"):
+            if step == "in_flight":
+                assert gate.start("req-1")
+            negotiator._handle_owner_bind(bind)
+            assert 7 not in negotiator._request_owners
+            assert 7 not in negotiator._request_generations
+            assert host.installs == []
+            assert sent[-1]["bindings"] == []
+
+        gate.finish("req-1")
+        negotiator._handle_owner_bind(bind)
+        assert negotiator._request_owners[7] == (CONSUMER, 0, 5)
+        assert [install[0] for install in host.installs] == [7]
+        assert sent[-1]["bindings"] == bound
+
+        # Retirement forgets the hold.
+        host.remove_request = lambda prefill_request_id: None
+        negotiator.apply_page_table_updates({}, (7,))
+        assert gate.state("req-1") is None
+    finally:
+        reset_handoff_export_gate()

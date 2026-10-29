@@ -709,6 +709,76 @@ def _patch_evict_archive(module):
     )(cls._invalidate_copy_sources)
 
 
+_PUT_FAIL = os.environ.get("UKV_INJECT_PUT_FAIL", "")
+
+
+def _patch_put_fail(module):
+    """UKV_INJECT_PUT_FAIL=handoff: every put of a handoff export fails
+    (returns -1 per key, nothing stored); =all: every put fails."""
+    from vllm.logger import init_logger
+
+    logger = init_logger("vllm.ukv_put_fail")
+    state = threading.local()
+    cls = module.KVCacheStoreSendingThread
+    handle = cls._handle_request
+
+    def _handle_request(self, req_meta):
+        state.handoff = getattr(req_meta, "handoff_of", None) is not None
+        try:
+            return handle(self, req_meta)
+        finally:
+            state.handoff = False
+
+    cls._handle_request = _handle_request
+
+    class _FailPuts:
+        def __init__(self, store):
+            self._store = store
+
+        def __getattr__(self, name):
+            return getattr(self._store, name)
+
+        def batch_put_from_multi_buffers(self, keys, *args):
+            if _PUT_FAIL == "all" or getattr(state, "handoff", False):
+                logger.warning("UKVPUTFAIL injected for %d keys", len(keys))
+                return [-1] * len(keys)
+            return self._store.batch_put_from_multi_buffers(keys, *args)
+
+    register = module.MooncakeStoreWorker.register_kv_caches
+
+    def register_kv_caches(self, kv_caches):
+        result = register(self, kv_caches)
+        self.store = _FailPuts(self.store)
+        if self.kv_send_thread is not None:
+            self.kv_send_thread.store = self.store
+        return result
+
+    module.MooncakeStoreWorker.register_kv_caches = register_kv_caches
+
+
+def _patch_gate_trace(module):
+    """UKV_GATE_TRACE=1: log every gate operation with the live entry count."""
+    from vllm.logger import init_logger
+
+    logger = init_logger("vllm.ukv_gate_trace")
+    cls = module.HandoffExportGate
+
+    def traced(name):
+        original = getattr(cls, name)
+
+        def wrapper(self, key, *args, **kwargs):
+            result = original(self, key, *args, **kwargs)
+            logger.info(
+                "UKVGATE op=%s key=%s result=%s size=%d", name, key, result, len(self)
+            )
+            return result
+
+        return wrapper
+
+    for name in ("hold", "start", "finish", "forget"):
+        setattr(cls, name, traced(name))
+
+
 _TARGETS: dict[str, list] = collections.defaultdict(list)
 if _LAYOUT or _SHA_DIR:
     _TARGETS[_MODULE].append(_patch)
@@ -727,6 +797,10 @@ if os.environ.get("UKV_EVICT_TRACE") == "1":
     _TARGETS[
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.archive_scheduler"
     ].append(_patch_evict_archive)
+if _PUT_FAIL:
+    _TARGETS[_MODULE].append(_patch_put_fail)
+if os.environ.get("UKV_GATE_TRACE") == "1":
+    _TARGETS["vllm.v1.unified_kv.export_gate"].append(_patch_gate_trace)
 
 
 class _Finder(importlib.abc.MetaPathFinder):

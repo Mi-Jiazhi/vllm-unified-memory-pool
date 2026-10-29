@@ -531,6 +531,7 @@ def make_nixl_scheduler(
         sched._unified_kv_peer_fetch_enabled = False
         sched._pending_peer_fetch_installs = {}
         sched._pending_peer_fetch_removals = set()
+        sched._pending_peer_fetch_export_holds = {}
         sched._peer_fetch_ids_by_request = {}
         sched._last_worker_meta = None
         sched._pending_unified_kv_admission_commands = {}

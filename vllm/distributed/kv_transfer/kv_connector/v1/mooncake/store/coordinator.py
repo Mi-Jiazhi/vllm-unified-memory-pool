@@ -225,6 +225,54 @@ class MooncakeStoreCoordinator:
             num_prompt_tokens=num_prompt_tokens,
         )
 
+    def tail_mask(
+        self,
+        aligned_token_len: int,
+        num_prompt_tokens: int,
+        last_segments: int,
+    ) -> tuple[list[bool] | None, ...]:
+        """Store mask trimmed to the replay boundary plus the trailing
+        ``last_segments`` checkpoint tails.
+
+        Export pins hold blocks until the store copy finishes, so exporting
+        every checkpoint tail costs pool residency proportional to the prompt
+        length; under load that evicts the very tails the pins wait for (the
+        all-or-nothing pin then amplifies per-page evictions into whole-export
+        failures, and even best-effort pins push occupancy into the fail
+        region). Turns that diverge mid-prompt overwhelmingly fork within a
+        couple of retention segments of the previous prompt's end, so the
+        trailing tails carry almost all of the recoverable reuse.
+
+        ``last_segments`` < 0 keeps every checkpoint tail.
+        """
+        masks: list[list[bool] | None] = list(
+            self.store_mask(aligned_token_len, num_prompt_tokens=num_prompt_tokens)
+        )
+        if (
+            last_segments < 0
+            or self.retention_interval is None
+            or self.retention_interval == 0
+        ):
+            return tuple(masks)
+        replay = self.replay_mask(aligned_token_len, num_prompt_tokens)
+        keep_from = max(
+            0, num_prompt_tokens - last_segments * self.retention_interval
+        )
+        out: list[list[bool] | None] = []
+        for g_idx, (mask, replay_mask) in enumerate(zip(masks, replay)):
+            if mask is None:
+                out.append(None)
+                continue
+            spec = _unwrap_spec(self.kv_cache_groups[g_idx].kv_cache_spec)
+            first_kept = keep_from // spec.block_size
+            out.append(
+                [
+                    r or (m and i >= first_kept)
+                    for i, (m, r) in enumerate(zip(mask, replay_mask))
+                ]
+            )
+        return tuple(out)
+
     def lookup_mask(
         self,
         aligned_token_len: int,

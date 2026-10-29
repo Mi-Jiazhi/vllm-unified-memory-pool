@@ -389,6 +389,24 @@ def _fit_writeback_capacity(
 SWAPPED_RING_BLOCK_BITS = 26
 
 
+def row_metadata_arena_bytes(
+    configured: int | None,
+    *,
+    max_requests: int,
+    max_pages_per_request: int,
+    num_layers: int,
+) -> int:
+    """Byte cap of the producer's row-metadata arena.
+
+    The engine cuts it into one chunk per installed request, each an int32 row
+    and a uint32 epoch for every page of every layer. ``None`` gives every
+    request-table slot a chunk.
+    """
+    if configured is not None:
+        return configured
+    return max_requests * max_pages_per_request * num_layers * 8
+
+
 def decode_swapped_ring_entry(entry: int) -> tuple[int, int]:
     """Split a raw ring entry into ``(layer_ordinal, block_id)``."""
     return entry >> SWAPPED_RING_BLOCK_BITS, entry & (
@@ -2140,12 +2158,6 @@ class PeerFetchProducerHost:
         self._swapped_block_ring: torch.Tensor | None = None
         self._swapped_ring_read = 0
 
-    # Producer APC eviction-ring capacity. One scheduler step can retire at
-    # most descriptor_slots * entries_per_desc writeback entries per rank, so
-    # this is >20 steps of headroom (24 slots * 512 entries) against a stalled
-    # drain.
-    SWAPPED_RING_CAPACITY = 1 << 18
-
     @property
     def ready(self) -> bool:
         return self._ready and not self._closed
@@ -2261,6 +2273,17 @@ class PeerFetchProducerHost:
                 f"with TMA; the producer resolved copy_mode {copy_mode} for "
                 f"{layout.row_layout} pages"
             )
+        conserve_pool = bool(registration.get("conserve_pool", False))
+        row_metadata_max_bytes = (
+            row_metadata_arena_bytes(
+                get_unified_kv_config().row_metadata_max_bytes,
+                max_requests=int(registration["max_requests"]),
+                max_pages_per_request=int(registration["max_pages_per_request"]),
+                num_layers=len(layout.layer_offsets),
+            )
+            if conserve_pool
+            else 0
+        )
         payload = {
             "abi_version": int(self._worker.UKV_PEER_FETCH_ABI_VERSION),
             "prefill_device": self._prefill_device,
@@ -2288,7 +2311,7 @@ class PeerFetchProducerHost:
             "writeback_entries_per_desc": int(
                 registration.get("writeback_entries_per_desc", 0)
             ),
-            "conserve_pool": bool(registration.get("conserve_pool", False)),
+            "conserve_pool": conserve_pool,
             "control": registration["control"],
             "request": registration["request"],
             "staging": registration["staging"],
@@ -2303,11 +2326,7 @@ class PeerFetchProducerHost:
             "max_pages_per_request": int(registration["max_pages_per_request"]),
             # The row arena is producer-side state, so its cap comes from this
             # process's own configuration rather than the consumer's payload.
-            "row_metadata_max_bytes": (
-                int(get_unified_kv_config().row_metadata_max_bytes)
-                if bool(registration.get("conserve_pool", False))
-                else 0
-            ),
+            "row_metadata_max_bytes": int(row_metadata_max_bytes),
         }
         if registration.get("writeback_enabled", False):
             payload["writeback_descriptor"] = registration["writeback_descriptor"]
@@ -2325,7 +2344,7 @@ class PeerFetchProducerHost:
             # Producer APC: export the eviction ring the engine appends
             # swapped block ids to. With APC off the pointer stays zero and
             # the kernel skips the publish path entirely.
-            capacity = self.SWAPPED_RING_CAPACITY
+            capacity = get_unified_kv_config().swapped_ring_capacity
             ring = torch.full(
                 (3 + capacity,),
                 -1,
@@ -2532,25 +2551,31 @@ class PeerFetchProducerHost:
             raise RuntimeError("Producer APC eviction ring reserved beyond capacity")
         if n == 0:
             return (), overflowed
+        logged = getattr(self, "_swapped_ring_logged_backlog", 0)
+        if n >= max(2 * logged, 1 << 16):
+            self._swapped_ring_logged_backlog = n
+            (logger.warning if 2 * n > capacity else logger.info)(
+                "Producer APC eviction ring backlog reached %d of %d entries "
+                "(UNIFIED_KV_SWAPPED_RING_CAPACITY)",
+                n,
+                capacity,
+            )
         ids: list[int] = []
         scanned = 0
         while scanned < n:
             chunk = min(n - scanned, capacity - ((read + scanned) % capacity))
             start = 3 + ((read + scanned) % capacity)
-            values = ring[start : start + chunk].cpu().tolist()
-            hole_at = -1
-            for i, value in enumerate(values):
-                if value == -1:
-                    hole_at = i
-                    break
-                if value < -1:
-                    raise RuntimeError("Producer APC eviction ring entry is invalid")
-                ids.append(int(value))
-            taken_here = hole_at if hole_at >= 0 else chunk
+            values = ring[start : start + chunk].cpu()
+            holes = (values == -1).nonzero()
+            taken_here = int(holes[0]) if holes.numel() else chunk
+            taken = values[:taken_here]
+            if taken_here and bool((taken < -1).any()):
+                raise RuntimeError("Producer APC eviction ring entry is invalid")
+            ids.extend(taken.tolist())
             if taken_here:
                 ring[start : start + taken_here] = -1
             scanned += taken_here
-            if hole_at >= 0:
+            if taken_here < chunk:
                 break
         if scanned:
             new_read = (read + scanned) & 0xFFFFFFFF

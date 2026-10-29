@@ -202,7 +202,7 @@ UNIFIED_KV_WRITEBACK_SCRATCH_PAGES      = 7200  # victim 载荷槽(槽数 × 条
 
 ### 3.5 行元数据 arena(容量墙教训)
 
-朴素 `request_slots × max_pages × num_layers` 静态分配不可行;实现为**子进程持有的设备行 arena/空闲链**:每个已安装请求按 `[num_peer_fetch_layers, request_logical_pages]` 分块,安装时分配、quiesce 后释放,字节帽 `UNIFIED_KV_ROW_METADATA_MAX_BYTES`(默认 64MiB,0=不封顶的 legacy),超限在所有权转移**之前** fail-closed。发布顺序:行内容/指针/层数/页数写完并 fence 后,槽位 id 才以 release 发布(内核不得对已可见 id 解引用未发布指针)。
+朴素 `request_slots × max_pages × num_layers` 静态分配不可行;实现为**子进程持有的设备行 arena/空闲链**:每个已安装请求按 `[num_peer_fetch_layers, request_logical_pages]` 分块,安装时分配、quiesce 后释放,字节帽 `UNIFIED_KV_ROW_METADATA_MAX_BYTES`(默认按请求表槽数整份分配,256K 上下文约 168MiB;原先固定 64MiB 在 256K 下只能装 97 个请求;0=不封顶的 legacy),超限在所有权转移**之前** fail-closed。发布顺序:行内容/指针/层数/页数写完并 fence 后,槽位 id 才以 release 发布(内核不得对已可见 id 解引用未发布指针)。
 
 `max_pages_per_request` 由注册载荷按模型推导(`cdiv(max_model_len, block_size)`)而非内核常量 8192——后者曾把 64MiB arena 限制在 48 个并发请求(第 49 个 handoff 即崩),修正后约 1560 个块。
 
@@ -236,6 +236,41 @@ UNIFIED_KV_WRITEBACK_SCRATCH_PAGES      = 7200  # victim 载荷槽(槽数 × 条
 - scratch 页不作为第三种 attention 可见位置(因此层复用边界必须等待);
 - 守恒下无异步 admission worker(D10)。
 
+### 3.10 handoff 导出与绑定闸门(`UNIFIED_KV_STORE_EXPORT_AT_HANDOFF`)
+
+外部 store(Mooncake)按前缀内容哈希建 key,与物理块无关,所以 prompt KV 在 prefill 结束时就可以导出;唯一的风险是导出从物理块异步读取,而 §3.2 的 swap 会把另一个逻辑页写回同一个 P 块(冷 CSA 页是唯一的写回落点)。store 没有作废通道,读到被换过的块就是永久的错误命中。
+
+D 在拿到 P 的 `OWNER_BOUND` 之前不会发布 fetch,没有 fetch 就没有 swap,也就没有写回。闸门利用这一点:
+
+```text
+P _free_request(handoff 构造完、页表入队):钉住完整 prompt,导出排队,
+  同一次 eager 推送把 hold(prefill_request_id → request_id)和页表一起发到每个 P rank
+P 每个 rank:闸门 EXPECTED → Mooncake 发送线程开始读 → IN_FLIGHT → 读完(成功或失败) → RELEASED
+D 每步重发 OWNER_BIND;P 在 _handle_owner_bind 中对未放行的请求不写 _request_owners、不装行、不确认
+```
+
+**不变量:闸门在本 rank 的这次写入读完之前绝不放行。** 只有 `EXPECTED`(写入尚未开始)有超时保险丝(`UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S`,默认 60 s,必须小于 D 的 300 s 绑定期限);超时放行之后,这次写入拒绝启动(`start()` 返回 False),导出记为失败,finalize 时回退到完整导出。`IN_FLIGHT` 超过 30 s 只打 error 日志,不放行。每个 rank 只写自己的分片、只与同号 D rank 绑定,闸门按 rank 各自放行。
+
+被钉的块在 WARM_DONE 释放后仍由导出持有(ref_cnt),写完后才回空闲队列;finalize 对已在 handoff 覆盖的原始请求跳过 prompt 导出(`reason=covered_at_handoff`)。与 `UNIFIED_KV_PRODUCER_C4A_PERMUTE` 互斥(置换会在导出读取期间移动 prompt 字节),配置校验 fail-closed。测试专用:`UKV_INJECT_HANDOFF_PUT_DELAY_MS`(每次 handoff 写入在读之前停顿)、`UKV_INJECT_HANDOFF_GATE_OFF=1`(闸门恒放行,负对照)。
+
+### 3.11 checkpoint 尾按步捕获(`UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE`)
+
+分块 prefill 中,滑窗 / 压缩器 state 组每 4096 token 一个 checkpoint 尾(窗口在段边界的最后几页,前缀命中到这个边界需要它们)。窗口滑过之后 `remove_skipped_blocks` 就把这些块 `free_blocks` 回空闲队列:字节不再变(P 上没有写者,写回只落 C4A 冷页),但任何后续分配都能拿走块并删掉哈希。handoff 导出只能事后按哈希找,P 池越满找到的越少。
+
+```text
+step N  allocate_slots:cache_blocks 之后,对本步前向要写的 token 范围
+          (num_computed, num_cached] 里每个段边界 c,钉住各滑窗 / state 组
+          [c − need, c) 的块(touch + 计入 export pins),登记待交接
+        schedule() 末尾、build_connector_meta 之前:待交接的钉页交给连接器
+          (MooncakeStoreScheduler 生成 phase=step 的导出,进入本步元数据)
+        worker get_finished:在本步前向之后记录 CUDA event,发送线程先等它再读
+        收齐所有 worker 的完成上报 → 释放钉页
+```
+
+**不变量:**(1)段尾在被窗口释放之前钉住,只钉本步前向写的范围(连接器加载、前缀命中的范围不钉——前者的中间尾块未必有字节);(2)钉页只在 put 成功后释放,失败保留钉页重试,最多 3 次;300 s 未完成视为泄漏,强制释放并打 error;(3)请求在交接前被释放(同一步内抢占)时丢弃它的待交接钉页——这些 token 不会被计算。全注意力类组不按步写,仍由 handoff 导出供给;store 查找要求所有组在同一边界齐全,两份在 store 里拼齐即命中。worker 写前按键查存在,与 handoff 导出的同一页不会重复传字节。每个 step 导出只携带被钉的几十页(稀疏页掩码 / 块号 / 哈希),不随前缀长度增长。
+
+**钉页不能挡住本地命中。** P(producer APC + 守恒池)只命中没有任何持有者的缓存块(`require_free_cache_hits`:有持有者就可能有写者,D 的写回会改它的字节)。checkpoint 钉页本身就是持有者,若照此判定,钉着的段尾在 put 完成前一律不能本地命中:同一会话的下一轮若在此期间到达,只能退回更早的边界,其余从 store 加载进新分配的块。(AgentX p128 上按步写开启后本地命中确实大幅下降,但探针证明挡住命中的几乎全是仍被请求持有的块、不是钉页,根因在 P 处理 restore 变慢,见 `PLAN_mooncake_store_unified_kv.md` §9.16;这条规则由单测 `test_checkpoint_pinned_tails_still_serve_local_hits` 保证。)滑窗 / state 块在 P、D 两侧都没有写者,所以块池把 checkpoint 钉页单独记账(`_checkpoint_pins`,开关开时挂为 `BlockPool.reader_pins`),判定改为"持有者只有 checkpoint 钉页"即可命中。其他导出钉页(handoff / finalize)仍算持有者:它们钉的 C4A 页若被别的请求命中,那个请求的 consumer 就可能在导出读取期间写回它。
+
 ---
 
 ## 4. 开启方式与前置条件
@@ -246,7 +281,7 @@ export UNIFIED_KV_CONSERVE_POOL=1
 bash pd_dsv4_run/run_unified_kv_pd_longbench.sh      # e2e 回归
 ```
 
-配置校验(fail-closed,启动即报错):必须 `UNIFIED_KV=1` + 显式 producer/consumer 角色;必须 `UNIFIED_KV_PEER_FETCH=1`;每个部分驻留层必须独占一个 KV cache group(建 KV cache 配置时校验:DeepSeek V4 需 `UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16/32`,默认 64 下 C4A 层共用一个 group 会被拒绝;DeepSeek V3.2 原生 64-token 页本就逐层分组);consumer 必须 `UNIFIED_KV_PAGE_PLACEMENT=worker` 且 fast path 开启;producer 前缀缓存必须关闭;P/D TP 相等。高并发(e2e 长度下 >~40 并发)需调大 `UNIFIED_KV_STAGING_MAX_DECODE_ROWS`(bs=64 建议 64,bs=128 建议 128)。
+配置校验(fail-closed,启动即报错):必须 `UNIFIED_KV=1` + 显式 producer/consumer 角色;必须 `UNIFIED_KV_PEER_FETCH=1`;每个部分驻留层必须独占一个 KV cache group(建 KV cache 配置时校验:DeepSeek V4 需 `UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16/32`,默认 64 下 C4A 层共用一个 group 会被拒绝;DeepSeek V3.2 原生 64-token 页本就逐层分组);consumer 必须 `UNIFIED_KV_PAGE_PLACEMENT=worker` 且 fast path 开启;producer 前缀缓存必须关闭;P/D TP 相等。staging arena 的 decode 请求数取 `UNIFIED_KV_STAGING_MAX_DECODE_ROWS`,未设时取 `min(--max-num-seqs, --max-num-batched-tokens // (1 + 投机 token 数))`,不按 CUDA graph 档位补齐;`UNIFIED_KV_STAGING_MAX_BYTES` 未设时按需求精确定容,显式设得不够时启动即报错。`UNIFIED_KV_STAGING_ADDRESSING` 默认 `auto`:DeepSeek V4 consumer 在前提满足时解析为 `token`(未设淘汰策略时一并取 `hot`),否则为 `page`;显式 `token` 而前提不满足时启动即报错。
 
 ---
 
@@ -304,9 +339,15 @@ steady = 全准入窗口平均;peak = 最优 10 秒滑窗(更贴近"最高吞吐
 | `UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC` | 300 | 每描述符 remap 条目数(≤ scratch 页数,≤ 编译期上限 512) |
 | `UNIFIED_KV_WRITEBACK_SCRATCH_PAGES` | 7200 | victim 载荷 scratch 页数(默认 = 槽数 × 条目) |
 | `UNIFIED_KV_WRITEBACK_DRAIN_TIMEOUT_MS` | 2000 | 层复用边界有界等待;超时 → fault 1001 |
-| `UNIFIED_KV_ROW_METADATA_MAX_BYTES` | 64MiB | 行元数据 arena 字节帽(0=不封顶 legacy) |
+| `UNIFIED_KV_ROW_METADATA_MAX_BYTES` | 按请求表 | 行元数据 arena 字节帽;未设时每个请求表槽位一块(256 × max_pages × 层数 × 8 B),0=不封顶 legacy |
+| `UNIFIED_KV_SWAPPED_RING_CAPACITY` | 2^23 | producer APC 驱逐环条目数(每 rank,int32);溢出会清空 P 的整个前缀缓存 |
+| `UNIFIED_KV_STORE_EXPORT_AT_HANDOFF` | 0 | P 在 handoff 时把完整 prompt 导出到 store,并持有 D 的属主绑定直到本 rank 写完(§3.10);要求 `STORE_EXPORT`、`PRODUCER_APC`、守恒池与 peer fetch,与 `PRODUCER_C4A_PERMUTE` 互斥 |
+| `UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS` | 2 | 导出在 replay 边界之外尽力钉住的末尾 checkpoint 尾段数;-1 = 全部 |
+| `UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE` | 未设=条件满足即开 | P 在计算每个 checkpoint 尾的那一步钉住滑窗 / state 组的段尾并立即写入 store,写完才释放(§3.11);未设时 producer 在 `STORE_EXPORT`、`PRODUCER_APC`、守恒池与 peer fetch 齐备时自动开启,否则关;显式 1 缺条件即报错,显式 0 关闭 |
+| `UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S` | 60 | 闸门 EXPECTED(写入未开始)的保险丝,须 < 300 s;IN_FLIGHT 永不因超时放行 |
 | `UNIFIED_KV_WARM_RELEASE_TIMEOUT_MS` | 5000 | warm 标记命令的同步 ACK 超时 |
-| `UNIFIED_KV_STAGING_MAX_DECODE_ROWS` | 16 | staging arena 单层事件须覆盖的 decode 行数;高并发调大(64/128) |
+| `UNIFIED_KV_STAGING_MAX_DECODE_ROWS` | 0 | staging arena 单层事件须覆盖的 decode 行数;0 = 按 `--max-num-seqs`(× (1 + 投机 token 数),补齐到 CUDA graph 档位)自动推算 |
+| `UNIFIED_KV_STAGING_MAX_BYTES` | 未设 | 每份 staging 分区的字节上限;未设时恰好按上述行数分配(行数 × min(index_topk, 页数) × 页字节),设了但不够则启动即报错 |
 
 配套(非本功能新增但必须满足):`UNIFIED_KV_PEER_FETCH=1`、`UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16`、`UNIFIED_KV_PAGE_PLACEMENT=worker`(consumer)、producer 关前缀缓存。
 

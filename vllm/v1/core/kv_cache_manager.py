@@ -26,6 +26,7 @@ from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
 if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.unified_kv.c4a_permutation import C4APermutationPlan
+    from vllm.v1.unified_kv.finalize import UnifiedKVCheckpointTail
 
 logger = init_logger(__name__)
 
@@ -535,6 +536,9 @@ class KVCacheManager:
             request.num_tokens,
         )
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
+        self.coordinator.pin_checkpoint_tails(
+            request, total_computed_tokens, num_tokens_to_cache
+        )
 
         return self.create_kv_cache_blocks(new_blocks)
 
@@ -615,6 +619,36 @@ class KVCacheManager:
     ) -> None:
         """Release blocks pinned by :meth:`pin_export_blocks`."""
         self.coordinator.release_export_blocks(pins)
+
+    @property
+    def checkpoint_step_write_enabled(self) -> bool:
+        return self.coordinator.checkpoint_interval > 0
+
+    def take_checkpoint_tails(self) -> list["UnifiedKVCheckpointTail"]:
+        """Hand over the checkpoint tails pinned since the last call.
+
+        Each holds its pins in its lease until released.
+        """
+        from vllm.v1.unified_kv.finalize import (
+            UnifiedKVCheckpointTail,
+            UnifiedKVExportLease,
+        )
+
+        return [
+            UnifiedKVCheckpointTail(
+                pin.request,
+                pin.segment,
+                UnifiedKVExportLease(pin.block_ids, 0, self, pin.pins, checkpoint=True),
+                pin.missing_pages,
+            )
+            for pin in self.coordinator.take_checkpoint_pins()
+        ]
+
+    def release_checkpoint_blocks(
+        self, pins: Iterable[tuple["BlockPool", KVCacheBlock]]
+    ) -> None:
+        """Release blocks pinned for a checkpoint tail."""
+        self.coordinator.release_checkpoint_blocks(pins)
 
     def uncache_duplicate_blocks(self, request_id: str) -> int:
         """Uncache the request's blocks that duplicate other cached blocks."""

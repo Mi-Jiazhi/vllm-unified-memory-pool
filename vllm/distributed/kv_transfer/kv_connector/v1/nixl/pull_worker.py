@@ -514,18 +514,22 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._step_peer_fetch(metadata)
 
     def apply_peer_fetch_installs_now(
-        self, installs: dict[int, BlockIds], removals: tuple[int, ...]
+        self,
+        installs: dict[int, BlockIds],
+        removals: tuple[int, ...],
+        export_holds: dict[int, str] | None = None,
     ) -> None:
         """Eagerly apply producer page-table updates outside the step cadence.
 
         Called via collective_rpc right after the scheduler queues these
-        installs, so the table is updated before the corresponding
-        ``prefill_request_id`` can reach a consumer.
+        installs, so the table (and any handoff-export hold on the binding)
+        is updated before the corresponding ``prefill_request_id`` can reach
+        a consumer.
         """
         negotiator = self._peer_fetch_negotiator
         if negotiator is None:
             return
-        negotiator.apply_page_table_updates(installs, removals)
+        negotiator.apply_page_table_updates(installs, removals, export_holds)
 
     def _step_peer_fetch(self, metadata: NixlConnectorMetadata) -> None:
         """Advance both §9 roles once per step.
@@ -543,6 +547,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         negotiator.apply_page_table_updates(
             metadata.unified_kv_peer_fetch_installs,
             metadata.unified_kv_peer_fetch_removals,
+            metadata.unified_kv_peer_fetch_export_holds,
         )
         negotiator.check_alive()
         # Consumer role: ask each producer this batch reads from to host an

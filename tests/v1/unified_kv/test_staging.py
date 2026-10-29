@@ -137,6 +137,30 @@ def test_default_cap_is_ample_for_planned_matrix():
         assert geometry.total_bytes < DEFAULT_CAP // 32
 
 
+def test_unset_cap_sizes_the_arena_to_the_decode_rows():
+    geometry = _geometry(
+        max_model_len=262144, max_decode_rows=128, staging_max_bytes=None
+    )
+
+    assert geometry.required_pages == geometry.capacity_pages == 128 * 512
+    assert geometry.max_pages_per_request == 512
+    assert geometry.total_bytes == 128 * 512 * PAGE_BYTES_16
+    # The 640 MiB the AgentX runs needed covers it; the old 512 MiB did not.
+    assert geometry.total_bytes <= 640 * 1024 * 1024
+    with pytest.raises(StagingOverflowError):
+        _geometry(max_model_len=262144, max_decode_rows=128)
+
+
+def test_explicit_cap_above_the_requirement_does_not_grow_the_arena():
+    geometry = _geometry(
+        max_model_len=262144,
+        max_decode_rows=128,
+        staging_max_bytes=640 * 1024 * 1024,
+    )
+
+    assert geometry.capacity_pages == 128 * 512
+
+
 # ---------------------------------------------------------------------------
 # Startup validation (fail closed)
 # ---------------------------------------------------------------------------
@@ -165,6 +189,7 @@ def test_startup_fails_closed_and_reports_required_bytes():
         {"max_model_len": 0},
         {"index_topk": 0},
         {"staging_max_bytes": 0},
+        {"max_decode_rows": 0},
     ],
 )
 def test_non_positive_geometry_rejected(kwargs):
@@ -201,10 +226,9 @@ def _token_geometry(**overrides):
         max_model_len=131072,
         index_topk=1024,
         staging_max_bytes=DEFAULT_CAP,
-        max_decode_rows=0,
+        max_decode_rows=64,
         addressing="token",
         full_pages_per_request=4,
-        max_num_seqs=64,
     )
     kwargs.update(overrides)
     return compute_staging_geometry(**kwargs)
@@ -238,14 +262,47 @@ def test_token_geometry_sizes_by_rows():
     assert 15 * geometry.total_bytes < 64 * 1024 * PAGE_BYTES_16
 
 
-def test_token_geometry_rows_follow_max_num_seqs_not_the_byte_budget():
-    assert _token_geometry(max_num_seqs=8).capacity_pages == -(-(8 * 1084 + 15) // 16)
-    # An explicit row count wins over max_num_seqs.
-    assert _token_geometry(max_decode_rows=4).capacity_pages == -(
-        -(4 * 1084 + 15) // 16
+def test_token_geometry_rows_follow_decode_rows_not_the_byte_budget():
+    assert _token_geometry(max_decode_rows=8).capacity_pages == -(
+        -(8 * 1084 + 15) // 16
     )
-    with pytest.raises(ValueError, match="max_num_seqs"):
-        _token_geometry(max_num_seqs=0)
+    # The same rows under the default 512 MiB cap and with no cap at all.
+    assert (
+        _token_geometry(staging_max_bytes=None).capacity_pages
+        == _token_geometry().capacity_pages
+        == -(-(64 * 1084 + 15) // 16)
+    )
+    with pytest.raises(ValueError, match="max_decode_rows"):
+        _token_geometry(max_decode_rows=0)
+
+
+@pytest.mark.parametrize("addressing", ["page", "token"])
+def test_unset_cap_sizes_either_addressing_exactly(addressing):
+    geometry = _token_geometry(addressing=addressing, staging_max_bytes=None)
+
+    assert geometry.cap_pages == geometry.required_pages == geometry.capacity_pages
+    exact = _token_geometry(
+        addressing=addressing, staging_max_bytes=geometry.total_bytes
+    )
+    assert exact.capacity_pages == geometry.capacity_pages
+    with pytest.raises(StagingOverflowError):
+        _token_geometry(
+            addressing=addressing, staging_max_bytes=geometry.total_bytes - 1
+        )
+
+
+def test_speculative_tokens_count_once_in_either_addressing():
+    page = _token_geometry(
+        addressing="page", num_speculative_tokens=1, staging_max_bytes=None
+    )
+    token = _token_geometry(num_speculative_tokens=1)
+
+    # Two query rows per request, each with its own top-k of 1024 pages.
+    assert page.required_pages == 64 * 2 * 1024
+    rows = staging_rows_bound(topk=2 * 1024, page_rows=16, full_pages=4, max_pages=2048)
+    assert token.max_rows_per_request == rows == 2108
+    assert token.capacity_pages == -(-(64 * rows + 15) // 16)
+    assert token.event_pages == 64 * 2 * 1024
 
 
 def test_token_geometry_caps_rows_by_request_pages():
@@ -264,7 +321,7 @@ def test_token_geometry_needs_whole_pages_and_fits_the_cap():
 
 
 def test_token_workspace_lays_out_plan_entries_per_partition():
-    geometry = _token_geometry(max_num_seqs=2)
+    geometry = _token_geometry(max_decode_rows=2)
     workspace = WorkerStagingWorkspace(
         replace(geometry, capacity_pages=4 * geometry.capacity_pages),
         allocate=False,
@@ -284,6 +341,58 @@ def test_step_staging_rows_bound_sums_each_requests_bound():
     assert step_staging_rows_bound(seq_lens, 1, 1024, 16, 4) == (
         20 * 16 + 60 * 16 + 1084
     )
+
+
+def test_deepseek_v4_page_bound_ignores_cuda_graph_padding(monkeypatch):
+    """105 real decodes replayed in the 112 graph fit an arena of 105 rows.
+
+    The p128 fault 1002: without a step bound the check charges the 7
+    padding rows a full top-k each.
+    """
+    from types import SimpleNamespace
+
+    from vllm.models.deepseek_v4.nvidia import flashmla
+    from vllm.v1.unified_kv import staging_provider
+    from vllm.v1.unified_kv.staging_provider import UnifiedKVStagingProvider
+
+    geometry = compute_staging_geometry(
+        page_bytes=PAGE_BYTES_16,
+        storage_block_size=16,
+        csa_main_block_size=64,
+        max_model_len=65536,
+        index_topk=INDEX_TOPK,
+        staging_max_bytes=None,
+        max_decode_rows=105,
+    )
+    seq_lens = (40000,) * 105 + (0,) * 7
+    bound = flashmla._step_miss_page_bound(seq_lens, 1, INDEX_TOPK, 16, 4)
+    assert bound == 105 * INDEX_TOPK == geometry.capacity_pages
+
+    monkeypatch.setattr(staging_provider, "_publish_batch_step_enabled", lambda: False)
+    provider = SimpleNamespace(
+        _peer_fetch=SimpleNamespace(
+            ready=False, check_eligible=lambda **_: None, layer_index=lambda _: 0
+        ),
+        _peer_fetch_request_ids=lambda requests: torch.arange(len(requests)) + 1,
+        _arena=WorkerStagingWorkspace(geometry, allocate=False),
+        _layer_name="layer.0",
+        _peer_fetch_step_memo=None,
+    )
+    provider._peer_fetch_eligibility = (
+        UnifiedKVStagingProvider._peer_fetch_eligibility.__get__(provider)
+    )
+
+    def preamble(step_page_bound):
+        return UnifiedKVStagingProvider._peer_fetch_preamble(
+            provider,
+            identity=SimpleNamespace(ordinal_to_request=tuple(range(105))),
+            topk_shape=(112, INDEX_TOPK),
+            step_page_bound=step_page_bound,
+            staging_units=1,
+        )
+
+    assert preamble(None) is None
+    assert preamble(bound)[0] == 105
 
 
 # ---------------------------------------------------------------------------

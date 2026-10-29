@@ -10,6 +10,7 @@ Includes the store worker, transfer threads, lookup server,
 and MooncakeDistributedStore integration.
 """
 
+import collections
 import dataclasses
 import json
 import os
@@ -68,10 +69,17 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.unified_kv.export_gate import get_handoff_export_gate
 
 from .metrics import MooncakeStoreConnectorStats
 
 logger = init_logger(__name__)
+
+# Test only (gate smoke): stall every handoff export this long after it
+# claimed the gate and before it reads a page.
+_INJECT_HANDOFF_PUT_DELAY_S = (
+    float(os.environ.get("UKV_INJECT_HANDOFF_PUT_DELAY_MS", "0")) / 1000.0
+)
 
 DEFAULT_GLOBAL_SEGMENT_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
@@ -444,6 +452,26 @@ class KVTransferThread(threading.Thread):
         return events
 
 
+class _SendQueue(queue.Queue):
+    """FIFO whose priority items go ahead of every normal item, in order."""
+
+    def _init(self, maxsize: int) -> None:
+        super()._init(maxsize)
+        self.priority: collections.deque[Any] = collections.deque()
+
+    def _qsize(self) -> int:
+        return len(self.priority) + len(self.queue)
+
+    def _get(self) -> Any:
+        return self.priority.popleft() if self.priority else self.queue.popleft()
+
+    def put_priority(self, item: Any) -> None:
+        with self.not_full:
+            self.priority.append(item)
+            self.unfinished_tasks += 1
+            self.not_empty.notify()
+
+
 class KVCacheStoreSendingThread(KVTransferThread):
     """Background thread for storing KV cache blocks to the store."""
 
@@ -470,8 +498,15 @@ class KVCacheStoreSendingThread(KVTransferThread):
             ready_event,
             name="KVCacheStoreSendingThread",
             record_operation=record_operation,
+            request_queue=_SendQueue(),
             max_keys_per_batch=max_keys_per_batch,
         )
+        if _INJECT_HANDOFF_PUT_DELAY_S:
+            logger.warning(
+                "UKV_INJECT_HANDOFF_PUT_DELAY_MS=%d (test only): every handoff "
+                "export stalls before it reads",
+                int(_INJECT_HANDOFF_PUT_DELAY_S * 1000),
+            )
         self.put_step = put_step
         self.coord = coord
         self.kv_role = kv_role
@@ -488,6 +523,20 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # Per-request high-water mark of tokens actually persisted; the next
         # batch resumes here, so pressure-skipped or failed ranges are retried.
         self._saved_offset: dict[str, int] = {}
+        # Exports that left some selected key out of the store.
+        self._failed_exports: set[str] = set()
+
+    def add_priority_request(self, request: ReqMeta) -> None:
+        """Queue ahead of every non-priority store (handoff exports)."""
+        assert isinstance(self.request_queue, _SendQueue)
+        self.request_queue.put_priority(request)
+
+    def take_export_failed(self, export_id: str) -> bool:
+        with self.done_task_lock:
+            if export_id in self._failed_exports:
+                self._failed_exports.discard(export_id)
+                return True
+            return False
 
     def add_stored_request(self, req_id: str):
         with self.done_task_lock:
@@ -543,11 +592,30 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self.request_queue.task_done()
             return
 
+        handoff_of = req_meta.handoff_of
+        if handoff_of is not None and not get_handoff_export_gate().start(handoff_of):
+            # The gate already let the consumer bind: its writebacks may
+            # rewrite the pages, so this copy must not read them at all.
+            logger.warning(
+                "Mooncake handoff export dropped: request=%s export=%s "
+                "(owner binding already released)",
+                handoff_of,
+                req_id,
+            )
+            self._mark_export_failed(req_id)
+            self.dec_stored_request(req_id)
+            self.request_queue.task_done()
+            return
+
         # Decrement the in-flight counter and signal task_done() in `finally`
         # so the scheduler can release the GPU blocks it pinned for this
         # request (via `delay_free_blocks`) even when the store path raises.
+        stored = False
         try:
+            if handoff_of is not None and _INJECT_HANDOFF_PUT_DELAY_S:
+                time.sleep(_INJECT_HANDOFF_PUT_DELAY_S)
             if token_len == 0:
+                stored = True
                 return
 
             if self._should_skip_request(req_id):
@@ -597,6 +665,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     group_indices.append(g_idx)
 
             if not keys:
+                stored = True
                 self._record_saved(req_id, token_len)
                 return
 
@@ -623,6 +692,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             ]
 
             if not missing_indices:
+                stored = True
                 self._record_saved(req_id, token_len)
                 return
 
@@ -731,6 +801,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                             req_id,
                         )
                 else:
+                    stored = True
                     self._record_saved(req_id, token_len)
                     if self._clear_store_pressure():
                         logger.info(
@@ -751,8 +822,18 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if self.enable_kv_event and stored_events:
                 self.update_kv_event(stored_events)
         finally:
+            if handoff_of is not None:
+                get_handoff_export_gate().finish(handoff_of)
+            if req_meta.is_export and not stored:
+                self._mark_export_failed(req_id)
             self.dec_stored_request(req_id)
             self.request_queue.task_done()
+
+    def _mark_export_failed(self, export_id: str) -> None:
+        # Before the in-flight count drops, so the worker sees it with the
+        # export's completion.
+        with self.done_task_lock:
+            self._failed_exports.add(export_id)
 
 
 class KVCacheStoreRecvingThread(KVTransferThread):
@@ -1167,10 +1248,11 @@ class MooncakeStoreWorker:
             vllm_config, kv_cache_config, self.block_size, self.hash_block_size
         )
         self._kv_cache_groups: list[KVCacheGroupSpec] = self.coord.kv_cache_groups
-        # Finalized-prefix exports queued to the send thread / finished since
-        # the last worker metadata.
+        # Finalized-prefix exports queued to the send thread / finished (and
+        # of those, failed) since the last worker metadata.
         self._export_ids: set[str] = set()
         self._finished_exports: list[str] = []
+        self._failed_exports: list[str] = []
         # One ChunkedTokenDatabase per group; addresses populated in
         # register_kv_caches once the kv-cache layout is known.
         self.token_dbs: list[ChunkedTokenDatabase] = [
@@ -1461,7 +1543,10 @@ class MooncakeStoreWorker:
                 if request.is_export:
                     self._export_ids.add(request.req_id)
                 self.kv_send_thread.add_stored_request(request.req_id)
-                self.kv_send_thread.add_request(request)
+                if request.handoff_of is not None:
+                    self.kv_send_thread.add_priority_request(request)
+                else:
+                    self.kv_send_thread.add_request(request)
 
         # Check completion of previously queued transfers
         done_sending = (
@@ -1489,12 +1574,29 @@ class MooncakeStoreWorker:
             block_ids |= recv_thread.get_and_clear_block_ids_with_load_errors()
         return block_ids
 
+    def submit_handoff_exports_now(self, requests: Sequence[ReqMeta]) -> None:
+        """Queue handoff exports ahead of every other store, out of band.
+
+        Each holds its request's owner binding on this rank until it stopped
+        reading, so the consumer's first decode step waits for it. The step
+        that finished the prefill has completed on the device by now, so the
+        copy needs no event.
+        """
+        if self.kv_send_thread is None:
+            return
+        for request in requests:
+            self._export_ids.add(request.req_id)
+            self.kv_send_thread.add_stored_request(request.req_id)
+            self.kv_send_thread.add_priority_request(request)
+
     def build_connector_worker_meta(self) -> MooncakeStoreWorkerMetadata | None:
         if not self._finished_exports:
             return None
         finished = dict.fromkeys(self._finished_exports, 1)
+        failed = tuple(self._failed_exports)
         self._finished_exports.clear()
-        return MooncakeStoreWorkerMetadata(finished)
+        self._failed_exports.clear()
+        return MooncakeStoreWorkerMetadata(finished, failed)
 
     def _record_kv_connector_operation(
         self,
@@ -1539,6 +1641,8 @@ class MooncakeStoreWorker:
                 self._export_ids.discard(export_id)
                 self.kv_send_thread.delete_finished_stored_request(export_id)
                 self._finished_exports.append(export_id)
+                if self.kv_send_thread.take_export_failed(export_id):
+                    self._failed_exports.append(export_id)
 
         for req_id in meta.preempted_req_ids:
             self.kv_send_thread.delete_finished_stored_request(req_id)

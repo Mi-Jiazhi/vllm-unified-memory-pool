@@ -619,6 +619,33 @@ def _step_staging_rows_bound(
     return bound
 
 
+_miss_pages_memo: tuple | None = None
+
+
+def _step_miss_page_bound(
+    seq_lens_cpu, rows_per_request, topk, page_block, compress_ratio
+) -> int:
+    """step_miss_page_bound over the compressed lengths, once per step: the
+    page-addressed counterpart of _step_staging_rows_bound. CUDA graph
+    padding requests have length 0, so the arena only has to cover the real
+    ones."""
+    global _miss_pages_memo
+    key = (rows_per_request, topk, page_block, compress_ratio)
+    memo = _miss_pages_memo
+    if memo is not None and memo[0] is seq_lens_cpu and memo[1] == key:
+        return memo[2]
+    from vllm.v1.unified_kv.staging_provider import step_miss_page_bound
+
+    bound = step_miss_page_bound(
+        [-(-int(n) // compress_ratio) for n in seq_lens_cpu],
+        rows_per_request,
+        topk,
+        page_block,
+    )
+    _miss_pages_memo = (seq_lens_cpu, key, bound)
+    return bound
+
+
 class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
     """FlashMLA sparse MLA attention layer for DeepSeek V4 (CUDA)."""
 
@@ -2396,8 +2423,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             backend_publish=backend_publish,
             full_pages_per_request=full_pages_per_request,
         )
-        if getattr(unified_kv_config, "token_staging", False) and (
-            seq_lens_cpu is not None
+        if seq_lens_cpu is not None and getattr(
+            unified_kv_config, "token_staging", False
         ):
             submit_kwargs["step_row_bound"] = _step_staging_rows_bound(
                 seq_lens_cpu,
@@ -2406,6 +2433,16 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 block_size,
                 self.compress_ratio,
                 full_pages_per_request,
+            )
+        elif seq_lens_cpu is not None:
+            # One workspace partition holds any event here (the registry
+            # refuses finer staging units), so no staging_units claim.
+            submit_kwargs["step_page_bound"] = _step_miss_page_bound(
+                seq_lens_cpu,
+                num_decode_tokens // max(num_decodes, 1),
+                topk_indices.shape[-1],
+                block_size,
+                self.compress_ratio,
             )
         try:
             prepared = self._remote_staging_provider.submit(**submit_kwargs)
@@ -2421,6 +2458,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             submit_kwargs.pop("backend_publish", None)
             submit_kwargs.pop("full_pages_per_request", None)
             submit_kwargs.pop("step_row_bound", None)
+            submit_kwargs.pop("step_page_bound", None)
             # A provider that predates the field cannot publish on the
             # backend thread anyway; drop the P-domain intent with it.
             backend_publish = False

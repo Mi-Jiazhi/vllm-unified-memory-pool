@@ -8995,9 +8995,13 @@ class GPUModelRunner(
         from vllm.v1.unified_kv.config import get_unified_kv_config
         from vllm.v1.unified_kv.staging_registry import (
             register_csa_staging_providers,
+            resolve_staging_addressing,
+            resolve_staging_decode_rows,
             resolve_staging_index_topk,
         )
 
+        if get_unified_kv_config().split_attention_enabled:
+            resolve_staging_addressing(self.get_kv_cache_spec())
         unified_config = get_unified_kv_config()
         if unified_config.record_runtime_metrics:
             logger.warning_once(
@@ -9027,7 +9031,7 @@ class GPUModelRunner(
             max_model_len=self.max_model_len,
             index_topk=index_topk,
             staging_max_bytes=unified_config.staging_max_bytes,
-            max_decode_rows=unified_config.staging_max_decode_rows,
+            max_decode_rows=resolve_staging_decode_rows(self.vllm_config),
             retained_page_budget=unified_config.retained_page_budget,
             retained_ttl_events=unified_config.retained_ttl_events,
             replacement_enabled=unified_config.replacement_enabled,
@@ -9076,7 +9080,7 @@ class GPUModelRunner(
             ),
             retention_enabled=not unified_config.worker_page_placement,
             worker_page_placement=unified_config.worker_page_placement,
-            max_num_seqs=self.scheduler_config.max_num_seqs,
+            num_speculative_tokens=self.vllm_config.num_speculative_tokens,
         )
 
     def _get_attention_kv_cache_gid(self) -> int:

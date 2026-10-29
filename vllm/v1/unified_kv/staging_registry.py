@@ -6,9 +6,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from vllm.v1.unified_kv.policy import is_sparse_main_spec, is_token_sparse_mla_spec
 from vllm.v1.unified_kv.replacement import (
@@ -25,6 +25,10 @@ from vllm.v1.unified_kv.staging import (
     worker_workspace_layout,
 )
 from vllm.v1.unified_kv.staging_fetch import StagingPageGeometry
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.unified_kv.config import UnifiedKVConfig
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +171,32 @@ def get_registered_replacement_scratch_bytes() -> int:
     return _registered_scratch_bytes
 
 
-def staging_addressing_kwargs(config, max_num_seqs: int) -> dict[str, Any]:
+def resolve_staging_decode_rows(vllm_config: VllmConfig) -> int:
+    """Return the decode requests the staging arena must cover.
+
+    UNIFIED_KV_STAGING_MAX_DECODE_ROWS when set, else the largest decode batch
+    the scheduler may admit. CUDA graph padding is not counted: each step's
+    eligibility bound sums the real requests' own pages or rows, and a padded
+    request has none. The memory reservation and the registered arena must
+    both size from this, or the reservation under-counts.
+    """
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    configured = get_unified_kv_config().staging_max_decode_rows
+    if configured:
+        return configured
+    scheduler_config = vllm_config.scheduler_config
+    return max(
+        1,
+        min(
+            scheduler_config.max_num_seqs,
+            scheduler_config.max_num_batched_tokens
+            // (1 + vllm_config.num_speculative_tokens),
+        ),
+    )
+
+
+def staging_addressing_kwargs(config) -> dict[str, Any]:
     """compute_staging_geometry's addressing arguments for ``config``; the
     registration and the reservation estimate must pass the same ones."""
     if config is None or not getattr(config, "token_staging", False):
@@ -175,8 +204,77 @@ def staging_addressing_kwargs(config, max_num_seqs: int) -> dict[str, Any]:
     return {
         "addressing": "token",
         "full_pages_per_request": config.hot_max_swaps,
-        "max_num_seqs": max_num_seqs,
     }
+
+
+def auto_staging_addressing(
+    config: UnifiedKVConfig, kv_cache_specs: Iterable[object]
+) -> tuple[str, str, str | None]:
+    """Resolve ``staging_addressing="auto"`` for one consumer worker.
+
+    DeepSeek V4 stages token-addressed when the prerequisites hold, switching
+    an unset eviction policy to hot; everything else stays page-addressed.
+
+    Returns:
+        ``(staging_addressing, eviction_policy, reason)``; ``reason`` says why
+        a DeepSeek V4 consumer stays page-addressed, else None.
+    """
+    from vllm.v1.unified_kv.peer_fetch import ROW_LAYOUT_DSV4
+
+    if config.staging_addressing != "auto":
+        return config.staging_addressing, config.eviction_policy, None
+    main_specs = [spec for spec in kv_cache_specs if is_sparse_main_spec(spec)]
+    if not main_specs or any(
+        getattr(spec, "model_version", None) != "deepseek_v4" for spec in main_specs
+    ):
+        return "page", config.eviction_policy, None
+    policy = config.eviction_policy if config.eviction_policy_explicit else "hot"
+    missing = config.token_staging_missing(policy)
+    if config.peer_fetch_use_tma is False:
+        missing.append("UNIFIED_KV_PEER_FETCH_USE_TMA=1")
+    if any(int(spec.storage_block_size) != ROW_LAYOUT_DSV4[0] for spec in main_specs):
+        missing.append(f"UNIFIED_KV_CSA_STORAGE_PAGE_SIZE={ROW_LAYOUT_DSV4[0]}")
+    if missing:
+        return "page", config.eviction_policy, ", ".join(missing)
+    return "token", policy, None
+
+
+def resolve_staging_addressing(kv_cache_specs: Mapping[str, object]) -> None:
+    """Fix this worker's ``staging_addressing="auto"`` for the process.
+
+    Every reader (the memory reservation, the worker LRU, the peer-fetch
+    registration, the arena, the decode path) sees the resolved config, so
+    this runs before the first of them. A no-op once resolved, on producers
+    and without split attention.
+    """
+    from vllm.v1.unified_kv.config import (
+        get_unified_kv_config,
+        override_unified_kv_config,
+    )
+
+    config = get_unified_kv_config()
+    if (
+        config.staging_addressing != "auto"
+        or config.role != "consumer"
+        or not config.split_attention_enabled
+    ):
+        return
+    addressing, policy, reason = auto_staging_addressing(
+        config, kv_cache_specs.values()
+    )
+    if reason is not None:
+        logger.warning(
+            "Unified KV staging stays page-addressed on DeepSeek V4: token "
+            "addressing needs %s. Set UNIFIED_KV_STAGING_ADDRESSING=page to "
+            "silence this.",
+            reason,
+        )
+    override_unified_kv_config(staging_addressing=addressing, eviction_policy=policy)
+    logger.info(
+        "Unified KV staging addressing auto -> %s, eviction policy %s.",
+        addressing,
+        policy,
+    )
 
 
 def estimate_csa_staging_reserved_bytes(
@@ -184,8 +282,9 @@ def estimate_csa_staging_reserved_bytes(
     kv_cache_specs: Mapping[str, object],
     max_model_len: int,
     index_topk: int,
-    staging_max_bytes: int,
+    staging_max_bytes: int | None,
     max_decode_rows: int = 16,
+    num_speculative_tokens: int = 0,
     replacement_enabled: bool = False,
     replacement_scratch_pages: int = 0,
     partitions: int = 1,
@@ -229,6 +328,7 @@ def estimate_csa_staging_reserved_bytes(
         index_topk=index_topk,
         staging_max_bytes=staging_max_bytes,
         max_decode_rows=max_decode_rows,
+        num_speculative_tokens=num_speculative_tokens,
         **(addressing or {}),
     )
     scratch_bytes = 0
@@ -477,7 +577,7 @@ def register_csa_staging_providers(
     connector,
     max_model_len: int,
     index_topk: int,
-    staging_max_bytes: int,
+    staging_max_bytes: int | None,
     max_decode_rows: int = 16,
     retained_page_budget: int = 0,
     retained_ttl_events: int = 0,
@@ -496,13 +596,9 @@ def register_csa_staging_providers(
     backend_duplicate_sink: Callable[[int], None] | None = None,
     retention_enabled: bool = True,
     worker_page_placement: bool = False,
-    max_num_seqs: int = 0,
+    num_speculative_tokens: int = 0,
 ) -> int:
-    """Register one lightweight provider per C4A layer over one shared arena.
-
-    ``max_num_seqs`` sizes a token-addressed arena (see
-    :func:`staging_addressing_kwargs`).
-    """
+    """Register one lightweight provider per C4A layer over one shared arena."""
     from vllm.v1.unified_kv.config import get_unified_kv_config
     from vllm.v1.unified_kv.staging_provider import UnifiedKVStagingProvider
 
@@ -567,7 +663,8 @@ def register_csa_staging_providers(
         index_topk=index_topk,
         staging_max_bytes=staging_max_bytes,
         max_decode_rows=max_decode_rows,
-        **staging_addressing_kwargs(unified_config, max_num_seqs),
+        num_speculative_tokens=num_speculative_tokens,
+        **staging_addressing_kwargs(unified_config),
     )
     # The arena is reused sequentially by CSA layers.  Its capacity only needs
     # to cover one layer event, not the entire configured byte cap.  Keeping
@@ -789,16 +886,18 @@ def register_csa_staging_providers(
             lambda entry: _registry[entry.key.layer_name].evict_retained(entry)
         )
     logger.info(
-        "Registered %d Unified KV C4A staging providers over one %d-byte arena "
-        "(%d partitions, %s-addressed%s).",
+        "Registered %d Unified KV C4A staging providers over one %s-addressed "
+        "arena: %d decode rows x %d %s, %.1f MiB per event, %.1f MiB total "
+        "(%d partitions).",
         registered,
-        arena.total_bytes,
-        getattr(arena, "partitions", 1),
         geometry.addressing,
-        (
-            f", {geometry.max_rows_per_request} rows per request"
-            if geometry.token_rows
-            else ""
-        ),
+        max_decode_rows,
+        geometry.max_rows_per_request
+        if geometry.token_rows
+        else geometry.max_pages_per_request,
+        "rows" if geometry.token_rows else "pages",
+        geometry.total_bytes / (1 << 20),
+        arena.total_bytes / (1 << 20),
+        getattr(arena, "partitions", 1),
     )
     return registered

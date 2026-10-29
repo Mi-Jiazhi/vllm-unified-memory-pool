@@ -350,6 +350,44 @@ def test_owner_recv_delayed_acks_are_independent_per_request_and_rank(
         )
 
 
+def test_owner_recv_waits_for_handoff_export_gate(owner_recv_worker):
+    # A producer rank whose handoff export still reads answers each bind with
+    # no binding; the consumer keeps the request out of decode and re-asks.
+    states = [owner_recv_worker(rank=rank) for rank in range(2)]
+    for state in states:
+        assert state.worker.get_finished() == (set(), set())
+        state.ready()
+        assert state.worker.get_finished() == (set(), set())
+    for _ in range(3):
+        for state in states:
+            sent = len(state.outgoing)
+            state.notify(UKV_GPU_OWNER_BOUND, bindings=[])
+            assert state.worker.get_finished() == (set(), set())
+            assert set(state.worker._pending_owner_recvs) == {"req"}
+            assert state.outgoing[sent:] == [
+                (
+                    f"producer-rank-{state.worker.tp_rank}",
+                    UKV_GPU_OWNER_BIND,
+                    {
+                        "consumer_engine_id": "consumer",
+                        "consumer_tp_rank": state.worker.tp_rank,
+                        "consumer_tp_size": 2,
+                        "bindings": [
+                            {"prefill_request_id": 1, "request_generation": 3}
+                        ],
+                    },
+                )
+            ]
+    # Rank 0's export finished first; rank 1 still waits for its own.
+    states[0].owner_bound("req")
+    assert states[0].worker.get_finished() == (set(), {"req"})
+    assert states[1].worker.get_finished() == (set(), set())
+    assert set(states[1].worker._pending_owner_recvs) == {"req"}
+    states[1].owner_bound("req")
+    assert states[1].worker.get_finished() == (set(), {"req"})
+    assert all(state.processed == [[0]] for state in states)
+
+
 @pytest.mark.parametrize("conserve,demand", [(False, True), (True, False)])
 def test_owner_recv_disabled_gate_passes_through(owner_recv_worker, conserve, demand):
     state = owner_recv_worker(conserve=conserve, demand=demand)

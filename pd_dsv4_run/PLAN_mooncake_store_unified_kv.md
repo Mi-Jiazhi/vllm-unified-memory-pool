@@ -2,7 +2,7 @@
 
 2026-10-19 起草，同日按用户决定更新（§7）。前置工作：`pd_dsv4_run/PLAN_producer_prefix_cache_fix.md`（PC1 精确作废 + restore，已完成，未提交）。本文自包含，供新 session 接手执行。
 
-**执行现状（2026-10-19，详见 §9）**：M1（T0–T6）已实现并在 8×H20 上端到端验证：store 命中长度与本地 APC 相同，同实例与跨实例的字节核对 0 不同，精度在 A/A 内，TPOT 不变、TTFT/吞吐代价 <1%，store 命中的 TTFT 比重算低 79–86%；导出率在常规与顺序压力下 100%，并发压力下约 55%。实现与本文原设计有三处有意的偏离（§9.2）。M2（T7–T10）已实现并验证，见 §9.7、交接见 §9.9。2026-10-20：压力下第二轮本地复用消失的根因已查清（dense 窗口尾块保留 + prefill 临时分配的 LRU 驱逐，不是尾页强制 warm），见 §9.10；store export 的 P 改为默认只在 replay 边界保留窗口尾块、并修了 prompt 恰好落在边界时丢末尾尾块的问题，压力下第二轮本地复用 8/8、导出覆盖 99%，见 §9.11。之后：partial 尾页对所有部署强制 warm（不强制时 D 每步从 P 读到陈旧的 decode 写入项，§9.12）；窗口尾块默认改为每 4096 token 一处（共享前缀最多少命中 4,095 token，压力下与只留 replay 边界相当，§9.13）。
+**执行现状（2026-10-21，详见 §9）**：M1（T0–T6）已实现并在 8×H20 上端到端验证：store 命中长度与本地 APC 相同，同实例与跨实例的字节核对 0 不同，精度在 A/A 内，TPOT 不变、TTFT/吞吐代价 <1%，store 命中的 TTFT 比重算低 79–86%；导出率在常规与顺序压力下 100%，并发压力下约 55%。实现与本文原设计有三处有意的偏离（§9.2）。M2（T7–T10）已实现并验证，见 §9.7、交接见 §9.9。2026-10-20：压力下第二轮本地复用消失的根因已查清（dense 窗口尾块保留 + prefill 临时分配的 LRU 驱逐，不是尾页强制 warm），见 §9.10；store export 的 P 改为默认只在 replay 边界保留窗口尾块、并修了 prompt 恰好落在边界时丢末尾尾块的问题，压力下第二轮本地复用 8/8、导出覆盖 99%，见 §9.11。之后：partial 尾页对所有部署强制 warm（不强制时 D 每步从 P 读到陈旧的 decode 写入项，§9.12）；窗口尾块默认改为每 4096 token 一处（共享前缀最多少命中 4,095 token，压力下与只留 replay 边界相当，§9.13）。2026-10-21：AgentX p128 上复用率 79% 的主因不是 store 容量，而是 **producer APC 驱逐环溢出清空整个前缀缓存**（加行元数据 arena 64 MiB 装不下并发安装）；环扩到 2^23、arena 按请求表整份分配后，导出成功 250 → 449（10 s）/ 532（60 s），复用 79.4% → 83.8% / 86.6%，见 §9.14。
 
 **目标**：P/D 分离 + unified KV（conserve pool）下，把一个请求结束后的完整前缀（prompt，以及可复用的生成内容）写进 Mooncake store，使后续请求（包括其他 P 实例，含 TP 规模不同的实例，§3.9）从 store 命中，减少 prefill 计算。
 
@@ -802,3 +802,324 @@ D 不受影响（没有 producer APC）。不开 store export 的 unified KV pro
 
 1. 不开 store export 的 unified KV producer 是否也默认稀疏（§9.10 的机制与 store export 无关；这类部署在压力下同样会丢 handoff 时释放的边界尾块）。
 2. 跨 TP 验证需要多于 8 卡的环境。
+3. AgentX 导出覆盖与复用：见 §9.14（环溢出与行 arena 已修；60 s restore 超时在修后变为净收益）。
+
+### 9.14 AgentX p128：导出覆盖与复用率（2026-10-21）
+
+报告：`pd_dsv4_run/mooncake_store_20261019/agentx_store_p128_report.html`（`runs/sweep_store_20261020_1152`、`runs/sweep_store1t_t60_20261020_1802`）。结论是 store 收益确定、容量不是瓶颈（0 淘汰），复用 79.4% 对上 baseline 93% 的缺口主要是导出覆盖约 43%，并指向"P 在 handoff 后持有 g0 / 窗口尾块直到 restore"或修 T10 repair。
+
+**实测拆解（256 GB、restore 超时 10 s）**：prepare 时 301 次 `repair_window_tail_lost`，commit 时 208 次 `unpinnable_page:group=0`；二者高度重合。成功导出的 restore 中位耗时 2.5 s，失败的 4.5 s。但整档还有 **56 次 producer APC 驱逐环溢出**，合计清空约 1.44 M 个缓存块（第一次就清了 233,777）；store 关的同负载 0 次溢出。溢出后 60 s 窗口内 skip:ok ≈ 154:16，溢出是导出失败的主因，不是"慢 restore 自然挤掉 g0"本身。
+
+**原理**。consumer writeback 覆写 P 上某一层的槽位后，必须精确作废该 `(group, block)` 的前缀键。引擎把事件写进每 rank 一个有界环，P 的 worker 每步 drain；环满则丢弃通知、调度器只能整池清空。默认容量 2^18：每步最多约 24 × 300 条 writeback，AgentX 下 P 一步可到数秒，环被灌满。清空后 handoff 时释放的 g0 / 窗口尾块立刻失去 key，restore 提交时钉不住 → 整请求不导出。扩 store 到 1 TB、超时到 60 s 无效：溢出照旧，超时只把失败从 restore 挪到钉页。
+
+第二道天花板：行元数据 arena 默认 64 MiB。256K 上下文下一 chunk ≈ 4096 页 × 21 层 × 8 B ≈ 688 KiB，只能装约 97 个已安装请求。环修后 D 并发升高，arena 先满（`row metadata arena is full with 97 live request chunks`），EngineCore 崩溃。
+
+**改动**（未提交；AgentX 用冻结树 `trees/headring` = `headfix` + `ring_fix.diff`）：
+
+| 位置 | 改动 |
+|---|---|
+| `vllm/v1/unified_kv/config.py` | `swapped_ring_capacity`（`UNIFIED_KV_SWAPPED_RING_CAPACITY`，默认 2^23）；`row_metadata_max_bytes` 默认 `None`（按请求表整份分配，0=不封顶，显式值仍可用） |
+| `vllm/v1/unified_kv/peer_fetch.py` | 环按配置分配；drain 向量化（`.cpu()` + nonzero 找洞）；积压日志；`row_metadata_arena_bytes()` |
+| `nixl/peer_fetch_negotiation.py` | 每 host drain 后对原始 entry 去重再解码 |
+| 测试 | `test_swapped_ring_capacity_*`、`test_row_metadata_cap_*`、`test_drain_takes_a_wrapped_backlog_*`、`test_negotiator_evicts_each_overwritten_slot_once` |
+
+环默认 8,388,608 条 / rank（约 32 MiB int32）；256 × 4096 × 21 × 8 ≈ 168 MiB 的 arena。环境变量可覆盖。
+
+**端到端**（同 AgentX p128、`ukv-store`、256 GB RDMA store、`VLLM_PREFIX_CACHE_RETENTION_INTERVAL=4096`；`headring`）：
+
+| 运行 | 溢出 / fatal | 成功导出 | 钉不住 | restore 失败 | 复用（本地+store） | 重算 | 因未导出多算 | 吞吐 tok/s | TTFT 均值 |
+|---|---|---|---|---|---|---|---|---|---|
+| 报告 store 开（10 s） | 56 / 0 | 250 | 210 | 128 | 79.4%（5.1+74.2） | 20.6% | 5.7% | 182.4 | 293 s |
+| 报告 1 TB + 60 s | 90 / 0 | 232 | 304 | 0 | 79.5% | 20.5% | 5.5% | 164.0 | 355 s |
+| 只修环（10 s，中途 arena 崩） | 0 / 1 | 388 | 29 | 192 | 82.8%（34.3+48.5） | 17.2% | 2.8% | — | — |
+| 环 + arena（10 s）`sweep_ringarena_*` | 0 / 0 | 449 | 22 | 194 | **83.8%**（42.9+40.9） | **16.2%** | **2.6%** | **210.4** | **233 s** |
+| 环 + arena（60 s）`sweep_ringarena_t60_*` | 0 / 0 | 532 | 146 | **0** | **86.6%**（36.3+50.3） | **13.4%** | **0.7%** | **214.1** | **219 s** |
+
+- 环积压峰值 0.71 M（10 s）/ 1.37 M（60 s）/ 1.07 M（只修环），是旧容量 262,144 的 2.7–5.2 倍，新容量 8.39 M 下最高用到约 16%，从未溢出；行 arena 实测 `row_metadata_max_bytes=176160768`。60 s 档 P 的 KV 占用峰值 78.6%（10 s 档 46.6%）：长 restore 让请求在 P 上停留更久。
+- 60 s 钉不住变多（长 restore 仍会挤掉 g0），但 restore 全部提交，总导出与复用都更好；报告里"放宽超时没用"是溢出掩盖后的结论，修后不成立。
+- 本地命中从 5% 回到 36–43%：不再被周期性整池清空。store 命中占比下降是本地能留住前缀，不是 store 变差。
+- 相对报告 store 开：吞吐 +15–17%，TTFT −20–25%，完成请求 462 → 534 / 547。相对 store 关仍是约 ×2.3 吞吐。
+- 与每轮都导出成功的理论上限（约 91.5%）还差约 5 个点；60 s 下因未导出多算只剩 0.7%，其余主要是新增内容与未归因口径。
+
+**CPU 回归**：最终代码跑全量 `regress.sh`：1,962 通过，86 失败 + 2 错误，与基线的 88 个完全相同；`tests/kernels/test_unified_kv_peer_fetch.py -k "swapped or ring"`（GPU）5 通过。ruff 对改动文件通过。完整报告：`pd_dsv4_run/mooncake_store_20261019/agentx_ring_fix_report.html`（`scripts/render_ring_report.py` 生成）。
+
+**决定**：
+
+1. 默认 `UNIFIED_KV_SWAPPED_RING_CAPACITY=2^23`、`UNIFIED_KV_ROW_METADATA_MAX_BYTES` 未设时按请求表整份分配。
+2. AgentX 这类过载 + 长 restore 负载上，restore 超时 60 s 优于 10 s（导出与复用都更好）；引擎默认仍 10 s，由部署覆盖。
+3. §9.9 第 2 条（handoff 后持有边界页直到 restore）在 AgentX 上暂不优先：修环 + arena + 60 s 后未导出损失已到 0.7%。若要逼近 91.5% 上限，再考虑持有或加强 repair。
+
+**下一步**：
+
+1. 人工 review 后提交环与 arena 改动（含 bundle 联合解析若尚未提交）。
+2. ~~把 §9.14 的结果写成 HTML 报告~~：已完成，`agentx_ring_fix_report.html`。
+3. 不开 store export 的 producer 是否默认稀疏；跨 TP 验证（同前）。
+
+### 9.15 handoff 时导出完整 prompt，绑定确认闸门（2026-10-24）
+
+计划：`pd_dsv4_run/PLAN_store_export_at_handoff.md`；结果摘要与下一步：`pd_dsv4_run/REPORT_store_export_at_handoff.md`。§9.14 之后剩下的缺口是导出覆盖率（headsr3：66%，197/232 次放弃是 g0 页在 decode 期间被淘汰）。prompt KV 在 prefill 结束时就已确定，store 按前缀内容哈希建 key，所以可以在 handoff 时就导出；唯一的风险是导出从物理块异步读取，而守恒池的 swap 会把另一个逻辑页写回同一个 P 块（冷 CSA 页是唯一的写回落点），store 无作废通道。D 拿到 `OWNER_BOUND` 之前不发 fetch、不 swap、不写回，所以 P 在本 rank 的这次写入读完之前不确认绑定即可保证快照是 prefill 的原始字节。
+
+**改动**（未提交；AgentX 用冻结树 `trees/headho` = `headsr` + `headho/handoff_export.diff`，17 个文件）：
+
+| 位置 | 改动 |
+|---|---|
+| `vllm/v1/unified_kv/config.py` | `store_export_at_handoff`（`UNIFIED_KV_STORE_EXPORT_AT_HANDOFF`，默认 0；producer 上要求 `STORE_EXPORT`、`PRODUCER_APC`、守恒池、peer fetch，与 `PRODUCER_C4A_PERMUTE` 互斥，fail-closed；consumer 上惰性）、`store_export_tail_segments`（原 `os.environ`，默认 2，≥ −1）、`store_export_gate_expect_timeout_s`（默认 60，须在 (0, 300)） |
+| `vllm/v1/unified_kv/export_gate.py`（新） | 进程内闸门 `EXPECTED → IN_FLIGHT → RELEASED`：negotiator 侧 `hold / may_bind / forget`（按 prefill_request_id），Mooncake 发送线程侧 `start / finish`（按 request_id）；只有 EXPECTED 有保险丝，超时放行后 `start()` 拒绝；IN_FLIGHT > 30 s 打 error 不放行；放行时记 `UKV handoff export gate released: request=%d waited_s=%.3f`；`UKV_INJECT_HANDOFF_GATE_OFF=1`（负对照） |
+| `vllm/v1/unified_kv/finalize.py` | `UnifiedKVHandoffPrefix`（与 `UnifiedKVFinalizedPrefix.pin` 共用钉页 helper） |
+| `vllm/v1/core/sched/scheduler.py` | `_free_request`：连接器延迟释放、状态 `LENGTH_CAPPED / STOPPED`、有 producer handoff 时 `on_unified_kv_handoff`，排队成功再 `hold_peer_fetch_binding`（与页表同一次 `_free_request` 入队） |
+| `vllm/v1/engine/core.py`、`vllm/v1/worker/gpu_worker.py` | eager 推送：`apply_peer_fetch_installs_now(installs, removals, export_holds)`，随后 `submit_handoff_exports_now(exports)` |
+| `kv_connector/v1/base.py`、`multi_connector.py`、Nixl / Mooncake `connector.py` | 四个新钩子及转发（MultiConnector 按子连接器拆分 eager 导出） |
+| `nixl/base_scheduler.py`、`metadata.py`、`pull_worker.py` | `_pending_peer_fetch_export_holds`：`pop_pending_peer_fetch_installs` 与 `build_connector_meta` 两条路径与页表同行；`retire_prefill_request_id` 取消尚未推送的 hold |
+| `nixl/peer_fetch_negotiation.py` | `apply_page_table_updates` 处理 holds / removals → `forget`；`_handle_owner_bind` 在写 `_request_owners`、装行之前检查 `may_bind` |
+| `mooncake/store/scheduler.py` | `on_unified_kv_handoff`（`boundary = prompt // 256 * 256`，full / partial 组全部页严格，窗口 / state 组 replay 尾严格 + 末尾 2 段 checkpoint 尾尽力而为）；finalize 对已覆盖的原始请求 `reason=covered_at_handoff phase=finalize`；`resolve_export_masks` 统计所有组的缺页（`missing_by_group=`）；日志行尾 `phase=handoff/full`；worker 报告写入不完整（`failed_exports`）时删掉覆盖记录，finalize 回退完整导出；覆盖记录 TTL 3600 s |
+| `mooncake/store/worker.py`、`data.py` | `_SendQueue`：handoff 导出排在所有普通写入之前（彼此 FIFO）；发送线程读之前 `start()`、结束 `finish()`；`ReqMeta.handoff_of`；`UKV_INJECT_HANDOFF_PUT_DELAY_MS` |
+| 文档 | `docs/design/unified-kv-conserve-pool-writeback.md` §3.10 与 §6.1 |
+| 测试 | `tests/v1/unified_kv/test_export_gate.py`、`test_handoff_export.py`（新）；`test_mooncake_store_export.py` +14、`test_warm_release.py` +1、`test_nixl_unified_kv_batching.py` +1、`test_peer_fetch_install_flush.py`（3 元组、holds、退役取消、导出提交）、`test_config.py` +3 |
+
+harness：`scripts/start_ukv_4p4d.sh`（`headho`；`UKV_STORE_EXPORT_AT_HANDOFF` / `UKV_STORE_EXPORT_TAIL_SEGMENTS` 只透传给 P）、`run_case.py`（`env_overrides`）、`store_report.py`（按 phase 统计、导出覆盖率、闸门等待 p50 / p90 / max、过期 / 丢弃 / 不完整计数；旧日志按 `full`）、`export_loss.py`；仓库内 `gap_analysis/attrib.py`、`bucket_export.py`（按请求而非按行统计）、新增 `xfer_time.py`；smoke 驱动 `tailfork_driver.py`、`siblings_driver.py`、`wbprobe_driver.py`、队列 `queue_ho.sh`；`hooks/sitecustomize.py` 新增 `UKV_INJECT_PUT_FAIL=handoff|all`、`UKV_GATE_TRACE=1`。
+
+**与计划的偏离**：
+
+1. 开关只在 producer 角色上校验：`run_pd.sh` 把尾部参数同时导出给 P 和 D，D 没有 producer APC，按计划的 fail-closed 会让 D 起不来；consumer 上开关不起作用（钩子只对 producer handoff 生效）。
+2. 写入失败（含闸门超时后拒绝启动、put 部分失败、异常）由 worker 在 `MooncakeStoreWorkerMetadata.failed_exports` 里报告，调度器删掉 `_handoff_exports` 记录，让 finalize 回退完整导出（计划只说按记录跳过）。
+3. `finish()` 在发送线程读完时立即调用，而不是等主线程 `get_finished` 看到 `stored_requests == 0`，闸门不再受 P 步长影响。
+4. T11（generated 只导后缀、跳过 repair）未做：本负载 repair 为 0，generated 导出在原始 prompt 已覆盖时靠 `save_exists` 去重。
+5. S3 用并发负载（`concurrency_driver.py` `distinct:16:8000 multiturn:8:12000 abort:8:12000`，P 38000 块）而不是 `pressure_store_driver.py`：后者是串行的，请求 decode 期间没有别的分配，复现不出淘汰。
+
+**单测与回归**：Mooncake 导出 / coordinator 61 通过（基线 47）；绑定协议 50 通过（基线 48）；`tests/v1/kv_connector/unit -k "mooncake or nixl"` 失败集合与基线完全相同（28 失败 + 7 个缺 `ray` 的收集错误）；`regress.sh` 1,992 通过，86 失败 + 2 错误，与 88 个已知失败完全相同（基线文件的 grep 要限定 `^(FAILED|ERROR) tests/`，否则会把日志里的 `ERROR` 行算进去）；`tests/kernels/test_unified_kv_peer_fetch.py -k "swapped or ring"` 5 通过；ruff 对改动只剩既有问题。
+
+**smoke**（工作区，`run_pd.sh`，conserve + APC + restore + store，置换关，每次 `UKV_STORE_FRESH=1`）：
+
+| 用例 | 结果 |
+|---|---|
+| S1 字节核对（`HO_S1`，export_driver 12K / 32K / 44K） | store 命中 12032 / 31232 / 44032 = 本地命中；store 加载页与 prefill 安装页 119,756 / 310,856 / 438,256 页全部一致；put / get 29,849 键 0 差异；TV miss vs store 0.085 / 0.040 / 0.046（A/A 内）；handoff 写入 0.16–0.49 s，闸门等待全部 0 s，finalize 全部 `covered_at_handoff` |
+| S2 多轮（`HO_S2`，`UKV_MT_RESET=1`） | 第二轮 store 命中 12544 / 12032 / 31744 / 31232，覆盖上一轮的 answer（generated 导出）或 prompt 边界；put / get 0 差异。chat 模式第二轮首 token TV ≈ 0.8 是既有现象（`m2_v4` 0.59、`m2_v8` 0.42，同样首 token 即分叉），thinking 0.08 / 0.22 |
+| S3 池压力（`HO_S3_0` / `HO_S3_1`） | 开关 0：finalize 严格放弃 8 次（g22 × 6、g1 × 2）。开关 1：64 次 handoff 导出 0 严格放弃，56 个原始请求全部 `covered_at_handoff`；唯一一次放弃是 generated 合成导出（21 个 C4A 组各缺 7 页，新日志列出全部组）；256 次闸门放行全部 0 s，handoff 写入 p50 0.38 s / p90 1.85 s |
+| S4 尾部分叉（`HO_S4_0` / `HO_S4_1`，A ≈ 19.5K，B 在 A 末尾前约 200 token 分叉） | 两个文档、两个开关，B 的 store 命中都是 16384 = 期望值，本地命中 0。第一次开关 0 的 doc 1 为 0 是驱动的等待判定被上一个 B 的异步 restore 计数误触发，修正（每个 B 之后也等它 settle）后重跑通过 |
+| S5 闸门（44K，1024 输出，`PAGE_HASH_ALL`） | 见下 |
+| S6 并发兄弟（`HO_S6_0` / `HO_S6_1`，共享 16K 文档 + 各自 1.5K 后缀，B 在 A 首 token 后立即发出） | A 仍在解码时，开关 0：B 的 store 命中 0 / 0；开关 1：12288 / 12288 |
+| S7 故障 | ① abort（`HO_S7a`，`UKV_GATE_TRACE=1`）：96 次 hold / 96 次 forget，结束时每个 rank 闸门表为空，P KV 占用 0.0%，0 次过期。② restore 失败：0.5 s 超时下空闲 restore 只需 0.06–0.08 s，7 个全部提交（`HO_S7b`）；改 0.01 s（`HO_S7b2`）后 7 个全部 `rejected`（`remote_cancelled`），没有任何 finalize，store 阶段仍满命中 12032 / 31232 / 44032（只靠 handoff 写入），P KV 0.0%。③ handoff 写入失败（`HO_S7c`，`UKV_INJECT_PUT_FAIL=handoff`）：68 次注入失败，3 个 handoff 导出报告不完整 → finalize 对这 3 个原始请求回退完整导出；24 次闸门正常放行、0 过期、D 0 次绑定超时；store 阶段满命中，0 页差异，put / get 0 差异 |
+
+**S5 闸门与负对照**。D 的初始 READ 不等绑定，但守恒下 P 在 D 的 `OWNER_BIND` 到达时才安装行表并确认；开 `PAGE_HASH_ALL` 时这一步要哈希约 11 万页 / rank，约 10 s，所以 D 在 handoff 后约 11 s 才开始解码。注入延迟 3 s、8 s 的负对照（`HO_S5b`、`HO_S5b2`、`HO_S5b3`）里导出在 D 解码之前就读完了，0 差异，不能说明问题（`wbprobe_driver.py` 测到这一请求 D 共提交 761,673 次 writeback，restore 也搬回了约 225 MB 被换走的页）。把延迟加到 15 s，读取落在 D 解码约 5 s 处：
+
+| 运行 | 闸门 | 与 prefill 不一致的 store 页 | put / get | miss TTFT |
+|---|---|---|---|---|
+| `HO_S5b4` 负对照 | 关 | **23,876 页**，全部在 g1–g21（C4A，写回落点） | 4,400 次 get 与 put 不一致（写入期间字节在变） | 20.4 s |
+| `HO_S5a2` | 开 | **0** / 438,256 | 0 差异 | 35.3 s（等待 14.5–21.7 s） |
+| `HO_S5a`（3 s） | 开 | 0 / 438,256 | 0 差异 | 22.9 s（第二个请求等待 2.45 s） |
+
+负对照只在写回落点组出错，与 `PLAN_store_export_at_handoff.md` §2.2 的 ABA 分析完全一致；闸门开时同一条件下 0 差异。
+
+**AgentX p128**（冻结树 `headho`，`ukv-store`，256 GB RDMA store，restore 超时 60 s，`VLLM_PREFIX_CACHE_RETENTION_INTERVAL=4096`，单次运行；E1 `runs/sweep_headho_t60_20261024_1102`、E2 `runs/sweep_headho_all_t60_20261024_1240`、E0 `runs/sweep_headho_off_t60_20261024_1532`）：
+
+| 发送窗口内 | headsr3（参照） | **E1** handoff，尾 2 段 | E2 handoff，全部尾 | E0 开关关 |
+|---|---|---|---|---|
+| 本地 / store 命中 | 27.1 / 59.9% | 26.4 / 62.3% | 11.3 / 65.9% | 33.4 / 55.7% |
+| 总复用 | 87.0% | **88.7%** | 77.2% | 89.1% |
+| 导出 handoff / full 排队；严格放弃 | 0 / 459；232 | 727 / 0；**0** | 699 / 0；2 | 0 / 461；229（g0 205、g22 12、g1 7、g32 5） |
+| 导出覆盖率（已提交 restore 中原始请求有导出） | 66.3% | **99.9%** | 99.7% | 66.7% |
+| 因未导出多算（`export_loss.py`） | 2.4% | **0.1%** | 0.1% | 1.6% |
+| 闸门等待 p50 / p90 / max（次数） | — | 0 / 0 / 0 s（2,908） | 0 / 0 / 0 s（2,796） | — |
+| 闸门过期 / 慢写 / 丢弃 / 不完整 | — | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | — |
+| 导出完成（含上报）p50 / p90 / max | 4.5 / 17.2 / 41.7 s（finalize） | 4.8 / 17.1 / 45.7 s | 2.8 / 15.9 / 38.0 s | 4.7 / 26.5 / 49.4 s（finalize） |
+| restore 提交 / 失败 | 692 / 0 | 710 / 10 | 691 / 2 | 691 / 4 |
+| restore 耗时 p50 / p90 / p99 | 5.1 / 16.4 / 34.6 s | 5.8 / 20.3 / 51.9 s | 4.1 / 24.0 / 40.2 s | 5.4 / 24.0 / 43.2 s |
+| 完成请求 / 吞吐 tok/s / TTFT 均值 | 560 / 217.4 / 207 s | 588 / **234.1** / **184 s** | 561 / 223.1 / 228 s | 563 / 223.6 / 209 s |
+| P KV 均值 / 峰值 | 62.5 / 93.0% | 63.2 / 99.3% | 78.1 / 100% | 59.0 / 99.1% |
+| D `nixl_xfer_time` p50 / p90 | 161 / 300 ms | 168 / 393 ms | 158 / 303 ms | 158 / 299 ms |
+| store 峰值 / 淘汰 | 74.6 GB / 0 | 87.1 GB / 0 | 138.8 GB / 0 | 74.9 GB / 0 |
+
+三档都是 0 致命错误、0 次环溢出、0 次 `owner binding timed out`、AIPerf 0 错误。
+
+按时段（`time_slices.py`；括号内为该时段导出成功率 / 每次导出平均丢弃的 checkpoint 尾页数，`bucket_export.py`）：
+
+| | 0–10 min | 10–20 min | 20–30 min |
+|---|---|---|---|
+| headsr3 | 91.9%（97% / 35） | 85.4%（56% / 67） | 80.2%（46% / 68） |
+| E1 | 92.0%（100% / 30） | 90.7%（100% / 78） | 83.2%（100% / 89） |
+| E2 | 92.9%（100% / 1290） | 81.2%（99% / 1740） | 58.9%（100% / 1737） |
+| E0 | 92.1%（100% / 35） | 88.6%（77% / 59） | 84.8%（29% / 85） |
+
+缺口模型（`tails_model.py`，新增"只有末尾 2 段 checkpoint 尾"一档，与 E1 的导出一致）：
+
+| | 理想 | 只有 replay 边界 | + 末尾 2 段尾 | + 全部尾 | 实测 |
+|---|---|---|---|---|---|
+| headsr3 | 92.3% | 83.3% | 88.4% | 88.9% | 87.0% |
+| E1 | 92.5% | 88.3% | 92.0% | 92.3% | 88.7% |
+| E2 | 92.8% | 88.2% | 92.1% | 92.4% | 77.2% |
+| E0 | 92.3% | 84.9% | 90.0% | 90.4% | 89.1% |
+
+（均按实际导出；E1 / E2 的"每个请求都导出"与之相差 ≤ 0.3 个点。模型只算 store 能给的；E0 的本地缓存在它之上又补了约 4 个点，E1 没有。）
+
+**读法**：
+
+- 噪声比计划假设的大：E0 与 headsr3 代码路径相同（只多了发送队列与日志），复用 89.1% vs 87.0%，相差 2.1 个点，导出行为则完全复现（覆盖率 66.7% vs 66.3%，g0 放弃 205 vs 197）。所以单次运行的复用差异在 ±2 个点内都不能下结论。
+- 导出覆盖问题已解决：E1 每个时段 100% 导出、0 严格放弃，因未导出多算 1.6–2.4% → 0.1%。闸门 2,908 次放行全部是 0 s：D 第一次发 `OWNER_BIND` 时本 rank 的写入总是已经结束（D 自己的初始 READ 比写入长），所以 handoff 导出没有拖慢解码起步。
+- 但总复用没有超出噪声：E1 88.7%、同日 E0 89.1%。两者都比理想（92.3–92.5%）低约 3.3 个点，原因不同：E0 的 store 只能到 84.9–90.0%（三分之一请求未导出），本地前缀缓存在其上补了约 4 个点（本地 33.4%）；E1 的 store 能到 92.0%，实测只兑现 88.7%，本地缓存（26.4%）没有额外补充。E1 的缺口主要在 checkpoint 尾：40% 的导出丢了尾页，且随时间增加（每次 30 → 78 → 89 页）——尾页在 prefill 过程中就被释放回空闲队列，P 占用高时（后 10 分钟均值 89%）到 handoff 时已被挤掉；在可归因的调度事件里，尾部那一份收益约兑现 60%（headsr3 约 72%）。
+- 吞吐 / TTFT：E1 234.1 tok/s、184 s，E0 223.6、209 s，E2 223.1、228 s（E1 比 E0 +4.7% / −12%，完成请求 588 vs 563）；方向一致但同样是单次运行。
+- 钉页成本：钉页要等 scheduler 在步边界收到所有 worker 的完成上报才释放，P 步长在这个负载下常有 30–80 s 的停顿（headsr3、E0 同样有），所以"导出完成"p90 17 s、最长 46 s，而 smoke 里实际写入只需 0.2–2 s。E1 的钉页块·秒是 headsr3 的 1.4–2.9 倍（headsr3 只导出了 2/3 的请求）。P KV 峰值 E1 99.3%，但 E0 也是 99.1%，headsr3 的 93.0% 是那一次运行偏低，不是 handoff 导出带来的。
+- 全部尾（E2）明显更差：每次导出要钉上千个窗口 / state 页，P 均值占用 78%，后期接近满池，出现重算与抢占（prefix 查询 51.1 M，多于 E1 的 47.2 M 但完成请求更少），复用 77.2%，与 §9.13 之前"全部尾"的结论一致。
+- restore 失败：E1 10 个、E0 4 个、E2 2 个（headsr3 0 个），都是 P 长停顿期间超时或被取消，开关关时同样出现。E1 的 10 个集中在 12:16:10–20 一次约 40 s 的停顿，且都已在 handoff 导出（`rejected:exported_handoff`），不损失 store 复用。restore p99 E1 51.9 s、E0 43.2 s、E2 40.2 s。D 的 `nixl_xfer_time` p90 E1 393 ms，E0 / E2 / headsr3 都约 300 ms；只有 E1 一档偏高，可能是 store 写入与 D 读取共用网卡（风险 2），也可能是 E1 负载更高（完成请求最多），单次运行无法区分。
+
+**验收对照（§7.4，E1 对比 headsr3）**：
+
+| 条件 | 结果 |
+|---|---|
+| 0 致命 / 0 环溢出 / 0 绑定超时 / AIPerf 0 错误 | 通过 |
+| restore 提交率不低于 headsr3（692/692） | **未通过**：710/720（开关关的 E0 也有 4 个失败；这 10 个已在 handoff 导出） |
+| handoff 严格放弃 ≤ 1%；覆盖率 ≥ 97% | 通过：0%；99.9% |
+| 闸门 p90 ≤ 1 s、max ≤ 30 s、0 次 EXPECTED 超时 | 通过：0 / 0 s，0 次 |
+| S1、S3、S5-① 0 差异；S5-② 复现差异；TV 在 A/A 内；S7 无泄漏无误命中 | 通过（S5-② 需 15 s 延迟，见上） |
+| 吞吐 ≥ 210、TTFT 均值 ≤ 225 s | 通过：234.1、184 s |
+| P KV 峰值 ≤ 95% | **未通过**：99.3%（E0 开关关也是 99.1%） |
+| store 0 淘汰 | 通过 |
+| 目标：复用 ≥ 90% | 未达到：88.7%（headsr3 87.0%，同日 E0 89.1%） |
+| 目标：后 10 分钟 ≥ 86% | 未达到：83.2%（headsr3 80.2%，E0 84.8%） |
+| 目标：模型"按实际导出"与实测差 < 2 点 | 未达到：3.3 点（2 段尾模型 92.0%） |
+| 目标：D `nixl_xfer_time` p90 恶化 ≤ 20% | 未达到：+31%（E2 +1%，E0 0%） |
+
+**E0（开关关）**：同一冻结树、开关关，导出行为与 headsr3 一致（覆盖率 66.7%，`unpinnable_page:group=0` 205 次，0 handoff 行、0 闸门记录），即回滚路径（§9）有效；复用 89.1% 与 headsr3 的 87.0% 相差 2.1 个点，就是本负载的单次噪声量级。
+
+**结论**：
+
+1. 闸门正确且必要：负对照在写入期间写回发生时稳定产生错误命中（23,876 页，只在写回落点组），闸门开时 0 差异；p128 下闸门从未真正拖慢 D（等待全为 0 s）。
+2. handoff 导出把导出覆盖率从 66% 提到 99.9%，未导出损失从 1.6–2.4% 降到 0.1%，不再依赖 restore 提交（restore 失败的请求也已在 store 里）。但在 AgentX p128 单次运行上，总复用没有超出噪声（E1 88.7% vs 同日 E0 89.1%）：开关关时本地前缀缓存补上了大部分未导出的损失。吞吐 / TTFT 在 E1 最好，需重复确认。
+3. 尾 2 段（E1）是可用配置，全部尾（E2）不可用。
+4. 剩余约 3.3 个点的缺口（两种配置都有）在 checkpoint 尾页与 P 驻留：尾页在 prefill 中途就被释放，handoff 时已有一部分被挤掉；钉页按 P 步长释放带来额外驻留。
+
+**下一步**：
+
+1. 人工逐行 review 后提交（commit 需带 AI 协助 trailer）。
+2. 钉页按写入完成即释放：现在 lease 要等 P 的步边界收到所有 worker 的完成上报（p90 17 s），而写入本身只需 0.2–2 s；把完成通知改成带外（或在 EngineCore 主循环里轮询）可以直接降低 P 驻留。
+3. checkpoint 尾在 prefill 中途导出：窗口 / state 页没有写者，释放前就可以写进 store（或在释放时钉住），不必等到 handoff。
+4. 在同一负载上再各跑一次 E1 / E0，分辨复用、吞吐 / TTFT 与 D `nixl_xfer_time` 的差异是否超出噪声；若 D 传输时间的恶化可复现，考虑 handoff 写入限速或错开网卡。
+
+### 9.16 checkpoint 尾在计算它的那一步钉住并写入 store（2026-10-25）
+
+计划：`pd_dsv4_run/PLAN_store_checkpoint_step_write.md`。§9.15 之后剩下的缺口在 checkpoint 尾：分块 prefill 中，滑窗 / 压缩器 state 组每 4096 token 的 checkpoint 尾在窗口滑过时就被 `free_blocks` 回空闲队列，handoff 导出只能事后按哈希找，P 越满找到的越少（E1 40% 的导出丢尾页，30 → 78 → 89 页/次）。这些页在 P 上没有写者，字节在被计算的那一步之后就不再变，唯一的风险是物理块被重新分配；所以在它被释放之前钉住、写进 store、写完再放，就从"尽力而为"变成"确定写入"。
+
+**T0 核实**：
+
+1. g32–41（`CompressorStateCache`）的 spec 是 `SlidingWindowMLASpec`，走 `SlidingWindowManager`；每个 token 按 slot_mapping 写自己的一格状态（`save_partial_states`），不是原地更新的递归状态，钉页即可保证字节不变。
+2. worker 写前 `batch_is_exist`，已存在的键不再 put：handoff 导出与按步写同一页不会重复传字节，T5 不需要。
+3. 完成上报沿用 `finished_exports` / `failed_exports`，与 finalize / handoff 导出同一路径。
+
+**改动**（未提交；AgentX 用冻结树 `trees/headck` = `headho` + `headck/checkpoint_step_write.diff`，10 个文件，752 行 diff）：
+
+| 位置 | 改动 |
+|---|---|
+| `vllm/v1/unified_kv/config.py` | `store_checkpoint_step_write`（`UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE`，默认 0；仅 producer 校验，要求 `STORE_EXPORT`、`PRODUCER_APC`、守恒池、peer fetch；consumer 惰性） |
+| `vllm/v1/core/kv_cache_coordinator.py` | `CheckpointPin`；`checkpoint_interval`（开关开 + producer + 有窗口组时 = `STORE_EXPORT_TAIL_INTERVAL` 4096）；`pin_checkpoint_tails(request, num_computed, num_cached)`：只看本步前向写的 token 范围，按请求游标增量处理新越过的段，每段用 `SlidingWindowManager.reachable_block_mask(retention_interval=4096)` 定位尾页、`touch` 并计入 `_export_pins`（与 handoff 导出的 `stable()` 判断共用账本）；`take_checkpoint_pins`；`free` / `pop_blocks_for_free` 丢弃未交接的钉页 |
+| `vllm/v1/core/kv_cache_manager.py` | `allocate_slots` 在 `cache_blocks` 之后调用 `pin_checkpoint_tails`；`take_checkpoint_tails()` 把钉页包装成 `UnifiedKVCheckpointTail`（lease 复用 `UnifiedKVExportLease`） |
+| `vllm/v1/unified_kv/finalize.py` | `UnifiedKVCheckpointTail`；lease 的 `block_ids` 允许按页的稀疏映射 |
+| `vllm/v1/core/sched/scheduler.py` | `schedule()` 末尾、`build_connector_meta` 之前 `_offer_unified_kv_checkpoint_tails`：交给连接器，没人接的立即释放 |
+| `kv_connector/v1/base.py`、`multi_connector.py`、Mooncake `connector.py` | `on_unified_kv_checkpoint_tail(tail) -> bool`；MultiConnector 交给第一个接收者（lease 只能有一个主人） |
+| `mooncake/store/scheduler.py` | 每段一个 `phase="step"` 导出（`ukv-export:<rid>:ckpt<segment>:<uuid>`）；收齐所有 worker 才释放；失败保留钉页下一步重发同一 `ReqMeta`，最多 3 次，之后释放并 `gave up`；300 s TTL 强制释放（`expired`，视为 bug）；钉页不完整的段直接释放并记 `skipped`；请求结束且无在途导出时打 `summary` |
+| `mooncake/store/data.py` | `SparsePageMask` / `SparseBlockHashes`：每个 step 导出只携带被钉的页、对应的哈希与块号（每段 96 页），`process_tokens` 只遍历这些页；否则 4-token 的 state 组一个 8 万 token 的段就是 2 万项 × 10 组 |
+| 文档 | `docs/design/unified-kv-conserve-pool-writeback.md` §3.11 与 §6.1 |
+| 测试 | `tests/v1/unified_kv/test_checkpoint_step_write.py`（新，7 项，真实 `KVCacheManager`）、`test_mooncake_store_export.py` +11、`test_config.py` +1 |
+
+日志（行尾 `phase=step`）：`Mooncake checkpoint queued: request= segment= pages= attempt=`、`done: … seconds=`、`gave up: … attempts=`、`skipped: … missing_pages=`、`expired: …`、`summary: request= segments= written= failed=`。
+
+harness（仓库外，改前副本 `*.pre_headck`）：`scripts/start_ukv_4p4d.sh`（`headck`；`UKV_STORE_CHECKPOINT_STEP_WRITE` 只进 `P_ENV`）、`run_case.py`（`env_overrides`）、`store_report.py`（`checkpoints`：段 / 写成 / 失败 / 覆盖率、排队 / 重试 / 完成 / 放弃 / 跳过 / 过期、写完耗时；handoff 的 `dropped_tails` 单独打印并注明"开关开时不是丢失指标"）；`sweep_headck.sh`（同一 tmux 里连跑 N 次）；冻结脚本 `freeze_headck.sh`；`trees/README.md` 加一行。仓库内：smoke 驱动 `midfork_driver.py`（含同一 B 换 `cache_salt` 从头算一遍作对照）、队列 `queue_ck.sh`；`run_pd.sh` 透传 `UKV_MF_OUT`。
+
+**与计划的偏离**：
+
+1. **不滞后一步，在钉页的同一步入队**。P 开着异步调度，step N+1 的 `schedule()` 可能在 forward N 结束之前运行，所以"滞后一步"本身什么也保证不了；真正保证"读到的是算完的字节"的是 worker 在 `get_finished` 里记录的 CUDA event——它在本步 forward 发射之后记录，发送线程读之前先等它。按这个顺序，钉页那一步的元数据就可以带上导出。好处：最后一个分块不需要 `_free_request` 兜底，且"本步被抢占"的情况可以干净处理——同一个 `schedule()` 里先钉页、后抢占的请求，其钉页在 `free` 里被丢弃（这些 token 不会被计算），从不进入导出。
+2. **只钉本步前向写的范围** `(num_computed, num_cached]`，不按 `cache_blocks` 的新登记区间：连接器从 store 加载的范围也会被登记，但加载只填最后一个窗口尾，中间 checkpoint 的尾块未必有字节，钉它们会把未初始化的字节以正确的 key 写进 store。前缀命中的范围同样不钉（本地已有、store 多半也有）。
+3. **每段一个导出，不合并**：重试粒度更细，日志与覆盖率按段统计；同一步越过两个段时就是两个导出。
+4. 钉页登记直接复用 `_export_pins` 账本与 `release_export_blocks`，不另设回调；lease 复用 `UnifiedKVExportLease`。
+
+**单测与回归**：新增 19 项全过；Mooncake 导出 / coordinator 72 过（基线 61 + 11）；`tests/kernels/test_unified_kv_peer_fetch.py -k "swapped or ring"` 5 过；`tests/v1/unified_kv tests/v1/core` 2,000 过、86 失败 + 2 错误：比 `gap_analysis/regress_baseline_failures.txt`（44 条，只含 unified_kv）多出的 48 个全部在 `tests/v1/core`，在冻结树 headho 上复跑失败集合完全相同（Llava 离线取不到配置、ec_connector 等，既有）；`tests/v1/kv_connector/unit -k "mooncake or nixl"` 比基线多 2 个 `test_mooncake_connector.py::test_register_kv_caches*`，headho 上同样失败（`CUDA_VISIBLE_DEVICES=""` 下 "No CUDA GPUs"）。ruff 对改动文件通过。注意：kv_connector 单测要 `HF_HUB_OFFLINE=1`，否则卡在访问 HF。
+
+**smoke**（工作区，`queue_ck.sh`：conserve + APC + restore + store + handoff 导出（尾 2 段），置换关，每次 `UKV_STORE_FRESH=1`）：
+
+| 用例 | 结果 |
+|---|---|
+| S8 中间分叉（`CK_S8_1` / `CK_S8_0`；A ≈ 43.3K / 43.7K，B = A 的前 ~21K + 不同问题） | 开关 1：B 的 store 命中 **16384 / 20480** = 期望（B 的 prompt 18,805 / 21,099），本地 0；A 各越过 10 段，10/10 写成功，每段 96 页，写完到释放 2–3 s。开关 0：B 的 store 命中 **0 / 0**（handoff 只导出末尾 2 段，远在分叉点之上）。put / get：49,728 次 get 全部与 put 一致，0 冲突 |
+| S9 中间分叉 + 池压力（`CK_S9_*`：P 38000 块、A 与 B 之间 16 个 12K 并发填充；`CK_S9b_*`：28 个、每个解码 128 token） | 开关 1：命中仍为 16384 / 20480；95/95、143/143 段写成功，0 放弃 / 跳过 / 过期；put / get 0 差异。开关 0：0 / 0。**P KV 峰值只到 52–55%**（计划要 > 85%），高占用下的表现以 p128 为准 |
+| B 的字节对照（S8 / S9 同一 B 换 `cache_salt` 从头算） | 开关 1 的 store 命中 B vs 从头算 B：平均 top-5 TV 0.043–0.076，首个分叉 token 13–36；开关 0（两次都从头算）0.039 / 0.411（后者首 token 平局即分叉）。在 A/A 噪声内 |
+| S1 字节核对（`CK_S1`） | store 命中 12032 / 31232 / 44032 = 本地命中；store 加载页与 prefill 安装页 119,756 / 310,856 / 438,256 页全部一致；117,092 次 get 0 差异；finalize 全部 `covered_at_handoff`。12K 样本首 token TV 0.556，但不经过 store 的 miss vs local 也有 0.375（该样本首 token 接近平局） |
+| S4 尾部分叉（`CK_S4`） | 16384 / 16384 = 期望 |
+| S6 并发兄弟（`CK_S6`） | A 仍在解码时 B 命中 12288 / 12288（同 `HO_S6_1`） |
+
+**AgentX p128 第一次（C1，冻结树 `headck`，`runs/sweep_headck_ck1_t60_20261025_1333_r1`）：按步写本身达标，但总复用下降**。段覆盖率 100%（4,498 / 4,498 段，0 重试 / 放弃 / 跳过 / 过期），写完到释放 p50 / p90 / max 3.9 / 6.0 / 56 s，钉页同时占用峰值 672 块、平均 329 块（池约 9.4 万块，< 1%）；store `save_put` 32.4 GB（E1 26.8 GB）。可是发送窗口内本地 / store 命中 11.9 / 72.8%，总复用 **84.7%**（E1 88.7%），P KV 均值 / 峰值 **77.8 / 99.9%**（E1 63.2 / 99.3%），吞吐 227.7 tok/s、TTFT 均值 210 s、完成 573（E1 234.1 / 184 s / 588）。D 侧不慢（`nixl_xfer_time` p50 / p90 168 / 352 ms，ITL 128.8 ms，与 E1 持平）。AIPerf 2 个连接重置（代理↔P `httpcore.ReadError` 被代理包成 500、客户端↔代理 reset），P / D 日志 0 报错，同附录 B 的代理连接复用竞态；`analyze.py` 在这 2 条无指标记录上崩溃，剔除后生成 `summary.json`（标记文件 `SUMMARY_EXCLUDED_ERRORS`）。
+
+按分钟拆（`gap_analysis` 的 `samples` / `window`）：E1 与 E0（不同代码路径）在发送窗口前 9 分钟逐分钟重合（本地 55–70%、store 20–40%、P KV 0.19 → 0.53）；C1 前 2 分钟也与它们重合，**第 2 分钟起本地命中 70% → 15%，store 同步升到 80%，总量不变**，P KV 随即陡升（0.39 → 0.52 → 0.62 …），之后两者都靠 store、本地缓存基本被挤空。钉页本身占不了这么多池子，所以是本该本地命中的前缀被拒绝、改从 store 加载——加载要另分配新块，不能共用缓存里那份，于是占用上升、淘汰加剧，本地命中继续下降（`repair_window_tail_lost` 278 → 391 次也说明淘汰更激烈）。
+
+**根因**：P（producer APC + 守恒池）开着 `require_free_cache_hits`——只命中没有任何持有者的缓存块，防止命中一个随后会被 D 写回改掉字节的块。checkpoint 钉页是持有者，所以钉着的段尾在 put 完成之前一律不能本地命中；AgentX 的下一轮常在上一轮结束后几秒到达，此时上一轮新算出的 checkpoint 尾大多还钉着，本地命中只能退回到更早的边界。单测 `test_checkpoint_pinned_tails_still_serve_local_hits` 确定性复现：同一场景下把钉页当持有者，B 的本地命中是 0，应为 8192。
+
+**修复**（冻结树 `headck2` = `headck` + `headck2/checkpoint_hit_readers.diff`，4 个文件）：滑窗 / state 块在 P、D 两侧都没有写者（D 的写回只落 C4A 页），所以 checkpoint 钉页单独记账（`KVCacheCoordinator._checkpoint_pins`，开关开时挂为 `BlockPool.reader_pins`），命中判定改为"持有者只有 checkpoint 钉页"即可命中（`BlockHashToBlockMap.get_one_block(readers=)`、`_get_bundle_block`）；lease 释放走 `release_checkpoint_blocks`。**其他导出钉页（handoff / finalize）仍算持有者**：它们钉的 C4A 页若被另一个请求命中，那个请求的 consumer 就可能在导出读取期间写回它（handoff 闸门只扣住被导出的那个请求的绑定）。开关关时 `reader_pins` 为空，行为与 `headho` 相同。新增单测 2 项；`tests/v1/unified_kv tests/v1/core` 2,002 过，失败集合与修复前完全相同；`kv_connector` 子集不变；smoke `CK2_S8_1`（16384 / 20480，10/10 段，put / get 0 差异）、`CK2_S1`（86.8 万页一致、117,092 次 get 0 差异）通过。
+
+C1 的第二次运行（修复前代码）在预热 31% 时用 SIGINT 提前结束（`sweep_headck_ck1_t60_20261025_1333_r2`，无发送窗口数据）：机制已由分钟级数据与单测确认，GPU 让给修复版。
+
+**更正（同日）：上面"钉页挡住本地命中"不是主因**。修复版 C2（`headck2`，`runs/sweep_headck2_ck1_t60_20261025_1552_r1`）在发送窗口第 2 分钟同样出现本地命中 68% → 15%、store 26% → 75%，P KV 均值 78.3%（C1 77.8%），其余指标与 C1 一致（段覆盖率 4,503 / 4,503，0 放弃 / 过期；吞吐 223.9 tok/s，TTFT 均值 200 s，完成 569；AIPerf 1 个连接错误）。最后 2 分钟的查询量 7,184 万是计数假象（P 在 98% 占用下反复尝试调度同一批请求，每次尝试都计一次查询），`store_report.py` 的发送窗口数字因此不可用，分时段以前 28 分钟为准。修复本身保留（它在单测里确定性地成立，且没有回归），但它不是复用下降的原因。
+
+**直接证据（探针，`headck3` = `headck2` + `headck3/hit_probe.diff`，`UNIFIED_KV_HIT_PROBE=1`，`runs/sweep_headck3_ck1_t60_20261025_1729_r1`）**：P 每接一个新请求记录实际本地命中、store 命中、"若允许命中被占用的块"本地能到多长，以及挡住的块由谁持有。发送窗口前 12 分钟（每 2 分钟一档）本地命中短缺的部分占 prompt 的 21–41%，**几乎全部是"被某个请求持有"**（每档 7–39 万块），导出钉页至多 192 块，checkpoint 钉页 0。
+
+**链条（按请求对齐的时间线，`attrib.pkl`）**：下一轮在客户端收到上一轮完整回复后立即发出，此时上一轮在 D 上已解码完，但 P 还没把它退役（restore 提交后块才回到可命中的缓存）。"客户端结束 → P restore 提交"的中位延迟，发送窗口前 4 分钟 E1 11.7 s、C1 **46.4 s**（D 解码时长 33 vs 35 s 相同）；拆开看，D 冻结几乎在结束时立即发生，延迟在"D 冻结 → P prepared"（E1 6 s / C1 31 s）与"prepared → committed"（7 / 14 s）。restore 本身只要几十毫秒；P 要收齐 D 各 rank 的回传计划才 prepare，而这些事件经 worker 每步汇报，所以是 P 的步进 / 事件处理变慢了。C2 同样（"交接 → restore 提交"前 2 分钟中位 98 s vs E1 60 s，handoff 导出完成 p90 24 s vs 9 s）。延迟一长还会连锁：D 的 restore 60 s 超时取消、P 稍后提交、两边对不上而被拒绝，D 放弃终止通知，P 改靠 NIXL 租约续期（每次 20 s、最多 150 次）继续持有这些块。一旦本地命中被 store 加载替代，加载要另分配新块，占用上升、淘汰加剧，形成正反馈。
+
+**已排除**：钉页占池（峰值 672 块）；钉页挡命中（探针 0 块）；P 预填充本身变慢（串行预热段 131 个相同请求的首 token 延迟，E0 / C1 / C2 与 E1 的逐请求比值中位数 0.99 / 1.00 / 1.00）；D 解码变慢（ITL、`nixl_xfer_time` 持平）；调度器同步 store 查询变慢（前 4 分钟 `lookup_exists` 105 vs 110 ms）。**未定**：并发阶段 P 处理 restore 变慢的直接原因（候选：按步写给 P worker 发送线程 / 主线程带来的争用——发送线程对每个 step 导出要等本步 CUDA 事件，且与 handoff 导出共用一个线程；store 加载次数前 4 分钟多 42%）。下一步是在发送窗口开头对 P 的调度进程与 worker 做栈采样，E / C 各一次对照。
+
+**新的致命错误（未解决）**：C3 在 18:35:49 P 致命退出：`RuntimeError: Missing Unified KV warm candidates for producer request 'chatcmpl-0546ba98-…'`（`nixl/base_scheduler.py:82`，交接时 21 个 C4A 层全部缺 warm 候选）。该请求 prompt 252,716 token，store 命中 250,880、本地 0，只现算 1,836 token，现算范围内没有 checkpoint 边界（按步写没碰它），store 加载 0 失败，期间 0 抢占。此前所有运行（含 E0 / E1 / E2 / C1 / C2）从未出现。已排除：探针（`find_longest_cache_hit` 是纯函数）、批内"短查询按解码处理"阈值（为 1）。它在按步写开启的运行里出现，但发生在我没有改动的 C4A warm 候选路径上；在定位之前不能判定与本改动无关，**它阻塞 p128 验收（0 致命错误）**。
+
+**中期验收对照（C1 / C2 对比 E1，去重修复之前；已被文末最终对照取代）**：段覆盖率 ≥ 99%：**通过**（100%，0 放弃 / 0 TTL）；钉页排空：通过；S1 / S8 / S9 字节核对：通过；吞吐 ≥ 227：C1 227.7 通过、C2 223.9 **未通过**；TTFT ≤ 184 s：**未通过**（210 / 200 s）；P KV 均值 ≤ 65%：**未通过**（77.8 / 78.3%）；0 致命错误：C1 / C2 通过，**C3 未通过**；总复用 ≥ 90.5%：**未通过**（C1 84.7%，C2 前 28 分钟与 C1 同形）。结论：按步写把 checkpoint 尾可靠地写进了 store（store 命中份额明显上升），但在本负载上触发了 P restore 变慢 → 本地命中被 store 加载替代 → P 池压力上升的连锁，总效果为负；**开关保持默认关闭**，在找到并消除 restore 变慢的原因之前不建议在 AgentX 部署中打开。
+
+**P restore 变慢的根因已定位并修复（2026-10-25 晚）**。取证对照 C4（`headck3`，按步写开，探针 + 发送窗口前 6 分钟 py-spy 非阻塞采样，`runs/sweep_headck3_ck1_spy_20261025_1853`）：P worker 0 的主线程 52% 的采样在"每步收尾读对端通知"（`get_finished` → `handle_notification`），其中 30% 在**收下 D 发来的回传请求（archive offer）时把整份逐页计划解码并校验**（`_receive_offer` → `ArchivePlan.from_wire` / `validate` / 相等比较）；P 调度进程 46% 在等 worker 回话（`_flush_pending_peer_fetch_installs` → `collective_rpc`）。机制：D 在 P 答复之前每 0.1 s 重发一次同一份请求（最多 64 次），P 每步才读一次通知，一步慢了，积压的副本就多；而每份副本——哪怕 P 早已收下——都要先完整解码才发现是重复的，于是下一步更慢，形成正反馈。按步写只是给 P 每步多加了一点工作（step 导出的元数据、`save_exists` 等），把它推过了临界点；不开按步写时同样的机制也在（E1 的"D 冻结 → P prepared"中位 6 / 11 s）。
+
+**修复**（`headck4` = `headck3` + `headck4/offer_dedup.diff`，1 个文件；工作区完整 CPU 回归 2,004 过，失败集合与改动前相同）：`nixl/archive_worker.py` 的 `handle_notification` 对回传请求先算内容摘要（blake2b，16 字节），已收下的同字节副本按原逻辑直接重发待发答复后返回，不再解码计划；摘要表有上限（1,024 项），对应的事务与墓碑都不在时自动失效，内容不同的同名请求仍走原来的完整校验路径。新单测 `test_resent_offer_copies_are_answered_without_decoding`；`test_archive_worker.py` 64 过，归档 / 绑定相关 4 个文件 227 过。
+
+**效果（C5，`headck4`，按步写开，`runs/sweep_headck4_ck1_spy2_20261025_2030`）**：worker 主线程花在解码回传请求上的采样 30% → 0.6%；"D 冻结 → P prepared"中位 C4 18.5 / 10 s → **5 / 3 s**；客户端收到回复到 P 回收完成（restore 提交）的中位时间：
+
+| 发送窗口内（客户端结束时刻） | 0–4 min | 4–10 min | 10–20 min |
+|---|---|---|---|
+| E1（headho，按步写关） | 11.7 s（53 个） | 21.1 s（99） | 29.2 s（163） |
+| C1（headck，按步写开） | 46.4 s（53） | 29.6 s（89） | 22.1 s（159） |
+| C4（headck3，按步写开） | 36.3 s（54） | 26.2 s（91） | 28.8 s（175） |
+| **C5（headck4，按步写开）** | **9.0 s（69）** | **5.2 s（145）** | **7.1 s（266）** |
+
+括号内是该时段完成的请求数：C5 第 10–20 分钟完成 266 个，E1 163 个。分时段复用（每 4 分钟）C5 为 93 / 94 / 91 / 91 / 85 / 91%（E1 90 / 91 / 95 / 91 / 90 / 86%），本地命中前 8 分钟 55–59%（C1 / C4 降到 13–24%），P KV 0.29 → 0.60（E1 同期 0.22 → 0.85）。
+
+**新暴露的 D 端容量上限**：C5 在发送窗口第 24 分钟 D 致命退出：`Unified KV peer fetch ineligible on model.layers.2.attn after READY: staging workspace cannot cover this step's static miss-page upper bound (capacity=54784 pages, bound=57344 pages)` → fault 1002。D 的取页暂存区按"每个解码行最多选 512 页"预留，默认每份 512 MB（9,792 B/页）只够 107 行；P 变快后 D 同时解码的请求升到 105（此前所有运行 ≤ 65），按显卡图档位补齐到 112 行就超了。这是部署配置问题，与按步写无关：harness 新增 `UKV_D_STAGING_MAX_BYTES`（只给 D 的 `UNIFIED_KV_STAGING_MAX_BYTES`），最终对照用 640 MiB/份（133 行，8 份共 4.97 GiB，比默认多 0.97 GiB/卡）。
+
+**C3 的 warm 候选缺失致命错误**：C4 / C5 / E4（均 `headck3+`）未再出现，仍未定位。
+
+**最终对照（`headck4`，按步写 开 / 关 交替各 2 次，D 暂存区 640 MiB / 份，无探针无采样；`runs/sweep_headck4_final_ck{1,0}_20261025_2346_r{1,2}`，`/dockerdata/agentx_repro/sweep_final_ab.sh`）**：
+
+| 发送窗口内 | E1（参照，headho） | F1 开 | F1 关 | F2 开 | F2 关 | 开 / 关均值 |
+|---|---|---|---|---|---|---|
+| 总复用 | 88.7% | **92.1%** | 91.8% | **92.1%** | 91.7% | 92.1 / 91.8% |
+| 本地 / store 命中 | 26.4 / 62.3% | 38.5 / 53.6% | 37.2 / 54.7% | 36.2 / 55.9% | 40.1 / 51.6% | — |
+| 时段复用 0–10 / 10–20 / 20–30 min | 92.0 / 90.7 / 83.2 | 93.0 / 89.3 / 93.4 | 92.0 / 88.9 / 93.8 | 92.8 / 89.4 / 93.4 | 92.0 / 89.0 / 93.2 | — |
+| 完成请求 / 吞吐 tok/s | 588 / 234.1 | 894 / 315.0 | 879 / 307.4 | 897 / 316.0 | 891 / 315.2 | 896 / 315.5 vs 885 / 311.3 |
+| TTFT 均值 / ITL 均值 | 184 s / 132 ms | 33.9 s / 209 ms | 32.6 s / 216 ms | 33.7 s / 206 ms | 35.8 s / 206 ms | 33.8 / 34.2 s |
+| P KV 均值 / 峰值 | 63.2 / 99.3% | 45.4 / 64.7% | 44.7 / 62.9% | 45.7 / 65.1% | 44.8 / 65.0% | — |
+| restore 提交 / 拒绝 | 709 / 10 | 1,025 / 0 | 1,010 / 0 | 1,028 / 0 | 1,022 / 0 | — |
+| D `nixl_xfer_time` p50 / p90 | 168 / 393 ms | 198 / 421 ms | 204 / 430 ms | 196 / 422 ms | 201 / 441 ms | — |
+| store 写入（`save_put`） | 26.8 GB | 51.3 GB | 41.7 GB | 51.8 GB | 41.8 GB | +9.8 GB（+23%） |
+| 段覆盖率（按步写） | — | 4,833 / 4,833 | — | 4,857 / 4,857 | — | 100%，0 重试 / 放弃 / 过期 |
+| handoff 导出丢段尾（次 / 页） | 293 / — | 297 / 38,344 | 282 / 36,146 | 312 / 40,414 | — | 开时已由按步写供给 |
+| 缺口模型：末尾 2 段尾 / 全部尾 / 实测 | 92.0 / 92.3 / 88.7 | 92.3 / 92.4 / 92.1 | 92.2 / 92.4 / 91.8 | 92.1 / 92.3 / 92.1 | 92.1 / 92.3 / 91.7 | — |
+| 致命 / 环溢出 / 绑定超时 / AIPerf 错误 | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 1 | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | — |
+
+D 并发峰值 115（640 MiB 暂存区下未再出现 fault 1002）。F1 开有 1 个 AIPerf 连接错误（代理↔P 连接复用，同附录 B），剔除后汇总；其余三档汇总直接成功。
+
+**结论**：
+
+1. **复用、吞吐、首 token 的大幅改善来自重复回传请求去重（`archive_worker.py`），不来自按步写**。修复后两档相对 E1：总复用 88.7% → 91.7–92.1%，完成请求 588 → 879–897，吞吐 234 → 307–316 tok/s，TTFT 均值 184 → 33–36 s，P KV 均值 63% → 45%，最后 10 分钟复用 83% → 93%（不再随 P 填满而衰减），restore 拒绝 10 → 0。这些变化在开 / 关两档里同样出现。
+2. **按步写本身的净效应在本负载上是 +0.3 个点复用**（两轮同方向：+0.3 / +0.4），在单次噪声（≥ 2 点）之内，吞吐 / TTFT 差异同样在噪声内；代价是 store 写入 +23%（+9.8 GB / 30 min）。缺口模型给出同样的上限："全部段尾"比"末尾 2 段尾"只多 0.1–0.2 个点——AgentX 的会话几乎都在上一轮 prompt 结尾两个段之内分叉，handoff 导出已覆盖。按步写在机制上完全达标（段覆盖率 100%，中间分叉 smoke 从 0 → 16384 / 20480），它的价值在"中途分叉多、或 P 池长期满载导致 handoff 前段尾大量被挤掉"的负载上，本负载修复后 P KV 均值只有 45%，没有这种压力。
+3. **修复后实测已贴近 store 可达上限**：实测与"末尾 2 段尾"模型的差从 E1 的 3.3 个点降到 0–0.4 个点，与理想（92.7–92.9%）只差 0.6–1.1 个点。
+4. **建议**：`archive_worker.py` 的去重修复保留并优先 review（独立于按步写，不改协议语义）；`UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE` 保持默认关闭，代码保留（含"checkpoint 钉页不挡本地命中"与命中探针），在中途分叉多的负载上再评估；AgentX 部署 D 需 `UNIFIED_KV_STAGING_MAX_BYTES ≥ 640 MiB`（并发 > 107 行），否则 P 变快后 D 会在 fault 1002 上致命退出。
+**最终验收对照（PLAN_store_checkpoint_step_write.md §7.4，F1 / F2 按步写开对比 E1）**：0 致命 / 0 环溢出 / 0 绑定超时：通过（AIPerf 1 个代理连接错误，同附录 B）；段覆盖率 ≥ 99%、gave up = 0、TTL 释放 = 0、结束时排空：通过；S1 / S8 / S9 字节核对 0 差异、TV 在 A/A 内：通过；吞吐 ≥ 227：通过（315 / 316）；TTFT ≤ 184 s：通过（34 s）；P KV 均值 ≤ 65%：通过（45%）；store 0 淘汰：通过；D `nixl_xfer_time` p90 恶化 ≤ 20%：通过（+7%）；目标总复用 ≥ 90.5%（力争 92%）：通过（92.1 / 92.1%）；最后 10 分钟 ≥ 88%：通过（93.4%）；`tails_model` 可达 ≥ 91.5% 且与实测差 < 2 点：通过（92.1–92.3%，差 0–0.2 点）。但各项达标的主因是去重修复：同代码按步写关的 F1 / F2 关也全部通过（复用 91.8 / 91.7%）。
+
+5. **未解决**：C3 的 warm 候选缺失致命错误（`base_scheduler.py:82`，几乎全部从 store 加载的 25 万 token 请求）在此后 7 次 p128 运行（C4 / C5 / E4 / F1–F2 四档）中未再出现，仍未定位，应作为单独问题追踪。D `nixl_xfer_time` 中位数比 E1 高约 30 ms（两档相同，随 D 并发上升，与按步写无关），未深究。
+
+**缺口模型（`tails_model.py`，按实际导出，r1）**：
+
+| | 理想 | 只有 replay 边界 | + 末尾 2 段尾 | + 全部尾 | 实测 |
+|---|---|---|---|---|---|
+| E1（headho） | 92.5% | 88.3% | 92.0% | 92.3% | 88.7% |
+| F1on（headck4，按步写开） | 92.8% | 89.1% | 92.3% | 92.4% | 92.1% |
+| F1off（headck4，按步写关） | 92.9% | 89.3% | 92.2% | 92.4% | 91.8% |
+
+读法：E1 的实测比它自己的 store 可达值低 3.3 个点，是 P 回收慢、本地命中被挤掉造成的（见上文去重修复）；修复后实测与"末尾 2 段尾"一档的差距缩到 0.2–0.4 个点。"全部尾"比"末尾 2 段尾"只多 0.1–0.2 个点——这就是按步写在本负载上能争取的全部空间：AgentX 的会话分叉几乎都发生在上一轮 prompt 结尾的两个段之内，handoff 导出已经覆盖。按步写开时 handoff 仍有 297 / 1,034 次导出丢段尾（共 38,344 页），关时 282 / 1,017（36,146 页）；开时这些段已由按步写写入，关时就是真丢了，但它们对应的复用只占上表那 0.1–0.2 个点。

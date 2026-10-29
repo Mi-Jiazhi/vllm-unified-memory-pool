@@ -74,6 +74,53 @@ def test_apc_restore_timeout_default_and_validation():
             get_unified_kv_config({**base, "UNIFIED_KV_APC_RESTORE_TIMEOUT_S": value})
 
 
+def test_staging_cap_is_unset_unless_configured():
+    base = {"UNIFIED_KV_CONSERVE_POOL": "0"}
+    config = get_unified_kv_config(base)
+    assert config.staging_max_bytes is None
+    assert config.staging_max_decode_rows == 0
+    config = get_unified_kv_config(
+        {**base, "UNIFIED_KV_STAGING_MAX_BYTES": str(640 << 20)}
+    )
+    assert config.staging_max_bytes == 640 << 20
+    for value in ("0", "-1"):
+        with pytest.raises(ValueError, match="STAGING_MAX_BYTES"):
+            get_unified_kv_config({**base, "UNIFIED_KV_STAGING_MAX_BYTES": value})
+
+
+def test_swapped_ring_capacity_default_and_validation():
+    base = {"UNIFIED_KV_CONSERVE_POOL": "0"}
+    assert get_unified_kv_config(base).swapped_ring_capacity == 1 << 23
+    config = get_unified_kv_config(
+        {**base, "UNIFIED_KV_SWAPPED_RING_CAPACITY": str(1 << 18)}
+    )
+    assert config.swapped_ring_capacity == 1 << 18
+    for value in ("0", "-4", "3", "1000", str(1 << 32)):
+        with pytest.raises(ValueError, match="SWAPPED_RING_CAPACITY"):
+            get_unified_kv_config({**base, "UNIFIED_KV_SWAPPED_RING_CAPACITY": value})
+
+
+def test_row_metadata_cap_defaults_to_the_request_table():
+    from vllm.v1.unified_kv.peer_fetch import row_metadata_arena_bytes
+
+    base = {"UNIFIED_KV_CONSERVE_POOL": "0"}
+    assert get_unified_kv_config(base).row_metadata_max_bytes is None
+    for raw, expected in (("0", 0), (str(64 << 20), 64 << 20)):
+        config = get_unified_kv_config(
+            {**base, "UNIFIED_KV_ROW_METADATA_MAX_BYTES": raw}
+        )
+        assert config.row_metadata_max_bytes == expected
+    with pytest.raises(ValueError, match="ROW_METADATA_MAX_BYTES"):
+        get_unified_kv_config({**base, "UNIFIED_KV_ROW_METADATA_MAX_BYTES": "-1"})
+
+    # DSV4 at 256K: 4096 pages x 21 layers per chunk; 64 MiB held 97 requests.
+    geometry = dict(max_requests=256, max_pages_per_request=4096, num_layers=21)
+    chunk = 4096 * 21 * 8
+    assert row_metadata_arena_bytes(None, **geometry) // chunk == 256
+    assert row_metadata_arena_bytes(64 << 20, **geometry) // chunk == 97
+    assert row_metadata_arena_bytes(0, **geometry) == 0
+
+
 _STORE_EXPORT_PRODUCER_ENV = {
     "UNIFIED_KV_ROLE": "producer",
     "UNIFIED_KV_PRODUCER_APC": "1",
@@ -103,6 +150,124 @@ def test_store_export_producer_defaults_to_sparse_window_tails(
         default_prefix_cache_retention_interval(config, scheduler_block_size)
         == expected
     )
+
+
+def test_store_export_at_handoff_defaults_and_requirements():
+    producer = {**_CONSERVE_ENV, **_STORE_EXPORT_PRODUCER_ENV}
+    config = get_unified_kv_config(producer)
+    assert not config.store_export_at_handoff
+    assert config.store_export_tail_segments == 2
+    assert config.store_export_gate_expect_timeout_s == 60.0
+    config = get_unified_kv_config(
+        {
+            **producer,
+            "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF": "1",
+            "UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS": "-1",
+            "UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S": "5",
+        }
+    )
+    assert config.store_export_at_handoff
+    assert config.store_export_tail_segments == -1
+    assert config.store_export_gate_expect_timeout_s == 5.0
+
+    handoff = {
+        **producer,
+        "UNIFIED_KV_APC_RESTORE": "1",
+        "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF": "1",
+    }
+    for name in ("UNIFIED_KV_STORE_EXPORT", "UNIFIED_KV_PRODUCER_APC"):
+        with pytest.raises(ValueError, match=f"AT_HANDOFF requires {name}$"):
+            get_unified_kv_config({**handoff, name: "0"})
+    with pytest.raises(ValueError, match="AT_HANDOFF requires .*CONSERVE_POOL"):
+        get_unified_kv_config(
+            {
+                **handoff,
+                "UNIFIED_KV_CONSERVE_POOL": "0",
+                "UNIFIED_KV_APC_RESTORE": "0",
+                "UNIFIED_KV_STORE_EXPORT": "0",
+            }
+        )
+    with pytest.raises(ValueError, match="incompatible with .*C4A_PERMUTE"):
+        get_unified_kv_config({**handoff, "UNIFIED_KV_PRODUCER_C4A_PERMUTE": "1"})
+    # Inert on a consumer that shares the producer's environment.
+    consumer = get_unified_kv_config(
+        {
+            **_CONSERVE_ENV,
+            "UNIFIED_KV_ROLE": "consumer",
+            "UNIFIED_KV_STORE_EXPORT": "1",
+            "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF": "1",
+        }
+    )
+    assert consumer.store_export_at_handoff and not consumer.producer_apc
+
+
+def test_checkpoint_step_write_config():
+    producer = {**_CONSERVE_ENV, **_STORE_EXPORT_PRODUCER_ENV}
+    # Unset: on wherever the requirements hold, off (not an error) elsewhere.
+    assert get_unified_kv_config(producer).store_checkpoint_step_write
+    for name in ("UNIFIED_KV_STORE_EXPORT", "UNIFIED_KV_PRODUCER_APC"):
+        config = get_unified_kv_config(
+            {**producer, "UNIFIED_KV_APC_RESTORE": "1", name: "0"}
+        )
+        assert not config.store_checkpoint_step_write
+    consumer = get_unified_kv_config(
+        {**_CONSERVE_ENV, "UNIFIED_KV_ROLE": "consumer", "UNIFIED_KV_STORE_EXPORT": "1"}
+    )
+    assert not consumer.store_checkpoint_step_write
+    off = {**producer, "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE": "0"}
+    assert not get_unified_kv_config(off).store_checkpoint_step_write
+    step_write = {
+        **producer,
+        "UNIFIED_KV_APC_RESTORE": "1",
+        "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE": "1",
+    }
+    config = get_unified_kv_config(step_write)
+    assert config.store_checkpoint_step_write
+    assert not config.store_export_at_handoff
+    for name in ("UNIFIED_KV_STORE_EXPORT", "UNIFIED_KV_PRODUCER_APC"):
+        with pytest.raises(ValueError, match=f"STEP_WRITE requires {name}$"):
+            get_unified_kv_config({**step_write, name: "0"})
+    with pytest.raises(ValueError, match="STEP_WRITE requires .*CONSERVE_POOL"):
+        get_unified_kv_config(
+            {
+                **step_write,
+                "UNIFIED_KV_CONSERVE_POOL": "0",
+                "UNIFIED_KV_APC_RESTORE": "0",
+                "UNIFIED_KV_STORE_EXPORT": "0",
+            }
+        )
+    # Inert on a consumer that shares the producer's environment.
+    consumer = get_unified_kv_config(
+        {
+            **_CONSERVE_ENV,
+            "UNIFIED_KV_ROLE": "consumer",
+            "UNIFIED_KV_STORE_EXPORT": "1",
+            "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE": "1",
+        }
+    )
+    assert consumer.store_checkpoint_step_write and not consumer.producer_apc
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "300", "301", "nan", "inf"])
+def test_store_export_gate_timeout_stays_below_the_binding_deadline(value):
+    with pytest.raises(ValueError, match="GATE_EXPECT_TIMEOUT_S"):
+        get_unified_kv_config(
+            {
+                "UNIFIED_KV_CONSERVE_POOL": "0",
+                "UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S": value,
+            }
+        )
+
+
+@pytest.mark.parametrize("value", ["-2", "x"])
+def test_store_export_tail_segments_validation(value):
+    with pytest.raises(ValueError, match="TAIL_SEGMENTS"):
+        get_unified_kv_config(
+            {
+                "UNIFIED_KV_CONSERVE_POOL": "0",
+                "UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS": value,
+            }
+        )
 
 
 def test_explicit_apc_restore_requires_conservation():
@@ -756,12 +921,196 @@ _TOKEN_STAGING_CONSUMER_ENV = {
 }
 
 
-def test_staging_addressing_defaults_to_page():
+def test_staging_addressing_defaults_to_auto():
     config = get_unified_kv_config({"UNIFIED_KV_CONSERVE_POOL": "0"})
-    assert config.staging_addressing == "page"
+    assert config.staging_addressing == "auto"
     assert not config.token_staging
+    assert not config.eviction_policy_explicit
     assert config.peer_fetch_copy_mode == 9
     assert "token_staging" not in config.worker_lru_kwargs()
+
+
+_AUTO_STAGING_CONSUMER_ENV = {
+    name: value
+    for name, value in _TOKEN_STAGING_CONSUMER_ENV.items()
+    if name not in ("UNIFIED_KV_EVICTION_POLICY", "UNIFIED_KV_STAGING_ADDRESSING")
+}
+
+
+def _dsv4_c4a_specs(storage_block_size=16):
+    import torch
+
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    def spec(compress_ratio):
+        return MLAAttentionSpec(
+            block_size=storage_block_size * compress_ratio,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            cache_dtype_str="fp8_ds_mla",
+            compress_ratio=compress_ratio,
+            model_version="deepseek_v4",
+        )
+
+    return {"layers.2.attn": spec(4), "layers.3.attn": spec(128)}
+
+
+def _v32_specs():
+    import torch
+
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    return {
+        "layers.0.attn": MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=656,
+            dtype=torch.uint8,
+            cache_dtype_str="fp8_ds_mla",
+        )
+    }
+
+
+def _minimax_m3_specs():
+    import torch
+
+    from vllm.v1.kv_cache_interface import BlockSparseAttentionSpec
+
+    return {
+        "layers.0.attn": BlockSparseAttentionSpec(
+            block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    ("overrides", "specs", "expected", "missing"),
+    [
+        ({}, _dsv4_c4a_specs, ("token", "hot"), None),
+        (
+            {"UNIFIED_KV_EVICTION_POLICY": "hot"},
+            _dsv4_c4a_specs,
+            ("token", "hot"),
+            None,
+        ),
+        (
+            {"UNIFIED_KV_EVICTION_POLICY": "lru"},
+            _dsv4_c4a_specs,
+            ("page", "lru"),
+            "EVICTION_POLICY=hot",
+        ),
+        (
+            {"UNIFIED_KV_PAGE_PLACEMENT": "scheduler", "UNIFIED_KV_CONSERVE_POOL": "0"},
+            _dsv4_c4a_specs,
+            ("page", "lru"),
+            "worker page placement",
+        ),
+        (
+            {"UNIFIED_KV_HOT_MAX_SWAPS": "0"},
+            _dsv4_c4a_specs,
+            ("page", "lru"),
+            "HOT_MAX_SWAPS > 0",
+        ),
+        (
+            {"UNIFIED_KV_PEER_FETCH_COPY_MODE": "6"},
+            _dsv4_c4a_specs,
+            ("page", "lru"),
+            "COPY_MODE=9",
+        ),
+        (
+            {"UNIFIED_KV_PEER_FETCH_USE_TMA": "0"},
+            _dsv4_c4a_specs,
+            ("page", "lru"),
+            "USE_TMA=1",
+        ),
+        (
+            {"UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": "32"},
+            lambda: _dsv4_c4a_specs(32),
+            ("page", "lru"),
+            "STORAGE_PAGE_SIZE=16",
+        ),
+        ({}, _v32_specs, ("page", "lru"), None),
+        ({}, _minimax_m3_specs, ("page", "lru"), None),
+    ],
+)
+def test_auto_staging_addressing_matrix(overrides, specs, expected, missing):
+    from vllm.v1.unified_kv.staging_registry import auto_staging_addressing
+
+    config = get_unified_kv_config({**_AUTO_STAGING_CONSUMER_ENV, **overrides})
+    addressing, policy, reason = auto_staging_addressing(config, specs().values())
+
+    assert (addressing, policy) == expected
+    if missing is None:
+        assert reason is None
+    else:
+        assert missing in reason
+
+
+def test_auto_staging_addressing_resolves_once_per_process(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.v1.unified_kv import config as config_module
+    from vllm.v1.unified_kv import staging_registry
+
+    logger = Mock()
+    monkeypatch.setattr(staging_registry, "logger", logger)
+    monkeypatch.setattr(
+        config_module,
+        "_CACHED_CONFIG",
+        get_unified_kv_config(_AUTO_STAGING_CONSUMER_ENV),
+    )
+
+    staging_registry.resolve_staging_addressing(_dsv4_c4a_specs())
+    resolved = get_unified_kv_config()
+    assert resolved.staging_addressing == "token"
+    assert resolved.eviction_policy == "hot"
+    assert resolved.token_staging
+    assert resolved.worker_lru_kwargs()["token_staging"] is True
+    logger.warning.assert_not_called()
+    # Resolved: later readers (the registration) leave it alone.
+    staging_registry.resolve_staging_addressing(_v32_specs())
+    assert get_unified_kv_config() is resolved
+
+
+def test_auto_staging_addressing_falls_back_with_a_warning(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.v1.unified_kv import config as config_module
+    from vllm.v1.unified_kv import staging_registry
+
+    logger = Mock()
+    monkeypatch.setattr(staging_registry, "logger", logger)
+    monkeypatch.setattr(
+        config_module,
+        "_CACHED_CONFIG",
+        get_unified_kv_config(
+            {**_AUTO_STAGING_CONSUMER_ENV, "UNIFIED_KV_EVICTION_POLICY": "lru"}
+        ),
+    )
+
+    staging_registry.resolve_staging_addressing(_dsv4_c4a_specs())
+    resolved = get_unified_kv_config()
+    assert resolved.staging_addressing == "page"
+    assert resolved.eviction_policy == "lru"
+    assert not resolved.token_staging
+    logger.warning.assert_called_once()
+
+
+def test_auto_staging_addressing_leaves_the_producer_alone(monkeypatch):
+    from vllm.v1.unified_kv import config as config_module
+    from vllm.v1.unified_kv import staging_registry
+
+    producer = get_unified_kv_config(
+        {**_AUTO_STAGING_CONSUMER_ENV, "UNIFIED_KV_ROLE": "producer"}
+    )
+    monkeypatch.setattr(config_module, "_CACHED_CONFIG", producer)
+
+    staging_registry.resolve_staging_addressing(_dsv4_c4a_specs())
+    assert get_unified_kv_config() is producer
+    assert producer.staging_addressing == "auto"
+    assert producer.eviction_policy == "lru"
+    assert not producer.token_staging
 
 
 def test_parse_token_staging():

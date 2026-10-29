@@ -629,6 +629,41 @@ class KVConnectorBase_V1(ABC):
         """
         del prefix
 
+    def on_unified_kv_handoff(self, prefix: object) -> bool:
+        """Offer a producer prompt (``UnifiedKVHandoffPrefix``) at its handoff.
+
+        Called from the step that frees the request, before any consumer can
+        bind it. Returns whether an export was queued; the caller then holds
+        the request's owner binding (:meth:`hold_peer_fetch_binding`).
+        """
+        del prefix
+        return False
+
+    def on_unified_kv_checkpoint_tail(self, tail: object) -> bool:
+        """Offer a prompt checkpoint's pinned window tails
+        (``UnifiedKVCheckpointTail``) for export.
+
+        Called in the step that scheduled their computation. Returns whether
+        the connector took ``tail.lease``, which it must then release once its
+        copy stopped reading; the caller releases a declined tail.
+        """
+        del tail
+        return False
+
+    def hold_peer_fetch_binding(self, request_id: str) -> None:
+        """Withhold a producer request's owner binding until its handoff export
+        stopped reading; travels with the request's page-table install."""
+        del request_id
+
+    def pop_pending_handoff_exports(self) -> object | None:
+        """Drain handoff exports queued since the last drain, for an eager
+        :meth:`submit_handoff_exports_now` on every worker."""
+        return None
+
+    def submit_handoff_exports_now(self, exports: object) -> None:
+        """Worker side: start what :meth:`pop_pending_handoff_exports` drained."""
+        del exports
+
     def prepare_unified_kv_archives(self, metadata, snapshot) -> None:
         """Freeze archive sources before the model worker removes request rows."""
         del metadata, snapshot

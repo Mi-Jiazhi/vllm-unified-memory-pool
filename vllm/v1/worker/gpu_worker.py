@@ -462,6 +462,12 @@ class Worker(WorkerBase):
             You may limit the usage of GPU memory
             by adjusting the `gpu_memory_utilization` parameter.
         """
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.staging_registry import resolve_staging_addressing
+
+        # Before the profile run: its dummy decode builds the worker LRU.
+        if get_unified_kv_config().split_attention_enabled:
+            resolve_staging_addressing(self.model_runner.get_kv_cache_spec())
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
@@ -541,9 +547,9 @@ class Worker(WorkerBase):
         )
         staging_bytes = 0
         if self.cache_config.kv_cache_memory_bytes is None:
-            from vllm.v1.unified_kv.config import get_unified_kv_config
             from vllm.v1.unified_kv.staging_registry import (
                 estimate_csa_staging_reserved_bytes,
+                resolve_staging_decode_rows,
                 resolve_staging_index_topk,
                 staging_addressing_kwargs,
             )
@@ -558,9 +564,8 @@ class Worker(WorkerBase):
                         self.parallel_config.tensor_parallel_size,
                     ),
                     staging_max_bytes=unified_config.staging_max_bytes,
-                    # 0 = auto: same budget-driven row count the registry
-                    # computes; the estimate must match it exactly.
-                    max_decode_rows=unified_config.staging_max_decode_rows,
+                    max_decode_rows=resolve_staging_decode_rows(self.vllm_config),
+                    num_speculative_tokens=self.vllm_config.num_speculative_tokens,
                     replacement_enabled=unified_config.replacement_enabled,
                     replacement_scratch_pages=(
                         unified_config.replacement_scratch_pages
@@ -578,9 +583,7 @@ class Worker(WorkerBase):
                         if unified_config.worker_page_placement
                         else 0
                     ),
-                    addressing=staging_addressing_kwargs(
-                        unified_config, self.scheduler_config.max_num_seqs
-                    ),
+                    addressing=staging_addressing_kwargs(unified_config),
                 )
         self.available_kv_cache_memory_bytes = (
             self.requested_memory
@@ -747,7 +750,10 @@ class Worker(WorkerBase):
         return self.model_runner.get_kv_cache_spec()
 
     def apply_peer_fetch_installs_now(
-        self, installs: dict[int, tuple], removals: tuple[int, ...]
+        self,
+        installs: dict[int, tuple],
+        removals: tuple[int, ...],
+        export_holds: dict[int, str] | None = None,
     ) -> None:
         """Apply queued NIXL peer-fetch page-table installs out of band.
 
@@ -759,7 +765,13 @@ class Worker(WorkerBase):
         connector = get_kv_transfer_group()
         apply_now = getattr(connector, "apply_peer_fetch_installs_now", None)
         if apply_now is not None:
-            apply_now(installs, removals)
+            apply_now(installs, removals, export_holds)
+
+    def submit_handoff_exports_now(self, exports: object) -> None:
+        """Start the connector's handoff exports out of band (see
+        ``apply_peer_fetch_installs_now``)."""
+        if has_kv_transfer_group():
+            get_kv_transfer_group().submit_handoff_exports_now(exports)
 
     def update_max_model_len(self, max_model_len: int) -> None:
         """Update max_model_len after auto-fit to GPU memory.

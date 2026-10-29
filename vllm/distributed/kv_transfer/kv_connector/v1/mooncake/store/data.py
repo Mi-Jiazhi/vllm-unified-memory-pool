@@ -96,6 +96,55 @@ def chunk_hashes_for_block_size(
     )
 
 
+class SparsePageMask(Sequence[bool]):
+    """A page mask that selects a few pages of a long prefix.
+
+    Lets an export that stores a handful of pages deep into a prompt (a
+    checkpoint's window tails) ship only those pages to every worker.
+    """
+
+    def __init__(self, num_pages: int, pages: Iterable[int]):
+        self.num_pages = num_pages
+        self.pages = tuple(sorted(pages))
+        self._selected = frozenset(self.pages)
+
+    def __len__(self) -> int:
+        return self.num_pages
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return [self[i] for i in range(*idx.indices(self.num_pages))]
+        if idx < 0:
+            idx += self.num_pages
+        if not 0 <= idx < self.num_pages:
+            raise IndexError(idx)
+        return idx in self._selected
+
+    def __reduce__(self):
+        return SparsePageMask, (self.num_pages, self.pages)
+
+
+class SparseBlockHashes(Sequence[BlockHash]):
+    """The block hashes of a prefix, holding only the ones some page needs."""
+
+    def __init__(self, num_hashes: int, hashes: dict[int, BlockHash]):
+        self._n = num_hashes
+        self._hashes = hashes
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return [self[i] for i in range(*idx.indices(self._n))]
+        if idx < 0:
+            idx += self._n
+        return self._hashes[idx]
+
+    def __reduce__(self):
+        return SparseBlockHashes, (self._n, self._hashes)
+
+
 @dataclass
 class KeyMetadata:
     """Metadata for constructing pool keys."""
@@ -264,7 +313,14 @@ class ChunkedTokenDatabase:
         max_chunks = min(len(chunk_hashes), cdiv(token_len, self.block_size))
         if chunk_mask is not None:
             max_chunks = min(max_chunks, start_chunk + len(chunk_mask))
-        for chunk_id in range(start_chunk, max_chunks):
+        chunk_ids: Iterable[int] = range(start_chunk, max_chunks)
+        if isinstance(chunk_mask, SparsePageMask):
+            chunk_ids = [
+                start_chunk + page
+                for page in chunk_mask.pages
+                if start_chunk + page < max_chunks
+            ]
+        for chunk_id in chunk_ids:
             if chunk_mask is not None and not chunk_mask[chunk_id - start_chunk]:
                 continue
             if chunk_id % put_step != put_step_rank:
@@ -346,6 +402,9 @@ class ReqMeta:
     # Per-group chunks to save (None: all), replacing the store mask; an
     # export saves exactly the chunks it pinned.
     page_masks: tuple[list[bool] | None, ...] | None = None
+    # The request whose handoff this export copies: the copy may only read
+    # while it holds the request's owner binding (see export_gate).
+    handoff_of: str | None = None
 
     @staticmethod
     def from_request_tracker(
@@ -430,10 +489,13 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
     """Exports that workers finished storing, counted per worker."""
 
     finished_exports: dict[str, int]
+    # Finished exports some key of which a worker did not store.
+    failed_exports: tuple[str, ...] = ()
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, MooncakeStoreWorkerMetadata)
         merged = dict(self.finished_exports)
         for export_id, count in other.finished_exports.items():
             merged[export_id] = merged.get(export_id, 0) + count
-        return MooncakeStoreWorkerMetadata(merged)
+        failed = tuple(dict.fromkeys(self.failed_exports + other.failed_exports))
+        return MooncakeStoreWorkerMetadata(merged, failed)

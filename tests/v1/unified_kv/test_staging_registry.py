@@ -15,6 +15,7 @@ from vllm.v1.unified_kv.staging_registry import (
     register_csa_staging_providers,
     register_staging_provider,
     release_retained_staging_requests,
+    resolve_staging_decode_rows,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -367,6 +368,39 @@ def test_estimate_csa_staging_bytes_matches_runtime_geometry():
     assert estimated == 128 * 9792
 
 
+@pytest.mark.parametrize(
+    "configured,max_num_batched_tokens,num_speculative_tokens,expected",
+    [
+        # CUDA graph padding (115 -> 120) is not counted.
+        (0, 8192, 0, 115),
+        (48, 8192, 0, 48),
+        # The token budget caps the batch: 160 tokens of 2 rows each.
+        (0, 160, 1, 80),
+    ],
+)
+def test_staging_decode_rows_follow_max_num_seqs_unless_set(
+    monkeypatch, configured, max_num_batched_tokens, num_speculative_tokens, expected
+):
+    from vllm.v1.unified_kv import config
+
+    monkeypatch.setattr(
+        config,
+        "get_unified_kv_config",
+        lambda: SimpleNamespace(staging_max_decode_rows=configured),
+    )
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=115, max_num_batched_tokens=max_num_batched_tokens
+        ),
+        num_speculative_tokens=num_speculative_tokens,
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[1, 2, 4, *range(8, 129, 8)]
+        ),
+    )
+
+    assert resolve_staging_decode_rows(vllm_config) == expected
+
+
 @pytest.fixture
 def token_staging(monkeypatch):
     """A consumer configured for token-addressed staging, registering over
@@ -394,6 +428,7 @@ def token_staging(monkeypatch):
     view.conserve_pool = False
     view.token_staging = True
     view.token_buffer_enabled = False
+    view.archive_transport_enabled = False
     monkeypatch.setattr(config_module, "get_unified_kv_config", lambda env=None: view)
     monkeypatch.setattr(token_buffer, "row_layout_for_spec", lambda spec: (576, 8))
     # _Spec stands in for a sparse main cache; the indexer case is below.
@@ -405,41 +440,55 @@ def token_staging(monkeypatch):
     return view
 
 
-def _register_token_staging(max_num_seqs):
+def _register_token_staging(max_decode_rows, num_speculative_tokens=0):
     return register_csa_staging_providers(
         csa_groups=[_group(["layer.0"], _Spec(4, 16), 0)],
         kv_caches={"layer.0": torch.zeros((64, 16, 584), dtype=torch.uint8)},
         connector=_Connector(),
         max_model_len=131072,
         index_topk=1024,
-        staging_max_bytes=512 * 1024 * 1024,
-        max_decode_rows=0,
+        staging_max_bytes=None,
+        max_decode_rows=max_decode_rows,
         retention_enabled=False,
         worker_page_placement=True,
-        max_num_seqs=max_num_seqs,
+        num_speculative_tokens=num_speculative_tokens,
     )
 
 
-def test_estimate_matches_token_addressed_registration(token_staging):
+@pytest.mark.parametrize("token", [True, False])
+@pytest.mark.parametrize("num_speculative_tokens", [0, 1])
+def test_estimate_matches_registration_in_either_addressing(
+    token_staging, token, num_speculative_tokens
+):
     from vllm.v1.unified_kv.staging_registry import staging_addressing_kwargs
 
-    assert _register_token_staging(8) == 1
+    token_staging.staging_partitions = 2
+    if not token:
+        token_staging.staging_addressing = "page"
+        token_staging.token_staging = False
+    assert _register_token_staging(2, num_speculative_tokens) == 1
     arena = get_staging_provider("layer.0").arena
     estimated = estimate_csa_staging_reserved_bytes(
         kv_cache_specs={"layer.0": _Spec(4, 16)},
         max_model_len=131072,
         index_topk=1024,
-        staging_max_bytes=512 * 1024 * 1024,
-        max_decode_rows=0,
+        staging_max_bytes=None,
+        max_decode_rows=2,
+        num_speculative_tokens=num_speculative_tokens,
         partitions=token_staging.staging_partitions,
         units=token_staging.staging_units,
-        addressing=staging_addressing_kwargs(token_staging, 8),
+        addressing=staging_addressing_kwargs(token_staging),
     )
 
-    assert arena.geometry.token_rows
-    # 8 partitions of 8 requests x 1084 rows, plus a slot of alignment each.
-    assert arena.event_capacity_pages == -(-(8 * 1084 + 15) // 16)
-    assert estimated == arena.total_bytes == 8 * arena.event_capacity_pages * 9792
+    query_rows = 1 + num_speculative_tokens
+    assert arena.geometry.token_rows == token
+    if token:
+        # 2 requests x (topk + 15 K) rows, plus a slot of alignment.
+        rows = 1024 * query_rows + 60
+        assert arena.event_capacity_pages == -(-(2 * rows + 15) // 16)
+    else:
+        assert arena.event_capacity_pages == 2 * 1024 * query_rows
+    assert estimated == arena.total_bytes == 2 * arena.event_capacity_pages * 9792
 
 
 def test_token_addressing_registers_deepseek_v4_pages_only(token_staging, monkeypatch):
@@ -469,10 +518,9 @@ def test_token_addressing_registers_deepseek_v4_pages_only(token_staging, monkey
             max_model_len=131072,
             index_topk=1024,
             staging_max_bytes=512 * 1024 * 1024,
-            max_decode_rows=0,
+            max_decode_rows=8,
             retention_enabled=False,
             worker_page_placement=True,
-            max_num_seqs=8,
         )
         == 2
     )
