@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, fields
 from math import lcm
 from typing import Any
@@ -100,10 +101,32 @@ class ArchivePlan:
     # Layers sharing one block table whose pages are listed once, under the
     # first layer of the group.
     group_layers: tuple[tuple[str, ...], ...] = ()
+    # Pipeline stage of the worker pair this plan moves pages between. Each
+    # stage plans only its own layers; the rank among all of the engine's
+    # workers is pp_rank * tp_size + tp_rank.
+    pp_rank: int = 0
 
-    def representatives(self) -> dict[str, str]:
-        """The layer each grouped layer's pages are listed under."""
-        return {layer: group[0] for group in self.group_layers for layer in group}
+    @property
+    def worker_rank(self) -> int:
+        return self.pp_rank * self.tp_size + self.tp_rank
+
+    def representatives(
+        self, local_layers: Collection[str] | None = None
+    ) -> dict[str, str]:
+        """The layer each grouped layer's pages are listed under.
+
+        Under pipeline parallelism a group's first layer can sit on another
+        stage, so each stage lists a group under its first local layer.
+        """
+        result: dict[str, str] = {}
+        for group in self.group_layers:
+            members = [
+                layer
+                for layer in group
+                if local_layers is None or layer in local_layers
+            ]
+            result.update(dict.fromkeys(members, members[0] if members else ""))
+        return result
 
     def to_wire(self) -> dict[str, Any]:
         self.validate()
@@ -173,6 +196,7 @@ class ArchivePlan:
             "handoff_epoch",
             "tp_rank",
             "num_prompt_tokens",
+            "pp_rank",
         ):
             _require_int(getattr(self, name), name)
         if self.tp_rank >= self.tp_size:

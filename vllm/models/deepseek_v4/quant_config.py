@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+import struct
 from typing import TYPE_CHECKING
 
 from vllm.config import get_current_vllm_config
@@ -23,6 +26,23 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 
 _DEEPSEEK_V4_EXPERT_DTYPES = ("fp4", "fp8")
+
+
+def _checkpoint_wo_a_dtype(model_dir: str) -> str | None:
+    """Safetensors dtype of the first ``wo_a.weight`` in a local checkpoint."""
+    index_path = os.path.join(model_dir, "model.safetensors.index.json")
+    if not os.path.isfile(index_path):
+        return None
+    with open(index_path) as f:
+        weight_map = json.load(f)["weight_map"]
+    name = next((key for key in weight_map if key.endswith(".wo_a.weight")), None)
+    if name is None:
+        return None
+    with open(os.path.join(model_dir, weight_map[name]), "rb") as f:
+        (header_len,) = struct.unpack("<Q", f.read(8))
+        header = json.loads(f.read(header_len))
+    return header.get(name, {}).get("dtype")
+
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.modelopt import (
@@ -56,6 +76,7 @@ class DeepseekV4FP8Config(Fp8Config):
         self._resolved_expert_dtype: str | None = None
         self._resolved_moe_quant_algo: str | None = None
         self._resolved_scale_fmt: str | None = None
+        self._resolved_wo_a_fp8: bool | None = None
         self._nvfp4_config: ModelOptNvFp4Config | None = None
         # ``is_scale_e8m0`` is a property that resolves on first read,
         # by which time the current vllm_config has been set.
@@ -115,6 +136,29 @@ class DeepseekV4FP8Config(Fp8Config):
                 "DeepSeek V4 FP8 linear scale_fmt resolved to %r", scale_fmt
             )
         return self._resolved_scale_fmt
+
+    @property
+    def wo_a_is_fp8(self) -> bool:
+        """Whether the checkpoint stores ``wo_a`` FP8 block-quantized.
+
+        Converted checkpoints (e.g. DeepSeek-V4-Flash-FP8) ship it bf16;
+        the original ones (e.g. DeepSeek-V4-Pro) ship it FP8 with scales.
+        """
+        if self._resolved_wo_a_fp8 is None:
+            try:
+                model_dir = get_current_vllm_config().model_config.model
+            except Exception:
+                return False
+            dtype = _checkpoint_wo_a_dtype(model_dir)
+            self._resolved_wo_a_fp8 = dtype == "F8_E4M3"
+            from vllm.logger import init_logger
+
+            init_logger(__name__).info_once(
+                "DeepSeek V4 wo_a checkpoint dtype %s: %s",
+                dtype,
+                "fp8 block quant" if self._resolved_wo_a_fp8 else "unquantized",
+            )
+        return self._resolved_wo_a_fp8
 
     def _resolve_moe_overrides(self) -> None:
         if self._resolved_moe_quant_algo is not None:
@@ -185,14 +229,17 @@ class DeepseekV4FP8Config(Fp8Config):
                 return Mxfp4MoEMethod(layer.moe_config)
             # expert_dtype == "fp8": fall through to Fp8Config which
             # returns Fp8MoEMethod with block-wise float32 scales.
-        elif isinstance(layer, LinearBase) and prefix.endswith(".wo_a"):
-            # DeepSeek V4 ships ``wo_a`` as unquantized bf16 (no companion
-            # scale in the checkpoint), unlike the sibling fp8 block-quant
-            # attention projections. Forcing fp8 block quant on it leaves the
-            # zero-initialized ``weight_scale_inv`` unloaded, so dequant
-            # collapses the weight to all-zeros and the O projection outputs
-            # garbage. Keep it in bf16 and let the o_proj einsum consume it
-            # directly.
+        elif (
+            isinstance(layer, LinearBase)
+            and prefix.endswith(".wo_a")
+            and not self.wo_a_is_fp8
+        ):
+            # A bf16 ``wo_a`` (no companion scale in the checkpoint) next to
+            # fp8 block-quant attention projections: forcing fp8 block quant
+            # on it leaves the zero-initialized ``weight_scale_inv`` unloaded,
+            # so dequant collapses the weight to all-zeros and the O
+            # projection outputs garbage. Keep it in bf16 and let the o_proj
+            # einsum consume it directly.
             return UnquantizedLinearMethod()
         return super().get_quant_method(layer, prefix)
 

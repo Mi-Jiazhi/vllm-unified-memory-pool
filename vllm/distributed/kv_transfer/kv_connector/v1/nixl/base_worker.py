@@ -63,6 +63,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import
 )
 from vllm.distributed.nixl_utils import NixlWrapper, nixl_agent_config
 from vllm.distributed.parallel_state import (
+    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     get_tp_group,
@@ -108,8 +109,29 @@ def page_sha256(kv_tensor: "torch.Tensor", block_id: int) -> str:
 _MAX_UNIFIED_KV_LEASE_RENEWALS = 150
 
 
+def pipeline_stage(worker: Any) -> tuple[int, int]:
+    """``(pp_rank, pp_size)`` of a NIXL worker; one stage if it has none."""
+    return getattr(worker, "pp_rank", 0), getattr(worker, "pp_size", 1)
+
+
+def unified_kv_worker_rank(worker: Any) -> int:
+    """A worker's rank among all of its engine's (pp, tp) workers."""
+    return pipeline_stage(worker)[0] * worker.world_size + worker.tp_rank
+
+
+def unified_kv_world_size(worker: Any) -> int:
+    """Workers that must all acknowledge a block lifecycle decision: one
+    block id spans every pipeline stage."""
+    return pipeline_stage(worker)[1] * worker.world_size
+
+
 class NixlBaseConnectorWorker:
     """Base implementation of Worker side methods shared by pull and push."""
+
+    # Pipeline identity; __init__ sets the real values.
+    pp_rank: int = 0
+    pp_size: int = 1
+    pp_layer_split: str = ""
 
     def _compute_desc_ids(
         self,
@@ -390,6 +412,12 @@ class NixlBaseConnectorWorker:
         self.engine_id: EngineId = engine_id
         self.tp_rank = get_tensor_model_parallel_rank()
         self.world_size = get_tensor_model_parallel_world_size()
+        # P and D split the model's layers the same way and pair stage by
+        # stage: this worker only ever talks to the same stage of a peer, so
+        # the per-engine tables below stay keyed by the peer's TP rank.
+        self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
+        self.pp_rank = get_pp_group().rank_in_group if self.pp_size > 1 else 0
+        self.pp_layer_split = getattr(kv_cache_config, "pp_layer_split", "")
         # Address of this engine's own handshake listener (started by its
         # scheduler). Pull-mode handshakes are always consumer-initiated, so a
         # producer that needs to reach a consumer back (e.g. to answer a peer
@@ -636,22 +664,40 @@ class NixlBaseConnectorWorker:
         p_remote_ranks = self.transfer_topo.handshake_target_ranks(remote_tp_size)
         remote_rank_to_agent_name = {}
         path = make_zmq_path("tcp", host, port)
+        remote_pp_rank = self.pp_rank
+        if self.pp_size > 1 and os.environ.get("UNIFIED_KV_DEBUG_CROSS_PP_PAIRING"):
+            # Test only: ask for the next stage's workers, which the pipeline
+            # identity check below must refuse.
+            remote_pp_rank = (self.pp_rank + 1) % self.pp_size
 
         with zmq_ctx(zmq.REQ, path) as sock:
             for remote_rank in p_remote_ranks:
                 logger.debug(
-                    "Querying metadata on path: %s at remote tp rank %s",
+                    "Querying metadata on path: %s at remote pp rank %s, tp rank %s",
                     path,
+                    remote_pp_rank,
                     remote_rank,
                 )
 
                 start_time = time.perf_counter()
-                # Send query for the request.
-                msg = msgspec.msgpack.encode((GET_META_MSG, remote_rank))
+                # Send query for the request. A single-stage engine keeps the
+                # two-field form.
+                msg = msgspec.msgpack.encode(
+                    (GET_META_MSG, remote_rank)
+                    if self.pp_size == 1
+                    else (GET_META_MSG, remote_pp_rank, remote_rank)
+                )
                 # Set receive timeout to 5 seconds to avoid hanging on dead server
                 sock.setsockopt(zmq.RCVTIMEO, 5000)  # milliseconds
                 sock.send(msg)
                 handshake_bytes = sock.recv()
+                if not handshake_bytes:
+                    raise RuntimeError(
+                        f"Remote engine at {path} has no worker at pipeline "
+                        f"stage {remote_pp_rank}, TP rank {remote_rank}: P "
+                        "and D must use the same pipeline and tensor "
+                        "parallel sizes."
+                    )
 
                 # Decode handshake payload to get compatibility hash
                 handshake_decoder = msgspec.msgpack.Decoder(NixlHandshakePayload)
@@ -712,6 +758,7 @@ class NixlBaseConnectorWorker:
                         f"Expected {expected_engine_id},"
                         f"received {metadata.engine_id}."
                     )
+                self._validate_remote_pipeline_stage(metadata)
 
                 # Register Remote agent.
                 remote_agent_name = self.add_remote_agent(
@@ -1047,6 +1094,7 @@ class NixlBaseConnectorWorker:
             attn_backends=self.attn_backends,
             tensor_shape=None,
             is_mamba=self._has_mamba,
+            pp_rank=self.pp_rank,
         )
         self.compat_hash = compute_nixl_compatibility_hash(
             self.vllm_config,
@@ -1121,6 +1169,9 @@ class NixlBaseConnectorWorker:
             packed_layer_regions=packed_layer_regions,
             archive_protocol_version=(1 if getattr(self, "_archive", None) else 0),
             apc_restore=self._serves_apc_restore(),
+            pp_rank=self.pp_rank,
+            pp_size=self.pp_size,
+            pp_layer_split=self.pp_layer_split,
         )
         assert self.compat_hash is not None
         encoder = msgspec.msgpack.Encoder()
@@ -1162,6 +1213,7 @@ class NixlBaseConnectorWorker:
             if not self._has_mamba
             else None,
             is_mamba=self._has_mamba,
+            pp_rank=self.pp_rank,
         )
         self.compat_hash = compute_nixl_compatibility_hash(
             self.vllm_config, self.backend_name, self.transfer_topo.cross_layers_blocks
@@ -1380,6 +1432,9 @@ class NixlBaseConnectorWorker:
             physical_blocks_per_logical_kv_block=(
                 self._physical_blocks_per_logical_kv_block
             ),
+            pp_rank=self.pp_rank,
+            pp_size=self.pp_size,
+            pp_layer_split=self.pp_layer_split,
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -1686,6 +1741,7 @@ class NixlBaseConnectorWorker:
             remote_block_size=nixl_agent_meta.block_size,
             remote_block_len=nixl_agent_meta.block_lens[0],
             remote_physical_blocks_per_logical=physical_blocks_per_logical,
+            remote_pp_rank=nixl_agent_meta.pp_rank,
         )
         transfer_topo.register_remote_engine(engine_id, transfer_info)
         logger.info("Transfer plan: %s", transfer_topo.describe(engine_id))
@@ -1888,6 +1944,31 @@ class NixlBaseConnectorWorker:
                         f"field {field_name}: local={getattr(local, field_name)}, "
                         f"remote={getattr(remote, field_name)}."
                     )
+
+    def _validate_remote_pipeline_stage(self, nixl_agent_meta: NixlAgentMetadata):
+        """Refuse a peer worker that does not hold this worker's layers.
+
+        A block id spans every stage, and each stage moves only its own
+        layers between its P and D workers, so the peer must sit on the same
+        stage of an engine that splits the layers the same way.
+
+        Raises:
+            RuntimeError: If the peer's pipeline stage, size or layer split
+                differs from this worker's.
+        """
+        local = (self.pp_rank, self.pp_size, self.pp_layer_split)
+        remote = (
+            nixl_agent_meta.pp_rank,
+            nixl_agent_meta.pp_size,
+            nixl_agent_meta.pp_layer_split,
+        )
+        if remote != local:
+            raise RuntimeError(
+                "NIXL peer pipeline layout mismatch: local (pp_rank, pp_size, "
+                f"layer_split)={local}, remote {nixl_agent_meta.engine_id} "
+                f"{remote}. P and D must use the same pipeline parallel size "
+                "and layer split, and pair stage by stage."
+            )
 
     def _validate_remote_agent_handshake(
         self, nixl_agent_meta: NixlAgentMetadata, remote_tp_size: int
@@ -3232,8 +3313,8 @@ class NixlBaseConnectorWorker:
             if archive_events:
                 return UnifiedKVWarmPageWorkerMetadata.from_candidates(
                     {},
-                    worker_ranks=(self.tp_rank,),
-                    expected_workers=self.world_size,
+                    worker_ranks=(unified_kv_worker_rank(self),),
+                    expected_workers=unified_kv_world_size(self),
                     archive_events=archive_events,
                 )
             return None
@@ -3270,16 +3351,16 @@ class NixlBaseConnectorWorker:
                 return UnifiedKVWarmPageWorkerMetadata.from_candidates(
                     {},
                     releases=(),
-                    worker_ranks=(self.tp_rank,),
-                    expected_workers=self.world_size,
+                    worker_ranks=(unified_kv_worker_rank(self),),
+                    expected_workers=unified_kv_world_size(self),
                     swapped_ring_overflowed=True,
                 )
             return None
         meta = UnifiedKVWarmPageWorkerMetadata.from_candidates(
             candidates,
             releases=releases,
-            worker_ranks=(self.tp_rank,),
-            expected_workers=self.world_size,
+            worker_ranks=(unified_kv_worker_rank(self),),
+            expected_workers=unified_kv_world_size(self),
             swapped_blocks=swapped_blocks,
             swapped_ring_overflowed=ring_overflowed,
             archive_events=archive_events,

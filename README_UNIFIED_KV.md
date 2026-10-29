@@ -276,6 +276,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `UNIFIED_KV_HOT_THRESHOLD_MODE` / `UNIFIED_KV_HOT_THRESHOLD` | `relative` / 1.5 | 换入条件(总要求换入分数 > 换出分数):`none` 无额外条件;`relative` 换入 ≥ 阈值 × 换出(阈值 ≥ 1);`absolute` 换入 ≥ 阈值 |
 | `UNIFIED_KV_HOT_EVICT_SELECTED` | 1 | `hot` 是否允许换出本步被读的页;开启时这类换页的覆写会等待本层 attention 完成后才执行 |
 | `UNIFIED_KV_HANDOFF_PARAM` | — | handoff 参数覆盖 |
+| `VLLM_DSV4_USE_DEEP_GEMM_O_PROJ` | 1 | DeepSeek V4 的 `wo_a` 分组矩阵乘走 DeepGEMM `fp8_einsum`(1)还是 bf16 einsum(0)。1 只适用于 `wo_a` 为 FP8 的 checkpoint(Pro),且要配合 `VLLM_USE_DEEP_GEMM=1` 与 `--linear-backend deep_gemm`(`wo_a` 由它整理成三维 DeepGEMM 布局);不满足时第一次调用就报错。Flash 的 `wo_a` 是 bf16,必须设 0(仓库脚本均设 0) |
 
 ### 性能/调试开关(本 fork 优化历程引入)
 

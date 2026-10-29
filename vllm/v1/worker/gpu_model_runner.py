@@ -47,6 +47,7 @@ from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
     get_tp_group,
+    get_world_group,
     graph_capture,
     is_global_first_rank,
     prepare_communication_buffer_for_model,
@@ -5552,9 +5553,9 @@ class GPUModelRunner(
             # width, so a fault latched there must still be reported when that
             # gate does not apply.
             connector_fault = take_connector_fault()
-            if (
-                get_unified_kv_config().split_attention_enabled
-                and self.parallel_config.tensor_parallel_size > 1
+            if get_unified_kv_config().split_attention_enabled and (
+                self.parallel_config.tensor_parallel_size > 1
+                or self.parallel_config.pipeline_parallel_size > 1
             ):
                 # A peer-fetch fault on any one TP rank was deferred (see
                 # flashmla.py) rather than raised mid-forward, to avoid
@@ -5588,8 +5589,17 @@ class GPUModelRunner(
                 self._unified_kv_deferred_admission_error = None
                 if _fault_check_debug_enabled():
                     self._fault_flag_cpu_np[0] = 1 if local_fault is not None else 0
+                    # Every stage runs the same batches in the same order, so
+                    # the world group's k-th reduce is everyone's k-th step;
+                    # a faulted stage would otherwise leave the other one
+                    # waiting on its activations.
+                    fault_group = (
+                        get_world_group()
+                        if self.parallel_config.pipeline_parallel_size > 1
+                        else get_tp_group()
+                    )
                     torch.distributed.all_reduce(
-                        self._fault_flag_cpu, group=get_tp_group().cpu_group
+                        self._fault_flag_cpu, group=fault_group.cpu_group
                     )
                     if self._fault_flag_cpu_np[0] > 0:
                         raise RuntimeError(

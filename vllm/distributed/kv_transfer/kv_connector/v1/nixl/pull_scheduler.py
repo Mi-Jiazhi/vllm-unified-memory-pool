@@ -391,6 +391,12 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             remote_num_tokens=remote_num_tokens,
             request_generation=request.request_generation,
         )
+        pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
+        if pp_size > 1:
+            # The peer must split the layers the same way: it pairs stage by
+            # stage with this engine's workers.
+            output_params["pp_size"] = pp_size
+            output_params["pp_layer_split"] = self.kv_cache_config.pp_layer_split
         if handoff is not None:
             self._unified_kv_producer_handoffs[request.request_id] = handoff
             output_params = with_unified_kv_request_handoff(output_params, handoff)

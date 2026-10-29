@@ -93,6 +93,24 @@ def _decode(prefix: bytes, notif: bytes) -> dict[str, Any]:
     return payload
 
 
+def _consumer_stage(payload: Mapping[str, Any]) -> tuple[int, int]:
+    """(pp_rank, pp_size) of the consumer worker; single-stage if absent."""
+    return (
+        int(payload.get("consumer_pp_rank", 0)),
+        int(payload.get("consumer_pp_size", 1)),
+    )
+
+
+def _consumer_worker_rank(payload: Mapping[str, Any], tp_size: int) -> int:
+    """The consumer worker's rank among all of its engine's (pp, tp) workers.
+
+    Owner bindings key on it, so the same TP rank of two pipeline stages is
+    two owners; without pipeline parallelism it is the TP rank.
+    """
+    pp_rank, _ = _consumer_stage(payload)
+    return pp_rank * tp_size + int(payload.get("consumer_tp_rank", -1))
+
+
 class PeerFetchNegotiator:
     """Drives §9 on both sides of one NIXL worker.
 
@@ -341,6 +359,7 @@ class PeerFetchNegotiator:
             "consumer_engine_id": self._worker.engine_id,
             "consumer_tp_rank": self._worker.tp_rank,
             "consumer_tp_size": self._worker.world_size,
+            **self._stage_fields(),
             "bindings": [
                 {
                     "prefill_request_id": request_id,
@@ -352,6 +371,31 @@ class PeerFetchNegotiator:
         self._send(agent_name, UKV_GPU_OWNER_BIND, payload)
         self._owner_bind_sent.update(request_id for request_id, _ in to_bind)
         return False
+
+    def _stage_fields(self) -> dict[str, int]:
+        """This consumer worker's pipeline stage, for multi-stage engines only.
+
+        A single-stage engine sends no stage fields, which a producer reads
+        as stage 0 of 1.
+        """
+        stage = self._worker_stage()
+        if stage[1] == 1:
+            return {}
+        return {"consumer_pp_rank": stage[0], "consumer_pp_size": stage[1]}
+
+    def _worker_stage(self) -> tuple[int, int]:
+        worker = self._worker
+        return getattr(worker, "pp_rank", 0), getattr(worker, "pp_size", 1)
+
+    def _stage_mismatch(self, payload: Mapping[str, Any]) -> str | None:
+        """Why a consumer worker of another pipeline stage cannot pair here."""
+        consumer, producer = _consumer_stage(payload), self._worker_stage()
+        if consumer != producer:
+            return (
+                f"consumer pipeline stage {consumer[0]} of {consumer[1]} does not "
+                f"match producer stage {producer[0]} of {producer[1]}"
+            )
+        return None
 
     def resolve_request_id_host(self, request_id: str) -> int | None:
         """Host-side producer id for one consumer request, or None.
@@ -440,6 +484,7 @@ class PeerFetchNegotiator:
         payload["consumer_engine_id"] = worker.engine_id
         payload["consumer_tp_rank"] = worker.tp_rank
         payload["consumer_tp_size"] = worker.world_size
+        payload.update(self._stage_fields())
         # Pull mode only has this side initiate handshakes, so the producer
         # has no other way to learn this engine's address; hand it over so
         # the producer can hand shake back before answering.
@@ -609,6 +654,14 @@ class PeerFetchNegotiator:
                 },
             )
             return
+        if (reason := self._stage_mismatch(payload)) is not None:
+            # This worker's packed pool holds only its stage's layers.
+            self._send(
+                agent_name,
+                UKV_GPU_REJECT,
+                {"producer_engine_id": self._worker.engine_id, "reason": reason},
+            )
+            return
         with self._hosts_lock:
             ready_payload = self._ready_payloads.get(consumer_engine_id)
             if ready_payload is not None:
@@ -717,8 +770,9 @@ class PeerFetchNegotiator:
     def _handle_owner_bind(self, notif: bytes) -> None:
         payload = _decode(UKV_GPU_OWNER_BIND, notif)
         consumer_engine_id = str(payload.get("consumer_engine_id", ""))
-        consumer_rank = int(payload.get("consumer_tp_rank", -1))
+        consumer_tp_rank = int(payload.get("consumer_tp_rank", -1))
         consumer_tp_size = int(payload.get("consumer_tp_size", -1))
+        consumer_rank = _consumer_worker_rank(payload, consumer_tp_size)
         agent_name = self._consumer_agent(payload)
         if agent_name is None:
             return
@@ -735,7 +789,7 @@ class PeerFetchNegotiator:
                     },
                 )
                 return
-            if consumer_rank != self._worker.tp_rank or (
+            if consumer_tp_rank != self._worker.tp_rank or (
                 consumer_tp_size != self._worker.world_size
             ):
                 self._send(
@@ -745,6 +799,13 @@ class PeerFetchNegotiator:
                         "producer_engine_id": self._worker.engine_id,
                         "reason": "consumer TP identity does not match producer",
                     },
+                )
+                return
+            if (reason := self._stage_mismatch(payload)) is not None:
+                self._send(
+                    agent_name,
+                    UKV_GPU_OWNER_REJECT,
+                    {"producer_engine_id": self._worker.engine_id, "reason": reason},
                 )
                 return
             accepted: list[dict[str, int]] = []
@@ -929,6 +990,9 @@ class PeerFetchNegotiator:
         groups = self._worker.kv_cache_config.kv_cache_groups
 
         def hash_page(group_id: int, block_id: int) -> str | None:
+            if not groups[group_id].layer_names:
+                # Another pipeline stage holds this group's layers.
+                return None
             layer = sorted(groups[group_id].layer_names)[0]
             tensor = self._worker.device_kv_caches.get(layer)
             if tensor is None or block_id >= tensor.shape[0]:
@@ -1011,8 +1075,12 @@ class PeerFetchNegotiator:
     def _handle_warm_done(self, notif: bytes) -> None:
         payload = _decode(UKV_WARM_DONE, notif)
         consumer_engine_id = str(payload.get("consumer_engine_id", ""))
-        consumer_rank = int(payload.get("consumer_tp_rank", -1))
+        consumer_tp_rank = int(payload.get("consumer_tp_rank", -1))
         expected_tp_size = int(payload.get("expected_tp_size", -1))
+        # Every (pp, tp) producer worker must release before the scheduler
+        # may free a block; single-stage consumers omit the field.
+        expected_world_size = int(payload.get("expected_world_size", expected_tp_size))
+        consumer_rank = _consumer_worker_rank(payload, expected_tp_size)
         prefill_request_id = int(payload.get("prefill_request_id", 0))
         generation = int(payload.get("request_generation", -1))
         epoch = int(payload.get("handoff_epoch", -1))
@@ -1029,6 +1097,21 @@ class PeerFetchNegotiator:
                     {
                         "producer_engine_id": self._worker.engine_id,
                         "reason": "warm completion TP size mismatch",
+                    },
+                )
+                return
+            stage_reason = self._stage_mismatch(payload)
+            if stage_reason is None and expected_world_size != (
+                self._worker_stage()[1] * self._worker.world_size
+            ):
+                stage_reason = "warm completion world size mismatch"
+            if stage_reason is not None:
+                self._send(
+                    agent_name,
+                    UKV_WARM_REJECT,
+                    {
+                        "producer_engine_id": self._worker.engine_id,
+                        "reason": stage_reason,
                     },
                 )
                 return
@@ -1217,10 +1300,11 @@ class PeerFetchNegotiator:
                     request_generation=generation,
                     handoff_epoch=epoch,
                     consumer_engine_id=consumer_engine_id,
-                    consumer_tp_rank=consumer_rank,
+                    consumer_tp_rank=consumer_tp_rank,
                     expected_tp_size=expected_tp_size,
                     pages_by_group=pages_by_group,
                     decode_owned_pages_by_group=decode_owned_pages_by_group,
+                    expected_world_size=expected_world_size,
                 )
         self._send(
             agent_name,

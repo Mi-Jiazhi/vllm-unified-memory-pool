@@ -820,6 +820,34 @@ class VllmConfig:
             ),
         )
 
+    def _validate_unified_kv_pipeline_parallel(self) -> None:
+        """Fail closed on pipeline-parallel deployments Unified KV cannot run.
+
+        Every stage's connector metadata must reach the scheduler, which only
+        the multiprocessing executor delivers (Ray's compiled DAG returns the
+        last stage's output alone), and the P/D pairing is per stage, so
+        context parallelism inside a stage is not supported.
+        """
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        parallel = self.parallel_config
+        if parallel.pipeline_parallel_size <= 1 or not get_unified_kv_config().enabled:
+            return
+        if parallel.distributed_executor_backend != "mp":
+            raise ValueError(
+                "Unified KV with pipeline parallelism requires "
+                "--distributed-executor-backend mp, got "
+                f"{parallel.distributed_executor_backend!r}."
+            )
+        if (
+            parallel.decode_context_parallel_size > 1
+            or parallel.prefill_context_parallel_size > 1
+        ):
+            raise ValueError(
+                "Unified KV with pipeline parallelism does not support "
+                "decode or prefill context parallelism."
+            )
+
     def _post_init_kv_transfer_config(self) -> None:
         """Update KVTransferConfig based on top-level configs in VllmConfig.
 
@@ -1226,6 +1254,7 @@ class VllmConfig:
         self._maybe_override_unified_kv_cudagraph_mode()
         self._maybe_override_dynamic_sd_cudagraph_mode()
         self._validate_unified_kv_conservation()
+        self._validate_unified_kv_pipeline_parallel()
 
         if (
             self.compilation_config.cudagraph_mode.requires_piecewise_compilation()

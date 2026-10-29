@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 from collections import Counter
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum, IntEnum
 from math import prod
 from typing import TYPE_CHECKING
@@ -945,6 +946,37 @@ class KVCacheConfig:
     For models with multiple types of attention, there will be multiple groups,
     see `_get_kv_cache_config_uniform_page_size` for more details.
     """
+    layer_pp_ranks: dict[str, int] = field(default_factory=dict)
+    """
+    The pipeline stage holding each KV cache layer of the whole model (not only
+    this worker's). Empty without pipeline parallelism.
+    """
+    kv_cache_group_pp_ranks: tuple[tuple[int, ...], ...] = ()
+    """
+    For each KV cache group, the pipeline stages holding at least one of its
+    layers. A worker's groups list only its own stage's layers, so this is the
+    only place it learns where the rest live. Empty without pipeline
+    parallelism.
+    """
+
+    def group_pp_ranks(self, group_id: int) -> tuple[int, ...]:
+        """Pipeline stages holding at least one layer of a KV cache group."""
+        if not self.kv_cache_group_pp_ranks:
+            return (0,)
+        return self.kv_cache_group_pp_ranks[group_id]
+
+    @property
+    def pp_layer_split(self) -> str:
+        """Fingerprint of how the layers split across pipeline stages."""
+        if not self.layer_pp_ranks:
+            return ""
+        stages: dict[int, list[str]] = {}
+        for name, pp_rank in self.layer_pp_ranks.items():
+            stages.setdefault(pp_rank, []).append(name)
+        canonical = repr(
+            [sorted(stages[pp_rank]) for pp_rank in sorted(stages)]
+        ).encode()
+        return hashlib.sha256(canonical).hexdigest()[:16]
 
     @property
     def has_mamba_layers(self) -> bool:

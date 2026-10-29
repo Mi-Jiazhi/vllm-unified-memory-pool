@@ -290,7 +290,14 @@ def local_host_identity() -> str:
             boot_id = handle.read().strip()
     except OSError:
         boot_id = ""
-    return f"{socket.gethostname()}:{boot_id}"
+    identity = f"{socket.gethostname()}:{boot_id}"
+    if os.environ.get("UNIFIED_KV_DEBUG_HOST_IDENTITY_PER_PP") == "1":
+        # Test only: one host stands in for one host per pipeline stage, so a
+        # pairing across stages is refused like a pairing across hosts.
+        from vllm.distributed.parallel_state import get_pp_group
+
+        identity += f"#pp{get_pp_group().rank_in_group}"
+    return identity
 
 
 def device_uuid(device: int) -> str:

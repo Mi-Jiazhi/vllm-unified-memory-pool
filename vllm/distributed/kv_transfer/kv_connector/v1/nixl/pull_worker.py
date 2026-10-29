@@ -14,6 +14,9 @@ from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     page_sha256,
+    pipeline_stage,
+    unified_kv_worker_rank,
+    unified_kv_world_size,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
@@ -241,6 +244,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 }
                 values.update(
                     tp_rank=self.tp_rank,
+                    pp_rank=pipeline_stage(self)[0],
                     num_tokens=boundary,
                     token_ids=tuple(spec["token_ids"][:boundary]),
                     block_hashes=tuple(
@@ -258,7 +262,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     {
                         "kind": "failed",
                         "archive_id": archive_id,
-                        "rank": self.tp_rank,
+                        "rank": unified_kv_worker_rank(self),
                         "payload": {
                             "request_id": req_id,
                             "reason": str(error),
@@ -288,7 +292,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         }
         held = [set(row) for row in spec["scheduler_blocks"]]
         pages = []
+        pp_rank, pp_size = pipeline_stage(self)
         for layer_name, block_size in spec["restore_layers"].items():
+            if pp_size > 1 and layer_name not in group_by_layer:
+                # Another pipeline stage's layer: its worker pair restores it.
+                continue
             group = group_by_layer[layer_name]
             row = decode_rows[group]
             for page in range(min(spec["num_prompt_tokens"] // block_size, len(row))):
@@ -300,17 +308,24 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     raise ValueError("decode_source_not_held")
                 pages.append(ArchivePage(layer_name, page, "decode", block))
         if spec.get("export"):
-            pages.extend(self._export_offer(spec, decode_rows, held))
+            pages.extend(
+                self._export_offer(
+                    spec,
+                    decode_rows,
+                    held,
+                    frozenset(group_by_layer) if pp_size > 1 else None,
+                )
+            )
         values = {
             item.name: spec[item.name]
             for item in fields(ArchivePlan)
             if item.name in spec
         }
-        values.update(tp_rank=self.tp_rank, pages=tuple(pages))
+        values.update(tp_rank=self.tp_rank, pp_rank=pp_rank, pages=tuple(pages))
         return ArchivePlan(**values)
 
     @staticmethod
-    def _export_offer(spec, decode_rows, held):
+    def _export_offer(spec, decode_rows, held, stage_layers=None):
         """Pages beyond the restore that an exported prefix may need from here.
 
         Full-attention prompt pages of layers the restore does not cover (the
@@ -318,16 +333,23 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         generated boundary, every page past the prompt up to it (window tails
         only for sliding-window groups). Only pages the scheduler still holds
         are offered, and a ``group_layers`` group's only under its first
-        layer; the producer judges coverage.
+        layer; the producer judges coverage. With ``stage_layers`` (pipeline
+        parallelism) only those layers are offered, a group under its first
+        layer among them.
         """
         from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
         from vllm.v1.unified_kv.archive import ArchivePage
 
         num_prompt = spec["num_prompt_tokens"]
         boundary = spec["num_tokens"]
-        listed_elsewhere = {
-            layer for group in spec["group_layers"] for layer in group[1:]
-        }
+        listed_elsewhere = set()
+        for group in spec["group_layers"]:
+            members = [
+                layer
+                for layer in group
+                if stage_layers is None or layer in stage_layers
+            ]
+            listed_elsewhere.update(members[1:])
         pages = []
         for group in spec["groups"]:
             group_id, block_size = group["group_id"], group["block_size"]
@@ -347,7 +369,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 )
                 ranges.append((max(0, end - need), end, False))
             for layer_name in group["layer_names"]:
-                if layer_name in listed_elsewhere:
+                if layer_name in listed_elsewhere or (
+                    stage_layers is not None and layer_name not in stage_layers
+                ):
                     continue
                 for start, end, prompt_only in ranges:
                     if prompt_only and layer_name in spec["restore_layers"]:
@@ -384,7 +408,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                             {
                                 "kind": "failed",
                                 "archive_id": archive_id,
-                                "rank": self.tp_rank,
+                                "rank": unified_kv_worker_rank(self),
                                 "payload": {
                                     "request_id": plan.consumer_request_id,
                                     "reason": str(error),
@@ -402,7 +426,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             {
                 "kind": "retired",
                 "archive_id": archive_id,
-                "rank": self.tp_rank,
+                "rank": unified_kv_worker_rank(self),
                 "payload": {"request_id": req_id, "committed": False},
             }
         )
@@ -465,6 +489,23 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
             # always store metadata for failure recovery
             self._recving_metadata[req_id] = meta
+            local_layout = (
+                pipeline_stage(self)[1],
+                getattr(self, "pp_layer_split", ""),
+            )
+            if (meta.pp_size, meta.pp_layer_split) != local_layout:
+                self._log_failure(
+                    failure_type="pipeline_layout_mismatch",
+                    req_id=req_id,
+                    msg=(
+                        f"producer (pp_size, layer split)="
+                        f"{(meta.pp_size, meta.pp_layer_split)}, local "
+                        f"{local_layout}"
+                    ),
+                    meta=meta,
+                )
+                self._handle_failed_transfer(req_id, None)
+                continue
             if self._unified_kv_demand_enabled:
                 if req_id in self._demand_fetch_requests:
                     raise RuntimeError(
@@ -667,6 +708,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 time.sleep(0.005)
             for transfer in meta.static_warm_transfers:
                 group = self.kv_cache_config.kv_cache_groups[transfer.namespace_id]
+                if not group.layer_names:
+                    # Another pipeline stage holds this group's layers.
+                    continue
                 layer = sorted(group.layer_names)[0]
                 tensor = self.device_kv_caches.get(layer)
                 if tensor is None:
@@ -728,6 +772,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 "consumer_engine_id": self.engine_id,
                 "consumer_tp_rank": self.tp_rank,
                 "expected_tp_size": self.world_size,
+                **(
+                    {}
+                    if pipeline_stage(self)[1] == 1
+                    else {
+                        "consumer_pp_rank": pipeline_stage(self)[0],
+                        "consumer_pp_size": pipeline_stage(self)[1],
+                        "expected_world_size": unified_kv_world_size(self),
+                    }
+                ),
                 "pages_by_group": {
                     group_id: tuple(sorted(page_ids))
                     for group_id, page_ids in pages_by_group.items()
@@ -1058,6 +1111,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                             for group_id, pages in payload["pages_by_group"].items()
                         },
                         decode_owned_pages_by_group={},
+                        expected_world_size=int(payload.get("expected_world_size", 0)),
                     )
                     continue
                 msg = notif.decode("utf-8")

@@ -48,8 +48,11 @@ print("put failures:", len(re.findall(r"batch_put failed", prefill)),
       "get failures:", len(re.findall(r"Failed to get \d+ Mooncake keys", prefill)),
       "TRANSFER_FAIL lines:", prefill.count("TRANSFER_FAIL"))
 
+# Worker_TP<i>, or Worker_PP<k>_TP<i> under pipeline parallelism (a group's
+# pages are then hashed only on the stage holding its layers).
 PAGE_HASH = re.compile(
-    r"Worker_TP(\d).*ukvhash: req=(\d+) group=(\d+) idx=(\d+) src=\d+ sha=(\w+)")
+    r"Worker_(?:PP(\d+)_)?TP(\d+).*ukvhash: req=(\d+) group=(\d+) idx=(\d+) "
+    r"src=\d+ sha=(\w+)")
 
 
 def page_hashes(run_dir: Path) -> dict[str, dict]:
@@ -58,8 +61,8 @@ def page_hashes(run_dir: Path) -> dict[str, dict]:
     log = (run_dir / "prefill.log").read_text(errors="replace")
     for line in log.splitlines():
         if (match := PAGE_HASH.search(line)):
-            rank, req, group, idx, sha = match.groups()
-            by_req[int(req)][(int(rank), int(group), int(idx))] = sha
+            pp, rank, req, group, idx, sha = match.groups()
+            by_req[int(req)][(int(pp or 0), int(rank), int(group), int(idx))] = sha
     big = [req for req in sorted(by_req) if len(by_req[req]) > 1000]
     sends = [
         json.loads(line) for line in (run_dir / "outputs.jsonl").open()
@@ -98,7 +101,7 @@ if hashes:
         same = diff = 0
         diff_groups: Counter = Counter()
         for page_key, sha in loaded.items():
-            _, group, idx = page_key
+            _, _, group, idx = page_key
             if (idx + 1) * sizes.get(group, 1 << 30) > hit or page_key not in base:
                 continue
             if base[page_key] == sha:

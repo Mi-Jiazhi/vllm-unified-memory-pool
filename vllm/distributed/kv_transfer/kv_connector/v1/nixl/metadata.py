@@ -79,6 +79,11 @@ class NixlAgentMetadata:
     archive_protocol_version: int = 0
     # The producer re-homes displaced prompt pages when a consumer finishes.
     apc_restore: bool = False
+    # Pipeline stage of this agent and how the model's layers split across
+    # stages (KVCacheConfig.pp_layer_split); P and D pair stage by stage.
+    pp_rank: int = 0
+    pp_size: int = 1
+    pp_layer_split: str = ""
 
 
 @dataclass
@@ -202,6 +207,9 @@ class ReqMeta:
     request_generation: int = 0
     handoff_epoch: int = 0
     local_request_generation: int = 0
+    # The producer's pipeline layout (kv_transfer_params); must equal ours.
+    pp_size: int = 1
+    pp_layer_split: str = ""
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -253,6 +261,8 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             # P workers don't need to receive tp_size from proxy here.
             tp_size=kv_transfer_params.get("tp_size", 1),
             remote_block_size=kv_transfer_params.get("remote_block_size"),
+            pp_size=int(kv_transfer_params.get("pp_size", 1)),
+            pp_layer_split=str(kv_transfer_params.get("pp_layer_split", "")),
         )
 
     def add_new_req_to_save(

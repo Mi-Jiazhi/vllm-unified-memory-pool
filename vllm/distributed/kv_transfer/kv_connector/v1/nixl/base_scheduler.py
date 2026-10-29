@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Base scheduler-side logic for the NIXL connector."""
 
+import os
 import threading
 import time
 from typing import TYPE_CHECKING, Any
@@ -57,6 +58,10 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+# UNIFIED_KV_WARM_RELEASE_TRACE=1 logs the worker ranks behind every warm
+# release the scheduler admits.
+_WARM_RELEASE_TRACE = os.environ.get("UNIFIED_KV_WARM_RELEASE_TRACE") == "1"
 
 
 def _producer_layer_geometry(owner: Any) -> "ProducerLayerGeometry":
@@ -356,19 +361,32 @@ class NixlBaseConnectorScheduler:
         Args:
             metadata (dict): the handshake metadata to set.
         """
-        encoded_data: dict[int, bytes] = {}
+        self.set_xfer_handshake_metadata_pp_aware(
+            {(0, tp_rank): rank_metadata for tp_rank, rank_metadata in metadata.items()}
+        )
+
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        """Serve every worker's handshake metadata, keyed by (pp_rank, tp_rank).
+
+        Args:
+            metadata (dict): the handshake metadata to set.
+        """
+        encoded_data: dict[tuple[int, int], bytes] = {}
         encoder = msgspec.msgpack.Encoder()
-        for tp_rank, rank_metadata in metadata.items():
+        for (pp_rank, tp_rank), rank_metadata in metadata.items():
             if not isinstance(rank_metadata, NixlHandshakePayload):
                 raise ValueError(
                     "NixlConnectorScheduler expects NixlHandshakePayload for "
                     "handshake metadata."
                 )
-            encoded_data[tp_rank] = encoder.encode(rank_metadata)
+            encoded_data[(pp_rank, tp_rank)] = encoder.encode(rank_metadata)
             logger.debug(
-                "Tp rank %d: encoded NixlHandshakePayload size: %s bytes",
+                "PP rank %d, TP rank %d: encoded NixlHandshakePayload size: %s bytes",
+                pp_rank,
                 tp_rank,
-                str(len(encoded_data[tp_rank])),
+                str(len(encoded_data[(pp_rank, tp_rank)])),
             )
 
         # Only start the listener when we have metadata to serve.
@@ -391,7 +409,7 @@ class NixlBaseConnectorScheduler:
 
     @staticmethod
     def _nixl_handshake_listener(
-        encoded_data: dict[int, Any],
+        encoded_data: dict[tuple[int, int], Any],
         ready_event: threading.Event,
         stop_event: threading.Event,
         host: str,
@@ -414,15 +432,16 @@ class NixlBaseConnectorScheduler:
                     if stop_event.is_set():
                         break
                     continue
-                # Decode the message which contains (GET_META_MSG, rank)
-                msg, target_tp_rank = msgspec.msgpack.decode(msg)
-                logger.debug(
-                    "Received message for tp rank %s",
-                    target_tp_rank,
-                )
+                # (GET_META_MSG, tp_rank) or (GET_META_MSG, pp_rank, tp_rank);
+                # the two-field form comes from a single-stage peer.
+                msg, *ranks = msgspec.msgpack.decode(msg)
+                target = (0, ranks[0]) if len(ranks) == 1 else tuple(ranks)
+                logger.debug("Received message for (pp, tp) rank %s", target)
                 if msg != GET_META_MSG:
                     logger.warning("Connection listener got unexpected message %s", msg)
-                sock.send_multipart((identity, b"", encoded_data[target_tp_rank]))
+                # An empty reply tells the peer this engine has no such
+                # worker (a pipeline layout mismatch) instead of hanging it.
+                sock.send_multipart((identity, b"", encoded_data.get(target, b"")))
 
     def _mamba_prefill_token_count(self, num_prompt_tokens: int) -> int:
         """D-side only. Returns N-1 for Mamba models since the decoder
@@ -925,9 +944,12 @@ class NixlBaseConnectorScheduler:
                 or worker_meta.swapped_ring_overflowed
             )
         for release in worker_meta.releases:
+            # One block id spans every pipeline stage, so every (pp, tp)
+            # worker must report; ranks are engine-wide worker ranks.
             expected_workers = max(
                 1,
-                int(getattr(release, "expected_tp_size", 1)),
+                int(getattr(release, "expected_world_size", 0))
+                or int(getattr(release, "expected_tp_size", 1)),
             )
             if worker_meta.expected_workers < expected_workers:
                 raise ValueError(
@@ -954,6 +976,13 @@ class NixlBaseConnectorScheduler:
                 continue
             self._unified_kv_warm_release_ranks.pop(release.identity, None)
             self._pending_unified_kv_warm_releases[release.identity] = release
+            if _WARM_RELEASE_TRACE:
+                logger.info(
+                    "UKV warm release quorum: req=%s ranks=%s expected=%d",
+                    release.request_id,
+                    sorted(ranks),
+                    expected_workers,
+                )
         # A stale digest comes from a step whose request was discarded after
         # its spec went out; its candidates are equally stale.
         stale_requests = self._take_unified_kv_c4a_digests(worker_meta.c4a_permutations)

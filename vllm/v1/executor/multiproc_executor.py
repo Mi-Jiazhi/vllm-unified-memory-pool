@@ -792,6 +792,17 @@ class WorkerProc:
                 for mq in queues_to_shutdown:
                     if mq is not None:
                         mq.shutdown()
+                # A worker blocked in a collective or a device sync (e.g. a
+                # pipeline stage whose peer stage failed mid-step) never sees
+                # the shutdown, and Python-level signal handlers cannot run.
+                # The parent kills such workers after the same grace period,
+                # unless it is gone by then; the kernel timer's default action
+                # terminates the process even mid-interpreter-teardown.
+                timeout = max(1, int(envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS))
+                logger.info(
+                    "Worker is terminated in %ds unless it exits by then.", timeout
+                )
+                signal.alarm(timeout)
             except Exception as e:
                 logger.warning("Death monitoring error: %s", e)
 

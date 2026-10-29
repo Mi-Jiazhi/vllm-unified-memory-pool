@@ -1,0 +1,1182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Unified KV（守恒池 + Mooncake Store）流水线并行（PP）架构设计与实现报告</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --surface: #1e293b;
+    --surface-2: #263449;
+    --border: #334155;
+    --text: #f1f5f9;
+    --text-muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-2: #818cf8;
+    --success: #34d399;
+    --warning: #fbbf24;
+    --danger: #f87171;
+    --code-bg: #0b1120;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background-color: var(--bg);
+    color: var(--text);
+    line-height: 1.65;
+  }
+
+  .container {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 40px 24px 80px;
+  }
+
+  header {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 28px;
+    margin-bottom: 36px;
+  }
+
+  .badge-row {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+
+  .badge {
+    display: inline-block;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.4px;
+    background: var(--surface-2);
+    color: var(--accent);
+    border: 1px solid var(--border);
+  }
+  .badge.ok { color: var(--success); border-color: rgba(52, 211, 153, 0.35); }
+  .badge.warn { color: var(--warning); border-color: rgba(251, 191, 36, 0.35); }
+
+  h1 {
+    font-size: 30px;
+    margin: 0 0 12px;
+    line-height: 1.3;
+    color: #ffffff;
+  }
+
+  .subtitle {
+    color: var(--text-muted);
+    font-size: 15px;
+    margin: 0;
+  }
+
+  h2 {
+    font-size: 22px;
+    margin: 44px 0 16px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+    color: var(--accent);
+  }
+
+  h3 {
+    font-size: 17px;
+    margin: 26px 0 10px;
+    color: #e2e8f0;
+  }
+
+  p { margin: 10px 0; }
+  ul, ol { margin: 10px 0; padding-left: 22px; }
+  li { margin: 6px 0; }
+
+  code {
+    font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+    font-size: 13px;
+    background: var(--code-bg);
+    color: #e2e8f0;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+  }
+
+  pre {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    overflow-x: auto;
+    font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+    font-size: 13px;
+    line-height: 1.5;
+    color: #cbd5e1;
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 18px;
+    margin: 18px 0;
+  }
+
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px;
+    margin: 18px 0;
+  }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 20px;
+  }
+
+  .card h4 {
+    margin: 0 0 8px;
+    font-size: 15px;
+    color: var(--accent);
+  }
+
+  .stat-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+  }
+  .stat-label {
+    font-size: 12px;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+  .stat-value {
+    font-size: 24px;
+    font-weight: 700;
+    margin: 6px 0 4px;
+    color: #fff;
+  }
+  .stat-sub {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 16px 0 24px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    font-size: 14px;
+  }
+
+  th, td {
+    padding: 11px 14px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+
+  th {
+    background: var(--surface-2);
+    color: #e2e8f0;
+    font-weight: 600;
+    font-size: 13px;
+  }
+
+  tr:last-child td { border-bottom: none; }
+
+  .callout {
+    border-left: 4px solid var(--accent);
+    background: rgba(56, 189, 248, 0.08);
+    padding: 14px 18px;
+    border-radius: 0 8px 8px 0;
+    margin: 16px 0;
+  }
+  .callout.warn {
+    border-left-color: var(--warning);
+    background: rgba(251, 191, 36, 0.08);
+  }
+  .callout.ok {
+    border-left-color: var(--success);
+    background: rgba(52, 211, 153, 0.08);
+  }
+
+  .arch-box {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 20px;
+    margin: 16px 0;
+  }
+
+  .tag-pass { color: var(--success); font-weight: 600; }
+  .tag-warn { color: var(--warning); font-weight: 600; }
+  .muted { color: var(--text-muted); }
+
+  footer {
+    margin-top: 60px;
+    padding-top: 20px;
+    border-top: 1px solid var(--border);
+    color: var(--text-muted);
+    font-size: 13px;
+  }
+
+  /* ---------- figures & charts ---------- */
+  .figure {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px 22px 14px;
+    margin: 22px 0;
+  }
+  .figure h4 {
+    margin: 0 0 4px;
+    font-size: 16px;
+    color: #ffffff;
+  }
+  .figure .fig-sub {
+    margin: 0 0 12px;
+    font-size: 13px;
+    color: var(--text-muted);
+  }
+  .figure svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+  .fig-cap {
+    font-size: 13px;
+    color: var(--text-muted);
+    border-top: 1px solid var(--border);
+    margin-top: 12px;
+    padding-top: 10px;
+  }
+  .fig-cap strong { color: #e2e8f0; }
+  .chart-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 18px;
+    margin: 18px 0;
+  }
+  .chart-grid .figure { margin: 0; }
+  svg text {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    paint-order: stroke;
+    stroke: rgba(11, 17, 32, 0.94);
+    stroke-width: 5px;
+    stroke-linejoin: round;
+  }
+  .svg-title { fill: #f1f5f9; font-size: 15px; font-weight: 600; }
+  .svg-label { fill: #e2e8f0; font-size: 12.5px; }
+  .svg-small { fill: #94a3b8; font-size: 11.5px; }
+  .svg-tiny { fill: #94a3b8; font-size: 10.5px; }
+  .svg-num { fill: #ffffff; font-size: 12.5px; font-weight: 700; }
+  .box-p { fill: #12324a; stroke: #38bdf8; }
+  .box-d { fill: #2b2350; stroke: #818cf8; }
+  .box-s { fill: #263449; stroke: #475569; }
+  .box-ok { fill: #123528; stroke: #34d399; }
+  .box-bad { fill: #3d1d24; stroke: #f87171; }
+  .box-warn { fill: #3a2f14; stroke: #fbbf24; }
+  .ln { stroke: #64748b; stroke-width: 1.6; fill: none; }
+  .ln-a { stroke: #38bdf8; stroke-width: 2; fill: none; }
+  .ln-i { stroke: #818cf8; stroke-width: 2; fill: none; }
+  .ln-ok { stroke: #34d399; stroke-width: 2; fill: none; }
+  .ln-bad { stroke: #f87171; stroke-width: 2; fill: none; }
+
+  .tldr-box {
+    background: rgba(56, 189, 248, 0.10);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    border-left: 5px solid var(--accent);
+    border-radius: 8px;
+    padding: 12px 16px;
+    margin: 12px 0 16px;
+    font-size: 14.5px;
+  }
+  .tldr-box b { color: #ffffff; }
+  details.more {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 16px;
+    margin: 12px 0 22px;
+  }
+  details.more summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--accent);
+    font-size: 14px;
+  }
+  details.more[open] summary {
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <header>
+    <div class="badge-row">
+      <span class="badge">vLLM V1 Disaggregated P/D</span>
+      <span class="badge">Unified KV Memory Pool</span>
+      <span class="badge">Mooncake Distributed Store</span>
+      <span class="badge ok">M1 / M2 / M3 / M5a Verified</span>
+      <span class="badge warn">PP2 Rare Xid-31 Tracked</span>
+    </div>
+    <h1>Unified KV（守恒池 + Mooncake Store）流水线并行（PP）架构设计与实现报告</h1>
+    <p class="subtitle">
+      面向超大参数稀疏 MoE 模型（DeepSeek V4 Pro）的跨节点对称分段 PP × TP 协同内存池、多维分布式提交仲裁与分层键值存储协议｜2026-10-27
+    </p>
+  </header>
+
+  <div class="grid-4">
+    <div class="stat-card">
+      <div class="stat-label">核心代码变更</div>
+      <div class="stat-value">23 文件 / +729 行</div>
+      <div class="stat-sub">PP=1 路径保持逐字节等价</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">单元测试与回归</div>
+      <div class="stat-value">+42 新增单测</div>
+      <div class="stat-sub">2,274 通过，失败集与基线 100% 一致</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">AgentX p64 总缓存复用</div>
+      <div class="stat-value">94.3% <span style="font-size:14px;color:var(--success)">(PP2×TP2)</span></div>
+      <div class="stat-sub">对照 PP1×TP4 为 93.5%（312.6 vs 218.8 tok/s）</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">半模型 Pro（31 层）</div>
+      <div class="stat-value">103.1 GiB / GPU</div>
+      <div class="stat-sub">Marlin W4A16 + S1 37.2 万页 0 字节差异</div>
+    </div>
+  </div>
+
+
+  <!-- 0. Unified KV 图解 -->
+  <h2>0. 图解 Unified KV：KV Cache 布局与 6 大管理机制</h2>
+  <p class="subtitle" style="margin-bottom:18px;">不堆文字，6 张图直接画清：<strong>物理块长什么样（0-1、0-2）</strong> → <strong>P 怎么省显存（0-3）</strong> → <strong>D 怎么零阻塞取页与换页（0-4、0-5）</strong> → <strong>怎么恢复前缀缓存与安全导出 Store（0-6）</strong>。</p>
+
+  <!-- ==================== 图 0-1 ==================== -->
+  <div class="figure" role="img" aria-label="图 0-1 DeepSeek V4 全量 42 个 KV Group 与 22 个物理 Region 精确拆解">
+    <h4>图 0-1 · 物理块布局精确拆解：6 类缓存（42 个 Group）如何装进 22 个互斥 Region（216,000 B / 块）</h4>
+    <p class="fig-sub">回答两个核心问题：① <strong>C128A 在哪？</strong> 在 Region 0（Group 0）的 20×1,728 B 槽位里！② <strong>只有 3 个分区吗？</strong> 不是，共有 <strong>22 个互斥 Region</strong>（分成三大类：1 个全量区 + 1 个 C4A 束区 + 20 个有界窗口/状态区），偏移全部从 0 重叠，块宽取最大值 216,000 B。</p>
+    <svg viewBox="0 0 1120 495" xmlns="http://www.w3.org/2000/svg">
+      <!-- Top: Old Union Sum vs New Disjoint Regions -->
+      <text x="20" y="24" class="svg-label" fill="#f87171" font-weight="700">✗ 旧平铺布局（单 Region Union Sum）：所有 Group 的槽位在块内并排相加 = 1,245,312 B / 块（83% 闲置死重）</text>
+      <rect x="20" y="32" width="1080" height="26" rx="4" fill="#3d1d24" stroke="#f87171"/>
+      <text x="560" y="49" text-anchor="middle" class="svg-tiny">SWA + 状态槽 823,680 B　+　Group 0 (C4I + C128A) 216,000 B　+　C4A 21 槽 205,632 B  =  1,245,312 B</text>
+
+      <line x1="20" y1="70" x2="1100" y2="70" stroke="#334155" stroke-dasharray="6 4"/>
+      <text x="20" y="92" class="svg-label" fill="#34d399" font-weight="700">✓ 现行通用块布局（22 个互斥 Region 字节重叠 Union）：任意时刻 1 个物理块只归属 1 个 Region，偏移全部从 0 起算</text>
+
+      <!-- Ruler 0 .. 216,000 B (x=230 .. 1094, scale: 864px = 216,000B -> 1px = 250B) -->
+      <line x1="230" y1="112" x2="1094" y2="112" stroke="#94a3b8" stroke-width="1.5"/>
+      <line x1="230" y1="106" x2="230" y2="118" stroke="#94a3b8"/><text x="230" y="103" text-anchor="middle" class="svg-tiny">0 B</text>
+      <line x1="955.8" y1="106" x2="955.8" y2="118" stroke="#38bdf8"/><text x="935" y="103" text-anchor="middle" class="svg-tiny" fill="#38bdf8">181,440 B</text>
+      <line x1="967.3" y1="106" x2="967.3" y2="118" stroke="#94a3b8"/><text x="978" y="128" text-anchor="middle" class="svg-tiny">184,320 B</text>
+      <line x1="978.8" y1="106" x2="978.8" y2="118" stroke="#34d399"/><text x="988" y="103" text-anchor="middle" class="svg-tiny" fill="#34d399">187,200 B</text>
+      <line x1="1052.5" y1="106" x2="1052.5" y2="118" stroke="#818cf8"/><text x="1044" y="103" text-anchor="middle" class="svg-tiny" fill="#818cf8">205,632 B</text>
+      <line x1="1094" y1="106" x2="1094" y2="118" stroke="#fbbf24" stroke-width="2"/><text x="1094" y="103" text-anchor="end" class="svg-tiny" fill="#fbbf24">216,000 B (Stride)</text>
+
+      <!-- ==================== REGION 0 ==================== -->
+      <text x="20" y="152" class="svg-label" font-weight="700" fill="#38bdf8">Region 0（全注意力区）</text>
+      <text x="20" y="170" class="svg-tiny">对应 Group 0（41 层合 1 组）</text>
+      <text x="20" y="186" class="svg-tiny">block_size = 256 tok · 100% 满载</text>
+
+      <!-- 21 x 8640B C4I -->
+      <rect x="230" y="136" width="725.8" height="56" rx="6" fill="#12324a" stroke="#38bdf8" stroke-width="1.8"/>
+      <text x="593" y="158" text-anchor="middle" class="svg-label" fill="#38bdf8">① 21 个 C4I（Indexer K 缓存，偶数层 L2..42，compress_ratio=4）= 21 × 8,640 B = 181,440 B</text>
+      <text x="593" y="178" text-anchor="middle" class="svg-tiny">算式：storage_block = 256 / 4 = 64 压缩 tok；每 tok = 128B (FP8) + 4B (FP32 scale) = 132 B → 64 × 132 = 8,448 B → 按 576B 对齐 (15×576) = 8,640 B</text>
+
+      <!-- 20 x 1728B C128A -->
+      <rect x="957" y="136" width="137" height="56" rx="6" fill="#3a2f14" stroke="#fbbf24" stroke-width="2"/>
+      <text x="1025" y="156" text-anchor="middle" class="svg-label" fill="#fbbf24">② 20 个 C128A</text>
+      <text x="1025" y="173" text-anchor="middle" class="svg-tiny" fill="#fbbf24">20×1,728 = 34,560B</text>
+      <text x="1025" y="187" text-anchor="middle" class="svg-tiny">奇数层 L3..41 (ratio=128)</text>
+
+      <!-- Callout box explaining 20 x 1,728 B -->
+      <rect x="230" y="198" width="864" height="34" rx="5" fill="#0b1120" stroke="#fbbf24"/>
+      <text x="244" y="219" class="svg-small" fill="#fbbf24">★ 为什么后面是 20 × 1,728 B？ Flash 有 20 个奇数层是 C128A（128:1 压缩主 MLA）：storage_block = 256 / 128 = 2 个压缩 tok；每 tok = 448B NoPE + 128B RoPE + 8B scale = 584 B → 2 × 584 = 1,168 B → 按 FlashMLA 576B 对齐 (⌈1168/576⌉=3×576) = 1,728 B/层！</text>
+
+      <!-- ==================== REGION 1 ==================== -->
+      <text x="20" y="262" class="svg-label" font-weight="700" fill="#818cf8">Region 1（Partial C4A 束区）</text>
+      <text x="20" y="280" class="svg-tiny">对应 Group 1..21（21 个单层组）</text>
+      <text x="20" y="296" class="svg-tiny">block_size = 64 tok · 共用物理块</text>
+
+      <rect x="230" y="244" width="822.5" height="56" rx="6" fill="#2b2350" stroke="#818cf8" stroke-width="1.8"/>
+      <text x="641" y="266" text-anchor="middle" class="svg-label" fill="#818cf8">③ 21 个 C4A 主 MLA 层（偶数层 L2..42，compress_ratio=4，每层独立 1 个 Group）= 21 × 9,792 B = 205,632 B</text>
+      <text x="641" y="286" text-anchor="middle" class="svg-tiny">算式：storage_block = 64 / 4 = 16 压缩 tok；有效载荷 = 16 × 584 B = 9,344 B → 按 576B 对齐 (17×576) = 9,792 B/槽（末尾剩 10,368 B = 4.8% 填充）</text>
+      <rect x="1054" y="244" width="40" height="56" rx="4" fill="#1e293b" stroke="#475569" stroke-dasharray="3 2"/>
+      <text x="1074" y="276" text-anchor="middle" class="svg-tiny">4.8%</text>
+
+      <!-- ==================== REGIONS 2..11 (SWA) ==================== -->
+      <text x="20" y="330" class="svg-label" font-weight="700" fill="#34d399">Region 2..11（10 个 SWA 区）</text>
+      <text x="20" y="348" class="svg-tiny">对应 Group 22..31（43 层拆 10 组）</text>
+      <text x="20" y="364" class="svg-tiny">block_size = 64 tok · 每组独立 1 区</text>
+
+      <g>
+        <rect x="230" y="312" width="149.7" height="54" rx="5" fill="#123528" stroke="#34d399"/><text x="305" y="335" text-anchor="middle" class="svg-small">SWA 槽 0 (37,440B)</text><text x="305" y="353" text-anchor="middle" class="svg-tiny">64 tok × 584B 对齐</text>
+        <rect x="380" y="312" width="149.7" height="54" rx="5" fill="#123528" stroke="#34d399"/><text x="455" y="335" text-anchor="middle" class="svg-small">SWA 槽 1 (37,440B)</text><text x="455" y="353" text-anchor="middle" class="svg-tiny">65 × 576B = 37,440B</text>
+        <rect x="530" y="312" width="149.7" height="54" rx="5" fill="#123528" stroke="#34d399"/><text x="605" y="335" text-anchor="middle" class="svg-small">SWA 槽 2 (37,440B)</text><text x="605" y="353" text-anchor="middle" class="svg-tiny">偶层拆: 5+5+5+5+2</text>
+        <rect x="680" y="312" width="149.7" height="54" rx="5" fill="#123528" stroke="#34d399"/><text x="755" y="335" text-anchor="middle" class="svg-small">SWA 槽 3 (37,440B)</text><text x="755" y="353" text-anchor="middle" class="svg-tiny">奇层拆: 5+5+5+5+1</text>
+        <rect x="830" y="312" width="148.8" height="54" rx="5" fill="#123528" stroke="#34d399"/><text x="904" y="335" text-anchor="middle" class="svg-small">SWA 槽 4 (37,440B)</text><text x="904" y="353" text-anchor="middle" class="svg-tiny">5 槽 = 187,200 B</text>
+        <rect x="980" y="312" width="114" height="54" rx="4" fill="#1e293b" stroke="#475569" stroke-dasharray="3 2"/><text x="1037" y="343" text-anchor="middle" class="svg-tiny">余 28.8 KB</text>
+      </g>
+
+      <!-- ==================== REGIONS 12..17 (C4 State) ==================== -->
+      <text x="20" y="398" class="svg-label" font-weight="700" fill="#38bdf8">Region 12..17（6 个 C4 状态区）</text>
+      <text x="20" y="416" class="svg-tiny">对应 Group 32..37（21 对拆 5×4对+1对）</text>
+      <text x="20" y="432" class="svg-tiny">block_size = 4 · 压缩器递归状态</text>
+
+      <rect x="230" y="380" width="737.3" height="54" rx="5" fill="#12324a" stroke="#38bdf8"/>
+      <text x="598" y="403" text-anchor="middle" class="svg-small" fill="#38bdf8">⑤ 每个满载区装 4 个偶数层的 (C4I 状态 8,640 B + C4A 状态 37,440 B 填充对齐) = 4 × 46,080 B = 184,320 B</text>
+      <text x="598" y="421" text-anchor="middle" class="svg-tiny">算式：coff=2 (overlap)；C4I 状态 (head 128) = 4×4×128×4B = 8,192 B → 对齐 8,640 B；C4A 状态 (head 512) = 4×4×512×4B = 32,768 B → 对齐 37,440 B 桶</text>
+      <rect x="969" y="380" width="125" height="54" rx="4" fill="#1e293b" stroke="#475569" stroke-dasharray="3 2"/><text x="1031" y="411" text-anchor="middle" class="svg-tiny">余 31.7 KB</text>
+
+      <!-- ==================== REGIONS 18..21 (C128 State) ==================== -->
+      <text x="20" y="462" class="svg-label" font-weight="700" fill="#fbbf24">Region 18..21（4 个 C128 状态区）</text>
+      <text x="20" y="480" class="svg-tiny">对应 Group 38..41（20 层拆 4×5层）</text>
+
+      <rect x="230" y="446" width="748.8" height="42" rx="5" fill="#3a2f14" stroke="#fbbf24"/>
+      <text x="604" y="471" text-anchor="middle" class="svg-small" fill="#fbbf24">⑥ 每个区装 5 个奇数层的 C128A 压缩器状态（block=8, coff=1, head=512: 8×2×512×4B=32,768B → 对齐 37,440B 桶）= 5 × 37,440 B = 187,200 B</text>
+      <rect x="980" y="446" width="114" height="42" rx="4" fill="#1e293b" stroke="#475569" stroke-dasharray="3 2"/><text x="1037" y="471" text-anchor="middle" class="svg-tiny">余 28.8 KB</text>
+    </svg>
+  </div>
+
+  <!-- ==================== 图 0-2 & 图 0-3 并排 ==================== -->
+  <div class="chart-grid">
+    <div class="figure" role="img" aria-label="图 0-2 C4A 束分配与堆叠块表">
+      <h4>图 0-2 · C4A 束分配（Bundle）+ 21 层堆叠块表</h4>
+      <p class="fig-sub">21 层各自挑出的第 k 个常驻页，装进同一个物理块 b<sub>k</sub> 的第 L 槽；<code>ref_cnt</code> = 在用层槽数（0..21）。</p>
+      <svg viewBox="0 0 530 330" xmlns="http://www.w3.org/2000/svg">
+        <defs><marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#38bdf8"/></marker></defs>
+        <text x="14" y="24" class="svg-label" font-weight="700">Stacked Block Table [21, reqs, pages]（-1 = 在 P 端的冷页）</text>
+
+        <!-- Layer rows -->
+        <g transform="translate(14,36)">
+          <text x="0" y="22" class="svg-small" fill="#38bdf8">L2 块表:</text>
+          <rect x="64" y="4" width="54" height="26" rx="4" class="box-p"/><text x="91" y="21" text-anchor="middle" class="svg-tiny">p0: B10</text>
+          <rect x="122" y="4" width="54" height="26" rx="4" class="box-s"/><text x="149" y="21" text-anchor="middle" class="svg-tiny">p1: -1</text>
+          <rect x="180" y="4" width="54" height="26" rx="4" class="box-d"/><text x="207" y="21" text-anchor="middle" class="svg-tiny">p2: B27</text>
+          <rect x="238" y="4" width="54" height="26" rx="4" class="box-s"/><text x="265" y="21" text-anchor="middle" class="svg-tiny">p3: -1</text>
+
+          <text x="0" y="58" class="svg-small" fill="#38bdf8">L4 块表:</text>
+          <rect x="64" y="40" width="54" height="26" rx="4" class="box-p"/><text x="91" y="57" text-anchor="middle" class="svg-tiny">p0: B10</text>
+          <rect x="122" y="40" width="54" height="26" rx="4" class="box-d"/><text x="149" y="57" text-anchor="middle" class="svg-tiny">p1: B27</text>
+          <rect x="180" y="40" width="54" height="26" rx="4" class="box-s"/><text x="207" y="57" text-anchor="middle" class="svg-tiny">p2: -1</text>
+          <rect x="238" y="40" width="54" height="26" rx="4" class="box-s"/><text x="265" y="57" text-anchor="middle" class="svg-tiny">p3: -1</text>
+
+          <text x="0" y="94" class="svg-small" fill="#38bdf8">L6 块表:</text>
+          <rect x="64" y="76" width="54" height="26" rx="4" class="box-s"/><text x="91" y="93" text-anchor="middle" class="svg-tiny">p0: -1</text>
+          <rect x="122" y="76" width="54" height="26" rx="4" class="box-p"/><text x="149" y="93" text-anchor="middle" class="svg-tiny">p1: B10</text>
+          <rect x="180" y="76" width="54" height="26" rx="4" class="box-s"/><text x="207" y="93" text-anchor="middle" class="svg-tiny">p2: -1</text>
+          <rect x="238" y="76" width="54" height="26" rx="4" class="box-d"/><text x="265" y="93" text-anchor="middle" class="svg-tiny">p3: B27</text>
+        </g>
+
+        <!-- Physical Bundle Blocks -->
+        <rect x="336" y="34" width="180" height="118" rx="8" class="box-p"/>
+        <text x="426" y="54" text-anchor="middle" class="svg-label" font-weight="700">物理块 B10（第 0 束块）</text>
+        <text x="426" y="74" text-anchor="middle" class="svg-tiny">Slot 0 (+0 KB) ← L2 的 p0</text>
+        <text x="426" y="92" text-anchor="middle" class="svg-tiny">Slot 1 (+9.7KB) ← L4 的 p0</text>
+        <text x="426" y="110" text-anchor="middle" class="svg-tiny">Slot 2 (+19.5KB) ← L6 的 p1</text>
+        <text x="426" y="134" text-anchor="middle" class="svg-small" fill="#34d399">ref_cnt = 21（21 槽全满）</text>
+
+        <path d="M132,54 L334,70" class="ln-a" marker-end="url(#ar2)"/>
+        <path d="M132,88 L334,88" class="ln-a" marker-end="url(#ar2)"/>
+        <path d="M190,124 L334,106" class="ln-a" marker-end="url(#ar2)"/>
+
+        <!-- Formula box -->
+        <rect x="14" y="170" width="502" height="146" rx="8" fill="#0b1120" stroke="#475569"/>
+        <text x="28" y="194" class="svg-label" fill="#34d399">为什么既能按层独立换页，又不浪费块表与 Host 时间？</text>
+        <text x="28" y="218" class="svg-small">1. <strong>寻址公式</strong>：Addr(L, block) = Base + block × 216,000 + L_ord × 9,792</text>
+        <text x="28" y="240" class="svg-small">2. <strong>槽位偏移零元数据</strong>：L_ord × 9,792 直接做进每层 Tensor View 的基址</text>
+        <text x="28" y="262" class="svg-small">3. <strong>21 层堆叠加速</strong>：一次 2D Kernel 算完 21 层 slot_mapping（省 2–5 ms/步）</text>
+        <text x="28" y="284" class="svg-small">4. <strong>整块回收纪律</strong>：某层释放一页 → ref_cnt 减 1；减到 0 才归还空闲池</text>
+      </svg>
+    </div>
+
+    <div class="figure" role="img" aria-label="图 0-3 P 端发布前 C4A 置换">
+      <h4>图 0-3 · P 端发布前置换：为什么不置换就回收不了块？</h4>
+      <p class="fig-sub">蓝色 = Cold 留 P；绿色 = Warm 交 D（D 拿走后 P 释放该槽）。只有一整列全绿，那个物理块才能被 P 回收！</p>
+      <svg viewBox="0 0 530 330" xmlns="http://www.w3.org/2000/svg">
+        <!-- Before permutation -->
+        <text x="14" y="24" class="svg-label" fill="#f87171" font-weight="700">✗ 置换前：各层选的 Warm 页不同 → 每块都剩蓝槽，0 块能回收（实测仅 7.6%）</text>
+        <g transform="translate(14,34)">
+          <text x="0" y="28" class="svg-tiny">L2</text><text x="0" y="54" class="svg-tiny">L4</text><text x="0" y="80" class="svg-tiny">L6</text><text x="0" y="106" class="svg-tiny">L8</text>
+          <!-- 5 blocks x 4 layers -->
+          <!-- Block 0 -->
+          <text x="58" y="10" text-anchor="middle" class="svg-tiny">块0</text>
+          <rect x="30" y="14" width="56" height="22" rx="3" fill="#123528" stroke="#34d399"/><text x="58" y="29" text-anchor="middle" class="svg-tiny">Warm</text>
+          <rect x="30" y="40" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="58" y="55" text-anchor="middle" class="svg-tiny">Cold</text>
+          <rect x="30" y="66" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="58" y="81" text-anchor="middle" class="svg-tiny">Cold</text>
+          <rect x="30" y="92" width="56" height="22" rx="3" fill="#123528" stroke="#34d399"/><text x="58" y="107" text-anchor="middle" class="svg-tiny">Warm</text>
+          <text x="58" y="128" text-anchor="middle" class="svg-tiny" fill="#f87171">ref=2 锁死</text>
+          <!-- Block 1 -->
+          <text x="122" y="10" text-anchor="middle" class="svg-tiny">块1</text>
+          <rect x="94" y="14" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="122" y="29" text-anchor="middle" class="svg-tiny">Cold</text>
+          <rect x="94" y="40" width="56" height="22" rx="3" fill="#123528" stroke="#34d399"/><text x="122" y="55" text-anchor="middle" class="svg-tiny">Warm</text>
+          <rect x="94" y="66" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="122" y="81" text-anchor="middle" class="svg-tiny">Cold</text>
+          <rect x="94" y="92" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="122" y="107" text-anchor="middle" class="svg-tiny">Cold</text>
+          <text x="122" y="128" text-anchor="middle" class="svg-tiny" fill="#f87171">ref=3 锁死</text>
+          <!-- Block 2 -->
+          <text x="186" y="10" text-anchor="middle" class="svg-tiny">块2</text>
+          <rect x="158" y="14" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="186" y="29" text-anchor="middle" class="svg-tiny">Cold</text>
+          <rect x="158" y="40" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="186" y="55" text-anchor="middle" class="svg-tiny">Cold</text>
+          <rect x="158" y="66" width="56" height="22" rx="3" fill="#123528" stroke="#34d399"/><text x="186" y="81" text-anchor="middle" class="svg-tiny">Warm</text>
+          <rect x="158" y="92" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="186" y="107" text-anchor="middle" class="svg-tiny">Cold</text>
+          <text x="186" y="128" text-anchor="middle" class="svg-tiny" fill="#f87171">ref=3 锁死</text>
+          <!-- Block 3 -->
+          <text x="250" y="10" text-anchor="middle" class="svg-tiny">块3</text>
+          <rect x="222" y="14" width="56" height="22" rx="3" fill="#123528" stroke="#34d399"/><text x="250" y="29" text-anchor="middle" class="svg-tiny">Warm</text>
+          <rect x="222" y="40" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="250" y="55" text-anchor="middle" class="svg-tiny">Cold</text>
+          <rect x="222" y="66" width="56" height="22" rx="3" fill="#123528" stroke="#34d399"/><text x="250" y="81" text-anchor="middle" class="svg-tiny">Warm</text>
+          <rect x="222" y="92" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="250" y="107" text-anchor="middle" class="svg-tiny">Cold</text>
+          <text x="250" y="128" text-anchor="middle" class="svg-tiny" fill="#f87171">ref=2 锁死</text>
+          <!-- Block 4 -->
+          <text x="314" y="10" text-anchor="middle" class="svg-tiny">块4</text>
+          <rect x="286" y="14" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="314" y="29" text-anchor="middle" class="svg-tiny">Cold</text>
+          <rect x="286" y="40" width="56" height="22" rx="3" fill="#123528" stroke="#34d399"/><text x="314" y="55" text-anchor="middle" class="svg-tiny">Warm</text>
+          <rect x="286" y="66" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="314" y="81" text-anchor="middle" class="svg-tiny">Cold</text>
+          <rect x="286" y="92" width="56" height="22" rx="3" fill="#123528" stroke="#34d399"/><text x="314" y="107" text-anchor="middle" class="svg-tiny">Warm</text>
+          <text x="314" y="128" text-anchor="middle" class="svg-tiny" fill="#f87171">ref=2 锁死</text>
+        </g>
+
+        <!-- After permutation -->
+        <text x="14" y="184" class="svg-label" fill="#34d399" font-weight="700">✓ 置换后（75µs Triton 同层块间对换）：左全蓝（留 P）、右全绿（整块释放 40%！）</text>
+        <g transform="translate(14,194)">
+          <text x="0" y="28" class="svg-tiny">L2</text><text x="0" y="54" class="svg-tiny">L4</text><text x="0" y="80" class="svg-tiny">L6</text><text x="0" y="106" class="svg-tiny">L8</text>
+          <!-- Blocks 0,1,2 all Cold -->
+          <g>
+            <text x="58" y="10" text-anchor="middle" class="svg-tiny">块0</text>
+            <rect x="30" y="14" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="58" y="29" text-anchor="middle" class="svg-tiny">Cold</text>
+            <rect x="30" y="40" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="58" y="55" text-anchor="middle" class="svg-tiny">Cold</text>
+            <rect x="30" y="66" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="58" y="81" text-anchor="middle" class="svg-tiny">Cold</text>
+            <rect x="30" y="92" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="58" y="107" text-anchor="middle" class="svg-tiny">Cold</text>
+            <text x="58" y="128" text-anchor="middle" class="svg-tiny" fill="#38bdf8">留 P (Home)</text>
+
+            <text x="122" y="10" text-anchor="middle" class="svg-tiny">块1</text>
+            <rect x="94" y="14" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="122" y="29" text-anchor="middle" class="svg-tiny">Cold</text>
+            <rect x="94" y="40" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="122" y="55" text-anchor="middle" class="svg-tiny">Cold</text>
+            <rect x="94" y="66" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="122" y="81" text-anchor="middle" class="svg-tiny">Cold</text>
+            <rect x="94" y="92" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="122" y="107" text-anchor="middle" class="svg-tiny">Cold</text>
+            <text x="122" y="128" text-anchor="middle" class="svg-tiny" fill="#38bdf8">留 P (Home)</text>
+
+            <text x="186" y="10" text-anchor="middle" class="svg-tiny">块2</text>
+            <rect x="158" y="14" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="186" y="29" text-anchor="middle" class="svg-tiny">Cold</text>
+            <rect x="158" y="40" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="186" y="55" text-anchor="middle" class="svg-tiny">Cold</text>
+            <rect x="158" y="66" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="186" y="81" text-anchor="middle" class="svg-tiny">Cold</text>
+            <rect x="158" y="92" width="56" height="22" rx="3" fill="#12324a" stroke="#38bdf8"/><text x="186" y="107" text-anchor="middle" class="svg-tiny">Cold</text>
+            <text x="186" y="128" text-anchor="middle" class="svg-tiny" fill="#38bdf8">留 P (Home)</text>
+          </g>
+          <!-- Blocks 3,4 all Warm -> Freed -->
+          <g>
+            <text x="250" y="10" text-anchor="middle" class="svg-tiny">块3</text>
+            <rect x="222" y="14" width="56" height="100" rx="4" fill="#123528" stroke="#34d399" stroke-dasharray="4 2"/>
+            <text x="250" y="58" text-anchor="middle" class="svg-small" fill="#34d399">全 Warm</text>
+            <text x="250" y="76" text-anchor="middle" class="svg-tiny" fill="#34d399">ref=0 释放!</text>
+
+            <text x="314" y="10" text-anchor="middle" class="svg-tiny">块4</text>
+            <rect x="286" y="14" width="56" height="100" rx="4" fill="#123528" stroke="#34d399" stroke-dasharray="4 2"/>
+            <text x="314" y="58" text-anchor="middle" class="svg-small" fill="#34d399">全 Warm</text>
+            <text x="314" y="76" text-anchor="middle" class="svg-tiny" fill="#34d399">ref=0 释放!</text>
+          </g>
+          <text x="364" y="56" class="svg-small" fill="#34d399">← 44K 请求 P 持有块</text>
+          <text x="364" y="76" class="svg-small" fill="#34d399">　615 → 410 (−33%)</text>
+        </g>
+      </svg>
+    </div>
+  </div>
+
+  <!-- ==================== 图 0-4 ==================== -->
+  <div class="figure" role="img" aria-label="图 0-4 解码步零主机拉取与分裂注意力">
+    <h4>图 0-4 · 解码步数据面：GPU 自检测 Miss 页 → 127 GB/s 常驻引擎拉取 + Local/Remote 分裂注意力并行</h4>
+    <p class="fig-sub">全程不回 Python 主线程：D 端边算本地常驻页，P 端 MPS 引擎边把缺页 DMA 到 D 的 Staging Arena，最后按 LSE 精确合并。</p>
+    <svg viewBox="0 0 1120 270" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="ar4a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#38bdf8"/></marker>
+        <marker id="ar4g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#34d399"/></marker>
+        <marker id="ar4p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#818cf8"/></marker>
+      </defs>
+
+      <!-- Step 1: TopK + detect -->
+      <rect x="20" y="76" width="186" height="110" rx="8" class="box-s"/>
+      <text x="113" y="102" text-anchor="middle" class="svg-label" font-weight="700">① Top-K 索引 + Detect</text>
+      <text x="113" y="124" text-anchor="middle" class="svg-tiny">Indexer 选 1024 个压缩页</text>
+      <text x="113" y="142" text-anchor="middle" class="svg-tiny">detect_kernel 查 D 块表：</text>
+      <text x="113" y="160" text-anchor="middle" class="svg-tiny" fill="#34d399">• block &gt; 0 → Local 集</text>
+      <text x="113" y="176" text-anchor="middle" class="svg-tiny" fill="#38bdf8">• block == -1 → Remote 集</text>
+
+      <!-- Upper branch: Local Pass -->
+      <path d="M206,105 L270,58" class="ln-ok" marker-end="url(#ar4g)"/>
+      <rect x="272" y="20" width="510" height="72" rx="8" class="box-ok"/>
+      <text x="527" y="46" text-anchor="middle" class="svg-label" font-weight="700" fill="#34d399">②A 主流并行：FlashMLA Local Pass（零等待立即执行）</text>
+      <text x="527" y="70" text-anchor="middle" class="svg-small">读 D 端持久块池中的常驻页（含 SWA / 当前 token） ──▶ 产出 (O_loc, LSE_loc)</text>
+
+      <!-- Lower branch: Remote IPC Fetch + Remote Pass -->
+      <path d="M206,156 L270,192" class="ln-a" marker-end="url(#ar4a)"/>
+      <rect x="272" y="148" width="246" height="98" rx="8" class="box-p"/>
+      <text x="395" y="172" text-anchor="middle" class="svg-label" font-weight="700" fill="#38bdf8">②B P 端常驻拷贝引擎 (Mode 6)</text>
+      <text x="395" y="192" text-anchor="middle" class="svg-tiny">• 24 线程并行查 P 端 <code>block_rows[L][p]</code></text>
+      <text x="395" y="210" text-anchor="middle" class="svg-tiny">• 1D <code>cp.async.bulk</code> TMA 跨卡直推</text>
+      <text x="395" y="228" text-anchor="middle" class="svg-tiny" fill="#34d399">• 127 GB/s · 单批延迟仅 35 µs</text>
+
+      <path d="M518,197 L556,197" class="ln-a" marker-end="url(#ar4a)"/>
+      <rect x="558" y="148" width="224" height="98" rx="8" class="box-d"/>
+      <text x="670" y="172" text-anchor="middle" class="svg-label" font-weight="700" fill="#818cf8">②C D 端 Staging + Remote Pass</text>
+      <text x="670" y="192" text-anchor="middle" class="svg-tiny">• 页落入 Staging Arena 槽位</text>
+      <text x="670" y="210" text-anchor="middle" class="svg-tiny">• 边流 Spin Kernel 见 completion_seq</text>
+      <text x="670" y="228" text-anchor="middle" class="svg-tiny">• FlashMLA Remote Pass → (O_rem, LSE_rem)</text>
+
+      <!-- Merge -->
+      <path d="M782,56 L846,110" class="ln-ok" marker-end="url(#ar4g)"/>
+      <path d="M782,197 L846,146" class="ln-p" stroke="#818cf8" stroke-width="2" fill="none" marker-end="url(#ar4p)"/>
+      <rect x="848" y="76" width="252" height="110" rx="8" class="box-warn"/>
+      <text x="974" y="102" text-anchor="middle" class="svg-label" font-weight="700" fill="#fbbf24">③ LSE 无损合并 + Sink</text>
+      <text x="974" y="126" text-anchor="middle" class="svg-tiny">merge_attn_states(O_loc, LSE_loc,</text>
+      <text x="974" y="142" text-anchor="middle" class="svg-tiny">                  O_rem, LSE_rem)</text>
+      <text x="974" y="164" text-anchor="middle" class="svg-tiny" fill="#34d399">最后唯一一次乘 sigmoid(LSE − sink)</text>
+    </svg>
+  </div>
+
+  <!-- ==================== 图 0-5 & 图 0-6 并排 ==================== -->
+  <div class="chart-grid">
+    <div class="figure" role="img" aria-label="图 0-5 写回交换与精确吊销">
+      <h4>图 0-5 · 双向写回交换（Writeback Swap）+ Ring 单槽吊销</h4>
+      <p class="fig-sub">新页 I 晋升进 D 块 b<sub>D</sub>，淘汰的旧页 V 原地写回 I 在 P 端的旧槽 b<sub>P</sub> —— 总页数守恒，且只吊销被改写那 1 层的 Key。</p>
+      <svg viewBox="0 0 530 310" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="ar5a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#38bdf8"/></marker>
+          <marker id="ar5p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#818cf8"/></marker>
+        </defs>
+
+        <!-- D side -->
+        <rect x="16" y="20" width="224" height="136" rx="8" class="box-d"/>
+        <text x="128" y="42" text-anchor="middle" class="svg-label" font-weight="700">D 端（Consumer）</text>
+        <rect x="30" y="54" width="196" height="36" rx="5" fill="#0b1120" stroke="#38bdf8"/>
+        <text x="128" y="76" text-anchor="middle" class="svg-tiny">Staging 槽：高频新页 I（刚拉来）</text>
+        <rect x="30" y="102" width="196" height="40" rx="5" fill="#0b1120" stroke="#818cf8"/>
+        <text x="128" y="120" text-anchor="middle" class="svg-tiny">D 持久块 b_D：原装冷受害页 V</text>
+        <text x="128" y="135" text-anchor="middle" class="svg-tiny" fill="#34d399">→ 被 I 原地覆写（I 晋升常驻）</text>
+        <path d="M128,90 L128,102" class="ln-a" marker-end="url(#ar5a)"/>
+
+        <!-- P side -->
+        <rect x="290" y="20" width="224" height="136" rx="8" class="box-p"/>
+        <text x="402" y="42" text-anchor="middle" class="svg-label" font-weight="700">P 端（Producer 束块 b_P）</text>
+        <rect x="304" y="54" width="196" height="42" rx="5" fill="#3d1d24" stroke="#f87171"/>
+        <text x="402" y="72" text-anchor="middle" class="svg-tiny">层 L 槽位：原装页 I</text>
+        <text x="402" y="88" text-anchor="middle" class="svg-tiny" fill="#f87171">← 被 D 写回的页 V 覆写！</text>
+        <rect x="304" y="102" width="196" height="40" rx="5" fill="#123528" stroke="#34d399"/>
+        <text x="402" y="120" text-anchor="middle" class="svg-tiny">其余 20 层槽位：字节未动</text>
+        <text x="402" y="135" text-anchor="middle" class="svg-tiny" fill="#34d399">✓ 20 个兄弟前缀 Key 完好保留</text>
+
+        <!-- Cross arrow V writeback -->
+        <path d="M226,122 L302,75" class="ln-i" marker-end="url(#ar5p)"/>
+        <text x="264" y="84" text-anchor="middle" class="svg-tiny" fill="#818cf8">IPC 写回 V</text>
+
+        <!-- Bottom: Row table + Swapped ring -->
+        <rect x="16" y="174" width="498" height="122" rx="8" fill="#0b1120" stroke="#475569"/>
+        <text x="30" y="198" class="svg-label" fill="#38bdf8">换位后的两本账（原子更新）：</text>
+        <text x="30" y="220" class="svg-small">• <strong>P 引擎 2D 行表</strong>：<code>block_rows[L][I] = -2 (D 持有)</code>；<code>block_rows[L][V] = b_P</code></text>
+        <text x="30" y="242" class="svg-small">• <strong>Swapped-Block Ring</strong>：写回内核推入 <code>(L_ord &lt;&lt; 26) | b_P</code></text>
+        <text x="30" y="264" class="svg-small" fill="#34d399">• <strong>PC1 精确吊销</strong>：P 调度器只删 <code>(group L, b_P)</code> 的 Key，不伤同块其余 20 层</text>
+      </svg>
+    </div>
+
+    <div class="figure" role="img" aria-label="图 0-6 终态归位与导出闸门">
+      <h4>图 0-6 · 解码结束归位（Restore）+ Store 导出闸门</h4>
+      <p class="fig-sub">左：请求结束时把散落的页搬回初始 Home 块。右：Handoff 导出用闸门挡住 D 的首次写回，杜绝 ABA 脏数据入 Store。</p>
+      <svg viewBox="0 0 530 310" xmlns="http://www.w3.org/2000/svg">
+        <defs><marker id="ar6g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#34d399"/></marker></defs>
+
+        <!-- Left half: Restore 3 cases -->
+        <rect x="14" y="18" width="246" height="278" rx="8" class="box-ok"/>
+        <text x="137" y="40" text-anchor="middle" class="svg-label" font-weight="700" fill="#34d399">A. 终态归位（APC Restore）</text>
+        <text x="137" y="58" text-anchor="middle" class="svg-tiny">核对 P 真实行表 <code>row[p]</code> vs <code>home[p]</code>：</text>
+
+        <rect x="26" y="70" width="222" height="50" rx="6" fill="#0b1120" stroke="#475569"/>
+        <text x="137" y="90" text-anchor="middle" class="svg-small">① row[p] == home[p]</text>
+        <text x="137" y="108" text-anchor="middle" class="svg-tiny" fill="#94a3b8">未换动 → 原地不动</text>
+
+        <rect x="26" y="130" width="222" height="58" rx="6" fill="#0b1120" stroke="#38bdf8"/>
+        <text x="137" y="150" text-anchor="middle" class="svg-small" fill="#38bdf8">② row[p] == 另一 P 块 b'</text>
+        <text x="137" y="168" text-anchor="middle" class="svg-tiny">被写回挤走 → Triton 卡内搬回 home[p]</text>
+
+        <rect x="26" y="198" width="222" height="58" rx="6" fill="#0b1120" stroke="#818cf8"/>
+        <text x="137" y="218" text-anchor="middle" class="svg-small" fill="#818cf8">③ row[p] == -2（仍在 D）</text>
+        <text x="137" y="236" text-anchor="middle" class="svg-tiny">D 经 NIXL WRITE 写回 P 的 home[p]</text>
+
+        <text x="137" y="278" text-anchor="middle" class="svg-tiny" fill="#34d399">全部归位 → 补齐前缀 Key → 释放入池</text>
+
+        <!-- Right half: Handoff Export Gate -->
+        <rect x="272" y="18" width="244" height="278" rx="8" class="box-warn"/>
+        <text x="394" y="40" text-anchor="middle" class="svg-label" font-weight="700" fill="#fbbf24">B. Store 导出闸门（防 ABA）</text>
+        <text x="394" y="58" text-anchor="middle" class="svg-tiny">防止 RDMA 读期间槽位被 D 写回覆盖：</text>
+
+        <rect x="284" y="70" width="220" height="62" rx="6" fill="#0b1120" stroke="#fbbf24"/>
+        <text x="394" y="90" text-anchor="middle" class="svg-small" fill="#fbbf24">① Handoff 时刻立即导出</text>
+        <text x="394" y="108" text-anchor="middle" class="svg-tiny">P 端按层切片（9,344B/页）RDMA Put</text>
+        <text x="394" y="123" text-anchor="middle" class="svg-tiny">此时扣留 <code>OWNER_BOUND</code>（闸门关）</text>
+
+        <rect x="284" y="142" width="220" height="56" rx="6" fill="#0b1120" stroke="#34d399"/>
+        <text x="394" y="162" text-anchor="middle" class="svg-small" fill="#34d399">② RDMA 读完 → 闸门放行</text>
+        <text x="394" y="182" text-anchor="middle" class="svg-tiny">发 <code>OWNER_BOUND</code> → D 才开始解码写回</text>
+
+        <rect x="284" y="208" width="220" height="72" rx="6" fill="#0b1120" stroke="#38bdf8"/>
+        <text x="394" y="228" text-anchor="middle" class="svg-small" fill="#38bdf8">③ 滑窗尾每 4096 tok 按步钉写</text>
+        <text x="394" y="246" text-anchor="middle" class="svg-tiny">滑出窗口前同步加 Pin → 下一步 Put</text>
+        <text x="394" y="264" text-anchor="middle" class="svg-tiny">写成功才放 Pin（中间分叉 100% 命中）</text>
+      </svg>
+    </div>
+  </div>
+
+  <!-- 1. 为什么要做 PP + 四个核心问题 -->
+  <h2>1. 为什么 Unified KV 上 PP 会崩？4 个问题与 4 张图</h2>
+
+  <div class="tldr-box">
+    <b>一句话主线：</b>DeepSeek V4 Pro 权重 850 GB，单机 4 卡（4×141 GB）装不下，必须用 <b>PP2 × TP4 跨两台机器</b>。但开启 PP&gt;1 后，原 Unified KV 会立刻踩中 <b>4 个致命问题</b>（见 1.1–1.4）。
+  </div>
+
+  <!-- ==================== 1.1 ==================== -->
+  <h3>1.1 问题一（就是你问的图 2）：1 个 Block ID 被拆在 2 个阶段，只看 <code>tp_rank</code> 会提前释放正在读写的显存！</h3>
+  <div class="tldr-box">
+    <b>问题：</b>调度器只有<b>一个全局块池</b>，<code>Block 17</code> 在阶段 0 的卡上装层 0–30，在阶段 1 的卡上装层 31–60。原代码只按 <code>tp_rank (0..1)</code> 收确认——阶段 0 的两张卡刚拷完，集合 <code>{0, 1}</code> 就满了，<b>调度器立刻把 <code>Block 17</code> 释放给新请求覆写，而此时阶段 1 的卡还在读它！</b><br>
+    <b>方案：</b>所有生命周期仲裁（Warm 释放、Restore 提交、导出放钉）一律改用<b>复合编号 <code>rank = pp × tp_size + tp</code></b>，收齐全部 <code>PP × TP</code> 个确认才放行。
+  </div>
+
+  <div class="figure" role="img" aria-label="图 1-1 为什么只按 TP 去重会写坏正在传输的块">
+    <h4>图 1-1 · 之前图 2 想说的事：阶段 0 先做完就把集合填满，阶段 1 还在 DMA 就被新请求覆写（Use-After-Free）</h4>
+    <p class="fig-sub">以 PP2 × TP2（共 4 张卡）释放 <code>Block 17</code> 为例：左边是原代码的真实事故时间线，右边是改用复合 Rank 后的屏障。</p>
+    <svg viewBox="0 0 1120 330" xmlns="http://www.w3.org/2000/svg">
+      <!-- Left: Bug timeline -->
+      <rect x="16" y="14" width="530" height="302" rx="10" fill="none" stroke="#f87171" stroke-width="1.6"/>
+      <text x="34" y="40" class="svg-title" fill="#f87171">✗ 原代码 Bug：按 tp_rank (0..1) 收集，期望收满 2 个</text>
+
+      <!-- 4 physical shards of Block 17 -->
+      <rect x="34" y="54" width="114" height="48" rx="6" class="box-ok"/>
+      <text x="91" y="74" text-anchor="middle" class="svg-small" fill="#34d399">P(pp=0, tp=0)</text>
+      <text x="91" y="92" text-anchor="middle" class="svg-tiny">t=1ms 拷完 → 报 tp=0</text>
+
+      <rect x="158" y="54" width="114" height="48" rx="6" class="box-ok"/>
+      <text x="215" y="74" text-anchor="middle" class="svg-small" fill="#34d399">P(pp=0, tp=1)</text>
+      <text x="215" y="92" text-anchor="middle" class="svg-tiny">t=1ms 拷完 → 报 tp=1</text>
+
+      <rect x="282" y="54" width="118" height="48" rx="6" class="box-bad"/>
+      <text x="341" y="74" text-anchor="middle" class="svg-small" fill="#f87171">P(pp=1, tp=0)</text>
+      <text x="341" y="92" text-anchor="middle" class="svg-tiny">t=1ms 还在 NIXL DMA!</text>
+
+      <rect x="410" y="54" width="118" height="48" rx="6" class="box-bad"/>
+      <text x="469" y="74" text-anchor="middle" class="svg-small" fill="#f87171">P(pp=1, tp=1)</text>
+      <text x="469" y="92" text-anchor="middle" class="svg-tiny">t=1ms 还在 NIXL DMA!</text>
+
+      <!-- Step-by-step crash -->
+      <rect x="34" y="118" width="494" height="182" rx="8" fill="#0b1120" stroke="#f87171"/>
+      <text x="50" y="144" class="svg-small">① <b>t = 1 ms</b>：阶段 0 的两张卡先完成，上报 <code>tp=0, tp=1</code> → 调度器集合 <code>seen = {0, 1}</code></text>
+      <text x="50" y="170" class="svg-small" fill="#f87171">② <b>t = 1 ms（误判！）</b>：<code>len(seen) == tp_size (2)</code> 成立！调度器以为全做完了，立刻把 <code>Block 17</code> 放回空闲池</text>
+      <text x="50" y="196" class="svg-small" fill="#f87171">③ <b>t = 2 ms（覆写！）</b>：新请求分配走 <code>Block 17</code>，在阶段 1 的 GPU 上把层 31–60 的槽位写成新请求的 KV</text>
+      <text x="50" y="222" class="svg-small" fill="#f87171">④ <b>t = 3 ms（静默脏读！）</b>：阶段 1 的 D 卡还在从 <code>Block 17</code> 拉取旧请求的页，读到被覆盖的垃圾字节！</text>
+      <text x="50" y="254" class="svg-tiny" fill="#fbbf24">★ 同理：即使 pp=0,tp=0 和 pp=1,tp=0 报告，也会因同叫“0”被集合去重成一个，永远凑不满或配错人。</text>
+      <text x="50" y="278" class="svg-tiny">受影响位置：Warm 释放、Restore 提交、Store 导出放钉、写回环清空。</text>
+
+      <!-- Right: Fix -->
+      <rect x="574" y="14" width="530" height="302" rx="10" fill="none" stroke="#34d399" stroke-width="1.6"/>
+      <text x="592" y="40" class="svg-title" fill="#34d399">✓ 本工作修复：复合编号 rank = pp × tp_size + tp，收满 4 个</text>
+
+      <rect x="592" y="54" width="114" height="48" rx="6" class="box-p"/>
+      <text x="649" y="74" text-anchor="middle" class="svg-small">P(0, 0) → <b>rank 0</b></text>
+      <text x="649" y="92" text-anchor="middle" class="svg-tiny">t=1ms 报 0</text>
+
+      <rect x="716" y="54" width="114" height="48" rx="6" class="box-p"/>
+      <text x="773" y="74" text-anchor="middle" class="svg-small">P(0, 1) → <b>rank 1</b></text>
+      <text x="773" y="92" text-anchor="middle" class="svg-tiny">t=1ms 报 1</text>
+
+      <rect x="840" y="54" width="118" height="48" rx="6" class="box-p"/>
+      <text x="899" y="74" text-anchor="middle" class="svg-small">P(1, 0) → <b>rank 2</b></text>
+      <text x="899" y="92" text-anchor="middle" class="svg-tiny">t=4ms 报 2</text>
+
+      <rect x="968" y="54" width="118" height="48" rx="6" class="box-p"/>
+      <text x="1027" y="74" text-anchor="middle" class="svg-small">P(1, 1) → <b>rank 3</b></text>
+      <text x="1027" y="92" text-anchor="middle" class="svg-tiny">t=4ms 报 3</text>
+
+      <rect x="592" y="118" width="494" height="182" rx="8" fill="#0b1120" stroke="#34d399"/>
+      <text x="608" y="144" class="svg-small">① <b>t = 1 ms</b>：阶段 0 报完 → <code>seen = {0, 1}</code>，离 <code>expected_world_size = 4</code> 还差 2 个 → <b>继续锁住 Block 17</b></text>
+      <text x="608" y="172" class="svg-small">② <b>t = 4 ms</b>：阶段 1 的 DMA 真正结束，报 <code>2, 3</code> → <code>seen = {0, 1, 2, 3}</code></text>
+      <text x="608" y="200" class="svg-small" fill="#34d399">③ <b>t = 4 ms（安全放行）</b>：4 个分片全部确认无读者，调度器此时才释放 <code>Block 17</code></text>
+      <text x="608" y="236" class="svg-small" fill="#38bdf8">实测验证：压测中 1,031 次 Warm Release 100% 打印 <code>ranks=[0, 1, 2, 3] expected=4</code></text>
+      <text x="608" y="264" class="svg-tiny">兼容保证：当 PP=1 时，<code>0 × tp_size + tp == tp</code>，代码退化为原逻辑，逐字节不变。</text>
+    </svg>
+  </div>
+
+  <!-- ==================== 1.2 ==================== -->
+  <h3>1.2 问题二：CUDA IPC 跨不了机器，两台机器怎么摆 P 和 D？</h3>
+  <div class="tldr-box">
+    <b>问题：</b>解码的<b>每一步</b> D 都要通过 CUDA IPC 从 P 拉缺页、写回淘汰页，而 CUDA IPC 句柄只在<b>同一台机器（同一个 Linux 内核）</b>内有效。如果机器 A 全放 P、机器 B 全放 D，IPC 直接报错。<br>
+    <b>方案：</b><b>同阶段同机共置（对称分段）</b>——主机 A 同时放 P 的阶段 0（GPU 0–3）和 D 的阶段 0（GPU 4–7）；主机 B 同时放 P 的阶段 1 和 D 的阶段 1。这样 <code>D(k, i) ↔ P(k, i)</code> 的高频拉取/写回 100% 留在机内 NVLink，跨机只传每步一次的 PP 激活张量。
+  </div>
+
+  <div class="figure" role="img" aria-label="图 1-2 同阶段同机共置拓扑">
+    <h4>图 1-2 · 错误摆法（左：按角色分机，IPC 断路） vs. 正确摆法（右：按阶段分机，IPC 走机内 NVLink）</h4>
+    <svg viewBox="0 0 1120 250" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="ar1a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#38bdf8"/></marker>
+        <marker id="ar1g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#34d399"/></marker>
+      </defs>
+      <!-- Left: Wrong -->
+      <rect x="16" y="12" width="440" height="224" rx="10" fill="none" stroke="#f87171" stroke-width="1.5" stroke-dasharray="5 4"/>
+      <text x="32" y="36" class="svg-title" fill="#f87171">✗ 按角色分机：P 在主机 A，D 在主机 B</text>
+      <rect x="32" y="50" width="180" height="130" rx="8" class="box-p"/>
+      <text x="122" y="76" text-anchor="middle" class="svg-label">主机 A（全放 P）</text>
+      <text x="122" y="100" text-anchor="middle" class="svg-tiny">GPU 0–3: P 阶段 0</text>
+      <text x="122" y="120" text-anchor="middle" class="svg-tiny">GPU 4–7: P 阶段 1</text>
+
+      <rect x="256" y="50" width="180" height="130" rx="8" class="box-d"/>
+      <text x="346" y="76" text-anchor="middle" class="svg-label">主机 B（全放 D）</text>
+      <text x="346" y="100" text-anchor="middle" class="svg-tiny">GPU 0–3: D 阶段 0</text>
+      <text x="346" y="120" text-anchor="middle" class="svg-tiny">GPU 4–7: D 阶段 1</text>
+
+      <line x1="212" y1="115" x2="256" y2="115" stroke="#f87171" stroke-width="3"/>
+      <text x="234" y="104" text-anchor="middle" class="svg-label" fill="#f87171">✗</text>
+      <text x="236" y="210" text-anchor="middle" class="svg-small" fill="#f87171">CUDA IPC 无法跨主机内核 → Peer Fetch 与写回完全不可用</text>
+
+      <!-- Right: Correct -->
+      <rect x="480" y="12" width="624" height="224" rx="10" fill="none" stroke="#34d399" stroke-width="1.6"/>
+      <text x="498" y="36" class="svg-title" fill="#34d399">✓ 本工作：按 PP 阶段分机（同阶段的 P 与 D 同机，配对 D(k,i) ↔ P(k,i)）</text>
+
+      <rect x="498" y="50" width="268" height="156" rx="8" fill="#0b1120" stroke="#475569"/>
+      <text x="632" y="72" text-anchor="middle" class="svg-label" fill="#38bdf8">主机 A · 阶段 0（层 0–30）</text>
+      <rect x="512" y="82" width="240" height="42" rx="5" class="box-p"/><text x="632" y="107" text-anchor="middle" class="svg-small">P(0, 0..3) [GPU 0–3]</text>
+      <rect x="512" y="150" width="240" height="42" rx="5" class="box-d"/><text x="632" y="175" text-anchor="middle" class="svg-small">D(0, 0..3) [GPU 4–7]</text>
+      <path d="M632,124 L632,150" class="ln-ok" marker-end="url(#ar1g)"/>
+      <text x="692" y="141" text-anchor="middle" class="svg-tiny" fill="#34d399">机内 IPC (127GB/s)</text>
+
+      <rect x="820" y="50" width="268" height="156" rx="8" fill="#0b1120" stroke="#475569"/>
+      <text x="954" y="72" text-anchor="middle" class="svg-label" fill="#38bdf8">主机 B · 阶段 1（层 31–60+MTP）</text>
+      <rect x="834" y="82" width="240" height="42" rx="5" class="box-p"/><text x="954" y="107" text-anchor="middle" class="svg-small">P(1, 0..3) [GPU 0–3]</text>
+      <rect x="834" y="150" width="240" height="42" rx="5" class="box-d"/><text x="954" y="175" text-anchor="middle" class="svg-small">D(1, 0..3) [GPU 4–7]</text>
+      <path d="M954,124 L954,150" class="ln-ok" marker-end="url(#ar1g)"/>
+      <text x="1014" y="141" text-anchor="middle" class="svg-tiny" fill="#34d399">机内 IPC (127GB/s)</text>
+
+      <path d="M752,103 L834,103" class="ln-a" marker-end="url(#ar1a)"/>
+      <path d="M752,171 L834,171" class="ln-a" marker-end="url(#ar1a)"/>
+      <text x="793" y="94" text-anchor="middle" class="svg-tiny" fill="#38bdf8">仅传 PP 激活</text>
+      <text x="793" y="162" text-anchor="middle" class="svg-tiny" fill="#38bdf8">仅传 PP 激活</text>
+    </svg>
+  </div>
+
+  <!-- ==================== 1.3 & 1.4 并排 ==================== -->
+  <div class="chart-grid">
+    <div>
+      <h3>1.3 问题三：调度器只克隆 Worker 0，丢了后半段层</h3>
+      <div class="tldr-box">
+        <b>问题：</b>原代码调度器直接复制 Worker 0 的 KV 配置，眼里只有层 0–30，导致层 31–60 从不被下发安装或恢复。<br>
+        <b>方案：</b>调度器取<b>所有阶段层名的有序并集</b>；Worker 收到全局指令后按本阶段层集合过滤。
+      </div>
+      <div class="figure" role="img" aria-label="图 1-3 调度器全局并集视图与 Worker 阶段过滤">
+        <h4>图 1-3 · 调度器层并集 + Worker 按阶段投影过滤</h4>
+        <svg viewBox="0 0 530 220" xmlns="http://www.w3.org/2000/svg">
+          <rect x="14" y="14" width="236" height="86" rx="8" class="box-bad"/>
+          <text x="132" y="38" text-anchor="middle" class="svg-label" fill="#f87171">✗ 原调度器：克隆 Worker 0</text>
+          <text x="132" y="60" text-anchor="middle" class="svg-tiny">只知道 L0..30，不知道 L31..60</text>
+          <text x="132" y="80" text-anchor="middle" class="svg-tiny" fill="#f87171">→ 阶段 1 的 C4A 层全部漏管！</text>
+
+          <rect x="276" y="14" width="240" height="86" rx="8" class="box-ok"/>
+          <text x="396" y="38" text-anchor="middle" class="svg-label" fill="#34d399">✓ 新调度器：全阶段并集</text>
+          <text x="396" y="60" text-anchor="middle" class="svg-tiny">持有完整 L0..60 + layer_pp_ranks</text>
+          <text x="396" y="80" text-anchor="middle" class="svg-tiny" fill="#34d399">→ 统一规划，Worker 各自只取本段层</text>
+
+          <rect x="14" y="116" width="502" height="90" rx="8" fill="#0b1120" stroke="#475569"/>
+          <text x="30" y="140" class="svg-small" fill="#38bdf8">下发与过滤流程：</text>
+          <text x="30" y="162" class="svg-tiny">• 调度器下发全模型 Restore / Install 计划（含 L0..60）</text>
+          <text x="30" y="180" class="svg-tiny">• Stage 0 Worker 过滤只执行 L0..30；Stage 1 Worker 过滤只执行 L31..60</text>
+          <text x="30" y="196" class="svg-tiny">• 本阶段为空的 Group：<code>holds_layers = False</code>，直接跳过零开销</text>
+        </svg>
+      </div>
+    </div>
+
+    <div>
+      <h3>1.4 问题四：Store 查找要求“所有阶段都有 Key”，命中率恒为 0</h3>
+      <div class="tldr-box">
+        <b>问题：</b>每个 C4A 层独占一个 Group（只存在于某 1 个阶段）。旧查找要求每个 Group 在<b>所有阶段命名空间</b>下都有 Key，导致单段组永远查不到另一段的 Key，命中率 = 0！<br>
+        <b>方案：</b>按 <code>group_pp_ranks(g)</code> <b>只查持有该组层的阶段</b>，并在 Key 前缀加入切分指纹 <code>ppsplit:&lt;hash&gt;</code>。
+      </div>
+      <div class="figure" role="img" aria-label="图 1-4 Store 按组必需阶段查找">
+        <h4>图 1-4 · Store 查找：从“查全部阶段”改为“只查持有该组的阶段”</h4>
+        <svg viewBox="0 0 530 220" xmlns="http://www.w3.org/2000/svg">
+          <rect x="14" y="14" width="240" height="96" rx="8" class="box-bad"/>
+          <text x="134" y="36" text-anchor="middle" class="svg-label" fill="#f87171">✗ 旧规则：要求 pp0 ∧ pp1 都有</text>
+          <text x="134" y="58" text-anchor="middle" class="svg-tiny">Group 1 (L2) 只在阶段 0 写 pp0 Key</text>
+          <text x="134" y="76" text-anchor="middle" class="svg-tiny">查找却去问 pp1 有没有 Group 1</text>
+          <text x="134" y="96" text-anchor="middle" class="svg-small" fill="#f87171">→ 永远返回 False，命中率 0%</text>
+
+          <rect x="272" y="14" width="244" height="96" rx="8" class="box-ok"/>
+          <text x="394" y="36" text-anchor="middle" class="svg-label" fill="#34d399">✓ 新规则：按 group_pp_ranks 查</text>
+          <text x="394" y="58" text-anchor="middle" class="svg-tiny">Group 1 (只在阶段 0) → 只查 pp0</text>
+          <text x="394" y="76" text-anchor="middle" class="svg-tiny">Group 11 (只在阶段 1) → 只查 pp1</text>
+          <text x="394" y="96" text-anchor="middle" class="svg-small" fill="#34d399">→ Group 0 (跨两段) 才查 pp0 ∧ pp1</text>
+
+          <rect x="14" y="124" width="502" height="82" rx="8" fill="#0b1120" stroke="#fbbf24"/>
+          <text x="30" y="148" class="svg-small" fill="#fbbf24">Key 格式（嵌入 16 位切分 SHA256 指纹，防止不同切分串读）：</text>
+          <text x="30" y="172" class="svg-small"><code>ppsplit:ad500aae588a8a85 @ model @ tp_rank:0 @ pp_rank:1 @ group:11 @ hash</code></text>
+          <text x="30" y="192" class="svg-tiny">PP=1 时不加 <code>ppsplit:</code> 前缀，与旧版 Key 100% 兼容。</text>
+        </svg>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 2. 代码映射（折叠详情） ==================== -->
+  <h2>2. 代码改动清单（23 个文件，点击展开细节）</h2>
+  <div class="tldr-box">
+    <b>改动范围：</b>全部围绕上面 4 件事——① 握手与元数据加 <code>(pp_rank, tp_rank)</code>；② 仲裁 Quorum 改 <code>PP × TP</code>；③ 调度器层并集 + Worker 按阶段过滤；④ Store 按组查命名空间 + Executor <code>signal.alarm</code> 防孤儿死锁。<b>PP=1 路径逐字节不变。</b>
+  </div>
+
+  <details class="more">
+    <summary>展开查看 23 个修改文件的具体符号与代码映射表</summary>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:26%">模块与文件路径</th>
+          <th style="width:24%">核心符号 / 数据结构</th>
+          <th>对应解决的问题与实现要点</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>vllm/config/vllm.py</code></td>
+          <td><code>_validate_unified_kv_pipeline_parallel()</code></td>
+          <td>启动守卫：PP&gt;1 且开 Unified KV 时强制要求 <code>mp</code> 执行器（Ray DAG 只收末段输出会丢阶段 0 元数据），拒绝 DCP/PCP&gt;1。</td>
+        </tr>
+        <tr>
+          <td><code>vllm/v1/kv_cache_interface.py</code><br><code>vllm/v1/core/kv_cache_utils.py</code></td>
+          <td><code>layer_pp_ranks</code> / <code>kv_cache_group_pp_ranks</code> / <code>pp_layer_split</code></td>
+          <td><b>解决问题三 &amp; 四：</b><code>generate_scheduler_kv_cache_config()</code> 取全 Worker 层名并集；推导每层/每组所属 PP 阶段与 16 位切分指纹。</td>
+        </tr>
+        <tr>
+          <td><code>nixl/base_scheduler.py</code><br><code>nixl/base_worker.py</code><br><code>nixl/metadata.py</code><br><code>kv_connector/utils.py</code></td>
+          <td><code>set_xfer_handshake_metadata_pp_aware()</code><br><code>unified_kv_worker_rank()</code><br><code>unified_kv_world_size()</code></td>
+          <td><b>解决问题一 &amp; 二：</b>ZMQ 握手按 <code>(pp, tp)</code> 寻址，只配对同阶段 <code>D(k,i) ↔ P(k,i)</code> 并校验远端 PP 布局；上报调度器改用复合编号 <code>pp × tp_size + tp</code> 与期望总数 <code>pp_size × tp_size</code>。</td>
+        </tr>
+        <tr>
+          <td><code>nixl/peer_fetch_negotiation.py</code><br><code>nixl/pull_worker.py</code><br><code>unified_kv/warm_metadata.py</code></td>
+          <td><code>expected_world_size</code><br><code>_stage_mismatch()</code></td>
+          <td><b>解决问题一 &amp; 二：</b>REGISTER / OWNER_BIND / WARM_DONE 携带消费者 PP 阶段并做跨段拦截；Warm Release 按 <code>expected_world_size (PP×TP)</code> 收齐才释放块。</td>
+        </tr>
+        <tr>
+          <td><code>unified_kv/archive.py</code><br><code>nixl/archive_scheduler.py</code><br><code>nixl/archive_worker.py</code></td>
+          <td><code>ArchivePlan.pp_rank</code><br><code>ArchivePlan.representatives()</code><br><code>_stage_layers()</code></td>
+          <td><b>解决问题一 &amp; 三：</b>Restore 事务按 <code>PP × TP</code> 收齐计划与完成事件；D/P Worker 通过 <code>_stage_layers()</code> 只处理本阶段层；代表层取组内第一个本阶段层。</td>
+        </tr>
+        <tr>
+          <td><code>mooncake/store/worker.py</code><br><code>data.py</code> / <code>connector.py</code></td>
+          <td><code>holds_layers</code><br><code>_init_lookup_key_prefixes()</code></td>
+          <td><b>解决问题四：</b>查找按 <code>group_pp_ranks(g)</code> 只要求持有该组层的阶段存在；本阶段无层的组跳过读写；Key 前缀拼入 <code>ppsplit:&lt;16-hex&gt;</code>。</td>
+        </tr>
+        <tr>
+          <td><code>v1/executor/multiproc_executor.py</code><br><code>models/deepseek_v4/quant_config.py</code></td>
+          <td><code>signal.alarm(timeout)</code><br><code>wo_a_is_fp8</code></td>
+          <td>父进程死后設内核定时器 <code>alarm(90s)</code> 强制终结卡在集合通信/设备同步中的孤儿 Worker；自动识别 Pro 模型 <code>wo_a</code> 的 FP8 权重类型。</td>
+        </tr>
+      </tbody>
+    </table>
+  </details>
+
+  <!-- ==================== 3. 实验结果（先图后表） ==================== -->
+  <h2>3. 实验验证结果（M1–M3 &amp; 半模型 Pro M5a）</h2>
+
+  <div class="tldr-box">
+    <b>核心结论：</b>
+    ① <b>AgentX p64 真机压测（图 3-1、3-2）</b>：PP2 × TP2 总缓存复用率 <b>94.3%</b>（高于 PP1 × TP4 的 93.5%），输出吞吐 <b>312.6 vs. 218.8 tok/s (+43%)</b>，解码步延迟 ITL <b>77.5 vs. 131.6 ms (−41%)</b>（因为 PP2 下每张 D 卡只负责一半 C4A 层的拉取与暂存）；<br>
+    ② <b>字节级核对（图 3-3）</b>：Store 加载与初次计算在 Flash（24.4 万页）与半模型 Pro（37.2 万页）上均 <b>0 字节差异</b>；故意关闭导出闸门则精确抓出 C4A 层上万页被写回覆盖；<br>
+    ③ <b>半模型 Pro（图 3-4）</b>：单机 8 卡跑通前 31 层（103.1 GiB/卡，Marlin W4A16），30 分钟压测 0 错误。
+  </div>
+
+  <div class="chart-grid">
+    <div class="figure" role="img" aria-label="图 3-1 AgentX p64 缓存复用率对比">
+      <h4>图 3-1 · AgentX p64 前缀复用率：PP2 达 94.3%（不低于 PP1）</h4>
+      <p class="fig-sub">验收要求：PP2 总复用不比 PP1 低 2 个点以上。实测高 0.8 个点，通过。</p>
+      <svg viewBox="0 0 520 205" xmlns="http://www.w3.org/2000/svg">
+        <text x="10" y="24" class="svg-label" font-weight="700">PP2 × TP2　总复用 94.3%（本地 76.8% + Store 17.5%）</text>
+        <rect x="10" y="34" width="307.2" height="30" fill="#38bdf8"/><rect x="317.2" y="34" width="70" height="30" fill="#818cf8"/><rect x="387.2" y="34" width="22.8" height="30" fill="#475569"/>
+        <text x="163" y="54" text-anchor="middle" class="svg-num">本地 76.8%</text>
+        <text x="352" y="54" text-anchor="middle" class="svg-num" font-size="11">17.5%</text>
+
+        <text x="10" y="106" class="svg-label" font-weight="700">PP1 × TP4　总复用 93.5%（本地 73.0% + Store 20.5%）</text>
+        <rect x="10" y="116" width="292" height="30" fill="#38bdf8" opacity="0.55"/><rect x="302" y="116" width="82" height="30" fill="#818cf8" opacity="0.55"/><rect x="384" y="116" width="25.6" height="30" fill="#475569"/>
+        <text x="156" y="136" text-anchor="middle" class="svg-num">本地 73.0%</text>
+        <text x="343" y="136" text-anchor="middle" class="svg-num" font-size="11">20.5%</text>
+
+        <text x="10" y="176" class="svg-tiny">■ 蓝 = P 本地前缀缓存命中　　■ 紫 = Mooncake Store 命中　　■ 灰 = 需重新计算 (5.7% vs 6.4%)</text>
+      </svg>
+    </div>
+
+    <div class="figure" role="img" aria-label="图 3-2 AgentX p64 吞吐与延迟对比">
+      <h4>图 3-2 · AgentX p64 吞吐与延迟：PP2 解码快 41%、总吞吐高 43%</h4>
+      <p class="fig-sub">PP2 单卡只管一半 C4A 层，Peer Fetch 负担减半 → ITL 大降，闭环完成请求数 734 vs 555。</p>
+      <svg viewBox="0 0 520 205" xmlns="http://www.w3.org/2000/svg">
+        <text x="10" y="22" class="svg-label" font-weight="700">输出吞吐 tok/s（越高越好）</text>
+        <rect x="10" y="30" width="357" height="20" fill="#38bdf8"/><text x="375" y="45" class="svg-num">PP2: 312.6 (+43%)</text>
+        <rect x="10" y="54" width="250" height="20" fill="#38bdf8" opacity="0.45"/><text x="268" y="69" class="svg-num">PP1: 218.8</text>
+
+        <text x="10" y="96" class="svg-label" font-weight="700">解码步延迟 ITL 均值 ms（越低越好）</text>
+        <rect x="10" y="104" width="177" height="20" fill="#34d399"/><text x="195" y="119" class="svg-num">PP2: 77.5 ms (−41%)</text>
+        <rect x="10" y="128" width="300" height="20" fill="#34d399" opacity="0.45"/><text x="318" y="143" class="svg-num">PP1: 131.6 ms</text>
+
+        <text x="10" y="170" class="svg-label" font-weight="700">首字延迟 TTFT 均值 s（越低越好，PP2 因两段串行略高）</text>
+        <rect x="10" y="178" width="240" height="18" fill="#fbbf24"/><text x="258" y="192" class="svg-small">PP2: 14.7 s　vs　PP1: 11.0 s</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="chart-grid">
+    <div class="figure" role="img" aria-label="图 3-3 Store 字节核对与关闸门反例">
+      <h4>图 3-3 · Store 字节核对：开闸门 0 差异 vs 关闸门上万 C4A 页被写坏</h4>
+      <p class="fig-sub">直接证明 Handoff 导出闸门在 PP2 与 Pro 下都不可或缺。</p>
+      <svg viewBox="0 0 520 185" xmlns="http://www.w3.org/2000/svg">
+        <text x="10" y="24" class="svg-label">闸门开启（M3_S1 24.4万页 / M5a_3S1 37.2万页）</text>
+        <rect x="10" y="32" width="6" height="22" fill="#34d399"/><text x="24" y="48" class="svg-num" fill="#34d399">0 页差异（100% 字节一致）</text>
+
+        <text x="10" y="78" class="svg-label">PP2 故意关闸门（M3_S5b3，15s 延迟导出）</text>
+        <rect x="10" y="86" width="320" height="22" fill="#f87171"/><text x="338" y="102" class="svg-num" fill="#f87171">16,008 页被写坏（全在 21 个 C4A 组）</text>
+
+        <text x="10" y="132" class="svg-label">半模型 Pro 故意关闸门（M5a_3S5b）</text>
+        <rect x="10" y="140" width="380" height="22" fill="#f87171" opacity="0.8"/><text x="398" y="156" class="svg-num" fill="#f87171">19,160 页被写坏</text>
+      </svg>
+    </div>
+
+    <div class="figure" role="img" aria-label="图 3-4 半模型 Pro 单卡显存构成">
+      <h4>图 3-4 · 半模型 Pro（前 31 层）单卡 141 GiB 显存分布</h4>
+      <p class="fig-sub">权重占死 103.1 GiB，D 端靠控制 Staging 为 64 行（3.6 GiB）留出 13.6 GiB KV 空间。</p>
+      <svg viewBox="0 0 520 185" xmlns="http://www.w3.org/2000/svg">
+        <text x="10" y="24" class="svg-label" font-weight="700">P 卡（gpu-mem-util 0.92）</text>
+        <rect x="10" y="32" width="351" height="26" fill="#38bdf8"/><rect x="361" y="32" width="68" height="26" fill="#34d399"/><rect x="429" y="32" width="61" height="26" fill="#475569"/>
+        <text x="185" y="50" text-anchor="middle" class="svg-num">权重 103.1 GiB</text>
+        <text x="395" y="50" text-anchor="middle" class="svg-num" font-size="11">KV 20.1</text>
+
+        <text x="10" y="96" class="svg-label" font-weight="700">D 卡（gpu-mem-util 0.90）</text>
+        <rect x="10" y="104" width="351" height="26" fill="#818cf8"/><rect x="361" y="104" width="46" height="26" fill="#34d399"/><rect x="407" y="104" width="12" height="26" fill="#fbbf24"/><rect x="419" y="104" width="71" height="26" fill="#475569"/>
+        <text x="185" y="122" text-anchor="middle" class="svg-num">权重 103.1 GiB</text>
+        <text x="384" y="122" text-anchor="middle" class="svg-num" font-size="10">13.6</text>
+
+        <text x="10" y="156" class="svg-tiny">■ 蓝/紫 = 权重 103.1 GiB　■ 绿 = KV 池　■ 黄 = D Staging (3.6 GiB)　■ 灰 = 运行时/激活预留</text>
+      </svg>
+    </div>
+  </div>
+
+  <details class="more">
+    <summary>展开查看 M1 / M2 / M3 / M5a 各里程碑的完整数字表格</summary>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:18%">里程碑</th>
+          <th style="width:24%">测试用例</th>
+          <th>关键指标与结论</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><b>M1（原生 NIXL）</b></td>
+          <td><code>M1_pp2</code> vs <code>M1_pp1</code></td>
+          <td>16K 单流 TTFT 1.68s vs 1.75s，TPOT 9.2ms vs 8.2ms；32×16K 墙钟 52.8s vs 53.8s；P 峰值吞吐 11.1K vs 9.6K tok/s；跨启动 TV = 0.072 / 0.077（在噪声带内）。<b>通过</b></td>
+        </tr>
+        <tr>
+          <td><b>M2（守恒池）</b></td>
+          <td><code>M2_pp2</code> / <code>M2_cross</code> / <code>M2_fault2</code></td>
+          <td>4 个 D Worker 全部 READY，43 次 Warm Release 全为 <code>ranks=[0,1,2,3]</code>，二次请求 Restore 命中 12,032 / 31,232 / 44,032；跨段错配 <code>M2_cross</code> 100% 拒绝启动；故障注入 <code>M2_fault2</code> 在 90s <code>alarm</code> 后孤儿进程清零。<b>通过</b></td>
+        </tr>
+        <tr>
+          <td><b>M3（+ Store）</b></td>
+          <td><code>M3_S1</code> / <code>M3_MF</code> / <code>M3_S5b3</code> / <code>AgentX p64</code></td>
+          <td><code>M3_S1</code> 三档 244,240 页 0 差异；中间分叉 <code>M3_MF</code> 命中 16,384 / 20,480 = 期望；关闸门 <code>M3_S5b3</code> 检出 16,008 页 C4A 损坏；<code>AgentX p64</code> 复用 94.3% vs 93.5%，按步写 2,860 段 100% 覆盖。<b>通过</b></td>
+        </tr>
+        <tr>
+          <td><b>M5a（半模型 Pro）</b></td>
+          <td><code>M5a_1b</code> / <code>M5a_2</code> / <code>M5a_2s</code> / <code>M5a_3*</code></td>
+          <td>16K 单流 TTFT 3.47s (原生) / 4.69s (UKV)，TPOT 8.6ms / 10.6ms；30min 压测 <code>M5a_2s</code> 523 请求 0 错误；<code>M5a_3S1</code> 372,208 页 0 差异；<code>M5a_3MF</code> 分叉命中等于期望。<b>通过</b></td>
+        </tr>
+      </tbody>
+    </table>
+  </details>
+
+  <!-- ==================== 4. 压测与低频故障 ==================== -->
+  <h2>4. 长稳压测全景与 1 次低频 GPU 故障追踪</h2>
+
+  <div class="tldr-box">
+    <b>一句话结论：</b>7 组 30 分钟级闭环压测（累计 3.5 小时）中，<b>6 组 0 错误跑满</b>；仅 <code>M2_stress2</code> 在第 8.5 分钟出现 1 次 P 端 Stage-0 TP0 的非法显存写（<code>Xid 31 ACCESS_TYPE_VIRT_WRITE</code>）。已通过 25 万次广播配对追踪<b>排除了块越界、IPC 引擎与 PP 采样广播错位</b>，并部署好低开销同步探针待双机长稳复现定位。
+  </div>
+
+  <div class="figure" role="img" aria-label="图 4-1 7 组长稳压测时间轴">
+    <h4>图 4-1 · 7 组 30 分钟级压测全景（绿 = 0 错误跑满，红 = 唯一一次低频 Xid 31）</h4>
+    <svg viewBox="0 0 1120 275" xmlns="http://www.w3.org/2000/svg">
+      <g stroke="#334155" stroke-width="1"><line x1="230" y1="20" x2="230" y2="242"/><line x1="500" y1="20" x2="500" y2="242"/><line x1="770" y1="20" x2="770" y2="242"/><line x1="1040" y1="20" x2="1040" y2="242"/></g>
+      <text x="230" y="262" text-anchor="middle" class="svg-tiny">0 min</text>
+      <text x="500" y="262" text-anchor="middle" class="svg-tiny">10 min</text>
+      <text x="770" y="262" text-anchor="middle" class="svg-tiny">20 min</text>
+      <text x="1040" y="262" text-anchor="middle" class="svg-tiny">30 min</text>
+
+      <text x="220" y="47" text-anchor="end" class="svg-label">M2_stress2 (PP2 UKV)</text>
+      <rect x="230" y="32" width="230" height="20" fill="#f87171"/><circle cx="460" cy="42" r="6" fill="#f87171"/>
+      <text x="474" y="47" class="svg-small" fill="#f87171">✗ 8.5 min 触发 Xid 31（前 222 请求 0 错误，Warm Release 223/223 全收齐）</text>
+
+      <text x="220" y="77" text-anchor="end" class="svg-label">M2_stress3 (PP2 + 逐层同步)</text>
+      <rect x="230" y="62" width="837" height="20" fill="#34d399" opacity="0.85"/><text x="1075" y="77" class="svg-num" fill="#34d399">932 / 0 错误</text>
+
+      <text x="220" y="107" text-anchor="end" class="svg-label">M2_stress5 (PP2 原样重跑)</text>
+      <rect x="230" y="92" width="567" height="20" fill="#34d399" opacity="0.85"/><text x="805" y="107" class="svg-num" fill="#34d399">695 / 0 错误</text>
+
+      <text x="220" y="137" text-anchor="end" class="svg-label">M2_stress6 (PP2 + 广播追踪)</text>
+      <rect x="230" y="122" width="837" height="20" fill="#34d399" opacity="0.85"/><text x="1075" y="137" class="svg-num" fill="#34d399">1,030 / 0 错误</text>
+
+      <text x="220" y="167" text-anchor="end" class="svg-label">M2_stress_pp1 (PP1 对照)</text>
+      <rect x="230" y="152" width="837" height="20" fill="#38bdf8" opacity="0.8"/><text x="1075" y="167" class="svg-num">1,203 / 0 错误</text>
+
+      <text x="220" y="197" text-anchor="end" class="svg-label">M5a_2s (半 Pro PP1 UKV)</text>
+      <rect x="230" y="182" width="837" height="20" fill="#38bdf8" opacity="0.8"/><text x="1075" y="197" class="svg-num">523 / 0 错误</text>
+
+      <text x="220" y="227" text-anchor="end" class="svg-label">M1_stress 两组 (PP2 原生)</text>
+      <rect x="230" y="212" width="837" height="20" fill="#818cf8" opacity="0.8"/><text x="1075" y="227" class="svg-num">7,978 + 1,418 / 0</text>
+    </svg>
+  </div>
+
+  <details class="more">
+    <summary>展开查看 Xid 31 故障的排查证据链与已部署探针</summary>
+    <ul>
+      <li><b>谁触发的</b>：MPS 日志定位到 P 端 <code>Worker_PP0_TP0</code>（GPU 0）自身上下文；<code>dmesg</code> 显示 <code>ACCESS_TYPE_VIRT_WRITE @ 0x7fd0_15fb5000</code>（SM 指令写越界，非 Peer-Fetch 引擎，D 端 GPU 4 报错是因为共享 MPS 连接被连带拆除）。</li>
+      <li><b>已排除项</b>：① 物理块号未越界（KV 使用率仅 6.6%）；② 非 PP 采样 Token 广播错位（<code>M2_stress6</code> 用 <code>UKV_PP_BCAST_TRACE</code> 逐条比对 P 端 1,618 次、D 端 126,856 次调用，0 分歧）。</li>
+      <li><b>就绪探针</b>：<code>hooks/sitecustomize.py</code> 已加入 <code>UKV_SYNC_TRACE=producer</code>（打印 KV 虚拟地址区间与最近 8 步最大块号）与客户端 64 次连续错误熔断。</li>
+    </ul>
+  </details>
+
+  <!-- ==================== 5. 交付物与下一步 ==================== -->
+  <h2>5. 交付物与后续双机计划（M4 &amp; M5b）</h2>
+  <div class="grid-2">
+    <div class="card">
+      <h4>已交付（单机全部完成）</h4>
+      <ul>
+        <li><b>代码与单测</b>：23 个修改文件 + <code>test_pipeline_parallel.py</code>（42 项单测全过，回归失败集与基线 44 项逐条一致），未提交。</li>
+        <li><b>冻结树与脚本</b>：<code>/dockerdata/agentx_repro/trees/headpp0..4</code>；<code>pd_dsv4_run/unified_kv_pp_20261027/</code> 全套启动、压测与分析脚本。</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h4>待第二台机器到位后执行</h4>
+      <ul>
+        <li><b>M4（双机 Flash PP2 × TP4）</b>：主机 A 放阶段 0（P+D）、主机 B 放阶段 1（P+D），<code>--nnodes 2</code> 跑 M3 Smoke 与 AgentX p128。</li>
+        <li><b>M5b（双机完整 61 层 Pro PP2 × TP4）</b>：加载完整 850 GB 权重跑精度与 AgentX 压测。</li>
+      </ul>
+    </div>
+  </div>
+
+  <footer>
+    Generated on 2026-10-29 · Workspace: <code>/dockerdata/vllm-unified-memory-pool</code> · Section Reference: <code>pd_dsv4_run/PLAN_mooncake_store_unified_kv.md (§9.17)</code>
+  </footer>
+
+</div>
+</body>
+</html>

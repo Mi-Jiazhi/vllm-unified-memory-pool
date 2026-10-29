@@ -1123,3 +1123,272 @@ D 并发峰值 115（640 MiB 暂存区下未再出现 fault 1002）。F1 开有 
 | F1off（headck4，按步写关） | 92.9% | 89.3% | 92.2% | 92.4% | 91.8% |
 
 读法：E1 的实测比它自己的 store 可达值低 3.3 个点，是 P 回收慢、本地命中被挤掉造成的（见上文去重修复）；修复后实测与"末尾 2 段尾"一档的差距缩到 0.2–0.4 个点。"全部尾"比"末尾 2 段尾"只多 0.1–0.2 个点——这就是按步写在本负载上能争取的全部空间：AgentX 的会话分叉几乎都发生在上一轮 prompt 结尾的两个段之内，handoff 导出已经覆盖。按步写开时 handoff 仍有 297 / 1,034 次导出丢段尾（共 38,344 页），关时 282 / 1,017（36,146 页）；开时这些段已由按步写写入，关时就是真丢了，但它们对应的复用只占上表那 0.1–0.2 个点。
+
+### 9.17 流水线并行（PP）支持与半模型 Pro（2026-10-27）
+
+计划：`pd_dsv4_run/PLAN_unified_kv_pipeline_parallel.md`。目标部署是 DeepSeek V4 Pro 的 PP2 × TP4 P/D：P、D 用相同的 PP × TP 与层切分，第 k 段的 P、D 在同一台机器上，数据面只在 `D(k,i) ↔ P(k,i)` 之间配对；调度器只有一个块池，所以块的释放、warm release、restore 提交、导出放钉都要收齐全部 PP × TP 个 worker。本节记录 Phase 0–4 的实现、单机 PP2 × TP2 的 M1–M3，以及单机 8 卡跑 Pro 前 31 层的 M5a。双机的 M4 / M5b 需要第二台机器，未做。
+
+**改动**（未提交；E2E 用冻结树 `trees/headpp0`–`headpp4`，见 `trees/README.md`）：
+
+| 位置 | 改动 |
+|---|---|
+| `vllm/config/vllm.py` | `_validate_unified_kv_pipeline_parallel`：PP > 1 且 Unified KV 开时只接受 `--distributed-executor-backend mp`（Ray 的 compiled DAG 只收末段输出），且拒绝 DCP / PCP |
+| `vllm/v1/kv_cache_interface.py`、`vllm/v1/core/kv_cache_utils.py` | `KVCacheConfig.layer_pp_ranks`（全模型每层所在段）、`kv_cache_group_pp_ranks`（每组的层落在哪些段；worker 的组只列本段层名，这是它知道其余段的唯一途径）、`pp_layer_split`（切分指纹）；`get_kv_cache_configs` 按 worker rank 顺序推出并校验（同段 worker 层集合相同、段间不相交）；`generate_scheduler_kv_cache_config` 的每组层名取所有 worker 的并集（原来复制 worker 0，PP 下第 1 段的层全丢）。PP = 1 时三个字段为空，配置与原来逐字节相同 |
+| `nixl/base_scheduler.py`、`connector.py`、`metadata.py` | 监听按 `(pp, tp)` 存元数据，接受 `(GET_META, tp)`（单段对端）与 `(GET_META, pp, tp)`；未知 worker 回空包而不是让监听线程 `KeyError`；`NixlAgentMetadata` 加 `pp_rank / pp_size / pp_layer_split`；`kv_transfer_params` 在 PP > 1 时带 `pp_size`、`pp_layer_split`；warm release 的 quorum 改用 `expected_world_size`（缺省回落到 TP 大小）；`UNIFIED_KV_WARM_RELEASE_TRACE=1` 打印每次收齐的 rank |
+| `nixl/base_worker.py`、`kv_connector/utils.py` | worker 记 `pp_rank / pp_size / pp_layer_split`；握手只问本段（PP = 1 时仍发两字段消息），对端 PP 身份 / 切分不一致即拒绝（`_validate_remote_pipeline_stage`）；`TransferTopology.pp_rank`，远端段号缺省取本段；上报给调度器的 rank 用全局 worker 号 `pp × tp_size + tp`、期望数 `pp_size × tp_size`（模块级 `pipeline_stage` / `unified_kv_worker_rank` / `unified_kv_world_size`，PP = 1 时就是 `tp_rank` / TP 大小）；调试开关 `UNIFIED_KV_DEBUG_CROSS_PP_PAIRING=1`（故意问另一段，反例用） |
+| `nixl/peer_fetch_negotiation.py`、`pull_worker.py`、`unified_kv/warm_metadata.py` | REGISTER / OWNER_BIND / WARM_DONE 带 `consumer_pp_rank / consumer_pp_size`（PP = 1 时不带），P 端段不同即 REJECT；属主元组的 consumer rank 用全局 worker 号（PP = 1 时元组不变）；`UnifiedKVWarmRelease.expected_world_size`；D 端 handoff 参数的 PP 布局与本地不同即判该请求失败；`UNIFIED_KV_PAGE_HASH` 诊断对本段为空的组跳过 |
+| `nixl/archive_scheduler.py`、`archive_worker.py`、`unified_kv/archive.py` | `ArchivePlan.pp_rank`（线格式新增字段），rank = `pp_rank × tp_size + tp_rank`，事务按 PP × TP 收齐计划和事件；去掉 `_unsupported` 里的 `pipeline_parallel_size`；D 侧 restore / 导出 offer 只出本段层，P 侧 homes / targets / sources 只处理本段层；`group_layers` 的代表层改为"组内第一个本段层"（组的第一层可能在另一段）；生成内容 archive（`UNIFIED_KV_ARCHIVE_ENABLED`，默认关）在 PP 下拒绝（`pipeline_parallel_archive`：各段会各自找生成边界） |
+| `mooncake/store/worker.py`、`data.py`、`connector.py` | 查找按组只要求"拥有该组层的段"的命名空间（原来所有段都要有，Unified 布局下每个 C4A 层一组，PP 下命中率为 0）；本段没有层的组不 put 不 get（`ChunkedTokenDatabase.holds_layers`），全部组都在别段时加载直接完成；PP > 1 时把切分指纹并入 key 前缀（`ppsplit:<16 hex>@…`），PP = 1 时 key 不变；`MooncakeStoreConnector.set_xfer_handshake_metadata_pp_aware` 为空操作（MultiConnector 会把 NIXL 的 PP 元数据也转给它，基类遇到 `pp_rank > 0` 会抛异常） |
+| `vllm/v1/worker/gpu_model_runner.py` | 调试故障共识（`UNIFIED_KV_DEBUG_CHECK_FAULT=1`）在 PP > 1 时用 world group |
+| `vllm/v1/executor/multiproc_executor.py` | 父进程退出时 worker 设 `alarm(VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS)`：卡在集合通信或设备同步里的 worker 收不到关停、也跑不了 Python 信号处理，原来会变成占着 GPU 的孤儿（见下文 M2 故障注入） |
+| `vllm/v1/unified_kv/peer_fetch.py` | `UNIFIED_KV_DEBUG_HOST_IDENTITY_PER_PP=1`：host identity 末尾拼 `#pp<k>`，单机模拟"每段一台机器"，跨段配对会被 boot id 校验拒绝 |
+| `vllm/models/deepseek_v4/quant_config.py` | `wo_a` 的量化方法跟随 checkpoint 里 `wo_a.weight` 的 safetensors dtype：DeepSeek-V4-Pro 的 `wo_a` 是 FP8 + E8M0 缩放，原来无条件按 bf16 建参数，加载时 `KeyError: wo_a.weight_scale_inv`（上游同样如此）；Flash-FP8 的 `wo_a` 是 bf16，行为不变 |
+| 测试 | `tests/v1/unified_kv/test_pipeline_parallel.py`（新，42 项：握手寻址与拒绝、对称性 / 执行器校验、全局层视图、warm release PP × TP quorum 与按 TP 折叠的反例、属主 / 注册 / WARM_DONE 的段校验、安装行按段、archive 计划按 `(pp, tp)` 收齐与按段出页、store 命名空间 / 空组 / 指纹、聚合、调试 host identity、worker 退出兜底）；`test_mooncake_store_worker.py` 两处断言改为按组前缀数 |
+
+**单测与回归**：§6.2 的集合（`tests/v1/unified_kv`、Mooncake 导出、NIXL Unified KV batching、`tests/v1/core` 的 prefix caching / kv_cache_utils）第二次跑 2,273 过 / 44 失败，失败集合与 `pp_regression_baseline_20261026.txt` **逐条相同**（第一次多出的 6 个失败是测试用 `SimpleNamespace` 当 `self`、缺新属性，已改成带缺省的模块级函数）。ruff 对改动文件通过（HEAD 时就未格式化的文件只检查改动行）。
+
+**运行手册**（`pd_dsv4_run/unified_kv_pp_20261027/`）：`run_pd_pp.sh`（P / D / 代理 / 驱动；`UKV_TREE`、`UKV_ENABLE`、`UKV_MODEL_KIND=flash|pro`、`UKV_{P,D}_{PP,TP}`、`UKV_MAX_NUM_SEQS`、`UKV_D_CAPTURE`；两角色都设 `CUDA_HOME`），`case.sh`（同 `run_pd.sh` 的用例封装，输出在 `runs/<name>/`），`queue_pp.sh`（M1–M3），`queue_m5a.sh`（M5a），`queue_followup*.sh`，`stress_driver.py`（定时闭环压测，混合 4K–24K prompt，固定输出长度），`freeze_tree.sh`，`sweep_agentx_pp.sh`。AgentX harness：`start_ukv_4p4d.sh` 支持 `headpp*` 树、`UKV_PP / UKV_TP / UKV_MODEL_KIND / UKV_MAX_NUM_SEQS / UKV_D_CAPTURE`；`run_case.py` 的 READY 计数认 `Worker_PP<k>_TP<i>`、期望 PP × TP。分析脚本 `analyze_export.py` 的页哈希正则认 PP 进程名（在 PP1 的 `CK_S1` 上复现原数字）。驱动：`accuracy_driver.py` 加 `UKV_ACC_IGNORE_EOS`，`export_driver.py` 加 `UKV_EXPORT_IGNORE_EOS`，`perf_driver.py` 的 workload 可带第 5 字段（并发）。诊断钩子加 `UKV_INJECT_STEP_FAULT=<role>:<pp>:<step>`、`UKV_SYNC_TRACE=<role>`（+ `UKV_SYNC_TRACE_LAYERS` / `UKV_SYNC_TRACE_PHASES`）、`UKV_PP_BCAST_TRACE=<dir>`（配对脚本 `pp_bcast_pairs.py`）；`stress_driver.py` 的 `UKV_STRESS_MAX_ERROR_RUN`（默认连续 64 个失败即停）。
+
+#### M1：Flash 原生 P/D，两侧 PP2 × TP2（Unified KV 关）
+
+`M1_pp2` 与参照 `M1_pp1`（两侧 TP4），同一冻结树 `headpp1`，`--max-num-seqs 128`。能启动；两段的 packed 布局不同（每块 515,520 / 524,160 B，块数取两者最小），P / D 每卡 KV 53.0 / 36.1 GiB。
+
+| | PP1 × TP4 | PP2 × TP2 |
+|---|---|---|
+| 单流 16K：TTFT / TPOT | 1.75 s / 8.2 ms | 1.68 s / 9.2 ms |
+| 32 个 16K、16 客户端：墙钟 / TTFT p50 / TPOT | 53.8 s / 23.7 s / 8.5 ms | 52.8 s / 22.5 s / 10.1 ms |
+| P prompt 吞吐峰值（10 s 窗口） | 9.6K tok/s | 11.1K tok/s |
+
+精度（`compare_accuracy.py`，前 5 候选 TV 均值）：PP1 vs PP2 跨启动 0.072 / 0.077（第一 / 第二次请求），各自启动内 A/A 0.038 / 0.032，在 0.04–0.08 的参考区间内。`finished_sending` 只在全部 P worker 上报后释放：由单测 `test_finished_sending_waits_for_every_pipeline_worker` 钉住（NIXL 的 `get_finished_count` 为 None，聚合器按 `world_size` = PP × TP 收齐）。**通过**。
+
+#### M2：Unified KV 守恒池（无 store），PP2 × TP2
+
+`M2_pp2`（`UNIFIED_KV_DEBUG_HOST_IDENTITY_PER_PP=1`）与参照 `M2_pp1`，冻结树 `headpp2`：
+
+- 4 个 D worker 全部 peer fetch READY：D(0, i)（GPU 4 / 5）配 P(0, i)（GPU 0 / 1）、10 个 C4A 层；D(1, i)（GPU 6 / 7）配 P(1, i)（GPU 2 / 3）、11 个 C4A 层。host identity 按段区分，所以这也证明配对是按段进行的。
+- 43 次 warm release，**每次都是 `ranks=[0, 1, 2, 3] expected=4`**。
+- 第二次请求的 P 命中 12,032 / 31,232 / 44,032（restore 生效，与 PP1 相同）。
+- 性能（单流 16K / 32 个 16K 16 客户端）：PP2 TTFT 1.96 s、TPOT 12.9 ms / 墙钟 78.8 s、TPOT 13.6 ms；PP1 2.07 s、10.5 ms / 62.8 s、11.5 ms。
+- 精度：第一次请求（全量 prefill）PP2 vs PP1 0.035、PP2 Unified KV vs PP2 原生 0.033；第二次请求（restore 命中）各自启动内 0.175 / 0.163（12K 样本首 token 近似平局，TV 0.42，PP1 同样如此），同一水平。
+- 运行期间 P / D 日志 0 故障；关停时的 "session retained its IPC regions on shutdown" 与 PP1 运行相同（每个 TP4 运行 4 条），是既有行为。
+
+**交叉配对反例**（`M2_cross`，D 设 `UNIFIED_KV_DEBUG_CROSS_PP_PAIRING=1`，D(k, i) 去问 P(1−k, i)）：4 个 D worker 握手全部失败，0 / 4 READY，FATAL 退出，没有任何 KV 被读取。最先挡住它的是 NIXL 兼容性哈希——两段的哈希本身就不同（哈希含首层的注意力后端，第 0 段首层是纯滑窗层）——在 PP 身份校验之前；PP 身份 / 切分校验本身由单测覆盖。
+
+**故障注入**（§4.4，`UKV_INJECT_STEP_FAULT=consumer:0:40`：第 0 段 D worker 在第 40 个前向步、发出本段激活之前抛异常）：
+
+- `M2_cross` 与 `M2_fault`（`headpp3`）先暴露了一个孤儿问题：第 0 段抛异常后没有发激活，第 1 段卡在 `irecv_tensor_dict`；第 0 段接着在 `sample_tokens` 里等第 1 段广播采样结果，互等。engine core 报致命错误并退出，执行器还在等 worker 优雅退出时就被 API server 关掉，没人再 SIGKILL，4 个 worker 成了孤儿占着 GPU 4–7（`ppid = 1`，`py-spy` 见上述两个调用栈）。
+- 第一版兜底（`headpp3`：父进程退出后监视线程睡宽限期再 `os._exit`）让第 1 段的 worker 在 90 s 后退出，但第 0 段的 worker 卡在解释器收尾：释放一块对称内存张量时 `cudaDeviceSynchronize`，GPU 上挂着一个等已退出对端的广播内核；收尾阶段 daemon 线程不再运行。
+- 第二版（`headpp4`）改成父进程退出时设内核定时器 `alarm(宽限期)`，到期按默认处置终止进程，不依赖 Python 线程。复验 `M2_fault2`：12:15:37 第 0 段两个 D worker 注入故障，4 个 D worker 都打印 `Worker is terminated in 90s unless it exits by then`；卡住的第 0 段 worker 在约 90 s 后被定时器终止（`dmesg` 同时刻 GPU 4 / 5 各一条 MPS 的 READ fault，形态与 `M2_fault` 手动 `kill -9` 时相同），用例结束 120 s 后 **残留 worker 0 个**，GPU 全部释放，后续用例正常启动。**通过**。
+
+**压测**（`stress_driver.py`：32 客户端闭环，4K / 8K / 16K / 24K 各 24 个 prompt 交错、每个复用数次，每个请求固定 256 token；`--max-num-seqs 128`）：
+
+| 运行 | 配置 | 时长 | 成功 / 错误 | 输出 tok/s | TTFT p50 | TPOT p50 | warm release（全部 `ranks=[0..3]`） / restore 提交 |
+|---|---|---|---|---|---|---|---|
+| `M2_stress2` | PP2 × TP2，`headpp3` | **第 ~8.5 min 死亡** | 222 / — | 138.7（前 6 min） | 54.0 s | 15.1 ms | 223 / 219 |
+| `M2_stress3` | PP2，`headpp4`，`UKV_SYNC_TRACE=producer` + 逐层同步 | 31 min | 932 / 0 | 128.3 | 60.0 s | 14.6 ms | 933 / 933 |
+| `M2_stress5` | PP2，`headpp4`（`M2_stress2` 原样） | 21 min | 695 / 0 | 141.8 | 53.6 s | 15.2 ms | 696 / 696 |
+| `M2_stress6` | PP2，`headpp4`，`UKV_PP_BCAST_TRACE` | 31 min | 1,030 / 0 | 142.1 | 53.6 s | 15.2 ms | 1,031 / 1,031 |
+| `M2_stress_pp1` | PP1 × TP4，`headpp4` | 31 min | 1,203 / 0 | 166.8 | 45.6 s | 13.3 ms | — / 1,204 |
+| `M1_stress` | PP2 × TP2 原生 NIXL（Unified KV 关，P 前缀缓存开），`headpp4` | 30 min | 7,978 / 0 | 1,131 | 0.38 s | 25.1 ms | — |
+| `M1_stress_noapc` | PP2 × TP2 原生 NIXL（Unified KV 关，P 前缀缓存关） | 31 min | 1,418 / 0 | 197.2 | 38.6 s | 11.0 ms | — |
+
+吞吐由 P 决定（P 侧 1–3 个请求在跑、25 个以上在等，KV 使用率仅 6.6%，restore 从 freezing 到 committed 每次 4–6 s，PP1 同样如此）；PP2 比 PP1 低约 15%，TPOT 高约 1.9 ms（与 M1 / M2 冒烟一致，见下方遗留中的 fused split 后台发布）。
+
+**`M2_stress2` 的崩溃（未定位，低频）**：08:32:12 P 的 `Worker_PP0_TP0`（GPU 0）报 `CUDA error: an illegal memory access`（在每步末尾 `drain_swapped_block_ring` 的 `ring[0:2].cpu()` 处暴露，这只是第一个同步点），同一秒 GPU 0 的 peer-fetch MPS worker 在 `prefill_remove_request` 的 `cudaMemcpy` 处报同一错误，3 s 后 D 的 `Worker_PP0_TP0`（GPU 4）写回 drain 报 `unspecified launch failure`，两个 engine 都死，驱动随后对着死引擎空转（因此加了 `UKV_STRESS_MAX_ERROR_RUN`，连续 64 个失败即停）。证据与排查：
+
+- MPS server 日志（`/tmp/ukv-mps/log/server.log`）：`Client {PID: <P Worker_PP0_TP0>, Context: 1} encountered a fatal GPU error`，随后拆掉 device 0 与 4——GPU 0 的 peer-fetch MPS worker 同时在 GPU 4 上有上下文，所以 D 侧是连带。`dmesg` 同时刻一条 `Xid 31 ... PCI 0000:03:00 (GPU 0) ... ACCESS_TYPE_VIRT_WRITE`：**是 P 第 0 段 TP0 自己上下文里的一个 SM 写**，不是 peer-fetch 引擎、不是 D 的写回内核。
+- 不是块号越界：调度器与 4 个 P worker 的块数都是 304,018（两段各自算出 304,018 / 304,029 / 317,289，取最小），崩溃前 KV 使用率 6.6%。引擎侧 fetch / 写回的源、目的地址都按 `packed_bytes` / `staging_bytes` / scratch 字节数检查；restore 本地搬页（`move_packed_slots`）的块号在 Python 侧检查（几乎每次 restore 都有本地搬页，219 次中 218 次，是常规路径）。
+- 不是 PP 采样 token 广播错位：PP + async scheduling 下末段广播 `[num_reqs, 1]`、其余段按各自的 `num_reqs` 收，两边各自判断"本步是否全是非末块 prefill"再决定跳过；一次判断不一致会让之后所有 NCCL 配对错一位，较大的广播写过接收缓冲区，与"第 0 段 TP0、低频、写"的现象吻合，而且只在 PP 下存在。`M2_stress6` 用 `UKV_PP_BCAST_TRACE` 记下两边每次调用并逐条配对（`pp_bcast_pairs.py`）：P 1,618 次（891 次实际广播）、D 126,856 次，**0 次不一致**。
+- 低频：不加同步的 PP2 压测共约 60 min（`M2_stress2` / `M2_stress5` / `M2_stress6`）出现 1 次；加了逐步 / 逐层同步的 `M2_stress3` 31 min 0 次（样本太少，不能说明同步消除了它）。`dmesg` 自 10-21 起的 55 条 Xid 31 中，其余 54 条都是各次运行关停时的 ATOMIC / READ（既有行为），这是唯一一条运行期 WRITE；此前 6 天大量 PP1 压测（AgentX p128 等）从未出现。PP1 的 `M2_stress_pp1`（Flash）与 `M5a_2s`（半 Pro）各 30 min 0 次，但同样不足以排除同等频率。PP2 原生 NIXL 对照 `M1_stress` 30 min 0 次、请求量是 Unified KV 运行的约 8 倍——但原生下 P 自己保留前缀缓存，复用的 prompt 几乎全命中（TTFT p50 0.38 s），P 实际做的长 prefill 远少于 Unified KV 运行（那里 P 的块在 handoff 后交给 D，复用要靠 4–6 s 的 restore），所以它只说明 PP2 第 0 段的通信 / 采样广播路径在高请求率下无事；关掉 P 前缀缓存的 `M1_stress_noapc`（每个请求都是完整长 prefill，P 负载形态与 Unified KV 运行相近，TTFT p50 38.6 s）31 min 同样 0 次。
+- 结论：**PP2 下存在一个低频（约每小时 1 次量级）的非法写，根因未定位**；不能排除是 PP2 × TP2 / EP2 形状下模型或通信内核本身的问题（与 Unified KV 无关），也不能排除与本次改动有关。复现所需的诊断已就绪：`UKV_SYNC_TRACE=producer`（`UKV_SYNC_TRACE_PHASES` 可选 `start,forward,layers,archive`；出错时打印最近 8 步的批次与最大块号，首步打印 KV storage 地址区间，可与 `dmesg` 的 Xid 地址对照——KV 基址每次启动不同，`M2_stress2` 的地址无法回推）、`UKV_PP_BCAST_TRACE=<dir>`。按约每小时 1 次的频率，单个 30 min 的干净运行只能排除约 40% 的可能，所以 Unified KV 与原生两边都还需要多轮长压测（带上这两个开关）才能判断归属。
+
+#### M3：Unified KV + Mooncake store，PP2 × TP2
+
+handoff 导出 + 按步写（默认开），每例 `UKV_STORE_FRESH=1`：
+
+| 用例 | 结果 |
+|---|---|
+| S1 字节核对（`M3_S1`） | store 命中 12,032 / 31,232 / 44,032 = 本地命中（与 PP1 的 `CK_S1` 相同）；store 加载页与 prefill 安装页 66,740 / 173,240 / 244,240 页全部一致（每个 worker 只哈希本段的组，页数约为 TP4 的一半），0 差异；31,570 个 key 写入、59,264 次 get 全部与 put 一致；第 0 段写了 22 个组、第 1 段 24 个（两段都有层的组两边都写），key 形如 `ppsplit:ad500aae588a8a85@…@pp_rank:1@group:24@…`；finalize 全部 `covered_at_handoff`；TV store vs local 0.452 / 0.039 / 0.044（12K 为既有近似平局） |
+| 中间分叉（`M3_MF`，A ≈ 43.3K / 43.7K，B = A 的前 ~21K + 不同问题） | B 的 store 命中 **16,384 / 20,480 = 期望**，`pass: true`；A 各 10 段 10 / 10 写成功，0 放弃；B vs 从头算 TV 0.058 / 0.070（PP1 的 `CK_S8_1` 为 0.050 / 0.073） |
+| 关闸门反例 | 3 s 与 15 s 注入延迟（`M3_S5b` / `M3_S5b2`）都是 0 差异，不能说明问题：PP2 下 D 在 handoff 后约 7 s 开始解码、12.6 s 自然停止，15.5 s 的延迟读取时解码与 restore 都已结束，页已回到原位（PP1 下解码更晚开始，15 s 恰好落在解码中，即 §9.15 的 `HO_S5b4`）。改为 2,048 token、`ignore_eos`（解码覆盖读取）的 `M3_S5b3`：**16,008 页不同**（共 244,240），恰好落在第 1–21 组，即两段合计的 21 个 C4A 组（第 0 段 10 个、第 1 段 11 个），1,574 次 get 与 put 不一致；store 命中那次的输出退化成 `" C C C C …"`，miss 那次是正常回答——PP 下闸门同样必需，按段的字节核对能看见它 |
+| AgentX p64，PP2 × TP2 对 PP1 × TP4（`headpp4`，ukv-store，`runs/sweep_headpp4_{pp2,pp1}_20261027_1219`） | 发送窗口内 P 的总复用 **PP2 94.3%**（本地 76.8% + store 17.5%）对 **PP1 93.5%**（73.0% + 20.5%），不低于 PP1，**通过**。两者都 0 致命、0 抢占；restore 800 / 800 对 621 / 621 提交，导出 807 / 807 对 624 / 624，闸门等待全部 0 s、0 过期，按步写段覆盖 100%（2,860 / 2,704 段，0 失败）。请求 734 对 555，输出 312.6 对 218.8 tok/s，TTFT 均值 / p50 14.7 / 11.7 s 对 11.0 / 8.0 s（PP2 单请求 prefill 要串行经过两段、每段只有 TP2），ITL 均值 / p90 77.5 / 91 ms 对 131.6 / 147 ms（PP2 每张 D 卡只承担约一半 C4A 层的 peer fetch 与 staging；AgentX 是 64 条闭环 lane，decode 快则完成数多），P / D KV 均值 11.6% / 9.6% 对 12.9% / 11.2%。各只跑一次（复用噪声 ≥ 2 个点）；PP2 运行期间 0 次非法访问 |
+
+#### M5a：单机 8 卡跑 Pro 的前 31 层（PP = 1，各 TP4 + EP）
+
+派生目录 `/dockerdata/models/DeepSeek-V4-Pro-L31`：软链 shard 1–32（embedding + 层 0–30）与 63（`norm` / `head` / `hc_head_*`），`num_hidden_layers = 31`，`compress_ratios` 取前 31 项加 MTP 的 0（15 个 C4A 层在 2..30），index 只留这 33 个 shard（72,558 / 145,116 个条目），405 GiB。冻结树 `headpp0`（= HEAD + 上面的 `wo_a` 修复），`--max-num-seqs 64`，D 图捕获到 64，P / D `--gpu-memory-utilization` 0.92 / 0.90，MoE 后端自动选择。
+
+起步时的两个"Pro 形状"问题：（1）`wo_a` 是 FP8，见上表；（2）P 进程没设 `CUDA_HOME` 时 TileLang 用 pip 包里的 nvcc 编译 hidden 7168 的 `hc_prenorm_gemm`，缺 CCCL 头文件（`cuda/atomic: No such file`）；Flash 的同名内核早已缓存所以以前没暴露。harness 给两个角色都设 `CUDA_HOME=/usr/local/cuda`。
+
+| | 第 1 步：原生 NIXL P/D（`M5a_1b`） | 第 2 步：Unified KV 守恒池（`M5a_2`） |
+|---|---|---|
+| MoE 后端 | `MARLIN`（P、D 均为自动选择） | 同左 |
+| 每卡权重 / KV 可用 | 103.1 GiB / P 20.1、D 17.2 GiB | 103.1 GiB / P 20.1、D 13.6 GiB |
+| D staging | — | 64 行 × 768 页，每事件 459 MiB，8 分区共 3,672 MiB |
+| 单流 16K：TTFT / TPOT | 3.47 s / 8.6 ms | 4.69 s / 10.6 ms |
+| 32 个 16K、16 客户端：墙钟 / TPOT | 108.8 s / 8.6 ms | 147.3 s / 10.6 ms |
+| P prompt 吞吐峰值 | 4.8K tok/s（Flash TP4 为 9.6K） | 4.8K tok/s |
+| 精度 | 启动内 A/A 0.110（乱码输出分布平，噪声比 Flash 大） | 与第 1 步跨启动 0.118 / 0.138，同一水平 |
+
+第 2 步 peer fetch READY、每个 worker 15 个 C4A 层，第二次请求 restore 命中 31,232 / 44,032。第 2 步的 30 分钟压测（`M5a_2s`，与 `M2_stress2` 同一驱动，32 客户端）：523 个请求 0 错误，输出 70.0 tok/s，TTFT p50 113.7 s（P 的 prefill 吞吐是瓶颈），TPOT p50 10.9 ms，restore 提交 33 次；P 日志 0 错误，D 只有关停时的 IPC 保留报错。
+
+第 3 步（Unified KV + Mooncake store，`UKV_STORE_FRESH=1`，handoff 导出 + 按步写，输出固定长度 `ignore_eos`）：
+
+| 用例 | 结果 |
+|---|---|
+| S1 字节核对（`M5a_3S1`） | store 命中 12,032 / 31,232 / 44,032 = 本地命中；store 加载页与 prefill 安装页 101,708 / 264,008 / 372,208 页全部一致，0 差异；22,781 个 key 写入、84,284 次 get 全部与 put 一致，0 put / get 失败；9 次导出全部 `covered_at_handoff`，restore 10 / 10 提交；TV 在半模型的噪声内（miss vs store 0.126 / 0.090 / 0.074，A/A 0.110） |
+| 关闸门反例（`M5a_3S5b`，2,048 token、15 s 注入延迟） | **19,160 页不同**（共 372,208），全部在第 1–15 组，即 15 个 C4A 层；4,452 次 get 与 put 不一致——闸门在 Pro 形状上同样是必需的（同 §9.15 的 `HO_S5b4`） |
+| 中间分叉（`M5a_3MF`，A ≈ 43.3K / 43.7K） | B 的 store 命中 **16,384 / 20,480 = 期望**，`pass: true`；A 各 10 / 10 个检查点写成，0 放弃；B vs 从头算 TV 0.080 / 0.172 |
+
+#### M5p：半 Pro × PP2（单机，P / D 各 PP2 × TP2 + EP，2026-10-29）
+
+用 M5a 的 31 层半模型把 "Pro 形状" 与 PP 组合起来测（计划 §4.10 的可选项）：P 用 GPU 0–3、D 用 GPU 4–7，各 PP2 × TP2 + EP，冻结树 `headpp4`，`--max-num-seqs 64`，其余同 M5a；脚本 `queue_m5p.sh`（只在 GPU 连续空闲后开跑——本机当时与跨机 1P1D 实验共用）。
+
+- **切分与显存**：第 0 段层 0–15（16 层，含 embedding），第 1 段层 16–30（15 层，含 `norm` / `head`）；第 0 段每卡权重 105.0 GiB（PP1 × TP4 为 103.1 GiB）。D 第 0 段每 worker 7 个 C4A 层、第 1 段 8 个；D staging 每卡仍 3,672 MiB（不随层数减半，同 §4.8 预估）。
+- **KV 容量反而比 PP1 大**：MLA 的潜在 KV 在 TP 各 rank 上复制而不切分，PP2 × TP2 每份只复制 2 次（PP1 × TP4 是 4 次）。按两段中较小的一段计：原生 P / D 689,393 / 581,586 token（PP1 432,322 / 369,094，+59% / +58%），Unified KV P / D 539,680 / 350,279 token（PP1 410,579 / 277,264，+31% / +26%）。代价是两段块数不同时只能取最小值（一个块池），较大那一段闲置 Unified KV 下 P 约 22%、D 约 30% 的 KV 显存。
+
+| 用例 | 结果 |
+|---|---|
+| 原生 P/D（`M5p_1`） | 精度：与 PP1（`M5a_1b`）跨启动 TV 0.095 / 0.144，启动内 A/A 0.097（PP1 0.110），同一水平；单流 16K TTFT 4.09 s / TPOT 10.9 ms（PP1 3.47 s / 8.6 ms），32 个 16K 墙钟 130.1 s（PP1 108.8 s） |
+| Unified KV（`M5p_2`） | 4 个 D worker 全部 peer fetch READY（按段配对），43 次 warm release 全部 `ranks=[0..3]`，restore 命中 12,032 / 31,232 / 44,032；TV vs 原生 PP2 0.077 / 0.136、vs PP1 Unified KV（`M5a_2`）0.088 / 0.080；单流 5.65 s / 14.0 ms（PP1 4.71 s / 10.6 ms），32 个 16K 墙钟 232.8 s（PP1 147.3 s） |
+| S1 字节核对（`M5p_3S1`） | store 命中 = 本地命中；59,972 / 155,672 / 219,472 页全部一致，0 差异（每个 worker 只哈希本段的组）；23,518 个 key 写入、42,932 次 get 全部与 put 一致；key 全部带 `ppsplit:6aca9327c44de39f`，第 0 段 11,253 个 key / 18 个组、第 1 段 12,265 个 / 18 个组（跨段的组 0、26、30 两边都写）；restore 10 / 10 |
+| 关闸门反例（`M5p_3S5b`） | **10,868 页不同**（共 219,472），恰好在第 1–15 组 = 15 个 C4A 层（每组只在一段有层）；1,766 次 get 与 put 不一致 |
+| 中间分叉（`M5p_3MF`） | B 的 store 命中 **16,384 / 20,480 = 期望**，`pass: true`；A 各 10 / 10 个检查点，0 放弃；B vs 从头算 TV 0.055 / 0.143 |
+| 30 分钟压测（`M5p_2s`，同 `M5a_2s` 的驱动，带 `UKV_PP_BCAST_TRACE`） | 342 个请求 **0 错误**，0 次非法访问、无新 Xid；343 次 warm release 全部 `ranks=[0..3]`，restore 提交 102 次；P 日志 0 错误，D 只有关停时的 IPC 保留报错；采样 token 广播逐条配对 P 537 次（296 次实际广播）、D 69,610 次，0 不一致。输出 44.4 tok/s，TTFT p50 180.9 s，TPOT p50 14.7 ms（PP1 的 `M5a_2s`：523 个，70.0 tok/s，113.7 s，10.9 ms） |
+
+**结论**：Pro 形状下的 PP 代码路径在单机上全部走通——按段配对、PP × TP 全员确认、按段 restore、store 按段命名空间与字节核对、闸门反例、中间分叉、30 分钟压测都通过，精度在半模型噪声内。性能上 PP2 × TP2 比 PP1 × TP4 慢（P prefill 与 TPOT），但 KV 容量多 26–59%。仍未覆盖的是跨机（多机 mp 启动、每机 MPS、跨机 NIXL 控制通道与 Mooncake RDMA）、完整 61 层模型的绝对精度与"回答写入 store"，即 M5b。
+
+P 的 prefill 吞吐（16K prompt 每 10 s 完成数，稳态）：原生 PP1 约 3 个、原生 PP2 约 2.5 个、Unified KV PP1 约 2 个、Unified KV PP2 约 1.5 个——Unified KV 在 P 侧约 1/3 的开销 PP1 时已存在，PP2 自身约 1/6，两者叠加就是 `M5p_2` 相对 `M5a_2` 的退化。
+
+起步时的一个环境问题：`M5p_3S1` 第一次因 `mooncake_master did not come up` 失败。主机上一条看不到属主的出向连接正好以 50051 为本地临时端口（`28.12.128.166:50051 → 28.174.13.76:6921`），master 绑 `0.0.0.0:50051` 失败后静默 `exit 1`。`master.sh` 改为 `--rpc_address ${MOONCAKE_MASTER_RPC_ADDRESS:-127.0.0.1}`（本机客户端本来就连 127.0.0.1；跨机部署时设成网卡地址）。
+
+#### 未做 / 遗留
+
+- M4、M5b 需要第二台机器（双机多机 mp、每台一个 MPS daemon、各自的 Mooncake RDMA 配置）。2026-10-29 已在双机上完成，见 §9.18。
+- 生成内容 archive 在 PP 下拒绝（默认关，部署不用）；PP 下的 restore（含生成边界的导出）可用。
+- D 侧 C4A 堆叠 block table 会把本段为空的组也纳入（多算 slot mapping，不影响正确性）；`flashmla.py` 在 PP > 1 时关闭 fused split 后台发布（§4.8），TPOT 的增量部分来自这里，未评估放开。
+- 一段在步中途故障时，engine core 要等前序 future 才发现（本次 `M2_cross` 约 5 分钟，`M2_fault` 即时）；兜底只保证 worker 不会成为孤儿。
+- **PP2 下低频的非法写（`M2_stress2`，P 第 0 段 TP0）根因未定位**，见 M2 压测一段；诊断开关 `UKV_SYNC_TRACE` / `UKV_PP_BCAST_TRACE` 与 `pp_bcast_pairs.py` 已就绪，需要多轮 PP2 长压测（含 Unified KV 关的原生对照）复现后再定位。
+- 吞吐与时延的 PP 对比都只有单次运行；PP2 在压测驱动下比 PP1 低约 15%，在 AgentX p64 下反而更高（ITL 更低、TTFT 更高），两种负载的瓶颈不同，未深入分析。
+
+### 9.18 双机 PP2 × TP4（M4 Flash / M5b 完整 Pro，2026-10-29）
+
+计划：`pd_dsv4_run/PLAN_unified_kv_pp_2node.md`。在第二台机器 A（`28.12.25.181`，头节点）上执行，B（`28.12.128.166`）承载第 1 段。P、D 各 PP2 × TP4、world size 8：第 0 段（rank 0–3）的 P 在 A 的 GPU 0–3、D 在 A 的 GPU 4–7，第 1 段（rank 4–7）在 B 的同样位置（headless）；数据面 D(k, i) ↔ P(k, i) 全在机内，跨机只有流水线激活 / 采样广播（NCCL over RoCE）、控制面（进程组、调度结果消息队列、NIXL 握手）与 B 上第 1 段对 A 上 Mooncake pool owner 的 RDMA 读写。代码全部来自冻结树 `trees/headpp4`（未改产品代码）。
+
+**环境与框架**（只改测试框架；单机脚本不动）：
+
+| 项 | 内容 |
+|---|---|
+| A 的环境 | B 的 `/dockerdata/.vllm` 拷到 A 的 `/dockerdata/.vllm_ukvpp`（A 原有的 `/dockerdata/.vllm` 是另一套环境，未动），改 65 个 shebang 与 5 个 activate，仓库 `.venv` 指向它；仓库、`trees/{headpp4,headfix_ext}`、AgentX、数据集经 `tar` + SSH 同步。指纹 A = B：`headpp4 6d9dd4077e2c46f6`、`headfix_ext 7cef8af4f921a710`、各脚本目录、venv 文件清单；两个模型 snapshot 本来就一致 |
+| 跨机 NCCL 自检 | `nccl_2node_check.py`：`NET/IB`（RoCE + GDRDMA，`mlx5_bond_1..8`），1 GiB bf16 all_reduce 22.6 GB/s、send/recv 33.0 GB/s，结果 PASS |
+| `pd_dsv4_run/unified_kv_pp_2node/` | `env_2node.sh`（`VLLM_HOST_IP` 每机自己的 bond1 地址、`VLLM_NIXL_SIDE_CHANNEL_HOST=A`、NCCL 走 `mlx5_bond`、`NCCL_CUMEM_ENABLE=0`、`MC_MAX_MR_SIZE=1 GiB`）；`run_pd_2node.sh`（由 `run_pd_pp.sh` 改写：A 导出用例环境给 B、起本机两段、经 SSH 起 B 的 headless 两段、`tail -F` 把 B 的日志按整行追加进 A 的 `prefill.log` / `decode.log`——引擎日志必须以追加方式打开，否则它的文件偏移会覆盖并入的行）；`case_2node.sh`（两机 MPS 重启、双机 store、用例后 120 s 两机孤儿计数、两机 Xid 与 MPS 日志尾、B 的产物拷回）；`mooncake_2node.sh`（master `--rpc_address A`、pool owner `--host A`、先试绑端口、两机各写自己的 `/tmp/mooncake_2node.json`）；`queue_2node.sh`、`queue_m5b_long.sh`、`chain_tail.sh`；`summarize_case.py`（判据摘要）、`score_longbench.py`（LongBench-v2 绝对正确率）、`fault_head_driver.py` |
+| AgentX 双机副本 | `/dockerdata/agentx_repro/scripts/{run_sweep_2node.sh, run_case_2node.py, start_ukv_4p4d_2node.sh, store_master_2node.sh}`（原件不动；也放到了 B 的同一路径） |
+
+框架上遇到并修掉的问题：
+
+- **关停期的 illegal memory access**：`M4_1` 起每个双机 Unified KV 用例在关停触发之后，B 上 P 第 1 段的 4 个 worker 各报 2 条 `CUDA error: an illegal memory access`（`model_runner.shutdown → _cleanup_profiling_kv_cache → synchronize`，B 的 MPS 日志 "encountered a fatal GPU error"，随后是 ATOMIC 型 Xid）；运行期 0 条，单机运行也 0 条。原因是 B 端停止逻辑对整个进程组发 SIGTERM，worker 与 peer-fetch 子进程同时被打断（AgentX `run_case.py` 的 `_stop_engines` 注释里记过同一现象）。改成只给 B 上每个角色的会话首进程（uv → 引擎）发 SIGTERM、宽限期后再整组 KILL（`run_case_2node.py` 同改）后，复验 `M4_1b` 及其后所有用例（含 AgentX 两次）关停期 0 条；此后两机的 Xid 只出现在 AgentX 两次与 `M4_fault_head` 的拆除时刻，全部是 ATOMIC 型（§9.17 所说的既有关停现象），M5b 各用例期间 0 条，全程 0 条运行期 WRITE。
+- B 的 headless 进程收到 SIGTERM 后，worker 总要等满 90 s 宽限期（"workers still running after grace period"）才被收掉，由框架 KILL；用例结束 120 s 后两机残留 worker 始终为 0。
+- A 第一次启动 D 时 DeepGEMM 要 JIT 编译（B 已有缓存），只影响 A 的第一次启动。
+
+#### N1 冒烟
+
+- 单引擎多机（Flash，PP2 × TP4，原生，无 connector）：头节点 `DP group leader: ... mq_connect_ip=28.12.25.181, world_size=8, local_world_size=4`；B 的第 1 段落在 B 的 GPU 0–3（`--device-ids` 在多机下按本机编号生效）；每卡权重 35.2 / 33.7 GiB（第 0 / 1 段，单机 PP2 × TP2 的一半，符合 TP 2 → 4）；3 个请求答对；用例后两机 0 worker。
+- 原生 P/D 即 `M4_0`。
+
+#### M4：Flash，P / D 各 PP2 × TP4，双机
+
+`UKV_MAX_NUM_SEQS=128 UKV_D_CAPTURE=128`，Unified KV 用例带 `UNIFIED_KV_WARM_RELEASE_TRACE=1`（不设 `UNIFIED_KV_DEBUG_HOST_IDENTITY_PER_PP`：两台机器 boot id 本来就不同）。
+
+| | 单机 PP1 × TP4 | 单机 PP2 × TP2 | 双机 PP2 × TP4 |
+|---|---|---|---|
+| 原生：单流 16K TTFT / TPOT，32 × 16K 墙钟 | 1.75 s / 8.2 ms，53.8 s | 1.68 s / 9.2 ms，52.8 s | **1.36 s / 8.6 ms，41.8 s**（`M4_0`） |
+| Unified KV：同上 | 2.07 s / 10.5 ms，62.8 s | 1.96 s / 12.9 ms，78.8 s | **1.63 s / 11.1 ms，63.3 s**（`M4_1`；`M4_1b` 1.65 s / 11.1 ms，63.1 s） |
+| 每卡权重 / KV 可用（第 0 段） | | | 原生 35.2 GiB / P 87.5、D 70.7 GiB；Unified KV P 87.5、D 65.9 GiB |
+| KV 容量（两段，取小） | | | 原生 P 2,755,850 / 2,838,985、D 2,227,152 / 2,294,338 token；Unified KV P 2,190,571 / 1,853,142、D 1,649,070 / 1,395,052（较大一段闲置约 15%） |
+
+| 用例 | 结果 |
+|---|---|
+| `M4_0` 原生 | 跑通，0 孤儿；跨启动 TV vs 单机 `M1_pp2` 0.033 / 0.032、vs `M1_pp1` 0.117 / 0.095（单机 `M1_pp1` vs `M1_pp2` 0.072 / 0.077；3 个样本）；关停期 worker 的 `libcudart_stub ... cudaDeviceReset` Traceback 是既有行为（单机每次 4 条）。**通过** |
+| `M4_1` Unified KV | 8 个 D worker 全部 peer fetch READY，第 0 段（A）每个 10 个 C4A 层、第 1 段（B）11 个；43 次 warm release **全部 `ranks=[0, 1, 2, 3, 4, 5, 6, 7] expected=8`**；第二次请求 restore 命中 12,032 / 31,232 / 44,032；TV vs `M4_0` 第一次请求 0.026、第二次（restore 命中）0.152（单机 `M1_pp2` vs `M2_pp2` 0.033 / 0.162），启动内 0.163（单机 `M2_pp2` 0.175）；运行期 0 故障。**通过** |
+| `M4_cross` 跨段配对反例 | 8 个 D worker 握手全部 `NIXL compatibility hash mismatch`，**0 / 8 READY**，FATAL 退出，没有任何 KV 被读取（与单机一样最先由兼容性哈希挡住）。**通过** |
+| `M4_fault`（`consumer:1:40`，B 上第 1 段 D worker） | 4 个 worker `UKVSTEPFAULT injected at step 40`；EngineCore `Worker failed with error 'UKV_INJECT_STEP_FAULT injected fault'` → `EngineDeadError`；两段 8 个 D worker 都打印 `Worker is terminated in 90s unless it exits by then`；用例结束 120 s 后**两机残留 worker 0**。**通过** |
+| `M4_3S1` 字节核对 | store 命中 = 本地 12,032 / 31,232 / 44,032；store 加载页 133,480 / 346,480 / 488,480 页全部一致，**0 差异**；31,570 个 key 写入、118,528 次 get **全部等于 put**，0 put / get 失败；key 全带 `ppsplit:ad500aae588a8a85`，第 0 段（A）15,081 个 key / 22 组，第 1 段（B，跨机 RDMA）16,489 个 / 24 组——与单机 `M3_S1` 的 key 数、指纹、组数完全相同，页数与 get 数正好是 TP2 的 2 倍。**通过** |
+| `M4_3S5b` 关闸门反例（2,048 token，15 s 延迟） | **31,664 页不同**，恰在第 1–21 组（21 个 C4A 组，同单机）；2,036 次 get ≠ put；store 命中那次输出退化。**反例成立** |
+| `M4_3MF` 中间分叉 | B 的 store 命中 **16,384 / 20,480 = 期望**，`pass: true`；A 的检查点 10 / 10；B vs 从头算 TV 0.052 / 0.075 |
+| `M4_stress`（30 min，32 并发，`UKV_SYNC_TRACE=producer PHASES=none` + `UKV_PP_BCAST_TRACE`） | 3,427 个请求 **0 错误**、运行期 0 次非法访问；3,428 次 warm release 全部 `ranks=[0..7]`；广播逐条配对 P 每个 TP 2,483 次、D 39,624 次，**0 不一致**。485 tok/s，TTFT p50 1.05 s，TPOT p50 58 ms（单机 PP2 × TP2 `M2_stress6`：1,030 个，142 tok/s，53.6 s，15.2 ms）。负载形态不同：双机下 P 有 8 卡，restore 中位 0.34 s（单机 2.55 s），P 前缀命中率均值 84%（单机 0%），复用闭合，瓶颈从 P 的排队转到 D 的 32 路并发解码 |
+
+#### M5b：完整 Pro（61 层），P / D 各 PP2 × TP4，双机
+
+`UKV_MODEL_KIND=pro`、`UKV_MAX_NUM_SEQS=64 UKV_D_CAPTURE=64`、P / D `--gpu-memory-utilization` 0.92 / 0.90，MoE 后端自动选择（`MARLIN`）。
+
+- **切分**：两段 D worker 各 15 个 C4A 层，即第 0 段层 0–30（31 层，含 embedding，等于单机验证过的半模型）、第 1 段层 31–60（含 `norm` / `head`）。
+- **显存**：每卡权重第 0 段 102.2 GiB、第 1 段 99.4 GiB。原生 P / D 可用 KV（第 0 段）21.5 / 18.6 GiB，容量 P 462,050 / 469,871、D 399,610 / 406,374 token（较大一段闲置约 1.7%）；Unified KV P / D 21.5 / 15.0 GiB，容量 P 343,970 / 339,922、D 240,059 / 237,234（约 1.2%）；D 的 C4A staging 每卡 3,672 MiB（64 行 × 768 页），与单机半模型相同。
+- **性能**：原生单流 16K TTFT 5.13 s / TPOT 17.2 ms，32 × 16K 墙钟 165.3 s；Unified KV 7.17 s / 21.3 ms，289.4 s。
+
+| 用例 | 结果 |
+|---|---|
+| `M5b_1` 原生（32 样本 × 2，`UKV_ACC_MAX_TOKENS=384`） | 跑通、0 孤儿；但 64 个回答 50 个 `finish=length`（384 token 不够"逐步推理后给出答案"，文本连贯、无空回答），能解析出选项的只有 11 / 8 个——**格式判据（≥ 90%）因 token 上限无法评估**，补跑 `M5b_*L`（见下表） |
+| `M5b_2` Unified KV（同上） | 8 个 READY（两段各 15 个 C4A 层）；101 次 warm release 全部 `ranks=[0..7] expected=8`；第二次请求 32 / 32 命中到 prompt 边界（12,032 / 23,552 / 31,232 / 44,032）；第一次请求跨启动 TV 0.079（原生启动内 A/A 0.066），第二次（restore 命中）0.245——归因见下 |
+| `M5b_3S1` 字节核对 | store 命中 = 本地；125,960 / 326,960 / 460,960 页 **0 差异**；43,670 个 key 写入、167,536 次 get **全部等于 put**，0 put / get 失败；`ppsplit:39f0deaa8977919e`，第 0 段 21,813 个 key / 25 组、第 1 段 21,857 个 / 26 组；store 命中 vs 本地命中 TV 0.035 / 0.034 / 0.059。**通过** |
+| `M5b_3S5b` 关闸门反例 | **45,776 页不同**，恰在第 1–30 组（30 个 C4A 层，两段各 15）；4,912 次 get ≠ put；store 命中那次输出退化成 `". 1. 1. 1."`。**反例成立** |
+| `M5b_3MF` 中间分叉 | B 的 store 命中 **16,384 / 20,480 = 期望**，`pass: true`；A 的检查点 10 / 10、0 放弃；B vs 从头算 TV 0.036 / 0.405（第二篇首 token 近似平局） |
+| `M5b_mt` 回答写入 store | chat 第二轮 store 命中 12,288 / 31,744 / 44,544、tools 12,800 / 32,000 / 44,800，**都到第一轮回答的边界**；thinking 12,032 / 31,232 / 44,032，只到 prompt 边界——与单机 Flash 多轮表同一模式；91,062 个 key 写入、509,440 次 get 全部一致；重算对照（清空 store）命中 0 / 0；第二轮 store vs 重算 TV 9 段中 7 段 0.009–0.065，tools 12K / 44K 0.297 / 0.140（首 token 近似平局）。**通过** |
+| `M5b_2s` 压测（30 min，32 并发，两个诊断开关） | 283 个请求 **0 错误**，运行期与关停期 0 次非法访问；284 次 warm release 全部 `ranks=[0..7]`；广播逐条配对 P 每个 TP 445 次、D 57,118 次，**0 不一致**。35.8 tok/s，TTFT p50 222.8 s，TPOT p50 22.2 ms，restore 提交 5 次（P 的 prefill 饱和；单机半 Pro PP2 `M5p_2s`：342 个，44.4 tok/s，180.9 s，14.7 ms） |
+
+**绝对正确率**（补跑，同 32 个样本各两次，只跑精度驱动，自然停止、上限 2,048 token；`score_longbench.py`。严格 = `compare_accuracy.py` 的正则；宽松 = 另外接受 `The correct answer is **(C)**` 这种 Markdown 粗体，`M5b_1La` 中没被严格正则解析的 13 个全是这种写法）：
+
+| 用例 | 第一次请求 正确（严格 / 宽松） | 第二次请求 | 宽松可解析 | `finish=length` |
+|---|---|---|---|---|
+| `M5b_1L` 原生 | 20 / **22** | 18 / **20** | 31 / 32、28 / 32 | 5 / 64 |
+| `M5b_2L` Unified KV | 19 / **23** | 16 / **21** | 29 / 32、32 / 32 | 3 / 64 |
+| `M5b_1La` 原生 + P 前缀缓存 | 20 / **25** | 17 / **23** | 32 / 32、32 / 32 | 0 / 64 |
+
+Unified KV 与原生的正确率差在 2 / 32 以内（宽松口径 +1 / +1，严格口径 −1 / −2），都远高于随机的 25%（驱动把上下文截到目标长度，部分题目本就无从回答）；两次请求选项一致 21 / 32，原生 24 / 32、原生 + 前缀缓存 25 / 32，差异在 32 个样本的噪声内（±3）。
+
+**第二次请求 TV 偏高的归因**（`compare_accuracy.py`，前 5 候选 TV 均值）：
+
+| 对比 | 第一次请求 | 第二次请求 |
+|---|---|---|
+| 原生启动内 A/A（`M5b_1L`，两次都是整段 prefill） | 0.060 | — |
+| `M5b_1L` vs `M5b_2L`（原生 vs Unified KV） | 0.070 | 0.236 |
+| `M5b_1L` vs `M5b_1La`（原生 vs 原生 + 前缀缓存） | 0.084 | 0.261 |
+| **`M5b_2L` vs `M5b_1La`（Unified KV restore 命中 vs 原生前缀命中）** | 0.058 | **0.049** |
+| 启动内两次请求：`M5b_2L` / `M5b_1La` | 0.244 / 0.245 | |
+
+第二次请求"命中前缀、只重算尾部"，与整段 prefill 的数值路径不同（DSV4 的稀疏 top-k 选择放大微小差异），原生前缀缓存同样如此；Unified KV 的 restore 命中与原生前缀命中之间是 A/A 水平。拿 384 token 的 `M5b_1` / `M5b_2` 与 `M5b_1La` 比，结论相同（第二次请求 `M5b_1` vs `M5b_2` 0.245、`M5b_1` vs `M5b_1La` 0.249、`M5b_2` vs `M5b_1La` 0.044）。单机 Flash 的同类对照（`M1_pp2` vs `M2_pp2` 第二次请求 0.162）是同一现象。**M5b 精度判据通过。**
+
+#### AgentX p128 × 2（Flash，ukv-store，双机 PP2 × TP4）
+
+`run_sweep_2node.sh`（`UKV_VARIANT_OVERRIDE=headpp4 UKV_APC_RESTORE_TIMEOUT_S=60 UKV_STORE_EXPORT_AT_HANDOFF=1 UKV_STORE_EXPORT_TAIL_SEGMENTS=2 UKV_PP=2 UKV_TP=4 UKV_NNODES=2`，store 256 GB 在 A），结果在 `/dockerdata/agentx_repro/runs/sweep_headpp4_2node_pp2tp4_r{1,2}`：
+
+| | r1 | r2 | 单机 PP1 × TP4 参照（`headck4` final，r1 / r2） |
+|---|---|---|---|
+| 发送窗口总复用（本地 + store） | **92.0%**（72.8 + 19.2） | **91.9%**（71.6 + 20.3） | 92.1%（38.5 + 53.6）/ 92.1%（36.2 + 55.9） |
+| 致命 / 抢占 / handoff 失败 | 0 / 0 / 0 | 0 / 0 / 0 | 0 |
+| restore / 导出 / 按步写 | 1,139 / 1,139；1,148 / 1,148（handoff 覆盖 99.8%）；5,027 / 5,027 段 | 1,144 / 1,144；1,149 / 1,149（99.8%）；5,051 / 5,051 段 | 全部成功 |
+| 闸门等待 | 9,128 次，全部 0 s、0 过期 | 9,168 次，全部 0 s、0 过期 | |
+| 请求 / 输出 tok/s | 1,007 / 382.4 | 1,012 / 387.2 | r2：897 / 316 |
+| TTFT 均值 / p50，ITL 均值 / p90 | 36.7 / 32.3 s，173.2 / 264.9 ms | 41.1 / 38.0 s，160.8 / 226.8 ms | r2：33.7 s，206 ms |
+| P / D KV 均值 | 12.0% / 10.0% | 12.4% / 9.8% | |
+| store 峰值 | 162.8 GB / 7.71 M key | 163.7 GB / 7.76 M key | |
+
+两次都 0 致命，复用与单机 PP1 差 0.1 / 0.2 个点（判据 ≤ 2），**通过**。双机下 P 有 8 卡、KV 容量大，本地命中占比从单机的约 37% 升到约 72%，store 补的部分相应变少；输出吞吐比单机 r2 高 21–23%、ITL 均值低 16–22%，TTFT 均值高 9–22%。两次运行期间 0 次非法访问。
+
+#### 头节点故障（`M4_fault_head`）——需要修的缺陷
+
+`fault_head_driver.py`：精度驱动跑起来后对 A 上 D 的 EngineCore `kill -9`，每 5 s 记录两机 D 会话里的进程（时间线在 `runs/M4_fault_head/outputs.jsonl`）。
+
+- t = 0 杀掉 `VLLM::EngineCore`；D 的 API server 立即 "engine core exited unexpectedly"，A 上第 0 段 4 个 D worker 在 10 s 内全部退出。
+- **B 上第 1 段的 4 个 D worker 在 600 s 观察窗内一直存活**（B 的 D 会话 7 个进程：uv、headless 主进程、resource tracker、`VLLM::Worker_PP1_TP0..3_EP*`），占着 B 的 GPU 4–7。直到观察结束、框架对 B 发 SIGTERM，它们才打印 `Parent process exited` / `terminated in 90s`，90 s 后由框架 KILL；用例结束 120 s 后两机残留 0 是框架清理的结果，不是自愈。
+- 机理：headless 节点的执行器只监视本机 worker 的存活（`run_headless` → `start_worker_monitor(inline=True)`）；worker 阻塞在从头节点接收调度结果的消息队列上（`shm_broadcast` 远端读者是 ZMQ，对端进程消失不会让 `dequeue` 返回）；`headpp4` 的 `alarm` 兜底只在 worker 的本机父进程退出时触发。头节点一死，B 上没有任何一方会发现。
+- 修复方向（未做，属于产品代码）：headless 执行器对头节点做存活检查（例如 TCPStore / 控制面心跳，或 `dequeue` 带超时后探测头节点），发现头节点消失即走正常关停；或在 worker 的忙循环里对远端消息队列加超时。按计划这是停止条件，记录后汇报。
+- 第一次运行（`runs/M4_fault_head_driverbug`）无效：驱动在 A 上读 B 的会话号文件（运行期间只在 B 上），启动即退出；改为经 SSH 读取后重跑。
+
+#### 未做 / 遗留
+
+- **头节点故障后 headless 节点的 worker 不退出**（见上），需要改 `vllm/v1/executor/multiproc_executor.py` / `vllm/entrypoints/cli/serve.py` 的 headless 路径；本计划不改产品代码。
+- B 的 headless 进程收到 SIGTERM 后 worker 总要等满 90 s 宽限期才退出（正常关停路径也如此），由框架 KILL；未查原因。
+- 完整 Pro 的绝对正确率是 32 个样本、上下文按目标长度截断的 LongBench-v2 子集，只用于"原生与 Unified KV 是否同一水平"；384 token 的 `M5b_1` / `M5b_2` 不足以写到答案，判据改用 2,048 token 的 `M5b_*L`。
+- 第二次请求（前缀命中、重算尾部）的输出分布与整段 prefill 偏离约 0.24（TV），原生前缀缓存同样如此，与 Unified KV 无关；是否需要让命中路径与整段 prefill 数值一致，未评估。
+- `analyze.py` 的 GPU 遥测只认本机，AgentX 表里没有 B 的 GPU 数据。
+- 吞吐与时延的双机数字都是单次运行（AgentX 两次）；完整 Pro 的压测下 P 的 prefill 饱和（TTFT p50 222.8 s，restore 仅 5 次），复用路径在这个负载下几乎没被走到。
+- 单机 `M2_stress2` 那次 PP2 低频非法写本次未复现：双机 Flash 30 min 与完整 Pro 30 min 压测、AgentX 2 × 30 min 发送窗口，运行期 0 次（样本仍不足以排除同等频率）。

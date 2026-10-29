@@ -2275,6 +2275,17 @@ def generate_scheduler_kv_cache_config(
     # All workers have the same kv_cache_config except layer names, so use
     # an arbitrary one to initialize the scheduler.
     cfg = copy.deepcopy(kv_cache_configs[0])
+    # Under pipeline parallelism each worker lists only its stage's layers,
+    # but one block id spans every stage: the scheduler's groups list the
+    # layers of all workers, in rank (= layer) order.
+    for group_id, group in enumerate(cfg.kv_cache_groups):
+        group.layer_names = list(
+            dict.fromkeys(
+                name
+                for worker_cfg in kv_cache_configs
+                for name in worker_cfg.kv_cache_groups[group_id].layer_names
+            )
+        )
     for group in cfg.kv_cache_groups:
         if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
             # All layers in the UniformTypeKVCacheSpecs have the same type,
@@ -2522,6 +2533,49 @@ def _project_kv_cache_groups_to_worker(
     return projected_groups
 
 
+def _layer_pp_ranks(
+    vllm_config: VllmConfig,
+    kv_cache_specs: list[dict[str, KVCacheSpec]],
+) -> dict[str, int]:
+    """Map every KV cache layer to its pipeline stage.
+
+    ``kv_cache_specs`` is in worker rank order, and a rank's stage is
+    ``rank // (world_size // pp_size)``. Every worker of one stage must hold
+    the same layers and no layer may sit on two stages.
+
+    Returns:
+        The layer -> stage map; empty without pipeline parallelism.
+    """
+    pp_size = vllm_config.parallel_config.pipeline_parallel_size
+    if pp_size <= 1:
+        return {}
+    if len(kv_cache_specs) % pp_size:
+        raise ValueError(
+            f"{len(kv_cache_specs)} workers do not split into {pp_size} "
+            "pipeline stages."
+        )
+    stage_size = len(kv_cache_specs) // pp_size
+    stage_layers: list[set[str]] = []
+    for pp_rank in range(pp_size):
+        workers = kv_cache_specs[pp_rank * stage_size : (pp_rank + 1) * stage_size]
+        layers = set(workers[0])
+        if any(set(worker) != layers for worker in workers[1:]):
+            raise ValueError(
+                f"Workers of pipeline stage {pp_rank} hold different KV cache layers."
+            )
+        stage_layers.append(layers)
+    layer_pp_ranks: dict[str, int] = {}
+    for pp_rank, layers in enumerate(stage_layers):
+        for name in sorted(layers):
+            if name in layer_pp_ranks:
+                raise ValueError(
+                    f"KV cache layer {name!r} sits on pipeline stages "
+                    f"{layer_pp_ranks[name]} and {pp_rank}."
+                )
+            layer_pp_ranks[name] = pp_rank
+    return layer_pp_ranks
+
+
 def get_kv_cache_configs(
     vllm_config: VllmConfig,
     kv_cache_specs: list[dict[str, KVCacheSpec]],
@@ -2639,6 +2693,19 @@ def get_kv_cache_configs(
                 vllm_config, projected_groups, available_memory_one_worker
             )
         )
+
+    layer_pp_ranks = _layer_pp_ranks(vllm_config, kv_cache_specs)
+    group_pp_ranks = (
+        tuple(
+            tuple(sorted({layer_pp_ranks[name] for name in group.layer_names}))
+            for group in global_kv_cache_groups
+        )
+        if layer_pp_ranks
+        else ()
+    )
+    for kv_cache_config in kv_cache_configs:
+        kv_cache_config.layer_pp_ranks = dict(layer_pp_ranks)
+        kv_cache_config.kv_cache_group_pp_ranks = group_pp_ranks
 
     # Change the num_blocks of each rank to the smallest among all ranks.
     # We also need to shrink the tensor size proportionally to avoid

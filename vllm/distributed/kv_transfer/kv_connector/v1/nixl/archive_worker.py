@@ -14,6 +14,10 @@ import msgspec
 import numpy as np
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    pipeline_stage,
+    unified_kv_worker_rank,
+)
 from vllm.v1.unified_kv.archive import (
     UKV_ARCHIVE_ACCEPT,
     UKV_ARCHIVE_ACK,
@@ -52,6 +56,7 @@ _IDENTITY_FIELDS = (
     "consumer_engine_id",
     "tp_size",
     "tp_rank",
+    "pp_rank",
 )
 _TARGET_FIELDS = frozenset(("layer_name", "logical_page", "block_id"))
 _RETRY_INTERVAL_S = 0.1
@@ -65,6 +70,24 @@ _MAX_SEEN_OFFERS = 1024
 
 def _identity(plan: ArchivePlan) -> dict[str, Any]:
     return {name: getattr(plan, name) for name in _IDENTITY_FIELDS}
+
+
+def _stage_layers(worker: Any) -> frozenset[str] | None:
+    """The layers this pipeline stage holds; None without pipeline parallelism.
+
+    A transaction's homes, targets and sources name every layer of the model;
+    each stage's worker pair moves only its own.
+    """
+    if pipeline_stage(worker)[1] == 1:
+        return None
+    # The consumer derives its offer from the same KV cache groups, so both
+    # sides pick the same representative for a layer group.
+    config = getattr(worker, "kv_cache_config", None)
+    if config is None:
+        return frozenset(worker.local_packed_layer_regions)
+    return frozenset(
+        name for group in config.kv_cache_groups for name in group.layer_names
+    )
 
 
 def _homes_key(homes: dict[str, Any]) -> tuple[tuple[str, tuple[int, ...]], ...]:
@@ -233,7 +256,7 @@ class NixlArchiveWorker:
             {
                 "kind": kind,
                 "archive_id": txn.plan.archive_id,
-                "rank": self.worker.tp_rank,
+                "rank": unified_kv_worker_rank(self.worker),
                 "payload": payload,
             }
         )
@@ -250,6 +273,7 @@ class NixlArchiveWorker:
             or engine == remote
             or plan.tp_rank != self.worker.tp_rank
             or plan.tp_size != self.worker.world_size
+            or plan.pp_rank != pipeline_stage(self.worker)[0]
         ):
             raise ValueError("archive endpoint or TP identity mismatch")
         if self.worker._remote_agents.get(remote, {}).get(plan.tp_rank) is None:
@@ -336,9 +360,10 @@ class NixlArchiveWorker:
                     continue
                 plans = command.get("plans")
                 if plans is not None and kind != "cancel":
-                    if self.worker.tp_rank not in plans:
+                    rank = unified_kv_worker_rank(self.worker)
+                    if rank not in plans:
                         continue
-                    wire = plans[self.worker.tp_rank]
+                    wire = plans[rank]
                     # An unchanged wire plan is the validated frozen offer.
                     if txn is None or wire != txn.wire:
                         plan = ArchivePlan.from_wire(wire)
@@ -485,7 +510,10 @@ class NixlArchiveWorker:
             offered.setdefault(page.layer_name, {})[page.logical_page] = page.block_id
         rows = negotiator.request_rows(plan.prefill_request_id)
         moves, writes = [], {}
+        stage_layers = _stage_layers(self.worker)
         for layer, home_row in homes.items():
+            if stage_layers is not None and layer not in stage_layers:
+                continue
             row = rows.get(layer)
             if row is None:
                 raise ValueError(f"restore layer {layer!r} has no producer rows")
@@ -529,7 +557,12 @@ class NixlArchiveWorker:
 
     @staticmethod
     def _export_plan(
-        plan: ArchivePlan, raw_targets: Any, sources: Any, homes: Any, rows: Any
+        plan: ArchivePlan,
+        raw_targets: Any,
+        sources: Any,
+        homes: Any,
+        rows: Any,
+        stage_layers: frozenset[str] | None = None,
     ) -> tuple[
         list[tuple[str, np.ndarray, np.ndarray]],
         dict[str, tuple[list[int], list[int]]],
@@ -547,14 +580,15 @@ class NixlArchiveWorker:
             block arrays to copy locally and per layer the ``(pages,
             targets)`` the consumer writes; nothing but the first page
             without a source (``"layer:page:row"`` or ``"layer:page:source"``)
-            unless every page has one.
+            unless every page has one. With ``stage_layers``, only those
+            layers' targets are this worker's to fill.
         """
         from vllm.v1.unified_kv.pool_accounting import UKV_ROW_OWNED_BY_DECODE
 
         if type(raw_targets) not in (list, tuple) or type(sources) is not dict:
             raise ValueError("invalid export targets")
         offered = {(page.layer_name, page.logical_page) for page in plan.pages}
-        listed_under = plan.representatives()
+        listed_under = plan.representatives(stage_layers)
         copies: dict[str, tuple[list[int], list[int]]] = {}
         writes: dict[str, tuple[list[int], list[int]]] = {}
         seen = set()
@@ -562,6 +596,8 @@ class NixlArchiveWorker:
             if type(target) is not dict or target.keys() != _TARGET_FIELDS:
                 raise ValueError("invalid archive target fields")
             layer = target["layer_name"]
+            if stage_layers is not None and layer not in stage_layers:
+                continue
             page, block = target["logical_page"], target["block_id"]
             if (
                 type(layer) is not str
@@ -626,7 +662,12 @@ class NixlArchiveWorker:
             targets = _homes_key(homes)
             if raw_targets is not None:
                 copies_, export_writes, txn.export_missing = self._export_plan(
-                    txn.plan, raw_targets, sources, homes, rows
+                    txn.plan,
+                    raw_targets,
+                    sources,
+                    homes,
+                    rows,
+                    _stage_layers(self.worker),
                 )
                 txn.export_ok = txn.export_missing is None
                 # Copies join the restore's gather: a copy may read a page
@@ -780,7 +821,7 @@ class NixlArchiveWorker:
             return
         restore = txn.plan.kind == "restore"
         if restore:
-            writes = self._restore_writes(txn.plan, writes)
+            writes = self._restore_writes(txn.plan, writes, _stage_layers(self.worker))
             targets = _writes_key(writes)
         else:
             targets = self._targets(txn.plan, raw_targets)
@@ -852,7 +893,9 @@ class NixlArchiveWorker:
 
     @staticmethod
     def _restore_writes(
-        plan: ArchivePlan, writes: Any
+        plan: ArchivePlan,
+        writes: Any,
+        stage_layers: frozenset[str] | None = None,
     ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         """Resolve the producer's requested writes to offered local blocks.
 
@@ -868,7 +911,7 @@ class NixlArchiveWorker:
         offered: dict[str, dict[int, int]] = {}
         for page in plan.pages:
             offered.setdefault(page.layer_name, {})[page.logical_page] = page.block_id
-        listed_under = plan.representatives()
+        listed_under = plan.representatives(stage_layers)
         resolved = {}
         for layer, entry in writes.items():
             if type(entry) not in (list, tuple) or len(entry) != 2:
