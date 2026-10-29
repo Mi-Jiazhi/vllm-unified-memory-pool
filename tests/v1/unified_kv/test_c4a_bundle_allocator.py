@@ -290,3 +290,60 @@ def test_install_hit_blocks_skips_nulls_without_consuming_an_index():
     installed = allocator.install_hit_blocks("req", 0, [hits[0], null, hits[1]])
     assert ids(installed) == ids(hits)
     assert allocator.bundle_size("req") == 2
+
+
+def make_external_allocator(num_gpu_blocks: int = 64):
+    pool = BlockPool(
+        num_gpu_blocks=num_gpu_blocks,
+        enable_caching=False,
+        hash_block_size=4,
+    )
+    return pool, C4ABundleAllocator(pool, external_hits=True)
+
+
+def test_external_hits_may_differ_per_layer_and_cursor_starts_after_them():
+    """A permuted prefix resolves page k to a different block in each layer."""
+    pool, allocator = make_external_allocator()
+    hits = pool.get_new_blocks(4)
+    pool.free_blocks(hits)
+    rows = {0: [hits[0], hits[1]], 1: [hits[2], hits[0]], 2: [hits[1], hits[3]]}
+
+    for namespace_id, row in rows.items():
+        assert allocator.install_hit_blocks("req", namespace_id, row) == row
+    assert allocator.hit_prefix("req") == 2
+    assert [block.ref_cnt for block in hits] == [2, 2, 1, 1]
+
+    suffixes = [allocator.acquire("req", ns, 3) for ns in rows]
+    assert ids(suffixes[0]) == ids(suffixes[1]) == ids(suffixes[2])
+    assert not set(ids(suffixes[0])) & set(ids(hits))
+    assert allocator.bundle_size("req") == 5
+    for index in range(2):
+        assert allocator.occupancy("req", index) == 0
+    for index in range(2, 5):
+        assert allocator.occupancy("req", index) == 3
+
+
+def test_external_hits_require_equal_lengths_across_siblings():
+    pool, allocator = make_external_allocator()
+    hits = pool.get_new_blocks(2)
+    pool.free_blocks(hits)
+    allocator.install_hit_blocks("req", 0, hits)
+
+    with pytest.raises(BundleConsistencyError, match="sibling hit 2"):
+        allocator.install_hit_blocks("req", 1, hits[:1])
+
+
+def test_external_hit_blocks_are_ignored_by_release_and_free():
+    """The pool refcount, not the bundle, accounts for hit blocks."""
+    pool, allocator = make_external_allocator()
+    hits = pool.get_new_blocks(1)
+    pool.free_blocks(hits)
+    for namespace_id in range(2):
+        allocator.install_hit_blocks("req", namespace_id, hits)
+        allocator.acquire("req", namespace_id, 1)
+
+    allocator.release("req", 0, hits)
+    assert hits[0].ref_cnt == 2
+    for namespace_id in range(2):
+        allocator.free_request("req", namespace_id)
+    assert allocator.bundle_size("req") == 0

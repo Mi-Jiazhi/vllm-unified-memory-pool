@@ -1839,3 +1839,84 @@ def test_cp_lazy_target_blocks_scaling(cp_world_size: int) -> None:
             f"cp_world_size={cp_world_size}: target_cp={target_cp} should be "
             f"less than target_base={target_base}"
         )
+
+
+@pytest.mark.parametrize("permute", [False, True])
+def test_eager_store_skips_c4a_groups_under_producer_permutation(
+    monkeypatch, permute
+) -> None:
+    """The producer C4A permutation rewrites C4A slots after the final prefill
+    forward; an eager store of those blocks could read them mid-swap."""
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+    from vllm.v1.unified_kv import config as ukv_config
+
+    monkeypatch.setenv("UNIFIED_KV_CONSERVE_POOL", "0")
+    ukv_config.reset_unified_kv_config_cache()
+    vllm_config = _make_vllm_config()
+    producer = ukv_config.UnifiedKVConfig(
+        enabled=True,
+        role="producer",
+        conserve_pool=True,
+        peer_fetch_enabled=True,
+        csa_storage_page_size=16,
+        producer_c4a_permute=permute,
+    )
+    monkeypatch.setattr(ukv_config, "get_unified_kv_config", lambda: producer)
+    num_gpu_blocks = 16
+    specs = [
+        FullAttentionSpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=NUM_KV_HEADS,
+            head_size=HEAD_SIZE,
+            dtype=DTYPE,
+        ),
+        MLAAttentionSpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=1,
+            head_size=HEAD_SIZE,
+            dtype=DTYPE,
+            compress_ratio=4,
+            model_version="deepseek_v4",
+        ),
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_gpu_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=spec.page_size_bytes * num_gpu_blocks, shared_by=[f"layer_{g}"]
+            )
+            for g, spec in enumerate(specs)
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec([f"layer_{g}"], spec) for g, spec in enumerate(specs)
+        ],
+    )
+    sched = SimpleCPUOffloadScheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        cpu_capacity_bytes=sum(t.size for t in kv_cache_config.kv_cache_tensors),
+        scheduler_block_size=BLOCK_SIZE,
+        hash_block_size=BLOCK_SIZE,
+    )
+    gpu_block_pool = BlockPool(
+        num_gpu_blocks=num_gpu_blocks, enable_caching=True, hash_block_size=BLOCK_SIZE
+    )
+    sched.bind_gpu_block_pool(gpu_block_pool)
+    req = make_request(num_blocks=2)
+    rows = tuple(
+        _allocate_gpu_blocks(gpu_block_pool, req, 2, group_id=g) for g in range(2)
+    )
+    req.num_computed_tokens = 2 * BLOCK_SIZE
+    kv_blocks = KVCacheBlocks(blocks=rows)
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=0)
+
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {req.request_id: 2 * BLOCK_SIZE},
+            new_reqs={req.request_id: kv_blocks.get_block_ids()},
+        )
+    )
+
+    stored = sorted(meta.store_gpu_blocks)
+    expected_rows = rows[:1] if permute else rows
+    assert stored == sorted(b.block_id for row in expected_rows for b in row)

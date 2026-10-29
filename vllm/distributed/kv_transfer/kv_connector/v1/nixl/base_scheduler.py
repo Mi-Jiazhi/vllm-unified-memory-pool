@@ -4,10 +4,10 @@
 
 import threading
 import time
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import msgspec
+import numpy as np
 import zmq
 
 from vllm import envs
@@ -50,8 +50,49 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
+    from vllm.v1.unified_kv.c4a_permutation import (
+        C4APermutationPlan,
+        C4APermuteSpec,
+        ProducerLayerGeometry,
+    )
 
 logger = init_logger(__name__)
+
+
+def _producer_layer_geometry(owner: Any) -> "ProducerLayerGeometry":
+    """Return the owner's per-layer handoff geometry, rebuilt on config change."""
+    from vllm.v1.unified_kv.c4a_permutation import build_producer_layer_geometry
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    config = get_unified_kv_config()
+    cached = getattr(owner, "_producer_layer_geometry_cache", None)
+    if cached is None or cached[0] is not config:
+        cached = (config, build_producer_layer_geometry(config, owner.kv_cache_config))
+        owner._producer_layer_geometry_cache = cached
+    return cached[1]
+
+
+def _finalize_producer_warm_pages(
+    owner: Any, request: "Request", candidates: dict[str, Any]
+) -> dict[str, np.ndarray]:
+    """Finalize a producer request's partial warm sets from its candidates."""
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    geometry = _producer_layer_geometry(owner)
+    missing = geometry.partial_layers - set(candidates)
+    if missing:
+        raise RuntimeError(
+            "Missing Unified KV warm candidates for producer request "
+            f"{request.request_id!r}: {sorted(missing)!r}."
+        )
+    return geometry.finalize_partial_warm_pages(
+        {
+            layer_name: candidates[layer_name].compressed_topk_indices
+            for layer_name in geometry.partial_layers
+        },
+        num_prompt_tokens=request.num_prompt_tokens,
+        archive_enabled=get_unified_kv_config().archive_enabled,
+    )
 
 
 class NixlBaseConnectorScheduler:
@@ -132,6 +173,18 @@ class NixlBaseConnectorScheduler:
         self._unified_kv_partial_reqs: set[ReqId] = set()
         self._unified_kv_warm_candidates = {}
         self._unified_kv_producer_handoffs = {}
+        from vllm.v1.unified_kv.c4a_permutation import (
+            producer_c4a_permutation_active,
+        )
+
+        self._c4a_permute_enabled = producer_c4a_permutation_active(vllm_config)
+        self._next_c4a_permute_epoch = 1
+        # Specs the workers were (or will be) told to apply, until the
+        # request publishes or is discarded; digests are per TP rank.
+        self._c4a_permute_specs: dict[ReqId, C4APermuteSpec] = {}
+        self._c4a_permute_unsent: dict[ReqId, C4APermuteSpec] = {}
+        self._c4a_permute_digests: dict[ReqId, dict[int, int]] = {}
+        self._c4a_permute_conflicts: set[ReqId] = set()
         # Monotonic 64-bit producer request ids (§5.1). Never reused, so no
         # generation counter is needed to distinguish a retired id from a live
         # one; the peer-fetch kernel faults on an id it no longer holds.
@@ -151,7 +204,7 @@ class NixlBaseConnectorScheduler:
         self._unified_kv_warm_release_ranks: dict[tuple, set[int]] = {}
         # Producer APC: writeback-swapped producer blocks awaiting eviction,
         # and whether any engine ring overflowed (lost ids → full clear).
-        self._pending_unified_kv_swapped_blocks: set[int] = set()
+        self._pending_unified_kv_swapped_blocks: set[tuple[int, int]] = set()
         self._unified_kv_swapped_ring_overflowed: bool = False
         self._last_heartbeat_time: float = 0.0
 
@@ -527,73 +580,33 @@ class NixlBaseConnectorScheduler:
         )
         from vllm.v1.unified_kv.config import get_unified_kv_config
         from vllm.v1.unified_kv.handoff import build_unified_kv_request_handoff
-        from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
-        from vllm.v1.unified_kv.warm_pages import aggregate_ranked_page_scores
 
         config = get_unified_kv_config()
         if not config.enabled or config.role != "producer":
             return None
-        # Handoff policies describe the destination, not the producer. The
-        # consumer view must also carry the placement conservation validates
-        # for, which is a property of the real consumer's own config.
-        target_config = replace(config, role="consumer", page_placement="worker")
-        policy_map = UnifiedKVPolicyMap.from_kv_cache_config(
-            target_config, self.kv_cache_config
-        )
-        policies = {
-            layer_name: policy_map.policy_for_layer(layer_name)
-            for group in self.kv_cache_config.kv_cache_groups
-            for layer_name in group.layer_names
-        }
-        partial_layers = {
-            layer_name
-            for layer_name, policy in policies.items()
-            if policy.transfer_mode == "partial"
-        }
+        if len(block_ids) < len(self.kv_cache_config.kv_cache_groups):
+            raise ValueError("KV block IDs do not cover every cache group.")
+        geometry = _producer_layer_geometry(self)
+        partial_layers = geometry.partial_layers
         candidates = self._unified_kv_warm_candidates.pop(request.request_id, {})
-        missing = partial_layers - set(candidates)
-        if missing:
-            raise RuntimeError(
-                "Missing Unified KV warm candidates for producer request "
-                f"{request.request_id!r}: {sorted(missing)!r}."
-            )
-
-        logical_page_count_by_layer: dict[str, int] = {}
-        storage_page_size_by_layer: dict[str, int] = {}
-        for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups):
-            if group_id >= len(block_ids):
-                raise ValueError("KV block IDs do not cover every cache group.")
-            group_spec = group.kv_cache_spec
-            for layer_name in group.layer_names:
-                layer_spec = group_spec
-                if isinstance(group_spec, UniformTypeKVCacheSpecs):
-                    layer_spec = group_spec.kv_cache_specs[layer_name]
-                logical_page_count_by_layer[layer_name] = cdiv(
-                    request.num_prompt_tokens, layer_spec.block_size
-                )
-                storage_page_size_by_layer[layer_name] = getattr(
-                    layer_spec, "storage_block_size", layer_spec.block_size
-                )
-
-        candidates = {
-            layer_name: replace(
-                candidate,
-                storage_page_size=storage_page_size_by_layer[layer_name],
-                prompt_logical_pages=logical_page_count_by_layer[layer_name],
-            )
-            for layer_name, candidate in candidates.items()
-        }
+        warm_pages_by_layer = _finalize_producer_warm_pages(self, request, candidates)
         handoff = build_unified_kv_request_handoff(
             request_id=request.request_id,
-            candidates=candidates,
-            layer_policies=policies,
-            logical_page_count_by_layer=logical_page_count_by_layer,
-            storage_page_size_by_layer=storage_page_size_by_layer,
+            candidates={},
+            layer_policies=geometry.policies,
+            logical_page_count_by_layer=geometry.logical_page_count_by_layer(
+                request.num_prompt_tokens
+            ),
+            storage_page_size_by_layer=geometry.storage_page_size_by_layer,
             remote_owner_by_layer={
                 layer_name: self.engine_id for layer_name in partial_layers
             },
             request_generation=request.request_generation,
             handoff_epoch=request.request_generation,
+            partial_warm_pages={
+                layer_name: pages.tolist()
+                for layer_name, pages in warm_pages_by_layer.items()
+            },
         )
         # Full-transfer bounded-window caches need only the live suffix. The
         # ordinary NIXL path applies the same rule in get_sw_clipped_blocks();
@@ -606,48 +619,131 @@ class NixlBaseConnectorScheduler:
                 if isinstance(group_spec, UniformTypeKVCacheSpecs)
                 else dict.fromkeys(group.layer_names, group_spec)
             )
-            for layer_name, spec in layer_specs.items():
-                # Generation appends to the last partial prompt page: while it
-                # is remote those writes are dropped (negative slot) and the
-                # producer copy never has them, so eviction protection cannot
-                # repair an initial hole. DeepSeek V4 keeps its historical
-                # selection unless archiving.
-                pin_tail = config.archive_enabled or (
-                    getattr(spec, "model_version", None) != "deepseek_v4"
-                )
-                if (
-                    not pin_tail
-                    or layer_name not in partial_layers
-                    or request.num_prompt_tokens % spec.block_size == 0
-                ):
-                    continue
-                tail = logical_page_count_by_layer[layer_name] - 1
-                pages = handoff.warm_pages_by_layer[layer_name]
-                if tail in pages:
-                    continue
-                candidate = candidates[layer_name]
-                scores = aggregate_ranked_page_scores(
-                    candidate.compressed_topk_indices.tolist(),
-                    storage_page_size=storage_page_size_by_layer[layer_name],
-                    num_pages=tail + 1,
-                )
-                if pages:
-                    pages.remove(min(pages, key=lambda page: (scores[page], -page)))
-                pages.append(tail)
-                pages.sort()
             if not all(
                 isinstance(spec, SlidingWindowSpec) for spec in layer_specs.values()
             ):
                 continue
             retained_pages = self.blocks_per_sw[group_id]
             for layer_name in group.layer_names:
-                logical_pages = logical_page_count_by_layer[layer_name]
+                logical_pages = handoff.logical_page_count_by_layer[layer_name]
                 first_page = max(0, logical_pages - retained_pages)
                 handoff.warm_pages_by_layer[layer_name] = list(
                     range(first_page, logical_pages)
                 )
                 handoff.transfer_mode_by_layer[layer_name] = "window"
         return handoff
+
+    @property
+    def unified_kv_c4a_permute_enabled(self) -> bool:
+        return self._c4a_permute_enabled
+
+    def queue_unified_kv_c4a_permute(
+        self,
+        request_id: ReqId,
+        *,
+        num_prompt_tokens: int,
+        first_private_page: int,
+        num_pages: int,
+        block_ids: tuple[int, ...],
+    ) -> "C4APermuteSpec | None":
+        """Have this step's workers regroup one request's private C4A pages.
+
+        Must be called in the step that schedules the request's final prefill
+        chunk: the workers act on the spec right after that forward.
+        """
+        if not self._c4a_permute_enabled:
+            return None
+        from vllm.v1.unified_kv.c4a_permutation import C4APermuteSpec
+
+        spec = C4APermuteSpec(
+            request_id=request_id,
+            epoch=self._next_c4a_permute_epoch,
+            num_prompt_tokens=num_prompt_tokens,
+            first_private_page=first_private_page,
+            num_pages=num_pages,
+            block_ids=tuple(block_ids),
+        )
+        self._next_c4a_permute_epoch += 1
+        self._c4a_permute_specs[request_id] = spec
+        self._c4a_permute_unsent[request_id] = spec
+        self._c4a_permute_digests.pop(request_id, None)
+        self._c4a_permute_conflicts.discard(request_id)
+        return spec
+
+    def discard_unified_kv_c4a_permute(
+        self, request_id: ReqId
+    ) -> "C4APermuteSpec | None":
+        """Forget a pending spec; return it so the caller can drop stale keys.
+
+        The workers may already have moved the bytes, so a request that does
+        not publish its layout leaves its blocks' prefix-cache keys wrong.
+        """
+        self._c4a_permute_unsent.pop(request_id, None)
+        self._c4a_permute_digests.pop(request_id, None)
+        self._c4a_permute_conflicts.discard(request_id)
+        return self._c4a_permute_specs.pop(request_id, None)
+
+    def plan_unified_kv_producer_layout(
+        self, request: "Request"
+    ) -> "C4APermutationPlan | None":
+        """Return the plan every worker applied, or None if none was sent.
+
+        Reads but does not consume the warm candidates, which the handoff
+        needs next.
+
+        Raises:
+            C4APermutationMismatch: If a rank's digest is missing, conflicting
+                or different from the plan derived here.
+        """
+        from vllm.v1.unified_kv.c4a_permutation import (
+            C4APermutationMismatch,
+            plan_c4a_permutation,
+        )
+
+        request_id = request.request_id
+        conflicted = request_id in self._c4a_permute_conflicts
+        digests = self._c4a_permute_digests.get(request_id, {})
+        spec = self.discard_unified_kv_c4a_permute(request_id)
+        if spec is None:
+            return None
+        if conflicted:
+            raise C4APermutationMismatch("a rank reported two digests", spec)
+        try:
+            warm_pages_by_layer = _finalize_producer_warm_pages(
+                self, request, self._unified_kv_warm_candidates.get(request_id, {})
+            )
+            plan = plan_c4a_permutation(
+                warm_pages_by_layer, spec.num_pages, spec.first_private_page
+            )
+        except (RuntimeError, ValueError, KeyError) as exc:
+            raise C4APermutationMismatch(str(exc), spec) from exc
+        world_size = self.vllm_config.parallel_config.tensor_parallel_size
+        if set(digests) != set(range(world_size)):
+            raise C4APermutationMismatch(
+                f"digests from ranks {sorted(digests)} of {world_size}", spec
+            )
+        expected = plan.digest(spec.block_ids)
+        differing = sorted(rank for rank, value in digests.items() if value != expected)
+        if differing:
+            raise C4APermutationMismatch(
+                f"ranks {differing} applied a different layout", spec
+            )
+        return plan
+
+    def _take_unified_kv_c4a_digests(self, reports) -> set[ReqId]:
+        """Record per-rank digests; return requests whose report is stale."""
+        stale: set[ReqId] = set()
+        if not reports:
+            return stale
+        for request_id, epoch, rank, digest in reports:
+            spec = self._c4a_permute_specs.get(request_id)
+            if spec is None or spec.epoch != epoch:
+                stale.add(request_id)
+                continue
+            ranks = self._c4a_permute_digests.setdefault(request_id, {})
+            if ranks.setdefault(rank, digest) != digest:
+                self._c4a_permute_conflicts.add(request_id)
+        return stale
 
     def queue_unified_kv_admission_commands(self, metadata: object | None) -> None:
         """Queue validated scheduler commands for the next worker step."""
@@ -681,6 +777,9 @@ class NixlBaseConnectorScheduler:
         archive = getattr(self, "_archive", None)
         if archive is not None:
             meta.unified_kv_archive_commands = archive.take_commands()
+        if getattr(self, "_c4a_permute_unsent", None):
+            meta.unified_kv_c4a_permutes = self._c4a_permute_unsent
+            self._c4a_permute_unsent = {}
         if self._pending_unified_kv_admission_commands:
             from vllm.v1.unified_kv.admission import (
                 UnifiedKVAdmissionCommandMetadata,
@@ -795,12 +894,10 @@ class NixlBaseConnectorScheduler:
         archive = getattr(self, "_archive", None)
         if archive is not None and worker_meta.archive_events:
             archive.update_events(worker_meta.archive_events)
-        if worker_meta.swapped_block_ids or worker_meta.swapped_ring_overflowed:
+        if worker_meta.swapped_blocks or worker_meta.swapped_ring_overflowed:
             # Producer APC: any rank's report poisons the shared logical
-            # block, so union without waiting for full-rank coverage.
-            self._pending_unified_kv_swapped_blocks.update(
-                worker_meta.swapped_block_ids
-            )
+            # slot, so union without waiting for full-rank coverage.
+            self._pending_unified_kv_swapped_blocks.update(worker_meta.swapped_blocks)
             self._unified_kv_swapped_ring_overflowed = (
                 self._unified_kv_swapped_ring_overflowed
                 or worker_meta.swapped_ring_overflowed
@@ -835,7 +932,12 @@ class NixlBaseConnectorScheduler:
                 continue
             self._unified_kv_warm_release_ranks.pop(release.identity, None)
             self._pending_unified_kv_warm_releases[release.identity] = release
+        # A stale digest comes from a step whose request was discarded after
+        # its spec went out; its candidates are equally stale.
+        stale_requests = self._take_unified_kv_c4a_digests(worker_meta.c4a_permutations)
         for request_id, candidates in worker_meta.to_candidates().items():
+            if request_id in stale_requests:
+                continue
             existing = self._unified_kv_warm_candidates.get(request_id)
             if existing is None:
                 self._unified_kv_warm_candidates[request_id] = candidates
@@ -863,8 +965,8 @@ class NixlBaseConnectorScheduler:
         self._pending_unified_kv_warm_releases.clear()
         return releases
 
-    def take_unified_kv_swapped_blocks(self) -> tuple[set[int], bool]:
-        """Take producer-APC writeback-swapped block ids pending eviction."""
+    def take_unified_kv_swapped_blocks(self) -> tuple[set[tuple[int, int]], bool]:
+        """Take producer-APC overwritten ``(group, block)`` slots to evict."""
         blocks = self._pending_unified_kv_swapped_blocks
         overflowed = self._unified_kv_swapped_ring_overflowed
         self._pending_unified_kv_swapped_blocks = set()

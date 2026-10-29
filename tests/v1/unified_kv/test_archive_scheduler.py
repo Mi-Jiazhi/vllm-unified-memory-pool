@@ -108,6 +108,7 @@ class MockAllocator:
         self.pressure = False
         self.allocate_window_head = False
         self.invalidated = []
+        self.restored = []
         for manager in self.coordinator.single_type_managers:
             manager.block_pool._maybe_evict_cached_block = self._invalidate
 
@@ -144,6 +145,10 @@ class MockAllocator:
         self.freed.append(request.request_id)
         self.rows.pop(request.request_id, None)
 
+    def restore_block_keys(self, request, group_ids):
+        self.restored.append((request.request_id, tuple(group_ids)))
+        return 1
+
 
 @pytest.fixture
 def factory(monkeypatch):
@@ -161,6 +166,9 @@ def factory(monkeypatch):
             archive_max_blocks=64,
             archive_max_inflight=1,
             archive_timeout_s=3.0,
+            apc_restore=False,
+            apc_restore_max_inflight=4,
+            apc_restore_timeout_s=10.0,
         )
         for name, value in config.items():
             setattr(cfg, name, value)
@@ -201,6 +209,7 @@ def factory(monkeypatch):
                 prefill_request_id=1,
                 tp_size=tp_size,
                 remote_num_tokens=4,
+                apc_restore=True,
             ),
             consumer_handoff,
         )
@@ -779,6 +788,24 @@ def test_incompatible_bundle_hit_falls_back_to_full_fresh_allocation(factory):
     assert state.controller.take_commands()[0]["kind"] == "prepare"
 
 
+def test_external_bundle_hit_with_per_layer_rows_deduplicates(factory):
+    """Hits installed per layer may differ between siblings and still match."""
+    state = factory()
+    bundle = SimpleNamespace(external_hits=True)
+    for manager in state.manager.coordinator.single_type_managers:
+        manager.bundle_allocator = bundle
+    cached_rows = ([_block(101), _block(102)], [_block(0), _block(103)])
+    state.manager.coordinator.find_longest_cache_hit = lambda hashes, tokens: (
+        cached_rows,
+        8,
+    )
+    _send(state, "offer")
+    assert not state.manager.allocations
+    reply = state.controller.take_commands()[0]
+    assert reply["committed"] is True
+    assert reply["reason"] == "deduplicated"
+
+
 def test_tombstones_stay_bounded_and_cannot_resurrect_live_request(factory):
     state = factory()
     _send(state, "offer")
@@ -1285,3 +1312,179 @@ def test_real_workers_failed_freeze_cancels_without_offer(factory, monkeypatch):
     assert pair.d.manager.freed == ["d-request"]
     assert not pair.d.controller.pending
     assert not pair.net.sent
+
+
+def _restore_plan(state, pages, rank=0):
+    return replace(
+        state.plan,
+        kind="restore",
+        tp_rank=rank,
+        num_tokens=4,
+        token_ids=(),
+        block_hashes=(),
+        hash_block_size=1,
+        hash_fingerprint="restore",
+        pages=pages,
+    )
+
+
+def _offer_restore(state, pages_by_rank):
+    state.controller.update_events(
+        tuple(
+            dict(
+                kind="offer",
+                archive_id=state.plan.archive_id,
+                rank=rank,
+                payload=_restore_plan(state, pages, rank).to_wire(),
+            )
+            for rank, pages in pages_by_rank.items()
+        )
+    )
+    state.advance()
+    return state.controller.take_commands()
+
+
+def test_producer_restore_targets_homes_per_rank_and_rekeys_after_all_done(factory):
+    state = factory(apc_restore=True, archive_enabled=False)
+    [prepare] = _offer_restore(
+        state, {0: (ArchivePage("full", 0, "decode", 20),), 1: ()}
+    )
+    assert prepare["kind"] == "prepare"
+    # Workers target their own pages; only the home rows are sent.
+    assert "targets" not in prepare
+    assert prepare["homes"] == {"full": (10,)}
+    assert prepare["held"] == {"full": (10,)}
+    # Restoring writes home blocks in place: nothing is allocated or evicted.
+    assert not state.manager.allocations and not state.manager.invalidated
+    _send(state, "done", ranks=(0,))
+    assert not state.manager.restored
+    _send(state, "done", ranks=(1,))
+    assert state.manager.restored == [("p-request", (0,))]
+    [ack] = state.controller.take_commands()
+    assert (ack["kind"], ack["committed"], ack["no_transfer"]) == ("ack", True, False)
+    assert not state.controller.pending
+
+
+@pytest.mark.parametrize(
+    "config,reason",
+    [
+        ({"producer_apc": False}, "restore_disabled"),
+        ({"apc_restore": False}, "restore_disabled"),
+    ],
+)
+def test_producer_restore_rejects_when_it_cannot_rekey(factory, config, reason):
+    state = factory(**{"apc_restore": True, "archive_enabled": False, **config})
+    state.controller._restore_enabled = state.controller.cfg.apc_restore
+    state.controller._enabled = True
+    commands = _offer_restore(state, {0: (), 1: ()})
+    assert [(c["kind"], c["committed"], c["no_transfer"]) for c in commands] == [
+        ("ack", False, True)
+    ]
+    assert reason in commands[0]["reason"]
+    assert not state.manager.restored
+
+
+def test_consumer_restores_when_archive_is_disabled(factory):
+    state = factory(role="consumer", apc_restore=True, archive_enabled=False)
+    held = state.manager.get_block_ids("d-request")
+    assert state.controller.request_finished(state.consumer, held)
+    [freeze] = state.controller.take_commands()
+    spec = freeze["spec"]
+    assert freeze["kind"] == "freeze"
+    assert (spec["kind"], spec["restore_layers"]) == ("restore", {"full": 4})
+    assert (spec["num_tokens"], spec["token_ids"], spec["block_hashes"]) == (4, (), ())
+    state.plan = replace(_restore_plan(state, ()), archive_id=freeze["archive_id"])
+    _send(state, "offered", ranks=(0, 1))
+    assert not state.controller.take_commands()
+    _send(state, "retired", payload={"request_id": "d-request", "committed": True})
+    assert [c["kind"] for c in state.controller.take_commands()] == ["release"]
+    assert not state.controller.pending
+
+
+def test_restore_outlives_the_archive_timeout_until_its_own(factory):
+    state = factory(role="consumer", apc_restore=True, archive_enabled=False)
+    assert state.controller.request_finished(
+        state.consumer, state.manager.get_block_ids("d-request")
+    )
+    [freeze] = state.controller.take_commands()
+    state.clock[0] += state.cfg.archive_timeout_s + 1
+    state.advance()
+    assert not state.controller.take_commands()
+    state.clock[0] += state.cfg.apc_restore_timeout_s
+    state.advance()
+    [cancel] = state.controller.take_commands()
+    assert (cancel["kind"], cancel["reason"]) == ("cancel", "timeout")
+    assert cancel["archive_id"] == freeze["archive_id"]
+
+
+def test_consumer_skips_restore_quietly_when_the_producer_does_not_serve_it(
+    factory, monkeypatch
+):
+    state = factory(role="consumer", apc_restore=True, archive_enabled=False)
+    del state.consumer.kv_transfer_params["apc_restore"]
+    logged = []
+    monkeypatch.setattr(state.controller, "_log", lambda *args: logged.append(args))
+    held = state.manager.get_block_ids("d-request")
+    assert not state.controller.request_finished(state.consumer, held)
+    assert not state.controller.take_commands()
+    assert not logged
+
+
+def test_consumer_restore_rejects_a_plan_that_carries_pages(factory):
+    state = factory(role="consumer", apc_restore=True, archive_enabled=False)
+    assert state.controller.request_finished(
+        state.consumer, state.manager.get_block_ids("d-request")
+    )
+    [freeze] = state.controller.take_commands()
+    state.plan = replace(
+        _restore_plan(state, (ArchivePage("full", 0, "decode", 20),)),
+        archive_id=freeze["archive_id"],
+    )
+    _send(state, "offered", ranks=(0,))
+    [cancel] = state.controller.take_commands()
+    assert (cancel["kind"], cancel["reason"]) == ("cancel", "frozen_identity_mismatch")
+
+
+def test_consumer_restore_offers_the_pages_it_holds():
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
+        NixlPullConnectorWorker,
+    )
+
+    worker = SimpleNamespace(
+        tp_rank=0,
+        _archive_peer_restore={"p": {0: True}},
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=["full"])]
+        ),
+    )
+    spec = dict(
+        kind="restore",
+        archive_id="restore",
+        producer_request_id="p-request",
+        consumer_request_id="d-request",
+        prefill_request_id=7,
+        request_generation=1,
+        consumer_generation=1,
+        handoff_epoch=3,
+        producer_engine_id="p",
+        consumer_engine_id="d",
+        tp_size=1,
+        num_prompt_tokens=10,
+        num_tokens=10,
+        token_ids=(),
+        block_hashes=(),
+        hash_block_size=1,
+        hash_fingerprint="restore",
+        restore_layers={"full": 4},
+        scheduler_blocks=((20, 21, 22),),
+    )
+    plan = NixlPullConnectorWorker._plan_unified_kv_restore
+    # Page 1 is not held locally; page 2 is the partial tail, never restored.
+    assert plan(worker, spec, ((20, 0, 22),)).pages == (
+        ArchivePage("full", 0, "decode", 20),
+    )
+    with pytest.raises(ValueError, match="decode_source_not_held"):
+        plan(worker, spec, ((20, 77, 22),))
+    worker._archive_peer_restore = {}
+    with pytest.raises(ValueError, match="does not support restore"):
+        plan(worker, spec, ((20, 21, 22),))

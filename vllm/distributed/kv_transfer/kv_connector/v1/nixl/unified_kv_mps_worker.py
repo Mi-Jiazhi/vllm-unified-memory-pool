@@ -52,7 +52,9 @@ UKV_WARM_REJECT = b"UKV_WARM_REJECT:"
 # 4: FetchRequest.row_masks (copy_mode 9); READY reports the copy mode.
 # 5: FetchRequest.staging_rows (token-addressed staging); the engine takes the
 #    page's row layout; READY reports the row layout and staging addressing.
-UKV_PEER_FETCH_ABI_VERSION = 5
+# 6: producer-APC eviction ring entries carry the conserved layer ordinal
+#    above a 26-bit block id.
+UKV_PEER_FETCH_ABI_VERSION = 6
 
 _extension = None
 _launch_info: dict[str, Any] = {}
@@ -160,6 +162,8 @@ def _validate_extension_abi(ext) -> None:
         "prefill_install_request",
         "prefill_remove_request",
         "prefill_mark_pages_decode",
+        # Also marks the build whose APC ring entries carry the layer ordinal.
+        "prefill_request_rows",
         "prefill_stop_worker",
         "prefill_worker_running",
         "row_metadata_stats",
@@ -584,6 +588,9 @@ def run_mps_worker_main(conn: Connection) -> None:
             elif cmd == "mark_pages_decode":
                 marked = _mark_pages_decode(ext, msg)
                 conn.send({"type": "ack", "cmd": cmd, "marked": marked})
+            elif cmd == "request_rows":
+                rows = ext.prefill_request_rows(int(msg["prefill_request_id"]))
+                conn.send({"type": "ack", "cmd": cmd, "rows": rows.numpy()})
             elif cmd == "health":
                 conn.send(
                     {

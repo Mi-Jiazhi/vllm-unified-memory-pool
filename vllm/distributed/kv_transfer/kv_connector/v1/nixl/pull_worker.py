@@ -92,12 +92,17 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._archive = None
         self._archive_mirrors = {}
         self._archive_peer_versions = {}
+        self._archive_peer_restore = {}
         self._archive_pending_offers = {}
         self._archive_cancelled_pending = {}
         self._archive_frozen_requests = {}
         self._archive_local_retired = {}
         self._archive_local_finished = set()
-        if unified_kv_config.archive_enabled:
+        # Only generated-token archives plan from a mirror of the producer
+        # rows. A registered mirror makes every writeback retire by replaying
+        # its remaps, so restore-only consumers must not create any.
+        self._archive_tracks_sources = unified_kv_config.archive_enabled
+        if unified_kv_config.archive_transport_enabled:
             from vllm.distributed.kv_transfer.kv_connector.v1.nixl.archive_worker import (  # noqa: E501
                 NixlArchiveWorker,
             )
@@ -105,7 +110,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             self._archive = NixlArchiveWorker(self)
 
     def _track_archive_source(self, req_id: str, meta: ReqMeta) -> None:
-        if self._archive is None or meta.remote is None:
+        if (
+            self._archive is None
+            or meta.remote is None
+            or not getattr(self, "_archive_tracks_sources", True)
+        ):
             return
         from vllm.v1.unified_kv.archive import ArchiveSourceMirror
         from vllm.v1.unified_kv.replacement import register_archive_source
@@ -151,25 +160,30 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             self._archive_frozen_requests[archive_id] = req_id
             spec = command["spec"]
             try:
+                # A restore needs no provenance: the producer plans from its
+                # own engine rows and this rank only offers what it holds.
+                restore = spec.get("kind") == "restore"
                 mirror = self._archive_mirrors.get(req_id)
-                if mirror is None:
-                    raise ValueError(
-                        "archive source provenance is unavailable: missing"
-                    )
-                if not mirror.valid:
-                    raise ValueError(
-                        "archive source provenance is unavailable: "
-                        f"{mirror.invalid_reason}"
-                    )
-                if (
-                    mirror.request_generation != spec["consumer_generation"]
-                    or mirror.handoff_epoch != spec["handoff_epoch"]
-                ):
-                    raise ValueError(
-                        "archive source provenance is unavailable: identity mismatch "
-                        f"mirror={mirror.request_generation}/{mirror.handoff_epoch} "
-                        f"request={spec['consumer_generation']}/{spec['handoff_epoch']}"
-                    )
+                if not restore:
+                    if mirror is None:
+                        raise ValueError(
+                            "archive source provenance is unavailable: missing"
+                        )
+                    if not mirror.valid:
+                        raise ValueError(
+                            "archive source provenance is unavailable: "
+                            f"{mirror.invalid_reason}"
+                        )
+                    if (
+                        mirror.request_generation != spec["consumer_generation"]
+                        or mirror.handoff_epoch != spec["handoff_epoch"]
+                    ):
+                        raise ValueError(
+                            "archive source provenance is unavailable: identity "
+                            f"mismatch mirror={mirror.request_generation}/"
+                            f"{mirror.handoff_epoch} request="
+                            f"{spec['consumer_generation']}/{spec['handoff_epoch']}"
+                        )
                 if (
                     self._archive_peer_versions.get(spec["producer_engine_id"], {}).get(
                         self.tp_rank
@@ -180,6 +194,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 captured = snapshot(req_id)
                 if captured is None or captured[0] != spec["consumer_generation"]:
                     raise ValueError("archive worker generation is stale")
+                if restore:
+                    plan = self._plan_unified_kv_restore(spec, captured[1])
+                    plan.validate()
+                    ready = torch.cuda.Event()
+                    ready.record(torch.cuda.current_stream())
+                    self._archive_pending_offers[archive_id] = (plan, ready)
+                    continue
                 rows = [list(row) for row in captured[1]]
                 groups = tuple(ArchiveGroupSpec(**group) for group in spec["groups"])
                 scheduler_rows = spec["scheduler_blocks"]
@@ -246,12 +267,57 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     }
                 )
 
+    def _plan_unified_kv_restore(self, spec, decode_rows):
+        """Offer every full prompt page this rank holds for the restore layers.
+
+        The producer decides from its engine rows which of these it needs:
+        exactly the pages whose rows say the consumer owns them.
+        """
+        from dataclasses import fields
+
+        from vllm.v1.unified_kv.archive import ArchivePage, ArchivePlan
+
+        if not self._archive_peer_restore.get(spec["producer_engine_id"], {}).get(
+            self.tp_rank, False
+        ):
+            raise ValueError("producer does not support restore")
+        group_by_layer = {
+            layer_name: group_id
+            for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups)
+            for layer_name in group.layer_names
+        }
+        held = [set(row) for row in spec["scheduler_blocks"]]
+        pages = []
+        for layer_name, block_size in spec["restore_layers"].items():
+            group = group_by_layer[layer_name]
+            row = decode_rows[group]
+            for page in range(min(spec["num_prompt_tokens"] // block_size, len(row))):
+                block = row[page]
+                if block <= 0:
+                    continue
+                # The scheduler keeps exactly these blocks until the restore ends.
+                if block not in held[group]:
+                    raise ValueError("decode_source_not_held")
+                pages.append(ArchivePage(layer_name, page, "decode", block))
+        values = {
+            item.name: spec[item.name]
+            for item in fields(ArchivePlan)
+            if item.name in spec
+        }
+        values.update(tp_rank=self.tp_rank, pages=tuple(pages))
+        return ArchivePlan(**values)
+
     def _poll_archives(self) -> None:
         if self._archive is None:
             return
         from vllm.v1.unified_kv.staging_provider import drain_archive_remaps
 
-        if getattr(self, "_demand_terminal_pending", ()):
+        # A request an archive holds drained its writebacks at freeze; the
+        # rest still decoding retire theirs on their own steps.
+        if any(
+            not self._archive_holds_request(req_id)
+            for req_id in getattr(self, "_demand_terminal_pending", ())
+        ):
             drain_archive_remaps()
         for archive_id, (plan, ready) in list(self._archive_pending_offers.items()):
             if ready.query():
@@ -263,22 +329,32 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     try:
                         self._archive.offer(plan)
                     except (ValueError, KeyError, TypeError) as error:
-                        self._archive.events.append({
-                            "kind": "failed", "archive_id": archive_id,
-                            "rank": self.tp_rank,
-                            "payload": {"request_id": plan.consumer_request_id,
-                                        "reason": str(error), "quarantined": False},
-                        })
+                        self._archive.events.append(
+                            {
+                                "kind": "failed",
+                                "archive_id": archive_id,
+                                "rank": self.tp_rank,
+                                "payload": {
+                                    "request_id": plan.consumer_request_id,
+                                    "reason": str(error),
+                                    "quarantined": False,
+                                },
+                            }
+                        )
         self._archive.poll()
 
     def _retire_unoffered_archive(self, archive_id: str, req_id: str) -> None:
         if archive_id in self._archive_local_retired:
             return
         self._archive_local_retired[archive_id] = req_id
-        self._archive.events.append({
-            "kind": "retired", "archive_id": archive_id, "rank": self.tp_rank,
-            "payload": {"request_id": req_id, "committed": False},
-        })
+        self._archive.events.append(
+            {
+                "kind": "retired",
+                "archive_id": archive_id,
+                "rank": self.tp_rank,
+                "payload": {"request_id": req_id, "committed": False},
+            }
+        )
 
     def _archive_holds_request(self, req_id: str) -> bool:
         return getattr(self, "_archive", None) is not None and (
@@ -546,6 +622,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     else sorted({0, 1, count - 2, count - 1} & set(range(count)))
                 )
                 for idx in indices:
+                    if not 0 <= idx < count:
+                        continue
                     src = transfer.source_block_ids[idx]
                     dst = transfer.target_block_ids[idx]
                     logger.info(
@@ -969,7 +1047,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         return notified_req_ids
 
     def _send_demand_terminal_notifications(self) -> None:
-        if not self._demand_terminal_pending:
+        # An archive holds its request until it retires; nothing to notify.
+        candidates = [
+            req_id
+            for req_id in self._demand_terminal_pending
+            if not self._archive_holds_request(req_id)
+        ]
+        if not candidates:
             return
         from vllm.v1.unified_kv.replacement import pending_writeback_request_ids
         from vllm.v1.unified_kv.writeback_worker import reap_native_writebacks
@@ -981,9 +1065,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # non-ledger backend still owns.
         pending = reap_native_writebacks() | pending_writeback_request_ids()
         now = time.monotonic()
-        for req_id in list(self._demand_terminal_pending):
-            if self._archive_holds_request(req_id):
-                continue
+        for req_id in candidates:
             deadline = self._demand_terminal_deadlines.get(req_id)
             if deadline is not None and now >= deadline:
                 if req_id in pending:
@@ -1266,15 +1348,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 direct_payload["decode_owned_pages_by_group"] = {}
                 self.nixl_wrapper.send_notif(
                     agent_name,
-                    notif_msg=UKV_WARM_DONE
-                    + msgspec.msgpack.encode(direct_payload),
+                    notif_msg=UKV_WARM_DONE + msgspec.msgpack.encode(direct_payload),
                 )
                 self._pending_warm_releases.pop(req_id, None)
                 continue
             prefill_request_id = int(payload["prefill_request_id"])
-            if (
-                self._unified_kv_conserve_pool
-                and not negotiator.ensure_owner_binding(prefill_request_id)
+            if self._unified_kv_conserve_pool and not negotiator.ensure_owner_binding(
+                prefill_request_id
             ):
                 continue
             negotiator.send_warm_done(payload)

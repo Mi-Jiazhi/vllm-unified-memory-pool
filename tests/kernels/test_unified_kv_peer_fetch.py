@@ -246,6 +246,9 @@ def _child_main(conn) -> None:
                         payload["request_id"], pages, payload["layer_index"]
                     )
                     conn.send(("marked", count))
+                elif command == "request_rows":
+                    rows = ext.prefill_request_rows(payload)
+                    conn.send(("rows", rows.tolist()))
                 elif command == "row_stats":
                     stats = [int(value) for value in ext.row_metadata_stats()]
                     conn.send(("row_stats", stats))
@@ -537,6 +540,11 @@ class PeerFetchEngine:
             )
         )
         return self._expect("marked")[1]
+
+    def request_rows(self, request_id: int) -> list[list[int]]:
+        """The engine's current per-layer rows for one installed request."""
+        self._conn.send(("request_rows", request_id))
+        return self._expect("rows")[1]
 
     def row_stats(self) -> tuple[int, int, int, int]:
         """(chunk_bytes, chunks_total, chunks_in_use, high_water)."""
@@ -2135,6 +2143,58 @@ def test_writeback_layer_isolation(ext, writeback_capable):
         assert state[2] == 0, f"fault {state[2]}/{state[3]}"
         assert torch.equal(slot[:WB_PAYLOAD_BYTES], _pool_frame(1, WB_BLOCK_ROWS[1][5]))
         assert engine.state()[2] == 0, "layer-1 fetches must not fault"
+    finally:
+        engine.close()
+
+
+def test_writeback_ring_entry_names_the_overwritten_layer(ext, writeback_capable):
+    """The ring reports which layer's slot was overwritten, not just the block."""
+    from vllm.v1.unified_kv.peer_fetch import decode_swapped_ring_entry
+
+    engine = _conserve_engine(ext, swapped_ring_capacity=4)
+    try:
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=1)
+        _write_scratch(engine, 0, _scratch_payload(7))
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=1,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 0)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+
+        entry = engine.swapped_ring.cpu().tolist()[3]
+        assert decode_swapped_ring_entry(entry) == (1, WB_BLOCK_ROWS[1][5])
+    finally:
+        engine.close()
+
+
+def test_request_rows_follow_warm_marks_and_writeback_swaps(ext, writeback_capable):
+    """The row read-back reports exactly what the fetch side would resolve."""
+    engine = _conserve_engine(ext)
+    try:
+        _install_conserve(engine)
+        assert engine.request_rows(WB_REQUEST_ID) == [list(r) for r in WB_BLOCK_ROWS]
+
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=1)
+        _write_scratch(engine, 0, _scratch_payload(8))
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=1,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 0)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+
+        expected = [list(r) for r in WB_BLOCK_ROWS]
+        expected[1][2] = WB_BLOCK_ROWS[1][5]
+        expected[1][5] = -2
+        assert engine.request_rows(WB_REQUEST_ID) == expected
     finally:
         engine.close()
 

@@ -17,6 +17,13 @@ from vllm.v1.unified_kv.config import (
 
 pytestmark = pytest.mark.cpu_test
 
+_CONSERVE_ENV = {
+    "UNIFIED_KV": "1",
+    "UNIFIED_KV_PEER_FETCH": "1",
+    "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": "16",
+    "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+}
+
 
 def test_archive_defaults_and_explicit_budgets():
     config = get_unified_kv_config({"UNIFIED_KV_CONSERVE_POOL": "0"})
@@ -38,6 +45,44 @@ def test_archive_defaults_and_explicit_budgets():
     assert config.archive_timeout_s == 2.5
     assert config.archive_max_inflight == 2
     assert config.archive_max_blocks == 1024
+
+
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        ({"UNIFIED_KV_ROLE": "consumer"}, True),
+        ({"UNIFIED_KV_ROLE": "producer"}, False),
+        ({"UNIFIED_KV_ROLE": "producer", "UNIFIED_KV_PRODUCER_APC": "1"}, True),
+        ({"UNIFIED_KV_ROLE": "consumer", "UNIFIED_KV_CONSERVE_POOL": "0"}, False),
+        ({"UNIFIED_KV_ROLE": "consumer", "UNIFIED_KV_APC_RESTORE": "0"}, False),
+        ({"UNIFIED_KV_ROLE": "producer", "UNIFIED_KV_APC_RESTORE": "1"}, True),
+    ],
+)
+def test_apc_restore_default_follows_role_and_producer_apc(env, expected):
+    config = get_unified_kv_config({**_CONSERVE_ENV, **env})
+    assert config.apc_restore is expected
+
+
+def test_apc_restore_timeout_default_and_validation():
+    base = {"UNIFIED_KV_CONSERVE_POOL": "0"}
+    assert get_unified_kv_config(base).apc_restore_timeout_s == 10.0
+    config = get_unified_kv_config({**base, "UNIFIED_KV_APC_RESTORE_TIMEOUT_S": "2.5"})
+    assert config.apc_restore_timeout_s == 2.5
+    for value in ("0", "-1", "inf", "nan"):
+        with pytest.raises(ValueError, match="APC_RESTORE_TIMEOUT_S"):
+            get_unified_kv_config({**base, "UNIFIED_KV_APC_RESTORE_TIMEOUT_S": value})
+
+
+def test_explicit_apc_restore_requires_conservation():
+    with pytest.raises(ValueError, match="UNIFIED_KV_APC_RESTORE"):
+        get_unified_kv_config(
+            {
+                **_CONSERVE_ENV,
+                "UNIFIED_KV_ROLE": "consumer",
+                "UNIFIED_KV_CONSERVE_POOL": "0",
+                "UNIFIED_KV_APC_RESTORE": "1",
+            }
+        )
 
 
 @pytest.mark.parametrize("value", ["nan", "inf", "-inf", "0", "-1"])

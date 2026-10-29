@@ -384,6 +384,18 @@ def _fit_writeback_capacity(
     return max_entries, scratch_pages
 
 
+# Producer-APC ring entry (csrc/unified_kv_peer_fetch): the overwritten slot's
+# conserved layer ordinal above a 26-bit block id.
+SWAPPED_RING_BLOCK_BITS = 26
+
+
+def decode_swapped_ring_entry(entry: int) -> tuple[int, int]:
+    """Split a raw ring entry into ``(layer_ordinal, block_id)``."""
+    return entry >> SWAPPED_RING_BLOCK_BITS, entry & (
+        (1 << SWAPPED_RING_BLOCK_BITS) - 1
+    )
+
+
 # WritebackDescriptor header layout (csrc/unified_kv_peer_fetch): four uint32
 # (ready, entry_count, layer_index, reserved), three uint64 (writeback_seq,
 # required_fetch_seq, completion_seq), then two int32 (fault_code,
@@ -2427,6 +2439,24 @@ class PeerFetchProducerHost:
         self._installed.pop(int(prefill_request_id), None)
         return bool(message.get("removed", False))
 
+    def installs(self, prefill_request_id: int) -> bool:
+        return int(prefill_request_id) in self._installed
+
+    def request_rows(self, prefill_request_id: int) -> Any:
+        """The engine's current rows for one request, one row per layer.
+
+        Writebacks mutate rows, so callers read only after the consumer has
+        retired every writeback of the request.
+
+        Returns:
+            An int32 numpy array of shape ``(layers, pages)``.
+        """
+        message = self._send_and_wait(
+            {"cmd": "request_rows", "prefill_request_id": int(prefill_request_id)},
+            timeout=10.0,
+        )
+        return message["rows"]
+
     def mark_pages_decode(
         self,
         prefill_request_id: int,
@@ -2466,9 +2496,10 @@ class PeerFetchProducerHost:
         return marked
 
     def drain_swapped_block_ring(self) -> tuple[tuple[int, ...], bool]:
-        """Read newly writeback-swapped block ids from the APC eviction ring.
+        """Read newly published raw entries from the APC eviction ring.
 
-        Returns ``(block_ids, overflowed)``. ``overflowed`` means the engine
+        Returns ``(entries, overflowed)``; ``decode_swapped_ring_entry`` splits
+        an entry into the overwritten slot. ``overflowed`` means the engine
         reported drops (the host fell a full ring lap behind), so some
         swapped blocks never reached the ring: the caller must conservatively
         clear every prefix-cache entry that could name a producer block,

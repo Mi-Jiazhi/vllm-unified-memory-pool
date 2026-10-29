@@ -636,8 +636,27 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 releases.extend(take())
         return tuple(releases)
 
-    def take_unified_kv_swapped_blocks(self) -> tuple[set[int], bool]:
-        blocks: set[int] = set()
+    @property
+    def unified_kv_c4a_permute_enabled(self) -> bool:
+        return any(c.unified_kv_c4a_permute_enabled for c in self._connectors)
+
+    def queue_unified_kv_c4a_permute(self, request_id: str, **kwargs: Any):
+        specs = [
+            c.queue_unified_kv_c4a_permute(request_id, **kwargs)
+            for c in self._connectors
+        ]
+        return next((spec for spec in specs if spec is not None), None)
+
+    def discard_unified_kv_c4a_permute(self, request_id: str):
+        specs = [c.discard_unified_kv_c4a_permute(request_id) for c in self._connectors]
+        return next((spec for spec in specs if spec is not None), None)
+
+    def plan_unified_kv_producer_layout(self, request: "Request"):
+        plans = [c.plan_unified_kv_producer_layout(request) for c in self._connectors]
+        return next((plan for plan in plans if plan is not None), None)
+
+    def take_unified_kv_swapped_blocks(self) -> tuple[set[tuple[int, int]], bool]:
+        blocks: set[tuple[int, int]] = set()
         overflowed = False
         for connector in self._connectors:
             take = getattr(connector, "take_unified_kv_swapped_blocks", None)

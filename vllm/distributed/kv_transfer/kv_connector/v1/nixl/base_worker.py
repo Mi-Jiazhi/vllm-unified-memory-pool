@@ -65,6 +65,7 @@ from vllm.distributed.nixl_utils import NixlWrapper, nixl_agent_config
 from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -416,6 +417,8 @@ class NixlBaseConnectorWorker:
                 "is not supported."
             )
         self.device_kv_caches: dict[str, torch.Tensor] = {}
+        self._packed_kv_storage: torch.UntypedStorage | None = None
+        self._c4a_permute_state: tuple[Any, Any, dict[str, Any]] | None = None
 
         # cpu kv buffer for xfer
         # used when device memory can not be registered under nixl
@@ -1117,6 +1120,7 @@ class NixlBaseConnectorWorker:
             ),
             packed_layer_regions=packed_layer_regions,
             archive_protocol_version=(1 if getattr(self, "_archive", None) else 0),
+            apc_restore=self._serves_apc_restore(),
         )
         assert self.compat_hash is not None
         encoder = msgspec.msgpack.Encoder()
@@ -1140,6 +1144,9 @@ class NixlBaseConnectorWorker:
             if len(storage_ptrs) == 1 and len(data_ptrs) > 1:
                 self._register_packed_kv_cache(storage, kv_caches)
                 self.device_kv_caches = kv_caches
+                self._packed_kv_storage = storage
+                self._init_unified_kv_c4a_permutation()
+                self._warm_unified_kv_restore_copy()
                 return
 
         self.transfer_topo = TransferTopology(
@@ -1713,6 +1720,8 @@ class NixlBaseConnectorWorker:
         if getattr(self, "_archive", None) is not None:
             peers = self._archive_peer_versions.setdefault(engine_id, {})
             peers[remote_tp_rank] = nixl_agent_meta.archive_protocol_version
+            restore = self._archive_peer_restore.setdefault(engine_id, {})
+            restore[remote_tp_rank] = nixl_agent_meta.apc_restore
 
         # This is 1 when P and D `--tensor-parallel-size` match. Otherwise,
         # this is the ratio between the two sizes.
@@ -3010,7 +3019,208 @@ class NixlBaseConnectorWorker:
         }
         release_retained_staging_requests(exact_ids | legacy_ids)
 
-    def build_connector_worker_meta(self):
+    def _init_unified_kv_c4a_permutation(self) -> None:
+        """Resolve the C4A slot geometry once; fail at startup if it is absent."""
+        from vllm.v1.unified_kv.c4a_permutation import (
+            PackedSlotRegion,
+            build_producer_layer_geometry,
+            packed_storage_bytes,
+            producer_c4a_permutation_active,
+        )
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        if self._packed_kv_storage is None or not producer_c4a_permutation_active(
+            self.vllm_config
+        ):
+            return
+        geometry = build_producer_layer_geometry(
+            get_unified_kv_config(), self.kv_cache_config
+        )
+        missing = sorted(geometry.partial_layers - set(self.local_packed_layer_regions))
+        if missing:
+            raise RuntimeError(
+                "UNIFIED_KV_PRODUCER_C4A_PERMUTE=1 needs a packed slot region "
+                f"for every C4A layer; missing {missing!r}."
+            )
+        regions = {
+            layer_name: PackedSlotRegion(
+                layer_offset_bytes=region.layer_offset_bytes,
+                slot_bytes=region.slot_bytes,
+                frame_stride_bytes=region.frame_stride_bytes,
+            )
+            for layer_name, region in self.local_packed_layer_regions.items()
+            if layer_name in geometry.partial_layers
+        }
+        self._c4a_permute_state = (
+            geometry,
+            packed_storage_bytes(self._packed_kv_storage),
+            regions,
+        )
+
+    def _gather_unified_kv_c4a_topk(
+        self, local: dict[str, dict[str, list[int]]]
+    ) -> list[dict[str, dict[str, list[int]]]]:
+        """Return every TP rank's final-prompt top-k, in rank order."""
+        if self.world_size == 1:
+            return [local]
+        gathered: list[Any] = [None] * self.world_size
+        torch.distributed.all_gather_object(
+            gathered, local, group=get_tp_group().cpu_group
+        )
+        return gathered
+
+    def _serves_apc_restore(self) -> bool:
+        """Whether this producer re-homes displaced pages for its consumers."""
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        config = get_unified_kv_config()
+        return (
+            getattr(self, "_archive", None) is not None
+            and config.role == "producer"
+            and config.apc_restore
+            and config.producer_apc
+        )
+
+    def _warm_unified_kv_restore_copy(self) -> None:
+        """Compile the restore slot move here rather than in a serving step."""
+        if self._packed_kv_storage is None or not self._serves_apc_restore():
+            return
+        from vllm.v1.unified_kv.c4a_permutation import move_packed_slots
+
+        device = self._packed_kv_storage.device
+        for payload in {
+            region.payload_bytes for region in self.local_packed_layer_regions.values()
+        }:
+            scratch = torch.empty(2 * payload, dtype=torch.uint8, device=device)
+            move_packed_slots(scratch, np.array([0]), np.array([payload]), payload)
+        torch.cuda.synchronize(device)
+
+    def _swapped_slot_groups(
+        self, negotiator: Any, slots: tuple[tuple[int, int], ...]
+    ) -> tuple[tuple[tuple[int, int], ...], bool]:
+        """Map ring ``(layer_ordinal, block)`` slots to ``(group_id, block)``.
+
+        Returns the mapped slots and whether any ordinal had no KV cache
+        group, which the caller must treat like a ring overflow.
+        """
+        if not slots:
+            return (), False
+        group_by_ordinal = getattr(self, "_swapped_slot_group_by_ordinal", None)
+        if group_by_ordinal is None:
+            group_by_layer = {
+                layer_name: group_id
+                for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups)
+                for layer_name in group.layer_names
+            }
+            group_by_ordinal = {
+                ordinal: group_by_layer[layer_name]
+                for layer_name, ordinal in (
+                    negotiator.packed_layout().layer_index_by_name.items()
+                )
+                if layer_name in group_by_layer
+            }
+            self._swapped_slot_group_by_ordinal = group_by_ordinal
+        mapped = {
+            (group_by_ordinal[ordinal], block_id)
+            for ordinal, block_id in slots
+            if ordinal in group_by_ordinal
+        }
+        unmapped = any(ordinal not in group_by_ordinal for ordinal, _ in slots)
+        return tuple(sorted(mapped)), unmapped
+
+    def _apply_unified_kv_c4a_permutations(
+        self, specs: dict[str, Any], candidates: dict[str, dict[str, Any]]
+    ) -> tuple[tuple[str, int, int, int], ...]:
+        """Regroup each spec's private C4A slots; return per-request digests.
+
+        The scheduler finalizes warm sets from every rank's top-k concatenated
+        in rank order, and ranks need not agree on their top-k, so the ranks
+        all-gather theirs first. ``specs`` is identical on every rank, which
+        keeps the collective in step. A request whose digest is not reported
+        is failed closed by the scheduler, so errors here only skip the report.
+        """
+        from vllm.v1.unified_kv.c4a_permutation import (
+            PERMUTE_VERIFY,
+            build_slot_swap_offsets,
+            plan_c4a_permutation,
+            snapshot_slots,
+            swap_packed_slots,
+        )
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        state = self._c4a_permute_state
+        if state is None:
+            logger.error(
+                "Unified KV C4A permutation requested for %d request(s) but "
+                "this worker has no packed C4A geometry.",
+                len(specs),
+            )
+            return ()
+        geometry, storage, regions = state
+        archive_enabled = get_unified_kv_config().archive_enabled
+        ranks = self._gather_unified_kv_c4a_topk(
+            {
+                request_id: {
+                    layer_name: list(candidate.compressed_topk_indices)
+                    for layer_name, candidate in candidates.get(request_id, {}).items()
+                    if layer_name in geometry.partial_layers
+                }
+                for request_id in specs
+            }
+        )
+        reports: list[tuple[str, int, int, int]] = []
+        for request_id, spec in specs.items():
+            try:
+                topk_by_layer = {}
+                for layer_name in geometry.partial_layers:
+                    parts = [rank.get(request_id, {}).get(layer_name) for rank in ranks]
+                    if all(part is not None for part in parts):
+                        topk_by_layer[layer_name] = np.concatenate(
+                            [np.asarray(part, dtype=np.int64) for part in parts]
+                        )
+                warm_pages_by_layer = geometry.finalize_partial_warm_pages(
+                    topk_by_layer,
+                    num_prompt_tokens=spec.num_prompt_tokens,
+                    archive_enabled=archive_enabled,
+                )
+                plan = plan_c4a_permutation(
+                    warm_pages_by_layer, spec.num_pages, spec.first_private_page
+                )
+                offsets_a, offsets_b, slot_bytes = build_slot_swap_offsets(
+                    plan, spec, regions
+                )
+                if PERMUTE_VERIFY:
+                    before_a = snapshot_slots(storage, offsets_a, slot_bytes)
+                    before_b = snapshot_slots(storage, offsets_b, slot_bytes)
+                swap_packed_slots(storage, offsets_a, offsets_b, slot_bytes)
+                if PERMUTE_VERIFY and not (
+                    torch.equal(
+                        snapshot_slots(storage, offsets_b, slot_bytes), before_a
+                    )
+                    and torch.equal(
+                        snapshot_slots(storage, offsets_a, slot_bytes), before_b
+                    )
+                ):
+                    raise RuntimeError("swapped slots do not match their sources")
+            except Exception:
+                logger.exception(
+                    "Unified KV C4A permutation failed for request %s; the "
+                    "scheduler will fail it closed.",
+                    request_id,
+                )
+                continue
+            reports.append(
+                (request_id, spec.epoch, self.tp_rank, plan.digest(spec.block_ids))
+            )
+        if specs and storage.is_cuda:
+            # The block ids leave the engine with this step's output; a
+            # consumer may read them as soon as it has them.
+            done = torch.cuda.Event()
+            done.record()
+            done.synchronize()
+        return tuple(reports)
+
+    def build_connector_worker_meta(self, c4a_permutes: dict[str, Any] | None = None):
         """Build producer-side Unified KV warm metadata at the wire boundary."""
         from vllm.v1.unified_kv.config import get_unified_kv_config
         from vllm.v1.unified_kv.warm_metadata import (
@@ -3035,14 +3245,14 @@ class NixlBaseConnectorWorker:
             self._unified_kv_warm_releases.pop(identity)
             for identity in sorted(self._unified_kv_warm_releases)
         )
-        swapped_block_ids: tuple[int, ...] = ()
+        swapped_blocks: tuple[tuple[int, int], ...] = ()
         ring_overflowed = False
         if config.producer_apc:
             negotiator = getattr(self, "_peer_fetch_negotiator", None)
             if negotiator is not None:
-                swapped_block_ids, ring_overflowed = (
-                    negotiator.drain_swapped_block_rings()
-                )
+                slots, ring_overflowed = negotiator.drain_swapped_block_rings()
+                swapped_blocks, unmapped = self._swapped_slot_groups(negotiator, slots)
+                ring_overflowed = ring_overflowed or unmapped
                 if ring_overflowed:
                     logger.error(
                         "Unified KV producer APC eviction ring overflowed: "
@@ -3053,8 +3263,10 @@ class NixlBaseConnectorWorker:
         if (
             not candidates
             and not releases
-            and not swapped_block_ids
+            and not swapped_blocks
             and not archive_events
+            # Every rank must reach the permutation's collective.
+            and not c4a_permutes
         ):
             if ring_overflowed:
                 # Overflow must reach the scheduler even with no warm traffic.
@@ -3063,19 +3275,26 @@ class NixlBaseConnectorWorker:
                     releases=(),
                     worker_ranks=(self.tp_rank,),
                     expected_workers=self.world_size,
-                    swapped_block_ids=(),
                     swapped_ring_overflowed=True,
                 )
             return None
-        return UnifiedKVWarmPageWorkerMetadata.from_candidates(
+        meta = UnifiedKVWarmPageWorkerMetadata.from_candidates(
             candidates,
             releases=releases,
             worker_ranks=(self.tp_rank,),
             expected_workers=self.world_size,
-            swapped_block_ids=swapped_block_ids,
+            swapped_blocks=swapped_blocks,
             swapped_ring_overflowed=ring_overflowed,
             archive_events=archive_events,
         )
+        if c4a_permutes:
+            meta = replace(
+                meta,
+                c4a_permutations=self._apply_unified_kv_c4a_permutations(
+                    c4a_permutes, meta.candidates
+                ),
+            )
+        return meta
 
     def record_unified_kv_warm_release(self, **kwargs: Any) -> None:
         """Retain an idempotent producer-side warm ownership acknowledgement."""

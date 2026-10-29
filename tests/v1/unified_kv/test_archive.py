@@ -699,3 +699,30 @@ def test_archive_mirror_null_is_not_decode_owned():
     assert mirror.snapshot() == {"a": (0, 11)}
     mirror.complete_swap("a", 1, 0, 10, request_generation=1)
     assert not mirror.valid
+
+
+def test_restore_plan_carries_no_tokens_and_may_be_empty():
+    plan = replace(
+        _plan(),
+        kind="restore",
+        num_tokens=4,
+        token_ids=(),
+        block_hashes=(),
+        hash_block_size=1,
+        pages=(),
+    )
+    assert (
+        ArchivePlan.from_wire(
+            msgspec.msgpack.decode(msgspec.msgpack.encode(plan.to_wire()))
+        )
+        == plan
+    )
+    for change in (
+        dict(token_ids=tuple(range(4))),
+        dict(num_tokens=8),
+        dict(kind="unknown"),
+    ):
+        with pytest.raises(ValueError):
+            replace(plan, **change).validate()
+    with pytest.raises(ValueError, match="non-empty"):
+        replace(_plan(), pages=()).validate()

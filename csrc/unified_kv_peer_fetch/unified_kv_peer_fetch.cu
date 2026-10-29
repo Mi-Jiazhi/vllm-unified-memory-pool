@@ -116,6 +116,10 @@ constexpr int UKV_PIPELINE_WAR = UKV_PIPELINE_SLOTS - UKV_PIPELINE_LOADS - 1;
 // to ~1/R per page.
 constexpr int UKV_RESOLVE_BATCH = 24;
 constexpr int32_t UKV_ROW_OWNED_BY_DECODE = -2;
+// A producer-APC ring entry packs the overwritten slot's conserved layer
+// ordinal above its block id, keeping bit 31 clear for the -1 hole sentinel.
+constexpr uint32_t UKV_SWAPPED_RING_BLOCK_BITS = 26;
+constexpr uint32_t UKV_SWAPPED_RING_MAX_LAYERS = 32;
 // How long the copy engine waits for an in-flight install before declaring
 // UKV_FAULT_UNKNOWN_REQUEST_ID. The eager install flush lands when the
 // producer's current step ends, so the bound must cover one long prefill
@@ -3542,16 +3546,23 @@ __device__ __forceinline__ void ukv_writeback_copy_window(
   }
 }
 
-// Producer APC: this block's bytes no longer match any prefix-cache hash
-// registered for it. Publish it to the host-drained ring so the scheduler
-// can evict the stale entries. The caller orders the append after the row
-// swap is globally visible, so a draining host never evicts before the
-// fetch side can no longer read the old bytes. The slot is left -1 until
-// the value lands, which is how the host distinguishes a
-// reserved-but-unwritten slot from a readable one.
+// Producer APC: this layer's slot in the block no longer matches the
+// prefix-cache hash registered for it. Publish (layer, block) to the
+// host-drained ring so the scheduler can evict that one key. The caller
+// orders the append after the row swap is globally visible, so a draining
+// host never evicts before the fetch side can no longer read the old bytes.
+// The slot is left -1 until the value lands, which is how the host
+// distinguishes a reserved-but-unwritten slot from a readable one. An entry
+// that cannot be encoded counts as dropped, which the host treats as
+// overflow and answers by clearing every cached entry.
 __device__ __forceinline__ void ukv_writeback_note_swapped_block(
-    const UkvPersistentArgs& args, int32_t block) {
+    const UkvPersistentArgs& args, uint32_t layer, int32_t block) {
   uint32_t* ring = reinterpret_cast<uint32_t*>(args.swapped_block_ring);
+  if (layer >= UKV_SWAPPED_RING_MAX_LAYERS ||
+      static_cast<uint32_t>(block) >= (1u << UKV_SWAPPED_RING_BLOCK_BITS)) {
+    atomicAdd(ring + 1, 1u);
+    return;
+  }
   uint32_t pos;
   bool reserved = false;
   while (!reserved) {
@@ -3566,8 +3577,9 @@ __device__ __forceinline__ void ukv_writeback_note_swapped_block(
     reserved = atomicCAS(ring, pos, pos + 1u) == pos;
   }
   if (reserved) {
-    ukv_release_store_u32(ring + 3 + (pos % args.swapped_block_ring_capacity),
-                          static_cast<uint32_t>(block));
+    ukv_release_store_u32(
+        ring + 3 + (pos % args.swapped_block_ring_capacity),
+        (layer << UKV_SWAPPED_RING_BLOCK_BITS) | static_cast<uint32_t>(block));
   }
 }
 
@@ -3575,7 +3587,7 @@ __device__ __forceinline__ void ukv_writeback_note_swapped_block(
 // releases every lock the window took.
 __device__ __forceinline__ void ukv_writeback_publish_window(
     const UkvPersistentArgs& args, const UkvWritebackLane& state,
-    uint32_t commits, const int32_t* blocks) {
+    uint32_t commits, uint32_t layer, const int32_t* blocks) {
   if (threadIdx.x < commits) {
     ukv_release_store_u32(args.row_epochs + state.incoming_row,
                           state.incoming_epoch + 1u);
@@ -3593,7 +3605,7 @@ __device__ __forceinline__ void ukv_writeback_publish_window(
   if (threadIdx.x == 0 && args.swapped_block_ring != nullptr &&
       args.swapped_block_ring_capacity > 0) {
     for (uint32_t i = 0; i < commits; ++i) {
-      ukv_writeback_note_swapped_block(args, blocks[i]);
+      ukv_writeback_note_swapped_block(args, layer, blocks[i]);
     }
   }
   __syncwarp();
@@ -3719,7 +3731,7 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
         }
         if (threadIdx.x < kUkvWritebackWindow) {
           ukv_writeback_publish_window(args, lane, result.commits,
-                                       window_blocks);
+                                       current_layer, window_blocks);
         }
         __syncthreads();
         if (result.copies != 0u) {
@@ -7494,6 +7506,14 @@ void ukv_prefill_start_worker(
                    (swapped_block_ring_capacity - 1)) == 0,
               "swapped-block ring capacity must be zero or a uint32-safe "
               "power of two");
+  TORCH_CHECK(swapped_block_ring_capacity == 0 ||
+                  (g_worker.num_layers <=
+                       static_cast<int>(UKV_SWAPPED_RING_MAX_LAYERS) &&
+                   g_worker.frame_stride_bytes > 0 &&
+                   g_worker.packed_bytes / g_worker.frame_stride_bytes <=
+                       (uint64_t{1} << UKV_SWAPPED_RING_BLOCK_BITS)),
+              "swapped-block ring entries encode at most 32 layers and 2^26 "
+              "blocks");
   g_worker.swapped_block_ring =
       reinterpret_cast<int32_t*>(swapped_block_ring_ptr);
   g_worker.swapped_block_ring_capacity =
@@ -8039,6 +8059,55 @@ int64_t ukv_prefill_mark_pages_decode(int64_t prefill_request_id,
     }
   }
   return count;
+}
+
+// Current rows of an installed request as int32 [layers, pages]; one layer
+// unless conserving. Callers read after the request's writebacks retired, so
+// a row whose epoch is odd or moves during the read is an error, not a retry.
+torch::Tensor ukv_prefill_request_rows(int64_t prefill_request_id) {
+  std::lock_guard<std::mutex> lock(g_worker_mutex);
+  TORCH_CHECK(g_worker.running, "peer fetch worker is not running");
+  const auto it =
+      g_worker.installed.find(static_cast<uint64_t>(prefill_request_id));
+  TORCH_CHECK(it != g_worker.installed.end(), "unknown prefill request id ",
+              prefill_request_id);
+  const int32_t slot = it->second;
+  int32_t num_pages = 0;
+  CHECK_CUDA(cudaMemcpy(&num_pages, &g_worker.slots[slot].num_pages,
+                        sizeof(num_pages), cudaMemcpyDeviceToHost));
+  TORCH_CHECK(num_pages > 0 && num_pages <= g_worker.max_pages_per_request,
+              "request slot has invalid page count ", num_pages);
+  const int layers = g_worker.conserve_pool ? g_worker.num_layers : 1;
+  const int64_t row_offset =
+      g_worker.conserve_pool
+          ? static_cast<int64_t>(
+                g_worker.slot_row_chunks[static_cast<size_t>(slot)]) *
+                g_worker.row_chunk_rows
+          : static_cast<int64_t>(slot) * g_worker.max_pages_per_request;
+  auto rows = torch::empty({layers, num_pages}, torch::dtype(torch::kInt32));
+  std::vector<uint32_t> before(static_cast<size_t>(num_pages));
+  std::vector<uint32_t> after(static_cast<size_t>(num_pages));
+  const size_t bytes = static_cast<size_t>(num_pages) * sizeof(int32_t);
+  for (int layer = 0; layer < layers; ++layer) {
+    const int64_t base =
+        row_offset +
+        static_cast<int64_t>(layer) * g_worker.max_pages_per_request;
+    CHECK_CUDA(cudaMemcpy(before.data(), g_worker.row_epochs + base, bytes,
+                          cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(rows.data_ptr<int32_t>() +
+                              static_cast<int64_t>(layer) * num_pages,
+                          g_worker.block_rows + base, bytes,
+                          cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(after.data(), g_worker.row_epochs + base, bytes,
+                          cudaMemcpyDeviceToHost));
+    for (int32_t page = 0; page < num_pages; ++page) {
+      const size_t index = static_cast<size_t>(page);
+      TORCH_CHECK((before[index] & 1u) == 0u && before[index] == after[index],
+                  "row of layer ", layer, " page ", page,
+                  " changed while being read");
+    }
+  }
+  return rows;
 }
 
 void ukv_prefill_stop_worker() {
@@ -8681,6 +8750,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("prefill_mark_pages_decode", &ukv_prefill_mark_pages_decode,
         py::arg("prefill_request_id"), py::arg("logical_page_ids"),
         py::arg("layer_index") = -1);
+  m.def("prefill_request_rows", &ukv_prefill_request_rows,
+        py::arg("prefill_request_id"));
   m.def("prefill_stop_worker", &ukv_prefill_stop_worker);
   m.def("prefill_writeback_timing", &ukv_prefill_writeback_timing);
   m.def("prefill_worker_running", &ukv_prefill_worker_running);

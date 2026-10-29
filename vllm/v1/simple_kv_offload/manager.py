@@ -110,6 +110,24 @@ class SimpleCPUOffloadScheduler:
             * self.cp_world_size
         )
         assert self.block_size % self.fa_block_size == 0
+        # The producer C4A permutation rewrites a request's C4A slots after
+        # its final prefill forward, while eager stores of earlier chunks may
+        # still be reading them on the store stream; keep those groups out.
+        from vllm.v1.unified_kv.config import (
+            get_unified_kv_config,
+            use_producer_c4a_permutation,
+        )
+        from vllm.v1.unified_kv.policy import transfer_mode_for_kv_cache_spec
+
+        self._eager_store_skip_groups: frozenset[int] = (
+            frozenset(
+                g_idx
+                for g_idx, g in enumerate(kv_cache_config.kv_cache_groups)
+                if transfer_mode_for_kv_cache_spec(g.kv_cache_spec) == "partial"
+            )
+            if use_producer_c4a_permutation(get_unified_kv_config())
+            else frozenset()
+        )
 
         logger.info(
             "SimpleCPUOffloadScheduler: Allocating %d CPU blocks (%.2f GB, mode=%s)",
@@ -598,6 +616,8 @@ class SimpleCPUOffloadScheduler:
             aligned_tokens = confirmed_tokens // self.block_size * self.block_size
 
             for g in range(num_groups):
+                if g in self._eager_store_skip_groups:
+                    continue
                 # FIXME (yifan): handle CPU cache eviction, where
                 # num_stored_blocks can be stale and omit evicted blocks in
                 # the middle of the request.

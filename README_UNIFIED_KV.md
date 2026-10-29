@@ -76,6 +76,7 @@
 - **Warm handoff**:D 读完 warm 页后,P 先把行标记为 D 所有、再 scatter-release 物理块——P 侧可准入块数精确增加 warm 数量(约 19%,e2e 长度下 P 侧容量 ~60 → ~75-77 个完整 prompt)。
 - **Decode swap / writeback**:D 取 P 页 X、驱逐 D 页 Y 时,P 把 Y 写回 X 的旧块再原子发布行交换(per-request/layer seqlock + 六点校验,fault detail 带校验点标签)。reserve-before-overwrite:无 scratch/描述符容量的 remap 转 transient 回退,绝不产生过期映射。
 - 详细设计、协议步骤、故障语义、验证数据与参数见 **[docs/design/unified-kv-conserve-pool-writeback.md](docs/design/unified-kv-conserve-pool-writeback.md)**。
+- **P 侧前缀缓存(producer APC)与 restore**:writeback 改写的是单个 `(层, 块)` 槽位,P 只作废该层在该块上的前缀 key(ring 条目带层号)。D 结束时(STOPPED / LENGTH_CAPPED),被挤走的整页 prompt 页搬回各自的 home 块(P 本地的直接拷贝,D 持有的经 NIXL 写回),P 读回引擎行表逐页核对后补登记 key,再释放请求;任何不一致都 fail-closed(不登记 key)。同一 prompt 的第二次请求因此能命中全部整页。P 端用 `UNIFIED_KV_PD_PREFILL_PREFIX_CACHING=1` 打开(启动脚本据此加 `--enable-prefix-caching` 和 `UNIFIED_KV_PRODUCER_APC=1`);restore 在守恒池下默认随 producer APC 开启,D 端只对声明支持的 P 发起。计划与验证数据见 `pd_dsv4_run/PLAN_producer_prefix_cache_fix.md`。
 
 ---
 
@@ -250,6 +251,10 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `UNIFIED_KV_RETAINED_PAGE_BUDGET` / `UNIFIED_KV_RETAINED_TTL_EVENTS` | — | 跨请求保留页的预算/TTL |
 | `UNIFIED_KV_REPLACEMENT_ENABLED` / `UNIFIED_KV_REPLACEMENT_SCRATCH_PAGES` | — | victim 替换与 scratch 页数 |
 | `UNIFIED_KV_CONSERVE_POOL` | — | 守恒池模式(P/D 单一 prompt-KV 池 + writeback;详见[守恒池文档](docs/design/unified-kv-conserve-pool-writeback.md)) |
+| `UNIFIED_KV_PRODUCER_APC` | 0 | P 侧前缀缓存(还需 `--enable-prefix-caching`;启动脚本的 `UNIFIED_KV_PD_PREFILL_PREFIX_CACHING=1` 两者都设) |
+| `UNIFIED_KV_PRODUCER_C4A_PERMUTE` | 0 | P 在发布块号前按层重排 C4A 页,使 warm release 释放整块 |
+| `UNIFIED_KV_APC_RESTORE` | 见说明 | D 结束时把被挤走的 prompt 页搬回 P 的 home 并补登记 key。未设置时:守恒池 consumer 开启,守恒池 producer 在 producer APC 开启时开启;显式设 1 要求守恒池 |
+| `UNIFIED_KV_APC_RESTORE_MAX_INFLIGHT` / `UNIFIED_KV_APC_RESTORE_TIMEOUT_S` | 64 / 10 | 同时进行的 restore 上限;单个 restore 的超时(秒,超时只丢 key,不影响结果) |
 | `UNIFIED_KV_DRY_RUN` | — | 干跑(不真正迁移页,用于验证控制面) |
 | `UNIFIED_KV_ALLOW_REMOTE_BLOCKS` | — | 允许 block table 出现远端哨兵 |
 | `UNIFIED_KV_PEER_FETCH` / `UNIFIED_KV_PEER_FETCH_USE_TMA` | — | peer fetch 快路径 / TMA 拷贝 |

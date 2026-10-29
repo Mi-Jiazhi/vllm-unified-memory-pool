@@ -59,6 +59,17 @@ def archive_hash_fingerprint(vllm_config: VllmConfig) -> str | None:
     return hashlib.sha256(msgspec.msgpack.encode(value)).hexdigest()
 
 
+def _by_stage(completed: list[dict[str, Any]]) -> dict[str, list[float]]:
+    """Each worker stage's times across ranks, in first-reached order."""
+    stages: dict[str, list[float]] = {}
+    for payload in completed:
+        raw = payload.get("stages")
+        if type(raw) is dict:
+            for stage, value in raw.items():
+                stages.setdefault(stage, []).append(value)
+    return dict(sorted(stages.items(), key=lambda item: min(item[1])))
+
+
 def _common_plan(plan: ArchivePlan) -> tuple[Any, ...]:
     return tuple(
         getattr(plan, item.name)
@@ -74,6 +85,8 @@ class _Transaction:
     producer: bool
     started: float
     plans: dict[int, ArchivePlan] = field(default_factory=dict)
+    # The validated wire form each rank reported, re-sent with commands.
+    wires: dict[int, dict[str, Any]] = field(default_factory=dict)
     events: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
     held: set[tuple[int | None, int]] = field(default_factory=set)
     spec: dict[str, Any] | None = None
@@ -82,16 +95,22 @@ class _Transaction:
     prepared: bool = False
     cancelled: bool = False
     reason: str = ""
+    kind: str = "archive"
 
     def wire_plans(self) -> dict[int, dict[str, Any]]:
-        return {rank: plan.to_wire() for rank, plan in self.plans.items()}
+        return {
+            rank: self.wires[rank] if rank in self.wires else plan.to_wire()
+            for rank, plan in self.plans.items()
+        }
 
 
 class NixlArchiveScheduler:
     def __init__(self, connector_scheduler: NixlBaseConnectorScheduler) -> None:
         self.owner = connector_scheduler
         self.cfg = get_unified_kv_config()
-        self._enabled = self.cfg.enabled and self.cfg.archive_enabled
+        self._archive_enabled = self.cfg.enabled and self.cfg.archive_enabled
+        self._restore_enabled = self.cfg.enabled and self.cfg.apc_restore
+        self._enabled = self._archive_enabled or self._restore_enabled
         self._manager: KVCacheManager | None = None
         self._requests: dict[str, Request] = {}
         self._reserved: int | dict[int | None, int] = 0
@@ -104,7 +123,9 @@ class NixlArchiveScheduler:
         self._seen_requests: dict[tuple[str, int, int], str] = {}
         self._tp_size = self.owner.vllm_config.parallel_config.tensor_parallel_size
         self._fingerprint = (
-            archive_hash_fingerprint(self.owner.vllm_config) if self._enabled else None
+            archive_hash_fingerprint(self.owner.vllm_config)
+            if self._archive_enabled
+            else None
         )
 
     @property
@@ -140,7 +161,11 @@ class NixlArchiveScheduler:
             self._receive(event)
         now = time.monotonic()
         for txn in tuple(self._transactions.values()):
-            if now - txn.started >= self.cfg.archive_timeout_s:
+            if now - txn.started >= (
+                self.cfg.apc_restore_timeout_s
+                if txn.kind == "restore"
+                else self.cfg.archive_timeout_s
+            ):
                 self._cancel(txn, "timeout")
             self._advance_transaction(txn)
 
@@ -239,14 +264,148 @@ class NixlArchiveScheduler:
             return False
         if request.abort_immediately or params.get("do_remote_prefill"):
             return False
+        reason = "archive_disabled"
+        if self._archive_enabled:
+            reason = self._start_archive(request, block_ids, params)
+            if reason is None:
+                return True
+        if self._restore_enabled and params.get("apc_restore") is True:
+            restore_reason = self._start_restore(request, block_ids, params)
+            if restore_reason is None:
+                return True
+            reason = f"{reason}; restore: {restore_reason}"
+        elif not self._archive_enabled:
+            # Restore is on by default; a producer that does not serve it
+            # gives nothing to attempt, hence nothing to log.
+            return False
+        self._log(None, "rejected", reason, request.request_id)
+        return False
+
+    def _inflight(self, kind: str) -> int:
+        return sum(txn.kind == kind for txn in self._transactions.values())
+
+    def _max_inflight(self, kind: str) -> int:
+        if kind == "restore":
+            return self.cfg.apc_restore_max_inflight
+        return self.cfg.archive_max_inflight
+
+    def _check_remote_identity(self, params: dict[str, Any]) -> None:
+        if type(params.get("tp_size")) is not int or params["tp_size"] != self._tp_size:
+            raise ValueError("unequal_tp")
+        for name in ("remote_request_id", "remote_engine_id"):
+            if type(params.get(name)) is not str or not params[name]:
+                raise ValueError("missing_remote_identity")
+        for name, minimum in (
+            ("prefill_request_id", 1),
+            ("request_generation", 0),
+            ("remote_num_tokens", 1),
+        ):
+            if type(params.get(name)) is not int or params[name] < minimum:
+                raise ValueError("missing_remote_identity")
+
+    def _layer_block_sizes(self, layer_names: set[str]) -> dict[str, int]:
+        sizes = {}
+        for group in self.owner.kv_cache_config.kv_cache_groups:
+            spec = group.kv_cache_spec
+            for name in group.layer_names:
+                if name in layer_names:
+                    item = (
+                        spec.kv_cache_specs[name]
+                        if isinstance(spec, UniformTypeKVCacheSpecs)
+                        else spec
+                    )
+                    sizes[name] = item.block_size
+        if set(sizes) != layer_names:
+            raise ValueError("unknown_restore_layer")
+        return dict(sorted(sizes.items()))
+
+    def _start_restore(
+        self, request: Request, block_ids: Any, params: dict[str, Any]
+    ) -> str | None:
+        """Hold a finished request until the producer re-homes its pages.
+
+        Returns:
+            None if a restore transaction started, else the rejection reason.
+        """
+        assert self._manager is not None
+        if self._inflight("restore") >= self._max_inflight("restore"):
+            return "inflight_budget"
+        try:
+            handoff = get_unified_kv_request_handoff(
+                params, request_id=request.request_id
+            )
+            layers = {
+                name
+                for name, mode in (
+                    handoff.transfer_mode_by_layer.items() if handoff else ()
+                )
+                if mode == "partial"
+            }
+            if not layers:
+                raise ValueError("not_partial_demand")
+            self._check_remote_identity(params)
+            rows = self._manager.get_block_ids(request.request_id)
+            if tuple(map(tuple, rows)) != tuple(map(tuple, block_ids)):
+                raise ValueError("stale_scheduler_blocks")
+            block_sizes = self._layer_block_sizes(layers)
+        except (ValueError, TypeError, KeyError) as exc:
+            return str(exc)
+        archive_id = f"{self.owner.engine_id}:{uuid.uuid4().hex}"
+        spec = dict(
+            kind="restore",
+            archive_id=archive_id,
+            producer_request_id=params["remote_request_id"],
+            consumer_request_id=request.request_id,
+            prefill_request_id=params["prefill_request_id"],
+            request_generation=params["request_generation"],
+            consumer_generation=request.request_generation,
+            handoff_epoch=handoff.handoff_epoch,
+            producer_engine_id=params["remote_engine_id"],
+            consumer_engine_id=self.owner.engine_id,
+            tp_size=self._tp_size,
+            num_prompt_tokens=request.num_prompt_tokens,
+            num_tokens=request.num_prompt_tokens,
+            token_ids=(),
+            block_hashes=(),
+            hash_block_size=1,
+            hash_fingerprint="restore",
+            restore_layers=block_sizes,
+            scheduler_blocks=tuple(map(tuple, rows)),
+        )
+        txn = _Transaction(
+            archive_id,
+            request.request_id,
+            False,
+            time.monotonic(),
+            spec=spec,
+            kind="restore",
+        )
+        self._transactions[archive_id] = txn
+        self._commands.append(
+            dict(
+                kind="freeze",
+                archive_id=archive_id,
+                request_id=txn.request_id,
+                spec=spec,
+            )
+        )
+        self._log(txn, "freezing")
+        return None
+
+    def _start_archive(
+        self, request: Request, block_ids: Any, params: dict[str, Any]
+    ) -> str | None:
+        """Start a generated-token archive; return the rejection reason if not."""
+        assert self._manager is not None
         reason = self._unsupported(request)
         if reason is None and self._fingerprint is None:
             reason = "unfixed_hash_seed"
-        if reason is None and len(self._transactions) >= self.cfg.archive_max_inflight:
+        if reason is None and self._inflight("archive") >= self._max_inflight(
+            "archive"
+        ):
             reason = "inflight_budget"
         if reason is not None:
-            self._log(None, "rejected", reason, request.request_id)
-            return False
+            return reason
         try:
             handoff = get_unified_kv_request_handoff(
                 params, request_id=request.request_id
@@ -255,21 +414,7 @@ class NixlArchiveScheduler:
                 "partial" not in handoff.transfer_mode_by_layer.values()
             ):
                 raise ValueError("not_partial_demand")
-            if (
-                type(params.get("tp_size")) is not int
-                or params["tp_size"] != self._tp_size
-            ):
-                raise ValueError("unequal_tp")
-            for name in ("remote_request_id", "remote_engine_id"):
-                if type(params.get(name)) is not str or not params[name]:
-                    raise ValueError("missing_remote_identity")
-            for name, minimum in (
-                ("prefill_request_id", 1),
-                ("request_generation", 0),
-                ("remote_num_tokens", 1),
-            ):
-                if type(params.get(name)) is not int or params[name] < minimum:
-                    raise ValueError("missing_remote_identity")
+            self._check_remote_identity(params)
             groups = self._groups()
             hash_size = self._manager.coordinator.block_pool.hash_block_size
             scheduler_size = lcm(
@@ -295,10 +440,10 @@ class NixlArchiveScheduler:
             if not held or not self._within_budget(held):
                 raise ValueError("pin_budget")
         except (ValueError, TypeError, KeyError) as exc:
-            self._log(None, "rejected", str(exc), request.request_id)
-            return False
+            return str(exc)
         archive_id = f"{self.owner.engine_id}:{uuid.uuid4().hex}"
         spec = dict(
+            kind="archive",
             archive_id=archive_id,
             producer_request_id=params["remote_request_id"],
             consumer_request_id=request.request_id,
@@ -347,7 +492,7 @@ class NixlArchiveScheduler:
             )
         )
         self._log(txn, "freezing")
-        return True
+        return None
 
     def _receive(self, event: dict[str, Any]) -> None:
         if type(event) is not dict:
@@ -417,12 +562,16 @@ class NixlArchiveScheduler:
             if key in self._seen_requests:
                 self._reply(plan, False, "retired_request_archive")
                 return
-            if len(self._transactions) >= self.cfg.archive_max_inflight:
+            if self._inflight(plan.kind) >= self._max_inflight(plan.kind):
                 self._reply(plan, False, "inflight_budget")
                 self._remember(archive_id, False, plan)
                 return
             txn = _Transaction(
-                archive_id, plan.producer_request_id, True, time.monotonic()
+                archive_id,
+                plan.producer_request_id,
+                True,
+                time.monotonic(),
+                kind=plan.kind,
             )
             self._transactions[archive_id] = txn
             self._seen_requests[key] = archive_id
@@ -455,6 +604,7 @@ class NixlArchiveScheduler:
                     self._send_cancel(txn)
                 return
             txn.plans[rank] = plan
+            txn.wires[rank] = payload
             if not txn.producer:
                 try:
                     self._validate_frozen(txn, plan)
@@ -495,6 +645,20 @@ class NixlArchiveScheduler:
     def _validate_frozen(self, txn: _Transaction, plan: ArchivePlan) -> None:
         assert txn.spec is not None
         spec = txn.spec
+        if plan.kind == "restore":
+            # Restore pages stay on the workers; the consumer worker plans
+            # them from the frozen spec and checks their decode sources.
+            if (
+                plan.pages
+                or spec["kind"] != "restore"
+                or any(
+                    item.name not in ("tp_rank", "pages")
+                    and getattr(plan, item.name) != spec[item.name]
+                    for item in fields(ArchivePlan)
+                )
+            ):
+                raise ValueError("frozen_identity_mismatch")
+            return
         for item in fields(ArchivePlan):
             if (
                 item.name
@@ -519,10 +683,10 @@ class NixlArchiveScheduler:
         groups = self._groups()
         self._required_pages(plan, groups)
         layer_groups = {name: g.group_id for g in groups for name in g.layer_names}
-        rows = spec["scheduler_blocks"]
+        held = [set(row) for row in spec["scheduler_blocks"]]
         for page in plan.pages:
             if page.source == "decode" and (
-                page.block_id not in rows[layer_groups[page.layer_name]]
+                page.block_id not in held[layer_groups[page.layer_name]]
             ):
                 raise ValueError("decode_source_not_held")
 
@@ -666,7 +830,9 @@ class NixlArchiveScheduler:
             self._manager.coordinator.single_type_managers, blocks, strict=True
         ):
             allocator = manager.bundle_allocator
-            if allocator is None:
+            # External hits install per layer, so a hit row may legitimately
+            # differ between siblings; the per-page checks above suffice.
+            if allocator is None or getattr(allocator, "external_hits", False):
                 continue
             live = tuple(block for block in row if not block.is_null)
             previous = bundles.setdefault(id(allocator), live)
@@ -783,17 +949,23 @@ class NixlArchiveScheduler:
             return
         if txn.prepared:
             if self._all_ranks(txn, "done"):
-                assert txn.synthetic is not None
-                self._manager.cache_blocks(
-                    txn.synthetic, next(iter(txn.plans.values())).num_tokens
-                )
-                self._manager.free(txn.synthetic)
-                txn.synthetic = None
+                if txn.kind == "restore":
+                    self._restore_keys(txn)
+                else:
+                    assert txn.synthetic is not None
+                    self._manager.cache_blocks(
+                        txn.synthetic, next(iter(txn.plans.values())).num_tokens
+                    )
+                    self._manager.free(txn.synthetic)
+                    txn.synthetic = None
                 self._ack(txn, True)
             return
         if len(txn.plans) != self._tp_size:
             return
         try:
+            if txn.kind == "restore":
+                self._prepare_restore(txn)
+                return
             synthetic = self._validate_producer(txn)
             if self._compatible_hit(next(iter(txn.plans.values()))):
                 self._ack(txn, True, "deduplicated")
@@ -805,6 +977,104 @@ class NixlArchiveScheduler:
 
     def _all_ranks(self, txn: _Transaction, kind: str) -> bool:
         return all((kind, rank) in txn.events for rank in range(self._tp_size))
+
+    def _restore_original(self, plan: ArchivePlan) -> tuple[Request, Any]:
+        original = self._requests.get(plan.producer_request_id)
+        if original is None or original.request_generation != plan.request_generation:
+            raise ValueError("producer_request_retired")
+        if (
+            self.owner._prefill_request_ids.get(original.request_id)
+            != plan.prefill_request_id
+        ):
+            raise ValueError("producer_prefill_id_retired")
+        handoff = self.owner.get_unified_kv_producer_handoff(original.request_id)
+        if handoff is None or (
+            handoff.handoff_epoch != plan.handoff_epoch
+            or handoff.request_generation != plan.request_generation
+        ):
+            raise ValueError("producer_handoff_mismatch")
+        if original.num_prompt_tokens != plan.num_prompt_tokens:
+            raise ValueError("producer_prompt_mismatch")
+        return original, handoff
+
+    def _restore_groups(self, handoff: Any) -> dict[str, tuple[int, int]]:
+        """Map each partial layer to its ``(group_id, block_size)``."""
+        layers = {
+            name
+            for name, mode in handoff.transfer_mode_by_layer.items()
+            if mode == "partial"
+        }
+        group_ids = {
+            name: group_id
+            for group_id, group in enumerate(self.owner.kv_cache_config.kv_cache_groups)
+            for name in group.layer_names
+        }
+        return {
+            name: (group_ids[name], size)
+            for name, size in self._layer_block_sizes(layers).items()
+        }
+
+    def _prepare_restore(self, txn: _Transaction) -> None:
+        """Send every rank the request's home rows and held blocks.
+
+        Homes are this request's held blocks for full prompt pages; warm-
+        released pages have no held block and are never restore targets.
+        Each producer worker targets its own displaced pages at their homes
+        and checks their sources against the held blocks, so per-page plans
+        never pass through the scheduler.
+        """
+        assert self._manager is not None
+        plan = next(iter(txn.plans.values()))
+        if not (
+            self._restore_enabled
+            and self.cfg.producer_apc
+            and self._manager.enable_caching
+        ):
+            raise ValueError("restore_disabled")
+        if plan.producer_engine_id != self.owner.engine_id:
+            raise ValueError("producer_identity_mismatch")
+        original, handoff = self._restore_original(plan)
+        rows = self._manager.get_blocks(original.request_id).blocks
+        homes: dict[str, tuple[int, ...]] = {}
+        held: dict[str, tuple[int, ...]] = {}
+        for layer, (group_id, block_size) in self._restore_groups(handoff).items():
+            row = rows[group_id]
+            live = {
+                block.block_id
+                for block in row
+                if not block.is_null and block.block_id > 0
+            }
+            held[layer] = tuple(sorted(live))
+            homes[layer] = tuple(
+                block.block_id if block.block_id in live else 0
+                for block in row[: original.num_prompt_tokens // block_size]
+            )
+        # Queuing prepare is the point after which remote writes may start.
+        txn.prepared = True
+        self._commands.append(
+            dict(
+                kind="prepare",
+                archive_id=txn.archive_id,
+                request_id=txn.request_id,
+                plans=txn.wire_plans(),
+                homes=homes,
+                held=held,
+            )
+        )
+        self._log(txn, "prepared")
+
+    def _restore_keys(self, txn: _Transaction) -> None:
+        """Re-register the keys of every home block every rank now verified."""
+        assert self._manager is not None
+        plan = next(iter(txn.plans.values()))
+        try:
+            original, handoff = self._restore_original(plan)
+        except ValueError as exc:
+            self._log(txn, "unkeyed", str(exc))
+            return
+        group_ids = {group_id for group_id, _ in self._restore_groups(handoff).values()}
+        restored = self._manager.restore_block_keys(original, sorted(group_ids))
+        txn.reason = f"restored_keys={restored}"
 
     def _cancel(self, txn: _Transaction, reason: str) -> None:
         if txn.cancelled:
@@ -886,10 +1156,12 @@ class NixlArchiveScheduler:
             self._manager.coordinator.block_pool if self._manager is not None else None
         )
         logger.info(
-            "UKV archive id=%s request=%s status=%s tokens=%d held_blocks=%d "
-            "duration=%.6f write_bytes=%d local_copy_bytes=%d "
-            "cached_blocks=%d quota_evictions=%d reason=%s",
+            "UKV archive id=%s kind=%s request=%s status=%s tokens=%d "
+            "held_blocks=%d duration=%.6f write_bytes=%d local_copy_bytes=%d "
+            "cached_blocks=%d quota_evictions=%d worker_s=%.6f stages_ms=%s "
+            "reason=%s",
             txn.archive_id if txn else "-",
+            txn.kind if txn else "-",
             txn.request_id if txn else request_id,
             status,
             plan.num_tokens if plan else 0,
@@ -899,5 +1171,11 @@ class NixlArchiveScheduler:
             sum(payload.get("local_copy_bytes", 0) for payload in completed),
             pool._cached_block_count_total() if pool is not None else 0,
             pool.prefix_cache_quota_evictions if pool is not None else 0,
+            max((payload.get("duration_s", 0.0) for payload in completed), default=0),
+            ",".join(
+                f"{stage}:{max(times):.1f}"
+                for stage, times in _by_stage(completed).items()
+            )
+            or "-",
             reason,
         )

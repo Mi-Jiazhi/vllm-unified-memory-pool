@@ -241,3 +241,129 @@ def test_namespace_prefix_cache_is_disabled_fail_closed():
         namespace.cache_full_blocks(block)
     with pytest.raises(RuntimeError, match="Prefix caching is disabled"):
         namespace.cache_partial_block(block)
+
+
+def _bundle_keys(pool, request, blocks, group_ids):
+    """Register every sibling group's key for each page on one shared block."""
+    for page, block in enumerate(blocks):
+        for group_id in group_ids:
+            pool.cache_full_blocks(request, blocks, page, page + 1, 16, group_id)
+
+
+def _keys_on(pool, block):
+    keys = set(pool.cached_block_hashes_by_block.get(block.block_id, ()))
+    if block.block_hash is not None:
+        keys.add(block.block_hash)
+    return keys
+
+
+def _assert_key_bookkeeping(pool):
+    owners = {}
+    for block in pool.blocks:
+        for key in _keys_on(pool, block):
+            assert pool.cached_block_hash_to_block.contain(key, block.block_id)
+            owners.setdefault(key, set()).add(block.block_id)
+    assert len(owners) == len(pool.cached_block_hash_to_block)
+    assert pool.cached_block_count == sum(
+        bool(_keys_on(pool, block)) for block in pool.blocks
+    )
+
+
+def test_relocate_block_keys_swaps_one_group_between_bundle_blocks():
+    init_none_hash(sha256)
+    request = Request(
+        request_id="bundle",
+        prompt_token_ids=list(range(32)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+    pool = make_pool()
+    blocks = pool.get_new_blocks(2)
+    _bundle_keys(pool, request, blocks, (0, 1, 2))
+    a, b = blocks
+
+    def key(page, group):
+        return make_block_hash_with_group_id(request.block_hashes[page], group)
+
+    # Group 0 registered first, so its keys are the blocks' primary keys.
+    assert a.block_hash == key(0, 0) and b.block_hash == key(1, 0)
+
+    moved = pool.relocate_block_keys([(key(0, 0), a, b), (key(1, 0), b, a)])
+
+    assert moved == 2
+    assert _keys_on(pool, a) == {key(1, 0), key(0, 1), key(0, 2)}
+    assert _keys_on(pool, b) == {key(0, 0), key(1, 1), key(1, 2)}
+    assert pool.get_cached_block(request.block_hashes[0], [0]) == [b]
+    assert pool.get_cached_block(request.block_hashes[0], [1]) == [a]
+    _assert_key_bookkeeping(pool)
+
+
+def test_relocate_block_keys_into_an_unkeyed_block_and_skips_missing_keys():
+    init_none_hash(sha256)
+    request = Request(
+        request_id="tail",
+        prompt_token_ids=list(range(16)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+    pool = make_pool()
+    full, partial = pool.get_new_blocks(2)
+    _bundle_keys(pool, request, [full], (0, 1))
+    key = make_block_hash_with_group_id(request.block_hashes[0], 0)
+    count_before = pool.cached_block_count
+    stale = make_block_hash_with_group_id(BlockHash(b"\x01" * 32), 0)
+
+    moved = pool.relocate_block_keys([(key, full, partial), (stale, partial, full)])
+
+    assert moved == 1
+    assert _keys_on(pool, partial) == {key}
+    assert partial.block_hash == key
+    assert pool.cached_block_count == count_before + 1
+    _assert_key_bookkeeping(pool)
+    # The last key leaving a block takes it out of the cache residency count.
+    other = make_block_hash_with_group_id(request.block_hashes[0], 1)
+    pool.relocate_block_keys([(other, full, partial)])
+    assert full.block_hash is None
+    assert pool.cached_block_count == count_before
+    _assert_key_bookkeeping(pool)
+
+
+def test_evict_block_group_keys_spares_bundle_siblings():
+    init_none_hash(sha256)
+    request = Request(
+        request_id="overwritten",
+        prompt_token_ids=list(range(32)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+    pool = make_pool()
+    blocks = pool.get_new_blocks(2)
+    _bundle_keys(pool, request, blocks, (0, 1, 2))
+    a, b = blocks
+    pool.take_events()
+    count_before = pool.cached_block_count
+
+    def key(page, group):
+        return make_block_hash_with_group_id(request.block_hashes[page], group)
+
+    # Group 0 holds the primary key, so a sibling key is promoted in its place.
+    assert pool.evict_block_group_keys(a.block_id, 0)
+    assert _keys_on(pool, a) == {key(0, 1), key(0, 2)}
+    assert a.block_hash in (key(0, 1), key(0, 2))
+    assert _keys_on(pool, b) == {key(1, 0), key(1, 1), key(1, 2)}
+    assert pool.get_cached_block(request.block_hashes[0], [0]) is None
+    assert pool.get_cached_block(request.block_hashes[0], [1, 2]) == [a, a]
+    [event] = pool.take_events()
+    assert event.group_idx == 0
+    _assert_key_bookkeeping(pool)
+
+    assert not pool.evict_block_group_keys(a.block_id, 0)
+    assert pool.take_events() == []
+    assert pool.evict_block_group_keys(a.block_id, 2)
+    assert pool.evict_block_group_keys(a.block_id, 1)
+    assert a.block_hash is None
+    assert pool.cached_block_count == count_before - 1
+    _assert_key_bookkeeping(pool)

@@ -2,18 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
-from typing import NamedTuple
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, NamedTuple
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool, BlockPoolNamespace
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashList,
     BlockHashListWithBlockSize,
+    BlockHashWithGroupId,
     KVCacheBlock,
+    make_block_hash_with_group_id,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -33,12 +36,16 @@ from vllm.v1.unified_kv.config import (
     get_unified_kv_config,
     use_c4a_bundle_allocator,
     use_packed_region_split,
+    use_producer_c4a_permutation,
     use_producer_prefill_window_recycling,
 )
 from vllm.v1.unified_kv.policy import (
     UnifiedKVPolicyMap,
     policy_for_group,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.unified_kv.c4a_permutation import C4APermutationPlan
 
 logger = init_logger(__name__)
 
@@ -192,7 +199,12 @@ class KVCacheCoordinator(ABC):
             and group_policy.allocator_mode == "namespace"
         }
         self.bundle_allocator = (
-            C4ABundleAllocator(self.block_pool) if bundled_group_ids else None
+            C4ABundleAllocator(
+                self.block_pool,
+                external_hits=use_producer_c4a_permutation(unified_kv_config),
+            )
+            if bundled_group_ids
+            else None
         )
         manager_block_pools = tuple(
             self.block_pool.get_or_create_namespace(
@@ -383,6 +395,12 @@ class KVCacheCoordinator(ABC):
         """
         requirements: dict[int | None, int] = {}
         bundled_demand = 0
+        # External hits differ per layer, so the free blocks they pull out of
+        # the queue are a union across layers rather than one shared set.
+        external_hits = (
+            self.bundle_allocator is not None and self.bundle_allocator.external_hits
+        )
+        evictable_hits: set[int] = set()
         trace = (
             _ALLOC_TRACE
             and request_id not in _alloc_traced_reqs
@@ -439,12 +457,21 @@ class KVCacheCoordinator(ABC):
                 # of them needs max(demand), not the sum. Summing would
                 # overstate the request by the layer count and make the
                 # scheduler refuse or preempt requests that in fact fit.
+                if external_hits and new_computed_blocks[i]:
+                    evictable = {
+                        block.block_id
+                        for block in new_computed_blocks[i]
+                        if block.ref_cnt == 0 and not block.is_null
+                    }
+                    evictable_hits |= evictable
+                    num_blocks -= len(evictable)
                 bundled_demand = max(bundled_demand, num_blocks)
                 continue
             if num_blocks > 0:
                 requirements[namespace_id] = (
                     requirements.get(namespace_id, 0) + num_blocks
                 )
+        bundled_demand += len(evictable_hits)
         if bundled_demand > 0:
             requirements[None] = requirements.get(None, 0) + bundled_demand
         return requirements
@@ -695,6 +722,211 @@ class KVCacheCoordinator(ABC):
             if blocks:
                 released[group_id] = blocks
         return released
+
+    def _bundled_managers(self) -> list[SingleTypeKVCacheManager]:
+        return [
+            manager
+            for manager in self.single_type_managers
+            if manager.bundle_allocator is not None
+        ]
+
+    def _private_bundle(
+        self, request_id: str, first_page: int, end_page: int
+    ) -> list[KVCacheBlock] | None:
+        """Return the bundle blocks of ``[first_page, end_page)`` if private.
+
+        Private means every bundled group maps each position to the same block
+        and nothing but those groups references it.
+        """
+        managers = self._bundled_managers()
+        if not managers or any(
+            len(manager.req_to_blocks.get(request_id, ())) < end_page
+            for manager in managers
+        ):
+            return None
+        rows = [manager.req_to_blocks[request_id] for manager in managers]
+        reference = rows[0][first_page:end_page]
+        for row in rows[1:]:
+            if any(a is not b for a, b in zip(row[first_page:end_page], reference)):
+                return None
+        if any(block.is_null or block.ref_cnt != len(managers) for block in reference):
+            return None
+        return reference
+
+    def get_unified_kv_c4a_layout(
+        self, request_id: str, num_prompt_tokens: int
+    ) -> tuple[int, int, tuple[int, ...]] | None:
+        """Return ``(h, n, block_ids)`` of a request's private C4A bundle.
+
+        ``h`` is the external cache-hit prefix and ``n`` the prompt page count;
+        ``block_ids`` covers ``[h, n)``. None when the bundle is not private
+        or not uniform, in which case it must not be regrouped.
+        """
+        managers = self._bundled_managers()
+        if self.bundle_allocator is None or not managers:
+            return None
+        block_sizes = {manager.block_size for manager in managers}
+        if len(block_sizes) != 1:
+            return None
+        num_pages = cdiv(num_prompt_tokens, block_sizes.pop())
+        first_page = self.bundle_allocator.hit_prefix(request_id)
+        if first_page >= num_pages:
+            return None
+        blocks = self._private_bundle(request_id, first_page, num_pages)
+        if blocks is None:
+            return None
+        return first_page, num_pages, tuple(block.block_id for block in blocks)
+
+    def permute_unified_kv_pages(
+        self, request: Request, plan: "C4APermutationPlan"
+    ) -> None:
+        """Apply a producer C4A permutation to the block tables and hash keys.
+
+        The worker already moved the bytes, so after this every group's row
+        and every prefix-cache key again names the block holding its page.
+        """
+        request_id = request.request_id
+        h, n = plan.first_private_page, plan.num_pages
+        group_by_layer = {
+            layer_name: group_id
+            for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups)
+            for layer_name in group.layer_names
+        }
+        managers = self._bundled_managers()
+        targets = [
+            self.single_type_managers[group_by_layer[layer_name]]
+            for layer_name in plan.swap_a
+        ]
+        if {id(manager) for manager in targets} != {id(m) for m in managers}:
+            raise ValueError("C4A permutation must cover exactly the bundled groups")
+        if self._private_bundle(request_id, h, n) is None:
+            raise ValueError(
+                f"C4A bundle of request {request_id!r} is not private over [{h}, {n})"
+            )
+        key_swaps: list[
+            tuple[
+                BlockHashWithGroupId | None,
+                KVCacheBlock,
+                BlockHashWithGroupId | None,
+                KVCacheBlock,
+            ]
+        ] = []
+        row_swaps: list[tuple[list[KVCacheBlock], list[int], list[int]]] = []
+        for layer_name, manager in zip(plan.swap_a, targets):
+            row = manager.req_to_blocks[request_id]
+            swap_a = plan.swap_a[layer_name].tolist()
+            swap_b = plan.swap_b[layer_name].tolist()
+            row_swaps.append((row, swap_a, swap_b))
+            num_cached = manager.num_cached_block.get(request_id, 0)
+            if not manager.enable_caching or not num_cached:
+                continue
+            block_hashes: BlockHashList = request.block_hashes
+            if manager.block_size != self.block_pool.hash_block_size:
+                block_hashes = BlockHashListWithBlockSize(
+                    request.block_hashes,
+                    self.block_pool.hash_block_size,
+                    manager.block_size,
+                )
+            # A key is its page hash followed by the group id.
+            suffix = make_block_hash_with_group_id(
+                BlockHash(b""), manager.kv_cache_group_id
+            )
+            for a, b in zip(swap_a, swap_b):
+                # A page's key moves with its bytes; the partial tail has none.
+                key_swaps.append(
+                    (
+                        block_hashes[a] + suffix if a < num_cached else None,
+                        row[a],
+                        block_hashes[b] + suffix if b < num_cached else None,
+                        row[b],
+                    )
+                )
+        for row, swap_a, swap_b in row_swaps:
+            for a, b in zip(swap_a, swap_b):
+                row[a], row[b] = row[b], row[a]
+        if key_swaps:
+            self.block_pool.swap_block_keys(key_swaps)
+        self._assert_no_block_aliasing(request_id)
+
+    def evict_unified_kv_c4a_keys(
+        self, request_id: str, first_page: int, end_page: int
+    ) -> int:
+        """Drop every prefix-cache key on a request's C4A bundle positions.
+
+        Used when the workers may have regrouped the bytes but the scheduler
+        never applied the matching plan. Returns the number of blocks touched.
+        """
+        block_ids = {
+            block.block_id
+            for manager in self._bundled_managers()
+            for block in manager.req_to_blocks.get(request_id, ())[first_page:end_page]
+            if not block.is_null
+        }
+        if block_ids:
+            self.block_pool.evict_blocks(block_ids)
+        return len(block_ids)
+
+    def evict_block_keys(self, slots: Iterable[tuple[int, int]]) -> int:
+        """Evict the key of each overwritten ``(group_id, block_id)`` slot.
+
+        Returns the number of keys evicted.
+        """
+        evicted = 0
+        for group_id, block_id in slots:
+            if not 0 <= group_id < len(self.single_type_managers):
+                raise IndexError(f"unknown KV cache group {group_id}")
+            pool = self.single_type_managers[group_id].block_pool
+            if not 0 <= block_id < len(pool.blocks):
+                raise IndexError(
+                    f"block {block_id} is outside KV cache group {group_id}'s pool"
+                )
+            evicted += pool.evict_block_group_keys(block_id, group_id)
+        return evicted
+
+    def restore_block_keys(self, request: Request, group_ids: Sequence[int]) -> int:
+        """Re-register missing keys of a request's held full prompt blocks.
+
+        The caller guarantees every such block again holds its page's bytes;
+        keys still present are left alone.
+
+        Returns the number of keys registered.
+        """
+        restored = 0
+        for group_id in group_ids:
+            manager = self.single_type_managers[group_id]
+            pool = manager.block_pool
+            blocks = manager.req_to_blocks.get(request.request_id, [])
+            num_full = min(len(blocks), request.num_prompt_tokens // manager.block_size)
+            if num_full == 0:
+                continue
+            hashes = (
+                request.block_hashes
+                if manager.block_size == pool.hash_block_size
+                else BlockHashListWithBlockSize(
+                    request.block_hashes, pool.hash_block_size, manager.block_size
+                )
+            )
+            mask = [
+                not block.is_null
+                and block.block_id > 0
+                and not pool.cached_block_hash_to_block.contain(
+                    make_block_hash_with_group_id(hashes[page], group_id),
+                    block.block_id,
+                )
+                for page, block in enumerate(blocks[:num_full])
+            ]
+            if any(mask):
+                pool.cache_full_blocks(
+                    request,
+                    blocks,
+                    0,
+                    num_full,
+                    manager.block_size,
+                    group_id,
+                    block_mask=mask,
+                )
+                restored += sum(mask)
+        return restored
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         """

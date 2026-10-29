@@ -68,15 +68,18 @@ def drain_archive_remaps(*, wait: bool = False) -> None:
     drainers = {}
     for provider in tuple(_ARCHIVE_STAGING_PROVIDERS):
         coordinator = provider.pending_remap_coordinator()
-        if coordinator is None or not coordinator.has_pending:
+        if coordinator is None:
             continue
         previous = drainers.get(id(coordinator))
         # The registry shares the coordinator with host-only layers too;
         # only a peer-enabled layer can poll its shared completion stream.
-        if previous is None or previous.peer_fetch_session is None:
-            drainers[id(coordinator)] = provider
-    for provider in drainers.values():
-        provider.drain_pending_remaps(wait=wait)
+        if previous is None or previous[0].peer_fetch_session is None:
+            drainers[id(coordinator)] = (provider, coordinator)
+    # Every layer shares one coordinator, and has_pending snapshots the
+    # native ledger, so ask once per coordinator.
+    for provider, coordinator in drainers.values():
+        if coordinator.has_pending:
+            provider.drain_pending_remaps(wait=wait)
 
 
 # Debug-only fetch telemetry: when UNIFIED_KV_FETCH_TRACE names a file, each
@@ -996,7 +999,7 @@ class UnifiedKVStagingProvider:
         self._pending_remap_coordinator = pending_remap_coordinator
         from vllm.v1.unified_kv.config import get_unified_kv_config
 
-        if get_unified_kv_config().archive_enabled:
+        if get_unified_kv_config().archive_transport_enabled:
             _ARCHIVE_STAGING_PROVIDERS.add(self)
         self._pending_descriptor_keys: dict[tuple[int, int], list[object]] = {}
         self._slot_id_buffers: dict[

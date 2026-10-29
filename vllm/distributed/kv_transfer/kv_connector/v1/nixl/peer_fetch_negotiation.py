@@ -122,6 +122,8 @@ class PeerFetchNegotiator:
         # UKV_FAULT_UNKNOWN_REQUEST_ID; the shadow is replayed into every host
         # when its build completes. Guards _hosts/_ready_payloads too.
         self._page_table: dict[int, Any] = {}
+        # UNIFIED_KV_PAGE_HASH: install-time page hashes of installed requests.
+        self._page_hash_history: dict[int, dict[tuple[int, int], str]] = {}
         # A request id is mutable in exactly one consumer host. Installs can
         # arrive before this binding exists; they remain in the shadow table
         # until the owner session is READY and has claimed the request.
@@ -907,13 +909,13 @@ class PeerFetchNegotiator:
         (group, source block id); a mismatch means the bytes the consumer
         received for that page are not the bytes the producer holds.
 
-        Each install also re-hashes every page installed by earlier requests:
-        a page whose bytes change while it is still installed has been written
-        by someone other than its owner, which nothing in the allocator allows.
+        Without pool conservation each install also re-hashes every page of
+        the requests still installed: a page whose bytes change while it is
+        still installed has been written by someone other than its owner,
+        which nothing in the allocator allows. Conservation writebacks do
+        rewrite installed pages, so there the check is skipped.
         """
-        history = getattr(self, "_page_hash_history", None)
-        if history is None:
-            history = self._page_hash_history = {}
+        history = self._page_hash_history
         groups = self._worker.kv_cache_config.kv_cache_groups
 
         def hash_page(group_id: int, block_id: int) -> str | None:
@@ -923,20 +925,23 @@ class PeerFetchNegotiator:
                 return None
             return page_sha256(tensor, block_id)
 
-        for (old_req, key), old_sha in list(history.items()):
-            group_id, block_id = key
-            current = hash_page(group_id, block_id)
-            if current is not None and current != old_sha:
-                logger.warning(
-                    "ukvhash-mutated: req=%s group=%d src=%d sha %s -> %s "
-                    "while installed (detected at install of req=%s)",
-                    old_req,
-                    group_id,
-                    block_id,
-                    old_sha,
-                    current,
-                    prefill_request_id,
-                )
+        for old_req, pages in history.items():
+            for (group_id, block_id), old_sha in pages.items():
+                current = hash_page(group_id, block_id)
+                if current is not None and current != old_sha:
+                    logger.warning(
+                        "ukvhash-mutated: req=%s group=%d src=%d sha %s -> %s "
+                        "while installed (detected at install of req=%s)",
+                        old_req,
+                        group_id,
+                        block_id,
+                        old_sha,
+                        current,
+                        prefill_request_id,
+                    )
+        pages = {} if self._conserve_pool else history.setdefault(
+            prefill_request_id, {}
+        )
 
         for group_id, group in enumerate(groups):
             if group_id >= len(block_ids):
@@ -956,7 +961,7 @@ class PeerFetchNegotiator:
                 sha = hash_page(group_id, block_id)
                 if sha is None:
                     continue
-                history[(prefill_request_id, (group_id, block_id))] = sha
+                pages[(group_id, block_id)] = sha
                 logger.info(
                     "ukvhash: req=%s group=%d idx=%d src=%d sha=%s",
                     prefill_request_id,
@@ -1348,6 +1353,7 @@ class PeerFetchNegotiator:
                         prefill_request_id,
                     )
                 self._page_table.pop(int(prefill_request_id), None)
+                self._page_hash_history.pop(int(prefill_request_id), None)
                 self._request_owners.pop(int(prefill_request_id), None)
                 self._request_generations.pop(int(prefill_request_id), None)
                 self._owner_bind_sent.discard(int(prefill_request_id))
@@ -1398,23 +1404,48 @@ class PeerFetchNegotiator:
         for host in list(self._hosts.values()):
             host.check_alive()
 
-    def drain_swapped_block_rings(self) -> tuple[tuple[int, ...], bool]:
-        """Drain every hosted engine's producer-APC eviction ring.
+    def request_rows(self, prefill_request_id: int) -> dict[str, Any]:
+        """Read one installed request's current rows (arrays), by layer name.
 
-        Returns the union of newly writeback-swapped block ids and whether
-        any engine reported ring overflow (lost entries → caller must
-        conservatively clear the producer-side prefix cache).
+        Raises:
+            KeyError: If no hosted engine has the request installed.
         """
         with self._hosts_lock:
+            hosts = [h for h in self._hosts.values() if h.installs(prefill_request_id)]
+        if len(hosts) != 1:
+            raise KeyError(
+                f"prefill request {prefill_request_id} is installed on "
+                f"{len(hosts)} peer-fetch engines"
+            )
+        rows = hosts[0].request_rows(prefill_request_id)
+        layer_index_by_name = self.packed_layout().layer_index_by_name
+        if len(rows) != len(layer_index_by_name):
+            raise KeyError(
+                f"prefill request {prefill_request_id} has {len(rows)} row "
+                f"layers, not {len(layer_index_by_name)}"
+            )
+        return {name: rows[ordinal] for name, ordinal in layer_index_by_name.items()}
+
+    def drain_swapped_block_rings(
+        self,
+    ) -> tuple[tuple[tuple[int, int], ...], bool]:
+        """Drain every hosted engine's producer-APC eviction ring.
+
+        Returns the newly overwritten ``(layer_ordinal, block_id)`` slots and
+        whether any engine reported ring overflow (lost entries → caller must
+        conservatively clear the producer-side prefix cache).
+        """
+        from vllm.v1.unified_kv.peer_fetch import decode_swapped_ring_entry
+
+        with self._hosts_lock:
             hosts = list(self._hosts.values())
-        ids: list[int] = []
+        slots: list[tuple[int, int]] = []
         overflowed = False
         for host in hosts:
-            host_ids, host_overflowed = host.drain_swapped_block_ring()
-            if host_ids:
-                ids.extend(host_ids)
+            entries, host_overflowed = host.drain_swapped_block_ring()
+            slots.extend(decode_swapped_ring_entry(entry) for entry in entries)
             overflowed = overflowed or host_overflowed
-        return tuple(ids), overflowed
+        return tuple(slots), overflowed
 
     # --- routing and teardown ------------------------------------------- #
 

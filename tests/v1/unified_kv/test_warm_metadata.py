@@ -193,22 +193,22 @@ def test_worker_metadata_aggregate_unions_tp_candidates():
     ]
 
 
-def test_swapped_block_ids_union_and_overflow_across_ranks():
-    """Any rank's swapped-block report poisons the shared logical block."""
+def test_swapped_blocks_union_and_overflow_across_ranks():
+    """Any rank's overwritten-slot report poisons the shared logical slot."""
     first = UnifiedKVWarmPageWorkerMetadata.from_candidates(
-        {}, swapped_block_ids=(5, 9)
+        {}, swapped_blocks=((1, 5), (2, 9))
     )
     second = UnifiedKVWarmPageWorkerMetadata.from_candidates(
-        {}, swapped_block_ids=(9, 12), swapped_ring_overflowed=True
+        {}, swapped_blocks=((2, 9), (1, 9)), swapped_ring_overflowed=True
     )
 
     merged = first.aggregate(second)
 
-    assert merged.swapped_block_ids == (5, 9, 12)
+    assert merged.swapped_blocks == ((1, 5), (1, 9), (2, 9))
     assert merged.swapped_ring_overflowed is True
     # Defaults stay inert for workers that never enabled producer APC.
     plain = UnifiedKVWarmPageWorkerMetadata.from_candidates({})
-    assert plain.swapped_block_ids == ()
+    assert plain.swapped_blocks == ()
     assert plain.swapped_ring_overflowed is False
     assert first.aggregate(plain).swapped_ring_overflowed is False
 

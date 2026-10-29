@@ -285,6 +285,11 @@ class UnifiedKVConfig:
     # default. Producer-side halves remain separately switchable for diagnosis.
     producer_region_split: bool = True
     producer_bundle_alloc: bool = True
+    # Regroup each producer request's private C4A pages by layer before its
+    # block ids are published: cold pages move to the leading bundle blocks
+    # and warm pages to the trailing ones, so the initial warm release frees
+    # whole bundle blocks. Effective only under use_producer_c4a_permutation.
+    producer_c4a_permute: bool = False
     # Producer-side APC: allow the native prefix cache to run on the producer
     # (prefill) engine in unified KV P/D mode. Gates every producer-APC
     # behavior: the conservation prefix-caching rejection is waived, and
@@ -337,6 +342,22 @@ class UnifiedKVConfig:
     # auto: stream for one-row-per-token layouts (DeepSeek V3.2 / GLM-5),
     # inline for DeepSeek V4.
     token_buffer_fill: UnifiedKVTokenBufferFill = "auto"
+    # Conservation restore on request completion: before the producer frees a
+    # request, copy each full prompt page that consumer writebacks displaced
+    # back into its home slot and re-register its prefix-cache keys. Rides
+    # the archive transport. When UNIFIED_KV_APC_RESTORE is unset, consumers
+    # enable it and producers enable it with producer APC; a consumer starts
+    # one only for requests whose producer reported that it serves restores.
+    apc_restore: bool = False
+    apc_restore_max_inflight: int = 64
+    # A restore spans several producer steps, which take ~1s each under
+    # prefill load; it runs after the response, so it may wait that long.
+    apc_restore_timeout_s: float = 10.0
+
+    @property
+    def archive_transport_enabled(self) -> bool:
+        """Whether the decode-to-producer archive channel must run."""
+        return self.archive_enabled or self.apc_restore
 
     def __post_init__(self) -> None:
         if self.page_placement not in _PAGE_PLACEMENTS:
@@ -404,6 +425,8 @@ class UnifiedKVConfig:
             )
         if self.archive_enabled and not self.enabled:
             raise ValueError("UNIFIED_KV_ARCHIVE_ENABLED requires UNIFIED_KV=1.")
+        if self.producer_c4a_permute and not self.enabled:
+            raise ValueError("UNIFIED_KV_PRODUCER_C4A_PERMUTE requires UNIFIED_KV=1.")
         if not math.isfinite(self.archive_timeout_s) or self.archive_timeout_s <= 0:
             raise ValueError(
                 "UNIFIED_KV_ARCHIVE_TIMEOUT_S must be finite and positive, got "
@@ -414,6 +437,20 @@ class UnifiedKVConfig:
         self._validate_eviction_policy()
         self._validate_token_buffer()
         self._validate_staging_addressing()
+        if self.apc_restore and not (self.enabled and self.conserve_pool):
+            raise ValueError(
+                "UNIFIED_KV_APC_RESTORE requires UNIFIED_KV=1 and pool conservation."
+            )
+        if self.apc_restore_max_inflight <= 0:
+            raise ValueError("UNIFIED_KV_APC_RESTORE_MAX_INFLIGHT must be positive.")
+        if (
+            not math.isfinite(self.apc_restore_timeout_s)
+            or self.apc_restore_timeout_s <= 0
+        ):
+            raise ValueError(
+                "UNIFIED_KV_APC_RESTORE_TIMEOUT_S must be finite and positive, got "
+                f"{self.apc_restore_timeout_s}."
+            )
         if self.producer_apc and self.role != "producer":
             # Not an error: the producer scheduler legitimately builds a
             # consumer-view copy via replace(role="consumer") when deriving
@@ -907,6 +944,31 @@ def use_c4a_bundle_allocator(config: UnifiedKVConfig) -> bool:
     )
 
 
+def producer_c4a_permutation_disabled_reason(config: UnifiedKVConfig) -> str | None:
+    """Return why the producer C4A permutation is off, or None when it is on."""
+    if not config.producer_c4a_permute:
+        return "UNIFIED_KV_PRODUCER_C4A_PERMUTE=0"
+    if not config.enabled:
+        return "UNIFIED_KV=0"
+    if config.role != "producer":
+        return f"role={config.role}"
+    if not config.conserve_pool:
+        return "UNIFIED_KV_CONSERVE_POOL=0"
+    if not use_c4a_bundle_allocator(config):
+        return "C4A bundle allocator is off"
+    return None
+
+
+def use_producer_c4a_permutation(config: UnifiedKVConfig) -> bool:
+    """Return whether producer C4A pages are regrouped before publication.
+
+    The regrouping only pays off when the initial warm release really returns
+    memory (conservation) and when one physical block serves every C4A layer
+    (the bundle allocator); everywhere else it is a no-op that must stay off.
+    """
+    return producer_c4a_permutation_disabled_reason(config) is None
+
+
 def use_producer_prefill_window_recycling(config: UnifiedKVConfig) -> bool:
     """Return whether bounded-window blocks need producer-local recycling.
 
@@ -945,9 +1007,22 @@ def _parse_unified_kv_config(
 ) -> UnifiedKVConfig:
     """Parse Unified KV configuration from an environment mapping."""
     enabled = _parse_bool(env, "UNIFIED_KV", default=False)
+    role = _parse_role(env)
+    conserve_pool = _parse_bool(env, "UNIFIED_KV_CONSERVE_POOL", default=True)
+    producer_apc = _parse_bool(env, "UNIFIED_KV_PRODUCER_APC", default=False)
+    apc_restore = _parse_optional_bool(env, "UNIFIED_KV_APC_RESTORE")
+    if apc_restore is None:
+        # A conserving consumer restores only toward producers that serve
+        # restores, which a conserving producer does whenever its prefix
+        # cache is on: without restore that cache keeps ~one page per prompt.
+        apc_restore = (
+            enabled
+            and conserve_pool
+            and (role == "consumer" or (role == "producer" and producer_apc))
+        )
     return UnifiedKVConfig(
         enabled=enabled,
-        role=_parse_role(env),
+        role=role,
         page_placement=_parse_page_placement(env),
         resident_page_ratio=_parse_ratio(env),
         warm_policy=_parse_policy(env),
@@ -999,7 +1074,7 @@ def _parse_unified_kv_config(
         full_cudagraph_decode=_parse_bool(
             env, "UNIFIED_KV_FULL_CUDAGRAPH_DECODE", default=True
         ),
-        conserve_pool=_parse_bool(env, "UNIFIED_KV_CONSERVE_POOL", default=True),
+        conserve_pool=conserve_pool,
         row_metadata_max_bytes=_parse_nonnegative_int(
             env, "UNIFIED_KV_ROW_METADATA_MAX_BYTES", _DEFAULT_ROW_METADATA_MAX_BYTES
         ),
@@ -1049,7 +1124,10 @@ def _parse_unified_kv_config(
         producer_bundle_alloc=_parse_bool(
             env, "UNIFIED_KV_PRODUCER_BUNDLE_ALLOC", default=True
         ),
-        producer_apc=_parse_bool(env, "UNIFIED_KV_PRODUCER_APC", default=False),
+        producer_c4a_permute=_parse_bool(
+            env, "UNIFIED_KV_PRODUCER_C4A_PERMUTE", default=False
+        ),
+        producer_apc=producer_apc,
         prefix_cache_ratio=_parse_float(env, "UNIFIED_KV_PREFIX_CACHE_RATIO", 0.0),
         archive_enabled=_parse_bool(env, "UNIFIED_KV_ARCHIVE_ENABLED", default=False),
         archive_timeout_s=_parse_float(env, "UNIFIED_KV_ARCHIVE_TIMEOUT_S", 3.0),
@@ -1093,5 +1171,12 @@ def _parse_unified_kv_config(
             _parse_choice(
                 env, "UNIFIED_KV_TOKEN_BUFFER_FILL", "auto", _TOKEN_BUFFER_FILLS
             ),
+        ),
+        apc_restore=apc_restore,
+        apc_restore_max_inflight=_parse_positive_int(
+            env, "UNIFIED_KV_APC_RESTORE_MAX_INFLIGHT", 64
+        ),
+        apc_restore_timeout_s=_parse_float(
+            env, "UNIFIED_KV_APC_RESTORE_TIMEOUT_S", 10.0
         ),
     )
