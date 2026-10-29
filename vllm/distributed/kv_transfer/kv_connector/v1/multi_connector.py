@@ -684,11 +684,41 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     return pending
         return None
 
-    def apply_peer_fetch_installs_now(self, installs, removals) -> None:
+    def apply_peer_fetch_installs_now(
+        self, installs, removals, export_holds=None
+    ) -> None:
         for connector in self._connectors:
             apply_now = getattr(connector, "apply_peer_fetch_installs_now", None)
             if apply_now is not None:
-                apply_now(installs, removals)
+                apply_now(installs, removals, export_holds)
+
+    def on_unified_kv_handoff(self, prefix: object) -> bool:
+        queued = False
+        for connector in self._connectors:
+            queued = connector.on_unified_kv_handoff(prefix) or queued
+        return queued
+
+    def on_unified_kv_checkpoint_tail(self, tail: object) -> bool:
+        # The first taker owns the lease.
+        return any(
+            connector.on_unified_kv_checkpoint_tail(tail)
+            for connector in self._connectors
+        )
+
+    def hold_peer_fetch_binding(self, request_id: str) -> None:
+        for connector in self._connectors:
+            connector.hold_peer_fetch_binding(request_id)
+
+    def pop_pending_handoff_exports(self) -> tuple[object | None, ...] | None:
+        # Per child, so each worker-side child gets back its own exports.
+        pending = tuple(c.pop_pending_handoff_exports() for c in self._connectors)
+        return pending if any(p is not None for p in pending) else None
+
+    def submit_handoff_exports_now(self, exports: object) -> None:
+        assert isinstance(exports, tuple)
+        for connector, child in zip(self._connectors, exports, strict=True):
+            if child is not None:
+                connector.submit_handoff_exports_now(child)
 
     def advance_unified_kv_archives(
         self, kv_cache_manager, requests, reserved_blocks

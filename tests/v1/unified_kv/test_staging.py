@@ -17,6 +17,7 @@ from vllm.v1.unified_kv.staging import (
     WorkerStagingWorkspace,
     chunk_requests_to_capacity,
     compute_staging_geometry,
+    max_decode_rows_per_step,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -129,6 +130,61 @@ def test_default_cap_is_ample_for_planned_matrix():
         assert geometry.total_bytes < DEFAULT_CAP // 32
 
 
+# DeepSeek V4 Flash decode on AgentX: max_num_seqs=128, graphs captured up to 128.
+_CAPTURE_SIZES_128 = [1, 2, 4, *range(8, 129, 8)]
+
+
+@pytest.mark.parametrize(
+    "max_num_seqs,decode_query_len,max_num_batched_tokens,capture_sizes,expected",
+    [
+        (128, 1, 8192, _CAPTURE_SIZES_128, 128),
+        # A step of 105 requests replays the 112 graph, so 115 seqs need 120.
+        (115, 1, 8192, _CAPTURE_SIZES_128, 120),
+        # Above the largest capture size the batch runs unpadded.
+        (200, 1, 8192, _CAPTURE_SIZES_128, 200),
+        (128, 1, 8192, [], 128),
+        (64, 2, 8192, _CAPTURE_SIZES_128, 128),
+        (1024, 1, 512, [], 512),
+    ],
+)
+def test_decode_rows_cover_the_padded_scheduler_batch(
+    max_num_seqs, decode_query_len, max_num_batched_tokens, capture_sizes, expected
+):
+    assert (
+        max_decode_rows_per_step(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_num_batched_tokens,
+            decode_query_len=decode_query_len,
+            cudagraph_capture_sizes=capture_sizes,
+        )
+        == expected
+    )
+
+
+def test_unset_cap_sizes_the_arena_to_the_decode_rows():
+    geometry = _geometry(
+        max_model_len=262144, max_decode_rows=128, staging_max_bytes=None
+    )
+
+    assert geometry.required_pages == geometry.capacity_pages == 128 * 512
+    assert geometry.max_pages_per_request == 512
+    assert geometry.total_bytes == 128 * 512 * PAGE_BYTES_16
+    # The 640 MiB the AgentX runs needed covers it; the old 512 MiB did not.
+    assert geometry.total_bytes <= 640 * 1024 * 1024
+    with pytest.raises(StagingOverflowError):
+        _geometry(max_model_len=262144, max_decode_rows=128)
+
+
+def test_explicit_cap_above_the_requirement_does_not_grow_the_arena():
+    geometry = _geometry(
+        max_model_len=262144,
+        max_decode_rows=128,
+        staging_max_bytes=640 * 1024 * 1024,
+    )
+
+    assert geometry.capacity_pages == 128 * 512
+
+
 # ---------------------------------------------------------------------------
 # Startup validation (fail closed)
 # ---------------------------------------------------------------------------
@@ -157,6 +213,7 @@ def test_startup_fails_closed_and_reports_required_bytes():
         {"max_model_len": 0},
         {"index_topk": 0},
         {"staging_max_bytes": 0},
+        {"max_decode_rows": 0},
     ],
 )
 def test_non_positive_geometry_rejected(kwargs):

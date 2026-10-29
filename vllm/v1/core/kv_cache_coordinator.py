@@ -35,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 from vllm.v1.unified_kv.bundle_allocator import C4ABundleAllocator
 from vllm.v1.unified_kv.config import (
+    STORE_EXPORT_TAIL_INTERVAL,
     default_prefix_cache_retention_interval,
     get_unified_kv_config,
     use_c4a_bundle_allocator,
@@ -95,6 +96,20 @@ def _validate_prefix_cache_retention_interval(
             "must be non-negative and a multiple of scheduler_block_size "
             f"({scheduler_block_size})."
         )
+
+
+class CheckpointPin(NamedTuple):
+    """The window and state tails of one prompt checkpoint, pinned in the step
+    whose forward computes them."""
+
+    request: Request
+    # The checkpoint boundary, in tokens.
+    segment: int
+    # Per group, the block id of each pinned page (empty for other groups).
+    block_ids: tuple[dict[int, int], ...]
+    pins: list[tuple[BlockPool, KVCacheBlock]]
+    # Selected pages that had no block to pin.
+    missing_pages: int
 
 
 class KVCacheCoordinator(ABC):
@@ -211,6 +226,13 @@ class KVCacheCoordinator(ABC):
             if bundled_group_ids
             else None
         )
+        if (
+            self.bundle_allocator is not None
+            and not self.bundle_allocator.external_hits
+        ):
+            # install_hit_blocks requires every sibling's hit at a position to
+            # be the same block; with external hits each layer keeps its own.
+            self.block_pool.set_bundle_group_ids(bundled_group_ids)
         manager_block_pools = tuple(
             self.block_pool.get_or_create_namespace(
                 group_policy.group_id,
@@ -284,6 +306,47 @@ class KVCacheCoordinator(ABC):
             self.retention_interval = default_prefix_cache_retention_interval(
                 unified_kv_config, self.scheduler_block_size
             )
+
+        # References held by checkpoint pins (a subset of _export_pins).
+        self._checkpoint_pins: Counter[int] = Counter()
+        # Checkpoint tails a store-exporting producer pins as it computes them,
+        # until the store copy of each finished reading (see
+        # pin_checkpoint_tails); 0 disables.
+        self.checkpoint_interval = 0
+        self._checkpoint_group_ids = tuple(
+            group_id
+            for group_id, manager in enumerate(self.single_type_managers)
+            if isinstance(manager, SlidingWindowManager)
+        )
+        if (
+            enable_caching
+            and unified_kv_config.store_checkpoint_step_write
+            and unified_kv_config.role == "producer"
+            and self._checkpoint_group_ids
+        ):
+            if STORE_EXPORT_TAIL_INTERVAL % self.scheduler_block_size:
+                logger.warning(
+                    "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE disabled: the "
+                    "checkpoint interval %d is not a multiple of the "
+                    "scheduler block size %d",
+                    STORE_EXPORT_TAIL_INTERVAL,
+                    self.scheduler_block_size,
+                )
+            else:
+                self.checkpoint_interval = STORE_EXPORT_TAIL_INTERVAL
+                # Nothing writes a window or state block once computed (the
+                # consumer's writebacks only land on C4A pages), so a block
+                # held only by checkpoint pins may serve a local hit.
+                # Otherwise a follow-up turn arriving while its prompt's
+                # tails are still pinned loads the same prefix from the store
+                # into fresh blocks. Other export pins keep blocking hits: a
+                # hit on a C4A page lets the hitting request's consumer
+                # rewrite it under the export.
+                self.block_pool.reader_pins = self._checkpoint_pins
+        # Per request, the last checkpoint considered and the pins not yet
+        # taken by take_checkpoint_pins.
+        self._checkpoint_cursor: dict[str, int] = {}
+        self._pending_checkpoint_pins: dict[str, list[CheckpointPin]] = {}
 
         # Packed regions reuse one block's byte range and rely on block
         # ownership to keep them apart, so an aliasing bug shows up as two
@@ -688,8 +751,160 @@ class KVCacheCoordinator(ABC):
         Args:
             request_id: The request ID.
         """
+        self._drop_checkpoint_pins(request_id)
         for manager in self.single_type_managers:
             manager.free(request_id)
+
+    def pin_checkpoint_tails(
+        self, request: Request, num_computed_tokens: int, num_cached_tokens: int
+    ) -> None:
+        """Pin the window tails of the prompt checkpoints this step computes.
+
+        A checkpoint every ``checkpoint_interval`` tokens keeps the window and
+        state groups' tail below it so a prompt sharing only that prefix can
+        hit. Nothing rewrites a tail once computed, but the window frees its
+        blocks a chunk later, and any allocation may then take them; the pin
+        keeps them until a store copy finished reading. Only checkpoints in
+        ``(num_computed_tokens, num_cached_tokens]``, the tokens this step's
+        forward writes, are pinned: tokens a connector loads are not
+        necessarily in every tail block.
+        """
+        interval = self.checkpoint_interval
+        if not interval:
+            return
+        request_id = request.request_id
+        done = self._checkpoint_cursor.get(request_id)
+        if done is None:
+            done = num_computed_tokens // interval * interval
+        lookahead = max(
+            self.single_type_managers[group_id].block_size
+            if self.single_type_managers[group_id].use_eagle
+            else 0
+            for group_id in self._checkpoint_group_ids
+        )
+        last = (
+            min(num_cached_tokens - lookahead, request.num_prompt_tokens)
+            // interval
+            * interval
+        )
+        self._checkpoint_cursor[request_id] = max(done, last)
+        if last <= done:
+            return
+        pending = self._pending_checkpoint_pins.setdefault(request_id, [])
+        for segment in range(done + interval, last + 1, interval):
+            pending.append(self._pin_checkpoint(request, segment))
+
+    def _pin_checkpoint(self, request: Request, segment: int) -> CheckpointPin:
+        interval = self.checkpoint_interval
+        chosen: dict[int, tuple[BlockPool, KVCacheBlock]] = {}
+        block_ids: list[dict[int, int]] = []
+        missing = 0
+        for group_id, manager in enumerate(self.single_type_managers):
+            ids: dict[int, int] = {}
+            block_ids.append(ids)
+            if group_id not in self._checkpoint_group_ids:
+                continue
+            block_size = manager.block_size
+            end = segment // block_size + (1 if manager.use_eagle else 0)
+            start = max(0, end - interval // block_size)
+            mask = manager.reachable_block_mask(
+                start_block=start,
+                end_block=end,
+                alignment_tokens=self.scheduler_block_size,
+                kv_cache_spec=manager.kv_cache_spec,
+                use_eagle=manager.use_eagle,
+                retention_interval=interval,
+            )
+            row = manager.req_to_blocks.get(request.request_id, ())
+            for page in range(start, end):
+                if mask is not None and not mask[page - start]:
+                    continue
+                block = row[page] if page < len(row) else None
+                if block is None or block.is_null:
+                    missing += 1
+                    continue
+                ids[page] = block.block_id
+                chosen.setdefault(id(block), (manager.block_pool, block))
+        pins = list(chosen.values())
+        for pool, block in pins:
+            pool.touch([block])
+            self._export_pins[id(block)] += 1
+            self._checkpoint_pins[id(block)] += 1
+        return CheckpointPin(request, segment, tuple(block_ids), pins, missing)
+
+    def take_checkpoint_pins(self) -> list[CheckpointPin]:
+        """Hand over every checkpoint pin taken since the last call.
+
+        The caller owns them and must eventually pass their ``pins`` to
+        :meth:`release_checkpoint_blocks`.
+        """
+        if not self._pending_checkpoint_pins:
+            return []
+        pins = [
+            pin for pending in self._pending_checkpoint_pins.values() for pin in pending
+        ]
+        self._pending_checkpoint_pins.clear()
+        return pins
+
+    def probe_cache_hit(
+        self, request: Request, num_local_hit: int
+    ) -> tuple[int, Counter[str]] | None:
+        """Diagnostics (UNIFIED_KV_HIT_PROBE): how far a local hit would
+        reach if held blocks could serve it, and who holds those in between.
+
+        Returns:
+            None without ``require_free_cache_hits``; else the reach, and
+            per holder ("request", "export", "checkpoint") the held blocks
+            between ``num_local_hit`` and it.
+        """
+        pools = [self.block_pool, *self.block_pool.namespace_pools.values()]
+        saved = [pool.require_free_cache_hits for pool in pools]
+        if not any(saved):
+            return None
+        for pool in pools:
+            pool.require_free_cache_hits = False
+        try:
+            blocks, reach = self.find_longest_cache_hit(
+                request.block_hashes, request.num_tokens - 1
+            )
+        finally:
+            for pool, value in zip(pools, saved, strict=True):
+                pool.require_free_cache_hits = value
+        holders: Counter[str] = Counter()
+        for manager, row in zip(self.single_type_managers, blocks, strict=True):
+            first = num_local_hit // manager.block_size
+            for block in row[first : reach // manager.block_size]:
+                if block.is_null or block.ref_cnt == 0:
+                    continue
+                checkpoint = self._checkpoint_pins[id(block)]
+                export = self._export_pins[id(block)] - checkpoint
+                if block.ref_cnt > checkpoint + export:
+                    holders["request"] += 1
+                elif export:
+                    holders["export"] += 1
+                else:
+                    holders["checkpoint"] += 1
+        return reach, holders
+
+    def _drop_checkpoint_pins(self, request_id: str) -> None:
+        # A request freed before its pins were taken (preempted in the step
+        # that scheduled it) never computes them.
+        self._checkpoint_cursor.pop(request_id, None)
+        for pin in self._pending_checkpoint_pins.pop(request_id, ()):
+            self.release_checkpoint_blocks(pin.pins)
+
+    def release_checkpoint_blocks(
+        self, pins: Iterable[tuple[BlockPool, KVCacheBlock]]
+    ) -> None:
+        """Drop the references :meth:`pin_checkpoint_tails` took."""
+        pins = list(pins)
+        for _, block in pins:
+            remaining = self._checkpoint_pins[id(block)] - 1
+            if remaining:
+                self._checkpoint_pins[id(block)] = remaining
+            else:
+                del self._checkpoint_pins[id(block)]
+        self.release_export_blocks(pins)
 
     def release_unified_kv_pages(
         self,
@@ -1087,6 +1302,7 @@ class KVCacheCoordinator(ABC):
         Returns:
             The request's blocks in allocation order.
         """
+        self._drop_checkpoint_pins(request_id)
         blocks: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
             blocks.extend(manager.pop_blocks_for_free(request_id))

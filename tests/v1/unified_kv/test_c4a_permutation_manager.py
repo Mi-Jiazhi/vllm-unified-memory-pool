@@ -26,7 +26,6 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 from vllm.v1.request import Request, RequestStatus
-from vllm.v1.unified_kv.bundle_allocator import BundleConsistencyError
 from vllm.v1.unified_kv.c4a_permutation import (
     C4APermutationMismatch,
     C4APermuteSpec,
@@ -307,19 +306,55 @@ def test_admission_counts_every_block_a_permuted_hit_takes(monkeypatch):
     slots.assert_tables(manager, "B", 15)
 
 
-def test_bundle_hit_install_rejects_a_permuted_prefix(monkeypatch):
-    """Without external hits, a permuted prefix cannot be installed."""
+def test_bundle_hit_stops_at_the_first_permuted_page(monkeypatch):
+    """Without external hits, a permuted prefix hits only up to its first swap."""
     manager = _manager(monkeypatch, caching=True, permute=False)
     rng = np.random.default_rng(2)
     first = _request("A", 8 * BLOCK_SIZE + 1)
     _admit(manager, first)
     slots = SlotBytes()
     slots.write_prompt(manager, "A")
-    _permute(manager, first, rng, slots)
+    plan, _ = _permute(manager, first, rng, slots)
     manager.free(first)
+    swapped = [
+        page
+        for layer in LAYERS
+        for page in plan.swap_a[layer].tolist() + plan.swap_b[layer].tolist()
+    ]
+    expected = min(swapped, default=8)
+    assert expected < 8
 
-    with pytest.raises(BundleConsistencyError, match="hash chains diverged"):
-        _admit(manager, _request("B", 8 * BLOCK_SIZE + 1))
+    assert _admit(manager, _request("B", 8 * BLOCK_SIZE + 1)) == expected
+    slots.assert_tables(manager, "B", expected)
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_bundle_hit_resolves_divergent_sibling_copies_to_one_block(
+    monkeypatch, restore
+):
+    """Duplicate copies plus one overwritten slot must not split a bundle hit."""
+    manager = _manager(monkeypatch, caching=True, permute=False)
+    num_tokens = 12 * BLOCK_SIZE + 5
+    first, second = _request("A", num_tokens), _request("B", num_tokens)
+    # B cannot hit A's held blocks, so both cache a copy of every page.
+    assert _admit(manager, first) == 0
+    assert _admit(manager, second) == 0
+    slots = SlotBytes()
+    slots.write_prompt(manager, "A")
+    slots.write_prompt(manager, "B")
+    overwritten = _rows(manager, "A")[2][7].block_id
+    assert manager.evict_block_keys([(2, overwritten)]) == 1
+    if restore:
+        # Re-registered last: layer 2's copies are now ordered B, A.
+        assert manager.restore_block_keys(first, C4A_GROUPS) == 1
+    manager.free(first)
+    manager.free(second)
+
+    assert _admit(manager, _request("C", num_tokens)) == 12
+    rows = _rows(manager, "C")
+    for page in range(12):
+        assert len({rows[group][page].block_id for group in C4A_GROUPS}) == 1
+    slots.assert_tables(manager, "C", 12)
 
 
 def test_layout_refuses_shared_or_hit_only_bundles(monkeypatch):

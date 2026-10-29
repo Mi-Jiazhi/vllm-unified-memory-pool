@@ -544,6 +544,7 @@ class Worker(WorkerBase):
             from vllm.v1.unified_kv.config import get_unified_kv_config
             from vllm.v1.unified_kv.staging_registry import (
                 estimate_csa_staging_reserved_bytes,
+                resolve_staging_decode_rows,
             )
 
             unified_config = get_unified_kv_config()
@@ -553,9 +554,7 @@ class Worker(WorkerBase):
                     max_model_len=self.model_config.max_model_len,
                     index_topk=self.model_config.hf_config.index_topk,
                     staging_max_bytes=unified_config.staging_max_bytes,
-                    # 0 = auto: same budget-driven row count the registry
-                    # computes; the estimate must match it exactly.
-                    max_decode_rows=unified_config.staging_max_decode_rows,
+                    max_decode_rows=resolve_staging_decode_rows(self.vllm_config),
                     replacement_enabled=unified_config.replacement_enabled,
                     replacement_scratch_pages=(
                         unified_config.replacement_scratch_pages
@@ -734,7 +733,10 @@ class Worker(WorkerBase):
         return self.model_runner.get_kv_cache_spec()
 
     def apply_peer_fetch_installs_now(
-        self, installs: dict[int, tuple], removals: tuple[int, ...]
+        self,
+        installs: dict[int, tuple],
+        removals: tuple[int, ...],
+        export_holds: dict[int, str] | None = None,
     ) -> None:
         """Apply queued NIXL peer-fetch page-table installs out of band.
 
@@ -746,7 +748,13 @@ class Worker(WorkerBase):
         connector = get_kv_transfer_group()
         apply_now = getattr(connector, "apply_peer_fetch_installs_now", None)
         if apply_now is not None:
-            apply_now(installs, removals)
+            apply_now(installs, removals, export_holds)
+
+    def submit_handoff_exports_now(self, exports: object) -> None:
+        """Start the connector's handoff exports out of band (see
+        ``apply_peer_fetch_installs_now``)."""
+        if has_kv_transfer_group():
+            get_kv_transfer_group().submit_handoff_exports_now(exports)
 
     def update_max_model_len(self, max_model_len: int) -> None:
         """Update max_model_len after auto-fit to GPU memory.

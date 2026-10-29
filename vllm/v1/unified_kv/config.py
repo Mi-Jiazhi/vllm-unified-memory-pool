@@ -41,7 +41,6 @@ STORE_EXPORT_TAIL_INTERVAL = 4096
 # The detect kernel stages one request-layer directory in shared memory.
 _TOKEN_BUFFER_MAX_SLOTS = 1024
 _CSA_STORAGE_PAGE_SIZES = {16, 32, 64}
-_DEFAULT_STAGING_MAX_BYTES = 512 * 1024 * 1024
 # Per-event partitions the worker staging workspace is multi-buffered into. A
 # layer's event only waits for the event N layers back -- the previous user of
 # the same partition -- so this bounds how far the model thread can run ahead
@@ -50,9 +49,9 @@ _DEFAULT_STAGING_MAX_BYTES = 512 * 1024 * 1024
 # the TPOT median from 19.7 to 18.6 ms and the GPU idle between steps from 2.9
 # to 2.4 ms; 6 landed in between. (An older bs=16 series, bound elsewhere on
 # the host, had 3-8 level with 4, and 2 -> 4 at 28.7 -> 22.1 ms.) Arena bytes
-# scale linearly with this -- about 2 GiB of KV cache per GPU at 8 on DeepSeek
-# V4 Flash TP4 -- and estimate_csa_staging_reserved_bytes must be told the same
-# number or the reservation under-counts.
+# scale linearly with this -- 8 x 612 MiB per GPU on DeepSeek V4 Flash TP4 at
+# max_num_seqs=128 -- and estimate_csa_staging_reserved_bytes must be told the
+# same number or the reservation under-counts.
 _DEFAULT_STAGING_PARTITIONS = 8
 _DEFAULT_RETAINED_PAGE_BUDGET = 0
 _DEFAULT_RETAINED_TTL_EVENTS = 0
@@ -70,7 +69,12 @@ _DEFAULT_WRITEBACK_ENTRIES_PER_DESC = 300
 # sizing of slots * entries.
 _DEFAULT_WRITEBACK_DESCRIPTOR_SLOTS = 24
 _DEFAULT_WRITEBACK_SCRATCH_PAGES = 24 * _DEFAULT_WRITEBACK_ENTRIES_PER_DESC
-_DEFAULT_ROW_METADATA_MAX_BYTES = 64 * 1024 * 1024
+# Producer-APC eviction ring entries (int32) per producer rank. The host drains
+# it once per producer step while consumer writebacks keep landing: 21 layers
+# x 300 entries per decode step is ~50K entries/s, and loaded producer steps
+# take seconds. 2^18 overflowed every few minutes on AgentX p128 (each overflow
+# clears the whole producer prefix cache); 2^23 (32 MiB) covers minutes.
+_DEFAULT_SWAPPED_RING_CAPACITY = 1 << 23
 
 
 def _get(env: Mapping[str, str], name: str, default: str) -> str:
@@ -106,16 +110,20 @@ def _parse_optional_bool(
     )
 
 
+def _parse_int(env: Mapping[str, str], name: str, default: int) -> int:
+    raw = _get(env, name, str(default))
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer value for {name}: {raw!r}.") from exc
+
+
 def _parse_nonnegative_int(
     env: Mapping[str, str],
     name: str,
     default: int,
 ) -> int:
-    raw = _get(env, name, str(default))
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"Invalid integer value for {name}: {raw!r}.") from exc
+    value = _parse_int(env, name, default)
     if value < 0:
         raise ValueError(f"{name} must be non-negative, got {value}.")
     return value
@@ -228,7 +236,9 @@ class UnifiedKVConfig:
     allow_remote_blocks: bool = False
     require_handoff: bool = False
     csa_storage_page_size: UnifiedKVCSAStoragePageSize = 64
-    staging_max_bytes: int = _DEFAULT_STAGING_MAX_BYTES
+    # Byte cap on one staging partition; None sizes it to the decode rows
+    # (staging_max_decode_rows). A cap below that fails startup.
+    staging_max_bytes: int | None = None
     staging_partitions: int = _DEFAULT_STAGING_PARTITIONS
     retained_page_budget: int = _DEFAULT_RETAINED_PAGE_BUDGET
     retained_ttl_events: int = _DEFAULT_RETAINED_TTL_EVENTS
@@ -243,17 +253,20 @@ class UnifiedKVConfig:
     # instead of being downgraded to PIECEWISE.
     full_cudagraph_decode: bool = True
     conserve_pool: bool = True
-    row_metadata_max_bytes: int = _DEFAULT_ROW_METADATA_MAX_BYTES
+    # Byte cap on the producer's row-metadata arena, which holds one chunk per
+    # installed request sized for max_model_len; a full arena fails the
+    # handoff and the engine. None sizes it to the producer's request table
+    # (a fixed 64 MiB held only 97 requests at 256K); 0 leaves it uncapped.
+    row_metadata_max_bytes: int | None = None
     writeback_descriptor_slots: int = _DEFAULT_WRITEBACK_DESCRIPTOR_SLOTS
     writeback_scratch_pages: int = _DEFAULT_WRITEBACK_SCRATCH_PAGES
     writeback_entries_per_desc: int = _DEFAULT_WRITEBACK_ENTRIES_PER_DESC
     warm_release_timeout_ms: int = 5000
     writeback_drain_timeout_ms: int = 2000
-    # Decode rows the staging arena must cover in one layer event. Sized from
-    # the largest decode batch the scheduler may admit; 0 = auto-size from
-    # the staging byte budget (see compute_staging_geometry). A batch whose
-    # static miss-page bound exceeds the arena fails closed with
-    # StagingOverflowError naming the required bytes.
+    # Decode rows the staging arena must cover in one layer event; 0 = the
+    # largest decode batch the scheduler may admit (max_num_seqs, padded to
+    # its CUDA graph size; see resolve_staging_decode_rows). A step with more
+    # rows than the arena covers faults the peer fetch.
     staging_max_decode_rows: int = 0
     # Universal block layout: partial-residency CSA layers move out of the
     # main packed region into their own region, so a block carries either the
@@ -276,6 +289,9 @@ class UnifiedKVConfig:
     # behavior: the conservation prefix-caching rejection is waived, and
     # producer window recycling yields to the APC free-queue semantics.
     producer_apc: bool = False
+    # Capacity of the eviction ring through which the producer learns which
+    # cached slots consumer writebacks overwrote; a power of two up to 2^31.
+    swapped_ring_capacity: int = _DEFAULT_SWAPPED_RING_CAPACITY
     # Soft cap on prefix-cache residency as a fraction of the pool's blocks:
     # registrations beyond the cap evict the oldest cached free blocks first.
     # 0 = unlimited (native APC behavior). Allocation pressure always wins —
@@ -352,6 +368,23 @@ class UnifiedKVConfig:
     # step evicts the oldest cached blocks: the prompt boundary tails other
     # requests released at their handoff.
     store_export_sparse_tails: bool = True
+    # How many trailing retention segments' checkpoint tails an export pins
+    # best-effort on top of the replay boundary; < 0 exports every one.
+    store_export_tail_segments: int = 2
+    # Export each prompt to the store at its handoff instead of after the
+    # restore: the producer withholds the consumer's owner binding (and so
+    # every writeback) on each rank until that rank's copy has read the pages.
+    store_export_at_handoff: bool = False
+    # Pin each checkpoint tail of the window and state groups in the step
+    # that computes it, and export it to the store right away: a tail is
+    # freed as soon as the window slides past it, long before the handoff.
+    # When UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE is unset, a producer
+    # enables it whenever its requirements hold.
+    store_checkpoint_step_write: bool = False
+    # Fuse for a handoff export that never starts: past it, the binding is
+    # released and the export dropped. Must stay below the consumer's 300 s
+    # owner-binding deadline.
+    store_export_gate_expect_timeout_s: float = 60.0
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -372,7 +405,7 @@ class UnifiedKVConfig:
                 "fixed page budget, got "
                 f"{self.resident_page_ratio}."
             )
-        if self.staging_max_bytes <= 0:
+        if self.staging_max_bytes is not None and self.staging_max_bytes <= 0:
             raise ValueError(
                 f"staging_max_bytes must be positive, got {self.staging_max_bytes}."
             )
@@ -409,6 +442,12 @@ class UnifiedKVConfig:
             )
         if self.producer_apc and not self.enabled:
             raise ValueError("UNIFIED_KV_PRODUCER_APC requires UNIFIED_KV=1.")
+        capacity = self.swapped_ring_capacity
+        if not 0 < capacity <= 1 << 31 or capacity & (capacity - 1):
+            raise ValueError(
+                "UNIFIED_KV_SWAPPED_RING_CAPACITY must be a power of two in "
+                f"[1, 2^31], got {capacity}."
+            )
         if not (0.0 <= self.prefix_cache_ratio <= 1.0):
             raise ValueError(
                 "UNIFIED_KV_PREFIX_CACHE_RATIO must be in [0, 1], got "
@@ -439,6 +478,60 @@ class UnifiedKVConfig:
             raise ValueError("UNIFIED_KV_APC_RESTORE_MAX_INFLIGHT must be positive.")
         if self.store_export and not self.apc_restore:
             raise ValueError("UNIFIED_KV_STORE_EXPORT requires UNIFIED_KV_APC_RESTORE.")
+        if self.store_export_tail_segments < -1:
+            raise ValueError(
+                "UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS must be >= -1, got "
+                f"{self.store_export_tail_segments}."
+            )
+        if self.store_export_at_handoff and self.role == "producer":
+            # Inert on a consumer, which may share the producer's environment.
+            missing = [
+                name
+                for name, enabled in (
+                    ("UNIFIED_KV_STORE_EXPORT", self.store_export),
+                    ("UNIFIED_KV_PRODUCER_APC", self.producer_apc),
+                    ("UNIFIED_KV_CONSERVE_POOL", self.conserve_pool),
+                    ("UNIFIED_KV_PEER_FETCH", self.peer_fetch_enabled),
+                )
+                if not enabled
+            ]
+            if missing:
+                raise ValueError(
+                    "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF requires " + ", ".join(missing)
+                )
+            if self.producer_c4a_permute:
+                # The permutation moves prompt bytes after the final prefill
+                # chunk, under a handoff export's reads.
+                raise ValueError(
+                    "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF is incompatible with "
+                    "UNIFIED_KV_PRODUCER_C4A_PERMUTE."
+                )
+        if self.store_checkpoint_step_write and self.role == "producer":
+            # Inert on a consumer, which may share the producer's environment.
+            missing = [
+                name
+                for name, enabled in (
+                    ("UNIFIED_KV_STORE_EXPORT", self.store_export),
+                    ("UNIFIED_KV_PRODUCER_APC", self.producer_apc),
+                    ("UNIFIED_KV_CONSERVE_POOL", self.conserve_pool),
+                    ("UNIFIED_KV_PEER_FETCH", self.peer_fetch_enabled),
+                )
+                if not enabled
+            ]
+            if missing:
+                raise ValueError(
+                    "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE requires "
+                    + ", ".join(missing)
+                )
+        if not (
+            math.isfinite(self.store_export_gate_expect_timeout_s)
+            and 0 < self.store_export_gate_expect_timeout_s < 300
+        ):
+            raise ValueError(
+                "UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S must be in (0, 300) "
+                "(the consumer's owner-binding deadline), got "
+                f"{self.store_export_gate_expect_timeout_s}."
+            )
         if self.store_generated not in _STORE_GENERATED:
             raise ValueError(
                 "UNIFIED_KV_STORE_GENERATED must be auto, 0 or 1, got "
@@ -493,7 +586,8 @@ class UnifiedKVConfig:
             "writeback_drain_timeout_ms",
             "staging_max_decode_rows",
         ):
-            if getattr(self, name) < 0:
+            value = getattr(self, name)
+            if value is not None and value < 0:
                 raise ValueError(f"{name} must be non-negative")
         if self.conserve_pool and (
             self.writeback_descriptor_slots == 0
@@ -1003,6 +1097,8 @@ def _parse_unified_kv_config(
     role = _parse_role(env)
     conserve_pool = _parse_bool(env, "UNIFIED_KV_CONSERVE_POOL", default=True)
     producer_apc = _parse_bool(env, "UNIFIED_KV_PRODUCER_APC", default=False)
+    peer_fetch_enabled = _parse_bool(env, "UNIFIED_KV_PEER_FETCH", default=False)
+    store_export = _parse_bool(env, "UNIFIED_KV_STORE_EXPORT", default=False)
     apc_restore = _parse_optional_bool(env, "UNIFIED_KV_APC_RESTORE")
     if apc_restore is None:
         # A conserving consumer restores only toward producers that serve
@@ -1012,6 +1108,19 @@ def _parse_unified_kv_config(
             enabled
             and conserve_pool
             and (role == "consumer" or (role == "producer" and producer_apc))
+        )
+    store_checkpoint_step_write = _parse_optional_bool(
+        env, "UNIFIED_KV_STORE_CHECKPOINT_STEP_WRITE"
+    )
+    if store_checkpoint_step_write is None:
+        # A tail no connector takes is released in the step that pinned it,
+        # so a producer without a store connector only pays the pin.
+        store_checkpoint_step_write = (
+            role == "producer"
+            and store_export
+            and producer_apc
+            and conserve_pool
+            and peer_fetch_enabled
         )
     return UnifiedKVConfig(
         enabled=enabled,
@@ -1027,8 +1136,10 @@ def _parse_unified_kv_config(
         ),
         require_handoff=_parse_bool(env, "UNIFIED_KV_REQUIRE_HANDOFF", default=False),
         csa_storage_page_size=_parse_csa_storage_page_size(env),
-        staging_max_bytes=_parse_positive_int(
-            env, "UNIFIED_KV_STAGING_MAX_BYTES", _DEFAULT_STAGING_MAX_BYTES
+        staging_max_bytes=(
+            _parse_positive_int(env, "UNIFIED_KV_STAGING_MAX_BYTES", 1)
+            if _get(env, "UNIFIED_KV_STAGING_MAX_BYTES", "")
+            else None
         ),
         staging_partitions=_parse_positive_int(
             env, "UNIFIED_KV_STAGING_PARTITIONS", _DEFAULT_STAGING_PARTITIONS
@@ -1051,7 +1162,7 @@ def _parse_unified_kv_config(
             "UNIFIED_KV_REPLACEMENT_SCRATCH_PAGES",
             _DEFAULT_REPLACEMENT_SCRATCH_PAGES,
         ),
-        peer_fetch_enabled=_parse_bool(env, "UNIFIED_KV_PEER_FETCH", default=False),
+        peer_fetch_enabled=peer_fetch_enabled,
         peer_fetch_use_tma=_parse_optional_bool(
             env, "UNIFIED_KV_PEER_FETCH_USE_TMA", default=True
         ),
@@ -1065,8 +1176,10 @@ def _parse_unified_kv_config(
             env, "UNIFIED_KV_FULL_CUDAGRAPH_DECODE", default=True
         ),
         conserve_pool=conserve_pool,
-        row_metadata_max_bytes=_parse_nonnegative_int(
-            env, "UNIFIED_KV_ROW_METADATA_MAX_BYTES", _DEFAULT_ROW_METADATA_MAX_BYTES
+        row_metadata_max_bytes=(
+            _parse_nonnegative_int(env, "UNIFIED_KV_ROW_METADATA_MAX_BYTES", 0)
+            if _get(env, "UNIFIED_KV_ROW_METADATA_MAX_BYTES", "")
+            else None
         ),
         writeback_descriptor_slots=_parse_positive_int(
             env,
@@ -1089,10 +1202,9 @@ def _parse_unified_kv_config(
         writeback_drain_timeout_ms=_parse_positive_int(
             env, "UNIFIED_KV_WRITEBACK_DRAIN_TIMEOUT_MS", 2000
         ),
-        # 0 = auto: as many decode rows as the staging byte budget covers
-        # (compute_staging_geometry); a fixed cap smaller than the live
-        # decode concurrency made the eligibility check reject servable
-        # steps (silent host-path fallback, or a fault under strict mode).
+        # 0 = auto from the scheduler's largest decode batch: a fixed cap
+        # smaller than the live decode concurrency made the eligibility check
+        # reject servable steps (a fault under strict mode).
         staging_max_decode_rows=_parse_nonnegative_int(
             env, "UNIFIED_KV_STAGING_MAX_DECODE_ROWS", 0
         ),
@@ -1109,6 +1221,9 @@ def _parse_unified_kv_config(
             env, "UNIFIED_KV_PRODUCER_C4A_PERMUTE", default=False
         ),
         producer_apc=producer_apc,
+        swapped_ring_capacity=_parse_positive_int(
+            env, "UNIFIED_KV_SWAPPED_RING_CAPACITY", _DEFAULT_SWAPPED_RING_CAPACITY
+        ),
         prefix_cache_ratio=_parse_float(env, "UNIFIED_KV_PREFIX_CACHE_RATIO", 0.0),
         archive_enabled=_parse_bool(env, "UNIFIED_KV_ARCHIVE_ENABLED", default=False),
         archive_timeout_s=_parse_float(env, "UNIFIED_KV_ARCHIVE_TIMEOUT_S", 3.0),
@@ -1160,7 +1275,7 @@ def _parse_unified_kv_config(
         apc_restore_timeout_s=_parse_float(
             env, "UNIFIED_KV_APC_RESTORE_TIMEOUT_S", 10.0
         ),
-        store_export=_parse_bool(env, "UNIFIED_KV_STORE_EXPORT", default=False),
+        store_export=store_export,
         store_generated=_parse_choice(
             env, "UNIFIED_KV_STORE_GENERATED", "auto", _STORE_GENERATED
         ),
@@ -1170,4 +1285,14 @@ def _parse_unified_kv_config(
         store_export_sparse_tails=_parse_bool(
             env, "UNIFIED_KV_STORE_EXPORT_SPARSE_TAILS", default=True
         ),
+        store_export_tail_segments=_parse_int(
+            env, "UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS", 2
+        ),
+        store_export_at_handoff=_parse_bool(
+            env, "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF", default=False
+        ),
+        store_export_gate_expect_timeout_s=_parse_float(
+            env, "UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S", 60.0
+        ),
+        store_checkpoint_step_write=store_checkpoint_step_write,
     )

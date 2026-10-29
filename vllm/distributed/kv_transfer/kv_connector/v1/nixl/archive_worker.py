@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
@@ -56,6 +57,10 @@ _TARGET_FIELDS = frozenset(("layer_name", "logical_page", "block_id"))
 _RETRY_INTERVAL_S = 0.1
 _MAX_SEND_ATTEMPTS = 64
 _MAX_TOMBSTONES = 64
+# Offers already taken, by digest: the consumer resends an offer every
+# _RETRY_INTERVAL_S until the producer answers, and the producer only reads
+# its notifications once a step, so a slow step queues many copies.
+_MAX_SEEN_OFFERS = 1024
 
 
 def _identity(plan: ArchivePlan) -> dict[str, Any]:
@@ -188,6 +193,7 @@ class NixlArchiveWorker:
         self._transfers: dict[str, _Transfer] = {}
         self._tombstones: OrderedDict[str, _Tombstone] = OrderedDict()
         self._finished: set[str] = set()
+        self._seen_offers: OrderedDict[bytes, str] = OrderedDict()
 
     def take_events(self) -> tuple[dict[str, Any], ...]:
         events = tuple(self.events)
@@ -983,7 +989,25 @@ class NixlArchiveWorker:
         del self._transfers[txn.plan.archive_id]
         self._send_pending(tombstone, time.monotonic())
 
-    def _receive_offer(self, payload: dict[str, Any]) -> None:
+    def _resend_seen_offer(self, digest: bytes) -> bool:
+        """Answer a byte-identical copy of an offer already taken, as
+        :meth:`_receive_offer` would, without decoding its plan again."""
+        archive_id = self._seen_offers.get(digest)
+        if archive_id is None:
+            return False
+        txn = self._transfers.get(archive_id) or self._tombstones.get(archive_id)
+        if txn is None:
+            del self._seen_offers[digest]
+            return False
+        self._send_pending(txn, time.monotonic())
+        return True
+
+    def _remember_offer(self, digest: bytes, archive_id: str) -> None:
+        self._seen_offers[digest] = archive_id
+        while len(self._seen_offers) > _MAX_SEEN_OFFERS:
+            self._seen_offers.popitem(last=False)
+
+    def _receive_offer(self, payload: dict[str, Any], digest: bytes) -> None:
         plan = ArchivePlan.from_wire(payload["plan"])
         self._validate_endpoint(plan, "producer")
         if not _matches(payload.get("identity"), _identity(plan)):
@@ -994,6 +1018,7 @@ class NixlArchiveWorker:
                 self._send_pending(previous, time.monotonic())
             return
         txn = _Transfer(plan, "producer")
+        self._remember_offer(digest, plan.archive_id)
         if self._slots_full("producer", plan.kind):
             tombstone = self._remember(txn, rejected=True)
             tombstone.outbox[UKV_ARCHIVE_REJECT] = _Notification(
@@ -1014,6 +1039,11 @@ class NixlArchiveWorker:
         prefix = next((p for p in _PREFIXES if notification.startswith(p)), None)
         if prefix is None:
             return False
+        digest = b""
+        if prefix == UKV_ARCHIVE_OFFER:
+            digest = hashlib.blake2b(notification, digest_size=16).digest()
+            if self._resend_seen_offer(digest):
+                return True
         txn = None
         try:
             payload = msgspec.msgpack.decode(notification[len(prefix) :])
@@ -1040,7 +1070,7 @@ class NixlArchiveWorker:
                 self._send_pending(tombstone, time.monotonic())
                 return True
             if prefix == UKV_ARCHIVE_OFFER:
-                self._receive_offer(payload)
+                self._receive_offer(payload, digest)
                 return True
             txn = self._transfers.get(archive_id)
             if txn is None or not _matches(payload["identity"], _identity(txn.plan)):

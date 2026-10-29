@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Producer-APC eviction ring reservation and drain protocol."""
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -131,6 +132,60 @@ def test_overflow_is_reported_once_without_advancing_append_cursor(host):
     assert host.drain_swapped_block_ring() == ((), False)
     engine_append(host, [200])
     assert host.drain_swapped_block_ring() == ((200,), False)
+
+
+def test_drain_takes_a_wrapped_backlog_up_to_its_first_hole():
+    capacity = 1 << 12
+    host = PeerFetchProducerHost.__new__(PeerFetchProducerHost)
+    ring = torch.full((3 + capacity,), -1, dtype=torch.int32)
+    host._swapped_block_ring = ring
+    # The previous lap ended 100 entries before the ring's end.
+    start = capacity - 100
+    ring[0:3] = torch.tensor([start, 0, start], dtype=torch.int32)
+    host._swapped_ring_read = start
+    entries = torch.arange(capacity, dtype=torch.int32) * 7
+    for i, value in enumerate(entries.tolist()):
+        ring[3 + (start + i) % capacity] = value
+    ring[0] = start + capacity
+    hole = 3 + (start + capacity - 10) % capacity
+    ring[hole] = -1
+
+    ids, overflowed = host.drain_swapped_block_ring()
+    assert ids == tuple(entries[: capacity - 10].tolist())
+    assert overflowed is False
+    assert host._swapped_ring_read == start + capacity - 10
+    assert int(ring[2].item()) == start + capacity - 10
+    assert int((ring[3:] != -1).sum()) == 9
+
+    ring[hole] = int(entries[capacity - 10])
+    assert host.drain_swapped_block_ring() == (
+        tuple(entries[capacity - 10 :].tolist()),
+        False,
+    )
+    assert bool((ring[3:] == -1).all())
+
+
+def test_negotiator_evicts_each_overwritten_slot_once():
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.peer_fetch_negotiation import (  # noqa: E501
+        PeerFetchNegotiator,
+    )
+
+    def host(entries: tuple[int, ...], overflowed: bool) -> SimpleNamespace:
+        return SimpleNamespace(drain_swapped_block_ring=lambda: (entries, overflowed))
+
+    def entry(layer: int, block: int) -> int:
+        return (layer << SWAPPED_RING_BLOCK_BITS) | block
+
+    negotiator = PeerFetchNegotiator.__new__(PeerFetchNegotiator)
+    negotiator._hosts_lock = threading.Lock()
+    negotiator._hosts = {
+        "a": host((entry(1, 9), entry(0, 9), entry(1, 9), entry(1, 9)), False),
+        "b": host((entry(1, 9), entry(2, 4)), True),
+    }
+    assert negotiator.drain_swapped_block_rings() == (
+        ((1, 9), (0, 9), (1, 9), (2, 4)),
+        True,
+    )
 
 
 @pytest.mark.parametrize("start", [0x7FFFFFFE, 0xFFFFFFFE])

@@ -811,6 +811,44 @@ def test_scheduler_commit_ack_can_follow_later_worker_cancellation(pair):
     assert not pair.p.holds_request("prefill")
 
 
+def test_resent_offer_copies_are_answered_without_decoding(pair, monkeypatch):
+    offered(pair)
+    copy = next(n for _, n in pair.net.sent if n.startswith(aw.UKV_ARCHIVE_OFFER))
+    decoded, answered = [], []
+    from_wire = aw.ArchivePlan.from_wire.__func__
+    monkeypatch.setattr(
+        aw.ArchivePlan,
+        "from_wire",
+        classmethod(lambda cls, wire: decoded.append(1) or from_wire(cls, wire)),
+    )
+    send_pending = pair.p._send_pending
+    monkeypatch.setattr(
+        pair.p,
+        "_send_pending",
+        lambda txn, now: answered.append(txn) or send_pending(txn, now),
+    )
+    # The consumer resends until the producer answers; a slow producer step
+    # finds a backlog of identical copies.
+    for _ in range(20):
+        assert pair.p.handle_notification(copy)
+    assert not decoded
+    assert len(answered) == 20
+    assert answered[0] is pair.p._transfers[pair.plan.archive_id]
+    assert not pair.p.take_events()
+    # A different plan under the same id still takes the checked path.
+    other = replace(pair.plan, consumer_request_id="other")
+    pair.p.handle_notification(
+        message(aw.UKV_ARCHIVE_OFFER, other, plan=other.to_wire())
+    )
+    assert decoded
+    # The rest of the protocol is unaffected.
+    accept(pair)
+    pair.d.worker.nixl_wrapper.complete()
+    pair.d.poll()
+    pair.net.pump()
+    assert len(pair.p.take_events()) == 1
+
+
 def test_rejected_offer_uses_bounded_tombstone_and_can_retire(pair):
     occupied = replace(pair.plan, archive_id="occupied", consumer_request_id="other")
     pair.p.handle_notification(

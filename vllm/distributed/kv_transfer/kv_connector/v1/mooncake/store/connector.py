@@ -44,7 +44,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
-from .data import MooncakeStoreConnectorMetadata
+from .data import MooncakeStoreConnectorMetadata, ReqMeta
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
 from .worker import MooncakeStoreWorker
@@ -204,6 +204,25 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def on_unified_kv_finalized(self, prefix: object) -> None:
         if self.connector_scheduler is not None:
             self.connector_scheduler.on_unified_kv_finalized(prefix)  # type: ignore[arg-type]
+
+    def on_unified_kv_handoff(self, prefix: object) -> bool:
+        if self.connector_scheduler is None:
+            return False
+        return self.connector_scheduler.on_unified_kv_handoff(prefix)  # type: ignore[arg-type]
+
+    def on_unified_kv_checkpoint_tail(self, tail: object) -> bool:
+        if self.connector_scheduler is None:
+            return False
+        return self.connector_scheduler.on_unified_kv_checkpoint_tail(tail)  # type: ignore[arg-type]
+
+    def pop_pending_handoff_exports(self) -> list[ReqMeta] | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.pop_pending_handoff_exports()
+
+    def submit_handoff_exports_now(self, exports: object) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.submit_handoff_exports_now(exports)  # type: ignore[arg-type]
 
     def update_connector_worker_meta(
         self, worker_meta: KVConnectorWorkerMetadata | None

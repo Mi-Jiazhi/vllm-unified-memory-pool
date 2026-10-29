@@ -192,6 +192,9 @@ class NixlBaseConnectorScheduler:
         self._unified_kv_peer_fetch_enabled = get_unified_kv_config().peer_fetch_enabled
         self._pending_peer_fetch_installs: dict[int, BlockIds] = {}
         self._pending_peer_fetch_removals: set[int] = set()
+        # prefill_request_id -> request id of a handoff export the request's
+        # owner binding must wait for; pushed with the page-table installs.
+        self._pending_peer_fetch_export_holds: dict[int, ReqId] = {}
         self._peer_fetch_ids_by_request: dict[ReqId, int] = {}
         self._last_worker_meta: object | None = None
         self._pending_unified_kv_admission_commands = {}
@@ -529,24 +532,39 @@ class NixlBaseConnectorScheduler:
         self._pending_peer_fetch_installs[prefill_request_id] = rows
         self._peer_fetch_ids_by_request[request_id] = prefill_request_id
 
+    def hold_peer_fetch_binding(self, request_id: ReqId) -> None:
+        """Withhold the request's owner binding until its handoff export ends.
+
+        The hold drains together with the request's page-table install, so
+        every producer worker has it before the consumer can name the id.
+        """
+        prefill_request_id = self._peer_fetch_ids_by_request.get(request_id)
+        if prefill_request_id is not None:
+            self._pending_peer_fetch_export_holds[prefill_request_id] = request_id
+
     def pop_pending_peer_fetch_installs(
         self,
-    ) -> tuple[dict[int, BlockIds], tuple[int, ...]] | None:
+    ) -> tuple[dict[int, BlockIds], tuple[int, ...], dict[int, ReqId]] | None:
         """Drain installs queued since the last drain, for an eager flush.
 
-        Lets the caller push a request's page-table rows to the producer
-        workers before the request's ``prefill_request_id`` can reach a
-        consumer, rather than waiting for the next ``build_connector_meta``.
+        Lets the caller push a request's page-table rows (and export holds)
+        to the producer workers before the request's ``prefill_request_id``
+        can reach a consumer, rather than waiting for the next
+        ``build_connector_meta``.
         """
-        if not self._pending_peer_fetch_installs and (
-            not self._pending_peer_fetch_removals
+        if not (
+            self._pending_peer_fetch_installs
+            or self._pending_peer_fetch_removals
+            or self._pending_peer_fetch_export_holds
         ):
             return None
         installs = self._pending_peer_fetch_installs
         removals = tuple(self._pending_peer_fetch_removals)
+        holds = self._pending_peer_fetch_export_holds
         self._pending_peer_fetch_installs = {}
         self._pending_peer_fetch_removals = set()
-        return installs, removals
+        self._pending_peer_fetch_export_holds = {}
+        return installs, removals, holds
 
     def retire_prefill_request_id(self, request_id: ReqId) -> int | None:
         """Drop a finished producer request's id. Returns it if it was live.
@@ -559,11 +577,10 @@ class NixlBaseConnectorScheduler:
         installed = self._peer_fetch_ids_by_request.pop(request_id, None)
         # An install that never reached the worker is cancelled in place rather
         # than queued and immediately removed.
-        if (
-            installed is not None
-            and self._pending_peer_fetch_installs.pop(installed, None) is None
-        ):
-            self._pending_peer_fetch_removals.add(installed)
+        if installed is not None:
+            self._pending_peer_fetch_export_holds.pop(installed, None)
+            if self._pending_peer_fetch_installs.pop(installed, None) is None:
+                self._pending_peer_fetch_removals.add(installed)
         return retired
 
     def _build_unified_kv_producer_handoff(
@@ -851,13 +868,21 @@ class NixlBaseConnectorScheduler:
         if prefill_request_ids:
             meta.unified_kv_lease_exempt = tuple(prefill_request_ids)
         meta.reqs_not_processed = self._reqs_not_processed
-        if self._pending_peer_fetch_installs or self._pending_peer_fetch_removals:
+        if (
+            self._pending_peer_fetch_installs
+            or self._pending_peer_fetch_removals
+            or self._pending_peer_fetch_export_holds
+        ):
             meta.unified_kv_peer_fetch_installs = self._pending_peer_fetch_installs
             meta.unified_kv_peer_fetch_removals = tuple(
                 self._pending_peer_fetch_removals
             )
+            meta.unified_kv_peer_fetch_export_holds = (
+                self._pending_peer_fetch_export_holds
+            )
             self._pending_peer_fetch_installs = {}
             self._pending_peer_fetch_removals = set()
+            self._pending_peer_fetch_export_holds = {}
 
         # Package heartbeats, throttled by heartbeat_interval.
         if self._heartbeat_by_engine:

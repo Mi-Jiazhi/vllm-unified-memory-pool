@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>守恒池为什么压低前缀命中率：页的生命周期与缓存经济学</title>
+<style>
+  :root {
+    --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --bg-soft: #f6f8fa;
+    --held: #2da44e; --pinned: #8250df; --cached: #d4a72c; --swapped: #cf222e;
+    --restored: #0969da; --gone: #8c959f; --e1: #cf222e; --b1: #0969da;
+  }
+  body { font: 15px/1.7 -apple-system, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+         color: var(--fg); max-width: 1120px; margin: 0 auto; padding: 28px 32px 80px; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  h2 { font-size: 21px; margin: 42px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+  h3 { font-size: 17px; margin: 26px 0 8px; }
+  .meta { color: var(--muted); font-size: 13px; }
+  code { font: 12.5px/1.4 SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg-soft);
+         padding: 1px 5px; border-radius: 4px; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0 14px; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 6px 9px; text-align: left; vertical-align: top; }
+  th { background: var(--bg-soft); font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .tldr { background: #fff8c5; border: 1px solid #d4a72c; border-radius: 8px; padding: 14px 20px; margin: 18px 0; }
+  .tldr ol { margin: 6px 0 0; padding-left: 22px; }
+  .note { background: var(--bg-soft); border-left: 4px solid var(--line); padding: 10px 16px; margin: 12px 0; color: #24292f; }
+  .warn { background: #ffebe9; border-left: 4px solid var(--swapped); padding: 10px 16px; margin: 12px 0; }
+  .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 16px 0; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .card .big { font-size: 22px; font-weight: 700; }
+  .card .lab { color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+  .principle { border: 1px solid var(--line); border-radius: 8px; padding: 4px 18px 10px; margin: 14px 0; }
+  .principle h3 { margin-top: 14px; }
+  .formula { font: 15px/1.6 SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg-soft);
+             border-radius: 6px; padding: 8px 14px; display: inline-block; margin: 4px 0; }
+  /* lifecycle grid */
+  .lc { display: grid; grid-template-columns: 210px repeat(5, 1fr); gap: 3px; font-size: 12.8px; margin: 12px 0; }
+  .lc > div { padding: 7px 8px; border-radius: 4px; line-height: 1.45; }
+  .lc .hd { background: #24292f; color: #fff; font-weight: 600; }
+  .lc .rowh { background: var(--bg-soft); font-weight: 600; }
+  .s-held { background: #dafbe1; border-left: 5px solid var(--held); }
+  .s-pinned { background: #fbefff; border-left: 5px solid var(--pinned); }
+  .s-cached { background: #fff8c5; border-left: 5px solid var(--cached); }
+  .s-swapped { background: #ffebe9; border-left: 5px solid var(--swapped); }
+  .s-restored { background: #ddf4ff; border-left: 5px solid var(--restored); }
+  .s-gone { background: #eaeef2; border-left: 5px solid var(--gone); color: #57606a; }
+  .s-answer { background: #fff; border: 1px dashed #8c959f; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; margin: 6px 0 4px; }
+  .legend span::before { content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 5px;
+                         vertical-align: -1px; border-radius: 2px; }
+  .lg-held::before { background: var(--held); } .lg-pinned::before { background: var(--pinned); }
+  .lg-cached::before { background: var(--cached); } .lg-swapped::before { background: var(--swapped); }
+  .lg-restored::before { background: var(--restored); } .lg-gone::before { background: var(--gone); }
+  /* memory bars */
+  .bar { display: flex; height: 34px; border-radius: 6px; overflow: hidden; margin: 4px 0 2px; font-size: 12.5px; color: #fff; }
+  .bar > div { display: flex; align-items: center; justify-content: center; white-space: nowrap; overflow: hidden; }
+  .b-pre { background: #6e7781; } .b-inflight { background: var(--swapped); } .b-cache { background: var(--held); }
+  .barlab { font-size: 13.5px; font-weight: 600; margin-top: 12px; }
+  .barsub { font-size: 12.5px; color: var(--muted); }
+  .flow { font: 13px/1.55 SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg-soft);
+          border-radius: 6px; padding: 12px 16px; white-space: pre; overflow-x: auto; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  svg text { font-family: inherit; }
+</style>
+</head>
+<body>
+
+<h1>守恒池为什么压低前缀命中率</h1>
+<div class="meta">页的生命周期与缓存经济学 · 2026-10-25 · 数据：Unified KV E1 <code>runs/sweep_headho_t60_20261024_1102</code>、E0 <code>sweep_headho_off_t60_20261024_1532</code>、E2 <code>sweep_headho_all_t60_20261024_1240</code>；baseline（vLLM PD + Mooncake store，单机 4P4D）<code>sweep_basestore_20261024_1937_r1/r2</code>；AgentX 256K，p128，30 分钟发送窗口。代码行号对应工作区（与冻结树 <code>trees/headho</code> 一致）。</div>
+
+<div class="tldr">
+<b>一句话</b>：你说的两个阶段（prefill 产生 KV、钉住后导出到 store）在 E1 里确实没有被守恒池破坏：被钉住的块从不会被驱逐，handoff 导出覆盖率 99.9%。但<b>前缀命中率衡量的不是"这一份 KV 有没有被正确导出"，而是"下一个请求到来时，这段前缀所有 KV 组的页还能不能在某一层缓存里读到"</b>。命中主要发生在<b>不被钉住的那一层</b>（P 的本地前缀缓存），而守恒池恰好把这一层的显存让给了正在解码的请求。
+<ol>
+  <li><b>容量被挪走</b>：守恒池让 P 在整个解码期间替 D 保管每个在途请求的"冷"页。E1 后 10 分钟 P 的 KV 占用 89%，每个在途解码请求平均在 P 上留着约 58% 个 prompt（baseline 约 2%）。同一时段 P 上剩下的可缓存空间：E1 约 33 万 token（容量 303 万），baseline 约 168 万 token（容量 196 万）。</li>
+  <li><b>缓存条目被拆散、被作废</b>：handoff 后，indexer、滑窗、压缩器状态和 warm 页的块被释放进空闲队列，只能"带键等待、随时可被挤掉"；留在 P 上的冷页又会被 D 的 swap 写回覆盖，对应的前缀键逐槽作废。DSV4 要求所有 KV 组同时命中，任何一组缺一页，命中就被截断。</li>
+  <li><b>存活时间远短于复用间隔</b>：E1 后期 P 上一个不被钉住的块只能存活约 13 秒，而同一会话相邻两轮的间隔中位数是 332 秒，本地命中因此归零。baseline 是存活约 100 秒、间隔 30–53 秒，本地命中 84.5%。</li>
+  <li><b>store 补不齐</b>：store 只覆盖导出时登记的位置（prompt 末尾和末尾 2 段 checkpoint 尾）。中途分叉、跨会话共享前缀需要的尾页在 prefill 中途就被释放，压力下在 handoff 前就被挤掉（E1 有 40% 的导出丢了尾页）。而且从 store 加载本身也要占用新块，进一步加快本地缓存被挤掉。</li>
+</ol>
+所以问题不是"钉住的 KV 被驱逐了"，而是<b>钉住只保护导出那几秒；命中依赖的是本来就不被钉住的缓存层，而守恒池把这一层的空间分给了在途解码</b>。给钉住的页更高的优先级（甚至钉更多页）只会让缓存更小：E2 钉住了全部 checkpoint 尾，本地命中从 26.4% 降到 11.3%，总命中只剩 77.2%。
+</div>
+
+<div class="cards">
+  <div class="card"><div class="big">92.4% vs 88.7%</div><div class="lab">baseline 与 E1 的总命中；本地 GPU 命中分别是 84.5% 和 26.4%</div></div>
+  <div class="card"><div class="big">89% / 58%</div><div class="lab">E1 后 10 分钟 P 的 KV 占用 / 每个在途解码请求在 P 上平均保留的 prompt 比例</div></div>
+  <div class="card"><div class="big">13 s vs 332 s</div><div class="lab">E1 后期 P 上未钉住块的 LRU 存活时间 vs 同一会话相邻两轮间隔中位数（baseline：约 100 s vs 30–53 s）</div></div>
+  <div class="card"><div class="big">99.9% / 40%</div><div class="lab">E1 的导出覆盖率 / 丢了 checkpoint 尾页的导出占比</div></div>
+</div>
+
+<!-- ============================================================ -->
+<h2>1. 通用原理</h2>
+<p>这一节只讲机制本身，不涉及本仓库的实现。</p>
+
+<div class="principle">
+<h3>1.1 钉住（pin）和缓存（retention）是两件事</h3>
+<p>钉住是给一次<b>正在进行的操作</b>加的租约：异步拷贝读字节期间，保证这些物理块不会被重新分配。它的目标是正确性，生命周期等于操作本身（毫秒到秒）。缓存保留则是让字节在<b>两次使用之间</b>留下来；它按定义不被钉住、可以被驱逐，否则内存会被永久占满。时刻 t₁ 产生、时刻 t₂ 被复用的前缀，要命中，就必须在 (t₁, t₂] 这段时间里在某一层缓存中存活下来。钉住只覆盖其中开头的几秒，而复用间隔是几十秒到几分钟。</p>
+</div>
+
+<div class="principle">
+<h3>1.2 LRU 命中的条件：复用间隔小于存活时间</h3>
+<p>设可缓存容量为 C（总容量减去被活跃请求和租约持有的部分），新块需求速率为 a（每秒需要新分配多少 token 的块）。一个不再被持有的块，大约在最后一次被触碰后存活</p>
+<div class="formula">T<sub>survive</sub> ≈ C / a</div>
+<p>同一前缀间隔 Δt 后再被访问，只有 Δt &lt; T<sub>survive</sub> 才能命中（这就是 Mattson 栈距离的时间形式）。所以有两类因素会压低命中率：一是 C 变小（别人占用了内存），二是 a 或 Δt 变大（需要新块的流量更大，或系统变慢、复用间隔变长）。</p>
+</div>
+
+<div class="principle">
+<h3>1.3 混合注意力的"全有或全无"</h3>
+<p>当一个模型混合了全量或压缩注意力、滑动窗口注意力和递归式的压缩器状态时，在位置 k 命中需要<b>所有 KV 组同时满足</b>：全量型组要有 [0, k) 的全部块，窗口型组要有 k 之前最后一个窗口的块，状态型组要有 k 处的状态。分块 prefill 过程中，窗口和状态的历史块对当前请求已经没用，会被提前释放；只有被单独留下索引的位置（checkpoint）才可能被后续请求命中。任何一组在 k 处缺一页，命中就会退回更早的 checkpoint，甚至退到 0。</p>
+</div>
+
+<div class="principle">
+<h3>1.4 两级缓存与正反馈</h3>
+<p>本地层零拷贝，能在任何保留下来的位置命中。远端层要经过查找、加载，<b>还要先分配一份新的本地块来装加载进来的数据</b>，而且只能在当初导出过的位置命中。本地未命中，就转去远端加载；远端加载要新块，a 上升；a 上升，T 下降；T 下降，本地未命中更多。这是一个自我强化的循环。健康的缓存方向正好相反：本地命中直接共享已有的块，a 很小，T 很长，命中继续保持。</p>
+</div>
+
+<div class="principle">
+<h3>1.5 内存解聚的代价</h3>
+<p>把解码端的工作集下放到 prefill 节点的显存里，可以提高解码并发；代价是 prefill 端用于前缀缓存的容量变小。而且只要页在两个节点之间换入换出，prefill 端残留的那份副本在重新拼好之前，就不能作为有效的缓存条目。</p>
+</div>
+
+<!-- ============================================================ -->
+<h2>2. 本仓库：一个请求的页在 P 上的一生</h2>
+
+<h3>2.1 DSV4-Flash 的 42 个 KV 组</h3>
+<table>
+<tr><th>组</th><th>内容</th><th>handoff 之后 P 上的状态</th><th>之后谁会写它</th></tr>
+<tr><td>0</td><td>indexer（41 层合并，块 256）</td><td>D 的初始 READ 完成后<b>整组释放</b>，带键进空闲队列</td><td>无</td></tr>
+<tr><td>1–21</td><td>C4A 主压缩 KV（每组 1 层，块 64，bundle 共享物理块）</td><td>warm 页 READ 后释放（D 持有）；<b>冷页</b>（本配置 <code>UNIFIED_KV_RESIDENT_PAGE_RATIO=0.4</code>，约六成）由请求持有到解码结束</td><td>冷页：<b>D 的 swap 写回</b></td></tr>
+<tr><td>22–31</td><td>滑动窗口</td><td>窗口尾在 READ 后释放；更早的块在 prefill 中途已经释放，只有 checkpoint 尾带键</td><td>无</td></tr>
+<tr><td>32–41</td><td>压缩器状态（块 4 / 8）</td><td>同滑动窗口</td><td>无</td></tr>
+</table>
+<p class="meta">依据：<code>pull_worker.py:696</code> <code>_queue_initial_handoff_release</code> 的注释原文 <i>"Full/indexer and window pages have no producer-side reader after this READ; CSA warm pages are decode-owned, leaving only the non-resident CSA complement on the producer."</i>；表格整理自 <code>PLAN_store_export_at_handoff.md</code> §3.1。</p>
+
+<h3>2.2 生命周期</h3>
+<div class="legend">
+  <span class="lg-held">请求持有（ref_cnt&gt;0，不可驱逐）</span>
+  <span class="lg-pinned">导出钉住（秒级租约）</span>
+  <span class="lg-cached">空闲队列、带键（可命中，也可被挤掉）</span>
+  <span class="lg-swapped">被 swap 覆盖、键已作废</span>
+  <span class="lg-restored">restore 拷回原位、重新登记键</span>
+  <span class="lg-gone">不保留键（不可命中）</span>
+</div>
+<div class="lc">
+  <div class="hd">页的类别</div>
+  <div class="hd">A 分块 prefill 中</div>
+  <div class="hd">B prefill 结束 → handoff 导出（闸门）</div>
+  <div class="hd">C WARM_DONE 之后，D 解码</div>
+  <div class="hd">D D 结束：restore → P 释放请求</div>
+  <div class="hd">E 等下一轮（空闲队列 LRU）</div>
+
+  <div class="rowh">indexer（组 0）</div>
+  <div class="s-held">持有</div>
+  <div class="s-pinned">持有 + 钉住（E1）</div>
+  <div class="s-cached">释放进空闲队列；钉住到导出写完（秒级）后可被挤掉</div>
+  <div class="s-cached">restore 不处理它；若已被挤掉，本地前缀就断了</div>
+  <div class="s-cached">带键，按 LRU 等待被挤掉</div>
+
+  <div class="rowh">C4A warm 页</div>
+  <div class="s-held">持有</div>
+  <div class="s-pinned">持有 + 钉住</div>
+  <div class="s-cached">P 释放原块（D 拥有该行）</div>
+  <div class="s-cached">原块已释放，restore 不拷回（home=0）</div>
+  <div class="s-cached">同左</div>
+
+  <div class="rowh">C4A 冷页（约六成）</div>
+  <div class="s-held">持有</div>
+  <div class="s-held">持有；闸门挡住 swap，保证导出读到原始字节</div>
+  <div class="s-swapped">仍由请求持有，但 swap 把 D 驱逐的页写进这些槽位；对应 (组, 块) 的键逐个作废</div>
+  <div class="s-restored">把被挤走的页拷回原位、重新登记键，然后随请求释放</div>
+  <div class="s-cached">带键，按 LRU 等待被挤掉</div>
+
+  <div class="rowh">滑窗 / 状态：replay 尾（prompt 末尾）</div>
+  <div class="s-held">最后一个 chunk 时持有</div>
+  <div class="s-pinned">持有 + 钉住</div>
+  <div class="s-cached">READ 后释放</div>
+  <div class="s-cached">—</div>
+  <div class="s-cached">带键</div>
+
+  <div class="rowh">滑窗 / 状态：checkpoint 尾（每 4096）</div>
+  <div class="s-cached">下一个 chunk 一推进就释放进空闲队列（带键）；P 满时可能被挤掉</div>
+  <div class="s-pinned">还在的，末尾 2 段会被钉住导出；已被挤掉的直接丢弃</div>
+  <div class="s-cached">带键</div>
+  <div class="s-cached">—</div>
+  <div class="s-cached">带键</div>
+
+  <div class="rowh">滑窗 / 状态：其余历史块</div>
+  <div class="s-gone">释放、不带键（排在空闲队列最前，最先被复用）</div>
+  <div class="s-gone">—</div>
+  <div class="s-gone">—</div>
+  <div class="s-gone">—</div>
+  <div class="s-gone">—</div>
+
+  <div class="rowh">这段前缀在 P 本地能命中吗？</div>
+  <div class="s-answer">已完成的 chunk 部分可以</div>
+  <div class="s-answer"><b>可以</b>（全部组都在）</div>
+  <div class="s-answer"><b>基本不行</b>：被截断在第一个被换走的页（未加 restore 时实测约 512 token）</div>
+  <div class="s-answer"><b>可以</b>，前提是 indexer / warm / 尾页这段时间没被挤掉</div>
+  <div class="s-answer">取决于 LRU 存活时间 vs 下一轮多久后被调度（§3.3）</div>
+
+  <div class="rowh">store 能命中吗？</div>
+  <div class="s-answer">不能</div>
+  <div class="s-answer">E1：本 rank 写完后即可（D 还在解码时兄弟请求也能用）</div>
+  <div class="s-answer">E1：可以；E0：还不行</div>
+  <div class="s-answer">E0：此时才导出，而且要求 indexer / warm / 尾页还在（E0 有 229 次严格放弃，其中 indexer 缺页 205 次）</div>
+  <div class="s-answer">只能命中导出时登记过的位置</div>
+</div>
+
+<h3>2.3 关键调用链</h3>
+<div class="flow">阶段 A  SlidingWindowManager.remove_skipped_blocks          single_type_kv_cache_manager.py:2206
+          → _remove_blocks_in_range → block_pool.free_blocks    :657–700
+          保留掩码（checkpoint 尾 + replay 尾）               :2385–2418（VLLM_PREFIX_CACHE_RETENTION_INTERVAL=4096）
+          free_blocks：带键的块 append 到队尾（MRU 端），不带键的 prepend 到队首    block_pool.py:1003–1049
+阶段 B  Scheduler._free_request → _offer_unified_kv_handoff        scheduler.py:2918 / :3343
+          pin_export_blocks：touch → ref_cnt+1                 kv_cache_coordinator.py:951 / :1048
+阶段 C  WARM_DONE → _apply_unified_kv_warm_releases → release_unified_kv_pages   scheduler.py:3534 / kv_cache_manager.py:764
+          swap 写回 → 引擎环发布 (group, block) → _apply_unified_kv_swapped_block_evictions
+          → evict_block_keys（只删这个组在这个块上的键）       scheduler.py:3500 / kv_cache_manager.py:591
+          环溢出 → evict_all_cached_blocks（整池清空，曾是 §9.14 的主要问题）  block_pool.py:1074
+阶段 D  restore（UNIFIED_KV_APC_RESTORE）：D 结束、P 释放请求之前，把每个被写回挤走的
+          prompt 页拷回原位并重新登记键（config.py:340 的注释；PLAN_producer_prefix_cache_fix.md §2.2）
+阶段 E  分配新块时从队首取；复用前 _maybe_evict_cached_block 删除键   block_pool.py:942</div>
+
+<!-- ============================================================ -->
+<h2>3. 守恒池压低命中的三条路径（定量）</h2>
+
+<h3>3.1 路径一：P 的显存被在途解码"租走"</h3>
+<p>守恒池的设计目标就是让 P 的显存充当 D 的后备存储：D 只保留 warm 页（E1 后期 D 的 KV 占用只有 23–25%），却能同时跑约 38 个长上下文请求，其余 prompt 页留在 P 上，由请求持有直到解码结束。下面是用发送窗口后 10 分钟的均值、按 KV 占用折算成 token 当量的粗略账本：</p>
+<div class="barlab">E1（Unified KV + 守恒池），P 容量 303 万 token 当量，占用 89%</div>
+<div class="bar">
+  <div class="b-pre" style="width:27.4%">prefill + store 加载中 0.83M</div>
+  <div class="b-inflight" style="width:61.7%">38 个在途解码请求的冷页 1.87M（每个约 50K，约 58% 个 prompt）</div>
+  <div class="b-cache" style="width:10.9%">可缓存 0.33M</div>
+</div>
+<div class="barlab">baseline（vLLM PD + store），P 容量 196 万 token，占用 14%</div>
+<div class="bar">
+  <div class="b-pre" style="width:8.7%">0.17M</div>
+  <div class="b-inflight" style="width:5.6%">0.11M</div>
+  <div class="b-cache" style="width:85.7%">可缓存 1.68M（D 读完 KV 后 P 立刻释放，68 个在途解码几乎不占 P）</div>
+</div>
+<p class="barsub">"prefill + store 加载中" = (P 正在跑的请求数 1.9 + 正在从 store 加载的请求数 7.8) × 平均 prompt 85K；在途解码那部分 = 剩余占用 ÷ D 同时运行数。这是估算，不是逐块记账，但"每个在途请求约 58%"与非常驻比例（约六成）吻合。</p>
+
+<h3>3.2 路径二：条目被拆散、被作废</h3>
+<ul>
+  <li><b>handoff 一完成就拆散</b>：indexer、滑窗、状态、warm 页全部回到空闲队列，它们和请求仍持有的冷页属于同一个前缀，但已经不受任何保护。DSV4 的 P 侧命中是全有或全无，只要其中一组的某一页被挤掉，这条前缀就断在那里。</li>
+  <li><b>解码中作废</b>：D 每次 swap 都把一个驱逐页写进 P 上某个冷页的槽位，这个 (组, 块) 的键必须删除，否则下次命中会读到错误的 KV。加 restore 之前实测：第一个被换走的页（约第 10 页）就把整条命中截断在约 512 token。所以在 D 解码期间（E1 解码时长中位数 35 秒，长的有几分钟），这段前缀在 P 本地基本不可命中；同一棵会话树里此时到来的兄弟请求只能靠 store。</li>
+  <li><b>只有 restore 能拼回来</b>：D 结束时把被挤走的冷页拷回原位、重新登记键。但 restore 只管冷页；indexer、warm 页、尾页如果在这段时间被挤掉，restore 也救不回来。</li>
+</ul>
+
+<h3>3.3 路径三：存活时间远短于复用间隔，并形成正反馈</h3>
+<table>
+<tr><th>时段</th><th class="num">可缓存区</th><th class="num">新块需求（store 加载 + 重算）</th><th class="num">存活 T ≈ C/a</th><th class="num">相邻两轮间隔中位数</th><th class="num">本地命中</th></tr>
+<tr><td>baseline 0–10 min</td><td class="num">1.63M</td><td class="num">12.9K tok/s</td><td class="num">~127 s</td><td class="num">49 s</td><td class="num">85–88%</td></tr>
+<tr><td>baseline 20–30 min</td><td class="num">1.68M</td><td class="num">17.1K tok/s</td><td class="num">~98 s</td><td class="num">30 s</td><td class="num">87%</td></tr>
+<tr><td>E1 0–10 min</td><td class="num">2.11M</td><td class="num">12.2K tok/s</td><td class="num">~173 s</td><td class="num">231 s</td><td class="num">59–66%</td></tr>
+<tr><td>E1 20–30 min</td><td class="num">0.33M</td><td class="num">26.5K tok/s</td><td class="num">~13 s</td><td class="num">332 s</td><td class="num">0%</td></tr>
+</table>
+<p class="meta">"相邻两轮间隔"是同一会话前一轮首 token 到后一轮首 token 的时间，近似"前缀最后一次被写入 P"到"下一轮被调度"的间隔；按后一轮的发出时间分段。新块需求 = (查询 token − 本地命中 token) / 时间，即每秒需要新分配块的 token 数。</p>
+<ul>
+  <li>E1 前 10 分钟，存活时间和复用间隔是同一量级，所以本地命中约 60%。之后 P 被在途解码占满，存活时间跌到 13 秒；<b>即使把复用间隔缩短到 baseline 的 30–50 秒，也还是不够</b>。所以单是容量这一项就足以让本地命中归零，和 Unified KV 系统更慢、排队更长无关。</li>
+  <li>正反馈很明显：E1 后期的新块需求是前期的 2.2 倍（26.5K 对 12.2K tok/s），因为本地未命中的部分都要从 store 加载进新块。P 上同时有 7.8 个请求正在从 store 加载，它们持有的块又占掉约 0.66M 的空间。</li>
+</ul>
+
+<svg viewBox="0 0 760 330" width="100%" style="max-width:760px;display:block;margin:12px 0">
+  <rect x="60" y="20" width="640" height="240" fill="#fff" stroke="#d0d7de"/>
+  <g stroke="#eaeef2"><line x1="60" y1="80" x2="700" y2="80"/><line x1="60" y1="140" x2="700" y2="140"/><line x1="60" y1="200" x2="700" y2="200"/></g>
+  <g font-size="11" fill="#57606a" text-anchor="end">
+    <text x="54" y="24">100%</text><text x="54" y="84">75%</text><text x="54" y="144">50%</text><text x="54" y="204">25%</text><text x="54" y="264">0</text>
+  </g>
+  <g font-size="11" fill="#57606a" text-anchor="middle">
+    <text x="60" y="278">0–5</text><text x="188" y="278">5–10</text><text x="316" y="278">10–15</text><text x="444" y="278">15–20</text><text x="572" y="278">20–25</text><text x="700" y="278">25–30 min</text>
+  </g>
+  <polyline fill="none" stroke="#cf222e" stroke-width="2.5" points="60,119.4 188,102.1 316,245.1 444,251.6 572,260 700,260"/>
+  <polyline fill="none" stroke="#cf222e" stroke-width="2" stroke-dasharray="6 4" points="60,202.4 188,171.2 316,101.6 444,80 572,51.2 700,41.6"/>
+  <polyline fill="none" stroke="#bc4c00" stroke-width="1.5" stroke-dasharray="2 3" points="60,41.4 188,36.3 316,38.2 444,47.1 572,53.8 700,66.3"/>
+  <polyline fill="none" stroke="#0969da" stroke-width="2.5" points="60,47.8 188,55.5 316,65.4 444,74 572,52.4 700,52.2"/>
+  <polyline fill="none" stroke="#0969da" stroke-width="2" stroke-dasharray="6 4" points="60,216.8 188,221.6 316,219.2 444,214.4 572,216.8 700,233.6"/>
+  <g font-size="12">
+    <line x1="80" y1="298" x2="104" y2="298" stroke="#cf222e" stroke-width="2.5"/><text x="108" y="302">E1 本地命中</text>
+    <line x1="200" y1="298" x2="224" y2="298" stroke="#cf222e" stroke-width="2" stroke-dasharray="6 4"/><text x="228" y="302">E1 P KV 占用</text>
+    <line x1="330" y1="298" x2="354" y2="298" stroke="#bc4c00" stroke-width="1.5" stroke-dasharray="2 3"/><text x="358" y="302">E1 总命中</text>
+    <line x1="440" y1="298" x2="464" y2="298" stroke="#0969da" stroke-width="2.5"/><text x="468" y="302">baseline 本地命中</text>
+    <line x1="590" y1="298" x2="614" y2="298" stroke="#0969da" stroke-width="2" stroke-dasharray="6 4"/><text x="618" y="302">baseline P KV</text>
+  </g>
+  <text x="380" y="322" font-size="11.5" fill="#57606a" text-anchor="middle">P KV 占用越过约 60% 时，E1 的本地命中在一个时段内从 66% 掉到 6%；总命中先由 store 顶住，随后也从 92% 降到 81%</text>
+</svg>
+
+<!-- ============================================================ -->
+<h2>4. 回到你的两个阶段</h2>
+<table>
+<tr><th style="width:22%">你的理解</th><th>实际情况</th></tr>
+<tr><td>阶段 1：prefill 生成 KV，不受守恒池影响</td>
+<td><b>对当前请求的计算而言成立，对"以后能不能命中"而言不成立。</b>滑窗和状态组的历史块在分块 prefill 中途就被释放：checkpoint 尾带键进空闲队列尾部，其余不带键。P 被在途解码占满时，大 prompt 的一个 chunk 或者一个 store 加载，就能在这个请求自己 handoff 之前把它早先的 checkpoint 尾挤掉。E1 有 40%（293/727）的导出丢了尾页，每次丢弃的页数随时间增长：30 → 78 → 89。这些尾页正是中途分叉（子 agent）和跨会话共享前缀命中所需要的。</td></tr>
+<tr><td>阶段 2：钉住后导出到 store，不受守恒池影响</td>
+<td><b>成立。</b>被钉住的块 ref_cnt&gt;0，根本不会进入空闲队列，分配器只能从空闲队列里取块，所以钉住的页永远不会被驱逐。E1 有 727 次 handoff 导出、0 次严格放弃。E0 的问题是钉得太晚：它在 restore 提交时才钉，那时 indexer / warm / 尾页早在 WARM_DONE 就被释放了，于是有 229 次放弃。这是时机问题，E1 已经修好。</td></tr>
+<tr><td>显存不够时，应该优先保留钉住的 KV</td>
+<td><b>已经是这样了，但这解决不了命中问题。</b>命中丢失发生在不被钉住的那一层。钉住和缓存争抢的是同一块显存，钉得越多、越久，可缓存区越小。E2 把全部 checkpoint 尾都纳入导出并钉住，结果 P KV 均值从 63% 升到 78%，本地命中从 26.4% 降到 11.3%，总命中只有 77.2%，最后 10 分钟只有 58.9%。</td></tr>
+<tr><td>（隐含）导出成功 ≈ 能命中</td>
+<td><b>不成立。</b>E1 的导出覆盖率 99.9%，总命中却是 88.7%。原因有三：store 只覆盖导出时登记的位置（模型估计：只有 prompt 末尾时 88.3%，加上末尾 2 段 checkpoint 尾 92.0%，全部尾 92.3%，而算上跨会话共享的天花板是 94.9%）；尾页在 handoff 前就丢了；导出要在下一个请求被调度之前写完才能用上。baseline 的 store 只贡献了 7.9%，84.5% 靠的是本地缓存。</td></tr>
+</table>
+
+<div class="note"><b>一个次要的结构差异</b>：Unified KV 的 P 设置了 <code>VLLM_PREFIX_CACHE_RETENTION_INTERVAL=4096</code>，本地缓存只保留 replay 尾和每 4096 一个的 checkpoint 尾；baseline 的上游 vLLM 没有这个开关，用的是稠密保留（每个 256 对齐位置都留尾）。缺口模型显示 4096 → 1024 → 256 的收益差别很小，所以它不是主因，但在中途分叉的命中上，baseline 会多一点优势。</div>
+
+<!-- ============================================================ -->
+<h2>5. 这对设计意味着什么</h2>
+<p>守恒池和前缀缓存争抢的是同一块 P 显存。现在的策略隐含地把在途解码的冷页放在最高优先级（它们由请求持有，不可驱逐），把前缀缓存放在最低优先级（只能用剩下的空间）。在 AgentX 这种上下文长、多轮复用多的负载上，前缀缓存才是更值钱的那一方。值得评估的方向（都还没有验证）：</p>
+<ul>
+  <li><b>给前缀缓存保留配额</b>：P 上留出固定比例的块不给守恒池用；或者在 D 准入时，限制在途冷页占 P 的比例。代价是 D 的并发会下降。</li>
+  <li><b>减少拆散</b>：checkpoint 尾在释放时就预钉（报告 §5.2），或者 handoff 后让 indexer / warm / 尾页在 restore 之前保持被持有（以容量换完整性）。</li>
+  <li><b>让 store 覆盖更多命中位置</b>：在 prefill 中途就把尾页写进 store（这些页没有写者，不需要闸门），以弥补本地缓存保不住的中间位置。</li>
+  <li><b>缩短复用间隔</b>：P 的排队和停顿（§4 C）直接拉长了 Δt；降低排队对命中也有帮助。</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2>附：数据来源与口径</h2>
+<ul>
+  <li>命中拆分、P/D 占用、5 分钟切片：采样器 <code>metrics.jsonl</code> 的 <code>vllm:prefix_cache_*</code> / <code>external_prefix_cache_*</code> / <code>kv_cache_usage_perc</code> 在发送窗口内的差分或均值（脚本 <code>/tmp/gap/basestore.py</code>）。</li>
+  <li>天花板：按 AIPerf 记录回放 trace 的 <code>hash_ids</code>，求与之前请求的最长公共前缀（256 对齐，<code>/tmp/gap/ideal_simple.py</code>）；store 可达的分档来自 <code>gap_analysis/tails_model.py</code>。</li>
+  <li>导出与丢尾：<code>REPORT_store_export_at_handoff.md</code> §3；E0 的放弃原因来自 <code>PLAN_mooncake_store_unified_kv.md</code> §9.15。</li>
+  <li>容量账本和存活时间是一阶近似：把各组的块按 token 当量合并，空闲队列近似为 LRU；用来判断数量级，不是精确记账。</li>
+  <li>baseline 与 Unified KV 的内核配置不同（D 的 ITL 是 48 ms 对 131 ms），复用间隔有一部分来自这个差异；§3.3 的论证只依赖 E1 后期 13 秒的存活时间，与此无关。</li>
+</ul>
+
+</body>
+</html>

@@ -253,11 +253,12 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `UNIFIED_KV_PEER_FETCH` / `UNIFIED_KV_PEER_FETCH_USE_TMA` | — | peer fetch 快路径 / TMA 拷贝 |
 | `UNIFIED_KV_PEER_FETCH_COPY_MODE` | 6 | persistent 引擎拷贝路径:6=producer/consumer 分离(127 GB/s@4CTAs,legacy 的 9.7×;≥16 CTAs 极限场景可设 5),0=legacy 同步逐页(回退开关);1-4/7 为实验档;非 sm90 无 TMA 时自动回退 0 |
 | `UNIFIED_KV_FULL_CUDAGRAPH_DECODE` | 1 | 0 则退回 PIECEWISE 降级 |
-| `UNIFIED_KV_STAGING_MAX_BYTES` / `UNIFIED_KV_ROW_METADATA_MAX_BYTES` | — | staging arena / 行元数据容量 |
+| `UNIFIED_KV_STAGING_MAX_BYTES` | 未设 | 每份 staging 分区的字节上限;未设时按 `UNIFIED_KV_STAGING_MAX_DECODE_ROWS` 恰好分配,设了但不够则启动即报错 |
+| `UNIFIED_KV_ROW_METADATA_MAX_BYTES` | 按请求表 | 行元数据容量 |
 | `UNIFIED_KV_STRIDE` | — | 布局 stride |
 | `UNIFIED_KV_WARM_RELEASE_TIMEOUT_MS` | — | warm pin 释放超时 |
 | `UNIFIED_KV_WRITEBACK_*`(4 个) | 24/7200/300/2000ms | 守恒 writeback:descriptor 槽数、scratch 页、每描述符条目、drain 超时;每描述符条目上限为编译期 `UKV_WRITEBACK_MAX_ENTRIES`=512(`csrc/unified_kv_writeback.cuh`,改动后两个扩展须一起重编;未显式设置时,旧的 32 上限构建自动回落到 32/768,显式设置超过构建上限则报错);复现旧 32 档用 `UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC=32 UNIFIED_KV_WRITEBACK_SCRATCH_PAGES=768` |
-| `UNIFIED_KV_STAGING_MAX_DECODE_ROWS` | 16 | staging arena 单层事件覆盖的 decode 行数;高并发(>~40)调大到 64/128 |
+| `UNIFIED_KV_STAGING_MAX_DECODE_ROWS` | 0 | staging arena 单层事件覆盖的 decode 行数;0 = 按 `--max-num-seqs`(补齐到 CUDA graph 档位)自动推算 |
 | `UNIFIED_KV_EVICTION_POLICY` | `lru` | worker 侧换页策略:`lru`;`hot`=热度分换页(每页分数 = 衰减 × 旧分数 + 本步落在该页的 top-k token 数,把最热的本步 miss 页与最冷的驻留页配对交换) |
 | `UNIFIED_KV_HOT_DECAY` | 0.7 | `hot` 的衰减系数,(0, 1),按每步(每个新 access step)衰减一次 |
 | `UNIFIED_KV_HOT_MAX_SWAPS` | 4 | `hot` 每请求每层每步最多换页数,0=不限;全局仍受每层每步 `UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC` 限制 |
