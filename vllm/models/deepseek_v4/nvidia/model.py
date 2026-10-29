@@ -1152,8 +1152,24 @@ class DeepseekV4Model(nn.Module):
             getattr(self.quant_config, "weight_block_size", None) is not None
             and not self.parallel_config.use_sequence_parallel_moe
         )
+        # Pairs of an FP8 wo_a weight and its block scale, keyed by module.
+        pending_wo_a: dict[str, dict[str, torch.Tensor]] = {}
 
         for name, loaded_weight in weights:
+            if ".attn.wo_a." in name and (
+                name.endswith(".weight_scale_inv")
+                or loaded_weight.dtype == torch.float8_e4m3fn
+            ):
+                module, _, suffix = name.rpartition(".")
+                parts = pending_wo_a.setdefault(module, {})
+                parts[suffix] = loaded_weight
+                if len(parts) < 2:
+                    continue
+                del pending_wo_a[module]
+                name = f"{module}.weight"
+                loaded_weight = self._dequant_fp8_wo_a(
+                    parts["weight"], parts["weight_scale_inv"]
+                )
             if pad_shared_expert and ".shared_experts." in name:
                 loaded_weight = self._pad_shared_expert_weight(name, loaded_weight)
             for param_name, weight_name, shard_id in stacked_params_mapping:
@@ -1228,7 +1244,30 @@ class DeepseekV4Model(nn.Module):
                     loaded_params.add(name)
                     continue
 
+        if pending_wo_a:
+            raise ValueError(
+                f"FP8 wo_a weights without a matching scale: {sorted(pending_wo_a)}"
+            )
         return loaded_params
+
+    def _dequant_fp8_wo_a(
+        self, weight: torch.Tensor, scale: torch.Tensor
+    ) -> torch.Tensor:
+        """Dequantize a block-FP8 wo_a to the bf16 layout the quant config
+        keeps it in (DeepSeek-V4-Pro ships it as FP8, Flash-FP8 as bf16).
+        Power-of-two (E8M0) block scales make the bf16 values exact."""
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+            _upcast_e8m0_to_fp32,
+        )
+
+        if scale.dtype in (torch.float8_e8m0fnu, torch.uint8):
+            scale = _upcast_e8m0_to_fp32(scale)
+        rows, cols = weight.shape
+        block_r = cdiv(rows, scale.shape[0])
+        block_c = cdiv(cols, scale.shape[1])
+        scale = scale.float().repeat_interleave(block_r, 0)[:rows]
+        scale = scale.repeat_interleave(block_c, 1)[:, :cols]
+        return (weight.float() * scale).to(torch.bfloat16)
 
     def _pad_shared_expert_weight(
         self, name: str, loaded_weight: torch.Tensor

@@ -32,12 +32,19 @@ DATASET = Path(
 HEADER = "Please read the following text and summarize it in detail.\n\n"
 
 
-def load_prompts(model: str, n: int, prompt_tokens: int) -> list[list[int]]:
+def load_prompts(
+    model: str, n: int, prompt_tokens: int, prompt_ids: str | None = None
+) -> list[list[int]]:
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
     data = json.loads(next(DATASET.glob("*/data.json")).read_text())
-    data.sort(key=lambda x: x["_id"])
+    if prompt_ids:
+        # Contexts in the listed order (e.g. those closest to prompt_tokens).
+        by_id = {item["_id"]: item for item in data}
+        data = [by_id[i] for i in json.loads(Path(prompt_ids).read_text())]
+    else:
+        data.sort(key=lambda x: x["_id"])
     head = tok.encode(HEADER, add_special_tokens=False)
     prompts = []
     for item in data:
@@ -61,6 +68,12 @@ def parse_metrics(text: str) -> dict[str, float]:
         "vllm:inter_token_latency_seconds_count": "itl_count",
         "vllm:generation_tokens_total": "gen_tokens",
         "vllm:num_preemptions_total": "preemptions",
+        "vllm:time_to_first_token_seconds_sum": "ttft_sum",
+        "vllm:time_to_first_token_seconds_count": "ttft_count",
+        "vllm:request_queue_time_seconds_sum": "queue_sum",
+        "vllm:request_queue_time_seconds_count": "queue_count",
+        "vllm:request_prefill_time_seconds_sum": "prefill_sum",
+        "vllm:request_prefill_time_seconds_count": "prefill_count",
     }
     out = {v: 0.0 for v in want.values()}
     for line in text.splitlines():
@@ -157,6 +170,8 @@ async def sweep_one(args, label: str, prompts: list[list[int]]) -> dict:
         aiohttp.ClientSession(timeout=timeout, connector=conn) as session,
         aiohttp.ClientSession(timeout=timeout) as ctl,
     ):
+        d_start = await get_metrics(ctl, args.decode_url)
+        p_start = await get_metrics(ctl, args.prefill_url)
         t0 = time.monotonic()
         tasks = [
             asyncio.create_task(
@@ -189,6 +204,7 @@ async def sweep_one(args, label: str, prompts: list[list[int]]) -> dict:
         await asyncio.sleep(args.settle_secs)
 
         m0 = await get_metrics(ctl, args.decode_url)
+        p_fill = await get_metrics(ctl, args.prefill_url)
         tw0, ww0 = time.monotonic(), time.time()
         await asyncio.sleep(args.window_secs)
         m1 = await get_metrics(ctl, args.decode_url)
@@ -201,6 +217,11 @@ async def sweep_one(args, label: str, prompts: list[list[int]]) -> dict:
             sum(1 for s in r.stamps if tw0 <= s < tw1) / dt
             for r in reqs
             if r.t_first is not None and r.t_first < tw0
+        ]
+        ctx_window = [
+            r.prompt_len + sum(1 for s in r.stamps if s < tw0)
+            for r in reqs
+            if r.t_first is not None
         ]
 
         traces: list[str] = []
@@ -245,6 +266,10 @@ async def sweep_one(args, label: str, prompts: list[list[int]]) -> dict:
             await asyncio.sleep(1)
         drained = time.monotonic() - drain0
 
+    def mean_delta(a: dict, b: dict, key: str) -> float | None:
+        count = b[f"{key}_count"] - a[f"{key}_count"]
+        return (b[f"{key}_sum"] - a[f"{key}_sum"]) / count if count > 0 else None
+
     ttft = sorted(r.t_first - r.t_submit for r in reqs if r.t_first is not None)
     result = {
         "label": label,
@@ -263,8 +288,18 @@ async def sweep_one(args, label: str, prompts: list[list[int]]) -> dict:
         "gen_tok_per_s": (m1["gen_tokens"] - m0["gen_tokens"]) / dt,
         "client_tok_per_s_per_req_median": statistics.median(per_req) if per_req else 0,
         "ttft_s_median": statistics.median(ttft) if ttft else None,
+        "ttft_s_min": ttft[0] if ttft else None,
         "ttft_s_max": ttft[-1] if ttft else None,
+        "ttft_s": ttft,
+        # Engine-side means over this batch's requests: the prefill engine's
+        # TTFT is its queueing plus prefill; the decode engine's runs from
+        # its arrival (after prefill) through KV handoff to the first token.
+        "prefill_ttft_s_mean": mean_delta(p_start, p_fill, "ttft"),
+        "prefill_queue_s_mean": mean_delta(p_start, p_fill, "queue"),
+        "prefill_compute_s_mean": mean_delta(p_start, p_fill, "prefill"),
+        "decode_ttft_s_mean": mean_delta(d_start, m0, "ttft"),
         "ctx_at_profile": [min(ctx), statistics.median(ctx), max(ctx)] if ctx else None,
+        "ctx_mean_at_window": statistics.mean(ctx_window) if ctx_window else None,
         "profile_secs": prof_secs,
         "drain_secs": drained,
         "traces": traces,
@@ -294,7 +329,7 @@ async def main_async(args) -> None:
     await sanity(args)
     sizes = [s for s in args.batch_sizes]
     need = max(args.peak_requests if s == "peak" else int(s) for s in sizes)
-    prompts = load_prompts(args.model, need, args.prompt_tokens)
+    prompts = load_prompts(args.model, need, args.prompt_tokens, args.prompt_ids)
     results = []
     for label in sizes:
         print(f"=== batch {label} ===", flush=True)
@@ -313,6 +348,11 @@ def main() -> None:
     p.add_argument("--trace-tmp", required=True)
     p.add_argument("--max-model-len", type=int, default=32768)
     p.add_argument("--prompt-tokens", type=int, default=12000)
+    p.add_argument(
+        "--prompt-ids",
+        default=None,
+        help="JSON list of LongBench-v2 _ids to draw contexts from, in order",
+    )
     p.add_argument("--batch-sizes", nargs="+", default=["4"])
     p.add_argument("--peak-requests", type=int, default=128)
     p.add_argument("--plateau-secs", type=float, default=30)

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# P/D decode batch-size sweep for DeepSeek V3.2 / MiniMax M3, with or without
-# Unified KV (PERF_UKV=1|0). Each batch size is driven to full decode
+# P/D decode batch-size sweep for DeepSeek V3.2 / V4 / MiniMax M3, with or
+# without Unified KV (PERF_UKV=1|0). Each batch size is driven to full decode
 # concurrency, timed, and recorded with a bounded, stack-less torch profile.
 #
 # The checkpoints must fit four H20s per role without expert offload:
 #   PERF_MODEL=dsv32  DeepSeek-V3.2 REAP-345B (FP8 block, 128 experts)
+#   PERF_MODEL=dsv4   DeepSeek-V4-Pro cut to its leading layers
+#                     (make_dsv4_partial.py); MXFP4 experts on Marlin (W4A16)
 #   PERF_MODEL=m3     MiniMax-M3 FP8-dynamic (FP8 per-channel)
 #
 # PERF_DECODE_ENV (space-separated NAME=VALUE) applies kernel selection to the
@@ -64,7 +66,30 @@ else
   export UNIFIED_KV_CONSERVE_POOL=0
 fi
 
+P_ROLE_ARGS=()
+D_ROLE_ARGS=()
+MOE_BACKEND="${PERF_MOE_BACKEND:-triton}"
 case "$PERF_MODEL" in
+  dsv4)
+    MODEL="${PERF_MODEL_PATH:-/dockerdata/models/DeepSeek-V4-Pro-L31}"
+    MODEL_ARGS=(
+      --tokenizer-mode deepseek_v4
+      --kv-cache-dtype fp8
+      --dynamic-sparse-token-budget 0
+    )
+    export VLLM_KV_CACHE_LAYOUT=HND
+    export VLLM_DSV4_USE_DEEP_GEMM_O_PROJ="${VLLM_DSV4_USE_DEEP_GEMM_O_PROJ:-0}"
+    # SM90 has no FP4 tensor cores: Marlin dequantizes MXFP4 weights to BF16.
+    MOE_BACKEND="${PERF_MOE_BACKEND:-marlin}"
+    # Dense FP8 linears: Triton for prefill, DeepGEMM for decode (the
+    # PERF_DECODE_ENV of the DSV4 scripts), identical across PERF_UKV.
+    P_ROLE_ARGS=(--linear-backend triton)
+    D_ROLE_ARGS=(--linear-backend "${PERF_DECODE_LINEAR_BACKEND:-deep_gemm}")
+    if [[ "$UKV" == "1" ]]; then
+      export UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16
+    fi
+    CG_MODE=FULL_AND_PIECEWISE
+    ;;
   dsv32)
     MODEL="${PERF_MODEL_PATH:-/dockerdata/models/DeepSeek-V3.2-REAP-345B-A37B}"
     MODEL_ARGS=(
@@ -111,7 +136,7 @@ CG_MODE="${PERF_CG_MODE:-$CG_MODE}"
 
 COMMON_ARGS=(
   --trust-remote-code
-  --moe-backend "${PERF_MOE_BACKEND:-triton}"
+  --moe-backend "$MOE_BACKEND"
   --tensor-parallel-size 4
   --enable-expert-parallel
   --no-enable-prefix-caching
@@ -146,7 +171,10 @@ ALL_GPUS="0,1,2,3,4,5,6,7"
 MPS_PIPE_DIR="${PERF_MPS_PIPE_DIRECTORY:-/tmp/ukv-mps/pipe}"
 MPS_LOG_DIR="${PERF_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}"
 MPS_ENV=()
-if [[ "$UKV" == "1" && "${UNIFIED_KV_PEER_FETCH}" == "1" ]]; then
+# PERF_PREFILL_MPS=1 runs the prefill engine as an MPS client without Unified
+# KV, isolating the cost of MPS itself from the peer-fetch copy engine.
+if [[ "$UKV" == "1" && "${UNIFIED_KV_PEER_FETCH}" == "1" ]] \
+  || [[ "${PERF_PREFILL_MPS:-0}" == "1" ]]; then
   # Start from a fresh daemon: a previous run's MPS server keeps ~80 MiB per
   # GPU and its state. (Process names are truncated to 15 chars: use -f.)
   if pgrep -f nvidia-cuda-mps-control >/dev/null; then
@@ -180,7 +208,7 @@ env CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
   VLLM_NIXL_SIDE_CHANNEL_PORT=5559 \
   "${MPS_ENV[@]}" \
   setsid "${P_NUMA[@]}" "${PY_CMD[@]}" -m vllm.entrypoints.cli.main serve "$MODEL" \
-  --port "$P_PORT" "${COMMON_ARGS[@]}" \
+  --port "$P_PORT" "${COMMON_ARGS[@]}" "${P_ROLE_ARGS[@]}" \
   --gpu-memory-utilization "${PERF_PREFILL_GPU_MEM_UTIL:-0.9}" \
   --device-ids 0,1,2,3 \
   --enforce-eager \
@@ -198,7 +226,7 @@ env CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
   VLLM_NIXL_SIDE_CHANNEL_PORT=5659 \
   VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS="${PERF_ESTIMATE_CUDAGRAPHS:-0}" \
   setsid "${D_NUMA[@]}" "${PY_CMD[@]}" -m vllm.entrypoints.cli.main serve "$MODEL" \
-  --port "$D_PORT" "${COMMON_ARGS[@]}" \
+  --port "$D_PORT" "${COMMON_ARGS[@]}" "${D_ROLE_ARGS[@]}" \
   --gpu-memory-utilization "${PERF_DECODE_GPU_MEM_UTIL:-0.85}" \
   --device-ids 4,5,6,7 \
   --compilation-config "{\"cudagraph_capture_sizes\":${CG_SIZES},\"cudagraph_mode\":\"${CG_MODE}\"}" \
