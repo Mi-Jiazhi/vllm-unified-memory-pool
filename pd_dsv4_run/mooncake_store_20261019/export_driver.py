@@ -16,6 +16,8 @@ Env:
     UKV_EXPORT_OUT: output JSONL.
     UKV_EXPORT_LENGTHS: prompt token targets (LongBench-v2 samples).
     UKV_EXPORT_MAX_TOKENS: generation cap (natural stop).
+    UKV_EXPORT_IGNORE_EOS: 1 = always generate UKV_EXPORT_MAX_TOKENS tokens
+        (for models without meaningful output, e.g. a truncated checkpoint).
     UKV_EXPORT_SETTLE_S: wait after each request.
     UKV_EXPORT_WAIT_S: max wait for one export outcome.
 """
@@ -38,6 +40,7 @@ PREFILL_LOG = Path(os.environ["UNIFIED_KV_PD_PREFILL_LOG"])
 OUT = os.environ.get("UKV_EXPORT_OUT", "")
 PHASES = os.environ.get("UKV_EXPORT_PHASES", "miss reset store local").split()
 MAX_TOKENS = int(os.environ.get("UKV_EXPORT_MAX_TOKENS", "128"))
+IGNORE_EOS = os.environ.get("UKV_EXPORT_IGNORE_EOS", "0") == "1"
 SETTLE_S = float(os.environ.get("UKV_EXPORT_SETTLE_S", "3"))
 WAIT_S = float(os.environ.get("UKV_EXPORT_WAIT_S", "60"))
 NO_PROXY = {"http": None, "https": None}
@@ -81,6 +84,8 @@ def send(prompt: str) -> dict:
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if IGNORE_EOS:
+        payload["ignore_eos"] = True
     content, text, usage, finish, ttft = [], [], {}, None, None
     with requests.post(
         f"{PROXY}/v1/chat/completions",

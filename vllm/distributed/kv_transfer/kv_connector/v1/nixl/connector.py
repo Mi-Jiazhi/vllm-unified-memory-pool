@@ -301,6 +301,13 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.set_xfer_handshake_metadata(metadata)
 
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        """Serve every pipeline stage's agent metadata on the side channel."""
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.set_xfer_handshake_metadata_pp_aware(metadata)
+
     def pop_pending_peer_fetch_installs(
         self,
     ) -> tuple[dict[int, BlockIds], tuple[int, ...], dict[int, str]] | None:

@@ -919,6 +919,11 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 size_list.append(size)
                 block_id_list.append(block_id)
 
+        if not key_list:
+            # Every loaded group's layers sit on other pipeline stages.
+            self.set_finished_request(req_id)
+            self.request_queue.task_done()
+            return
         # Rotate aligned lists by tp_rank for load balancing.
         rotation = self.tp_rank % len(key_list)
         key_list_c = _rotate_list(key_list, rotation)
@@ -1142,17 +1147,28 @@ class MooncakeStoreWorker:
             self.head_or_tp_rank = self.tp_rank
             self.put_step = 1
 
+        cache_prefix = str(
+            vllm_config.kv_transfer_config.kv_connector_extra_config.get(
+                "cache_prefix", ""
+            )
+        )
+        if self.pp_size > 1:
+            # A key's value is this stage's layer slice of a block, so two
+            # deployments that split the layers differently (or a
+            # single-stage one) must never share a key; the store has no
+            # invalidation to recover from a mismatched hit.
+            cache_prefix = "@".join(
+                filter(
+                    None, (cache_prefix, f"ppsplit:{kv_cache_config.pp_layer_split}")
+                )
+            )
         self.metadata = KeyMetadata(
             model_name=model_config.model.rstrip("/").split("/")[-1],
             tp_rank=self.head_or_tp_rank,
             pcp_rank=self.pcp_rank,
             dcp_rank=self.dcp_rank,
             pp_rank=self.pp_rank,
-            cache_prefix=str(
-                vllm_config.kv_transfer_config.kv_connector_extra_config.get(
-                    "cache_prefix", ""
-                )
-            ),
+            cache_prefix=cache_prefix,
         )
 
         # Initialize MooncakeDistributedStore with its own TransferEngine
@@ -1266,27 +1282,30 @@ class MooncakeStoreWorker:
         self._init_lookup_key_prefixes()
 
     def _init_lookup_key_prefixes(self) -> None:
-        """Prepare per-group key prefixes across parallel rank namespaces."""
-        # (tp_rank, pcp_rank, dcp_rank, pp_rank) namespaces
+        """Prepare per-group key prefixes across parallel rank namespaces.
+
+        A group's keys exist only in the namespaces of the pipeline stages
+        holding its layers; under the Unified KV layout most groups (one per
+        C4A layer) live on a single stage.
+        """
+        # (tp_rank, pcp_rank, dcp_rank) namespaces within one stage
         if self.dcp_size > 1:
             # DCP reuses the TP workers and splits each TP group into
             # contiguous DCP groups, so dcp_rank == tp_rank % dcp_size.
             # Store/load paths do not apply KV-head dedup under DCP
-            rank_namespaces = tuple(
-                (tp_rank, pcp_rank, tp_rank % self.dcp_size, pp_rank)
+            stage_namespaces = tuple(
+                (tp_rank, pcp_rank, tp_rank % self.dcp_size)
                 for pcp_rank in range(self.pcp_size)
                 for tp_rank in range(self.tp_size)
-                for pp_rank in range(self.pp_size)
             )
         else:
             # Without DCP, TP ranks that share a KV head write identical KV, so
             # lookup only needs one TP namespace per unique KV head.
             tp_count = min(self.tp_size, self.num_kv_head)
-            rank_namespaces = tuple(
-                (tp_rank, pcp_rank, 0, pp_rank)
+            stage_namespaces = tuple(
+                (tp_rank, pcp_rank, 0)
                 for pcp_rank in range(self.pcp_size)
                 for tp_rank in range(tp_count)
-                for pp_rank in range(self.pp_size)
             )
 
         self._lookup_key_prefixes = tuple(
@@ -1298,11 +1317,15 @@ class MooncakeStoreWorker:
                     dcp_rank=dcp_rank,
                     pp_rank=pp_rank,
                 )
-                for tp_rank, pcp_rank, dcp_rank, pp_rank in rank_namespaces
+                for tp_rank, pcp_rank, dcp_rank in stage_namespaces
+                for pp_rank in (
+                    self._kv_cache_config.group_pp_ranks(g_idx)
+                    if self.pp_size > 1
+                    else range(self.pp_size)
+                )
             )
-            for db in self.token_dbs
+            for g_idx, db in enumerate(self.token_dbs)
         )
-        self._lookup_expected_per_key = len(rank_namespaces)
 
     def register_cross_layers_kv_caches(self, kv_cache: torch.Tensor) -> None:
         """Register a cross-layers KV cache tensor.
@@ -1394,6 +1417,10 @@ class MooncakeStoreWorker:
         for g_idx, db in enumerate(self.token_dbs):
             db.set_kv_caches_base_addr(addrs)
             db.set_block_len(block_lens)
+            if not self._kv_cache_groups[g_idx].layer_names:
+                # Another pipeline stage holds every layer of this group.
+                db.set_layer_slices([])
+                continue
             db.set_layer_slices(None if layer_slices is None else layer_slices[g_idx])
 
         # Start transfer threads
@@ -1726,16 +1753,15 @@ class MooncakeStoreWorker:
             logger.error("Remote connection failed in lookup: %s", e)
             return 0
 
-        # A (group, hash) is "present" only when every TP*PP rank has it.
-        ranks_per_candidate = self._lookup_expected_per_key
-        exists_set = {
-            (g_idx, hash_bytes)
-            for i, (g_idx, hash_bytes) in enumerate(candidate_meta)
-            if all(
-                res[i * ranks_per_candidate + j] == 1
-                for j in range(ranks_per_candidate)
-            )
-        }
+        # A (group, hash) is "present" only when every rank namespace that
+        # writes the group has it.
+        exists_set = set()
+        offset = 0
+        for g_idx, hash_bytes in candidate_meta:
+            count = len(self._lookup_key_prefixes[g_idx])
+            if all(res[offset + j] == 1 for j in range(count)):
+                exists_set.add((g_idx, hash_bytes))
+            offset += count
 
         _masks, hit_length = self.coord.find_longest_cache_hit(
             block_hashes, token_len, ExternalCachedBlockPool(exists_set)

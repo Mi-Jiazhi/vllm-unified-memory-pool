@@ -41,6 +41,25 @@ UKV_EVICT_TRACE=1  who removes the prefix-cache keys a follow-up request needs.
                   watched request sharing its group-0 page 0 and which of
                   that request's keys are absent or held.
 UKV_TRACE_MIN_TOKENS  prompt length from which requests are traced (4096).
+UKV_INJECT_STEP_FAULT=<role>:<pp_rank>:<step>  fault injection: that role's
+                  workers of that pipeline stage raise in their <step>-th
+                  forward step (the other stage then waits on them).
+UKV_SYNC_TRACE=<role>  that Unified KV role's workers synchronize the device
+                  at the start of every step, after every forward and after
+                  every archive prepare, so a sticky CUDA fault surfaces at
+                  the phase that raised it (UKVSYNC), with the last steps'
+                  batches and the KV storages' address ranges.
+UKV_SYNC_TRACE_LAYERS=1  with UKV_SYNC_TRACE (eager DeepSeek V4 only): also
+                  synchronize after every layer's attention and after its MoE.
+UKV_SYNC_TRACE_PHASES=<list>  with UKV_SYNC_TRACE: only these of
+                  start,forward,layers,archive (default: all but layers,
+                  which UKV_SYNC_TRACE_LAYERS=1 adds); the step log is kept
+                  either way.
+UKV_PP_BCAST_TRACE=<dir>  every PP + async-scheduling sampled-token broadcast
+                  (last stage) and receive (other stages) appends "seq kind
+                  num_reqs skipped reqs_digest discard_mask time" to
+                  <dir>/pp<k>_tp<i>_pid<pid>.tsv, so the two sides can be
+                  paired call by call afterwards (pp_bcast_pairs.py).
 """
 
 import bisect
@@ -779,7 +798,264 @@ def _patch_gate_trace(module):
         setattr(cls, name, traced(name))
 
 
+_STEP_FAULT = os.environ.get("UKV_INJECT_STEP_FAULT", "")
+
+
+def _patch_step_fault(module):
+    """UKV_INJECT_STEP_FAULT=<role>:<pp_rank>:<step>: the workers of that
+    pipeline stage of that Unified KV role (producer/consumer) raise in their
+    <step>-th forward step, before the stage's activations go out."""
+    from vllm.distributed.parallel_state import get_pp_group
+    from vllm.logger import init_logger
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    logger = init_logger("vllm.ukv_step_fault")
+    role, pp_rank, step = _STEP_FAULT.split(":")
+    cls = module.GPUModelRunner
+    execute_model = cls.execute_model
+    count = [0]
+
+    def wrapper(self, scheduler_output, *args, **kwargs):
+        if (
+            scheduler_output.total_num_scheduled_tokens > 0
+            and get_unified_kv_config().role == role
+            and get_pp_group().rank_in_group == int(pp_rank)
+        ):
+            count[0] += 1
+            if count[0] == int(step):
+                logger.warning("UKVSTEPFAULT injected at step %d", count[0])
+                raise RuntimeError("UKV_INJECT_STEP_FAULT injected fault")
+        return execute_model(self, scheduler_output, *args, **kwargs)
+
+    cls.execute_model = wrapper
+
+
+_SYNC_TRACE = os.environ.get("UKV_SYNC_TRACE", "")
+_SYNC_PHASES = set(
+    os.environ.get("UKV_SYNC_TRACE_PHASES", "start,forward,archive").split(",")
+)
+if os.environ.get("UKV_SYNC_TRACE_LAYERS") == "1":
+    _SYNC_PHASES.add("layers")
+
+
+class _Sync:
+    """State of UKV_SYNC_TRACE (model thread only)."""
+
+    steps: collections.deque = collections.deque(maxlen=8)
+    count = 0
+    inside = False
+    logged_storages = False
+    logger = None
+
+
+def _sync_active():
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    return get_unified_kv_config().role == _SYNC_TRACE
+
+
+def _sync_check(phase, detail=""):
+    import torch
+
+    if phase not in _SYNC_PHASES or torch.cuda.is_current_stream_capturing():
+        return
+    try:
+        torch.cuda.synchronize()
+    except Exception:
+        _Sync.logger.error(
+            "UKVSYNC fault surfaced at %s of step %d %s; last steps: %s",
+            phase,
+            _Sync.count,
+            detail,
+            list(_Sync.steps),
+        )
+        raise
+
+
+def _describe_step(runner, so):
+    num_blocks = runner.kv_cache_config.num_blocks
+    reqs, top = [], -1
+    for new in so.scheduled_new_reqs:
+        top = max([top] + [max(ids) for ids in new.block_ids if ids])
+        reqs.append(
+            (new.req_id[-8:], "new", new.num_computed_tokens,
+             so.num_scheduled_tokens.get(new.req_id, 0))
+        )
+    cached = so.scheduled_cached_reqs
+    for i, rid in enumerate(cached.req_ids):
+        ids = cached.new_block_ids[i]
+        if ids is not None:
+            top = max([top] + [max(group) for group in ids if group])
+        reqs.append(
+            (rid[-8:], "cached", cached.num_computed_tokens[i],
+             so.num_scheduled_tokens.get(rid, 0))
+        )
+    if top >= num_blocks:
+        _Sync.logger.error(
+            "UKVSYNC step %d schedules block %d of %d", _Sync.count, top, num_blocks
+        )
+    return {
+        "step": _Sync.count,
+        "tokens": so.total_num_scheduled_tokens,
+        "max_new_block": top,
+        "finished": len(so.finished_req_ids),
+        "reqs": reqs,
+    }
+
+
+def _patch_sync_runner(module):
+    from vllm.logger import init_logger
+
+    _Sync.logger = init_logger("vllm.ukv_sync_trace")
+    cls = module.GPUModelRunner
+    execute_model = cls.execute_model
+    model_forward = cls._model_forward
+
+    def execute_wrapper(self, scheduler_output, *args, **kwargs):
+        if scheduler_output.total_num_scheduled_tokens <= 0 or not _sync_active():
+            return execute_model(self, scheduler_output, *args, **kwargs)
+        _Sync.count += 1
+        if not _Sync.logged_storages:
+            _Sync.logged_storages = True
+            storages = sorted(
+                {
+                    (t.untyped_storage().data_ptr(), t.untyped_storage().nbytes())
+                    for t in self.kv_caches
+                    if hasattr(t, "untyped_storage")
+                }
+            )
+            _Sync.logger.info(
+                "UKVSYNC kv storages: %s",
+                [(hex(p), hex(p + n), n) for p, n in storages],
+            )
+        _sync_check("start")
+        try:
+            _Sync.steps.append(_describe_step(self, scheduler_output))
+        except Exception as exc:
+            _Sync.steps.append({"step": _Sync.count, "describe_error": repr(exc)})
+        _Sync.inside = True
+        try:
+            return execute_model(self, scheduler_output, *args, **kwargs)
+        except Exception as exc:
+            _Sync.logger.error(
+                "UKVSYNC step %d raised %r; last steps: %s",
+                _Sync.count,
+                exc,
+                list(_Sync.steps),
+            )
+            raise
+        finally:
+            _Sync.inside = False
+
+    def forward_wrapper(self, *args, **kwargs):
+        result = model_forward(self, *args, **kwargs)
+        if _Sync.inside:
+            _sync_check("forward")
+        return result
+
+    cls.execute_model = execute_wrapper
+    cls._model_forward = forward_wrapper
+
+
+def _patch_sync_archive(module):
+    cls = module.NixlArchiveWorker
+    prepare = cls._prepare
+
+    def _prepare(self, txn, *args, **kwargs):
+        result = prepare(self, txn, *args, **kwargs)
+        if _Sync.logger is not None and _sync_active():
+            _sync_check(
+                "archive",
+                f"txn={getattr(txn.plan, 'producer_request_id', '?')} "
+                f"kind={txn.plan.kind}",
+            )
+        return result
+
+    cls._prepare = _prepare
+
+
+def _patch_sync_layers(module):
+    # The consumer traces these forwards (torch.compile): leave them alone.
+    if not _sync_active():
+        return
+    layer_cls = module.DeepseekV4DecoderLayer
+    moe_cls = module.DeepseekV4MoE
+    layer_forward = layer_cls.forward
+    moe_forward = moe_cls.forward
+    current = [""]
+
+    def layer_wrapper(self, *args, **kwargs):
+        current[0] = self.prefix
+        result = layer_forward(self, *args, **kwargs)
+        if _Sync.inside:
+            _sync_check("layers", f"after the MoE of {self.prefix}")
+        return result
+
+    def moe_wrapper(self, *args, **kwargs):
+        if _Sync.inside:
+            _sync_check("layers", f"after the attention of {current[0]}")
+        return moe_forward(self, *args, **kwargs)
+
+    layer_cls.forward = layer_wrapper
+    moe_cls.forward = moe_wrapper
+
+
+_PPB_DIR = os.environ.get("UKV_PP_BCAST_TRACE", "")
+
+
+def _patch_pp_bcast_trace(module):
+    from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+
+    cls = module.GPUModelRunner
+    broadcast = cls._pp_broadcast_prev_sampled_token_ids
+    receive = cls._pp_receive_prev_sampled_token_ids_to_input_batch
+    state = {"fh": None, "seq": 0}
+
+    def log(self, kind):
+        if state["fh"] is None:
+            from vllm.v1.unified_kv.config import get_unified_kv_config
+
+            os.makedirs(_PPB_DIR, exist_ok=True)
+            name = (
+                f"{get_unified_kv_config().role}_pp{get_pp_group().rank_in_group}"
+                f"_tp{get_tp_group().rank_in_group}_pid{os.getpid()}.tsv"
+            )
+            state["fh"] = open(os.path.join(_PPB_DIR, name), "a", buffering=1)  # noqa: SIM115
+        num_reqs = self.input_batch.num_reqs
+        req_ids = "\0".join(str(r) for r in self.input_batch.req_ids[:num_reqs])
+        mask = "".join("1" if x else "0" for x in self.discard_request_mask.np[:num_reqs])
+        state["seq"] += 1
+        state["fh"].write(
+            f"{state['seq']}\t{kind}\t{num_reqs}\t"
+            f"{int(self._is_all_reqs_chunked_prefill())}\t"
+            f"{hashlib.sha1(req_ids.encode()).hexdigest()[:12]}\t{mask or '-'}\t"
+            f"{time.time():.6f}\n"
+        )
+
+    def broadcast_wrapper(self, sampled_token_ids):
+        log(self, f"send{sampled_token_ids.shape[0]}")
+        return broadcast(self, sampled_token_ids)
+
+    def receive_wrapper(self):
+        log(self, "recv")
+        return receive(self)
+
+    cls._pp_broadcast_prev_sampled_token_ids = broadcast_wrapper
+    cls._pp_receive_prev_sampled_token_ids_to_input_batch = receive_wrapper
+
+
 _TARGETS: dict[str, list] = collections.defaultdict(list)
+if _PPB_DIR:
+    _TARGETS["vllm.v1.worker.gpu_model_runner"].append(_patch_pp_bcast_trace)
+if _STEP_FAULT:
+    _TARGETS["vllm.v1.worker.gpu_model_runner"].append(_patch_step_fault)
+if _SYNC_TRACE:
+    _TARGETS["vllm.v1.worker.gpu_model_runner"].append(_patch_sync_runner)
+    _TARGETS[
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.archive_worker"
+    ].append(_patch_sync_archive)
+    if "layers" in _SYNC_PHASES:
+        _TARGETS["vllm.models.deepseek_v4.nvidia.model"].append(_patch_sync_layers)
 if _LAYOUT or _SHA_DIR:
     _TARGETS[_MODULE].append(_patch)
 if _LOOKUP_TRACE:

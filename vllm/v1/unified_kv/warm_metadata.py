@@ -229,6 +229,7 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
                         or existing.handoff_epoch != release.handoff_epoch
                         or existing.consumer_engine_id != release.consumer_engine_id
                         or existing.expected_tp_size != release.expected_tp_size
+                        or existing.expected_world_size != release.expected_world_size
                         or existing.pages_by_group != release.pages_by_group
                         or existing.decode_owned_pages_by_group
                         != release.decode_owned_pages_by_group
@@ -290,8 +291,15 @@ class UnifiedKVWarmRelease:
     expected_tp_size: int
     pages_by_group: dict[int, tuple[int, ...]]
     decode_owned_pages_by_group: dict[int, tuple[int, ...]] | None = None
+    # Producer workers that must all report the release: every (pp, tp)
+    # worker, since one block id spans every pipeline stage. 0 = TP size.
+    expected_world_size: int = 0
 
     def __post_init__(self) -> None:
+        if self.expected_world_size == 0:
+            object.__setattr__(self, "expected_world_size", self.expected_tp_size)
+        if self.expected_world_size < self.expected_tp_size:
+            raise ValueError("expected_world_size must cover every TP rank")
         if not self.request_id:
             raise ValueError("request_id must be non-empty")
         if self.prefill_request_id <= 0:

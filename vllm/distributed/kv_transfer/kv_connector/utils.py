@@ -408,6 +408,9 @@ class TransferTopology:
     total_num_kv_heads: int
     attn_backends: list[type[AttentionBackend]]
     tensor_shape: torch.Size | None = None
+    pp_rank: int = 0
+    """Local pipeline stage. A remote engine is looked up by its stage, which
+    defaults to this one: P and D pair stage by stage."""
 
     def __post_init__(self):
         self.local_physical_heads = max(1, self.total_num_kv_heads // self.tp_size)
@@ -476,10 +479,18 @@ class TransferTopology:
         self._engines[engine_key] = info
         return info
 
+    def _engine_key(
+        self, remote_engine_id: EngineId, remote_pp_rank: int | None
+    ) -> tuple[EngineId, int]:
+        return (
+            remote_engine_id,
+            self.pp_rank if remote_pp_rank is None else remote_pp_rank,
+        )
+
     def get_engine_info(
-        self, remote_engine_id: EngineId, remote_pp_rank: int = 0
+        self, remote_engine_id: EngineId, remote_pp_rank: int | None = None
     ) -> EngineTransferInfo:
-        return self._engines[(remote_engine_id, remote_pp_rank)]
+        return self._engines[self._engine_key(remote_engine_id, remote_pp_rank)]
 
     def unregister_remote_engine(self, remote_engine_id: EngineId) -> None:
         # Remove all pp_rank entries for the remote engine.
@@ -546,18 +557,18 @@ class TransferTopology:
         return self.block_size // remote_block_size
 
     def is_kv_replicated(
-        self, remote_engine_id: EngineId, remote_pp_rank: int = 0
+        self, remote_engine_id: EngineId, remote_pp_rank: int | None = None
     ) -> bool:
         """Whether the KV cache is replicated across TP workers due to the
         number of TP workers being greater than the number of KV heads.
         """
         return (
-            self._engines[(remote_engine_id, remote_pp_rank)].remote_tp_size
+            self.get_engine_info(remote_engine_id, remote_pp_rank).remote_tp_size
             > self.total_num_kv_heads
         )
 
     def replicates_kv_cache(
-        self, remote_engine_id: EngineId, remote_pp_rank: int = 0
+        self, remote_engine_id: EngineId, remote_pp_rank: int | None = None
     ) -> bool:
         # MLA is always replicated as the hidden dim can't be split.
         return self.is_mla or self.is_kv_replicated(remote_engine_id, remote_pp_rank)
@@ -580,13 +591,13 @@ class TransferTopology:
         return [self.tp_rank * abs_ratio + i for i in range(abs_ratio)]
 
     def target_remote_ranks(
-        self, remote_engine_id: EngineId, remote_pp_rank: int = 0
+        self, remote_engine_id: EngineId, remote_pp_rank: int | None = None
     ) -> list[int]:
         """Get the remote TP rank(s) that the current local TP rank will
         read from.  When remote tp_size > local tp_size, reads from
         multiple remote ranks.
         """
-        info = self._engines[(remote_engine_id, remote_pp_rank)]
+        info = self.get_engine_info(remote_engine_id, remote_pp_rank)
         tp_ratio = self.tp_ratio(info.remote_tp_size)
         if tp_ratio > 0:
             return [self.tp_rank // tp_ratio]
@@ -619,9 +630,13 @@ class TransferTopology:
         # Regular case: backends like FA register K/V in separate regions
         return cache if self.split_k_and_v else [cache]
 
-    def describe(self, remote_engine_id: EngineId, remote_pp_rank: int = 0) -> str:
+    def describe(
+        self, remote_engine_id: EngineId, remote_pp_rank: int | None = None
+    ) -> str:
         """One-line summary of transfer config for logging."""
-        info = self._engines[(remote_engine_id, remote_pp_rank)]
+        engine_key = self._engine_key(remote_engine_id, remote_pp_rank)
+        remote_pp_rank = engine_key[1]
+        info = self._engines[engine_key]
         return (
             f"TransferTopology("
             f"tp_ratio={self.tp_ratio(info.remote_tp_size)}, "

@@ -43,7 +43,9 @@ PP=1 的 D**。pull 模式 + PP + hybrid KV 被拒，D 侧 PP 明确不支持
 对称分段用不上。
 
 **你要交付**：代码 + 单测（不提交）；单机 PP2 × TP2 的 M1–M3 结果；
-双机 PP2 × TP4 的 M4 结果（Flash）；条件允许再做 M5（Pro）。
+单机 8 卡上只加载 Pro 前一半权重（前 31 层，§4.10）的 M5a 结果，这一项不依赖 PP 代码，
+可以和 Phase 0–4 并行；第二台机器到位后，再做双机 PP2 × TP4 的 M4（Flash）
+和 M5b（完整 Pro）。
 另外在 `PLAN_mooncake_store_unified_kv.md` 新增一节记录结果。
 
 **硬约束**：
@@ -310,7 +312,90 @@ PP=2 时调度器最多有两个批次同时在执行。需要逐项确认的位
   不随层数减半；top-k 1024、128 行时约 9.6 GiB/卡。建议 `--max-num-seqs 64`
   或 `UNIFIED_KV_STAGING_PARTITIONS=4`，约 4.8 GiB。
 
-### 4.9 不做的事
+### 4.9 Pro 的 MoE 内核：H20（SM90）上只能用 Marlin W4A16
+
+**原理**：Pro 的专家权重是 MXFP4（E2M1，每 32 个元素共用一个 ue8m0 缩放），其余权重是 FP8。
+H20 是 SM90（Hopper），没有原生 FP4 Tensor Core。能直接用 FP4 算的 DeepGEMM MXFP4
+路径和 FlashInfer TRTLLM（MXFP8 激活）都要求 SM100。所以 H20 只能用 Marlin 内核。
+它是 weight-only 量化（W4A16）：FP4 权重在寄存器里反量化成 BF16 再做 MMA，激活仍是 BF16。
+
+**代码里的选择过程**：
+- DeepSeek V4 的 MXFP4 后端选择（`fused_moe/oracle/mxfp4.py:563-629`）在 CUDA 上的
+  自动优先级是 TRTLLM MXFP8 → DeepGEMM MXFP4 → Marlin → Batched Marlin
+  （`:327-346`）。前两个在 SM90 上被设备能力检查过滤掉，自动结果是 Marlin
+  （EP 的 batched 激活格式下是 Batched Marlin，`experts/marlin_moe.py:555,701,923`）。
+- **显式的 `--moe-backend` 优先于自动选择**（`oracle/mxfp4.py:576-599`）。
+  Flash 的 harness 带着 `--moe-backend triton`（`start_ukv_4p4d.sh:143`），
+  它在 MXFP4 下映射到 OAI Triton 后端（`:281`）。该后端在 SM90 上设备检查能过，
+  `triton_kernels` 也已随 `vllm/third_party` 打包，但它的两个实现都不接受 DeepSeek V4：
+  - 模块化实现只支持 `SWIGLUOAI` 激活（`experts/gpt_oss_triton_kernels_moe.py:976-982`）。
+    DeepSeek V4 用的是默认的 `SILU`，再按 `swiglu_limit` 截断（`nvidia/model.py:129-130,686`）。
+  - 单体实现只支持 `Renormalize` 路由（`:1353-1361`）。
+  所以 Pro 沿用 `--moe-backend triton` 会在启动时报"不支持"。
+- `triton_unfused` 接受 `SILU`（`:1070-1077`），但因为 MTP 的 bug 被移出了自动列表
+  （`oracle/mxfp4.py:340-342`），对 `swiglu_limit` 截断的支持也没有验证过，不作为备选。
+
+**对部署的要求**：
+- Pro 的启动参数去掉 `--moe-backend triton`（走自动选择），或者写明 `--moe-backend marlin`。
+  `--linear-backend triton` 只影响非专家的 FP8 线性层，与 Flash 相同，可以保留。
+- 去掉 Flash 用的 `--hf-overrides '{"expert_dtype":"fp8"}'`（`start_ukv_4p4d.sh:146`）。
+  它会让加载器按 FP8 专家读权重，而 Pro 的 checkpoint 是 FP4，不会做转换。
+- 启动日志里确认 MoE 后端是 `MARLIN` 或 `BATCHED_MARLIN`，并在 M5a 记录下来。
+
+**对性能的预期（需要在 M5a 实测）**：
+- P 的 prefill 受计算限制。MoE 改走 BF16 MMA，而 H20 的 BF16 稠密算力只有 FP8 的一半
+  （约 148 对 296 TFLOPS），还要加上反量化开销。相比 Flash 用 FP8 专家的配置，
+  P 的 MoE 吞吐上限会明显下降，TTFT 预算要重新估。
+- D 的解码受显存带宽限制。FP4 权重（加缩放）的字节数约为 FP8 的一半，这对解码有利。
+- 这两点都不影响 Unified KV 和 store 的正确性，但会改变 P、D 的负载比例，
+  进而影响守恒池里 P 替 D 保管冷页时的显存压力，以及 p128 下能撑住的并发。
+
+### 4.10 单机 8 卡跑半个 Pro（第二台机器到位前的做法）
+
+**原理**：目标部署里每台机器只承载 Pro 的一半（PP 的一段）。单机 8 卡放不下整个 Pro
+（checkpoint 806 GiB），但放得下"一段"。所以现在只加载前一半权重，即前 31 层，
+正好等于目标部署的第 0 段。截断后的模型输出没有语义，但下面这些都和目标部署的一段相同：
+每卡权重量、层形状（hidden 7168、128 个注意力头、q_lora 1536）、KV 组结构
+（层 0、1 是 C128A；15 个 C4A 层、16 个 C128A 层）、`index_topk=1024`、FP4 专家走 Marlin。
+因此它能在 PP=1 下验证"Pro 形状"带来的所有问题，不需要等 PP 代码完成。
+
+**怎么做（2026-10-27 核实）**：
+- checkpoint 正好一层一个 shard：shard 1 是 embedding；shard 2–62 是层 0–60；
+  shard 63 是 `norm`、`head`、`hc_head_*`；shard 64 是 MTP。
+- 建一个派生模型目录，**不复制、不改写权重**：
+  - 软链 shard 1–32（embedding + 层 0–30）和 shard 63。
+  - `config.json` 把 `num_hidden_layers` 改成 31，`compress_ratios` 截成前 31 项再加上原来最后
+    一项（MTP 的 0），保持"层数 + MTP"的结构。
+  - `model.safetensors.index.json` 只保留这 33 个 shard 里的条目。加载器只读 index 里出现的 shard
+    （`weight_utils.py:582-600`）。
+  - 其余非权重文件（tokenizer、`encoding/`、`generation_config.json`）软链过去。
+  - 结果约 403 GiB，每个引擎 TP4 时每卡约 101 GiB，与 §4.8 估算的目标部署一致。
+- **不要只用 `--hf-overrides '{"num_hidden_layers":31}'`**：加载器对不存在的层不跳过，
+  非 PP 缺失的参数会直接 `params_dict[name]`（`nvidia/model.py:1167-1223`），
+  读到层 31 的第一个张量就会 `KeyError`。
+- 部署：P 用 GPU 0–3、D 用 GPU 4–7，各 TP4 + EP，PP=1。其余参数沿用 Flash 的 4P4D harness，
+  但按 §4.9 改 MoE 后端（Marlin）、去掉 `expert_dtype: fp8` 覆盖，按 §4.8 设置 staging 参数。
+
+**能验证什么**：
+- Pro 形状下 Unified KV + store 的功能和正确性。S1 字节核对、关闸门反例、中间分叉命中
+  都只比较 KV 字节和命中位置，与模型输出有没有语义无关。
+- 配置之间的相对精度：同一个半模型下，Unified KV 与原生 PD 比、store 命中与重算比，
+  看前 5 候选的总变差。
+- 每卡显存余量、staging 定容、P 的 KV 容量与能撑住的并发，这些都和目标部署的一段相当。
+- 单段的 prefill / decode 耗时，以及 Marlin MoE 的实际性能。完整模型约为两段之和加跨机传输。
+
+**不能验证什么**：模型输出质量（绝对精度）；PP 本身（这里 PP=1）；跨机行为。
+
+**要注意**：
+- 输出是乱码，EOS 出现的时机不可控。压测要用固定输出长度（`ignore_eos` + `max_tokens`），
+  否则负载形状和真实情况不同。
+- 推理 / 工具解析器（`--reasoning-parser deepseek_v4`）面对乱码可能行为异常，
+  影响"聊天 / 工具模式把回答写进 store"这条路径。回答导出相关的验证留到完整模型（M5b）。
+- 多轮负载要确认下一轮的历史来自数据集，而不是模型上一轮的输出，否则复用模式会变。
+- 可选：同一个半模型也能当作 PP 的 Pro 形状测试模型。每个引擎 PP2 × TP2（4 卡），
+  每卡权重仍约 101 GiB。在 Flash 跑通 M1–M3 之后，可以用它把 M3 复测一遍。
+
+### 4.11 不做的事
 
 异构 PP（P、D 的 PP 不同）；Ray 执行器；跨机 peer fetch / 写回；
 PP + C4A 置换（`c4a_permutation.py:72-73` 已强制关闭，保持）；
@@ -331,7 +416,8 @@ PP + DCP/PCP；投机解码 / MTP 推理。
 | 4a | archive/restore 按 `(pp, tp)` 分片与收齐；去掉 PP 拒绝 | `archive_scheduler.py`，`archive_worker.py`，`unified_kv/archive.py`，`pull_worker.py` | L |
 | 4b | store 按组必需命名空间；空组跳过；切分指纹进 key | `store/worker.py`，`store/data.py` | M |
 | 4 | **M3** 验收 | — | — |
-| 5 | 双机：Flash PP2 × TP4（**M4**），随后 Pro PP2 × TP4（**M5**） | 部署脚本 | M |
+| P（与 0–4 并行） | 半模型 Pro 派生目录（§4.10）；单机 4P4D（各 TP4，PP=1）启动脚本；**M5a** | `pd_dsv4_run/` 下新脚本 | S |
+| 5 | 双机：Flash PP2 × TP4（**M4**），随后完整 Pro PP2 × TP4（**M5b**） | 部署脚本 | M |
 
 建议每个阶段单独成一个提交，阶段内先写单测再改代码。
 
@@ -389,7 +475,19 @@ grep -E "^(FAILED|ERROR) tests/" /tmp/pp_reg.log | sed 's/ - .*//' | sort -u \
   （中间分叉驱动 `midfork_driver.py`）与 S1 字节核对。
 - 精度：与 PP1 同部署比较前 5 候选的总变差。
 
-### 7.2 双机（M4 Flash，M5 Pro，P 与 D 各 PP2 × TP4）
+### 7.2 单机半模型 Pro（M5a，现在就做，不依赖 PP）
+
+按 §4.10 建派生目录，P 用 GPU 0–3、D 用 GPU 4–7，各 TP4 + EP，PP=1。分三步，
+每一步通过后再进下一步：
+1. 不开 Unified KV 的原生 PD。按 §4.9 改启动参数，确认启动日志里 MoE 后端是 Marlin；
+   记录每卡显存余量、TTFT、prefill 吞吐、TPOT（都是"一段"的数字）。
+2. 打开 Unified KV 守恒池（不开 store）。按 §4.8 设置 staging 参数，
+   跑 M2 的稳定性检查（30 分钟压测 0 致命 / 0 故障 / 0 绑定超时）。
+   相对精度：与第 1 步比较前 5 候选的总变差。
+3. 打开 store，跑 S1 字节核对、关闸门反例、中间分叉三个 smoke。
+   再跑一次固定输出长度的 AgentX 压测，记录复用、吞吐与 P 的 KV 占用。
+
+### 7.3 双机（M4 Flash，M5b 完整 Pro，P 与 D 各 PP2 × TP4）
 
 - 启动：每个引擎在两台主机上按多机 mp 方式启动（`--nnodes 2 --node-rank k
   --master-addr <A>`，P 与 D 用不同的 `--master-port`，非 0 节点按 vLLM 多机 mp 规则启动）。
@@ -399,10 +497,11 @@ grep -E "^(FAILED|ERROR) tests/" /tmp/pp_reg.log | sed 's/ - .*//' | sort -u \
   `VLLM_NIXL_SIDE_CHANNEL_HOST` 设为 A 的 IP。
 - M4：重复 M3 的 smoke 加 AgentX p128（30 分钟窗口，两次）。报告总复用、TTFT、TPOT、吞吐，
   与单机 4P4D PP1 对比。
-- M5（Pro）：先单独验证 FP4 MoE 在 sm90 上的 kernel 路径（Marlin / OAI-triton W4A16），
-  再按 §4.8 设置显存参数，跑 M3 的 smoke 与精度检查。
+- M5b（完整 Pro）：按 M5a 的三步重做一遍，换成完整 checkpoint 和 PP2 × TP4。
+  只有完整模型输出有语义，所以这一步要补上 M5a 做不了的两项：绝对精度检查，
+  以及聊天 / 工具模式下把回答写进 store 的路径。
 
-### 7.3 验收标准
+### 7.4 验收标准
 
 | 里程碑 | 必须满足 |
 |---|---|
@@ -410,7 +509,8 @@ grep -E "^(FAILED|ERROR) tests/" /tmp/pp_reg.log | sed 's/ - .*//' | sort -u \
 | M2 | 0 致命 / 0 故障 / 0 绑定超时（30 分钟 p32）；交叉配对反例被拒；warm release 每次收齐 4 个复合 rank |
 | M3 | S1 0 差异；关闸门反例的错误只出现在 C4A 层；中间分叉命中等于期望；p64 复用不比 PP1 低 2 个点以上 |
 | M4 | M3 各项在双机下通过；AgentX p128 0 致命；复用与单机 PP1 差距在 2 个点内（噪声 ≥ 2 个点，需跑两次） |
-| M5 | Pro 能启动并通过 smoke 与精度检查；显存参数与 TPOT 写入记录 |
+| M5a | 单机半模型 Pro 三步依次通过：Marlin 原生 PD 能启动；Unified KV 守恒池 30 分钟 0 致命 / 0 故障，与原生 PD 的总变差在 A/A 噪声内；store 的三个 smoke 通过。每卡显存余量、staging 参数、TTFT、prefill 吞吐与 TPOT 写入记录 |
+| M5b | 双机完整 Pro 重复 M5a 的三步并通过；另外绝对精度正常，回答写入 store 的路径工作正常 |
 
 ---
 
@@ -425,7 +525,9 @@ grep -E "^(FAILED|ERROR) tests/" /tmp/pp_reg.log | sed 's/ - .*//' | sort -u \
 | 不同切分的部署共用一个 store | 切分指纹进 key（§4.6） |
 | Pro 显存余量小 | §4.8 的参数；P 的 KV 池小会让本地前缀缓存变小，store 的作用更大 |
 | D 跨机解码导致 TPOT 上升 | M4 如实报告；必要时评估 fused split 在 PP 下放开（§4.8） |
-| 没有第二台机器 | M1–M3 都在单机完成；M4 前确认双机与 RDMA 网络就绪 |
+| H20 没有 FP4 Tensor Core，Pro 的 MoE 只能走 Marlin W4A16，prefill 以 BF16 算力执行 | §4.9；M5a 第一步单独测 TTFT 与 prefill 吞吐；Pro 不能照搬 Flash 的 `--moe-backend triton` |
+| 没有第二台机器 | M1–M3 用 Flash 在单机完成；Pro 形状的问题在单机半模型上验证（M5a，§4.10）；M4 前确认双机与 RDMA 网络就绪 |
+| 半模型输出无语义，结论被误读 | 只看与语义无关的指标（字节核对、命中位置、配置之间的相对总变差、显存、耗时）；压测固定输出长度；绝对精度和回答导出留给 M5b |
 
 ---
 

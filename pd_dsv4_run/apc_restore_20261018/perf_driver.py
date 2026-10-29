@@ -6,6 +6,8 @@ Env:
         distinct:48:1:16000 is 48 different prompts once each, so restore is
         pure overhead; reuse:12:4:16000 cycles 12 prompts four times, so a
         repeat arrives after its previous instance has usually finished.
+        An optional fifth field overrides UKV_PERF_CONCURRENCY for that
+        workload.
     UKV_PERF_CONCURRENCY: concurrent clients.
     UKV_PERF_MAX_TOKENS: output tokens per request (ignore_eos).
 """
@@ -84,7 +86,9 @@ def pct(values: list[float], q: float) -> float:
     return values[min(len(values) - 1, int(q * len(values)))] if values else -1.0
 
 
-async def run_workload(name: str, queue: list[str]) -> list[dict]:
+async def run_workload(
+    name: str, queue: list[str], concurrency: int
+) -> list[dict]:
     hits0, queries0 = prefix_hits()
     pending = list(enumerate(queue))
     rows: list[dict] = []
@@ -103,7 +107,7 @@ async def run_workload(name: str, queue: list[str]) -> list[dict]:
                 result.pop("text", None)
                 rows.append({"workload": name, **result})
 
-        await asyncio.gather(*(client() for _ in range(CONCURRENCY)))
+        await asyncio.gather(*(client() for _ in range(concurrency)))
     wall = time.perf_counter() - started
     await asyncio.sleep(5)
     hits1, queries1 = prefix_hits()
@@ -135,10 +139,11 @@ async def main() -> None:
     offset = 0
     with open(OUT, "w", encoding="utf-8") as fh:
         for spec in WORKLOADS:
-            name, count, repeats, tokens = spec.split(":")
+            name, count, repeats, tokens, *rest = spec.split(":")
+            concurrency = int(rest[0]) if rest else CONCURRENCY
             base = prompts(int(count), int(tokens), offset)
             offset += int(count)
-            for row in await run_workload(name, base * int(repeats)):
+            for row in await run_workload(name, base * int(repeats), concurrency):
                 fh.write(json.dumps(row) + "\n")
                 fh.flush()
 
