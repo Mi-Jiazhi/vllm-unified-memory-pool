@@ -989,7 +989,8 @@ def test_recv_thread_stops_after_first_failing_disk_offload_sub_batch():
     thread._handle_request(req)
 
     assert store.batch_get_into_multi_buffers.call_count == 1
-    assert thread.get_and_clear_block_ids_with_load_errors() == {0, 1}
+    # Block 2's sub-batch was never attempted, so it is reported unloaded too.
+    assert thread.get_and_clear_block_ids_with_load_errors() == {0, 1, 2}
 
 
 def test_recv_thread_skips_split_when_budget_holds_all_keys():
@@ -1590,6 +1591,7 @@ def _make_bare_worker(
     )
 
     worker.disk_offload_buffer_budget_bytes = None
+    worker.max_keys_per_batch = mooncake_store_worker.DEFAULT_MAX_KEYS_PER_BATCH
     worker.store_replicate_config = SimpleNamespace()
     worker._kv_connector_stats_lock = threading.Lock()
     worker.kv_connector_stats = MooncakeStoreConnectorStats()

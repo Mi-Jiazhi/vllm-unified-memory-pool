@@ -229,6 +229,11 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         if archive is not None:
             archive.advance(kv_cache_manager, requests, reserved_blocks)
 
+    def take_unified_kv_finalized_prefixes(self) -> tuple[Any, ...]:
+        if self.connector_scheduler is None:
+            return ()
+        return self.connector_scheduler.take_unified_kv_finalized_prefixes()
+
     def prepare_unified_kv_archives(self, metadata, snapshot) -> None:
         worker = self.connector_worker
         prepare = getattr(worker, "prepare_unified_kv_archives", None)

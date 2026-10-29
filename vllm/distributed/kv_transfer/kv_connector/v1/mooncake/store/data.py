@@ -13,6 +13,7 @@ import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
+    KVConnectorWorkerMetadata,
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
@@ -182,6 +183,9 @@ class ChunkedTokenDatabase:
             )
         self.kv_caches_base_addr: list[int] = []
         self.block_len: list[int] = []
+        # (address of block 0, block stride, bytes) of each of this group's
+        # layer pages; None addresses whole per-block frames instead.
+        self.layer_slices: list[tuple[int, int, int]] | None = None
         self._key_prefix = PoolKey.build_prefix(metadata)
 
     def key_for(self, chunk_hash: BlockHash) -> str:
@@ -192,6 +196,9 @@ class ChunkedTokenDatabase:
 
     def set_block_len(self, block_len: list[int]):
         self.block_len = block_len
+
+    def set_layer_slices(self, layer_slices: list[tuple[int, int, int]] | None):
+        self.layer_slices = layer_slices
 
     def prepare_value(
         self, start: int, end: int, block_ids: list[int]
@@ -204,6 +211,12 @@ class ChunkedTokenDatabase:
         addr_list = []
         size_list = []
         block_id = block_ids[start // self.block_size]
+        if self.layer_slices is not None:
+            for index in range(start // self.block_size, cdiv(end, self.block_size)):
+                for base, stride, nbytes in self.layer_slices:
+                    addr_list.append(base + block_ids[index] * stride)
+                    size_list.append(nbytes)
+            return addr_list, size_list, block_id
         length = len(self.block_len)
         for index, base_addr in enumerate(self.kv_caches_base_addr):
             addr = base_addr + block_id * self.block_len[index % length]
@@ -327,6 +340,12 @@ class ReqMeta:
 
     token_ids: list[int] | None = None
     num_prompt_tokens: int | None = None
+    # A finalized-prefix export: ``req_id`` names the export, not a request,
+    # and completion is reported in worker metadata, never as finished_sending.
+    is_export: bool = False
+    # Per-group chunks to save (None: all), replacing the store mask; an
+    # export saves exactly the chunks it pinned.
+    page_masks: tuple[list[bool] | None, ...] | None = None
 
     @staticmethod
     def from_request_tracker(
@@ -404,3 +423,17 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)
+
+
+@dataclass
+class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
+    """Exports that workers finished storing, counted per worker."""
+
+    finished_exports: dict[str, int]
+
+    def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
+        assert isinstance(other, MooncakeStoreWorkerMetadata)
+        merged = dict(self.finished_exports)
+        for export_id, count in other.finished_exports.items():
+            merged[export_id] = merged.get(export_id, 0) + count
+        return MooncakeStoreWorkerMetadata(merged)

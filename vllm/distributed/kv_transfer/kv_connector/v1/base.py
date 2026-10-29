@@ -617,6 +617,18 @@ class KVConnectorBase_V1(ABC):
         """Advance optional archive transactions on the scheduler thread."""
         del kv_cache_manager, requests, reserved_blocks
 
+    def take_unified_kv_finalized_prefixes(self) -> tuple[object, ...]:
+        """Take producer prefixes whose conservation restore just committed."""
+        return ()
+
+    def on_unified_kv_finalized(self, prefix: object) -> None:
+        """Offer a finalized prefix (``UnifiedKVFinalizedPrefix``) for export.
+
+        Called in the scheduler step that committed it; a connector that pins
+        blocks through it owns the returned lease and must release it.
+        """
+        del prefix
+
     def prepare_unified_kv_archives(self, metadata, snapshot) -> None:
         """Freeze archive sources before the model worker removes request rows."""
         del metadata, snapshot

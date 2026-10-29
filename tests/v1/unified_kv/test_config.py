@@ -73,6 +73,21 @@ def test_apc_restore_timeout_default_and_validation():
             get_unified_kv_config({**base, "UNIFIED_KV_APC_RESTORE_TIMEOUT_S": value})
 
 
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        ({}, False),
+        ({"UNIFIED_KV_STORE_EXPORT": "1"}, True),
+        ({"UNIFIED_KV_ARCHIVE_ENABLED": "1"}, True),
+    ],
+)
+def test_store_export_keeps_the_consumer_prompt_tail_writable(env, expected):
+    config = get_unified_kv_config(
+        {**_CONSERVE_ENV, "UNIFIED_KV_ROLE": "consumer", **env}
+    )
+    assert config.writable_prompt_tail is expected
+
+
 def test_explicit_apc_restore_requires_conservation():
     with pytest.raises(ValueError, match="UNIFIED_KV_APC_RESTORE"):
         get_unified_kv_config(

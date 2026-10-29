@@ -508,3 +508,259 @@ def test_overwritten_slot_loses_only_its_key_until_restored(
         probe.block_hashes, num_tokens - 1
     )
     assert hit_tokens == (20 if restore else 7) * BLOCK_SIZE
+
+
+def _all_pages(manager):
+    return [None] * len(manager.coordinator.single_type_managers)
+
+
+@pytest.mark.parametrize("whole_bundle", [True, False])
+def test_export_pins_surviving_warm_pages_once_per_block(monkeypatch, whole_bundle):
+    manager = _manager(monkeypatch, caching=True, permute=False)
+    num_pages = 20
+    request = _request("A", num_pages * BLOCK_SIZE + 9)
+    _admit(manager, request)
+    warm_block = _rows(manager, "A")[0][3]
+    # A page handed to the consumer leaves the table but keeps its keyed block:
+    # free when every layer released it, else held by the sibling layers.
+    released_groups = C4A_GROUPS if whole_bundle else (0,)
+    manager.release_unified_kv_pages("A", {group: [3] for group in released_groups})
+    assert _rows(manager, "A")[0][3].is_null
+    assert warm_block.ref_cnt == (0 if whole_bundle else NUM_LAYERS - 1)
+
+    block_ids, pins, relocated = manager.pin_export_blocks(
+        request, num_pages * BLOCK_SIZE, _all_pages(manager)
+    )
+    assert relocated == len(released_groups)
+    assert all(block_ids[group][3] == warm_block.block_id for group in C4A_GROUPS)
+    # One pin per physical block: the shared bundle blocks plus the indexer's.
+    assert len(pins) == 2 * num_pages
+    manager.free(request)
+    assert warm_block.ref_cnt == 1
+    manager.release_export_blocks(pins)
+    assert warm_block.ref_cnt == 0
+    probe = _request("B", num_pages * BLOCK_SIZE + 9)
+    _, hit_tokens = manager.coordinator.find_longest_cache_hit(
+        probe.block_hashes, num_pages * BLOCK_SIZE
+    )
+    assert hit_tokens == num_pages * BLOCK_SIZE
+
+
+def test_export_refuses_a_page_whose_block_was_reallocated(monkeypatch):
+    manager = _manager(monkeypatch, caching=True, permute=False)
+    pool = manager.block_pool
+    request = _request("A", 8 * BLOCK_SIZE + 9)
+    _admit(manager, request)
+    manager.release_unified_kv_pages("A", {group: [3] for group in C4A_GROUPS})
+    # Reallocation evicts the released block's keys.
+    taken = pool.get_new_blocks(pool.get_num_free_blocks())
+    refs = [block.ref_cnt for row in _rows(manager, "A") for block in row]
+    with pytest.raises(ValueError, match="unpinnable_page"):
+        manager.pin_export_blocks(request, 8 * BLOCK_SIZE, _all_pages(manager))
+    assert [block.ref_cnt for row in _rows(manager, "A") for block in row] == refs
+    # Pages outside the mask are not needed.
+    masks = [[page != 3 for page in range(8)] for _ in _all_pages(manager)]
+    block_ids, pins, relocated = manager.pin_export_blocks(
+        request, 8 * BLOCK_SIZE, masks
+    )
+    assert relocated == 0
+    assert all(ids[3] == 0 for ids in block_ids)
+    manager.release_export_blocks(pins)
+    pool.free_blocks(taken)
+    manager.free(request)
+
+
+def test_export_pins_only_blocks_no_writer_can_reach(monkeypatch):
+    manager = _manager(monkeypatch, caching=True, permute=False)
+    pool = manager.block_pool
+    request = _request("A", 8 * BLOCK_SIZE + 9)
+    _admit(manager, request)
+    warm_block = _rows(manager, "A")[0][3]
+    manager.release_unified_kv_pages("A", {group: [3] for group in C4A_GROUPS})
+    # Another holder (e.g. a live request that hit it) may have it rewritten.
+    pool.touch([warm_block])
+    with pytest.raises(ValueError, match="unpinnable_page"):
+        manager.pin_export_blocks(request, 8 * BLOCK_SIZE, _all_pages(manager))
+    pool.free_blocks([warm_block])
+    # A concurrent export of the same prefix only reads.
+    _, first, _ = manager.pin_export_blocks(
+        request, 8 * BLOCK_SIZE, _all_pages(manager)
+    )
+    _, second, _ = manager.pin_export_blocks(
+        request, 8 * BLOCK_SIZE, _all_pages(manager)
+    )
+    assert warm_block.ref_cnt == 2
+    manager.release_export_blocks(first)
+    manager.release_export_blocks(second)
+    assert warm_block.ref_cnt == 0
+    manager.free(request)
+
+
+INDEXER_GROUP = NUM_LAYERS
+
+
+def _export_controller(monkeypatch, manager):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import archive_scheduler
+
+    cfg = SimpleNamespace(
+        enabled=True,
+        role="producer",
+        archive_enabled=False,
+        apc_restore=True,
+        producer_apc=True,
+        store_export=True,
+        store_generated="auto",
+        store_export_share=False,
+        archive_max_blocks=8192,
+        archive_max_inflight=1,
+        archive_timeout_s=3.0,
+        apc_restore_max_inflight=4,
+        apc_restore_timeout_s=10.0,
+    )
+    monkeypatch.setattr(archive_scheduler, "get_unified_kv_config", lambda: cfg)
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    owner = SimpleNamespace(
+        engine_id="producer",
+        kv_cache_config=manager.coordinator.kv_cache_config,
+        vllm_config=SimpleNamespace(
+            cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256"),
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            speculative_config=None,
+        ),
+    )
+    controller = archive_scheduler.NixlArchiveScheduler(owner)
+    controller._manager, controller._reserved = manager, 0
+    txn = archive_scheduler._Transaction("x", "A", True, 0.0, kind="restore")
+    return controller, txn
+
+
+def _tail_plan(tokens, num_prompt):
+    # block_hashes is the chain the producer should arrive at, for checks.
+    return SimpleNamespace(
+        num_tokens=len(tokens),
+        token_ids=tuple(tokens[num_prompt:]),
+        block_hashes=tuple(_request("hashes", 0, tokens=tokens).block_hashes),
+    )
+
+
+def _generated_export(monkeypatch, *, share, lost_indexer_page=None):
+    manager = _manager(monkeypatch, caching=True, permute=False)
+    controller, txn = _export_controller(monkeypatch, manager)
+    controller.cfg.store_export_share = share
+    prompt = list(range(4 * BLOCK_SIZE + 9))
+    original = _request("A", 0, tokens=prompt)
+    _admit(manager, original)
+    indexer_row = [b.block_id for b in _rows(manager, "A")[INDEXER_GROUP][:4]]
+    if lost_indexer_page is not None:
+        # Released after the handoff and reallocated before the restore.
+        manager.release_unified_kv_pages("A", {INDEXER_GROUP: [lost_indexer_page]})
+        pool = manager.block_pool
+        pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+        indexer_row[lost_indexer_page] = 0
+    tokens = prompt + list(range(1000, 1000 + 7 * BLOCK_SIZE - len(prompt)))
+    plan = _tail_plan(tokens, len(prompt))
+    fields = controller._prepare_export(txn, original, plan, set(LAYERS))
+    # The producer hashed the tokens past the prompt itself.
+    assert tuple(txn.synthetic.block_hashes) == plan.block_hashes
+    # Only the indexer's full prompt pages come from producer blocks; the rest
+    # follow engine rows (restore layers) or come from the consumer.
+    assert fields["sources"] == {"indexer": (*indexer_row, 0, 0, 0)}
+    txn.events = {("done", 0): {"export_ok": True}}
+    assert controller._commit_export(txn, original)
+    [finalized] = controller.take_finalized()
+    assert (finalized.num_tokens, finalized.num_prompt_tokens) == (448, 449)
+    return manager, controller, txn, original, plan, fields, finalized
+
+
+def _targeted_pages(fields):
+    return {(t["layer_name"], t["logical_page"]) for t in fields["targets"]}
+
+
+def test_export_of_generated_tokens_shares_the_original_prompt_pages(monkeypatch):
+    manager, controller, txn, original, plan, fields, finalized = _generated_export(
+        monkeypatch, share=True
+    )
+    assert txn.export == dict(kind="generated", boundary=448, replay=449, shared=256)
+    # Fresh blocks only past the prompt's replay boundary.
+    assert _targeted_pages(fields) == {
+        (layer, page) for layer in [*LAYERS, "indexer"] for page in range(4, 7)
+    }
+    synthetic_rows = _rows(manager, finalized.request.request_id)
+    assert all(block.is_null for row in synthetic_rows for block in row[:4])
+    assert finalized.co_owner is original
+    # The original's blocks pin for the shared pages.
+    lease = finalized.pin(448, [None] * (NUM_LAYERS + 1))
+    controller._free_synthetics(manager)
+    manager.release_export_blocks(txn.export_pins)
+    lease.release()
+    manager.free(original)
+    _, hit = manager.coordinator.find_longest_cache_hit(plan.block_hashes, 448)
+    assert hit == 448
+
+
+@pytest.mark.parametrize(
+    "share,lost,keyed",
+    [
+        (False, None, [False] * 4 + [True] * 3),
+        # Sharing falls back to a copy when a prompt page was lost.
+        (True, 2, [False, False, True, False, True, True, True]),
+    ],
+)
+def test_export_of_generated_tokens_copies_the_prompt(monkeypatch, share, lost, keyed):
+    manager, controller, txn, original, plan, fields, finalized = _generated_export(
+        monkeypatch, share=share, lost_indexer_page=lost
+    )
+    assert txn.export == dict(kind="generated", boundary=448, replay=449, shared=0)
+    assert _targeted_pages(fields) == {
+        (layer, page) for layer in [*LAYERS, "indexer"] for page in range(7)
+    }
+    assert finalized.co_owner is None
+    lease = finalized.pin(448, [None] * (NUM_LAYERS + 1))
+    synthetic_rows = _rows(manager, finalized.request.request_id)
+    controller._free_synthetics(manager)
+    manager.release_export_blocks(txn.export_pins)
+    lease.release()
+    # Copies of pages the original keeps cached lose their keys; a lost page
+    # and the generated pages keep theirs.
+    indexer = synthetic_rows[INDEXER_GROUP]
+    assert [b.block_hash is not None for b in indexer] == keyed
+    manager.free(original)
+    _, hit = manager.coordinator.find_longest_cache_hit(plan.block_hashes, 448)
+    assert hit == 448
+
+
+def test_export_rejects_a_generated_tail_off_the_hit_alignment(monkeypatch):
+    manager = _manager(monkeypatch, caching=True, permute=False)
+    controller, txn = _export_controller(monkeypatch, manager)
+    prompt = list(range(4 * BLOCK_SIZE + 9))
+    original = _request("A", 0, tokens=prompt)
+    _admit(manager, original)
+    tokens = prompt + list(range(1000, 1000 + 7 * BLOCK_SIZE + 1 - len(prompt)))
+    with pytest.raises(ValueError, match="generated_tail_boundary"):
+        controller._prepare_export(
+            txn, original, _tail_plan(tokens, len(prompt)), set(LAYERS)
+        )
+    assert txn.synthetic is None and not txn.export_pins
+
+
+def test_export_repairs_a_prompt_only_when_a_page_cannot_be_pinned(monkeypatch):
+    manager = _manager(monkeypatch, caching=True, permute=False)
+    controller, txn = _export_controller(monkeypatch, manager)
+    prompt = list(range(4 * BLOCK_SIZE + 9))
+    original = _request("A", 0, tokens=prompt)
+    _admit(manager, original)
+    plan = _tail_plan(prompt, len(prompt))
+    assert controller._prepare_export(txn, original, plan, set(LAYERS)) == {}
+    assert txn.synthetic is None and not txn.export_pins
+
+    # The producer released indexer page 2 after the handoff and reallocated it.
+    row = _rows(manager, "A")[INDEXER_GROUP]
+    kept = [row[page].block_id for page in (0, 1, 3)]
+    manager.release_unified_kv_pages("A", {INDEXER_GROUP: [2]})
+    pool = manager.block_pool
+    pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+    fields = controller._prepare_export(txn, original, plan, set(LAYERS))
+    assert txn.export == dict(kind="repair", boundary=256, replay=len(prompt), shared=0)
+    assert fields["sources"] == {"indexer": (kept[0], kept[1], 0, kept[2])}
+    assert len(fields["targets"]) == (NUM_LAYERS + 1) * 4
+    controller._drop_export(txn)

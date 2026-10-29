@@ -223,7 +223,7 @@ def test_finalize_matches_the_legacy_handoff_selection(archive, warm_policy):
             policy_by_layer,
             pages_by_layer,
             dict.fromkeys(policy_by_layer, 16),
-            archive_enabled=archive,
+            writable_tail=archive,
             num_prompt_tokens=num_tokens,
             block_size_by_layer=block_size_by_layer,
         )

@@ -391,6 +391,48 @@ def test_sliding_window_remove_skipped_blocks():
     assert_block_id(block_table, [null_block_id] * 4 + original_block_ids[4:])
 
 
+def _windowed_manager_with_blocks(num_blocks: int):
+    # Window 4, block 2: a hit at a boundary needs the 2 blocks before it.
+    spec = SlidingWindowSpec(
+        block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=4
+    )
+    block_pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=2)
+    manager = get_sliding_window_manager(spec, block_pool)
+    manager.export_tail_alignment = 8
+    blocks = block_pool.get_new_blocks(num_blocks)
+    manager.req_to_blocks["r"] = list(blocks)
+    return manager, blocks
+
+
+def test_sliding_window_keeps_the_latest_export_boundary_tail():
+    manager, blocks = _windowed_manager_with_blocks(12)
+
+    def live() -> list[int]:
+        return [i for i, b in enumerate(manager.req_to_blocks["r"]) if not b.is_null]
+
+    # Boundary 8 is past the 5-token prompt: blocks 2-3 survive the window.
+    manager.remove_skipped_blocks("r", 10, num_prompt_tokens=5)
+    assert live() == list(range(2, 12))
+    manager.remove_skipped_blocks("r", 13, num_prompt_tokens=5)
+    assert live() == [2, 3] + list(range(5, 12))
+    # Boundary 16 supersedes 8: the old tail goes, blocks 6-7 stay.
+    manager.remove_skipped_blocks("r", 17, num_prompt_tokens=5)
+    assert live() == list(range(6, 12))
+    manager.remove_skipped_blocks("r", 22, num_prompt_tokens=5)
+    assert live() == [6, 7] + list(range(9, 12))
+    assert all(blocks[i].ref_cnt == 0 for i in (0, 1, 2, 3, 4, 5, 8))
+    manager.free("r")
+    assert not manager._export_tails
+    assert all(block.ref_cnt == 0 for block in blocks)
+
+
+def test_sliding_window_export_tail_needs_a_generated_boundary():
+    manager, _ = _windowed_manager_with_blocks(8)
+    # The only boundary (8) is inside the 9-token prompt: plain window rules.
+    manager.remove_skipped_blocks("r", 12, num_prompt_tokens=9)
+    assert [b.is_null for b in manager.req_to_blocks["r"]] == [True] * 4 + [False] * 4
+
+
 def test_sliding_window_recycles_blocks_only_within_its_region():
     spec = SlidingWindowSpec(
         block_size=2,

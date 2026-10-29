@@ -24,6 +24,7 @@ from vllm.v1.unified_kv.handoff import UnifiedKVRequestHandoff
 from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
 
 if TYPE_CHECKING:
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.unified_kv.c4a_permutation import C4APermutationPlan
 
 logger = init_logger(__name__)
@@ -595,6 +596,29 @@ class KVCacheManager:
         """Re-register keys of a request's held full prompt blocks once the
         caller has proven every such block holds its page again."""
         return self.coordinator.restore_block_keys(request, group_ids)
+
+    def pin_export_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        page_masks: Sequence[Sequence[bool] | None],
+        allow_missing: bool = False,
+        co_owner: Request | None = None,
+    ) -> tuple[tuple[list[int], ...], list[tuple["BlockPool", KVCacheBlock]], int]:
+        """Pin a finished request's prefix blocks for an external export."""
+        return self.coordinator.pin_export_blocks(
+            request, num_tokens, page_masks, allow_missing, co_owner
+        )
+
+    def release_export_blocks(
+        self, pins: Iterable[tuple["BlockPool", KVCacheBlock]]
+    ) -> None:
+        """Release blocks pinned by :meth:`pin_export_blocks`."""
+        self.coordinator.release_export_blocks(pins)
+
+    def uncache_duplicate_blocks(self, request_id: str) -> int:
+        """Uncache the request's blocks that duplicate other cached blocks."""
+        return self.coordinator.uncache_duplicate_blocks(request_id)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF

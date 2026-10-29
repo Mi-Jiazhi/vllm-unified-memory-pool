@@ -120,6 +120,11 @@ class _Transfer:
     writes: dict[str, tuple[list[int], list[int]]] | None = None
     # Restore only: payload bytes copied locally and written by the consumer.
     restore_bytes: tuple[int, int] = (0, 0)
+    # Restore with a store export: whether this rank fills every page of the
+    # export's synthetic request (None: no export), and if not, the first
+    # page it has no source for.
+    export_ok: bool | None = None
+    export_missing: str | None = None
     local_event: Any = None
     local_stream: Any = None
     local_done: bool = True
@@ -228,7 +233,6 @@ class NixlArchiveWorker:
         )
 
     def _validate_endpoint(self, plan: ArchivePlan, role: str) -> None:
-        plan.validate()
         engine = (
             plan.consumer_engine_id if role == "decode" else plan.producer_engine_id
         )
@@ -284,6 +288,7 @@ class NixlArchiveWorker:
 
     def offer(self, plan: ArchivePlan) -> None:
         """Offer an already frozen and pinned decode-side snapshot."""
+        plan.validate()
         self._validate_endpoint(plan, "decode")
         if plan.archive_id in self._tombstones:
             return
@@ -350,6 +355,7 @@ class NixlArchiveWorker:
                         command.get("targets"),
                         command.get("homes"),
                         command.get("held"),
+                        command.get("sources"),
                     )
                 elif kind == "cancel":
                     self._cancel(txn)
@@ -435,7 +441,9 @@ class NixlArchiveWorker:
 
     def _restore_plan(
         self, plan: ArchivePlan, homes: Any, held: Any
-    ) -> tuple[list[tuple[str, np.ndarray, np.ndarray]], dict[str, Any]]:
+    ) -> tuple[
+        list[tuple[str, np.ndarray, np.ndarray]], dict[str, Any], dict[str, Any]
+    ]:
         """Plan a restore from this rank's engine rows.
 
         The engine rows are the truth of where each prompt page is now. A
@@ -449,9 +457,9 @@ class NixlArchiveWorker:
             held: Per restore layer, every block the request holds.
 
         Returns:
-            ``(moves, writes)``: ``(layer, sources, homes)`` block arrays to
-            copy locally, and per layer the ``(pages, homes)`` the consumer
-            writes.
+            ``(moves, writes, rows)``: ``(layer, sources, homes)`` block arrays
+            to copy locally, per layer the ``(pages, homes)`` the consumer
+            writes, and the engine rows they derive from.
 
         Raises:
             ValueError: If a displaced page has no source, a source is not
@@ -511,7 +519,80 @@ class NixlArchiveWorker:
                         f"pages={missing[:4]}"
                     )
                 writes[layer] = (pages, home[pages].tolist())
-        return moves, writes
+        return moves, writes, rows
+
+    @staticmethod
+    def _export_plan(
+        plan: ArchivePlan, raw_targets: Any, sources: Any, homes: Any, rows: Any
+    ) -> tuple[
+        list[tuple[str, np.ndarray, np.ndarray]],
+        dict[str, tuple[list[int], list[int]]],
+        str | None,
+    ]:
+        """Where each page of an export's synthetic request comes from.
+
+        A restore layer's prompt page is wherever its engine row says: copied
+        from a producer block, or written by the consumer that owns it. Any
+        other page is copied from the producer block the scheduler named, or
+        written by the consumer, which offered it.
+
+        Returns:
+            ``(copies, writes, missing)``: ``(layer, sources, targets)``
+            block arrays to copy locally and per layer the ``(pages,
+            targets)`` the consumer writes; nothing but the first page
+            without a source (``"layer:page:row"`` or ``"layer:page:source"``)
+            unless every page has one.
+        """
+        from vllm.v1.unified_kv.pool_accounting import UKV_ROW_OWNED_BY_DECODE
+
+        if type(raw_targets) not in (list, tuple) or type(sources) is not dict:
+            raise ValueError("invalid export targets")
+        offered = {(page.layer_name, page.logical_page) for page in plan.pages}
+        listed_under = plan.representatives()
+        copies: dict[str, tuple[list[int], list[int]]] = {}
+        writes: dict[str, tuple[list[int], list[int]]] = {}
+        seen = set()
+        for target in raw_targets:
+            if type(target) is not dict or target.keys() != _TARGET_FIELDS:
+                raise ValueError("invalid archive target fields")
+            layer = target["layer_name"]
+            page, block = target["logical_page"], target["block_id"]
+            if (
+                type(layer) is not str
+                or type(page) is not int
+                or type(block) is not int
+                or page < 0
+                or block <= 0
+                or (layer, page) in seen
+            ):
+                raise ValueError("invalid or duplicate archive target")
+            seen.add((layer, page))
+            source = 0
+            if layer in homes and page < len(homes[layer]):
+                row = rows.get(layer, ())
+                current = int(row[page]) if page < len(row) else 0
+                if current > 0:
+                    source = current
+                elif current != UKV_ROW_OWNED_BY_DECODE:
+                    return [], {}, f"{layer}:{page}:row"
+            elif page < len(sources.get(layer, ())):
+                source = sources[layer][page]
+            if source > 0:
+                entry = copies.setdefault(layer, ([], []))
+            elif (listed_under.get(layer, layer), page) in offered:
+                entry = writes.setdefault(layer, ([], []))
+            else:
+                return [], {}, f"{layer}:{page}:source"
+            entry[0].append(source if source > 0 else page)
+            entry[1].append(block)
+        return (
+            [
+                (layer, np.asarray(src, np.int64), np.asarray(dst, np.int64))
+                for layer, (src, dst) in copies.items()
+            ],
+            writes,
+            None,
+        )
 
     @staticmethod
     def _check_disjoint(intervals: list[tuple[int, int]]) -> None:
@@ -523,15 +604,40 @@ class NixlArchiveWorker:
             raise ValueError("archive payloads overlap")
 
     def _prepare(
-        self, txn: _Transfer, raw_targets: Any, homes: Any = None, held: Any = None
+        self,
+        txn: _Transfer,
+        raw_targets: Any,
+        homes: Any = None,
+        held: Any = None,
+        sources: Any = None,
     ) -> None:
         if txn.cancelled:
             return
         txn.mark("prepare")
         restore = txn.plan.kind == "restore"
         if restore:
-            moves, writes = self._restore_plan(txn.plan, homes, held)
+            moves, writes, rows = self._restore_plan(txn.plan, homes, held)
             targets = _homes_key(homes)
+            if raw_targets is not None:
+                copies_, export_writes, txn.export_missing = self._export_plan(
+                    txn.plan, raw_targets, sources, homes, rows
+                )
+                txn.export_ok = txn.export_missing is None
+                # Copies join the restore's gather: a copy may read a page
+                # whose home the restore is about to overwrite.
+                moves = moves + copies_
+                for layer, (pages, blocks) in export_writes.items():
+                    known = writes.get(layer, ([], []))
+                    writes[layer] = (list(known[0]) + pages, list(known[1]) + blocks)
+                targets = (
+                    targets,
+                    tuple(
+                        sorted(
+                            (t["layer_name"], t["logical_page"], t["block_id"])
+                            for t in raw_targets
+                        )
+                    ),
+                )
         else:
             targets = self._targets(txn.plan, raw_targets)
         if txn.targets is not None:
@@ -540,12 +646,12 @@ class NixlArchiveWorker:
             return
         copies = []
         if restore:
-            move = self._restore_move(moves)
+            move_groups = self._slot_moves(moves)
             # A rank with nothing displaced has no targets; any local cache
             # names the device whose stream orders this (empty) copy.
             device = (
-                move[0].device
-                if move[0] is not None
+                move_groups[0][0].device
+                if move_groups
                 else next(iter(self.worker.device_kv_caches.values())).device
             )
         else:
@@ -594,7 +700,7 @@ class NixlArchiveWorker:
         try:
             with torch.cuda.stream(stream):
                 if restore:
-                    if move[0] is not None:
+                    for move in move_groups:
                         move_packed_slots(*move)
                 else:
                     for target, source in copies:
@@ -629,40 +735,38 @@ class NixlArchiveWorker:
             region.payload_bytes,
         )
 
-    def _restore_move(
+    def _slot_moves(
         self, moves: list[tuple[str, np.ndarray, np.ndarray]]
-    ) -> tuple[torch.Tensor | None, np.ndarray, np.ndarray, int]:
-        """``move_packed_slots`` arguments for a restore's local moves.
+    ) -> list[tuple[torch.Tensor, np.ndarray, np.ndarray, int]]:
+        """``move_packed_slots`` arguments for local moves, one per payload size.
 
-        Homes may themselves be sources (swap cycles); the move stages every
-        source before writing any home, and ACCEPT waits for it, so consumer
-        writes cannot land on a home before it has been read either.
+        Homes may themselves be sources (swap cycles); a move stages every
+        source before writing any destination, and ACCEPT waits for it, so
+        consumer writes cannot land on a home before it has been read either.
+        Different payload sizes belong to different layers, whose slots never
+        overlap.
 
         Raises:
-            ValueError: If the layers do not share one packed allocation and
-                payload size.
+            ValueError: If the layers do not share one packed allocation.
         """
         storage = None
-        payload = 0
-        sources, destinations = [], []
-        for layer, source_blocks, home_blocks in moves:
+        grouped: dict[int, tuple[list[np.ndarray], list[np.ndarray]]] = {}
+        for layer, source_blocks, destination_blocks in moves:
             base, offsets, size = self._layer_offsets(layer, source_blocks)
             if storage is None:
-                storage, payload = base, size
-            elif base.data_ptr() != storage.data_ptr() or size != payload:
-                raise ValueError(
-                    "restore layers must share one packed allocation and payload size"
-                )
-            sources.append(offsets)
-            destinations.append(self._layer_offsets(layer, home_blocks)[1])
+                storage = base
+            elif base.data_ptr() != storage.data_ptr():
+                raise ValueError("restore layers must share one packed allocation")
+            entry = grouped.setdefault(size, ([], []))
+            entry[0].append(offsets)
+            entry[1].append(self._layer_offsets(layer, destination_blocks)[1])
         if storage is None:
-            return None, np.zeros(0, np.int64), np.zeros(0, np.int64), 0
-        return (
-            packed_storage_bytes(storage),
-            np.concatenate(sources),
-            np.concatenate(destinations),
-            payload,
-        )
+            return []
+        storage_bytes = packed_storage_bytes(storage)
+        return [
+            (storage_bytes, np.concatenate(sources), np.concatenate(destinations), size)
+            for size, (sources, destinations) in grouped.items()
+        ]
 
     def _write(self, txn: _Transfer, raw_targets: Any, writes: Any = None) -> None:
         if txn.cancelled or txn.ack is not None:
@@ -758,6 +862,7 @@ class NixlArchiveWorker:
         offered: dict[str, dict[int, int]] = {}
         for page in plan.pages:
             offered.setdefault(page.layer_name, {})[page.logical_page] = page.block_id
+        listed_under = plan.representatives()
         resolved = {}
         for layer, entry in writes.items():
             if type(entry) not in (list, tuple) or len(entry) != 2:
@@ -770,7 +875,7 @@ class NixlArchiveWorker:
                 or not pages
             ):
                 raise ValueError("invalid restore write entry")
-            blocks = offered.get(layer, {})
+            blocks = offered.get(listed_under.get(layer, layer), {})
             if any(type(page) is not int or page not in blocks for page in pages):
                 raise ValueError(
                     "restore write names a page this consumer did not offer"
@@ -1077,18 +1182,19 @@ class NixlArchiveWorker:
                             for page in txn.plan.pages
                             if page.source == "producer"
                         )
-                    self._emit(
-                        txn,
-                        "done",
-                        {
-                            "request_id": txn.plan.producer_request_id,
-                            "success": True,
-                            "write_bytes": write_bytes,
-                            "local_copy_bytes": local_copy_bytes,
-                            "duration_s": now - txn.started,
-                            "stages": dict(txn.stages),
-                        },
-                    )
+                    done = {
+                        "request_id": txn.plan.producer_request_id,
+                        "success": True,
+                        "write_bytes": write_bytes,
+                        "local_copy_bytes": local_copy_bytes,
+                        "duration_s": now - txn.started,
+                        "stages": dict(txn.stages),
+                    }
+                    if txn.export_ok is not None:
+                        done["export_ok"] = txn.export_ok
+                    if txn.export_missing is not None:
+                        done["export_missing"] = txn.export_missing
+                    self._emit(txn, "done", done)
                 else:
                     if txn.plan.kind == "restore":
                         self._queue(txn, UKV_ARCHIVE_ACCEPT, writes=txn.writes)

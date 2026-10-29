@@ -315,7 +315,7 @@ def finalize_warm_pages(
     logical_page_count_by_layer: Mapping[str, int],
     storage_page_size_by_layer: Mapping[str, int],
     *,
-    archive_enabled: bool,
+    writable_tail: bool,
     num_prompt_tokens: int,
     block_size_by_layer: Mapping[str, int],
 ) -> dict[str, np.ndarray]:
@@ -330,8 +330,8 @@ def finalize_warm_pages(
         layer_policies: Consumer-view policies of the partial layers.
         logical_page_count_by_layer: Prompt logical pages per layer.
         storage_page_size_by_layer: Compressed tokens per storage page.
-        archive_enabled: Whether decode-to-producer archival is on; it forces
-            a partial last prompt page warm, since generation appends to it.
+        writable_tail: Whether generation's appends to a partial last prompt
+            page must land (archival, store export); it forces that page warm.
         num_prompt_tokens: Prompt length in tokens.
         block_size_by_layer: Original-token block size per layer.
 
@@ -343,7 +343,7 @@ def finalize_warm_pages(
     for layer_name, policy in layer_policies.items():
         num_pages = logical_page_count_by_layer[layer_name]
         tail_warm = (
-            archive_enabled
+            writable_tail
             and num_pages > 0
             and num_prompt_tokens % block_size_by_layer[layer_name] != 0
         )
@@ -420,7 +420,7 @@ class ProducerLayerGeometry:
         topk_by_layer: Mapping[str, np.ndarray | Sequence[int] | torch.Tensor],
         *,
         num_prompt_tokens: int,
-        archive_enabled: bool,
+        writable_tail: bool,
     ) -> dict[str, np.ndarray]:
         missing = self.partial_layers - set(topk_by_layer)
         if missing:
@@ -430,7 +430,7 @@ class ProducerLayerGeometry:
             {name: self.policies[name] for name in sorted(self.partial_layers)},
             self.logical_page_count_by_layer(num_prompt_tokens),
             self.storage_page_size_by_layer,
-            archive_enabled=archive_enabled or self.tail_always_warm,
+            writable_tail=writable_tail or self.tail_always_warm,
             num_prompt_tokens=num_prompt_tokens,
             block_size_by_layer=self.block_size_by_layer,
         )

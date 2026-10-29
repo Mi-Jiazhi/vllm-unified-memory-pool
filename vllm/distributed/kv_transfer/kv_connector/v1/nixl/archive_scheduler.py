@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.unified_kv.archive import ArchiveGroupSpec, ArchivePlan, plan_archive_pages
 from vllm.v1.unified_kv.config import get_unified_kv_config
+from vllm.v1.unified_kv.finalize import UnifiedKVFinalizedPrefix
 from vllm.v1.unified_kv.handoff import get_unified_kv_request_handoff
 
 if TYPE_CHECKING:
@@ -96,6 +97,11 @@ class _Transaction:
     cancelled: bool = False
     reason: str = ""
     kind: str = "archive"
+    # Restore with a store export: the synthetic request's boundary, replay
+    # length and kind ("generated" or "repair"), and the blocks pinned as its
+    # producer-side copy sources until the transaction ends.
+    export: dict[str, Any] | None = None
+    export_pins: list[Any] = field(default_factory=list)
 
     def wire_plans(self) -> dict[int, dict[str, Any]]:
         return {
@@ -117,6 +123,8 @@ class NixlArchiveScheduler:
         self._transactions: dict[str, _Transaction] = {}
         self._commands: list[dict[str, Any]] = []
         self._events: list[dict[str, Any]] = []
+        self._finalized: list[UnifiedKVFinalizedPrefix] = []
+        self._free_after_dispatch: list[Request] = []
         self._tombstones: OrderedDict[str, tuple[bool, bytes]] = OrderedDict()
         # Unlike the bounded tombstones, this guard lives as long as its original
         # request. An evicted tombstone cannot resurrect a still-held request.
@@ -127,10 +135,18 @@ class NixlArchiveScheduler:
             if self._archive_enabled
             else None
         )
+        # (Assistant, </think>): how a non-thinking chat prompt ends; () when
+        # the tokenizer has no such tokens. Resolved on first use.
+        self._chat_prompt_end: tuple[int, ...] | None = None
 
     @property
     def pending(self) -> bool:
-        return bool(self._transactions or self._commands or self._events)
+        return bool(
+            self._transactions
+            or self._commands
+            or self._events
+            or self._free_after_dispatch
+        )
 
     def update_events(self, events: tuple[dict, ...]) -> None:
         if self._enabled:
@@ -152,6 +168,7 @@ class NixlArchiveScheduler:
         self._manager = kv_cache_manager
         self._requests = requests
         self._reserved = reserved_blocks
+        self._free_synthetics(kv_cache_manager)
         for key in tuple(self._seen_requests):
             request = requests.get(key[0])
             if request is None or request.request_generation != key[1]:
@@ -168,6 +185,13 @@ class NixlArchiveScheduler:
             ):
                 self._cancel(txn, "timeout")
             self._advance_transaction(txn)
+
+    def _free_synthetics(self, kv_cache_manager: KVCacheManager) -> None:
+        # A synthetic's prompt pages copy blocks the original keeps cached.
+        for synthetic in self._free_after_dispatch:
+            kv_cache_manager.uncache_duplicate_blocks(synthetic.request_id)
+            kv_cache_manager.free(synthetic)
+        self._free_after_dispatch.clear()
 
     def _groups(self) -> tuple[ArchiveGroupSpec, ...]:
         result = []
@@ -205,7 +229,7 @@ class NixlArchiveScheduler:
             raise ValueError("no_cache_groups")
         return tuple(result)
 
-    def _unsupported(self, request: Request) -> str | None:
+    def _unsupported(self, request: Request, in_flight_ok: bool = False) -> str | None:
         assert self._manager is not None
         config = self.owner.vllm_config
         if config.speculative_config is not None or self._manager.use_eagle:
@@ -226,7 +250,9 @@ class NixlArchiveScheduler:
             return "multimodal_hash_metadata"
         if request.prompt_token_ids is None or request.resumable:
             return "unsupported_request"
-        if request.spec_token_ids or request.num_output_placeholders:
+        if request.spec_token_ids or (
+            request.num_output_placeholders and not in_flight_ok
+        ):
             return "unresolved_tokens"
         return None
 
@@ -351,6 +377,7 @@ class NixlArchiveScheduler:
         except (ValueError, TypeError, KeyError) as exc:
             return str(exc)
         archive_id = f"{self.owner.engine_id}:{uuid.uuid4().hex}"
+        export = self._export_fields(request, params, set(block_sizes))
         spec = dict(
             kind="restore",
             archive_id=archive_id,
@@ -369,9 +396,11 @@ class NixlArchiveScheduler:
             block_hashes=(),
             hash_block_size=1,
             hash_fingerprint="restore",
+            group_layers=(),
             restore_layers=block_sizes,
             scheduler_blocks=tuple(map(tuple, rows)),
         )
+        spec.update(export)
         txn = _Transaction(
             archive_id,
             request.request_id,
@@ -391,6 +420,109 @@ class NixlArchiveScheduler:
         )
         self._log(txn, "freezing")
         return None
+
+    def _export_fields(
+        self, request: Request, params: dict[str, Any], restore_layers: set[str]
+    ) -> dict[str, Any]:
+        """Restore spec fields for a producer that exports to a store.
+
+        The consumer then offers every page it holds that an exported prefix
+        needs (once per layer group where the restore covers none of its
+        layers), and, when the generated tokens are worth storing, extends
+        the plan to their last aligned boundary (``num_tokens``) with the
+        tokens past the prompt.
+        """
+        if not (self.cfg.store_export and params.get("ukv_export") is True):
+            return {}
+        try:
+            groups = self._groups()
+        except ValueError:
+            return {}
+        hash_size = self._manager.coordinator.block_pool.hash_block_size
+        alignment = lcm(
+            self._manager.coordinator.scheduler_block_size,
+            hash_size,
+            *(group.block_size for group in groups),
+        )
+        fields_ = dict(
+            export=True,
+            groups=tuple(
+                dict(
+                    group_id=group.group_id,
+                    layer_names=group.layer_names,
+                    block_size=group.block_size,
+                    sliding_window=group.sliding_window,
+                )
+                for group in groups
+            ),
+            scheduler_block_size=alignment,
+            group_layers=tuple(
+                group.layer_names
+                for group in groups
+                if len(group.layer_names) > 1
+                and not restore_layers.intersection(group.layer_names)
+            ),
+        )
+        # Under async scheduling the finished request's discarded next step is
+        # still in flight. It writes the last sampled token's KV steps before
+        # the restore's writes go out, and the window tails kept for the export
+        # follow the same count.
+        boundary = (
+            min(
+                request.num_computed_tokens,
+                request.num_tokens,
+                self._manager.max_model_len,
+            )
+            // alignment
+            * alignment
+        )
+        if (
+            boundary > request.num_prompt_tokens
+            and self._unsupported(request, in_flight_ok=True) is None
+            and self._stores_generated(request, params)
+        ):
+            fields_.update(
+                num_tokens=boundary,
+                token_ids=tuple(
+                    request.all_token_ids[request.num_prompt_tokens : boundary]
+                ),
+            )
+        return fields_
+
+    def _stores_generated(self, request: Request, params: dict[str, Any]) -> bool:
+        """Whether a later prompt is likely to repeat this request's output.
+
+        Thinking-mode templates drop past reasoning from the next turn, so the
+        generated tokens only recur for chat-mode turns and tool-calling
+        conversations; the proxy, which sees the messages, says which.
+        """
+        mode = self.cfg.store_generated
+        if mode != "auto":
+            return mode == "1"
+        flag = params.get("ukv_store_generated")
+        if type(flag) is bool:
+            return flag
+        if self._chat_prompt_end is None:
+            self._chat_prompt_end = ()
+            try:
+                from vllm.tokenizers import cached_tokenizer_from_config
+
+                tokenizer = cached_tokenizer_from_config(
+                    self.owner.vllm_config.model_config
+                )
+                ids = tuple(
+                    tokenizer.convert_tokens_to_ids(token)
+                    for token in ("<｜Assistant｜>", "</think>")
+                )
+                if all(type(i) is int and i >= 0 for i in ids):
+                    self._chat_prompt_end = ids
+            except Exception:
+                logger.warning(
+                    "No chat-mode prompt marker; generated tokens are kept "
+                    "only for requests flagged ukv_store_generated"
+                )
+        end = self._chat_prompt_end
+        return bool(end) and tuple(request.prompt_token_ids[-len(end) :]) == end
 
     def _start_archive(
         self, request: Request, block_ids: Any, params: dict[str, Any]
@@ -459,6 +591,7 @@ class NixlArchiveScheduler:
             block_hashes=hashes,
             hash_block_size=hash_size,
             hash_fingerprint=self._fingerprint,
+            group_layers=(),
             computed_tokens=computed,
             scheduler_block_size=alignment,
             use_eagle=False,
@@ -1049,6 +1182,18 @@ class NixlArchiveScheduler:
                 block.block_id if block.block_id in live else 0
                 for block in row[: original.num_prompt_tokens // block_size]
             )
+        export: dict[str, Any] = {}
+        if self.cfg.store_export:
+            try:
+                export = self._prepare_export(txn, original, plan, set(homes))
+            except (ValueError, TypeError, KeyError) as exc:
+                self._drop_export(txn)
+                logger.info(
+                    "UKV export id=%s request=%s skipped: %s",
+                    txn.archive_id,
+                    txn.request_id,
+                    exc,
+                )
         # Queuing prepare is the point after which remote writes may start.
         txn.prepared = True
         self._commands.append(
@@ -1059,9 +1204,202 @@ class NixlArchiveScheduler:
                 plans=txn.wire_plans(),
                 homes=homes,
                 held=held,
+                **export,
             )
         )
         self._log(txn, "prepared")
+
+    def _prepare_export(
+        self,
+        txn: _Transaction,
+        original: Request,
+        plan: ArchivePlan,
+        restore_layers: set[str],
+    ) -> dict[str, Any]:
+        """Allocate the synthetic request an export needs; its copy plan.
+
+        A consumer that kept a generated boundary extends the export to it
+        ("generated"); otherwise a prompt whose pages cannot all be pinned
+        any more is rebuilt ("repair"). With ``store_export_share`` (the
+        default) and every prompt page still pinned, a generated export
+        shares the original's pages below its replay boundary and gets fresh
+        blocks only from there on; otherwise every page gets one. Workers
+        fill each fresh page from where its bytes are:
+        a restore layer's page from its engine row, another prompt page from
+        the producer block in ``sources`` (pinned until the transaction ends),
+        anything else from the consumer, which offered it.
+
+        Returns:
+            Prepare command fields ``targets`` and ``sources``, or nothing
+            when the plain prompt export suffices.
+        """
+        assert self._manager is not None
+        groups = self._groups()
+        hash_size = self._manager.coordinator.block_pool.hash_block_size
+        alignment = lcm(
+            self._manager.coordinator.scheduler_block_size,
+            hash_size,
+            *(group.block_size for group in groups),
+        )
+        num_prompt = original.num_prompt_tokens
+        if plan.num_tokens > num_prompt:
+            if plan.num_tokens % alignment:
+                raise ValueError("generated_tail_boundary")
+            boundary = plan.num_tokens
+            token_ids = tuple(original.prompt_token_ids) + plan.token_ids
+            block_hashes, replay, kind = None, plan.num_tokens + 1, "generated"
+        else:
+            boundary = (num_prompt - 1) // alignment * alignment
+            token_ids = tuple(original.prompt_token_ids[:boundary])
+            block_hashes = tuple(original.block_hashes[: boundary // hash_size])
+            replay, kind = num_prompt, "repair"
+        if boundary <= 0:
+            return {}
+        # Producer-side sources: prompt pages of layers the restore does not
+        # cover (window tails too, for a prompt boundary; the consumer only
+        # keeps generated ones).
+        masks = []
+        for group, manager in zip(
+            groups, self._manager.coordinator.single_type_managers, strict=True
+        ):
+            num_pages = boundary // group.block_size
+            if restore_layers.intersection(group.layer_names):
+                masks.append([False] * num_pages)
+            elif group.sliding_window is None:
+                full = min(num_pages, num_prompt // group.block_size)
+                masks.append([page < full for page in range(num_pages)])
+            elif kind == "repair":
+                masks.append(self._replay_mask(manager, boundary, num_prompt))
+            else:
+                masks.append([False] * num_pages)
+        source_ids, pins, _ = self._manager.pin_export_blocks(
+            original, boundary, masks, allow_missing=True
+        )
+        txn.export_pins = pins
+        unresolved = {
+            group.group_id
+            for group, mask, ids in zip(groups, masks, source_ids, strict=True)
+            if any(selected and not block for selected, block in zip(mask, ids))
+        }
+        if kind == "repair":
+            windowed = {g.group_id for g in groups if g.sliding_window is not None}
+            if not unresolved:
+                # Every page pins; the plain prompt export will do.
+                self._drop_export(txn)
+                return {}
+            if unresolved & windowed:
+                raise ValueError("repair_window_tail_lost")
+        shared = (
+            (num_prompt - 1) // alignment * alignment
+            if kind == "generated" and not unresolved and self.cfg.store_export_share
+            else 0
+        )
+        synthetic = Request(
+            request_id=f"ukv-export:{txn.archive_id}",
+            prompt_token_ids=list(token_ids),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=None,
+            cache_salt=original.cache_salt,
+        )
+        if block_hashes is None:
+            # The prompt's chain is the original's; hash only what follows.
+            known = min(len(original.block_hashes), num_prompt // hash_size)
+            synthetic.block_hashes = list(original.block_hashes[:known])
+            hasher = get_request_block_hasher(
+                hash_size,
+                get_hash_fn_by_name(
+                    self.owner.vllm_config.cache_config.prefix_caching_hash_algo
+                ),
+            )
+            synthetic.block_hashes.extend(hasher(synthetic))
+        else:
+            synthetic.block_hashes = list(block_hashes)
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+
+        managers = self._manager.coordinator.single_type_managers
+        null = self._manager.coordinator.block_pool.null_block
+        if (
+            self._manager.allocate_slots(
+                synthetic,
+                num_new_tokens=0,
+                num_new_computed_tokens=shared,
+                new_computed_blocks=KVCacheBlocks(
+                    tuple([null] * (shared // m.block_size) for m in managers)
+                ),
+                num_external_computed_tokens=boundary - shared,
+                delay_cache_blocks=True,
+                reserved_blocks=self._reserved,
+            )
+            is None
+        ):
+            raise ValueError("export_allocation_pressure")
+        txn.synthetic = synthetic
+        rows = self._manager.get_blocks(synthetic.request_id).blocks
+        targets = []
+        for group, row, manager in zip(groups, rows, managers, strict=True):
+            if len(row) != boundary // group.block_size:
+                raise ValueError("export_boundary_mismatch")
+            required = (
+                [True] * len(row)
+                if group.sliding_window is None
+                else self._replay_mask(manager, boundary, replay)
+            )
+            for page in range(shared // group.block_size, len(row)):
+                block = row[page]
+                live = not block.is_null and block.block_id > 0
+                # A live block nothing fills would be keyed with stale bytes.
+                if live != required[page]:
+                    raise ValueError("export_uncopied_block")
+                if live:
+                    targets.extend(
+                        dict(
+                            layer_name=layer,
+                            logical_page=page,
+                            block_id=block.block_id,
+                        )
+                        for layer in group.layer_names
+                    )
+        txn.export = dict(kind=kind, boundary=boundary, replay=replay, shared=shared)
+        return dict(
+            targets=tuple(targets),
+            sources={
+                layer: tuple(ids)
+                for group, ids in zip(groups, source_ids, strict=True)
+                if any(ids)
+                for layer in group.layer_names
+            },
+        )
+
+    def _replay_mask(
+        self, manager: Any, boundary: int, replay_tokens: int
+    ) -> list[bool]:
+        """Pages of a windowed group a hit at the replay boundary needs."""
+        assert self._manager is not None
+        spec = manager.kv_cache_spec
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            spec = next(iter(spec.kv_cache_specs.values()))
+        num_pages = boundary // spec.block_size
+        mask = manager.reachable_block_mask(
+            start_block=0,
+            end_block=num_pages,
+            alignment_tokens=self._manager.coordinator.scheduler_block_size,
+            kv_cache_spec=spec,
+            use_eagle=False,
+            retention_interval=0,
+            num_prompt_tokens=replay_tokens,
+        )
+        return [True] * num_pages if mask is None else list(mask)
+
+    def _drop_export(self, txn: _Transaction) -> None:
+        assert self._manager is not None
+        if txn.export_pins:
+            self._manager.release_export_blocks(txn.export_pins)
+            txn.export_pins = []
+        if txn.synthetic is not None:
+            self._manager.free(txn.synthetic)
+            txn.synthetic = None
+        txn.export = None
 
     def _restore_keys(self, txn: _Transaction) -> None:
         """Re-register the keys of every home block every rank now verified."""
@@ -1070,11 +1408,54 @@ class NixlArchiveScheduler:
         try:
             original, handoff = self._restore_original(plan)
         except ValueError as exc:
+            self._drop_export(txn)
             self._log(txn, "unkeyed", str(exc))
             return
         group_ids = {group_id for group_id, _ in self._restore_groups(handoff).values()}
         restored = self._manager.restore_block_keys(original, sorted(group_ids))
         txn.reason = f"restored_keys={restored}"
+        if not self._commit_export(txn, original) or txn.export["kind"] != "repair":
+            self._finalized.append(
+                UnifiedKVFinalizedPrefix(
+                    original, original.num_prompt_tokens, self._manager
+                )
+            )
+
+    def _commit_export(self, txn: _Transaction, original: Request) -> bool:
+        """Key and offer the synthetic request if every rank filled it."""
+        assert self._manager is not None
+        synthetic, export = txn.synthetic, txn.export
+        if synthetic is None or export is None:
+            return False
+        done = [payload for (kind, _), payload in txn.events.items() if kind == "done"]
+        filled = all(payload.get("export_ok") is True for payload in done)
+        if filled:
+            self._manager.cache_blocks(synthetic, export["boundary"])
+            self._finalized.append(
+                UnifiedKVFinalizedPrefix(
+                    synthetic,
+                    export["boundary"],
+                    self._manager,
+                    replay_tokens=export["replay"],
+                    co_owner=original if export["shared"] else None,
+                )
+            )
+        # Exporters pin in the step that receives the event; free after it.
+        self._free_after_dispatch.append(synthetic)
+        txn.synthetic = None
+        missing = next(
+            (str(p["export_missing"]) for p in done if "export_missing" in p), "-"
+        )
+        txn.reason += f" export={export['kind']}:{export['boundary']}:" + (
+            "filled" if filled else f"unfilled:{missing}"
+        )
+        return filled
+
+    def take_finalized(self) -> tuple[UnifiedKVFinalizedPrefix, ...]:
+        """Prefixes whose restore committed since the last call."""
+        finalized = tuple(self._finalized)
+        self._finalized.clear()
+        return finalized
 
     def _cancel(self, txn: _Transaction, reason: str) -> None:
         if txn.cancelled:
@@ -1135,6 +1516,11 @@ class NixlArchiveScheduler:
             self._tombstones.popitem(last=False)
 
     def _finish(self, txn: _Transaction, committed: bool, reason: str = "") -> None:
+        if txn.export_pins:
+            # Every rank finished (or drained) its copies from these sources.
+            assert self._manager is not None
+            self._manager.release_export_blocks(txn.export_pins)
+            txn.export_pins = []
         self._log(txn, "committed" if committed else "rejected", reason or txn.reason)
         self._remember(txn.archive_id, committed, next(iter(txn.plans.values()), None))
         self._transactions.pop(txn.archive_id, None)

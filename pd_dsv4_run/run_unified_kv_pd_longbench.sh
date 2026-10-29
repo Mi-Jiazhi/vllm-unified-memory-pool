@@ -71,6 +71,13 @@ if [[ "${UNIFIED_KV_PD_PREFILL_PREFIX_CACHING:-0}" == "1" ]]; then
   P_PRODUCER_APC=1
 fi
 
+# UNIFIED_KV_PD_PREFILL_KV_TRANSFER_CONFIG replaces the producer connector, e.g.
+# a MultiConnector pairing NixlConnector with MooncakeStoreConnector.
+P_KV_TRANSFER_CONFIG='{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
+if [[ -n "${UNIFIED_KV_PD_PREFILL_KV_TRANSFER_CONFIG:-}" ]]; then
+  P_KV_TRANSFER_CONFIG="$UNIFIED_KV_PD_PREFILL_KV_TRANSFER_CONFIG"
+fi
+
 P_PID=""
 D_PID=""
 PROXY_PID=""
@@ -129,7 +136,7 @@ CUDA_MPS_LOG_DIRECTORY="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}" \
   --enforce-eager \
   "${P_PREFIX_ARGS[@]}" \
   ${UNIFIED_KV_PD_PREFILL_EXTRA_ARGS:-} \
-  --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}' \
+  --kv-transfer-config "$P_KV_TRANSFER_CONFIG" \
   >"${UNIFIED_KV_PD_PREFILL_LOG:-/tmp/unified_kv_pd_prefill.log}" 2>&1 &
 P_PID=$!
 

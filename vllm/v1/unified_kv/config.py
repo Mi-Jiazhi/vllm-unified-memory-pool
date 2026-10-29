@@ -40,6 +40,7 @@ _TOKEN_BUFFER_FILLS = {"auto", "inline", "stream", "merged"}
 _STAGING_ADDRESSINGS = {"page", "token"}
 # The producer's peer-fetch copy engine (see peer_fetch._resolve_copy_mode).
 _DEFAULT_PEER_FETCH_COPY_MODE = 9
+_STORE_GENERATED = {"auto", "0", "1"}
 # The detect kernel stages one request-layer directory in shared memory.
 _TOKEN_BUFFER_MAX_SLOTS = 1024
 _CSA_STORAGE_PAGE_SIZES = {16, 32, 64}
@@ -353,11 +354,32 @@ class UnifiedKVConfig:
     # A restore spans several producer steps, which take ~1s each under
     # prefill load; it runs after the response, so it may wait that long.
     apc_restore_timeout_s: float = 10.0
+    # Restores also build prefixes for an external store: the producer
+    # advertises it per request; the consumer keeps the window tails of the
+    # latest generated boundary and offers the pages the producer may lack.
+    store_export: bool = False
+    # Whether a store export includes generated tokens: "auto" follows the
+    # request's ukv_store_generated flag, else the prompt's chat template end.
+    store_generated: str = "auto"
+    # A generated export shares the original's prompt pages instead of
+    # copying them. A copy allocates the whole prompt again during the
+    # restore: more producer work, and under memory pressure it evicts the
+    # prompt blocks other requests released at their handoff.
+    store_export_share: bool = True
 
     @property
     def archive_transport_enabled(self) -> bool:
         """Whether the decode-to-producer archive channel must run."""
         return self.archive_enabled or self.apc_restore
+
+    @property
+    def writable_prompt_tail(self) -> bool:
+        """Whether generated tokens in a partial last prompt page must land.
+
+        The consumer appends them to that page, which only a warm page keeps;
+        archival and store exports read them back from it.
+        """
+        return self.archive_enabled or self.store_export
 
     def __post_init__(self) -> None:
         if self.page_placement not in _PAGE_PLACEMENTS:
@@ -443,6 +465,13 @@ class UnifiedKVConfig:
             )
         if self.apc_restore_max_inflight <= 0:
             raise ValueError("UNIFIED_KV_APC_RESTORE_MAX_INFLIGHT must be positive.")
+        if self.store_export and not self.apc_restore:
+            raise ValueError("UNIFIED_KV_STORE_EXPORT requires UNIFIED_KV_APC_RESTORE.")
+        if self.store_generated not in _STORE_GENERATED:
+            raise ValueError(
+                "UNIFIED_KV_STORE_GENERATED must be auto, 0 or 1, got "
+                f"{self.store_generated!r}."
+            )
         if (
             not math.isfinite(self.apc_restore_timeout_s)
             or self.apc_restore_timeout_s <= 0
@@ -1178,5 +1207,12 @@ def _parse_unified_kv_config(
         ),
         apc_restore_timeout_s=_parse_float(
             env, "UNIFIED_KV_APC_RESTORE_TIMEOUT_S", 10.0
+        ),
+        store_export=_parse_bool(env, "UNIFIED_KV_STORE_EXPORT", default=False),
+        store_generated=_parse_choice(
+            env, "UNIFIED_KV_STORE_GENERATED", "auto", _STORE_GENERATED
+        ),
+        store_export_share=_parse_bool(
+            env, "UNIFIED_KV_STORE_EXPORT_SHARE", default=True
         ),
     )
