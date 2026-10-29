@@ -2400,18 +2400,22 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                 if i >= shift and (i - shift) % per_segment >= per_segment - need:
                     mask[i - start_block] = True
 
-        # (2) Replay-boundary tail. ``get_computed_blocks`` caps hits at
+        # (2) Replay-boundary tails. ``get_computed_blocks`` caps hits at
         # ``num_prompt - 1`` (to recompute the last token's logits), so an exact
-        # prompt replay can only land on the latest *fine*-aligned boundary.
-        # Sparse retention would otherwise skip it, so keep its tail explicitly.
+        # prompt replay can only land on the latest *fine*-aligned boundary. A
+        # prompt that ends on a boundary also keeps the tail there, where a
+        # longer prompt extending it (the next turn) hits. Sparse retention
+        # would otherwise skip both, so keep them explicitly.
         if retention_interval is not None and num_prompt_tokens is not None:
             latest = (num_prompt_tokens - 1) // alignment_tokens * alignment_tokens
-            prompt_end_block = latest // block_size + shift
-            for i in range(
-                max(start_block, prompt_end_block - need),
-                min(end_block, prompt_end_block),
-            ):
-                mask[i - start_block] = True
+            prompt_end = num_prompt_tokens // alignment_tokens * alignment_tokens
+            for boundary in {latest, prompt_end}:
+                prompt_end_block = boundary // block_size + shift
+                for i in range(
+                    max(start_block, prompt_end_block - need),
+                    min(end_block, prompt_end_block),
+                ):
+                    mask[i - start_block] = True
 
         return mask
 
@@ -2708,15 +2712,18 @@ class MambaManager(SingleTypeKVCacheManager):
             for i in range(first_boundary - start_block, len(mask), per_segment):
                 mask[i] = True
 
-        # (2) Replay boundary. ``get_computed_blocks`` caps hits at
+        # (2) Replay boundaries. ``get_computed_blocks`` caps hits at
         # ``num_prompt - 1``, so an exact prompt replay lands on the latest
-        # fine-aligned boundary. Sparse retention would otherwise skip its
-        # state, so keep it explicitly.
+        # fine-aligned boundary; a prompt ending on a boundary also keeps the
+        # state there for a longer prompt extending it. Sparse retention would
+        # otherwise skip both, so keep them explicitly.
         if num_prompt_tokens is not None:
             latest = (num_prompt_tokens - 1) // alignment_tokens * alignment_tokens
-            boundary_block = latest // block_size - 1
-            if start_block <= boundary_block < end_block:
-                mask[boundary_block - start_block] = True
+            prompt_end = num_prompt_tokens // alignment_tokens * alignment_tokens
+            for boundary in {latest, prompt_end}:
+                boundary_block = boundary // block_size - 1
+                if start_block <= boundary_block < end_block:
+                    mask[boundary_block - start_block] = True
 
         return mask
 

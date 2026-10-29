@@ -197,7 +197,7 @@ def _append_miss_trace(record: dict) -> None:
 # plus the detect's remote mask to a binary sidecar. Inert (one import-time
 # env read) when unset; see _trace_decode_miss.
 _MISS_TRACE_PATH = os.environ.get("UNIFIED_KV_MISS_TRACE") or None
-_MISS_TRACE_STEPS: dict[str, int] = {}
+_MISS_TRACE_LAYER_STEPS: dict[str, int] = {}
 _MISS_TRACE_FAILED = False
 # Replay recorder (UNIFIED_KV_MISS_RECORD_DIR); see miss_record.py.
 _MISS_RECORDER = get_miss_recorder()
@@ -226,8 +226,8 @@ def _trace_decode_miss(
     try:
         if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
             return
-        step = _MISS_TRACE_STEPS.get(layer_prefix, 0)
-        _MISS_TRACE_STEPS[layer_prefix] = step + 1
+        step = _MISS_TRACE_LAYER_STEPS.get(layer_prefix, 0)
+        _MISS_TRACE_LAYER_STEPS[layer_prefix] = step + 1
         trace_file = os.path.abspath(_MISS_TRACE_PATH)
         raw_file = trace_file + ".bin"
         os.makedirs(os.path.dirname(trace_file), exist_ok=True)

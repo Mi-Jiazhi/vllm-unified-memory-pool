@@ -41,6 +41,7 @@ _STAGING_ADDRESSINGS = {"page", "token"}
 # The producer's peer-fetch copy engine (see peer_fetch._resolve_copy_mode).
 _DEFAULT_PEER_FETCH_COPY_MODE = 9
 _STORE_GENERATED = {"auto", "0", "1"}
+STORE_EXPORT_TAIL_INTERVAL = 4096
 # The detect kernel stages one request-layer directory in shared memory.
 _TOKEN_BUFFER_MAX_SLOTS = 1024
 _CSA_STORAGE_PAGE_SIZES = {16, 32, 64}
@@ -366,20 +367,19 @@ class UnifiedKVConfig:
     # restore: more producer work, and under memory pressure it evicts the
     # prompt blocks other requests released at their handoff.
     store_export_share: bool = True
+    # A store-exporting producer caches window tails only at replay
+    # boundaries and every STORE_EXPORT_TAIL_INTERVAL tokens unless
+    # VLLM_PREFIX_CACHE_RETENTION_INTERVAL is set. A prefill step transiently
+    # takes about half the pool for the small-block window groups; dense tails
+    # (one per aligned boundary of every prompt) fill the free queue, so every
+    # step evicts the oldest cached blocks: the prompt boundary tails other
+    # requests released at their handoff.
+    store_export_sparse_tails: bool = True
 
     @property
     def archive_transport_enabled(self) -> bool:
         """Whether the decode-to-producer archive channel must run."""
         return self.archive_enabled or self.apc_restore
-
-    @property
-    def writable_prompt_tail(self) -> bool:
-        """Whether generated tokens in a partial last prompt page must land.
-
-        The consumer appends them to that page, which only a warm page keeps;
-        archival and store exports read them back from it.
-        """
-        return self.archive_enabled or self.store_export
 
     def __post_init__(self) -> None:
         if self.page_placement not in _PAGE_PLACEMENTS:
@@ -1025,6 +1025,29 @@ def use_producer_prefill_window_recycling(config: UnifiedKVConfig) -> bool:
     return config.role == "producer" and use_packed_region_split(config)
 
 
+def default_prefix_cache_retention_interval(
+    config: UnifiedKVConfig, scheduler_block_size: int
+) -> int | None:
+    """Window-tail retention when VLLM_PREFIX_CACHE_RETENTION_INTERVAL is unset.
+
+    A tail every ``STORE_EXPORT_TAIL_INTERVAL`` tokens lets a prompt that shares
+    only a prefix with an earlier one (the same document, a different
+    question) hit at most that many tokens short of the shared length.
+
+    Returns:
+        For a store-exporting producer with ``store_export_sparse_tails``,
+        ``STORE_EXPORT_TAIL_INTERVAL``, or ``0`` (replay boundaries only) if it
+        is not a multiple of ``scheduler_block_size``; else ``None`` (dense).
+    """
+    if not (
+        config.producer_apc and config.store_export and config.store_export_sparse_tails
+    ):
+        return None
+    if STORE_EXPORT_TAIL_INTERVAL % scheduler_block_size:
+        return 0
+    return STORE_EXPORT_TAIL_INTERVAL
+
+
 def reset_unified_kv_config_cache() -> None:
     """Drop the cached production config (test isolation only)."""
     global _CACHED_CONFIG
@@ -1214,5 +1237,8 @@ def _parse_unified_kv_config(
         ),
         store_export_share=_parse_bool(
             env, "UNIFIED_KV_STORE_EXPORT_SHARE", default=True
+        ),
+        store_export_sparse_tails=_parse_bool(
+            env, "UNIFIED_KV_STORE_EXPORT_SPARSE_TAILS", default=True
         ),
     )

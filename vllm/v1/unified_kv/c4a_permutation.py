@@ -315,14 +315,15 @@ def finalize_warm_pages(
     logical_page_count_by_layer: Mapping[str, int],
     storage_page_size_by_layer: Mapping[str, int],
     *,
-    writable_tail: bool,
     num_prompt_tokens: int,
     block_size_by_layer: Mapping[str, int],
 ) -> dict[str, np.ndarray]:
     """Return the producer's final warm pages for every layer in the policies.
 
     This is the single definition of the warm set: the scheduler's handoff and
-    the worker's permutation both call it.
+    the worker's permutation both call it. A partial last prompt page is always
+    warm: decode appends to it, and the consumer drops writes to a cold page,
+    so a later read of those positions would fetch the producer's stale bytes.
 
     Args:
         topk_by_layer: Final-prompt-token compressed top-k indices per layer,
@@ -330,8 +331,6 @@ def finalize_warm_pages(
         layer_policies: Consumer-view policies of the partial layers.
         logical_page_count_by_layer: Prompt logical pages per layer.
         storage_page_size_by_layer: Compressed tokens per storage page.
-        writable_tail: Whether generation's appends to a partial last prompt
-            page must land (archival, store export); it forces that page warm.
         num_prompt_tokens: Prompt length in tokens.
         block_size_by_layer: Original-token block size per layer.
 
@@ -343,9 +342,7 @@ def finalize_warm_pages(
     for layer_name, policy in layer_policies.items():
         num_pages = logical_page_count_by_layer[layer_name]
         tail_warm = (
-            writable_tail
-            and num_pages > 0
-            and num_prompt_tokens % block_size_by_layer[layer_name] != 0
+            num_pages > 0 and num_prompt_tokens % block_size_by_layer[layer_name] != 0
         )
         if policy.warm_policy == "score_topk":
             batch_key = (
@@ -405,9 +402,6 @@ class ProducerLayerGeometry:
     group_id_by_layer: Mapping[str, int]
     block_size_by_layer: Mapping[str, int]
     storage_page_size_by_layer: Mapping[str, int]
-    # The partial last prompt page starts warm without archiving too; DeepSeek
-    # V4 keeps its historical selection.
-    tail_always_warm: bool = False
 
     def logical_page_count_by_layer(self, num_prompt_tokens: int) -> dict[str, int]:
         return {
@@ -420,7 +414,6 @@ class ProducerLayerGeometry:
         topk_by_layer: Mapping[str, np.ndarray | Sequence[int] | torch.Tensor],
         *,
         num_prompt_tokens: int,
-        writable_tail: bool,
     ) -> dict[str, np.ndarray]:
         missing = self.partial_layers - set(topk_by_layer)
         if missing:
@@ -430,7 +423,6 @@ class ProducerLayerGeometry:
             {name: self.policies[name] for name in sorted(self.partial_layers)},
             self.logical_page_count_by_layer(num_prompt_tokens),
             self.storage_page_size_by_layer,
-            writable_tail=writable_tail or self.tail_always_warm,
             num_prompt_tokens=num_prompt_tokens,
             block_size_by_layer=self.block_size_by_layer,
         )
@@ -452,7 +444,6 @@ def build_producer_layer_geometry(
     group_id_by_layer: dict[str, int] = {}
     block_size_by_layer: dict[str, int] = {}
     storage_page_size_by_layer: dict[str, int] = {}
-    model_version_by_layer: dict[str, str | None] = {}
     for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
         group_spec = group.kv_cache_spec
         for layer_name in group.layer_names:
@@ -465,21 +456,16 @@ def build_producer_layer_geometry(
             storage_page_size_by_layer[layer_name] = getattr(
                 layer_spec, "storage_block_size", layer_spec.block_size
             )
-            model_version_by_layer[layer_name] = getattr(
-                layer_spec, "model_version", None
-            )
-    partial_layers = frozenset(
-        name for name, policy in policies.items() if policy.transfer_mode == "partial"
-    )
     return ProducerLayerGeometry(
         policies=policies,
-        partial_layers=partial_layers,
+        partial_layers=frozenset(
+            name
+            for name, policy in policies.items()
+            if policy.transfer_mode == "partial"
+        ),
         group_id_by_layer=group_id_by_layer,
         block_size_by_layer=block_size_by_layer,
         storage_page_size_by_layer=storage_page_size_by_layer,
-        tail_always_warm=any(
-            model_version_by_layer[name] != "deepseek_v4" for name in partial_layers
-        ),
     )
 
 

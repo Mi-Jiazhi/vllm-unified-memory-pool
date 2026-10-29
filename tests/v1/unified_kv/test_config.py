@@ -9,6 +9,7 @@ from vllm.config import CompilationConfig, CUDAGraphMode
 from vllm.config.vllm import VllmConfig
 from vllm.v1.unified_kv.config import (
     UnifiedKVConfig,
+    default_prefix_cache_retention_interval,
     get_unified_kv_config,
     use_c4a_bundle_allocator,
     use_packed_region_split,
@@ -73,19 +74,35 @@ def test_apc_restore_timeout_default_and_validation():
             get_unified_kv_config({**base, "UNIFIED_KV_APC_RESTORE_TIMEOUT_S": value})
 
 
+_STORE_EXPORT_PRODUCER_ENV = {
+    "UNIFIED_KV_ROLE": "producer",
+    "UNIFIED_KV_PRODUCER_APC": "1",
+    "UNIFIED_KV_STORE_EXPORT": "1",
+}
+
+
 @pytest.mark.parametrize(
-    "env,expected",
+    "env,scheduler_block_size,expected",
     [
-        ({}, False),
-        ({"UNIFIED_KV_STORE_EXPORT": "1"}, True),
-        ({"UNIFIED_KV_ARCHIVE_ENABLED": "1"}, True),
+        ({"UNIFIED_KV_ROLE": "producer", "UNIFIED_KV_PRODUCER_APC": "1"}, 256, None),
+        (_STORE_EXPORT_PRODUCER_ENV, 256, 4096),
+        (_STORE_EXPORT_PRODUCER_ENV, 384, 0),
+        (
+            {**_STORE_EXPORT_PRODUCER_ENV, "UNIFIED_KV_STORE_EXPORT_SPARSE_TAILS": "0"},
+            256,
+            None,
+        ),
+        ({"UNIFIED_KV_ROLE": "consumer", "UNIFIED_KV_STORE_EXPORT": "1"}, 256, None),
     ],
 )
-def test_store_export_keeps_the_consumer_prompt_tail_writable(env, expected):
-    config = get_unified_kv_config(
-        {**_CONSERVE_ENV, "UNIFIED_KV_ROLE": "consumer", **env}
+def test_store_export_producer_defaults_to_sparse_window_tails(
+    env, scheduler_block_size, expected
+):
+    config = get_unified_kv_config({**_CONSERVE_ENV, **env})
+    assert (
+        default_prefix_cache_retention_interval(config, scheduler_block_size)
+        == expected
     )
-    assert config.writable_prompt_tail is expected
 
 
 def test_explicit_apc_restore_requires_conservation():

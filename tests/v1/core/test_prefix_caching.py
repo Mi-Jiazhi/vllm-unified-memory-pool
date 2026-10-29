@@ -3678,7 +3678,8 @@ def test_hybrid_local_kv_retention_interval_survives_recycling(monkeypatch):
 
 
 def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary(monkeypatch):
-    """Verify latest-only retention reuses only the replayable prompt boundary."""
+    """Verify latest-only retention reuses only the replay boundaries: the
+    replayable one and, for a prompt ending on a boundary, its end."""
     monkeypatch.setenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", "0")
     block_size = 8
     kv_cache_config = KVCacheConfig(
@@ -3725,7 +3726,9 @@ def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary(monkeypatc
     assert blocks is not None
 
     pool = manager.block_pool
-    expected_swa_cached = {11}
+    # The 128-token prompt ends on the 32-token LCM boundary: the replayable
+    # boundary (96) and the prompt end (128) keep their SWA tails.
+    expected_swa_cached = {11, 15}
     for i in range(16):
         cached = pool.get_cached_block(req0.block_hashes[i], kv_cache_group_ids=[1])
         if i in expected_swa_cached:
@@ -3744,6 +3747,12 @@ def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary(monkeypatc
     # the longest usable hit is the previous LCM boundary: 96 tokens.
     assert num_computed_tokens == 12 * block_size
     assert len(computed_blocks.blocks[1]) == 12
+
+    # A longer prompt extending this one (the next turn) hits its end.
+    longer_req = make_request("3", token_ids + [16] * block_size, block_size, sha256)
+    computed_blocks, num_computed_tokens = manager.get_computed_blocks(longer_req)
+    assert num_computed_tokens == 16 * block_size
+    assert len(computed_blocks.blocks[1]) == 16
 
     shorter_req = make_request("2", token_ids[: 12 * block_size], block_size, sha256)
     computed_blocks, num_computed_tokens = manager.get_computed_blocks(shorter_req)
@@ -3824,6 +3833,77 @@ def test_hybrid_local_kv_retention_mtp_reuses_latest_boundary(monkeypatch):
     computed_blocks, num_computed_tokens = manager.get_computed_blocks(req1)
     assert num_computed_tokens == 12 * block_size
     assert [len(blocks) for blocks in computed_blocks.blocks] == [3, 12]
+
+
+@pytest.mark.parametrize(
+    "interval, extra_env, expected",
+    [
+        (None, {}, 4096),
+        (None, {"UNIFIED_KV_STORE_EXPORT_SPARSE_TAILS": "0"}, None),
+        (None, {"UNIFIED_KV_STORE_EXPORT": "0"}, None),
+        ("64", {}, 64),
+        ("0", {}, 0),
+    ],
+)
+def test_store_export_producer_defaults_to_sparse_window_tails(
+    monkeypatch, interval, extra_env, expected
+):
+    """A store-exporting producer keeps window tails at replay boundaries and
+    every 4096 tokens unless VLLM_PREFIX_CACHE_RETENTION_INTERVAL is set."""
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    if interval is None:
+        monkeypatch.delenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_PREFIX_CACHE_RETENTION_INTERVAL", interval)
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_ROLE": "producer",
+            "UNIFIED_KV_PRODUCER_APC": "1",
+            "UNIFIED_KV_PEER_FETCH": "1",
+            "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": "16",
+            "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+            "UNIFIED_KV_STORE_EXPORT": "1",
+            **extra_env,
+        }
+    )
+    monkeypatch.setattr(
+        "vllm.v1.core.kv_cache_coordinator.get_unified_kv_config", lambda: config
+    )
+    block_size = 8
+    kv_cache_config = KVCacheConfig(
+        num_blocks=100,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["full"],
+                FullAttentionSpec(
+                    block_size=4 * block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float16,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["swa"],
+                SlidingWindowSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=block_size,
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    assert manager.coordinator.retention_interval == expected
 
 
 @pytest.mark.parametrize("conserve_pool", [False, True])
@@ -4528,12 +4608,17 @@ def test_pure_swa_retention_latest_only(monkeypatch):
         if pool.get_cached_block(req.block_hashes[i], kv_cache_group_ids=[0])
         is not None
     }
-    # No segment tails (interval 0); only the latest replay tail (block 14).
-    assert cached == {14}
+    # No segment tails (interval 0); only the latest replay tail (block 14)
+    # and, as the 256-token prompt ends on a boundary, the tail at its end.
+    assert cached == {14, 15}
 
     replay = make_request("1", token_ids, block_size, sha256)
     _, num_computed = manager.get_computed_blocks(replay)
     assert num_computed == 240
+
+    longer = make_request("2", token_ids + [16] * block_size, block_size, sha256)
+    _, num_computed = manager.get_computed_blocks(longer)
+    assert num_computed == 256
 
 
 def test_pure_swa_retention_dense_default_caches_all(monkeypatch):
@@ -4598,5 +4683,7 @@ def test_mamba_reachable_block_mask_sparsifies_retention():
     # interval 64 = 4 blocks: segment tails at i%4==3 -> {3,7,11,15}; latest
     # replay boundary 240//16 - 1 = 14. Sparse subset of the 16 blocks.
     assert retained(64) == {3, 7, 11, 14, 15}
-    # interval 0 -> only the latest replay boundary (block 14).
-    assert retained(0) == {14}
+    # interval 0 -> only the replay boundaries: the latest replayable one
+    # (block 14) and the end of a prompt that ends on a boundary (block 15).
+    assert retained(0) == {14, 15}
+    assert retained(0, num_prompt_tokens=250) == {14}

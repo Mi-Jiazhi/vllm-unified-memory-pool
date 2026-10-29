@@ -151,8 +151,8 @@ def test_ranked_page_score_array_is_bitwise_identical():
         assert actual.tolist() == expected
 
 
-def _legacy_warm_pages(topk, policy, num_pages, *, archive, tail_partial):
-    """The pre-refactor scheduler path: select, then the archive tail rule."""
+def _legacy_warm_pages(topk, policy, num_pages, *, tail_partial):
+    """The pre-refactor scheduler path: select, then the partial tail rule."""
     scores = aggregate_ranked_page_scores(
         topk.tolist(), storage_page_size=16, num_pages=num_pages
     )
@@ -164,7 +164,7 @@ def _legacy_warm_pages(topk, policy, num_pages, *, archive, tail_partial):
         stride=policy.stride,
         scores=scores,
     )
-    if archive and tail_partial and num_pages - 1 not in pages:
+    if tail_partial and num_pages - 1 not in pages:
         if pages:
             pages.remove(min(pages, key=lambda page: (scores[page], -page)))
         pages.append(num_pages - 1)
@@ -172,9 +172,8 @@ def _legacy_warm_pages(topk, policy, num_pages, *, archive, tail_partial):
     return pages
 
 
-@pytest.mark.parametrize("archive", [False, True])
 @pytest.mark.parametrize("warm_policy", ["score_topk", "recent", "stride", "mixed"])
-def test_finalize_matches_the_legacy_handoff_selection(archive, warm_policy):
+def test_finalize_matches_the_legacy_handoff_selection(warm_policy):
     """Batched and per-layer finalization both equal the old scheduler path."""
     rng = np.random.default_rng(7)
     policies = ("score_topk", "recent", "stride")
@@ -213,7 +212,6 @@ def test_finalize_matches_the_legacy_handoff_selection(archive, warm_policy):
                 topk_by_layer[name],
                 policy_by_layer[name],
                 pages_by_layer[name],
-                archive=archive,
                 tail_partial=num_tokens % block_size_by_layer[name] != 0,
             )
             for name in policy_by_layer
@@ -223,7 +221,6 @@ def test_finalize_matches_the_legacy_handoff_selection(archive, warm_policy):
             policy_by_layer,
             pages_by_layer,
             dict.fromkeys(policy_by_layer, 16),
-            writable_tail=archive,
             num_prompt_tokens=num_tokens,
             block_size_by_layer=block_size_by_layer,
         )
