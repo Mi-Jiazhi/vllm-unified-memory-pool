@@ -1495,12 +1495,16 @@ constexpr int64_t kHotDecayTableSize = 256;
 
 class WorkerLru {
  public:
+  // ``token_staging``: the fetch stages token-addressed (copy_mode 9), where
+  // only the whole pages own a staging slot, see admit_plan_with_deferred.
   explicit WorkerLru(int64_t protected_sink_pages,
                      const std::string& eviction_policy = "lru",
                      double hot_decay = 0.7, int64_t hot_max_swaps = 4,
                      const std::string& hot_threshold_mode = "relative",
-                     double hot_threshold = 1.5, bool hot_evict_selected = true)
-      : protected_sink_pages_(protected_sink_pages) {
+                     double hot_threshold = 1.5, bool hot_evict_selected = true,
+                     bool token_staging = false)
+      : protected_sink_pages_(protected_sink_pages),
+        token_staging_(token_staging) {
     if (protected_sink_pages < 0) {
       throw std::invalid_argument("protected_sink_pages must be non-negative");
     }
@@ -1547,6 +1551,7 @@ class WorkerLru {
   }
 
   bool wants_token_counts() const { return hot_; }
+  bool token_staging() const { return token_staging_; }
 
   void sync_row(const std::string& request_id, int64_t request_generation,
                 const std::string& layer_name, int64_t group_idx,
@@ -2536,13 +2541,21 @@ class WorkerLru {
       return admissible_by_req.has_value() ? &(*admissible_by_req)[i] : nullptr;
     };
     const std::vector<int64_t> no_pins;
+    TORCH_CHECK(!token_staging_ || admissible_by_req.has_value(),
+                "token-addressed staging needs the whole-page flags");
 
-    // CSR-dense bases span every ordinal, including id-less slots.
+    // CSR-dense bases span every ordinal, including id-less slots. With
+    // token-addressed staging only the whole pages own a slot, in plan order,
+    // so a page's slot is the whole pages before it.
     std::vector<int64_t> slot_bases(n, 0);
     int64_t running = 0;
     for (size_t i = 0; i < n; ++i) {
       slot_bases[i] = running;
-      running += static_cast<int64_t>(miss_by_req[i].size());
+      running += token_staging_
+                     ? std::count_if((*admissible_by_req)[i].begin(),
+                                     (*admissible_by_req)[i].end(),
+                                     [](uint8_t flag) { return flag != 0; })
+                     : static_cast<int64_t>(miss_by_req[i].size());
     }
 
     std::vector<AdmitPlanResult> results(n);
@@ -2669,11 +2682,24 @@ class WorkerLru {
       for (RemapEntry& remap : remaps) {
         const auto it = std::lower_bound(misses.begin(), misses.end(),
                                          remap.logical_page_id);
-        // Defensive: plan only emits pages from the miss list.
-        remap.compact_slot =
-            (it != misses.end() && *it == remap.logical_page_id)
-                ? slot_bases[i] + (it - misses.begin())
-                : -1;
+        // Defensive: plan only emits pages from the miss list, and with
+        // token-addressed staging only whole ones.
+        remap.compact_slot = -1;
+        if (it == misses.end() || *it != remap.logical_page_id) {
+          continue;
+        }
+        const auto position = it - misses.begin();
+        if (!token_staging_) {
+          remap.compact_slot = slot_bases[i] + position;
+          continue;
+        }
+        const std::vector<uint8_t>& whole = (*admissible_by_req)[i];
+        if (whole[static_cast<size_t>(position)] != 0) {
+          remap.compact_slot =
+              slot_bases[i] +
+              std::count_if(whole.begin(), whole.begin() + position,
+                            [](uint8_t flag) { return flag != 0; });
+        }
       }
       results[i] = AdmitPlanResult{request_id, generation, access_step,
                                    std::move(remaps), std::move(fallback)};
@@ -2881,6 +2907,7 @@ class WorkerLru {
 
  private:
   int64_t protected_sink_pages_;
+  bool token_staging_ = false;
   bool hot_ = false;
   HotPolicy hot_policy_;
   std::vector<double> decay_table_;
@@ -10082,13 +10109,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
   py::class_<WorkerLru, std::shared_ptr<WorkerLru>>(m, "WorkerLru")
       .def(py::init<int64_t, const std::string&, double, int64_t,
-                    const std::string&, double, bool>(),
+                    const std::string&, double, bool, bool>(),
            py::arg("protected_sink_pages") = 10,
            py::arg("eviction_policy") = "lru", py::arg("hot_decay") = 0.7,
            py::arg("hot_max_swaps") = 4,
            py::arg("hot_threshold_mode") = "relative",
-           py::arg("hot_threshold") = 1.5, py::arg("hot_evict_selected") = true)
+           py::arg("hot_threshold") = 1.5, py::arg("hot_evict_selected") = true,
+           py::arg("token_staging") = false)
       .def("wants_token_counts", &WorkerLru::wants_token_counts)
+      .def_property_readonly("token_staging", &WorkerLru::token_staging)
       .def("sync_row", &WorkerLru::sync_row, py::arg("request_id"),
            py::arg("request_generation"), py::arg("layer_name"),
            py::arg("group_idx"), py::arg("block_row"), py::arg("prompt_len"),

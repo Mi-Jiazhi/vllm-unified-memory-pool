@@ -6,6 +6,8 @@
 Covers the test list in docs/design/unified-kv-staging-workspace.md section 12.
 """
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -17,9 +19,13 @@ from vllm.v1.unified_kv.staging import (
     WorkerStagingWorkspace,
     chunk_requests_to_capacity,
     compute_staging_geometry,
+    staging_rows_bound,
     worker_workspace_layout,
 )
-from vllm.v1.unified_kv.staging_provider import step_miss_page_bound
+from vllm.v1.unified_kv.staging_provider import (
+    step_miss_page_bound,
+    step_staging_rows_bound,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -179,6 +185,105 @@ def test_non_positive_geometry_rejected(kwargs):
 def test_negative_speculative_tokens_rejected():
     with pytest.raises(ValueError):
         _geometry(num_speculative_tokens=-1)
+
+
+# ---------------------------------------------------------------------------
+# Token-addressed sizing (copy_mode 9)
+# ---------------------------------------------------------------------------
+
+
+def _token_geometry(**overrides):
+    """DeepSeek V4 Pro at 128K: top-k 1024, 2048 pages of 16 rows."""
+    kwargs = dict(
+        page_bytes=PAGE_BYTES_16,
+        storage_block_size=16,
+        csa_main_block_size=64,
+        max_model_len=131072,
+        index_topk=1024,
+        staging_max_bytes=DEFAULT_CAP,
+        max_decode_rows=0,
+        addressing="token",
+        full_pages_per_request=4,
+        max_num_seqs=64,
+    )
+    kwargs.update(overrides)
+    return compute_staging_geometry(**kwargs)
+
+
+def test_staging_rows_bound_counts_whole_pages_and_selected_rows():
+    def bound(max_pages):
+        return staging_rows_bound(
+            topk=1024, page_rows=16, full_pages=4, max_pages=max_pages
+        )
+
+    # K whole pages of 16 rows, each holding a selected token, plus the
+    # other topk - K selected tokens: topk + 15 K.
+    assert bound(2048) == 1084
+    # Never more than the request's pages.
+    assert bound(40) == 640
+
+
+def test_token_geometry_sizes_by_rows():
+    geometry = _token_geometry()
+
+    assert geometry.token_rows
+    assert geometry.max_rows_per_request == 1084
+    # 64 rows of 1084 tokens plus one slot of alignment, in 16-row slots.
+    assert geometry.capacity_pages == -(-(64 * 1084 + 15) // 16) == 4337
+    assert geometry.total_bytes == 4337 * PAGE_BYTES_16
+    assert geometry.total_bytes < 41 * 1024 * 1024
+    # An event's miss pages still follow the page bound, for the plan entries.
+    assert geometry.event_pages == 64 * 1024
+    # Page addressing needs a slot per miss page: 64 x 1024 slots.
+    assert 15 * geometry.total_bytes < 64 * 1024 * PAGE_BYTES_16
+
+
+def test_token_geometry_rows_follow_max_num_seqs_not_the_byte_budget():
+    assert _token_geometry(max_num_seqs=8).capacity_pages == -(-(8 * 1084 + 15) // 16)
+    # An explicit row count wins over max_num_seqs.
+    assert _token_geometry(max_decode_rows=4).capacity_pages == -(
+        -(4 * 1084 + 15) // 16
+    )
+    with pytest.raises(ValueError, match="max_num_seqs"):
+        _token_geometry(max_num_seqs=0)
+
+
+def test_token_geometry_caps_rows_by_request_pages():
+    geometry = _token_geometry(max_model_len=4096)
+
+    # 64 pages of 16 rows is less than topk + 15 K.
+    assert geometry.max_rows_per_request == 1024
+    assert geometry.event_pages == 64 * 64
+
+
+def test_token_geometry_needs_whole_pages_and_fits_the_cap():
+    with pytest.raises(ValueError, match="full_pages_per_request"):
+        _token_geometry(full_pages_per_request=0)
+    with pytest.raises(StagingOverflowError):
+        _token_geometry(staging_max_bytes=1000 * PAGE_BYTES_16)
+
+
+def test_token_workspace_lays_out_plan_entries_per_partition():
+    geometry = _token_geometry(max_num_seqs=2)
+    workspace = WorkerStagingWorkspace(
+        replace(geometry, capacity_pages=4 * geometry.capacity_pages),
+        allocate=False,
+        partitions=4,
+    )
+
+    assert workspace.event_capacity_pages == 137 == geometry.capacity_pages
+    # Plan entries are pages, not slots.
+    assert workspace.event_page_capacity == 2 * 1024
+    assert workspace.partition_page_base(3) == 3 * 2 * 1024
+
+
+def test_step_staging_rows_bound_sums_each_requests_bound():
+    # Compressed lengths: 20 pages, 60 pages, 2000 pages of 16 rows; the
+    # short ones are bounded by their pages, the long one by topk + 15 K.
+    seq_lens = [20 * 16, 60 * 16 - 3, 2000 * 16]
+    assert step_staging_rows_bound(seq_lens, 1, 1024, 16, 4) == (
+        20 * 16 + 60 * 16 + 1084
+    )
 
 
 # ---------------------------------------------------------------------------

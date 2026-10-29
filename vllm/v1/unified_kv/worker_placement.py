@@ -2868,6 +2868,12 @@ def admit_worker_pages(
             ``compact_slot_copy`` is None, so conservation writebacks keep
             working on the fallback fetch path.
     """
+    if getattr(worker_lru, "token_staging", False):
+        # A token-addressed fetch slots only its whole pages, which this
+        # host planner cannot tell apart; the native writeback planner can.
+        raise RuntimeError(
+            "token-addressed staging admits through the native writeback planner only"
+        )
     counts_by_req = [] if _wants_token_counts(worker_lru) else None
     selected_by_req, miss_by_req = group_pages_by_request(
         page_ids=page_ids,

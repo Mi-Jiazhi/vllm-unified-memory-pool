@@ -146,9 +146,14 @@ struct alignas(128) FetchRequest {
   uint64_t prefill_request_ids[UKV_MAX_BATCH_REQUESTS];
   uint32_t request_page_offsets[UKV_MAX_BATCH_REQUESTS + 1];
   uint32_t logical_page_ids[UKV_MAX_MISS_PAGES];
-  // copy_mode 9: bit r copies token row r of compact page i; ~0 is the whole
-  // page.
+  // copy_mode 9: bit r copies token row r of compact page i; the page's full
+  // mask (ukv_full_row_mask) is the whole page.
   uint64_t row_masks[UKV_MAX_MISS_PAGES];
+  // copy_mode 9 with token-addressed staging: compact page i's staged rows
+  // are the event's tokens [staging_rows[i], staging_rows[i] + rows), token t
+  // being row t % page_rows of staging slot staging_slot_base + t / page_rows.
+  // Unused (and not read) with page-addressed staging.
+  uint32_t staging_rows[UKV_MAX_MISS_PAGES];
 };
 
 constexpr uint32_t UKV_MASKED_PAGE_ROWS = 64;
@@ -159,6 +164,33 @@ constexpr uint32_t UKV_MASKED_PAGE_ROWS = 64;
 #endif
 // 656-byte fp8_ds_mla token rows (DeepSeek V3.2) in 16-byte vectors.
 constexpr uint32_t UKV_MASKED_ROW_VECTORS = 41;
+
+// Per-token page geometry of the copy_mode 9 engine. ``scale_bytes == 0`` is
+// one contiguous row per token (DeepSeek V3.2 / GLM-5); otherwise a page
+// holds the value rows of every token, then their scale rows (DeepSeek V4).
+struct UkvRowLayout {
+  uint32_t page_rows;
+  uint32_t value_bytes;
+  uint32_t scale_bytes;
+
+  uint32_t payload_bytes() const {
+    return page_rows * (value_bytes + scale_bytes);
+  }
+};
+constexpr UkvRowLayout UKV_ROW_LAYOUT_MLA = {UKV_MASKED_PAGE_ROWS,
+                                             UKV_MASKED_ROW_VECTORS * 16u, 0u};
+constexpr UkvRowLayout UKV_ROW_LAYOUT_DSV4 = {16u, 576u, 8u};
+// copy_mode 9 engine instantiations (the persistent kernel's template
+// argument): 0 is not the row engine.
+enum UkvMaskedLayout : int {
+  UKV_MASKED_NONE = 0,
+  UKV_MASKED_MLA = 1,
+  UKV_MASKED_DSV4 = 2,
+};
+
+__host__ __device__ __forceinline__ uint64_t ukv_full_row_mask(int page_rows) {
+  return page_rows >= 64 ? ~0ull : (1ull << page_rows) - 1ull;
+}
 
 // Prefill-private logical->physical rows for one request, installed over the
 // low-frequency MPS pipe rather than over the per-step wire.
@@ -254,6 +286,11 @@ struct UkvPersistentArgs {
   uint32_t* done_count;
   int use_tma;
   int copy_mode;
+  // copy_mode 9: the engine's UkvMaskedLayout, and whether staged rows land
+  // at FetchRequest::staging_rows (token-addressed staging) instead of at the
+  // start of their compact page's slot.
+  int masked_layout;
+  int token_rows;
   // Page slots in the pipelined engines' shared-memory ring. Mode 6 fits it
   // to the page size; the other pipelined modes use UKV_PIPELINE_SLOTS.
   uint32_t pipeline_slots;
@@ -456,7 +493,7 @@ __global__ void __launch_bounds__(kMarkCountThreads)
         unsigned long long* __restrict__ row_masks,
         uint32_t* __restrict__ selected_counts, uint32_t count_tag,
         bool flush_all) {
-  __shared__ uint32_t s_counts[UKV_MAX_PAGES_PER_REQUEST];
+  __shared__ __align__(16) uint32_t s_counts[UKV_MAX_PAGES_PER_REQUEST];
   __shared__ int s_pages;
   const int row = blockIdx.x;
   if (is_valid != nullptr && !is_valid[row]) {
@@ -464,15 +501,27 @@ __global__ void __launch_bounds__(kMarkCountThreads)
   }
   const int64_t base = static_cast<int64_t>(row) * topk;
   const int32_t request_index = token_to_request[row];
+  // Clearing every counter is cheaper than a pass over the row to bound
+  // them; the select pass finds the row's page bound for the flush.
+  static_assert(UKV_MAX_PAGES_PER_REQUEST % (4 * kMarkCountThreads) == 0);
+  for (int p = 4 * static_cast<int>(threadIdx.x); p < UKV_MAX_PAGES_PER_REQUEST;
+       p += 4 * kMarkCountThreads) {
+    *reinterpret_cast<uint4*>(s_counts + p) = make_uint4(0u, 0u, 0u, 0u);
+  }
   if (threadIdx.x == 0) {
     s_pages = 0;
   }
   __syncthreads();
+
+  const bool request_ok = request_index >= 0 && request_index < num_requests;
   int top = 0;
   for (int c = threadIdx.x; c < topk; c += blockDim.x) {
     const int32_t token_index = topk_indices[base + c];
     if (token_index >= 0) {
       top = max(top, token_index / storage_block_size + 1);
+      ukv_mark_select(s_counts, token_index, is_remote[base + c], request_index,
+                      request_ok, num_requests, storage_block_size,
+                      UKV_MAX_PAGES_PER_REQUEST, row_masks, control);
     }
   }
 #pragma unroll
@@ -484,22 +533,6 @@ __global__ void __launch_bounds__(kMarkCountThreads)
   }
   __syncthreads();
   const int pages = min(s_pages, UKV_MAX_PAGES_PER_REQUEST);
-  for (int p = threadIdx.x; p < pages; p += blockDim.x) {
-    s_counts[p] = 0u;
-  }
-  __syncthreads();
-
-  const bool request_ok = request_index >= 0 && request_index < num_requests;
-  for (int c = threadIdx.x; c < topk; c += blockDim.x) {
-    const int32_t token_index = topk_indices[base + c];
-    if (token_index >= 0) {
-      ukv_mark_select(s_counts, token_index, is_remote[base + c],
-                      request_index, request_ok, num_requests,
-                      storage_block_size, UKV_MAX_PAGES_PER_REQUEST, row_masks,
-                      control);
-    }
-  }
-  __syncthreads();
   if (!request_ok) {
     return;
   }
@@ -526,9 +559,38 @@ struct UkvMaskEmit {
   uint32_t count_tag;
   int full_pages;                      // see ukv_emit_row_masks
   unsigned long long* masks_out;       // [capacity], decode-local row masks
-  uint8_t* whole_out;                  // [capacity], 1 where masks_out is ~0
+  uint8_t* whole_out;                  // [capacity], 1 where masks_out is full
   int64_t capacity;
+  unsigned long long full;  // ukv_full_row_mask of the pages
+  // Token-addressed staging (or null): each page's first staged row, see
+  // ukv_emit_staging_rows; ``row_capacity`` is the event's staged rows.
+  int32_t* rows_out;  // [capacity], decode-local
+  int page_rows;
+  int64_t row_capacity;
 };
+
+// Widening K up to this many runs in one pass over the request's pages.
+constexpr int kUkvWidenLocal = 8;
+
+// A widening candidate as one key ordered like the ranking (most selected
+// tokens first, lower compact position on ties); 0 is no candidate. Counts
+// saturate at 2^13 - 1, far above a decode step's selections of one page.
+constexpr uint32_t kUkvWidenPositionBits = 19;
+constexpr uint32_t kUkvWidenPositionMask = (1u << kUkvWidenPositionBits) - 1u;
+static_assert(UKV_MAX_MISS_PAGES < (1 << kUkvWidenPositionBits),
+              "a candidate's key must not be 0 at any compact position");
+
+__device__ __forceinline__ uint32_t ukv_widen_key(uint32_t count,
+                                                  int32_t position) {
+  return (min(count, (1u << (32 - kUkvWidenPositionBits)) - 1u)
+          << kUkvWidenPositionBits) |
+         (kUkvWidenPositionMask - static_cast<uint32_t>(position));
+}
+
+__device__ __forceinline__ int32_t ukv_widen_position(uint32_t key) {
+  return static_cast<int32_t>(kUkvWidenPositionMask -
+                              (key & kUkvWidenPositionMask));
+}
 
 // copy_mode 9: one warp moves a request's pages' row masks from the
 // accumulator to the decode-local copy and the wire, clearing the
@@ -548,20 +610,61 @@ __device__ __forceinline__ void ukv_emit_row_masks(
   }
   const int32_t stop =
       static_cast<int32_t>(min(static_cast<int64_t>(end), emit.capacity));
+  const bool widen = emit.full_pages > 0 && emit.selected_counts != nullptr;
+  const bool widen_local = widen && emit.full_pages <= kUkvWidenLocal;
+  // The lane's best K candidates, highest key first, kept in registers.
+  uint32_t candidates[kUkvWidenLocal];
+#pragma unroll
+  for (int i = 0; i < kUkvWidenLocal; ++i) {
+    candidates[i] = 0u;
+  }
   for (int32_t p = begin + lane; p < end; p += 32) {
-    unsigned long long* cell = emit.row_masks + row + page_ids[p];
+    const int32_t page = page_ids[p];
+    unsigned long long* cell = emit.row_masks + row + page;
     const unsigned long long rows = *cell;
     *cell = 0ull;
     if (p < stop) {
-      emit.masks_out[p] = emit.full_pages < 0 ? ~0ull : rows;
+      const unsigned long long mask = emit.full_pages < 0 ? emit.full : rows;
+      emit.masks_out[p] = mask;
+      if (widen_local && mask != emit.full) {
+        const uint32_t word = emit.selected_counts[row + page];
+        uint32_t key = ukv_widen_key(
+            (word >> 16) == emit.count_tag ? (word & 0xFFFFu) : 0u, p);
+#pragma unroll
+        for (int i = 0; i < kUkvWidenLocal; ++i) {
+          if (i < emit.full_pages && key > candidates[i]) {
+            const uint32_t displaced = candidates[i];
+            candidates[i] = key;
+            key = displaced;
+          }
+        }
+      }
     }
   }
   __syncwarp();
-  for (int k = 0; k < emit.full_pages && emit.selected_counts != nullptr; ++k) {
+  for (int k = 0; widen_local && k < emit.full_pages; ++k) {
+    const uint32_t top = __reduce_max_sync(0xffffffffu, candidates[0]);
+    if (top == 0u) {
+      break;
+    }
+    if (candidates[0] == top) {
+      // Keys are unique (one per page), so exactly one lane pops its head.
+#pragma unroll
+      for (int i = 0; i + 1 < kUkvWidenLocal; ++i) {
+        candidates[i] = candidates[i + 1];
+      }
+      candidates[kUkvWidenLocal - 1] = 0u;
+    }
+    if (lane == 0) {
+      emit.masks_out[ukv_widen_position(top)] = emit.full;
+    }
+  }
+  __syncwarp();
+  for (int k = 0; widen && !widen_local && k < emit.full_pages; ++k) {
     int32_t best = -1;
     uint32_t best_count = 0;
     for (int32_t p = begin + lane; p < stop; p += 32) {
-      if (emit.masks_out[p] == ~0ull) {
+      if (emit.masks_out[p] == emit.full) {
         continue;
       }
       const uint32_t word = emit.selected_counts[row + page_ids[p]];
@@ -588,17 +691,91 @@ __device__ __forceinline__ void ukv_emit_row_masks(
       break;
     }
     if (lane == 0) {
-      emit.masks_out[best] = ~0ull;
+      emit.masks_out[best] = emit.full;
     }
     __syncwarp();
   }
   for (int32_t p = begin + lane; p < stop; p += 32) {
     const unsigned long long mask = emit.masks_out[p];
-    emit.whole_out[p] = mask == ~0ull ? 1 : 0;
+    emit.whole_out[p] = mask == emit.full ? 1 : 0;
     if (wire) {
       wire_request->row_masks[p] = mask;
     }
   }
+}
+
+// Token-addressed staging: the event's staged rows form one token stream.
+// The whole pages come first, one staging slot each in plan order, so the
+// admission copies them as pages; the partial pages' rows follow packed, from
+// the first slot after them, in plan order. ``rows_out[p]`` (and the wire's
+// staging_rows) is page p's first token in that stream. Every thread of the
+// block calls this after the masks of all ``pages`` pages were emitted;
+// returns the stream's length on thread 0.
+__device__ __forceinline__ int64_t
+ukv_emit_staging_rows(const UkvMaskEmit& emit, int32_t pages, bool wire,
+                      FetchRequest* wire_request) {
+  __shared__ int32_t s_whole[32];
+  __shared__ int32_t s_rows[32];
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int num_warps = static_cast<int>(blockDim.x) >> 5;
+  // One contiguous run of pages per thread keeps plan order under the scan.
+  const int32_t per = (pages + static_cast<int32_t>(blockDim.x) - 1) /
+                      static_cast<int32_t>(blockDim.x);
+  const int32_t lo = min(pages, static_cast<int32_t>(threadIdx.x) * per);
+  const int32_t hi = min(pages, lo + per);
+  int32_t whole = 0;
+  int32_t rows = 0;
+  for (int32_t p = lo; p < hi; ++p) {
+    if (emit.whole_out[p] != 0) {
+      ++whole;
+    } else {
+      rows += __popcll(emit.masks_out[p]);
+    }
+  }
+  int32_t whole_incl = whole;
+  int32_t rows_incl = rows;
+#pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const int32_t w = __shfl_up_sync(0xffffffffu, whole_incl, offset);
+    const int32_t r = __shfl_up_sync(0xffffffffu, rows_incl, offset);
+    if (lane >= offset) {
+      whole_incl += w;
+      rows_incl += r;
+    }
+  }
+  if (lane == 31) {
+    s_whole[warp] = whole_incl;
+    s_rows[warp] = rows_incl;
+  }
+  __syncthreads();
+  int32_t whole_before = whole_incl - whole;
+  int32_t rows_before = rows_incl - rows;
+  int32_t whole_total = 0;
+  int32_t rows_total = 0;
+  for (int w = 0; w < num_warps; ++w) {
+    whole_before += w < warp ? s_whole[w] : 0;
+    rows_before += w < warp ? s_rows[w] : 0;
+    whole_total += s_whole[w];
+    rows_total += s_rows[w];
+  }
+  const int32_t row_area = whole_total * emit.page_rows;
+  for (int32_t p = lo; p < hi; ++p) {
+    int32_t first;
+    if (emit.whole_out[p] != 0) {
+      first = whole_before * emit.page_rows;
+      ++whole_before;
+    } else {
+      first = row_area + rows_before;
+      rows_before += __popcll(emit.masks_out[p]);
+    }
+    emit.rows_out[p] = first;
+    if (wire) {
+      wire_request->staging_rows[p] = static_cast<uint32_t>(first);
+    }
+  }
+  __syncthreads();
+  return static_cast<int64_t>(row_area) + rows_total;
 }
 
 // One warp per request up to bs=32: the count, emit and widening passes are
@@ -738,7 +915,23 @@ __global__ void __launch_bounds__(kPublishThreads) ukv_publish_miss_pages_kernel
   }
   __syncthreads();
 
-  if (threadIdx.x == 0 && publish_wire) {
+  if (emit.rows_out != nullptr) {
+    const int32_t pages = static_cast<int32_t>(
+        min(static_cast<int64_t>(s_offsets[num_requests]), emit.capacity));
+    const int64_t rows =
+        ukv_emit_staging_rows(emit, pages, publish_wire, request);
+    // Past the event's staged rows the producer would write into another
+    // event's slots: fault instead (the host sized the event from a bound
+    // that should make this unreachable).
+    if (threadIdx.x == 0 && rows > emit.row_capacity) {
+      ukv_raise_fault(control, UKV_FAULT_CAPACITY_OVERFLOW,
+                      static_cast<int32_t>(min(rows, int64_t{INT32_MAX})));
+      s_skip_wire = 1;
+    }
+    __syncthreads();
+  }
+
+  if (threadIdx.x == 0 && publish_wire && s_skip_wire == 0) {
     request->request_count = static_cast<uint32_t>(num_requests);
     request->layer_index = layer_index;
     request->fetch_seq = fetch_seq;
@@ -777,6 +970,20 @@ __device__ __forceinline__ bool ukv_staged_row(
   return true;
 }
 
+// Staging token index of row ``staged_row`` of the page at compact position
+// ``position``: in its own slot, or with ``staging_rows`` (token-addressed
+// staging, indexed like the page list) at the page's place in the event's
+// token stream.
+__device__ __forceinline__ int32_t ukv_staging_token_index(
+    const int32_t* __restrict__ staging_rows, int32_t staging_slot_base,
+    int32_t position, int storage_block_size, int32_t staged_row) {
+  if (staging_rows != nullptr) {
+    return staging_slot_base * storage_block_size + staging_rows[position] +
+           staged_row;
+  }
+  return (staging_slot_base + position) * storage_block_size + staged_row;
+}
+
 __global__ void ukv_map_staging_token_indices_kernel(
     const int32_t* __restrict__ topk_indices,
     const bool* __restrict__ is_remote, const bool* __restrict__ is_valid,
@@ -787,7 +994,8 @@ __global__ void ukv_map_staging_token_indices_kernel(
     int32_t* __restrict__ staging_token_indices,
     int32_t* __restrict__ staging_token_counts,
     FetchControl* __restrict__ control,
-    const unsigned long long* __restrict__ row_masks) {
+    const unsigned long long* __restrict__ row_masks,
+    const int32_t* __restrict__ staging_rows) {
   const int warps_per_block = blockDim.x / 32;
   const int warp_in_block = static_cast<int>(threadIdx.x) / 32;
   const int lane = static_cast<int>(threadIdx.x) % 32;
@@ -831,7 +1039,8 @@ __global__ void ukv_map_staging_token_indices_kernel(
           ukv_raise_fault(control, UKV_FAULT_PAGE_NOT_IN_PLAN, logical_page);
         } else {
           staging_token_index =
-              (staging_slot_base + lo) * storage_block_size + staged_row;
+              ukv_staging_token_index(staging_rows, staging_slot_base, lo,
+                                      storage_block_size, staged_row);
           keep = true;
         }
       }
@@ -906,14 +1115,16 @@ __device__ __forceinline__ void ukv_map_row_load(
 // One row's map on a kMapRowWarps-warp block, against the row's request
 // page list ``pages`` (``num_pages`` ascending pages at compact position
 // ``begin``) and its row masks ``request_masks`` (indexed like ``pages``, or
-// null). ``in`` comes from ukv_map_row_load; an unmapped row writes an empty
-// result.
+// null). ``staging_rows`` (token-addressed staging, or null) is indexed by
+// compact position. ``in`` comes from ukv_map_row_load; an unmapped row
+// writes an empty result.
 __device__ __forceinline__ void ukv_map_row(
-    int row, const UkvMapRowInputs& in, const int32_t* pages,
-    int32_t begin, int32_t num_pages, int topk, int storage_block_size,
+    int row, const UkvMapRowInputs& in, const int32_t* pages, int32_t begin,
+    int32_t num_pages, int topk, int storage_block_size,
     int32_t staging_slot_base, int32_t* __restrict__ staging_token_indices,
     int32_t* __restrict__ staging_token_counts, FetchControl* control,
-    const unsigned long long* request_masks, int32_t* s_warp_totals) {
+    const unsigned long long* request_masks, int32_t* s_warp_totals,
+    const int32_t* staging_rows = nullptr) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int64_t row_base = static_cast<int64_t>(row) * topk;
@@ -951,7 +1162,8 @@ __device__ __forceinline__ void ukv_map_row(
         ukv_raise_fault(control, UKV_FAULT_PAGE_NOT_IN_PLAN, logical_page);
       } else {
         values[k] =
-            (staging_slot_base + begin + lo) * storage_block_size + staged_row;
+            ukv_staging_token_index(staging_rows, staging_slot_base, begin + lo,
+                                    storage_block_size, staged_row);
         keep = true;
       }
     }
@@ -998,7 +1210,8 @@ __global__ void __launch_bounds__(kMapRowWarps * 32)
         int32_t* __restrict__ staging_token_indices,
         int32_t* __restrict__ staging_token_counts,
         FetchControl* __restrict__ control,
-        const unsigned long long* __restrict__ row_masks) {
+        const unsigned long long* __restrict__ row_masks,
+        const int32_t* __restrict__ staging_rows) {
   __shared__ int32_t s_pages[kMapRowSmemPages];
   __shared__ int32_t s_warp_totals[kMapRowWarps];
   const int row = blockIdx.x;
@@ -1022,8 +1235,8 @@ __global__ void __launch_bounds__(kMapRowWarps * 32)
   ukv_map_row(row, in, staged ? s_pages : logical_page_ids + begin, begin,
               num_pages, topk, storage_block_size, staging_slot_base,
               staging_token_indices, staging_token_counts, control,
-              row_masks == nullptr ? nullptr : row_masks + begin,
-              s_warp_totals);
+              row_masks == nullptr ? nullptr : row_masks + begin, s_warp_totals,
+              staging_rows);
 }
 
 void ukv_launch_map_staging_token_indices(
@@ -1033,14 +1246,15 @@ void ukv_launch_map_staging_token_indices(
     int storage_block_size, int32_t staging_slot_base,
     int32_t* staging_token_indices, int32_t* staging_token_counts,
     FetchControl* control, cudaStream_t stream,
-    const unsigned long long* row_masks) {
+    const unsigned long long* row_masks,
+    const int32_t* staging_rows = nullptr) {
   if (topk <= kMapRowWarps * kMapRowMaxChunks * 32) {
-    ukv_map_staging_token_indices_row_kernel<<<num_tokens, kMapRowWarps * 32,
-                                               0, stream>>>(
+    ukv_map_staging_token_indices_row_kernel<<<num_tokens, kMapRowWarps * 32, 0,
+                                               stream>>>(
         topk_indices, is_remote, is_valid, token_to_request,
         request_page_offsets, logical_page_ids, topk, storage_block_size,
-        staging_slot_base, staging_token_indices, staging_token_counts,
-        control, row_masks);
+        staging_slot_base, staging_token_indices, staging_token_counts, control,
+        row_masks, staging_rows);
     return;
   }
   constexpr int kThreads = 128;
@@ -1049,7 +1263,8 @@ void ukv_launch_map_staging_token_indices(
   ukv_map_staging_token_indices_kernel<<<blocks, kThreads, 0, stream>>>(
       topk_indices, is_remote, is_valid, token_to_request, request_page_offsets,
       logical_page_ids, num_tokens, topk, storage_block_size, staging_slot_base,
-      staging_token_indices, staging_token_counts, control, row_masks);
+      staging_token_indices, staging_token_counts, control, row_masks,
+      staging_rows);
 }
 
 // ---------------------------------------------------------------------------
@@ -1119,6 +1334,7 @@ struct UkvFusedPublishArgs {
   int packed_pages_cap;
   int packed_flag_len;
   bool packed_counts;
+  unsigned long long full_mask;  // ukv_full_row_mask(storage_block_size)
 };
 
 // Compacts the CTA's rows of [first, first + kFusedPublishThreads) into
@@ -1370,6 +1586,7 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
   // fit (and the event's slots hold every page).
   int32_t stop = end;
   bool masks_in_smem = false;
+  const unsigned long long full = f.full_mask;
   if (f.masks_out != nullptr) {
     const int64_t acc_row = static_cast<int64_t>(request) * f.page_stride;
     if (end > f.mask_capacity && threadIdx.x == 0) {
@@ -1380,16 +1597,16 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
     for (int32_t i = threadIdx.x; i < num_pages; i += blockDim.x) {
       const int32_t page = pages[i];
       unsigned long long* cell = f.row_mask_acc + acc_row + page;
-      const unsigned long long mask = f.full_pages < 0 ? ~0ull : *cell;
+      const unsigned long long mask = f.full_pages < 0 ? full : *cell;
       *cell = 0ull;
       if (masks_in_smem) {
         s_masks[i] = mask;
         if (f.selected_counts != nullptr) {
-          s_keys[i] = mask == ~0ull ? 0u
-                                    : (min(f.selected_counts[acc_row + page],
-                                           0xFFFFu)
-                                       << 16) |
-                                          (0xFFFFu - static_cast<uint32_t>(i));
+          s_keys[i] =
+              mask == full
+                  ? 0u
+                  : (min(f.selected_counts[acc_row + page], 0xFFFFu) << 16) |
+                        (0xFFFFu - static_cast<uint32_t>(i));
         }
       } else if (begin + i < stop) {
         f.masks_out[begin + i] = mask;
@@ -1425,7 +1642,7 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
 #pragma unroll
       for (int r = 0; r < kFusedSmemPages / kFusedPublishThreads; ++r) {
         if (widen[r]) {
-          s_masks[threadIdx.x + r * kFusedPublishThreads] = ~0ull;
+          s_masks[threadIdx.x + r * kFusedPublishThreads] = full;
         }
       }
     } else if (warp == 0 && f.selected_counts != nullptr && f.full_pages > 0) {
@@ -1435,7 +1652,7 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
         for (int32_t i = lane; i < stop - begin; i += 32) {
           const unsigned long long mask =
               masks_in_smem ? s_masks[i] : f.masks_out[begin + i];
-          if (mask == ~0ull) {
+          if (mask == full) {
             continue;
           }
           const uint32_t selected = f.selected_counts[acc_row + pages[i]];
@@ -1461,9 +1678,9 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
         }
         if (lane == 0) {
           if (masks_in_smem) {
-            s_masks[best] = ~0ull;
+            s_masks[best] = full;
           } else {
-            f.masks_out[begin + best] = ~0ull;
+            f.masks_out[begin + best] = full;
           }
         }
         __syncwarp();
@@ -1500,9 +1717,9 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
       if (masks_in_smem) {
         f.masks_out[begin + i] = mask;
       }
-      f.whole_out[begin + i] = mask == ~0ull ? 1 : 0;
+      f.whole_out[begin + i] = mask == full ? 1 : 0;
       if (grouping && begin + i < f.packed_flag_len) {
-        pk_flags[begin + i] = mask == ~0ull ? 1 : 0;
+        pk_flags[begin + i] = mask == full ? 1 : 0;
       }
       if (wire) {
         f.request->row_masks[begin + i] = mask;
@@ -3733,6 +3950,41 @@ __device__ __forceinline__ bool ukv_resolve_page(
                           out_source_offset, out_destination_offset);
 }
 
+// The physical block of compact page ``page_index`` (ukv_resolve_page
+// without the destination, which a token-addressed page does not derive
+// from its position).
+__device__ __forceinline__ bool ukv_resolve_page_block(
+    const UkvCopyArgs& args, const FetchRequest* __restrict__ snapshot,
+    uint32_t request_count, uint32_t page_index, int32_t* physical_block) {
+  int32_t lo = 0;
+  int32_t hi = static_cast<int32_t>(request_count);
+  while (lo < hi) {
+    const int32_t mid = (lo + hi) >> 1;
+    if (snapshot->request_page_offsets[mid] <= page_index) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const int32_t request_index = lo - 1;
+  if (request_index < 0 ||
+      request_index >= static_cast<int32_t>(request_count)) {
+    ukv_raise_fault(args.control, UKV_FAULT_BAD_OFFSETS, request_index);
+    return false;
+  }
+  const int slot =
+      ukv_find_request_slot(args, snapshot->prefill_request_ids[request_index]);
+  if (slot < 0) {
+    return false;
+  }
+  uint32_t num_pages;
+  int32_t row_offset;
+  ukv_load_request_slot(slot, &num_pages, &row_offset);
+  return ukv_resolve_row(args, num_pages, row_offset, snapshot->layer_index,
+                         snapshot->logical_page_ids[page_index],
+                         physical_block);
+}
+
 namespace ukv_candidate {
   #include "ukv_copy_candidate.cuh"
 }  // namespace ukv_candidate
@@ -4079,6 +4331,325 @@ __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
   }
 }
 
+// copy_mode 9 on two-segment pages (DeepSeek V4): a page holds the value rows
+// (kValueVectors 16-byte vectors) of its kPageRows tokens, then their
+// kScaleBytes scale rows. A page's staged rows are the tokens
+// [first, first + rows) of the event's token stream, token t being row
+// t % kPageRows of staging slot t / kPageRows in both segments, so the decode
+// side reads a staged token as it reads a token of a page. ``first`` is the
+// start of the page's own slot, or FetchRequest::staging_rows with
+// ``token_rows``, where one page's rows may straddle two slots.
+//
+// The row stream is the one above: kChunkRows rows per pipeline step, four
+// steps per double-buffered descriptor group, three steps in flight. Each
+// row also moves its scale word, through the lane that holds the row's
+// descriptor.
+template <uint32_t kPageRows, uint32_t kValueVectors, uint32_t kScaleBytes,
+          uint32_t kChunkRows>
+__device__ void ukv_copy_round_split_rows(
+    const UkvCopyArgs& args, const FetchRequest* __restrict__ snapshot,
+    uint32_t request_count, uint32_t total_pages, uint64_t layer_offset,
+    bool token_rows, uint64_t* debug_times) {
+  static_assert(kScaleBytes == 8u, "a scale row moves as one 8-byte word");
+  constexpr uint32_t kValueBytes = kValueVectors * 16u;
+  constexpr uint64_t kScaleOffset = uint64_t{kPageRows} * kValueBytes;
+  constexpr uint64_t kFull =
+      kPageRows >= 64u ? ~0ull : (1ull << kPageRows) - 1ull;
+  constexpr uint32_t kLanesPerRow = 32u / kChunkRows;
+  constexpr uint32_t kChunkVectors = kValueVectors / kLanesPerRow;
+  static_assert(
+      kChunkRows * kLanesPerRow == 32u && kValueVectors % kLanesPerRow == 0u,
+      "a step's rows split evenly over the warp's lanes");
+  constexpr uint32_t kGroupChunks = 4;
+  constexpr uint32_t kGroupRows = kChunkRows * kGroupChunks;
+  static_assert(kGroupRows <= 32u);
+  const uint32_t lane = threadIdx.x % 32u;
+  const uint32_t warps = (gridDim.x * blockDim.x) / 32u;
+
+  constexpr int32_t kUncached = INT32_MIN;
+  __shared__ uint32_t s_offsets[UKV_MAX_BATCH_REQUESTS + 1];
+  __shared__ int32_t s_row_offset[UKV_MAX_BATCH_REQUESTS];
+  __shared__ uint32_t s_num_pages[UKV_MAX_BATCH_REQUESTS];
+  for (uint32_t r = threadIdx.x; r <= request_count; r += blockDim.x) {
+    s_offsets[r] = snapshot->request_page_offsets[r];
+  }
+  for (uint32_t r = threadIdx.x; r < request_count; r += blockDim.x) {
+    const int slot = ukv_lookup_request_slot(snapshot->prefill_request_ids[r]);
+    uint32_t num_pages = 0;
+    int32_t row_offset = kUncached;
+    if (slot >= 0) {
+      ukv_load_request_slot(slot, &num_pages, &row_offset);
+    }
+    s_row_offset[r] = row_offset;
+    s_num_pages[r] = num_pages;
+  }
+  __syncthreads();
+  const uint32_t layer_index = snapshot->layer_index;
+  const uint64_t slot_bytes = args.destination_slot_bytes;
+  const uint64_t row_base =
+      static_cast<uint64_t>(snapshot->staging_slot_base) * kPageRows;
+  const uint64_t staging_tokens = (args.staging_bytes / slot_bytes) * kPageRows;
+  // Source page and first staged token of compact page ``page``.
+  auto resolve = [&](uint32_t page, uint64_t rows, uint64_t* src,
+                     uint64_t* first) -> bool {
+    int32_t lo = 0;
+    int32_t hi = static_cast<int32_t>(request_count);
+    while (lo < hi) {
+      const int32_t mid = (lo + hi) >> 1;
+      if (s_offsets[mid] <= page) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    const int32_t r = lo - 1;
+    if (r < 0 || r >= static_cast<int32_t>(request_count)) {
+      ukv_raise_fault(args.control, UKV_FAULT_BAD_OFFSETS, r);
+      return false;
+    }
+    int32_t block;
+    if (s_row_offset[r] == kUncached) {
+      if (!ukv_resolve_page_block(args, snapshot, request_count, page,
+                                  &block)) {
+        return false;
+      }
+    } else if (!ukv_resolve_row(args, s_num_pages[r], s_row_offset[r],
+                                layer_index, snapshot->logical_page_ids[page],
+                                &block)) {
+      return false;
+    }
+    const uint64_t source =
+        static_cast<uint64_t>(block) * args.frame_stride_bytes + layer_offset;
+    const uint64_t token =
+        row_base + (token_rows ? uint64_t{snapshot->staging_rows[page]}
+                               : uint64_t{page} * kPageRows);
+    // A whole page is a slot of its own: the admission copies it as one.
+    if (source + args.payload_bytes > args.packed_bytes ||
+        (rows & ~kFull) != 0ull ||
+        token + static_cast<uint64_t>(__popcll(rows)) > staging_tokens ||
+        (rows == kFull && token % kPageRows != 0u)) {
+      ukv_raise_fault(args.control, UKV_FAULT_ADDRESS_RANGE,
+                      static_cast<int32_t>(page));
+      return false;
+    }
+    *src = source;
+    *first = token;
+    return true;
+  };
+
+  const uint32_t width =
+      min(kBlockPages, max(1u, (total_pages + warps - 1u) / warps));
+  auto claim_block = [&](uint64_t* src, uint64_t* first, uint64_t* rows,
+                         unsigned* mask) -> bool {
+    uint32_t base = 0;
+    if (lane == 0u) {
+      base = atomicAdd(args.next_page_index, width);
+    }
+    base = __shfl_sync(0xffffffffu, base, 0);
+    const bool in_plan = lane < width && base + lane < total_pages;
+    bool ok = false;
+    *rows = 0;
+    if (in_plan) {
+      *rows = snapshot->row_masks[base + lane];
+      ok = resolve(base + lane, *rows, src, first) && *rows != 0ull;
+    }
+    *mask = __ballot_sync(0xffffffffu, ok);
+    return __ballot_sync(0xffffffffu, in_plan) != 0u;
+  };
+
+  // UKV_DEBUG_TIMING (lane 0 of each warp): slot 25 claim cycles, 26 row
+  // stream cycles, 27 claims, 28 row steps.
+  const bool timing = debug_times != nullptr && lane == 0u;
+  uint64_t cur_src = 0, cur_first = 0, cur_rows = 0;
+  uint64_t nxt_src = 0, nxt_first = 0, nxt_rows = 0;
+  unsigned cur_mask = 0, nxt_mask = 0;
+  bool more = claim_block(&cur_src, &cur_first, &cur_rows, &cur_mask);
+  while (more) {
+    const uint64_t t_claim = timing ? clock64() : 0;
+    const bool nxt_more =
+        claim_block(&nxt_src, &nxt_first, &nxt_rows, &nxt_mask);
+    const uint64_t t_stream = timing ? clock64() : 0;
+    if (timing) {
+      ukv_debug_add(&debug_times[25], t_stream - t_claim);
+      ukv_debug_add(&debug_times[27], 1ull);
+    }
+
+    const uint32_t nrows = ((cur_mask >> lane) & 1u)
+                               ? static_cast<uint32_t>(__popcll(cur_rows))
+                               : 0u;
+    uint32_t incl = nrows;
+  #pragma unroll
+    for (uint32_t o = 1; o < 32u; o <<= 1) {
+      const uint32_t up = __shfl_up_sync(0xffffffffu, incl, o);
+      if (lane >= o) {
+        incl += up;
+      }
+    }
+    const uint32_t excl = incl - nrows;
+    const uint32_t total_rows = __shfl_sync(0xffffffffu, incl, 31);
+    const uint32_t chunks = (total_rows + kChunkRows - 1u) / kChunkRows;
+
+    // Row group * kGroupRows + lane of the stream: value and scale source
+    // and destination offsets.
+    auto describe = [&](uint32_t group, uint64_t* s, uint64_t* d, uint64_t* ss,
+                        uint64_t* sd) {
+      const uint32_t q = group * kGroupRows + lane;
+      uint32_t p = 0;
+  #pragma unroll
+      for (uint32_t step = 16; step > 0u; step >>= 1) {
+        if (__shfl_sync(0xffffffffu, incl, p + step - 1u) <= q) {
+          p += step;
+        }
+      }
+      p = p > 31u ? 31u : p;
+      const uint32_t rank = q - __shfl_sync(0xffffffffu, excl, p);
+      const uint64_t m = __shfl_sync(0xffffffffu, cur_rows, p);
+      const uint64_t ps = __shfl_sync(0xffffffffu, cur_src, p);
+      const uint64_t pt = __shfl_sync(0xffffffffu, cur_first, p);
+      const uint32_t row = m == kFull ? rank : nth_set_bit(m, rank);
+      const uint64_t t = pt + rank;
+      const uint64_t slot = (t / kPageRows) * slot_bytes;
+      const uint32_t r = static_cast<uint32_t>(t % kPageRows);
+      *s = ps + uint64_t{row} * kValueBytes;
+      *d = slot + uint64_t{r} * kValueBytes;
+      *ss = ps + kScaleOffset + uint64_t{row} * kScaleBytes;
+      *sd = slot + kScaleOffset + uint64_t{r} * kScaleBytes;
+    };
+
+    if (chunks != 0u) {
+      uint64_t src0 = 0, dst0 = 0, ssrc0 = 0, sdst0 = 0;
+      uint64_t src1 = 0, dst1 = 0, ssrc1 = 0, sdst1 = 0;
+      describe(0, &src0, &dst0, &ssrc0, &sdst0);
+      uint32_t next_chunk = 0;
+      auto take = [&](uint32_t* c) -> bool {
+        if (next_chunk >= chunks) {
+          return false;
+        }
+        *c = next_chunk++;
+        if (*c != 0u && *c % kGroupChunks == 0u) {
+          const uint32_t g = *c / kGroupChunks;
+          if (g & 1u) {
+            describe(g, &src1, &dst1, &ssrc1, &sdst1);
+          } else {
+            describe(g, &src0, &dst0, &ssrc0, &sdst0);
+          }
+        }
+        return true;
+      };
+      // A step's rows are lanes [first, first + n) of its group. Lane L
+      // moves vectors L % kLanesPerRow + kLanesPerRow * k of the step's row
+      // L / kLanesPerRow: one shuffled row base per lane and step, and
+      // whole or partial pages take the same path.
+      auto row_base = [&](uint32_t first, uint64_t base) {
+        return __shfl_sync(0xffffffffu, base, first + lane / kLanesPerRow) +
+               uint64_t{lane % kLanesPerRow} * 16u;
+      };
+      auto load_rows = [&](uint32_t c, uint4* staged, uint2* scale) {
+        const bool odd = (c / kGroupChunks) & 1u;
+        const uint32_t first = (c % kGroupChunks) * kChunkRows;
+        const uint32_t n = min(kChunkRows, total_rows - c * kChunkRows);
+        const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(
+            args.packed_base + row_base(first, odd ? src1 : src0));
+        if (lane / kLanesPerRow < n) {
+  #pragma unroll
+          for (uint32_t k = 0; k < kChunkVectors; ++k) {
+            staged[k] = src4[k * kLanesPerRow];
+          }
+        }
+        if (lane >= first && lane < first + n) {
+          *scale = *reinterpret_cast<const uint2*>(args.packed_base +
+                                                   (odd ? ssrc1 : ssrc0));
+        }
+      };
+      auto store_rows = [&](uint32_t c, const uint4* staged,
+                            const uint2& scale) {
+        const bool odd = (c / kGroupChunks) & 1u;
+        const uint32_t first = (c % kGroupChunks) * kChunkRows;
+        const uint32_t n = min(kChunkRows, total_rows - c * kChunkRows);
+        uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(
+            args.staging_base + row_base(first, odd ? dst1 : dst0));
+        if (lane / kLanesPerRow < n) {
+  #pragma unroll
+          for (uint32_t k = 0; k < kChunkVectors; ++k) {
+            dst4[k * kLanesPerRow] = staged[k];
+          }
+        }
+        if (lane >= first && lane < first + n) {
+          *reinterpret_cast<uint2*>(args.staging_base + (odd ? sdst1 : sdst0)) =
+              scale;
+        }
+      };
+
+      uint4 staged_a[kChunkVectors];
+      uint4 staged_b[kChunkVectors];
+      uint4 staged_c[kChunkVectors];
+      uint2 scale_a = {0u, 0u}, scale_b = {0u, 0u}, scale_c = {0u, 0u};
+      uint32_t ca = 0, cb = 0, cc = 0;
+      bool held_a = take(&ca);
+      if (held_a) {
+        load_rows(ca, staged_a, &scale_a);
+      }
+      bool held_b = take(&cb);
+      if (held_b) {
+        load_rows(cb, staged_b, &scale_b);
+      }
+      bool held_c = take(&cc);
+      if (held_c) {
+        load_rows(cc, staged_c, &scale_c);
+      }
+      while (true) {
+        if (!held_a) {
+          break;
+        }
+        store_rows(ca, staged_a, scale_a);
+        held_a = take(&ca);
+        if (held_a) {
+          load_rows(ca, staged_a, &scale_a);
+        }
+        if (!held_b) {
+          break;
+        }
+        store_rows(cb, staged_b, scale_b);
+        held_b = take(&cb);
+        if (held_b) {
+          load_rows(cb, staged_b, &scale_b);
+        }
+        if (!held_c) {
+          break;
+        }
+        store_rows(cc, staged_c, scale_c);
+        held_c = take(&cc);
+        if (held_c) {
+          load_rows(cc, staged_c, &scale_c);
+        }
+      }
+      if (held_b) {
+        store_rows(cb, staged_b, scale_b);
+      }
+      if (held_c) {
+        store_rows(cc, staged_c, scale_c);
+      }
+      if (held_a) {
+        store_rows(ca, staged_a, scale_a);
+      }
+    }
+    if (timing) {
+      ukv_debug_add(&debug_times[26], clock64() - t_stream);
+      ukv_debug_add(&debug_times[28], chunks);
+    }
+
+    cur_src = nxt_src;
+    cur_first = nxt_first;
+    cur_rows = nxt_rows;
+    cur_mask = nxt_mask;
+    more = nxt_more;
+  }
+}
+
+// DeepSeek V4's engine: 16 tokens of 576 value + 8 scale bytes per page, 8
+// rows (288 vectors, 9 per lane) per step.
+constexpr uint32_t kDsv4ChunkRows = 8;
+
 }  // namespace ukv_masked
 #endif  // UKV_ENABLE_TMA
 
@@ -4088,11 +4659,17 @@ __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
 // increasing signal instead of on the slot itself.
 // CandidateEngine instantiates copy_mode 8 on its own: modes 0-7 are compiled
 // out so they do not shape the candidate's register allocation and schedule,
-// which must match what the ukv-peer-copy evaluator measured.
-template <bool WritebackTiming, bool CandidateEngine, bool MaskedEngine = false>
-__global__ __launch_bounds__(MaskedEngine ? UKV_MASKED_THREADS : 320) void
-ukv_peer_fetch_persistent_kernel(
-    const __grid_constant__ UkvPersistentArgs args) {
+// which must match what the ukv-peer-copy evaluator measured. MaskedLayout
+// (copy_mode 9) selects the row engine of the page geometry.
+template <bool WritebackTiming, bool CandidateEngine,
+          int MaskedLayout = UKV_MASKED_NONE>
+__global__ __launch_bounds__(
+    MaskedLayout != UKV_MASKED_NONE
+        ? UKV_MASKED_THREADS
+        : 320) void ukv_peer_fetch_persistent_kernel(const __grid_constant__
+                                                         UkvPersistentArgs
+                                                             args) {
+  constexpr bool MaskedEngine = MaskedLayout != UKV_MASKED_NONE;
   extern __shared__ __align__(128) uint8_t ukv_smem[];
   __shared__ uint32_t s_state;
   __shared__ uint32_t s_page;
@@ -4188,10 +4765,14 @@ ukv_peer_fetch_persistent_kernel(
       // of three.
       constexpr uint32_t kPrefetchBatch = 8;
       constexpr bool prefetch = MaskedEngine;
+      // Token-addressed staging also snapshots each page's first row.
+      const bool token_rows =
+          MaskedLayout == UKV_MASKED_DSV4 && args.token_rows != 0;
       uint32_t pre_offsets[2] = {0u, 0u};
       uint64_t pre_ids[2] = {0ull, 0ull};
       uint32_t pre_pages[kPrefetchBatch];
       uint64_t pre_masks[kPrefetchBatch];
+      uint32_t pre_rows[kPrefetchBatch];
       if constexpr (prefetch) {
 #pragma unroll
         for (uint32_t k = 0; k < 2u; ++k) {
@@ -4208,6 +4789,7 @@ ukv_peer_fetch_persistent_kernel(
           const uint32_t i = threadIdx.x + k * blockDim.x;
           pre_pages[k] = args.request->logical_page_ids[i];
           pre_masks[k] = args.request->row_masks[i];
+          pre_rows[k] = token_rows ? args.request->staging_rows[i] : 0u;
         }
       }
       if (threadIdx.x == 0) {
@@ -4270,12 +4852,17 @@ ukv_peer_fetch_persistent_kernel(
         uint32_t* __restrict__ ids_to = snapshot->logical_page_ids;
         const uint64_t* __restrict__ from = args.request->row_masks;
         uint64_t* __restrict__ to = snapshot->row_masks;
+        const uint32_t* __restrict__ rows_from = args.request->staging_rows;
+        uint32_t* __restrict__ rows_to = snapshot->staging_rows;
 #pragma unroll
         for (uint32_t k = 0; k < kPrefetchBatch; ++k) {
           const uint32_t i = threadIdx.x + k * blockDim.x;
           if (i < total_pages) {
             ids_to[i] = pre_pages[k];
             to[i] = pre_masks[k];
+            if (token_rows) {
+              rows_to[i] = pre_rows[k];
+            }
           }
         }
         // Past the prefetch: remote reads over the peer link, a batch issued
@@ -4285,11 +4872,13 @@ ukv_peer_fetch_persistent_kernel(
              i < total_pages; i += kBatch * blockDim.x) {
           uint32_t ids[kBatch];
           uint64_t v[kBatch];
+          uint32_t first[kBatch];
 #pragma unroll
           for (uint32_t j = 0; j < kBatch; ++j) {
             const uint32_t k = i + j * blockDim.x;
             ids[j] = k < total_pages ? ids_from[k] : 0u;
             v[j] = k < total_pages ? from[k] : 0ull;
+            first[j] = token_rows && k < total_pages ? rows_from[k] : 0u;
           }
 #pragma unroll
           for (uint32_t j = 0; j < kBatch; ++j) {
@@ -4297,6 +4886,9 @@ ukv_peer_fetch_persistent_kernel(
             if (k < total_pages) {
               ids_to[k] = ids[j];
               to[k] = v[j];
+              if (token_rows) {
+                rows_to[k] = first[j];
+              }
             }
           }
         }
@@ -4355,7 +4947,14 @@ ukv_peer_fetch_persistent_kernel(
 
 #if defined(UKV_ENABLE_TMA)
       if (CandidateEngine) {
-        if constexpr (MaskedEngine) {
+        if constexpr (MaskedLayout == UKV_MASKED_DSV4) {
+          ukv_masked::ukv_copy_round_split_rows<
+              UKV_ROW_LAYOUT_DSV4.page_rows,
+              UKV_ROW_LAYOUT_DSV4.value_bytes / 16u,
+              UKV_ROW_LAYOUT_DSV4.scale_bytes, ukv_masked::kDsv4ChunkRows>(
+              copy_args, snapshot, request_count, total_pages, layer_offset,
+              args.token_rows != 0, args.debug_times);
+        } else if constexpr (MaskedEngine) {
           ukv_masked::ukv_copy_round_rows(copy_args, snapshot, request_count,
                                           total_pages, layer_offset);
         } else {
@@ -5125,21 +5724,25 @@ const unsigned long long* ukv_optional_row_masks(
 // ``max_miss_pages`` (0: the wire maximum) caps the round's pages to the
 // staging slots the event owns: past it the round faults instead of letting
 // the producer write into another event's slots.
+// ``staging_rows_out`` (int32, shaped like ``row_masks_out``) selects
+// token-addressed staging: it and the wire receive each page's first token in
+// the event's token stream (ukv_emit_staging_rows), and a stream longer than
+// ``max_staging_rows`` faults like a page overflow.
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
-                           const torch::Tensor& is_remote,
-                           const c10::optional<torch::Tensor>& is_valid,
-                           const torch::Tensor& token_to_request,
-                           const torch::Tensor& prefill_request_ids,
-                           int64_t num_requests, int64_t storage_block_size,
-                           int64_t fetch_seq, int64_t layer_index,
-                           int64_t control_ptr, int64_t request_ptr,
-                           int64_t slot_wait_iters, int64_t debug_ptr,
-                           int64_t staging_slot_base,
-                           const c10::optional<torch::Tensor>& row_masks_out,
-                           int64_t full_pages_per_request,
-                           const c10::optional<torch::Tensor>& whole_pages_out,
-                           int64_t max_miss_pages = 0) {
+ukv_build_and_publish_plan(
+    const torch::Tensor& topk_indices, const torch::Tensor& is_remote,
+    const c10::optional<torch::Tensor>& is_valid,
+    const torch::Tensor& token_to_request,
+    const torch::Tensor& prefill_request_ids, int64_t num_requests,
+    int64_t storage_block_size, int64_t fetch_seq, int64_t layer_index,
+    int64_t control_ptr, int64_t request_ptr, int64_t slot_wait_iters,
+    int64_t debug_ptr, int64_t staging_slot_base,
+    const c10::optional<torch::Tensor>& row_masks_out,
+    int64_t full_pages_per_request,
+    const c10::optional<torch::Tensor>& whole_pages_out,
+    int64_t max_miss_pages = 0,
+    const c10::optional<torch::Tensor>& staging_rows_out = c10::nullopt,
+    int64_t max_staging_rows = 0) {
   TORCH_CHECK(max_miss_pages >= 0, "max_miss_pages must be non-negative");
   const int page_cap =
       max_miss_pages == 0
@@ -5161,8 +5764,24 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
                 "like row_masks_out");
     whole_out = whole_pages_out->data_ptr<uint8_t>();
   }
-  TORCH_CHECK(masks_out == nullptr || storage_block_size == UKV_MASKED_PAGE_ROWS,
-              "row masks need ", UKV_MASKED_PAGE_ROWS, "-token pages");
+  TORCH_CHECK(masks_out == nullptr ||
+                  (storage_block_size > 0 && storage_block_size <= 64),
+              "row masks need pages of at most 64 tokens");
+  int32_t* rows_out = nullptr;
+  if (staging_rows_out.has_value() && staging_rows_out->defined()) {
+    TORCH_CHECK(masks_out != nullptr,
+                "token-addressed staging needs row masks (copy_mode 9)");
+    TORCH_CHECK(staging_rows_out->is_cuda() &&
+                    staging_rows_out->device() == topk_indices.device() &&
+                    staging_rows_out->scalar_type() == torch::kInt32 &&
+                    staging_rows_out->is_contiguous() &&
+                    staging_rows_out->numel() == row_masks_out->numel(),
+                "staging_rows_out must be a contiguous int32 tensor shaped "
+                "like row_masks_out");
+    TORCH_CHECK(max_staging_rows > 0,
+                "token-addressed staging needs the event's max_staging_rows");
+    rows_out = staging_rows_out->data_ptr<int32_t>();
+  }
   ukv_check_int32(token_to_request, "token_to_request");
   TORCH_CHECK(topk_indices.dim() == 2, "topk_indices must be 2D");
   TORCH_CHECK(is_remote.sizes() == topk_indices.sizes(),
@@ -5304,9 +5923,11 @@ ukv_build_and_publish_plan(const torch::Tensor& topk_indices,
       logical_page_ids.data_ptr<int32_t>(), total_pages.data_ptr<int32_t>(),
       page_cap, static_cast<int>(slot_wait_iters), publish,
       reinterpret_cast<uint64_t*>(debug_ptr),
-      UkvMaskEmit{masks, counts, count_tag,
-                  static_cast<int>(full_pages_per_request), masks_out,
-                  whole_out, masks != nullptr ? row_masks_out->numel() : 0});
+      UkvMaskEmit{
+          masks, counts, count_tag, static_cast<int>(full_pages_per_request),
+          masks_out, whole_out, masks != nullptr ? row_masks_out->numel() : 0,
+          ukv_full_row_mask(static_cast<int>(storage_block_size)), rows_out,
+          static_cast<int>(storage_block_size), max_staging_rows});
   CHECK_CUDA(cudaGetLastError());
   // Return the offsets narrowed to this batch's length (a zero-copy view):
   // the ring buffer is fixed at UKV_MAX_BATCH_REQUESTS+1, but callers and
@@ -5673,6 +6294,25 @@ int64_t ukv_group_pages_packed_waiter_address() {
   return reinterpret_cast<int64_t>(&ukv_group_pages_packed_on_device_c);
 }
 
+// Token-addressed staging rows by compact position (int32, the plan's
+// device), or null for page-addressed staging.
+const int32_t* ukv_optional_staging_rows(
+    const c10::optional<torch::Tensor>& staging_rows,
+    const c10::optional<torch::Tensor>& row_masks, const torch::Tensor& like) {
+  if (!staging_rows.has_value() || !staging_rows->defined()) {
+    return nullptr;
+  }
+  TORCH_CHECK(row_masks.has_value() && row_masks->defined(),
+              "staging_rows need the plan's row_masks");
+  TORCH_CHECK(staging_rows->is_cuda() &&
+                  staging_rows->device() == like.device() &&
+                  staging_rows->scalar_type() == torch::kInt32 &&
+                  staging_rows->is_contiguous(),
+              "staging_rows must be a contiguous int32 tensor on the plan's "
+              "device");
+  return staging_rows->const_data_ptr<int32_t>();
+}
+
 std::tuple<torch::Tensor, torch::Tensor> ukv_map_staging_token_indices(
     const torch::Tensor& topk_indices, const torch::Tensor& is_remote,
     const c10::optional<torch::Tensor>& is_valid,
@@ -5680,7 +6320,8 @@ std::tuple<torch::Tensor, torch::Tensor> ukv_map_staging_token_indices(
     const torch::Tensor& request_page_offsets,
     const torch::Tensor& logical_page_ids, int64_t storage_block_size,
     int64_t control_ptr, int64_t staging_slot_base,
-    const c10::optional<torch::Tensor>& row_masks) {
+    const c10::optional<torch::Tensor>& row_masks,
+    const c10::optional<torch::Tensor>& staging_rows) {
   ukv_check_int32(topk_indices, "topk_indices");
   ukv_check_int32(token_to_request, "token_to_request");
   ukv_check_int32(request_page_offsets, "request_page_offsets");
@@ -5716,7 +6357,8 @@ std::tuple<torch::Tensor, torch::Tensor> ukv_map_staging_token_indices(
       staging_token_counts.data_ptr<int32_t>(),
       reinterpret_cast<FetchControl*>(control_ptr),
       at::cuda::getCurrentCUDAStream(),
-      ukv_optional_row_masks(row_masks, topk_indices));
+      ukv_optional_row_masks(row_masks, topk_indices),
+      ukv_optional_staging_rows(staging_rows, row_masks, topk_indices));
   CHECK_CUDA(cudaGetLastError());
   return {staging_token_indices, staging_token_counts};
 }
@@ -5734,7 +6376,8 @@ void ukv_map_staging_token_indices_out(
     int64_t control_ptr, int64_t staging_slot_base,
     const torch::Tensor& staging_token_indices,
     const torch::Tensor& staging_token_counts,
-    const c10::optional<torch::Tensor>& row_masks) {
+    const c10::optional<torch::Tensor>& row_masks,
+    const c10::optional<torch::Tensor>& staging_rows) {
   ukv_check_int32(topk_indices, "topk_indices");
   ukv_check_int32(token_to_request, "token_to_request");
   ukv_check_int32(request_page_offsets, "request_page_offsets");
@@ -5778,7 +6421,8 @@ void ukv_map_staging_token_indices_out(
       staging_token_counts.data_ptr<int32_t>(),
       reinterpret_cast<FetchControl*>(control_ptr),
       at::cuda::getCurrentCUDAStream(),
-      ukv_optional_row_masks(row_masks, topk_indices));
+      ukv_optional_row_masks(row_masks, topk_indices),
+      ukv_optional_staging_rows(staging_rows, row_masks, topk_indices));
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -5835,8 +6479,8 @@ void ukv_publish_and_map(
   unsigned long long* acc = nullptr;
   uint32_t* counts = nullptr;
   if (masks_out != nullptr) {
-    TORCH_CHECK(storage_block_size == UKV_MASKED_PAGE_ROWS, "row masks need ",
-                UKV_MASKED_PAGE_ROWS, "-token pages");
+    TORCH_CHECK(storage_block_size <= 64,
+                "row masks need pages of at most 64 tokens");
     TORCH_CHECK(whole_pages_out.has_value() && whole_pages_out->is_cuda() &&
                     whole_pages_out->scalar_type() == torch::kUInt8 &&
                     whole_pages_out->is_contiguous() &&
@@ -5954,6 +6598,7 @@ void ukv_publish_and_map(
   f.packed_pages_cap = static_cast<int>(packed_pages_cap);
   f.packed_flag_len = static_cast<int>(packed_flag_len);
   f.packed_counts = packed_counts;
+  f.full_mask = ukv_full_row_mask(static_cast<int>(storage_block_size));
   ukv_publish_and_map_kernel<<<static_cast<int>(num_requests),
                                kFusedPublishThreads, 0,
                                at::cuda::getCurrentCUDAStream()>>>(f);
@@ -6399,6 +7044,9 @@ struct UkvWorker {
   uint64_t frame_stride_bytes = 0;
   uint32_t payload_bytes = 0;
   uint32_t destination_slot_bytes = 0;
+  UkvRowLayout row_layout{};
+  int masked_layout = UKV_MASKED_NONE;
+  bool token_rows = false;
 
   // Producer APC eviction ring; nullptr disables reporting entirely.
   int32_t* swapped_block_ring = nullptr;
@@ -6510,18 +7158,18 @@ uint32_t ukv_fit_pipeline_slots(size_t slot_pitch, bool timing, int device) {
       UKV_PIPELINE_SLOTS, available / (slot_pitch + sizeof(uint64_t))));
 }
 
-template <bool Timing, bool CandidateEngine, bool MaskedEngine = false>
+template <bool Timing, bool CandidateEngine, int MaskedLayout = UKV_MASKED_NONE>
 void ukv_launch_persistent_instance(const UkvPersistentArgs& args, int blocks,
                                     int threads, size_t shared_bytes,
                                     cudaStream_t stream) {
   const void* kernel = reinterpret_cast<const void*>(
-      &ukv_peer_fetch_persistent_kernel<Timing, CandidateEngine, MaskedEngine>);
+      &ukv_peer_fetch_persistent_kernel<Timing, CandidateEngine, MaskedLayout>);
   if (shared_bytes > 48 * 1024) {
     CHECK_CUDA(cudaFuncSetAttribute(kernel,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(shared_bytes)));
   }
-  ukv_peer_fetch_persistent_kernel<Timing, CandidateEngine, MaskedEngine>
+  ukv_peer_fetch_persistent_kernel<Timing, CandidateEngine, MaskedLayout>
       <<<blocks, threads, shared_bytes, stream>>>(args);
   CHECK_CUDA(cudaGetLastError());
 }
@@ -6530,9 +7178,12 @@ template <bool Timing>
 void ukv_launch_persistent(const UkvPersistentArgs& args, int blocks,
                            int threads, size_t shared_bytes,
                            cudaStream_t stream) {
-  if (args.copy_mode == 9) {
-    ukv_launch_persistent_instance<Timing, true, true>(args, blocks, threads,
-                                                       shared_bytes, stream);
+  if (args.copy_mode == 9 && args.masked_layout == UKV_MASKED_DSV4) {
+    ukv_launch_persistent_instance<Timing, true, UKV_MASKED_DSV4>(
+        args, blocks, threads, shared_bytes, stream);
+  } else if (args.copy_mode == 9) {
+    ukv_launch_persistent_instance<Timing, true, UKV_MASKED_MLA>(
+        args, blocks, threads, shared_bytes, stream);
   } else if (args.copy_mode == 8) {
     ukv_launch_persistent_instance<Timing, true>(args, blocks, threads,
                                                  shared_bytes, stream);
@@ -6663,7 +7314,8 @@ void ukv_prefill_start_worker(
     int64_t writeback_entries_per_descriptor, int64_t writeback_scratch_ptr,
     int64_t writeback_scratch_bytes, int64_t row_metadata_max_bytes,
     int64_t swapped_block_ring_ptr, int64_t swapped_block_ring_capacity,
-    int64_t writeback_timing_capacity) {
+    int64_t writeback_timing_capacity, int64_t row_page_rows,
+    int64_t row_value_bytes, int64_t row_scale_bytes, bool staging_token_rows) {
   std::lock_guard<std::mutex> lock(g_worker_mutex);
   TORCH_CHECK(!g_worker.running, "peer fetch worker is already running");
   TORCH_CHECK(control_ptr != 0 && request_ptr != 0 && staging_ptr != 0,
@@ -6706,11 +7358,39 @@ void ukv_prefill_start_worker(
               UKV_MAX_PAGES_PER_REQUEST, "]");
   TORCH_CHECK(staging_bytes >= destination_slot_bytes,
               "staging must hold at least one page");
-  TORCH_CHECK(copy_mode != 9 ||
-                  payload_bytes ==
-                      UKV_MASKED_PAGE_ROWS * UKV_MASKED_ROW_VECTORS * 16,
-              "copy_mode 9 copies 64 rows of 656 B, got payload ",
-              payload_bytes);
+  // copy_mode 9's row engine is compiled per page geometry; no layout given
+  // is the DeepSeek V3.2 one.
+  const UkvRowLayout row_layout =
+      row_page_rows == 0 && row_value_bytes == 0 && row_scale_bytes == 0
+          ? UKV_ROW_LAYOUT_MLA
+          : UkvRowLayout{static_cast<uint32_t>(row_page_rows),
+                         static_cast<uint32_t>(row_value_bytes),
+                         static_cast<uint32_t>(row_scale_bytes)};
+  const auto same_layout = [&](const UkvRowLayout& known) {
+    return row_layout.page_rows == known.page_rows &&
+           row_layout.value_bytes == known.value_bytes &&
+           row_layout.scale_bytes == known.scale_bytes;
+  };
+  const int masked_layout = copy_mode != 9                    ? UKV_MASKED_NONE
+                            : same_layout(UKV_ROW_LAYOUT_MLA) ? UKV_MASKED_MLA
+                            : same_layout(UKV_ROW_LAYOUT_DSV4)
+                                ? UKV_MASKED_DSV4
+                                : UKV_MASKED_NONE;
+  TORCH_CHECK(copy_mode != 9 || masked_layout != UKV_MASKED_NONE,
+              "copy_mode 9 has no row engine for pages of ",
+              row_layout.page_rows, " rows of ", row_layout.value_bytes, " + ",
+              row_layout.scale_bytes, " B");
+  TORCH_CHECK(copy_mode != 9 || payload_bytes == row_layout.payload_bytes(),
+              "copy_mode 9 copies ", row_layout.page_rows, " rows of ",
+              row_layout.value_bytes + row_layout.scale_bytes,
+              " B, got payload ", payload_bytes);
+  TORCH_CHECK(copy_mode != 9 || (frame_stride_bytes % 16 == 0 &&
+                                 destination_slot_bytes % 16 == 0),
+              "copy_mode 9 moves 16-byte vectors: frame stride and staging "
+              "slot must be multiples of 16");
+  TORCH_CHECK(!staging_token_rows || masked_layout == UKV_MASKED_DSV4,
+              "token-addressed staging needs copy_mode 9 on two-segment "
+              "(DeepSeek V4) pages");
   TORCH_CHECK(copy_mode >= 0 && copy_mode <= 9,
               "copy_mode must be 0 (legacy), 1 (pipelined TMA), 2 (hybrid "
               "LDG+TMA store), 3 (pipelined 1D bulk), 4 (hybrid LDG + 1D "
@@ -6799,6 +7479,9 @@ void ukv_prefill_start_worker(
   g_worker.payload_bytes = static_cast<uint32_t>(payload_bytes);
   g_worker.destination_slot_bytes =
       static_cast<uint32_t>(destination_slot_bytes);
+  g_worker.row_layout = row_layout;
+  g_worker.masked_layout = masked_layout;
+  g_worker.token_rows = staging_token_rows;
   g_worker.num_layers = static_cast<int>(layer_offsets.size());
   g_worker.num_slots = static_cast<int32_t>(max_requests);
   g_worker.max_pages_per_request = static_cast<int32_t>(max_pages_per_request);
@@ -6871,6 +7554,9 @@ void ukv_prefill_start_worker(
   uint64_t offset_gcd = 0;
   for (size_t layer = 0; layer < layer_offsets.size(); ++layer) {
     TORCH_CHECK(layer_offsets[layer] >= 0, "layer offsets must be >= 0");
+    TORCH_CHECK(copy_mode != 9 || layer_offsets[layer] % 16 == 0,
+                "copy_mode 9 needs 16-byte aligned layer offsets, got ",
+                layer_offsets[layer]);
     TORCH_CHECK(static_cast<uint64_t>(layer_offsets[layer]) +
                         static_cast<uint64_t>(payload_bytes) <=
                     static_cast<uint64_t>(frame_stride_bytes),
@@ -7081,6 +7767,8 @@ void ukv_prefill_start_worker(
   args.swapped_block_ring_capacity = g_worker.swapped_block_ring_capacity;
   args.use_tma = g_worker.use_tma;
   args.copy_mode = static_cast<int>(copy_mode);
+  args.masked_layout = g_worker.masked_layout;
+  args.token_rows = g_worker.token_rows ? 1 : 0;
   args.pipeline_slots = pipeline_slots;
   args.copy = UkvCopyArgs{args.packed_base,
                           args.staging_base,
@@ -7518,6 +8206,8 @@ struct UkvPublishTask {
   // copy_mode 9 (see ukv_build_and_publish_plan); undefined otherwise.
   torch::Tensor row_masks_out;
   torch::Tensor whole_pages_out;
+  torch::Tensor staging_rows_out;  // token-addressed staging only
+  int64_t max_staging_rows = 0;
   int64_t full_pages_per_request = 0;
   int64_t num_requests = 0;
   int64_t storage_block_size = 0;
@@ -7729,6 +8419,10 @@ class UkvPublishWorker {
     const c10::optional<torch::Tensor> row_masks =
         t.row_masks_out.defined() ? c10::optional<torch::Tensor>(t.row_masks_out)
                                   : c10::nullopt;
+    const c10::optional<torch::Tensor> staging_rows =
+        t.staging_rows_out.defined()
+            ? c10::optional<torch::Tensor>(t.staging_rows_out)
+            : c10::nullopt;
     auto [offsets, page_ids, total] = ukv_build_and_publish_plan(
         t.topk_i32, t.is_remote, t.is_valid, t.token_to_request,
         t.prefill_request_ids, t.num_requests, t.storage_block_size,
@@ -7737,11 +8431,12 @@ class UkvPublishWorker {
         t.full_pages_per_request,
         t.whole_pages_out.defined()
             ? c10::optional<torch::Tensor>(t.whole_pages_out)
-            : c10::nullopt);
+            : c10::nullopt,
+        0, staging_rows, t.max_staging_rows);
     ukv_map_staging_token_indices_out(
         t.topk_i32, t.is_remote, t.is_valid, t.token_to_request, offsets,
         page_ids, t.storage_block_size, t.control_ptr, t.staging_slot_base,
-        t.out_indices, t.out_counts, row_masks);
+        t.out_indices, t.out_counts, row_masks, staging_rows);
     // P0-1: the flag release is its own single-thread launch, ordered behind
     // the whole multi-block map kernel by the publish stream.
     if (t.flag_slot_ptr != 0) {
@@ -7887,7 +8582,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("slot_wait_iters") = 0, py::arg("debug_ptr") = 0,
         py::arg("staging_slot_base") = 0, py::arg("row_masks_out") = py::none(),
         py::arg("full_pages_per_request") = 0,
-        py::arg("whole_pages_out") = py::none(), py::arg("max_miss_pages") = 0);
+        py::arg("whole_pages_out") = py::none(), py::arg("max_miss_pages") = 0,
+        py::arg("staging_rows_out") = py::none(),
+        py::arg("max_staging_rows") = 0);
   m.def("group_pages_on_device", &ukv_group_pages_on_device,
         py::arg("page_ids"), py::arg("remote_pages"), py::arg("is_valid"),
         py::arg("token_to_request"), py::arg("num_requests"));
@@ -7900,14 +8597,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("token_to_request"), py::arg("request_page_offsets"),
         py::arg("logical_page_ids"), py::arg("storage_block_size"),
         py::arg("control_ptr") = 0, py::arg("staging_slot_base") = 0,
-        py::arg("row_masks") = py::none());
+        py::arg("row_masks") = py::none(),
+        py::arg("staging_rows") = py::none());
   m.def("map_staging_token_indices_out", &ukv_map_staging_token_indices_out,
         py::arg("topk_indices"), py::arg("is_remote"), py::arg("is_valid"),
         py::arg("token_to_request"), py::arg("request_page_offsets"),
         py::arg("logical_page_ids"), py::arg("storage_block_size"),
         py::arg("control_ptr") = 0, py::arg("staging_slot_base") = 0,
         py::arg("staging_token_indices"), py::arg("staging_token_counts"),
-        py::arg("row_masks") = py::none());
+        py::arg("row_masks") = py::none(),
+        py::arg("staging_rows") = py::none());
   m.def("wait_request_slot", &ukv_wait_request_slot, py::arg("control_ptr"),
         py::arg("timeout_iters") = 0);
   m.def("wait_request_slot_ordered", &ukv_wait_request_slot_ordered,
@@ -7971,7 +8670,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("row_metadata_max_bytes") = 0,
       py::arg("swapped_block_ring_ptr") = 0,
       py::arg("swapped_block_ring_capacity") = 0,
-      py::arg("writeback_timing_capacity") = 0);
+      py::arg("writeback_timing_capacity") = 0, py::arg("row_page_rows") = 0,
+      py::arg("row_value_bytes") = 0, py::arg("row_scale_bytes") = 0,
+      py::arg("staging_token_rows") = false);
   m.def("prefill_install_request", &ukv_prefill_install_request,
         py::arg("prefill_request_id"), py::arg("block_rows"),
         py::arg("request_generation") = 0);
@@ -8037,6 +8738,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_readwrite("out_counts", &UkvPublishTask::out_counts)
       .def_readwrite("row_masks_out", &UkvPublishTask::row_masks_out)
       .def_readwrite("whole_pages_out", &UkvPublishTask::whole_pages_out)
+      .def_readwrite("staging_rows_out", &UkvPublishTask::staging_rows_out)
+      .def_readwrite("max_staging_rows", &UkvPublishTask::max_staging_rows)
       .def_readwrite("full_pages_per_request",
                      &UkvPublishTask::full_pages_per_request)
       .def_readwrite("num_requests", &UkvPublishTask::num_requests)

@@ -97,10 +97,33 @@ class StagingArenaGeometry:
     # sized by it, so checking with the uncapped index_topk bound would
     # reject batches the arena was deliberately built to serve.
     max_pages_per_request: int = 0
+    # "token": slots hold the event's staged rows (see staging_rows_bound),
+    # so a slot is no longer one miss page and an event's miss pages
+    # (``event_pages``) outnumber its slots.
+    addressing: str = "page"
+    max_rows_per_request: int = 0
+    event_pages: int = 0
 
     @property
     def total_bytes(self) -> int:
         return self.capacity_pages * self.page_bytes
+
+    @property
+    def token_rows(self) -> bool:
+        return self.addressing == "token"
+
+
+def staging_rows_bound(
+    *, topk: int, page_rows: int, full_pages: int, max_pages: int
+) -> int:
+    """Most rows one request's rows stage in one layer event (token-addressed).
+
+    At most ``full_pages`` pages are staged whole, each with at least one
+    selected token, and every other staged row is a selected token:
+    ``16 * K + (topk - K) = topk + 15 * K`` for 16-row pages, and never more
+    than the request's pages hold.
+    """
+    return min(topk + (page_rows - 1) * full_pages, max_pages * page_rows)
 
 
 def compute_staging_geometry(
@@ -113,6 +136,9 @@ def compute_staging_geometry(
     staging_max_bytes: int,
     max_decode_rows: int = 1,
     num_speculative_tokens: int = 0,
+    addressing: str = "page",
+    full_pages_per_request: int = 0,
+    max_num_seqs: int = 0,
 ) -> StagingArenaGeometry:
     """Resolve arena capacity, failing closed if one event cannot be served.
 
@@ -121,6 +147,13 @@ def compute_staging_geometry(
     ``index_topk`` distinct pages per query row, and never more pages than the
     request actually has. Speculative decode submits ``1 + num_speculative_
     tokens`` query rows per request and each row carries its own top-k.
+
+    With ``addressing="token"`` the slots hold staged rows instead (copy_mode
+    9): per request at most :func:`staging_rows_bound` rows with
+    ``full_pages_per_request`` whole pages, plus one slot of alignment between
+    the event's whole pages and its packed rows. The decode rows are then
+    ``max_decode_rows`` or else ``max_num_seqs``, not the byte budget, which
+    is only checked as a cap.
 
     Raises:
         StagingOverflowError: If the byte cap cannot cover one request.
@@ -143,10 +176,53 @@ def compute_staging_geometry(
         )
     if max_decode_rows < 0:
         raise ValueError(f"max_decode_rows must be non-negative, got {max_decode_rows}.")
+    if addressing not in ("page", "token"):
+        raise ValueError(f"addressing must be page or token, got {addressing!r}.")
 
     cap_pages = staging_max_bytes // page_bytes
     max_logical_pages = cdiv(max_model_len, csa_main_block_size)
     per_request_cap = min(index_topk, max_logical_pages)
+    if addressing == "token":
+        if full_pages_per_request <= 0:
+            raise ValueError(
+                "token-addressed staging needs a positive full_pages_per_request, "
+                f"got {full_pages_per_request}."
+            )
+        decode_rows = max_decode_rows or max_num_seqs
+        if decode_rows <= 0:
+            raise ValueError(
+                "token-addressed staging sizes the arena by max_num_seqs or "
+                "max_decode_rows; got neither."
+            )
+        query_rows = 1 + num_speculative_tokens
+        rows_per_request = staging_rows_bound(
+            topk=index_topk * query_rows,
+            page_rows=storage_block_size,
+            full_pages=full_pages_per_request,
+            max_pages=max_logical_pages,
+        )
+        event_rows = decode_rows * rows_per_request + storage_block_size - 1
+        required_pages = cdiv(event_rows, storage_block_size)
+        if required_pages > cap_pages:
+            raise StagingOverflowError(
+                required_pages=required_pages,
+                capacity_pages=cap_pages,
+                page_bytes=page_bytes,
+            )
+        return StagingArenaGeometry(
+            capacity_pages=required_pages,
+            page_bytes=page_bytes,
+            storage_block_size=storage_block_size,
+            required_pages=required_pages,
+            cap_pages=cap_pages,
+            max_pages_per_request=per_request_cap,
+            addressing="token",
+            max_rows_per_request=rows_per_request,
+            event_pages=min(
+                index_topk * query_rows * decode_rows,
+                max_logical_pages * decode_rows,
+            ),
+        )
     if max_decode_rows == 0:
         # Auto: as many decode rows as the byte budget covers. A fixed row
         # cap smaller than the live decode concurrency makes the eligibility
@@ -342,6 +418,19 @@ class WorkerStagingWorkspace:
     def event_capacity_pages(self) -> int:
         """Slots one event may occupy: the whole buffer per partition."""
         return self.geometry.capacity_pages // self.partitions
+
+    @property
+    def event_page_capacity(self) -> int:
+        """Miss pages one partition's event may stage: one per slot, or with
+        token-addressed staging the geometry's per-event page bound."""
+        if self.geometry.token_rows:
+            return self.geometry.event_pages
+        return self.event_capacity_pages
+
+    def partition_page_base(self, partition: int) -> int:
+        """First per-page plan entry (row masks, whole flags, staging rows)
+        of the event whose span starts at ``partition``."""
+        return partition * self.event_page_capacity
 
     @property
     def total_bytes(self) -> int:

@@ -367,6 +367,121 @@ def test_estimate_csa_staging_bytes_matches_runtime_geometry():
     assert estimated == 128 * 9792
 
 
+@pytest.fixture
+def token_staging(monkeypatch):
+    """A consumer configured for token-addressed staging, registering over
+    DeepSeek V4 pages. Conservation is off for the registration only: it
+    needs a peer-fetch session the geometry does not depend on."""
+    from dataclasses import fields
+
+    from vllm.v1.unified_kv import config as config_module
+    from vllm.v1.unified_kv import staging_registry, token_buffer
+
+    config = config_module.UnifiedKVConfig(
+        enabled=True,
+        role="consumer",
+        page_placement="worker",
+        warm_policy="score_topk",
+        peer_fetch_enabled=True,
+        eviction_policy="hot",
+        hot_max_swaps=4,
+        staging_addressing="token",
+        csa_storage_page_size=16,
+    )
+    view = SimpleNamespace(
+        **{field.name: getattr(config, field.name) for field in fields(config)}
+    )
+    view.conserve_pool = False
+    view.token_staging = True
+    view.token_buffer_enabled = False
+    monkeypatch.setattr(config_module, "get_unified_kv_config", lambda env=None: view)
+    monkeypatch.setattr(token_buffer, "row_layout_for_spec", lambda spec: (576, 8))
+    # _Spec stands in for a sparse main cache; the indexer case is below.
+    monkeypatch.setattr(
+        staging_registry,
+        "is_sparse_main_spec",
+        lambda spec: not getattr(spec, "indexer", False),
+    )
+    return view
+
+
+def _register_token_staging(max_num_seqs):
+    return register_csa_staging_providers(
+        csa_groups=[_group(["layer.0"], _Spec(4, 16), 0)],
+        kv_caches={"layer.0": torch.zeros((64, 16, 584), dtype=torch.uint8)},
+        connector=_Connector(),
+        max_model_len=131072,
+        index_topk=1024,
+        staging_max_bytes=512 * 1024 * 1024,
+        max_decode_rows=0,
+        retention_enabled=False,
+        worker_page_placement=True,
+        max_num_seqs=max_num_seqs,
+    )
+
+
+def test_estimate_matches_token_addressed_registration(token_staging):
+    from vllm.v1.unified_kv.staging_registry import staging_addressing_kwargs
+
+    assert _register_token_staging(8) == 1
+    arena = get_staging_provider("layer.0").arena
+    estimated = estimate_csa_staging_reserved_bytes(
+        kv_cache_specs={"layer.0": _Spec(4, 16)},
+        max_model_len=131072,
+        index_topk=1024,
+        staging_max_bytes=512 * 1024 * 1024,
+        max_decode_rows=0,
+        partitions=token_staging.staging_partitions,
+        units=token_staging.staging_units,
+        addressing=staging_addressing_kwargs(token_staging, 8),
+    )
+
+    assert arena.geometry.token_rows
+    # 8 partitions of 8 requests x 1084 rows, plus a slot of alignment each.
+    assert arena.event_capacity_pages == -(-(8 * 1084 + 15) // 16)
+    assert estimated == arena.total_bytes == 8 * arena.event_capacity_pages * 9792
+
+
+def test_token_addressing_registers_deepseek_v4_pages_only(token_staging, monkeypatch):
+    from vllm.v1.unified_kv import token_buffer
+
+    layout = {False: (576, 8), True: None}
+    monkeypatch.setattr(
+        token_buffer,
+        "row_layout_for_spec",
+        lambda spec: layout[getattr(spec, "indexer", False)],
+    )
+    # A C4 indexer cache registers too but is never staged by the engine.
+    indexer = _Spec(4, 16)
+    indexer.indexer = True
+    clear_staging_providers()
+    assert (
+        register_csa_staging_providers(
+            csa_groups=[
+                _group(["layer.0"], _Spec(4, 16), 0),
+                _group(["layer.0.indexer"], indexer, 1),
+            ],
+            kv_caches={
+                name: torch.zeros((64, 16, 584), dtype=torch.uint8)
+                for name in ("layer.0", "layer.0.indexer")
+            },
+            connector=_Connector(),
+            max_model_len=131072,
+            index_topk=1024,
+            staging_max_bytes=512 * 1024 * 1024,
+            max_decode_rows=0,
+            retention_enabled=False,
+            worker_page_placement=True,
+            max_num_seqs=8,
+        )
+        == 2
+    )
+    monkeypatch.setattr(token_buffer, "row_layout_for_spec", lambda spec: (656, 0))
+    clear_staging_providers()
+    with pytest.raises(ValueError, match="DeepSeek V4 pages only"):
+        _register_token_staging(8)
+
+
 def test_estimate_counts_unit_rounding_of_the_worker_workspace():
     def estimate(**partitioning):
         return estimate_csa_staging_reserved_bytes(

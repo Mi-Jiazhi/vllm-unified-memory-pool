@@ -81,3 +81,50 @@ def test_row_mask_fallback_still_fits_shared_memory(h20):
         )
         == 0
     )
+
+
+def test_deepseek_v4_layout_keeps_row_masks(h20):
+    assert (
+        peer_fetch._resolve_copy_mode(
+            peer_fetch.COPY_MODE_ROW_MASKS,
+            payload_bytes=DSV4_PAGE,
+            device=0,
+            row_layout=peer_fetch.ROW_LAYOUT_DSV4,
+        )
+        == peer_fetch.COPY_MODE_ROW_MASKS
+    )
+
+
+def test_deepseek_v32_layout_keeps_row_masks(h20):
+    assert (
+        peer_fetch._resolve_copy_mode(
+            peer_fetch.COPY_MODE_ROW_MASKS,
+            payload_bytes=DSV32_PAGE,
+            device=0,
+            row_layout=peer_fetch.ROW_LAYOUT_MLA,
+        )
+        == peer_fetch.COPY_MODE_ROW_MASKS
+    )
+
+
+@pytest.mark.parametrize(
+    ("row_layout", "payload"),
+    [
+        # A V4-sized payload read as one contiguous 584-byte row per token.
+        ((16, 584, 0), DSV4_PAGE),
+        # A geometry with no row engine.
+        ((32, 576, 8), 32 * 584),
+        # The layout and the payload disagree.
+        (peer_fetch.ROW_LAYOUT_DSV4, DSV32_PAGE),
+    ],
+)
+def test_row_masks_fall_back_to_mode6_without_a_row_engine(h20, row_layout, payload):
+    assert (
+        peer_fetch._resolve_copy_mode(
+            peer_fetch.COPY_MODE_ROW_MASKS,
+            payload_bytes=payload,
+            device=0,
+            row_layout=row_layout,
+        )
+        == 6
+    )

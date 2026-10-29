@@ -545,6 +545,7 @@ class Worker(WorkerBase):
             from vllm.v1.unified_kv.staging_registry import (
                 estimate_csa_staging_reserved_bytes,
                 resolve_staging_index_topk,
+                staging_addressing_kwargs,
             )
 
             unified_config = get_unified_kv_config()
@@ -576,6 +577,9 @@ class Worker(WorkerBase):
                         unified_config.staging_units
                         if unified_config.worker_page_placement
                         else 0
+                    ),
+                    addressing=staging_addressing_kwargs(
+                        unified_config, self.scheduler_config.max_num_seqs
                     ),
                 )
         self.available_kv_cache_memory_bytes = (

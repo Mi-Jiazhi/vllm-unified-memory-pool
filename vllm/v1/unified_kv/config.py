@@ -26,6 +26,7 @@ UnifiedKVEvictionPolicy = Literal["lru", "hot"]
 UnifiedKVHotThresholdMode = Literal["none", "relative", "absolute"]
 UnifiedKVTokenBufferPolicy = Literal["lru", "lrfu"]
 UnifiedKVTokenBufferFill = Literal["auto", "inline", "stream", "merged"]
+UnifiedKVStagingAddressing = Literal["page", "token"]
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off", ""}
@@ -36,6 +37,9 @@ _EVICTION_POLICIES = {"lru", "hot"}
 _HOT_THRESHOLD_MODES = {"none", "relative", "absolute"}
 _TOKEN_BUFFER_POLICIES = {"lru", "lrfu"}
 _TOKEN_BUFFER_FILLS = {"auto", "inline", "stream", "merged"}
+_STAGING_ADDRESSINGS = {"page", "token"}
+# The producer's peer-fetch copy engine (see peer_fetch._resolve_copy_mode).
+_DEFAULT_PEER_FETCH_COPY_MODE = 9
 # The detect kernel stages one request-layer directory in shared memory.
 _TOKEN_BUFFER_MAX_SLOTS = 1024
 _CSA_STORAGE_PAGE_SIZES = {16, 32, 64}
@@ -262,6 +266,14 @@ class UnifiedKVConfig:
     # static miss-page bound exceeds the arena fails closed with
     # StagingOverflowError naming the required bytes.
     staging_max_decode_rows: int = 0
+    # How a fetch's staged rows are addressed. "page": every miss page owns a
+    # staging slot, so the arena is sized by the miss-page bound. "token"
+    # (copy_mode 9 only): the whole pages own a slot each and every other
+    # page's selected rows pack after them, so the arena is sized by the
+    # selected-row bound, about topk + 15 * hot_max_swaps rows per request
+    # instead of topk pages.
+    staging_addressing: UnifiedKVStagingAddressing = "page"
+    peer_fetch_copy_mode: int = _DEFAULT_PEER_FETCH_COPY_MODE
     # Universal block layout: partial-residency CSA layers move out of the
     # main packed region into their own region, so a block carries either the
     # main slots or the CSA slots but never both. Their blocks then come from
@@ -401,6 +413,7 @@ class UnifiedKVConfig:
             raise ValueError("Archive in-flight and block budgets must be positive.")
         self._validate_eviction_policy()
         self._validate_token_buffer()
+        self._validate_staging_addressing()
         if self.producer_apc and self.role != "producer":
             # Not an error: the producer scheduler legitimately builds a
             # consumer-view copy via replace(role="consumer") when deriving
@@ -577,6 +590,41 @@ class UnifiedKVConfig:
                 f"with page size {self.csa_storage_page_size}."
             )
 
+    def _validate_staging_addressing(self) -> None:
+        if self.staging_addressing not in _STAGING_ADDRESSINGS:
+            raise ValueError(
+                "staging_addressing must be page or token, got "
+                f"{self.staging_addressing!r}."
+            )
+        if self.staging_addressing != "token" or self.role == "producer":
+            return
+        # The token-addressed arena only holds K whole pages per request,
+        # which only the hot planner bounds, and only the native writeback
+        # planner admits from staging by whole-page ordinal.
+        requirements = (
+            (self.enabled, "UNIFIED_KV=1"),
+            (self.peer_fetch_enabled, "UNIFIED_KV_PEER_FETCH=1"),
+            (self.peer_fetch_copy_mode == 9, "UNIFIED_KV_PEER_FETCH_COPY_MODE=9"),
+            (
+                self.eviction_policy == "hot" and self.hot_max_swaps > 0,
+                "UNIFIED_KV_EVICTION_POLICY=hot with UNIFIED_KV_HOT_MAX_SWAPS > 0",
+            ),
+            (
+                self.conserve_pool and self.page_placement == "worker",
+                "UNIFIED_KV_CONSERVE_POOL=1 with worker page placement",
+            ),
+        )
+        missing = [name for met, name in requirements if not met]
+        if missing:
+            raise ValueError(
+                "UNIFIED_KV_STAGING_ADDRESSING=token requires " + ", ".join(missing)
+            )
+
+    @property
+    def token_staging(self) -> bool:
+        """Whether this consumer's fetches stage token-addressed."""
+        return self.staging_addressing == "token" and self.role != "producer"
+
     @property
     def token_buffer_enabled(self) -> bool:
         """Whether this consumer keeps a token-granular miss buffer."""
@@ -602,6 +650,7 @@ class UnifiedKVConfig:
             "hot_threshold_mode": self.hot_threshold_mode,
             "hot_threshold": self.hot_threshold,
             "hot_evict_selected": self.hot_evict_selected,
+            **({"token_staging": True} if self.token_staging else {}),
         }
 
     @property
@@ -981,6 +1030,15 @@ def _parse_unified_kv_config(
         # steps (silent host-path fallback, or a fault under strict mode).
         staging_max_decode_rows=_parse_nonnegative_int(
             env, "UNIFIED_KV_STAGING_MAX_DECODE_ROWS", 0
+        ),
+        staging_addressing=cast(
+            UnifiedKVStagingAddressing,
+            _parse_choice(
+                env, "UNIFIED_KV_STAGING_ADDRESSING", "page", _STAGING_ADDRESSINGS
+            ),
+        ),
+        peer_fetch_copy_mode=_parse_nonnegative_int(
+            env, "UNIFIED_KV_PEER_FETCH_COPY_MODE", _DEFAULT_PEER_FETCH_COPY_MODE
         ),
         c4a_bundle_layout=_parse_bool(
             env, "UNIFIED_KV_C4A_BUNDLE_LAYOUT", default=True

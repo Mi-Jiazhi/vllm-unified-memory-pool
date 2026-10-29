@@ -38,8 +38,13 @@
 
 - **Producer(prefill 侧)常驻拷贝引擎**:4 个持久 CTA 组成的 persistent kernel(CTA 数可配),运行在独立的 **MPS client 进程**中(与 prefill 计算 kernel 真正并发共享 SM)。
 - **协议**:consumer 把 compact 的 miss-page 计划(CSR-dense:每请求排序去重后的 miss 页列表)发布到 producer 可见的共享内存;producer 按页拷贝读取→写入 consumer 的 staging arena,通过 release/acquire 标志位同步;consumer 的完成等待是 side stream 上的微小自旋 kernel(`ukv_wait_completion_kernel`),不阻塞主机。
-- **拷贝引擎 copy_mode(2026-08-21 起,2026-08-23 默认切 6,2026-10-20 默认切 9)**:`prefill_start_worker` 的 `copy_mode` 参数(生产经 env `UNIFIED_KV_PEER_FETCH_COPY_MODE` 透传,**默认 9**,非 64×656 B 页几何自动退回 6;设 `=6` 回到整页拷贝,`=0` 回退 legacy 同步逐页 TMA,非 sm90 自动回退):
-    - `mode 9`(默认,仅 DeepSeek V3.2 / GLM-5 的 64 词元 × 656 B 页):**按行掩码拷贝**——请求块为每个缺页带一个 64 位行掩码,P 端只拷贝掩码选中的行并紧凑排在暂存槽开头,D 端按行在掩码中的秩寻址;每请求被选词元最多的 `UNIFIED_KV_HOT_MAX_SWAPS` 个缺页(hot 策略)扩成整页,只有整页暂存的页参与换入(`lru`/不限换页数时全部整页)。请求块布局变化,`UKV_PEER_FETCH_ABI_VERSION`=4,P/D 必须加载同一份 `unified_kv_peer_fetch`,并与 `unified_kv_lru` 一起重编。整页时与 mode 6 持平(每轮 4096 页、P 端 kernel 内计时,mode 9 342 vs mode 6 339 GB/s,与上面 127 GB/s 的端到端口径不同),32K·bs=128 每步 P 端拉取 52.8 → 7.6 ms(`profile_analysis/dsv32_hybrid_peer_fetch.html`)。
+- **拷贝引擎 copy_mode(2026-08-21 起,2026-08-23 默认切 6,2026-10-20 默认切 9)**:`prefill_start_worker` 的 `copy_mode` 参数(生产经 env `UNIFIED_KV_PEER_FETCH_COPY_MODE` 透传,**默认 9**,没有行引擎的页几何自动退回 6;设 `=6` 回到整页拷贝,`=0` 回退 legacy 同步逐页 TMA,非 sm90 自动回退):
+    - `mode 9`(默认):**按行掩码拷贝**——请求块为每个缺页带一个行掩码,P 端只拷贝掩码选中的行并紧凑排列,D 端按行在掩码中的秩寻址;每请求被选词元最多的 `UNIFIED_KV_HOT_MAX_SWAPS` 个缺页(hot 策略)扩成整页,只有整页暂存的页参与换入(`lru`/不限换页数,以及 DeepSeek V4 上 conserve 原生规划器以外的准入路径,全部整页)。行引擎按页布局编译,P 端从层的 KV spec 得出布局(`row_layout`,READY 的 `caps` 回报):
+        - DeepSeek V3.2 / GLM-5,64 词元 × 656 B 连续行:整页时与 mode 6 持平(每轮 4096 页、P 端 kernel 内计时,mode 9 342 vs mode 6 339 GB/s),32K·bs=128 每步 P 端拉取 52.8 → 7.6 ms(`profile_analysis/dsv32_hybrid_peer_fetch.html`)。
+        - DeepSeek V4,16 词元 × (576 B 值 + 8 B scale) 两段式:每行的值段和 scale 段分别写到目的 token 在两段里的位置;每步 8 行、每 4 个 lane 负责一行。按 DSv4 Pro bs=48 实测选择(`pd_dsv4_run/bench_peer_fetch_rows.py`,4 CTA、K=4;`--verify` 对 36,078 个远端选择逐字节核对 staging):搬运字节为 mode 6 的 25.8%,单个层事件(约 550 页)从发布到完成 0.063 vs 0.080 ms,四个事件合并的大轮次(约 2200 页)0.143 vs 0.232 ms;全部整页时 0.077 vs 0.080 ms。小事件受延迟主导:bs=1(每层约 1 个缺页,K=4 全部扩成整页)0.026 vs 0.023 ms。
+        - D 端发布(`build_and_publish_plan`)比 mode 6 多带计数的 mark 和行掩码发射:bs=48 每事件 22.8 vs 16.0 µs,bs=1 5.6 vs 3.5 µs(token 编址再加约 2.6 µs 的行前缀和)。K 个整页的选取是一趟遍历内的寄存器 top-K(K ≤ 8,更大时退回逐轮扫描)。
+    - **staging 编址**(`UNIFIED_KV_STAGING_ADDRESSING`,默认 `page`):`page` 时每个缺页一个整页槽位;`token`(仅 DeepSeek V4 + mode 9)时整页按计划顺序各占一个槽位,其余缺页的选中行紧凑排在其后、可以跨槽位,每页的起始行(`staging_rows`)由 D 端发布内核用前缀和算出并随请求块下发。arena 的确定性上界从每请求 `min(topk, 页数)` 页降为 `min(topk + 15K, 页数 × 16)` 行(Pro 128K、K=4:1024 页 → 1084 行,每分区约 40.5 MiB @ 64 并发);准入按整页序号找槽位(只有 conserve 下的原生规划器支持)。DSv4 Pro(31 层,8 分区,64 并发)实测:arena 4.25 GB → 0.34 GB,D 端 KV 池 12.71 → 16.36 GiB(可容纳 631K → 812K 词元),bs=48 每请求占 KV 池 1.467% → 1.140%;ITL 与按页编址相差 −0.2% ~ +0.4%,mode 9 按页比 mode 6 + hot 高 0.4–0.7%(`profile_analysis/ukv_dsv4_mode9_token_staging_results.md`)。
+    - 请求块新增 `staging_rows`(+1 MiB),`UKV_PEER_FETCH_ABI_VERSION`=5:P/D 必须加载同一份 `unified_kv_peer_fetch`,并与 `unified_kv_lru` 一起重编、一起重启。
     - **大页**:mode 6 的槽环在启动时按页大小缩到放得下的槽数(上限 24,至少每个消费者 warp 一个),DeepSeek V3.2 41,984 B 页为 5 槽、MiniMax M3 64 KiB 页为 3 槽;mode 1/3/5/7 仍是固定 24 槽,放不下时退 mode 0。
     - `mode 6`(mode 9 之前的默认,非 V3.2 页几何的实际档位):**producer/consumer 分离**——warp 0 全部 32 lane 专职并行 resolve(双缓冲,批 n+1 的元数据与批 n 的拷贝完全重叠),warps 1..N-1 为拷贝消费者(各认领私有槽环,永不停拍);4 CTAs 118/127 GB/s、single fetch 0.035ms。`mode 5`(warp-specialized 对称版)在 ≥16 CTAs 时更优(251 GB/s)。
     - 实测(8×H20,GPU0→GPU4,t5 miss 页集,逐字节校验):4 CTAs 下 13.1 → **127 GB/s(9.7×)**,single fetch 0.101 → 0.035ms;`persistent_ctas=8/16` + mode 5 可达 221/251 GB/s(NV18 单向理论 450,纯写聚合实测上限 373 GB/s@≥16 CTAs)。mode 1-4/7 为实验档位(详见 `pd_dsv4_run/REPORT_peer_fetch_engine_optimization.md` §3 八档详解)。
@@ -248,7 +253,8 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `UNIFIED_KV_DRY_RUN` | — | 干跑(不真正迁移页,用于验证控制面) |
 | `UNIFIED_KV_ALLOW_REMOTE_BLOCKS` | — | 允许 block table 出现远端哨兵 |
 | `UNIFIED_KV_PEER_FETCH` / `UNIFIED_KV_PEER_FETCH_USE_TMA` | — | peer fetch 快路径 / TMA 拷贝 |
-| `UNIFIED_KV_PEER_FETCH_COPY_MODE` | 9 | persistent 引擎拷贝路径(只在 P 端读取):9=按行掩码拷贝(仅 64×656 B 页,其他页几何自动退回 6;与 `unified_kv_peer_fetch` ABI 4 绑定,P/D 须同一份扩展),6=producer/consumer 分离(127 GB/s@4CTAs,legacy 的 9.7×;≥16 CTAs 极限场景可设 5),0=legacy 同步逐页(回退开关);1-4/7 为实验档;非 sm90 无 TMA 时自动回退 0 |
+| `UNIFIED_KV_PEER_FETCH_COPY_MODE` | 9 | persistent 引擎拷贝路径(在 P 端选择,D 端按 READY 的 `caps` 适配):9=按行掩码拷贝(DeepSeek V3.2/GLM-5 的 64×656 B 页与 DeepSeek V4 的 16×(576+8) B 页,其他页几何自动退回 6;与 `unified_kv_peer_fetch` ABI 5 绑定,P/D 须同一份扩展),6=producer/consumer 分离(127 GB/s@4CTAs,legacy 的 9.7×;≥16 CTAs 极限场景可设 5),0=legacy 同步逐页(回退开关);1-4/7 为实验档;非 sm90 无 TMA 时自动回退 0 |
+| `UNIFIED_KV_STAGING_ADDRESSING` | `page` | `token`:mode 9 的 staging 按 token 行编址(见上文"staging 编址"),仅 DeepSeek V4。启动前提:`UNIFIED_KV_PEER_FETCH=1`、copy mode 9、`UNIFIED_KV_EVICTION_POLICY=hot` 且 `UNIFIED_KV_HOT_MAX_SWAPS>0`、`UNIFIED_KV_CONSERVE_POOL=1` + worker 页放置;arena 的 decode 行数取 `UNIFIED_KV_STAGING_MAX_DECODE_ROWS`,未设时取 `--max-num-seqs`(`UNIFIED_KV_STAGING_MAX_BYTES` 只作上限检查)。fail closed:P 端引擎不是 DeepSeek V4 的 mode 9 token 编址时 D 端拒绝配对并报错,也不走主机中转回退;fused publish 不可用 |
 | `UNIFIED_KV_FULL_CUDAGRAPH_DECODE` | 1 | 0 则退回 PIECEWISE 降级 |
 | `UNIFIED_KV_STAGING_MAX_BYTES` / `UNIFIED_KV_ROW_METADATA_MAX_BYTES` | — | staging arena / 行元数据容量 |
 | `UNIFIED_KV_STAGING_PARTITIONS` | 8 | worker staging 能容纳的最坏情况事件数;显存按它线性增长 |
@@ -257,7 +263,7 @@ ps aux | grep -E "toy_proxy|vllm serve|EngineCore|VllmWorker" | grep -v grep \
 | `UNIFIED_KV_STRIDE` | — | 布局 stride |
 | `UNIFIED_KV_WARM_RELEASE_TIMEOUT_MS` | — | warm pin 释放超时 |
 | `UNIFIED_KV_WRITEBACK_*`(4 个) | 24/7200/300/2000ms | 守恒 writeback:descriptor 槽数、scratch 页、每描述符条目、drain 超时;每描述符条目上限为编译期 `UKV_WRITEBACK_MAX_ENTRIES`=512(`csrc/unified_kv_writeback.cuh`,改动后两个扩展须一起重编;未显式设置时,旧的 32 上限构建自动回落到 32/768,显式设置超过构建上限则报错);复现旧 32 档用 `UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC=32 UNIFIED_KV_WRITEBACK_SCRATCH_PAGES=768` |
-| `UNIFIED_KV_STAGING_MAX_DECODE_ROWS` | 16 | staging arena 单层事件覆盖的 decode 行数;高并发(>~40)调大到 64/128 |
+| `UNIFIED_KV_STAGING_MAX_DECODE_ROWS` | 0(自动) | staging arena 单层事件覆盖的 decode 行数;自动档按页编址时由字节预算推导,按 token 编址时取 `--max-num-seqs` |
 | `UNIFIED_KV_EVICTION_POLICY` | `lru` | worker 侧换页策略:`lru`;`hot`=热度分换页(每页分数 = 衰减 × 旧分数 + 本步落在该页的 top-k token 数,把最热的本步 miss 页与最冷的驻留页配对交换) |
 | `UNIFIED_KV_HOT_DECAY` | 0.7 | `hot` 的衰减系数,(0, 1),按每步(每个新 access step)衰减一次 |
 | `UNIFIED_KV_HOT_MAX_SWAPS` | 4 | `hot` 每请求每层每步最多换页数,0=不限;全局仍受每层每步 `UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC` 限制 |

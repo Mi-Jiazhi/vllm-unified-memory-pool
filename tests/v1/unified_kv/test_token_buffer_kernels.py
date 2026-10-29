@@ -335,6 +335,82 @@ def _staging_plan(s: Scenario, mask: np.ndarray):
     return remote_indices, remote_lens
 
 
+def _token_staging_plan(s: Scenario, mask: np.ndarray, full_pages: int = 2):
+    """Emulate token-addressed staging (copy_mode 9): each request's
+    ``full_pages`` most-selected miss pages whole, one slot each, the other
+    pages' remote tokens packed by rank after every whole page, so rows of
+    one page straddle slots."""
+    geo = s.geo
+    remote_indices = np.full((geo.num_rows, geo.width), -1, np.int32)
+    remote_lens = np.zeros(geo.num_rows, np.int32)
+    # (row, page, staged rows, whole) in plan order
+    staged: list[tuple[int, int, list[int], bool]] = []
+    for row in range(geo.num_reqs):
+        rows_by_page: dict[int, set[int]] = {}
+        for c in range(geo.width):
+            if mask[row, c]:
+                t = int(s.topk[row, c])
+                rows_by_page.setdefault(t // geo.page, set()).add(t % geo.page)
+        widened = sorted(rows_by_page, key=lambda p: (-len(rows_by_page[p]), p))
+        for page in sorted(rows_by_page):
+            whole = page in widened[:full_pages]
+            rows = list(range(geo.page)) if whole else sorted(rows_by_page[page])
+            staged.append((row, page, rows, whole))
+    whole_slots = sum(whole for *_, whole in staged)
+    first, whole_seen, packed = {}, 0, whole_slots * geo.page + 3
+    for row, page, rows, whole in staged:
+        if whole:
+            first[(row, page)] = whole_seen * geo.page
+            whole_seen += 1
+        else:
+            first[(row, page)] = packed
+            packed += len(rows)
+    assert packed <= STAGING_PAGES * geo.page
+    rank = {
+        (row, page, r): first[(row, page)] + i
+        for row, page, rows, _ in staged
+        for i, r in enumerate(rows)
+    }
+    straddles = 0
+    for row, page, rows, whole in staged:
+        start = first[(row, page)]
+        last = start + len(rows) - 1
+        straddles += not whole and start // geo.page != last // geo.page
+    assert straddles > 0, "the plan must stage rows across slot boundaries"
+    for row in range(geo.num_reqs):
+        k = 0
+        for c in range(geo.width):
+            if mask[row, c]:
+                t = int(s.topk[row, c])
+                remote_indices[row, k] = rank[(row, t // geo.page, t % geo.page)]
+                k += 1
+        remote_lens[row] = k
+    return remote_indices, remote_lens
+
+
+@pytest.mark.parametrize("policy", [POLICY_LRU, POLICY_LRFU])
+def test_fill_reads_token_addressed_staging(policy):
+    """The fill reads a staged token wherever its index points, in both
+    segments of that slot, so token-addressed (packed) staging needs no fill
+    change: the result matches the reference byte for byte."""
+    rng = np.random.default_rng(31)
+    s = Scenario(DSV4, 3, policy)
+    gpu = _gpu_directory(s)
+    detect = _gpu_detect(s, gpu)
+    s.reference_detect()
+    remote_indices, remote_lens = _token_staging_plan(s, detect["mask"])
+    kv, staging = _fill_buffers(DSV4, rng)
+    kv_np = kv.cpu().numpy().copy()
+    staging_np = staging.cpu().numpy()
+
+    _run_fill(s, gpu, detect, remote_indices, remote_lens, kv, staging)
+    _reference_fill(s, detect, remote_indices, remote_lens, kv_np, staging_np)
+
+    _assert_directory(s, gpu)
+    np.testing.assert_array_equal(kv.cpu().numpy(), kv_np)
+    assert s.stats[LAYER, 2] > 0
+
+
 @pytest.mark.parametrize("seed", [0, 1])
 @GEOMETRIES
 def test_detect_without_buffer_ids_matches_legacy_kernel(geo, seed):

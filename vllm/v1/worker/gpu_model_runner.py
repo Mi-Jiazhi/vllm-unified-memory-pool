@@ -9076,6 +9076,7 @@ class GPUModelRunner(
             ),
             retention_enabled=not unified_config.worker_page_placement,
             worker_page_placement=unified_config.worker_page_placement,
+            max_num_seqs=self.scheduler_config.max_num_seqs,
         )
 
     def _get_attention_kv_cache_gid(self) -> int:

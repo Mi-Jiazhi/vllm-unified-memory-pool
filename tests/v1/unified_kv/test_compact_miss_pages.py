@@ -268,6 +268,78 @@ def test_compact_plan_matches_host_planner(ext, device):
             assert torch.all(pages[1:] > pages[:-1])
 
 
+def widened_row_masks(topk, remote_valid, is_valid, ordinals, num_requests, k):
+    """copy_mode 9 row masks of the compact plan, the K most selected partial
+    pages of each request widened whole (lower position on ties). A page's
+    count is every selection of it by the request's valid rows, local ones
+    and duplicates included."""
+    full = (1 << BLOCK) - 1
+    masks = [{} for _ in range(num_requests)]
+    counts = [{} for _ in range(num_requests)]
+    for row in range(topk.shape[0]):
+        if not is_valid[row]:
+            continue
+        request = int(ordinals[row])
+        for col in range(topk.shape[1]):
+            index = int(topk[row, col])
+            if index < 0:
+                continue
+            page = index // BLOCK
+            counts[request][page] = counts[request].get(page, 0) + 1
+            if remote_valid[row, col]:
+                masks[request][page] = masks[request].get(page, 0) | (
+                    1 << (index % BLOCK)
+                )
+    expected = []
+    for request in range(num_requests):
+        page_masks = dict(sorted(masks[request].items()))
+        ranked = sorted(
+            (page for page, mask in page_masks.items() if mask != full),
+            key=lambda page: (-counts[request][page], page),
+        )
+        for page in ranked[:k]:
+            page_masks[page] = full
+        expected.extend(page_masks.values())
+    return expected
+
+
+@pytest.mark.parametrize("full_pages", [1, 2, 4, 8, 9, 12])
+def test_row_mask_widening_matches_reference(ext, device, full_pages):
+    """Randomized widening against the reference, ties included: small
+    contexts make equal counts the norm. K above 8 takes the multi-pass path."""
+    rng = random.Random(20261029 + full_pages)
+    capacity = 4096
+    masks = torch.zeros(capacity, dtype=torch.int64, device=device)
+    whole = torch.zeros(capacity, dtype=torch.uint8, device=device)
+    for trial in range(100):
+        _, ordinals, num_requests, topk, is_remote, is_valid = random_case(rng)
+        remote_valid = is_remote & is_valid.unsqueeze(1)
+        _, _, total = ext.build_and_publish_plan(
+            topk.to(device),
+            remote_valid.to(device),
+            is_valid.to(device),
+            ordinals.to(device),
+            torch.arange(1, num_requests + 1, dtype=torch.int64, device=device),
+            num_requests,
+            BLOCK,
+            # Distinct rounds: the selected counts are tagged by fetch_seq.
+            10_000 + 1000 * full_pages + trial,
+            0,
+            row_masks_out=masks,
+            full_pages_per_request=full_pages,
+            whole_pages_out=whole,
+        )
+        expected = widened_row_masks(
+            topk, remote_valid, is_valid, ordinals, num_requests, full_pages
+        )
+        total = int(total.item())
+        assert total == len(expected)
+        actual = [m & 0xFFFFFFFFFFFFFFFF for m in masks[:total].cpu().tolist()]
+        assert actual == expected, f"trial {trial}"
+        full = (1 << BLOCK) - 1
+        assert whole[:total].cpu().tolist() == [int(m == full) for m in expected]
+
+
 def test_staging_token_indices_match_cpu_conversion(ext, device):
     """Element-wise equality with the CPU path's remote_indices/remote_lens."""
     rng = random.Random(20260811)
@@ -456,7 +528,26 @@ def test_compact_position_is_the_only_page_to_staging_map(ext, device):
         "logical_page_ids",
         "total_pages",
         "staging_slot_base",
+        # Token-addressed staging: only whole pages own a slot, by ordinal.
+        "whole_pages",
     }
+
+    # Token-addressed: the j-th whole page of the plan owns slot j.
+    whole = torch.tensor([1, 0, 1], dtype=torch.uint8, device=device)
+    token_table = _PeerFetchPageSlots(
+        namespace_id=3,
+        ordinal_to_request=("ra", "rb"),
+        generation_by_ordinal=(4, 5),
+        request_page_offsets=offsets,
+        logical_page_ids=page_ids,
+        total_pages=torch.tensor([total], dtype=torch.int32, device=device),
+        staging_slot_base=7,
+        whole_pages=whole,
+    )()
+    assert token_table == (
+        (ResidencyKey(3, "ra", 3, 4), 7),
+        (ResidencyKey(3, "rb", 2, 5), 8),
+    )
 
 
 def test_published_request_carries_ids_offsets_and_pages(ext, device):

@@ -1276,6 +1276,13 @@ class PeerFetchNegotiator:
                 "extent per page"
             )
         storage_block_size = self._storage_block_size(ordered[0].layer_name)
+        from vllm.v1.unified_kv.token_buffer import row_layout_for_spec
+
+        token_layouts = {
+            row_layout_for_spec(self._layer_spec(region.layer_name))
+            for region in ordered
+        }
+        token_layout = token_layouts.pop() if len(token_layouts) == 1 else None
         return PeerFetchPackedLayout(
             pointer=int(base_addresses[0]),
             total_bytes=int(frame_stride) * int(ordered[0].num_blocks),
@@ -1286,6 +1293,11 @@ class PeerFetchNegotiator:
             layer_index_by_name={
                 region.layer_name: index for index, region in enumerate(ordered)
             },
+            row_layout=(
+                (storage_block_size, *token_layout)
+                if token_layout is not None
+                else None
+            ),
         )
 
     def _layer_spec(self, layer_name: str):

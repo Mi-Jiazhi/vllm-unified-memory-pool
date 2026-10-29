@@ -666,6 +666,65 @@ def test_token_buffer_is_inert_on_producer():
     assert config.token_buffer_blocks_per_request == 0
 
 
+_TOKEN_STAGING_CONSUMER_ENV = {
+    "UNIFIED_KV": "1",
+    "UNIFIED_KV_ROLE": "consumer",
+    "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+    "UNIFIED_KV_PEER_FETCH": "1",
+    "UNIFIED_KV_CONSERVE_POOL": "1",
+    "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": "16",
+    "UNIFIED_KV_WARM_POLICY": "score_topk",
+    "UNIFIED_KV_EVICTION_POLICY": "hot",
+    "UNIFIED_KV_STAGING_ADDRESSING": "token",
+}
+
+
+def test_staging_addressing_defaults_to_page():
+    config = get_unified_kv_config({"UNIFIED_KV_CONSERVE_POOL": "0"})
+    assert config.staging_addressing == "page"
+    assert not config.token_staging
+    assert config.peer_fetch_copy_mode == 9
+    assert "token_staging" not in config.worker_lru_kwargs()
+
+
+def test_parse_token_staging():
+    config = get_unified_kv_config(_TOKEN_STAGING_CONSUMER_ENV)
+    assert config.staging_addressing == "token"
+    assert config.token_staging
+    assert config.worker_lru_kwargs()["token_staging"] is True
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"UNIFIED_KV_STAGING_ADDRESSING": "slot"}, "UNIFIED_KV_STAGING_ADDRESSING"),
+        ({"UNIFIED_KV_PEER_FETCH_COPY_MODE": "6"}, "COPY_MODE=9"),
+        ({"UNIFIED_KV_EVICTION_POLICY": "lru"}, "EVICTION_POLICY=hot"),
+        ({"UNIFIED_KV_HOT_MAX_SWAPS": "0"}, "HOT_MAX_SWAPS > 0"),
+        ({"UNIFIED_KV_CONSERVE_POOL": "0"}, "CONSERVE_POOL=1"),
+        (
+            {"UNIFIED_KV_PEER_FETCH": "0", "UNIFIED_KV_CONSERVE_POOL": "0"},
+            "UNIFIED_KV_PEER_FETCH=1",
+        ),
+    ],
+)
+def test_token_staging_requires_its_prerequisites(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        get_unified_kv_config({**_TOKEN_STAGING_CONSUMER_ENV, **overrides})
+
+
+def test_token_staging_is_inert_on_producer():
+    config = get_unified_kv_config(
+        {
+            **_TOKEN_STAGING_CONSUMER_ENV,
+            "UNIFIED_KV_ROLE": "producer",
+            "UNIFIED_KV_EVICTION_POLICY": "lru",
+        }
+    )
+    assert config.staging_addressing == "token"
+    assert not config.token_staging
+
+
 def test_hot_eviction_policy_is_inert_on_producer():
     config = get_unified_kv_config(
         {

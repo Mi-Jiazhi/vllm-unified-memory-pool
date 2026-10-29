@@ -219,6 +219,7 @@ def _child_main(conn) -> None:
                             if payload.get("writeback_timing_capacity")
                             else {}
                         ),
+                        **payload.get("row_engine", {}),
                     )
                     running = True
                     conn.send(("started", ext.prefill_worker_running()))
@@ -329,9 +330,13 @@ class PeerFetchEngine:
         swapped_ring_capacity: int = 0,
         swapped_ring_initial_cursor: int = 0,
         writeback_timing_capacity: int = 0,
+        row_engine: dict | None = None,
     ) -> None:
         self.ext = ext
         self.device = device
+        # copy_mode 9 page geometry and staging addressing (prefill_start_worker
+        # row_* / staging_token_rows); empty is the legacy V3.2 geometry.
+        self.row_engine = dict(row_engine or {})
         self.pool_bytes = pool_bytes
         self.payload_bytes = payload_bytes
         self.frame_stride_bytes = frame_stride_bytes
@@ -486,6 +491,7 @@ class PeerFetchEngine:
                     "row_metadata_max_bytes": self.row_metadata_max_bytes,
                     "swapped_ring_capacity": self.swapped_ring_capacity,
                     "writeback_timing_capacity": self.writeback_timing_capacity,
+                    "row_engine": self.row_engine,
                 },
             )
         )
@@ -3962,3 +3968,412 @@ def test_fused_publish_stages_rows_packed(ext, row_mask_engine, full_pages):
     )
     _check_row_mask_map(staging, indices, counts)
     assert not bitmap.any() and not acc.any()
+
+
+# ---------------------------------------------------------------------------
+# copy_mode 9: two-segment pages (DeepSeek V4 geometry)
+# ---------------------------------------------------------------------------
+
+V4_PAGE_ROWS = 16
+V4_VALUE_BYTES = 576
+V4_SCALE_BYTES = 8
+V4_SCALE_OFFSET = V4_PAGE_ROWS * V4_VALUE_BYTES
+V4_PAYLOAD_BYTES = V4_PAGE_ROWS * (V4_VALUE_BYTES + V4_SCALE_BYTES)
+V4_SLOT_BYTES = 9792
+V4_LAYER_OFFSETS = (0, V4_SLOT_BYTES)
+V4_FRAME_STRIDE_BYTES = 2 * V4_SLOT_BYTES
+V4_LAYER = 1
+V4_NUM_BLOCKS = 64
+V4_POOL_BYTES = V4_NUM_BLOCKS * V4_FRAME_STRIDE_BYTES
+V4_CAPACITY_PAGES = 48
+V4_FULL = (1 << V4_PAGE_ROWS) - 1
+V4_ROW_ENGINE = {"row_page_rows": 16, "row_value_bytes": 576, "row_scale_bytes": 8}
+UKV_FAULT_CAPACITY_OVERFLOW = 11
+UKV_FAULT_ADDRESS_RANGE = 8
+
+
+def _v4_layout():
+    """Per request: block rows and logical page -> (remote rows, local rows).
+
+    Densities run from one row to the whole page, with a page remote in full,
+    pages whose local selections outrank their remote ones, and enough
+    single-row pages that the token-addressed row area spans several slots.
+    """
+    import random
+
+    generator = random.Random(7)
+    blocks = list(range(V4_NUM_BLOCKS))
+    generator.shuffle(blocks)
+    layout = {}
+    for request_id, num_pages in ((9301, 20), (9302, 12), (9303, 24)):
+        rows = [blocks.pop() for _ in range(num_pages)]
+        selection = {}
+        for page in sorted(generator.sample(range(num_pages), num_pages // 2)):
+            remote = generator.choice((1, 1, 1, 2, 3, 5, 9, 15, 16))
+            local = generator.randint(0, V4_PAGE_ROWS - remote)
+            picked = generator.sample(range(V4_PAGE_ROWS), remote + local)
+            selection[page] = (sorted(picked[:remote]), sorted(picked[remote:]))
+        layout[request_id] = (rows, selection)
+    return layout
+
+
+V4_LAYOUT = _v4_layout()
+
+
+def _v4_selection(device: int):
+    """One query row per request: remote tokens first, then local ones."""
+    rows, flags = [], []
+    for _, selection in V4_LAYOUT.values():
+        tokens, remote = [], []
+        for page, (remote_rows, local_rows) in selection.items():
+            tokens += [page * V4_PAGE_ROWS + row for row in remote_rows]
+            remote += [True] * len(remote_rows)
+            tokens += [page * V4_PAGE_ROWS + row for row in local_rows]
+            remote += [False] * len(local_rows)
+        rows.append(tokens)
+        flags.append(remote)
+    width = max(len(row) for row in rows)
+    topk = torch.full((len(rows), width), -1, dtype=torch.int32)
+    is_remote = torch.zeros((len(rows), width), dtype=torch.bool)
+    for index, (tokens, remote) in enumerate(zip(rows, flags)):
+        topk[index, : len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
+        is_remote[index, : len(remote)] = torch.tensor(remote)
+    return topk.cuda(device), is_remote.cuda(device)
+
+
+def _v4_expected_masks(full_pages: int) -> list[int]:
+    """Each fetched page's staged rows, widened like ukv_emit_row_masks."""
+    masks = []
+    for _, selection in V4_LAYOUT.values():
+        fetched = sorted(page for page, (remote, _) in selection.items() if remote)
+        page_masks = {
+            page: sum(1 << row for row in selection[page][0]) for page in fetched
+        }
+        if full_pages < 0:
+            page_masks = dict.fromkeys(fetched, V4_FULL)
+        else:
+            counts = {page: sum(map(len, selection[page])) for page in fetched}
+            ranked = sorted(
+                (page for page in fetched if page_masks[page] != V4_FULL),
+                key=lambda page: (-counts[page], page),
+            )
+            for page in ranked[:full_pages]:
+                page_masks[page] = V4_FULL
+        masks.extend(page_masks[page] for page in fetched)
+    return masks
+
+
+def _v4_expected_staging_rows(masks: list[int]) -> tuple[list[int], int]:
+    """Token-addressed placement: the whole pages first, one slot each in plan
+    order, then every partial page's rows packed; and the stream length."""
+    whole = sum(mask == V4_FULL for mask in masks)
+    first, whole_seen, rows_seen = [], 0, 0
+    for mask in masks:
+        if mask == V4_FULL:
+            first.append(whole_seen * V4_PAGE_ROWS)
+            whole_seen += 1
+        else:
+            first.append(whole * V4_PAGE_ROWS + rows_seen)
+            rows_seen += mask.bit_count()
+    return first, whole * V4_PAGE_ROWS + rows_seen
+
+
+def _v4_token_bytes(token: int) -> tuple[int, int]:
+    """Byte offsets of a staged token's value and scale rows."""
+    slot = (token // V4_PAGE_ROWS) * V4_SLOT_BYTES
+    row = token % V4_PAGE_ROWS
+    return slot + row * V4_VALUE_BYTES, slot + V4_SCALE_OFFSET + row * V4_SCALE_BYTES
+
+
+def _v4_source_bytes(request_id: int, page: int, row: int) -> tuple[int, int]:
+    block = V4_LAYOUT[request_id][0][page]
+    frame = block * V4_FRAME_STRIDE_BYTES + V4_LAYER_OFFSETS[V4_LAYER]
+    return (
+        frame + row * V4_VALUE_BYTES,
+        frame + V4_SCALE_OFFSET + row * V4_SCALE_BYTES,
+    )
+
+
+def _v4_reference_staging(
+    staging_bytes: int, masks: list[int], first_rows: list[int]
+) -> torch.Tensor:
+    """The staging bytes the engine must produce from a canary-armed arena:
+    every staged row's value and scale at its token's place, nothing else."""
+    pool = pool_pattern(V4_POOL_BYTES)
+    staging = torch.full((staging_bytes,), CANARY, dtype=torch.uint8)
+    position = 0
+    for request_id, (_, selection) in V4_LAYOUT.items():
+        for page in sorted(p for p, (remote, _) in selection.items() if remote):
+            rows = [r for r in range(V4_PAGE_ROWS) if (masks[position] >> r) & 1]
+            for rank, row in enumerate(rows):
+                value, scale = _v4_token_bytes(first_rows[position] + rank)
+                src_value, src_scale = _v4_source_bytes(request_id, page, row)
+                staging[value : value + V4_VALUE_BYTES] = pool[
+                    src_value : src_value + V4_VALUE_BYTES
+                ]
+                staging[scale : scale + V4_SCALE_BYTES] = pool[
+                    src_scale : src_scale + V4_SCALE_BYTES
+                ]
+            position += 1
+    return staging
+
+
+def _v4_assert_staging(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    differs = (actual != expected).nonzero()
+    if differs.numel():
+        byte = int(differs[0])
+        slot, offset = divmod(byte, V4_SLOT_BYTES)
+        segment = (
+            f"value row {offset // V4_VALUE_BYTES}"
+            if offset < V4_SCALE_OFFSET
+            else f"scale row {(offset - V4_SCALE_OFFSET) // V4_SCALE_BYTES}"
+            if offset < V4_PAYLOAD_BYTES
+            else "padding"
+        )
+        raise AssertionError(
+            f"{differs.numel()} staging bytes differ; first at slot {slot} "
+            f"({segment}, byte {offset})"
+        )
+
+
+def _v4_assert_map(staging: torch.Tensor, indices, counts) -> None:
+    """Every remote token maps to the staged copy of its own row."""
+    pool = pool_pattern(V4_POOL_BYTES)
+    for request, (request_id, (_, selection)) in enumerate(V4_LAYOUT.items()):
+        remote_tokens = [
+            (page, row)
+            for page, (remote_rows, _) in selection.items()
+            for row in remote_rows
+        ]
+        assert int(counts[request]) == len(remote_tokens)
+        for column, (page, row) in enumerate(remote_tokens):
+            value, scale = _v4_token_bytes(int(indices[request, column]))
+            src_value, src_scale = _v4_source_bytes(request_id, page, row)
+            assert torch.equal(
+                staging[value : value + V4_VALUE_BYTES],
+                pool[src_value : src_value + V4_VALUE_BYTES],
+            ), f"request {request_id} page {page} row {row}: value"
+            assert torch.equal(
+                staging[scale : scale + V4_SCALE_BYTES],
+                pool[src_scale : src_scale + V4_SCALE_BYTES],
+            ), f"request {request_id} page {page} row {row}: scale"
+
+
+@pytest.fixture(scope="module", params=["page", "token"])
+def v4_row_engine(ext, request):
+    if not ext.has_tma():
+        pytest.skip("copy_mode 9 requires TMA support")
+    engine = PeerFetchEngine(
+        ext,
+        0,
+        pool_bytes=V4_POOL_BYTES,
+        capacity_pages=V4_CAPACITY_PAGES,
+        payload_bytes=V4_PAYLOAD_BYTES,
+        frame_stride_bytes=V4_FRAME_STRIDE_BYTES,
+        destination_slot_bytes=V4_SLOT_BYTES,
+        layer_offsets=V4_LAYER_OFFSETS,
+        use_tma=True,
+        copy_mode=9,
+        max_requests=8,
+        max_pages_per_request=32,
+        row_engine={**V4_ROW_ENGINE, "staging_token_rows": request.param == "token"},
+    )
+    engine.addressing = request.param
+    try:
+        for request_id, (rows, _) in V4_LAYOUT.items():
+            engine.install(request_id, rows)
+        yield engine
+    finally:
+        engine.close()
+
+
+def _v4_publish(ext, engine, *, fetch_seq, full_pages, slot_base=0, max_rows=None):
+    """build_and_publish_plan for V4_LAYOUT on ``engine``'s wire; returns the
+    plan, its decode-local masks, whole flags and (token addressing) rows."""
+    device = engine.device
+    dev = f"cuda:{device}"
+    topk, is_remote = _v4_selection(device)
+    num_requests = len(V4_LAYOUT)
+    masks = torch.zeros(V4_CAPACITY_PAGES, dtype=torch.int64, device=dev)
+    whole = torch.full((V4_CAPACITY_PAGES,), 7, dtype=torch.uint8, device=dev)
+    rows = None
+    extra = {}
+    if engine.addressing == "token":
+        rows = torch.full((V4_CAPACITY_PAGES,), -1, dtype=torch.int32, device=dev)
+        extra = dict(
+            staging_rows_out=rows,
+            max_staging_rows=(
+                max_rows
+                if max_rows is not None
+                else (V4_CAPACITY_PAGES - slot_base) * V4_PAGE_ROWS
+            ),
+        )
+    engine.arm_staging()
+    offsets, page_ids, total = ext.build_and_publish_plan(
+        topk,
+        is_remote,
+        None,
+        torch.arange(num_requests, dtype=torch.int32, device=dev),
+        torch.tensor(list(V4_LAYOUT), dtype=torch.int64, device=dev),
+        num_requests,
+        V4_PAGE_ROWS,
+        fetch_seq,
+        V4_LAYER,
+        engine.control_ptr,
+        engine.request_ptr,
+        20_000_000,
+        0,
+        slot_base,
+        row_masks_out=masks,
+        full_pages_per_request=full_pages,
+        whole_pages_out=whole,
+        **extra,
+    )
+    return topk, is_remote, offsets, page_ids, total, masks, whole, rows
+
+
+@pytest.mark.parametrize(("full_pages", "slot_base"), [(0, 0), (2, 0), (-1, 0), (4, 3)])
+def test_v4_row_engine_stages_rows(ext, v4_row_engine, full_pages, slot_base):
+    """copy_mode 9 on DeepSeek V4 pages, byte for byte against the reference.
+
+    Each staged row moves its 576-byte value row and its 8-byte scale row to
+    its token's place in both segments of the slot, nothing else is written
+    (the 448-byte slot padding included), and the map points every remote
+    token at its own row. Page-addressed staging packs a page's rows at the
+    start of its own slot; token-addressed staging puts the whole pages first
+    and packs the partial pages' rows after them, across slot boundaries.
+    """
+    engine = v4_row_engine
+    token_rows = engine.addressing == "token"
+    if token_rows and full_pages < 0:
+        pytest.skip("token addressing stages partial pages only")
+    fetch_seq = 100 + 10 * (full_pages + 1) + slot_base + (5 if token_rows else 0)
+    topk, is_remote, offsets, page_ids, total, masks, whole, rows = _v4_publish(
+        ext, engine, fetch_seq=fetch_seq, full_pages=full_pages, slot_base=slot_base
+    )
+    state = engine.wait_completion(fetch_seq)
+    assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+
+    total = int(total.item())
+    expected = _v4_expected_masks(full_pages)
+    assert total == len(expected)
+    masks_host = [m & 0xFFFFFFFFFFFFFFFF for m in masks[:total].cpu().tolist()]
+    assert masks_host == expected
+    assert whole[:total].cpu().tolist() == [int(m == V4_FULL) for m in expected]
+    if token_rows:
+        first_rows, stream = _v4_expected_staging_rows(expected)
+        assert rows[:total].cpu().tolist() == first_rows
+        # The partial rows must actually cross slot boundaries here.
+        assert any(
+            (f % V4_PAGE_ROWS) + m.bit_count() > V4_PAGE_ROWS
+            for f, m in zip(first_rows, expected)
+            if m != V4_FULL
+        )
+        assert stream < total * V4_PAGE_ROWS
+        first_rows = [slot_base * V4_PAGE_ROWS + f for f in first_rows]
+    else:
+        first_rows = [(slot_base + p) * V4_PAGE_ROWS for p in range(total)]
+    staging = engine.staging_host()
+    _v4_assert_staging(
+        staging, _v4_reference_staging(engine.staging_bytes, expected, first_rows)
+    )
+
+    indices, counts = ext.map_staging_token_indices(
+        topk,
+        is_remote,
+        None,
+        torch.arange(len(V4_LAYOUT), dtype=torch.int32, device=topk.device),
+        offsets,
+        page_ids,
+        V4_PAGE_ROWS,
+        engine.control_ptr,
+        slot_base,
+        row_masks=masks,
+        staging_rows=rows,
+    )
+    assert engine.state()[2] == 0
+    _v4_assert_map(staging, indices.cpu(), counts.cpu())
+
+
+def test_v4_token_rows_past_the_event_fault(ext, v4_row_engine):
+    """A token stream longer than the event's rows faults and publishes
+    nothing: the producer would otherwise write another event's slots."""
+    engine = v4_row_engine
+    if engine.addressing != "token":
+        pytest.skip("only token-addressed staging bounds the event by rows")
+    _, stream = _v4_expected_staging_rows(_v4_expected_masks(1))
+    engine.clear_fault()
+    before = engine.state()
+    _, _, _, _, total, _, _, _ = _v4_publish(
+        ext, engine, fetch_seq=190, full_pages=1, max_rows=stream - 1
+    )
+    torch.accelerator.synchronize()
+    state = engine.state()
+    engine.clear_fault()
+    assert state[2] == UKV_FAULT_CAPACITY_OVERFLOW, state
+    assert state[0] == 0 and state[1] == before[1], "the round was published"
+    assert int(total.item()) > 0
+
+
+def test_v4_engine_faults_past_the_staging(ext, v4_row_engine):
+    """Rows the wire places past the staging arena fault on the producer."""
+    engine = v4_row_engine
+    request_id = next(iter(V4_LAYOUT))
+    page = next(iter(V4_LAYOUT[request_id][1]))
+    engine.clear_fault()
+    engine.arm_staging()
+    engine.write_payload(
+        fetch_seq=191,
+        layer_index=V4_LAYER,
+        request_ids=(request_id,),
+        offsets=(0, 1),
+        pages=(page,),
+    )
+    max_pages = int(ext.max_miss_pages())
+    masks_offset = -(-(engine.pages_offset + 4 * max_pages) // 8) * 8
+    rows_offset = masks_offset + 8 * max_pages
+    engine.request[masks_offset : masks_offset + 8].copy_(
+        torch.tensor([0b11], dtype=torch.int64).view(torch.uint8)
+    )
+    if engine.addressing == "token":
+        # The page's two rows start at the last token of the arena.
+        last_token = V4_CAPACITY_PAGES * V4_PAGE_ROWS - 1
+        engine.request[rows_offset : rows_offset + 4].copy_(
+            torch.tensor([last_token], dtype=torch.int32).view(torch.uint8)
+        )
+    else:
+        # staging_slot_base: the page's own slot is one past the arena.
+        engine.request[12:16].copy_(
+            torch.tensor([V4_CAPACITY_PAGES], dtype=torch.int32).view(torch.uint8)
+        )
+    torch.accelerator.synchronize()
+    engine.control[0:4].copy_(torch.tensor([1], dtype=torch.int32).view(torch.uint8))
+    torch.accelerator.synchronize()
+    state = engine.wait_fault()
+    deadline = time.monotonic() + WAIT_TIMEOUT_S
+    while engine.state()[1] != 191 and time.monotonic() < deadline:
+        time.sleep(0.001)
+    engine.clear_fault()
+    assert state[2] == UKV_FAULT_ADDRESS_RANGE, state
+    assert torch.all(engine.staging_host() == CANARY), "a faulted page was copied"
+
+
+def test_v4_row_engine_rejects_mismatched_geometry(ext, v4_row_engine):
+    """The engine starts only for a page geometry it was compiled for."""
+    engine = v4_row_engine
+    good = dict(engine.row_engine)
+    engine.stop()
+    try:
+        for bad in (
+            {**V4_ROW_ENGINE, "row_value_bytes": 584, "row_scale_bytes": 0},
+            {**V4_ROW_ENGINE, "row_page_rows": 32},
+            {"staging_token_rows": True},
+        ):
+            engine.row_engine = bad
+            with pytest.raises(RuntimeError, match="copy_mode 9|token-addressed"):
+                engine.start(use_tma=True, copy_mode=9, max_pages_per_request=32)
+    finally:
+        engine.row_engine = good
+        engine.start(use_tma=True, copy_mode=9, max_pages_per_request=32)
+        for request_id, (rows, _) in V4_LAYOUT.items():
+            engine.install(request_id, rows)

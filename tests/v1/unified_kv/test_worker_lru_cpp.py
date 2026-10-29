@@ -916,6 +916,68 @@ def test_cpp_admit_plan_admits_only_whole_staged_pages(policy):
     assert slots == {5: 0, 7: 2}
 
 
+def _whole_ordinal_slots(miss_by_req, admissible):
+    """Reference token-addressed slots: the j-th whole page of the event's
+    CSR order owns slot j; a partial page owns none."""
+    slots, ordinal = {}, 0
+    for request, (misses, flags) in enumerate(zip(miss_by_req, admissible)):
+        for page, whole in zip(misses, flags):
+            if whole:
+                slots[(request, page)] = ordinal
+                ordinal += 1
+    return slots
+
+
+@pytest.mark.parametrize("token_staging", [False, True])
+def test_cpp_admit_plan_slots_whole_pages_by_ordinal(token_staging):
+    """Token-addressed staging gives each whole page the slot of its ordinal
+    among the event's whole pages; page addressing its compact position."""
+    miss_by_req = [[5, 6, 7], [2, 3, 4]]
+    admissible = [[1, 0, 1], [0, 1, 1]]
+    lru = CPP.WorkerLru(
+        protected_sink_pages=0,
+        eviction_policy="hot",
+        hot_max_swaps=4,
+        hot_threshold_mode="none",
+        token_staging=token_staging,
+    )
+    assert lru.token_staging is token_staging
+    results = lru.admit_plan(
+        layer_name=LAYER_A,
+        group_idx=0,
+        request_ids=["a", "b"],
+        request_generations=[0, 0],
+        prompt_lens=[16 * 9, 16 * 9],
+        access_steps=[5, 5],
+        block_rows=[
+            [10, 11, 12, 13, 14, -1, -1, -1, 18],
+            [20, 21, -1, -1, -1, 25, 26, 27, 28],
+        ],
+        selected_by_req=miss_by_req,
+        miss_by_req=miss_by_req,
+        tokens_per_page=16,
+        selected_counts_by_req=[[8, 4, 2], [1, 6, 3]],
+        admissible_by_req=admissible,
+    )
+    slots = {
+        (request, remap.logical_page_id): remap.compact_slot
+        for request, result in enumerate(results)
+        for remap in result.remaps
+    }
+    assert set(slots) == {(0, 5), (0, 7), (1, 3), (1, 4)}
+    if token_staging:
+        assert slots == _whole_ordinal_slots(miss_by_req, admissible)
+        assert slots == {(0, 5): 0, (0, 7): 1, (1, 3): 2, (1, 4): 3}
+    else:
+        assert slots == {(0, 5): 0, (0, 7): 2, (1, 3): 4, (1, 4): 5}
+
+
+def test_cpp_token_staging_needs_the_whole_page_flags():
+    lru = CPP.WorkerLru(protected_sink_pages=0, token_staging=True)
+    with pytest.raises(RuntimeError, match="whole-page flags"):
+        _admit_partial(lru, None)
+
+
 def test_cpp_admit_plan_validates_admissible_shape():
     lru = CPP.WorkerLru(protected_sink_pages=0)
     with pytest.raises(RuntimeError, match="admissible_by_req must match"):

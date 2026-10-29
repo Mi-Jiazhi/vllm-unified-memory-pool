@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import json
 import os
 import threading
@@ -49,6 +50,7 @@ from vllm.v1.unified_kv.staging import (
     StagingArena,
     WorkerStagingWorkspace,
     bucketed_rows,
+    staging_rows_bound,
 )
 from vllm.v1.unified_kv.staging_fetch import (
     StagingFetchTicket,
@@ -120,6 +122,30 @@ def step_miss_page_bound(
     """
     per_request = rows_per_request * topk
     return sum(min(per_request, -(-int(n) // page_block)) for n in seq_lens)
+
+
+def step_staging_rows_bound(
+    seq_lens: Sequence[int],
+    rows_per_request: int,
+    topk: int,
+    page_block: int,
+    full_pages: int,
+) -> int:
+    """Most rows one layer of a decode step stages token-addressed.
+
+    Per request :func:`staging_rows_bound` over its own pages (``seq_lens``
+    in the paged token unit): the token-addressed counterpart of
+    :func:`step_miss_page_bound`.
+    """
+    return sum(
+        staging_rows_bound(
+            topk=rows_per_request * topk,
+            page_rows=page_block,
+            full_pages=full_pages,
+            max_pages=-(-int(n) // page_block),
+        )
+        for n in seq_lens
+    )
 
 
 def _fault_check_debug_enabled() -> bool:
@@ -280,6 +306,11 @@ class PreparedStagingFetch:
     whole_pages: torch.Tensor | None = field(
         default=None, repr=False, compare=False
     )
+    # int32, each page's first token in the event's token stream when the
+    # fetch staged token-addressed; then only whole pages own a slot.
+    staging_rows: torch.Tensor | None = field(
+        default=None, repr=False, compare=False
+    )
     partial_rows: bool = False
     # UNIFIED_KV_MLA_GRAPH_FRONT: the publish is not launched yet; the
     # consumer launches it from its segment graph.
@@ -405,6 +436,9 @@ class _PeerFetchPageSlots:
     compact array itself; the CSR offsets are dense over the batch, so expanding
     them recovers each page's owning request without a second map. Resolution
     synchronizes, which is why it happens only on demand.
+
+    With ``whole_pages`` (token-addressed staging) only the whole pages own a
+    slot, the j-th whole page of the plan slot j; the table lists those.
     """
 
     namespace_id: int
@@ -414,26 +448,37 @@ class _PeerFetchPageSlots:
     logical_page_ids: torch.Tensor
     total_pages: torch.Tensor
     staging_slot_base: int = 0
+    whole_pages: torch.Tensor | None = None
 
     def __call__(self) -> tuple[tuple[ResidencyKey, int], ...]:
         offsets = self.request_page_offsets.cpu().tolist()
         total = int(self.total_pages.item())
         pages = self.logical_page_ids[:total].cpu().tolist()
+        slots = list(range(total))
+        if self.whole_pages is not None:
+            whole = self.whole_pages[:total].cpu().tolist()
+            ordinals = itertools.accumulate(whole, initial=0)
+            slots = [
+                slot if flag else -1
+                for slot, flag in zip(ordinals, whole, strict=False)
+            ]
         table: list[tuple[ResidencyKey, int]] = []
         for ordinal, request_id in enumerate(self.ordinal_to_request):
             if request_id is None:
                 continue
             generation = self.generation_by_ordinal[ordinal]
-            for slot in range(offsets[ordinal], offsets[ordinal + 1]):
+            for position in range(offsets[ordinal], offsets[ordinal + 1]):
+                if slots[position] < 0:
+                    continue
                 table.append(
                     (
                         ResidencyKey(
                             namespace_id=self.namespace_id,
                             request_id=request_id,
-                            logical_page_id=pages[slot],
+                            logical_page_id=pages[position],
                             request_generation=generation,
                         ),
-                        self.staging_slot_base + slot,
+                        self.staging_slot_base + slots[position],
                     )
                 )
         return tuple(table)
@@ -455,6 +500,7 @@ class _PeerFetchBackendPageSlots:
     session: Any
     task_id: int
     staging_slot_base: int = 0
+    whole_pages: torch.Tensor | None = None
 
     def __call__(self) -> tuple[tuple[ResidencyKey, int], ...]:
         offsets, page_ids, total = self.session.publish_outputs(self.task_id)
@@ -466,6 +512,7 @@ class _PeerFetchBackendPageSlots:
             logical_page_ids=page_ids,
             total_pages=total,
             staging_slot_base=self.staging_slot_base,
+            whole_pages=self.whole_pages,
         )()
 
 
@@ -875,6 +922,12 @@ class UnifiedKVStagingProvider:
     _fused_check_stats = [0, 0]
     # (identity, verdict) of the last _rows_are_ordinals check.
     _rows_are_ordinals_memo: tuple | None = None
+    # copy_mode 9 per-page plan outputs (row masks, whole flags; staging rows
+    # when token-addressed), laid out by arena partition and shared by every
+    # layer over the arena: a partition is reused only once its admission
+    # has retired, and the admission planner reads its fetch's entries.
+    _row_mask_buffers: dict = {}
+    _staging_rows_buffers: dict = {}
 
     def __init__(
         self,
@@ -968,12 +1021,6 @@ class UnifiedKVStagingProvider:
         # Publish-flag slot assigned at registry insertion (registration
         # order); -1 until registered. Consumer-local and capture-stable.
         self.publish_flag_slot: int = -1
-        # copy_mode 9 row masks, one buffer per arena partition: a partition
-        # is reused only once its admission has retired, and the admission
-        # planner reads its fetch's masks.
-        self._row_mask_buffers: dict[
-            tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor]
-        ] = {}
         # Fused publish (UNIFIED_KV_FUSED_PUBLISH): this layer's plan outputs
         # and its check counter.
         self._fused_plan: tuple[torch.Tensor, ...] | None = None
@@ -986,19 +1033,47 @@ class UnifiedKVStagingProvider:
         """The event's (row masks int64, whole-page flags uint8).
 
         One pair spans the whole arena, so events in disjoint slot ranges get
-        disjoint views and no event size allocates on the fetch path.
+        disjoint views and no event size allocates on the fetch path. With
+        token-addressed staging an event's pages outnumber its slots, so the
+        entries are laid out per partition (``event_page_capacity`` each).
         """
         key = (device, 0)
         buffers = self._row_mask_buffers.get(key)
-        total = self._arena.capacity_pages
+        begin, end, total = self._event_page_range(slot_base, capacity)
         if buffers is None or buffers[0].numel() < total:
             buffers = (
                 torch.zeros(total, dtype=torch.int64, device=device),
                 torch.zeros(total, dtype=torch.uint8, device=device),
             )
             self._row_mask_buffers[key] = buffers
-        end = slot_base + capacity
-        return buffers[0][slot_base:end], buffers[1][slot_base:end]
+        return buffers[0][begin:end], buffers[1][begin:end]
+
+    def preallocate_plan_buffers(self, device: torch.device) -> None:
+        """Allocate the token-addressed plan buffers ahead of the first
+        fetch, which then never allocates on the decode path."""
+        self._row_mask_buffer(device, 0, 0)
+        self._staging_rows_buffer(device, 0, 0)
+
+    def _staging_rows_buffer(
+        self, device: torch.device, slot_base: int, capacity: int
+    ) -> torch.Tensor:
+        """The event's first staged rows (int32), laid out like its masks."""
+        begin, end, total = self._event_page_range(slot_base, capacity)
+        buffer = self._staging_rows_buffers.get(device)
+        if buffer is None or buffer.numel() < total:
+            buffer = torch.zeros(total, dtype=torch.int32, device=device)
+            self._staging_rows_buffers[device] = buffer
+        return buffer[begin:end]
+
+    def _event_page_range(self, slot_base: int, capacity: int) -> tuple[int, ...]:
+        """(begin, end, arena total) of the event's per-page plan entries."""
+        arena = self._arena
+        if not getattr(getattr(arena, "geometry", None), "token_rows", False):
+            return slot_base, slot_base + capacity, arena.capacity_pages
+        per_slot = arena.event_capacity_pages
+        begin = arena.partition_page_base(slot_base // per_slot)
+        end = begin + (capacity // per_slot) * arena.event_page_capacity
+        return begin, end, arena.partitions * arena.event_page_capacity
 
     @staticmethod
     def _check_whole_pages(prepared: PreparedStagingFetch, operation: str) -> None:
@@ -2007,13 +2082,16 @@ class UnifiedKVStagingProvider:
         num_requests: int,
         miss_page_bound: int,
         staging_units: int = 1,
+        row_bound: int | None = None,
     ) -> tuple[torch.Tensor | None, str | None]:
         """One §14 evaluation: (prefill_request_ids, None) or (ids, reason).
 
         Every input is step-invariant (the batch composition and the topk
         shape do not change between the C4A layers of a step), so the caller
         memoizes the verdict on the step memo and replays it for later
-        layers.
+        layers. ``row_bound`` (token-addressed staging) is checked against
+        the event's staged rows, ``miss_page_bound`` then against its plan
+        entries instead of its slots.
         """
         prefill_request_ids = lookup(identity.ordinal_to_request)
         if prefill_request_ids is None:
@@ -2034,6 +2112,17 @@ class UnifiedKVStagingProvider:
         except PeerFetchUnavailable as reason:
             return prefill_request_ids, str(reason)
         arena = self._arena
+        if row_bound is not None:
+            slots = arena.event_capacity_pages * staging_units
+            row_capacity = slots * arena.geometry.storage_block_size
+            page_capacity = arena.event_page_capacity * staging_units
+            if row_capacity < row_bound or page_capacity < miss_page_bound:
+                return prefill_request_ids, (
+                    "token-addressed staging cannot cover this step's upper "
+                    f"bounds (capacity={row_capacity} rows / {page_capacity} "
+                    f"pages, bound={row_bound} rows / {miss_page_bound} pages)"
+                )
+            return prefill_request_ids, None
         event_capacity = (
             getattr(arena, "event_capacity_pages", arena.capacity_pages)
             * staging_units
@@ -2059,6 +2148,7 @@ class UnifiedKVStagingProvider:
         step_page_bound: int | None = None,
         staging_units: int = 1,
         reservation: PublishReservation | None = None,
+        step_row_bound: int | None = None,
     ) -> PreparedStagingFetch | None:
         """Publish this layer's misses to the peer copy engine (§12.1, §13).
 
@@ -2083,7 +2173,9 @@ class UnifiedKVStagingProvider:
 
         ``step_page_bound`` is the caller's tighter miss-page bound for this
         step (see :func:`step_miss_page_bound`) and ``staging_units`` the
-        worker-workspace partitions the event claims to cover it.
+        worker-workspace partitions the event claims to cover it;
+        ``step_row_bound`` the staged-row bound of token-addressed staging
+        (see :func:`step_staging_rows_bound`).
         """
         session = self._peer_fetch
         assert session is not None
@@ -2098,6 +2190,7 @@ class UnifiedKVStagingProvider:
                 topk_shape=tuple(topk_indices.shape),
                 step_page_bound=step_page_bound,
                 staging_units=staging_units,
+                step_row_bound=step_row_bound,
             )
             if preamble is None:
                 return None
@@ -2130,6 +2223,7 @@ class UnifiedKVStagingProvider:
         topk_shape: tuple[int, int],
         step_page_bound: int | None,
         staging_units: int,
+        step_row_bound: int | None = None,
     ) -> tuple[int, int, torch.Tensor] | None:
         """``(num_requests, layer_index, prefill_request_ids)`` of a fetch
         that passed every §14 precondition, or None for the host path.
@@ -2162,6 +2256,14 @@ class UnifiedKVStagingProvider:
             miss_page_bound = min(miss_page_bound, topk_shape[0] * per_request_cap)
         if step_page_bound is not None:
             miss_page_bound = min(miss_page_bound, step_page_bound)
+        # Token-addressed staging bounds the event's staged rows instead of
+        # its slots: per row at most the rows the arena was sized for.
+        geometry = getattr(self._arena, "geometry", None)
+        row_bound = None
+        if getattr(geometry, "token_rows", False):
+            row_bound = topk_shape[0] * geometry.max_rows_per_request
+            if step_row_bound is not None:
+                row_bound = min(row_bound, step_row_bound)
         memo = self._peer_fetch_step_memo
         use_memo = _publish_batch_step_enabled()
         if use_memo and not memo.matches(identity, session, lookup):
@@ -2175,7 +2277,7 @@ class UnifiedKVStagingProvider:
                 layer_index = session.layer_index(self._layer_name)
                 if use_memo:
                     memo.layer_indices[self._layer_name] = layer_index
-            eligibility_key = (num_requests, miss_page_bound, staging_units)
+            eligibility_key = (num_requests, miss_page_bound, staging_units, row_bound)
             if use_memo and memo.eligibility_key == eligibility_key:
                 prefill_request_ids = memo.prefill_ids
                 reason = memo.eligibility_error
@@ -2187,6 +2289,7 @@ class UnifiedKVStagingProvider:
                     num_requests=num_requests,
                     miss_page_bound=miss_page_bound,
                     staging_units=staging_units,
+                    row_bound=row_bound,
                 )
                 if use_memo:
                     memo.prefill_ids = prefill_request_ids
@@ -2500,6 +2603,22 @@ class UnifiedKVStagingProvider:
             if session.row_masks
             else (None, None)
         )
+        # Token-addressed staging: the event owns its pages' plan entries and
+        # slot_count slots of rows, both enforced on the device.
+        token_rows = bool(getattr(session, "token_rows", False))
+        staging_rows = (
+            self._staging_rows_buffer(device, slot_base, slot_count)
+            if token_rows
+            else None
+        )
+        row_caps = (
+            dict(
+                staging_rows_out=staging_rows,
+                max_staging_rows=slot_count * storage_block_size,
+            )
+            if token_rows
+            else {}
+        )
         try:
             # Step 4's outputs live in persistent per-shape buffers so
             # captured fused segments can read them without a staging copy;
@@ -2533,6 +2652,7 @@ class UnifiedKVStagingProvider:
                     row_masks_out=row_masks,
                     full_pages_per_request=full_pages_per_request,
                     whole_pages_out=whole_pages,
+                    **row_caps,
                 )
                 staging_token_indices = plan_indices
                 staging_token_counts = plan_counts
@@ -2548,6 +2668,7 @@ class UnifiedKVStagingProvider:
                     session=session,
                     task_id=task_id,
                     staging_slot_base=slot_base,
+                    whole_pages=whole_pages if token_rows else None,
                 )
             elif reservation is not None:
                 # Steps 3-4 in one launch over detect_mark's marks; it waits
@@ -2720,12 +2841,16 @@ class UnifiedKVStagingProvider:
                     full_pages_per_request=full_pages_per_request,
                     whole_pages_out=whole_pages,
                     # A step bound is tighter than the arena's sizing bound,
-                    # so the device enforces the event's slots as well.
+                    # so the device enforces the event's slots as well; a
+                    # token-addressed event its pages' plan entries.
                     **(
-                        {"max_miss_pages": slot_count}
+                        {"max_miss_pages": row_masks.numel()}
+                        if token_rows
+                        else {"max_miss_pages": slot_count}
                         if step_page_bound is not None
                         else {}
                     ),
+                    **row_caps,
                 )
                 # Step 4: the same compact positions become staging token
                 # indices.
@@ -2741,6 +2866,7 @@ class UnifiedKVStagingProvider:
                         out_indices=plan_indices,
                         out_counts=plan_counts,
                         row_masks=row_masks,
+                        staging_rows=staging_rows,
                     )
                 )
                 # Steps 5-8, legacy path: the side-stream completion spin is
@@ -2757,6 +2883,7 @@ class UnifiedKVStagingProvider:
                     logical_page_ids=logical_page_ids,
                     total_pages=total_pages,
                     staging_slot_base=slot_base,
+                    whole_pages=whole_pages if token_rows else None,
                 )
 
             if _fetch_trace_path is not None:
@@ -2804,6 +2931,7 @@ class UnifiedKVStagingProvider:
                 consumed_event=self._consumed_event_ring.next(device),
                 row_masks=row_masks,
                 whole_pages=whole_pages,
+                staging_rows=staging_rows,
                 partial_rows=row_masks is not None and full_pages_per_request >= 0,
             )
         except Exception:
@@ -2829,6 +2957,7 @@ class UnifiedKVStagingProvider:
         step_page_bound: int | None = None,
         staging_units: int = 1,
         reservation: PublishReservation | None = None,
+        step_row_bound: int | None = None,
     ) -> PreparedStagingFetch:
         if storage_block_size != self._geometry.storage_block_size:
             raise ValueError(
@@ -2872,11 +3001,19 @@ class UnifiedKVStagingProvider:
                 step_page_bound=step_page_bound,
                 staging_units=staging_units,
                 reservation=reservation,
+                step_row_bound=step_row_bound,
             )
             if prepared is not None:
                 return prepared
         if reservation is not None:
             raise RuntimeError("a reserved fused publish fell back to the host path")
+        if getattr(getattr(self._arena, "geometry", None), "token_rows", False):
+            # The arena holds the rows of a token-addressed fetch, not the
+            # whole pages the host path would stage.
+            raise PeerFetchUnavailable(
+                "token-addressed staging has no host fetch path; the peer-fetch "
+                "session is not READY"
+            )
 
         remote_valid = is_remote & is_valid.unsqueeze(1) & (topk_indices >= 0)
         remote_rows, remote_cols = torch.where(remote_valid)
