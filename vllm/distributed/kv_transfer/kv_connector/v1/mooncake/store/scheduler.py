@@ -5,15 +5,22 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
-from typing import Any
+import time
+import uuid
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator import (  # noqa: E501
+    make_store_coordinator,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (  # noqa: E501
     LoadSpec,
     MooncakeStoreConnectorMetadata,
+    MooncakeStoreWorkerMetadata,
     ReqMeta,
     RequestTracker,
 )
@@ -27,7 +34,22 @@ from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request
 
+if TYPE_CHECKING:
+    from vllm.v1.unified_kv.finalize import (
+        UnifiedKVExportLease,
+        UnifiedKVFinalizedPrefix,
+    )
+
 logger = init_logger(__name__)
+
+
+@dataclass
+class _Export:
+    lease: "UnifiedKVExportLease"
+    request_id: str
+    num_tokens: int
+    started: float
+    finished_workers: int = 0
 
 
 def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
@@ -69,6 +91,21 @@ class MooncakeStoreScheduler:
         self._request_trackers: dict[str, RequestTracker] = {}  # scheduled new requests
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
         self._unfinished_request_ids: set[str] = set()
+
+        # save_on_finalize: never save while a request runs; store a producer
+        # prefix only once it is finalized (UnifiedKVFinalizedPrefix), when no
+        # writer can change its blocks any more.
+        self._save_on_finalize = bool(kvc_extra_config.get("save_on_finalize", False))
+        self._export_coord = (
+            make_store_coordinator(
+                vllm_config, kv_cache_config, self._block_size, self._hash_block_size
+            )
+            if self._save_on_finalize and self.kv_role != "kv_consumer"
+            else None
+        )
+        self._num_workers = vllm_config.parallel_config.world_size
+        self._exports: dict[str, _Export] = {}
+        self._pending_exports: list[ReqMeta] = []
 
     def get_num_new_matched_tokens(
         self,
@@ -162,11 +199,85 @@ class MooncakeStoreScheduler:
 
         self.load_specs[request.request_id].can_load = True
 
+    def on_unified_kv_finalized(self, prefix: "UnifiedKVFinalizedPrefix") -> None:
+        """Pin a finalized producer prefix and queue its export."""
+        if self._export_coord is None:
+            return
+        lcm_block_size = self._export_coord.lcm_block_size
+        num_tokens = prefix.num_tokens // lcm_block_size * lcm_block_size
+        if num_tokens == 0:
+            return
+        # Only the replay boundary: DSV4-style windowed groups keep no earlier
+        # boundary tails in the producer cache either, and those blocks are
+        # recycled during prefill.
+        masks = self._export_coord.replay_mask(num_tokens, prefix.num_prompt_tokens)
+        try:
+            lease = prefix.pin(num_tokens, masks)
+        except ValueError as exc:
+            logger.info(
+                "Mooncake export skipped: request=%s tokens=%d reason=%s",
+                prefix.request_id,
+                num_tokens,
+                exc,
+            )
+            return
+        export_id = f"ukv-export:{prefix.request_id}:{uuid.uuid4().hex[:12]}"
+        self._exports[export_id] = _Export(
+            lease, prefix.request_id, num_tokens, time.monotonic()
+        )
+        self._pending_exports.append(
+            ReqMeta(
+                req_id=export_id,
+                token_len_chunk=num_tokens,
+                block_ids=lease.block_ids,
+                block_hashes=list(prefix.block_hashes),
+                can_save=True,
+                is_last_chunk=True,
+                num_prompt_tokens=prefix.num_prompt_tokens,
+                is_export=True,
+                page_masks=masks,
+            )
+        )
+        logger.info(
+            "Mooncake export queued: request=%s export=%s tokens=%d "
+            "pinned_blocks=%d relocated_pages=%d",
+            prefix.request_id,
+            export_id,
+            num_tokens,
+            lease.num_pinned_blocks,
+            lease.relocated_pages,
+        )
+
+    def has_pending_exports(self) -> bool:
+        return bool(self._exports)
+
+    def update_connector_worker_meta(self, worker_meta: object | None) -> None:
+        """Release an export's pins once every worker stopped reading them."""
+        if not isinstance(worker_meta, MooncakeStoreWorkerMetadata):
+            return
+        for export_id, count in worker_meta.finished_exports.items():
+            export = self._exports.get(export_id)
+            if export is None:
+                continue
+            export.finished_workers += count
+            if export.finished_workers < self._num_workers:
+                continue
+            del self._exports[export_id]
+            export.lease.release()
+            logger.info(
+                "Mooncake export done: request=%s export=%s tokens=%d seconds=%.3f",
+                export.request_id,
+                export_id,
+                export.num_tokens,
+                time.monotonic() - export.started,
+            )
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
         """Build connector metadata for this scheduler step."""
         force_skip_save = self.kv_role == "kv_consumer"
+        skip_save = force_skip_save or self._save_on_finalize
 
         for finished_req_id in scheduler_output.finished_req_ids:
             self.client.discard(finished_req_id)
@@ -224,7 +335,7 @@ class MooncakeStoreScheduler:
                 request_tracker,
                 self._block_size,
                 load_spec=load_spec,
-                skip_save=force_skip_save,
+                skip_save=skip_save,
                 block_hashes=request_real.block_hashes,
                 is_last_chunk=(request_tracker.token_len >= last_chunk_tokens_num),
             )
@@ -273,7 +384,7 @@ class MooncakeStoreScheduler:
                         request_tracker,
                         self._block_size,
                         load_spec=load_spec,
-                        skip_save=force_skip_save,
+                        skip_save=skip_save,
                         block_hashes=request_real.block_hashes,
                         is_last_chunk=(
                             request_tracker.token_len >= last_chunk_tokens_num
@@ -310,7 +421,7 @@ class MooncakeStoreScheduler:
                         request_tracker,
                         self._block_size,
                         load_spec=None,
-                        skip_save=force_skip_save,
+                        skip_save=skip_save,
                         block_hashes=unfinished_req.block_hashes,
                         is_last_chunk=(
                             request_tracker.token_len >= last_chunk_tokens_num
@@ -348,6 +459,9 @@ class MooncakeStoreScheduler:
                 if req_meta is not None:
                     meta.add_request(req_meta)
 
+        for req_meta in self._pending_exports:
+            meta.add_request(req_meta)
+        self._pending_exports = []
         return meta
 
     def request_finished(
@@ -356,7 +470,7 @@ class MooncakeStoreScheduler:
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Determine whether to delay freeing blocks for async save."""
-        if self.kv_role == "kv_consumer":
+        if self.kv_role == "kv_consumer" or self._save_on_finalize:
             return False, None
         tracker = self._request_trackers.get(request.request_id)
         # Missing tracker can happen when the request is aborted before the

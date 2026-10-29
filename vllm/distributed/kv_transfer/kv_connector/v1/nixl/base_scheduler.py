@@ -91,7 +91,7 @@ def _finalize_producer_warm_pages(
             for layer_name in geometry.partial_layers
         },
         num_prompt_tokens=request.num_prompt_tokens,
-        archive_enabled=get_unified_kv_config().archive_enabled,
+        writable_tail=get_unified_kv_config().writable_prompt_tail,
     )
 
 
@@ -976,6 +976,11 @@ class NixlBaseConnectorScheduler:
     def get_unified_kv_producer_handoff(self, request_id: str):
         """Return the producer-local handoff contract for one retained request."""
         return self._unified_kv_producer_handoffs.get(request_id)
+
+    def take_unified_kv_finalized_prefixes(self) -> tuple[Any, ...]:
+        """Take prefixes whose producer restore committed this step."""
+        archive = getattr(self, "_archive", None)
+        return archive.take_finalized() if archive is not None else ()
 
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
         """Consume worker metadata and stop heartbeating completed requests."""

@@ -698,6 +698,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 kv_cache_manager, requests, reserved_blocks
             )
 
+    def take_unified_kv_finalized_prefixes(self) -> tuple[object, ...]:
+        prefixes: list[object] = []
+        for connector in self._connectors:
+            prefixes.extend(connector.take_unified_kv_finalized_prefixes())
+        return tuple(prefixes)
+
+    def on_unified_kv_finalized(self, prefix: object) -> None:
+        for connector in self._connectors:
+            connector.on_unified_kv_finalized(prefix)
+
     def prepare_unified_kv_archives(self, metadata, snapshot) -> None:
         if isinstance(metadata, MultiKVConnectorMetadata):
             for connector, child in zip(

@@ -93,14 +93,24 @@ class ArchivePlan:
     pages: tuple[ArchivePage, ...]
     # "archive" copies a generated-token prefix into fresh producer blocks;
     # "restore" copies displaced prompt pages back into their home blocks and
-    # carries no tokens or hashes (the producer keys its own request).
+    # carries no hashes (the producer keys its own request). A restore that
+    # also exports a generated prefix sets ``num_tokens`` to that boundary and
+    # ``token_ids`` to the tokens past the prompt; the producer hashes them.
     kind: str = "archive"
+    # Layers sharing one block table whose pages are listed once, under the
+    # first layer of the group.
+    group_layers: tuple[tuple[str, ...], ...] = ()
+
+    def representatives(self) -> dict[str, str]:
+        """The layer each grouped layer's pages are listed under."""
+        return {layer: group[0] for group in self.group_layers for layer in group}
 
     def to_wire(self) -> dict[str, Any]:
         self.validate()
         payload = {field.name: getattr(self, field.name) for field in fields(self)}
         payload["token_ids"] = list(self.token_ids)
         payload["block_hashes"] = list(self.block_hashes)
+        payload["group_layers"] = [list(group) for group in self.group_layers]
         payload["pages"] = [
             {
                 "layer_name": page.layer_name,
@@ -116,9 +126,11 @@ class ArchivePlan:
     def from_wire(cls, payload: dict[str, Any]) -> ArchivePlan:
         if type(payload) is not dict or payload.keys() != _PLAN_FIELDS:
             raise ValueError("invalid archive plan fields")
-        for name in ("token_ids", "block_hashes", "pages"):
+        for name in ("token_ids", "block_hashes", "pages", "group_layers"):
             if type(payload[name]) not in (list, tuple):
                 raise ValueError(f"{name} must be an array")
+        if any(type(group) not in (list, tuple) for group in payload["group_layers"]):
+            raise ValueError("group_layers must contain arrays")
         pages = []
         for page in payload["pages"]:
             if type(page) is not dict or page.keys() != _PAGE_FIELDS:
@@ -136,6 +148,7 @@ class ArchivePlan:
                 **payload,
                 "token_ids": tuple(payload["token_ids"]),
                 "block_hashes": tuple(payload["block_hashes"]),
+                "group_layers": tuple(tuple(g) for g in payload["group_layers"]),
                 "pages": tuple(pages),
             }
         )
@@ -167,19 +180,34 @@ class ArchivePlan:
         if self.num_prompt_tokens > self.num_tokens:
             raise ValueError("num_prompt_tokens must not exceed num_tokens")
         if self.kind == "restore":
+            if type(self.pages) is not tuple:
+                raise ValueError("pages must be a tuple")
             if (
-                self.num_tokens != self.num_prompt_tokens
-                or self.token_ids != ()
-                or self.block_hashes != ()
-                or type(self.pages) is not tuple
+                type(self.token_ids) is not tuple
+                or len(self.token_ids) != self.num_tokens - self.num_prompt_tokens
             ):
-                raise ValueError("restore plans cover the prompt and carry no tokens")
+                raise ValueError("restore token_ids must be the tokens past the prompt")
+            for token_id in self.token_ids:
+                _require_int(token_id, "token_id")
+            if self.block_hashes != ():
+                raise ValueError("restore plans carry no hashes")
         elif self.kind == "archive":
             self._validate_tokens()
             if not self.pages:
                 raise ValueError("pages must be a non-empty tuple")
         else:
             raise ValueError("kind must be 'archive' or 'restore'")
+        if type(self.group_layers) is not tuple:
+            raise ValueError("group_layers must be a tuple")
+        grouped: set[str] = set()
+        for group in self.group_layers:
+            if type(group) is not tuple or not group:
+                raise ValueError("group_layers must contain non-empty tuples")
+            for layer_name in group:
+                _require_name(layer_name, "layer_name")
+                if layer_name in grouped:
+                    raise ValueError("a layer may be in one layer group")
+                grouped.add(layer_name)
         seen = set()
         for page in self.pages:
             if type(page) is not ArchivePage:

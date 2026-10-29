@@ -79,6 +79,18 @@ class BlockHashToBlockMap:
             self._unexpected_blocks_type(blocks)
         return None
 
+    def get_all_blocks(self, key: BlockHashWithGroupId) -> list[KVCacheBlock]:
+        """Get every block cached under the given block hash key."""
+        blocks = self._cache.get(key)
+        if blocks is None:
+            return []
+        if isinstance(blocks, KVCacheBlock):
+            return [blocks]
+        if isinstance(blocks, dict):
+            return list(blocks.values())
+        self._unexpected_blocks_type(blocks)
+        return []
+
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """
         Checks whether the key maps to the given block ID.
@@ -910,6 +922,27 @@ class BlockPool:
             return False
 
         self._emit_block_removed_events(evicted_hashes)
+        return True
+
+    def uncache_if_duplicate(self, block: KVCacheBlock) -> bool:
+        """Uncache ``block`` if another block is cached under each of its keys.
+
+        Its hashes stay cached, so no removal events are emitted.
+
+        Returns:
+            True if the block was uncached.
+        """
+        keys = [
+            *((block.block_hash,) if block.block_hash is not None else ()),
+            *self.cached_block_hashes_by_block.get(block.block_id, ()),
+        ]
+        if not keys or any(
+            len(self.cached_block_hash_to_block.get_all_blocks(key)) < 2 for key in keys
+        ):
+            return False
+        if self.metrics_collector:
+            self.metrics_collector.on_block_evicted(block, self.namespace_id)
+        self._remove_cached_block_hashes(block)
         return True
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:

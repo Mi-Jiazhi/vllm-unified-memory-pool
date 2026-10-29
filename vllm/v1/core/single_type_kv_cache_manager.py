@@ -2196,6 +2196,60 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
     def __init__(self, kv_cache_spec: SlidingWindowSpec, **kwargs) -> None:
         super().__init__(kv_cache_spec, **kwargs)
         self.sliding_window = kv_cache_spec.sliding_window
+        # When set (a consumer exporting generated prefixes), each request keeps
+        # the window tail ending at its latest boundary past the prompt that is
+        # a multiple of this many tokens, so a prefix up to that boundary can
+        # still be exported when the request finishes.
+        self.export_tail_alignment = 0
+        self._export_tails: dict[str, tuple[int, int]] = {}
+
+    def remove_skipped_blocks(
+        self,
+        request_id: str,
+        total_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> None:
+        alignment = self.export_tail_alignment
+        if not alignment or num_prompt_tokens is None:
+            super().remove_skipped_blocks(
+                request_id, total_computed_tokens, num_prompt_tokens
+            )
+            return
+        blocks = self.req_to_blocks.get(request_id)
+        num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
+        if not blocks or num_skipped_tokens <= 0:
+            return
+        end = min(num_skipped_tokens // self.block_size, len(blocks))
+        boundary = total_computed_tokens // alignment * alignment
+        tail = (0, 0)
+        if boundary > num_prompt_tokens:
+            tail_end = boundary // self.block_size
+            need = self._contiguous_blocks_for_hit(
+                self.sliding_window, self.block_size, False
+            )
+            tail = (max(0, tail_end - need), tail_end)
+        previous = self._export_tails.get(request_id)
+        if previous is not None and previous != tail:
+            # A superseded tail sits between freed blocks, where the backward
+            # range walk below would stop before reaching it.
+            stale = [
+                index
+                for index in range(previous[0], min(previous[1], end))
+                if not tail[0] <= index < tail[1] and blocks[index] != self._null_block
+            ]
+            for index in reversed(stale):
+                self._remove_blocks_in_range(request_id, index, index + 1)
+        if tail[1] > tail[0]:
+            self._export_tails[request_id] = tail
+            self._remove_blocks_in_range(request_id, 0, min(end, tail[0]))
+            self._remove_blocks_in_range(request_id, tail[1], end)
+        else:
+            self._export_tails.pop(request_id, None)
+            self._remove_blocks_in_range(request_id, 0, end)
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._export_tails.pop(request_id, None)
+        return super().pop_blocks_for_free(request_id)
 
     @classmethod
     def _contiguous_blocks_for_hit(

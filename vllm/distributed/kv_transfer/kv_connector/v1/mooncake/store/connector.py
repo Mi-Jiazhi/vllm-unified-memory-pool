@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorWorkerMetadata,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -200,6 +201,24 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
 
+    def on_unified_kv_finalized(self, prefix: object) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.on_unified_kv_finalized(prefix)  # type: ignore[arg-type]
+
+    def update_connector_worker_meta(
+        self, worker_meta: KVConnectorWorkerMetadata | None
+    ) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.update_connector_worker_meta(worker_meta)
+
+    def has_pending_push_work(self) -> bool:
+        # Keeps the engine stepping until workers report exports finished,
+        # which is what releases their pinned blocks.
+        return (
+            self.connector_scheduler is not None
+            and self.connector_scheduler.has_pending_exports()
+        )
+
     def request_finished(
         self,
         request: Request,
@@ -305,6 +324,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def get_block_ids_with_load_errors(self) -> set[int]:
         assert self.connector_worker is not None
         return self.connector_worker.get_block_ids_with_load_errors()
+
+    def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
+        assert self.connector_worker is not None
+        return self.connector_worker.build_connector_worker_meta()
 
     def get_kv_connector_kv_cache_events(
         self,

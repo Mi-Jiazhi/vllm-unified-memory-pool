@@ -157,8 +157,27 @@ def get_next_client(app, service_type: str):
         raise ValueError(f"Unknown service type: {service_type}")
 
 
+def store_generated(api: str, req_data: dict) -> bool | None:
+    """Whether a later turn will repeat this turn's output (Unified KV store).
+
+    Chat-mode templates keep past answers, and so do tool-calling ones (with
+    their reasoning); thinking-mode templates drop past reasoning. None when
+    the request has no messages to judge by.
+    """
+    if api != "/chat/completions":
+        return None
+    if req_data.get("tools"):
+        return True
+    kwargs = req_data.get("chat_template_kwargs") or {}
+    return not (kwargs.get("thinking") or kwargs.get("enable_thinking"))
+
+
 async def send_request_to_service(
-    client_info: dict, endpoint: str, req_data: dict, request_id: str
+    client_info: dict,
+    endpoint: str,
+    req_data: dict,
+    request_id: str,
+    store_generated: bool | None = None,
 ):
     """
     Send a request to a service using a client from the pool.
@@ -172,6 +191,8 @@ async def send_request_to_service(
         "remote_host": None,
         "remote_port": None,
     }
+    if store_generated is not None:
+        req_data["kv_transfer_params"]["ukv_store_generated"] = store_generated
     req_data["stream"] = False
     req_data["max_tokens"] = 1
     if "max_completion_tokens" in req_data:
@@ -249,10 +270,11 @@ async def _handle_completions(api: str, request: Request):
 
         # Get the next prefill client in round-robin fashion
         prefill_client_info = get_next_client(request.app, "prefill")
+        keep_output = store_generated(api, req_data)
 
         # Send request to prefill service
         response = await send_request_to_service(
-            prefill_client_info, api, req_data, request_id
+            prefill_client_info, api, req_data, request_id, keep_output
         )
 
         # Extract the needed fields
@@ -276,6 +298,8 @@ async def _handle_completions(api: str, request: Request):
                     f"missing={missing!r}"
                 )
         if kv_transfer_params:
+            if keep_output is not None:
+                kv_transfer_params["ukv_store_generated"] = keep_output
             req_data["kv_transfer_params"] = kv_transfer_params
         req_data["stream"] = original_stream
 
