@@ -3148,7 +3148,6 @@ class NixlBaseConnectorWorker:
             snapshot_slots,
             swap_packed_slots,
         )
-        from vllm.v1.unified_kv.config import get_unified_kv_config
 
         state = self._c4a_permute_state
         if state is None:
@@ -3159,7 +3158,6 @@ class NixlBaseConnectorWorker:
             )
             return ()
         geometry, storage, regions = state
-        writable_tail = get_unified_kv_config().writable_prompt_tail
         ranks = self._gather_unified_kv_c4a_topk(
             {
                 request_id: {
@@ -3183,7 +3181,6 @@ class NixlBaseConnectorWorker:
                 warm_pages_by_layer = geometry.finalize_partial_warm_pages(
                     topk_by_layer,
                     num_prompt_tokens=spec.num_prompt_tokens,
-                    writable_tail=writable_tail,
                 )
                 plan = plan_c4a_permutation(
                     warm_pages_by_layer, spec.num_pages, spec.first_private_page

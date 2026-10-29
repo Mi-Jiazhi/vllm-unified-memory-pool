@@ -27,6 +27,10 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+from vllm.v1.unified_kv.config import (
+    default_prefix_cache_retention_interval,
+    get_unified_kv_config,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -405,12 +409,17 @@ def make_store_coordinator(
         if spec_cfg is not None and callable(getattr(spec_cfg, "use_eagle", None))
         else False
     )
+    retention_interval = envs.VLLM_PREFIX_CACHE_RETENTION_INTERVAL
+    if retention_interval is None:
+        retention_interval = default_prefix_cache_retention_interval(
+            get_unified_kv_config(), scheduler_block_size
+        )
     return MooncakeStoreCoordinator(
         groups,
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         use_eagle=use_eagle,
-        retention_interval=envs.VLLM_PREFIX_CACHE_RETENTION_INTERVAL,
+        retention_interval=retention_interval,
     )
 
 

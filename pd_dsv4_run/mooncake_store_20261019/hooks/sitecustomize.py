@@ -14,8 +14,12 @@ UKV_LOOKUP_TRACE=1  log each long request's producer-local prefix lookup:
                   the hit, and per full-attention group where its chain stops
                   (key absent, or cached only in blocks still referenced, with
                   their export pins), plus the window tails at that boundary.
-UKV_FORCE_TAIL_COLD=1  experiment: UnifiedKVConfig.writable_prompt_tail is
-                  False, so a partial last prompt page is not forced warm.
+UKV_FORCE_TAIL_COLD=1  experiment: a partial last prompt page is not forced
+                  warm (score_topk warm sets only, the DSV4 policy).
+UKV_TAIL_TRACE=1  with UNIFIED_KV_MISS_TRACE_STEADY=1 on the consumer: every
+                  traced request also records "tail_sel", its selected
+                  compressed ids in the decode-written part of the partial
+                  last prompt page ([ceil(prompt / 4), page end)).
 UKV_TAIL_WARM_ADD=1  experiment: a forced-warm partial last page is added to
                   the warm set instead of replacing its lowest-score page.
 UKV_LOOKUP_TRACE=light  the same lookups, but only the state of three pages
@@ -384,7 +388,44 @@ def _patch_lookup(module):
 
 
 def _patch_tail_cold(module):
-    module.UnifiedKVConfig.writable_prompt_tail = property(lambda self: False)
+    original = module._score_topk_batch
+
+    def _score_topk_batch(topks, num_pages, storage_page_size, *, tail_warm, **kw):
+        return original(topks, num_pages, storage_page_size, tail_warm=False, **kw)
+
+    module._score_topk_batch = _score_topk_batch
+
+
+def _patch_tail_trace(module):
+    cls = module.DeepseekV4FlashMLAAttention
+    original = cls._collect_miss_trace
+
+    def _collect_miss_trace(self, **kw):
+        record = original(self, **kw)
+        count = kw["num_decode_tokens"]
+        page = kw["block_size"]
+        toks = kw["topk_indices"][:count].tolist()
+        rows = kw["token_to_req"][:count].tolist()
+        valid = kw["is_valid"][:count].tolist()
+        request_ids, prompt_lens = kw["request_ids"], kw["prompt_lens"]
+        selected: dict[str, set[int]] = {}
+        for row in range(count):
+            index = rows[row]
+            if not valid[row] or index >= kw["num_decodes"]:
+                continue
+            request_id = request_ids[index]
+            first = int(prompt_lens[index]) if prompt_lens is not None else 0
+            if request_id is None or first % page == 0:
+                continue
+            end = (first // page + 1) * page
+            selected.setdefault(request_id, set()).update(
+                tok for tok in toks[row] if first <= tok < end
+            )
+        for request in record["requests"]:
+            request["tail_sel"] = sorted(selected.get(request["request_id"], ()))
+        return record
+
+    cls._collect_miss_trace = _collect_miss_trace
 
 
 def _patch_tail_add(module):
@@ -674,7 +715,9 @@ if _LAYOUT or _SHA_DIR:
 if _LOOKUP_TRACE:
     _TARGETS[_MANAGER_MODULE].append(_patch_lookup)
 if os.environ.get("UKV_FORCE_TAIL_COLD") == "1":
-    _TARGETS["vllm.v1.unified_kv.config"].append(_patch_tail_cold)
+    _TARGETS["vllm.v1.unified_kv.c4a_permutation"].append(_patch_tail_cold)
+if os.environ.get("UKV_TAIL_TRACE") == "1":
+    _TARGETS["vllm.models.deepseek_v4.nvidia.flashmla"].append(_patch_tail_trace)
 if os.environ.get("UKV_TAIL_WARM_ADD") == "1":
     _TARGETS["vllm.v1.unified_kv.c4a_permutation"].append(_patch_tail_add)
 if os.environ.get("UKV_EVICT_TRACE") == "1":

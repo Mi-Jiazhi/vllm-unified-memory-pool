@@ -574,12 +574,12 @@ def test_restore_only_consumer_registers_no_source_mirror(freeze_case):
     ("archive_enabled", "prompt_tokens", "budget", "expected"),
     [
         (True, 130, 2, [0, 2]),
-        (False, 130, 2, [0, 1]),
+        (False, 130, 2, [0, 2]),
         (True, 192, 2, [0, 1]),
         (True, 130, 1, [2]),
     ],
 )
-def test_archive_handoff_keeps_writable_prompt_tail_within_budget(
+def test_handoff_keeps_partial_prompt_tail_warm_within_budget(
     monkeypatch, archive_enabled, prompt_tokens, budget, expected
 ):
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (

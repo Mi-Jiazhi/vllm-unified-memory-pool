@@ -35,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 from vllm.v1.unified_kv.bundle_allocator import C4ABundleAllocator
 from vllm.v1.unified_kv.config import (
+    default_prefix_cache_retention_interval,
     get_unified_kv_config,
     use_c4a_bundle_allocator,
     use_packed_region_split,
@@ -279,6 +280,10 @@ class KVCacheCoordinator(ABC):
         _validate_prefix_cache_retention_interval(
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
+        if self.retention_interval is None:
+            self.retention_interval = default_prefix_cache_retention_interval(
+                unified_kv_config, self.scheduler_block_size
+            )
 
         # Packed regions reuse one block's byte range and rely on block
         # ownership to keep them apart, so an aliasing bug shows up as two

@@ -2,7 +2,7 @@
 
 2026-10-19 起草，同日按用户决定更新（§7）。前置工作：`pd_dsv4_run/PLAN_producer_prefix_cache_fix.md`（PC1 精确作废 + restore，已完成，未提交）。本文自包含，供新 session 接手执行。
 
-**执行现状（2026-10-19，详见 §9）**：M1（T0–T6）已实现并在 8×H20 上端到端验证：store 命中长度与本地 APC 相同，同实例与跨实例的字节核对 0 不同，精度在 A/A 内，TPOT 不变、TTFT/吞吐代价 <1%，store 命中的 TTFT 比重算低 79–86%；导出率在常规与顺序压力下 100%，并发压力下约 55%。实现与本文原设计有三处有意的偏离（§9.2）。M2（T7–T10）已实现并验证，见 §9.7、交接见 §9.9。2026-10-20：压力下第二轮本地复用消失的根因已查清（dense 窗口尾块保留 + prefill 临时分配的 LRU 驱逐，不是尾页强制 warm），见 §9.10。
+**执行现状（2026-10-19，详见 §9）**：M1（T0–T6）已实现并在 8×H20 上端到端验证：store 命中长度与本地 APC 相同，同实例与跨实例的字节核对 0 不同，精度在 A/A 内，TPOT 不变、TTFT/吞吐代价 <1%，store 命中的 TTFT 比重算低 79–86%；导出率在常规与顺序压力下 100%，并发压力下约 55%。实现与本文原设计有三处有意的偏离（§9.2）。M2（T7–T10）已实现并验证，见 §9.7、交接见 §9.9。2026-10-20：压力下第二轮本地复用消失的根因已查清（dense 窗口尾块保留 + prefill 临时分配的 LRU 驱逐，不是尾页强制 warm），见 §9.10；store export 的 P 改为默认只在 replay 边界保留窗口尾块、并修了 prompt 恰好落在边界时丢末尾尾块的问题，压力下第二轮本地复用 8/8、导出覆盖 99%，见 §9.11。之后：partial 尾页对所有部署强制 warm（不强制时 D 每步从 P 读到陈旧的 decode 写入项，§9.12）；窗口尾块默认改为每 4096 token 一处（共享前缀最多少命中 4,095 token，压力下与只留 replay 边界相当，§9.13）。
 
 **目标**：P/D 分离 + unified KV（conserve pool）下，把一个请求结束后的完整前缀（prompt，以及可复用的生成内容）写进 Mooncake store，使后续请求（包括其他 P 实例，含 TP 规模不同的实例，§3.9）从 store 命中，减少 prefill 计算。
 
@@ -395,8 +395,8 @@ store 关的两次启动（PB、PB2）给出 A/A 范围：TTFT 12.52–12.54 s�
 - Mooncake TCP 传输在 vLLM worker 内多 rank 并发时不可靠，生产上需用 RDMA。
 - unified KV 下的跨 TP 验证受单机 8 卡限制（§9.1 ⑤）。
 - 12K 测试 prompt 是近似平局，不能作为精度回归证据（前置计划 §5.5 同）。
-- **（M2 发现，基础行为，未改）partial 尾页可能是冷页**：handoff 只在需要"D 的追加写必须落地"时才强制 partial 尾页 warm（原来只有 archive，M2 加上 store export，§9.7.2 第 4 条）。两者都关时尾页可能留在 P，D 的行表项是远端哨兵（−1），decode 写进这一页的生成 token（最多 63 个）的 C4A KV 落到负 slot 被跳过；D 之后的稀疏注意力若选中这些压缩位置，读到的是 P 上这一页的旧字节。PR5 中 33 个带生成边界的 restore 有 31 个是这种情况，即这类部署下大多数请求都受影响。是否对所有部署都强制尾页 warm，需要单独决定。
-- 并发 + 内存压力下仍有约 12% 的请求整体导不出（§9.7.5）：生成内容没有跨过下一个 256 边界、且 prompt 边界处的 SWA 尾块在 P 上已被重新分配。D 从来不持有这些尾块（handoff 只给 D 最后 128 token 的窗口），无法补写。要补上，需要 P 在 handoff 后继续持有 prompt 边界的窗口尾块直到 restore。
+- **（M2 发现，基础行为，未改）partial 尾页可能是冷页**：handoff 只在需要"D 的追加写必须落地"时才强制 partial 尾页 warm（原来只有 archive，M2 加上 store export，§9.7.2 第 4 条）。两者都关时尾页可能留在 P，D 的行表项是远端哨兵（−1），decode 写进这一页的生成 token（最多 63 个）的 C4A KV 落到负 slot 被跳过；D 之后的稀疏注意力若选中这些压缩位置，读到的是 P 上这一页的旧字节。PR5 中 33 个带生成边界的 restore 有 31 个是这种情况，即这类部署下大多数请求都受影响。是否对所有部署都强制尾页 warm，需要单独决定。（2026-10-20：已改为所有部署都强制，§9.12。）
+- 并发 + 内存压力下仍有约 12% 的请求整体导不出（§9.7.5）：生成内容没有跨过下一个 256 边界、且 prompt 边界处的 SWA 尾块在 P 上已被重新分配。D 从来不持有这些尾块（handoff 只给 D 最后 128 token 的窗口），无法补写。要补上，需要 P 在 handoff 后继续持有 prompt 边界的窗口尾块直到 restore。（2026-10-20：store export 的 P 默认只在 replay 边界保留窗口尾块后，这些尾块不再被挤掉，同一负载下导不出的降到 1/72，§9.11。）
 - 聊天模式第二轮的首 token 在本测试集上是"I / The"的近似平局：即使只复用 prompt（V0），store 命中与完整 prefill 的首 token TV 也有 0.50/0.72。精度结论只能说"在同一噪声范围内"，样本量小。
 - 带工具的思考模式要求客户端把上一轮的 reasoning 与回答分开回传（`reasoning` 字段）；本部署没有 reasoning parser，driver 按 `</think>` 自己切分。
 - 生成导出的窗口尾块按整块 payload 写（C128 state 每组 16 页），一次带生成边界的 restore 的 D 写入约 90 MB（普通 restore 约 27 MB），RDMA 上约几毫秒，未见对 TTFT 的影响。
@@ -557,7 +557,7 @@ chat 第二轮首 token 是"I / The"的近似平局，只复用 prompt 也有同
 |---|---|
 | 多轮聊天、带工具：第二轮 P 侧命中比 M1 多出回答长度（对齐向下） | 达到（上表全部） |
 | 不带工具的思考模式不保存生成部分 | 达到 |
-| 内存压力下导出率接近 100% | 部分：55% → 82–88%；剩余为 SWA prompt 尾块丢失，D 无法补写 |
+| 内存压力下导出率接近 100% | 部分：55% → 82–88%；剩余为 SWA prompt 尾块丢失，D 无法补写。2026-10-20 改为稀疏窗口尾块后达到：99%（71/72，§9.11） |
 | 字节核对 0 不同 | 达到（store 往返、加载页 vs 首次 prefill） |
 | 精度在 A/A 内 | 与"只复用 prompt"同一噪声范围，样本小 |
 | TPOT 不变；TTFT / 吞吐代价 2% 以内 | 达到：TTFT +1.9%、吞吐 −1.6%（相对 store 关，PA11） |
@@ -583,9 +583,11 @@ chat 第二轮首 token 是"I / The"的近似平局，只复用 prompt 也有同
 | `combo_driver.py` | 一次启动里依次跑多个 driver |
 | `analyze_export.py <run> [<base_run>]` | 命中表、导出/restore 统计、字节核对（可跨实例）、store 往返、TV |
 | `bench_store_keys.py` | Mooncake 传输的离线微基准（TCP/RDMA、批大小、混合值大小） |
-| `hooks/sitecustomize.py` | `UKV_MC_LAYOUT=1` 打印布局；`UKV_MC_SHA=<dir>` 记录 put/get 的 SHA（带时间戳）；`UKV_MC_RANKSHA=1` 各 rank 全量哈希；`UKV_LOOKUP_TRACE=1` / `light` 记录 P 本地 lookup 断在哪一页、为什么（`light` 只看三页，几乎不改变调度时序）；`UKV_EVICT_TRACE=1` 记录长请求的 replay key 被哪条路径、哪个请求去掉（`UKVWATCH` / `UKVEVICT` / `UKVFREE`，lookup 行带上对应的第一轮请求与它死掉的 key），`UKV_TRACE_MIN_TOKENS` 改长请求阈值（单测用）；实验开关 `UKV_FORCE_TAIL_COLD=1`、`UKV_TAIL_WARM_ADD=1` |
+| `hooks/sitecustomize.py` | `UKV_MC_LAYOUT=1` 打印布局；`UKV_MC_SHA=<dir>` 记录 put/get 的 SHA（带时间戳）；`UKV_MC_RANKSHA=1` 各 rank 全量哈希；`UKV_LOOKUP_TRACE=1` / `light` 记录 P 本地 lookup 断在哪一页、为什么（`light` 只看三页，几乎不改变调度时序）；`UKV_EVICT_TRACE=1` 记录长请求的 replay key 被哪条路径、哪个请求去掉（`UKVWATCH` / `UKVEVICT` / `UKVFREE`，lookup 行带上对应的第一轮请求与它死掉的 key），`UKV_TRACE_MIN_TOKENS` 改长请求阈值（单测用）；`UKV_TAIL_TRACE=1`（配合 D 的 `UNIFIED_KV_MISS_TRACE_STEADY=1`）每个 trace 记录加 `tail_sel`：选中的 partial 尾页 decode 写入部分的压缩 id；实验开关 `UKV_FORCE_TAIL_COLD=1`（partial 尾页不强制 warm，即 §9.12 之前的默认；只作用于 score_topk）、`UKV_TAIL_WARM_ADD=1` |
+| `analyze_tail.py <run>...` | `UKV_TAIL_TRACE` 运行的 partial 尾页陈旧读：尾页是否被 miss、从 P 读到 decode 写入项的步数（远端陈旧读）、换入后读到陈旧项的步数 |
+| `../apc_restore_20261018/concurrency_driver.py` | 新增 `prefixseq:N:tokens:suffix`（同一文档 + 各自不同的后缀文档与问题，顺序发两轮，每行记自己的 P 本地命中）；`UKV_CC_SEQ_SETTLE_S`（顺序请求之间等待，让上一个请求的 P 块释放）、`UKV_CC_PREFIX_DOC_MIN`（共享文档取自至少这么长的文档，避开其他场景用的文档） |
 | `analyze_evict.py <run>...` | `UKV_EVICT_TRACE` 运行的汇总：各轮命中、第二轮每个 lookup 对应的第一轮请求与死掉的 key、第一轮 replay key 按（时段、路径、发起方、key 类）的移除计数、释放时的空闲块 |
-| `queue_*.sh` | 本轮的排队脚本（`queue_ev.sh`、`queue_ev2.sh` 是 §9.10 的 EV1–EV7） |
+| `queue_*.sh` | 本轮的排队脚本（`queue_ev.sh`、`queue_ev2.sh` 是 §9.10 的 EV1–EV7，`queue_ev3.sh` 是 §9.11 的 EV8、m2_v8、EV9、PA12，`queue_tail_rt.sh` 是 §9.12–9.13 的 TREF / TAILC / TAILW / PBW / PBC / RT*，`queue_ps.sh`、`queue_ps2.sh`、`queue_rtdef.sh` 是 §9.13 的 PS* / PSb* / RTdef） |
 
 注意：运行中不要原地编辑正在执行的 bash 脚本（bash 按偏移增量读取，M1b 第一次就因此作废）；启动前确认 shell 里没有残留的 `CUDA_VISIBLE_DEVICES`（MPS 守护进程会继承它，客户端只看到一张卡）；`PAGE_HASH_ALL` 会让 TTFT 数字失真，只用于字节核对（`UNIFIED_KV_PAGE_HASH=1` 与 `_ALL` 要同时开）。
 
@@ -601,9 +603,9 @@ chat 第二轮首 token 是"I / The"的近似平局，只复用 prompt 也有同
 
 工作区没有未提交的代码；运行目录（`mooncake_store_20261019/` 下的 `PR*`、`PA*`、`m2_*`）只在本地。GPU 空闲，没有在跑的任务；Mooncake master / pool owner 可能还在 :50051 / :50052（`run_pd.sh` 带 `UKV_STORE_FRESH=1` 会重启它们）。
 
-**当前默认行为**（store=1 的 `run_pd.sh`）：两端 `UNIFIED_KV_STORE_EXPORT=1`；`UNIFIED_KV_STORE_GENERATED=auto`（proxy 标志 > 模板启发式）；`UNIFIED_KV_STORE_EXPORT_SHARE=1`（共享，钉不住时退回复制）；store export 开启时 partial 尾页在 warm 预算内强制 warm（`writable_prompt_tail`）。
+**当前默认行为**（store=1 的 `run_pd.sh`）：两端 `UNIFIED_KV_STORE_EXPORT=1`；`UNIFIED_KV_STORE_GENERATED=auto`（proxy 标志 > 模板启发式）；`UNIFIED_KV_STORE_EXPORT_SHARE=1`（共享，钉不住时退回复制）；store export 开启时 partial 尾页在 warm 预算内强制 warm（`writable_prompt_tail`）；2026-10-20 起 store export 的 P 只在 replay 边界保留窗口尾块（`UNIFIED_KV_STORE_EXPORT_SPARSE_TAILS=1`，`VLLM_PREFIX_CACHE_RETENTION_INTERVAL` 设置时以它为准，§9.11）。（2026-10-20 再改：partial 尾页对所有部署都强制 warm，`writable_prompt_tail` 已删除，§9.12；store export 的 P 默认在 replay 边界之外每 4096 token 再保留一处窗口尾块，§9.13。）
 
-**验收**：见 §9.7.6。达到：多轮 / 工具第二轮命中到回答边界、思考模式不保存生成部分、字节一致、精度在只复用 prompt 的噪声范围内、性能 2% 以内。未达到：压力下导出率 82–88%（不是接近 100%）、压力下第二轮的 P 本地复用、跨 TP。
+**验收**：见 §9.7.6。达到：多轮 / 工具第二轮命中到回答边界、思考模式不保存生成部分、字节一致、精度在只复用 prompt 的噪声范围内、性能 2% 以内。未达到：压力下导出率 82–88%（不是接近 100%）、压力下第二轮的 P 本地复用、跨 TP。（2026-10-20：前两项已达到——导出率 99%、第二轮本地复用 8/8，§9.11；剩跨 TP。）
 
 **下一步（按顺序）**：
 
@@ -686,7 +688,117 @@ UKV_DRIVER=$PWD/combo_driver.py bash run_pd.sh <name> 1 1 0 1 1 UKV_STORE_FRESH=
 
 **下一步**（替代 §9.9 的第 1–3 条）：
 
-1. 修上面的 B 处尾块，再把 store export 部署的默认保留改为稀疏（`0`，或粗粒度如 4096），重跑 EV5 的负载。验收：生成导出不再放弃、第二轮命中到回答边界、第一轮 replay key 在 D 结束前不被去掉。
-2. 量稀疏保留的代价：顺序到达的共享文档负载（需要给 driver 加场景）、无复用负载的 TTFT / 吞吐（`perf_driver.py`，与 PA11 对照）。
-3. §9.9 第 2 条（P 在 handoff 后持有边界尾块直到 restore）是否还需要，等第 1 条的结果再定。
-4. partial 尾页是否对所有部署强制 warm，与压力下的本地复用无关，可以按 §9.6 的正确性问题单独决定。
+1. ~~修上面的 B 处尾块，再把 store export 部署的默认保留改为稀疏，重跑 EV5 的负载~~：已完成（2026-10-20），见 §9.11，三项验收都达到。
+2. 量稀疏保留的代价：顺序到达的共享文档负载（需要给 driver 加场景）、无复用负载的 TTFT / 吞吐（`perf_driver.py`，与 PA11 对照）。（无复用负载已量：PA12 与 PA11 在噪声内，§9.11；顺序共享文档未量。）
+3. §9.9 第 2 条（P 在 handoff 后持有边界尾块直到 restore）是否还需要，等第 1 条的结果再定。（§9.11：同一负载下 72 个请求只有 1 个导不出、第一轮 replay key 不再被分配路径去掉，暂不需要。）
+4. partial 尾页是否对所有部署强制 warm，与压力下的本地复用无关，可以按 §9.6 的正确性问题单独决定。（已改为强制，§9.12。）
+
+### 9.11 稀疏窗口尾块成为 store export 的默认（2026-10-20）
+
+**原理**。稀疏保留（只在 replay 边界登记窗口尾块）里，"replay 边界"原来只有一个：`(num_prompt_tokens − 1)` 向下对齐，即同一 prompt 精确重放能命中的位置。prompt 恰好落在对齐边界上时，另一个有用的位置——prompt 末尾，下一轮扩展这个 prompt 时命中的位置——就没有尾块。普通请求很少恰好落在边界上，但生成导出的合成请求总是（它的 prompt 是原 prompt + 生成到 B），所以 §9.10 里稀疏保留让生成导出全部钉不住。修法是 prompt 落在边界上时两处都保留（多一组尾块）。
+
+**代码**：
+
+| 位置 | 改动 |
+|---|---|
+| `vllm/v1/core/single_type_kv_cache_manager.py` | `SlidingWindowManager` 与 `MambaManager` 的 `reachable_block_mask`：稀疏保留时，replay 边界取 `{(P − 1) // A × A, P // A × A}` 两处 |
+| `vllm/v1/unified_kv/config.py` | `store_export_sparse_tails`（`UNIFIED_KV_STORE_EXPORT_SPARSE_TAILS`，默认开）；`default_prefix_cache_retention_interval`：producer APC + store export + 该开关时为 `0`，否则 `None`（dense） |
+| `vllm/v1/core/kv_cache_coordinator.py`、`mooncake/store/coordinator.py` | `VLLM_PREFIX_CACHE_RETENTION_INTERVAL` 未设时用上面的默认，两处取值一致 |
+
+D 不受影响（没有 producer APC）。不开 store export 的 unified KV producer 仍是 dense，虽然 §9.10 的机制同样适用于它们；要用稀疏需显式设 `VLLM_PREFIX_CACHE_RETENTION_INTERVAL=0`。
+
+**测试**：`test_prefix_caching.py` 三个稀疏保留用例的期望改为同时保留 prompt 末尾（prompt 恰好落在边界上），并加"扩展这个 prompt 的请求命中到末尾"的断言；`test_mamba_reachable_block_mask_sparsifies_retention` 加不落在边界上时不变的断言；新增 `test_store_export_producer_defaults_to_replay_boundary_tails`（默认 0、开关关掉为 dense、不开 store export 为 dense、显式值优先）与 `test_config.py::test_store_export_producer_defaults_to_sparse_window_tails`。CPU 回归（`regress.sh`，`tests/v1/unified_kv` + `tests/v1/core`）：1,961 通过，失败集合与基线完全相同（88 个）。
+
+**端到端**（EV8、EV9 = EV5 的负载、不设任何保留变量；m2_v8 = m2_v7；PA12 = PA11）：
+
+| 运行 | 保留 | distinct 第二轮 | mt 第一轮 | mt 第二轮 | 第二轮在回答边界命中 | 最大缓存块 | 原请求 / 生成导出放弃 | 有 store 前缀 |
+|---|---|---|---|---|---|---|---|---|
+| EV7 | dense | 0 | 14,080 | 59,136 | — | 23.0K | 32 / 7 | 56/72（78%） |
+| EV5、EV6 | `=0`，未修 | 39K–85K | 60,928 | 93,184 | 否（停在 prompt 边界） | 8.3–8.8K | 3 / 47–49 | 69/72（96%） |
+| EV8 | 默认（修后） | 76,800 | 60,928 | 93,696 | 是（同 dense 的 EV1） | 10.2K | 4 / 0 | 71/72（99%） |
+| EV9 | 默认（修后） | 39,680 | 52,992 | 93,696 | 是 | 9.3K | 3 / 1 | 71/72（99%） |
+
+- 第一轮 replay key 在 D 上未结束时被分配路径去掉的个数：EV8、EV9 都是 0（dense 下 0–251）。分配路径去掉的 key 总数 42K–60K（dense 167K–225K）。
+- EV9 唯一放弃的生成导出是 `group=1`（C4A 页在派发前被重新分配，§9.7.2 第 1 条已知的共享版本情况），不是窗口尾块。
+- "有 store 前缀"按 §9.7.5 的口径（原请求或合成请求至少一个导出成功）；EV1–EV4（dense，无 shared 轮）为 50–82%。
+- m2_v8：chat / tools 第二轮 store 命中都到回答边界，thinking 只到 prompt 边界，与 m2_v7 相同；导出 0 放弃；store 往返 354,676 次 get 与最近一次 put 全部一致。32K tools 的命中 31,744 高于 driver 估的回答边界 31,488：driver 按"最后一个生成 token 没算 KV"估（`p1 + gen − 1`），而异步调度下在途的最后一步把它算了（§9.7.1 D 侧第 2 条），`p1 + gen = 31,744` 正好落在边界上，正是这次修的情况；store 命中要求 token 哈希链一致，首 token TV 0.002。
+- 性能（PA12 vs PA11，单次启动）：TTFT 12.80 / 12.75 s，TPOT 11.86 / 11.77 ms，吞吐 0.513 / 0.514 req/s，在噪声内；相对 store 关（PB2）TTFT +2.2%、吞吐 −1.7%（PA11 为 +1.9% / −1.6%）。单请求 store 命中 0.41 / 0.72 / 0.90 s、本地命中 0.32 / 0.57 / 0.72 s，与 PA11 相同。
+
+**下一步**：
+
+1. ~~顺序到达的共享文档负载~~：已量（2026-10-20），默认改为每 4096 token 一处窗口尾块，§9.13。
+2. 不开 store export 的 unified KV producer 是否也默认稀疏（§9.10 的机制与 store export 无关）。
+3. ~~partial 尾页是否对所有部署强制 warm~~：已改为强制（2026-10-20），§9.12。
+4. 跨 TP 验证需要多于 8 卡的环境。
+
+### 9.12 partial 尾页对所有部署强制 warm（2026-10-20）
+
+**原理**。部分驻留下，D 只持有 warm 页，冷页的行表项是远端哨兵。decode 往一个页里追加写时，若这一页是冷的，写入落到负 slot 被丢弃；之后读这些位置只能从 P 取，而 P 从来没有这些字节（它们只在 D 上被算过）。prompt 最后一页不满时，decode 的前几十个 token 正好写进这一页，所以它是否 warm 决定了这些位置的 KV 是否存在。D 的 native LRU 一直保护最后一个 prompt 页不被换出（`protected_tail_page`），但保护只对已驻留的页有效；冷页的读走每步的远端读，不会把页换入，所以这个洞从 handoff 起一直存在。
+
+原来只在 archive 或 store export 开启时强制这一页 warm（它们要读回这些字节）；其余部署（restore-only、纯 conserve、非 conserve 的部分驻留）由 score_topk 决定，而 prompt 刚越过页边界时这一页只有很少的 prompt 项、分数低，恰恰最容易是冷的，同时 decode 写入的项最多。
+
+**实验**（restore-only 部署：conserve + APC + 置换 + restore，不开 store；`accuracy_driver.py`，8 个 prompt 各两次、384 token；D 开 `UNIFIED_KV_MISS_TRACE_STEADY=1`、trace 层 2/16/42、`UKV_TAIL_TRACE=1`，`analyze_tail.py`）：TREF 所有页 warm（`UNIFIED_KV_RESIDENT_PAGE_RATIO=1.0`，参照）；TAILC 尾页不强制（`UKV_FORCE_TAIL_COLD=1`，即原来的默认）；TAILW 强制（新默认）。
+
+| 运行 | 尾页被 miss 的（请求, 层, rank） | 其中的 decode 步 | 从 P 读到 decode 写入项的步 |
+|---|---|---|---|
+| TREF | 0 / 204 | — | 0 |
+| TAILC | 32 / 204 | 12,288 | 12,088 |
+| TAILW | 0 / 204 | — | 0 |
+
+- 三次运行里约 97% 的 decode 步都选中了尾页的 decode 写入项（最近的压缩位置几乎总在 top-k 里），所以只要尾页是冷的，陈旧读几乎每步都发生。
+- TAILC 中受影响的是 16K、28K 两个 prompt（各两次）：尾页的 prompt 项只有 4 / 2 个（压缩后 4,020 % 16、7,010 % 16），decode 写入 12 / 14 个；层 2、16 在 4 个 rank 上都是冷的，层 42 不是。每一步都 miss（384/384），从未换入。12K prompt 的尾页有 15 个 prompt 项，本来就 warm。
+- 输出（与 TREF 比，首个不同 token / 之前的 top-5 TV 均值）：受影响的 4 个 decode，TAILC 为 4 / 0.136、27 / 0.100、4 / 0.165、5 / 0.213，TAILW 为 25 / 0.029、124 / 0.027、12 / 0.053、3 / 0.027（TV 均值 0.154 vs 0.034）；16K 第一次的答案 TREF / TAILW 为 D，TAILC 没有给出答案。其余 12 个 decode 两者都在跨实例噪声内（跨实例输出本来就在几十个 token 内分叉）。
+
+**性能**（restore-only，置换关，`perf_driver.py` distinct 32×16K、并发 8，同 PB2；单次启动）：
+
+| 运行 | 尾页 | TTFT | TPOT 均值 / p90 | 吞吐 |
+|---|---|---|---|---|
+| PB、PB2 | 旧代码（不强制） | 12.52–12.54 s | 11.87–12.18 / 12.48–12.73 ms | 0.522–0.523 req/s |
+| PBC | 不强制 | 12.54 s | 11.89 / 12.62 ms | 0.522 req/s |
+| PBW | 强制 | 12.54 s | 11.68 / 12.13 ms | 0.523 req/s |
+
+在 A/A 范围内。单请求 TTFT 也相同，只有 PBW 的 32K 本地命中一次是 0.67 s（其余三次约 0.51 s），单样本。
+
+**代码**：`finalize_warm_pages` 去掉 `writable_tail` 参数，partial 尾页一律强制 warm（替换分数最低的页，预算不变）；`ProducerLayerGeometry.finalize_partial_warm_pages`、`base_scheduler._finalize_producer_warm_pages`、`base_worker` 的置换路径不再传它；删除 `UnifiedKVConfig.writable_prompt_tail`。测试：`test_c4a_permutation.py` 的 legacy 对照去掉 archive 参数、尾页规则无条件；`test_archive_integration.py` 中 archive 关闭的用例改为同样强制（改名 `test_handoff_keeps_partial_prompt_tail_warm_within_budget`）；删除 `test_config.py` 中 `writable_prompt_tail` 的用例。
+
+顺带修了 D 侧稳态 miss trace 的一个问题：`flashmla.py` 里另一个 trace（`UNIFIED_KV_MISS_TRACE`）的按层步数字典与 `UNIFIED_KV_MISS_TRACE_STEPS` 的解析结果同名（`_MISS_TRACE_STEPS`），后者在 import 时被覆盖成空字典，`UNIFIED_KV_MISS_TRACE_STEADY=1` 从此只写 armed 事件、不记录任何步（8ef40c3be4 起）。字典改名为 `_MISS_TRACE_LAYER_STEPS`。
+
+### 9.13 窗口尾块默认每 4096 token 一处（2026-10-20）
+
+**原理**。稀疏保留只在 replay 边界登记窗口尾块时，一个请求只能在别的请求的 prompt 末尾（对齐后）命中。几个请求共享一段前缀、之后各不相同（同一文档不同问题、同一 system prompt 加不同输入）时，命中点在前一个请求的中间边界上，没有尾块就整段不中。每 I 个 token 留一处尾块，最多少命中 I − 1 个 token（平均约 I/2），代价是每个 prompt 多 L/I 组尾块（DSV4 每组约 96 块）；dense（I = 256）是这个区间的另一端，§9.10 已说明它在压力下的问题。
+
+**顺序共享前缀**（`prefixseq:6:<tokens>:3000`：同一文档（取自至少 36K token 的文档、截到 tokens）加各自不同的 3K 文档与问题，顺序发两轮，请求之间等 6 s；不加内存压力，store export 部署）：
+
+| 共享前缀 | dense | `=0` | 2048 | 4096 |
+|---|---|---|---|---|
+| 12,339 token（PS*） | 12,288 | 0 | 12,288 | 12,288 |
+| 14,958 token（PSb*） | 14,848 | 未跑（同一机制，应为 0） | 14,336 | 12,288 |
+
+表中是第一轮第 2–6 个请求的 P 本地命中（5 个请求都相同）；第一个请求 0，第二轮每个请求都命中到自己的 replay 边界（四种设置相同）。12,339 正好越过 12,288（2048 与 4096 的倍数），所以三种粗粒度相同；14,958 处 2048 少 512、4096 少 2,560 token。
+
+第一次放在压力负载末尾的 `prefixseq` 不可用：共享文档与 multiturn / abort 用的是同一篇，第一个请求就命中了 abort 轮留下的 replay 边界；请求之间没有等待，上一个请求在 P 上的块还没释放（restore 之后才释放），P 只允许命中空闲块，第二、三个请求在所有设置下都是 0。上表的运行加了等待、换了文档。
+
+**内存压力**（PR3 负载 + 末尾 `prefixseq:6:12000:3000`，置换开，`UKV_EVICT_TRACE`；RTdef 用 EV8 的场景列表、不设任何保留变量，即新默认）：
+
+| 运行 | 保留 | distinct 第二轮 | mt 第一轮 | mt 第二轮 | 有 store 前缀 | 原请求 / 生成导出放弃 | 最大缓存块 |
+|---|---|---|---|---|---|---|---|
+| RTD | dense | 0 | 0 | 0（0/8） | 56/68 | 28 / 3 | 27.5K |
+| RT0 | `=0` | 84,736 | 60,928 | 93,696（8/8） | 67/68 | 3 / 1 | 13.4K |
+| RT2048 | 2048 | 15,872 | 29,440 | 93,696（8/8） | 58/68 | 22 / 4 | 15.5K |
+| RT4096 | 4096 | 69,120 | 60,928 | 93,696（8/8） | 66/68 | 5 / 1 | 16.2K |
+| RTdef | 默认（4096） | 53,760 | 60,928 | 93,696（8/8） | 71/72 | 5 / 0 | 10.0K |
+
+- 所有稀疏设置下第一轮 replay key 都没有被分配路径在 D 结束前去掉，第二轮 8/8 都命中到回答边界（RTdef 与 EV8 逐请求相同）。
+- 2048 的原请求导出放弃 22 个，全部在 distinct 的两轮（16×8K 并发，约 128K token，超过 P 的约 100K）：一个 8K prompt 多 3 组尾块（约 290 块），16 个并发请求多约 4.6K 个缓存块，又开始挤掉 handoff 时释放的边界尾块；`=0` 的 6 次运行（EV5、EV6、EV8、EV9、RT0）都是 3–5 个，所以这是 2048 的真实代价，不是波动。4096 与 `=0` 相当。
+- distinct 第二轮与 mt 第一轮在稀疏设置下本来就波动大（`=0` 的运行里 39K–85K、53K–61K）。
+
+**决定**：store export 的 P 默认每 4096 token 一处窗口尾块（加 replay 边界）。共享前缀最多少命中 4,095 token；压力下与只留 replay 边界相当，而 2048 在最重的并发突发下导出覆盖明显下降。`VLLM_PREFIX_CACHE_RETENTION_INTERVAL` 仍可覆盖（`0` 只留 replay 边界，`2048` 等更细），`UNIFIED_KV_STORE_EXPORT_SPARSE_TAILS=0` 回到 dense。
+
+**代码**：`config.STORE_EXPORT_TAIL_INTERVAL = 4096`；`default_prefix_cache_retention_interval(config, scheduler_block_size)` 返回它，不是 `scheduler_block_size` 的倍数时退回 `0`；核心与 Mooncake 两处 coordinator 传入各自的 `scheduler_block_size`。测试：默认 4096、块大小不整除时为 0、开关关掉为 dense、显式值（含 `0`）优先。
+
+**CPU 回归**（`regress.sh`，含 §9.12 与本节的改动）：1,956 通过，失败集合与基线完全相同（88 个）；比 §9.11 少的 5 个是删掉 / 合并的尾页用例减去新增的默认值用例。
+
+**下一步**：
+
+1. 不开 store export 的 unified KV producer 是否也默认稀疏（§9.10 的机制与 store export 无关；这类部署在压力下同样会丢 handoff 时释放的边界尾块）。
+2. 跨 TP 验证需要多于 8 卡的环境。
