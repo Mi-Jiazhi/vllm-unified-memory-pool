@@ -75,7 +75,7 @@ def _common_plan(plan: ArchivePlan) -> tuple[Any, ...]:
     return tuple(
         getattr(plan, item.name)
         for item in fields(ArchivePlan)
-        if item.name not in ("tp_rank", "pages")
+        if item.name not in ("tp_rank", "pp_rank", "pages")
     )
 
 
@@ -129,7 +129,12 @@ class NixlArchiveScheduler:
         # Unlike the bounded tombstones, this guard lives as long as its original
         # request. An evicted tombstone cannot resurrect a still-held request.
         self._seen_requests: dict[tuple[str, int, int], str] = {}
-        self._tp_size = self.owner.vllm_config.parallel_config.tensor_parallel_size
+        parallel = self.owner.vllm_config.parallel_config
+        self._tp_size = parallel.tensor_parallel_size
+        self._pp_size = getattr(parallel, "pipeline_parallel_size", 1)
+        # One block id spans every pipeline stage: a transaction takes a plan
+        # and an event from every (pp, tp) worker, by its engine-wide rank.
+        self._world_size = self._pp_size * self._tp_size
         self._fingerprint = (
             archive_hash_fingerprint(self.owner.vllm_config)
             if self._archive_enabled
@@ -238,7 +243,6 @@ class NixlArchiveScheduler:
         if any(
             getattr(parallel, name, 1) != 1
             for name in (
-                "pipeline_parallel_size",
                 "decode_context_parallel_size",
                 "prefill_context_parallel_size",
             )
@@ -318,6 +322,8 @@ class NixlArchiveScheduler:
     def _check_remote_identity(self, params: dict[str, Any]) -> None:
         if type(params.get("tp_size")) is not int or params["tp_size"] != self._tp_size:
             raise ValueError("unequal_tp")
+        if params.get("pp_size", 1) != self._pp_size:
+            raise ValueError("unequal_pp")
         for name in ("remote_request_id", "remote_engine_id"):
             if type(params.get(name)) is not str or not params[name]:
                 raise ValueError("missing_remote_identity")
@@ -530,6 +536,10 @@ class NixlArchiveScheduler:
         """Start a generated-token archive; return the rejection reason if not."""
         assert self._manager is not None
         reason = self._unsupported(request)
+        if reason is None and self._pp_size > 1:
+            # Each stage's workers would find their own generated boundary
+            # from their own layers; nothing makes the stages agree on one.
+            reason = "pipeline_parallel_archive"
         if reason is None and self._fingerprint is None:
             reason = "unfixed_hash_seed"
         if reason is None and self._inflight("archive") >= self._max_inflight(
@@ -636,7 +646,7 @@ class NixlArchiveScheduler:
         if type(archive_id) is not str or not archive_id:
             return
         txn = self._transactions.get(archive_id)
-        if type(rank) is not int or not 0 <= rank < self._tp_size:
+        if type(rank) is not int or not 0 <= rank < self._world_size:
             if txn is not None:
                 self._cancel(txn, "invalid_rank")
             return
@@ -656,11 +666,11 @@ class NixlArchiveScheduler:
         if kind in ("offer", "offered"):
             try:
                 plan = ArchivePlan.from_wire(payload)
-                if (plan.archive_id, plan.tp_rank, plan.tp_size) != (
+                if (plan.archive_id, plan.worker_rank, plan.tp_size) != (
                     archive_id,
                     rank,
                     self._tp_size,
-                ):
+                ) or plan.pp_rank >= self._pp_size:
                     raise ValueError("event_identity_mismatch")
             except (ValueError, TypeError) as exc:
                 if txn is not None:
@@ -785,7 +795,7 @@ class NixlArchiveScheduler:
                 plan.pages
                 or spec["kind"] != "restore"
                 or any(
-                    item.name not in ("tp_rank", "pages")
+                    item.name not in ("tp_rank", "pp_rank", "pages")
                     and getattr(plan, item.name) != spec[item.name]
                     for item in fields(ArchivePlan)
                 )
@@ -797,6 +807,7 @@ class NixlArchiveScheduler:
                 item.name
                 not in (
                     "tp_rank",
+                    "pp_rank",
                     "num_tokens",
                     "pages",
                     "token_ids",
@@ -1093,7 +1104,7 @@ class NixlArchiveScheduler:
                     txn.synthetic = None
                 self._ack(txn, True)
             return
-        if len(txn.plans) != self._tp_size:
+        if len(txn.plans) != self._world_size:
             return
         try:
             if txn.kind == "restore":
@@ -1109,7 +1120,7 @@ class NixlArchiveScheduler:
             self._advance_transaction(txn)
 
     def _all_ranks(self, txn: _Transaction, kind: str) -> bool:
-        return all((kind, rank) in txn.events for rank in range(self._tp_size))
+        return all((kind, rank) in txn.events for rank in range(self._world_size))
 
     def _restore_original(self, plan: ArchivePlan) -> tuple[Request, Any]:
         original = self._requests.get(plan.producer_request_id)
@@ -1496,7 +1507,7 @@ class NixlArchiveScheduler:
             dict(
                 kind="ack",
                 archive_id=plan.archive_id,
-                plans={plan.tp_rank: plan.to_wire()},
+                plans={plan.worker_rank: plan.to_wire()},
                 committed=committed,
                 no_transfer=True,
                 reason=reason,

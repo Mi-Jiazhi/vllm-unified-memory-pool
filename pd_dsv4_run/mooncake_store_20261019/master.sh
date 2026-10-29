@@ -31,7 +31,11 @@ if port_open 50051 || port_open 50052; then
   exit 1
 fi
 
-setsid "$ROOT/.venv/bin/mooncake_master" --rpc_port 50051 \
+# Every client here dials 127.0.0.1. Binding 0.0.0.0 fails (and the master
+# exits 1 without a message) whenever some outgoing connection on the host
+# holds 50051 as its ephemeral local port.
+setsid "$ROOT/.venv/bin/mooncake_master" \
+  --rpc_address "${MOONCAKE_MASTER_RPC_ADDRESS:-127.0.0.1}" --rpc_port 50051 \
   >"$LOG_DIR/master.log" 2>&1 &
 wait_port 50051 || { echo "mooncake_master did not come up" >&2; exit 1; }
 setsid "$ROOT/.venv/bin/mooncake_client" --host 127.0.0.1 --port 50052 \

@@ -1630,7 +1630,7 @@ def test_lookup_key_prefixes_cover_dcp_rank_namespaces():
     worker.dcp_size = 4
     worker._init_lookup_key_prefixes()
 
-    assert worker._lookup_expected_per_key == 4
+    assert len(worker._lookup_key_prefixes[0]) == 4
     assert worker._lookup_key_prefixes[0] == (
         "test-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
         "test-model@tp_rank:1@pcp0@dcp1@pp_rank:0@group:0",
@@ -1647,7 +1647,7 @@ def test_lookup_key_prefixes_cover_pcp_rank_namespaces():
     worker.dcp_size = 1
     worker._init_lookup_key_prefixes()
 
-    assert worker._lookup_expected_per_key == 2
+    assert len(worker._lookup_key_prefixes[0]) == 2
     assert worker._lookup_key_prefixes[0] == (
         "test-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
         "test-model@tp_rank:0@pcp1@dcp0@pp_rank:0@group:0",

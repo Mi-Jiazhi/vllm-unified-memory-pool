@@ -249,6 +249,12 @@ class ChunkedTokenDatabase:
     def set_layer_slices(self, layer_slices: list[tuple[int, int, int]] | None):
         self.layer_slices = layer_slices
 
+    @property
+    def holds_layers(self) -> bool:
+        """False when another pipeline stage holds all of this group's layers:
+        this worker then neither puts nor gets the group's keys."""
+        return self.layer_slices is None or bool(self.layer_slices)
+
     def prepare_value(
         self, start: int, end: int, block_ids: list[int]
     ) -> tuple[list[int], list[int], int]:
@@ -304,7 +310,7 @@ class ChunkedTokenDatabase:
             put_step_rank: ``chunk_id % put_step`` value this rank stores.
         """
         assert put_step > 0
-        if not block_hashes:
+        if not block_hashes or not self.holds_layers:
             return
         chunk_hashes: Sequence[BlockHash] = chunk_hashes_for_block_size(
             block_hashes, self.hash_block_size, self.block_size

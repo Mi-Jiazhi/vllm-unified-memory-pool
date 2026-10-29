@@ -8,6 +8,8 @@ Env:
     UKV_ACC_OUT: output JSONL path.
     UKV_ACC_LENGTHS: prompt token targets, one LongBench-v2 sample each.
     UKV_ACC_MAX_TOKENS: generation cap (natural stop, no ignore_eos).
+    UKV_ACC_IGNORE_EOS: 1 = always generate UKV_ACC_MAX_TOKENS tokens (for
+        models without meaningful output, e.g. a truncated checkpoint).
     UKV_ACC_SETTLE_S: wait after each request so restore/free finish.
 """
 
@@ -33,6 +35,7 @@ LENGTHS = [
     ).split()
 ]
 MAX_TOKENS = int(os.environ.get("UKV_ACC_MAX_TOKENS", "384"))
+IGNORE_EOS = os.environ.get("UKV_ACC_IGNORE_EOS", "0") == "1"
 SETTLE_S = float(os.environ.get("UKV_ACC_SETTLE_S", "3"))
 NO_PROXY = {"http": None, "https": None}
 TEMPLATE = """Please read the following text and answer the question below.
@@ -104,6 +107,8 @@ def chat(prompt: str) -> dict:
         "top_logprobs": 5,
         "return_tokens_as_token_ids": True,
     }
+    if IGNORE_EOS:
+        payload["ignore_eos"] = True
     response = requests.post(
         f"{PROXY}/v1/chat/completions", json=payload, timeout=1800, proxies=NO_PROXY
     )
