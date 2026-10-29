@@ -664,6 +664,145 @@ class BlockPool:
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
 
+    def relocate_block_keys(
+        self,
+        moves: Sequence[tuple[BlockHashWithGroupId, KVCacheBlock, KVCacheBlock]],
+    ) -> int:
+        """Move prefix-cache keys to the blocks that now hold their bytes.
+
+        Each move ``(key, src, dst)`` re-points ``key`` from ``src`` to
+        ``dst``; a key no longer on ``src`` (evicted meanwhile) is skipped.
+        All keys are detached before any is attached, so a move list may swap
+        keys between two blocks. The set of cached hashes is unchanged, so no
+        KV cache event is emitted.
+
+        Returns:
+            The number of keys moved.
+        """
+        detached: list[tuple[BlockHashWithGroupId, KVCacheBlock, int | None]] = []
+        for key, src, dst in moves:
+            if not self.cached_block_hash_to_block.contain(key, src.block_id):
+                continue
+            detached.append((key, dst, self._detach_block_key(key, src)))
+        for key, dst, num_tokens in detached:
+            self._insert_block_hash(key, dst, num_tokens=num_tokens)
+        return len(detached)
+
+    def _detach_block_key(
+        self, key: BlockHashWithGroupId, block: KVCacheBlock
+    ) -> int | None:
+        """Unlink one recorded key from a block, keeping its other keys.
+
+        Returns:
+            The key's token count if it was the block's primary key.
+        """
+        self.cached_block_hash_to_block.pop(key, block.block_id)
+        if block.block_hash != key:
+            extras = self.cached_block_hashes_by_block[block.block_id]
+            extras.discard(key)
+            if not extras:
+                del self.cached_block_hashes_by_block[block.block_id]
+            return None
+        num_tokens = block.block_hash_num_tokens
+        block.reset_hash()
+        extras = self.cached_block_hashes_by_block.get(block.block_id)
+        if extras:
+            promoted = extras.pop()
+            if not extras:
+                del self.cached_block_hashes_by_block[block.block_id]
+            block.set_block_hash(promoted)
+        else:
+            self.cached_block_count -= 1
+        return num_tokens
+
+    def evict_block_group_keys(self, block_id: int, group_id: int) -> bool:
+        """Evict the prefix-cache keys one KV cache group registered on a block.
+
+        Bundle siblings register one key per group on a shared block, so a
+        write into one group's slot invalidates only that group's key.
+
+        Returns:
+            True if a live key was evicted.
+        """
+        block = self.blocks[block_id]
+        keys = [
+            key
+            for key in (
+                block.block_hash,
+                *self.cached_block_hashes_by_block.get(block_id, ()),
+            )
+            if key is not None and get_group_id(key) == group_id
+        ]
+        live = [
+            key
+            for key in keys
+            if self.cached_block_hash_to_block.contain(key, block_id)
+        ]
+        for key in keys:
+            self._detach_block_key(key, block)
+        if keys and block.block_hash is None and self.metrics_collector:
+            self.metrics_collector.on_block_evicted(block, self.namespace_id)
+        self._emit_block_removed_events(live)
+        return bool(live)
+
+    def swap_block_keys(
+        self,
+        swaps: Sequence[
+            tuple[
+                BlockHashWithGroupId | None,
+                KVCacheBlock,
+                BlockHashWithGroupId | None,
+                KVCacheBlock,
+            ]
+        ],
+    ) -> int:
+        """Exchange keys between block pairs whose bytes were swapped.
+
+        For each ``(key_a, a, key_b, b)``, ``key_a`` moves from ``a`` to ``b``
+        and ``key_b`` from ``b`` to ``a``; either key may be None. Pairs whose
+        keys each map to a single block and play the same role on both
+        blocks are exchanged in place; the rest go through
+        ``relocate_block_keys``.
+
+        Returns:
+            The number of keys moved.
+        """
+        cache = self.cached_block_hash_to_block._cache
+        extras_by_block = self.cached_block_hashes_by_block
+        fallback: list[tuple[BlockHashWithGroupId, KVCacheBlock, KVCacheBlock]] = []
+        moved = 0
+        for key_a, a, key_b, b in swaps:
+            if (
+                key_a is not None
+                and key_b is not None
+                and cache.get(key_a) is a
+                and cache.get(key_b) is b
+            ):
+                a_primary = a.block_hash == key_a
+                if a_primary == (b.block_hash == key_b):
+                    cache[key_a] = b
+                    cache[key_b] = a
+                    if a_primary:
+                        a._block_hash, b._block_hash = key_b, key_a
+                        a._block_hash_num_tokens, b._block_hash_num_tokens = (
+                            b._block_hash_num_tokens,
+                            a._block_hash_num_tokens,
+                        )
+                    else:
+                        extras_a = extras_by_block[a.block_id]
+                        extras_b = extras_by_block[b.block_id]
+                        extras_a.remove(key_a)
+                        extras_a.add(key_b)
+                        extras_b.remove(key_b)
+                        extras_b.add(key_a)
+                    moved += 2
+                    continue
+            if key_a is not None:
+                fallback.append((key_a, a, b))
+            if key_b is not None:
+                fallback.append((key_b, b, a))
+        return moved + self.relocate_block_keys(fallback)
+
     def _cached_block_count_total(self) -> int:
         """Cached residency across this pool and its namespaces."""
         root = self._quota_root or self

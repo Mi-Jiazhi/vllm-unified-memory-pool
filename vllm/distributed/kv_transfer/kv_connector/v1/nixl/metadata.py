@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.logger import init_logger
 from vllm.v1.unified_kv.admission import UnifiedKVAdmissionCommandMetadata
+from vllm.v1.unified_kv.c4a_permutation import C4APermuteSpec
 from vllm.v1.unified_kv.static_transfer import StaticWarmTransferSpec
 
 logger = init_logger(__name__)
@@ -76,6 +77,8 @@ class NixlAgentMetadata:
     physical_blocks_per_logical_kv_block: int
     packed_layer_regions: tuple[NixlPackedLayerRegion, ...] = ()
     archive_protocol_version: int = 0
+    # The producer re-homes displaced prompt pages when a consumer finishes.
+    apc_restore: bool = False
 
 
 @dataclass
@@ -232,6 +235,9 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # expiry loop); the consumer's terminal notification ends the
         # transfer instead.
         self.unified_kv_lease_exempt: tuple[ReqId, ...] = ()
+        # Producer side: requests whose final prefill chunk runs this step and
+        # whose private C4A pages the workers regroup right after it.
+        self.unified_kv_c4a_permutes: dict[ReqId, C4APermuteSpec] = {}
 
     def _add_new_req(
         self,

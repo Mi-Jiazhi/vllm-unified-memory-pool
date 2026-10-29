@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Conserve Pool 下 Producer 前缀缓存修复：总结</title>
+<style>
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:980px;margin:32px auto;padding:0 20px;color:#222;line-height:1.7}
+  h1{border-bottom:3px solid #2563eb;padding-bottom:8px}
+  h2{margin-top:36px;border-left:5px solid #2563eb;padding-left:10px}
+  table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14px}
+  th,td{border:1px solid #d0d7de;padding:6px 10px;text-align:left;vertical-align:top}
+  th{background:#f3f6fa}
+  code{background:#f1f3f5;padding:1px 5px;border-radius:3px;font-size:13px}
+  .box{background:#f0f7ff;border:1px solid #bcd7f7;border-radius:6px;padding:10px 16px;margin:12px 0}
+  .warn{background:#fff7e6;border-color:#f5d28a}
+  .ok{color:#15803d;font-weight:600}
+  pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto;font-size:13px}
+</style>
+</head>
+<body>
+
+<h1>Conserve Pool 下 Producer 前缀缓存修复：总结</h1>
+<p>完整计划与数据见 <code>pd_dsv4_run/PLAN_producer_prefix_cache_fix.md</code>。T1–T8 全部完成，<b>代码均未提交</b>，需人工逐行 review 后提交。</p>
+
+<h2>1. 一页结论</h2>
+<table>
+<tr><th>项目</th><th>结果</th></tr>
+<tr><td>T2 延迟（44K prompt）</td><td>P 侧 0.25 s → <b>43–55 ms</b>；D 侧 0.35 s → 81–89 ms；P 调度器每次 CPU 约 40 ms → 2.6 ms</td></tr>
+<tr><td>T2 吞吐（restore 开/关 ABAB）</td><td>无复用负载：TPOT 13.71 vs 13.73 ms（相同），TTFT +1%，吞吐 −0.8%；复用负载：TTFT <b>−31%</b>，吞吐 <b>+33%</b></td></tr>
+<tr><td>T1 精度</td><td>restore 不引入额外偏差：与 C0 的 TV 为 0.07–0.18，落在 A/A 噪声 0.07–0.17 内</td></tr>
+<tr><td>T3 并发与健壮性</td><td>全部场景 0 错误命中（字节核对合计 583,440 页）；不开诊断时 81/81 提交，第二轮命中 98–99%</td></tr>
+<tr><td>T4 内存压力</td><td>淘汰曲线与 conserve 关时完全相同，无需"合并到新块"修复</td></tr>
+<tr><td>T5 默认值与文档</td><td>restore 三态默认、P 端逐请求声明、启动脚本开关、README</td></tr>
+<tr><td>T6 / T7</td><td>PC4 冻结协议设计；PC5（CPU offload 命中为 0）根因已查明，均未实现</td></tr>
+<tr><td>回归</td><td>CPU：1854 通过，失败的 88 个与 HEAD 完全相同；GPU 内核 48 通过；lint 无新增</td></tr>
+</table>
+
+<h2>2. 原理（通用机制）</h2>
+<div class="box">
+<p><b>问题。</b>单副本 KV 池要求预填充端（P）与解码端（D）合起来只保留一份数据。D 的 LRU 换页会把换出页写进 P 上对应槽位，覆盖原内容；登记在该槽位上的前缀缓存 key 若不作废，下次命中会读到错误数据。原实现的缺陷有两个：作废粒度太粗（一次写回作废整个块的全部 key），以及被挤走的页永远回不来，导致多组联合命中被截断到极短。</p>
+<p><b>修复。</b>(1) 按 <code>(层, 块)</code> 精确作废，只作废真正被改写的槽位；(2) 请求在 D 结束、P 释放之前，把被挤走的页搬回原位并重新登记 key，使整条 key 链重新成立。</p>
+<p><b>最终设计原则。</b>搬运计划由<b>持有真实状态的一方</b>（P 自己的引擎行表）制定，对端只报告自己持有哪些页。避免维护一份可能不一致的远端状态镜像，任何无法复原的情况一律 fail-closed（只损失命中，不会产生错误命中）。</p>
+</div>
+
+<h2>3. 在本仓库中的实现</h2>
+<pre>D 请求结束（STOPPED / LENGTH_CAPPED，且 P 声明了 apc_restore）
+  D worker  _plan_unified_kv_restore : 报出本地持有的整页（block &gt; 0）
+  P 调度器  _prepare_restore         : 下发 homes / held（不带逐页计划）
+  P worker  _restore_plan            : 读引擎真实行表，逐层分三类
+        原位  | 本地搬移（move_packed_slots，先收集后写回，可处理环） | 由 D 写回
+  P worker  本地拷贝完成后才发 ACCEPT（带 writes）
+  D worker  _write : 按 writes 生成 NIXL 描述符，写进 P 的 home
+  P 调度器  全部 rank done → restore_block_keys 补登记 key → ACK → 正常释放</pre>
+<table>
+<tr><th>关键点</th><th>说明</th></tr>
+<tr><td>事务类型</td><td>复用归档传输通道，<code>kind="restore"</code>；独立超时 <code>UNIFIED_KV_APC_RESTORE_TIMEOUT_S</code>（默认 10 s）</td></tr>
+<tr><td>批量本地拷贝</td><td><code>c4a_permutation.move_packed_slots</code>：Triton 两段式 kernel，启动时预编译，避免首次 restore JIT 0.3–0.5 s</td></tr>
+<tr><td>精简协议</td><td>调度器只经手页被去掉的摘要；<code>request_rows</code> 改为直接回 numpy；worker 路径按层向量化</td></tr>
+<tr><td>开关</td><td><code>UNIFIED_KV_APC_RESTORE</code> 三态：consumer 默认开；producer 在 producer APC 开启时默认开；P 需 <code>--enable-prefix-caching</code></td></tr>
+</table>
+
+<h2>4. 一个关键性能发现：TPOT +25–30% 的根因</h2>
+<p>早期版本由 D 为每个请求注册 P 行表镜像来制定计划。只要 D 上有镜像注册，写回 worker 就必须逐条回放 remap，并关闭 step 末尾的延迟退役快路径，D 每个解码 step 都变慢。</p>
+<table>
+<tr><th>运行</th><th>说明</th><th>TPOT</th></tr>
+<tr><td>PB1–PB4</td><td>restore 关</td><td>13.73–13.79 ms</td></tr>
+<tr><td>PA1 / PA2</td><td>restore 开，D 侧镜像版</td><td>17.2 ms</td></tr>
+<tr><td>PA3–PA6</td><td>两次局部优化（少排空、少 reap）</td><td>16.5 / 18.1 ms，无效</td></tr>
+<tr><td>PX1 / PX2</td><td>开启但从不 restore / 立即取消</td><td>18.2 ms（开销只取决于"开了"）</td></tr>
+<tr><td>PX3</td><td>注入：D 不注册镜像</td><td>13.5 ms（确认根因）</td></tr>
+<tr><td><b>PA7 / PA8</b></td><td><b>最终：P 按行表规划</b></td><td class="ok">13.71 ms</td></tr>
+</table>
+
+<h2>5. T1 精度与一个独立发现</h2>
+<ul>
+<li>restore 后的重复请求与 C0（conserve 关）的重复请求处于同一 A/A 噪声水平，验收通过。</li>
+<li class="warn box"><b>前缀命中路径本身会系统性改变输出分布</b>（命中 vs 未命中首 token TV 约 0.25–0.40，噪声约 0.1）。单机原生 vLLM 同样如此，与 restore、unified KV 均无关；SAc 实验已排除"一般 chunk 边界效应"。判别实验已写入计划 §4。</li>
+<li>实例内也不完全确定（B0 同实例 TV 0.06–0.08），任何精度比较都必须有 A/A 基线。</li>
+</ul>
+
+<h2>6. T3 并发与健壮性</h2>
+<table>
+<tr><th>启动</th><th>条件</th><th>restore 结果</th><th>第二轮命中（distinct4 / distinct16 / multiturn）</th><th>字节核对</th></tr>
+<tr><td>CC1</td><td>全页哈希</td><td>32 提交，49 超时</td><td>0 / 35 / 51%</td><td>202,640 页 0 不同</td></tr>
+<tr><td>CC2</td><td>超时 30 ms，上限 2</td><td>11 提交，130 超时，14 拒绝</td><td>0 / 17.5 / 16.1%</td><td>85,340 页 0 不同</td></tr>
+<tr><td>CC3</td><td>注入"D 少报一页"</td><td>76 次 fail-closed</td><td>0 / 6.5 / 16.1%</td><td>52,020 页 0 不同</td></tr>
+<tr><td>CC4</td><td>无诊断（镜像版）</td><td>81/81</td><td>99.1 / 98.0 / 97.8%</td><td>—</td></tr>
+<tr><td><b>CC6</b></td><td>无诊断（最终版）</td><td><b>81/81</b>，0 拒绝</td><td><b>99.1 / 98.0 / 97.8%</b></td><td>—</td></tr>
+<tr><td><b>CC5</b></td><td>全页哈希（最终版）</td><td>73 提交，8 超时</td><td>0 / 98.0 / 0%</td><td><b>243,440 页 0 不同</b></td></tr>
+</table>
+<ul>
+<li>CC1/CC5 的超时来自诊断负载：全页哈希会同步哈希所有页，P worker 被卡数秒；去掉哈希后 100% 提交。</li>
+<li>最终版取消原因只有 <code>timeout</code> 与 <code>remote_cancelled</code>，没有任何 fail-closed；warm-release 竞态次数为 0。</li>
+<li>shared（同文档 8 并发）第二轮仅命中 37%：P 只允许命中无人持有的块，属 PC4 问题，restore 本身全部提交。</li>
+</ul>
+
+<h2>7. T4 / T6 / T7</h2>
+<ul>
+<li><b>T4</b>：P 缩到约 99.7K token 容量，R1、R2 与 C0 淘汰曲线完全一致（填充 2 个仍满命中，3 个起为 0）。DSV4 的 P 侧命中是全有或全无（滑动窗口 group 只缓存末尾窗口），故合并修复不需要。</li>
+<li><b>T6（PC4，未实现）</b>：按块冻结写回协议，让新请求命中仍在解码的请求的前缀；估计 5–8 天。</li>
+<li><b>T7（PC5，未修）</b>：主因是 offloader 只读 <code>block.block_hash</code>，bundle 块里另外 20 个 C4A 层的兄弟 key 丢失；另有 CPU coordinator 不认 bundle、eager 模式漏存最后一个 chunk。估计 4–6 天。</li>
+</ul>
+
+<h2>8. 提交与后续</h2>
+<ol>
+<li><b>提交（需人工 review）</b>：建议按依赖拆三份：C4A 页置换 → 按 <code>(group, block)</code> 精确作废（需随重编译扩展发布）→ restore。提交说明须注明 AI 协助（<code>Co-authored-by: Claude</code>）。这是 fork 上的私有特性分支，<b>不应向上游开 PR</b>。</li>
+<li>PC4 冻结协议（共享前缀并发收益最大）。</li>
+<li>PC5 CPU offload 兼容 bundle。</li>
+<li>前缀命中数值偏移的单独排查。</li>
+<li>可选：进一步降低 restore 的 step 往返延迟。</li>
+</ol>
+
+<h2>9. 已知陷阱</h2>
+<ul>
+<li>全页哈希只用于字节核对，不要用来测延迟或提交率。</li>
+<li>字节比较只能在同一实例内做，跨实例 KV 字节本就不同。</li>
+<li><code>ignore_eos</code> 会在答案后产生垃圾文本，比较输出用自然停止。</li>
+<li><code>UNIFIED_KV=0</code> 时必须同时设 <code>UNIFIED_KV_CONSERVE_POOL=0</code>。</li>
+</ul>
+
+</body>
+</html>

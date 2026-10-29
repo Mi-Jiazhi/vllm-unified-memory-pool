@@ -135,6 +135,16 @@ if [[ "$MODE" == "unified" ]]; then
   )
 fi
 
+# UNIFIED_KV_PD_PREFILL_PREFIX_CACHING=1 turns on the producer prefix cache
+# (and, in unified mode, producer APC with its conservation restore).
+P_PREFIX_ARGS=()
+if [[ "${UNIFIED_KV_PD_PREFILL_PREFIX_CACHING:-0}" == "1" ]]; then
+  P_PREFIX_ARGS=(--enable-prefix-caching)
+  if [[ "$MODE" == "unified" ]]; then
+    P_ENV+=(UNIFIED_KV_PRODUCER_APC="${UNIFIED_KV_PRODUCER_APC:-1}")
+  fi
+fi
+
 source "$REPO_ROOT/pd_dsv4_run/numa_bind.sh"
 pd_numa_launch P_NUMA prefill "${UNIFIED_KV_PD_PREFILL_NUMA_NODE:-}" \
   "${UNIFIED_KV_PD_PREFILL_GPUS:-0,1,2,3}"
@@ -147,6 +157,7 @@ env "${P_ENV[@]}" \
   --gpu-memory-utilization "${UNIFIED_KV_PD_PREFILL_GPU_MEM_UTIL:-0.9}" \
   --device-ids "${UNIFIED_KV_PD_PREFILL_GPUS:-0,1,2,3}" \
   --enforce-eager \
+  "${P_PREFIX_ARGS[@]}" \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}' \
   >"$PREFILL_LOG" 2>&1 &
 P_PID=$!

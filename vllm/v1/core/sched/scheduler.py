@@ -71,6 +71,10 @@ from vllm.v1.unified_kv.admission import (
     UnifiedKVAdmissionWorkerMetadata,
     admission_command_from_result,
 )
+from vllm.v1.unified_kv.c4a_permutation import (
+    C4A_PERMUTATION_STATS,
+    C4APermutationMismatch,
+)
 from vllm.v1.unified_kv.config import get_unified_kv_config
 from vllm.v1.unified_kv.decode_cache import AdmissionPlan
 from vllm.v1.unified_kv.handoff import get_unified_kv_request_handoff
@@ -314,7 +318,7 @@ class Scheduler(SchedulerInterface):
             hash_block_size = block_size
         unified_kv_config = get_unified_kv_config()
         self.unified_kv_require_handoff = unified_kv_config.require_handoff
-        self.unified_kv_archive_enabled = unified_kv_config.archive_enabled
+        self.unified_kv_archive_enabled = unified_kv_config.archive_transport_enabled
         self.unified_kv_replacement_enabled = unified_kv_config.replacement_enabled
         self.unified_kv_token_buffer = unified_kv_config.token_buffer_enabled
         unified_kv_policy_map = (
@@ -345,6 +349,9 @@ class Scheduler(SchedulerInterface):
         # kv_cache_manager is constructed so block_pool is available.
         if self.connector is not None:
             self.connector.bind_gpu_block_pool(self.kv_cache_manager.block_pool)
+        self._c4a_permute_enabled = bool(
+            getattr(self.connector, "unified_kv_c4a_permute_enabled", False)
+        )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
@@ -1289,6 +1296,7 @@ class Scheduler(SchedulerInterface):
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
         if self.connector is not None:
+            self._queue_unified_kv_c4a_permutations(num_scheduled_tokens)
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
@@ -1508,6 +1516,7 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        self._discard_unified_kv_c4a_permutation(request)
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._inflight_prefills.discard(request)
@@ -2485,6 +2494,10 @@ class Scheduler(SchedulerInterface):
                 finished = self._handle_stopped_request(request)
                 if finished:
                     kv_transfer_params = self._free_request(request)
+                    if request.status == RequestStatus.FINISHED_ERROR:
+                        # Freeing can fail a request that cannot publish its
+                        # KV (see _settle_unified_kv_c4a_permutation).
+                        finish_reason = request.get_finished_reason()
 
                 if status_before_stop == RequestStatus.RUNNING:
                     stopped_running_reqs.add(request)
@@ -3182,6 +3195,105 @@ class Scheduler(SchedulerInterface):
     def get_kv_connector(self) -> KVConnectorBase_V1 | None:
         return self.connector
 
+    def _queue_unified_kv_c4a_permutations(
+        self, num_scheduled_tokens: dict[str, int]
+    ) -> None:
+        """Have the workers regroup C4A pages of producer requests ending now.
+
+        A request qualifies only if this step is its last forward here: any
+        later step would address its pages through the worker's block table,
+        which keeps the pre-permutation layout.
+        """
+        if not self._c4a_permute_enabled:
+            return
+        assert self.connector is not None
+        for req_id, num_new_tokens in num_scheduled_tokens.items():
+            request = self.requests[req_id]
+            start = request.num_computed_tokens
+            if not start < request.num_prompt_tokens <= start + num_new_tokens:
+                continue
+            params = request.kv_transfer_params
+            if not params or not params.get("do_remote_decode"):
+                continue
+            if request.max_tokens != 1:
+                continue
+            layout = self.kv_cache_manager.get_unified_kv_c4a_layout(
+                req_id, request.num_prompt_tokens
+            )
+            if layout is None:
+                continue
+            first_page, num_pages, block_ids = layout
+            self.connector.queue_unified_kv_c4a_permute(
+                req_id,
+                num_prompt_tokens=request.num_prompt_tokens,
+                first_private_page=first_page,
+                num_pages=num_pages,
+                block_ids=block_ids,
+            )
+
+    def _discard_unified_kv_c4a_permutation(self, request: Request) -> None:
+        """Drop a pending permutation whose layout will never be published.
+
+        The workers may already have moved the bytes, so the keys registered
+        for the old layout no longer describe them.
+        """
+        if not self._c4a_permute_enabled:
+            return
+        assert self.connector is not None
+        spec = self.connector.discard_unified_kv_c4a_permute(request.request_id)
+        if spec is None:
+            return
+        C4A_PERMUTATION_STATS.discarded += 1
+        self.kv_cache_manager.evict_unified_kv_c4a_keys(
+            request.request_id, spec.first_private_page, spec.num_pages
+        )
+
+    def _settle_unified_kv_c4a_permutation(self, request: Request) -> bool:
+        """Mirror the workers' C4A permutation before block ids are read.
+
+        Returns:
+            False if the layouts cannot be proven identical; the request must
+            then fail instead of publishing its block ids.
+        """
+        if not self._c4a_permute_enabled:
+            return True
+        if request.status not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+        ):
+            self._discard_unified_kv_c4a_permutation(request)
+            return True
+        assert self.connector is not None
+        try:
+            plan = self.connector.plan_unified_kv_producer_layout(request)
+        except C4APermutationMismatch as exc:
+            failure: Exception = exc
+            private_range = (exc.spec.first_private_page, exc.spec.num_pages)
+        else:
+            if plan is None:
+                return True
+            try:
+                # Validates before mutating, so a failure leaves the
+                # pre-permutation tables intact.
+                self.kv_cache_manager.permute_unified_kv_pages(request, plan)
+            except (ValueError, KeyError) as exc:
+                failure = exc
+                private_range = (plan.first_private_page, plan.num_pages)
+            else:
+                C4A_PERMUTATION_STATS.record_plan(plan)
+                return True
+        C4A_PERMUTATION_STATS.mismatches += 1
+        logger.error(
+            "Unified KV C4A permutation of request %s could not be verified "
+            "(%s); failing it instead of publishing its blocks.",
+            request.request_id,
+            failure,
+        )
+        self.kv_cache_manager.evict_unified_kv_c4a_keys(
+            request.request_id, *private_range
+        )
+        return False
+
     def _connector_finished(
         self, request: Request
     ) -> tuple[bool, dict[str, Any] | None]:
@@ -3201,6 +3313,9 @@ class Scheduler(SchedulerInterface):
             total_computed_tokens=request.num_computed_tokens,
             num_prompt_tokens=request.num_prompt_tokens,
         )
+
+        if not self._settle_unified_kv_c4a_permutation(request):
+            request.status = RequestStatus.FINISHED_ERROR
 
         block_ids = self.kv_cache_manager.get_block_ids(request.request_id)
 
@@ -3349,12 +3464,13 @@ class Scheduler(SchedulerInterface):
             self._free_blocks(self.requests[req_id])
 
     def _apply_unified_kv_swapped_block_evictions(self) -> None:
-        """Evict prefix-cache entries for writeback-swapped producer blocks.
+        """Evict prefix-cache keys of writeback-overwritten producer slots.
 
-        A conservation writeback replaces a producer block's bytes, so any
-        cached entry naming it would serve stale data on the next prefix hit.
-        The engine publishes those block ids on a host-drained ring; overflow
-        means some ids were lost, which is unrecoverable per-block and
+        A conservation writeback replaces one layer's slot in a producer block,
+        so that group's key on the block would serve stale data on the next
+        prefix hit; bundle siblings' keys on the same block stay valid. The
+        engine publishes the ``(group, block)`` slots on a host-drained ring;
+        overflow means some were lost, which is unrecoverable per slot and
         degrades to clearing every cached entry instead.
         """
         if self.connector is None:
@@ -3362,8 +3478,8 @@ class Scheduler(SchedulerInterface):
         take = getattr(self.connector, "take_unified_kv_swapped_blocks", None)
         if take is None:
             return
-        block_ids, overflowed = take()
-        if not block_ids and not overflowed:
+        slots, overflowed = take()
+        if not slots and not overflowed:
             return
         if overflowed:
             evicted = self.kv_cache_manager.block_pool.evict_all_cached_blocks()
@@ -3373,11 +3489,12 @@ class Scheduler(SchedulerInterface):
                 "are unrecoverable)",
                 evicted,
             )
-        if block_ids:
-            self.kv_cache_manager.evict_blocks(block_ids)
+        if slots:
+            evicted = self.kv_cache_manager.evict_block_keys(slots)
             logger.debug(
-                "Unified KV producer APC evicted %d writeback-swapped blocks",
-                len(block_ids),
+                "Unified KV producer APC evicted %d keys of %d overwritten slots",
+                evicted,
+                len(slots),
             )
 
     def _apply_unified_kv_warm_releases(self) -> None:
@@ -3460,6 +3577,17 @@ class Scheduler(SchedulerInterface):
                 request.request_id,
                 pages_by_group,
             )
+            if self._c4a_permute_enabled:
+                managers = self.kv_cache_manager.coordinator.single_type_managers
+                C4A_PERMUTATION_STATS.released_blocks += len(
+                    {
+                        block.block_id
+                        for group_id, blocks in released_pages.items()
+                        if managers[group_id].bundle_allocator is not None
+                        for block in blocks
+                        if block.ref_cnt == 0
+                    }
+                )
             released_recycled = (
                 self.kv_cache_manager.release_producer_prefill_recycled_blocks(
                     request.request_id

@@ -60,6 +60,17 @@ COMMON_ARGS=(
   --hf-overrides '{"expert_dtype":"fp8"}'
 )
 
+# UNIFIED_KV_PD_PREFILL_PREFIX_CACHING=1 turns on the producer prefix cache.
+# Under pool conservation the producer then also re-homes the prompt pages
+# that decode writebacks displaced (UNIFIED_KV_APC_RESTORE defaults on), so
+# a repeated prompt hits all of its full pages.
+P_PREFIX_ARGS=()
+P_PRODUCER_APC=0
+if [[ "${UNIFIED_KV_PD_PREFILL_PREFIX_CACHING:-0}" == "1" ]]; then
+  P_PREFIX_ARGS=(--enable-prefix-caching)
+  P_PRODUCER_APC=1
+fi
+
 P_PID=""
 D_PID=""
 PROXY_PID=""
@@ -109,13 +120,14 @@ pd_numa_launch D_NUMA decode "${UNIFIED_KV_PD_DECODE_NUMA_NODE:-}" \
 
 CUDA_VISIBLE_DEVICES="$ALL_GPUS" \
 UNIFIED_KV_ROLE=producer \
-UNIFIED_KV_PRODUCER_APC="${UNIFIED_KV_PRODUCER_APC:-0}" \
+UNIFIED_KV_PRODUCER_APC="${UNIFIED_KV_PRODUCER_APC:-$P_PRODUCER_APC}" \
 VLLM_NIXL_SIDE_CHANNEL_PORT="${UNIFIED_KV_PD_PREFILL_SIDE_PORT:-5559}" \
 CUDA_MPS_PIPE_DIRECTORY="${UNIFIED_KV_PD_MPS_PIPE_DIRECTORY:-/tmp/ukv-mps/pipe}" \
 CUDA_MPS_LOG_DIRECTORY="${UNIFIED_KV_PD_MPS_LOG_DIRECTORY:-/tmp/ukv-mps/log}" \
   setsid "${P_NUMA[@]}" "${PY_CMD[@]}" -m vllm.entrypoints.cli.main serve "$MODEL" --port "$P_PORT" "${COMMON_ARGS[@]}" \
   --device-ids "${UNIFIED_KV_PD_PREFILL_GPUS:-0,1,2,3}" \
   --enforce-eager \
+  "${P_PREFIX_ARGS[@]}" \
   ${UNIFIED_KV_PD_PREFILL_EXTRA_ARGS:-} \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}' \
   >"${UNIFIED_KV_PD_PREFILL_LOG:-/tmp/unified_kv_pd_prefill.log}" 2>&1 &

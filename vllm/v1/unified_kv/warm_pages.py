@@ -9,6 +9,8 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
+import numpy as np
+
 if TYPE_CHECKING:
     from vllm.v1.unified_kv.policy import UnifiedKVLayerPolicy
     from vllm.v1.unified_kv.warm_metadata import UnifiedKVWarmPageCandidate
@@ -66,6 +68,27 @@ def aggregate_ranked_page_scores(
             continue
         scores[page_id] += 1.0 / (rank + 1)
     return scores
+
+
+def ranked_page_score_array(
+    compressed_topk_indices: np.ndarray | Sequence[int],
+    *,
+    storage_page_size: int,
+    num_pages: int,
+) -> np.ndarray:
+    """Vectorized ``aggregate_ranked_page_scores`` with identical float64 bits.
+
+    ``np.bincount`` accumulates its weights in input order, which is the
+    summation order of the scalar loop, so ties resolve the same way.
+    """
+    if storage_page_size <= 0:
+        raise ValueError("storage_page_size must be positive.")
+    num_pages = max(0, num_pages)
+    indices = np.asarray(compressed_topk_indices, dtype=np.int64).reshape(-1)
+    weights = 1.0 / np.arange(1, indices.size + 1, dtype=np.float64)
+    page_ids = indices // storage_page_size
+    valid = (indices >= 0) & (page_ids < num_pages)
+    return np.bincount(page_ids[valid], weights=weights[valid], minlength=num_pages)
 
 
 def convert_equal_byte_page_budget(
