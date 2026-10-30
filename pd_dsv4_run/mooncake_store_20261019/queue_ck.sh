@@ -45,8 +45,10 @@ CASES=("$@")
 [[ ${#CASES[@]} -eq 0 ]] && CASES=(CK_S8_1 CK_S8_0 CK_S9_1 CK_S9_0 CK_S1 CK_S4 CK_S6)
 
 for case in "${CASES[@]}"; do
-    # CK2_*: the same cases again (after a code change), in their own dirs.
+    # CK2_* / CKR_*: the same cases again (after a code change / the rebase),
+    # in their own dirs.
     kind=${case/#CK2_/CK_}
+    kind=${kind/#CKR_/CK_}
     case "$kind" in
       CK_S1) run "$case" "$HERE/export_driver.py" 1 "UKV_MC_SHA=$HERE/$case/sha" \
         "${SHA[@]}" ;;

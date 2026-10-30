@@ -1392,3 +1392,70 @@ Unified KV 与原生的正确率差在 2 / 32 以内（宽松口径 +1 / +1，�
 - `analyze.py` 的 GPU 遥测只认本机，AgentX 表里没有 B 的 GPU 数据。
 - 吞吐与时延的双机数字都是单次运行（AgentX 两次）；完整 Pro 的压测下 P 的 prefill 饱和（TTFT p50 222.8 s，restore 仅 5 次），复用路径在这个负载下几乎没被走到。
 - 单机 `M2_stress2` 那次 PP2 低频非法写本次未复现：双机 Flash 30 min 与完整 Pro 30 min 压测、AgentX 2 × 30 min 发送窗口，运行期 0 次（样本仍不足以排除同等频率）。
+
+### 9.19 rebase 后的双机 Pro 验证（FP8 O 投影 + token 寻址 staging + token buffer，2026-10-30）
+
+计划：`pd_dsv4_run/PLAN_rebase_transfer_opt.md`。本地五个里程碑压缩后 rebase 到上游 `transfer_opt`（`45aa992b85`），得到 `ukv/rebased`：M1 `4c801ad8c2`、M2 `ea7d051f8d`、M3 `53d930c959`、M4 `a0132acd6b`、M5 `5500443e07`；树与参照合并 `tmp/merge-oracle`（`a610f19dfe`）相同。三个 Unified KV 扩展与 CMake 扩展按新树重编，冻结为 `trees/headrb1` + `headrb1_ext`（A = B：`a25da86ef97c51ba` / `74e7cdbcc5aded77`）。部署与 §9.18 的 M5b 相同：完整 Pro，P / D 各 PP2 × TP4，第 0 段在 A、第 1 段在 B；`UKV_MAX_NUM_SEQS=64 UKV_D_CAPTURE=64`，P / D `--gpu-memory-utilization` 0.92 / 0.90。
+
+**相对 M5b（`headpp4`）的产品行为变化**
+
+| 项 | 内容 |
+|---|---|
+| 拷贝模式 | 上游默认 copy mode 9 |
+| staging 寻址 | DSV4 consumer 默认 `UNIFIED_KV_STAGING_ADDRESSING=auto`：前置条件满足时解析为 token + hot（日志 "auto -> token, eviction policy hot"），否则回退按页并告警；按页路径行数取 `max_num_seqs`、不再补齐到捕获档位，并带每步页数上界；字节预算只作上限 |
+| token buffer | 上游的按 token 缺页缓冲（`UNIFIED_KV_TOKEN_BUFFER_SLOTS`，DSV4 上 fill 自动为 inline），本节第一次在 DSV4 / Pro / PP 上运行 |
+| `wo_a` | 保留本地按 checkpoint dtype 建 FP8 块量化参数，删掉上游的加载时 bf16 反量化；`VLLM_DSV4_USE_DEEP_GEMM_O_PROJ=1` + `VLLM_USE_DEEP_GEMM=1` + DeepGEMM linear 后端时 Pro 的 `wo_a` 走 `fp8_einsum`；不是三维 DeepGEMM FP8 布局时第一次调用即报错 |
+| ABI | `UKV_PEER_FETCH_ABI_VERSION` 5 → 6 |
+
+**测试框架**（只改框架）：`run_pd_2node.sh` 加 `UKV_DSV4_O_PROJ_FP8`、`UKV_P_DEEP_GEMM`；新 `queue_rb.sh`（R0–R5 及观测用例 `RB_2rec` / `RB_2rec512`）、`queue_rb_agentx.sh`（R6）；AgentX 双机副本 `start_ukv_4p4d_2node.sh` 加 `headrb1`、`UKV_DSV4_O_PROJ_FP8`、`UKV_P_DEEP_GEMM` / `UKV_D_DEEP_GEMM`、`UKV_TOKEN_BUFFER_SLOTS`、`UKV_P_GPU_MEM_UTIL`，`run_sweep_2node.sh` 加 `UKV_MODEL_PATH`（`env.sh` 写死 Flash 路径），`run_case_2node.py` 记录这些变量（原件 `*.pre_rb1`）。精度一律报 `score_longbench.py` 的严格 / 宽松两种口径：FP8 路径更常写成 `**(C)**`，严格口径可解析只有 22–24 / 32。
+
+**用例**（结果在 A 的 `pd_dsv4_run/unified_kv_pp_2node/runs/RB_*`，已拷回 B 同一路径）
+
+| 层 | 用例 | 结果 |
+|---|---|---|
+| R0 | `RB_0bf` 原生，bf16 O 投影 | 每卡权重 102.24 / 99.41 GiB、KV token 数与 M5b 原生逐个相同；5.14 s / 17.2 ms / 165.3 s（M5b 5.13 / 17.2 / 165.3）；严格 21/21、宽松 24/23（`M5b_1L` 20/18、22/20）；启动内 TV 0.060（M5b A/A 0.060）。**通过** |
+| R0' | `RB_0` 原生，FP8 O 投影 | 两段日志 "wo_a checkpoint dtype F8_E4M3: fp8 block quant"，P 选 `DeepGemmFp8BlockScaledMMKernel`，`O_PROJ=1` 下 0 报错；每卡可用 KV 多约 0.9 GiB（P 22.39 / 21.48，D 19.51 / 18.58，即无 bf16 缓存）；TTFT 4.66 s（快于 bf16）、TPOT 17.4 ms、墙钟 149.9 s；宽松 23/24；与 `RB_0bf` TV 0.27 / 0.28（数值路径不同）。**通过** |
+| R1 | `RB_1` Unified KV，`auto` | 8 READY，两段各 15 个 C4A 层；101 次 warm release 全部 `ranks=[0..7] expected=8`；8 个 worker "auto -> token, eviction policy hot"、copy mode 9；arena 64 行 × 1084 行，每卡 324 MiB（M5b 按页 3,672 MiB），D 可用 KV 19.2 GiB（M5b 15.0），KV 307,439 / 303,821 token；第二次请求 32/32 命中到边界；7.42 s / 20.8 ms / 283.8 s（M5b 7.17 / 21.3 / 289.4）；宽松 25/18，与 `RB_0` TV 0.068 / 0.057。**通过**（第二次请求的 18 由 `RB_1page` 判为样本噪声） |
+| R1p | `RB_1page` 显式按页 | 64 行 × 768 页，每卡 3,672 MiB，D 可用 KV 15.93 GiB；8 READY、quorum 全齐、32/32 命中、性能同 `RB_1`；宽松 24/24；与 `RB_1` TV 0.050 / 0.054。**通过** |
+| R2 | `RB_2` + 256 槽 token buffer | 8 个 D worker "256 slots x 15 CSA layers x 64 ids"；READY、quorum、命中与 `RB_1` 逐条相同；0 错误、0 孤儿、0 Xid；D 的 KV 容量不变；宽松 24/22；TV 对 `RB_1` 0.070 / 0.053；TPOT 21.2 ms（`RB_1` 20.8，bs1 下约 +2%）。原定的 `UNIFIED_KV_DEBUG_CHECK_FAULT=1` 在 PP 下死锁（见遗留），PP 用例里去掉。**通过** |
+| R2 | `RB_2rec` 观测（miss record，7 窗口 × 64 步，bs1） | 56 行 `UKV token buffer window` 全部 `hits > 0`；12,078,146 个远端 token 命中 6,160,739 个（**51.0%**），`fill_mismatch` 全为 0 |
+| R3 | `RB_3S1` | store 命中 = 本地 12,032 / 31,232 / 44,032；125,960 / 326,960 / 460,960 页 **0 差异**；43,670 个 key、167,536 次 get 全部等于 put，0 失败——与 `M5b_3S1` 完全相同；store vs 本地 TV 0.175 / 0.049 / 0.042（12K 页逐字节一致、前 3 token 相同，单样本近似平局）。**通过** |
+| R3 | `RB_3S5b` 关闸门 | 34,088 页不同，恰在第 1–30 组；428 次 get ≠ put（M5b 45,776 页、4,912 次：token buffer 让约一半远端 token 不再换页，15 s 延迟窗口内回写变少）。**反例成立** |
+| R3 | `RB_3MF` | B 的 store 命中 16,384 / 20,480 = 期望，`pass: true`；A 检查点 10/10；TV 0.032 / 0.095。第二篇 B 段 34.6 s（M5b 3.2 s）是 P 两段对新 token 数做 TileLang JIT（`mhc_pre_big_fuse_with_norm_tilelang`，PP 下串行叠加约 17 s 编译），与 Unified KV 无关。**通过** |
+| R3 | `RB_mt` | chat 12,288 / 31,744 / 44,544、tools 12,800 / 32,000 / 44,800（= 回答边界），thinking 12,032 / 31,232 / 44,032（= prompt 边界），与 `M5b_mt` 逐个相同；重算 0/0；90,786 个 key、509,440 次 get 全部一致；TV 7/9 在 0.010–0.066，thinking 12K / 32K 0.170 / 0.220（首 token 相同）。**通过** |
+| R4 | `RB_acc` 全栈 | 8 READY、101 次 quorum 全齐、命中与 `RB_1` 逐条相同；导出 170 / 170；宽松 25/25、严格 17/18（`RB_0` 23/24、16/17，`M5b_2L` 23/21、19/16）；两次请求一致 25/32（M5b 原生 24/32）；TV 对 `RB_0` 0.060 / 0.069；restore 28 次 `remote_cancelled`（32×16K 段，`RB_1`、`RB_2` 与旧树 `M5b_2` 都是同样的 28 次）。**通过** |
+| R5 | `RB_stress`（30 min，32 并发，store + TB256 + FP8） | 1,405 个请求 **0 错误**，196.9 tok/s，TTFT p50 7.8 s，TPOT p50 71.4 ms；1,406 次 quorum 全齐；广播配对 D 每 TP 35,935、P 567 次，**0 不一致**；导出 2,564 / 2,564，0 TRANSFER_FAIL；restore 1,160 / 1,306 committed（211 `remote_cancelled`、35 timeout，回退重算）；0 非法访问。`M5b_2s`（无 store）283 个、35.8 tok/s、222.8 s、22.2 ms：开 store 后 P 不再饱和，瓶颈转到 D 的 32 路并发解码（同 `M4_stress`）。**通过** |
+| R5b | `RB_stress_tb512` | 1,605 个请求 0 错误，226.6 tok/s，6.94 s，71.5 ms；quorum、广播配对（D 36,364 / P 688）、导出 3,117 / 3,117 全部正常。TPOT 与 256 槽相同；吞吐 +14% 来自 P 端 restore 提交率（94% 对 89%），单次运行不足以归因 |
+| R5b | `RB_2rec512` 观测 | 12,284,508 个远端 token 命中 8,682,406 个（**70.7%**）；因无可淘汰槽位丢弃的从 1,902,724 降到 41,811；`fill_mismatch` 0；bs1 TPOT 21.2 ms 不变 |
+| R5c | `RB_stress_bf`（去掉 FP8） | 1,616 个请求、4 个错误（代理连接池竞争，见遗留），227.2 tok/s，5.75 s，74.1 ms；其余判据同 R5。FP8 的贡献：D 的 TPOT −3.7%（71.4 对 74.1 ms），每卡 KV 多约 0.9 GiB（D 307,439 对 292,423 token） |
+| R6 | AgentX p64 ukv-store × 2（`/dockerdata/agentx_repro/runs/sweep_headrb1_2node_pro_pp2tp4_r{1,2}`；FP8、TB256、P / D 0.92 / 0.90、store 256 GB 在 A） | 两次都 `completed`、**0 致命**、0 profiling 错误、handoff 各项失败 0；restore 401/401、388/388；导出 400/400（覆盖 99.8%）、386/386（99.5%，另有 1 个请求在 handoff 与完整导出两次因 `unpinnable_page` 跳过——P 已回收它的部分页，导出拒绝写不完整的前缀）；闸门 3,200 / 3,088 次全部 0 s、0 过期；按步写 2,522/2,522、2,524/2,524。发送窗口总复用 **73.5% / 76.2%**（本地 1.7 / 1.8 + store 71.8 / 74.4；Flash 双机 92%，只作参考）；请求 335 / 322，输出 157.1 / 155.0 tok/s，TTFT 均值 150.6 / 156.2 s，ITL 均值 65.3 / 64.3 ms、p90 83.1 / 81.9 ms；P / D KV 均值 42% / 11%（发送窗口内 P 约 83%）；store 峰值 116 / 115 GB；65 个预热请求各用 54 min。**P 各抢占 20 次**（D 0 次），不满足 "0 抢占"：输入均值 99K、p90 181K、最大 249K token，Pro 每卡只剩约 22 GiB 做 KV，P 的 KV 在发送窗口内基本占满。作为 Pro 的首个 AgentX 基线 |
+
+全部用例 0 孤儿；Xid 只出现在关停之后（ATOMIC 型），运行期 0 条。
+
+**单机补充（B，Flash，按 token 寻址下重跑 store 导出）**：`M3_S1rb` / `M3_MFrb`（PP2 × TP2，`headrb1`）与 10-27 按页的 `M3_S1` / `M3_MF` 逐项相同（66,740 / 173,240 / 244,240 页 0 差异，31,570 个 key、59,264 次 get 全部一致；中间分叉 16,384 / 20,480 = 期望，检查点 10/10）；`CKR_S1` / `CKR_S8_1`（TP4，handoff 导出 + 按步写）与 10-25 的 `CK_S1` / `CK2_S1` / `CK_S8_1` 逐项相同（119,756 / 310,856 / 438,256 页 0 差异，31,097 个 key、117,092 次 get 全部一致）。
+
+**单机 AgentX p128**（B，Flash，`headrb1`，ukv-store，handoff 导出 + 按步写，`/dockerdata/agentx_repro/runs/sweep_headrb1_p128_{token,page}`；不再设 `UKV_D_STAGING_MAX_BYTES`）：
+
+| | 默认（auto → token） | 显式按页 | `headck4` 参照（640 MiB / 分区，r1 / r2） |
+|---|---|---|---|
+| D staging | 128 行 × 572 行，每事件 42.7 MiB，共 341.9 MiB | 128 行 × 512 页，**每事件 612.0 MiB**，共 4,896 MiB | 每分区 640 MiB |
+| 致命 / 抢占 / handoff 失败 / fault 1002 | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0（30 min 发送窗口全程无 1002） | 0（旧的 512 MiB 默认在第 20–24 min 出现 1002） |
+| restore / 导出 / 按步写 | 1,124/1,124；1,123/1,123（覆盖 99.8%）；5,065/5,065 | 1,001/1,001；999/999（99.8%）；4,892/4,892 | 全部成功 |
+| 发送窗口总复用 | **92.3%**（本地 66.3 + store 26.0） | **91.9%**（67.8 + 24.1） | 92.1% / 92.1% |
+| 请求 / 输出 tok/s | 992 / 511.9 | 869 / 470.2 | r2：897 / 316 |
+| TTFT 均值，ITL 均值 / p90 | 127.0 s，45.1 / 57.5 ms | 154.9 s，39.8 / 50.6 ms | r2：33.7 s，206 ms |
+| P / D KV 均值 | 13.1% / 6.6% | 13.1% / 6.4% | |
+
+复用与参照差 0.2 个点以内。D 的 ITL 从约 206 ms 降到 40–45 ms，会话推进变快、P 收到的请求增多，工作点移到 P 端排队（TTFT 上升、吞吐 +49–62%）；两种寻址的差别在单次闭环运行的波动内，不做归因。拆除时 B 上 4 条 ATOMIC 型 Xid，运行期 0 条。
+
+#### 未做 / 遗留
+
+- **PP 下 `UNIFIED_KV_DEBUG_CHECK_FAULT=1` 死锁（M5 的缺陷，rebase 前就有）**：PP > 1 时 fault 共识在 world group 上做 gloo all-reduce（`gpu_model_runner.py` 约第 5596 行），位置在非最后一段返回 `IntermediateTensors`、由 `gpu_worker` 发出激活之前，于是第 0 段卡在 all-reduce、第 1 段卡在接收，第一个真实解码步必然挂住（profile / dummy run 不走这段，启动正常；现场 A 的 `runs/RB_2_checkfault_deadlock`）。以前的 PP 用例都没开过这个开关。修复方向：PP 下改用本段 TP 组做共识，或把 world group 的共识挪到激活发出之后。本节的 PP 用例都不设这个开关，即 D 端不在步内读 fault 状态。
+- token buffer：256 槽对 Pro 偏小（命中 51% 对 512 槽 71%，丢弃 190 万对 4 万）；bs1 下开 buffer 的 TPOT 约 +2%，压测下 256 / 512 槽 TPOT 相同，buffer 对解码步时延的收益在这两种负载下都没有显现。
+- 压测下 restore 有 8–19% 没有提交（`remote_cancelled` 为主，回退重算，请求成功）；32×16K 段的 28 次在旧树上同样存在。
+- R5c 的 4 个请求错误：测试代理 `toy_proxy_server.py` 在复用的 keep-alive 连接上向 D 发请求，恰逢 D 的 uvicorn 在空闲 5 s（`VLLM_HTTP_TIMEOUT_KEEP_ALIVE`）后关闭该连接，读响应头时 `httpcore.ReadError`；请求没进到 D，代理已回 200，客户端看到分块传输不完整。可在代理里对"响应头之前的 ReadError"重试，或把代理连接池的空闲超时设得比 5 s 短。
+- P 端 TileLang 对新 token 数形状的冷编译在 PP 下串行叠加（一次约 17 s），预热没覆盖这些形状。
+- 框架：B 上某个 worker 卡死时它最后几行日志要到关停才并入 A 的合并日志，`run_pd_2node.sh` 的 READY 计数会少算（`RB_2_checkfault_deadlock` 报 7/8，实际 8 个都 READY）。
+- 完整 Pro 的 AgentX 在 P 端 KV 不足：每段 4 卡、每卡约 22 GiB KV，扛不住平均 99K token 的 64 路负载，两次各 20 次 P 抢占，本地前缀命中只剩约 2%，复用几乎全靠 store。要么给 P 更多卡 / 更大 `--gpu-memory-utilization`，要么降并发。
+- V3.2 REAP 回归（计划 §3.C L3 #7）没跑：这两台机器上没有 V3.2 / REAP 检查点和参照 fixture。
+- 吞吐与时延都是单次运行。

@@ -92,7 +92,10 @@ export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export VLLM_USE_DEEP_GEMM=0
 export VLLM_MOE_USE_DEEP_GEMM=0
-export VLLM_DSV4_USE_DEEP_GEMM_O_PROJ=0
+# UKV_DSV4_O_PROJ_FP8=1: wo_a runs in FP8 through DeepGEMM fp8_einsum. Only for
+# a checkpoint whose wo_a is FP8 (Pro), and both roles need DeepGEMM linears
+# (D has them; P with UKV_P_DEEP_GEMM=1).
+export VLLM_DSV4_USE_DEEP_GEMM_O_PROJ="${UKV_DSV4_O_PROJ_FP8:-0}"
 export VLLM_DEEP_GEMM_WARMUP=skip
 export VLLM_ENABLE_V1_MULTIPROCESSING=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -228,6 +231,13 @@ D_ENV=(CUDA_VISIBLE_DEVICES="$ALL_GPUS"
   CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
   VLLM_NIXL_SIDE_CHANNEL_PORT="${UNIFIED_KV_PD_DECODE_SIDE_PORT:-5659}"
   VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0)
+# UKV_P_DEEP_GEMM=1: P's dense FP8 linears run on DeepGEMM like D's (the later
+# --linear-backend overrides COMMON_ARGS' triton).
+P_LINEAR_ARGS=()
+if [[ "${UKV_P_DEEP_GEMM:-0}" == "1" ]]; then
+  P_ENV+=(VLLM_USE_DEEP_GEMM=1 VLLM_DEEP_GEMM_WARMUP=relax)
+  P_LINEAR_ARGS=(--linear-backend deep_gemm)
+fi
 if [[ "$UKV_ENABLE" == "1" ]]; then
   P_ENV+=(UNIFIED_KV_ROLE=producer
     UNIFIED_KV_PRODUCER_APC="${UNIFIED_KV_PRODUCER_APC:-$P_PRODUCER_APC}")
@@ -249,7 +259,7 @@ fi
 : > "$P_LOG"
 : > "$D_LOG"
 env "${P_ENV[@]}" setsid "${P_NUMA[@]}" "${PY_CMD[@]}" -m vllm.entrypoints.cli.main \
-  serve "$MODEL" "${P_NODE_ARGS[@]}" "${COMMON_ARGS[@]}" \
+  serve "$MODEL" "${P_NODE_ARGS[@]}" "${COMMON_ARGS[@]}" "${P_LINEAR_ARGS[@]}" \
   --pipeline-parallel-size "$P_PP" --tensor-parallel-size "$P_TP" \
   --gpu-memory-utilization "${UKV_P_GPU_MEM_UTIL:-0.9}" \
   --device-ids "$P_GPUS" \
