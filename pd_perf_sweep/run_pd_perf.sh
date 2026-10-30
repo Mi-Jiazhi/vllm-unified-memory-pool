@@ -58,7 +58,7 @@ if [[ "$UKV" == "1" ]]; then
   export UNIFIED_KV_WARM_PAGE_BUDGET="${UNIFIED_KV_WARM_PAGE_BUDGET:-0}"
   export UNIFIED_KV_RESIDENT_PAGE_RATIO="${UNIFIED_KV_RESIDENT_PAGE_RATIO:-0.4}"
   export UNIFIED_KV_REQUIRE_HANDOFF=1
-  export UNIFIED_KV_CONSERVE_POOL="${UNIFIED_KV_CONSERVE_POOL:-0}"
+  export UNIFIED_KV_CONSERVE_POOL="${UNIFIED_KV_CONSERVE_POOL:-1}"
   export UNIFIED_KV_PEER_FETCH="${UNIFIED_KV_PEER_FETCH:-1}"
 else
   export UNIFIED_KV=0
@@ -123,6 +123,8 @@ case "$PERF_MODEL" in
     if [[ "$UKV" == "1" ]]; then
       # A decode row selects at most 16 pages of 64 KiB.
       export UNIFIED_KV_STAGING_MAX_DECODE_ROWS="${UNIFIED_KV_STAGING_MAX_DECODE_ROWS:-32}"
+      # The block-sparse GQA split decode never writes victims back.
+      export UNIFIED_KV_CONSERVE_POOL=0
     fi
     # Sparse attention breaks out of FULL capture unconditionally.
     CG_MODE=FULL_AND_PIECEWISE

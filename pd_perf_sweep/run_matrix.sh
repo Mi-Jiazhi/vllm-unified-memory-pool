@@ -58,6 +58,8 @@ for item in "$@"; do
   if [[ "$features" == *c* ]]; then
     # shellcheck disable=SC2206
     env_args+=(UNIFIED_KV_CONSERVE_POOL=1 $WRITEBACK_ENV)
+  else
+    env_args+=(UNIFIED_KV_CONSERVE_POOL=0)
   fi
   reset_gpus
   if [[ -n "$batches" ]]; then
