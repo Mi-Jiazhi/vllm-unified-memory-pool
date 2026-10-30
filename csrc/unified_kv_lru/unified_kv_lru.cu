@@ -1495,12 +1495,16 @@ constexpr int64_t kHotDecayTableSize = 256;
 
 class WorkerLru {
  public:
+  // ``token_staging``: the fetch stages token-addressed (copy_mode 9), where
+  // only the whole pages own a staging slot, see admit_plan_with_deferred.
   explicit WorkerLru(int64_t protected_sink_pages,
                      const std::string& eviction_policy = "lru",
                      double hot_decay = 0.7, int64_t hot_max_swaps = 4,
                      const std::string& hot_threshold_mode = "relative",
-                     double hot_threshold = 1.5, bool hot_evict_selected = true)
-      : protected_sink_pages_(protected_sink_pages) {
+                     double hot_threshold = 1.5, bool hot_evict_selected = true,
+                     bool token_staging = false)
+      : protected_sink_pages_(protected_sink_pages),
+        token_staging_(token_staging) {
     if (protected_sink_pages < 0) {
       throw std::invalid_argument("protected_sink_pages must be non-negative");
     }
@@ -1547,6 +1551,7 @@ class WorkerLru {
   }
 
   bool wants_token_counts() const { return hot_; }
+  bool token_staging() const { return token_staging_; }
 
   void sync_row(const std::string& request_id, int64_t request_generation,
                 const std::string& layer_name, int64_t group_idx,
@@ -1785,6 +1790,11 @@ class WorkerLru {
   // tail_from_out, when given, suppresses the tail loop and reports where it
   // would have started, so the caller can run it off the drain's critical path
   // (see DeferredPlanTail).
+  //
+  // admissible, when given, flags which miss pages were staged whole (one
+  // entry per miss_page_ids entry): a page copy_mode 9 staged only some rows
+  // of can never be installed, so it is treated like any page the pool cannot
+  // take.
   std::pair<std::vector<RemapEntry>, std::vector<int64_t>> plan_state(
       NsState& state, const std::string& request_id, int64_t request_generation,
       const std::string& layer_name, int64_t group_idx,
@@ -1792,7 +1802,8 @@ class WorkerLru {
       const std::vector<int64_t>& selected_page_ids, int64_t access_step,
       const std::vector<int64_t>& pinned_page_ids, bool want_fallback = true,
       size_t* tail_from_out = nullptr,
-      const std::vector<int64_t>* selected_token_counts = nullptr) {
+      const std::vector<int64_t>* selected_token_counts = nullptr,
+      const std::vector<uint8_t>* admissible = nullptr) {
     if (hot_) {
       // The hot plan finishes its own tail: nothing is left to defer.
       if (tail_from_out != nullptr) {
@@ -1801,7 +1812,7 @@ class WorkerLru {
       return plan_hot(state, request_id, request_generation, layer_name,
                       group_idx, miss_page_ids, selected_page_ids,
                       selected_token_counts, access_step, pinned_page_ids,
-                      want_fallback);
+                      want_fallback, admissible);
     }
     const bool ptrace = admission_trace_enabled();
     const int64_t tp0 = ptrace ? now_ns() : 0;
@@ -1915,7 +1926,8 @@ class WorkerLru {
         continue;
       }
       if (page < 0 || page >= state.prompt_logical_pages ||
-          state.is_protected(page)) {
+          state.is_protected(page) ||
+          (admissible != nullptr && !(*admissible)[mi])) {
         if (want_fallback) {
           fallback.push_back(page);
         }
@@ -2101,7 +2113,8 @@ class WorkerLru {
       const std::vector<int64_t>& miss_page_ids,
       const std::vector<int64_t>& selected_page_ids,
       const std::vector<int64_t>* selected_token_counts, int64_t access_step,
-      const std::vector<int64_t>& pinned_page_ids, bool want_fallback) {
+      const std::vector<int64_t>& pinned_page_ids, bool want_fallback,
+      const std::vector<uint8_t>* admissible = nullptr) {
     const bool ptrace = admission_trace_enabled();
     update_heat(state, selected_page_ids, selected_token_counts, access_step);
     static thread_local PageSet scratch_selected;
@@ -2131,13 +2144,15 @@ class WorkerLru {
     victims.clear();
     const int64_t prompt_pages = state.prompt_logical_pages;
     int64_t n_pinned_in = 0, n_pinned_out = 0;
-    for (const int64_t page : miss_page_ids) {
+    for (size_t mi = 0; mi < miss_page_ids.size(); ++mi) {
+      const int64_t page = miss_page_ids[mi];
       if (seen.contains(page)) {
         continue;
       }
       seen.insert(page);
       if (state.pages.contains(page) || page < 0 || page >= prompt_pages ||
-          state.is_protected(page)) {
+          state.is_protected(page) ||
+          (admissible != nullptr && !(*admissible)[mi])) {
         continue;
       }
       if (pinned.contains(page)) {
@@ -2463,11 +2478,14 @@ class WorkerLru {
       const std::optional<std::vector<std::vector<int64_t>>>& pinned_by_req =
           std::nullopt,
       const std::optional<std::vector<std::vector<int64_t>>>&
-          selected_counts_by_req = std::nullopt) {
+          selected_counts_by_req = std::nullopt,
+      const std::optional<std::vector<std::vector<uint8_t>>>&
+          admissible_by_req = std::nullopt) {
     return admit_plan_with_deferred(
         layer_name, group_idx, request_ids, request_generations, prompt_lens,
         access_steps, block_rows, selected_by_req, miss_by_req, tokens_per_page,
-        want_fallback, nullptr, pinned_by_req, selected_counts_by_req);
+        want_fallback, nullptr, pinned_by_req, selected_counts_by_req,
+        admissible_by_req);
   }
 
   std::vector<AdmitPlanResult> admit_plan_with_deferred(
@@ -2484,7 +2502,9 @@ class WorkerLru {
       const std::optional<std::vector<std::vector<int64_t>>>& pinned_by_req =
           std::nullopt,
       const std::optional<std::vector<std::vector<int64_t>>>&
-          selected_counts_by_req = std::nullopt) {
+          selected_counts_by_req = std::nullopt,
+      const std::optional<std::vector<std::vector<uint8_t>>>&
+          admissible_by_req = std::nullopt) {
     const size_t n = request_ids.size();
     TORCH_CHECK(access_steps.size() == n && block_rows.size() == n &&
                     selected_by_req.size() == n && miss_by_req.size() == n,
@@ -2509,14 +2529,33 @@ class WorkerLru {
       return selected_counts_by_req.has_value() ? &(*selected_counts_by_req)[i]
                                                 : nullptr;
     };
+    if (admissible_by_req.has_value()) {
+      TORCH_CHECK(admissible_by_req->size() == n,
+                  "admissible_by_req must match request_ids length");
+      for (size_t i = 0; i < n; ++i) {
+        TORCH_CHECK((*admissible_by_req)[i].size() == miss_by_req[i].size(),
+                    "admissible_by_req must match miss_by_req");
+      }
+    }
+    const auto admissible_of = [&](size_t i) -> const std::vector<uint8_t>* {
+      return admissible_by_req.has_value() ? &(*admissible_by_req)[i] : nullptr;
+    };
     const std::vector<int64_t> no_pins;
+    TORCH_CHECK(!token_staging_ || admissible_by_req.has_value(),
+                "token-addressed staging needs the whole-page flags");
 
-    // CSR-dense bases span every ordinal, including id-less slots.
+    // CSR-dense bases span every ordinal, including id-less slots. With
+    // token-addressed staging only the whole pages own a slot, in plan order,
+    // so a page's slot is the whole pages before it.
     std::vector<int64_t> slot_bases(n, 0);
     int64_t running = 0;
     for (size_t i = 0; i < n; ++i) {
       slot_bases[i] = running;
-      running += static_cast<int64_t>(miss_by_req[i].size());
+      running += token_staging_
+                     ? std::count_if((*admissible_by_req)[i].begin(),
+                                     (*admissible_by_req)[i].end(),
+                                     [](uint8_t flag) { return flag != 0; })
+                     : static_cast<int64_t>(miss_by_req[i].size());
     }
 
     std::vector<AdmitPlanResult> results(n);
@@ -2617,7 +2656,7 @@ class WorkerLru {
                      miss_by_req[i], selected_by_req[i], access_step,
                      pinned_by_req.has_value() ? (*pinned_by_req)[i] : no_pins,
                      want_fallback, deferred != nullptr ? &tail_from : nullptr,
-                     counts_of(i));
+                     counts_of(i), admissible_of(i));
       if (deferred != nullptr) {
         (*deferred)[i] =
             DeferredPlanTail{state, &selected_by_req[i], &miss_by_req[i],
@@ -2629,7 +2668,8 @@ class WorkerLru {
         plan_state(*state, request_id, generation, layer_name, group_idx,
                    miss_by_req[i], selected_by_req[i], access_step,
                    pinned_by_req.has_value() ? (*pinned_by_req)[i] : no_pins,
-                   /*want_fallback=*/false, nullptr, counts_of(i));
+                   /*want_fallback=*/false, nullptr, counts_of(i),
+                   admissible_of(i));
       }
       if (trace) {
         SlotTimers& acc = slot_ns[static_cast<size_t>(slot)];
@@ -2642,11 +2682,24 @@ class WorkerLru {
       for (RemapEntry& remap : remaps) {
         const auto it = std::lower_bound(misses.begin(), misses.end(),
                                          remap.logical_page_id);
-        // Defensive: plan only emits pages from the miss list.
-        remap.compact_slot =
-            (it != misses.end() && *it == remap.logical_page_id)
-                ? slot_bases[i] + (it - misses.begin())
-                : -1;
+        // Defensive: plan only emits pages from the miss list, and with
+        // token-addressed staging only whole ones.
+        remap.compact_slot = -1;
+        if (it == misses.end() || *it != remap.logical_page_id) {
+          continue;
+        }
+        const auto position = it - misses.begin();
+        if (!token_staging_) {
+          remap.compact_slot = slot_bases[i] + position;
+          continue;
+        }
+        const std::vector<uint8_t>& whole = (*admissible_by_req)[i];
+        if (whole[static_cast<size_t>(position)] != 0) {
+          remap.compact_slot =
+              slot_bases[i] +
+              std::count_if(whole.begin(), whole.begin() + position,
+                            [](uint8_t flag) { return flag != 0; });
+        }
       }
       results[i] = AdmitPlanResult{request_id, generation, access_step,
                                    std::move(remaps), std::move(fallback)};
@@ -2854,6 +2907,7 @@ class WorkerLru {
 
  private:
   int64_t protected_sink_pages_;
+  bool token_staging_ = false;
   bool hot_ = false;
   HotPolicy hot_policy_;
   std::vector<double> decay_table_;
@@ -2886,6 +2940,25 @@ __global__ void ukv_writeback_patch_kernel(int32_t* table,
   // last-write-wins order even when two remaps touch the same cell; one writer
   // per cell would race.
   for (int i = 0; i < count; ++i) table[patches[i].offset] = patches[i].value;
+}
+
+// Typical batches (a few hot swaps per request) ride in the launch itself,
+// sparing the executor an H2D call that contends with the model thread's
+// launches for the driver. Larger ones still stage through device_patches.
+constexpr int kInlineWritebackPatches = 256;
+struct InlineWritebackPatches {
+  WritebackPatch patches[kInlineWritebackPatches];
+};
+static_assert(sizeof(InlineWritebackPatches) + sizeof(int32_t*) + sizeof(int) <=
+                  32764,
+              "inline writeback patches exceed the kernel parameter limit");
+
+__global__ void ukv_writeback_patch_inline_kernel(int32_t* table,
+                                                  InlineWritebackPatches batch,
+                                                  int count) {
+  for (int i = 0; i < count; ++i) {
+    table[batch.patches[i].offset] = batch.patches[i].value;
+  }
 }
 
 // One launch moves every page of one layer: gather the victim into scratch,
@@ -3121,6 +3194,17 @@ struct WritebackPlanSpec {
   std::vector<int64_t> request_ordinals, prompt_lens, access_steps;
   int64_t tokens_per_page = 0;
   int64_t staging_partition = 0;
+  // copy_mode 9: by compact staging position (CUDA uint8), 1 where the page
+  // was staged whole; only such a page may be admitted. Undefined: every page
+  // is whole.
+  at::Tensor whole_pages;
+  // The grouping already produced on the main stream (unified_kv_peer_fetch
+  // publish_and_map), in ukv_group_pages_packed_on_device_c's layout with the
+  // given pages cap, token counts and flag length; 0 when absent.
+  int64_t fused_packed = 0;
+  int64_t fused_packed_pages_cap = 0;
+  int64_t fused_packed_flag_len = 0;
+  bool fused_packed_counts = false;
 };
 
 struct PreparedWritebackGroup {
@@ -6364,7 +6448,14 @@ class WritebackWorker {
         item.payload->patches[patch_count++] = {gpu_offset, values[j]};
       }
     }
-    if (patch_count != 0) {
+    if (patch_count != 0 && patch_count <= kInlineWritebackPatches) {
+      InlineWritebackPatches batch;
+      std::memcpy(batch.patches, item.payload->patches,
+                  sizeof(WritebackPatch) * patch_count);
+      ukv_writeback_patch_inline_kernel<<<1, 1, 0, s.stream>>>(
+          item.table_gpu.data_ptr<int32_t>(), batch, patch_count);
+      ukv_writeback::check_cuda(cudaGetLastError());
+    } else if (patch_count != 0) {
       ukv_writeback::check_cuda(
           cudaMemcpyAsync(item.device_patches, item.payload->patches,
                           sizeof(WritebackPatch) * patch_count,
@@ -7064,6 +7155,14 @@ class AdmissionWorker {
       const int32_t** out_selected_offsets, const int32_t** out_selected_pages,
       const int32_t** out_selected_token_counts,
       const int32_t** out_miss_offsets, const int32_t** out_miss_pages);
+  // Both groupings plus the whole-page flags in one device block laid out like
+  // group_pages_on_device's pinned block (ukv_group_pages_packed_on_device_c).
+  using GroupPagesPackedFn = int (*)(
+      const int32_t* page_ids, const int32_t* remote_pages,
+      const bool* is_valid, const int32_t* token_to_request, int num_tokens,
+      int width, int num_requests, int device_index, int64_t stream_ptr,
+      int with_counts, const uint8_t* flags, int flag_len, int pages_cap,
+      const int32_t** out_packed);
 
   // Number of admission lanes. One thread, queue, and CUDA stream per staging
   // arena partition, so consecutive layers' admissions run concurrently
@@ -7104,10 +7203,11 @@ class AdmissionWorker {
   // group_pages_waiter_address(); zero keeps the host-side bitmap grouping.
   static std::shared_ptr<AdmissionWorker> create(
       std::shared_ptr<WorkerLru> lru, int64_t fetch_landed_addr = 0,
-      int64_t group_pages_addr = 0, int64_t group_pages_counts_addr = 0) {
+      int64_t group_pages_addr = 0, int64_t group_pages_counts_addr = 0,
+      int64_t group_pages_packed_addr = 0) {
     auto worker = std::shared_ptr<AdmissionWorker>(
         new AdmissionWorker(std::move(lru), fetch_landed_addr, group_pages_addr,
-                            group_pages_counts_addr),
+                            group_pages_counts_addr, group_pages_packed_addr),
         &AdmissionWorker::dispose);
     // A partially started worker uses the same bounded/quarantining deleter.
     worker->start_lanes();
@@ -7132,18 +7232,48 @@ class AdmissionWorker {
               int64_t staging_partition, at::Tensor block_table_cpu,
               at::Tensor block_table_gpu, at::Tensor block_table_row_lens,
               py::object row_index_map, py::object mirror_requests,
-              py::object on_complete, int64_t control_ptr, int64_t fetch_seq) {
+              py::object on_complete, int64_t control_ptr, int64_t fetch_seq,
+              std::optional<std::vector<std::vector<int64_t>>> pinned_by_req,
+              int64_t request_key, int64_t pins_key) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       TORCH_CHECK(!stop_, "admission worker stopped");
     }
-    TORCH_CHECK(persistent_cache.dim() == 3 && persistent_cache.size(-1) == 584,
-                "persistent cache must have shape [blocks, storage, 584]");
+    TORCH_CHECK(
+        persistent_cache.dim() == 3,
+        "persistent cache must have shape [blocks, storage, token_bytes]");
     TORCH_CHECK(staging_cache.sizes().slice(1).vec() ==
                     persistent_cache.sizes().slice(1).vec(),
                 "staging and persistent page shapes must match");
+    // Step-invariant inputs keyed by the caller: a repeated nonzero key reuses
+    // the request identity (and its resolved batch rows) or one group's pins
+    // from the previous submit instead of re-converting them. Only the
+    // submitting thread touches these caches.
+    const bool reuse_request =
+        request_key != 0 && request_key == request_cache_.key;
+    if (reuse_request) {
+      request_ids = request_cache_.request_ids;
+      request_generations = request_cache_.request_generations;
+      prompt_lens = request_cache_.prompt_lens;
+      access_steps = request_cache_.access_steps;
+    }
+    if (pins_key != 0) {
+      auto& cached = pins_cache_[group_idx];
+      if (pinned_by_req.has_value()) {
+        cached.key = pins_key;
+        cached.pins = *pinned_by_req;
+      } else {
+        TORCH_CHECK(cached.key == pins_key,
+                    "pins_key ", pins_key, " is not cached for group ",
+                    group_idx);
+        pinned_by_req = cached.pins;
+      }
+    }
     TORCH_CHECK(static_cast<int64_t>(request_ids.size()) == num_requests,
                 "request_ids must have num_requests entries");
+    TORCH_CHECK(!pinned_by_req.has_value() ||
+                    static_cast<int64_t>(pinned_by_req->size()) == num_requests,
+                "pinned_by_req must have num_requests entries");
     auto task = std::make_shared<AdmissionTask>();
     task->tag = tag;
     task->page_ids = std::move(page_ids);
@@ -7158,6 +7288,7 @@ class AdmissionWorker {
     task->request_generations = std::move(request_generations);
     task->prompt_lens = std::move(prompt_lens);
     task->access_steps = std::move(access_steps);
+    task->pinned_by_req = std::move(pinned_by_req);
     task->tokens_per_page = tokens_per_page;
     task->num_requests = num_requests;
     task->staging_slot_base = staging_slot_base;
@@ -7170,9 +7301,11 @@ class AdmissionWorker {
     task->block_table_cpu = std::move(block_table_cpu);
     task->block_table_gpu = std::move(block_table_gpu);
     task->block_table_row_lens = std::move(block_table_row_lens);
-    // Resolve row indices under the GIL: the dict maps request_id -> row.
-    if (!row_index_map.is_none()) {
-      task->row_indices.reserve(request_ids.size());
+    if (reuse_request) {
+      task->row_indices = request_cache_.row_indices;
+    } else if (!row_index_map.is_none()) {
+      // Resolve row indices under the GIL: the dict maps request_id -> row.
+      task->row_indices.reserve(task->request_ids.size());
       for (const auto& rid : task->request_ids) {
         if (rid.has_value()) {
           py::object row = row_index_map.attr("__getitem__")(*rid);
@@ -7182,7 +7315,15 @@ class AdmissionWorker {
         }
       }
     } else {
-      task->row_indices.assign(request_ids.size(), -1);
+      task->row_indices.assign(task->request_ids.size(), -1);
+    }
+    if (request_key != 0 && !reuse_request) {
+      request_cache_.key = request_key;
+      request_cache_.request_ids = task->request_ids;
+      request_cache_.request_generations = task->request_generations;
+      request_cache_.prompt_lens = task->prompt_lens;
+      request_cache_.access_steps = task->access_steps;
+      request_cache_.row_indices = task->row_indices;
     }
     // Steal the pybind reference (submit runs with the GIL held). With the
     // replay deferred to the main thread the worker never touches the mirror,
@@ -7384,9 +7525,26 @@ class AdmissionWorker {
       int64_t fetch_seq, int64_t slot_base, int64_t slot_count,
       const at::Tensor& page_ids, const at::Tensor& remote_pages,
       const at::Tensor& token_to_req, const at::Tensor& is_valid,
-      int64_t partition, int64_t stream, double timeout_s = 0.0) {
+      int64_t partition, int64_t stream, double timeout_s = 0.0,
+      const std::optional<at::Tensor>& whole_pages = std::nullopt,
+      int64_t control_ptr = 0, int64_t landed_fetch_seq = 0,
+      int64_t fused_packed = 0, int64_t fused_packed_pages_cap = 0,
+      int64_t fused_packed_flag_len = 0, bool fused_packed_counts = false) {
     WritebackTaskSpec spec = prepared.spec;
     WritebackPlanSpec plan = prepared.plan;
+    plan.fused_packed = fused_packed;
+    plan.fused_packed_pages_cap = fused_packed_pages_cap;
+    plan.fused_packed_flag_len = fused_packed_flag_len;
+    plan.fused_packed_counts = fused_packed_counts;
+    spec.control_ptr = control_ptr;
+    spec.fetch_seq = landed_fetch_seq;
+    plan.whole_pages = whole_pages.has_value() ? *whole_pages : at::Tensor();
+    TORCH_CHECK(!plan.whole_pages.defined() ||
+                    (plan.whole_pages.is_cuda() &&
+                     plan.whole_pages.scalar_type() == at::kByte &&
+                     plan.whole_pages.dim() == 1 &&
+                     plan.whole_pages.is_contiguous()),
+                "whole_pages must be a contiguous 1D CUDA uint8 tensor");
     spec.source_cache = source_cache;
     spec.required_fetch_seq = fetch_seq;
     spec.staging_slot_base = slot_base;
@@ -7465,6 +7623,11 @@ class AdmissionWorker {
     task->num_requests = plan.num_requests;
     task->tokens_per_page = plan.tokens_per_page;
     task->staging_partition = plan.staging_partition;
+    task->whole_pages = std::move(plan.whole_pages);
+    task->fused_packed = plan.fused_packed;
+    task->fused_packed_pages_cap = plan.fused_packed_pages_cap;
+    task->fused_packed_flag_len = plan.fused_packed_flag_len;
+    task->fused_packed_counts = plan.fused_packed_counts;
     task->native_ordinals = std::move(plan.request_ordinals);
     task->native_results.reserve(n);
     task->request_ids.resize(plan.num_requests);
@@ -7775,6 +7938,9 @@ class AdmissionWorker {
   }
   int64_t marks_self_recorded() const {
     return marks_self_recorded_.load(std::memory_order_relaxed);
+  }
+  int64_t fused_groupings() const {
+    return fused_groupings_.load(std::memory_order_relaxed);
   }
 
   // Record that the staging-consuming kernels (attention) have been queued on
@@ -8126,6 +8292,13 @@ class AdmissionWorker {
     bool inputs_retired = false;
     cudaStream_t input_stream = nullptr;
     std::vector<at::Tensor> grouping_keepalive;
+    // See WritebackPlanSpec::whole_pages.
+    at::Tensor whole_pages;
+    // See WritebackPlanSpec::fused_packed.
+    int64_t fused_packed = 0;
+    int64_t fused_packed_pages_cap = 0;
+    int64_t fused_packed_flag_len = 0;
+    bool fused_packed_counts = false;
     // Fatal CUDA errors can leave reads unprovably retired. This self-hold
     // deliberately quarantines their storage even beyond worker destruction.
     std::shared_ptr<AdmissionTask> unretired_hold;
@@ -8184,12 +8357,15 @@ class AdmissionWorker {
 
   explicit AdmissionWorker(std::shared_ptr<WorkerLru> lru,
                            int64_t fetch_landed_addr, int64_t group_pages_addr,
-                           int64_t group_pages_counts_addr = 0)
+                           int64_t group_pages_counts_addr = 0,
+                           int64_t group_pages_packed_addr = 0)
       : lru_(std::move(lru)),
         fetch_landed_fn_(reinterpret_cast<FetchLandedFn>(fetch_landed_addr)),
         group_pages_fn_(reinterpret_cast<GroupPagesFn>(group_pages_addr)),
         group_pages_counts_fn_(
-            reinterpret_cast<GroupPagesCountsFn>(group_pages_counts_addr)) {
+            reinterpret_cast<GroupPagesCountsFn>(group_pages_counts_addr)),
+        group_pages_packed_fn_(
+            reinterpret_cast<GroupPagesPackedFn>(group_pages_packed_addr)) {
     TORCH_CHECK(lru_, "AdmissionWorker requires a WorkerLru");
     const int lanes = configured_lanes();
     lanes_.reserve(static_cast<size_t>(lanes));
@@ -8625,9 +8801,10 @@ class AdmissionWorker {
       // synchronize or destroy here, even on the error path.
       // Release the mirror reference if process() didn't consume it.
       if (task->mirror_requests != nullptr) {
-        // The GIL might not be held here; use the destructor's semantics
-        // (Py_DECREF is safe without the GIL for the final reference when
-        // the object was stolen under the GIL in submit).
+        // A layer without applied remaps leaves the reference unconsumed. The
+        // mirror is the runner's live request dict, whose refcount the main
+        // thread mutates concurrently, so the release needs the GIL.
+        py::gil_scoped_acquire acquire;
         Py_DECREF(task->mirror_requests);
         task->mirror_requests = nullptr;
       }
@@ -8660,7 +8837,9 @@ class AdmissionWorker {
           }
         }
         if (task->on_complete != nullptr) {
-          // Error path: never invoked; release the stolen reference.
+          // Error path: never invoked; release the stolen reference. The task
+          // holds the only reference, so this deallocates and needs the GIL.
+          py::gil_scoped_acquire acquire;
           Py_DECREF(task->on_complete);
           task->on_complete = nullptr;
         }
@@ -8696,7 +8875,8 @@ class AdmissionWorker {
   bool group_pages_on_device(AdmissionTask& task,
                              const c10::cuda::CUDAStream& stream,
                              PageLists& selected_out, PageLists& missed_out,
-                             PageLists* counts_out = nullptr) {
+                             PageLists* counts_out = nullptr,
+                             std::vector<uint8_t>* whole_out = nullptr) {
     const int64_t num_requests = task.num_requests;
     const int64_t num_tokens = task.token_to_req.numel();
     const int64_t total = task.page_ids.numel();
@@ -8732,41 +8912,85 @@ class AdmissionWorker {
     if (with_counts && group_pages_counts_fn_ == nullptr) {
       return false;  // The host path counts tokens itself.
     }
+    const int64_t offs_len = num_requests + 1;
+    const int64_t pages_cap = num_requests * width;
+    // The whole-page flags (one byte per compact page) ride in the same
+    // block: the miss lists never exceed pages_cap, nor the flag buffer.
+    const int64_t flag_len =
+        whole_out != nullptr ? std::min<int64_t>(task.whole_pages.numel(),
+                                                 pages_cap)
+                             : 0;
+    const int64_t flag_words = (flag_len + 3) / 4;
+    const auto stream_raw = stream.stream();
+
+    // Packed grouping: the device lays both CSRs, the counts and the flags out
+    // like the pinned block below, behind two overflow words, so all of it
+    // comes back in ONE D2H. Every driver call this lane issues contends with
+    // the model thread's launches, and on a rank whose GPU is not behind (so
+    // the grouping's inputs are ready the moment it is queued) those calls
+    // land right among the launches.
+    const int32_t* packed = nullptr;
+    if (task.fused_packed != 0 && task.fused_packed_pages_cap == pages_cap &&
+        task.fused_packed_flag_len == flag_len &&
+        task.fused_packed_counts == with_counts) {
+      // Already grouped on the main stream, ordered before inputs_ready.
+      packed = reinterpret_cast<const int32_t*>(task.fused_packed);
+      fused_groupings_.fetch_add(1, std::memory_order_relaxed);
+    } else if (group_pages_packed_fn_ != nullptr) {
+      const int rc = group_pages_packed_fn_(
+          task.page_ids.const_data_ptr<int32_t>(),
+          task.remote_pages.const_data_ptr<int32_t>(), valid_ptr,
+          task.token_to_req.const_data_ptr<int32_t>(),
+          static_cast<int>(num_tokens), static_cast<int>(width),
+          static_cast<int>(num_requests), task.page_ids.device().index(),
+          reinterpret_cast<int64_t>(stream_raw), with_counts ? 1 : 0,
+          flag_len > 0 ? task.whole_pages.const_data_ptr<uint8_t>() : nullptr,
+          static_cast<int>(flag_len), static_cast<int>(pages_cap), &packed);
+      if (rc == 2) {
+        return false;  // Launched and failed: nothing to fall back onto.
+      }
+      if (rc != 0) {
+        packed = nullptr;  // Rejected before launching: per-array path.
+      }
+    }
     const int32_t* sel_off = nullptr;
     const int32_t* sel_pages = nullptr;
     const int32_t* sel_counts = nullptr;
     const int32_t* mis_off = nullptr;
     const int32_t* mis_pages = nullptr;
-    const int rc =
-        with_counts
-            ? group_pages_counts_fn_(
-                  task.page_ids.const_data_ptr<int32_t>(),
-                  task.remote_pages.const_data_ptr<int32_t>(), valid_ptr,
-                  task.token_to_req.const_data_ptr<int32_t>(),
-                  static_cast<int>(num_tokens), static_cast<int>(width),
-                  static_cast<int>(num_requests),
-                  task.page_ids.device().index(),
-                  reinterpret_cast<int64_t>(stream.stream()), &sel_off,
-                  &sel_pages, &sel_counts, &mis_off, &mis_pages)
-            : group_pages_fn_(
-                  task.page_ids.const_data_ptr<int32_t>(),
-                  task.remote_pages.const_data_ptr<int32_t>(), valid_ptr,
-                  task.token_to_req.const_data_ptr<int32_t>(),
-                  static_cast<int>(num_tokens), static_cast<int>(width),
-                  static_cast<int>(num_requests),
-                  task.page_ids.device().index(),
-                  reinterpret_cast<int64_t>(stream.stream()), &sel_off,
-                  &sel_pages, &mis_off, &mis_pages);
-    if (rc != 0) {
-      return false;
+    if (packed == nullptr) {
+      const int rc =
+          with_counts
+              ? group_pages_counts_fn_(
+                    task.page_ids.const_data_ptr<int32_t>(),
+                    task.remote_pages.const_data_ptr<int32_t>(), valid_ptr,
+                    task.token_to_req.const_data_ptr<int32_t>(),
+                    static_cast<int>(num_tokens), static_cast<int>(width),
+                    static_cast<int>(num_requests),
+                    task.page_ids.device().index(),
+                    reinterpret_cast<int64_t>(stream_raw), &sel_off,
+                    &sel_pages, &sel_counts, &mis_off, &mis_pages)
+              : group_pages_fn_(
+                    task.page_ids.const_data_ptr<int32_t>(),
+                    task.remote_pages.const_data_ptr<int32_t>(), valid_ptr,
+                    task.token_to_req.const_data_ptr<int32_t>(),
+                    static_cast<int>(num_tokens), static_cast<int>(width),
+                    static_cast<int>(num_requests),
+                    task.page_ids.device().index(),
+                    reinterpret_cast<int64_t>(stream_raw), &sel_off,
+                    &sel_pages, &mis_off, &mis_pages);
+      if (rc != 0) {
+        return false;
+      }
     }
 
     // One pinned block for all four arrays (five with token counts), so the
-    // whole grouping is a single batch of async copies followed by one event
-    // sync. Persistent per lane: sized at the worst case once, never shrunk.
-    const int64_t offs_len = num_requests + 1;
-    const int64_t pages_cap = num_requests * width;
-    const int64_t needed = 2 * offs_len + (with_counts ? 3 : 2) * pages_cap;
+    // whole grouping is one D2H (packed) or one batch of async copies,
+    // followed by one event sync. Persistent per lane: sized at the worst case
+    // once, never shrunk. The leading two words are the packed overflows.
+    const int64_t header = 2;
+    const int64_t needed =
+        header + 2 * offs_len + (with_counts ? 3 : 2) * pages_cap + flag_words;
     static thread_local at::Tensor pinned;
     static thread_local bool pinned_inflight = false;
     if (pinned_inflight) {
@@ -8778,32 +9002,44 @@ class AdmissionWorker {
           {needed}, at::TensorOptions().dtype(at::kInt).pinned_memory(true));
     }
     int32_t* const host = pinned.data_ptr<int32_t>();
-    int32_t* const h_sel_off = host;
+    int32_t* const h_overflow = host;
+    int32_t* const h_sel_off = host + header;
     int32_t* const h_mis_off = h_sel_off + offs_len;
     int32_t* const h_sel_pages = h_mis_off + offs_len;
     int32_t* const h_mis_pages = h_sel_pages + pages_cap;
     int32_t* const h_sel_counts = h_mis_pages + pages_cap;
-    const auto stream_raw = stream.stream();
+    uint8_t* const h_flags = reinterpret_cast<uint8_t*>(
+        h_sel_counts + (with_counts ? pages_cap : 0));
     if (task.kind == TaskKind::PLAN_ONLY) {
       task.grouping_keepalive.push_back(pinned);
     }
     pinned_inflight = true;
-    C10_CUDA_CHECK(cudaMemcpyAsync(h_sel_off, sel_off,
-                                   offs_len * sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, stream_raw));
-    C10_CUDA_CHECK(cudaMemcpyAsync(h_mis_off, mis_off,
-                                   offs_len * sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, stream_raw));
-    C10_CUDA_CHECK(cudaMemcpyAsync(h_sel_pages, sel_pages,
-                                   pages_cap * sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, stream_raw));
-    C10_CUDA_CHECK(cudaMemcpyAsync(h_mis_pages, mis_pages,
-                                   pages_cap * sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, stream_raw));
-    if (with_counts) {
-      C10_CUDA_CHECK(cudaMemcpyAsync(h_sel_counts, sel_counts,
+    if (packed != nullptr) {
+      C10_CUDA_CHECK(cudaMemcpyAsync(host, packed, needed * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, stream_raw));
+    } else {
+      C10_CUDA_CHECK(cudaMemcpyAsync(h_sel_off, sel_off,
+                                     offs_len * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, stream_raw));
+      C10_CUDA_CHECK(cudaMemcpyAsync(h_mis_off, mis_off,
+                                     offs_len * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, stream_raw));
+      C10_CUDA_CHECK(cudaMemcpyAsync(h_sel_pages, sel_pages,
                                      pages_cap * sizeof(int32_t),
                                      cudaMemcpyDeviceToHost, stream_raw));
+      C10_CUDA_CHECK(cudaMemcpyAsync(h_mis_pages, mis_pages,
+                                     pages_cap * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, stream_raw));
+      if (with_counts) {
+        C10_CUDA_CHECK(cudaMemcpyAsync(h_sel_counts, sel_counts,
+                                       pages_cap * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream_raw));
+      }
+      if (flag_len > 0) {
+        C10_CUDA_CHECK(cudaMemcpyAsync(
+            h_flags, task.whole_pages.const_data_ptr<uint8_t>(), flag_len,
+            cudaMemcpyDeviceToHost, stream_raw));
+      }
     }
     // Wait mode (park vs spin) per grouping_event_flags(). This is the site
     // that matters now: the device grouping made the wait short, which is what
@@ -8815,6 +9051,12 @@ class AdmissionWorker {
     C10_CUDA_CHECK(cudaEventRecord(landed, stream_raw));
     C10_CUDA_CHECK(cudaEventSynchronize(landed));
     pinned_inflight = false;
+    if (packed != nullptr && (h_overflow[0] != 0 || h_overflow[1] != 0)) {
+      return false;  // The device grouping overflowed pages_cap: host path.
+    }
+    if (whole_out != nullptr) {
+      whole_out->assign(h_flags, h_flags + flag_len);
+    }
 
     // Materialize the per-request lists. The device guarantees each range is
     // ascending and distinct; an out-of-range offset would mean the emit
@@ -8899,6 +9141,45 @@ class AdmissionWorker {
     recorder.append(rec.finish());
   }
 
+  // Per request, which miss pages copy_mode 9 staged whole. The miss lists are
+  // the staged plan's CSR in order, so request i's j-th miss page sits at
+  // compact position (sum of earlier list sizes) + j. Runs on the worker
+  // stream, which already waited for the publish that wrote the masks.
+  static std::vector<std::vector<uint8_t>> whole_staged_pages(
+      const std::vector<uint8_t>& whole, const PageLists& missed) {
+    std::vector<std::vector<uint8_t>> out(missed.size());
+    size_t position = 0;
+    for (size_t i = 0; i < missed.size(); ++i) {
+      out[i].resize(missed[i].size());
+      for (size_t j = 0; j < missed[i].size(); ++j, ++position) {
+        out[i][j] = position < whole.size() ? whole[position] : 0;
+      }
+    }
+    return out;
+  }
+
+  // Host-grouping fallback: the flags are not folded into a grouping copy, so
+  // fetch them on their own.
+  static std::vector<uint8_t> copy_whole_pages(const at::Tensor& whole_pages,
+                                               const PageLists& missed) {
+    size_t total = 0;
+    for (const auto& list : missed) {
+      total += list.size();
+    }
+    const int64_t staged =
+        std::min<int64_t>(static_cast<int64_t>(total), whole_pages.numel());
+    std::vector<uint8_t> flags(static_cast<size_t>(staged));
+    if (staged > 0) {
+      const auto stream = c10::cuda::getCurrentCUDAStream();
+      C10_CUDA_CHECK(cudaMemcpyAsync(flags.data(),
+                                     whole_pages.const_data_ptr<uint8_t>(),
+                                     staged, cudaMemcpyDeviceToHost,
+                                     stream.stream()));
+      C10_CUDA_CHECK(cudaStreamSynchronize(stream.stream()));
+    }
+    return flags;
+  }
+
   Done process(AdmissionTask& task, int lane) {
     UKV_NVTX_PUSH("ukv/admission_process");
     const c10::cuda::CUDAGuard device_guard(task.page_ids.device());
@@ -8948,6 +9229,7 @@ class AdmissionWorker {
     // Falls back to the host path when the peer-fetch module did not publish
     // the launcher, or via UNIFIED_KV_ADMISSION_GPU_GROUPING=0.
     PageLists selected32, missed32, counts32;
+    std::vector<uint8_t> whole_flags;
     PageLists* const counts_out =
         lru_->wants_token_counts() ? &counts32 : nullptr;
     if (task.kind == TaskKind::PLAN_ONLY) {
@@ -8960,8 +9242,9 @@ class AdmissionWorker {
     }
     bool grouped_on_device = false;
     if (group_pages_fn_ != nullptr && gpu_grouping_enabled()) {
-      grouped_on_device = group_pages_on_device(task, worker_stream, selected32,
-                                                missed32, counts_out);
+      grouped_on_device = group_pages_on_device(
+          task, worker_stream, selected32, missed32, counts_out,
+          task.whole_pages.defined() ? &whole_flags : nullptr);
     }
     if (!grouped_on_device) {
       std::tie(selected32, missed32) = group_pages_by_request(
@@ -8969,6 +9252,13 @@ class AdmissionWorker {
           task.num_requests,
           task.kind == TaskKind::PLAN_ONLY ? &task.grouping_keepalive : nullptr,
           counts_out);
+    }
+    std::optional<std::vector<std::vector<uint8_t>>> admissible;
+    if (task.whole_pages.defined()) {
+      if (!grouped_on_device) {
+        whole_flags = copy_whole_pages(task.whole_pages, missed32);
+      }
+      admissible = whole_staged_pages(whole_flags, missed32);
     }
     if (task.kind == TaskKind::PLAN_ONLY) {
       // Both grouping paths synchronize their device work and D2H before
@@ -8998,7 +9288,7 @@ class AdmissionWorker {
           task.layer_name, task.group_idx, task.request_ids,
           task.request_generations, task.prompt_lens, task.access_steps,
           task.block_rows, selected64, missed64, task.tokens_per_page,
-          /*want_fallback=*/true, task.pinned_by_req, counts64);
+          /*want_fallback=*/true, task.pinned_by_req, counts64, admissible);
       for (size_t i = 0; i < task.plan_results.size(); ++i) {
         task.plan_results[i].row_index = task.row_indices[i];
         task.plan_results[i].row_length = task.row_lengths[i];
@@ -9056,7 +9346,8 @@ class AdmissionWorker {
         task.layer_name, task.group_idx, task.request_ids,
         task.request_generations, task.prompt_lens, task.access_steps,
         block_rows, selected64, missed64, task.tokens_per_page,
-        /*want_fallback=*/false, &deferred_plan, std::nullopt, counts64);
+        /*want_fallback=*/false, &deferred_plan, task.pinned_by_req, counts64,
+        admissible);
     UKV_NVTX_POP();
     if (trace) {
       t_after_plan = now_ns();
@@ -9085,6 +9376,14 @@ class AdmissionWorker {
       }
     }
 
+    if (slots.empty() && task.control_ptr != 0) {
+      // Nothing below orders copies_done behind the fetch, yet the completion
+      // callback releases the staging partition on that edge, so a copy-free
+      // layer must still observe the bytes landing first.
+      fetch_landed_fn_(task.control_ptr, task.fetch_seq,
+                       completion_wait_iters(),
+                       reinterpret_cast<int64_t>(worker_stream.stream()));
+    }
     if (!slots.empty()) {
       // Bounds-check on the host: a bad index would otherwise trip a
       // device-side assert and poison the whole CUDA context.
@@ -9489,6 +9788,9 @@ class AdmissionWorker {
   // host bitmap path in service.
   GroupPagesFn group_pages_fn_ = nullptr;
   GroupPagesCountsFn group_pages_counts_fn_ = nullptr;
+  GroupPagesPackedFn group_pages_packed_fn_ = nullptr;
+  // Groupings taken from the main stream's fused publish instead of launched.
+  std::atomic<int64_t> fused_groupings_{0};
   // Inputs-ready event ring and the slot the last mark_inputs_ready() armed.
   static constexpr int kInputsReadyRing = 16;
   std::mutex ring_mutex_;
@@ -9511,6 +9813,21 @@ class AdmissionWorker {
       std::getenv("UNIFIED_KV_MIRROR_REPLAY_ON_WORKER") == nullptr;
   std::mutex replay_mutex_;
   std::vector<RemapEntry> pending_replay_;
+  // submit()'s keyed step-invariant inputs (submitting thread only).
+  struct RequestContextCache {
+    int64_t key = 0;
+    std::vector<std::optional<std::string>> request_ids;
+    std::optional<std::vector<int64_t>> request_generations;
+    std::optional<std::vector<int64_t>> prompt_lens;
+    std::vector<int64_t> access_steps;
+    std::vector<int64_t> row_indices;
+  };
+  struct PinsCache {
+    int64_t key = 0;
+    std::vector<std::vector<int64_t>> pins;
+  };
+  RequestContextCache request_cache_;
+  std::unordered_map<int64_t, PinsCache> pins_cache_;
   std::vector<std::unique_ptr<Lane>> lanes_;
   mutable std::mutex mutex_;
   std::condition_variable cv_;
@@ -9792,13 +10109,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
   py::class_<WorkerLru, std::shared_ptr<WorkerLru>>(m, "WorkerLru")
       .def(py::init<int64_t, const std::string&, double, int64_t,
-                    const std::string&, double, bool>(),
+                    const std::string&, double, bool, bool>(),
            py::arg("protected_sink_pages") = 10,
            py::arg("eviction_policy") = "lru", py::arg("hot_decay") = 0.7,
            py::arg("hot_max_swaps") = 4,
            py::arg("hot_threshold_mode") = "relative",
-           py::arg("hot_threshold") = 1.5, py::arg("hot_evict_selected") = true)
+           py::arg("hot_threshold") = 1.5, py::arg("hot_evict_selected") = true,
+           py::arg("token_staging") = false)
       .def("wants_token_counts", &WorkerLru::wants_token_counts)
+      .def_property_readonly("token_staging", &WorkerLru::token_staging)
       .def("sync_row", &WorkerLru::sync_row, py::arg("request_id"),
            py::arg("request_generation"), py::arg("layer_name"),
            py::arg("group_idx"), py::arg("block_row"), py::arg("prompt_len"),
@@ -9827,6 +10146,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("tokens_per_page"), py::arg("want_fallback") = true,
            py::arg("pinned_by_req") = std::nullopt,
            py::arg("selected_counts_by_req") = std::nullopt,
+           py::arg("admissible_by_req") = std::nullopt,
            py::call_guard<py::gil_scoped_release>())
       .def("clear_request", &WorkerLru::clear_request, py::arg("request_id"),
            py::arg("request_generation") = std::nullopt,
@@ -9870,6 +10190,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_readwrite("remote_pages", &WritebackPlanSpec::remote_pages)
       .def_readwrite("token_to_req", &WritebackPlanSpec::token_to_req)
       .def_readwrite("is_valid", &WritebackPlanSpec::is_valid)
+      .def_readwrite("whole_pages", &WritebackPlanSpec::whole_pages)
       .def_readwrite("num_requests", &WritebackPlanSpec::num_requests)
       .def_readwrite("request_ordinals", &WritebackPlanSpec::request_ordinals)
       .def_readwrite("prompt_lens", &WritebackPlanSpec::prompt_lens)
@@ -10157,7 +10478,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       m, "AdmissionWorker")
       .def(py::init(&AdmissionWorker::create), py::arg("lru"),
            py::arg("fetch_landed_addr") = 0, py::arg("group_pages_addr") = 0,
-           py::arg("group_pages_counts_addr") = 0, py::keep_alive<1, 2>())
+           py::arg("group_pages_counts_addr") = 0,
+           py::arg("group_pages_packed_addr") = 0, py::keep_alive<1, 2>())
       .def("submit", &AdmissionWorker::submit, py::arg("tag"),
            py::arg("page_ids"), py::arg("remote_pages"),
            py::arg("token_to_req"), py::arg("is_valid"),
@@ -10173,14 +10495,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("row_index_map") = py::none(),
            py::arg("mirror_requests") = py::none(),
            py::arg("on_complete") = py::none(), py::arg("control_ptr") = 0,
-           py::arg("fetch_seq") = 0)
+           py::arg("fetch_seq") = 0, py::arg("pinned_by_req") = std::nullopt,
+           py::arg("request_key") = 0, py::arg("pins_key") = 0)
       .def("submit_prepared_writeback",
            &AdmissionWorker::submit_prepared_writeback, py::arg("worker"),
            py::arg("prepared"), py::arg("source_cache"), py::arg("fetch_seq"),
            py::arg("slot_base"), py::arg("slot_count"), py::arg("page_ids"),
            py::arg("remote_pages"), py::arg("token_to_req"),
            py::arg("is_valid"), py::arg("partition"), py::arg("stream"),
-           py::arg("timeout_s") = 0.0, py::call_guard<py::gil_scoped_release>())
+           py::arg("timeout_s") = 0.0, py::arg("whole_pages") = std::nullopt,
+           py::arg("control_ptr") = 0, py::arg("landed_fetch_seq") = 0,
+           py::arg("fused_packed") = 0, py::arg("fused_packed_pages_cap") = 0,
+           py::arg("fused_packed_flag_len") = 0,
+           py::arg("fused_packed_counts") = false,
+           py::call_guard<py::gil_scoped_release>())
       .def(
           "submit_writeback",
           [](AdmissionWorker& self, std::shared_ptr<WritebackWorker> worker,
@@ -10266,6 +10594,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("mark_inputs_ready", &AdmissionWorker::mark_inputs_ready,
            py::arg("layer_name"))
       .def_property_readonly("marks_claimed", &AdmissionWorker::marks_claimed)
+      .def_property_readonly("fused_groupings",
+                             &AdmissionWorker::fused_groupings)
       .def_property_readonly("marks_self_recorded",
                              &AdmissionWorker::marks_self_recorded)
       .def("signal_consumed", &AdmissionWorker::signal_consumed, py::arg("tag"),

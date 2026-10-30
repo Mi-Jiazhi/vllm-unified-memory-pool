@@ -25,6 +25,7 @@ See docs/design/unified-kv-staging-workspace.md.
 
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
@@ -36,6 +37,19 @@ from vllm.utils.math_utils import cdiv
 # Sentinel for "this page has no arena slot". Distinct from a valid slot id,
 # which is always >= 0.
 NO_STAGING_SLOT = -1
+
+# Debug-only: fill fresh KV and staging memory with bf16 30.0 instead of zeros,
+# so attention over a page that was never written is loud garbage rather than
+# a silently diluted softmax.
+_POISON_KV = os.environ.get("UNIFIED_KV_DEBUG_POISON_KV") == "1"
+_POISON_BF16 = 0x41F0
+_DRAIN_DEBUG = os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1"
+
+
+def maybe_poison_(tensor: torch.Tensor) -> torch.Tensor:
+    if _POISON_KV:
+        tensor.view(torch.int16).fill_(_POISON_BF16)
+    return tensor
 
 
 class StagingOverflowError(RuntimeError):
@@ -83,27 +97,33 @@ class StagingArenaGeometry:
     # sized by it, so checking with the uncapped index_topk bound would
     # reject batches the arena was deliberately built to serve.
     max_pages_per_request: int = 0
+    # "token": slots hold the event's staged rows (see staging_rows_bound),
+    # so a slot is no longer one miss page and an event's miss pages
+    # (``event_pages``) outnumber its slots.
+    addressing: str = "page"
+    max_rows_per_request: int = 0
+    event_pages: int = 0
 
     @property
     def total_bytes(self) -> int:
         return self.capacity_pages * self.page_bytes
 
+    @property
+    def token_rows(self) -> bool:
+        return self.addressing == "token"
 
-def max_decode_rows_per_step(
-    *,
-    max_num_seqs: int,
-    max_num_batched_tokens: int,
-    decode_query_len: int = 1,
-    cudagraph_capture_sizes: Sequence[int] = (),
+
+def staging_rows_bound(
+    *, topk: int, page_rows: int, full_pages: int, max_pages: int
 ) -> int:
-    """Return the most decode query rows one step hands the remote pass.
+    """Most rows one request's rows stage in one layer event (token-addressed).
 
-    A CUDA graph replay pads the batch to the next capture size and the
-    padding rows count against the arena like real ones; a batch above the
-    largest capture size runs unpadded.
+    At most ``full_pages`` pages are staged whole, each with at least one
+    selected token, and every other staged row is a selected token:
+    ``16 * K + (topk - K) = topk + 15 * K`` for 16-row pages, and never more
+    than the request's pages hold.
     """
-    rows = min(max_num_seqs * decode_query_len, max_num_batched_tokens)
-    return min((size for size in cudagraph_capture_sizes if size >= rows), default=rows)
+    return min(topk + (page_rows - 1) * full_pages, max_pages * page_rows)
 
 
 def compute_staging_geometry(
@@ -116,14 +136,22 @@ def compute_staging_geometry(
     staging_max_bytes: int | None,
     max_decode_rows: int = 1,
     num_speculative_tokens: int = 0,
+    addressing: str = "page",
+    full_pages_per_request: int = 0,
 ) -> StagingArenaGeometry:
     """Resolve arena capacity, failing closed if one event cannot be served.
 
-    The requirement is the exact worst case for one request in one layer event:
-    a top-k over ``index_topk`` compressed tokens can touch at most
-    ``index_topk`` distinct pages per query row, and never more pages than the
-    request actually has. Speculative decode submits ``1 + num_speculative_
-    tokens`` query rows per request and each row carries its own top-k.
+    The requirement is the exact worst case for ``max_decode_rows`` requests
+    in one layer event: a top-k over ``index_topk`` compressed tokens can
+    touch at most ``index_topk`` distinct pages per query row, and never more
+    pages than the request actually has. Speculative decode submits ``1 +
+    num_speculative_tokens`` query rows per request and each row carries its
+    own top-k.
+
+    With ``addressing="token"`` the slots hold staged rows instead (copy_mode
+    9): per request at most :func:`staging_rows_bound` rows with
+    ``full_pages_per_request`` whole pages, plus one slot of alignment between
+    the event's whole pages and its packed rows.
 
     Args:
         staging_max_bytes: Byte cap on the arena; None sizes it to the
@@ -152,13 +180,32 @@ def compute_staging_geometry(
             f"num_speculative_tokens must be non-negative, got "
             f"{num_speculative_tokens}."
         )
+    if addressing not in ("page", "token"):
+        raise ValueError(f"addressing must be page or token, got {addressing!r}.")
 
     max_logical_pages = cdiv(max_model_len, csa_main_block_size)
-    max_query_rows = max_decode_rows * (1 + num_speculative_tokens)
-    required_pages = min(
-        index_topk * max_query_rows,
+    query_rows = 1 + num_speculative_tokens
+    event_pages = min(
+        index_topk * query_rows * max_decode_rows,
         max_logical_pages * max_decode_rows,
     )
+    rows_per_request = 0
+    if addressing == "token":
+        if full_pages_per_request <= 0:
+            raise ValueError(
+                "token-addressed staging needs a positive full_pages_per_request, "
+                f"got {full_pages_per_request}."
+            )
+        rows_per_request = staging_rows_bound(
+            topk=index_topk * query_rows,
+            page_rows=storage_block_size,
+            full_pages=full_pages_per_request,
+            max_pages=max_logical_pages,
+        )
+        event_rows = max_decode_rows * rows_per_request + storage_block_size - 1
+        required_pages = cdiv(event_rows, storage_block_size)
+    else:
+        required_pages = event_pages
     cap_pages = (
         required_pages if staging_max_bytes is None else staging_max_bytes // page_bytes
     )
@@ -177,7 +224,32 @@ def compute_staging_geometry(
         required_pages=required_pages,
         cap_pages=cap_pages,
         max_pages_per_request=min(index_topk, max_logical_pages),
+        addressing=addressing,
+        max_rows_per_request=rows_per_request,
+        event_pages=event_pages if addressing == "token" else 0,
     )
+
+
+def bucketed_rows(
+    buffers: dict,
+    key: tuple,
+    rows: int,
+    alloc: Callable[[int], torch.Tensor],
+) -> torch.Tensor:
+    """The first ``rows`` rows of a persistent per-call-site buffer.
+
+    Decode batch sizes change from step to step, and a buffer per exact row
+    count keeps one allocation per batch size ever seen. Row counts share one
+    ``alloc(capacity)`` buffer per power-of-two bucket instead. Buffers are
+    never freed: captured CUDA graphs keep their addresses.
+    """
+    capacity = 1 << max(rows - 1, 0).bit_length()
+    bucket_key = (*key, capacity)
+    buffer = buffers.get(bucket_key)
+    if buffer is None:
+        buffer = alloc(capacity)
+        buffers[bucket_key] = buffer
+    return buffer[:rows]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -226,6 +298,26 @@ class _NamespaceState:
     by_slot: dict[int, StagingEntry] = field(default_factory=dict)
 
 
+def worker_workspace_layout(
+    event_pages: int, partitions: int, units: int = 0
+) -> tuple[int, int]:
+    """``(capacity_pages, partitions)`` of a multi-buffered worker workspace.
+
+    The workspace holds ``partitions`` events of ``event_pages`` (the worst
+    case one event needs) and is split into ``units`` equal partitions (0:
+    ``partitions``). Finer units let a smaller event claim fewer slots, so
+    more events fit in flight in the same memory; the capacity is rounded up
+    to a multiple of ``units``.
+    """
+    units = units or partitions
+    if units < 1 or partitions < 1:
+        raise ValueError(
+            f"partitions ({partitions}) and units ({units}) must be positive."
+        )
+    unit_pages = -(-event_pages * partitions // units)
+    return unit_pages * units, units
+
+
 class WorkerStagingWorkspace:
     """Cursor allocator for one worker's sequential staging events.
 
@@ -241,6 +333,11 @@ class WorkerStagingWorkspace:
     absolute over the whole buffer, so registered regions (NIXL descriptors,
     the peer-fetch IPC region) and every consumer of ``buffer`` keep working
     unchanged; only the producer's write base moves per event.
+
+    An event may claim several consecutive partitions (``units``) when one
+    partition cannot hold its miss pages. A span never wraps: one that would
+    run past the last partition starts over at partition 0. The span's first
+    partition identifies the event.
     """
 
     def __init__(
@@ -264,6 +361,14 @@ class WorkerStagingWorkspace:
         self._epochs: dict[int, int] = {}
         self._active_owners: list[tuple[int, int] | None] = [None] * partitions
         self._cursors: list[int] = [0] * partitions
+        # Per-partition device fence of a stream-ordered release: the last
+        # reader of the partition on the releasing stream (see
+        # release_after_stream). Reused, re-recorded only after the next
+        # begin_event of the partition consumed it.
+        self._fence_events: list[torch.cuda.Event | None] = [None] * partitions
+        self._fence_pending: list[bool] = [False] * partitions
+        # Partitions claimed by the event whose span starts here.
+        self._span_units: list[int] = [1] * partitions
         self._next_partition = 0
         # Guards owner/cursor state against the release race between the main
         # thread's drain and the admission worker's completion callback: the
@@ -274,10 +379,12 @@ class WorkerStagingWorkspace:
         self.current_partition = 0
         self.buffer: torch.Tensor | None = None
         if allocate:
-            self.buffer = torch.zeros(
-                (geometry.capacity_pages, geometry.page_bytes),
-                dtype=dtype,
-                device=device,
+            self.buffer = maybe_poison_(
+                torch.zeros(
+                    (geometry.capacity_pages, geometry.page_bytes),
+                    dtype=dtype,
+                    device=device,
+                )
             )
 
     @property
@@ -290,6 +397,19 @@ class WorkerStagingWorkspace:
         return self.geometry.capacity_pages // self.partitions
 
     @property
+    def event_page_capacity(self) -> int:
+        """Miss pages one partition's event may stage: one per slot, or with
+        token-addressed staging the geometry's per-event page bound."""
+        if self.geometry.token_rows:
+            return self.geometry.event_pages
+        return self.event_capacity_pages
+
+    def partition_page_base(self, partition: int) -> int:
+        """First per-page plan entry (row masks, whole flags, staging rows)
+        of the event whose span starts at ``partition``."""
+        return partition * self.event_page_capacity
+
+    @property
     def total_bytes(self) -> int:
         return self.geometry.total_bytes
 
@@ -297,6 +417,26 @@ class WorkerStagingWorkspace:
     def next_partition(self) -> int:
         """Partition the next begin_event will claim (peek, no side effect)."""
         return self._next_partition
+
+    def units_for_pages(self, page_count: int) -> int:
+        """Partitions an event with ``page_count`` miss pages claims.
+
+        At most every partition: a larger event is rejected by the fetch's
+        capacity check, not here.
+        """
+        units = -(-page_count // self.event_capacity_pages)
+        return min(self.partitions, max(1, units))
+
+    def next_span(self, units: int = 1) -> range:
+        """Partitions begin_event(units=units) will claim (peek)."""
+        first = self._next_partition
+        if first + units > self.partitions:
+            first = 0
+        return range(first, first + units)
+
+    def span_pages(self, partition: int) -> int:
+        """Slots of the event whose span starts at ``partition``."""
+        return self._span_units[partition] * self.event_capacity_pages
 
     def partition_slot_base(self, partition: int) -> int:
         return partition * self.event_capacity_pages
@@ -308,27 +448,45 @@ class WorkerStagingWorkspace:
         base = self.partition_slot_base(partition)
         return self.event_capacity_pages - (self._cursors[partition] - base)
 
-    def begin_event(self, namespace_id: int) -> int:
-        """Claim the next partition for a new event; return its epoch."""
+    def begin_event(
+        self, namespace_id: int, *, stream_ordered: bool = False, units: int = 1
+    ) -> int:
+        """Claim the next ``units`` partitions for a new event; return its epoch.
+
+        ``stream_ordered``: every write of the new event is ordered behind the
+        current stream (a peer fetch published from it), so a pending release
+        fence of the partition becomes a stream wait instead of a host wait.
+        """
         with self._lock:
-            partition = self._next_partition
+            span = self.next_span(units)
+            partition = span.start
+            for unit in span:
+                if self._active_owners[unit] is not None:
+                    raise RuntimeError(
+                        f"Unified KV worker staging workspace partition {unit} "
+                        f"is already owned by event {self._active_owners[unit]} "
+                        f"(begin ns={namespace_id} epochs={self._epochs} "
+                        f"owners={self._active_owners})."
+                    )
             if self.partitions > 1:
-                self._next_partition = (self._next_partition + 1) % self.partitions
-            if self._active_owners[partition] is not None:
-                raise RuntimeError(
-                    f"Unified KV worker staging workspace partition {partition} "
-                    f"is already owned by event {self._active_owners[partition]} "
-                    f"(begin ns={namespace_id} epochs={self._epochs} "
-                    f"owners={self._active_owners})."
-                )
+                self._next_partition = span.stop % self.partitions
+            for unit in span:
+                if self._fence_pending[unit]:
+                    fence = self._fence_events[unit]
+                    assert fence is not None
+                    if stream_ordered:
+                        torch.cuda.current_stream().wait_event(fence)
+                    else:
+                        fence.synchronize()
+                    self._fence_pending[unit] = False
             epoch = self._epochs.get(namespace_id, 0) + 1
             self._epochs[namespace_id] = epoch
-            self._active_owners[partition] = (namespace_id, epoch)
+            for unit in span:
+                self._active_owners[unit] = (namespace_id, epoch)
+            self._span_units[partition] = units
             self._cursors[partition] = self.partition_slot_base(partition)
             self.current_partition = partition
-            import os as _os
-
-            if _os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
+            if _DRAIN_DEBUG:
                 print(
                     f"ukv-drain: begin ns={namespace_id} epoch={epoch} "
                     f"p={partition}",
@@ -350,7 +508,7 @@ class WorkerStagingWorkspace:
             )
         partition = matches[0]
         stop = self._cursors[partition] + page_count
-        if stop > self.partition_slot_base(partition) + self.event_capacity_pages:
+        if stop > self.partition_slot_base(partition) + self.span_pages(partition):
             raise StagingOverflowError(
                 required_pages=stop,
                 capacity_pages=self.capacity_pages,
@@ -381,10 +539,9 @@ class WorkerStagingWorkspace:
         partition = matches[0]
         released = self._cursors[partition]
         self._cursors[partition] = self.partition_slot_base(partition)
-        self._active_owners[partition] = None
-        import os as _os
-
-        if _os.environ.get("UNIFIED_KV_DRAIN_DEBUG") == "1":
+        for unit in matches:
+            self._active_owners[unit] = None
+        if _DRAIN_DEBUG:
             print(
                 f"ukv-drain: release ns={namespace_id} epoch={epoch} p={partition}",
                 flush=True,
@@ -400,6 +557,33 @@ class WorkerStagingWorkspace:
         """Wait for device consumption, then reset the matching event."""
         event.synchronize()
         self.release_event(namespace_id, epoch)
+
+    def release_after_stream(
+        self, namespace_id: int, epoch: int, stream: torch.cuda.Stream
+    ) -> None:
+        """Reset the matching event now; its readers are queued on ``stream``.
+
+        The partition's next :meth:`begin_event` orders behind them: on the
+        device when that event's writes are stream-ordered, else on the host.
+        """
+        with self._lock:
+            owner = (namespace_id, epoch)
+            span = [
+                p for p in range(self.partitions) if self._active_owners[p] == owner
+            ]
+            if not span:
+                raise RuntimeError(
+                    "Unified KV worker staging release does not own the arena: "
+                    f"expected owner {owner} (owners={self._active_owners})."
+                )
+            for unit in span:
+                fence = self._fence_events[unit]
+                if fence is None:
+                    fence = torch.cuda.Event()
+                    self._fence_events[unit] = fence
+                fence.record(stream)
+                self._fence_pending[unit] = True
+            self._release_event_locked(namespace_id, epoch)
 
 
 class StagingArena:
@@ -460,10 +644,12 @@ class StagingArena:
         self._pending_release: list[tuple[int, int, torch.cuda.Event]] = []
         self.buffer: torch.Tensor | None = None
         if allocate:
-            self.buffer = torch.zeros(
-                (geometry.capacity_pages, geometry.page_bytes),
-                dtype=dtype,
-                device=device,
+            self.buffer = maybe_poison_(
+                torch.zeros(
+                    (geometry.capacity_pages, geometry.page_bytes),
+                    dtype=dtype,
+                    device=device,
+                )
             )
 
     # -- capacity -----------------------------------------------------------

@@ -160,6 +160,22 @@ done
 
 **为什么要复制：** 加载器的查找顺序是先找 `vllm._unified_kv_lru`，再找站点包里的 `unified_kv_lru`，最后才回落到源码目录。只做 `--inplace` 时运行的仍是站点包里的旧副本，而且没有任何报错。以后改了任何一个 `.cu`，都要重复"编译 → 复制 → 核对 md5"；A/B 实验进行期间不要复制，正在运行的进程映射着那个文件。
 
+**P 端 MPS worker 和 D worker 必须加载同一份 `unified_kv_peer_fetch`。** 按需取页的两端是不同的进程：D worker 是消费者，P 端在 MPS 下跑常驻拷贝内核的 worker 是生产者。两边各自加载这个扩展，通过一块共享显存里的请求块（`FetchRequest`）交换缺页计划。copy mode 9 给请求块里的每个缺页加了一个 64 位行掩码，请求块的大小和布局都变了，协议版本 `UKV_PEER_FETCH_ABI_VERSION` 也随之从 3 升到 4。配对握手会比较协议版本和请求块大小，两边不一致时不会报错退出，而是拒绝这次配对：P 的日志里出现 `Unified KV peer fetch registration from ... refused: ABI mismatch`，或者 `... failed to start`，异常里带 `FetchRequest size disagrees between parent and child`；两边都还是旧扩展时握手能通过，但旧扩展不认识 mode 9，同样以 `failed to start` 结束，异常里是 `copy_mode must be 0 (legacy) ...`。之后 decode 退回主机中转的取页路径，结果仍然正确，但 TPOT 会明显变差。所以：
+
+- `unified_kv_peer_fetch` 和 `unified_kv_lru` 要一起重编、一起复制。mode 9 下只有整页暂存的页才能被换入驻留池，这条准入规则实现在 `unified_kv_lru` 里；旧的 `lru` 不认识行掩码参数，第一次准入就会报错。
+- 复制之前先停掉所有 P/D 进程，复制之后两边一起重启，不要只重启一边。
+- 起服务后到 `decode.log` 里确认每个 decode rank 都有 `Unified KV peer fetch READY`，并且 `caps` 里的 `copy_mode` 符合预期（见下一条）。
+
+**copy mode 环境变量 `UNIFIED_KV_PEER_FETCH_COPY_MODE`。** 它选择 P 端常驻拷贝内核的拷贝路径，只在 P（prefill）进程读取；D 端通过 READY 握手得知 P 实际采用的档位，不需要单独设置。
+
+| 取值 | 含义 |
+| --- | --- |
+| `9`（默认） | 按行掩码拷贝：缺页只拷贝 decode 这一步实际选中的词元行，紧凑排在暂存槽开头。只有整页暂存的页能被换入驻留池，因此整页拷贝的数量跟随换页配置：`UNIFIED_KV_EVICTION_POLICY=hot` 且 `UNIFIED_KV_HOT_MAX_SWAPS=K>0`（默认 4）时，每个请求选中词元最多的 K 个缺页整页拷贝；`lru` 或 `hot` 不限换页数时，缺页全部整页拷贝；没有换页时全部按行拷贝。只适用于 64 词元 × 656 字节的页（DeepSeek V3.2 / GLM-5 的 `fp8_ds_mla` 主缓存），其他页几何（包括 DeepSeek-V4-Flash）自动退回 6，P 的日志会打印一条 `copy_mode 9 needs 41984-byte pages ... using copy_mode 6` |
+| `6` | 整页拷贝（mode 9 之前的默认值）。要回到旧行为时设 `UNIFIED_KV_PEER_FETCH_COPY_MODE=6` |
+| `0` | 旧的同步逐页拷贝，作为排障时的回退开关。没有 TMA（非 sm90）时自动采用 |
+
+这个变量的取值不影响上面"两端必须同一份扩展"的要求：请求块布局由编译出的二进制决定，与运行时选哪一档无关。
+
 ## 8. 下载模型和数据集
 
 模型约 294GB。`hf` 命令来自第 5 步装好的 venv，可以在第 6、7 步编译的同时下载（验证机约 30 分钟，约 160MB/s）：
@@ -275,7 +291,7 @@ bash $E/run_round.sh $O/r1-nofull1 HOOK=$PWD/$E/gc_ab_hook UKV_GC_AB=1 UKV_GC_NO
 | `tpot_summary.py` | `n=128 TPOT median≈50ms`（验证机 50.05，原实验 49.99/49.73，同配置轮间漂移约 0.3ms） |
 | `runner.log` 的汇总 | `completed_requests: 128`、`failed_requests: 0`、每个请求 `completion_tokens` 都是 4480 |
 | `gc_account.py` | 4 个 worker 和调度进程在服务期 `gen2 n=0`；worker 内存约 7.2→7.5GB |
-| `decode.log` 启动阶段 | `ukv-gc-ab active ... no_full=True`，4 个 rank 都有 `Unified KV peer fetch READY (tma=True ...)` |
+| `decode.log` 启动阶段 | `ukv-gc-ab active ... no_full=True`，4 个 rank 都有 `Unified KV peer fetch READY (tma=True ...)`，其 `caps` 里 `'copy_mode': 6`（V4 页几何不适用 mode 9，按第 7 步自动退回 6） |
 
 需要对照组时，按 README 用 `for arm in 0 1 1 0` 交替跑四轮（`UKV_GC_NO_FULL=$arm`）。
 
@@ -293,5 +309,6 @@ echo quit | CUDA_MPS_PIPE_DIRECTORY=/tmp/ukv-host-idle-mps/pipe nvidia-cuda-mps-
 - **`decode.log` 有约 600MB。** 这是实验打开的写回边沿追踪和 admission 追踪日志（`UNIFIED_KV_WRITEBACK_EDGE_TRACE=1`、`UNIFIED_KV_ADMISSION_TRACE=1`），属于正常。判断 UCX 日志风暴要看 `rg -c UCX decode.log`：正常只有个位数，风暴轮是几十万行每秒的 `UCX DATA`，这种轮要作废重跑。
 - **关机时出现 `Unified KV peer fetch session retained its ... Reclamation is left to process teardown` 的 ERROR。** 它出现在 `API server: shutdown triggered` 之后，是收尾阶段的保护性日志，不影响结果。
 - **显存看着没释放。** 被强杀的引擎会延迟十几分钟才归还显存，属于宿主侧回收。不要用 `pkill -9` 停压测，先 `kill -TERM` 父进程。
+- **TPOT 突然变差，P 日志里有 `peer fetch registration ... refused` 或 `peer fetch engine ... failed to start`。** P、D 两端加载的 `unified_kv_peer_fetch` 不是同一份，或者 Python 源码和扩展不是同一个提交编出来的。按第 7 步一起重编、复制 `unified_kv_peer_fetch` 和 `unified_kv_lru`，核对 md5，再把 P/D 一起重启。
 - **切换分支后。** `vllm/*.so` 是按编译时那个分支的源码编出来的。切到 csrc 不同的分支要重新做第 6 步；改了 `csrc/unified_kv_*` 要重新做第 7 步。`main` 的 `.gitignore` 不忽略 `.vllm`，所以在 `main` 上它会显示为未跟踪文件。
 - **不要装外部 `deep-gemm`**，也不要用 `VLLM_USE_PRECOMPILED=1` / `--torch-backend=auto` 重装，原因见第 3、5 节。

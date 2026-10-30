@@ -8,8 +8,8 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Literal, cast
+from dataclasses import dataclass, replace
+from typing import Any, Literal, cast
 
 from vllm.logger import init_logger
 from vllm.v1.unified_kv.warm_pages import (
@@ -25,7 +25,8 @@ UnifiedKVCSAStoragePageSize = Literal[16, 32, 64]
 UnifiedKVEvictionPolicy = Literal["lru", "hot"]
 UnifiedKVHotThresholdMode = Literal["none", "relative", "absolute"]
 UnifiedKVTokenBufferPolicy = Literal["lru", "lrfu"]
-UnifiedKVTokenBufferFill = Literal["inline", "stream", "merged"]
+UnifiedKVTokenBufferFill = Literal["auto", "inline", "stream", "merged"]
+UnifiedKVStagingAddressing = Literal["auto", "page", "token"]
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off", ""}
@@ -35,7 +36,10 @@ _PAGE_PLACEMENTS = {"scheduler", "worker"}
 _EVICTION_POLICIES = {"lru", "hot"}
 _HOT_THRESHOLD_MODES = {"none", "relative", "absolute"}
 _TOKEN_BUFFER_POLICIES = {"lru", "lrfu"}
-_TOKEN_BUFFER_FILLS = {"inline", "stream", "merged"}
+_TOKEN_BUFFER_FILLS = {"auto", "inline", "stream", "merged"}
+_STAGING_ADDRESSINGS = {"auto", "page", "token"}
+# The producer's peer-fetch copy engine (see peer_fetch._resolve_copy_mode).
+_DEFAULT_PEER_FETCH_COPY_MODE = 9
 _STORE_GENERATED = {"auto", "0", "1"}
 STORE_EXPORT_TAIL_INTERVAL = 4096
 # The detect kernel stages one request-layer directory in shared memory.
@@ -49,10 +53,19 @@ _CSA_STORAGE_PAGE_SIZES = {16, 32, 64}
 # the TPOT median from 19.7 to 18.6 ms and the GPU idle between steps from 2.9
 # to 2.4 ms; 6 landed in between. (An older bs=16 series, bound elsewhere on
 # the host, had 3-8 level with 4, and 2 -> 4 at 28.7 -> 22.1 ms.) Arena bytes
-# scale linearly with this -- 8 x 612 MiB per GPU on DeepSeek V4 Flash TP4 at
-# max_num_seqs=128 -- and estimate_csa_staging_reserved_bytes must be told the
-# same number or the reservation under-counts.
+# scale linearly with this -- 8 x 612 MiB page-addressed, 8 x 43 MiB
+# token-addressed per GPU on DeepSeek V4 Flash TP4 at max_num_seqs=128 -- and
+# estimate_csa_staging_reserved_bytes must be told the same number or the
+# reservation under-counts.
 _DEFAULT_STAGING_PARTITIONS = 8
+# Equal partitions the worker workspace is split into. The arena still holds
+# UNIFIED_KV_STAGING_PARTITIONS worst-case events, but a sparse MLA fetch
+# claims only the partitions its step's miss-page bound needs, so a smaller
+# step keeps more layers in flight in the same memory. 0 = auto: two per event
+# for the DeepSeek V3.2 sparse MLA decoder, one per event otherwise. On REAP
+# ctx 4096, 16 against 8 took ITL from 40.80 to 40.02 ms at bs 16 and from
+# 54.24 to 52.72 ms at bs 32.
+_DEFAULT_STAGING_UNITS = 0
 _DEFAULT_RETAINED_PAGE_BUDGET = 0
 _DEFAULT_RETAINED_TTL_EVENTS = 0
 _DEFAULT_REPLACEMENT_ENABLED = False
@@ -240,6 +253,7 @@ class UnifiedKVConfig:
     # (staging_max_decode_rows). A cap below that fails startup.
     staging_max_bytes: int | None = None
     staging_partitions: int = _DEFAULT_STAGING_PARTITIONS
+    staging_units: int = _DEFAULT_STAGING_UNITS
     retained_page_budget: int = _DEFAULT_RETAINED_PAGE_BUDGET
     retained_ttl_events: int = _DEFAULT_RETAINED_TTL_EVENTS
     replacement_enabled: bool = _DEFAULT_REPLACEMENT_ENABLED
@@ -263,11 +277,21 @@ class UnifiedKVConfig:
     writeback_entries_per_desc: int = _DEFAULT_WRITEBACK_ENTRIES_PER_DESC
     warm_release_timeout_ms: int = 5000
     writeback_drain_timeout_ms: int = 2000
-    # Decode rows the staging arena must cover in one layer event; 0 = the
-    # largest decode batch the scheduler may admit (max_num_seqs, padded to
-    # its CUDA graph size; see resolve_staging_decode_rows). A step with more
-    # rows than the arena covers faults the peer fetch.
+    # Decode requests the staging arena must cover in one layer event; 0 = the
+    # largest decode batch the scheduler may admit (see
+    # resolve_staging_decode_rows). The step's eligibility bound sums each
+    # real request's own pages or rows, so CUDA graph padding costs nothing.
     staging_max_decode_rows: int = 0
+    # How a fetch's staged rows are addressed. "page": every miss page owns a
+    # staging slot, so the arena is sized by the miss-page bound. "token"
+    # (copy_mode 9 only): the whole pages own a slot each and every other
+    # page's selected rows pack after them, so the arena is sized by the
+    # selected-row bound, about topk + 15 * hot_max_swaps rows per request
+    # instead of topk pages. "auto": each consumer worker resolves it once
+    # from its KV cache specs (resolve_staging_addressing): token for DeepSeek
+    # V4 when the prerequisites hold, else page.
+    staging_addressing: UnifiedKVStagingAddressing = "auto"
+    peer_fetch_copy_mode: int = _DEFAULT_PEER_FETCH_COPY_MODE
     # Universal block layout: partial-residency CSA layers move out of the
     # main packed region into their own region, so a block carries either the
     # main slots or the CSA slots but never both. Their blocks then come from
@@ -308,6 +332,9 @@ class UnifiedKVConfig:
     # page with a decayed count of top-k tokens landing in it and swaps the
     # hottest staged miss pages against the coldest resident pages.
     eviction_policy: UnifiedKVEvictionPolicy = "lru"
+    # Whether UNIFIED_KV_EVICTION_POLICY was set. Auto staging addressing
+    # switches an unset policy to hot, which token addressing needs.
+    eviction_policy_explicit: bool = False
     hot_decay: float = 0.7
     # Per request, per layer, per step; 0 = unlimited.
     hot_max_swaps: int = 4
@@ -336,7 +363,9 @@ class UnifiedKVConfig:
     # stream: on a side stream the next CSA layer joins (overlaps o_proj/MoE);
     # merged: deferred into the next CSA layer's detect launch, so the two
     # latency-bound passes share one launch and the SMs.
-    token_buffer_fill: UnifiedKVTokenBufferFill = "inline"
+    # auto: stream for one-row-per-token layouts (DeepSeek V3.2 / GLM-5),
+    # inline for DeepSeek V4.
+    token_buffer_fill: UnifiedKVTokenBufferFill = "auto"
     # Conservation restore on request completion: before the producer frees a
     # request, copy each full prompt page that consumer writebacks displaced
     # back into its home slot and re-register its prefix-cache keys. Rides
@@ -412,6 +441,10 @@ class UnifiedKVConfig:
         if self.staging_partitions <= 0:
             raise ValueError(
                 f"staging_partitions must be positive, got {self.staging_partitions}."
+            )
+        if self.staging_units < 0:
+            raise ValueError(
+                f"staging_units must be non-negative, got {self.staging_units}."
             )
         if self.retained_page_budget < 0:
             raise ValueError(
@@ -545,6 +578,7 @@ class UnifiedKVConfig:
                 "UNIFIED_KV_APC_RESTORE_TIMEOUT_S must be finite and positive, got "
                 f"{self.apc_restore_timeout_s}."
             )
+        self._validate_staging_addressing()
         if self.producer_apc and self.role != "producer":
             # Not an error: the producer scheduler legitimately builds a
             # consumer-view copy via replace(role="consumer") when deriving
@@ -565,10 +599,6 @@ class UnifiedKVConfig:
                 )
             if not self.peer_fetch_enabled:
                 raise ValueError("pool conservation requires UNIFIED_KV_PEER_FETCH=1")
-            if self.csa_storage_page_size == 64:
-                raise ValueError(
-                    "pool conservation requires non-default per-layer storage pages"
-                )
             if self.role == "consumer" and self.page_placement != "worker":
                 raise ValueError("pool conservation requires worker page placement")
             if self.role == "consumer" and not self.worker_placement_fast_path:
@@ -692,7 +722,7 @@ class UnifiedKVConfig:
             )
         if self.token_buffer_fill not in _TOKEN_BUFFER_FILLS:
             raise ValueError(
-                "token_buffer_fill must be inline, stream or merged, got "
+                "token_buffer_fill must be auto, inline, stream or merged, got "
                 f"{self.token_buffer_fill!r}."
             )
         if self.token_buffer_slots == 0 or self.role != "consumer":
@@ -717,15 +747,53 @@ class UnifiedKVConfig:
             raise ValueError(
                 "UNIFIED_KV_TOKEN_BUFFER_SLOTS requires UNIFIED_KV_C4A_BUNDLE_LAYOUT=1."
             )
-        if (
-            self.csa_storage_page_size == 64
-            or self.token_buffer_slots % self.csa_storage_page_size != 0
-        ):
+        # Whether each partial layer owns its group and stores this page is
+        # checked on the final KV cache groups (check_token_buffer_groups).
+        if self.token_buffer_slots % self.csa_storage_page_size != 0:
             raise ValueError(
-                "UNIFIED_KV_TOKEN_BUFFER_SLOTS must be a multiple of a 16/32 "
+                "UNIFIED_KV_TOKEN_BUFFER_SLOTS must be a multiple of "
                 f"UNIFIED_KV_CSA_STORAGE_PAGE_SIZE, got {self.token_buffer_slots} "
                 f"with page size {self.csa_storage_page_size}."
             )
+
+    def _validate_staging_addressing(self) -> None:
+        if self.staging_addressing not in _STAGING_ADDRESSINGS:
+            raise ValueError(
+                "staging_addressing must be auto, page or token, got "
+                f"{self.staging_addressing!r}."
+            )
+        if self.staging_addressing != "token" or self.role == "producer":
+            return
+        missing = self.token_staging_missing(self.eviction_policy)
+        if missing:
+            raise ValueError(
+                "UNIFIED_KV_STAGING_ADDRESSING=token requires " + ", ".join(missing)
+            )
+
+    def token_staging_missing(self, eviction_policy: str) -> list[str]:
+        """The token-staging prerequisites this config lacks under a policy."""
+        # The token-addressed arena only holds K whole pages per request,
+        # which only the hot planner bounds, and only the native writeback
+        # planner admits from staging by whole-page ordinal.
+        requirements = (
+            (self.enabled, "UNIFIED_KV=1"),
+            (self.peer_fetch_enabled, "UNIFIED_KV_PEER_FETCH=1"),
+            (self.peer_fetch_copy_mode == 9, "UNIFIED_KV_PEER_FETCH_COPY_MODE=9"),
+            (
+                eviction_policy == "hot" and self.hot_max_swaps > 0,
+                "UNIFIED_KV_EVICTION_POLICY=hot with UNIFIED_KV_HOT_MAX_SWAPS > 0",
+            ),
+            (
+                self.conserve_pool and self.page_placement == "worker",
+                "UNIFIED_KV_CONSERVE_POOL=1 with worker page placement",
+            ),
+        )
+        return [name for met, name in requirements if not met]
+
+    @property
+    def token_staging(self) -> bool:
+        """Whether this consumer's fetches stage token-addressed."""
+        return self.staging_addressing == "token" and self.role != "producer"
 
     @property
     def token_buffer_enabled(self) -> bool:
@@ -752,6 +820,7 @@ class UnifiedKVConfig:
             "hot_threshold_mode": self.hot_threshold_mode,
             "hot_threshold": self.hot_threshold,
             "hot_evict_selected": self.hot_evict_selected,
+            **({"token_staging": True} if self.token_staging else {}),
         }
 
     @property
@@ -1089,6 +1158,19 @@ def reset_unified_kv_config_cache() -> None:
     _CACHED_CONFIG = None
 
 
+def override_unified_kv_config(**changes: Any) -> UnifiedKVConfig:
+    """Replace fields of this process's cached production config.
+
+    For settings resolved after startup from facts the environment does not
+    carry (staging addressing from the KV cache specs); every later
+    :func:`get_unified_kv_config` call returns the result. The replacement is
+    validated like a parsed config.
+    """
+    global _CACHED_CONFIG
+    _CACHED_CONFIG = replace(get_unified_kv_config(), **changes)
+    return _CACHED_CONFIG
+
+
 def _parse_unified_kv_config(
     env: Mapping[str, str],
 ) -> UnifiedKVConfig:
@@ -1143,6 +1225,9 @@ def _parse_unified_kv_config(
         ),
         staging_partitions=_parse_positive_int(
             env, "UNIFIED_KV_STAGING_PARTITIONS", _DEFAULT_STAGING_PARTITIONS
+        ),
+        staging_units=_parse_nonnegative_int(
+            env, "UNIFIED_KV_STAGING_UNITS", _DEFAULT_STAGING_UNITS
         ),
         retained_page_budget=_parse_nonnegative_int(
             env,
@@ -1208,6 +1293,15 @@ def _parse_unified_kv_config(
         staging_max_decode_rows=_parse_nonnegative_int(
             env, "UNIFIED_KV_STAGING_MAX_DECODE_ROWS", 0
         ),
+        staging_addressing=cast(
+            UnifiedKVStagingAddressing,
+            _parse_choice(
+                env, "UNIFIED_KV_STAGING_ADDRESSING", "auto", _STAGING_ADDRESSINGS
+            ),
+        ),
+        peer_fetch_copy_mode=_parse_nonnegative_int(
+            env, "UNIFIED_KV_PEER_FETCH_COPY_MODE", _DEFAULT_PEER_FETCH_COPY_MODE
+        ),
         c4a_bundle_layout=_parse_bool(
             env, "UNIFIED_KV_C4A_BUNDLE_LAYOUT", default=True
         ),
@@ -1237,6 +1331,7 @@ def _parse_unified_kv_config(
             UnifiedKVEvictionPolicy,
             _parse_choice(env, "UNIFIED_KV_EVICTION_POLICY", "lru", _EVICTION_POLICIES),
         ),
+        eviction_policy_explicit=bool(_get(env, "UNIFIED_KV_EVICTION_POLICY", "")),
         hot_decay=_parse_float(env, "UNIFIED_KV_HOT_DECAY", 0.7),
         hot_max_swaps=_parse_nonnegative_int(env, "UNIFIED_KV_HOT_MAX_SWAPS", 4),
         hot_threshold_mode=cast(
@@ -1265,7 +1360,7 @@ def _parse_unified_kv_config(
         token_buffer_fill=cast(
             UnifiedKVTokenBufferFill,
             _parse_choice(
-                env, "UNIFIED_KV_TOKEN_BUFFER_FILL", "inline", _TOKEN_BUFFER_FILLS
+                env, "UNIFIED_KV_TOKEN_BUFFER_FILL", "auto", _TOKEN_BUFFER_FILLS
             ),
         ),
         apc_restore=apc_restore,

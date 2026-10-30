@@ -77,8 +77,10 @@ STAT_NAMES = (
 )
 NUM_STATS = len(STAT_NAMES)
 
-# fp8_ds_mla paged layout: per page, ``page_block`` value rows of 576 bytes
-# (448 fp8 NoPE + 128 bf16 RoPE) followed by ``page_block`` 8-byte scale rows.
+# DeepSeek V4 fp8_ds_mla paged layout: per page, ``page_block`` value rows of
+# 576 bytes (448 fp8 NoPE + 128 bf16 RoPE) followed by ``page_block`` 8-byte
+# scale rows. DeepSeek V3.2 / GLM-5 store each token as one contiguous row
+# (``scale_bytes == 0``); see :func:`row_layout_for_spec`.
 VALUE_BYTES = 576
 SCALE_BYTES = 8
 TOKEN_BYTES = VALUE_BYTES + SCALE_BYTES
@@ -90,13 +92,75 @@ _TOKEN_BUFFER: TokenBuffer | None = None
 def register_token_buffer_layer(layer_name: str) -> int:
     """Return the directory ordinal of a CSA layer, assigning it on first use.
 
-    Layers register in model construction order, which every rank shares.
+    Layers register in model construction order (DeepSeek V4) or staging
+    registration order (DeepSeek V3.2), both of which every rank shares.
     """
     return _LAYER_ORDINALS.setdefault(layer_name, len(_LAYER_ORDINALS))
 
 
+def token_buffer_layer_ordinal(layer_name: str) -> int:
+    """Directory ordinal of a registered layer, or -1."""
+    return _LAYER_ORDINALS.get(layer_name, -1)
+
+
 def num_token_buffer_layers() -> int:
     return len(_LAYER_ORDINALS)
+
+
+def row_layout_for_spec(spec) -> tuple[int, int] | None:
+    """``(value_bytes, scale_bytes)`` of one partial layer's paged KV.
+
+    ``scale_bytes > 0``: per page, the value rows of every token, then their
+    scale rows (DeepSeek V4). ``0``: one contiguous row per token (DeepSeek
+    V3.2, GLM-5). None when the fill kernel cannot copy the layer's tokens.
+    """
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    if not isinstance(spec, MLAAttentionSpec) or spec.cache_dtype_str != "fp8_ds_mla":
+        return None
+    if spec.model_version == "deepseek_v4":
+        return VALUE_BYTES, SCALE_BYTES
+    if spec.model_version is None:
+        return spec.real_page_size_bytes // spec.storage_block_size, 0
+    return None
+
+
+def token_buffer_row_layout(kv_cache_groups) -> tuple[int, int]:
+    """The paged-row layout every partial-residency layer shares.
+
+    Raises:
+        ValueError: If there is no partial-residency layer, one of them has a
+            layout the fill kernel cannot copy, or two of them differ.
+    """
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+    from vllm.v1.unified_kv.policy import transfer_mode_for_kv_cache_spec
+
+    layouts: dict[tuple[int, int], str] = {}
+    for group in kv_cache_groups:
+        spec = group.kv_cache_spec
+        layer_specs = (
+            spec.kv_cache_specs
+            if isinstance(spec, UniformTypeKVCacheSpecs)
+            else dict.fromkeys(group.layer_names, spec)
+        )
+        for layer_name, layer_spec in layer_specs.items():
+            if transfer_mode_for_kv_cache_spec(layer_spec) != "partial":
+                continue
+            layout = row_layout_for_spec(layer_spec)
+            if layout is None:
+                raise ValueError(
+                    "the Unified KV token buffer cannot copy the KV cache of "
+                    f"partial-residency layer {layer_name!r}."
+                )
+            layouts.setdefault(layout, layer_name)
+    if not layouts:
+        raise ValueError("the Unified KV token buffer found no partial layer.")
+    if len(layouts) != 1:
+        raise ValueError(
+            "the Unified KV token buffer needs one KV row layout across the "
+            f"partial-residency layers, got {sorted(layouts)}."
+        )
+    return next(iter(layouts))
 
 
 def token_buffer_layer_names() -> list[str]:
@@ -151,6 +215,8 @@ class TokenBufferTables:
     page_block: int
     policy: int
     log2_decay: float
+    value_bytes: int = VALUE_BYTES
+    scale_bytes: int = SCALE_BYTES
 
 
 class TokenBuffer:
@@ -173,6 +239,8 @@ class TokenBuffer:
         device: torch.device,
         min_batch: int = 0,
         fill_mode: str = "inline",
+        value_bytes: int = VALUE_BYTES,
+        scale_bytes: int = SCALE_BYTES,
     ) -> None:
         if slots <= 0 or slots % page_block != 0:
             raise ValueError(
@@ -183,8 +251,16 @@ class TokenBuffer:
             raise ValueError(f"unknown token buffer policy {policy!r}")
         if fill_mode not in FILL_MODES:
             raise ValueError(f"unknown token buffer fill mode {fill_mode!r}")
+        # The fill copies value rows as 16-byte vectors, scale rows as 8-byte.
+        if value_bytes <= 0 or value_bytes % 16 or scale_bytes < 0 or scale_bytes % 8:
+            raise ValueError(
+                f"token buffer row layout ({value_bytes}, {scale_bytes}) must "
+                "have 16-byte value rows and 8-byte-multiple scale rows."
+            )
         self.slots = slots
         self.page_block = page_block
+        self.value_bytes = value_bytes
+        self.scale_bytes = scale_bytes
         self.blocks_per_id = slots // page_block
         self.max_ids = max_ids
         self.max_rows = max_rows
@@ -242,15 +318,19 @@ class TokenBuffer:
                 page_block=self.page_block,
                 policy=self.policy,
                 log2_decay=math.log2(self.decay),
+                value_bytes=self.value_bytes,
+                scale_bytes=self.scale_bytes,
             )
             logger.info(
                 "Unified KV token buffer: %d slots x %d CSA layers x %d ids, "
-                "policy=%s decay=%s",
+                "policy=%s decay=%s rows=(%d, %d)",
                 self.slots,
                 num_layers,
                 self.max_ids,
                 "lrfu" if self.policy == POLICY_LRFU else "lru",
                 self.decay,
+                self.value_bytes,
+                self.scale_bytes,
             )
         return self._tables
 
@@ -299,6 +379,11 @@ class TokenBuffer:
         """Publish the batch row -> buffer id map when the batch changed."""
         key = tuple(req_ids)
         if key == self._rows_key:
+            return
+        if self._tables is None and self.num_layers == 0:
+            # Layers that register with their staging providers (DeepSeek
+            # V3.2) are not there yet while a profiling KV cache is in use;
+            # no detect reads the map before they are.
             return
         if len(key) > self.max_rows:
             raise ValueError(
@@ -546,10 +631,16 @@ def reference_fill(
     stats: np.ndarray,
     staging_pages: np.ndarray | None = None,  # uint8 [pages, page_bytes]
     kv_pages: np.ndarray | None = None,  # uint8 [blocks, page_bytes], mutated
+    value_bytes: int = VALUE_BYTES,
+    scale_bytes: int = SCALE_BYTES,
 ) -> None:
     """Buffer this step's still-missing tokens from the staging arena."""
     rows, width = topk.shape
     slots = tags.shape[2]
+    # (page offset, bytes per token) of each region a token occupies.
+    segments: tuple[tuple[int, int], ...] = ((0, value_bytes),)
+    if scale_bytes > 0:
+        segments += ((page_block * value_bytes, scale_bytes),)
     for row in range(rows):
         if not is_valid[row]:
             continue
@@ -600,7 +691,6 @@ def reference_fill(
                 src_page, src_off = divmod(int(remote_indices[row, index]), page_block)
                 dst_page = int(blocks[buffer_id, slot // page_block])
                 dst_off = slot % page_block
-                segments = ((0, VALUE_BYTES), (page_block * VALUE_BYTES, SCALE_BYTES))
                 for base, size in segments:
                     kv_pages[
                         dst_page, base + dst_off * size : base + (dst_off + 1) * size

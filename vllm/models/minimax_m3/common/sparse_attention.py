@@ -16,7 +16,7 @@ keep these names and stay in this module.
 """
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
@@ -54,6 +54,12 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
+from vllm.v1.unified_kv.config import get_unified_kv_config
+from vllm.v1.unified_kv.policy import is_sparse_main_spec
+
+if TYPE_CHECKING:
+    from vllm.v1.unified_kv.sparse_gqa_split import SparseGQAUnifiedKVDecoder
+    from vllm.v1.unified_kv.sparse_mla_split import SparseMLAUnifiedKVMetadata
 
 logger = init_logger(__name__)
 
@@ -61,6 +67,8 @@ logger = init_logger(__name__)
 class MiniMaxM3SparseBackend(AttentionBackend):
     """Block-sparse GQA backend for MiniMax M3 sparse attention layers."""
 
+    # Unified KV decode reads remote pages from the staging arena.
+    supports_unified_kv_remote_blocks: ClassVar[bool] = True
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     # bf16 or fp8 (e4m3/e5m2): the Triton kernels dequant fp8 before the dots.
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -165,6 +173,26 @@ class MiniMaxM3SparseMetadata(AttentionMetadata):
 
     prefill: MiniMaxM3SparsePrefillMetadata | None = None
     decode: MiniMaxM3SparseDecodeMetadata | None = None
+    # Set on Unified KV consumer partial layers: decode fetches remote pages.
+    unified_kv: "SparseMLAUnifiedKVMetadata | None" = None
+
+
+# Every sparse layer is its own KV cache group under Unified KV, and each group
+# builds from the same step's query_start_loc_cpu tensor; validate it once.
+_decode_query_len_memo: tuple[torch.Tensor, int, int] | None = None
+
+
+def _uniform_decode_query_len(qsl_cpu: torch.Tensor, num_decodes: int) -> int:
+    global _decode_query_len_memo
+    memo = _decode_query_len_memo
+    if memo is not None and memo[0] is qsl_cpu and memo[1] == num_decodes:
+        return memo[2]
+    query_lens_cpu = qsl_cpu[1 : num_decodes + 1] - qsl_cpu[:num_decodes]
+    decode_query_len = int(query_lens_cpu[0].item())
+    assert decode_query_len > 0
+    assert torch.all((query_lens_cpu == decode_query_len) | (query_lens_cpu == 0))
+    _decode_query_len_memo = (qsl_cpu, num_decodes, decode_query_len)
+    return decode_query_len
 
 
 class MiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[MiniMaxM3SparseMetadata]):
@@ -190,6 +218,27 @@ class MiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[MiniMaxM3SparseMet
             dtype=torch.int32,
             device=device,
         )
+        self.unified_kv_split = (
+            get_unified_kv_config().split_attention_enabled
+            and is_sparse_main_spec(kv_cache_spec)
+        )
+        if self.unified_kv_split:
+            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+            self.is_valid_token_buffer = torch.zeros(
+                max_tokens, dtype=torch.bool, device=device
+            )
+            # Single-token decode: token i belongs to request i.
+            self.token_to_req_buffer = torch.arange(
+                max_tokens, dtype=torch.int32, device=device
+            )
+
+    def build_for_cudagraph_capture(
+        self, common_attn_metadata: CommonAttentionMetadata
+    ) -> MiniMaxM3SparseMetadata:
+        # Capture runs carry no live requests or fetchable pages.
+        metadata = super().build_for_cudagraph_capture(common_attn_metadata)
+        metadata.unified_kv = None
+        return metadata
 
     def build(
         self,
@@ -213,14 +262,13 @@ class MiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[MiniMaxM3SparseMet
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
 
-        # Decode-first batch: context lengths into the stable cudagraph buffer.
-        context_lens = self.context_len_buffer[:num_reqs]
-        context_lens.copy_(
-            common_attn_metadata.compute_num_computed_tokens(), non_blocking=True
-        )
-
         prefill_metadata: MiniMaxM3SparsePrefillMetadata | None = None
         if num_prefills > 0:
+            # Decode-first batch: context lengths into the stable buffer.
+            context_lens = self.context_len_buffer[:num_reqs]
+            context_lens.copy_(
+                common_attn_metadata.compute_num_computed_tokens(), non_blocking=True
+            )
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
             prefill_seq_lens_cpu = seq_lens_cpu[num_decodes:]
@@ -250,18 +298,34 @@ class MiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[MiniMaxM3SparseMet
 
         decode_metadata: MiniMaxM3SparseDecodeMetadata | None = None
         if num_decodes > 0:
-            qsl_cpu = common_attn_metadata.query_start_loc_cpu
-            query_lens_cpu = qsl_cpu[1 : num_decodes + 1] - qsl_cpu[:num_decodes]
-            decode_query_len = int(query_lens_cpu[0].item())
-            assert decode_query_len > 0
-            assert torch.all(
-                (query_lens_cpu == decode_query_len) | (query_lens_cpu == 0)
+            decode_query_len = _uniform_decode_query_len(
+                common_attn_metadata.query_start_loc_cpu, num_decodes
             )
             assert num_decode_tokens == num_decodes * decode_query_len
             decode_metadata = MiniMaxM3SparseDecodeMetadata(
                 seq_lens=seq_lens[:num_decodes],
                 block_table=block_table[:num_decodes],
                 decode_query_len=decode_query_len,
+            )
+
+        unified_kv = None
+        if self.unified_kv_split and num_decodes > 0:
+            from vllm.v1.unified_kv.sparse_mla_split import (
+                build_sparse_mla_unified_kv_metadata,
+            )
+
+            assert decode_metadata is not None
+            if decode_metadata.decode_query_len != 1:
+                raise NotImplementedError(
+                    "Unified KV block-sparse decode supports one query token "
+                    "per request; disable speculative decoding."
+                )
+            unified_kv = build_sparse_mla_unified_kv_metadata(
+                common_attn_metadata,
+                num_decodes=num_decodes,
+                num_decode_tokens=num_decode_tokens,
+                req_id_per_token=self.token_to_req_buffer,
+                is_valid_buffer=self.is_valid_token_buffer,
             )
 
         return MiniMaxM3SparseMetadata(
@@ -275,6 +339,7 @@ class MiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[MiniMaxM3SparseMet
             num_prefill_tokens=num_prefill_tokens,
             prefill=prefill_metadata,
             decode=decode_metadata,
+            unified_kv=unified_kv,
         )
 
 
@@ -336,6 +401,53 @@ class MiniMaxM3SparseImpl(AttentionImplBase[MiniMaxM3SparseMetadata]):
 class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
     """Triton block-sparse attend (``minimax_m3_sparse_attn``) + Triton decode."""
 
+    _unified_kv_decoder: "SparseGQAUnifiedKVDecoder | None" = None
+
+    def _forward_unified_kv_decode(
+        self,
+        layer: AttentionLayer,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        topk: torch.Tensor,
+        main_md: MiniMaxM3SparseMetadata,
+        out: torch.Tensor,
+    ) -> None:
+        if main_md.num_prefills:
+            raise NotImplementedError(
+                "Unified KV partial residency serves decode-only batches; got "
+                f"{main_md.num_prefill_tokens} prefill tokens."
+            )
+        d = main_md.decode
+        ukv = main_md.unified_kv
+        assert d is not None and ukv is not None
+        decoder = self._unified_kv_decoder
+        if decoder is None:
+            from vllm.v1.unified_kv.sparse_gqa_split import (
+                SparseGQAUnifiedKVDecoder,
+            )
+
+            decoder = SparseGQAUnifiedKVDecoder(
+                layer.layer_name,  # type: ignore[attr-defined]
+                self.block_size,
+            )
+            self._unified_kv_decoder = decoder
+        attended = decoder.forward(
+            q,
+            layer.kv_cache,  # type: ignore[attr-defined]
+            kv_cache,
+            topk,
+            d.block_table,
+            d.seq_lens,
+            ukv,
+            num_kv_heads=self.num_kv_heads,
+            scale=self.scale,
+            output=out,
+        )
+        if not attended:
+            # A peer-fetch fault aborts this step on every rank after the
+            # forward pass; the output is discarded.
+            out.zero_()
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -362,7 +474,11 @@ class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
         )
 
         # Decode [:nd]: split-K over the selected blocks (request-major chunks).
-        if main_md.num_decodes > 0:
+        if main_md.unified_kv is not None:
+            self._forward_unified_kv_decode(
+                layer, q[:nd], kv_cache, topk[:, :nd, :], main_md, out[:nd]
+            )
+        elif main_md.num_decodes > 0:
             d = main_md.decode
             assert d is not None
             minimax_m3_sparse_attn_decode(

@@ -105,20 +105,17 @@ static __global__ void publish_ready_kernel(uint32_t* ready) {
                : "memory");
 }
 
-// The caller owns host until both H2D copies have finished. The native worker
+// The caller owns host until the H2D copy has finished. The native worker
 // uses an immutable pinned payload per in-flight task, retired by its event.
+// The header ends where the entries begin, so one copy moves both.
 inline void publish(WritebackDescriptor* descriptor,
                     const WritebackDescriptor& host, cudaStream_t stream) {
   constexpr size_t offset = offsetof(WritebackDescriptor, entry_count);
-  constexpr size_t bytes = offsetof(WritebackDescriptor, entries) - offset;
+  const size_t bytes = offsetof(WritebackDescriptor, entries) - offset +
+                       host.entry_count * sizeof(WritebackEntry);
   check_cuda(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(descriptor) + offset,
                              reinterpret_cast<const uint8_t*>(&host) + offset,
                              bytes, cudaMemcpyHostToDevice, stream));
-  if (host.entry_count != 0) {
-    check_cuda(cudaMemcpyAsync(descriptor->entries, host.entries,
-                               host.entry_count * sizeof(WritebackEntry),
-                               cudaMemcpyHostToDevice, stream));
-  }
   publish_ready_kernel<<<1, 1, 0, stream>>>(&descriptor->ready);
   check_cuda(cudaGetLastError());
 }

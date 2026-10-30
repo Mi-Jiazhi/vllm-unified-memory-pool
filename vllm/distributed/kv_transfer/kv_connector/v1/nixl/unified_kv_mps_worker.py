@@ -49,7 +49,12 @@ UKV_WARM_REJECT = b"UKV_WARM_REJECT:"
 # build is rejected before any handle is opened.
 # 2: FetchRequest.reserved became staging_slot_base (double-buffered staging).
 # 3: conservation writeback engine args and payload fields.
-UKV_PEER_FETCH_ABI_VERSION = 3
+# 4: FetchRequest.row_masks (copy_mode 9); READY reports the copy mode.
+# 5: FetchRequest.staging_rows (token-addressed staging); the engine takes the
+#    page's row layout; READY reports the row layout and staging addressing.
+# 6: producer-APC eviction ring entries carry the conserved layer ordinal
+#    above a 26-bit block id.
+UKV_PEER_FETCH_ABI_VERSION = 6
 
 _extension = None
 _launch_info: dict[str, Any] = {}
@@ -365,6 +370,31 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
         if int(payload["writeback_scratch_bytes_total"]) <= 0:
             raise RuntimeError("writeback scratch region must be non-empty")
 
+    # Fetch bandwidth scales with the copy engine's CTAs, which it takes
+    # from the producer GPU's SMs for as long as it is resident.
+    persistent_ctas = int(
+        os.environ.get("UNIFIED_KV_PERSISTENT_CTAS", ext.persistent_ctas())
+    )
+    # Pipelined copy modes are TMA-only; a non-sm90 pairing falls back to the
+    # legacy synchronous loop rather than faulting at start. The decode side
+    # publishes row masks exactly when this reports copy_mode 9, and stages
+    # token-addressed exactly when it reports staging_addressing "token" (a
+    # consumer that asked for it refuses anything else).
+    copy_mode = int(payload.get("copy_mode", 0)) if use_tma else 0
+    row_layout = payload.get("row_layout") if copy_mode == 9 else None
+    token_rows = bool(payload.get("staging_token_rows")) and copy_mode == 9
+    capabilities["copy_mode"] = copy_mode
+    capabilities["row_layout"] = list(row_layout) if row_layout else None
+    capabilities["staging_addressing"] = "token" if token_rows else "page"
+    row_engine = {}
+    if row_layout:
+        page_rows, value_bytes, scale_bytes = (int(v) for v in row_layout)
+        row_engine = dict(
+            row_page_rows=page_rows,
+            row_value_bytes=value_bytes,
+            row_scale_bytes=scale_bytes,
+            staging_token_rows=token_rows,
+        )
     ext.prefill_start_worker(
         prefill_device=prefill_device,
         decode_device=decode_device,
@@ -381,9 +411,8 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
         max_requests=int(payload["max_requests"]),
         max_pages_per_request=int(payload["max_pages_per_request"]),
         use_tma=use_tma,
-        # Pipelined copy modes are TMA-only; a non-sm90 pairing falls back
-        # to the legacy synchronous loop rather than faulting at start.
-        copy_mode=int(payload.get("copy_mode", 0)) if use_tma else 0,
+        copy_mode=copy_mode,
+        persistent_ctas=persistent_ctas,
         conserve_pool=conserve_pool,
         writeback_descriptor_ptr=(
             int(resolve(payload["writeback_descriptor"]))
@@ -413,6 +442,7 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
             payload.get("swapped_block_ring_capacity", 0)
         ),
         **_writeback_timing_options(),
+        **row_engine,
     )
     conn.send(
         {
@@ -420,7 +450,7 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
             "pid": os.getpid(),
             "use_tma": use_tma,
             "opened_allocations": len(opened),
-            "persistent_ctas": int(ext.persistent_ctas()),
+            "persistent_ctas": persistent_ctas,
             "capabilities": capabilities,
             "launch": dict(_launch_info),
         }

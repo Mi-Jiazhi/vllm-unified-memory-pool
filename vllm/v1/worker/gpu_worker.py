@@ -462,6 +462,12 @@ class Worker(WorkerBase):
             You may limit the usage of GPU memory
             by adjusting the `gpu_memory_utilization` parameter.
         """
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.staging_registry import resolve_staging_addressing
+
+        # Before the profile run: its dummy decode builds the worker LRU.
+        if get_unified_kv_config().split_attention_enabled:
+            resolve_staging_addressing(self.model_runner.get_kv_cache_spec())
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
@@ -541,10 +547,11 @@ class Worker(WorkerBase):
         )
         staging_bytes = 0
         if self.cache_config.kv_cache_memory_bytes is None:
-            from vllm.v1.unified_kv.config import get_unified_kv_config
             from vllm.v1.unified_kv.staging_registry import (
                 estimate_csa_staging_reserved_bytes,
                 resolve_staging_decode_rows,
+                resolve_staging_index_topk,
+                staging_addressing_kwargs,
             )
 
             unified_config = get_unified_kv_config()
@@ -552,9 +559,13 @@ class Worker(WorkerBase):
                 staging_bytes = estimate_csa_staging_reserved_bytes(
                     kv_cache_specs=self.model_runner.get_kv_cache_spec(),
                     max_model_len=self.model_config.max_model_len,
-                    index_topk=self.model_config.hf_config.index_topk,
+                    index_topk=resolve_staging_index_topk(
+                        self.model_config.hf_text_config,
+                        self.parallel_config.tensor_parallel_size,
+                    ),
                     staging_max_bytes=unified_config.staging_max_bytes,
                     max_decode_rows=resolve_staging_decode_rows(self.vllm_config),
+                    num_speculative_tokens=self.vllm_config.num_speculative_tokens,
                     replacement_enabled=unified_config.replacement_enabled,
                     replacement_scratch_pages=(
                         unified_config.replacement_scratch_pages
@@ -567,6 +578,12 @@ class Worker(WorkerBase):
                         if unified_config.worker_page_placement
                         else 1
                     ),
+                    units=(
+                        unified_config.staging_units
+                        if unified_config.worker_page_placement
+                        else 0
+                    ),
+                    addressing=staging_addressing_kwargs(unified_config),
                 )
         self.available_kv_cache_memory_bytes = (
             self.requested_memory

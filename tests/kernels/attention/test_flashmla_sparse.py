@@ -124,6 +124,160 @@ def test_sparse_flashmla_prefill_smoke():
     assert lse.shape == (s_q, h_q)
 
 
+_V32_TOPK = 512
+_V32_PAGE = 64
+_V32_BLOCKS = 32
+
+
+def _v32_decode_inputs(batch_size: int, seed: int, num_heads: int = 64):
+    """Random V3.2 fp8 KV cache (656 B/token), queries, and per-row lengths."""
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(seed)
+    shape = (_V32_BLOCKS, _V32_PAGE)
+    nope = torch.randn(*shape, 512, device=device, generator=gen)
+    scales = torch.rand(*shape, 4, device=device, generator=gen) * 0.5 + 0.75
+    rope = torch.randn(*shape, 64, device=device, generator=gen)
+    kv = torch.cat(
+        [
+            nope.to(torch.float8_e4m3fn).view(torch.uint8),
+            scales.view(torch.uint8),
+            rope.to(torch.bfloat16).view(torch.uint8),
+        ],
+        dim=-1,
+    ).unsqueeze(2)
+    q = torch.randn(batch_size, 1, num_heads, 576, device=device, generator=gen)
+    q = (q * 0.05).to(torch.bfloat16)
+    lengths = torch.randint(
+        0, _V32_TOPK + 1, (batch_size,), device=device, generator=gen
+    )
+    edges = torch.tensor([0, 1, 63, 64, 65, _V32_TOPK], device=device)
+    n = min(batch_size, edges.numel())
+    lengths[:n] = edges[:n]
+    indices = torch.randint(
+        0,
+        _V32_BLOCKS * _V32_PAGE,
+        (batch_size, 1, _V32_TOPK),
+        device=device,
+        generator=gen,
+    )
+    return kv, q, lengths.to(torch.int32), indices.to(torch.int32)
+
+
+def _v32_decode(fm, q, kv, indices, topk_length=None, sched_meta=None):
+    return fm.flash_mla_with_kvcache(
+        q=q,
+        k_cache=kv,
+        block_table=None,
+        cache_seqlens=None,
+        head_dim_v=512,
+        tile_scheduler_metadata=sched_meta or fm.get_mla_metadata()[0],
+        softmax_scale=576**-0.5,
+        is_fp8_kvcache=True,
+        indices=indices,
+        topk_length=topk_length,
+    )
+
+
+def _masked_tail(indices: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+    width = indices.shape[-1]
+    keep = torch.arange(width, device=indices.device) < lengths.view(-1, 1, 1)
+    return torch.where(keep, indices, -1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("batch_size", [1, 8, 37])
+@pytest.mark.parametrize("num_heads", [64, 128])
+@pytest.mark.parametrize("tail", ["valid", "int_max"])
+def test_sparse_flashmla_v32_decode_topk_length(batch_size, num_heads, tail):
+    """V3.2 decode with topk_length matches -1 masking of the same tail."""
+    import vllm.v1.attention.ops.flashmla as fm
+
+    ok, reason = fm.is_flashmla_sparse_supported()
+    if not ok:
+        pytest.skip(reason)
+    kv, q, lengths, indices = _v32_decode_inputs(
+        batch_size, seed=batch_size, num_heads=num_heads
+    )
+    ref_out, ref_lse = _v32_decode(fm, q, kv, _masked_tail(indices, lengths))
+    if tail == "int_max":
+        indices = torch.where(
+            _masked_tail(indices, lengths) >= 0, indices, torch.iinfo(torch.int32).max
+        )
+    out, lse = _v32_decode(fm, q, kv, indices, topk_length=lengths)
+    torch.testing.assert_close(out, ref_out, atol=2e-3, rtol=2e-2)
+    torch.testing.assert_close(lse, ref_lse, atol=1e-4, rtol=1e-4)
+    empty = lengths == 0
+    assert torch.all(out[empty] == 0)
+    assert torch.all(lse[empty] == float("inf"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("batch_size", [1, 8, 37, 100])
+@pytest.mark.parametrize("num_heads", [64, 128])
+def test_sparse_flashmla_v32_decode_topk_length_full_width_plan(batch_size, num_heads):
+    """A plan made without topk_length serves any lengths, including splits
+    left with no blocks; at full length it is bit-exact with no lengths."""
+    import vllm.v1.attention.ops.flashmla as fm
+
+    ok, reason = fm.is_flashmla_sparse_supported()
+    if not ok:
+        pytest.skip(reason)
+    kv, q, edge_lengths, indices = _v32_decode_inputs(
+        batch_size, seed=batch_size, num_heads=num_heads
+    )
+    meta = fm.get_mla_metadata()[0]
+    _v32_decode(fm, q, kv, indices, sched_meta=meta)
+    gen = torch.Generator(device=q.device).manual_seed(7)
+    rows = torch.arange(batch_size, device=q.device)
+    for lengths in (
+        edge_lengths,
+        torch.randint(0, 130, (batch_size,), device=q.device, generator=gen),
+        torch.randint(0, _V32_TOPK + 1, (batch_size,), device=q.device, generator=gen),
+        torch.zeros(batch_size, device=q.device),
+        torch.full((batch_size,), _V32_TOPK, device=q.device),
+        *(_V32_PAGE * n - rows % 3 for n in (1, 2, 4, 7)),
+        torch.where(rows % 2 == 0, _V32_PAGE, _V32_TOPK),
+    ):
+        lengths = lengths.to(torch.int32)
+        masked = _masked_tail(indices, lengths)
+        ref_out, ref_lse = _v32_decode(fm, q, kv, masked, sched_meta=meta)
+        out, lse = _v32_decode(fm, q, kv, indices, topk_length=lengths, sched_meta=meta)
+        if torch.all(lengths == _V32_TOPK):
+            assert torch.equal(out, ref_out)
+            assert torch.equal(lse, ref_lse)
+        torch.testing.assert_close(out, ref_out, atol=2e-3, rtol=2e-2)
+        torch.testing.assert_close(lse, ref_lse, atol=1e-4, rtol=1e-4)
+        empty = lengths == 0
+        assert torch.all(out[empty] == 0)
+        assert torch.all(lse[empty] == float("inf"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_sparse_flashmla_v32_decode_topk_length_graph_replay():
+    """A captured call re-plans from the lengths' current values on replay."""
+    import vllm.v1.attention.ops.flashmla as fm
+
+    ok, reason = fm.is_flashmla_sparse_supported()
+    if not ok:
+        pytest.skip(reason)
+    batch_size = 8
+    kv, q, first, indices = _v32_decode_inputs(batch_size, seed=1)
+    second = torch.randint(
+        0, 128, (batch_size,), dtype=torch.int32, device=first.device
+    )
+    lengths = first.clone()
+    _v32_decode(fm, q, kv, indices, topk_length=lengths)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, lse = _v32_decode(fm, q, kv, indices, topk_length=lengths)
+    for values in (first, second):
+        lengths.copy_(values)
+        graph.replay()
+        ref_out, ref_lse = _v32_decode(fm, q, kv, _masked_tail(indices, values))
+        torch.testing.assert_close(out, ref_out, atol=2e-3, rtol=2e-2)
+        torch.testing.assert_close(lse, ref_lse, atol=1e-4, rtol=1e-4)
+
+
 def test_deepseek_v4_prefill_chunk_planning_expands_for_short_sequences():
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
@@ -771,9 +925,7 @@ def test_grouped_swa_decode_binding_uses_each_builder_spec(monkeypatch):
     def attn_group(builder):
         return SimpleNamespace(get_metadata_builder=lambda ubid: builder)
 
-    tables = [
-        SimpleNamespace(pcp_world_size=1, dcp_world_size=1) for _ in builders
-    ]
+    tables = [SimpleNamespace(pcp_world_size=1, dcp_world_size=1) for _ in builders]
     runner = object.__new__(runner_mod.GPUModelRunner)
     runner.device = torch.device("cuda")
     runner.speculative_config = None

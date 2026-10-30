@@ -145,6 +145,33 @@ def bf16_o_proj(
     return out
 
 
+def check_deep_gemm_wo_a(wo_a: nn.Module) -> None:
+    """Fail closed on a wo_a that ``fp8_einsum`` cannot read.
+
+    It needs an FP8 block-quantized weight that the DeepGEMM linear backend
+    reshaped to (groups, rank, hidden). Checked once per module.
+    """
+    if getattr(wo_a, "_dsv4_deep_gemm_wo_a_checked", False):
+        return
+    weight = wo_a.weight
+    if weight.dtype != torch.float8_e4m3fn or not hasattr(wo_a, "weight_scale_inv"):
+        raise RuntimeError(
+            "VLLM_DSV4_USE_DEEP_GEMM_O_PROJ=1 needs an FP8 block-quantized "
+            f"wo_a, got a {weight.dtype} weight "
+            f"{'with' if hasattr(wo_a, 'weight_scale_inv') else 'without'} "
+            "weight_scale_inv. This checkpoint keeps wo_a in bf16 (DeepSeek V4 "
+            "Flash): set VLLM_DSV4_USE_DEEP_GEMM_O_PROJ=0."
+        )
+    if weight.dim() != 3:
+        raise RuntimeError(
+            "VLLM_DSV4_USE_DEEP_GEMM_O_PROJ=1 needs wo_a in the DeepGEMM "
+            f"(groups, rank, hidden) layout, got shape {tuple(weight.shape)}. "
+            "Run the FP8 linears on DeepGEMM: VLLM_USE_DEEP_GEMM=1 with "
+            "--linear-backend deep_gemm."
+        )
+    wo_a._dsv4_deep_gemm_wo_a_checked = True
+
+
 def deep_gemm_fp8_o_proj(
     o: torch.Tensor,
     positions: torch.Tensor,
@@ -177,6 +204,7 @@ def deep_gemm_fp8_o_proj(
             o_lora_rank=o_lora_rank,
         )
 
+    check_deep_gemm_wo_a(wo_a)
     o_fp8, o_scale = fused_inv_rope_fp8_quant(
         o,
         positions,

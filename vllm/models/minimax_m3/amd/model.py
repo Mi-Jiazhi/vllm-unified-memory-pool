@@ -718,16 +718,18 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         output, _ = self.o_proj(attn_output)
         return output
 
-    @eager_break_during_capture
+    @eager_break_during_capture(always=True)
     def _run_attention(
         self,
         query: torch.Tensor,
         index_query: torch.Tensor,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        # Single eager break around both: their split-K kernels read per-request
-        # metadata and can't be captured into a cudagraph. The indexer writes its
-        # top-k into the shared ``topk_indices_buffer``; the attend reads it back.
+        # Unconditional break: FULL capture otherwise records this method
+        # with ``unified_kv=None`` (see ``build_for_cudagraph_capture``) and
+        # replays the single-source kernel, which treats remote ``block_table``
+        # holes as physical page ids. The indexer writes top-k into the
+        # shared ``topk_indices_buffer``; the attend reads it back.
         self.indexer(index_query)
         return self.impl.forward(self, query, self.kv_cache, output)
 

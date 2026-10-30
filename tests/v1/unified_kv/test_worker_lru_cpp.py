@@ -872,6 +872,120 @@ def test_cpp_hot_admit_plan_matches_sequential_plan():
             )
 
 
+def _admit_partial(lru, admissible, *, counts=None):
+    # Pages 0-4 resident, misses 5-7 staged; admissible flags whole pages.
+    return lru.admit_plan(
+        layer_name=LAYER_A,
+        group_idx=0,
+        request_ids=["r"],
+        request_generations=[0],
+        prompt_lens=[16 * 9],
+        access_steps=[5],
+        block_rows=[[10, 11, 12, 13, 14, -1, -1, -1, 18]],
+        selected_by_req=[[5, 6, 7]],
+        miss_by_req=[[5, 6, 7]],
+        tokens_per_page=16,
+        selected_counts_by_req=counts,
+        admissible_by_req=admissible,
+    )[0]
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        dict(),
+        dict(
+            eviction_policy="hot",
+            hot_max_swaps=0,
+            hot_threshold_mode="none",
+        ),
+    ],
+)
+def test_cpp_admit_plan_admits_only_whole_staged_pages(policy):
+    counts = [[8, 4, 2]] if policy else None
+    full = _admit_partial(
+        CPP.WorkerLru(protected_sink_pages=0, **policy), None, counts=counts
+    )
+    assert sorted(r.logical_page_id for r in full.remaps) == [5, 6, 7]
+
+    lru = CPP.WorkerLru(protected_sink_pages=0, **policy)
+    result = _admit_partial(lru, [[1, 0, 1]], counts=counts)
+    assert sorted(r.logical_page_id for r in result.remaps) == [5, 7]
+    assert list(result.fallback) == [6]
+    slots = {r.logical_page_id: r.compact_slot for r in result.remaps}
+    assert slots == {5: 0, 7: 2}
+
+
+def _whole_ordinal_slots(miss_by_req, admissible):
+    """Reference token-addressed slots: the j-th whole page of the event's
+    CSR order owns slot j; a partial page owns none."""
+    slots, ordinal = {}, 0
+    for request, (misses, flags) in enumerate(zip(miss_by_req, admissible)):
+        for page, whole in zip(misses, flags):
+            if whole:
+                slots[(request, page)] = ordinal
+                ordinal += 1
+    return slots
+
+
+@pytest.mark.parametrize("token_staging", [False, True])
+def test_cpp_admit_plan_slots_whole_pages_by_ordinal(token_staging):
+    """Token-addressed staging gives each whole page the slot of its ordinal
+    among the event's whole pages; page addressing its compact position."""
+    miss_by_req = [[5, 6, 7], [2, 3, 4]]
+    admissible = [[1, 0, 1], [0, 1, 1]]
+    lru = CPP.WorkerLru(
+        protected_sink_pages=0,
+        eviction_policy="hot",
+        hot_max_swaps=4,
+        hot_threshold_mode="none",
+        token_staging=token_staging,
+    )
+    assert lru.token_staging is token_staging
+    results = lru.admit_plan(
+        layer_name=LAYER_A,
+        group_idx=0,
+        request_ids=["a", "b"],
+        request_generations=[0, 0],
+        prompt_lens=[16 * 9, 16 * 9],
+        access_steps=[5, 5],
+        block_rows=[
+            [10, 11, 12, 13, 14, -1, -1, -1, 18],
+            [20, 21, -1, -1, -1, 25, 26, 27, 28],
+        ],
+        selected_by_req=miss_by_req,
+        miss_by_req=miss_by_req,
+        tokens_per_page=16,
+        selected_counts_by_req=[[8, 4, 2], [1, 6, 3]],
+        admissible_by_req=admissible,
+    )
+    slots = {
+        (request, remap.logical_page_id): remap.compact_slot
+        for request, result in enumerate(results)
+        for remap in result.remaps
+    }
+    assert set(slots) == {(0, 5), (0, 7), (1, 3), (1, 4)}
+    if token_staging:
+        assert slots == _whole_ordinal_slots(miss_by_req, admissible)
+        assert slots == {(0, 5): 0, (0, 7): 1, (1, 3): 2, (1, 4): 3}
+    else:
+        assert slots == {(0, 5): 0, (0, 7): 2, (1, 3): 4, (1, 4): 5}
+
+
+def test_cpp_token_staging_needs_the_whole_page_flags():
+    lru = CPP.WorkerLru(protected_sink_pages=0, token_staging=True)
+    with pytest.raises(RuntimeError, match="whole-page flags"):
+        _admit_partial(lru, None)
+
+
+def test_cpp_admit_plan_validates_admissible_shape():
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    with pytest.raises(RuntimeError, match="admissible_by_req must match"):
+        _admit_partial(lru, [[1, 1]])
+    with pytest.raises(RuntimeError, match="admissible_by_req must match"):
+        _admit_partial(lru, [[1, 1, 1], []])
+
+
 def test_cpp_hot_policy_validation():
     with pytest.raises(ValueError, match="eviction_policy"):
         CPP.WorkerLru(protected_sink_pages=0, eviction_policy="lfu")
@@ -1040,6 +1154,183 @@ def test_admission_pipeline_drains_copies_patches_and_releases():
 
     # drain with nothing pending is a no-op
     pipeline.drain(full=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_admission_pipeline_never_evicts_warm_pinned_pages():
+    """Without conservation the producer frees a warm page's block at handoff,
+    so the decode copy is the only one: admission must not pick it as victim."""
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv.warm_pins import register_warm_pins, release_warm_pins
+    from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
+
+    torch.accelerator.set_device_index(0)
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    pipeline = AdmissionPipeline(lru)
+    staging = torch.arange(4 * 2 * 584, dtype=torch.float32)
+    staging = staging.reshape(4, 2, 584).cuda()
+    persistent = torch.zeros(32, 2, 584).cuda()
+    prepared = SimpleNamespace(staging_cache=staging)
+    provider = SimpleNamespace(release_after_host_sync=lambda p: None)
+    patch_calls: list[tuple[str, int]] = []
+    bt_cpu = torch.zeros(4, 6, dtype=torch.int32)
+    bt_cpu[0, :6] = torch.tensor([10, -1, -1, 12, 13, 14], dtype=torch.int32)
+    bt_cpu[1, :4] = torch.tensor([20, 21, -1, 23], dtype=torch.int32)
+    bt_row_lens = torch.tensor([6, 4, 0, 0], dtype=torch.int32)
+    # Unpinned, req-a page 0 (block 10) is the first victim (see the test above).
+    register_warm_pins("req-a", 0, {0: (0, 3, 4)})
+    try:
+        pipeline.submit(
+            prepared=prepared,
+            provider=provider,
+            worker_patch=None,
+            worker_patch_batch=lambda remaps: patch_calls.extend(
+                (r.request_id, r.victim_logical_page_id) for r in remaps
+            ),
+            page_ids=torch.tensor(
+                [[1, 2, 3, 5], [0, 2, -1, -1]], dtype=torch.int32
+            ).cuda(),
+            remote_pages=torch.tensor(
+                [[1, 2, -1, -1], [2, -1, -1, -1]], dtype=torch.int32
+            ).cuda(),
+            token_to_req=torch.tensor([0, 1], dtype=torch.int32).cuda(),
+            is_valid=torch.tensor([1, 1], dtype=torch.bool).cuda(),
+            persistent_kv_cache=persistent,
+            layer_name="layer.0",
+            group_idx=0,
+            num_requests=2,
+            request_ids=("req-a", "req-b"),
+            request_generations=(0, 0),
+            prompt_lens=(96, 64),
+            access_steps=(100, 50),
+            block_table_cpu=bt_cpu,
+            block_table_gpu=bt_cpu.clone().cuda(),
+            block_table_row_lens=bt_row_lens,
+            row_index_map={"req-a": 0, "req-b": 1},
+            tokens_per_page=16,
+        )
+        pipeline.signal_consumed(prepared)
+        pipeline.drain(full=True)
+    finally:
+        release_warm_pins("req-a")
+
+    assert ("req-b", 1) in patch_calls
+    assert all(victim not in (0, 3, 4) for rid, victim in patch_calls if rid == "req-a")
+    torch.accelerator.synchronize()
+    assert not persistent[10].any() and not persistent[13].any()
+    state_a = lru.debug_state("req-a", 0, "layer.0", 0)
+    assert {0: 10, 3: 12, 4: 13}.items() <= dict(state_a["logical_to_block"]).items()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_admission_pipeline_reuses_step_requests_and_group_pins(monkeypatch):
+    """Later layers of a step resubmit the cached request identity and pins."""
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv import warm_pins
+    from vllm.v1.unified_kv.worker_placement import AdmissionPipeline
+
+    monkeypatch.setattr(warm_pins, "_PINS", {})
+    monkeypatch.setattr(warm_pins, "_BY_GROUP", {})
+    monkeypatch.setattr(warm_pins, "_KEYS", {})
+    torch.accelerator.set_device_index(0)
+    lru = CPP.WorkerLru(protected_sink_pages=0)
+    pipeline = AdmissionPipeline(lru)
+    assert pipeline._keyed_submit
+    worker = pipeline._worker
+    calls: list[tuple[tuple, dict]] = []
+
+    class Spy:
+        def __getattr__(self, name):
+            return getattr(worker, name)
+
+        def submit(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return worker.submit(*args, **kwargs)
+
+    pipeline._worker = Spy()
+    staging = torch.arange(4 * 2 * 584, dtype=torch.float32)
+    staging = staging.reshape(4, 2, 584).cuda()
+    persistent = torch.zeros(64, 2, 584).cuda()
+    provider = SimpleNamespace(release_after_host_sync=lambda p: None)
+    patch_calls: list[tuple[str, str, int]] = []
+    bt_rows = {
+        0: [[10, -1, -1, 12, 13, 14], [20, 21, -1, 23]],
+        1: [[30, -1, -1, 32, 33, 34], [40, 41, -1, 43]],
+    }
+    request_ids = ("req-a", "req-b")
+    generations = (0, 0)
+    prompt_lens = (96, 64)
+    access_steps = (100, 50)
+    row_index_map = {"req-a": 0, "req-b": 1}
+    for group in (0, 1):
+        warm_pins.register_warm_pins("req-a", 0, {group: (0, 3, 4)})
+    for group, layer in ((0, "layer.0"), (1, "layer.1")):
+        bt_cpu = torch.zeros(4, 6, dtype=torch.int32)
+        bt_cpu[0, :6] = torch.tensor(bt_rows[group][0], dtype=torch.int32)
+        bt_cpu[1, :4] = torch.tensor(bt_rows[group][1], dtype=torch.int32)
+        prepared = SimpleNamespace(staging_cache=staging)
+        pipeline.submit(
+            prepared=prepared,
+            provider=provider,
+            worker_patch=None,
+            worker_patch_batch=lambda remaps, layer=layer: patch_calls.extend(
+                (layer, r.request_id, r.victim_logical_page_id) for r in remaps
+            ),
+            page_ids=torch.tensor(
+                [[1, 2, 3, 5], [0, 2, -1, -1]], dtype=torch.int32
+            ).cuda(),
+            remote_pages=torch.tensor(
+                [[1, 2, -1, -1], [2, -1, -1, -1]], dtype=torch.int32
+            ).cuda(),
+            token_to_req=torch.tensor([0, 1], dtype=torch.int32).cuda(),
+            is_valid=torch.tensor([1, 1], dtype=torch.bool).cuda(),
+            persistent_kv_cache=persistent,
+            layer_name=layer,
+            group_idx=group,
+            num_requests=2,
+            request_ids=request_ids,
+            request_generations=generations,
+            prompt_lens=prompt_lens,
+            access_steps=access_steps,
+            block_table_cpu=bt_cpu,
+            block_table_gpu=bt_cpu.clone().cuda(),
+            block_table_row_lens=torch.tensor([6, 4, 0, 0], dtype=torch.int32),
+            row_index_map=row_index_map,
+            tokens_per_page=16,
+        )
+        pipeline.signal_consumed(prepared)
+        pipeline.drain(full=True)
+
+    (first_args, first_kwargs), (second_args, second_kwargs) = calls
+    assert first_args[9] == ["req-a", "req-b"] and second_args[9] == []
+    assert first_args[20] is row_index_map and second_args[20] is None
+    assert first_kwargs["request_key"] == second_kwargs["request_key"]
+    # Each group's first submit ships its pins under a fresh key.
+    assert first_kwargs["pins_key"] != second_kwargs["pins_key"]
+    assert "pinned_by_req" in second_kwargs
+    for layer in ("layer.0", "layer.1"):
+        assert (layer, "req-b", 1) in patch_calls
+        assert all(
+            victim not in (0, 3, 4)
+            for name, rid, victim in patch_calls
+            if name == layer and rid == "req-a"
+        )
+
+    with pytest.raises(RuntimeError, match="pins_key"):
+        worker.submit(
+            99,
+            *second_args[1:9],
+            ["req-a", "req-b"],
+            [0, 0],
+            [96, 64],
+            [100, 50],
+            *second_args[13:20],
+            row_index_map,
+            *second_args[21:],
+            pins_key=10**9,
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -1352,7 +1643,7 @@ def _native_plan_dump(results):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("device_grouping", [False, True])
+@pytest.mark.parametrize("device_grouping", [False, True, "packed"])
 @pytest.mark.parametrize(
     "dtype,valid_dtype",
     [(torch.int32, torch.bool), (torch.int64, torch.bool), (torch.int32, torch.int32)],
@@ -1360,17 +1651,23 @@ def _native_plan_dump(results):
 def test_native_plan_matches_sync_and_reuses_inputs(
     device_grouping, dtype, valid_dtype
 ):
-    group_addr = 0
+    group_addr = packed_addr = 0
     if device_grouping:
         ext = _peer_fetch_ext()
         if ext is None:
             pytest.skip("device grouping extension unavailable")
         group_addr = ext.group_pages_waiter_address()
         assert group_addr
+        if device_grouping == "packed":
+            if not hasattr(ext, "group_pages_packed_waiter_address"):
+                pytest.skip("packed device grouping unavailable")
+            packed_addr = ext.group_pages_packed_waiter_address()
     torch.accelerator.set_device_index(0)
     lru = CPP.WorkerLru(protected_sink_pages=0)
     oracle = CPP.WorkerLru(protected_sink_pages=0)
-    worker = CPP.AdmissionWorker(lru, 0, group_addr)
+    worker = CPP.AdmissionWorker(
+        lru, 0, group_addr, group_pages_packed_addr=packed_addr
+    )
     inputs = _native_plan_inputs(dtype)
     inputs["is_valid"] = inputs["is_valid"].to(valid_dtype)
     payload = torch.arange(32 * 2 * 584, device="cuda").reshape(32, 2, 584)
@@ -1440,21 +1737,29 @@ def test_native_plan_matches_sync_and_reuses_inputs(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("grouping", ["host", "device", "device_without_counts"])
+@pytest.mark.parametrize(
+    "grouping", ["host", "device", "device_without_counts", "device_packed"]
+)
 def test_native_hot_plan_receives_token_counts(grouping):
-    group_addr = counts_addr = 0
+    group_addr = counts_addr = packed_addr = 0
     if grouping != "host":
         ext = _peer_fetch_ext()
         if ext is None or not hasattr(ext, "group_pages_counts_waiter_address"):
             pytest.skip("device grouping with counts unavailable")
         group_addr = ext.group_pages_waiter_address()
-        if grouping == "device":
+        if grouping in ("device", "device_packed"):
             counts_addr = ext.group_pages_counts_waiter_address()
+        if grouping == "device_packed":
+            if not hasattr(ext, "group_pages_packed_waiter_address"):
+                pytest.skip("packed device grouping unavailable")
+            packed_addr = ext.group_pages_packed_waiter_address()
     torch.accelerator.set_device_index(0)
     policy = _hot_policy_kwargs((0, "none", 1.5, True))
     lru = CPP.WorkerLru(protected_sink_pages=0, **policy)
     oracle = CPP.WorkerLru(protected_sink_pages=0, **policy)
-    worker = CPP.AdmissionWorker(lru, 0, group_addr, counts_addr)
+    worker = CPP.AdmissionWorker(
+        lru, 0, group_addr, counts_addr, group_pages_packed_addr=packed_addr
+    )
     inputs = _native_plan_inputs()
     inputs["page_ids"] = torch.zeros(4, 16, dtype=torch.int32, device="cuda")
     inputs["remote_pages"] = torch.zeros(4, 16, dtype=torch.int32, device="cuda")
@@ -7479,6 +7784,8 @@ def s4_lifecycle(s4_adapter, monkeypatch):
 
     monkeypatch.setattr(replacement, "_ACTIVE_COORDINATORS", [])
     monkeypatch.setattr(warm_pins, "_PINS", {})
+    monkeypatch.setattr(warm_pins, "_BY_GROUP", {})
+    monkeypatch.setattr(warm_pins, "_KEYS", {})
     providers = []
     monkeypatch.setattr(staging_provider, "_ARCHIVE_STAGING_PROVIDERS", providers)
 
@@ -7701,6 +8008,10 @@ def _s4_pipeline_submit(case, compact=True, prebuild=False):
             row_index_map=case.metadata.unified_kv_row_index_map,
             prepared_step=entry,
         )
+    # These helpers stand in for the model thread and inspect the registered
+    # task immediately, so join the possibly async submission up front; arm
+    # and discard still exercise their own join paths on a joined ticket.
+    ticket._join_pending_submit()
     if compact:
         session.s3_jobs[ticket.task.ticket.sequence] = (
             ticket.task.ticket,

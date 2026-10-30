@@ -239,6 +239,13 @@ def _gqa_sparse_decode_kernel(
     stride_l_b,
     stride_l_h,
     stride_bt_b,
+    staging_ptr,  # fetched pages: [slots, 2, 128, num_kv_heads, head_dim]
+    page_ptr,  # resolved local page per top-k entry, -1 if staged
+    slot_ptr,  # staging slot per top-k entry, -1 if local
+    stride_st_blk,
+    stride_sh,
+    stride_sn,
+    stride_sk,
     BLOCK_SIZE_K: tl.constexpr,  # == SPARSE_BLOCK_SIZE (128)
     NUM_TOPK_CHUNKS: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr,
@@ -246,6 +253,9 @@ def _gqa_sparse_decode_kernel(
     BLOCK_SIZE_T: tl.constexpr,
     USE_FP8: tl.constexpr,  # fp8 KV cache: dequantize K/V to q.dtype on load
     USE_PDL: tl.constexpr,
+    # Unified KV: each entry reads from the KV pool or a staging slot, with
+    # the same entry order and chunking as the single-source path.
+    TWO_SOURCE: tl.constexpr,
 ):
     sm_scale_log2e = sm_scale * 1.4426950409
     # split-K over the topk dimension: pid(0) folds (query-token, chunk).
@@ -294,16 +304,27 @@ def _gqa_sparse_decode_kernel(
     q = tl.load(q_ptrs, boundary_check=(0, 1), padding_option="zero")
 
     cur_idx_ptr = idx_base + chunk_start_topk * stride_tk
+    src_off = pid_kh * stride_sh + pid_b * stride_sn + chunk_start_topk * stride_sk
     for _ in tl.range(chunk_start_topk, chunk_end_topk):
         blk = tl.load(cur_idx_ptr).to(tl.int32)
         cur_idx_ptr = cur_idx_ptr + stride_tk
         c = blk * BLOCK_SIZE_K
-        page = tl.load(bt_row + blk).to(tl.int64)
+        if TWO_SOURCE:
+            page = tl.maximum(tl.load(page_ptr + src_off).to(tl.int64), 0)
+            slot = tl.load(slot_ptr + src_off).to(tl.int64)
+            src_off += stride_sk
+            blk_ptr = tl.where(
+                slot >= 0,
+                staging_ptr + slot * stride_st_blk,
+                kv_cache_ptr + page * stride_kv_blk,
+            )
+        else:
+            page = tl.load(bt_row + blk).to(tl.int64)
+            blk_ptr = kv_cache_ptr + page * stride_kv_blk
         pos = c + off_n
         pos_mask = pos < kv_len
         k = tl.load(
-            kv_cache_ptr
-            + page * stride_kv_blk
+            blk_ptr
             + 0 * stride_kv_kv
             + off_n[None, :] * stride_kv_pos
             + pid_kh * stride_kv_h
@@ -321,8 +342,7 @@ def _gqa_sparse_decode_kernel(
         l_ij = tl.sum(p, axis=1)
         acc_o = acc_o * tl.exp2(m_i - m_ij)[:, None]
         v = tl.load(
-            kv_cache_ptr
-            + page * stride_kv_blk
+            blk_ptr
             + 1 * stride_kv_kv
             + off_n[:, None] * stride_kv_pos
             + pid_kh * stride_kv_h
@@ -488,13 +508,35 @@ def minimax_m3_sparse_attn_decode(
     sm_scale: float,
     output: torch.Tensor,  # [total_q, num_heads, head_dim]
     decode_query_len: int,
+    staging_cache: torch.Tensor | None = None,  # [slots, 2, 128, kv_heads, dim]
+    local_pages: torch.Tensor | None = None,  # [num_kv_heads, total_q, topk]
+    staging_slots: torch.Tensor | None = None,  # [num_kv_heads, total_q, topk]
 ) -> None:
-    """GQA block-sparse attention for decode (split-K over the top-k blocks)."""
+    """GQA block-sparse attention for decode (split-K over the top-k blocks).
+
+    With ``staging_cache``, each top-k entry reads the page ``local_pages``
+    names in ``kv_cache`` or, where ``staging_slots`` is non-negative, that
+    slot of ``staging_cache``; ``block_table`` is not consulted. Entry order
+    and chunking are unchanged, so identical page bytes give an identical
+    result.
+    """
     total_q, num_heads, head_dim = q.shape
     assert total_q == seq_lens.shape[0] * decode_query_len
     max_topk = topk_idx.shape[-1]
     gqa_group_size = num_heads // num_kv_heads
     use_fp8 = kv_cache.dtype in _FP8_DTYPES
+    two_source = staging_cache is not None
+    if staging_cache is not None:
+        assert local_pages is not None and staging_slots is not None
+        assert staging_cache.dtype == kv_cache.dtype
+        assert staging_cache.stride()[1:] == kv_cache.stride()[1:]
+        assert local_pages.shape == topk_idx.shape
+        assert local_pages.stride() == staging_slots.stride()
+        source_strides = local_pages.stride()
+    else:
+        staging_cache = kv_cache
+        local_pages = staging_slots = topk_idx
+        source_strides = (0, 0, 0)
     use_pdl = current_platform.is_arch_support_pdl()
     # `launch_pdl` is a Triton runtime kwarg only some backends accept (CUDA
     # SM9+); this ROCm Triton rejects it even when False ("Keyword argument
@@ -545,10 +587,16 @@ def minimax_m3_sparse_attn_decode(
         lse_partial.stride(1),
         lse_partial.stride(2),
         block_table.stride(0),
+        staging_cache,
+        local_pages,
+        staging_slots,
+        staging_cache.stride(0),
+        *source_strides,
         BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
         NUM_TOPK_CHUNKS=num_topk_chunks,
         USE_FP8=use_fp8,
         USE_PDL=use_pdl,
+        TWO_SOURCE=two_source,
         **pdl_launch,
     )
     merge_grid = (total_q, num_heads)

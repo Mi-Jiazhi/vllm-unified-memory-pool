@@ -6,6 +6,8 @@
 Covers the test list in docs/design/unified-kv-staging-workspace.md section 12.
 """
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -17,7 +19,12 @@ from vllm.v1.unified_kv.staging import (
     WorkerStagingWorkspace,
     chunk_requests_to_capacity,
     compute_staging_geometry,
-    max_decode_rows_per_step,
+    staging_rows_bound,
+    worker_workspace_layout,
+)
+from vllm.v1.unified_kv.staging_provider import (
+    step_miss_page_bound,
+    step_staging_rows_bound,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -130,37 +137,6 @@ def test_default_cap_is_ample_for_planned_matrix():
         assert geometry.total_bytes < DEFAULT_CAP // 32
 
 
-# DeepSeek V4 Flash decode on AgentX: max_num_seqs=128, graphs captured up to 128.
-_CAPTURE_SIZES_128 = [1, 2, 4, *range(8, 129, 8)]
-
-
-@pytest.mark.parametrize(
-    "max_num_seqs,decode_query_len,max_num_batched_tokens,capture_sizes,expected",
-    [
-        (128, 1, 8192, _CAPTURE_SIZES_128, 128),
-        # A step of 105 requests replays the 112 graph, so 115 seqs need 120.
-        (115, 1, 8192, _CAPTURE_SIZES_128, 120),
-        # Above the largest capture size the batch runs unpadded.
-        (200, 1, 8192, _CAPTURE_SIZES_128, 200),
-        (128, 1, 8192, [], 128),
-        (64, 2, 8192, _CAPTURE_SIZES_128, 128),
-        (1024, 1, 512, [], 512),
-    ],
-)
-def test_decode_rows_cover_the_padded_scheduler_batch(
-    max_num_seqs, decode_query_len, max_num_batched_tokens, capture_sizes, expected
-):
-    assert (
-        max_decode_rows_per_step(
-            max_num_seqs=max_num_seqs,
-            max_num_batched_tokens=max_num_batched_tokens,
-            decode_query_len=decode_query_len,
-            cudagraph_capture_sizes=capture_sizes,
-        )
-        == expected
-    )
-
-
 def test_unset_cap_sizes_the_arena_to_the_decode_rows():
     geometry = _geometry(
         max_model_len=262144, max_decode_rows=128, staging_max_bytes=None
@@ -234,6 +210,189 @@ def test_non_positive_geometry_rejected(kwargs):
 def test_negative_speculative_tokens_rejected():
     with pytest.raises(ValueError):
         _geometry(num_speculative_tokens=-1)
+
+
+# ---------------------------------------------------------------------------
+# Token-addressed sizing (copy_mode 9)
+# ---------------------------------------------------------------------------
+
+
+def _token_geometry(**overrides):
+    """DeepSeek V4 Pro at 128K: top-k 1024, 2048 pages of 16 rows."""
+    kwargs = dict(
+        page_bytes=PAGE_BYTES_16,
+        storage_block_size=16,
+        csa_main_block_size=64,
+        max_model_len=131072,
+        index_topk=1024,
+        staging_max_bytes=DEFAULT_CAP,
+        max_decode_rows=64,
+        addressing="token",
+        full_pages_per_request=4,
+    )
+    kwargs.update(overrides)
+    return compute_staging_geometry(**kwargs)
+
+
+def test_staging_rows_bound_counts_whole_pages_and_selected_rows():
+    def bound(max_pages):
+        return staging_rows_bound(
+            topk=1024, page_rows=16, full_pages=4, max_pages=max_pages
+        )
+
+    # K whole pages of 16 rows, each holding a selected token, plus the
+    # other topk - K selected tokens: topk + 15 K.
+    assert bound(2048) == 1084
+    # Never more than the request's pages.
+    assert bound(40) == 640
+
+
+def test_token_geometry_sizes_by_rows():
+    geometry = _token_geometry()
+
+    assert geometry.token_rows
+    assert geometry.max_rows_per_request == 1084
+    # 64 rows of 1084 tokens plus one slot of alignment, in 16-row slots.
+    assert geometry.capacity_pages == -(-(64 * 1084 + 15) // 16) == 4337
+    assert geometry.total_bytes == 4337 * PAGE_BYTES_16
+    assert geometry.total_bytes < 41 * 1024 * 1024
+    # An event's miss pages still follow the page bound, for the plan entries.
+    assert geometry.event_pages == 64 * 1024
+    # Page addressing needs a slot per miss page: 64 x 1024 slots.
+    assert 15 * geometry.total_bytes < 64 * 1024 * PAGE_BYTES_16
+
+
+def test_token_geometry_rows_follow_decode_rows_not_the_byte_budget():
+    assert _token_geometry(max_decode_rows=8).capacity_pages == -(
+        -(8 * 1084 + 15) // 16
+    )
+    # The same rows under the default 512 MiB cap and with no cap at all.
+    assert (
+        _token_geometry(staging_max_bytes=None).capacity_pages
+        == _token_geometry().capacity_pages
+        == -(-(64 * 1084 + 15) // 16)
+    )
+    with pytest.raises(ValueError, match="max_decode_rows"):
+        _token_geometry(max_decode_rows=0)
+
+
+@pytest.mark.parametrize("addressing", ["page", "token"])
+def test_unset_cap_sizes_either_addressing_exactly(addressing):
+    geometry = _token_geometry(addressing=addressing, staging_max_bytes=None)
+
+    assert geometry.cap_pages == geometry.required_pages == geometry.capacity_pages
+    exact = _token_geometry(
+        addressing=addressing, staging_max_bytes=geometry.total_bytes
+    )
+    assert exact.capacity_pages == geometry.capacity_pages
+    with pytest.raises(StagingOverflowError):
+        _token_geometry(
+            addressing=addressing, staging_max_bytes=geometry.total_bytes - 1
+        )
+
+
+def test_speculative_tokens_count_once_in_either_addressing():
+    page = _token_geometry(
+        addressing="page", num_speculative_tokens=1, staging_max_bytes=None
+    )
+    token = _token_geometry(num_speculative_tokens=1)
+
+    # Two query rows per request, each with its own top-k of 1024 pages.
+    assert page.required_pages == 64 * 2 * 1024
+    rows = staging_rows_bound(topk=2 * 1024, page_rows=16, full_pages=4, max_pages=2048)
+    assert token.max_rows_per_request == rows == 2108
+    assert token.capacity_pages == -(-(64 * rows + 15) // 16)
+    assert token.event_pages == 64 * 2 * 1024
+
+
+def test_token_geometry_caps_rows_by_request_pages():
+    geometry = _token_geometry(max_model_len=4096)
+
+    # 64 pages of 16 rows is less than topk + 15 K.
+    assert geometry.max_rows_per_request == 1024
+    assert geometry.event_pages == 64 * 64
+
+
+def test_token_geometry_needs_whole_pages_and_fits_the_cap():
+    with pytest.raises(ValueError, match="full_pages_per_request"):
+        _token_geometry(full_pages_per_request=0)
+    with pytest.raises(StagingOverflowError):
+        _token_geometry(staging_max_bytes=1000 * PAGE_BYTES_16)
+
+
+def test_token_workspace_lays_out_plan_entries_per_partition():
+    geometry = _token_geometry(max_decode_rows=2)
+    workspace = WorkerStagingWorkspace(
+        replace(geometry, capacity_pages=4 * geometry.capacity_pages),
+        allocate=False,
+        partitions=4,
+    )
+
+    assert workspace.event_capacity_pages == 137 == geometry.capacity_pages
+    # Plan entries are pages, not slots.
+    assert workspace.event_page_capacity == 2 * 1024
+    assert workspace.partition_page_base(3) == 3 * 2 * 1024
+
+
+def test_step_staging_rows_bound_sums_each_requests_bound():
+    # Compressed lengths: 20 pages, 60 pages, 2000 pages of 16 rows; the
+    # short ones are bounded by their pages, the long one by topk + 15 K.
+    seq_lens = [20 * 16, 60 * 16 - 3, 2000 * 16]
+    assert step_staging_rows_bound(seq_lens, 1, 1024, 16, 4) == (
+        20 * 16 + 60 * 16 + 1084
+    )
+
+
+def test_deepseek_v4_page_bound_ignores_cuda_graph_padding(monkeypatch):
+    """105 real decodes replayed in the 112 graph fit an arena of 105 rows.
+
+    The p128 fault 1002: without a step bound the check charges the 7
+    padding rows a full top-k each.
+    """
+    from types import SimpleNamespace
+
+    from vllm.models.deepseek_v4.nvidia import flashmla
+    from vllm.v1.unified_kv import staging_provider
+    from vllm.v1.unified_kv.staging_provider import UnifiedKVStagingProvider
+
+    geometry = compute_staging_geometry(
+        page_bytes=PAGE_BYTES_16,
+        storage_block_size=16,
+        csa_main_block_size=64,
+        max_model_len=65536,
+        index_topk=INDEX_TOPK,
+        staging_max_bytes=None,
+        max_decode_rows=105,
+    )
+    seq_lens = (40000,) * 105 + (0,) * 7
+    bound = flashmla._step_miss_page_bound(seq_lens, 1, INDEX_TOPK, 16, 4)
+    assert bound == 105 * INDEX_TOPK == geometry.capacity_pages
+
+    monkeypatch.setattr(staging_provider, "_publish_batch_step_enabled", lambda: False)
+    provider = SimpleNamespace(
+        _peer_fetch=SimpleNamespace(
+            ready=False, check_eligible=lambda **_: None, layer_index=lambda _: 0
+        ),
+        _peer_fetch_request_ids=lambda requests: torch.arange(len(requests)) + 1,
+        _arena=WorkerStagingWorkspace(geometry, allocate=False),
+        _layer_name="layer.0",
+        _peer_fetch_step_memo=None,
+    )
+    provider._peer_fetch_eligibility = (
+        UnifiedKVStagingProvider._peer_fetch_eligibility.__get__(provider)
+    )
+
+    def preamble(step_page_bound):
+        return UnifiedKVStagingProvider._peer_fetch_preamble(
+            provider,
+            identity=SimpleNamespace(ordinal_to_request=tuple(range(105))),
+            topk_shape=(112, INDEX_TOPK),
+            step_page_bound=step_page_bound,
+            staging_units=1,
+        )
+
+    assert preamble(None) is None
+    assert preamble(bound)[0] == 105
 
 
 # ---------------------------------------------------------------------------
@@ -865,6 +1024,76 @@ def test_worker_staging_workspace_release_waits_once():
 
     assert event.synchronize_calls == 1
     assert workspace.free_pages == workspace.capacity_pages
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA events")
+@pytest.mark.parametrize("stream_ordered", [True, False])
+def test_worker_staging_workspace_stream_release_fences_the_next_claim(
+    stream_ordered,
+):
+    geometry = _geometry(max_model_len=4 * 64)
+    workspace = WorkerStagingWorkspace(geometry, device="cpu", partitions=2)
+    readers = torch.cuda.Stream()
+    epoch = workspace.begin_event(0)
+    with torch.cuda.stream(readers):
+        torch.cuda._sleep(200_000_000)
+    workspace.release_after_stream(0, epoch, readers)
+    fence = workspace._fence_events[0]
+    # Released without a host wait: the readers are still running.
+    assert fence is not None and not fence.query()
+    workspace.release_event(0, workspace.begin_event(0))  # partition 1
+
+    workspace.begin_event(0, stream_ordered=stream_ordered)  # partition 0 again
+    if stream_ordered:
+        assert not fence.query()
+        claimed = torch.cuda.Event()
+        claimed.record(torch.cuda.current_stream())
+        # The claiming stream waits for the readers on the device.
+        assert not claimed.query()
+    else:
+        assert fence.query()
+    torch.cuda.synchronize()
+    assert not workspace._fence_pending[0]
+
+
+def test_worker_workspace_layout_keeps_the_event_budget():
+    assert worker_workspace_layout(6, 2) == (12, 2)
+    # Finer units hold the same events, rounded up to whole units.
+    assert worker_workspace_layout(6, 2, 4) == (12, 4)
+    assert worker_workspace_layout(6, 2, 5) == (15, 5)
+
+
+def test_worker_staging_workspace_claims_spans_of_partitions():
+    geometry = _geometry(max_model_len=8 * 64)
+    workspace = WorkerStagingWorkspace(geometry, device="cpu", partitions=4)
+    assert workspace.event_capacity_pages == 2
+    assert workspace.units_for_pages(0) == 1
+    assert workspace.units_for_pages(3) == 2
+    assert workspace.units_for_pages(99) == 4
+
+    first = workspace.begin_event(0, units=2)
+    assert workspace.current_partition == 0
+    assert workspace.span_pages(0) == 4
+    assert workspace.reserve(0, first, 4) == range(0, 4)
+    with pytest.raises(StagingOverflowError):
+        workspace.reserve(0, first, 1)
+    assert workspace.next_partition == 2
+
+    workspace.release_event(0, workspace.begin_event(0))  # partition 2
+    # Two partitions from 3 would run past the end: the span starts over.
+    assert workspace.next_span(2) == range(0, 2)
+    with pytest.raises(RuntimeError, match="already owned"):
+        workspace.begin_event(1, units=2)
+    assert workspace.release_event(0, first) == 4
+    assert workspace.begin_event(1, units=2) == 1
+    assert workspace.partition_slot_base(workspace.current_partition) == 0
+    assert workspace.next_partition == 2
+
+
+def test_step_miss_page_bound_caps_each_request_by_its_pages():
+    # 130 tokens span 3 pages; 2000 tokens span 32, capped by the selections.
+    assert step_miss_page_bound([130, 2000], 1, 4, 64) == 3 + 4
+    assert step_miss_page_bound([130, 2000], 2, 4, 64) == 3 + 8
 
 
 def test_worker_staging_workspace_zero_page_event_releases_owner():

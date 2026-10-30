@@ -201,6 +201,7 @@ import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.compilation.layout_graph import LayoutGraphCache
 from vllm.config import (
     CacheConfig,
     ModelConfig,
@@ -482,6 +483,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             **extra_impl_args,
         )
         self.q_pad_num_heads = getattr(self.impl, "q_pad_num_heads", None)
+        # (Q absorption, V up-projection) layout graphs of an eager decode.
+        self._decode_graphs: tuple[LayoutGraphCache, LayoutGraphCache] | None = None
         self.use_direct_call = not current_platform.opaque_attention_op()
 
         vllm_config = get_current_vllm_config()
@@ -737,99 +740,59 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
 
         if num_mqa_tokens > 0:
+            # Lets an impl start work that does not read the query (e.g. a
+            # KV fetch) before the absorption below.
+            begin_mqa = getattr(self.impl, "begin_mqa", None)
+            if begin_mqa is not None:
+                begin_mqa(num_mqa_tokens, kv_cache, attn_metadata, self)
             mqa_q = q[:num_mqa_tokens]
             mqa_output_slice = output[:num_mqa_tokens]
 
-            mqa_q_nope, mqa_q_pe = mqa_q.split(
-                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
-            )
-
-            # Convert from (B, N, P) to (N, B, P)
-            mqa_q_nope = mqa_q_nope.transpose(0, 1)
-
-            if self.q_pad_num_heads is not None:
-                B, N, L = mqa_q_pe.shape
-                mqa_pe_padded = mqa_q_pe.new_empty((B, self.q_pad_num_heads, L))
-                mqa_pe_padded.resize_((B, N, L))
-                mqa_pe_padded.copy_(mqa_q_pe)
-                mqa_q_pe = mqa_pe_padded
-
-            if self.is_aiter_triton_fp4_bmm_enabled:
-                from aiter.ops.triton.batched_gemm_a16wfp4 import batched_gemm_a16wfp4
-
-                mqa_ql_nope = batched_gemm_a16wfp4(
-                    mqa_q_nope,
-                    self.W_K,
-                    self.W_K_scale,
-                    transpose_bm=True,
-                    prequant=True,
-                    y_scale=self._q_scale if fp8_attention else None,
-                )
-            elif self.is_aiter_triton_fp8_bmm_enabled:
-                # Multiply+Transpose (N, B, P)x(N, P, L)->(N, B, L)->(B, N, L)
-                mqa_ql_nope = rocm_aiter_ops.triton_fp8_bmm(
-                    mqa_q_nope,
-                    self.W_K,
-                    self.W_K_scale,
-                    group_size=128,
-                    transpose_bm=True,
-                )
-            else:
-                # Pads the head_dim if necessary (for the underlying kernel)
-                N, B, P = mqa_q_nope.shape
-                _, _, L = self.W_UK_T.shape
-
-                if self.q_pad_num_heads is not None:
-                    mqa_ql_nope = mqa_q_nope.new_empty((self.q_pad_num_heads, B, L))
-                    mqa_ql_nope.resize_((N, B, L))
+            q_target = self._decode_q_target(mqa_q, attn_metadata, fp8_attention)
+            if q_target is None or not self._forward_mqa_fused(
+                mqa_q, q_target, mqa_output_slice, kv_cache, attn_metadata
+            ):
+                if q_target is not None:
+                    self._decode_graphs[0].run(
+                        lambda: self._absorb_q_into(mqa_q, q_target),
+                        (mqa_q, self.W_UK_T, q_target),
+                    )
+                    mqa_q = q_target
                 else:
-                    mqa_ql_nope = mqa_q_nope.new_empty((N, B, L))
+                    mqa_q = self._absorb_q(mqa_q, fp8_attention)
 
-                # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
-                torch.bmm(mqa_q_nope, self.W_UK_T, out=mqa_ql_nope)
-
-                # Convert from (N, B, L) to (B, N, L)
-                mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
-
-            if fp8_attention and self.impl.supports_quant_query_input:
-                assert mqa_ql_nope.shape[0] == mqa_q_pe.shape[0]
-                assert mqa_ql_nope.shape[1] == mqa_q_pe.shape[1]
-                mqa_q = self._decode_concat_quant_fp8_op(
-                    mqa_ql_nope, mqa_q_pe, self._q_scale
+                # call decode attn
+                if not is_sparse_impl:
+                    assert attn_metadata.decode is not None
+                attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
+                    mqa_q, kv_cache, attn_metadata, self
                 )
-            else:
-                mqa_q = (mqa_ql_nope, mqa_q_pe)
-            if self.impl.dcp_world_size > 1:
-                if isinstance(mqa_q, tuple):
-                    # concatenate mqa_ql_nope and mqa_q_pe -> (B, N, L + P)
-                    mqa_q = torch.cat(mqa_q, dim=-1)
-                # mqa_q do allgather in head dim.
-                mqa_q = get_dcp_group().all_gather(mqa_q, dim=1)
 
-            # call decode attn
-            if not is_sparse_impl:
-                assert attn_metadata.decode is not None
-            attn_out, lse = self.impl.forward_mqa(mqa_q, kv_cache, attn_metadata, self)  # type: ignore[attr-defined]
+                # correct dcp attn_out with lse.
+                if self.impl.dcp_world_size > 1:
+                    if self.dcp_a2a:
+                        attn_out = dcp_a2a_lse_reduce(
+                            attn_out,
+                            lse,
+                            get_dcp_group(),
+                            is_lse_base_on_e=True,
+                        )
+                    else:
+                        attn_out = cp_lse_ag_out_rs(
+                            attn_out,
+                            lse,
+                            get_dcp_group(),
+                            is_lse_base_on_e=True,
+                        )
 
-            # correct dcp attn_out with lse.
-            if self.impl.dcp_world_size > 1:
-                if self.dcp_a2a:
-                    attn_out = dcp_a2a_lse_reduce(
-                        attn_out,
-                        lse,
-                        get_dcp_group(),
-                        is_lse_base_on_e=True,
+                # v_up projection
+                if q_target is not None:
+                    self._decode_graphs[1].run(
+                        lambda: self._v_up_proj(attn_out, out=mqa_output_slice),
+                        (attn_out, self.W_UV, mqa_output_slice),
                     )
                 else:
-                    attn_out = cp_lse_ag_out_rs(
-                        attn_out,
-                        lse,
-                        get_dcp_group(),
-                        is_lse_base_on_e=True,
-                    )
-
-            # v_up projection
-            self._v_up_proj(attn_out, out=mqa_output_slice)
+                    self._v_up_proj(attn_out, out=mqa_output_slice)
 
         if quant_key is not None:
             quant_idx = num_mqa_tokens if mha_use_quant_output else num_actual_toks
@@ -1009,6 +972,145 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             cache_dtype_str=vllm_config.cache_config.cache_dtype,
         )
 
+    def _decode_q_target(
+        self, mqa_q: torch.Tensor, attn_metadata, fp8_attention: bool
+    ) -> torch.Tensor | None:
+        """The persistent Q buffer of an eager decode whose absorption replays
+        as a layout graph, or None to absorb eagerly."""
+        target_fn = getattr(self.impl, "unified_kv_decode_q_target", None)
+        if (
+            target_fn is None
+            or self.impl.dcp_world_size > 1
+            or self.is_aiter_triton_fp4_bmm_enabled
+            or self.is_aiter_triton_fp8_bmm_enabled
+            or (fp8_attention and self.impl.supports_quant_query_input)
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        num_tokens, num_heads, _ = mqa_q.shape
+        target = target_fn(
+            num_tokens,
+            num_heads,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            mqa_q.dtype,
+            mqa_q.device,
+            attn_metadata,
+            self,
+        )
+        if target is not None and self._decode_graphs is None:
+            self._decode_graphs = (
+                LayoutGraphCache(f"{self.layer_name} decode q absorption"),
+                LayoutGraphCache(f"{self.layer_name} decode v_up"),
+            )
+        return target
+
+    def _forward_mqa_fused(
+        self,
+        mqa_q: torch.Tensor,
+        q_target: torch.Tensor,
+        out: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata,
+    ) -> bool:
+        """Hand the absorption into ``q_target`` and the V up-projection into
+        ``out`` to an impl that replays them with its decode attention.
+
+        False, with nothing run, when the impl does not."""
+        fused = getattr(self.impl, "forward_mqa_fused", None)
+        if fused is None:
+            return False
+        return fused(
+            q_target,
+            kv_cache,
+            attn_metadata,
+            self,
+            pre=lambda: self._absorb_q_into(mqa_q, q_target),
+            post=lambda attn_out: self._v_up_proj(attn_out, out=out),
+            tensors=(mqa_q, self.W_UK_T, self.W_UV, out),
+        )
+
+    def _absorb_q_into(self, mqa_q: torch.Tensor, q_out: torch.Tensor) -> None:
+        """W_UK absorption of ``mqa_q``, concatenated with its rope part into
+        ``q_out``: what ``forward_mqa`` gets from :meth:`_absorb_q`."""
+        mqa_q_nope, mqa_q_pe = mqa_q.split(
+            [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+        )
+        mqa_q_nope = mqa_q_nope.transpose(0, 1)
+        N, B, _ = mqa_q_nope.shape
+        mqa_ql_nope = mqa_q_nope.new_empty((N, B, self.W_UK_T.shape[2]))
+        torch.bmm(mqa_q_nope, self.W_UK_T, out=mqa_ql_nope)
+        ops.concat_mla_q(mqa_ql_nope.transpose(0, 1), mqa_q_pe, q_out)
+
+    def _absorb_q(
+        self, mqa_q: torch.Tensor, fp8_attention: bool
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        mqa_q_nope, mqa_q_pe = mqa_q.split(
+            [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+        )
+
+        # Convert from (B, N, P) to (N, B, P)
+        mqa_q_nope = mqa_q_nope.transpose(0, 1)
+
+        if self.q_pad_num_heads is not None:
+            B, N, L = mqa_q_pe.shape
+            mqa_pe_padded = mqa_q_pe.new_empty((B, self.q_pad_num_heads, L))
+            mqa_pe_padded.resize_((B, N, L))
+            mqa_pe_padded.copy_(mqa_q_pe)
+            mqa_q_pe = mqa_pe_padded
+
+        if self.is_aiter_triton_fp4_bmm_enabled:
+            from aiter.ops.triton.batched_gemm_a16wfp4 import batched_gemm_a16wfp4
+
+            mqa_ql_nope = batched_gemm_a16wfp4(
+                mqa_q_nope,
+                self.W_K,
+                self.W_K_scale,
+                transpose_bm=True,
+                prequant=True,
+                y_scale=self._q_scale if fp8_attention else None,
+            )
+        elif self.is_aiter_triton_fp8_bmm_enabled:
+            # Multiply+Transpose (N, B, P)x(N, P, L)->(N, B, L)->(B, N, L)
+            mqa_ql_nope = rocm_aiter_ops.triton_fp8_bmm(
+                mqa_q_nope,
+                self.W_K,
+                self.W_K_scale,
+                group_size=128,
+                transpose_bm=True,
+            )
+        else:
+            # Pads the head_dim if necessary (for the underlying kernel)
+            N, B, P = mqa_q_nope.shape
+            _, _, L = self.W_UK_T.shape
+
+            if self.q_pad_num_heads is not None:
+                mqa_ql_nope = mqa_q_nope.new_empty((self.q_pad_num_heads, B, L))
+                mqa_ql_nope.resize_((N, B, L))
+            else:
+                mqa_ql_nope = mqa_q_nope.new_empty((N, B, L))
+
+            # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
+            torch.bmm(mqa_q_nope, self.W_UK_T, out=mqa_ql_nope)
+
+            # Convert from (N, B, L) to (B, N, L)
+            mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
+
+        if fp8_attention and self.impl.supports_quant_query_input:
+            assert mqa_ql_nope.shape[0] == mqa_q_pe.shape[0]
+            assert mqa_ql_nope.shape[1] == mqa_q_pe.shape[1]
+            mqa_q = self._decode_concat_quant_fp8_op(
+                mqa_ql_nope, mqa_q_pe, self._q_scale
+            )
+        else:
+            mqa_q = (mqa_ql_nope, mqa_q_pe)
+        if self.impl.dcp_world_size > 1:
+            if isinstance(mqa_q, tuple):
+                # concatenate mqa_ql_nope and mqa_q_pe -> (B, N, L + P)
+                mqa_q = torch.cat(mqa_q, dim=-1)
+            # mqa_q do allgather in head dim.
+            mqa_q = get_dcp_group().all_gather(mqa_q, dim=1)
+        return mqa_q
+
     def _v_up_proj(self, x: torch.Tensor, out: torch.Tensor):
         # Convert from (B, N, L) to (N, B, L)
         x = x.view(-1, self.num_heads, self.kv_lora_rank).transpose(0, 1)
@@ -1077,7 +1179,15 @@ direct_register_custom_op(
 )
 
 
-@eager_break_during_capture
+def _unified_kv_split_decode() -> bool:
+    """The Unified KV split decode runs host-side fetch and admission work in
+    attention, so its break stays eager inside FULL decode graphs too."""
+    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+    return get_unified_kv_config().split_attention_enabled
+
+
+@eager_break_during_capture(always=_unified_kv_split_decode)
 @maybe_transfer_kv_layer
 def unified_mla_attention_with_output(
     q: torch.Tensor,

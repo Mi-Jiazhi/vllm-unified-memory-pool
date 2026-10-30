@@ -190,9 +190,17 @@ class WorkerKVLRU:
         hot_threshold_mode: str = "relative",
         hot_threshold: float = 1.5,
         hot_evict_selected: bool = True,
+        token_staging: bool = False,
     ) -> None:
         if protected_sink_pages < 0:
             raise ValueError("protected_sink_pages must be non-negative")
+        if token_staging:
+            # Only the native planner resolves a whole page's staging slot
+            # from the whole-page flags (WorkerLru.admit_plan).
+            raise ValueError(
+                "token-addressed staging needs the native WorkerLru from the "
+                "unified_kv_lru extension"
+            )
         if eviction_policy not in _EVICTION_POLICIES:
             raise ValueError(
                 f"eviction_policy must be lru or hot, got {eviction_policy!r}"
@@ -215,6 +223,10 @@ class WorkerKVLRU:
     def wants_token_counts(self) -> bool:
         """Whether ``plan`` consumes per-page selected-token counts."""
         return self._hot is not None
+
+    @property
+    def token_staging(self) -> bool:
+        return False
 
     def _key(
         self,

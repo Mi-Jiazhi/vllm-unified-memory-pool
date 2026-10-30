@@ -72,6 +72,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.unified_kv.archive import ArchivePlan
@@ -595,9 +596,17 @@ class _StageWorker:
         self._remote_agents = {CONSUMER: {0: "agent"}}
         first, second = STAGE_LAYERS[pp_rank]
         self.kv_cache_config = _stage_config(pp_rank)
-        self._layer_specs = {
-            name: SimpleNamespace(storage_block_size=16) for name in (first, second)
-        }
+        # DeepSeek V4 C4A main caches at 16-row storage pages.
+        c4a = MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            cache_dtype_str="fp8_ds_mla",
+            compress_ratio=4,
+            model_version="deepseek_v4",
+        )
+        self._layer_specs = {name: c4a for name in (first, second)}
         self.local_packed_layer_regions = {
             first: _region(first, 0),
             second: _region(second, 1),

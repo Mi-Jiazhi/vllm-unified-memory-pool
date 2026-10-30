@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+  :root { --bg:#f6f8fc; --card:#fff; --ink:#1b2232; --muted:#5b6578; --line:#d9dfe9; --blue:#2f65d0; --orange:#df7d20; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--ink); line-height:1.6; }
+  header { background:linear-gradient(125deg,#1b2848,#2d467c); color:#fff; padding:26px 40px 20px; }
+  header h1 { margin:0 0 6px; font-size:23px; }
+  header p { margin:0; color:#ccd7f0; font-size:14px; }
+  .tabs { display:flex; gap:8px; margin-top:14px; }
+  .tab { border:1px solid #6f86b8; background:transparent; color:#dfe7f8; padding:5px 16px; border-radius:16px; cursor:pointer; font-size:14px; }
+  .tab.on { background:#fff; color:#1b2848; border-color:#fff; font-weight:600; }
+  main { max-width:1300px; margin:0 auto; padding:18px 26px 60px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:22px 26px; margin:20px 0; box-shadow:0 1px 4px rgba(18,28,55,.05); }
+  h2 { margin:0 0 8px; font-size:19px; border-bottom:1px solid var(--line); padding-bottom:8px; }
+  h3 { font-size:15px; margin:16px 0 6px; }
+  .macro { background:#f1f5fd; border-left:4px solid var(--blue); padding:10px 14px; border-radius:6px; font-size:14px; margin:10px 0; }
+  .micro { background:#fcf6ee; border-left:4px solid var(--orange); padding:10px 14px; border-radius:6px; font-size:14px; margin:10px 0; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+  @media (max-width:1000px) { .grid2 { grid-template-columns:1fr; } }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin:10px 0; }
+  th, td { border:1px solid var(--line); padding:5px 8px; text-align:right; }
+  th:first-child, td:first-child { text-align:left; }
+  th { background:#f3f6fb; }
+  tr.warn td { background:#fff2f0; }
+  tr.grp td { border-top:2px solid #b8c3d6; }
+  code { background:#eef2f8; padding:1px 5px; border-radius:4px; font-size:12px; font-family:Menlo,Consolas,monospace; }
+  .btns { display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-size:13px; margin:6px 0; }
+  .btn { border:1px solid var(--line); background:#fff; padding:4px 11px; border-radius:15px; cursor:pointer; font-size:13px; }
+  .btn.on { background:var(--blue); color:#fff; border-color:var(--blue); }
+  .chips { display:flex; flex-wrap:wrap; gap:10px; margin:6px 0 12px; }
+  .chip { background:#f1f5fd; border:1px solid #d6e1f7; border-radius:8px; padding:5px 11px; font-size:13px; }
+  .chip b { color:#1f4fb0; }
+  .stack { display:flex; height:22px; border-radius:5px; overflow:hidden; border:1px solid var(--line); }
+  .stack div { height:100%; }
+  .comp .row { display:grid; grid-template-columns:230px 1fr; gap:10px; align-items:center; margin:3px 0; font-size:12.5px; }
+  .comp .batch { border-top:1px solid #e8ecf3; padding-top:6px; margin-top:6px; }
+  .bars .row { display:grid; grid-template-columns:230px 1fr 140px; gap:10px; align-items:center; font-size:13px; margin:3px 0; }
+  .bars .track { background:#f0f3f8; border-radius:4px; height:15px; overflow:hidden; }
+  .bars .fill { height:100%; border-radius:4px; }
+  .bars .lab { display:flex; align-items:center; gap:7px; }
+  .sw { width:12px; height:12px; border-radius:3px; display:inline-block; flex:none; vertical-align:-1px; }
+  .num { text-align:right; font-variant-numeric:tabular-nums; color:#28344e; }
+  .chart { width:100%; border:1px solid var(--line); border-radius:8px; background:#fbfcfe; }
+  #tl { width:100%; overflow:hidden; border:1px solid var(--line); border-radius:8px; background:#fbfcfe; }
+  #tip { position:fixed; pointer-events:none; background:#192132; color:#e6edf7; font-size:12px; padding:6px 9px; border-radius:6px; display:none; max-width:520px; z-index:10; }
+  .legend { display:flex; flex-wrap:wrap; gap:6px 14px; font-size:12px; color:var(--muted); margin:8px 0; }
+  .legend span { display:flex; align-items:center; gap:5px; }
+  .note { font-size:13px; color:var(--muted); }
+  .down { color:#26915f; } .up { color:#cc4444; }
+</style>
+</head>
+<body>
+<header>
+  <h1>__TITLE__</h1>
+  <p>__SUBTITLE__</p>
+  <p id="modelSub" style="margin-top:4px"></p>
+  <div class="tabs" id="modelTabs"></div>
+</header>
+<main>
+
+<section>
+  <h2>1. 结论</h2>
+  __INTRO_HTML__
+  <div class="micro" id="summary"></div>
+</section>
+
+<section>
+  <h2>2. 端到端 decode 指标（稳态窗口）</h2>
+  <div class="grid2">
+    <div><h3>平均 token 间隔 ITL（ms，decode 引擎统计）</h3><div id="chartItl" class="chart"></div></div>
+    <div><h3>decode 生成吞吐（token/s，4 卡合计）</h3><div id="chartTput" class="chart"></div></div>
+  </div>
+  <div class="legend" id="cfgLegend0"></div>
+  <div id="e2eTable"></div>
+</section>
+
+<section>
+  <h2>3. 单步 GPU 时间随批大小的变化</h2>
+  <div class="grid2">
+    <div><h3>单步时间（rank0 代表 step，ms）</h3><div id="chartStep" class="chart"></div></div>
+    <div><h3>每个请求分摊的 GPU 时间（ms/请求/步，对数轴）</h3><div id="chartPer" class="chart"></div></div>
+  </div>
+  <div class="legend" id="cfgLegend"></div>
+</section>
+
+<section>
+  <h2>4. 各批大小的算子构成（按毫秒绘制）</h2>
+  <div class="comp" id="comp"></div>
+  <div class="legend" id="catLegend"></div>
+</section>
+
+<section>
+  <h2>5. 汇总表</h2>
+  <div id="sumTable"></div>
+</section>
+
+<section>
+  <h2>6. 逐类别差值：Unified KV 对 baseline、算子优化前后</h2>
+  <div id="deltaSec"></div>
+</section>
+
+<section id="extraSec">
+  <div id="extra"></div>
+</section>
+
+<section>
+  <h2>8. 明细：选一个批大小和配置</h2>
+  <div class="btns"><b>批大小：</b><span id="batchBtns"></span></div>
+  <div class="btns"><b>配置：</b><span id="cfgBtns"></span></div>
+  <div class="note" id="cellNote"></div>
+  <div class="chips" id="chips"></div>
+  <div class="micro" id="conclusion"></div>
+  <h3>每个 step 的忙碌与空闲成因（4 个 rank × 全部完整 step）</h3>
+  <div id="steptable"></div>
+  <h3>一个 step 内 GPU 算子的执行占比</h3>
+  <div class="btns">
+    <label>rank <select id="rankSel"></select></label>
+    <label>step <select id="stepSel"></select></label>
+    <span class="note" id="stepInfo"></span>
+  </div>
+  <div class="stack" id="stack" style="height:28px;margin:8px 0 14px"></div>
+  <div class="bars" id="bars"></div>
+  <h3>单步时间线（rank0，可缩放）</h3>
+  <div class="btns">
+    <label>窗口宽度 <select id="winSel">
+      <option value="0">整步</option><option value="10000">10 ms</option><option value="3000">3 ms</option>
+      <option value="1300">1.3 ms</option><option value="300">0.3 ms</option></select></label>
+    <label>起点 <input type="range" id="startSl" min="0" max="1000" value="0" style="width:420px"></label>
+    <span class="note" id="winInfo"></span>
+  </div>
+  <div id="tl"></div>
+  <p class="note">lane 0 是主序列，graph 内并行分支与之重叠时排到更高的 lane；灰色虚线为每层 MoE 第一个专家 GEMM 的起点；最下一行是计算路径空闲（灰：交接 / 依赖，红：等主机）。鼠标悬停看内核名与时长。</p>
+  <h3>各类别的主要内核</h3>
+  <div id="topk"></div>
+</section>
+
+<section>
+  <h2>9. 口径与注意事项</h2>
+  __NOTES_HTML__
+</section>
+</main>
+<div id="tip"></div>
+<script>
+const ALL = __DATA__;
+const PALETTE = ["#d1495b","#f08a5d","#1f8fa0","#2f65d0","#5a9bd5","#7b55c7","#26915f","#8fc93a","#b5838d","#edae49","#6d597a","#e56b6f","#9aa3b2","#c2a878","#3d405b","#0b6e4f","#a23b72","#4d908e"];
+const CFG_COLOR = ["#7a8396", "#d1495b", "#2f65d0", "#26915f", "#edae49", "#7b55c7"];
+const IDLE = {"交接间隙 (<20 µs)":"#cfd6e2","依赖等待 (≥20 µs)":"#a8b2c3","等主机发射":"#e5383b"};
+const CATS = []; ALL.models.forEach(m => Object.values(m.datasets).forEach(d => d.categories.forEach(c => { if (!CATS.includes(c)) CATS.push(c); })));
+const COLOR = {}; CATS.forEach((c,i) => COLOR[c] = PALETTE[i % PALETTE.length]);
+const fmt = (us, d=2) => (us/1000).toFixed(d);
+const tip = document.getElementById("tip");
+let M, DS, CFG, BATCHES;
+
+function cellId(b, key) { return b.cells[key] || null; }
+function cellData(b, key) { const id = cellId(b, key); return id ? DS[id] : null; }
+function normalSteps(d) { const n = d.steps["0"].map((s,i)=>[s,i]).filter(([s])=>s.idle_host<3000).map(([,i])=>i); return n.length ? n : d.steps["0"].map((_,i)=>i); }
+function rep(d) { return d.steps["0"][d.timeline_step]; }
+function decodeCount(d) { const b = d.batch || []; return b.length ? Math.max(...b.map(x=>x[1])) : NaN; }
+function hostMax(d) { return Math.max(...Object.values(d.steps).flatMap(st => st.map(s => s.idle_host))); }
+function leadMin(d) { const n = normalSteps(d); return Math.min(...n.map(i => d.launch_lead_ms[i].min)); }
+function leadMed(d) { const n = normalSteps(d); return Math.min(...n.map(i => d.launch_lead_ms[i].p50)); }
+function items(s) {
+  const it = Object.entries(s.cats).map(([k,v])=>[k,v,COLOR[k]]).sort((a,b)=>b[1]-a[1]);
+  it.push(["交接间隙 (<20 µs)", s.idle_small, IDLE["交接间隙 (<20 µs)"]]);
+  it.push(["依赖等待 (≥20 µs)", s.idle_dep - s.idle_small, IDLE["依赖等待 (≥20 µs)"]]);
+  it.push(["等主机发射", s.idle_host, IDLE["等主机发射"]]);
+  return it;
+}
+function stackHtml(s, widthPct) {
+  return `<div class="stack" style="width:${widthPct}%">${items(s).filter(x=>x[1]>0).map(([k,v,c]) =>
+    `<div title="${k}: ${fmt(v)} ms (${(v/s.span*100).toFixed(1)}%)" style="width:${v/s.span*100}%;background:${c}"></div>`).join("")}</div>`;
+}
+function metric(d, k) { return d && d.metrics ? d.metrics[k] : null; }
+function fitsD(d) { return !d.metrics || (d.metrics.running_at_profile >= d.metrics.submitted && d.metrics.waiting_at_profile === 0); }
+
+function lineChart(elId, valueOf, opts) {
+  const el = document.getElementById(elId), W = el.clientWidth || 600, H = 300, L = 56, R = 16, T = 18, B = 40;
+  const xs = BATCHES.map((_, i) => L + (W - L - R) * (i + 0.5) / BATCHES.length);
+  const vals = CFG.map(c => BATCHES.map(b => { const d = cellData(b, c.key); const v = d && fitsD(d) ? valueOf(d) : null; return v != null && isFinite(v) ? v : null; }));
+  const all = vals.flat().filter(v => v != null);
+  if (!all.length) { el.innerHTML = '<p class="note" style="padding:10px">无数据</p>'; return; }
+  let y, ticks;
+  if (opts.log) {
+    const lo = Math.log10(Math.min(...all) * 0.8), hi = Math.log10(Math.max(...all) * 1.25);
+    y = v => T + (H - T - B) * (1 - (Math.log10(v) - lo) / (hi - lo));
+    ticks = [0.05,0.1,0.2,0.5,1,2,5,10,20,50,100].filter(t => Math.log10(t) >= lo && Math.log10(t) <= hi);
+  } else {
+    const hi = Math.max(...all) * 1.12;
+    y = v => T + (H - T - B) * (1 - v / hi);
+    const raw = hi / 6, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1,2,5,10].map(x=>x*mag).find(x => x >= raw);
+    ticks = []; for (let t = 0; t <= hi; t += step) ticks.push(+t.toFixed(6));
+  }
+  let svg = `<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg" font-size="11">`;
+  ticks.forEach(t => svg += `<line x1="${L}" x2="${W-R}" y1="${y(t)}" y2="${y(t)}" stroke="#e6eaf1"/><text x="${L-6}" y="${y(t)+4}" text-anchor="end" fill="#5b6578">${t}</text>`);
+  BATCHES.forEach((b, i) => svg += `<text x="${xs[i]}" y="${H-B+18}" text-anchor="middle" fill="#28344e">${b.label}</text>`);
+  svg += `<text x="${(L+W-R)/2}" y="${H-6}" text-anchor="middle" fill="#5b6578">目标 decode 批大小</text>`;
+  vals.forEach((row, ci) => {
+    const pts = row.map((v, i) => v == null ? null : [xs[i], y(v), v]).filter(Boolean);
+    svg += `<polyline fill="none" stroke="${CFG_COLOR[ci]}" stroke-width="2" points="${pts.map(p=>p[0]+','+p[1]).join(' ')}"/>`;
+    pts.forEach(([x, yy, v]) => svg += `<circle cx="${x}" cy="${yy}" r="4" fill="${CFG_COLOR[ci]}"><title>${CFG[ci].label}: ${opts.fmt(v)}</title></circle>`);
+    if (opts.labels) pts.forEach(([x, yy, v]) => svg += `<text x="${x + 6}" y="${yy - 6}" font-size="10" fill="${CFG_COLOR[ci]}">${opts.fmt(v)}</text>`);
+  });
+  el.innerHTML = svg + "</svg>";
+}
+
+function legendHtml() { return CFG.map((c,i) => `<span><i class="sw" style="background:${CFG_COLOR[i]}"></i>${c.label}</span>`).join(""); }
+
+function e2e() {
+  lineChart("chartItl", d => metric(d, "itl_ms"), { fmt: v => v.toFixed(1), labels: true });
+  lineChart("chartTput", d => metric(d, "gen_tok_per_s"), { fmt: v => v.toFixed(0), labels: true });
+  document.getElementById("cfgLegend0").innerHTML = legendHtml();
+  let h = `<table><tr><th>批大小 / 配置</th><th>提交</th><th>实际并发（等待）</th><th>ITL ms</th><th>吞吐 tok/s</th><th>单请求 tok/s</th><th>KV 占用</th><th>被录时上下文 min / 中位 / max</th><th>累计抢占</th><th>trace 单步 ms（÷ITL）</th></tr>`;
+  BATCHES.forEach(b => { let first = true; CFG.forEach((c) => {
+    const d = cellData(b, c.key); if (!d || !d.metrics) return;
+    const ci = first ? 0 : 1; first = false;
+    const m = d.metrics, cx = m.ctx_at_profile || [NaN,NaN,NaN];
+    const span = rep(d).span / 1000, ratio = span / m.itl_ms;
+    const capped = m.running_at_profile < m.submitted || m.waiting_at_profile > 0;
+    h += `<tr class="${ci === 0 ? 'grp' : ''} ${capped ? 'warn' : ''}"><td>${ci === 0 ? `<b>bs=${b.label}</b> · ` : ""}${c.label}</td><td>${m.submitted}</td><td>${m.running_at_profile}（${m.waiting_at_profile}）</td><td>${m.itl_ms.toFixed(2)}</td><td>${m.gen_tok_per_s.toFixed(0)}</td><td>${m.client_tok_per_s_per_req_median.toFixed(1)}</td><td>${(m.kv_usage_at_profile*100).toFixed(1)}%</td><td>${cx.map(x=>Math.round(x)).join(" / ")}</td><td>${m.preemptions}</td><td class="${ratio > 1.15 && !capped ? 'up' : ''}">${span.toFixed(1)}（${ratio.toFixed(2)}）</td></tr>`;
+  }); });
+  document.getElementById("e2eTable").innerHTML = h + `</table><p class="note">ITL 与吞吐取自 decode 引擎 Prometheus 计数器在 15 s 稳态窗口内的差分（窗口内未开 profiler）；"单请求 tok/s"由客户端流式时间戳得出；KV 占用为 decode 引擎块池占用率；"累计抢占"是该服务进程启动以来的抢占次数。标红的行是 decode 放不下全部请求（有请求在 decode 侧排队），此时 ITL 混入了被抢占请求在 decode 侧重算 prefill 的时间。最后一列是 trace 中代表 step 的时长及其与 ITL 之比，比值明显大于 1（红字）说明该配置对 profiler 的主机开销敏感，trace 中的"等主机"和 TP 通信被放大，应以 ITL 为准。</p>`;
+}
+
+function overview() {
+  lineChart("chartStep", d => rep(d).span / 1000, { fmt: v => v.toFixed(1), labels: true });
+  lineChart("chartPer", d => rep(d).span / 1000 / decodeCount(d), { log: true, fmt: v => v.toFixed(2) });
+  document.getElementById("cfgLegend").innerHTML = legendHtml();
+  const maxSpan = Math.max(...BATCHES.flatMap(b => CFG.map(c => { const d = cellData(b, c.key); return d && fitsD(d) ? rep(d).span : 0; })));
+  document.getElementById("comp").innerHTML = BATCHES.map(b => { let first = true; return `<div class="batch">` + CFG.map((c) => {
+    const d = cellData(b, c.key); if (!d) return "";
+    const ci = first ? 0 : 1; first = false;
+    const s = rep(d);
+    const over = !fitsD(d) ? '<span class="up">（放不下，含抢占重算；条形截断）</span>' : '';
+    return `<div class="row"><div>${ci === 0 ? `<b>bs=${b.label}</b> · ` : ""}${c.label}<br><span class="note">${fmt(s.span)} ms · 批 ${decodeCount(d)}${over}</span></div>${stackHtml(s, Math.min(100, s.span / maxSpan * 100))}</div>`;
+  }).join("") + `</div>`; }).join("");
+  const cats = CATS.filter(c => Object.values(DS).some(d => d.categories.includes(c)));
+  document.getElementById("catLegend").innerHTML = cats.map(c=>`<span><i class="sw" style="background:${COLOR[c]}"></i>${c}</span>`).join("") +
+    Object.entries(IDLE).map(([k,c])=>`<span><i class="sw" style="background:${c}"></i>${k}</span>`).join("");
+  let h = `<table><tr><th>批大小 / 配置</th><th>实际批</th><th>step ms</th><th>忙碌占比</th><th>交接间隙 ms</th><th>等主机（最多，ms）</th><th>旁路流忙碌 ms</th><th>主机领先 最小 / 中位 ms</th><th>前三大类别（ms）</th></tr>`;
+  BATCHES.forEach(b => { let first = true; CFG.forEach((c) => {
+    const d = cellData(b, c.key); if (!d) return;
+    const ci = first ? 0 : 1; first = false;
+    const s = rep(d), hm = hostMax(d);
+    const top = Object.entries(s.cats).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([k,v]) => `${k} ${fmt(v,1)}`).join("；");
+    h += `<tr class="${ci === 0 ? 'grp' : ''} ${hm >= 100 ? 'warn' : ''}"><td>${ci === 0 ? `<b>bs=${b.label}</b> · ` : ""}${c.label}</td><td>${decodeCount(d)}</td><td>${fmt(s.span)}</td><td>${(s.busy/s.span*100).toFixed(1)}%</td><td>${fmt(s.idle_small)}</td><td>${fmt(hm)}</td><td>${fmt(s.side_busy || 0)}</td><td>${leadMin(d).toFixed(1)} / ${leadMed(d).toFixed(1)}</td><td style="text-align:left">${top}</td></tr>`;
+  }); });
+  document.getElementById("sumTable").innerHTML = h + `</table><p class="note">"等主机（最多）"取 4 个 rank × 全部 step 中的最大值，≥0.1 ms 的行标红；"旁路流忙碌"是非模型线程发射的内核（Unified KV 准入 / peer-fetch 等）在代表 step 内的 GPU 忙碌时长，与计算路径可以重叠；"主机领先"取 rank0 各 step 中的最小值。</p>`;
+}
+
+function deltas() {
+  const el = document.getElementById("deltaSec");
+  if (!M.baseline_pairs.length) { el.innerHTML = '<p class="note">本模型没有配对数据。</p>'; return; }
+  let h = "";
+  M.baseline_pairs.forEach(([bk, uk, title]) => {
+    const fits = d => !d.metrics || (d.metrics.running_at_profile >= d.metrics.submitted && d.metrics.waiting_at_profile === 0);
+    const rows = BATCHES.map(b => [b, cellData(b, bk), cellData(b, uk)]).filter(([, x, y]) => x && y && fits(x) && fits(y));
+    if (!rows.length) return;
+    const cats = CATS.filter(c => rows.some(([, x, y]) => (rep(x).cats[c] || 0) + (rep(y).cats[c] || 0) > 0));
+    const idle = s => s.idle_dep + s.idle_host;
+    h += `<h3>${title}</h3><table><tr><th>类别（ms/步）</th>${rows.map(([b, x, y]) => `<th>bs=${b.label}<br><span class="note">批 ${decodeCount(x)} / ${decodeCount(y)}</span></th>`).join("")}</tr>`;
+    const line = (name, f) => `<tr><td>${name}</td>${rows.map(([, x, y]) => { const a = f(rep(x)), c = f(rep(y)), dd = c - a;
+      return `<td>${fmt(a)} → ${fmt(c)} <span class="${dd > 50 ? 'up' : dd < -50 ? 'down' : ''}">(${dd >= 0 ? '+' : ''}${fmt(dd)})</span></td>`; }).join("")}</tr>`;
+    h += line("<b>单步时间</b>", s => s.span);
+    cats.forEach(c => { h += line(`<span class="sw" style="background:${COLOR[c]}"></span> ${c}`, s => s.cats[c] || 0); });
+    h += line("计算路径空闲（依赖 + 等主机）", idle);
+    h += line("其中等主机", s => s.idle_host);
+    h += line("旁路流忙碌（不计入单步）", s => s.side_busy || 0);
+    h += `</table>`;
+  });
+  el.innerHTML = h + `<p class="note">每格为 "前者 → 后者（差值）"，取 rank0 代表 step 的 trace；差值 > 0.05 ms 标红，< −0.05 ms 标绿。只比较两边都放得下全部请求的批大小。对主机敏感的配置（第 2 节最后一列比值偏大），其"等主机"与 TP 通信项含 profiler 放大的成分。</p>`;
+}
+
+let B = 0, C = 0, D, r0, normal, TL, SPAN, LANES, GAPS, MOE;
+function chips() {
+  const ns = normal.map(i=>r0[i]);
+  const busy = ns.reduce((a,s)=>a+s.busy/s.span,0)/ns.length, small = ns.reduce((a,s)=>a+s.idle_small,0)/ns.length;
+  const host = ns.reduce((a,s)=>a+s.idle_host,0)/ns.length;
+  document.getElementById("chips").innerHTML = [
+    `批大小 <b>${decodeCount(D)}</b>（${(D.batch||[]).slice(0,1).map(([p,g])=>`${p} 预填充 / ${g} decode`).join("")}）`,
+    `代表 step <b>${fmt(rep(D).span)} ms</b>`,
+    `计算路径忙碌 <b>${(busy*100).toFixed(1)}%</b>`,
+    `等主机 <b>${fmt(host)} ms/步</b>（4 rank 最多 ${fmt(hostMax(D))} ms）`,
+    `交接间隙 <b>${fmt(small)} ms/步</b>`,
+    `主机领先 GPU：最小 <b>${leadMin(D).toFixed(1)} ms</b>，中位 ${leadMed(D).toFixed(1)} ms`,
+  ].map(t=>`<div class="chip">${t}</div>`).join("");
+  const s = rep(D), top = Object.entries(s.cats).sort((a,b)=>b[1]-a[1]);
+  const hm = hostMax(D);
+  document.getElementById("conclusion").innerHTML =
+    `<b>bs=${BATCHES[B].label} · ${CFG[C].label}。</b>` +
+    (hm < 100 ? `GPU 不在等主机（所有 rank × step 的等主机都 &lt; 0.1 ms），` : hm < 1000 ? `GPU 偶尔短暂等主机（最多 ${fmt(hm)} ms），` : `GPU 有明显的等主机（最多 ${fmt(hm)} ms），`) +
+    `计算路径忙碌 ${(s.busy/s.span*100).toFixed(1)}%，空闲中 ${fmt(s.idle_small)} ms 是约 ${s.n_small} 次内核交接间隙；主机领先 GPU 最小 ${leadMin(D).toFixed(1)} ms。` +
+    `时间主要花在：${top.slice(0,4).map(([k,v]) => `${k} ${fmt(v)} ms（${(v/s.span*100).toFixed(1)}%）`).join("、")}。`;
+}
+function stepTable() {
+  let h = `<table><tr><th>rank / step</th><th>step ms</th><th>忙碌 ms</th><th>忙碌占比</th><th>交接间隙 ms（次数）</th><th>依赖等待 ms</th><th>等主机 ms</th><th>旁路流忙碌 ms</th><th>内核数（graph 内）</th></tr>`;
+  for (const [rank, st] of Object.entries(D.steps)) st.forEach((s,i) => {
+    h += `<tr class="${s.idle_host >= 100 ? 'warn' : ''}"><td>rank${rank} · step ${i}</td><td>${fmt(s.span)}</td><td>${fmt(s.busy)}</td><td>${(s.busy/s.span*100).toFixed(1)}%</td><td>${fmt(s.idle_small)}（${s.n_small}）</td><td>${fmt(s.idle_dep - s.idle_small)}</td><td>${fmt(s.idle_host)}</td><td>${fmt(s.side_busy || 0)}</td><td>${s.kernels}（${s.graph_kernels || 0}）</td></tr>`;
+  });
+  document.getElementById("steptable").innerHTML = h + "</table>";
+}
+function shares() {
+  const rank = document.getElementById("rankSel").value, step = +document.getElementById("stepSel").value;
+  const s = D.steps[rank][step], it = items(s);
+  document.getElementById("stepInfo").textContent = `step 时长 ${fmt(s.span)} ms，${s.kernels} 个内核`;
+  document.getElementById("stack").innerHTML = it.filter(x=>x[1]>0).map(([k,v,c]) =>
+    `<div title="${k}: ${fmt(v)} ms (${(v/s.span*100).toFixed(1)}%)" style="width:${v/s.span*100}%;background:${c}"></div>`).join("");
+  const max = Math.max(...it.map(x=>x[1]));
+  document.getElementById("bars").innerHTML = it.map(([k,v,c]) => `<div class="row">
+    <div class="lab"><span class="sw" style="background:${c}"></span>${k}</div>
+    <div class="track"><div class="fill" style="width:${v/max*100}%;background:${c}"></div></div>
+    <div class="num">${fmt(v)} ms · ${(v/s.span*100).toFixed(1)}%</div></div>`).join("");
+}
+function prepTimeline() {
+  TL = D.timeline.map(([t,d,lane,ci,ni]) => [t, d, lane, ALL.tl_categories[ci], ALL.tl_names[ni]]);
+  SPAN = r0[D.timeline_step].span; LANES = Math.max(1, ...TL.map(x=>x[2] + 1));
+  const iv = TL.map(x=>[x[0], x[0]+x[1]]).sort((a,b)=>a[0]-b[0]);
+  const out = []; let end = 0;
+  for (const [a,b] of iv) { if (a > end) out.push([end, a]); end = Math.max(end, b); }
+  if (end < SPAN) out.push([end, SPAN]);
+  const host = (r0[D.timeline_step].big_gaps || []).filter(g=>g.host);
+  GAPS = out.map(([a,b]) => [a, b, host.some(g => Math.abs(g.t - a) < 5)]);
+  const moeCat = TL.filter(x => x[3] === "MoE 路由专家 GEMM");
+  const firstName = moeCat.length ? moeCat[0][4] : null;
+  MOE = moeCat.filter(x => x[4] === firstName).filter((_,i)=>i%2===0).map(x=>x[0]);
+}
+function drawTimeline() {
+  const el = document.getElementById("tl");
+  const W = el.clientWidth || 1200, LH = 24, top = 22, H = top + (LANES + 1) * LH + 10;
+  let win = +document.getElementById("winSel").value; if (!win || win > SPAN) win = SPAN;
+  const t0 = (SPAN - win) * (+document.getElementById("startSl").value) / 1000, t1 = t0 + win;
+  const X = t => (t - t0) / win * W;
+  let svg = `<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg" font-size="10">`;
+  const step = [0.05,0.1,0.2,0.5,1,2,5,10,20,50].map(v=>v*1000).find(v => win / v <= 12) || 100000;
+  for (let t = Math.ceil(t0/step)*step; t <= t1; t += step)
+    svg += `<line x1="${X(t)}" x2="${X(t)}" y1="${top-4}" y2="${H}" stroke="#e6eaf1"/><text x="${X(t)+2}" y="12" fill="#5b6578">${(t/1000).toFixed(step<1000?2:0)} ms</text>`;
+  MOE.forEach((t,i) => { if (t >= t0 && t <= t1) svg += `<line x1="${X(t)}" x2="${X(t)}" y1="${top}" y2="${top+LANES*LH}" stroke="#9aa3b2" stroke-dasharray="2,2"/>` +
+    ((win < 4000 || i % 5 === 0) ? `<text x="${X(t)+2}" y="${top+LANES*LH+LH-6}" fill="#7a8396">L${i}</text>` : ""); });
+  for (let l = 0; l < LANES; l++) svg += `<text x="2" y="${top + l*LH + 15}" fill="#9aa3b2">lane ${l}</text>`;
+  TL.forEach((x, idx) => { const [t, d, lane, cat] = x; if (t + d < t0 || t > t1) return;
+    const x0 = Math.max(0, X(t)), w = Math.max(0.6, X(Math.min(t + d, t1)) - x0);
+    svg += `<rect x="${x0}" y="${top + lane*LH + 2}" width="${w}" height="${LH-6}" fill="${COLOR[cat] || '#999'}" data-i="${idx}"/>`; });
+  const gy = top + LANES*LH + 2;
+  GAPS.forEach(([a,b,host]) => { if (b < t0 || a > t1) return;
+    const x0 = Math.max(0, X(a)), w = Math.max(0.6, X(Math.min(b,t1)) - x0);
+    svg += `<rect x="${x0}" y="${gy}" width="${w}" height="8" fill="${host?'#e5383b':'#a8b2c3'}" data-g="${a},${b}"/>`; });
+  el.innerHTML = svg + "</svg>";
+  document.getElementById("winInfo").textContent = `${(t0/1000).toFixed(2)} – ${(t1/1000).toFixed(2)} ms（step ${D.timeline_step}，共 ${(SPAN/1000).toFixed(2)} ms）`;
+}
+function topKernels() {
+  const s = rep(D), order = Object.entries(s.cats).sort((a,b)=>b[1]-a[1]).map(x=>x[0]);
+  let h = `<table><tr><th>类别</th><th>内核</th><th>内核时长 ms/步</th><th>调用次数/步</th></tr>`;
+  order.forEach(c => (D.top_kernels[c] || []).forEach(([name, d, n], j) => {
+    h += `<tr><td>${j===0?`<span class="sw" style="background:${COLOR[c]}"></span> ${c}`:''}</td><td style="text-align:left"><code>${name}</code></td><td>${fmt(d,3)}</td><td>${n.toFixed(1)}</td></tr>`;
+  }));
+  document.getElementById("topk").innerHTML = h + `</table>`;
+}
+function select(b, c) {
+  if (!cellData(BATCHES[b], CFG[c].key)) { c = CFG.findIndex(x => cellData(BATCHES[b], x.key)); if (c < 0) c = 0; }
+  B = b; C = c; D = cellData(BATCHES[b], CFG[c].key); r0 = D.steps["0"]; normal = normalSteps(D);
+  document.querySelectorAll("#batchBtns .btn").forEach((x,i) => x.classList.toggle("on", i === b));
+  document.querySelectorAll("#cfgBtns .btn").forEach((x,i) => x.classList.toggle("on", i === c));
+  document.getElementById("cellNote").textContent = "";
+  const rs = document.getElementById("rankSel"), ss = document.getElementById("stepSel");
+  rs.innerHTML = Object.keys(D.steps).map(r => `<option value="${r}">rank${r}</option>`).join("");
+  ss.innerHTML = r0.map((s,i) => `<option value="${i}" ${i===D.timeline_step?'selected':''}>step ${i}</option>`).join("");
+  chips(); stepTable(); shares(); topKernels(); prepTimeline(); drawTimeline();
+}
+function renderModel(mi) {
+  M = ALL.models[mi]; DS = M.datasets; CFG = M.configs; BATCHES = M.batches;
+  document.querySelectorAll("#modelTabs .tab").forEach((x,i) => x.classList.toggle("on", i === mi));
+  document.getElementById("modelSub").textContent = M.subtitle;
+  document.getElementById("summary").innerHTML = M.summary_html || "";
+  document.getElementById("extra").innerHTML = M.extra_html || "";
+  document.getElementById("extraSec").style.display = M.extra_html ? "" : "none";
+  document.getElementById("batchBtns").innerHTML = BATCHES.map((b,i) => `<button class="btn" data-b="${i}">${b.label}</button>`).join(" ");
+  document.getElementById("cfgBtns").innerHTML = CFG.map((c,i) => `<button class="btn" data-c="${i}">${c.label}</button>`).join(" ");
+  document.querySelectorAll("#batchBtns .btn").forEach(x => x.onclick = () => select(+x.getAttribute("data-b"), C));
+  document.querySelectorAll("#cfgBtns .btn").forEach(x => x.onclick = () => select(B, +x.getAttribute("data-c")));
+  e2e(); overview(); deltas(); select(0, 0);
+}
+function init() {
+  document.getElementById("modelTabs").innerHTML = ALL.models.map((m,i) => `<button class="tab" data-m="${i}">${m.label}</button>`).join("");
+  document.querySelectorAll("#modelTabs .tab").forEach(x => x.onclick = () => renderModel(+x.getAttribute("data-m")));
+  document.getElementById("rankSel").onchange = document.getElementById("stepSel").onchange = shares;
+  document.getElementById("winSel").onchange = drawTimeline;
+  document.getElementById("startSl").oninput = drawTimeline;
+  window.onresize = () => { e2e(); overview(); drawTimeline(); };
+  document.getElementById("tl").addEventListener("mousemove", ev => {
+    const i = ev.target.getAttribute && ev.target.getAttribute("data-i"), g = ev.target.getAttribute && ev.target.getAttribute("data-g");
+    if (i !== null && i !== undefined) { const [t, d, lane, cat, name] = TL[+i];
+      tip.innerHTML = `<b>${name}</b><br>${cat} · lane ${lane}<br>起点 ${(t/1000).toFixed(3)} ms · 时长 ${d.toFixed(1)} µs`;
+    } else if (g) { const [a,b] = g.split(",").map(Number); tip.innerHTML = `空闲 ${(b-a).toFixed(1)} µs @ ${(a/1000).toFixed(3)} ms`; }
+    else { tip.style.display = "none"; return; }
+    tip.style.display = "block"; tip.style.left = (ev.clientX + 14) + "px"; tip.style.top = (ev.clientY + 12) + "px";
+  });
+  document.getElementById("tl").addEventListener("mouseleave", () => tip.style.display = "none");
+  renderModel(0);
+}
+init();
+</script>
+</body>
+</html>

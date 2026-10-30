@@ -1342,15 +1342,27 @@ class PeerFetchNegotiator:
 
         target_page = get_unified_kv_config().csa_storage_page_size
         # Mirror the consumer-side geometry filter: only the partial-residency
-        # layers (the configured CSA storage page) join the fast path, so the
-        # engine's layer-offset table and ordinal map describe those layers only.
-        # Full-attention caches at the default page stay on the host path.
+        # layers (the configured CSA storage page, or their own page when none
+        # uses it) join the fast path, so the engine's layer-offset table and
+        # ordinal map describe those layers only. Full-attention caches at the
+        # default page stay on the host path.
+        from vllm.v1.unified_kv.policy import is_sparse_main_spec
+
         ordered = sorted(regions.values(), key=lambda region: region.region_ordinal)
         ordered = [
             region
             for region in ordered
-            if self._storage_block_size(region.layer_name) == target_page
+            if is_sparse_main_spec(self._layer_spec(region.layer_name))
         ]
+        ordered = [
+            region
+            for region in ordered
+            if self._storage_block_size(region.layer_name) == target_page
+        ] or ordered
+        if len({self._storage_block_size(r.layer_name) for r in ordered}) > 1:
+            raise PeerFetchRejected(
+                "partial-residency layers disagree on storage page size"
+            )
         if not ordered:
             raise PeerFetchRejected(
                 "no packed layers match the configured CSA storage page"
@@ -1363,6 +1375,13 @@ class PeerFetchNegotiator:
                 "extent per page"
             )
         storage_block_size = self._storage_block_size(ordered[0].layer_name)
+        from vllm.v1.unified_kv.token_buffer import row_layout_for_spec
+
+        token_layouts = {
+            row_layout_for_spec(self._layer_spec(region.layer_name))
+            for region in ordered
+        }
+        token_layout = token_layouts.pop() if len(token_layouts) == 1 else None
         return PeerFetchPackedLayout(
             pointer=int(base_addresses[0]),
             total_bytes=int(frame_stride) * int(ordered[0].num_blocks),
@@ -1373,14 +1392,23 @@ class PeerFetchNegotiator:
             layer_index_by_name={
                 region.layer_name: index for index, region in enumerate(ordered)
             },
+            row_layout=(
+                (storage_block_size, *token_layout)
+                if token_layout is not None
+                else None
+            ),
         )
 
-    def _storage_block_size(self, layer_name: str) -> int:
+    def _layer_spec(self, layer_name: str):
         from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
         spec = self._worker._layer_specs.get(layer_name)
         if isinstance(spec, UniformTypeKVCacheSpecs):
             spec = spec.kv_cache_specs[layer_name]
+        return spec
+
+    def _storage_block_size(self, layer_name: str) -> int:
+        spec = self._layer_spec(layer_name)
         size = getattr(spec, "storage_block_size", None)
         if not size:
             raise PeerFetchRejected(

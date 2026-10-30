@@ -145,6 +145,8 @@ _SLOT_WAIT_ITERS = int(
 _COMPLETION_WAIT_ITERS = int(
     os.environ.get("VLLM_UKV_PEER_FETCH_COMPLETION_WAIT_ITERS", 200_000_000)
 )
+# UkvFault in csrc/unified_kv_mark.cuh.
+_UKV_FAULT_DECODE_COMPLETION_TIMEOUT = 10
 # plan.md §4 hard constraint: the flag spin waits on a local host thread, so
 # its bound must exceed the publish kernel's in-kernel slot wait — otherwise a
 # legitimately slow producer trips the flag timeout (misread as a local
@@ -158,6 +160,86 @@ _BACKEND_PUBLISH = os.environ.get("UNIFIED_KV_BACKEND_PUBLISH", "0") == "1"
 
 def backend_publish_enabled() -> bool:
     return _BACKEND_PUBLISH
+
+
+# Mirrors UKV_PIPELINE_SLOTS in csrc/unified_kv_peer_fetch: the pipelined copy
+# modes keep one 128-byte-pitched page buffer plus an mbarrier per slot in
+# shared memory.
+_COPY_PIPELINE_SLOTS = 24
+# Mode 6 fits its ring to the page size at launch and needs one slot per
+# consumer warp of the default 128-thread CTA; the reserve covers the
+# persistent kernel's static shared memory.
+_COPY_MODE6_MIN_SLOTS = 3
+_PERSISTENT_STATIC_SMEM_RESERVE = 16 * 1024
+# copy_mode 9 copies only the selected token rows of each page.
+COPY_MODE_ROW_MASKS = 9
+# The page geometries copy_mode 9 has a row engine for, as (page rows, value
+# bytes, scale bytes) per token: one contiguous 656-byte row per token (the
+# DeepSeek V3.2 / GLM-5 fp8_ds_mla main cache), or the value rows of a page's
+# tokens followed by their scale rows (DeepSeek V4).
+ROW_LAYOUT_MLA = (64, 656, 0)
+ROW_LAYOUT_DSV4 = (16, 576, 8)
+_ROW_ENGINE_LAYOUTS = (ROW_LAYOUT_MLA, ROW_LAYOUT_DSV4)
+
+
+def row_layout_payload_bytes(row_layout: tuple[int, int, int]) -> int:
+    page_rows, value_bytes, scale_bytes = row_layout
+    return page_rows * (value_bytes + scale_bytes)
+
+
+def _resolve_copy_mode(
+    copy_mode: int,
+    *,
+    payload_bytes: int,
+    device: int,
+    row_layout: tuple[int, int, int] | None = None,
+) -> int:
+    """Fit the requested copy mode to the page geometry.
+
+    copy_mode 9 applies to the pages of a row engine's layout (``row_layout``
+    of the producer's pages; None reads a 64 x 656 B payload as the V3.2
+    layout); any other geometry falls back to mode 6. Pipelined modes whose
+    slots overflow shared memory fall back to the legacy per-page copy:
+    DeepSeek V4 page16 (9344 B) fits 24 slots in every pipelined mode,
+    DeepSeek V3.2 64-token pages (41984 B) fit only mode 6, which shrinks its
+    ring to the five slots that fit.
+    """
+    if copy_mode == COPY_MODE_ROW_MASKS:
+        layout = row_layout
+        if layout is None and payload_bytes == row_layout_payload_bytes(ROW_LAYOUT_MLA):
+            layout = ROW_LAYOUT_MLA
+        if (
+            layout is not None
+            and tuple(layout) in _ROW_ENGINE_LAYOUTS
+            and payload_bytes == row_layout_payload_bytes(tuple(layout))
+        ):
+            return copy_mode
+        logger.info(
+            "Unified KV peer fetch copy_mode 9 has no row engine for %s pages "
+            "of %d bytes; using copy_mode 6.",
+            layout,
+            payload_bytes,
+        )
+        copy_mode = 6
+    if not 1 <= copy_mode <= 7:
+        return copy_mode
+    pitch = (payload_bytes + 127) & ~127
+    limit = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+    if copy_mode == 6:
+        needed = _COPY_MODE6_MIN_SLOTS * (pitch + 8) + _PERSISTENT_STATIC_SMEM_RESERVE
+    else:
+        needed = _COPY_PIPELINE_SLOTS * (pitch + 8)
+    if needed <= limit:
+        return copy_mode
+    logger.warning(
+        "Unified KV peer fetch copy_mode %d needs %d B shared memory for "
+        "%d-byte pages (limit %d); using copy_mode 0.",
+        copy_mode,
+        needed,
+        payload_bytes,
+        limit,
+    )
+    return 0
 
 
 class _PublishWaitEventRing:
@@ -424,6 +506,9 @@ class PeerFetchSession:
         from vllm.v1.unified_kv.config import get_unified_kv_config
 
         config = get_unified_kv_config()
+        # The arena is sized for token-addressed rows, so only an engine that
+        # stages that way may serve this session (see mark_ready).
+        self._token_staging = bool(getattr(config, "token_staging", False))
         self._writeback_enabled = bool(config.conserve_pool)
         self._writeback_descriptor_slots = (
             int(config.writeback_descriptor_slots) if self._writeback_enabled else 0
@@ -577,6 +662,23 @@ class PeerFetchSession:
         return dict(self._capabilities)
 
     @property
+    def row_masks(self) -> bool:
+        """The producer copies only the rows each page's mask selects.
+
+        True once a copy_mode 9 engine reported READY: every publish then
+        carries row masks, and staged rows sit packed at the start of their
+        slot, which every map has to address.
+        """
+        return int(self._capabilities.get("copy_mode", 0)) == COPY_MODE_ROW_MASKS
+
+    @property
+    def token_rows(self) -> bool:
+        """The engine stages token-addressed: each publish carries every
+        page's first staged row (FetchRequest::staging_rows), and the map
+        addresses rows there instead of at the start of a page's slot."""
+        return self._capabilities.get("staging_addressing") == "token"
+
+    @property
     def geometry(self) -> PeerFetchGeometry:
         return self._geometry
 
@@ -679,6 +781,9 @@ class PeerFetchSession:
             "namespace_id": self._namespace_id,
             "max_requests": self.max_batch_requests,
             "max_pages_per_request": self.max_pages_per_request,
+            "staging_addressing": (
+                "token" if getattr(self, "_token_staging", False) else "page"
+            ),
         }
         if self._writeback_enabled:
             payload["writeback_descriptor"] = region(self._writeback_descriptor_ptr)
@@ -699,7 +804,25 @@ class PeerFetchSession:
         capabilities: Mapping[str, Any],
         layer_index_by_name: Mapping[str, int],
     ) -> None:
-        """Record ``UKV_GPU_READY``: the producer's engine is resident."""
+        """Record ``UKV_GPU_READY``: the producer's engine is resident.
+
+        A token-staging session refuses an engine that does not stage
+        token-addressed rows of DeepSeek V4 pages: its arena cannot hold the
+        pages any other engine would copy, and the host path cannot either,
+        so the pairing fails closed instead of falling back.
+        """
+        if getattr(self, "_token_staging", False) and (
+            int(capabilities.get("copy_mode", 0)) != COPY_MODE_ROW_MASKS
+            or capabilities.get("staging_addressing") != "token"
+            or tuple(capabilities.get("row_layout") or ()) != ROW_LAYOUT_DSV4
+        ):
+            reason = (
+                "token-addressed staging needs the producer's copy_mode 9 "
+                f"DeepSeek V4 row engine, got capabilities {dict(capabilities)}"
+            )
+            self.mark_rejected(reason)
+            latch_connector_fault("staging_addressing", reason)
+            return
         with _WRITEBACK_BINDING_LOCK:
             if self._closed:
                 raise RuntimeError("peer fetch session is closed")
@@ -718,6 +841,17 @@ class PeerFetchSession:
             self._layer_index_by_name = {
                 str(name): int(index) for name, index in layer_index_by_name.items()
             }
+            if self._writeback_enabled and (
+                len(self._layer_index_by_name) > self._writeback_descriptor_slots
+            ):
+                logger.warning(
+                    "Unified KV writeback has %d descriptor slots for %d layers; "
+                    "layers sharing a slot lose admissions while it is in flight. "
+                    "Set UNIFIED_KV_WRITEBACK_DESCRIPTOR_SLOTS >= %d.",
+                    self._writeback_descriptor_slots,
+                    len(self._layer_index_by_name),
+                    len(self._layer_index_by_name),
+                )
             self._rejected = None
             self._ready = True
             logger.info(
@@ -865,13 +999,39 @@ class PeerFetchSession:
         num_requests: int,
         layer_index: int,
         staging_slot_base: int = 0,
+        row_masks_out: torch.Tensor | None = None,
+        full_pages_per_request: int = -1,
+        whole_pages_out: torch.Tensor | None = None,
+        max_miss_pages: int = 0,
+        staging_rows_out: torch.Tensor | None = None,
+        max_staging_rows: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         """Step 3: build the compact plan and release-store ``request_ready=1``.
 
         Returns ``(request_page_offsets, logical_page_ids, total_pages,
         fetch_seq)``. Everything after this point is terminal on error: the
         producer already owns the slot.
+
+        With :attr:`row_masks`, ``row_masks_out`` (int64, one entry per
+        compact page) receives each page's staged rows, ``whole_pages_out``
+        (uint8, same length) flags the pages staged whole, and
+        ``full_pages_per_request`` of each request's most-selected pages are
+        staged whole (all of them when negative, none when zero).
+        ``max_miss_pages`` (0: no cap below the wire maximum) is the number of
+        pages the event owns; a round past it faults. With :attr:`token_rows`,
+        ``staging_rows_out`` (int32, like ``row_masks_out``) receives each
+        page's first token in the event's token stream, which must stay
+        within the event's ``max_staging_rows``.
         """
+        masks = self._row_mask_args(
+            row_masks_out,
+            full_pages_per_request,
+            whole_pages_out,
+            staging_rows_out,
+            max_staging_rows,
+        )
+        if max_miss_pages:
+            masks["max_miss_pages"] = int(max_miss_pages)
         self._fetch_seq += 1
         fetch_seq = self._fetch_seq
         offsets, page_ids, total = self._ext.build_and_publish_plan(
@@ -889,17 +1049,147 @@ class PeerFetchSession:
             _SLOT_WAIT_ITERS,
             0,
             int(staging_slot_base),
+            **masks,
         )
         # Step 5: the side stream may only start waiting for completion after
-        # the request is visible, so it waits on an event recorded here.
-        # current_stream is queried once: the Stream object construction is
-        # ~1us of host time this hot path pays per layer otherwise.
-        stream = torch.cuda.current_stream(self._device)
+        # the request is visible, so it waits on an event recorded here. The
+        # native recorder takes the raw handle, which skips building a Stream
+        # wrapper (~9us per layer under stack profiling).
         if self._ordered_events:
-            self._ext.record_published(stream.cuda_stream)
+            self._ext.record_published(torch._C._cuda_getCurrentRawStream(self._device))
         else:
-            self._published.record(stream)
+            self._published.record(torch.cuda.current_stream(self._device))
         return offsets, page_ids, total, fetch_seq
+
+    def _row_mask_args(
+        self,
+        row_masks_out: torch.Tensor | None,
+        full_pages_per_request: int,
+        whole_pages_out: torch.Tensor | None,
+        staging_rows_out: torch.Tensor | None,
+        max_staging_rows: int,
+    ) -> dict[str, Any]:
+        """build_and_publish_plan's copy_mode 9 arguments for this engine."""
+        if not self.row_masks:
+            return {}
+        if row_masks_out is None or whole_pages_out is None:
+            raise ValueError(
+                "a copy_mode 9 publish needs row_masks_out and whole_pages_out"
+            )
+        args: dict[str, Any] = {
+            "row_masks_out": row_masks_out,
+            "full_pages_per_request": int(full_pages_per_request),
+            "whole_pages_out": whole_pages_out,
+        }
+        if self.token_rows:
+            if staging_rows_out is None or max_staging_rows <= 0:
+                raise ValueError(
+                    "a token-addressed publish needs staging_rows_out and "
+                    "max_staging_rows"
+                )
+            args["staging_rows_out"] = staging_rows_out
+            args["max_staging_rows"] = int(max_staging_rows)
+        return args
+
+    # --- fused publish (UNIFIED_KV_FUSED_PUBLISH) -------------------------- #
+
+    @property
+    def supports_fused_publish(self) -> bool:
+        # The fused kernel maps each request's rows before the event's
+        # token stream is known, so token-addressed staging cannot use it.
+        return hasattr(self._ext, "publish_and_map") and not self.token_rows
+
+    def reserve_fetch_seq(self) -> int:
+        """Allocate the next fetch sequence ahead of its publish."""
+        self._fetch_seq += 1
+        return self._fetch_seq
+
+    def publish_and_map(
+        self,
+        *,
+        reservation,
+        topk_indices: torch.Tensor,
+        is_remote: torch.Tensor,
+        is_valid: torch.Tensor,
+        staging_slot_base: int,
+        offsets_out: torch.Tensor,
+        page_ids_out: torch.Tensor,
+        total_out: torch.Tensor,
+        out_indices: torch.Tensor,
+        out_counts: torch.Tensor,
+        row_masks_out: torch.Tensor | None = None,
+        whole_pages_out: torch.Tensor | None = None,
+        max_miss_pages: int = 0,
+        grouping: tuple[torch.Tensor, int] | None = None,
+    ) -> None:
+        """Steps 3-4 of a :class:`PublishReservation` marked by detect_mark.
+
+        With ``grouping`` (packed buffer, flag length) it also writes the
+        admission worker's page grouping for the reservation's pages cap.
+
+        Fills the plan buffers and the staging token indices exactly as
+        :meth:`publish` followed by :meth:`map_staging_token_indices`, and
+        release-stores ``request_ready=1``. Terminal on error from here on.
+        """
+        if self.row_masks != reservation.row_masks:
+            raise RuntimeError("the reservation's row-mask mode is stale")
+        if self.token_rows:
+            raise RuntimeError("token-addressed staging cannot use publish_and_map")
+        if self.row_masks and (row_masks_out is None or whole_pages_out is None):
+            raise ValueError(
+                "a copy_mode 9 publish needs row_masks_out and whole_pages_out"
+            )
+        acc = reservation.acc
+        self._ext.publish_and_map(
+            acc.bitmap,
+            acc.row_mask_acc if reservation.row_masks else None,
+            acc.selected_counts if reservation.counts else None,
+            acc.sync,
+            acc.page_stride,
+            offsets_out,
+            page_ids_out,
+            total_out,
+            row_masks_out if reservation.row_masks else None,
+            reservation.full_pages_per_request,
+            whole_pages_out if reservation.row_masks else None,
+            reservation.prefill_request_ids,
+            reservation.num_requests,
+            reservation.fetch_seq,
+            reservation.layer_index,
+            int(staging_slot_base),
+            self._control_ptr,
+            self._request_ptr,
+            _SLOT_WAIT_ITERS,
+            0,
+            int(max_miss_pages),
+            topk_indices,
+            is_remote,
+            is_valid,
+            reservation.token_to_request,
+            self._geometry.storage_block_size,
+            out_indices,
+            out_counts,
+            **(
+                {}
+                if grouping is None
+                else dict(
+                    selected=acc.selected,
+                    packed=grouping[0],
+                    packed_pages_cap=reservation.grouping_pages_cap,
+                    packed_flag_len=grouping[1],
+                    packed_counts=reservation.grouping_counts,
+                )
+            ),
+        )
+        reservation.published = True
+        # Only the side-stream completion wait consumes the published event.
+        if not self._in_stream_completion:
+            if self._ordered_events:
+                self._ext.record_published(
+                    torch._C._cuda_getCurrentRawStream(self._device)
+                )
+            else:
+                self._published.record(torch.cuda.current_stream(self._device))
 
     # --- Phase B-1: backend publish (plan §6) ------------------------------ #
 
@@ -1013,6 +1303,11 @@ class PeerFetchSession:
         out_indices: torch.Tensor,
         out_counts: torch.Tensor,
         flag_slot_ptr: int,
+        row_masks_out: torch.Tensor | None = None,
+        full_pages_per_request: int = -1,
+        whole_pages_out: torch.Tensor | None = None,
+        staging_rows_out: torch.Tensor | None = None,
+        max_staging_rows: int = 0,
     ) -> tuple[int, int]:
         """Enqueue the publish+map pair on the backend publish thread.
 
@@ -1040,6 +1335,20 @@ class PeerFetchSession:
         task.prefill_request_ids = prefill_request_ids
         task.out_indices = out_indices
         task.out_counts = out_counts
+        masks = self._row_mask_args(
+            row_masks_out,
+            full_pages_per_request,
+            whole_pages_out,
+            staging_rows_out,
+            max_staging_rows,
+        )
+        if masks:
+            task.row_masks_out = masks["row_masks_out"]
+            task.whole_pages_out = masks["whole_pages_out"]
+            task.full_pages_per_request = masks["full_pages_per_request"]
+        if "staging_rows_out" in masks:
+            task.staging_rows_out = masks["staging_rows_out"]
+            task.max_staging_rows = masks["max_staging_rows"]
         task.num_requests = int(num_requests)
         task.storage_block_size = int(self._geometry.storage_block_size)
         task.fetch_seq = int(fetch_seq)
@@ -1104,14 +1413,21 @@ class PeerFetchSession:
         staging_slot_base: int = 0,
         out_indices: torch.Tensor | None = None,
         out_counts: torch.Tensor | None = None,
+        row_masks: torch.Tensor | None = None,
+        staging_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Step 4: translate token positions into staging token positions.
 
         ``out_indices``/``out_counts`` name persistent buffers to fill (shape
         [tokens, topk] / [tokens], int32); the kernel overwrites every entry,
         so their contents need no reset and their addresses stay stable for
-        captured segments.
+        captured segments. ``row_masks`` is the publish's ``row_masks_out``
+        when the plan staged rows packed (copy_mode 9), ``staging_rows`` its
+        ``staging_rows_out`` when it staged them token-addressed.
         """
+        masks = {} if row_masks is None else {"row_masks": row_masks}
+        if staging_rows is not None:
+            masks["staging_rows"] = staging_rows
         if out_indices is not None and out_counts is not None:
             self._ext.map_staging_token_indices_out(
                 topk_indices,
@@ -1125,6 +1441,7 @@ class PeerFetchSession:
                 int(staging_slot_base),
                 out_indices,
                 out_counts,
+                **masks,
             )
             return out_indices, out_counts
         return self._ext.map_staging_token_indices(
@@ -1137,6 +1454,7 @@ class PeerFetchSession:
             self._geometry.storage_block_size,
             self._control_ptr,
             int(staging_slot_base),
+            **masks,
         )
 
     def enqueue_completion_wait(self, fetch_seq: int) -> None:
@@ -1181,6 +1499,20 @@ class PeerFetchSession:
         """
         self._ext.wait_completion_stream(
             self._control_ptr, self._request_ptr, _COMPLETION_WAIT_ITERS
+        )
+
+    def completion_wait_words(self) -> tuple[int, int, int, int, int]:
+        """FlashMLA's ``extra_kv_wait`` for the in-kernel form of
+        :meth:`wait_completion_in_stream`: FetchControl's completion_seq
+        (+4) and fault_code (+8), FetchRequest's fetch_seq (+0), its spin
+        bound and UKV_FAULT_DECODE_COMPLETION_TIMEOUT. Capture-stable for the
+        same reason."""
+        return (
+            self._control_ptr + 4,
+            self._request_ptr,
+            self._control_ptr + 8,
+            _COMPLETION_WAIT_ITERS,
+            _UKV_FAULT_DECODE_COMPLETION_TIMEOUT,
         )
 
     def snapshot_control_in_stream(self) -> None:
@@ -1363,6 +1695,7 @@ class PeerFetchSession:
             self._writeback_scratch_pages * self._geometry.destination_slot_bytes,
             self._device,
         )
+        token_bytes = self.writeback_token_bytes
         return torch.as_strided(
             raw,
             (
@@ -1375,14 +1708,26 @@ class PeerFetchSession:
             (
                 self._writeback_scratch_pages,
                 self._geometry.storage_block_size,
-                584,
+                token_bytes,
             ),
             (
                 self._geometry.destination_slot_bytes,
-                584,
+                token_bytes,
                 1,
             ),
         )
+
+    @property
+    def writeback_token_bytes(self) -> int:
+        """Bytes of one token row in a scratch page."""
+        storage_block_size = self._geometry.storage_block_size
+        payload_bytes = self._geometry.payload_bytes
+        if payload_bytes % storage_block_size:
+            raise RuntimeError(
+                f"page payload {payload_bytes} B is not a whole number of "
+                f"{storage_block_size}-token rows"
+            )
+        return payload_bytes // storage_block_size
 
     def _bind_native_writeback_ledger(
         self, coordinator, *, task_capacity, completion_capacity
@@ -1742,6 +2087,9 @@ class PeerFetchPackedLayout:
     # without the consumer knowing any byte offset.
     layer_offsets: tuple[int, ...]
     layer_index_by_name: Mapping[str, int]
+    # (page rows, value bytes, scale bytes) of a token in these pages, or None
+    # when the row engines cannot copy them (see _resolve_copy_mode).
+    row_layout: tuple[int, int, int] | None = None
 
     def __post_init__(self) -> None:
         if self.pointer == 0 or self.total_bytes <= 0:
@@ -1902,6 +2250,36 @@ class PeerFetchProducerHost:
         packed_handle, packed_offset, _ = self._ext.export_region(int(layout.pointer))
         from vllm.v1.unified_kv.config import get_unified_kv_config
 
+        # Copy-engine variant for the persistent kernel's page loop:
+        # 9 = row masks (default): only the token rows each page's mask
+        # selects, for the row engines' page geometries; others fall back to 6.
+        # 6 = producer/consumer warp specialization (one warp produces
+        # resolve metadata double-buffered while the other warps run
+        # independent copy pipelines). 5 = the warp-specialized variant,
+        # 0 = legacy synchronous per-page copy.
+        copy_mode = _resolve_copy_mode(
+            int(
+                os.environ.get(
+                    "UNIFIED_KV_PEER_FETCH_COPY_MODE", str(COPY_MODE_ROW_MASKS)
+                )
+            ),
+            payload_bytes=int(layout.payload_bytes),
+            device=self._prefill_device,
+            row_layout=layout.row_layout,
+        )
+        # The consumer sized its arena for token-addressed rows, so a
+        # page-copying engine would overrun it: refuse instead.
+        token_rows = registration.get("staging_addressing") == "token"
+        if token_rows and (
+            copy_mode != COPY_MODE_ROW_MASKS
+            or tuple(layout.row_layout or ()) != ROW_LAYOUT_DSV4
+            or not bool(registration.get("use_tma"))
+        ):
+            raise PeerFetchRejected(
+                "token-addressed staging needs copy_mode 9 on DeepSeek V4 pages "
+                f"with TMA; the producer resolved copy_mode {copy_mode} for "
+                f"{layout.row_layout} pages"
+            )
         conserve_pool = bool(registration.get("conserve_pool", False))
         row_metadata_max_bytes = (
             row_metadata_arena_bytes(
@@ -1918,15 +2296,11 @@ class PeerFetchProducerHost:
             "prefill_device": self._prefill_device,
             "decode_device": int(decode_device),
             "use_tma": bool(registration.get("use_tma")),
-            # Copy-engine variant for the persistent kernel's page loop:
-            # 6 = producer/consumer warp specialization (default; one warp
-            # produces resolve metadata double-buffered while the other
-            # warps run independent copy pipelines -- 127 GB/s at 4 CTAs and
-            # 0.035 ms single-fetch latency vs legacy's 13 GB/s and 0.101 ms,
-            # byte-verified through the exact P/D regression). 5 = the
-            # warp-specialized variant that wins at >=16 CTAs, 0 = legacy
-            # synchronous per-page copy.
-            "copy_mode": int(os.environ.get("UNIFIED_KV_PEER_FETCH_COPY_MODE", "6")),
+            "copy_mode": copy_mode,
+            "row_layout": (
+                list(layout.row_layout) if layout.row_layout is not None else None
+            ),
+            "staging_token_rows": token_rows,
             "control_bytes": int(registration["control_bytes"]),
             "request_bytes": int(registration["request_bytes"]),
             "writeback_descriptor_bytes": int(

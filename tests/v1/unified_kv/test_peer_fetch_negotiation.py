@@ -519,6 +519,111 @@ def test_producer_refuses_a_rank_mismatch(ext):
         ext.free_device(pool_ptr)
 
 
+_TOKEN_CAPS = {
+    "copy_mode": 9,
+    "staging_addressing": "token",
+    "row_layout": [16, 576, 8],
+}
+
+
+@pytest.fixture
+def plain_consumer_env(monkeypatch):
+    """A parseable consumer environment (no pool conservation)."""
+    from vllm.v1.unified_kv.config import reset_unified_kv_config_cache
+
+    monkeypatch.setenv("UNIFIED_KV_CONSERVE_POOL", "0")
+    reset_unified_kv_config_cache()
+    yield
+    reset_unified_kv_config_cache()
+
+
+@pytest.mark.parametrize(
+    "capabilities",
+    [
+        {**_TOKEN_CAPS, "copy_mode": 6},
+        {**_TOKEN_CAPS, "staging_addressing": "page"},
+        {**_TOKEN_CAPS, "row_layout": [64, 656, 0]},
+        {"nvlink": True},
+    ],
+)
+def test_token_staging_refuses_an_engine_that_stages_otherwise(
+    ext, plain_consumer_env, capabilities
+):
+    """A token-addressed arena only holds token-addressed rows of DeepSeek V4
+    pages: any other engine, or the host path, would overrun it, so the
+    pairing fails closed and latches a fault instead of falling back."""
+    from vllm.v1.unified_kv.peer_fetch import take_connector_fault
+
+    negotiator, _worker, nixl, session, _staging = _consumer_side(ext)
+    session._token_staging = True
+    try:
+        negotiator.request_registration(PRODUCER_ENGINE, "10.0.0.1", 5555, 1)
+        payload = msgspec.msgpack.decode(nixl.sent[0][1][len(UKV_GPU_REGISTER) :])
+        assert payload["staging_addressing"] == "token"
+        assert negotiator.handle_notification(
+            _ready_notif({LAYERS[0]: 0}, capabilities=capabilities)
+        )
+        assert not session.ready
+        assert "token-addressed staging" in session.rejected
+        fault = take_connector_fault()
+        assert fault is not None and fault[0] == "staging_addressing"
+    finally:
+        take_connector_fault()
+        negotiator.shutdown()
+
+
+def test_token_staging_accepts_a_token_addressed_engine(ext, plain_consumer_env):
+    negotiator, _worker, _nixl, session, _staging = _consumer_side(ext)
+    session._token_staging = True
+    try:
+        negotiator.request_registration(PRODUCER_ENGINE, "10.0.0.1", 5555, 1)
+        assert negotiator.handle_notification(
+            _ready_notif({LAYERS[0]: 0}, capabilities=_TOKEN_CAPS)
+        )
+        assert session.ready
+        assert session.row_masks and session.token_rows
+        assert not session.supports_fused_publish
+    finally:
+        negotiator.shutdown()
+
+
+def test_producer_refuses_token_staging_without_the_row_engine(ext, monkeypatch):
+    """The producer refuses before starting an engine that would copy pages
+    into a consumer arena sized for rows."""
+    from vllm.v1.unified_kv import peer_fetch
+    from vllm.v1.unified_kv.config import reset_unified_kv_config_cache
+
+    monkeypatch.setenv("UNIFIED_KV_PEER_FETCH_COPY_MODE", "6")
+    monkeypatch.setenv("UNIFIED_KV_CONSERVE_POOL", "0")
+    reset_unified_kv_config_cache()
+    pool_ptr = int(ext.alloc_device(NUM_BLOCKS * FRAME_STRIDE_BYTES, 0))
+    host = peer_fetch.PeerFetchProducerHost(
+        prefill_device=0, consumer_engine_id=CONSUMER_ENGINE
+    )
+    layout = peer_fetch.PeerFetchPackedLayout(
+        pointer=pool_ptr,
+        total_bytes=NUM_BLOCKS * FRAME_STRIDE_BYTES,
+        frame_stride_bytes=FRAME_STRIDE_BYTES,
+        payload_bytes=PAYLOAD_BYTES,
+        storage_block_size=BLOCK,
+        layer_offsets=(0,),
+        layer_index_by_name={LAYERS[0]: 0},
+        row_layout=peer_fetch.ROW_LAYOUT_DSV4,
+    )
+    try:
+        with pytest.raises(peer_fetch.PeerFetchRejected, match="copy_mode 6"):
+            host.start(
+                {"staging_addressing": "token", "use_tma": True},
+                decode_device=0,
+                layout=layout,
+                capabilities={},
+            )
+        assert not host.ready
+    finally:
+        reset_unified_kv_config_cache()
+        ext.free_device(pool_ptr)
+
+
 def test_resolve_request_ids_refuses_a_batch_it_cannot_describe(ext):
     """§14: one compact request resolves against exactly one producer table."""
     negotiator, worker, _nixl, _session, _staging = _consumer_side(ext)

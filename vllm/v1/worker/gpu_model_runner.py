@@ -444,6 +444,11 @@ class _AttentionMetadataStaticCache(NamedTuple):
     stacked_family_candidates: list[_StackedFamilyBuildInfo]
 
 
+# A/B escape hatch: VLLM_STEADY_DECODE_REFRESH=0 pins every decode step to a
+# full attention-metadata build (the pre-refresh behavior).
+_STEADY_DECODE_REFRESH = os.environ.get("VLLM_STEADY_DECODE_REFRESH", "1") == "1"
+
+
 class _SteadyDecodeAttnPlan(NamedTuple):
     """How to refresh the last single-token decode build of one batch layout."""
 
@@ -1248,7 +1253,11 @@ class GPUModelRunner(
         if not unified_config.token_buffer_enabled:
             return None
         from vllm.v1.unified_kv.detect_kernel import detect_kernel_module
-        from vllm.v1.unified_kv.token_buffer import TokenBuffer, set_token_buffer
+        from vllm.v1.unified_kv.token_buffer import (
+            TokenBuffer,
+            set_token_buffer,
+            token_buffer_row_layout,
+        )
 
         if self.speculative_config is not None:
             # Detect and fill assume one decode row per request.
@@ -1261,7 +1270,14 @@ class GPUModelRunner(
                 "UNIFIED_KV_TOKEN_BUFFER_SLOTS requires the unified_kv_detect "
                 "extension built with the token-buffer kernels."
             )
+        value_bytes, scale_bytes = token_buffer_row_layout(
+            self.kv_cache_config.kv_cache_groups
+        )
         fill_mode = unified_config.token_buffer_fill
+        if fill_mode == "auto":
+            # Separate scale rows: DeepSeek V4, whose side-stream fill is
+            # unmeasured.
+            fill_mode = "stream" if scale_bytes == 0 else "inline"
         required = {"stream": "wait_event", "merged": "detect_fill_tokbuf"}
         if fill_mode in required and not hasattr(detect_ext, required[fill_mode]):
             logger.warning(
@@ -1279,6 +1295,8 @@ class GPUModelRunner(
             device=self.device,
             min_batch=unified_config.token_buffer_min_batch,
             fill_mode=fill_mode,
+            value_bytes=value_bytes,
+            scale_bytes=scale_bytes,
         )
         set_token_buffer(self._unified_kv_token_buffer)
         return self._unified_kv_token_buffer
@@ -1329,12 +1347,17 @@ class GPUModelRunner(
         consensus), and clearing here would drop that error before the
         next step's consensus can read it.
         """
+        from vllm.v1.unified_kv.token_buffer import get_token_buffer
         from vllm.v1.unified_kv.worker_placement import (
             assert_no_pending_admission_plan,
             drain_admission_pipeline,
         )
         from vllm.v1.unified_kv.writeback_worker import reap_native_writebacks
 
+        token_buffer = get_token_buffer()
+        if token_buffer is not None:
+            # A side-stream fill reads step tensors the next step rewrites.
+            token_buffer.drain_fill()
         # Unlike ordinary deferred copies, plan-only may not cross a layer.
         # Do not defer this invariant until after rows have been reassigned.
         assert_no_pending_admission_plan()
@@ -2739,6 +2762,7 @@ class GPUModelRunner(
         steady_layout = None
         if (
             steady_decode_reuse
+            and _STEADY_DECODE_REFRESH
             and ubatch_slices is None
             and not use_spec_decode
             and not for_cudagraph_capture
@@ -5429,6 +5453,17 @@ class GPUModelRunner(
                     slot_mappings=slot_mappings_by_group,
                     steady_decode_reuse=True,
                 )
+            )
+
+            # The writeback step prepare is ~1 ms of pure host work; overlap
+            # it with input preprocessing. prepare_unified_kv_writeback_step
+            # joins the helper inside the forward context below.
+            from vllm.v1.unified_kv.worker_placement import (
+                start_unified_kv_writeback_step_prepare,
+            )
+
+            start_unified_kv_writeback_step_prepare(
+                self.compilation_config.static_forward_context, attn_metadata
             )
 
             (
@@ -8519,6 +8554,12 @@ class GPUModelRunner(
         from vllm.models.deepseek_v4.sparse_mla import (
             DeepseekV4FlashMLAMetadataBuilder,
         )
+        from vllm.v1.attention.backends.mla.flashmla_sparse import (
+            FlashMLASparseMetadataBuilder,
+        )
+        from vllm.v1.attention.backends.mla.indexer import (
+            DeepseekV32IndexerMetadataBuilder,
+        )
         from vllm.v1.attention.backends.mla.sparse_swa import (
             DeepseekSparseSWAMetadataBuilder,
         )
@@ -8529,21 +8570,31 @@ class GPUModelRunner(
         audited_builders = (
             DeepseekV4FlashMLAMetadataBuilder,
             DeepseekSparseSWAMetadataBuilder,
+            FlashMLASparseMetadataBuilder,
         )
+
+        def audited(builder) -> bool:
+            if type(builder) is DeepseekV32IndexerMetadataBuilder:
+                # Only the uncompressed (V3.2) indexer path has been audited.
+                return builder.compress_ratio == 1
+            return type(builder) in audited_builders
+
         for table, groups in zip(tables, self.attn_groups):
             enabled = (
                 not table.use_hybrid_blocks
                 and bool(groups)
                 and all(
                     group.metadata_builders
-                    and all(
-                        type(builder) in audited_builders
-                        for builder in group.metadata_builders
-                    )
+                    and all(audited(builder) for builder in group.metadata_builders)
                     for group in groups
                 )
             )
             table.set_incremental_commit(enabled)
+        logger.info(
+            "Unified KV incremental block-table commit on %d of %d KV cache groups.",
+            sum(table.incremental_commit for table in tables),
+            len(tables),
+        )
 
     def _allocate_kv_cache_tensors(
         self, kv_cache_config: KVCacheConfig
@@ -8558,16 +8609,20 @@ class GPUModelRunner(
             dict[str, torch.Tensor]: A map between layer names to their
             corresponding memory buffer for KV cache.
         """
+        from vllm.v1.unified_kv.staging import maybe_poison_
+
         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
         packed_backing: torch.Tensor | None = None
         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
             if kv_cache_tensor.block_stride > 0:
                 # Allocate once; all packed tensors alias the same backing.
                 if packed_backing is None:
-                    packed_backing = torch.zeros(
-                        kv_cache_tensor.size,
-                        dtype=torch.int8,
-                        device=self.device,
+                    packed_backing = maybe_poison_(
+                        torch.zeros(
+                            kv_cache_tensor.size,
+                            dtype=torch.int8,
+                            device=self.device,
+                        )
                     )
                 tensor = packed_backing
             else:
@@ -8950,9 +9005,13 @@ class GPUModelRunner(
         from vllm.v1.unified_kv.config import get_unified_kv_config
         from vllm.v1.unified_kv.staging_registry import (
             register_csa_staging_providers,
+            resolve_staging_addressing,
             resolve_staging_decode_rows,
+            resolve_staging_index_topk,
         )
 
+        if get_unified_kv_config().split_attention_enabled:
+            resolve_staging_addressing(self.get_kv_cache_spec())
         unified_config = get_unified_kv_config()
         if unified_config.record_runtime_metrics:
             logger.warning_once(
@@ -8971,7 +9030,10 @@ class GPUModelRunner(
             or unified_config.role == "producer"
         ):
             return
-        index_topk = self.vllm_config.model_config.hf_config.index_topk
+        index_topk = resolve_staging_index_topk(
+            self.model_config.hf_text_config,
+            self.parallel_config.tensor_parallel_size,
+        )
         register_csa_staging_providers(
             csa_groups=list(self._attn_group_iterator()),
             kv_caches=kv_caches,
@@ -9028,6 +9090,7 @@ class GPUModelRunner(
             ),
             retention_enabled=not unified_config.worker_page_placement,
             worker_page_placement=unified_config.worker_page_placement,
+            num_speculative_tokens=self.vllm_config.num_speculative_tokens,
         )
 
     def _get_attention_kv_cache_gid(self) -> int:

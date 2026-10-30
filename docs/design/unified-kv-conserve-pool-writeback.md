@@ -281,7 +281,7 @@ export UNIFIED_KV_CONSERVE_POOL=1
 bash pd_dsv4_run/run_unified_kv_pd_longbench.sh      # e2e 回归
 ```
 
-配置校验(fail-closed,启动即报错):必须 `UNIFIED_KV=1` + 显式 producer/consumer 角色;必须 `UNIFIED_KV_PEER_FETCH=1`;必须非默认存储页(`UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16/32`,64 拒绝);consumer 必须 `UNIFIED_KV_PAGE_PLACEMENT=worker` 且 fast path 开启;producer 前缀缓存必须关闭;P/D TP 相等。staging arena 按 D 的 `--max-num-seqs` 自动定容,`UNIFIED_KV_STAGING_MAX_BYTES` 显式设得不够时启动即报错。
+配置校验(fail-closed,启动即报错):必须 `UNIFIED_KV=1` + 显式 producer/consumer 角色;必须 `UNIFIED_KV_PEER_FETCH=1`;每个部分驻留层必须独占一个 KV cache group(建 KV cache 配置时校验:DeepSeek V4 需 `UNIFIED_KV_CSA_STORAGE_PAGE_SIZE=16/32`,默认 64 下 C4A 层共用一个 group 会被拒绝;DeepSeek V3.2 原生 64-token 页本就逐层分组);consumer 必须 `UNIFIED_KV_PAGE_PLACEMENT=worker` 且 fast path 开启;producer 前缀缓存必须关闭;P/D TP 相等。staging arena 的 decode 请求数取 `UNIFIED_KV_STAGING_MAX_DECODE_ROWS`,未设时取 `min(--max-num-seqs, --max-num-batched-tokens // (1 + 投机 token 数))`,不按 CUDA graph 档位补齐;`UNIFIED_KV_STAGING_MAX_BYTES` 未设时按需求精确定容,显式设得不够时启动即报错。`UNIFIED_KV_STAGING_ADDRESSING` 默认 `auto`:DeepSeek V4 consumer 在前提满足时解析为 `token`(未设淘汰策略时一并取 `hot`),否则为 `page`;显式 `token` 而前提不满足时启动即报错。
 
 ---
 

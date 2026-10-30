@@ -255,6 +255,7 @@ if TYPE_CHECKING:
     VLLM_USE_NCCL_SYMM_MEM: bool = False
     VLLM_NCCL_INCLUDE_PATH: str | None = None
     VLLM_GC_DEBUG: str = ""
+    VLLM_GC_DISABLE_FULL_COLLECTIONS: bool = False
     VLLM_DEBUG_WORKSPACE: bool = False
     VLLM_DISABLE_SHARED_EXPERTS_STREAM: bool = False
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
@@ -1827,6 +1828,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # - VLLM_GC_DEBUG='{"top_objects":5}': enable GC debugger with
     #                                      top 5 collected objects
     "VLLM_GC_DEBUG": lambda: os.getenv("VLLM_GC_DEBUG", ""),
+    # Skip automatic full (oldest-generation) collections after the startup
+    # heap is frozen. A full collection pauses its process for tens to
+    # hundreds of milliseconds, which on a TP decode stalls every rank at the
+    # next all-reduce; the cost is that cyclic garbage reaching the oldest
+    # generation is never reclaimed.
+    "VLLM_GC_DISABLE_FULL_COLLECTIONS": lambda: bool(
+        int(os.getenv("VLLM_GC_DISABLE_FULL_COLLECTIONS", "0"))
+    ),
     # Debug workspace allocations.
     # logging of workspace resize operations.
     "VLLM_DEBUG_WORKSPACE": lambda: bool(int(os.getenv("VLLM_DEBUG_WORKSPACE", "0"))),
@@ -2110,6 +2119,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_ENABLE_CUDA_COMPATIBILITY",
         "VLLM_CUDA_COMPATIBILITY_PATH",
         "VLLM_SKIP_MODEL_NAME_VALIDATION",
+        "VLLM_GC_DISABLE_FULL_COLLECTIONS",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",

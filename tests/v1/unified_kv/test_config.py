@@ -542,17 +542,20 @@ def test_conservation_requires_explicit_runtime_role_and_peer_fetch():
         )
 
 
-def test_conservation_rejects_default_page_geometry_and_bad_capacity():
-    with pytest.raises(ValueError, match="non-default per-layer"):
-        get_unified_kv_config(
-            {
-                "UNIFIED_KV": "1",
-                "UNIFIED_KV_ROLE": "producer",
-                "UNIFIED_KV_PEER_FETCH": "1",
-                "UNIFIED_KV_CONSERVE_POOL": "1",
-                "UNIFIED_KV_PAGE_PLACEMENT": "worker",
-            }
-        )
+def test_conservation_accepts_default_page_and_rejects_bad_capacity():
+    # Whether layers own their KV cache group is checked on the final groups
+    # (check_conserve_pool_groups); DeepSeek V3.2's native 64-token pages do.
+    config = get_unified_kv_config(
+        {
+            "UNIFIED_KV": "1",
+            "UNIFIED_KV_ROLE": "producer",
+            "UNIFIED_KV_PEER_FETCH": "1",
+            "UNIFIED_KV_CONSERVE_POOL": "1",
+            "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+        }
+    )
+    assert config.conserve_pool
+    assert config.csa_storage_page_size == 64
 
     with pytest.raises(ValueError, match="entries_per_desc"):
         get_unified_kv_config(
@@ -879,6 +882,19 @@ def test_invalid_token_buffer_raises(overrides, match):
         get_unified_kv_config(env)
 
 
+def test_token_buffer_accepts_the_default_64_token_page():
+    # Whether partial layers own their groups at this page (DeepSeek V3.2
+    # does, DeepSeek V4 does not) is checked on the final KV cache groups.
+    env = {**_TOKEN_BUFFER_CONSUMER_ENV, "UNIFIED_KV_TOKEN_BUFFER_SLOTS": "256"}
+    del env["UNIFIED_KV_CSA_STORAGE_PAGE_SIZE"]
+    config = get_unified_kv_config(env)
+    assert config.csa_storage_page_size == 64
+    assert config.token_buffer_enabled
+    assert config.token_buffer_blocks_per_request == 4
+    with pytest.raises(ValueError, match="multiple"):
+        get_unified_kv_config({**env, "UNIFIED_KV_TOKEN_BUFFER_SLOTS": "96"})
+
+
 def test_token_buffer_is_inert_on_producer():
     config = get_unified_kv_config(
         {
@@ -890,6 +906,249 @@ def test_token_buffer_is_inert_on_producer():
     assert config.token_buffer_slots == 24
     assert not config.token_buffer_enabled
     assert config.token_buffer_blocks_per_request == 0
+
+
+_TOKEN_STAGING_CONSUMER_ENV = {
+    "UNIFIED_KV": "1",
+    "UNIFIED_KV_ROLE": "consumer",
+    "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+    "UNIFIED_KV_PEER_FETCH": "1",
+    "UNIFIED_KV_CONSERVE_POOL": "1",
+    "UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": "16",
+    "UNIFIED_KV_WARM_POLICY": "score_topk",
+    "UNIFIED_KV_EVICTION_POLICY": "hot",
+    "UNIFIED_KV_STAGING_ADDRESSING": "token",
+}
+
+
+def test_staging_addressing_defaults_to_auto():
+    config = get_unified_kv_config({"UNIFIED_KV_CONSERVE_POOL": "0"})
+    assert config.staging_addressing == "auto"
+    assert not config.token_staging
+    assert not config.eviction_policy_explicit
+    assert config.peer_fetch_copy_mode == 9
+    assert "token_staging" not in config.worker_lru_kwargs()
+
+
+_AUTO_STAGING_CONSUMER_ENV = {
+    name: value
+    for name, value in _TOKEN_STAGING_CONSUMER_ENV.items()
+    if name not in ("UNIFIED_KV_EVICTION_POLICY", "UNIFIED_KV_STAGING_ADDRESSING")
+}
+
+
+def _dsv4_c4a_specs(storage_block_size=16):
+    import torch
+
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    def spec(compress_ratio):
+        return MLAAttentionSpec(
+            block_size=storage_block_size * compress_ratio,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            cache_dtype_str="fp8_ds_mla",
+            compress_ratio=compress_ratio,
+            model_version="deepseek_v4",
+        )
+
+    return {"layers.2.attn": spec(4), "layers.3.attn": spec(128)}
+
+
+def _v32_specs():
+    import torch
+
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    return {
+        "layers.0.attn": MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=656,
+            dtype=torch.uint8,
+            cache_dtype_str="fp8_ds_mla",
+        )
+    }
+
+
+def _minimax_m3_specs():
+    import torch
+
+    from vllm.v1.kv_cache_interface import BlockSparseAttentionSpec
+
+    return {
+        "layers.0.attn": BlockSparseAttentionSpec(
+            block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    ("overrides", "specs", "expected", "missing"),
+    [
+        ({}, _dsv4_c4a_specs, ("token", "hot"), None),
+        (
+            {"UNIFIED_KV_EVICTION_POLICY": "hot"},
+            _dsv4_c4a_specs,
+            ("token", "hot"),
+            None,
+        ),
+        (
+            {"UNIFIED_KV_EVICTION_POLICY": "lru"},
+            _dsv4_c4a_specs,
+            ("page", "lru"),
+            "EVICTION_POLICY=hot",
+        ),
+        (
+            {"UNIFIED_KV_PAGE_PLACEMENT": "scheduler", "UNIFIED_KV_CONSERVE_POOL": "0"},
+            _dsv4_c4a_specs,
+            ("page", "lru"),
+            "worker page placement",
+        ),
+        (
+            {"UNIFIED_KV_HOT_MAX_SWAPS": "0"},
+            _dsv4_c4a_specs,
+            ("page", "lru"),
+            "HOT_MAX_SWAPS > 0",
+        ),
+        (
+            {"UNIFIED_KV_PEER_FETCH_COPY_MODE": "6"},
+            _dsv4_c4a_specs,
+            ("page", "lru"),
+            "COPY_MODE=9",
+        ),
+        (
+            {"UNIFIED_KV_PEER_FETCH_USE_TMA": "0"},
+            _dsv4_c4a_specs,
+            ("page", "lru"),
+            "USE_TMA=1",
+        ),
+        (
+            {"UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": "32"},
+            lambda: _dsv4_c4a_specs(32),
+            ("page", "lru"),
+            "STORAGE_PAGE_SIZE=16",
+        ),
+        ({}, _v32_specs, ("page", "lru"), None),
+        ({}, _minimax_m3_specs, ("page", "lru"), None),
+    ],
+)
+def test_auto_staging_addressing_matrix(overrides, specs, expected, missing):
+    from vllm.v1.unified_kv.staging_registry import auto_staging_addressing
+
+    config = get_unified_kv_config({**_AUTO_STAGING_CONSUMER_ENV, **overrides})
+    addressing, policy, reason = auto_staging_addressing(config, specs().values())
+
+    assert (addressing, policy) == expected
+    if missing is None:
+        assert reason is None
+    else:
+        assert missing in reason
+
+
+def test_auto_staging_addressing_resolves_once_per_process(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.v1.unified_kv import config as config_module
+    from vllm.v1.unified_kv import staging_registry
+
+    logger = Mock()
+    monkeypatch.setattr(staging_registry, "logger", logger)
+    monkeypatch.setattr(
+        config_module,
+        "_CACHED_CONFIG",
+        get_unified_kv_config(_AUTO_STAGING_CONSUMER_ENV),
+    )
+
+    staging_registry.resolve_staging_addressing(_dsv4_c4a_specs())
+    resolved = get_unified_kv_config()
+    assert resolved.staging_addressing == "token"
+    assert resolved.eviction_policy == "hot"
+    assert resolved.token_staging
+    assert resolved.worker_lru_kwargs()["token_staging"] is True
+    logger.warning.assert_not_called()
+    # Resolved: later readers (the registration) leave it alone.
+    staging_registry.resolve_staging_addressing(_v32_specs())
+    assert get_unified_kv_config() is resolved
+
+
+def test_auto_staging_addressing_falls_back_with_a_warning(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.v1.unified_kv import config as config_module
+    from vllm.v1.unified_kv import staging_registry
+
+    logger = Mock()
+    monkeypatch.setattr(staging_registry, "logger", logger)
+    monkeypatch.setattr(
+        config_module,
+        "_CACHED_CONFIG",
+        get_unified_kv_config(
+            {**_AUTO_STAGING_CONSUMER_ENV, "UNIFIED_KV_EVICTION_POLICY": "lru"}
+        ),
+    )
+
+    staging_registry.resolve_staging_addressing(_dsv4_c4a_specs())
+    resolved = get_unified_kv_config()
+    assert resolved.staging_addressing == "page"
+    assert resolved.eviction_policy == "lru"
+    assert not resolved.token_staging
+    logger.warning.assert_called_once()
+
+
+def test_auto_staging_addressing_leaves_the_producer_alone(monkeypatch):
+    from vllm.v1.unified_kv import config as config_module
+    from vllm.v1.unified_kv import staging_registry
+
+    producer = get_unified_kv_config(
+        {**_AUTO_STAGING_CONSUMER_ENV, "UNIFIED_KV_ROLE": "producer"}
+    )
+    monkeypatch.setattr(config_module, "_CACHED_CONFIG", producer)
+
+    staging_registry.resolve_staging_addressing(_dsv4_c4a_specs())
+    assert get_unified_kv_config() is producer
+    assert producer.staging_addressing == "auto"
+    assert producer.eviction_policy == "lru"
+    assert not producer.token_staging
+
+
+def test_parse_token_staging():
+    config = get_unified_kv_config(_TOKEN_STAGING_CONSUMER_ENV)
+    assert config.staging_addressing == "token"
+    assert config.token_staging
+    assert config.worker_lru_kwargs()["token_staging"] is True
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"UNIFIED_KV_STAGING_ADDRESSING": "slot"}, "UNIFIED_KV_STAGING_ADDRESSING"),
+        ({"UNIFIED_KV_PEER_FETCH_COPY_MODE": "6"}, "COPY_MODE=9"),
+        ({"UNIFIED_KV_EVICTION_POLICY": "lru"}, "EVICTION_POLICY=hot"),
+        ({"UNIFIED_KV_HOT_MAX_SWAPS": "0"}, "HOT_MAX_SWAPS > 0"),
+        ({"UNIFIED_KV_CONSERVE_POOL": "0"}, "CONSERVE_POOL=1"),
+        (
+            {"UNIFIED_KV_PEER_FETCH": "0", "UNIFIED_KV_CONSERVE_POOL": "0"},
+            "UNIFIED_KV_PEER_FETCH=1",
+        ),
+    ],
+)
+def test_token_staging_requires_its_prerequisites(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        get_unified_kv_config({**_TOKEN_STAGING_CONSUMER_ENV, **overrides})
+
+
+def test_token_staging_is_inert_on_producer():
+    config = get_unified_kv_config(
+        {
+            **_TOKEN_STAGING_CONSUMER_ENV,
+            "UNIFIED_KV_ROLE": "producer",
+            "UNIFIED_KV_EVICTION_POLICY": "lru",
+        }
+    )
+    assert config.staging_addressing == "token"
+    assert not config.token_staging
 
 
 def test_hot_eviction_policy_is_inert_on_producer():
@@ -1006,3 +1265,35 @@ def test_full_local_policy_keeps_default_full_cudagraph(
     VllmConfig._maybe_override_unified_kv_cudagraph_mode(config)
 
     assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, False),
+        ({"UNIFIED_KV": "1", "UNIFIED_KV_ROLE": "consumer"}, True),
+        ({"UNIFIED_KV": "1", "UNIFIED_KV_ROLE": "producer"}, False),
+        (
+            {
+                "UNIFIED_KV": "1",
+                "UNIFIED_KV_ROLE": "consumer",
+                "UNIFIED_KV_WARM_POLICY": "all",
+            },
+            False,
+        ),
+    ],
+)
+def test_dsv32_breakable_cudagraph_follows_split_decode(monkeypatch, env, expected):
+    import vllm.config.vllm as vllm_config
+
+    for name in ("UNIFIED_KV", "UNIFIED_KV_ROLE", "UNIFIED_KV_WARM_POLICY"):
+        monkeypatch.delenv(name, raising=False)
+    env = {
+        "UNIFIED_KV_PEER_FETCH": "1",
+        "UNIFIED_KV_PAGE_PLACEMENT": "worker",
+        "UNIFIED_KV_WARM_POLICY": "score_topk",
+        **env,
+    }
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert vllm_config._unified_kv_split_decode() is expected

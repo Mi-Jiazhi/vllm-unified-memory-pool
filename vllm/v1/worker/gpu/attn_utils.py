@@ -208,11 +208,17 @@ def _reshape_attention_kv_cache(
     if packing is not None:
         offset, block_stride = packing
         assert inv_order[0] == 0
+        # Packed pages are stored in the physical layout (``stride_order``).
+        # View that layout first, then permute back to the logical NHD shape
+        # ``get_kv_cache_shape`` returns — the same physical→logical step as
+        # the non-packed path. Viewing the logical shape here left NIXL's
+        # HND pages as HND after the permute, so FlashAttention read the
+        # page axis as ``num_heads_k``.
         page_bytes = prod(kv_cache_shape[1:]) * get_dtype_size(dtype)
         kv_cache = (
             kv_raw_tensor.view(-1, block_stride)[:, offset : offset + page_bytes]
             .view(dtype)
-            .view(kv_cache_shape)
+            .view(permuted_kv_cache_shape)
         )
     elif kv_cache_spec.page_size_padded is not None:
         # Use a strided view to skip the padding between physical pages.

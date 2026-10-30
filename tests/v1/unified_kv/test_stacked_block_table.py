@@ -1187,6 +1187,7 @@ def _make_padding_runner(mgbt):
         requests={req_id: SimpleNamespace(request_generation=0) for req_id in req_ids},
         dcp_world_size=1,
         _get_unified_kv_worker_lru=lambda: None,
+        _get_unified_kv_token_buffer=lambda: None,
         _get_encoder_seq_lens=lambda *args, **kwargs: (None, None),
     )
     return runner
@@ -1255,6 +1256,64 @@ def test_incremental_runner_enables_only_audited_consumers(monkeypatch, mode):
     compressor = object.__new__(CompressorMetadataBuilder)
     unreviewed = object.__new__(UnreviewedBuilder)
     builders = [[main], [swa], [compressor], [unreviewed], [main, compressor]]
+    runner = _incremental_commit_runner(monkeypatch, mode, mgbt, builders)
+    GPUModelRunner._configure_incremental_block_table_commit(runner)
+    enabled = mode in ("consumer", "auto-consumer")
+    assert [table.incremental_commit for table in mgbt.block_tables] == [
+        enabled,
+        enabled,
+        False,
+        False,
+        False,
+    ]
+    mgbt[0].use_hybrid_blocks = True
+    GPUModelRunner._configure_incremental_block_table_commit(runner)
+    assert not mgbt[0].incremental_commit
+
+
+def test_incremental_runner_enables_dsv32_consumers(monkeypatch):
+    from vllm.models.deepseek_v4.compressor import CompressorMetadataBuilder
+    from vllm.v1.attention.backends.mla.flashmla_sparse import (
+        FlashMLASparseMetadataBuilder,
+    )
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadataBuilder,
+    )
+
+    def indexer(compress_ratio):
+        builder = object.__new__(DeepseekV32IndexerMetadataBuilder)
+        builder.compress_ratio = compress_ratio
+        return builder
+
+    mgbt = _make_multi_group_block_table(None)
+    sparse_mla = object.__new__(FlashMLASparseMetadataBuilder)
+    compressor = object.__new__(CompressorMetadataBuilder)
+    builders = [
+        [indexer(1)],
+        [sparse_mla],
+        [sparse_mla],
+        [indexer(4)],
+        [sparse_mla, compressor],
+    ]
+    runner = _incremental_commit_runner(monkeypatch, "consumer", mgbt, builders)
+    GPUModelRunner._configure_incremental_block_table_commit(runner)
+    assert [table.incremental_commit for table in mgbt.block_tables] == [
+        True,
+        True,
+        True,
+        False,
+        False,
+    ]
+    # A steady decode step's padding rows do not count as copied rows, so the
+    # deferred writeback retirement before the commit is skipped.
+    mgbt.commit_block_table(NUM_REQS)
+    for table in mgbt.block_tables[:3]:
+        table.mark_dirty(NUM_REQS - 1, NUM_REQS)
+    assert not mgbt.commit_copies_rows({0, 1, 2}, NUM_REQS - 1)
+    assert mgbt.commit_copies_rows({3}, NUM_REQS - 1)
+
+
+def _incremental_commit_runner(monkeypatch, mode, mgbt, builders):
     config = SimpleNamespace(
         split_attention_enabled=mode not in ("disabled", "producer"),
         role=(
@@ -1280,18 +1339,7 @@ def test_incremental_runner_enables_only_audited_consumers(monkeypatch, mode):
             [SimpleNamespace(metadata_builders=group)] for group in builders
         ],
     )
-    GPUModelRunner._configure_incremental_block_table_commit(runner)
-    enabled = mode in ("consumer", "auto-consumer")
-    assert [table.incremental_commit for table in mgbt.block_tables] == [
-        enabled,
-        enabled,
-        False,
-        False,
-        False,
-    ]
-    mgbt[0].use_hybrid_blocks = True
-    GPUModelRunner._configure_incremental_block_table_commit(runner)
-    assert not mgbt[0].incremental_commit
+    return runner
 
 
 def test_incremental_prewarm_loads_strided_family_copy(h2d_copy_calls):

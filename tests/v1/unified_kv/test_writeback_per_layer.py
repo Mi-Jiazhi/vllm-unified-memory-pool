@@ -14,10 +14,12 @@ writeback (page namespaces are per-layer).
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from vllm.v1.unified_kv.peer_fetch import PeerFetchGeometry, PeerFetchSession
 from vllm.v1.unified_kv.replacement import (
     PendingRemapCoordinator,
     PendingRemapKey,
@@ -74,6 +76,35 @@ class _FakeSession:
 
     def retire(self, slot: int) -> None:
         self.inflight.pop(slot, None)
+
+
+@pytest.mark.parametrize(
+    ("tokens_per_page", "token_bytes"),
+    [(16, 584), (64, 656)],
+    ids=["deepseek_v4_page16", "deepseek_v32_page64"],
+)
+def test_scratch_token_width_follows_page_geometry(tokens_per_page, token_bytes):
+    payload = tokens_per_page * token_bytes
+    session = SimpleNamespace(
+        _geometry=PeerFetchGeometry(
+            storage_block_size=tokens_per_page,
+            payload_bytes=payload,
+            destination_slot_bytes=payload,
+        )
+    )
+    assert PeerFetchSession.writeback_token_bytes.fget(session) == token_bytes
+
+
+def test_scratch_token_width_rejects_partial_rows():
+    session = SimpleNamespace(
+        _geometry=PeerFetchGeometry(
+            storage_block_size=64,
+            payload_bytes=64 * 656 + 8,
+            destination_slot_bytes=64 * 656 + 8,
+        )
+    )
+    with pytest.raises(RuntimeError, match="whole number"):
+        PeerFetchSession.writeback_token_bytes.fget(session)
 
 
 # --- per-layer slot reservation ---------------------------------------- #

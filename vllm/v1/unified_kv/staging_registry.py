@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol
 
+from vllm.v1.unified_kv.policy import is_sparse_main_spec, is_token_sparse_mla_spec
 from vllm.v1.unified_kv.replacement import (
     PendingRemapCoordinator,
     ReplacementScratchArena,
@@ -21,12 +22,13 @@ from vllm.v1.unified_kv.staging import (
     StagingArena,
     WorkerStagingWorkspace,
     compute_staging_geometry,
-    max_decode_rows_per_step,
+    worker_workspace_layout,
 )
 from vllm.v1.unified_kv.staging_fetch import StagingPageGeometry
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.unified_kv.config import UnifiedKVConfig
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +118,49 @@ _registered_arena: StagingArena | WorkerStagingWorkspace | None = None
 _registered_scratch: ReplacementScratchArena | None = None
 
 
+# UKV_MAX_PAGES_PER_REQUEST in the peer-fetch engine and kMaxPages in the
+# worker LRU, which ignores pages beyond it.
+_MAX_PAGES_PER_REQUEST = 8192
+
+
+def _is_staged_spec(spec) -> bool:
+    """DeepSeek V4 stages every C4 layer; other sparse models their main cache."""
+    return getattr(spec, "compress_ratio", 1) == 4 or is_sparse_main_spec(spec)
+
+
+def _resolve_staging_units(units: int, partitions: int, staged_specs) -> int:
+    """Worker workspace partitions for ``UNIFIED_KV_STAGING_UNITS`` (0: auto).
+
+    Only the sparse MLA split decoder sizes its claims to the step, so only
+    it gets finer partitions by default: two per event, which keeps a typical
+    step's run-ahead at twice the event count in the same memory.
+    """
+    if units:
+        return units
+    if partitions > 1 and all(is_token_sparse_mla_spec(s) for s in staged_specs):
+        return 2 * partitions
+    return partitions
+
+
+def resolve_staging_index_topk(hf_text_config, tensor_parallel_size: int) -> int:
+    """Return the most pages one decode query row of a partial layer selects.
+
+    Token-level sparse MLA exposes ``index_topk``; block-sparse attention
+    selects ``sparse_topk_blocks`` pages for each index head local to the rank.
+    """
+    index_topk = getattr(hf_text_config, "index_topk", None)
+    if index_topk is not None:
+        return int(index_topk)
+    sparse_cfg = getattr(hf_text_config, "sparse_attention_config", None)
+    if sparse_cfg is None:
+        raise ValueError(
+            "Unified KV partial residency needs index_topk or "
+            "sparse_attention_config to size the staging arena."
+        )
+    local_heads = max(1, sparse_cfg["sparse_num_index_heads"] // tensor_parallel_size)
+    return int(sparse_cfg["sparse_topk_blocks"]) * local_heads
+
+
 def get_registered_staging_bytes() -> int:
     """Return bytes reserved by registered Unified KV staging arenas."""
     return _registered_arena_bytes
@@ -127,11 +172,13 @@ def get_registered_replacement_scratch_bytes() -> int:
 
 
 def resolve_staging_decode_rows(vllm_config: VllmConfig) -> int:
-    """Return the decode rows the staging arena must cover.
+    """Return the decode requests the staging arena must cover.
 
     UNIFIED_KV_STAGING_MAX_DECODE_ROWS when set, else the largest decode batch
-    the scheduler may admit. The memory reservation and the registered arena
-    must both size from this, or the reservation under-counts.
+    the scheduler may admit. CUDA graph padding is not counted: each step's
+    eligibility bound sums the real requests' own pages or rows, and a padded
+    request has none. The memory reservation and the registered arena must
+    both size from this, or the reservation under-counts.
     """
     from vllm.v1.unified_kv.config import get_unified_kv_config
 
@@ -139,13 +186,94 @@ def resolve_staging_decode_rows(vllm_config: VllmConfig) -> int:
     if configured:
         return configured
     scheduler_config = vllm_config.scheduler_config
-    return max_decode_rows_per_step(
-        max_num_seqs=scheduler_config.max_num_seqs,
-        max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
-        decode_query_len=1 + vllm_config.num_speculative_tokens,
-        cudagraph_capture_sizes=(
-            vllm_config.compilation_config.cudagraph_capture_sizes or ()
+    return max(
+        1,
+        min(
+            scheduler_config.max_num_seqs,
+            scheduler_config.max_num_batched_tokens
+            // (1 + vllm_config.num_speculative_tokens),
         ),
+    )
+
+
+def staging_addressing_kwargs(config) -> dict[str, Any]:
+    """compute_staging_geometry's addressing arguments for ``config``; the
+    registration and the reservation estimate must pass the same ones."""
+    if config is None or not getattr(config, "token_staging", False):
+        return {}
+    return {
+        "addressing": "token",
+        "full_pages_per_request": config.hot_max_swaps,
+    }
+
+
+def auto_staging_addressing(
+    config: UnifiedKVConfig, kv_cache_specs: Iterable[object]
+) -> tuple[str, str, str | None]:
+    """Resolve ``staging_addressing="auto"`` for one consumer worker.
+
+    DeepSeek V4 stages token-addressed when the prerequisites hold, switching
+    an unset eviction policy to hot; everything else stays page-addressed.
+
+    Returns:
+        ``(staging_addressing, eviction_policy, reason)``; ``reason`` says why
+        a DeepSeek V4 consumer stays page-addressed, else None.
+    """
+    from vllm.v1.unified_kv.peer_fetch import ROW_LAYOUT_DSV4
+
+    if config.staging_addressing != "auto":
+        return config.staging_addressing, config.eviction_policy, None
+    main_specs = [spec for spec in kv_cache_specs if is_sparse_main_spec(spec)]
+    if not main_specs or any(
+        getattr(spec, "model_version", None) != "deepseek_v4" for spec in main_specs
+    ):
+        return "page", config.eviction_policy, None
+    policy = config.eviction_policy if config.eviction_policy_explicit else "hot"
+    missing = config.token_staging_missing(policy)
+    if config.peer_fetch_use_tma is False:
+        missing.append("UNIFIED_KV_PEER_FETCH_USE_TMA=1")
+    if any(int(spec.storage_block_size) != ROW_LAYOUT_DSV4[0] for spec in main_specs):
+        missing.append(f"UNIFIED_KV_CSA_STORAGE_PAGE_SIZE={ROW_LAYOUT_DSV4[0]}")
+    if missing:
+        return "page", config.eviction_policy, ", ".join(missing)
+    return "token", policy, None
+
+
+def resolve_staging_addressing(kv_cache_specs: Mapping[str, object]) -> None:
+    """Fix this worker's ``staging_addressing="auto"`` for the process.
+
+    Every reader (the memory reservation, the worker LRU, the peer-fetch
+    registration, the arena, the decode path) sees the resolved config, so
+    this runs before the first of them. A no-op once resolved, on producers
+    and without split attention.
+    """
+    from vllm.v1.unified_kv.config import (
+        get_unified_kv_config,
+        override_unified_kv_config,
+    )
+
+    config = get_unified_kv_config()
+    if (
+        config.staging_addressing != "auto"
+        or config.role != "consumer"
+        or not config.split_attention_enabled
+    ):
+        return
+    addressing, policy, reason = auto_staging_addressing(
+        config, kv_cache_specs.values()
+    )
+    if reason is not None:
+        logger.warning(
+            "Unified KV staging stays page-addressed on DeepSeek V4: token "
+            "addressing needs %s. Set UNIFIED_KV_STAGING_ADDRESSING=page to "
+            "silence this.",
+            reason,
+        )
+    override_unified_kv_config(staging_addressing=addressing, eviction_policy=policy)
+    logger.info(
+        "Unified KV staging addressing auto -> %s, eviction policy %s.",
+        addressing,
+        policy,
     )
 
 
@@ -156,9 +284,12 @@ def estimate_csa_staging_reserved_bytes(
     index_topk: int,
     staging_max_bytes: int | None,
     max_decode_rows: int = 16,
+    num_speculative_tokens: int = 0,
     replacement_enabled: bool = False,
     replacement_scratch_pages: int = 0,
     partitions: int = 1,
+    units: int = 0,
+    addressing: dict[str, Any] | None = None,
 ) -> int:
     """Estimate Unified KV staging bytes before KV-cache allocation.
 
@@ -174,13 +305,14 @@ def estimate_csa_staging_reserved_bytes(
             reservation is subtracted from the KV-cache budget, so the
             unreserved remainder was taken from memory already handed to the
             KV cache.
+        units: Partitions the worker workspace is split into (0: auto, see
+            :func:`_resolve_staging_units`).
+        addressing: :func:`staging_addressing_kwargs` of the registration.
     """
     if partitions < 1:
         raise ValueError(f"partitions must be positive, got {partitions}.")
-    c4a_specs = [
-        spec
-        for spec in kv_cache_specs.values()
-        if getattr(spec, "compress_ratio", 1) == 4
+    c4a_specs: list[Any] = [
+        spec for spec in kv_cache_specs.values() if _is_staged_spec(spec)
     ]
     if not c4a_specs:
         return 0
@@ -196,13 +328,24 @@ def estimate_csa_staging_reserved_bytes(
         index_topk=index_topk,
         staging_max_bytes=staging_max_bytes,
         max_decode_rows=max_decode_rows,
+        num_speculative_tokens=num_speculative_tokens,
+        **(addressing or {}),
     )
-    scratch_bytes = (
-        replacement_scratch_pages * storage_block_size * 584
-        if replacement_enabled
-        else 0
+    scratch_bytes = 0
+    if replacement_enabled:
+        token_bytes = max(
+            int(spec.real_page_size_bytes) // int(spec.storage_block_size)
+            for spec in c4a_specs
+        )
+        scratch_bytes = replacement_scratch_pages * storage_block_size * token_bytes
+    if partitions == 1 and not units:
+        return geometry.total_bytes + scratch_bytes
+    workspace_pages, _ = worker_workspace_layout(
+        geometry.capacity_pages,
+        partitions,
+        _resolve_staging_units(units, partitions, c4a_specs),
     )
-    return geometry.total_bytes * partitions + scratch_bytes
+    return workspace_pages * geometry.page_bytes + scratch_bytes
 
 
 def register_staging_provider(
@@ -296,6 +439,11 @@ def publish_flag_slot_count() -> int:
     which need not exist yet when the fused graphs are captured.
     """
     return len(_registry)
+
+
+def staging_provider_names() -> list[str]:
+    """Layer names with a staging provider, in registration order."""
+    return list(_registry)
 
 
 def has_staging_provider(layer_name: str) -> bool:
@@ -400,11 +548,13 @@ def _create_pending_remap_coordinator(
             raise RuntimeError("session already has a reference writeback coordinator")
         if getattr(session, "_closed", False):
             raise RuntimeError("writeback session is not open")
+        buffer = session.writeback_scratch_cache()
         scratch = ReplacementScratchArena(
             num_slots=session.writeback_scratch_pages,
             storage_block_size=storage_block_size,
+            payload_width=int(buffer.shape[-1]),
             device=device,
-            buffer=session.writeback_scratch_cache(),
+            buffer=buffer,
         )
         coordinator = PendingRemapCoordinator(scratch)
         if native_ledger:
@@ -446,10 +596,10 @@ def register_csa_staging_providers(
     backend_duplicate_sink: Callable[[int], None] | None = None,
     retention_enabled: bool = True,
     worker_page_placement: bool = False,
+    num_speculative_tokens: int = 0,
 ) -> int:
     """Register one lightweight provider per C4A layer over one shared arena."""
     from vllm.v1.unified_kv.config import get_unified_kv_config
-
     from vllm.v1.unified_kv.staging_provider import UnifiedKVStagingProvider
 
     if worker_page_placement and retention_enabled:
@@ -458,7 +608,7 @@ def register_csa_staging_providers(
     layer_specs: list[tuple[object, str, object]] = []
     for group in csa_groups:
         spec = group.kv_cache_spec
-        if getattr(spec, "compress_ratio", 1) != 4:
+        if not _is_staged_spec(spec):
             continue
         for layer_name in group.layer_names:
             pool = kv_caches.get(layer_name)
@@ -477,6 +627,34 @@ def register_csa_staging_providers(
     csa_main_block_size = min(
         int(group.kv_cache_spec.block_size) for group, _, _ in layer_specs
     )
+    max_logical_pages = -(-max_model_len // csa_main_block_size)
+    if max_logical_pages > _MAX_PAGES_PER_REQUEST:
+        raise ValueError(
+            f"max_model_len={max_model_len} spans {max_logical_pages} pages of "
+            f"{csa_main_block_size} tokens; Unified KV partial residency tracks "
+            f"at most {_MAX_PAGES_PER_REQUEST} pages per request."
+        )
+    # Only the worker workspace stages token-addressed (the config requires
+    # worker placement for it).
+    unified_config = get_unified_kv_config() if worker_page_placement else None
+    if getattr(unified_config, "token_staging", False):
+        from vllm.v1.unified_kv.token_buffer import (
+            SCALE_BYTES,
+            VALUE_BYTES,
+            row_layout_for_spec,
+        )
+
+        # The copy engine stages the sparse main caches only (the DeepSeek
+        # V4 C4 indexer caches register here too, but are never fetched).
+        if any(
+            row_layout_for_spec(group.kv_cache_spec) != (VALUE_BYTES, SCALE_BYTES)
+            for group, _, _ in layer_specs
+            if is_sparse_main_spec(group.kv_cache_spec)
+        ):
+            raise ValueError(
+                "UNIFIED_KV_STAGING_ADDRESSING=token supports DeepSeek V4 pages "
+                "only (the copy_mode 9 two-segment row engine)."
+            )
     geometry = compute_staging_geometry(
         page_bytes=slot_bytes,
         storage_block_size=storage_block_size,
@@ -485,6 +663,8 @@ def register_csa_staging_providers(
         index_topk=index_topk,
         staging_max_bytes=staging_max_bytes,
         max_decode_rows=max_decode_rows,
+        num_speculative_tokens=num_speculative_tokens,
+        **staging_addressing_kwargs(unified_config),
     )
     # The arena is reused sequentially by CSA layers.  Its capacity only needs
     # to cover one layer event, not the entire configured byte cap.  Keeping
@@ -512,14 +692,31 @@ def register_csa_staging_providers(
         # estimate_csa_staging_reserved_bytes below reserves against the same
         # number; reading it twice from two places is how the reservation came
         # to under-count by (N-1) arenas.
-        partitions = get_unified_kv_config().staging_partitions
-        workspace_geometry = replace(
-            geometry, capacity_pages=geometry.capacity_pages * partitions
+        config = get_unified_kv_config()
+        staged_specs = [group.kv_cache_spec for group, _, _ in layer_specs]
+        workspace_pages, units = worker_workspace_layout(
+            geometry.capacity_pages,
+            config.staging_partitions,
+            _resolve_staging_units(
+                config.staging_units, config.staging_partitions, staged_specs
+            ),
         )
+        if units * geometry.capacity_pages > workspace_pages and (
+            geometry.token_rows
+            or not all(is_token_sparse_mla_spec(spec) for spec in staged_specs)
+        ):
+            # Only the sparse MLA split decoder sizes its claims; the other
+            # staged decoders assume one partition holds any event.
+            raise ValueError(
+                "UNIFIED_KV_STAGING_UNITS above UNIFIED_KV_STAGING_PARTITIONS "
+                "is supported by the DeepSeek V3.2 sparse MLA decoder with "
+                "page-addressed staging only."
+            )
+        workspace_geometry = replace(geometry, capacity_pages=workspace_pages)
         _registered_arena = WorkerStagingWorkspace(
             workspace_geometry,
             device=first_pool.device,
-            partitions=partitions,
+            partitions=units,
         )
     else:
         _registered_arena = StagingArena(
@@ -665,6 +862,18 @@ def register_csa_staging_providers(
             )
         register_staging_provider(layer_name, provider)
         registered += 1
+        if registered == 1 and geometry.token_rows:
+            # The plan buffers are shared by every layer over the arena.
+            provider.preallocate_plan_buffers(first_pool.device)
+    if get_unified_kv_config().token_buffer_enabled:
+        from vllm.v1.unified_kv.token_buffer import register_token_buffer_layer
+
+        # DeepSeek V4 registers its CSA layers at model construction. The
+        # sparse MLA split decoder is built on its first decode, after the
+        # buffer directory is sized, so its layers register here.
+        for group, layer_name, _ in layer_specs:
+            if is_token_sparse_mla_spec(group.kv_cache_spec):
+                register_token_buffer_layer(layer_name)
     # Registration is repeated during profiling/warmup.  The registry owns
     # one shared arena for the current KV-cache initialization, so account the
     # current allocation rather than accumulating stale generations.
@@ -677,12 +886,18 @@ def register_csa_staging_providers(
             lambda entry: _registry[entry.key.layer_name].evict_retained(entry)
         )
     logger.info(
-        "Registered %d Unified KV C4A staging providers over one arena: "
-        "%d decode rows x %d pages, %.1f MiB per event, %.1f MiB total.",
+        "Registered %d Unified KV C4A staging providers over one %s-addressed "
+        "arena: %d decode rows x %d %s, %.1f MiB per event, %.1f MiB total "
+        "(%d partitions).",
         registered,
+        geometry.addressing,
         max_decode_rows,
-        geometry.max_pages_per_request,
+        geometry.max_rows_per_request
+        if geometry.token_rows
+        else geometry.max_pages_per_request,
+        "rows" if geometry.token_rows else "pages",
         geometry.total_bytes / (1 << 20),
         arena.total_bytes / (1 << 20),
+        getattr(arena, "partitions", 1),
     )
     return registered

@@ -592,6 +592,60 @@ def _pad_request_sequences(swa_metadata, num_decodes, compress_ratio=1):
     return result
 
 
+_staging_rows_memo: tuple | None = None
+
+
+def _step_staging_rows_bound(
+    seq_lens_cpu, rows_per_request, topk, page_block, compress_ratio, full_pages
+) -> int:
+    """step_staging_rows_bound over the compressed lengths, once per step:
+    every CSA layer of a step passes the same per-step tuple."""
+    global _staging_rows_memo
+    key = (rows_per_request, topk, page_block, compress_ratio, full_pages)
+    memo = _staging_rows_memo
+    if memo is not None and memo[0] is seq_lens_cpu and memo[1] == key:
+        return memo[2]
+    from vllm.v1.unified_kv.staging_provider import step_staging_rows_bound
+
+    bound = step_staging_rows_bound(
+        [-(-int(n) // compress_ratio) for n in seq_lens_cpu],
+        rows_per_request,
+        topk,
+        page_block,
+        # Every page whole (-1) widens all of them.
+        full_pages if full_pages >= 0 else rows_per_request * topk,
+    )
+    _staging_rows_memo = (seq_lens_cpu, key, bound)
+    return bound
+
+
+_miss_pages_memo: tuple | None = None
+
+
+def _step_miss_page_bound(
+    seq_lens_cpu, rows_per_request, topk, page_block, compress_ratio
+) -> int:
+    """step_miss_page_bound over the compressed lengths, once per step: the
+    page-addressed counterpart of _step_staging_rows_bound. CUDA graph
+    padding requests have length 0, so the arena only has to cover the real
+    ones."""
+    global _miss_pages_memo
+    key = (rows_per_request, topk, page_block, compress_ratio)
+    memo = _miss_pages_memo
+    if memo is not None and memo[0] is seq_lens_cpu and memo[1] == key:
+        return memo[2]
+    from vllm.v1.unified_kv.staging_provider import step_miss_page_bound
+
+    bound = step_miss_page_bound(
+        [-(-int(n) // compress_ratio) for n in seq_lens_cpu],
+        rows_per_request,
+        topk,
+        page_block,
+    )
+    _miss_pages_memo = (seq_lens_cpu, key, bound)
+    return bound
+
+
 class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
     """FlashMLA sparse MLA attention layer for DeepSeek V4 (CUDA)."""
 
@@ -2332,6 +2386,20 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # consumed through the fused graph's flag spin, so the publish thread
         # serves exactly the prefused layers; everyone else publishes inline.
         backend_publish = prefused and self._backend_publish_ok()
+        # With row-masked fetches (copy_mode 9) only the pages admission may
+        # install need to be staged whole. Only the conserved plan's native
+        # planner admits by the whole-page flags, and the hot planner only
+        # ever takes the hot_max_swaps hottest misses; every other admission
+        # path copies any miss page, so there each is staged whole.
+        hot_max_swaps = getattr(unified_kv_config, "hot_max_swaps", 0)
+        if (
+            plan_pipeline is not None
+            and getattr(unified_kv_config, "eviction_policy", "lru") == "hot"
+            and hot_max_swaps > 0
+        ):
+            full_pages_per_request = hot_max_swaps
+        else:
+            full_pages_per_request = -1
         submit_kwargs = dict(
             req_ids=req_ids,
             is_valid=is_valid,
@@ -2353,7 +2421,29 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 swa_metadata, "unified_kv_token_request_generations", None
             ),
             backend_publish=backend_publish,
+            full_pages_per_request=full_pages_per_request,
         )
+        if seq_lens_cpu is not None and getattr(
+            unified_kv_config, "token_staging", False
+        ):
+            submit_kwargs["step_row_bound"] = _step_staging_rows_bound(
+                seq_lens_cpu,
+                num_decode_tokens // max(num_decodes, 1),
+                topk_indices.shape[-1],
+                block_size,
+                self.compress_ratio,
+                full_pages_per_request,
+            )
+        elif seq_lens_cpu is not None:
+            # One workspace partition holds any event here (the registry
+            # refuses finer staging units), so no staging_units claim.
+            submit_kwargs["step_page_bound"] = _step_miss_page_bound(
+                seq_lens_cpu,
+                num_decode_tokens // max(num_decodes, 1),
+                topk_indices.shape[-1],
+                block_size,
+                self.compress_ratio,
+            )
         try:
             prepared = self._remote_staging_provider.submit(**submit_kwargs)
         except TypeError as exc:
@@ -2366,6 +2456,9 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             submit_kwargs.pop("token_request_ids", None)
             submit_kwargs.pop("token_request_generations", None)
             submit_kwargs.pop("backend_publish", None)
+            submit_kwargs.pop("full_pages_per_request", None)
+            submit_kwargs.pop("step_row_bound", None)
+            submit_kwargs.pop("step_page_bound", None)
             # A provider that predates the field cannot publish on the
             # backend thread anyway; drop the P-domain intent with it.
             backend_publish = False
