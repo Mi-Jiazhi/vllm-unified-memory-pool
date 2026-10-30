@@ -160,21 +160,23 @@ done
 
 **为什么要复制：** 加载器的查找顺序是先找 `vllm._unified_kv_lru`，再找站点包里的 `unified_kv_lru`，最后才回落到源码目录。只做 `--inplace` 时运行的仍是站点包里的旧副本，而且没有任何报错。以后改了任何一个 `.cu`，都要重复"编译 → 复制 → 核对 md5"；A/B 实验进行期间不要复制，正在运行的进程映射着那个文件。
 
-**P 端 MPS worker 和 D worker 必须加载同一份 `unified_kv_peer_fetch`。** 按需取页的两端是不同的进程：D worker 是消费者，P 端在 MPS 下跑常驻拷贝内核的 worker 是生产者。两边各自加载这个扩展，通过一块共享显存里的请求块（`FetchRequest`）交换缺页计划。copy mode 9 给请求块里的每个缺页加了一个 64 位行掩码，请求块的大小和布局都变了，协议版本 `UKV_PEER_FETCH_ABI_VERSION` 也随之从 3 升到 4。配对握手会比较协议版本和请求块大小，两边不一致时不会报错退出，而是拒绝这次配对：P 的日志里出现 `Unified KV peer fetch registration from ... refused: ABI mismatch`，或者 `... failed to start`，异常里带 `FetchRequest size disagrees between parent and child`；两边都还是旧扩展时握手能通过，但旧扩展不认识 mode 9，同样以 `failed to start` 结束，异常里是 `copy_mode must be 0 (legacy) ...`。之后 decode 退回主机中转的取页路径，结果仍然正确，但 TPOT 会明显变差。所以：
+**P 端 MPS worker 和 D worker 必须加载同一份 `unified_kv_peer_fetch`。** 按需取页的两端是不同的进程：D worker 是消费者，P 端在 MPS 下跑常驻拷贝内核的 worker 是生产者。两边各自加载这个扩展，通过一块共享显存里的请求块（`FetchRequest`）交换缺页计划。copy mode 9 给请求块里的每个缺页加了一个行掩码，协议版本 `UKV_PEER_FETCH_ABI_VERSION` 从 3 升到 4；按 token 编址的 staging（见下文）又给每个缺页加了起始行 `staging_rows`，协议版本升到 5。请求块的大小和布局每次都随之改变。配对握手会比较协议版本和请求块大小，两边不一致时不会报错退出，而是拒绝这次配对：P 的日志里出现 `Unified KV peer fetch registration from ... refused: ABI mismatch`，或者 `... failed to start`，异常里带 `FetchRequest size disagrees between parent and child`；两边都还是旧扩展时握手能通过，但旧扩展不认识 mode 9，同样以 `failed to start` 结束，异常里是 `copy_mode must be 0 (legacy) ...`。按页编址（默认）时，之后 decode 退回主机中转的取页路径，结果仍然正确，但 TPOT 会明显变差；按 token 编址时没有这条回退，D 端拒绝配对后直接报错。所以：
 
-- `unified_kv_peer_fetch` 和 `unified_kv_lru` 要一起重编、一起复制。mode 9 下只有整页暂存的页才能被换入驻留池，这条准入规则实现在 `unified_kv_lru` 里；旧的 `lru` 不认识行掩码参数，第一次准入就会报错。
+- `unified_kv_peer_fetch` 和 `unified_kv_lru` 要一起重编、一起复制。mode 9 下只有整页暂存的页才能被换入驻留池，这条准入规则实现在 `unified_kv_lru` 里，按 token 编址时整页的暂存槽位也由它按整页序号算出；旧的 `lru` 不认识这些参数，第一次准入就会报错。
 - 复制之前先停掉所有 P/D 进程，复制之后两边一起重启，不要只重启一边。
-- 起服务后到 `decode.log` 里确认每个 decode rank 都有 `Unified KV peer fetch READY`，并且 `caps` 里的 `copy_mode` 符合预期（见下一条）。
+- 起服务后到 `decode.log` 里确认每个 decode rank 都有 `Unified KV peer fetch READY`，并且 `caps` 里的 `copy_mode`、`row_layout`、`staging_addressing` 符合预期（见下一条）。
 
 **copy mode 环境变量 `UNIFIED_KV_PEER_FETCH_COPY_MODE`。** 它选择 P 端常驻拷贝内核的拷贝路径，只在 P（prefill）进程读取；D 端通过 READY 握手得知 P 实际采用的档位，不需要单独设置。
 
 | 取值 | 含义 |
 | --- | --- |
-| `9`（默认） | 按行掩码拷贝：缺页只拷贝 decode 这一步实际选中的词元行，紧凑排在暂存槽开头。只有整页暂存的页能被换入驻留池，因此整页拷贝的数量跟随换页配置：`UNIFIED_KV_EVICTION_POLICY=hot` 且 `UNIFIED_KV_HOT_MAX_SWAPS=K>0`（默认 4）时，每个请求选中词元最多的 K 个缺页整页拷贝；`lru` 或 `hot` 不限换页数时，缺页全部整页拷贝；没有换页时全部按行拷贝。只适用于 64 词元 × 656 字节的页（DeepSeek V3.2 / GLM-5 的 `fp8_ds_mla` 主缓存），其他页几何（包括 DeepSeek-V4-Flash）自动退回 6，P 的日志会打印一条 `copy_mode 9 needs 41984-byte pages ... using copy_mode 6` |
-| `6` | 整页拷贝（mode 9 之前的默认值）。要回到旧行为时设 `UNIFIED_KV_PEER_FETCH_COPY_MODE=6` |
+| `9`（默认） | 按行掩码拷贝：缺页只拷贝 decode 这一步实际选中的词元行，紧凑排在暂存区里。只有整页暂存的页能被换入驻留池，因此整页拷贝的数量跟随换页配置：`UNIFIED_KV_EVICTION_POLICY=hot` 且 `UNIFIED_KV_HOT_MAX_SWAPS=K>0`（默认 4）时，每个请求选中词元最多的 K 个缺页整页拷贝；`lru` 或 `hot` 不限换页数时，缺页全部整页拷贝，搬运字节与 mode 6 相同；DeepSeek V3.2 没有换页时全部按行拷贝。P 端按层的 KV spec 选择页布局，在 READY 的 `caps.row_layout` 里回报：DeepSeek V3.2 / GLM-5 的 64 词元 × 656 字节连续行是 `[64, 656, 0]`，DeepSeek V4（包括 Flash）的 16 词元 × (576 字节值 + 8 字节 scale) 两段式行是 `[16, 576, 8]`。其他页布局自动退回 6，P 的日志会打印一条 `copy_mode 9 has no row engine for ... pages of N bytes; using copy_mode 6.` |
+| `6` | 整页拷贝（mode 9 之前的默认值，也是 DeepSeek V4 在 `45aa992b8` 之前实际使用的档位）。要回到旧行为时设 `UNIFIED_KV_PEER_FETCH_COPY_MODE=6` |
 | `0` | 旧的同步逐页拷贝，作为排障时的回退开关。没有 TMA（非 sm90）时自动采用 |
 
 这个变量的取值不影响上面"两端必须同一份扩展"的要求：请求块布局由编译出的二进制决定，与运行时选哪一档无关。
+
+**staging 编址 `UNIFIED_KV_STAGING_ADDRESSING`（可选，默认 `page`）。** 它决定 D 端为每个取页事件预留的暂存区怎么排布。`page` 时每个缺页占一个整页槽位，预留量按最坏情况的缺页数算。`token` 时整页各占一个槽位，其余缺页的选中行紧凑排在后面，预留量按最坏情况的行数算：DeepSeek V4 Pro 上 8 分区的暂存区从 4.25 GB 降到 0.34 GB，省下的显存回到 KV 池。`token` 只支持 DeepSeek V4，并且要求 copy mode 9、`UNIFIED_KV_EVICTION_POLICY=hot` 且 `UNIFIED_KV_HOT_MAX_SWAPS>0`、`UNIFIED_KV_CONSERVE_POOL=1` 和 worker 页放置；缺一项会在启动时报错。READY 的 `caps` 里应看到 `'staging_addressing': 'token'`。完整说明见 `README_UNIFIED_KV.md` 的 copy mode 9 一节。
 
 ## 8. 下载模型和数据集
 
@@ -291,7 +293,9 @@ bash $E/run_round.sh $O/r1-nofull1 HOOK=$PWD/$E/gc_ab_hook UKV_GC_AB=1 UKV_GC_NO
 | `tpot_summary.py` | `n=128 TPOT median≈50ms`（验证机 50.05，原实验 49.99/49.73，同配置轮间漂移约 0.3ms） |
 | `runner.log` 的汇总 | `completed_requests: 128`、`failed_requests: 0`、每个请求 `completion_tokens` 都是 4480 |
 | `gc_account.py` | 4 个 worker 和调度进程在服务期 `gen2 n=0`；worker 内存约 7.2→7.5GB |
-| `decode.log` 启动阶段 | `ukv-gc-ab active ... no_full=True`，4 个 rank 都有 `Unified KV peer fetch READY (tma=True ...)`，其 `caps` 里 `'copy_mode': 6`（V4 页几何不适用 mode 9，按第 7 步自动退回 6） |
+| `decode.log` 启动阶段 | `ukv-gc-ab active ... no_full=True`，4 个 rank 都有 `Unified KV peer fetch READY (tma=True ...)`。`45aa992b8` 起其 `caps` 里是 `'copy_mode': 9, 'row_layout': [16, 576, 8], 'staging_addressing': 'page'`；验证机当时（`7df816aa60`）是 `'copy_mode': 6`，加上 `UNIFIED_KV_PEER_FETCH_COPY_MODE=6` 时也应是 6 |
+
+**关于 copy mode：** 上面的 50ms 基线是在 mode 6 下测的。`45aa992b8` 起 DeepSeek V4 默认走 mode 9。这一轮用的是 `lru` 换页，所以缺页仍全部整页拷贝，P 端搬运的字节与 mode 6 相同，但 D 端每层多一点行掩码的发布开销；新默认下这一轮的 TPOT 尚未重新验证。要严格复现基线，在 `run_round.sh` 末尾追加 `UNIFIED_KV_PEER_FETCH_COPY_MODE=6`（它会把 `KEY=VALUE` 透传给引擎环境），与上面的 `UNIFIED_KV_PD_DECODE_DEEP_GEMM=0` 一起使用。
 
 需要对照组时，按 README 用 `for arm in 0 1 1 0` 交替跑四轮（`UKV_GC_NO_FULL=$arm`）。
 
@@ -304,6 +308,7 @@ echo quit | CUDA_MPS_PIPE_DIRECTORY=/tmp/ukv-host-idle-mps/pipe nvidia-cuda-mps-
 ## 11. 常见问题
 
 - **起引擎就报 `CUDA-capable device(s) is/are busy or unavailable`，或 NCCL `unhandled cuda error`。** 上一轮收尾时 MPS 在某张卡上留下了粘滞错误，正常退出也可能发生。坏卡在 `nvidia-smi` 里显示约 3MiB，健康卡约 80MiB。确认没有引擎在跑（最大单卡显存 < 5000MiB）后，执行上面的 `quit`，再重新启动 MPS。`run_round.sh` 开跑前会对 8 张卡各做一次小计算，坏卡会在那一步被拦下。
+- **启动 P/D 的 shell 里导出了 `CUDA_MPS_PIPE_DIRECTORY`。** 启动脚本只给 P 端设置 MPS；如果 shell 里本来就导出了这个变量（例如为了手动起 MPS 或跑 kernel 测试），D 端也会继承它，挂到 P 端的 MPS server 上。DeepSeek V4 Pro 上这会让 ITL 普遍高约 2%；DeepSeek V3.2 上实测会撞上 MPS 的每设备连接数上限，起引擎时报 `CUDA-capable device(s) is/are busy or unavailable`，与上一条的报错一样。区分办法：MPS server 日志（`$MPS_ROOT/log/server.log`）里有 `Failed to accept new client. Reached maximum number of device connections` 的就是这种情况。起 P/D 之前先 `unset CUDA_MPS_PIPE_DIRECTORY CUDA_MPS_LOG_DIRECTORY`。
 - **单元测试不能在 MPS 下跑**（会死锁）。跑 pytest 时不要设置 `CUDA_MPS_PIPE_DIRECTORY`；跑完单测再起 P/D 之前，先把 MPS 重启一次。
 - **`.venv` 是真实目录而不是软链。** 老环境留下的 `.venv` 里没有 torch，直接用 `.venv/bin/python` 会报 `No module named 'torch'`。按第 4 步先把它改名挪开再建软链；在那之前，可以临时用 `/dockerdata/.vllm/bin/python` 代替。
 - **`decode.log` 有约 600MB。** 这是实验打开的写回边沿追踪和 admission 追踪日志（`UNIFIED_KV_WRITEBACK_EDGE_TRACE=1`、`UNIFIED_KV_ADMISSION_TRACE=1`），属于正常。判断 UCX 日志风暴要看 `rg -c UCX decode.log`：正常只有个位数，风暴轮是几十万行每秒的 `UCX DATA`，这种轮要作废重跑。
