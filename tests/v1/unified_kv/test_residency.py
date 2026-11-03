@@ -209,3 +209,63 @@ def test_staged_page_can_be_promoted_with_epoch_compare_and_swap():
     assert promoted.local_block_id == 12
     assert promoted.staging_slot is None
     assert promoted.fetch_epoch is None
+
+
+def test_initialize_absent_pages_matches_per_page_creation():
+    bulk = ResidencyStateStore()
+    single = ResidencyStateStore()
+    single.ensure_remote(_key(0), reason="r")
+    single.initialize_local(_key(1), 11, reason="l")
+    single.ensure_remote(_key(2), reason="r")
+
+    existing = bulk.initialize_absent_pages(
+        1,
+        "r0",
+        [REMOTE_PAGE_BLOCK_ID, 11, REMOTE_PAGE_BLOCK_ID],
+        remote_reason="r",
+        local_reason="l",
+    )
+
+    assert existing == []
+    assert bulk.snapshot() == single.snapshot()
+    assert bulk.trace(_key(1)) == single.trace(_key(1))
+
+
+def test_initialize_absent_pages_leaves_existing_pages_to_the_caller():
+    store = ResidencyStateStore()
+    store.initialize_local(_key(1), 11)
+
+    existing = store.initialize_absent_pages(
+        1, "r0", [12, REMOTE_PAGE_BLOCK_ID], start_page=1
+    )
+
+    assert existing == [1]
+    assert store.snapshot(_key(1)).local_block_id == 11
+    assert store.snapshot(_key(2)).state == PageResidencyState.REMOTE
+
+
+def test_request_index_isolates_requests_and_namespaces():
+    store = ResidencyStateStore()
+    store.initialize_absent_pages(1, "r0", [REMOTE_PAGE_BLOCK_ID, 3])
+    store.initialize_absent_pages(1, "r1", [4])
+    store.initialize_absent_pages(2, "r0", [5])
+
+    assert store.discard_request(1, "r0") == 2
+    assert store.snapshot_request(1, "r0") == ()
+    assert store.discard_request(1, "r0") == 0
+    assert [r.local_block_id for r in store.snapshot_request(1, "r1")] == [4]
+    assert [r.local_block_id for r in store.snapshot_request(2, "r0")] == [5]
+
+
+def test_disabled_history_keeps_records_but_not_trace():
+    store = ResidencyStateStore(record_history=False)
+    store.ensure_remote(_key())
+    store.transition(
+        _key(),
+        PageResidencyState.REMOTE,
+        PageResidencyState.LOCAL_READY,
+        local_block_id=3,
+    )
+
+    assert store.snapshot(_key()).state == PageResidencyState.LOCAL_READY
+    assert store.trace(_key()) == ()
