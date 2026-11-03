@@ -118,6 +118,9 @@ _LAYER_ID_RE = re.compile(r"layers\.(\d+)\.")
 # step costs several microseconds of host time on the host-bound fused path.
 _FUSED_SPLIT_GRAPH_ENABLED = os.environ.get("UNIFIED_KV_FUSED_SPLIT_GRAPH", "1") == "1"
 _REMOTE_TAIL_GRAPH_MODE = os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1")
+# A C4A decode step whose rows hold no non-resident page skips the split
+# dataflow and runs the single-pass FlashMLA call.
+_ZERO_REMOTE_FAST_PATH = os.environ.get("UNIFIED_KV_ZERO_REMOTE_FAST_PATH", "1") == "1"
 
 # The fused segment's 13 inputs are all address-verified persistent buffers;
 # the staged-flags list is constant, so build it once.
@@ -271,6 +274,31 @@ def _trace_decode_miss(
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+
+
+def _decode_rows_resident(
+    attn_metadata: DeepseekV4FlashMLAMetadata, num_decodes: int
+) -> bool:
+    """Whether the host block table proves every decode page resident.
+
+    Local block ids are non-negative and the remote sentinel is negative.
+    Cells past a row's length may hold stale ids, which can only turn the
+    answer into a conservative ``False``. The caller must have applied the
+    layer's pending block-table patches first.
+    """
+    host = getattr(attn_metadata, "unified_kv_block_table_cpu", None)
+    row_lens = getattr(attn_metadata, "unified_kv_block_table_row_lens", None)
+    if (
+        not isinstance(host, torch.Tensor)
+        or not isinstance(row_lens, torch.Tensor)
+        or host.device.type != "cpu"
+        or num_decodes <= 0
+    ):
+        return False
+    width = int(row_lens.numpy()[:num_decodes].max())
+    if width <= 0:
+        return True
+    return bool(host.numpy()[:num_decodes, :width].min() >= 0)
 
 
 def _detect_split_and_resolve_local(
@@ -952,80 +980,93 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                                 fault_detail,
                             )
                             return
-                    if os.environ.get("UNIFIED_KV_DETECT_TRACE"):
-                        # Layer 2 faults dominate, so trace it every step;
-                        # other layers only on their first few detects.
-                        count = getattr(self, "_detect_trace_count", 0)
-                        if self.prefix == "model.layers.2.attn" or count < 4:
-                            self._detect_trace_count = count + 1
-                            bt_rows = attn_metadata.block_table[:num_decodes].cpu()
-                            req_ids = getattr(
-                                swa_metadata, "unified_kv_request_ids", None
-                            )
-                            dump = []
-                            for pos in range(bt_rows.shape[0]):
-                                nn = (bt_rows[pos] >= 0).nonzero().flatten().tolist()
-                                rid = (
-                                    req_ids[pos]
-                                    if req_ids is not None and pos < len(req_ids)
-                                    else None
+                    if _ZERO_REMOTE_FAST_PATH and _decode_rows_resident(
+                        attn_metadata, num_decodes
+                    ):
+                        # Detect, publish, admission and the remote pass
+                        # would all be empty; the single-pass call below
+                        # reads the same, now fully local, block table.
+                        if token_buffer is not None:
+                            token_buffer.drain_fill()
+                    else:
+                        if os.environ.get("UNIFIED_KV_DETECT_TRACE"):
+                            # Layer 2 faults dominate, so trace it every step;
+                            # other layers only on their first few detects.
+                            count = getattr(self, "_detect_trace_count", 0)
+                            if self.prefix == "model.layers.2.attn" or count < 4:
+                                self._detect_trace_count = count + 1
+                                bt_rows = attn_metadata.block_table[:num_decodes].cpu()
+                                req_ids = getattr(
+                                    swa_metadata, "unified_kv_request_ids", None
                                 )
-                                dump.append(
-                                    (
-                                        pos,
-                                        rid[-8:] if rid else None,
-                                        nn[:48],
-                                        len(nn),
+                                dump = []
+                                for pos in range(bt_rows.shape[0]):
+                                    nn = (
+                                        (bt_rows[pos] >= 0).nonzero().flatten().tolist()
                                     )
+                                    rid = (
+                                        req_ids[pos]
+                                        if req_ids is not None and pos < len(req_ids)
+                                        else None
+                                    )
+                                    dump.append(
+                                        (
+                                            pos,
+                                            rid[-8:] if rid else None,
+                                            nn[:48],
+                                            len(nn),
+                                        )
+                                    )
+                                logger.warning(
+                                    "UKV detect trace %s: resident=%s",
+                                    self.prefix,
+                                    dump,
                                 )
-                            logger.warning(
-                                "UKV detect trace %s: resident=%s", self.prefix, dump
-                            )
-                    (
-                        split_miss,
-                        global_local,
-                        local_lens,
-                    ) = _detect_split_and_resolve_local(
-                        self.topk_indices_buffer[:num_decode_tokens],
-                        swa_metadata,
-                        attn_metadata,
-                        num_decodes,
-                        block_size,
-                        is_valid,
-                        detect_graph=self._detect_graph_for(),
-                        detect_workspace=self._detect_ws,
-                        token_buffer_layer=getattr(self, "_token_buffer_layer", -1),
-                    )
-                    # The admission worker's grouping D2H reads only what
-                    # detect just produced, so arm its ordering edge here
-                    # rather than letting submit() record one behind the
-                    # peer-fetch publish kernels (~46us of unrelated GPU work
-                    # per layer). A marked layer that never reaches submit()
-                    # costs nothing: the event ring reuses the slot.
-                    self._mark_admission_inputs_ready(attn_metadata)
-                    if _MISS_RECORDER is not None:
-                        _MISS_RECORDER.observe(
-                            self,
-                            self.topk_indices_buffer[:num_decode_tokens],
-                            split_miss.is_remote,
-                            swa_metadata,
-                            block_size,
-                        )
-                    if _MISS_TRACE_PATH is not None:
-                        _trace_decode_miss(
-                            self.prefix,
-                            self.topk_indices_buffer[:num_decode_tokens],
+                        (
                             split_miss,
+                            global_local,
+                            local_lens,
+                        ) = _detect_split_and_resolve_local(
+                            self.topk_indices_buffer[:num_decode_tokens],
                             swa_metadata,
+                            attn_metadata,
                             num_decodes,
                             block_size,
+                            is_valid,
+                            detect_graph=self._detect_graph_for(),
+                            detect_workspace=self._detect_ws,
+                            token_buffer_layer=getattr(self, "_token_buffer_layer", -1),
                         )
-                    # Partial residency always uses the fixed split dataflow.
-                    # Avoid reading a device-side remote count into Python:
-                    # zero-remote events naturally produce zero remote lengths.
-                    topk_indices = None
-                    topk_lens = None
-                else:
+                        # The admission worker's grouping D2H reads only what
+                        # detect just produced, so arm its ordering edge here
+                        # rather than letting submit() record one behind the
+                        # peer-fetch publish kernels (~46us of unrelated GPU work
+                        # per layer). A marked layer that never reaches submit()
+                        # costs nothing: the event ring reuses the slot.
+                        self._mark_admission_inputs_ready(attn_metadata)
+                        if _MISS_RECORDER is not None:
+                            _MISS_RECORDER.observe(
+                                self,
+                                self.topk_indices_buffer[:num_decode_tokens],
+                                split_miss.is_remote,
+                                swa_metadata,
+                                block_size,
+                            )
+                        if _MISS_TRACE_PATH is not None:
+                            _trace_decode_miss(
+                                self.prefix,
+                                self.topk_indices_buffer[:num_decode_tokens],
+                                split_miss,
+                                swa_metadata,
+                                num_decodes,
+                                block_size,
+                            )
+                        # Partial residency always uses the fixed split dataflow.
+                        # Avoid reading a device-side remote count into Python:
+                        # zero-remote events naturally produce zero remote lengths.
+                        topk_indices = None
+                        topk_lens = None
+                if split_miss is None:
                     global_indices, topk_lens = compute_global_topk_indices_and_lens(
                         self.topk_indices_buffer[:num_decode_tokens],
                         swa_metadata.token_to_req_indices,
