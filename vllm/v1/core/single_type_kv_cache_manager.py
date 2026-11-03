@@ -73,6 +73,7 @@ _RECYCLE_POOL_ORDER = os.environ.get("UNIFIED_KV_RECYCLE_POOL_ORDER") == "1"
 # Per-page residency history (ResidencyStateStore.trace) on the scheduler.
 # Only debugging reads it, and it costs a hashed insert per page per change.
 _RESIDENCY_HISTORY = os.environ.get("UNIFIED_KV_RESIDENCY_HISTORY", "0") == "1"
+_IN_FLIGHT_STATES = (PageResidencyState.FETCHING, PageResidencyState.STAGED)
 
 logger = init_logger(__name__)
 
@@ -1133,17 +1134,12 @@ class PartialResidencyManager(FullAttentionManager):
         self, request_id: str, request_generation: int | None = None
     ) -> None:
         """Return scheduler-side in-flight staging records before request free."""
-        for record in self.residency_store.snapshot_request(
-            self.namespace_id, request_id
+        for record in self.residency_store.snapshot_request_in_states(
+            self.namespace_id, request_id, _IN_FLIGHT_STATES
         ):
             if (
                 request_generation is not None
                 and record.key.request_generation != request_generation
-            ):
-                continue
-            if record.state not in (
-                PageResidencyState.FETCHING,
-                PageResidencyState.STAGED,
             ):
                 continue
             try:
@@ -2154,15 +2150,13 @@ class PartialResidencyManager(FullAttentionManager):
         )
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-        records = self.residency_store.snapshot_request(self.namespace_id, request_id)
-        for record in records:
-            if record.state in (
-                PageResidencyState.FETCHING,
-                PageResidencyState.STAGED,
-            ):
-                raise ResidencyTransitionError(
-                    f"Cannot free in-flight residency {record.key!r}"
-                )
+        in_flight = self.residency_store.snapshot_request_in_states(
+            self.namespace_id, request_id, _IN_FLIGHT_STATES
+        )
+        if in_flight:
+            raise ResidencyTransitionError(
+                f"Cannot free in-flight residency {in_flight[0].key!r}"
+            )
 
         blocks = super().pop_blocks_for_free(request_id)
         blocks.extend(self.req_to_tokbuf_blocks.pop(request_id, ()))
