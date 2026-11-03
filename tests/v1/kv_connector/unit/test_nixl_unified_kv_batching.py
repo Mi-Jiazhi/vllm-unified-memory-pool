@@ -1070,9 +1070,11 @@ def test_static_warm_read_is_done_only_after_its_last_piece_lands():
     wrapper.states[0] = "DONE"
 
     assert worker._pop_done_transfers(worker._recving_transfers) == set()
+    assert wrapper.released == [0]
     worker._post_warm_piece()
     wrapper.states[1] = "DONE"
     assert worker._pop_done_transfers(worker._recving_transfers) == set()
+    assert wrapper.released == [0, 1]
     worker._post_warm_piece()
     assert wrapper.posted == [([1], [11]), ([2], [12])]
     assert "req" not in worker._pending_warm_posts

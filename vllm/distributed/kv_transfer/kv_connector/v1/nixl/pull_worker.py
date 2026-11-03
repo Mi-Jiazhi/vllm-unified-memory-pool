@@ -813,19 +813,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super()._handle_failed_transfer(req_id, handle)
 
     def _pop_done_transfers(self, transfers: dict[str, list[int]]) -> set[str]:
-        # A static warm READ with unposted pieces is not done even if every
-        # posted piece is; keep it out until its last piece is posted.
+        # Posted pieces must still be checked (and DONE handles released) while
+        # later pieces wait; otherwise a tiny UNIFIED_KV_WARM_READ_CHUNK leaves
+        # hundreds of completed UCX handles live until the last piece posts.
+        # The request itself is not done until every piece has been posted and
+        # every posted handle has finished.
+        done = super()._pop_done_transfers(transfers)
         if transfers is not self._recving_transfers or not self._pending_warm_posts:
-            return super()._pop_done_transfers(transfers)
-        held = {
-            req_id: transfers.pop(req_id)
-            for req_id in list(transfers)
-            if req_id in self._pending_warm_posts
-        }
-        try:
-            return super()._pop_done_transfers(transfers)
-        finally:
-            transfers.update(held)
+            return done
+        for req_id in done & self._pending_warm_posts.keys():
+            done.discard(req_id)
+            transfers.setdefault(req_id, [])
+        return done
 
     def _queue_initial_handoff_release(self, req_id: str, meta: ReqMeta) -> None:
         """Queue producer reclamation after the initial static READ completes."""
