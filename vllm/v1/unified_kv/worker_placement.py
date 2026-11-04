@@ -264,6 +264,9 @@ def _ddebug(*args) -> None:
 _REPLAY_TIMING = os.environ.get("UNIFIED_KV_REPLAY_TIMING") == "1"
 _replay_stats = {"calls": 0, "ns": 0, "remaps": 0, "max_ns": 0}
 _REPLAY_LOG_EVERY = 100
+# Diagnostics: a staging retire still waiting after this many ms logs when each
+# of the task's native phases was reached (0 disables).
+_RETIRE_TRACE_MS = float(os.environ.get("UNIFIED_KV_RETIRE_TRACE_MS", "0"))
 
 
 def _record_replay_timing(ns: int, remaps: int) -> None:
@@ -281,6 +284,52 @@ def _record_replay_timing(ns: int, remaps: int) -> None:
             flush=True,
         )
         s.update({"calls": 0, "ns": 0, "remaps": 0, "max_ns": 0})
+
+
+def _trace_slow_retire(ticket) -> None:
+    """Log the native phase timeline of a retire slower than the threshold.
+
+    The first wait is the native one with the threshold as its timeout, so a
+    retire that finishes in time costs nothing extra; only a slow one is
+    polled, every 0.5 ms, until its inputs retire.
+    """
+    task = ticket.task
+    if task is None or task.terminal_consumed:
+        return
+    native, ledger = ticket.worker._native, ticket.worker._ledger
+    if native is None or ledger is None:
+        return
+    start = time.perf_counter()
+    try:
+        native.wait_native(task.ticket, "inputs_retired", _RETIRE_TRACE_MS / 1e3)
+        return
+    except RuntimeError as error:
+        if "timed out" not in str(error):
+            return
+    entry = ledger.task_state(task.ticket)
+    reached: dict[str, float] = {}
+    state = entry
+    while time.perf_counter() - start < 30.0:
+        state = ledger.task_state(task.ticket)
+        now_ms = round((time.perf_counter() - start) * 1e3, 1)
+        for phase, value in state.items():
+            if value and not entry[phase] and phase not in reached:
+                reached[phase] = now_ms
+        if state["inputs_retired"] or state["cancelled"] or state["failed"]:
+            break
+        time.sleep(0.0005)
+    armed_at = getattr(ticket, "_armed_at", None)
+    print(
+        "ukv-retire slow: "
+        f"waited={(time.perf_counter() - start) * 1e3:.1f}ms "
+        f"since_arm={(start - armed_at) * 1e3 if armed_at else -1:.1f}ms "
+        f"partition={getattr(ticket.prepared, 'staging_partition', -1)} "
+        f"group={getattr(task, 'group_idx', -1)} "
+        f"parked={sum(len(v) for v in ticket.pipeline._parked.values())} "
+        f"at_entry={sorted(k for k, v in entry.items() if v)} "
+        f"reached_ms={reached}",
+        flush=True,
+    )
 
 
 def _group_pages_launcher_address(
@@ -1111,6 +1160,8 @@ class AdmissionWritebackTicket:
     def arm(self, timeout_s=30.0):
         self._check_thread()
         self._join_pending_submit()
+        if _RETIRE_TRACE_MS > 0:
+            self._armed_at = time.perf_counter()
         if self.prepared.compact_slots:
             self.worker.arm(self.task, _current_raw_stream(self.worker._device))
         # Retirement is deferred to the boundary that actually reuses this
@@ -1125,6 +1176,8 @@ class AdmissionWritebackTicket:
     def retire(self, timeout_s=30.0, *, release=True):
         self._check_thread()
         self._join_pending_submit()
+        if _RETIRE_TRACE_MS > 0:
+            _trace_slow_retire(self)
         self.worker.retire(self.task, timeout_s=timeout_s)
         self._finish_retired()
         if release and self.provider is not None and not self.prepared.released:
