@@ -55,6 +55,10 @@ _WARM_READ_CHUNK = int(os.environ.get("UNIFIED_KV_WARM_READ_CHUNK", "1024"))
 # must stay below the shortest wait (a later stage's input receive, ~11 ms on
 # DeepSeek V4 PP2 decode). At least one piece is posted per slack point.
 _WARM_SLACK_BUDGET_MS = float(os.environ.get("UNIFIED_KV_WARM_SLACK_BUDGET_MS", "10"))
+# Pieces posted per slack point at most. A burst of many small transfers posted
+# while NIXL's UCX threads progress the same worker crashed in ucp_worker_arm
+# (UNIFIED_KV_WARM_READ_CHUNK=16 with the budget above: ~100 handles per wait).
+_WARM_SLACK_MAX_PIECES = int(os.environ.get("UNIFIED_KV_WARM_SLACK_MAX_PIECES", "2"))
 
 
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
@@ -783,7 +787,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             unregister_host_slack_task(self._post_warm_slack)
             return
         deadline = time.perf_counter() + _WARM_SLACK_BUDGET_MS / 1e3
-        while self._pending_warm_posts:
+        for _ in range(max(_WARM_SLACK_MAX_PIECES, 1)):
+            if not self._pending_warm_posts:
+                break
             start = time.perf_counter()
             self._post_warm_piece()
             now = time.perf_counter()

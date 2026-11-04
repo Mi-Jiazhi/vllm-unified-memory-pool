@@ -1130,6 +1130,8 @@ def test_slack_point_posts_pieces_within_its_budget(monkeypatch):
     worker = _piece_worker(wrapper, pending())
     host_slack.register_host_slack_task(worker._post_warm_slack)
     worker._post_warm_slack()
+    assert wrapper.posted == [([1], [11]), ([2], [12])]
+    worker._post_warm_slack()
     assert wrapper.posted == [([1], [11]), ([2], [12]), ([3], [13])]
     assert not worker._pending_warm_posts
     worker._post_warm_slack()
