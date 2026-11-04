@@ -300,6 +300,9 @@ class NixlArchiveScheduler:
             if reason is None:
                 return True
         if self._restore_enabled and params.get("apc_restore") is True:
+            if self._restore_adds_nothing(request, params):
+                self._log(None, "skipped", "prompt_exported", request.request_id)
+                return False
             restore_reason = self._start_restore(request, block_ids, params)
             if restore_reason is None:
                 return True
@@ -438,18 +441,10 @@ class NixlArchiveScheduler:
         the plan to their last aligned boundary (``num_tokens``) with the
         tokens past the prompt.
         """
-        if not (self.cfg.store_export and params.get("ukv_export") is True):
+        groups = self._export_groups(params)
+        if groups is None:
             return {}
-        try:
-            groups = self._groups()
-        except ValueError:
-            return {}
-        hash_size = self._manager.coordinator.block_pool.hash_block_size
-        alignment = lcm(
-            self._manager.coordinator.scheduler_block_size,
-            hash_size,
-            *(group.block_size for group in groups),
-        )
+        alignment = self._export_alignment(groups)
         fields_ = dict(
             export=True,
             groups=tuple(
@@ -469,6 +464,40 @@ class NixlArchiveScheduler:
                 and not restore_layers.intersection(group.layer_names)
             ),
         )
+        boundary = self._generated_boundary(request, params, alignment)
+        if boundary:
+            fields_.update(
+                num_tokens=boundary,
+                token_ids=tuple(
+                    request.all_token_ids[request.num_prompt_tokens : boundary]
+                ),
+            )
+        return fields_
+
+    def _export_groups(
+        self, params: dict[str, Any]
+    ) -> tuple[ArchiveGroupSpec, ...] | None:
+        """The cache groups a restore would export, or None without an export."""
+        if not (self.cfg.store_export and params.get("ukv_export") is True):
+            return None
+        try:
+            return self._groups()
+        except ValueError:
+            return None
+
+    def _export_alignment(self, groups: tuple[ArchiveGroupSpec, ...]) -> int:
+        assert self._manager is not None
+        return lcm(
+            self._manager.coordinator.scheduler_block_size,
+            self._manager.coordinator.block_pool.hash_block_size,
+            *(group.block_size for group in groups),
+        )
+
+    def _generated_boundary(
+        self, request: Request, params: dict[str, Any], alignment: int
+    ) -> int:
+        """The aligned boundary past the prompt an export extends to, else 0."""
+        assert self._manager is not None
         # Under async scheduling the finished request's discarded next step is
         # still in flight. It writes the last sampled token's KV steps before
         # the restore's writes go out, and the window tails kept for the export
@@ -487,13 +516,23 @@ class NixlArchiveScheduler:
             and self._unsupported(request, in_flight_ok=True) is None
             and self._stores_generated(request, params)
         ):
-            fields_.update(
-                num_tokens=boundary,
-                token_ids=tuple(
-                    request.all_token_ids[request.num_prompt_tokens : boundary]
-                ),
-            )
-        return fields_
+            return boundary
+        return 0
+
+    def _restore_adds_nothing(self, request: Request, params: dict[str, Any]) -> bool:
+        """Whether the producer already stored all a restore would offer it.
+
+        The producer exported the prompt at its handoff and the export would
+        not extend past the prompt. Re-homing the prompt pages would only serve
+        the producer's own prefix cache, which under pool conservation keeps
+        little of a prompt for long.
+        """
+        if params.get("ukv_prompt_exported") is not True:
+            return False
+        groups = self._export_groups(params)
+        return groups is None or not self._generated_boundary(
+            request, params, self._export_alignment(groups)
+        )
 
     def _stores_generated(self, request: Request, params: dict[str, Any]) -> bool:
         """Whether a later prompt is likely to repeat this request's output.
