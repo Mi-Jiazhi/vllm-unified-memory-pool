@@ -51,6 +51,10 @@ _PAGE_HASH_ALL = os.environ.get("UNIFIED_KV_PAGE_HASH_ALL") == "1"
 # blocks the model thread ~10us per descriptor, so the rest of a large READ is
 # posted where the thread waits for the other pipeline stage.
 _WARM_READ_CHUNK = int(os.environ.get("UNIFIED_KV_WARM_READ_CHUNK", "1024"))
+# Host time one pipeline-wait slack point may spend posting further pieces; it
+# must stay below the shortest wait (a later stage's input receive, ~11 ms on
+# DeepSeek V4 PP2 decode). At least one piece is posted per slack point.
+_WARM_SLACK_BUDGET_MS = float(os.environ.get("UNIFIED_KV_WARM_SLACK_BUDGET_MS", "10"))
 
 
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
@@ -718,7 +722,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             if self._pending_warm_posts is None:
                 self._pending_warm_posts = {}
             self._pending_warm_posts[req_id] = (local_handle, remote_handle, pieces)
-            register_host_slack_task(self._post_warm_piece)
+            register_host_slack_task(self._post_warm_slack)
             local_desc_ids = local_desc_ids[:chunk]
             remote_desc_ids = remote_desc_ids[:chunk]
         handle = self.nixl_wrapper.make_prepped_xfer(
@@ -773,10 +777,22 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     )
         self._queue_initial_handoff_release(req_id, meta)
 
+    def _post_warm_slack(self) -> None:
+        """Post pieces while the next one is predicted to end within budget."""
+        if not self._pending_warm_posts:
+            unregister_host_slack_task(self._post_warm_slack)
+            return
+        deadline = time.perf_counter() + _WARM_SLACK_BUDGET_MS / 1e3
+        while self._pending_warm_posts:
+            start = time.perf_counter()
+            self._post_warm_piece()
+            now = time.perf_counter()
+            if now + (now - start) > deadline:
+                break
+
     def _post_warm_piece(self) -> None:
         """Post the next unposted piece of the oldest pending static warm READ."""
         if not self._pending_warm_posts:
-            unregister_host_slack_task(self._post_warm_piece)
             return
         req_id = next(iter(self._pending_warm_posts))
         local_handle, remote_handle, pieces = self._pending_warm_posts[req_id]

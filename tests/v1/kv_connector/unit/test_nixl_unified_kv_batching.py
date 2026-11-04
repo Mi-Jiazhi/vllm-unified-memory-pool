@@ -1105,3 +1105,32 @@ def test_failed_static_warm_read_posts_no_further_pieces():
     worker._post_warm_piece()
     assert worker._failed_recv_reqs.get_nowait() == "req"
     assert "req" not in worker._pending_warm_posts
+
+
+def test_slack_point_posts_pieces_within_its_budget(monkeypatch):
+    from collections import deque
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_worker
+    from vllm.v1.unified_kv import host_slack
+
+    def pending():
+        return {
+            "a": (500, 600, deque([([1], [11]), ([2], [12])])),
+            "b": (500, 600, deque([([3], [13])])),
+        }
+
+    monkeypatch.setattr(pull_worker, "_WARM_SLACK_BUDGET_MS", 0.0)
+    wrapper = _PieceWrapper()
+    worker = _piece_worker(wrapper, pending())
+    worker._post_warm_slack()
+    assert wrapper.posted == [([1], [11])]
+
+    monkeypatch.setattr(pull_worker, "_WARM_SLACK_BUDGET_MS", 1e6)
+    wrapper = _PieceWrapper()
+    worker = _piece_worker(wrapper, pending())
+    host_slack.register_host_slack_task(worker._post_warm_slack)
+    worker._post_warm_slack()
+    assert wrapper.posted == [([1], [11]), ([2], [12]), ([3], [13])]
+    assert not worker._pending_warm_posts
+    worker._post_warm_slack()
+    assert worker._post_warm_slack not in host_slack._tasks
