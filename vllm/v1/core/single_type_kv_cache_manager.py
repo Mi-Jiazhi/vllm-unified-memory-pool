@@ -70,8 +70,80 @@ _LEAK_WINDOW_BLOCKS = os.environ.get("UNIFIED_KV_LEAK_WINDOW_BLOCKS") == "1"
 _FREE_TRACE = os.environ.get("UNIFIED_KV_FREE_TRACE") == "1"
 _ALLOC_ID_TRACE = os.environ.get("UNIFIED_KV_ALLOC_ID_TRACE") == "1"
 _RECYCLE_POOL_ORDER = os.environ.get("UNIFIED_KV_RECYCLE_POOL_ORDER") == "1"
+# Per-page residency history (ResidencyStateStore.trace) on the scheduler.
+# Only debugging reads it, and it costs a hashed insert per page per change.
+_RESIDENCY_HISTORY = os.environ.get("UNIFIED_KV_RESIDENCY_HISTORY", "0") == "1"
+_IN_FLIGHT_STATES = (PageResidencyState.FETCHING, PageResidencyState.STAGED)
 
 logger = init_logger(__name__)
+
+
+class _PageMetadataMap:
+    """``(request_id, logical_page_id) -> int`` stored per request.
+
+    Behaves like the flat dict it replaces for single-key access, but a
+    request's pages are created and dropped as one bucket, so admitting or
+    freeing a request does not touch other requests' pages.
+    """
+
+    __slots__ = ("_by_request",)
+
+    def __init__(self) -> None:
+        self._by_request: dict[str, dict[int, int]] = {}
+
+    def get(self, key: tuple[str, int], default: int | None = None) -> int | None:
+        pages = self._by_request.get(key[0])
+        return default if pages is None else pages.get(key[1], default)
+
+    def __getitem__(self, key: tuple[str, int]) -> int:
+        return self._by_request[key[0]][key[1]]
+
+    def __setitem__(self, key: tuple[str, int], value: int) -> None:
+        pages = self._by_request.get(key[0])
+        if pages is None:
+            pages = self._by_request[key[0]] = {}
+        pages[key[1]] = value
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, tuple) or len(key) != 2:
+            return False
+        pages = self._by_request.get(key[0])
+        return pages is not None and key[1] in pages
+
+    def __len__(self) -> int:
+        return sum(len(pages) for pages in self._by_request.values())
+
+    def __iter__(self):
+        for request_id, pages in self._by_request.items():
+            for page in pages:
+                yield (request_id, page)
+
+    def setdefault(self, key: tuple[str, int], default: int) -> int:
+        pages = self._by_request.get(key[0])
+        if pages is None:
+            pages = self._by_request[key[0]] = {}
+        return pages.setdefault(key[1], default)
+
+    def pop(self, key: tuple[str, int], default: int | None = None) -> int | None:
+        pages = self._by_request.get(key[0])
+        if pages is None:
+            return default
+        value = pages.pop(key[1], default)
+        if not pages:
+            del self._by_request[key[0]]
+        return value
+
+    def init_pages(self, request_id: str, pages: range, value: int) -> None:
+        """``setdefault(value)`` for every page in ``pages``."""
+        current = self._by_request.get(request_id)
+        if current is None:
+            self._by_request[request_id] = dict.fromkeys(pages, value)
+            return
+        for page in pages:
+            current.setdefault(page, value)
+
+    def drop_request(self, request_id: str) -> None:
+        self._by_request.pop(request_id, None)
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -866,7 +938,9 @@ class PartialResidencyManager(FullAttentionManager):
 
         super().__init__(kv_cache_spec, bundle_allocator=bundle_allocator, **kwargs)
         self.unified_kv_policy = unified_kv_policy
-        self.residency_store = residency_store or ResidencyStateStore()
+        self.residency_store = residency_store or ResidencyStateStore(
+            record_history=_RESIDENCY_HISTORY
+        )
         if bundle_allocator is None:
             if not isinstance(self.block_pool, BlockPoolNamespace):
                 raise ValueError(
@@ -910,11 +984,16 @@ class PartialResidencyManager(FullAttentionManager):
         # projection only; block tables and the residency store remain the
         # source of truth for physical ownership and state transitions.
         self.req_to_probationary_pages: dict[str, set[int]] = {}
-        self.page_frequency: dict[tuple[str, int], int] = {}
-        self.page_last_access_step: dict[tuple[str, int], int] = {}
+        self.page_frequency = _PageMetadataMap()
+        self.page_last_access_step = _PageMetadataMap()
         self._pending_admission_results: deque[object] = deque()
+        # Pending results per request id, so freeing a request with none skips
+        # rebuilding the deque.
+        self._pending_admission_counts: dict[object, int] = {}
         self._admission_results_by_identity: dict[tuple, AdmissionResult] = {}
+        self._admission_identities_by_request: dict[str, list[tuple]] = {}
         self._committed_admission_results: set[AdmissionResult] = set()
+        self._committed_admission_by_request: dict[str, set[AdmissionResult]] = {}
         self._admission_reconcile_rejections: dict[str, int] = {}
 
     def _record_admission_reconcile_rejection(self, reason: str) -> bool:
@@ -941,7 +1020,14 @@ class PartialResidencyManager(FullAttentionManager):
                     return
                 return
             self._admission_results_by_identity[result.identity] = result
+            self._admission_identities_by_request.setdefault(
+                result.identity[0], []
+            ).append(result.identity)
         self._pending_admission_results.append(result)
+        owner = getattr(result, "request_id", None)
+        self._pending_admission_counts[owner] = (
+            self._pending_admission_counts.get(owner, 0) + 1
+        )
 
     def reconcile_staged_candidate(self, result: AdmissionResult) -> bool:
         """Reconcile one worker-retained page into scheduler-side STAGED state.
@@ -1048,17 +1134,12 @@ class PartialResidencyManager(FullAttentionManager):
         self, request_id: str, request_generation: int | None = None
     ) -> None:
         """Return scheduler-side in-flight staging records before request free."""
-        for record in self.residency_store.snapshot_request(
-            self.namespace_id, request_id
+        for record in self.residency_store.snapshot_request_in_states(
+            self.namespace_id, request_id, _IN_FLIGHT_STATES
         ):
             if (
                 request_generation is not None
                 and record.key.request_generation != request_generation
-            ):
-                continue
-            if record.state not in (
-                PageResidencyState.FETCHING,
-                PageResidencyState.STAGED,
             ):
                 continue
             try:
@@ -1193,6 +1274,9 @@ class PartialResidencyManager(FullAttentionManager):
 
         self.cache_admission_result(result)
         self._committed_admission_results.add(result)
+        self._committed_admission_by_request.setdefault(result.request_id, set()).add(
+            result
+        )
         return True
 
     def _residency_key(
@@ -1288,7 +1372,19 @@ class PartialResidencyManager(FullAttentionManager):
         """
         if _VERIFY_FULL_PROJECTION:
             start_page = 0
-        for logical_page_id in range(start_page, len(blocks)):
+        if start_page >= len(blocks):
+            return
+        # Pages without a record (a new request, or a grown table) are created
+        # in one store call; pages that already have one are reconciled below.
+        existing = self.residency_store.initialize_absent_pages(
+            self.namespace_id,
+            request_id,
+            [block.block_id for block in blocks[start_page:]],
+            start_page=start_page,
+            remote_reason="manager_remote",
+            local_reason="manager_local",
+        )
+        for logical_page_id in existing:
             block = blocks[logical_page_id]
             if block.block_id == REMOTE_PAGE_BLOCK_ID:
                 self._record_remote_page(request_id, logical_page_id)
@@ -1443,9 +1539,8 @@ class PartialResidencyManager(FullAttentionManager):
         self.req_to_prompt_logical_pages[request_id] = num_logical_pages
         self.req_to_protected_pages[request_id] = set(warm_page_ids)
         self.req_to_probationary_pages.setdefault(request_id, set())
-        for logical_page_id in range(num_logical_pages):
-            self.page_frequency.setdefault((request_id, logical_page_id), 0)
-            self.page_last_access_step.setdefault((request_id, logical_page_id), 0)
+        self.page_frequency.init_pages(request_id, range(num_logical_pages), 0)
+        self.page_last_access_step.init_pages(request_id, range(num_logical_pages), 0)
         self._sync_residency_projection(request_id, req_blocks)
         self.new_block_ids.extend(block.block_id for block in allocated_blocks)
 
@@ -1477,9 +1572,9 @@ class PartialResidencyManager(FullAttentionManager):
             range(first_new_page, first_new_page + num_new_pages)
         )
         self.req_to_probationary_pages.setdefault(request_id, set())
-        for logical_page_id in range(first_new_page, first_new_page + num_new_pages):
-            self.page_frequency.setdefault((request_id, logical_page_id), 0)
-            self.page_last_access_step.setdefault((request_id, logical_page_id), 0)
+        new_pages = range(first_new_page, first_new_page + num_new_pages)
+        self.page_frequency.init_pages(request_id, new_pages, 0)
+        self.page_last_access_step.init_pages(request_id, new_pages, 0)
         # Only the appended segment is new; earlier pages were already
         # projected (or are maintained directly by their mutation paths).
         self._sync_residency_projection(
@@ -2055,55 +2150,35 @@ class PartialResidencyManager(FullAttentionManager):
         )
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-        records = self.residency_store.snapshot_request(self.namespace_id, request_id)
-        for record in records:
-            if record.state in (
-                PageResidencyState.FETCHING,
-                PageResidencyState.STAGED,
-            ):
-                raise ResidencyTransitionError(
-                    f"Cannot free in-flight residency {record.key!r}"
-                )
+        in_flight = self.residency_store.snapshot_request_in_states(
+            self.namespace_id, request_id, _IN_FLIGHT_STATES
+        )
+        if in_flight:
+            raise ResidencyTransitionError(
+                f"Cannot free in-flight residency {in_flight[0].key!r}"
+            )
 
         blocks = super().pop_blocks_for_free(request_id)
         blocks.extend(self.req_to_tokbuf_blocks.pop(request_id, ()))
-        for record in records:
-            if record.state == PageResidencyState.LOCAL_READY:
-                self.residency_store.transition(
-                    record.key,
-                    PageResidencyState.LOCAL_READY,
-                    PageResidencyState.EVICTING,
-                    local_block_id=record.local_block_id,
-                    reason="manager_free",
-                )
-                self.residency_store.transition(
-                    record.key,
-                    PageResidencyState.EVICTING,
-                    PageResidencyState.REMOTE,
-                    reason="manager_free",
-                )
+        # Every record is discarded with the request; LOCAL_READY pages need no
+        # LOCAL_READY -> EVICTING -> REMOTE walk whose result nobody reads.
         self.residency_store.discard_request(self.namespace_id, request_id)
         self.req_to_prompt_logical_pages.pop(request_id, None)
         self.req_to_static_warm_pages.pop(request_id, None)
         self.req_to_protected_pages.pop(request_id, None)
         self.req_to_probationary_pages.pop(request_id, None)
-        for identity in tuple(self._admission_results_by_identity):
-            if identity[0] == request_id:
-                self._admission_results_by_identity.pop(identity, None)
-        self._committed_admission_results = {
-            result
-            for result in self._committed_admission_results
-            if result.request_id != request_id
-        }
-        self._pending_admission_results = deque(
-            result
-            for result in self._pending_admission_results
-            if getattr(result, "request_id", None) != request_id
-        )
-        for key in tuple(self.page_frequency):
-            if key[0] == request_id:
-                self.page_frequency.pop(key, None)
-                self.page_last_access_step.pop(key, None)
+        for identity in self._admission_identities_by_request.pop(request_id, ()):
+            self._admission_results_by_identity.pop(identity, None)
+        for result in self._committed_admission_by_request.pop(request_id, ()):
+            self._committed_admission_results.discard(result)
+        if self._pending_admission_counts.pop(request_id, 0):
+            self._pending_admission_results = deque(
+                result
+                for result in self._pending_admission_results
+                if getattr(result, "request_id", None) != request_id
+            )
+        self.page_frequency.drop_request(request_id)
+        self.page_last_access_step.drop_request(request_id)
         return [
             block
             for block in blocks

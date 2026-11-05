@@ -1566,6 +1566,37 @@ def test_partial_admission_commit_installs_and_is_idempotent():
     assert manager.req_to_blocks["req"][0] is block
 
 
+def test_partial_manager_free_drops_only_that_requests_metadata():
+    spec = make_full_attention_spec()
+    pool = BlockPool(num_gpu_blocks=40, enable_caching=False, hash_block_size=2)
+    manager = get_partial_residency_manager(
+        spec, pool, warm_policy="recent", local_page_budget=1
+    )
+    allocate_external_prompt(manager, "req", 2)
+    allocate_external_prompt(manager, "other", 3)
+    record = _stage_partial_page(manager)
+    target = next(
+        block.block_id
+        for block in manager.block_pool.blocks
+        if block.ref_cnt == 0 and not block.is_null
+    )
+    result = _make_admission_result(manager, version=record.version, target=target)
+    assert manager.commit_admission_result(result)
+    manager.page_frequency[("other", 2)] = 5
+
+    manager.free("req")
+
+    assert ("req", 0) not in manager.page_frequency
+    assert manager.page_last_access_step.get(("req", 0)) is None
+    assert manager.page_frequency[("other", 2)] == 5
+    assert sorted(manager.page_frequency) == [("other", 0), ("other", 1), ("other", 2)]
+    assert result not in manager._committed_admission_results
+    assert result.identity not in manager._admission_results_by_identity
+    assert all(r.request_id != "req" for r in manager.pending_admission_results)
+    assert manager.residency_store.snapshot_request(manager.namespace_id, "req") == ()
+    assert len(manager.get_page_residency("other")) == 3
+
+
 def test_partial_manager_promotes_probationary_and_demotes_lru_protected():
     manager, record, target = _make_staged_partial_manager()
     result = _make_admission_result(manager, version=record.version, target=target)

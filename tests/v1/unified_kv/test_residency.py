@@ -209,3 +209,174 @@ def test_staged_page_can_be_promoted_with_epoch_compare_and_swap():
     assert promoted.local_block_id == 12
     assert promoted.staging_slot is None
     assert promoted.fetch_epoch is None
+
+
+def test_initialize_absent_pages_matches_per_page_creation():
+    bulk = ResidencyStateStore()
+    single = ResidencyStateStore()
+    single.ensure_remote(_key(0), reason="r")
+    single.initialize_local(_key(1), 11, reason="l")
+    single.ensure_remote(_key(2), reason="r")
+
+    existing = bulk.initialize_absent_pages(
+        1,
+        "r0",
+        [REMOTE_PAGE_BLOCK_ID, 11, REMOTE_PAGE_BLOCK_ID],
+        remote_reason="r",
+        local_reason="l",
+    )
+
+    assert existing == []
+    assert bulk.snapshot() == single.snapshot()
+    assert bulk.trace(_key(1)) == single.trace(_key(1))
+
+
+def test_initialize_absent_pages_leaves_existing_pages_to_the_caller():
+    store = ResidencyStateStore()
+    store.initialize_local(_key(1), 11)
+
+    existing = store.initialize_absent_pages(
+        1, "r0", [12, REMOTE_PAGE_BLOCK_ID], start_page=1
+    )
+
+    assert existing == [1]
+    assert store.snapshot(_key(1)).local_block_id == 11
+    assert store.snapshot(_key(2)).state == PageResidencyState.REMOTE
+
+
+def test_request_index_isolates_requests_and_namespaces():
+    store = ResidencyStateStore()
+    store.initialize_absent_pages(1, "r0", [REMOTE_PAGE_BLOCK_ID, 3])
+    store.initialize_absent_pages(1, "r1", [4])
+    store.initialize_absent_pages(2, "r0", [5])
+
+    assert store.discard_request(1, "r0") == 2
+    assert store.snapshot_request(1, "r0") == ()
+    assert store.discard_request(1, "r0") == 0
+    assert [r.local_block_id for r in store.snapshot_request(1, "r1")] == [4]
+    assert [r.local_block_id for r in store.snapshot_request(2, "r0")] == [5]
+
+
+def test_disabled_history_keeps_records_but_not_trace():
+    store = ResidencyStateStore(record_history=False)
+    store.ensure_remote(_key())
+    store.transition(
+        _key(),
+        PageResidencyState.REMOTE,
+        PageResidencyState.LOCAL_READY,
+        local_block_id=3,
+    )
+
+    assert store.snapshot(_key()).state == PageResidencyState.LOCAL_READY
+    assert store.trace(_key()) == ()
+
+
+def _lazy_and_eager():
+    # Without history, large batches are kept as lazily built initial records.
+    return ResidencyStateStore(record_history=False), ResidencyStateStore()
+
+
+def test_lazy_initial_pages_match_eager_records():
+    lazy, eager = _lazy_and_eager()
+    block_ids = [REMOTE_PAGE_BLOCK_ID if page % 3 else 100 + page for page in range(80)]
+    for store in (lazy, eager):
+        assert store.initialize_absent_pages(1, "r0", block_ids, local_reason="l") == []
+    assert lazy._records[(1, "r0", 0)] == {}
+
+    assert lazy.snapshot(_key(3)) == eager.snapshot(_key(3))
+    assert lazy.snapshot(_key(4)).state == PageResidencyState.REMOTE
+    assert lazy.snapshot(_key(80)) is None
+    assert lazy.snapshot_request(1, "r0") == eager.snapshot_request(1, "r0")
+    assert lazy.snapshot() == eager.snapshot()
+    for store in (lazy, eager):
+        store.transition(
+            _key(4),
+            PageResidencyState.REMOTE,
+            PageResidencyState.FETCHING,
+            staging_slot=0,
+            fetch_epoch=1,
+        )
+        with pytest.raises(ResidencyTransitionError, match="not REMOTE"):
+            store.ensure_remote(_key(3))
+        with pytest.raises(ResidencyTransitionError, match="already exists"):
+            store.initialize_local(_key(5), 7)
+    assert lazy.snapshot_request(1, "r0") == eager.snapshot_request(1, "r0")
+    assert lazy.snapshot_request_in_states(
+        1, "r0", (PageResidencyState.FETCHING, PageResidencyState.STAGED)
+    ) == (eager.snapshot(_key(4)),)
+    assert lazy.snapshot_request_in_states(
+        1, "r0", (PageResidencyState.LOCAL_READY,)
+    ) == eager.snapshot_request_in_states(1, "r0", (PageResidencyState.LOCAL_READY,))
+    assert lazy.discard_request(1, "r0") == eager.discard_request(1, "r0") == 80
+    assert lazy.snapshot() == eager.snapshot() == {}
+
+
+def test_lazy_initial_pages_report_existing_pages_like_eager():
+    lazy, eager = _lazy_and_eager()
+    for store in (lazy, eager):
+        store.initialize_absent_pages(1, "r0", [REMOTE_PAGE_BLOCK_ID] * 70)
+        store.ensure_remote(ResidencyKey(1, "r0", 100))
+        # Overlapping and gapped batches fall back to per-page creation.
+        existing = store.initialize_absent_pages(1, "r0", [5] * 72, start_page=68)
+        assert existing == [68, 69, 100]
+        assert store.initialize_absent_pages(1, "r0", [6] * 64, start_page=200) == []
+        assert store.initialize_absent_pages(1, "r0", [7] * 2, start_page=263) == [263]
+    assert lazy.snapshot() == eager.snapshot()
+    assert lazy.discard_request(1, "r0") == eager.discard_request(1, "r0") == 205
+
+
+def test_lazy_initial_pages_random_operations_match_eager():
+    import random
+
+    rng = random.Random(7)
+    lazy, eager = _lazy_and_eager()
+    states = list(PageResidencyState)
+    remote, fetching, staged, local, evicting = (
+        PageResidencyState.REMOTE,
+        PageResidencyState.FETCHING,
+        PageResidencyState.STAGED,
+        PageResidencyState.LOCAL_READY,
+        PageResidencyState.EVICTING,
+    )
+
+    def run(method, *args, **kwargs):
+        results = []
+        for store in (lazy, eager):
+            try:
+                results.append(("ok", getattr(store, method)(*args, **kwargs)))
+            except ResidencyTransitionError as exc:
+                results.append(("err", str(exc)))
+        assert results[0] == results[1]
+
+    for _ in range(3000):
+        request = f"r{rng.randrange(3)}"
+        page = rng.randrange(220)
+        key = ResidencyKey(1, request, page)
+        choice = rng.randrange(9)
+        if choice == 0:
+            ids = [
+                rng.choice((REMOTE_PAGE_BLOCK_ID, rng.randrange(50)))
+                for _ in range(rng.choice((1, 3, 64, 100)))
+            ]
+            start = rng.choice((0, page, 220))
+            run("initialize_absent_pages", 1, request, ids, start_page=start)
+        elif choice == 1:
+            epoch = rng.randrange(3)
+            run("transition", key, remote, fetching, staging_slot=0, fetch_epoch=epoch)
+        elif choice == 2:
+            run("transition", key, fetching, staged)
+        elif choice == 3:
+            run("transition", key, local, evicting)
+        elif choice == 4:
+            run("ensure_remote", key)
+        elif choice == 5:
+            run("initialize_local", key, 9)
+        elif choice == 6:
+            wanted = rng.sample(states, rng.randrange(1, 3))
+            run("snapshot_request_in_states", 1, request, wanted)
+        elif choice == 7:
+            run("snapshot_request", 1, request)
+        elif rng.random() < 0.1:
+            run("discard_request", 1, request)
+        run("snapshot", key)
+    assert lazy.snapshot() == eager.snapshot()

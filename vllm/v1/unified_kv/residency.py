@@ -34,12 +34,25 @@ class ResidencyKey:
     logical_page_id: int
     request_generation: int = 0
 
+    @classmethod
+    def _unchecked(
+        cls, namespace_id: int, request_id: str, logical_page_id: int
+    ) -> ResidencyKey:
+        key = _new(cls)
+        _set_field(key, "namespace_id", namespace_id)
+        _set_field(key, "request_id", request_id)
+        _set_field(key, "logical_page_id", logical_page_id)
+        _set_field(key, "request_generation", 0)
+        return key
+
 
 class ResidencyTransitionError(RuntimeError):
     """Raised when a residency compare-and-swap cannot be applied."""
 
 
 _UNSET = object()
+_new = object.__new__
+_set_field = object.__setattr__
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +66,25 @@ class ResidencyRecord:
     fetch_epoch: int | None = None
     version: int = 0
     last_reason: str = "init"
+
+    @classmethod
+    def _unchecked(
+        cls,
+        key: ResidencyKey,
+        state: PageResidencyState,
+        local_block_id: int | None,
+        last_reason: str,
+    ) -> ResidencyRecord:
+        """Build an initial REMOTE or LOCAL_READY record the caller validated."""
+        record = _new(cls)
+        _set_field(record, "key", key)
+        _set_field(record, "state", state)
+        _set_field(record, "local_block_id", local_block_id)
+        _set_field(record, "staging_slot", None)
+        _set_field(record, "fetch_epoch", None)
+        _set_field(record, "version", 0)
+        _set_field(record, "last_reason", last_reason)
+        return record
 
     def __post_init__(self) -> None:
         try:
@@ -88,6 +120,85 @@ class ResidencyRecord:
                 )
 
 
+_INITIAL_STATES = frozenset((PageResidencyState.REMOTE, PageResidencyState.LOCAL_READY))
+# Batches below this size create records eagerly: a decode step grows a table
+# by a page or two, and every segment adds a range test to absent-page lookups.
+_LAZY_MIN_PAGES = 64
+
+
+def _initial_record(
+    namespace_id: int,
+    request_id: str,
+    page: int,
+    block_id: int,
+    remote_reason: str,
+    local_reason: str,
+) -> ResidencyRecord:
+    key = ResidencyKey._unchecked(namespace_id, request_id, page)
+    if block_id == REMOTE_PAGE_BLOCK_ID:
+        return ResidencyRecord._unchecked(
+            key, PageResidencyState.REMOTE, None, remote_reason
+        )
+    return ResidencyRecord._unchecked(
+        key, PageResidencyState.LOCAL_READY, block_id, local_reason
+    )
+
+
+class _InitialPages:
+    """Not-yet-materialized initial records of one generation-0 bucket.
+
+    Segments are ``(start, end, block_ids, remote_reason, local_reason)``,
+    pairwise disjoint and created only above every page the bucket already
+    covered. A page of a segment that is in the bucket dict has been
+    materialized and the dict entry wins.
+    """
+
+    __slots__ = ("segments", "end", "materialized")
+
+    def __init__(self) -> None:
+        self.segments: list[tuple[int, int, tuple[int, ...], str, str]] = []
+        self.end = 0
+        self.materialized = 0
+
+    def covers(self, page: int) -> bool:
+        return any(start <= page < end for start, end, *_ in self.segments)
+
+    def find(
+        self, bucket_key: tuple[int, str, int], page: int
+    ) -> ResidencyRecord | None:
+        for start, end, block_ids, remote_reason, local_reason in self.segments:
+            if start <= page < end:
+                return _initial_record(
+                    bucket_key[0],
+                    bucket_key[1],
+                    page,
+                    block_ids[page - start],
+                    remote_reason,
+                    local_reason,
+                )
+        return None
+
+    def unmaterialized(
+        self, bucket_key: tuple[int, str, int], bucket: Mapping[int, ResidencyRecord]
+    ) -> Iterable[ResidencyRecord]:
+        namespace_id, request_id, _ = bucket_key
+        for start, _, block_ids, remote_reason, local_reason in self.segments:
+            for page, block_id in enumerate(block_ids, start):
+                if page not in bucket:
+                    yield _initial_record(
+                        namespace_id,
+                        request_id,
+                        page,
+                        block_id,
+                        remote_reason,
+                        local_reason,
+                    )
+
+    def unmaterialized_count(self) -> int:
+        covered = sum(end - start for start, end, *_ in self.segments)
+        return covered - self.materialized
+
+
 @dataclass(frozen=True, slots=True)
 class _TransitionRequest:
     key: ResidencyKey
@@ -117,7 +228,7 @@ class ResidencyStateStore:
         }
     )
 
-    def __init__(self, *, history_limit: int = 32) -> None:
+    def __init__(self, *, history_limit: int = 32, record_history: bool = True) -> None:
         """Create an empty store.
 
         Args:
@@ -125,14 +236,26 @@ class ResidencyStateStore:
                 A decode step transitions every fetched page several times, so
                 an unbounded trace grows for the lifetime of the process. Use
                 ``0`` for unbounded.
+            record_history: Keep the per-page history read by ``trace``. It
+                costs one hashed insert per record change; ``trace`` returns
+                nothing when disabled. Without history, large
+                ``initialize_absent_pages`` batches are kept as initial-state
+                segments and a page's record is built on first access.
         """
         if history_limit < 0:
             raise ValueError(
                 f"history_limit must be non-negative, got {history_limit}."
             )
         self._records: dict[tuple[int, str, int], dict[int, ResidencyRecord]] = {}
+        # (namespace_id, request_id) -> bucket keys, so per-request lookups do
+        # not scan every live request's buckets.
+        self._buckets_by_request: dict[
+            tuple[int, str], dict[tuple[int, str, int], None]
+        ] = {}
+        self._initial: dict[tuple[int, str, int], _InitialPages] = {}
         self._history: dict[ResidencyKey, deque[ResidencyRecord]] = {}
         self._history_maxlen = history_limit or None
+        self._record_history = record_history
         self._lock = RLock()
 
     # Records are bucketed per (namespace_id, request_id, request_generation)
@@ -149,10 +272,29 @@ class ResidencyStateStore:
         self, records: dict[tuple[int, str, int], dict[int, ResidencyRecord]],
         key: ResidencyKey,
     ) -> ResidencyRecord | None:
-        bucket = records.get(self._bucket_key(key))
+        bucket_key = self._bucket_key(key)
+        bucket = records.get(bucket_key)
         if bucket is None:
             return None
-        return bucket.get(key.logical_page_id)
+        page = key.logical_page_id
+        record = bucket.get(page)
+        if record is None:
+            initial = self._initial.get(bucket_key)
+            if initial is not None:
+                record = initial.find(bucket_key, page)
+                if record is not None:
+                    bucket[page] = record
+                    initial.materialized += 1
+        return record
+
+    def _bucket_records(
+        self, bucket_key: tuple[int, str, int]
+    ) -> Iterable[ResidencyRecord]:
+        bucket = self._records[bucket_key]
+        yield from bucket.values()
+        initial = self._initial.get(bucket_key)
+        if initial is not None:
+            yield from initial.unmaterialized(bucket_key, bucket)
 
     def _set(
         self, records: dict[tuple[int, str, int], dict[int, ResidencyRecord]],
@@ -162,10 +304,19 @@ class ResidencyStateStore:
         bucket_key = self._bucket_key(key)
         bucket = records.get(bucket_key)
         if bucket is None:
-            bucket = records[bucket_key] = {}
+            bucket = self._new_bucket(bucket_key)
         bucket[key.logical_page_id] = record
 
+    def _new_bucket(
+        self, bucket_key: tuple[int, str, int]
+    ) -> dict[int, ResidencyRecord]:
+        bucket = self._records[bucket_key] = {}
+        self._buckets_by_request.setdefault(bucket_key[:2], {})[bucket_key] = None
+        return bucket
+
     def _append_history(self, records: Iterable[ResidencyRecord]) -> None:
+        if not self._record_history:
+            return
         for record in records:
             entries = self._history.get(record.key)
             if entries is None:
@@ -238,6 +389,72 @@ class ResidencyStateStore:
             self._set(self._records, key, record)
             self._append_history((record,))
             return record
+
+    def initialize_absent_pages(
+        self,
+        namespace_id: int,
+        request_id: str,
+        block_ids: Sequence[int],
+        *,
+        start_page: int = 0,
+        remote_reason: str = "init",
+        local_reason: str = "init",
+    ) -> list[int]:
+        """Create the initial record of every page that has none, in one lock.
+
+        ``block_ids[i]`` describes logical page ``start_page + i``: the remote
+        sentinel creates a REMOTE record, any other id a LOCAL_READY record
+        owning that block. Pages that already have a record are left untouched
+        and returned, so the caller can reconcile them one by one.
+        """
+        with self._lock:
+            bucket_key = (namespace_id, request_id, 0)
+            bucket = self._records.get(bucket_key)
+            if bucket is None:
+                bucket = self._new_bucket(bucket_key)
+            initial = self._initial.get(bucket_key)
+            if (
+                not self._record_history
+                and len(block_ids) >= _LAZY_MIN_PAGES
+                and start_page >= (initial.end if initial is not None else 0)
+                and start_page > max(bucket, default=-1)
+            ):
+                if initial is None:
+                    initial = self._initial[bucket_key] = _InitialPages()
+                end_page = start_page + len(block_ids)
+                initial.segments.append(
+                    (
+                        start_page,
+                        end_page,
+                        tuple(block_ids),
+                        remote_reason,
+                        local_reason,
+                    )
+                )
+                initial.end = end_page
+                return []
+            existing: list[int] = []
+            created: list[ResidencyRecord] = []
+            for offset, block_id in enumerate(block_ids):
+                page = start_page + offset
+                if page in bucket or (
+                    initial is not None and page < initial.end and initial.covers(page)
+                ):
+                    existing.append(page)
+                    continue
+                key = ResidencyKey._unchecked(namespace_id, request_id, page)
+                if block_id == REMOTE_PAGE_BLOCK_ID:
+                    record = ResidencyRecord._unchecked(
+                        key, PageResidencyState.REMOTE, None, remote_reason
+                    )
+                else:
+                    record = ResidencyRecord._unchecked(
+                        key, PageResidencyState.LOCAL_READY, block_id, local_reason
+                    )
+                bucket[page] = record
+                created.append(record)
+            self._append_history(created)
+            return existing
 
     def transition(
         self,
@@ -317,8 +534,8 @@ class ResidencyStateStore:
                 return self._get(self._records, key)
             return {
                 record.key: record
-                for bucket in self._records.values()
-                for record in bucket.values()
+                for bucket_key in self._records
+                for record in self._bucket_records(bucket_key)
             }
 
     def snapshot_many(
@@ -335,27 +552,60 @@ class ResidencyStateStore:
         with self._lock:
             records = [
                 record
-                for bucket_key, bucket in self._records.items()
-                if bucket_key[0] == namespace_id and bucket_key[1] == request_id
-                for record in bucket.values()
+                for bucket_key in self._buckets_by_request.get(
+                    (namespace_id, request_id), ()
+                )
+                for record in self._bucket_records(bucket_key)
             ]
             return tuple(
                 sorted(records, key=lambda record: record.key.logical_page_id)
             )
 
+    def snapshot_request_in_states(
+        self,
+        namespace_id: int,
+        request_id: str,
+        states: Iterable[PageResidencyState],
+    ) -> tuple[ResidencyRecord, ...]:
+        """``snapshot_request`` restricted to records in ``states``.
+
+        Without REMOTE or LOCAL_READY in ``states`` this reads only records
+        that changed since initialization, not every page of the request.
+        """
+        wanted = frozenset(states)
+        with self._lock:
+            bucket_keys = self._buckets_by_request.get((namespace_id, request_id), ())
+            if wanted.isdisjoint(_INITIAL_STATES):
+                records = [
+                    record
+                    for bucket_key in bucket_keys
+                    for record in self._records[bucket_key].values()
+                    if record.state in wanted
+                ]
+            else:
+                records = [
+                    record
+                    for bucket_key in bucket_keys
+                    for record in self._bucket_records(bucket_key)
+                    if record.state in wanted
+                ]
+            return tuple(sorted(records, key=lambda record: record.key.logical_page_id))
+
     def discard_request(self, namespace_id: int, request_id: str) -> int:
         """Discard all records for a request and return the number removed."""
         with self._lock:
             removed = 0
-            for bucket_key in [
-                bucket_key
-                for bucket_key in self._records
-                if bucket_key[0] == namespace_id and bucket_key[1] == request_id
-            ]:
+            for bucket_key in self._buckets_by_request.pop(
+                (namespace_id, request_id), ()
+            ):
                 bucket = self._records.pop(bucket_key)
-                for record in bucket.values():
-                    self._history.pop(record.key, None)
+                if self._history:
+                    for record in bucket.values():
+                        self._history.pop(record.key, None)
                 removed += len(bucket)
+                initial = self._initial.pop(bucket_key, None)
+                if initial is not None:
+                    removed += initial.unmaterialized_count()
             return removed
 
     def trace(
