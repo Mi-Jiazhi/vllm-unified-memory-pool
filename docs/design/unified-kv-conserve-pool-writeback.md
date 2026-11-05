@@ -194,11 +194,11 @@ UNIFIED_KV_WRITEBACK_ENTRIES_PER_DESC   = 300   # 每条目一个 remap(≤ 512)
 UNIFIED_KV_WRITEBACK_SCRATCH_PAGES      = 7200  # victim 载荷槽(槽数 × 条目)
 ```
 
-每描述符条目的编译期上限是 `UKV_WRITEBACK_MAX_ENTRIES = 512`(`csrc/unified_kv_writeback.cuh`),描述符 16512 B;两个扩展都内嵌该布局,改动后必须一起重编(`bind_ledger` 以描述符区精确字节数校验)。P 侧单个 writeback CTA 逐条串行处理条目,每条约 16 µs,所以条目数直接计入 decode 的层间等待。
+每描述符条目的编译期上限是 `UKV_WRITEBACK_MAX_ENTRIES = 512`(`csrc/unified_kv_writeback.cuh`),描述符 16512 B;两个扩展都内嵌该布局,改动后必须一起重编(`bind_ledger` 以描述符区精确字节数校验)。P 侧单个 writeback CTA 按 32 条一个窗口处理条目(warp 0 并行校验、全 CTA 拷贝、warp 0 并行发布);实测每个描述符约 14 µs 固定开销,加每条约 1.1 µs(拷贝跨链路读 scratch,约 9 GB/s,占约 3/4),条目数直接计入 decode 的层间等待。写回进行中并发的 fetch 轮不受影响。
 
 一个描述符可装同一层/同一 fetch 序号下的多个 remap;一个大层批可用多个描述符。worker 每轮最多准入"当前可预留"的 remap 数,其余转 transient。内存占用 = `scratch_pages × destination_slot_bytes + 描述符/控制字节`,按**在途 remap 数**而不是层数配置。槽位存活在 host 侧记账(`_writeback_inflight`),只有观察到完成后才回环——预留无需设备读回。
 
-描述符发布以 system-scope release 写 `ready`,P 侧 acquire 读;完成发布与 D 轮询同理(peer 映射内存上 device-scope 序不够)。
+描述符发布以 system-scope release 写 `ready`,P 侧 acquire 读;完成发布与 D 轮询同理(peer 映射内存上 device-scope 序不够)。P 侧空闲轮询由 warp 0 一次性 relaxed 读全部槽的 `ready`,只对命中的槽做 acquire 读,两次空闲轮询之间睡 8 µs:描述符在 D 侧显存,每个在飞的跨链路轮询都会拖慢与之重叠的 fetch 轮(原先全部线程逐槽 acquire 轮询时每轮约多 2 µs)。
 
 ### 3.5 行元数据 arena(容量墙教训)
 
