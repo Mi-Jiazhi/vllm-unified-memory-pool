@@ -119,7 +119,7 @@ transport_pages <= staging_capacity + writeback_scratch_capacity
 
 ### 2.4 平台约束决定的内核组织
 
-本机 H20(驱动 535.161.08,CUDA 12.3)上,**两个不同入口函数的常驻内核会同住驱动**(之后提交的任何操作永不完成;已用独立 .cu 复现)。因此 writeback worker 不是计划的"第二个常驻内核",而是**同一个持久 fetch 内核的保留尾 CTA**:gridDim = 4 + 1,尾 CTA 永不参加 fetch 轮次,grid barrier 只数 fetch CTA(`num_ctas = gridDim.x - 1`)。
+本机 H20(驱动 535.161.08,CUDA 12.3)上,**两个不同入口函数的常驻内核会同住驱动**(之后提交的任何操作永不完成;已用独立 .cu 复现)。因此 writeback worker 不是计划的"第二个常驻内核",而是**同一个持久 fetch 内核的保留尾 CTA**:gridDim = fetch CTA 数 + 1(默认 3 + 1,`UNIFIED_KV_PERSISTENT_CTAS` 可改 fetch CTA 数),尾 CTA 永不参加 fetch 轮次,grid barrier 只数 fetch CTA(`num_ctas = gridDim.x - 1`)。
 
 ---
 

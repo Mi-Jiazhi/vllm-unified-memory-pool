@@ -213,7 +213,7 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--prefill-device", type=int, default=0)
     parser.add_argument("--decode-device", type=int, default=4)
-    parser.add_argument("--ctas", type=int, default=4)
+    parser.add_argument("--ctas", type=int, default=3)
     parser.add_argument("--configs", default="mode6,mode9-page,mode9-token")
     parser.add_argument(
         "--row-engine",

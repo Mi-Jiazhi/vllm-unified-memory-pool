@@ -98,7 +98,7 @@ constexpr uint64_t UKV_EMPTY_REQUEST_ID = 0ull;
 // (it is neither their target nor EMPTY) and installs reuse the slot; an
 // EMPTY there would end the run and orphan every id placed past it.
 constexpr uint64_t UKV_TOMBSTONE_REQUEST_ID = ~0ull;
-constexpr int UKV_PERSISTENT_CTAS = 4;
+constexpr int UKV_PERSISTENT_CTAS = 3;
 constexpr int UKV_PERSISTENT_THREADS = 128;
 constexpr uint32_t UKV_TMA_MAX_BOX_ROWS = 256;
 constexpr int32_t UKV_UNSELECTED_SLOT = -1;
@@ -5469,6 +5469,8 @@ int64_t ukv_bitmap_words_per_request() { return UKV_BITMAP_WORDS_PER_REQUEST; }
 
 int64_t ukv_persistent_ctas() { return UKV_PERSISTENT_CTAS; }
 
+int64_t ukv_candidate_rows_ctas() { return UKV_ROWS_CANDIDATE_CTAS; }
+
 // ---------------------------------------------------------------------------
 // Page grouping for the admission worker (Tier 2)
 //
@@ -8734,6 +8736,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("max_pages_per_request", &ukv_max_pages_per_request);
   m.def("bitmap_words_per_request", &ukv_bitmap_words_per_request);
   m.def("persistent_ctas", &ukv_persistent_ctas);
+  m.def("candidate_rows_ctas", &ukv_candidate_rows_ctas);
   m.def("has_tma", &ukv_has_tma);
   m.def("tma_tile_columns_for", &ukv_tma_tile_columns_for,
         py::arg("payload_bytes"), py::arg("frame_stride_bytes"),
