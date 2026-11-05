@@ -5,6 +5,7 @@
 import os
 import threading
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -44,6 +45,7 @@ from vllm.v1.unified_kv.early_install import (
     EarlyInstall,
     as_rows,
     compare_early_rows,
+    permute_rows,
 )
 from vllm.v1.unified_kv.handoff import get_unified_kv_request_handoff
 from vllm.v1.unified_kv.static_transfer import (
@@ -212,7 +214,7 @@ class NixlBaseConnectorScheduler:
         from vllm.v1.unified_kv.config import early_peer_fetch_install_mode
 
         self.early_peer_fetch_install_mode = early_peer_fetch_install_mode(
-            get_unified_kv_config(), c4a_permute_active=self._c4a_permute_enabled
+            get_unified_kv_config()
         )
         # Requests whose rows went out with their final prefill chunk, until
         # their handoff (or retirement) settles them.
@@ -820,12 +822,18 @@ class NixlBaseConnectorScheduler:
         """Have this step's workers regroup one request's private C4A pages.
 
         Must be called in the step that schedules the request's final prefill
-        chunk: the workers act on the spec right after that forward.
+        chunk: the workers act on the spec right after that forward. Rows an
+        early install queued in the same step are regrouped with the bytes.
         """
         if not self._c4a_permute_enabled:
             return None
         from vllm.v1.unified_kv.c4a_permutation import C4APermuteSpec
 
+        early = (
+            self._early_peer_fetch_installs.get(request_id)
+            if self.early_peer_fetch_install_mode != "0"
+            else None
+        )
         spec = C4APermuteSpec(
             request_id=request_id,
             epoch=self._next_c4a_permute_epoch,
@@ -833,6 +841,7 @@ class NixlBaseConnectorScheduler:
             first_private_page=first_private_page,
             num_pages=num_pages,
             block_ids=tuple(block_ids),
+            prefill_request_id=early.prefill_request_id if early is not None else 0,
         )
         self._next_c4a_permute_epoch += 1
         self._c4a_permute_specs[request_id] = spec
@@ -888,18 +897,52 @@ class NixlBaseConnectorScheduler:
             )
         except (RuntimeError, ValueError, KeyError) as exc:
             raise C4APermutationMismatch(str(exc), spec) from exc
-        world_size = self.vllm_config.parallel_config.tensor_parallel_size
+        parallel = self.vllm_config.parallel_config
+        tp_size = parallel.tensor_parallel_size
+        world_size = parallel.pipeline_parallel_size * tp_size
         if set(digests) != set(range(world_size)):
             raise C4APermutationMismatch(
                 f"digests from ranks {sorted(digests)} of {world_size}", spec
             )
-        expected = plan.digest(spec.block_ids)
-        differing = sorted(rank for rank, value in digests.items() if value != expected)
+        # Each stage regroups only its own layers; together they cover all.
+        layer_pp_ranks = self.kv_cache_config.layer_pp_ranks
+        stage_layers: dict[int, list[str]] = {}
+        for layer_name in plan.warm_pages_by_layer:
+            stage_layers.setdefault(layer_pp_ranks.get(layer_name, 0), []).append(
+                layer_name
+            )
+        if not set(stage_layers) <= set(range(parallel.pipeline_parallel_size)):
+            raise C4APermutationMismatch(
+                f"C4A layers on stages {sorted(stage_layers)}", spec
+            )
+        expected = {
+            stage: plan.digest(spec.block_ids, stage_layers.get(stage, ()))
+            for stage in range(parallel.pipeline_parallel_size)
+        }
+        differing = sorted(
+            rank
+            for rank, value in digests.items()
+            if value != expected[rank // tp_size]
+        )
         if differing:
             raise C4APermutationMismatch(
                 f"ranks {differing} applied a different layout", spec
             )
+        if spec.prefill_request_id > 0:
+            self._permute_early_peer_fetch_rows(request_id, spec, plan)
         return plan
+
+    def _permute_early_peer_fetch_rows(
+        self, request_id: ReqId, spec: "C4APermuteSpec", plan: "C4APermutationPlan"
+    ) -> None:
+        """Mirror the workers' regrouping of a request's early-installed rows."""
+        early = self._early_peer_fetch_installs.get(request_id)
+        if early is None or early.prefill_request_id != spec.prefill_request_id:
+            return
+        swaps = plan.swaps_by_group(_producer_layer_geometry(self).group_id_by_layer)
+        self._early_peer_fetch_installs[request_id] = replace(
+            early, rows=permute_rows(early.rows, swaps)
+        )
 
     def _take_unified_kv_c4a_digests(self, reports) -> set[ReqId]:
         """Record per-rank digests; return requests whose report is stale."""

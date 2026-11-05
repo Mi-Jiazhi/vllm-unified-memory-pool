@@ -403,7 +403,8 @@ def _producer_config():
     )
 
 
-def _kv_cache_config():
+def _kv_cache_config(local_layers=None, layer_pp_ranks=None):
+    """The scheduler's config, or one worker's (only ``local_layers``)."""
     spec = MLAAttentionSpec(
         block_size=64,
         num_kv_heads=1,
@@ -415,15 +416,33 @@ def _kv_cache_config():
     return KVCacheConfig(
         num_blocks=64,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec([layer], spec) for layer in LAYERS],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                [layer] if local_layers is None or layer in local_layers else [],
+                spec,
+            )
+            for layer in LAYERS
+        ],
+        layer_pp_ranks=dict(layer_pp_ranks or {}),
     )
 
 
-def _scheduler_stub(kv_cache_config):
+def _stage_layers(pp_size):
+    """Contiguous layers per stage, as pipeline parallelism splits them."""
+    per_stage = NUM_LAYERS // pp_size
+    return {
+        stage: LAYERS[stage * per_stage : (stage + 1) * per_stage]
+        for stage in range(pp_size)
+    }
+
+
+def _scheduler_stub(kv_cache_config, pp_size=1):
     scheduler = object.__new__(NixlBaseConnectorScheduler)
     scheduler.kv_cache_config = kv_cache_config
     scheduler.vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(tensor_parallel_size=TP)
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=TP, pipeline_parallel_size=pp_size
+        )
     )
     scheduler._c4a_permute_enabled = True
     scheduler._next_c4a_permute_epoch = 1
@@ -440,11 +459,12 @@ def _scheduler_stub(kv_cache_config):
     return scheduler
 
 
-def _worker_stub(rank, geometry, storage, regions, gathered=None):
+def _worker_stub(rank, geometry, storage, regions, gathered=None, stage=(0, 1)):
     """A worker whose TP all-gather returns ``gathered`` (every rank's input)."""
     worker = object.__new__(NixlBaseConnectorWorker)
     worker.tp_rank = rank
     worker.world_size = TP
+    worker.pp_rank, worker.pp_size = stage
     worker._c4a_permute_state = (geometry, storage, regions)
     if gathered is not None:
         worker._gather_unified_kv_c4a_topk = lambda local: gathered
@@ -472,10 +492,31 @@ def agreement(monkeypatch):
     )
 
 
-def _round(agreement, *, num_tokens=1500, first_private=2, topk_override=None):
+def _round(
+    agreement,
+    *,
+    num_tokens=1500,
+    first_private=2,
+    topk_override=None,
+    pp_size=1,
+    negotiator=None,
+    early=None,
+):
+    """One final chunk: queue the spec, let every (pp, tp) worker apply it."""
     rng = np.random.default_rng(num_tokens)
     num_pages = -(-num_tokens // 64)
-    scheduler = _scheduler_stub(agreement.kv_cache_config)
+    stages = _stage_layers(pp_size)
+    layer_pp_ranks = (
+        {layer: stage for stage, layers in stages.items() for layer in layers}
+        if pp_size > 1
+        else {}
+    )
+    scheduler = _scheduler_stub(
+        _kv_cache_config(layer_pp_ranks=layer_pp_ranks), pp_size
+    )
+    if early is not None:
+        scheduler.early_peer_fetch_install_mode = "1"
+        scheduler._early_peer_fetch_installs = {"req": early}
     block_ids = tuple(range(1, 1 + num_pages - first_private))
     spec = scheduler.queue_unified_kv_c4a_permute(
         "req",
@@ -490,53 +531,68 @@ def _round(agreement, *, num_tokens=1500, first_private=2, topk_override=None):
     topk = {layer: rng.integers(-1, num_pages * 16, size=64) for layer in LAYERS}
     storage = torch.from_numpy(rng.integers(0, 256, 64 * 160, dtype=np.uint8))
     before = storage.clone()
-    storages = [storage] + [storage.clone() for _ in range(TP - 1)]
-    candidates_by_rank = []
-    for rank in range(TP):
-        rank_topk = topk_override(rank, topk) if topk_override else topk
-        candidates_by_rank.append(
+    storages = [storage] + [storage.clone() for _ in range(pp_size * TP - 1)]
+    aggregated = None
+    for stage, stage_layers in stages.items():
+        # A worker's config lists only its stage's layers.
+        geometry = build_producer_layer_geometry(
+            agreement.config,
+            _kv_cache_config(stage_layers if pp_size > 1 else None, layer_pp_ranks),
+        )
+        regions = {layer: agreement.regions[layer] for layer in stage_layers}
+        candidates_by_rank = []
+        for rank in range(TP):
+            rank_topk = topk_override(rank, topk) if topk_override else topk
+            candidates_by_rank.append(
+                {
+                    "req": {
+                        layer: UnifiedKVWarmPageCandidate(
+                            request_id="req",
+                            layer_name=layer,
+                            compressed_topk_indices=torch.from_numpy(rank_topk[layer]),
+                            storage_page_size=16,
+                            prompt_logical_pages=num_pages,
+                        )
+                        for layer in stage_layers
+                    }
+                }
+            )
+        gathered = [
             {
                 "req": {
-                    layer: UnifiedKVWarmPageCandidate(
-                        request_id="req",
-                        layer_name=layer,
-                        compressed_topk_indices=torch.from_numpy(rank_topk[layer]),
-                        storage_page_size=16,
-                        prompt_logical_pages=num_pages,
-                    )
-                    for layer in LAYERS
+                    layer: c.compressed_topk_indices.tolist()
+                    for layer, c in r["req"].items()
                 }
             }
-        )
-    gathered = [
-        {
-            "req": {
-                layer: c.compressed_topk_indices.tolist()
-                for layer, c in r["req"].items()
-            }
-        }
-        for r in candidates_by_rank
-    ]
-    aggregated = None
-    for rank, candidates in enumerate(candidates_by_rank):
-        rank_meta = UnifiedKVWarmPageWorkerMetadata.from_candidates(
-            candidates, worker_ranks=(rank,), expected_workers=TP
-        )
-        worker = _worker_stub(
-            rank, agreement.geometry, storages[rank], agreement.regions, gathered
-        )
-        reports = worker._apply_unified_kv_c4a_permutations(
-            meta.unified_kv_c4a_permutes, rank_meta.candidates
-        )
-        rank_meta = UnifiedKVWarmPageWorkerMetadata.from_candidates(
-            candidates,
-            worker_ranks=(rank,),
-            expected_workers=TP,
-            c4a_permutations=reports,
-        )
-        aggregated = (
-            rank_meta if aggregated is None else aggregated.aggregate(rank_meta)
-        )
+            for r in candidates_by_rank
+        ]
+        for rank, candidates in enumerate(candidates_by_rank):
+            worker_rank = stage * TP + rank
+            rank_meta = UnifiedKVWarmPageWorkerMetadata.from_candidates(
+                candidates, worker_ranks=(worker_rank,), expected_workers=pp_size * TP
+            )
+            worker = _worker_stub(
+                rank,
+                geometry,
+                storages[worker_rank],
+                regions,
+                gathered,
+                stage=(stage, pp_size),
+            )
+            if negotiator is not None:
+                worker._peer_fetch_negotiator = negotiator
+            reports = worker._apply_unified_kv_c4a_permutations(
+                meta.unified_kv_c4a_permutes, rank_meta.candidates
+            )
+            rank_meta = UnifiedKVWarmPageWorkerMetadata.from_candidates(
+                candidates,
+                worker_ranks=(worker_rank,),
+                expected_workers=pp_size * TP,
+                c4a_permutations=reports,
+            )
+            aggregated = (
+                rank_meta if aggregated is None else aggregated.aggregate(rank_meta)
+            )
     scheduler.update_connector_worker_meta(aggregated)
     request = SimpleNamespace(request_id="req", num_prompt_tokens=num_tokens)
     return SimpleNamespace(
@@ -546,7 +602,27 @@ def _round(agreement, *, num_tokens=1500, first_private=2, topk_override=None):
         storages=storages,
         before=before,
         num_pages=num_pages,
+        stages=stages,
     )
+
+
+def _assert_moved(agreement, result, plan):
+    """Each worker's storage holds the plan's layout for its own stage only."""
+    spec = result.spec
+    for worker_rank, storage in enumerate(result.storages):
+        local = result.stages[worker_rank // TP]
+        for layer, region in agreement.regions.items():
+            layout = (
+                _apply(plan, layer, range(result.num_pages))
+                if layer in local
+                else list(range(result.num_pages))
+            )
+            for position in range(spec.first_private_page, spec.num_pages):
+                block = spec.block_ids[position - spec.first_private_page]
+                source = spec.block_ids[layout[position] - spec.first_private_page]
+                assert torch.equal(
+                    _slot(storage, region, block), _slot(result.before, region, source)
+                )
 
 
 def _slot(buffer, region, block):
@@ -568,16 +644,7 @@ def test_scheduler_plan_matches_what_every_rank_moved(agreement, ranks_diverge):
 
     assert plan is not None
     assert plan.num_swapped_slots > 0
-    spec = result.spec
-    for storage in result.storages:
-        for layer, region in agreement.regions.items():
-            layout = _apply(plan, layer, range(result.num_pages))
-            for position in range(spec.first_private_page, spec.num_pages):
-                block = spec.block_ids[position - spec.first_private_page]
-                source = spec.block_ids[layout[position] - spec.first_private_page]
-                assert torch.equal(
-                    _slot(storage, region, block), _slot(result.before, region, source)
-                )
+    _assert_moved(agreement, result, plan)
     # The handoff the request publishes uses the same warm set.
     assert result.scheduler._unified_kv_warm_candidates["req"]
     assert result.scheduler.plan_unified_kv_producer_layout(result.request) is None
@@ -642,3 +709,144 @@ def test_worker_reports_nothing_without_candidates(agreement):
         block_ids=tuple(range(1, 11)),
     )
     assert worker._apply_unified_kv_c4a_permutations({"req": spec}, {}) == ()
+
+
+# --- Pipeline parallelism ----------------------------------------------------
+
+
+def test_stage_plan_matches_the_global_plan_on_its_layers():
+    rng = np.random.default_rng(3)
+    warm = {
+        layer: sorted(rng.choice(40, size=16, replace=False).tolist())
+        for layer in LAYERS
+    }
+    full = plan_c4a_permutation(warm, 40, 3)
+    block_ids = tuple(range(37))
+    for layers in _stage_layers(2).values():
+        stage = plan_c4a_permutation({layer: warm[layer] for layer in layers}, 40, 3)
+        for layer in layers:
+            assert np.array_equal(stage.swap_a[layer], full.swap_a[layer])
+            assert np.array_equal(stage.swap_b[layer], full.swap_b[layer])
+        assert stage.digest(block_ids) == full.digest(block_ids, layers)
+        assert stage.digest(block_ids) != full.digest(block_ids)
+    assert full.digest(block_ids, LAYERS) == full.digest(block_ids)
+
+
+@pytest.mark.parametrize("ranks_diverge", [False, True])
+def test_each_stage_moves_only_its_layers(agreement, ranks_diverge):
+    def skew(rank, topk):
+        return topk if rank == 0 else {k: v[::-1].copy() for k, v in topk.items()}
+
+    result = _round(agreement, pp_size=2, topk_override=skew if ranks_diverge else None)
+    assert set(result.scheduler._c4a_permute_digests["req"]) == set(range(2 * TP))
+    plan = result.scheduler.plan_unified_kv_producer_layout(result.request)
+
+    assert plan is not None and set(plan.swap_a) == set(LAYERS)
+    assert plan.num_swapped_slots > 0
+    _assert_moved(agreement, result, plan)
+
+
+def test_pipeline_scheduler_fails_closed_per_stage(agreement):
+    result = _round(agreement, pp_size=2)
+    digests = result.scheduler._c4a_permute_digests["req"]
+    # A stage-1 rank reporting stage 0's layout.
+    result.scheduler._c4a_permute_specs["req"] = result.spec
+    result.scheduler._c4a_permute_digests["req"] = {**digests, TP: digests[0]}
+    with pytest.raises(C4APermutationMismatch, match=f"ranks \\[{TP}\\]"):
+        result.scheduler.plan_unified_kv_producer_layout(result.request)
+    # Every TP rank of the first stage alone is not enough.
+    result.scheduler._c4a_permute_specs["req"] = result.spec
+    result.scheduler._c4a_permute_digests["req"] = {
+        rank: digests[rank] for rank in range(TP)
+    }
+    with pytest.raises(C4APermutationMismatch, match=f"of {2 * TP}"):
+        result.scheduler.plan_unified_kv_producer_layout(result.request)
+
+
+def test_pipeline_parallelism_keeps_the_permutation_on(monkeypatch):
+    from vllm.v1.unified_kv.c4a_permutation import producer_c4a_permutation_active
+
+    config = _producer_config()
+    monkeypatch.setattr(ukv_config, "get_unified_kv_config", lambda: config)
+
+    def vllm_config(pp=1, dcp=1):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=pp,
+                decode_context_parallel_size=dcp,
+                prefill_context_parallel_size=1,
+            ),
+            speculative_config=None,
+        )
+
+    assert producer_c4a_permutation_active(vllm_config(pp=2))
+    assert not producer_c4a_permutation_active(vllm_config(pp=2, dcp=2))
+
+
+class _RowNegotiator:
+    """Records page-table regroupings; refuses them when ``accept`` is off."""
+
+    def __init__(self, accept=True):
+        self.accept = accept
+        self.calls = []
+
+    def permute_page_table_rows(self, prefill_request_id, swaps_by_group):
+        self.calls.append((prefill_request_id, swaps_by_group))
+        return self.accept
+
+
+def _early_rows(first_private, block_ids):
+    hits = tuple(100 + page for page in range(first_private))
+    return tuple(hits + block_ids for _ in LAYERS)
+
+
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_early_installed_rows_follow_the_permutation(agreement, pp_size):
+    from vllm.v1.unified_kv.early_install import (
+        EarlyInstall,
+        compare_early_rows,
+        permute_rows,
+    )
+
+    num_pages = -(-1500 // 64)
+    rows = _early_rows(2, tuple(range(1, 1 + num_pages - 2)))
+    negotiator = _RowNegotiator()
+    result = _round(
+        agreement,
+        pp_size=pp_size,
+        negotiator=negotiator,
+        early=EarlyInstall(7, rows, False),
+    )
+    assert result.spec.prefill_request_id == 7
+    plan = result.scheduler.plan_unified_kv_producer_layout(result.request)
+
+    swaps = plan.swaps_by_group({layer: index for index, layer in enumerate(LAYERS)})
+    # Every worker regrouped exactly its own groups' rows.
+    assert len(negotiator.calls) == pp_size * TP
+    for worker_rank, (prefill_request_id, local) in enumerate(negotiator.calls):
+        stage_groups = {
+            LAYERS.index(layer) for layer in result.stages[worker_rank // TP]
+        }
+        assert prefill_request_id == 7 and set(local) == stage_groups
+    # The scheduler mirrors it, so the handoff rows match the early ones.
+    early = result.scheduler._early_peer_fetch_installs["req"]
+    handoff = permute_rows(rows, swaps)
+    assert early.rows == handoff != rows
+    assert compare_early_rows(early.rows, handoff, set(range(len(LAYERS)))) == "same"
+
+
+def test_unregrouped_rows_fail_the_request_closed(agreement):
+    from vllm.v1.unified_kv.early_install import EarlyInstall
+
+    num_pages = -(-1500 // 64)
+    rows = _early_rows(2, tuple(range(1, 1 + num_pages - 2)))
+    result = _round(
+        agreement,
+        pp_size=2,
+        negotiator=_RowNegotiator(accept=False),
+        early=EarlyInstall(7, rows, False),
+    )
+    assert not result.scheduler._c4a_permute_digests.get("req")
+    with pytest.raises(C4APermutationMismatch, match="digests from ranks"):
+        result.scheduler.plan_unified_kv_producer_layout(result.request)
+    assert result.scheduler._early_peer_fetch_installs["req"].rows == rows

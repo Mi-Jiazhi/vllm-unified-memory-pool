@@ -538,13 +538,6 @@ class UnifiedKVConfig:
                 raise ValueError(
                     "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF requires " + ", ".join(missing)
                 )
-            if self.producer_c4a_permute:
-                # The permutation moves prompt bytes after the final prefill
-                # chunk, under a handoff export's reads.
-                raise ValueError(
-                    "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF is incompatible with "
-                    "UNIFIED_KV_PRODUCER_C4A_PERMUTE."
-                )
         if self.store_checkpoint_step_write and self.role == "producer":
             # Inert on a consumer, which may share the producer's environment.
             missing = [
@@ -1103,23 +1096,14 @@ def producer_c4a_permutation_disabled_reason(config: UnifiedKVConfig) -> str | N
     return None
 
 
-def early_peer_fetch_install_mode(
-    config: UnifiedKVConfig, *, c4a_permute_active: bool
-) -> str:
+def early_peer_fetch_install_mode(config: UnifiedKVConfig) -> str:
     """Return the effective UNIFIED_KV_EARLY_PEER_FETCH_INSTALL mode.
 
     Only a producer installs peer-fetch rows. A C4A permutation moves pages
-    after the final prefill chunk, so rows taken at that chunk would be stale.
+    after the final prefill chunk; the workers regroup the rows with them.
     """
     mode = config.early_peer_fetch_install
     if mode == "0" or config.role != "producer" or not config.peer_fetch_enabled:
-        return "0"
-    if c4a_permute_active:
-        logger.warning_once(
-            "UNIFIED_KV_EARLY_PEER_FETCH_INSTALL=%s has no effect: the producer "
-            "C4A permutation moves pages after the final prefill chunk.",
-            mode,
-        )
         return "0"
     logger.info_once("Unified KV early peer-fetch install: mode=%s.", mode)
     return mode

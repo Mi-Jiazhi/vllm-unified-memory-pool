@@ -1339,8 +1339,9 @@ class Scheduler(SchedulerInterface):
         if self.kv_cache_manager.checkpoint_step_write_enabled:
             self._offer_unified_kv_checkpoint_tails()
         if self.connector is not None:
-            self._queue_unified_kv_c4a_permutations(num_scheduled_tokens)
+            # A permutation spec names the early-installed rows it regroups.
             self._queue_unified_kv_early_installs(num_scheduled_tokens)
+            self._queue_unified_kv_c4a_permutations(num_scheduled_tokens)
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 

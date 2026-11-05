@@ -10,7 +10,7 @@ collective_rpc that would otherwise follow the handoff.
 """
 
 import os
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 from vllm.logger import init_logger
@@ -26,6 +26,18 @@ Rows = tuple[tuple[int, ...], ...]
 
 def as_rows(block_ids: Sequence[Sequence[int]]) -> Rows:
     return tuple(tuple(int(block) for block in group) for group in block_ids)
+
+
+def permute_rows(
+    rows: Rows, swaps_by_group: Mapping[int, tuple[Sequence[int], Sequence[int]]]
+) -> Rows:
+    """Apply a C4A permutation's per-group page transpositions to rows."""
+    permuted = [list(row) for row in rows]
+    for group_id, (swap_a, swap_b) in swaps_by_group.items():
+        row = permuted[group_id]
+        for a, b in zip(swap_a, swap_b, strict=True):
+            row[int(a)], row[int(b)] = row[int(b)], row[int(a)]
+    return tuple(tuple(row) for row in permuted)
 
 
 @dataclass(frozen=True)

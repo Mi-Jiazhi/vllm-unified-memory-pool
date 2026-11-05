@@ -187,8 +187,10 @@ def test_store_export_at_handoff_defaults_and_requirements():
                 "UNIFIED_KV_STORE_EXPORT": "0",
             }
         )
-    with pytest.raises(ValueError, match="incompatible with .*C4A_PERMUTE"):
-        get_unified_kv_config({**handoff, "UNIFIED_KV_PRODUCER_C4A_PERMUTE": "1"})
+    # The export pins after the scheduler mirrored a permutation.
+    assert get_unified_kv_config(
+        {**handoff, "UNIFIED_KV_PRODUCER_C4A_PERMUTE": "1"}
+    ).producer_c4a_permute
     # Inert on a consumer that shares the producer's environment.
     consumer = get_unified_kv_config(
         {

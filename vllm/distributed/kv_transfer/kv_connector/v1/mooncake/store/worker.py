@@ -1402,6 +1402,19 @@ class MooncakeStoreWorker:
                     block_lens.append(seg_stride // self.num_blocks)
 
         layer_slices = self._layer_slices(kv_caches, frames)
+        if layer_slices is None:
+            from vllm.v1.unified_kv.config import (
+                get_unified_kv_config,
+                use_producer_c4a_permutation,
+            )
+
+            if use_producer_c4a_permutation(get_unified_kv_config()):
+                # A regrouped bundle block holds a different page per layer.
+                raise RuntimeError(
+                    "UNIFIED_KV_PRODUCER_C4A_PERMUTE needs per-layer store "
+                    "addressing, but the KV caches are not page-contiguous "
+                    "layer views."
+                )
         logger.info(
             "Registered KV caches: num_groups=%d, num_segments=%d, num_blocks=%d, "
             "addressing=%s",

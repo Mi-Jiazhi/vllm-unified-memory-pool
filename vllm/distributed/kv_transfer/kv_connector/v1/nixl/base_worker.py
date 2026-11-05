@@ -3264,6 +3264,11 @@ class NixlBaseConnectorWorker:
                 plan = plan_c4a_permutation(
                     warm_pages_by_layer, spec.num_pages, spec.first_private_page
                 )
+                row_swaps = (
+                    plan.swaps_by_group(geometry.group_id_by_layer)
+                    if spec.prefill_request_id > 0
+                    else None
+                )
                 offsets_a, offsets_b, slot_bytes = build_slot_swap_offsets(
                     plan, spec, regions
                 )
@@ -3280,6 +3285,18 @@ class NixlBaseConnectorWorker:
                     )
                 ):
                     raise RuntimeError("swapped slots do not match their sources")
+                # The rows went out with this step, before its forward.
+                negotiator = getattr(self, "_peer_fetch_negotiator", None)
+                if row_swaps is not None and (
+                    negotiator is None
+                    or not negotiator.permute_page_table_rows(
+                        spec.prefill_request_id, row_swaps
+                    )
+                ):
+                    raise RuntimeError(
+                        f"no unbound page-table rows for request "
+                        f"{spec.prefill_request_id} to regroup"
+                    )
             except Exception:
                 logger.exception(
                     "Unified KV C4A permutation failed for request %s; the "
@@ -3288,7 +3305,12 @@ class NixlBaseConnectorWorker:
                 )
                 continue
             reports.append(
-                (request_id, spec.epoch, self.tp_rank, plan.digest(spec.block_ids))
+                (
+                    request_id,
+                    spec.epoch,
+                    unified_kv_worker_rank(self),
+                    plan.digest(spec.block_ids),
+                )
             )
         if specs and storage.is_cuda:
             # The block ids leave the engine with this step's output; a

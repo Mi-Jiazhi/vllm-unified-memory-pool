@@ -1416,6 +1416,25 @@ class PeerFetchNegotiator:
             )
         return int(size)
 
+    def permute_page_table_rows(
+        self, prefill_request_id: int, swaps_by_group: dict[int, tuple[Any, Any]]
+    ) -> bool:
+        """Follow a C4A permutation in one installed, still unbound request.
+
+        Returns:
+            False if the request has no rows or already has an owner, whose
+            engine would keep the old rows.
+        """
+        from vllm.v1.unified_kv.early_install import permute_rows
+
+        prefill_request_id = int(prefill_request_id)
+        with self._hosts_lock:
+            rows = self._page_table.get(prefill_request_id)
+            if rows is None or prefill_request_id in self._request_owners:
+                return False
+            self._page_table[prefill_request_id] = permute_rows(rows, swaps_by_group)
+        return True
+
     def apply_page_table_updates(
         self,
         installs: dict[int, Any],

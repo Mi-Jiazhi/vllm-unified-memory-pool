@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -55,11 +55,10 @@ _DIGEST_VERSION = b"ukv-c4a-permute-v1"
 def producer_c4a_permutation_active(vllm_config: VllmConfig) -> bool:
     """Return whether this engine regroups producer C4A pages.
 
-    Beyond the config predicate, every TP rank must see every C4A layer and
-    the whole sequence: the workers rebuild the scheduler's rank-concatenated
-    top-k with a TP all-gather, which only covers every candidate without
-    pipeline or context parallelism. And no forward may follow the final
-    prefill chunk.
+    Beyond the config predicate, every TP rank must see the whole sequence:
+    each stage's workers rebuild the scheduler's rank-concatenated top-k of
+    their own layers with a TP all-gather, which context parallelism would
+    split. And no forward may follow the final prefill chunk.
     """
     from vllm.v1.unified_kv.config import (
         get_unified_kv_config,
@@ -69,8 +68,6 @@ def producer_c4a_permutation_active(vllm_config: VllmConfig) -> bool:
     config = get_unified_kv_config()
     reason = producer_c4a_permutation_disabled_reason(config)
     parallel = vllm_config.parallel_config
-    if reason is None and parallel.pipeline_parallel_size > 1:
-        reason = "pipeline parallelism is enabled"
     if reason is None and (
         parallel.decode_context_parallel_size > 1
         or parallel.prefill_context_parallel_size > 1
@@ -105,7 +102,9 @@ class C4APermuteSpec:
 
     ``block_ids[i]`` is the physical block at bundle position
     ``first_private_page + i``; before the permutation every C4A layer's
-    page at that position lives in it.
+    page at that position lives in it. A positive ``prefill_request_id``
+    names page-table rows installed with the same step, which the workers
+    regroup together with the bytes.
     """
 
     request_id: str
@@ -114,6 +113,7 @@ class C4APermuteSpec:
     first_private_page: int
     num_pages: int
     block_ids: tuple[int, ...]
+    prefill_request_id: int = 0
 
     def __post_init__(self) -> None:
         if not 0 <= self.first_private_page <= self.num_pages:
@@ -138,7 +138,7 @@ class C4APermutationPlan:
     swap_a: Mapping[str, np.ndarray]
     swap_b: Mapping[str, np.ndarray]
     freed_from: int
-    _digest_cache: dict[tuple[int, ...], int] = field(
+    _digest_cache: dict[tuple, int] = field(
         default_factory=dict, compare=False, repr=False
     )
 
@@ -151,9 +151,33 @@ class C4APermutationPlan:
         """Moved (layer, page) slots; each transposition moves two."""
         return 2 * sum(len(pairs) for pairs in self.swap_a.values())
 
-    def digest(self, block_ids: Sequence[int]) -> int:
-        """Stable 64-bit digest of the inputs and the resulting swaps."""
-        key = tuple(block_ids)
+    def swaps_by_group(
+        self, group_id_by_layer: Mapping[str, int]
+    ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+        """Each layer's transpositions keyed by its KV cache group.
+
+        Raises:
+            ValueError: If two layers share a group, whose single row could
+                not follow both.
+        """
+        swaps: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        for layer_name, swap_a in self.swap_a.items():
+            group_id = group_id_by_layer[layer_name]
+            if group_id in swaps:
+                raise ValueError(f"C4A layers share KV cache group {group_id}")
+            swaps[group_id] = (swap_a, self.swap_b[layer_name])
+        return swaps
+
+    def digest(
+        self, block_ids: Sequence[int], layers: Collection[str] | None = None
+    ) -> int:
+        """Stable 64-bit digest of the inputs and the resulting swaps.
+
+        ``layers`` restricts it to a subset (one pipeline stage's), so a plan
+        over only those layers yields the same value.
+        """
+        names = tuple(sorted(self.warm_pages_by_layer if layers is None else layers))
+        key = (tuple(block_ids), names)
         cached = self._digest_cache.get(key)
         if cached is not None:
             return cached
@@ -163,8 +187,8 @@ class C4APermutationPlan:
                 [self.first_private_page, self.num_pages], dtype=np.int64
             ).tobytes()
         )
-        hasher.update(np.asarray(key, dtype=np.int64).tobytes())
-        for layer_name in sorted(self.warm_pages_by_layer):
+        hasher.update(np.asarray(key[0], dtype=np.int64).tobytes())
+        for layer_name in names:
             hasher.update(layer_name.encode())
             hasher.update(b"\0")
             hasher.update(self.warm_pages_by_layer[layer_name].tobytes())
