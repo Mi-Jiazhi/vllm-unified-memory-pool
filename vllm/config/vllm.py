@@ -506,12 +506,27 @@ class VllmConfig:
         # Async scheduling requires 2 concurrent batches to overlap.
         pp_size = self.parallel_config.pipeline_parallel_size
         if self.scheduler_config.async_scheduling:
-            if self.use_v2_model_runner:
+            if self.use_v2_model_runner or self.use_v1_pp_decode_cadence:
                 return pp_size + 1
             # V1 Model Runner does not fully support async scheduling with PP.
             if pp_size <= 1:
                 return 2
         return pp_size
+
+    @property
+    def use_v1_pp_decode_cadence(self) -> bool:
+        """V1 runner, PP + async scheduling: decode each request every pp_size
+        steps and consume its sampled token pp_size steps later, so stages
+        never wait on each other's sampled-token broadcast."""
+        parallel_config = self.parallel_config
+        return (
+            envs.VLLM_V1_PP_DECODE_CADENCE
+            and parallel_config.pipeline_parallel_size > 1
+            and self.scheduler_config.async_scheduling
+            and parallel_config.distributed_executor_backend != "external_launcher"
+            and self.num_speculative_tokens == 0
+            and not self.use_v2_model_runner
+        )
 
     @property
     def num_speculative_tokens(self) -> int:

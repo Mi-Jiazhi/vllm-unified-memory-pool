@@ -393,9 +393,16 @@ class Scheduler(SchedulerInterface):
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
+        self.use_v1_pp_decode_cadence = vllm_config.use_v1_pp_decode_cadence
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
+        # V1 PP decode cadence: request ids of the last pp_size steps. A request
+        # scheduled pp_size steps ago gets its sampled token from the worker's
+        # token ring, so it need not resend all of its token ids.
+        self.recent_step_scheduled_req_ids: deque[set[str]] = deque(
+            maxlen=self.parallel_config.pipeline_parallel_size
+        )
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -905,6 +912,17 @@ class Scheduler(SchedulerInterface):
                     step_skipped_waiting.prepend_request(request)
                     continue
 
+                if (
+                    self.use_v1_pp_decode_cadence
+                    and request.status == RequestStatus.PREEMPTED
+                    and request.num_output_placeholders > 0
+                ):
+                    # Its last decode is still in flight; resume once that
+                    # token lands so the replayed token ids include it.
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
                 if prefetch_only and request.num_computed_tokens > 0:
                     # Loaded or resumed: it needs compute, which waits for
                     # budget. Keep looking for loads behind it.
@@ -1365,6 +1383,8 @@ class Scheduler(SchedulerInterface):
         if not self.use_v2_model_runner:
             self.prev_step_scheduled_req_ids.clear()
             self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
+            if self.use_v1_pp_decode_cadence:
+                self.recent_step_scheduled_req_ids.append(set(num_scheduled_tokens))
 
         new_block_ids_to_zero = (
             (self.kv_cache_manager.take_new_block_ids() or None)
@@ -1808,6 +1828,12 @@ class Scheduler(SchedulerInterface):
         num_output_tokens: list[int] = []
         request_generations: list[int] = []
         resumed_req_ids = set()
+        recent = self.recent_step_scheduled_req_ids
+        ring_req_ids = (
+            recent[0]
+            if self.use_v1_pp_decode_cadence and len(recent) == recent.maxlen
+            else set()
+        )
 
         num_running_reqs = len(running_reqs)
         for idx, req in enumerate(itertools.chain(running_reqs, resumed_reqs)):
@@ -1833,7 +1859,9 @@ class Scheduler(SchedulerInterface):
             if idx >= num_running_reqs:
                 resumed_req_ids.add(req_id)
             if not self.use_v2_model_runner:  # noqa: SIM102
-                if req_id not in self.prev_step_scheduled_req_ids:
+                if req_id not in self.prev_step_scheduled_req_ids and (
+                    idx >= num_running_reqs or req_id not in ring_req_ids
+                ):
                     all_token_ids[req_id] = req.all_token_ids.copy()
             new_block_ids.append(
                 req_to_new_blocks[req_id].get_block_ids(allow_none=True)
@@ -3354,6 +3382,7 @@ class Scheduler(SchedulerInterface):
             # not scheduled in the prior step. They will be flushed from the
             # persistent batch in the model runner.
             self.prev_step_scheduled_req_ids.clear()
+            self.recent_step_scheduled_req_ids.clear()
 
         reset_successful = self.kv_cache_manager.reset_prefix_cache()
         if reset_running_requests and not reset_successful:

@@ -263,6 +263,7 @@ if TYPE_CHECKING:
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_USE_V2_MODEL_RUNNER: bool | None = None
     VLLM_PP_SKIP_FINISHING_BROADCAST: bool = True
+    VLLM_V1_PP_DECODE_CADENCE: bool = False
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
@@ -1881,6 +1882,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PP_SKIP_FINISHING_BROADCAST": lambda: bool(
         int(os.getenv("VLLM_PP_SKIP_FINISHING_BROADCAST", "1"))
     ),
+    # V1 model runner, PP + async scheduling: decode each request only every
+    # pp_size steps and receive sampled tokens off the compute stream, so the
+    # stages overlap instead of waiting on each other's broadcast.
+    # Ignored with speculative decoding.
+    "VLLM_V1_PP_DECODE_CADENCE": lambda: bool(
+        int(os.getenv("VLLM_V1_PP_DECODE_CADENCE", "0"))
+    ),
     # Log model inspection after loading.
     # If enabled, logs a transformers-style hierarchical view of the model
     # with quantization methods and attention backends.
@@ -2128,6 +2136,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_SKIP_MODEL_NAME_VALIDATION",
         "VLLM_GC_DISABLE_FULL_COLLECTIONS",
         "VLLM_PP_SKIP_FINISHING_BROADCAST",
+        "VLLM_V1_PP_DECODE_CADENCE",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",

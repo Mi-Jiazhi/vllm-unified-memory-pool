@@ -215,6 +215,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
+from vllm.v1.worker.pp_token_ring import PPSampledTokens, PPTokenRing, live_ring_rows
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlices,
     check_ubatch_thresholds,
@@ -699,6 +700,15 @@ class GPUModelRunner(
         )
         # Whether no later step reads a token sampled in the current step.
         self._pp_sampled_tokens_unused = False
+        self._pp_token_ring: PPTokenRing | None = None
+        # Ring step at which each request was last scheduled.
+        self._pp_last_scheduled_step: dict[str, int] = {}
+        if self.vllm_config.use_v1_pp_decode_cadence:
+            self._pp_token_ring = PPTokenRing(self.device)
+            logger.info_once(
+                "PP decode cadence: each request decodes every %d steps.",
+                self._pp_token_ring.pp_size,
+            )
 
         # Request states.
         self.requests: dict[str, CachedRequestState] = {}
@@ -1567,6 +1577,7 @@ class GPUModelRunner(
 
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
+            self._pp_last_scheduled_step.pop(req_id, None)
             request = self.requests.pop(req_id, None)
             if request is not None and self._unified_kv_worker_lru is not None:
                 self._unified_kv_worker_lru.clear_request(
@@ -1823,10 +1834,17 @@ class GPUModelRunner(
                 # The request was either preempted and resumed later, or was not
                 # scheduled in the previous step and needs to be added again.
 
-                if self.use_async_scheduling and num_output_tokens > 0:
+                resumed_token_ids = req_data.all_token_ids.get(req_id)
+                if (
+                    self.use_async_scheduling
+                    and num_output_tokens > 0
+                    and resumed_token_ids is not None
+                ):
                     # We must recover the output token ids for resumed requests in the
                     # async scheduling case, so that correct input_ids are obtained.
-                    resumed_token_ids = req_data.all_token_ids[req_id]
+                    # Under the PP decode cadence a request back after its usual
+                    # pp_size gap keeps its cached ids; its last token comes from
+                    # the token ring.
                     req_state.output_token_ids = resumed_token_ids[-num_output_tokens:]
 
                 reqs_to_add.append(req_state)
@@ -5282,6 +5300,9 @@ class GPUModelRunner(
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        pp_ring_entry = (
+            self._pp_token_ring.advance() if self._pp_token_ring is not None else None
+        )
 
         # Finish the previous step's trailing admission work before any
         # state update: _update_states may finish requests and condense
@@ -5395,6 +5416,8 @@ class GPUModelRunner(
             max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
             num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
 
+            if self._pp_token_ring is not None:
+                self._install_pp_ring_entry(pp_ring_entry, scheduler_output)
             logits_indices, spec_decode_metadata = self._prepare_inputs(
                 scheduler_output,
                 num_scheduled_tokens_np,
@@ -6085,6 +6108,15 @@ class GPUModelRunner(
                 async_output.async_copy_ready_event,
             )
 
+        if self._pp_token_ring is not None and not self._pp_sampled_tokens_unused:
+            self._pp_token_ring.put(
+                PPSampledTokens(
+                    sampler_output.sampled_token_ids,
+                    dict(self.input_batch.prev_req_id_to_index or {}),
+                    token_ids_cpu=self.input_batch.sampled_token_ids_cpu,
+                    token_ids_cpu_ready=self.input_batch.async_copy_ready_event,
+                )
+            )
         return async_output
 
     def _pp_broadcast_prev_sampled_token_ids(
@@ -6097,7 +6129,11 @@ class GPUModelRunner(
         assert sampled_token_ids.dim() == 2 and sampled_token_ids.shape[-1] == 1, (
             "PP+async expects sampled_token_ids to have shape [num_reqs, 1]"
         )
-        if not self._pp_sampled_tokens_unused:
+        if self._pp_sampled_tokens_unused:
+            return
+        if self._pp_token_ring is not None:
+            self._pp_token_ring.broadcast(sampled_token_ids)
+        else:
             torch.distributed.broadcast(
                 sampled_token_ids, src=pp.rank, group=pp.device_group
             )
@@ -6107,12 +6143,20 @@ class GPUModelRunner(
         pp = get_pp_group()
         assert not pp.is_last_rank
         num_reqs = self.input_batch.num_reqs
-        # `prev_sampled_token_ids` is expected to have shape [num_reqs, 1].
-        recv = torch.empty((num_reqs, 1), dtype=torch.int32, device=self.device)
+        ring = self._pp_token_ring
+        ready = None
         if not self._pp_sampled_tokens_unused:
             self.mark_block_table_reads_done()
             run_host_slack_tasks()
-            torch.distributed.broadcast(recv, src=pp.last_rank, group=pp.device_group)
+        if ring is not None and not self._pp_sampled_tokens_unused:
+            recv, ready = ring.receive(num_reqs)
+        else:
+            # `prev_sampled_token_ids` is expected to have shape [num_reqs, 1].
+            recv = torch.empty((num_reqs, 1), dtype=torch.int32, device=self.device)
+            if not self._pp_sampled_tokens_unused:
+                torch.distributed.broadcast(
+                    recv, src=pp.last_rank, group=pp.device_group
+                )
         self.input_batch.prev_sampled_token_ids = recv
 
         # construct `prev_req_id_to_index` here so `_prepare_input_ids`
@@ -6132,6 +6176,44 @@ class GPUModelRunner(
             self.input_batch.is_token_ids[i, pos] = True
             self.input_batch.num_tokens_no_spec[i] = pos + 1
         self.input_batch.prev_req_id_to_index = prev_req_id_to_index
+        if ready is not None:
+            assert ring is not None
+            ring.put(PPSampledTokens(recv, dict(prev_req_id_to_index), ready))
+
+    def _install_pp_ring_entry(
+        self,
+        entry: PPSampledTokens | None,
+        scheduler_output: "SchedulerOutput",
+    ) -> None:
+        """Feed this step's decodes the tokens they sampled pp_size steps ago."""
+        ring = self._pp_token_ring
+        assert ring is not None
+        last_scheduled_step = self._pp_last_scheduled_step
+        rows: dict[str, int] = {}
+        if entry is not None:
+            rows = live_ring_rows(
+                entry,
+                last_scheduled_step,
+                ring.step - ring.pp_size,
+                scheduler_output.scheduled_cached_reqs.resumed_req_ids,
+            )
+        for req_id in scheduler_output.num_scheduled_tokens:
+            last_scheduled_step[req_id] = ring.step
+
+        input_batch = self.input_batch
+        if not rows:
+            input_batch.prev_sampled_token_ids = None
+            input_batch.prev_req_id_to_index = None
+            input_batch.sampled_token_ids_cpu = None
+            input_batch.async_copy_ready_event = None
+            return
+        assert entry is not None
+        if entry.ready is not None:
+            torch.cuda.current_stream().wait_event(entry.ready)
+        input_batch.prev_sampled_token_ids = entry.token_ids
+        input_batch.prev_req_id_to_index = rows
+        input_batch.sampled_token_ids_cpu = entry.token_ids_cpu
+        input_batch.async_copy_ready_event = entry.token_ids_cpu_ready
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         if not self.num_spec_tokens or not self._draft_token_req_ids:

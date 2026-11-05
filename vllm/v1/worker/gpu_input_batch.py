@@ -3,7 +3,7 @@
 # Datastructures defining a GPU input batch
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import cast
 
 import numpy as np
@@ -69,6 +69,11 @@ class CachedRequestState:
     pooling_params: PoolingParams | None = None
     pooling_states: PoolingStates | None = None
 
+    # `prompt_token_ids` as an array, with the list it was converted from.
+    _prompt_token_ids_array: tuple[list[int], np.ndarray] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
     def __post_init__(self):
         self.num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
             self.prompt_token_ids, self.prompt_embeds
@@ -80,6 +85,20 @@ class CachedRequestState:
     @property
     def num_tokens(self) -> int:
         return self.num_prompt_tokens + len(self.output_token_ids)
+
+    def prompt_token_ids_array(self) -> np.ndarray:
+        """``prompt_token_ids`` as int32, converted once per prompt list.
+
+        Copying a long prompt into the batch from a list costs milliseconds;
+        a request re-added every few steps must not pay it each time.
+        """
+        prompt = self.prompt_token_ids
+        assert prompt is not None
+        cached = self._prompt_token_ids_array
+        if cached is None or cached[0] is not prompt:
+            cached = (prompt, np.asarray(prompt, dtype=np.int32))
+            self._prompt_token_ids_array = cached
+        return cached[1]
 
     def get_token_id(self, idx: int) -> int:
         if idx < self.num_prompt_tokens:
@@ -366,7 +385,9 @@ class InputBatch:
         start_idx = num_prompt_tokens
         end_idx = start_idx + len(request.output_token_ids)
         if request.prompt_token_ids is not None:
-            self.token_ids_cpu[req_index, :num_prompt_tokens] = request.prompt_token_ids
+            self.token_ids_cpu[req_index, :num_prompt_tokens] = (
+                request.prompt_token_ids_array()
+            )
             if request.prompt_is_token_ids is not None:
                 self.is_token_ids[req_index, :num_prompt_tokens] = (
                     request.prompt_is_token_ids
