@@ -2174,6 +2174,10 @@ class VllmConfig:
             # Will be added by https://github.com/vllm-project/vllm/pull/38390
             unsupported.append("EC transfer")
 
+        if os.environ.get("UNIFIED_KV", "0") == "1":
+            # Unified KV hooks live in the V1 model runner only.
+            unsupported.append("Unified KV")
+
         return unsupported
 
     def _validate_v2_model_runner(self) -> None:
