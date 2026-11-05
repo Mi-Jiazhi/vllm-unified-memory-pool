@@ -10,6 +10,8 @@ is created via ``object.__new__`` to skip the CUDA buffer allocation that the
 real ``__init__`` performs.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -171,3 +173,34 @@ def test_host_mirror_needs_a_row_prefix_view_of_the_device_table():
     cm.block_table_tensor = device[1:]
     cm.block_table_tensor[0, 0] = REMOTE_PAGE_BLOCK_ID
     assert cm.contains_remote_pages() is True
+
+
+def _decode_rows(host: torch.Tensor, row_lens: list[int]) -> SimpleNamespace:
+    return SimpleNamespace(
+        unified_kv_block_table_cpu=host,
+        unified_kv_block_table_row_lens=torch.tensor(row_lens, dtype=torch.int32),
+    )
+
+
+def test_decode_rows_resident_reads_only_decode_rows_up_to_widest_row():
+    from vllm.models.deepseek_v4.nvidia.flashmla import _decode_rows_resident
+
+    r = REMOTE_PAGE_BLOCK_ID
+    host = torch.tensor([[0, 1, r], [2, 3, 4], [r, r, r]], dtype=torch.int32)
+    # Row 2 is not a decode row; column 2 is past both decode rows' width.
+    assert _decode_rows_resident(_decode_rows(host, [2, 2, 3]), 2) is True
+    assert _decode_rows_resident(_decode_rows(host, [2, 3, 3]), 2) is False
+    assert _decode_rows_resident(_decode_rows(host, [0, 0, 3]), 2) is True
+    host[1, 0] = r
+    assert _decode_rows_resident(_decode_rows(host, [2, 2, 3]), 2) is False
+
+
+def test_decode_rows_resident_fails_closed_without_a_host_table():
+    from vllm.models.deepseek_v4.nvidia.flashmla import _decode_rows_resident
+
+    host = torch.tensor([[0, 1]], dtype=torch.int32)
+    assert _decode_rows_resident(_decode_rows(host, [2]), 0) is False
+    assert _decode_rows_resident(SimpleNamespace(), 1) is False
+    meta = _decode_rows(host, [2])
+    meta.unified_kv_block_table_row_lens = None
+    assert _decode_rows_resident(meta, 1) is False

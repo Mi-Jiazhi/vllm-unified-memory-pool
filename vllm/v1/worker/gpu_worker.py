@@ -1138,6 +1138,8 @@ class Worker(WorkerBase):
             }
 
         if forward_pass and not get_pp_group().is_first_rank:
+            if not self.use_v2_model_runner:
+                self.model_runner.mark_block_table_reads_done()
             run_host_slack_tasks()
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(

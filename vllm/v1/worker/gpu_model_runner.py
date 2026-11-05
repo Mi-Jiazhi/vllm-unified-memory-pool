@@ -784,6 +784,19 @@ class GPUModelRunner(
         if self.use_async_scheduling:
             self.async_output_copy_stream = torch.cuda.Stream()
             self.prepare_inputs_event = torch.Event()
+        # With pipeline parallelism the block-table commit can run on a side
+        # stream during the wait for the peer stage, ordered only behind the
+        # previous step's last table reader (mark_block_table_reads_done).
+        self._table_commit_stream: torch.cuda.Stream | None = None
+        self._table_reads_done: torch.cuda.Event | None = None
+        self._table_reads_done_armed = False
+        if (
+            os.environ.get("UNIFIED_KV_ASYNC_TABLE_COMMIT") == "1"
+            and self.device.type == "cuda"
+            and self.parallel_config.pipeline_parallel_size > 1
+        ):
+            self._table_commit_stream = torch.cuda.Stream(device=self.device)
+            self._table_reads_done = torch.cuda.Event()
 
         # self.cudagraph_batch_sizes sorts in ascending order.
         if (
@@ -2297,6 +2310,31 @@ class GPUModelRunner(
 
         return encoder_seq_lens, encoder_seq_lens_cpu
 
+    def mark_block_table_reads_done(self) -> None:
+        """Arm the next commit's side-stream copy behind this point.
+
+        Call only where every kernel of the step that reads the device block
+        tables is already enqueued and none is enqueued before the next
+        ``_prepare_inputs``: just before a stage waits for its pipeline peer.
+        """
+        if self._table_reads_done is not None:
+            self._table_reads_done.record()
+            self._table_reads_done_armed = True
+
+    def _commit_block_table(self, num_reqs: int) -> None:
+        block_table = self.input_batch.block_table
+        stream = self._table_commit_stream
+        if stream is None or not self._table_reads_done_armed:
+            block_table.commit_block_table(num_reqs)
+            return
+        self._table_reads_done_armed = False
+        assert self._table_reads_done is not None
+        default_stream = torch.cuda.current_stream()
+        with torch.cuda.stream(stream):
+            stream.wait_event(self._table_reads_done)
+            block_table.commit_block_table(num_reqs)
+        default_stream.wait_stream(stream)
+
     def _prepare_inputs(
         self,
         scheduler_output: "SchedulerOutput",
@@ -2316,7 +2354,7 @@ class GPUModelRunner(
 
         # OPTIMIZATION: Start copying the block table first.
         # This way, we can overlap the copy with the following CPU operations.
-        self.input_batch.block_table.commit_block_table(num_reqs)
+        self._commit_block_table(num_reqs)
 
         # Get request indices.
         # E.g., [2, 5, 3] -> [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
@@ -6030,6 +6068,7 @@ class GPUModelRunner(
         recv = torch.empty((num_reqs, 1), dtype=torch.int32, device=self.device)
         # skip for chunked prefill.
         if not self._is_all_reqs_chunked_prefill():
+            self.mark_block_table_reads_done()
             run_host_slack_tasks()
             torch.distributed.broadcast(recv, src=pp.last_rank, group=pp.device_group)
         self.input_batch.prev_sampled_token_ids = recv
