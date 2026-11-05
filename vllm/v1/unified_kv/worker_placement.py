@@ -2617,7 +2617,14 @@ def drain_admission_pipeline(*, defer_writeback_retire: bool = False) -> bool:
 # overlap, and the whole of it if the waits are serial. Only a
 # boundary-to-boundary difference of a cumulative counter settles it, and it is
 # what decides whether shortening the waits can be worth anything at all.
-_BLOCKED_STEPS = {"prev_ns": None, "count": 0, "total_ns": 0, "worst_ns": 0}
+_BLOCKED_STEPS = {
+    "prev_ns": None,
+    "count": 0,
+    "total_ns": 0,
+    "worst_ns": 0,
+    "metrics": None,
+}
+_BLOCKED_STEP_WINDOW = 50
 
 
 def _report_blocked_step(copy_worker) -> None:
@@ -2630,6 +2637,7 @@ def _report_blocked_step(copy_worker) -> None:
     prev = _BLOCKED_STEPS["prev_ns"]
     _BLOCKED_STEPS["prev_ns"] = now
     if prev is None:
+        _BLOCKED_STEPS["metrics"] = dict(ledger.snapshot().metrics)
         return
     delta = now - prev
     state = _BLOCKED_STEPS
@@ -2637,11 +2645,27 @@ def _report_blocked_step(copy_worker) -> None:
     state["total_ns"] += delta
     if delta > state["worst_ns"]:
         state["worst_ns"] = delta
-    if state["count"] % 50 == 0:
+    if state["count"] % _BLOCKED_STEP_WINDOW == 0:
+        # The ledger's counters are cumulative: per-step means over the window
+        # say how many swaps a step commits and refuses, next to how long the
+        # model thread waited for them.
+        metrics = dict(ledger.snapshot().metrics)
+        last = state["metrics"] or metrics
+        state["metrics"] = metrics
+
+        def per_step(name: str) -> float:
+            return (metrics[name] - last[name]) / _BLOCKED_STEP_WINDOW
+
         sys.stderr.write(
             f"ukv-writeback blocked: steps={state['count']} "
             f"mean={state['total_ns'] / state['count'] / 1e6:.3f}ms "
-            f"worst={state['worst_ns'] / 1e6:.3f}ms\n"
+            f"worst={state['worst_ns'] / 1e6:.3f}ms | per step over the last "
+            f"{_BLOCKED_STEP_WINDOW}: committed={per_step('committed'):.1f} "
+            f"transient_fallbacks={per_step('transient_fallbacks'):.1f} "
+            f"descriptor_fallbacks={per_step('descriptor_fallbacks'):.1f} "
+            f"waits={per_step('bounded_wait_count'):.2f} "
+            f"wait_ms={per_step('bounded_wait_time_ns') / 1e6:.3f} "
+            f"pending={metrics['pending']}\n"
         )
         sys.stderr.flush()
 

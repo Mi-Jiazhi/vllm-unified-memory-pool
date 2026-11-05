@@ -333,6 +333,16 @@ ukv_acquire_load_u32(const uint32_t* address) {
   return value;
 }
 
+__device__ __forceinline__ uint32_t
+ukv_relaxed_load_u32(const uint32_t* address) {
+  uint32_t value;
+  asm volatile("ld.relaxed.sys.global.u32 %0, [%1];"
+               : "=r"(value)
+               : "l"(address)
+               : "memory");
+  return value;
+}
+
 __device__ __forceinline__ void ukv_release_store_u32(uint32_t* address,
                                                       uint32_t value) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(address), "r"(value)
@@ -1381,16 +1391,6 @@ __device__ __forceinline__ uint32_t ukv_acq_rel_add_u32(uint32_t* address,
                : "l"(address), "r"(value)
                : "memory");
   return old;
-}
-
-__device__ __forceinline__ uint32_t
-ukv_relaxed_load_u32(const uint32_t* address) {
-  uint32_t value;
-  asm volatile("ld.relaxed.sys.global.u32 %0, [%1];"
-               : "=r"(value)
-               : "l"(address)
-               : "memory");
-  return value;
 }
 
 // 1: map this row for the CTA's request, 0: write it empty (CTA 0 owns the
@@ -3277,6 +3277,12 @@ __device__ __forceinline__ void ukv_writeback_timing_finish(
 // its own dependent round trip, several of them across the peer link.
 constexpr uint32_t kUkvWritebackWindow = 32;
 constexpr uint32_t kUkvWritebackCopyUnroll = 8;
+// Idle sleep between the writeback worker's descriptor polls. Each poll in
+// flight slows the fetch round it overlaps, so polls must be sparse; a
+// layer's writeback is only waited for when that layer is next used, a decode
+// step later, so microseconds of pickup cost nothing there. The worker only
+// sleeps when no descriptor made progress, so a queue drains back to back.
+constexpr uint32_t kUkvWritebackIdleSleepNs = 8000;
 
 struct UkvWritebackWindow {
   uint32_t entries;  // entries to advance past when none faults
@@ -3615,51 +3621,174 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
   __shared__ UkvWritebackWindow window;
   __shared__ int32_t window_blocks[kUkvWritebackWindow];
   __shared__ uint32_t window_scratch_pages[kUkvWritebackWindow];
+  // The descriptors live in decode memory, so every idle poll is a read over
+  // the peer link, and fetch rounds run slower while such reads are in
+  // flight: all threads polling with dependent acquire loads cost a round
+  // 1.3-2 us. So warp 0 reads 32 slots' ready words at once, relaxed, the CTA
+  // sleeps between idle passes, and only a slot seen ready pays the acquire.
+  // The stop flag is read once per pass for the CTA, which keeps the
+  // barriers below uniform.
+  __shared__ uint32_t ready_slots;
+  __shared__ uint32_t stop;
 
-  while (atomicAdd(args.stop_flag, 0) == 0) {
+  while (true) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      stop = atomicAdd(args.stop_flag, 0) != 0 ? 1u : 0u;
+    }
+    __syncthreads();
+    if (stop != 0u) {
+      break;
+    }
     bool progressed = false;
-    for (uint32_t descriptor_index = 0;
-         descriptor_index < args.writeback_descriptor_slots;
-         ++descriptor_index) {
-      auto* descriptor = args.writeback_descriptors + descriptor_index;
-      if (ukv_acquire_load_u32(&descriptor->ready) == 0u) {
-        continue;
-      }
-      UkvWritebackTimingRecord* timing = nullptr;
-      uint64_t stage_started = 0;
-      if constexpr (Timing) {
+    for (uint32_t group = 0; group < args.writeback_descriptor_slots;
+         group += 32u) {
+      if (threadIdx.x < 32u) {
+        const uint32_t slot = group + threadIdx.x;
+        const bool ready =
+            slot < args.writeback_descriptor_slots &&
+            ukv_relaxed_load_u32(&args.writeback_descriptors[slot].ready) != 0u;
+        const uint32_t mask = __ballot_sync(0xffffffffu, ready);
         if (threadIdx.x == 0) {
-          stage_started = ukv_writeback_clock();
-          timing =
-              ukv_writeback_timing_begin(args, descriptor_index, stage_started);
+          ready_slots = mask;
         }
       }
-      if (threadIdx.x == 0) {
-        current_layer = descriptor->layer_index;
-        current_entry_count = descriptor->entry_count;
-        // A malformed descriptor is terminal and retired here. An incomplete
-        // required fetch is transient: completion_seq advances concurrently,
-        // so classifying by re-reading it could fault a descriptor that only
-        // needed one more pass.
-        failed = current_entry_count == 0u ||
-                 current_entry_count > args.writeback_entries_per_descriptor ||
-                 current_layer >= static_cast<uint32_t>(args.num_layers);
-        fault_detail = failed ? static_cast<int32_t>(current_layer) : 0;
-      }
       __syncthreads();
-      if (failed != 0u) {
-        if (threadIdx.x == 0) {
-          if (timing != nullptr) {
-            const uint64_t now = ukv_writeback_clock();
-            timing->dispatch_ns += now - stage_started;
-            timing->work_begin_ns = stage_started = now;
-            timing->fault_code = UKV_FAULT_WRITEBACK_DESCRIPTOR;
-            timing->fault_detail = fault_detail;
+      const uint32_t group_ready = ready_slots;
+      __syncthreads();
+      for (uint32_t pending = group_ready; pending != 0u;
+           pending &= pending - 1u) {
+        const uint32_t descriptor_index =
+            group + static_cast<uint32_t>(__ffs(pending) - 1);
+        auto* descriptor = args.writeback_descriptors + descriptor_index;
+        if (ukv_acquire_load_u32(&descriptor->ready) == 0u) {
+          continue;
+        }
+        UkvWritebackTimingRecord* timing = nullptr;
+        uint64_t stage_started = 0;
+        if constexpr (Timing) {
+          if (threadIdx.x == 0) {
+            stage_started = ukv_writeback_clock();
+            timing = ukv_writeback_timing_begin(args, descriptor_index,
+                                                stage_started);
           }
-          descriptor->fault_code = UKV_FAULT_WRITEBACK_DESCRIPTOR;
-          descriptor->fault_detail = fault_detail;
-          ukv_raise_fault(args.control, UKV_FAULT_WRITEBACK_DESCRIPTOR,
-                          fault_detail);
+        }
+        if (threadIdx.x == 0) {
+          current_layer = descriptor->layer_index;
+          current_entry_count = descriptor->entry_count;
+          // A malformed descriptor is terminal and retired here. An incomplete
+          // required fetch is transient: completion_seq advances concurrently,
+          // so classifying by re-reading it could fault a descriptor that only
+          // needed one more pass.
+          failed =
+              current_entry_count == 0u ||
+              current_entry_count > args.writeback_entries_per_descriptor ||
+              current_layer >= static_cast<uint32_t>(args.num_layers);
+          fault_detail = failed ? static_cast<int32_t>(current_layer) : 0;
+        }
+        __syncthreads();
+        if (failed != 0u) {
+          if (threadIdx.x == 0) {
+            if (timing != nullptr) {
+              const uint64_t now = ukv_writeback_clock();
+              timing->dispatch_ns += now - stage_started;
+              timing->work_begin_ns = stage_started = now;
+              timing->fault_code = UKV_FAULT_WRITEBACK_DESCRIPTOR;
+              timing->fault_detail = fault_detail;
+            }
+            descriptor->fault_code = UKV_FAULT_WRITEBACK_DESCRIPTOR;
+            descriptor->fault_detail = fault_detail;
+            ukv_raise_fault(args.control, UKV_FAULT_WRITEBACK_DESCRIPTOR,
+                            fault_detail);
+            __threadfence_system();
+            descriptor->completion_seq = descriptor->writeback_seq;
+            ukv_release_store_u32(&descriptor->ready, 0u);
+            if constexpr (Timing) {
+              if (timing != nullptr) {
+                ukv_writeback_timing_finish(args, timing, stage_started);
+              }
+              args.writeback_timing_slots[descriptor_index].sequence = 0;
+            }
+          }
+          __syncthreads();
+          continue;
+        }
+        const uint32_t completed_fetch =
+            ukv_acquire_load_u32(&args.control->completion_seq);
+        const uint64_t required_fetch = descriptor->required_fetch_seq;
+        if (timing != nullptr) {
+          const uint64_t now = ukv_writeback_clock();
+          timing->dispatch_ns += now - stage_started;
+          stage_started = now;
+        }
+        if (completed_fetch < required_fetch) {
+          // The fetch round that read the source blocks has not retired yet;
+          // leave the descriptor ready and rescan it on the next pass.
+          if (timing != nullptr) {
+            if (timing->fetch_wait_checks++ == 0) {
+              timing->fetch_wait_begin_ns = stage_started;
+              timing->first_pending_fetch_seq = completed_fetch;
+            }
+          }
+          continue;
+        }
+
+        if (timing != nullptr) timing->work_begin_ns = stage_started;
+        progressed = true;
+        for (uint32_t window_base = 0; window_base < current_entry_count;) {
+          if (timing != nullptr) stage_started = ukv_writeback_clock();
+          UkvWritebackLane lane;
+          if (threadIdx.x < kUkvWritebackWindow) {
+            lane = ukv_writeback_validate_window(
+                args, *descriptor, window_base, current_entry_count,
+                current_layer, window, window_blocks, window_scratch_pages);
+          }
+          __syncthreads();
+          // Warp 0 rewrites the window only after the closing barrier below.
+          const UkvWritebackWindow result = window;
+          stage_started =
+              ukv_writeback_timing_mark(timing, UKV_WB_VALIDATE, stage_started);
+          if (result.copies != 0u) {
+            ukv_writeback_copy_window(args, current_layer, result.copies,
+                                      window_blocks, window_scratch_pages);
+            __syncthreads();
+            __threadfence_system();
+            stage_started =
+                ukv_writeback_timing_mark(timing, UKV_WB_COPY, stage_started);
+            if (timing != nullptr) timing->copied_entries += result.copies;
+          }
+          if (threadIdx.x < kUkvWritebackWindow) {
+            ukv_writeback_publish_window(args, lane, result.commits,
+                                         window_blocks);
+          }
+          __syncthreads();
+          if (result.copies != 0u) {
+            ukv_writeback_timing_mark(timing, UKV_WB_METADATA, stage_started);
+            if (timing != nullptr) timing->committed_entries += result.commits;
+          }
+          if (result.fault_code != UKV_FAULT_NONE) {
+            if (threadIdx.x == 0) {
+              failed = 1u;
+              descriptor->fault_code = result.fault_code;
+              descriptor->fault_detail = result.fault_detail;
+            }
+            break;
+          }
+          window_base += result.entries;
+        }
+        if (threadIdx.x == 0) {
+          if (timing != nullptr) stage_started = ukv_writeback_clock();
+          if (failed == 0u) {
+            descriptor->fault_code = UKV_FAULT_NONE;
+            descriptor->fault_detail = 0;
+          } else {
+            ukv_raise_fault(args.control, descriptor->fault_code,
+                            descriptor->fault_detail);
+          }
+          if (timing != nullptr) {
+            timing->fault_code = descriptor->fault_code;
+            timing->fault_detail = descriptor->fault_detail;
+          }
           __threadfence_system();
           descriptor->completion_seq = descriptor->writeback_seq;
           ukv_release_store_u32(&descriptor->ready, 0u);
@@ -3671,98 +3800,10 @@ __device__ void ukv_writeback_main(const UkvPersistentArgs& args) {
           }
         }
         __syncthreads();
-        continue;
       }
-      const uint32_t completed_fetch =
-          ukv_acquire_load_u32(&args.control->completion_seq);
-      const uint64_t required_fetch = descriptor->required_fetch_seq;
-      if (timing != nullptr) {
-        const uint64_t now = ukv_writeback_clock();
-        timing->dispatch_ns += now - stage_started;
-        stage_started = now;
-      }
-      if (completed_fetch < required_fetch) {
-        // The fetch round that read the source blocks has not retired yet;
-        // leave the descriptor ready and rescan it on the next pass.
-        if (timing != nullptr) {
-          if (timing->fetch_wait_checks++ == 0) {
-            timing->fetch_wait_begin_ns = stage_started;
-            timing->first_pending_fetch_seq = completed_fetch;
-          }
-        }
-        continue;
-      }
-
-      if (timing != nullptr) timing->work_begin_ns = stage_started;
-      progressed = true;
-      for (uint32_t window_base = 0; window_base < current_entry_count;) {
-        if (timing != nullptr) stage_started = ukv_writeback_clock();
-        UkvWritebackLane lane;
-        if (threadIdx.x < kUkvWritebackWindow) {
-          lane = ukv_writeback_validate_window(
-              args, *descriptor, window_base, current_entry_count,
-              current_layer, window, window_blocks, window_scratch_pages);
-        }
-        __syncthreads();
-        // Warp 0 rewrites the window only after the closing barrier below.
-        const UkvWritebackWindow result = window;
-        stage_started =
-            ukv_writeback_timing_mark(timing, UKV_WB_VALIDATE, stage_started);
-        if (result.copies != 0u) {
-          ukv_writeback_copy_window(args, current_layer, result.copies,
-                                    window_blocks, window_scratch_pages);
-          __syncthreads();
-          __threadfence_system();
-          stage_started =
-              ukv_writeback_timing_mark(timing, UKV_WB_COPY, stage_started);
-          if (timing != nullptr) timing->copied_entries += result.copies;
-        }
-        if (threadIdx.x < kUkvWritebackWindow) {
-          ukv_writeback_publish_window(args, lane, result.commits,
-                                       window_blocks);
-        }
-        __syncthreads();
-        if (result.copies != 0u) {
-          ukv_writeback_timing_mark(timing, UKV_WB_METADATA, stage_started);
-          if (timing != nullptr) timing->committed_entries += result.commits;
-        }
-        if (result.fault_code != UKV_FAULT_NONE) {
-          if (threadIdx.x == 0) {
-            failed = 1u;
-            descriptor->fault_code = result.fault_code;
-            descriptor->fault_detail = result.fault_detail;
-          }
-          break;
-        }
-        window_base += result.entries;
-      }
-      if (threadIdx.x == 0) {
-        if (timing != nullptr) stage_started = ukv_writeback_clock();
-        if (failed == 0u) {
-          descriptor->fault_code = UKV_FAULT_NONE;
-          descriptor->fault_detail = 0;
-        } else {
-          ukv_raise_fault(args.control, descriptor->fault_code,
-                          descriptor->fault_detail);
-        }
-        if (timing != nullptr) {
-          timing->fault_code = descriptor->fault_code;
-          timing->fault_detail = descriptor->fault_detail;
-        }
-        __threadfence_system();
-        descriptor->completion_seq = descriptor->writeback_seq;
-        ukv_release_store_u32(&descriptor->ready, 0u);
-        if constexpr (Timing) {
-          if (timing != nullptr) {
-            ukv_writeback_timing_finish(args, timing, stage_started);
-          }
-          args.writeback_timing_slots[descriptor_index].sequence = 0;
-        }
-      }
-      __syncthreads();
     }
     if (!progressed) {
-      __nanosleep(256);
+      __nanosleep(kUkvWritebackIdleSleepNs);
     }
   }
 }
@@ -4032,13 +4073,15 @@ static_assert(kGroupRows <= 32u);
 static_assert(2u * UKV_MASKED_THREADS > UKV_MAX_BATCH_REQUESTS,
               "the copy_mode 9 snapshot reads the offsets in two passes");
 
+// fetch_ctas: the CTAs running this round; gridDim.x also counts the
+// conservation writeback CTA, whose warps never claim.
 __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
                                     const FetchRequest* __restrict__ snapshot,
                                     uint32_t request_count,
-                                    uint32_t total_pages,
-                                    uint64_t layer_offset) {
+                                    uint32_t total_pages, uint64_t layer_offset,
+                                    uint32_t fetch_ctas) {
   const uint32_t lane = threadIdx.x % 32u;
-  const uint32_t warps = (gridDim.x * blockDim.x) / 32u;
+  const uint32_t warps = (fetch_ctas * blockDim.x) / 32u;
 
   // Per-round request cache: each CTA looks every request up once, in
   // parallel, so a page resolves through shared memory and only its row
@@ -4349,7 +4392,7 @@ template <uint32_t kPageRows, uint32_t kValueVectors, uint32_t kScaleBytes,
 __device__ void ukv_copy_round_split_rows(
     const UkvCopyArgs& args, const FetchRequest* __restrict__ snapshot,
     uint32_t request_count, uint32_t total_pages, uint64_t layer_offset,
-    bool token_rows, uint64_t* debug_times) {
+    bool token_rows, uint32_t fetch_ctas, uint64_t* debug_times) {
   static_assert(kScaleBytes == 8u, "a scale row moves as one 8-byte word");
   constexpr uint32_t kValueBytes = kValueVectors * 16u;
   constexpr uint64_t kScaleOffset = uint64_t{kPageRows} * kValueBytes;
@@ -4364,7 +4407,7 @@ __device__ void ukv_copy_round_split_rows(
   constexpr uint32_t kGroupRows = kChunkRows * kGroupChunks;
   static_assert(kGroupRows <= 32u);
   const uint32_t lane = threadIdx.x % 32u;
-  const uint32_t warps = (gridDim.x * blockDim.x) / 32u;
+  const uint32_t warps = (fetch_ctas * blockDim.x) / 32u;
 
   constexpr int32_t kUncached = INT32_MIN;
   __shared__ uint32_t s_offsets[UKV_MAX_BATCH_REQUESTS + 1];
@@ -4953,10 +4996,10 @@ __global__ __launch_bounds__(
               UKV_ROW_LAYOUT_DSV4.value_bytes / 16u,
               UKV_ROW_LAYOUT_DSV4.scale_bytes, ukv_masked::kDsv4ChunkRows>(
               copy_args, snapshot, request_count, total_pages, layer_offset,
-              args.token_rows != 0, args.debug_times);
+              args.token_rows != 0, num_ctas, args.debug_times);
         } else if constexpr (MaskedEngine) {
           ukv_masked::ukv_copy_round_rows(copy_args, snapshot, request_count,
-                                          total_pages, layer_offset);
+                                          total_pages, layer_offset, num_ctas);
         } else {
           ukv_candidate::ukv_copy_round(copy_args, snapshot, request_count,
                                         total_pages, layer_index, layer_offset,
@@ -7787,14 +7830,14 @@ void ukv_prefill_start_worker(
 
   // Fetch CTAs stay configurable (persistent_ctas); conservation writeback
   // reserves one extra tail CTA that never joins fetch rounds.
-  const int fetch_ctas = static_cast<int>(persistent_ctas) +
-                         (conserve_pool && writeback_enabled ? 1 : 0);
+  const int grid_ctas = static_cast<int>(persistent_ctas) +
+                        (conserve_pool && writeback_enabled ? 1 : 0);
   if (getenv("UKV_DEBUG_WORKER_LAUNCH") != nullptr) {
     fprintf(stderr,
-            "ukv_start_worker: fetch_ctas=%d conserve=%d wb_enabled=%d "
+            "ukv_start_worker: grid_ctas=%d conserve=%d wb_enabled=%d "
             "desc_ptr=%#llx desc_slots=%u entries=%u scratch_ptr=%#llx "
             "scratch_bytes=%llu row_cap=%lld chunks=%lld\n",
-            fetch_ctas, static_cast<int>(conserve_pool),
+            grid_ctas, static_cast<int>(conserve_pool),
             static_cast<int>(writeback_enabled),
             static_cast<unsigned long long>(writeback_descriptor_ptr),
             g_worker.writeback_descriptor_slots,
@@ -7806,11 +7849,11 @@ void ukv_prefill_start_worker(
     fflush(stderr);
   }
   if (writeback_timing_capacity > 0) {
-    ukv_launch_persistent<true>(args, fetch_ctas,
+    ukv_launch_persistent<true>(args, grid_ctas,
                                 static_cast<int>(persistent_threads),
                                 shared_bytes, g_worker.stream);
   } else {
-    ukv_launch_persistent<false>(args, fetch_ctas,
+    ukv_launch_persistent<false>(args, grid_ctas,
                                  static_cast<int>(persistent_threads),
                                  shared_bytes, g_worker.stream);
   }
