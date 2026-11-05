@@ -5,7 +5,8 @@
 Debug only. ``UNIFIED_KV_MISS_RECORD_DIR=<dir>`` records
 ``UNIFIED_KV_MISS_RECORD_STEPS`` (default 100) consecutive decode steps,
 starting at the first step whose batch holds at least
-``UNIFIED_KV_MISS_RECORD_MIN_BS`` (default 120) requests. Per step and
+``UNIFIED_KV_MISS_RECORD_MIN_BS`` (default 120) requests; a comma-separated
+list gives window ``k`` its own threshold (the last one repeats). Per step and
 partial-residency layer (DeepSeek V4 CSA, DeepSeek V3.2 main MLA) it keeps:
 
 * the selector's top-k compressed-token indices and the miss detect's
@@ -54,7 +55,10 @@ logger = init_logger(__name__)
 
 _DIR = os.environ.get("UNIFIED_KV_MISS_RECORD_DIR") or None
 _STEPS = int(os.environ.get("UNIFIED_KV_MISS_RECORD_STEPS", "100"))
-_MIN_BS = int(os.environ.get("UNIFIED_KV_MISS_RECORD_MIN_BS", "120"))
+_MIN_BS = [
+    int(value)
+    for value in os.environ.get("UNIFIED_KV_MISS_RECORD_MIN_BS", "120").split(",")
+]
 _MAX_ROWS = int(os.environ.get("UNIFIED_KV_MISS_RECORD_MAX_ROWS", "128"))
 _WINDOWS = int(os.environ.get("UNIFIED_KV_MISS_RECORD_WINDOWS", "1"))
 # Native records of the window's last step are appended by the planner and
@@ -251,7 +255,7 @@ class MissRecorder:
         self._state = "armed"
         logger.info(
             "UKV miss record armed: %d CSA layers, width %d, %d window(s) of %d "
-            "steps from the first batch >= %d, out=%s",
+            "steps from the first batch >= %s, out=%s",
             len(self._layers),
             width,
             _WINDOWS,
@@ -270,12 +274,15 @@ class MissRecorder:
         self._state = "armed"
         logger.info("UKV miss record re-armed for window %d", self._window)
 
+    def _min_bs(self) -> int:
+        return _MIN_BS[min(self._window, len(_MIN_BS) - 1)]
+
     def _begin_step(self, swa_metadata, topk) -> None:
         n = min(swa_metadata.token_to_req_indices.shape[0], topk.shape[0])
         request_ids = list(swa_metadata.unified_kv_request_ids or ())
         live_ids = {rid for rid in request_ids if rid is not None}
         if self._state == "armed":
-            if n < _MIN_BS or swa_metadata.num_prefills:
+            if n < self._min_bs() or swa_metadata.num_prefills:
                 return
             # A re-armed window waits for requests no earlier window recorded.
             if not self._recorded_ids.isdisjoint(live_ids):
@@ -390,7 +397,7 @@ class MissRecorder:
             "storage_block_size": self._storage_block_size,
             "max_rows": _MAX_ROWS,
             "window_steps": _STEPS,
-            "min_bs": _MIN_BS,
+            "min_bs": self._min_bs(),
             "native": native,
             "wait_timing": wait,
             "token_buffer": tokbuf,
