@@ -1037,15 +1037,16 @@ class BlockPool:
         local_blocks: list[KVCacheBlock] = []
         namespaced_blocks: dict[BlockPoolNamespace, list[KVCacheBlock]] = {}
         for block in ordered_blocks:
+            block_object_id = id(block)
             if (
                 self.namespace_id is not None
-                and id(block) not in self._block_object_ids
+                and block_object_id not in self._block_object_ids
             ):
                 raise ValueError(
                     f"Block {block.block_id} does not belong to namespace "
                     f"{self.namespace_id}"
                 )
-            namespace = self._namespace_owner_by_block_object.get(id(block))
+            namespace = self._namespace_owner_by_block_object.get(block_object_id)
             if namespace is None:
                 local_blocks.append(block)
             else:
