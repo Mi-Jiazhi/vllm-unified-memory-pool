@@ -274,6 +274,8 @@ def freeze_case(monkeypatch):
     worker._archive_frozen_requests = {}
     worker._archive_local_retired = {}
     worker._archive_local_finished = set()
+    worker._demand_terminal_timeout_s = 30.0
+    worker._demand_terminal_deadlines = {}
     worker._unified_kv_conserve_pool = True
     worker.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
@@ -1127,6 +1129,55 @@ def test_s4_terminal_timeout_retains_binding_for_a_non_ledger_backend(monkeypatc
     worker._peer_fetch_negotiator.retire_request_owner.assert_not_called()
     with pytest.raises(RuntimeError, match="cannot retire"):
         worker._retire_request_binding("request")
+
+
+def test_terminal_deadline_waits_for_the_archive_to_release_the_request(
+    monkeypatch,
+):
+    from vllm.v1.unified_kv import writeback_worker
+
+    # A restore can hold a finished request longer than the terminal timeout.
+    # Its notification must still reach the producer once the restore retires,
+    # or the producer keeps the request's pages until its lease renewals end.
+    monkeypatch.setattr(writeback_worker, "reap_native_writebacks", frozenset)
+    monkeypatch.setattr(replacement, "pending_writeback_request_ids", frozenset)
+    held = {"request"}
+    worker = object.__new__(NixlPullConnectorWorker)
+    worker.shutdown = Mock()
+    worker._archive_holds_request = lambda req_id: req_id in held
+    worker._retire_request_binding = Mock()
+    worker.world_size = 1
+    worker._demand_terminal_timeout_s = 30.0
+    worker._demand_terminal_pending = {"request"}
+    worker._demand_terminal_notified = {}
+    worker._demand_terminal_deadlines = {"request": 0.0}
+    worker._demand_terminal_drain_reported = set()
+    worker._recving_transfers = {}
+    worker._demand_fetch_requests = {
+        "request": SimpleNamespace(
+            remote=SimpleNamespace(engine_id="producer", request_id="producer-request")
+        )
+    }
+    worker.tp_mappings = {"producer": SimpleNamespace(all_source_ranks=[0])}
+    worker._remote_agents = {"producer": {0: "agent-0"}}
+    worker.nixl_wrapper = SimpleNamespace(send_notif=Mock())
+    worker.xfer_stats = SimpleNamespace(record_failed_notification=Mock())
+
+    worker._send_demand_terminal_notifications()
+
+    worker.nixl_wrapper.send_notif.assert_not_called()
+    assert worker._demand_terminal_pending == {"request"}
+    assert worker._demand_terminal_deadlines["request"] > 0.0
+
+    held.clear()
+    worker._send_demand_terminal_notifications()
+
+    worker.nixl_wrapper.send_notif.assert_called_once_with(
+        "agent-0", notif_msg=b"producer-request:1"
+    )
+    worker._retire_request_binding.assert_called_once_with("request")
+    assert worker._demand_terminal_pending == set()
+    assert worker._demand_terminal_deadlines == {}
 
 
 def test_s4_lifecycle_replay_does_not_create_an_executor(monkeypatch):

@@ -1158,11 +1158,17 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
     def _send_demand_terminal_notifications(self) -> None:
         # An archive holds its request until it retires; nothing to notify.
-        candidates = [
-            req_id
-            for req_id in self._demand_terminal_pending
-            if not self._archive_holds_request(req_id)
-        ]
+        # The deadline bounds this consumer's own hold, so it only starts once
+        # the archive (bounded by its own timeout) lets go of the request.
+        now = time.monotonic()
+        candidates = []
+        for req_id in self._demand_terminal_pending:
+            if self._archive_holds_request(req_id):
+                self._demand_terminal_deadlines[req_id] = (
+                    now + self._demand_terminal_timeout_s
+                )
+            else:
+                candidates.append(req_id)
         if not candidates:
             return
         from vllm.v1.unified_kv.replacement import pending_writeback_request_ids
