@@ -54,9 +54,7 @@ def test_cpu_slot_mapping_keeps_per_group_fallback(monkeypatch, num_groups):
     query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
     positions = torch.tensor([15, 31], dtype=torch.int64)
     query_cpu, positions_cpu = query_start_loc.numpy(), positions.numpy()
-    tables.compute_slot_mapping(
-        2, query_start_loc, positions, query_cpu, positions_cpu
-    )
+    tables.compute_slot_mapping(2, query_start_loc, positions, query_cpu, positions_cpu)
     assert len(calls) == num_groups
     for table, call in zip(tables.block_tables, calls):
         assert call[0] is table and call[1] == 2
@@ -559,3 +557,112 @@ def test_patch_block_table_entries_noops_for_departed_request():
     assert req.block_ids[0][2] == 77
     row = input_batch.block_table[0].block_table.np[0]
     assert 77 not in row
+
+
+def _park_batch(block_size: int = 16, kernel_block_size: int = 16) -> InputBatch:
+    return InputBatch(
+        max_num_reqs=4,
+        max_model_len=256,
+        max_num_batched_tokens=64,
+        device=torch.device("cpu"),
+        vocab_size=VOCAB_SIZE,
+        block_sizes=[block_size],
+        kernel_block_sizes=[kernel_block_size],
+    )
+
+
+def _park_request(req_id: str, block_ids: list[int]) -> CachedRequestState:
+    return CachedRequestState(
+        req_id=req_id,
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=_create_sampling_params(),
+        pooling_params=None,
+        mm_features=[],
+        block_ids=(block_ids,),
+        generator=None,
+        num_computed_tokens=3,
+        output_token_ids=[4],
+    )
+
+
+def _row(input_batch: InputBatch, req: CachedRequestState) -> list[int]:
+    table = input_batch.block_table[0]
+    index = input_batch.req_id_to_index[req.req_id]
+    return table.block_table.np[index, : table.num_blocks_per_row[index]].tolist()
+
+
+def test_parked_request_comes_back_with_its_live_row():
+    input_batch = _park_batch()
+    req = _park_request("parked", [10, 11, 12, 13])
+    input_batch.add_request(req)
+    # Unified KV permutes the table row without touching the Python list.
+    input_batch.block_table[0].block_table.np[0, 1] = 55
+
+    input_batch.park_requests([req])
+    input_batch.condense()
+    assert req.req_id not in input_batch.req_id_to_index
+    assert req.block_ids[0] == [10, 11, 12, 13]
+    # Its old row now serves somebody else; the next step grew it by a block.
+    other = _park_request("other", [20, 21])
+    input_batch.add_request(other)
+    req.block_ids[0].append(14)
+
+    input_batch.add_request(req)
+    input_batch.condense()
+    assert req.parked_block_rows is None
+    assert _row(input_batch, req) == [10, 55, 12, 13, 14]
+    assert _row(input_batch, other) == [20, 21]
+
+
+def test_park_and_restore_many_rows_at_once():
+    input_batch = _park_batch()
+    reqs = [
+        _park_request(f"r{i}", list(range(10 * i, 10 * i + i + 1))) for i in range(4)
+    ]
+    for req in reqs:
+        input_batch.add_request(req)
+    input_batch.park_requests([reqs[1], reqs[3]])
+    input_batch.condense()
+    input_batch.refresh_metadata()
+    assert set(input_batch.req_id_to_index) == {"r0", "r2"}
+
+    input_batch.park_requests([reqs[0]])
+    for req in (reqs[3], reqs[1]):
+        input_batch.add_request(req)
+    input_batch.condense()
+    input_batch.refresh_metadata()
+    assert set(input_batch.req_id_to_index) == {"r1", "r2", "r3"}
+    for req in reqs[1:]:
+        assert _row(input_batch, req) == req.block_ids[0]
+    input_batch.add_request(reqs[0])
+    input_batch.condense()
+    input_batch.refresh_metadata()
+    assert _row(input_batch, reqs[0]) == [0]
+
+
+def test_patch_while_parked_makes_block_ids_authoritative():
+    input_batch = _park_batch()
+    req = _park_request("parked", [10, 11, 12, 13])
+    input_batch.add_request(req)
+    input_batch.block_table[0].block_table.np[0, 1] = 55
+    input_batch.park_requests([req])
+
+    input_batch.patch_block_table_entries(req, 0, [2], [77])
+    assert req.parked_block_rows is None
+    assert req.block_ids[0] == [10, 55, 77, 13]
+    input_batch.add_request(req)
+    input_batch.condense()
+    assert _row(input_batch, req) == [10, 55, 77, 13]
+
+
+def test_parked_hybrid_row_restores_kernel_blocks():
+    input_batch = _park_batch(block_size=32, kernel_block_size=16)
+    req = _park_request("parked", [3, 4])
+    input_batch.add_request(req)
+    assert _row(input_batch, req) == [6, 7, 8, 9]
+
+    input_batch.park_requests([req])
+    req.block_ids[0].append(5)
+    input_batch.add_request(req)
+    input_batch.condense()
+    assert _row(input_batch, req) == [6, 7, 8, 9, 10, 11]

@@ -264,6 +264,45 @@ class BlockTable:
             self._write_blocks(block_ids, row_idx)
             self.mark_dirty(row_idx, row_idx + 1)
 
+    def park_rows(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Copy out ``rows`` and their lengths, then clear them."""
+        lens = self.num_blocks_per_row[rows]
+        width = int(lens.max(initial=0))
+        saved = self.block_table.np[rows, :width]
+        if width:
+            self.block_table.np[rows, :width] = 0
+        self.num_blocks_per_row[rows] = 0
+        for row in rows.tolist():
+            self._appended.pop(row, None)
+        self.mark_dirty(int(rows.min()), int(rows.max()) + 1)
+        return saved, lens
+
+    def restore_rows(
+        self,
+        rows: np.ndarray,
+        saved: np.ndarray,
+        lens: np.ndarray,
+        block_ids: Sequence[list[int]],
+    ) -> None:
+        """``add_row`` for ``rows`` from ``park_rows`` output.
+
+        The saved prefixes are authoritative for the blocks they cover; only
+        the part of each ``block_ids`` past them is read from the Python list.
+        """
+        width = saved.shape[1]
+        # Values before the lengths: other threads read rows up to their length.
+        if width:
+            self.block_table.np[rows, :width] = saved
+        self.num_blocks_per_row[rows] = lens
+        if self._appended:
+            for row in rows.tolist():
+                self._appended.pop(row, None)
+        covered = lens // self.blocks_per_kv_block
+        num_ids = np.fromiter(map(len, block_ids), dtype=covered.dtype, count=len(rows))
+        for i in np.flatnonzero(num_ids > covered).tolist():
+            self._write_blocks(block_ids[i][covered[i] :], int(rows[i]))
+        self.mark_dirty(int(rows.min()), int(rows.max()) + 1)
+
     def _write_blocks(self, block_ids: list[int], row_idx: int) -> int:
         """Append ``block_ids`` to the CPU row; returns the first new column."""
         if self.use_hybrid_blocks:
@@ -442,6 +481,9 @@ class BlockTable:
         if start < end:
             self._dirty_start = min(self._dirty_start, start)
             self._dirty_end = max(self._dirty_end, end)
+            if end - start == 1:
+                self._appended.pop(start, None)
+                return
             for row in [row for row in self._appended if start <= row < end]:
                 del self._appended[row]
 
@@ -558,6 +600,21 @@ class BlockTable:
         return CpuGpuBuffer(
             *size, dtype=dtype, device=self.device, pin_memory=self.pin_memory
         )
+
+
+class ParkedRows:
+    """Rows a step took out of a block table, kept for their requests' return.
+
+    One ``(saved, lens)`` pair per KV cache group: the row prefixes as a
+    ``[num_rows, width]`` array and each row's length.
+    """
+
+    def __init__(self, groups: list[tuple[np.ndarray, np.ndarray]]) -> None:
+        self.groups = groups
+
+    def row(self, group_idx: int, i: int) -> np.ndarray:
+        saved, lens = self.groups[group_idx]
+        return saved[i, : lens[i]]
 
 
 class MultiGroupBlockTable:
@@ -707,6 +764,26 @@ class MultiGroupBlockTable:
     def add_row(self, block_ids: tuple[list[int], ...], row_idx: int) -> None:
         for i, block_table in enumerate(self.block_tables):
             block_table.add_row(block_ids[i], row_idx)
+
+    def park_rows(self, rows: Sequence[int]) -> "ParkedRows":
+        index = np.asarray(rows, dtype=np.int64)
+        return ParkedRows([table.park_rows(index) for table in self.block_tables])
+
+    def restore_rows(
+        self,
+        rows: Sequence[int],
+        parked: "ParkedRows",
+        picks: Sequence[int],
+        block_ids: Sequence[tuple[list[int], ...]],
+    ) -> None:
+        """Restore ``parked`` rows ``picks`` into ``rows``; see ``park_rows``."""
+        index = np.asarray(rows, dtype=np.int64)
+        pick = np.asarray(picks, dtype=np.int64)
+        for group_idx, table in enumerate(self.block_tables):
+            saved, lens = parked.groups[group_idx]
+            table.restore_rows(
+                index, saved[pick], lens[pick], [ids[group_idx] for ids in block_ids]
+            )
 
     def set_entries(
         self,

@@ -30,7 +30,7 @@ from vllm.v1.sample.thinking_budget_state import (
     maybe_create_thinking_budget_state_holder,
 )
 from vllm.v1.utils import copy_slice
-from vllm.v1.worker.block_table import MultiGroupBlockTable
+from vllm.v1.worker.block_table import MultiGroupBlockTable, ParkedRows
 
 logger = init_logger(__name__)
 
@@ -71,6 +71,11 @@ class CachedRequestState:
 
     # `prompt_token_ids` as an array, with the list it was converted from.
     _prompt_token_ids_array: tuple[list[int], np.ndarray] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    # Block-table rows of a request parked by InputBatch.park_requests: the
+    # step's ParkedRows and this request's index in it.
+    parked_block_rows: tuple[ParkedRows, int] | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
@@ -327,6 +332,9 @@ class InputBatch:
         self.sampled_token_ids_cpu: torch.Tensor | None = None
         self.async_copy_ready_event: torch.Event | None = None
 
+        # (row, request) of parked requests re-added but not yet restored.
+        self._parked_rows_to_restore: list[tuple[int, CachedRequestState]] = []
+
     @property
     def req_ids(self) -> list[str]:
         # None elements should only be present transiently
@@ -404,7 +412,11 @@ class InputBatch:
         self.num_tokens_no_spec[req_index] = request.num_tokens
 
         self.num_computed_tokens_cpu[req_index] = request.num_computed_tokens
-        self.block_table.add_row(request.block_ids, req_index)
+        if request.parked_block_rows is not None:
+            # Written by restore_parked_rows, batched across requests.
+            self._parked_rows_to_restore.append((req_index, request))
+        else:
+            self.block_table.add_row(request.block_ids, req_index)
 
         if sampling_params := request.sampling_params:
             if sampling_params.sampling_type == SamplingType.GREEDY:
@@ -519,6 +531,7 @@ class InputBatch:
         """Patch one request row and keep its Python block-id mirror coherent."""
         if len(cols) != len(block_ids):
             raise ValueError("cols and block_ids must have equal lengths")
+        self.sync_parked_block_ids(request)
         if group_idx < 0 or group_idx >= len(request.block_ids):
             raise IndexError(f"invalid KV cache group index: {group_idx}")
         row = request.block_ids[group_idx]
@@ -569,6 +582,58 @@ class InputBatch:
             normalized_block_ids,
         )
 
+    def park_requests(self, requests: Sequence[CachedRequestState]) -> None:
+        """``remove_request`` for requests that only sit out this step.
+
+        Their block-table rows are kept as arrays, and re-adding a request
+        copies its rows back instead of rebuilding them from
+        ``request.block_ids``. Under Unified KV those rows, not the Python
+        lists, are the live mapping, so a list is synced from them only when
+        read: see ``sync_parked_block_ids``.
+        """
+        if not requests:
+            return
+        parked = self.block_table.park_rows(
+            [self.req_id_to_index[request.req_id] for request in requests]
+        )
+        for i, request in enumerate(requests):
+            request.parked_block_rows = (parked, i)
+            self.remove_request(request.req_id, clear_block_table=False)
+
+    def restore_parked_rows(self) -> None:
+        """Write the block-table rows of the parked requests re-added since."""
+        pending = self._parked_rows_to_restore
+        if not pending:
+            return
+        self._parked_rows_to_restore = []
+        by_park: dict[int, tuple[ParkedRows, list, list, list]] = {}
+        for req_index, request in pending:
+            assert request.parked_block_rows is not None
+            parked, i = request.parked_block_rows
+            request.parked_block_rows = None
+            entry = by_park.setdefault(id(parked), (parked, [], [], []))
+            entry[1].append(req_index)
+            entry[2].append(i)
+            entry[3].append(request.block_ids)
+        for parked, rows, picks, block_ids in by_park.values():
+            self.block_table.restore_rows(rows, parked, picks, block_ids)
+
+    def sync_parked_block_ids(self, request: CachedRequestState) -> None:
+        """Make a parked request's ``block_ids`` its authoritative mapping."""
+        saved = request.parked_block_rows
+        if saved is None:
+            return
+        request.parked_block_rows = None
+        parked, i = saved
+        for group_idx, (row, table) in enumerate(
+            zip(request.block_ids, self.block_table.block_tables)
+        ):
+            # A hybrid group's row holds kernel blocks, and such a group is
+            # never remapped, so its list is already right.
+            if table.blocks_per_kv_block == 1:
+                live = parked.row(group_idx, i)
+                row[: len(live)] = live.tolist()
+
     def update_req_spec_token_ids(
         self, request: CachedRequestState, scheduled_spec_tokens: dict[str, list[int]]
     ) -> None:
@@ -596,11 +661,13 @@ class InputBatch:
         self.is_token_ids[req_index, start_index:end_token_index] = True
         cur_spec_token_ids.extend(spec_token_ids)
 
-    def remove_request(self, req_id: str) -> int | None:
+    def remove_request(self, req_id: str, clear_block_table: bool = True) -> int | None:
         """This method must always be followed by a call to condense().
 
         Args:
           req_id: request to remove
+          clear_block_table: whether to clear its block-table row; the caller
+            may have cleared it already (park_requests)
 
         Returns:
           Removed request index, or `None` if `req_id` not recognized
@@ -614,7 +681,8 @@ class InputBatch:
         self._req_ids[req_index] = None
         self.req_output_token_ids[req_index] = None
         self.spec_token_ids[req_index].clear()
-        self.block_table.clear_row(req_index)
+        if clear_block_table:
+            self.block_table.clear_row(req_index)
 
         # LoRA
         lora_id = self.request_lora_mapping[req_index]
@@ -779,6 +847,8 @@ class InputBatch:
           swaps: list of (from,to) swap tuples for moved requests
           empty_req_indices: indices not filled by condensation
         """
+        # Rows move below, so re-added parked rows must be in place first.
+        self.restore_parked_rows()
         num_reqs = self.num_reqs
 
         if not (empty_req_indices := self.batch_update_builder.removed):

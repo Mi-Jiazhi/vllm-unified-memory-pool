@@ -1525,6 +1525,7 @@ class GPUModelRunner(
             return
         req_index = self.input_batch.req_id_to_index.get(req_id)
         if req_index is None:
+            self.input_batch.sync_parked_block_ids(request)
             return
         block_tables = self.input_batch.block_table.block_tables
         for group_idx, row in enumerate(request.block_ids):
@@ -1625,9 +1626,28 @@ class GPUModelRunner(
         # consecutive batches contain mostly the same requests. If batches
         # have low request overlap (e.g., alternating between two distinct
         # sets of requests), this optimization becomes very inefficient.
+        # Under the PP decode cadence that is every step, so a request that is
+        # only sitting out a step is parked: re-adding it copies its rows back.
+        park = self._pp_token_ring is not None
+        if park and unscheduled_req_ids and self._unified_kv_worker_lru is not None:
+            from vllm.v1.unified_kv.worker_placement import (
+                assert_no_pending_admission_plan,
+            )
+
+            assert_no_pending_admission_plan()
+        preempted_req_ids = scheduler_output.preempted_req_ids or ()
+        to_park: list[CachedRequestState] = []
         for req_id in unscheduled_req_ids:
+            if (
+                park
+                and req_id not in preempted_req_ids
+                and req_id not in resumed_req_ids
+            ):
+                to_park.append(self.requests[req_id])
+                continue
             self._snapshot_unified_kv_block_ids(req_id)
             self.input_batch.remove_request(req_id)
+        self.input_batch.park_requests(to_park)
 
         is_ngram_gpu = (
             self.speculative_config is not None
@@ -1828,6 +1848,7 @@ class GPUModelRunner(
                 # The request is resumed from preemption.
                 # Replace the existing block IDs with the new ones.
                 req_state.block_ids = new_block_ids
+                req_state.parked_block_rows = None
 
             if req_index is None:
                 # The request is not in the persistent batch.
@@ -2029,6 +2050,7 @@ class GPUModelRunner(
         req_state.pooling_params = new_req_data.pooling_params
         self.late_interaction_runner.register_request(req_id, req_state.pooling_params)
         req_state.block_ids = new_req_data.block_ids
+        req_state.parked_block_rows = None
         req_state.num_computed_tokens = new_req_data.num_computed_tokens
         req_state.num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
             req_state.prompt_token_ids, req_state.prompt_embeds
@@ -3171,8 +3193,10 @@ class GPUModelRunner(
                 request = self.requests.get(request_id)
                 if request is None:
                     continue
-                mirror_row = request.block_ids[group_idx]
                 req_index = self.input_batch.req_id_to_index.get(request.req_id)
+                if req_index is None:
+                    self.input_batch.sync_parked_block_ids(request)
+                mirror_row = request.block_ids[group_idx]
                 for remap in group:
                     if not (
                         0 <= remap.victim_logical_page_id < len(mirror_row)
