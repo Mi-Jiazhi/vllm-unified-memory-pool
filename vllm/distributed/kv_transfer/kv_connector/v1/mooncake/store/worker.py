@@ -851,6 +851,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         record_operation: Callable[..., None] | None = None,
         request_queue: queue.Queue[Any] | None = None,
         max_keys_per_batch: int = DEFAULT_MAX_KEYS_PER_BATCH,
+        finished_cond: threading.Condition | None = None,
     ):
         super().__init__(
             store,
@@ -863,6 +864,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             request_queue=request_queue,
             max_keys_per_batch=max_keys_per_batch,
         )
+        # Shared by the worker's recv threads; notified on every finished load.
+        self._finished_cond = finished_cond
         # _invalid_block_ids can be access by both the Worker and RecvingThread
         self._invalid_block_ids_lock = threading.Lock()
         self._invalid_block_ids: set[int] = set()
@@ -885,6 +888,17 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             invalid_block_ids = self._invalid_block_ids.copy()
             self._invalid_block_ids.clear()
         return invalid_block_ids
+
+    def set_finished_request(self, req_id: str):
+        super().set_finished_request(req_id)
+        if self._finished_cond is not None:
+            with self._finished_cond:
+                self._finished_cond.notify_all()
+
+    def finished_among(self, req_ids: set[str]) -> set[str]:
+        """The ``req_ids`` finished but not yet collected, without clearing."""
+        with self.done_task_lock:
+            return req_ids & self.finished_requests
 
     def _handle_request(self, req_meta: ReqMeta):
         token_len = req_meta.load_spec.token_len  # type: ignore[union-attr]
@@ -1255,6 +1269,9 @@ class MooncakeStoreWorker:
         self.kv_recv_threads: list[KVCacheStoreRecvingThread] = []
         self.num_recv_threads = max(1, envs.VLLM_MOONCAKE_LOAD_RECV_THREADS)
         self.recv_request_queue: queue.Queue[ReqMeta] = queue.Queue()
+        self._recv_finished_cond = threading.Condition()
+        # Loads the latest get_finished() queued and has not yet returned.
+        self._step_issued_loads: set[str] = set()
         self.finished_store_req: set[str] = set()
         self._kv_connector_stats_lock = threading.Lock()
         self.kv_connector_stats = MooncakeStoreConnectorStats()
@@ -1470,6 +1487,7 @@ class MooncakeStoreWorker:
                 record_operation=self._record_kv_connector_operation,
                 request_queue=self.recv_request_queue,
                 max_keys_per_batch=self.max_keys_per_batch,
+                finished_cond=self._recv_finished_cond,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
@@ -1557,12 +1575,14 @@ class MooncakeStoreWorker:
         compute-I/O overlap.
         """
         # Issue async loads
+        self._step_issued_loads = set()
         for request in meta.requests:
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:
                 continue
 
             load_spec.token_len = load_spec.kvpool_cached_tokens
+            self._step_issued_loads.add(request.req_id)
             self.recv_request_queue.put(request)
 
         assert self.load_async, "load_async must be True for better performance."
@@ -1599,6 +1619,7 @@ class MooncakeStoreWorker:
         if self.load_async:
             for recv_thread in self.kv_recv_threads:
                 done_recving |= recv_thread.get_and_clear_finished_requests()
+        self._step_issued_loads -= done_recving
 
         logger.debug(
             "Completed send: %d, recv: %d, tp_rank: %d",
@@ -1613,6 +1634,36 @@ class MooncakeStoreWorker:
         for recv_thread in self.kv_recv_threads:
             block_ids |= recv_thread.get_and_clear_block_ids_with_load_errors()
         return block_ids
+
+    def poll_late_recv(self, wait_s: float = 0.0) -> tuple[set[str], set[int]]:
+        """Loads finished since get_finished(), and the failed blocks.
+
+        The finished set is taken first: a recv thread records a load's
+        failed blocks before marking it finished, so every returned load's
+        errors are in the second set.
+        """
+        if wait_s > 0 and self._step_issued_loads:
+            self._wait_for_recving(self._step_issued_loads, wait_s)
+        done_recving: set[str] = set()
+        for recv_thread in self.kv_recv_threads:
+            done_recving |= recv_thread.get_and_clear_finished_requests()
+        self._step_issued_loads -= done_recving
+        return done_recving, self.get_block_ids_with_load_errors()
+
+    def _wait_for_recving(self, req_ids: set[str], timeout_s: float) -> bool:
+        """Wait until every load in ``req_ids`` finished; False on timeout."""
+        pending = set(req_ids)
+        deadline = time.monotonic() + timeout_s
+        with self._recv_finished_cond:
+            while True:
+                for recv_thread in self.kv_recv_threads:
+                    pending -= recv_thread.finished_among(pending)
+                if not pending:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._recv_finished_cond.wait(remaining)
 
     def submit_handoff_exports_now(self, requests: Sequence[ReqMeta]) -> None:
         """Queue handoff exports ahead of every other store, out of band.

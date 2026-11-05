@@ -7,6 +7,7 @@ import math
 import queue
 import sys
 import threading
+import time
 import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -28,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
     ChunkedTokenDatabase,
     KeyMetadata,
     LoadSpec,
+    MooncakeStoreConnectorMetadata,
     PoolKey,
     ReqMeta,
 )
@@ -104,6 +106,7 @@ def _make_store_recving_thread(
     *,
     tp_rank: int = 0,
     disk_offload_buffer_budget_bytes: int | None = None,
+    finished_cond: threading.Condition | None = None,
 ) -> mooncake_store_worker.KVCacheStoreRecvingThread:
     from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 
@@ -126,6 +129,7 @@ def _make_store_recving_thread(
         ready_event=threading.Event(),
         coord=coord,
         disk_offload_buffer_budget_bytes=disk_offload_buffer_budget_bytes,
+        finished_cond=finished_cond,
     )
     thread.request_queue.task_done = MagicMock()
     return thread
@@ -765,6 +769,196 @@ def test_store_worker_get_block_ids_with_load_errors_delegates_to_recv_thread():
 
     assert w.get_block_ids_with_load_errors() == {3, 4}
     recv_thread.get_and_clear_block_ids_with_load_errors.assert_called_once_with()
+
+
+def _make_late_recv_worker(
+    store: MagicMock,
+) -> tuple[
+    mooncake_store_worker.MooncakeStoreWorker,
+    mooncake_store_worker.KVCacheStoreRecvingThread,
+]:
+    """A load-only worker with one real recv thread that is never started."""
+    w = _make_bare_worker(kv_role="kv_consumer")
+    w.load_async = True
+    thread = _make_store_recving_thread(store, finished_cond=w._recv_finished_cond)
+    w.kv_recv_threads = [thread]
+    return w, thread
+
+
+def _step_get_finished(
+    w: mooncake_store_worker.MooncakeStoreWorker, *loads: ReqMeta
+) -> set[str]:
+    """One step's get_finished(), issuing ``loads``; returns finished recving."""
+    meta = MooncakeStoreConnectorMetadata(set(), set())
+    for load in loads:
+        meta.add_request(load)
+    _, done_recving = w.get_finished(set(), meta)
+    return done_recving
+
+
+def test_store_worker_poll_late_recv_reports_load_issued_this_step():
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [256, 256]
+    w, thread = _make_late_recv_worker(store)
+    req = _make_load_req("req-a", [b"a0", b"a1"], token_len=32)
+
+    assert _step_get_finished(w, req) == set()
+    thread._handle_request(req)
+
+    assert w.poll_late_recv() == ({"req-a"}, set())
+    assert w.poll_late_recv() == (set(), set())
+    assert _step_get_finished(w) == set()
+
+
+def test_store_worker_get_finished_and_poll_late_recv_report_each_load_once():
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [256, 256]
+    w, thread = _make_late_recv_worker(store)
+    req_a = _make_load_req("req-a", [b"a0", b"a1"], token_len=32)
+    req_b = _make_load_req("req-b", [b"b0", b"b1"], token_len=32)
+
+    assert _step_get_finished(w, req_a) == set()
+    assert w.poll_late_recv() == (set(), set())
+    thread._handle_request(req_a)
+
+    # Finished between steps: the next get_finished() reports it, the late
+    # poll of that step only what it issued and finished since.
+    assert _step_get_finished(w, req_b) == {"req-a"}
+    thread._handle_request(req_b)
+    assert w.poll_late_recv() == ({"req-b"}, set())
+    assert _step_get_finished(w) == set()
+    assert w.poll_late_recv() == (set(), set())
+
+
+def test_store_worker_poll_late_recv_returns_failed_blocks_with_their_load():
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [256, -5, -7]
+    w, thread = _make_late_recv_worker(store)
+    req = _make_load_req("req-a", [b"a0", b"a1", b"a2"], token_len=48)
+
+    assert _step_get_finished(w, req) == set()
+    assert w.get_block_ids_with_load_errors() == set()
+    thread._handle_request(req)
+
+    assert w.poll_late_recv() == ({"req-a"}, {1, 2})
+    assert w.get_block_ids_with_load_errors() == set()
+
+
+def test_store_worker_poll_late_recv_never_reports_a_load_before_its_errors():
+    """A failed load finishing between the two reads of the poll."""
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [256, -5]
+    w, thread = _make_late_recv_worker(store)
+    req = _make_load_req("req-a", [b"a0", b"a1"], token_len=32)
+    read_errors = thread.get_and_clear_block_ids_with_load_errors
+
+    def finish_then_read_errors() -> set[int]:
+        thread._handle_request(req)
+        return read_errors()
+
+    assert _step_get_finished(w, req) == set()
+    thread.get_and_clear_block_ids_with_load_errors = finish_then_read_errors
+    assert w.poll_late_recv() == (set(), {1})
+    thread.get_and_clear_block_ids_with_load_errors = read_errors
+    assert w.poll_late_recv() == ({"req-a"}, set())
+
+
+def test_store_worker_poll_late_recv_waits_for_loads_issued_this_step():
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [256, 256]
+    w, thread = _make_late_recv_worker(store)
+    req = _make_load_req("req-a", [b"a0", b"a1"], token_len=32)
+
+    assert _step_get_finished(w, req) == set()
+    timer = threading.Timer(0.05, thread._handle_request, args=(req,))
+    start = time.monotonic()
+    timer.start()
+    try:
+        assert w.poll_late_recv(wait_s=10.0) == ({"req-a"}, set())
+    finally:
+        timer.join()
+    assert time.monotonic() - start < 5.0
+
+
+def test_store_worker_poll_late_recv_wait_is_bounded():
+    store = MagicMock()
+    w, _ = _make_late_recv_worker(store)
+    req = _make_load_req("req-a", [b"a0", b"a1"], token_len=32)
+
+    start = time.monotonic()
+    assert w.poll_late_recv(wait_s=10.0) == (set(), set())
+    assert time.monotonic() - start < 5.0
+
+    assert _step_get_finished(w, req) == set()
+    start = time.monotonic()
+    assert w.poll_late_recv(wait_s=0.05) == (set(), set())
+    assert 0.05 <= time.monotonic() - start < 5.0
+
+
+def test_store_worker_poll_late_recv_skips_wait_for_loads_already_reported():
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [256, 256]
+    w, thread = _make_late_recv_worker(store)
+    req = _make_load_req("req-a", [b"a0", b"a1"], token_len=32)
+    # The load finishes before get_finished() reads the finished set.
+    w.recv_request_queue = SimpleNamespace(put=thread._handle_request)
+
+    assert _step_get_finished(w, req) == {"req-a"}
+    start = time.monotonic()
+    assert w.poll_late_recv(wait_s=10.0) == (set(), set())
+    assert time.monotonic() - start < 5.0
+
+
+def test_store_worker_late_recv_with_two_recv_threads_reports_each_load_once():
+    num_loads = 12
+    failed = {f"req-{i}" for i in range(0, num_loads, 3)}
+    block_of = {f"req-{i}": i for i in range(num_loads)}
+
+    def get_into(keys, addrs, sizes):
+        time.sleep(0.002)
+        return [-5 if key.startswith("fail") else 256 for key in keys]
+
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.side_effect = get_into
+    w = _make_bare_worker(kv_role="kv_consumer")
+    w.load_async = True
+    w.num_recv_threads = 2
+    for _ in range(w.num_recv_threads):
+        thread = _make_store_recving_thread(store, finished_cond=w._recv_finished_cond)
+        thread.request_queue = w.recv_request_queue
+        thread.daemon = True
+        db = thread.token_databases[0]
+        db.key_for = lambda block_hash, key_for=db.key_for: (
+            "fail-" if block_hash.startswith(b"f") else ""
+        ) + key_for(block_hash)
+        w.kv_recv_threads.append(thread)
+    for thread in w.kv_recv_threads:
+        thread.start()
+
+    loads = []
+    for req_id, block_id in block_of.items():
+        block_hash = (b"f" if req_id in failed else b"a") + req_id.encode()
+        load = _make_load_req(req_id, [block_hash], token_len=16)
+        load.block_ids = ([block_id],)
+        loads.append(load)
+
+    reported: list[str] = []
+    errors: set[int] = set()
+
+    def collect(done: set[str], invalid: set[int]) -> None:
+        errors.update(invalid)
+        for req_id in done & failed:
+            assert block_of[req_id] in errors
+        reported.extend(done)
+
+    collect(_step_get_finished(w, *loads), w.get_block_ids_with_load_errors())
+    deadline = time.monotonic() + 5.0
+    while len(reported) < num_loads and time.monotonic() < deadline:
+        collect(*w.poll_late_recv(wait_s=0.05))
+        collect(_step_get_finished(w), w.get_block_ids_with_load_errors())
+
+    assert sorted(reported) == sorted(block_of)
+    assert errors == {block_of[req_id] for req_id in failed}
 
 
 def test_store_sending_thread_passes_replicate_config_when_preferred_segment_set():
@@ -1579,6 +1773,8 @@ def _make_bare_worker(
     worker.kv_recv_threads = []
     worker.num_recv_threads = 1
     worker.recv_request_queue = queue.Queue()
+    worker._recv_finished_cond = threading.Condition()
+    worker._step_issued_loads = set()
     worker.tp_size = 1
     worker.num_kv_head = 1
     worker.pp_size = 1
@@ -1736,27 +1932,31 @@ def test_lookup_checks_all_potential_swa_hit_boundaries():
         retention_interval=0,
     )
     worker._init_lookup_key_prefixes()
-    # Candidate order: 3 full-attention chunks, then SWA chunks 3, 7, 11.
     # Only the first full chunk and the SWA chunk ending at token 32 exist, so
     # lookup should recover a 32-token external prefix hit. A sparse
     # prompt-specific store mask for num_prompt_tokens=96 would only check SWA
-    # chunk 7 and miss this earlier reusable prefix.
-    worker.store.batch_is_exist.return_value = [1, 0, 0, 1, 0, 0]
+    # chunk 11 and miss this earlier reusable prefix.
+    present = {
+        "test-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0@6833",
+        "test-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:1@6833",
+    }
+    worker.store.batch_is_exist.side_effect = lambda keys: [
+        int(key in present) for key in keys
+    ]
+    block_hashes = [f"h{i}".encode() for i in range(12)]
 
-    result = worker.lookup(
-        96,
-        [f"h{i}".encode() for i in range(12)],
-    )
-
-    assert result == 32
-    keys = worker.store.batch_is_exist.call_args.args[0]
-    assert len(keys) == 6
-    swa_keys = [key for key in keys if "@group:1@" in key]
-    assert swa_keys == [
+    assert worker.lookup(96, block_hashes) == 32
+    keys = [
+        key
+        for call in worker.store.batch_is_exist.call_args_list
+        for key in call.args[0]
+    ]
+    # SWA chunk 11 lies above the 32-token full-attention bound: not checked.
+    assert [key for key in keys if "@group:1@" in key] == [
         "test-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:1@6833",
         "test-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:1@6837",
-        "test-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:1@683131",
     ]
+    assert worker._lookup_all(96, block_hashes) == 32
 
 
 # ---------------------------------------------------------------------------

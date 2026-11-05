@@ -75,7 +75,10 @@ from vllm.v1.unified_kv.c4a_permutation import (
     C4A_PERMUTATION_STATS,
     C4APermutationMismatch,
 )
-from vllm.v1.unified_kv.config import get_unified_kv_config
+from vllm.v1.unified_kv.config import (
+    drain_before_schedule_enabled,
+    get_unified_kv_config,
+)
 from vllm.v1.unified_kv.decode_cache import AdmissionPlan
 from vllm.v1.unified_kv.finalize import UnifiedKVHandoffPrefix
 from vllm.v1.unified_kv.handoff import get_unified_kv_request_handoff
@@ -332,6 +335,7 @@ class Scheduler(SchedulerInterface):
         )
         self.unified_kv_replacement_enabled = unified_kv_config.replacement_enabled
         self.unified_kv_token_buffer = unified_kv_config.token_buffer_enabled
+        self._drain_before_schedule = drain_before_schedule_enabled(unified_kv_config)
         unified_kv_policy_map = (
             UnifiedKVPolicyMap.from_kv_cache_config(
                 unified_kv_config,
@@ -3148,6 +3152,57 @@ class Scheduler(SchedulerInterface):
             or self.has_finished_requests()
             or (self.connector is not None and self.connector.has_pending_push_work())
         )
+
+    def should_drain_before_schedule(self) -> bool:
+        """Whether to take the oldest in-flight step's output before
+        scheduling the next step (UNIFIED_KV_DRAIN_BEFORE_SCHEDULE).
+
+        That output may report an async KV load done, so the next step
+        computes the request instead of the one after it. Only while a load
+        is in flight and the next step would leave token budget unused; new
+        requests count with their whole prompt.
+        """
+        if not self._drain_before_schedule or self._pause_state != PauseState.UNPAUSED:
+            return False
+        waiting = list(itertools.chain(self.waiting, self.skipped_waiting))
+        if not any(self._is_loading_remote_kvs(request) for request in waiting):
+            return False
+        num_tokens = 0
+        for request in itertools.chain(self.running, waiting):
+            num_tokens += self._num_next_step_tokens(request)
+            if num_tokens >= self.max_num_scheduled_tokens:
+                return False
+        return True
+
+    def _is_loading_remote_kvs(self, request: Request) -> bool:
+        return (
+            request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            and request.request_id not in self.finished_recving_kv_req_ids
+        )
+
+    def _num_next_step_tokens(self, request: Request) -> int:
+        """Tokens ``request`` could take in the next step, as in schedule()."""
+        if request.status == RequestStatus.RUNNING:
+            if (
+                request.num_output_placeholders > 0
+                and request.num_computed_tokens + 2 - request.num_output_placeholders
+                >= request.num_prompt_tokens + request.max_tokens
+            ) or self.current_step + 1 < request.next_decode_eligible_step:
+                return 0
+            num_new_tokens = (
+                request.num_tokens_with_spec
+                + request.num_output_placeholders
+                - request.num_computed_tokens
+            )
+            threshold = self.scheduler_config.long_prefill_token_threshold
+            if 0 < threshold < num_new_tokens:
+                num_new_tokens = threshold
+            return max(num_new_tokens, 0)
+        if self._is_loading_remote_kvs(request) or (
+            request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        ):
+            return 0
+        return max(request.num_tokens - request.num_computed_tokens, 1)
 
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False

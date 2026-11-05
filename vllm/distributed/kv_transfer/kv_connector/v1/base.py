@@ -415,6 +415,21 @@ class KVConnectorBase_V1(ABC):
         """
         return set()
 
+    def poll_late_recv(self, wait_s: float = 0.0) -> tuple[set[str], set[int]]:
+        """Collect the async loads that finished since this step's
+        :meth:`get_finished`, so a load issued in the step reports with it.
+
+        Args:
+            wait_s: First wait up to this long for the loads issued in this
+                step to finish.
+
+        Returns:
+            The finished recving request ids and the failed block ids; the
+            latter cover every returned request, as for :meth:`get_finished`.
+        """
+        del wait_s
+        return set(), set()
+
     def shutdown(self):
         """
         Shutdown the connector. This is called when the worker process

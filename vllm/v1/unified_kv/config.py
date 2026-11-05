@@ -420,6 +420,14 @@ class UnifiedKVConfig:
     # blocking collective_rpc after its handoff. "shadow" sends both and
     # only counts where the early rows and export predictions differ.
     early_peer_fetch_install: str = "0"
+    # Collect finished store loads once more at the end of each step, so a
+    # load issued at the step's checkpoint reports with that step's output.
+    late_recv_poll: bool = False
+    # How long an empty step waits for the store loads it issued itself.
+    empty_step_load_wait_ms: int = 500
+    # Take the oldest in-flight step's output before scheduling the next one
+    # while a load is in flight and the next step would not fill its budget.
+    drain_before_schedule: bool = False
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -1109,6 +1117,16 @@ def early_peer_fetch_install_mode(config: UnifiedKVConfig) -> str:
     return mode
 
 
+def late_recv_poll_enabled(config: UnifiedKVConfig) -> bool:
+    """Whether UNIFIED_KV_LATE_RECV_POLL is in effect (producer only)."""
+    return config.late_recv_poll and config.role == "producer"
+
+
+def drain_before_schedule_enabled(config: UnifiedKVConfig) -> bool:
+    """Whether UNIFIED_KV_DRAIN_BEFORE_SCHEDULE is in effect (producer only)."""
+    return config.drain_before_schedule and config.role == "producer"
+
+
 def use_producer_c4a_permutation(config: UnifiedKVConfig) -> bool:
     """Return whether producer C4A pages are regrouped before publication.
 
@@ -1412,5 +1430,12 @@ def _parse_unified_kv_config(
             "UNIFIED_KV_EARLY_PEER_FETCH_INSTALL",
             "0",
             _EARLY_PEER_FETCH_INSTALLS,
+        ),
+        late_recv_poll=_parse_bool(env, "UNIFIED_KV_LATE_RECV_POLL", default=False),
+        empty_step_load_wait_ms=_parse_nonnegative_int(
+            env, "UNIFIED_KV_EMPTY_STEP_LOAD_WAIT_MS", 500
+        ),
+        drain_before_schedule=_parse_bool(
+            env, "UNIFIED_KV_DRAIN_BEFORE_SCHEDULE", default=False
         ),
     )

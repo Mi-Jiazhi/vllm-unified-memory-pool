@@ -198,6 +198,11 @@ class SchedulerInterface(ABC):
         not yet returned in SchedulerOutputs."""
         return self.has_unfinished_requests() or self.has_finished_requests()
 
+    def should_drain_before_schedule(self) -> bool:
+        """Returns True if the engine should process the oldest in-flight
+        batch's output before scheduling another batch."""
+        return False
+
     @property
     @abstractmethod
     def pause_state(self) -> PauseState:

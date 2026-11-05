@@ -45,7 +45,42 @@ class KVConnectorModelRunnerMixin:
         ):
             pass
 
-        return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+        # With no forward to overlap, the loads issued just now are waited for.
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        wait_s = get_unified_kv_config().empty_step_load_wait_ms / 1000
+        return ModelRunnerOutput.with_kv_conn_output_only(
+            KVConnectorModelRunnerMixin.poll_late_kv_recv(
+                kv_connector_output, wait_s=wait_s
+            )
+        )
+
+    @staticmethod
+    def poll_late_kv_recv(
+        output: KVConnectorOutput | None, wait_s: float = 0.0
+    ) -> KVConnectorOutput | None:
+        """Add the loads that finished since this step's get_finished().
+
+        With UNIFIED_KV_LATE_RECV_POLL=1 (producer only), a load issued at the
+        step's checkpoint then reports with this step's output, not the next.
+        """
+        from vllm.v1.unified_kv.config import (
+            get_unified_kv_config,
+            late_recv_poll_enabled,
+        )
+
+        if not has_kv_transfer_group() or not late_recv_poll_enabled(
+            get_unified_kv_config()
+        ):
+            return output
+        finished, invalid_block_ids = get_kv_transfer_group().poll_late_recv(wait_s)
+        if not finished and not invalid_block_ids:
+            return output
+        if output is None:
+            output = KVConnectorOutput()
+        output.finished_recving = (output.finished_recving or set()) | finished
+        output.invalid_block_ids = output.invalid_block_ids | invalid_block_ids
+        return output
 
     @staticmethod
     def maybe_get_kv_connector_output(

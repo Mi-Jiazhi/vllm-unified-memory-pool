@@ -672,7 +672,9 @@ class EngineCore:
         1. Try to schedule a new batch if the batch queue is not full.
         If a new batch is scheduled, directly return an empty engine core
         output. In other words, fulfilling the batch queue has a higher priority
-        than getting model outputs.
+        than getting model outputs, unless the scheduler asks to drain first
+        (an underfilled next batch could compute a KV load the oldest output
+        may report done).
         2. If there is no new scheduled batch, meaning that the batch queue
         is full or no other requests can be scheduled, we block until the first
         batch in the job queue is finished.
@@ -689,7 +691,9 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
-        if self.scheduler.has_requests():
+        if self.scheduler.has_requests() and not (
+            batch_queue and self.scheduler.should_drain_before_schedule()
+        ):
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(

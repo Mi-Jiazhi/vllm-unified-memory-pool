@@ -357,6 +357,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         return self.connector_worker.get_block_ids_with_load_errors()
 
+    def poll_late_recv(self, wait_s: float = 0.0) -> tuple[set[str], set[int]]:
+        assert self.connector_worker is not None
+        return self.connector_worker.poll_late_recv(wait_s)
+
     def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
         assert self.connector_worker is not None
         return self.connector_worker.build_connector_worker_meta()

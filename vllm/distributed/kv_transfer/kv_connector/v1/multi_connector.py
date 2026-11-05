@@ -361,6 +361,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             agg_block_ids |= c.get_block_ids_with_load_errors()
         return agg_block_ids
 
+    def poll_late_recv(self, wait_s: float = 0.0) -> tuple[set[str], set[int]]:
+        finished_recving: set[str] = set()
+        agg_block_ids: set[int] = set()
+        for c in self._connectors:
+            recving, block_ids = c.poll_late_recv(wait_s)
+            finished_recving |= recving
+            agg_block_ids |= block_ids
+        return finished_recving, agg_block_ids
+
     def set_host_xfer_buffer_ops(self, copy_operation: CopyBlocksOp):
         """Set xPU-specific copy ops for all sub-connectors."""
         for c in self._connectors:
