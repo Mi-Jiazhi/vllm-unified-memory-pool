@@ -367,9 +367,14 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
             raise RuntimeError("writeback scratch region must be non-empty")
 
     # Fetch bandwidth scales with the copy engine's CTAs, which it takes
-    # from the producer GPU's SMs for as long as it is resident.
+    # from the producer GPU's SMs for as long as it is resident. The
+    # candidate row engine is compiled for a fixed fetch CTA count.
+    candidate_rows = payload.get("row_engine") == "candidate"
     persistent_ctas = int(
-        os.environ.get("UNIFIED_KV_PERSISTENT_CTAS", ext.persistent_ctas())
+        os.environ.get(
+            "UNIFIED_KV_PERSISTENT_CTAS",
+            ext.candidate_rows_ctas() if candidate_rows else ext.persistent_ctas(),
+        )
     )
     # Pipelined copy modes are TMA-only; a non-sm90 pairing falls back to the
     # legacy synchronous loop rather than faulting at start. The decode side
@@ -382,7 +387,6 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
     capabilities["copy_mode"] = copy_mode
     capabilities["row_layout"] = list(row_layout) if row_layout else None
     capabilities["staging_addressing"] = "token" if token_rows else "page"
-    candidate_rows = payload.get("row_engine") == "candidate"
     if candidate_rows and (copy_mode != 9 or row_layout is None):
         raise RuntimeError(
             "UNIFIED_KV_PEER_FETCH_ROW_ENGINE=candidate needs copy_mode 9 on "

@@ -15,7 +15,7 @@ Usage:
         --op-dir /dockerdata/aka-ops/ukv_peer_copy_rows_dsv4 \
         --data /dockerdata/aka-ops/data/ukv_rows_dsv4.npz
     .venv/bin/python pd_dsv4_run/aka_mode9/contract.py header \
-        --kernel winner/kernel.py --ctas 4 \
+        --kernel winner/kernel.py --ctas 3 \
         --out csrc/unified_kv_peer_fetch/ukv_copy_candidate_rows.cuh
 """
 
@@ -421,14 +421,14 @@ def main() -> None:
         help=f"git revision of csrc/ to extract, or {WORKTREE} for the working tree",
     )
     r.add_argument("--seed-kernel", type=Path, default=None)
-    r.add_argument("--ctas", type=int, default=4, help="fetch CTAs (UKV_FETCH_CTAS)")
+    r.add_argument("--ctas", type=int, default=3, help="fetch CTAs (UKV_FETCH_CTAS)")
     h = sub.add_parser("header")
     h.add_argument("--kernel", type=Path, required=True)
     h.add_argument("--out", type=Path, required=True)
     h.add_argument(
         "--ctas",
         type=int,
-        default=4,
+        default=3,
         help="fetch CTAs (UKV_FETCH_CTAS); the P side must run this many "
         "(UNIFIED_KV_PERSISTENT_CTAS)",
     )

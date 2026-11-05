@@ -5,7 +5,7 @@
 #   integrate_winner.sh WINNER_KERNEL_PY RECORDING_RUN_DIR [RECORDING_RUN_DIR...]
 # Stop every P/D process first: the extension copies are mapped by running
 # processes. The candidate is generated for UNIFIED_KV_PERSISTENT_CTAS fetch
-# CTAs (default 4), which the P side must then run with.
+# CTAs (default 3, as in production), which the P side must then run with.
 set -euo pipefail
 WINNER="$1"
 shift
@@ -14,7 +14,7 @@ cd "$REPO"
 source /tmp/ukv_env.sh
 export PATH=/dockerdata/.vllm/bin:$PATH CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST=9.0
 SP=/dockerdata/.vllm/lib/python3.12/site-packages
-CTAS="${UNIFIED_KV_PERSISTENT_CTAS:-4}"
+CTAS="${UNIFIED_KV_PERSISTENT_CTAS:-3}"
 
 .venv/bin/python pd_dsv4_run/aka_mode9/contract.py header --kernel "$WINNER" \
   --ctas "$CTAS" --out csrc/unified_kv_peer_fetch/ukv_copy_candidate_rows.cuh

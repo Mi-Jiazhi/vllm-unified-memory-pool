@@ -860,7 +860,7 @@ def test_tma_tile_geometry_for_page16(ext):
     # A payload that shares no 16B-aligned divisor has no legal box, and the
     # engine must say so rather than emit a partial tile.
     assert ext.tma_tile_columns_for(9345, FRAME_STRIDE_BYTES, 9345, 0) == 0
-    assert ext.persistent_ctas() == 4
+    assert ext.persistent_ctas() == 3
 
 
 def test_compact_plan_copies_every_page_and_modes_agree(ext):
