@@ -148,9 +148,22 @@ class MooncakeStoreScheduler:
         assert vllm_config.kv_transfer_config is not None
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         kvc_extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        unified_kv_config = get_unified_kv_config()
         self.load_async = kvc_extra_config.get("load_async", True)
-        self.lookup_async = kvc_extra_config.get("lookup_async", False)
-        self.client = LookupKeyClient(vllm_config)
+        self.lookup_async = kvc_extra_config.get(
+            "lookup_async", unified_kv_config.store_lookup_async
+        )
+        # Look each request up on arrival and keep the result until it is
+        # admitted, so scheduling it neither waits for nor reissues a lookup.
+        self.lookup_prefetch = kvc_extra_config.get(
+            "lookup_prefetch", unified_kv_config.store_lookup_prefetch
+        )
+        self.client = LookupKeyClient(
+            vllm_config,
+            refresh_s=kvc_extra_config.get(
+                "lookup_refresh_s", unified_kv_config.store_lookup_refresh_s
+            ),
+        )
 
         # Align with the engine's own scheduler_block_size and hash_block_size.
         self._block_size, self._hash_block_size = resolve_kv_cache_block_sizes(
@@ -178,7 +191,7 @@ class MooncakeStoreScheduler:
         self._export_tail_segments = int(
             kvc_extra_config.get(
                 "export_tail_segments",
-                get_unified_kv_config().store_export_tail_segments,
+                unified_kv_config.store_export_tail_segments,
             )
         )
         self._exports: dict[str, _Export] = {}
@@ -192,6 +205,17 @@ class MooncakeStoreScheduler:
         self._checkpoint_stats: dict[str, _CheckpointStats] = {}
         self._next_checkpoint_sweep = 0.0
 
+    def _lookup_tokens(self, request: Request) -> int:
+        # Look up against the full prefill range, not just the prompt.
+        return request.num_tokens // self._block_size * self._block_size
+
+    def on_new_request(self, request: Request) -> None:
+        if not self.lookup_prefetch:
+            return
+        token_len = self._lookup_tokens(request)
+        if token_len >= self._block_size:
+            self.client.prefetch(request.request_id, token_len, request.block_hashes)
+
     def get_num_new_matched_tokens(
         self,
         request: Request,
@@ -202,8 +226,7 @@ class MooncakeStoreScheduler:
         Returns ``(None, False)`` when an async lookup is still in flight,
         signaling the scheduler to retry this request on a later step.
         """
-        # Look up against the full prefill range, not just the prompt.
-        token_len = request.num_tokens // self._block_size * self._block_size
+        token_len = self._lookup_tokens(request)
         if token_len < self._block_size:
             return 0, False
 
@@ -212,6 +235,7 @@ class MooncakeStoreScheduler:
             token_len,
             request.block_hashes,
             non_block=self.lookup_async,
+            keep=self.lookup_prefetch,
         )
         if num_external_hit_tokens is None:
             # Lookup not ready yet; scheduler will retry on a later step.
@@ -256,6 +280,8 @@ class MooncakeStoreScheduler:
         num_external_tokens: int,
     ):
         """Update state after block allocation."""
+        if self.lookup_prefetch:
+            self.client.discard(request.request_id)
         local_block_ids: tuple[list[int], ...] = ()
         if num_external_tokens > 0:
             local_block_ids = blocks.get_block_ids()

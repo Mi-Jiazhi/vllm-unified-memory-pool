@@ -434,6 +434,14 @@ class UnifiedKVConfig:
     load_lookahead_steps: int = 0
     # Free blocks such a load must leave in the main block pool.
     load_lookahead_min_free_blocks: int = 4096
+    # Defaults for the Mooncake store connector's lookup_async /
+    # lookup_prefetch / lookup_refresh_s (kv_connector_extra_config wins):
+    # skip a request whose store lookup is in flight instead of blocking the
+    # scheduler on it; look each request up on arrival and keep the result
+    # until it is admitted; refresh a kept result read past this age.
+    store_lookup_async: bool = False
+    store_lookup_prefetch: bool = False
+    store_lookup_refresh_s: float = 10.0
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -1454,5 +1462,14 @@ def _parse_unified_kv_config(
         ),
         load_lookahead_min_free_blocks=_parse_nonnegative_int(
             env, "UNIFIED_KV_LOAD_LOOKAHEAD_MIN_FREE_BLOCKS", 4096
+        ),
+        store_lookup_async=_parse_bool(
+            env, "UNIFIED_KV_STORE_LOOKUP_ASYNC", default=False
+        ),
+        store_lookup_prefetch=_parse_bool(
+            env, "UNIFIED_KV_STORE_LOOKUP_PREFETCH", default=False
+        ),
+        store_lookup_refresh_s=_parse_float(
+            env, "UNIFIED_KV_STORE_LOOKUP_REFRESH_S", 10.0
         ),
     )

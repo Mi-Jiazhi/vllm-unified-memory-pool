@@ -17,6 +17,7 @@ def _make_bare_scheduler() -> MooncakeStoreScheduler:
     scheduler = object.__new__(MooncakeStoreScheduler)
     scheduler.kv_role = "kv_both"
     scheduler.lookup_async = False
+    scheduler.lookup_prefetch = False
     scheduler._block_size = 16
     scheduler.load_specs = {}
     scheduler._unfinished_request_ids = {"req-0"}
@@ -480,6 +481,7 @@ class _StubLookupClient:
         token_len: int,
         block_hashes: list[bytes],
         non_block: bool = False,
+        keep: bool = False,
     ) -> int:
         return self._hit_tokens
 

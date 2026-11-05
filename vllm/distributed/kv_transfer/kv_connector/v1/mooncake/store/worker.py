@@ -1968,6 +1968,17 @@ class LookupKeyServer:
 # ============================================================
 
 
+@dataclass
+class _KeptLookup:
+    """A lookup whose result is kept for repeated reads until discarded."""
+
+    token_len: int
+    future: Future[int]
+    submitted: float
+    # Last completed result, served while a refresh is in flight.
+    result: int | None = None
+
+
 class LookupKeyClient:
     """ZMQ client for the LookupKey admin channel.
 
@@ -1976,7 +1987,7 @@ class LookupKeyClient:
     of every request is a named tag from ``protocol.py``.
     """
 
-    def __init__(self, vllm_config: VllmConfig):
+    def __init__(self, vllm_config: VllmConfig, refresh_s: float = 10.0):
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
         socket_path = get_zmq_rpc_path_lookup(vllm_config)
         self.socket = make_zmq_socket(
@@ -1991,6 +2002,10 @@ class LookupKeyClient:
             max_workers=1, thread_name_prefix="MooncakeLookupClient"
         )
         self.futures: dict[str, Future[int]] = {}
+        # Prefetched lookups (see prefetch()); a kept result older than
+        # refresh_s is still served, and refreshed for later reads.
+        self.kept: dict[str, _KeptLookup] = {}
+        self.refresh_s = refresh_s
 
     def _lookup(self, token_len: int, block_hashes: list[BlockHash]) -> int:
         hash_len = len(block_hashes[0]) if block_hashes else 0
@@ -2010,9 +2025,13 @@ class LookupKeyClient:
         token_len: int,
         block_hashes: list[BlockHash],
         non_block: bool = False,
+        keep: bool = False,
     ) -> int | None:
         """If non_block is True, will return None until the result is ready,
-        so the caller retries on a later step."""
+        so the caller retries on a later step. With ``keep``, the result is
+        kept for later calls until discard()."""
+        if keep:
+            return self._lookup_kept(req_id, token_len, block_hashes, non_block)
         future = self.futures.get(req_id)
         if future is None:
             future = self.executor.submit(self._lookup, token_len, list(block_hashes))
@@ -2027,11 +2046,60 @@ class LookupKeyClient:
         finally:
             del self.futures[req_id]
 
+    def prefetch(
+        self, req_id: str, token_len: int, block_hashes: list[BlockHash]
+    ) -> None:
+        """Submit ``req_id``'s lookup now; ``lookup(..., keep=True)`` reads it."""
+        self._kept_entry(req_id, token_len, block_hashes)
+
+    def _kept_entry(
+        self, req_id: str, token_len: int, block_hashes: list[BlockHash]
+    ) -> _KeptLookup:
+        entry = self.kept.get(req_id)
+        if entry is None or entry.token_len != token_len:
+            entry = _KeptLookup(
+                token_len,
+                self.executor.submit(self._lookup, token_len, list(block_hashes)),
+                time.monotonic(),
+            )
+            self.kept[req_id] = entry
+        return entry
+
+    def _lookup_kept(
+        self,
+        req_id: str,
+        token_len: int,
+        block_hashes: list[BlockHash],
+        non_block: bool,
+    ) -> int | None:
+        entry = self._kept_entry(req_id, token_len, block_hashes)
+        if not entry.future.done():
+            if entry.result is not None:
+                return entry.result
+            if non_block:
+                return None
+        try:
+            entry.result = entry.future.result()
+        except Exception as e:
+            logger.error("Async Mooncake lookup failed for %s: %s", req_id, e)
+            del self.kept[req_id]
+            return 0
+        now = time.monotonic()
+        if now - entry.submitted > self.refresh_s:
+            entry.future = self.executor.submit(
+                self._lookup, token_len, list(block_hashes)
+            )
+            entry.submitted = now
+        return entry.result
+
     def discard(self, req_id: str) -> None:
         """Drop any cached/in-flight lookup for ``req_id`` (e.g. on abort)."""
         future = self.futures.pop(req_id, None)
         if future is not None:
             future.cancel()
+        entry = self.kept.pop(req_id, None)
+        if entry is not None:
+            entry.future.cancel()
 
     def _reset(self) -> bool:
         """Trigger ``store.remove_all(force=True)`` on worker rank 0.
