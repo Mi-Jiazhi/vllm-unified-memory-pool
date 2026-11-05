@@ -790,13 +790,16 @@ class GPUModelRunner(
         self._table_commit_stream: torch.cuda.Stream | None = None
         self._table_reads_done: torch.cuda.Event | None = None
         self._table_reads_done_armed = False
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
         if (
-            os.environ.get("UNIFIED_KV_ASYNC_TABLE_COMMIT") == "1"
+            get_unified_kv_config().async_table_commit
             and self.device.type == "cuda"
             and self.parallel_config.pipeline_parallel_size > 1
         ):
             self._table_commit_stream = torch.cuda.Stream(device=self.device)
             self._table_reads_done = torch.cuda.Event()
+            logger.info_once("Block-table commits overlap the pipeline wait")
 
         # self.cudagraph_batch_sizes sorts in ascending order.
         if (

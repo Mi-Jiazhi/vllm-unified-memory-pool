@@ -1444,6 +1444,42 @@ def test_consumer_skips_restore_quietly_when_the_producer_does_not_serve_it(
     assert not logged
 
 
+@pytest.mark.parametrize(
+    "params,chat_end,num_tokens",
+    [
+        # Thinking mode: the export stops at the prompt the producer already
+        # stored at its handoff, so there is nothing to restore.
+        (dict(ukv_export=True, ukv_prompt_exported=True), (0, 1), None),
+        (dict(ukv_prompt_exported=True), (2, 3), None),
+        # Chat mode: only the restore carries the generated tokens to the store.
+        (dict(ukv_export=True, ukv_prompt_exported=True), (2, 3), 8),
+        # Without a handoff export the restore is the prompt's way there.
+        (dict(ukv_export=True), (0, 1), 4),
+    ],
+)
+def test_consumer_skips_a_restore_the_handoff_export_covers(
+    factory, monkeypatch, params, chat_end, num_tokens
+):
+    state = factory(
+        role="consumer", apc_restore=True, archive_enabled=False, store_export=True
+    )
+    # The prompt is tokens 0..3; a chat-mode prompt would end (Assistant, </think>).
+    state.controller._chat_prompt_end = chat_end
+    state.consumer.kv_transfer_params.update(params)
+    logged = []
+    monkeypatch.setattr(state.controller, "_log", lambda *args: logged.append(args))
+    held = state.manager.get_block_ids("d-request")
+    restored = state.controller.request_finished(state.consumer, held)
+    commands = state.controller.take_commands()
+    if num_tokens is None:
+        assert not restored and not commands
+        assert logged == [(None, "skipped", "prompt_exported", "d-request")]
+    else:
+        [freeze] = commands
+        assert restored and freeze["kind"] == "freeze"
+        assert freeze["spec"]["num_tokens"] == num_tokens
+
+
 def test_consumer_restore_rejects_a_plan_that_carries_pages(factory):
     state = factory(role="consumer", apc_restore=True, archive_enabled=False)
     assert state.controller.request_finished(

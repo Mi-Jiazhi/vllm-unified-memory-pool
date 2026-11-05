@@ -10,6 +10,7 @@ from vllm.config.vllm import VllmConfig
 from vllm.v1.unified_kv.config import (
     UnifiedKVConfig,
     default_prefix_cache_retention_interval,
+    drop_consumer_mps_environment,
     get_unified_kv_config,
     use_c4a_bundle_allocator,
     use_packed_region_split,
@@ -155,7 +156,15 @@ def test_store_export_producer_defaults_to_sparse_window_tails(
 def test_store_export_at_handoff_defaults_and_requirements():
     producer = {**_CONSERVE_ENV, **_STORE_EXPORT_PRODUCER_ENV}
     config = get_unified_kv_config(producer)
-    assert not config.store_export_at_handoff
+    # Unset: on wherever the requirements hold, off (not an error) elsewhere.
+    assert config.store_export_at_handoff
+    off = {**producer, "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF": "0"}
+    assert not get_unified_kv_config(off).store_export_at_handoff
+    for name in ("UNIFIED_KV_STORE_EXPORT", "UNIFIED_KV_PRODUCER_APC"):
+        unmet = {**producer, "UNIFIED_KV_APC_RESTORE": "1", name: "0"}
+        assert not get_unified_kv_config(unmet).store_export_at_handoff
+    permute = {**producer, "UNIFIED_KV_PRODUCER_C4A_PERMUTE": "1"}
+    assert not get_unified_kv_config(permute).store_export_at_handoff
     assert config.store_export_tail_segments == 2
     assert config.store_export_gate_expect_timeout_s == 60.0
     config = get_unified_kv_config(
@@ -203,6 +212,48 @@ def test_store_export_at_handoff_defaults_and_requirements():
     assert consumer.store_export_at_handoff and not consumer.producer_apc
 
 
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        ({**_CONSERVE_ENV, "UNIFIED_KV_ROLE": "consumer"}, True),
+        ({**_CONSERVE_ENV, "UNIFIED_KV_ROLE": "producer"}, False),
+        ({"UNIFIED_KV_ROLE": "consumer", "UNIFIED_KV_CONSERVE_POOL": "0"}, False),
+        (
+            {
+                **_CONSERVE_ENV,
+                "UNIFIED_KV_ROLE": "consumer",
+                "UNIFIED_KV_ASYNC_TABLE_COMMIT": "0",
+            },
+            False,
+        ),
+        (
+            {"UNIFIED_KV_CONSERVE_POOL": "0", "UNIFIED_KV_ASYNC_TABLE_COMMIT": "1"},
+            True,
+        ),
+    ],
+)
+def test_async_table_commit_defaults_to_the_consumer(env, expected):
+    assert get_unified_kv_config(env).async_table_commit is expected
+
+
+@pytest.mark.parametrize(
+    "role,extra,dropped",
+    [
+        ("consumer", {}, True),
+        ("producer", {"UNIFIED_KV_PRODUCER_APC": "1"}, False),
+        ("consumer", {"UNIFIED_KV_CONSUMER_MPS": "1"}, False),
+    ],
+)
+def test_consumer_drops_the_mps_client_environment(role, extra, dropped):
+    mps = {
+        "CUDA_MPS_PIPE_DIRECTORY": "/tmp/mps/pipe",
+        "CUDA_MPS_LOG_DIRECTORY": "/tmp/mps/log",
+    }
+    environ = {**_CONSERVE_ENV, "UNIFIED_KV_ROLE": role, **extra, **mps}
+    assert drop_consumer_mps_environment(environ) is dropped
+    assert (mps.keys() & environ.keys() == set()) is dropped
+
+
 def test_checkpoint_step_write_config():
     producer = {**_CONSERVE_ENV, **_STORE_EXPORT_PRODUCER_ENV}
     # Unset: on wherever the requirements hold, off (not an error) elsewhere.
@@ -225,7 +276,7 @@ def test_checkpoint_step_write_config():
     }
     config = get_unified_kv_config(step_write)
     assert config.store_checkpoint_step_write
-    assert not config.store_export_at_handoff
+    assert config.store_export_at_handoff
     for name in ("UNIFIED_KV_STORE_EXPORT", "UNIFIED_KV_PRODUCER_APC"):
         with pytest.raises(ValueError, match=f"STEP_WRITE requires {name}$"):
             get_unified_kv_config({**step_write, name: "0"})

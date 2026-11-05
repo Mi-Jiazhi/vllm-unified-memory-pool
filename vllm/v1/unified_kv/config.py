@@ -414,6 +414,9 @@ class UnifiedKVConfig:
     # Export each prompt to the store at its handoff instead of after the
     # restore: the producer withholds the consumer's owner binding (and so
     # every writeback) on each rank until that rank's copy has read the pages.
+    # When UNIFIED_KV_STORE_EXPORT_AT_HANDOFF is unset, a producer enables it
+    # whenever its requirements hold; a consumer then skips the restores that
+    # would carry nothing past the stored prompt.
     store_export_at_handoff: bool = False
     # Pin each checkpoint tail of the window and state groups in the step
     # that computes it, and export it to the store right away: a tail is
@@ -455,6 +458,14 @@ class UnifiedKVConfig:
     # Producer bookkeeping moved after the next batch's dispatch (see
     # POST_DISPATCH_ITEMS); each item is opt-in.
     post_dispatch: frozenset[str] = frozenset()
+    # With pipeline parallelism, commit the block tables on a side stream
+    # during the wait for the peer stage instead of behind it. When
+    # UNIFIED_KV_ASYNC_TABLE_COMMIT is unset, a consumer enables it.
+    async_table_commit: bool = False
+    # Only the producer's copy-engine child needs MPS; a consumer drops the
+    # inherited MPS client variables before spawning its workers unless
+    # UNIFIED_KV_CONSUMER_MPS=1.
+    consumer_mps: bool = False
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -1241,6 +1252,39 @@ def reset_unified_kv_config_cache() -> None:
     _CACHED_CONFIG = None
 
 
+_MPS_CLIENT_VARS = ("CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY")
+
+
+def drop_consumer_mps_environment(
+    environ: dict[str, str] | None = None,
+) -> bool:
+    """Keep a consumer's workers out of MPS.
+
+    A CUDA process joins MPS when it initializes with the control daemon's
+    pipe directory in its environment. Only the producer's copy-engine child
+    needs that; a consumer inheriting the variables from a shared launch
+    environment would run its own kernels as an MPS client. Call in the
+    process that spawns the workers, before they start.
+
+    Returns:
+        Whether any MPS variable was removed.
+    """
+    environ = os.environ if environ is None else environ
+    config = (
+        get_unified_kv_config()
+        if environ is os.environ
+        else get_unified_kv_config(environ)
+    )
+    if not (config.enabled and config.role == "consumer") or config.consumer_mps:
+        return False
+    dropped = [name for name in _MPS_CLIENT_VARS if environ.pop(name, None)]
+    if dropped:
+        logger.info(
+            "Unified KV consumer: workers start outside MPS (unset %s)", dropped
+        )
+    return bool(dropped)
+
+
 def override_unified_kv_config(**changes: Any) -> UnifiedKVConfig:
     """Replace fields of this process's cached production config.
 
@@ -1287,6 +1331,27 @@ def _parse_unified_kv_config(
             and conserve_pool
             and peer_fetch_enabled
         )
+    producer_c4a_permute = _parse_bool(
+        env, "UNIFIED_KV_PRODUCER_C4A_PERMUTE", default=False
+    )
+    store_export_at_handoff = _parse_optional_bool(
+        env, "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF"
+    )
+    if store_export_at_handoff is None:
+        # With the prompt in the store from its handoff, the consumer skips
+        # restores that add nothing to it; under pool conservation those only
+        # re-home pages the producer's small prefix cache soon evicts.
+        store_export_at_handoff = (
+            role == "producer"
+            and store_export
+            and producer_apc
+            and conserve_pool
+            and peer_fetch_enabled
+            and not producer_c4a_permute
+        )
+    async_table_commit = _parse_optional_bool(env, "UNIFIED_KV_ASYNC_TABLE_COMMIT")
+    if async_table_commit is None:
+        async_table_commit = enabled and role == "consumer"
     return UnifiedKVConfig(
         enabled=enabled,
         role=role,
@@ -1394,9 +1459,7 @@ def _parse_unified_kv_config(
         producer_bundle_alloc=_parse_bool(
             env, "UNIFIED_KV_PRODUCER_BUNDLE_ALLOC", default=True
         ),
-        producer_c4a_permute=_parse_bool(
-            env, "UNIFIED_KV_PRODUCER_C4A_PERMUTE", default=False
-        ),
+        producer_c4a_permute=producer_c4a_permute,
         producer_apc=producer_apc,
         swapped_ring_capacity=_parse_positive_int(
             env, "UNIFIED_KV_SWAPPED_RING_CAPACITY", _DEFAULT_SWAPPED_RING_CAPACITY
@@ -1466,9 +1529,7 @@ def _parse_unified_kv_config(
         store_export_tail_segments=_parse_int(
             env, "UNIFIED_KV_STORE_EXPORT_TAIL_SEGMENTS", 2
         ),
-        store_export_at_handoff=_parse_bool(
-            env, "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF", default=False
-        ),
+        store_export_at_handoff=store_export_at_handoff,
         store_export_gate_expect_timeout_s=_parse_float(
             env, "UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S", 60.0
         ),
@@ -1502,4 +1563,6 @@ def _parse_unified_kv_config(
             env, "UNIFIED_KV_STORE_LOOKUP_REFRESH_S", 10.0
         ),
         post_dispatch=_parse_set(env, "UNIFIED_KV_POST_DISPATCH"),
+        async_table_commit=async_table_commit,
+        consumer_mps=_parse_bool(env, "UNIFIED_KV_CONSUMER_MPS", default=False),
     )

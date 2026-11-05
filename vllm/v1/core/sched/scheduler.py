@@ -3095,6 +3095,10 @@ class Scheduler(SchedulerInterface):
         export_queued = False
         if connector_delay_free_blocks and self.unified_kv_store_export_at_handoff:
             export_queued = self._offer_unified_kv_handoff(request)
+        if export_queued and kv_xfer_params is not None:
+            # The store has the prompt: a consumer whose restore would carry
+            # nothing past it can skip the restore.
+            kv_xfer_params["ukv_prompt_exported"] = True
         if self._early_peer_fetch_install != "0":
             assert self.connector is not None
             self.connector.settle_early_peer_fetch_install(
@@ -3642,7 +3646,7 @@ class Scheduler(SchedulerInterface):
         right behind it, so both reach the producer workers in one flush.
 
         Returns:
-            Whether an export was queued.
+            Whether an export of the prompt was queued.
         """
         assert self.connector is not None
         if request.status not in (
