@@ -1010,3 +1010,129 @@ def test_nixl_scheduler_queues_only_free_target_commands():
         scheduler.queue_unified_kv_admission_commands(
             UnifiedKVAdmissionCommandMetadata(commands=(victim_command,))
         )
+
+
+class _PieceWrapper:
+    def __init__(self, fail_transfer=False):
+        self.posted: list[tuple[list[int], list[int]]] = []
+        self.states: dict[int, str] = {}
+        self.released: list[int] = []
+        self.fail_transfer = fail_transfer
+
+    def make_prepped_xfer(self, op, local, local_ids, remote, remote_ids, notif_msg):
+        self.posted.append((list(local_ids), list(remote_ids)))
+        handle = len(self.posted)
+        self.states[handle] = "PROC"
+        return handle
+
+    def transfer(self, handle):
+        if self.fail_transfer:
+            raise RuntimeError("post failed")
+
+    def check_xfer_state(self, handle):
+        return self.states[handle]
+
+    def get_xfer_telemetry(self, handle):
+        return {}
+
+    def release_xfer_handle(self, handle):
+        self.released.append(handle)
+
+
+def _piece_worker(wrapper, pending):
+    from collections import defaultdict
+
+    worker = object.__new__(NixlPullConnectorWorker)
+    worker.nixl_wrapper = wrapper
+    worker._pending_warm_posts = pending
+    worker._recving_transfers = defaultdict(list)
+    worker._recving_metadata = {}
+    worker._is_hma_required = False
+    worker._invalid_block_ids = queue.Queue()
+    worker._failed_recv_reqs = queue.Queue()
+    worker._log_failure = lambda **kwargs: None
+    worker._peer_fetch_negotiator = None
+    worker.xfer_stats = SimpleNamespace(
+        record_transfer=lambda telemetry: None,
+        record_failed_transfer=lambda: None,
+    )
+    return worker
+
+
+def test_static_warm_read_is_done_only_after_its_last_piece_lands():
+    from collections import deque
+
+    wrapper = _PieceWrapper()
+    worker = _piece_worker(
+        wrapper, {"req": (500, 600, deque([([1], [11]), ([2], [12])]))}
+    )
+    worker._recving_transfers["req"].append(0)
+    wrapper.states[0] = "DONE"
+
+    assert worker._pop_done_transfers(worker._recving_transfers) == set()
+    assert wrapper.released == [0]
+    worker._post_warm_piece()
+    wrapper.states[1] = "DONE"
+    assert worker._pop_done_transfers(worker._recving_transfers) == set()
+    assert wrapper.released == [0, 1]
+    worker._post_warm_piece()
+    assert wrapper.posted == [([1], [11]), ([2], [12])]
+    assert "req" not in worker._pending_warm_posts
+    assert worker._pop_done_transfers(worker._recving_transfers) == set()
+    wrapper.states[2] = "DONE"
+    assert worker._pop_done_transfers(worker._recving_transfers) == {"req"}
+    assert sorted(wrapper.released) == [0, 1, 2]
+
+
+def test_failed_static_warm_read_posts_no_further_pieces():
+    from collections import deque
+
+    wrapper = _PieceWrapper()
+    worker = _piece_worker(
+        wrapper,
+        {
+            "bad": (500, 600, deque([([1], [11])])),
+            "good": (500, 600, deque([([2], [12])])),
+        },
+    )
+    worker._handle_failed_transfer("bad", None)
+    assert worker._failed_recv_reqs.get_nowait() == "bad"
+    worker._post_warm_piece()
+    assert wrapper.posted == [([2], [12])]
+
+    failing = _PieceWrapper(fail_transfer=True)
+    worker = _piece_worker(failing, {"req": (500, 600, deque([([1], [11])] * 2))})
+    worker._post_warm_piece()
+    assert worker._failed_recv_reqs.get_nowait() == "req"
+    assert "req" not in worker._pending_warm_posts
+
+
+def test_slack_point_posts_pieces_within_its_budget(monkeypatch):
+    from collections import deque
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_worker
+    from vllm.v1.unified_kv import host_slack
+
+    def pending():
+        return {
+            "a": (500, 600, deque([([1], [11]), ([2], [12])])),
+            "b": (500, 600, deque([([3], [13])])),
+        }
+
+    monkeypatch.setattr(pull_worker, "_WARM_SLACK_BUDGET_MS", 0.0)
+    wrapper = _PieceWrapper()
+    worker = _piece_worker(wrapper, pending())
+    worker._post_warm_slack()
+    assert wrapper.posted == [([1], [11])]
+
+    monkeypatch.setattr(pull_worker, "_WARM_SLACK_BUDGET_MS", 1e6)
+    wrapper = _PieceWrapper()
+    worker = _piece_worker(wrapper, pending())
+    host_slack.register_host_slack_task(worker._post_warm_slack)
+    worker._post_warm_slack()
+    assert wrapper.posted == [([1], [11]), ([2], [12])]
+    worker._post_warm_slack()
+    assert wrapper.posted == [([1], [11]), ([2], [12]), ([3], [13])]
+    assert not worker._pending_warm_posts
+    worker._post_warm_slack()
+    assert worker._post_warm_slack not in host_slack._tasks

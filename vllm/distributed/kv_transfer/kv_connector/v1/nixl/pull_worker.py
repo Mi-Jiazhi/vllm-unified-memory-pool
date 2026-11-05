@@ -4,6 +4,7 @@
 
 import os
 import time
+from collections import deque
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -32,6 +33,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.unified_kv_mps_worker imp
     UKV_WARM_DONE,
 )
 from vllm.logger import init_logger
+from vllm.v1.unified_kv.host_slack import (
+    register_host_slack_task,
+    unregister_host_slack_task,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -42,10 +47,27 @@ logger = init_logger(__name__)
 _READ_TRACE = os.environ.get("UNIFIED_KV_READ_TRACE") == "1"
 _PAGE_HASH = os.environ.get("UNIFIED_KV_PAGE_HASH") == "1"
 _PAGE_HASH_ALL = os.environ.get("UNIFIED_KV_PAGE_HASH_ALL") == "1"
+# Descriptors per posted piece of a static warm READ (0 = one post). Posting
+# blocks the model thread ~10us per descriptor, so the rest of a large READ is
+# posted where the thread waits for the other pipeline stage.
+_WARM_READ_CHUNK = int(os.environ.get("UNIFIED_KV_WARM_READ_CHUNK", "1024"))
+# Host time one pipeline-wait slack point may spend posting further pieces; it
+# must stay below the shortest wait (a later stage's input receive, ~11 ms on
+# DeepSeek V4 PP2 decode). At least one piece is posted per slack point.
+_WARM_SLACK_BUDGET_MS = float(os.environ.get("UNIFIED_KV_WARM_SLACK_BUDGET_MS", "10"))
+# Pieces posted per slack point at most. A burst of many small transfers posted
+# while NIXL's UCX threads progress the same worker crashed in ucp_worker_arm
+# (UNIFIED_KV_WARM_READ_CHUNK=16 with the budget above: ~100 handles per wait).
+_WARM_SLACK_MAX_PIECES = int(os.environ.get("UNIFIED_KV_WARM_SLACK_MAX_PIECES", "2"))
 
 
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     """Pull-specific (READ) worker logic."""
+
+    # Static warm READ pieces not posted yet, per request in arrival order:
+    # (local handle, remote handle, [(local ids, remote ids), ...]).
+    _pending_warm_posts: dict[str, tuple[int, int, deque]] | None = None
+    _warm_posted_since_load = False
 
     def __init__(
         self,
@@ -442,6 +464,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         Start loading by triggering non-blocking nixl_xfer.
         We check for these trnxs to complete in each step().
         """
+        # Without a pipeline wait to hide behind (or when none came up since
+        # the last step), still advance pending warm READs by one piece.
+        if self._pending_warm_posts and not self._warm_posted_since_load:
+            self._post_warm_piece()
+        self._warm_posted_since_load = False
         self._refresh_unified_kv_lease_exempt(metadata)
         archive = getattr(self, "_archive", None)
         if archive is not None:
@@ -688,6 +715,21 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     transfer.namespace_id,
                     sorted(set(transfer.source_block_ids)),
                 )
+        chunk = 0 if _PAGE_HASH else _WARM_READ_CHUNK
+        if 0 < chunk < len(local_desc_ids):
+            pieces = deque(
+                (
+                    local_desc_ids[start : start + chunk],
+                    remote_desc_ids[start : start + chunk],
+                )
+                for start in range(chunk, len(local_desc_ids), chunk)
+            )
+            if self._pending_warm_posts is None:
+                self._pending_warm_posts = {}
+            self._pending_warm_posts[req_id] = (local_handle, remote_handle, pieces)
+            register_host_slack_task(self._post_warm_slack)
+            local_desc_ids = local_desc_ids[:chunk]
+            remote_desc_ids = remote_desc_ids[:chunk]
         handle = self.nixl_wrapper.make_prepped_xfer(
             "READ",
             local_handle,
@@ -739,6 +781,73 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         page_sha256(tensor, int(dst)),
                     )
         self._queue_initial_handoff_release(req_id, meta)
+
+    def _post_warm_slack(self) -> None:
+        """Post pieces while the next one is predicted to end within budget."""
+        if not self._pending_warm_posts:
+            unregister_host_slack_task(self._post_warm_slack)
+            return
+        deadline = time.perf_counter() + _WARM_SLACK_BUDGET_MS / 1e3
+        for _ in range(max(_WARM_SLACK_MAX_PIECES, 1)):
+            if not self._pending_warm_posts:
+                break
+            start = time.perf_counter()
+            self._post_warm_piece()
+            now = time.perf_counter()
+            if now + (now - start) > deadline:
+                break
+
+    def _post_warm_piece(self) -> None:
+        """Post the next unposted piece of the oldest pending static warm READ."""
+        if not self._pending_warm_posts:
+            return
+        req_id = next(iter(self._pending_warm_posts))
+        local_handle, remote_handle, pieces = self._pending_warm_posts[req_id]
+        local_ids, remote_ids = pieces.popleft()
+        if not pieces:
+            del self._pending_warm_posts[req_id]
+        self._warm_posted_since_load = True
+        try:
+            handle = self.nixl_wrapper.make_prepped_xfer(
+                "READ",
+                local_handle,
+                local_ids,
+                remote_handle,
+                remote_ids,
+                notif_msg="",
+            )
+            self.nixl_wrapper.transfer(handle)
+        except Exception as e:
+            self._log_failure(
+                failure_type="transfer_exception",
+                msg="Marking blocks as invalid",
+                req_id=req_id,
+                error=e,
+            )
+            self._handle_failed_transfer(req_id, None)
+            return
+        self._recving_transfers[req_id].append(handle)
+
+    def _handle_failed_transfer(self, req_id: str, handle: int | None):
+        # The scheduler reuses a failed request's blocks; the rest of its READ
+        # must not be posted into them.
+        if self._pending_warm_posts:
+            self._pending_warm_posts.pop(req_id, None)
+        super()._handle_failed_transfer(req_id, handle)
+
+    def _pop_done_transfers(self, transfers: dict[str, list[int]]) -> set[str]:
+        # Posted pieces must still be checked (and DONE handles released) while
+        # later pieces wait; otherwise a tiny UNIFIED_KV_WARM_READ_CHUNK leaves
+        # hundreds of completed UCX handles live until the last piece posts.
+        # The request itself is not done until every piece has been posted and
+        # every posted handle has finished.
+        done = super()._pop_done_transfers(transfers)
+        if transfers is not self._recving_transfers or not self._pending_warm_posts:
+            return done
+        for req_id in done & self._pending_warm_posts.keys():
+            done.discard(req_id)
+            transfers.setdefault(req_id, [])
+        return done
 
     def _queue_initial_handoff_release(self, req_id: str, meta: ReqMeta) -> None:
         """Queue producer reclamation after the initial static READ completes."""
