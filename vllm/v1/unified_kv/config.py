@@ -428,6 +428,12 @@ class UnifiedKVConfig:
     # Take the oldest in-flight step's output before scheduling the next one
     # while a load is in flight and the next step would not fill its budget.
     drain_before_schedule: bool = False
+    # Once a step's token budget is spent, keep admitting async store loads
+    # (they take no budget) while the work known for this many next steps
+    # falls short of filling them. 0 disables.
+    load_lookahead_steps: int = 0
+    # Free blocks such a load must leave in the main block pool.
+    load_lookahead_min_free_blocks: int = 4096
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -1127,6 +1133,11 @@ def drain_before_schedule_enabled(config: UnifiedKVConfig) -> bool:
     return config.drain_before_schedule and config.role == "producer"
 
 
+def load_lookahead_steps(config: UnifiedKVConfig) -> int:
+    """UNIFIED_KV_LOAD_LOOKAHEAD_STEPS in effect: 0 off, producer only."""
+    return config.load_lookahead_steps if config.role == "producer" else 0
+
+
 def use_producer_c4a_permutation(config: UnifiedKVConfig) -> bool:
     """Return whether producer C4A pages are regrouped before publication.
 
@@ -1437,5 +1448,11 @@ def _parse_unified_kv_config(
         ),
         drain_before_schedule=_parse_bool(
             env, "UNIFIED_KV_DRAIN_BEFORE_SCHEDULE", default=False
+        ),
+        load_lookahead_steps=_parse_nonnegative_int(
+            env, "UNIFIED_KV_LOAD_LOOKAHEAD_STEPS", 0
+        ),
+        load_lookahead_min_free_blocks=_parse_nonnegative_int(
+            env, "UNIFIED_KV_LOAD_LOOKAHEAD_MIN_FREE_BLOCKS", 4096
         ),
     )

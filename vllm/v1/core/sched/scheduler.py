@@ -78,6 +78,7 @@ from vllm.v1.unified_kv.c4a_permutation import (
 from vllm.v1.unified_kv.config import (
     drain_before_schedule_enabled,
     get_unified_kv_config,
+    load_lookahead_steps,
 )
 from vllm.v1.unified_kv.decode_cache import AdmissionPlan
 from vllm.v1.unified_kv.finalize import UnifiedKVHandoffPrefix
@@ -336,6 +337,10 @@ class Scheduler(SchedulerInterface):
         self.unified_kv_replacement_enabled = unified_kv_config.replacement_enabled
         self.unified_kv_token_buffer = unified_kv_config.token_buffer_enabled
         self._drain_before_schedule = drain_before_schedule_enabled(unified_kv_config)
+        self._load_lookahead_steps = load_lookahead_steps(unified_kv_config)
+        self._load_lookahead_min_free_blocks = (
+            unified_kv_config.load_lookahead_min_free_blocks
+        )
         unified_kv_policy_map = (
             UnifiedKVPolicyMap.from_kv_cache_config(
                 unified_kv_config,
@@ -807,8 +812,19 @@ class Scheduler(SchedulerInterface):
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting = create_request_queue(self.policy)
+            # Once the budget is spent, only async loads are admitted, up to
+            # these tokens (UNIFIED_KV_LOAD_LOOKAHEAD_STEPS).
+            lookahead_tokens: int | None = None
 
-            while (self.waiting or self.skipped_waiting) and token_budget > 0:
+            while self.waiting or self.skipped_waiting:
+                prefetch_only = token_budget <= 0
+                if prefetch_only:
+                    if lookahead_tokens is None:
+                        lookahead_tokens = self._load_lookahead_tokens(
+                            num_scheduled_tokens, step_skipped_waiting
+                        )
+                    if lookahead_tokens <= 0:
+                        break
                 if len(self.running) == self.max_num_running_reqs:
                     break
 
@@ -855,6 +871,13 @@ class Scheduler(SchedulerInterface):
                     )
                 ):
                     # Scheduling would exceed max_loras, skip.
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
+                if prefetch_only and request.num_computed_tokens > 0:
+                    # Loaded or resumed: it needs compute, which waits for
+                    # budget. Keep looking for loads behind it.
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
                     continue
@@ -981,6 +1004,9 @@ class Scheduler(SchedulerInterface):
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
 
+                if prefetch_only and not load_kv_async:
+                    # A new prompt to compute keeps its place ahead of loads.
+                    break
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
@@ -1088,6 +1114,10 @@ class Scheduler(SchedulerInterface):
                     # only if it fits in (free - other in-flight reservations), to
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
+                    if prefetch_only:
+                        reserved_blocks = self._with_load_lookahead_watermark(
+                            reserved_blocks
+                        )
 
                 try:
                     new_blocks = self.kv_cache_manager.allocate_slots(
@@ -1173,6 +1203,10 @@ class Scheduler(SchedulerInterface):
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
                     self._inflight_prefills.add(request)
+                    if prefetch_only and lookahead_tokens is not None:
+                        lookahead_tokens -= max(
+                            request.num_tokens - num_computed_tokens, 1
+                        )
                     continue
 
                 self.running.append(request)
@@ -3179,6 +3213,49 @@ class Scheduler(SchedulerInterface):
             request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
             and request.request_id not in self.finished_recving_kv_req_ids
         )
+
+    def _load_lookahead_tokens(
+        self,
+        num_scheduled_tokens: dict[str, int],
+        step_skipped_waiting: RequestQueue,
+    ) -> int:
+        """Tokens of async loads to admit once this step's budget is spent
+        (UNIFIED_KV_LOAD_LOOKAHEAD_STEPS).
+
+        The work known for the next steps is what running requests have left
+        after this step plus the remaining tokens of loading and loaded
+        requests. A load admitted now computes two steps later, as the batch
+        queue already holds the next step.
+        """
+        if self._load_lookahead_steps <= 0 or self.connector is None:
+            return 0
+        target = self._load_lookahead_steps * self.max_num_scheduled_tokens
+        known = 0
+        for request in self.running:
+            known += max(
+                request.num_tokens
+                - request.num_computed_tokens
+                - num_scheduled_tokens.get(request.request_id, 0),
+                0,
+            )
+        for request in itertools.chain(
+            self.waiting, self.skipped_waiting, step_skipped_waiting
+        ):
+            if (
+                request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                or request.num_computed_tokens > 0
+            ):
+                known += max(request.num_tokens - request.num_computed_tokens, 0)
+        return max(target - known, 0)
+
+    def _with_load_lookahead_watermark(
+        self, reserved_blocks: dict[int | None, int]
+    ) -> dict[int | None, int]:
+        """``reserved_blocks`` plus UNIFIED_KV_LOAD_LOOKAHEAD_MIN_FREE_BLOCKS
+        in the main block pool."""
+        reserved = dict(reserved_blocks)
+        reserved[None] = reserved.get(None, 0) + self._load_lookahead_min_free_blocks
+        return reserved
 
     def _num_next_step_tokens(self, request: Request) -> int:
         """Tokens ``request`` could take in the next step, as in schedule()."""
