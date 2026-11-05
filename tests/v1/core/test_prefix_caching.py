@@ -2095,6 +2095,19 @@ def test_prefix_cache_ratio_partial_promotion_keeps_free_entries():
     assert block_pool.cached_block_count == 0
 
 
+def test_namespace_free_rejects_another_namespaces_blocks():
+    root = BlockPool(num_gpu_blocks=6, enable_caching=False, hash_block_size=4)
+    first = root.get_or_create_namespace(1)
+    second = root.get_or_create_namespace(2)
+    blocks = first.get_new_blocks(2)
+    with pytest.raises(ValueError, match="does not belong to namespace 2"):
+        second.free_blocks([blocks[0]])
+    free_before = first.get_num_free_blocks()
+    root.free_blocks(blocks)
+    assert first.get_num_free_blocks() == free_before + 2
+    assert [block.ref_cnt for block in blocks] == [0, 0]
+
+
 def test_prefix_cache_ratio_aggregates_namespace_residency():
     root = BlockPool(
         num_gpu_blocks=10,

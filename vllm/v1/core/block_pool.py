@@ -275,7 +275,6 @@ class BlockPool:
         self.blocks: list[KVCacheBlock] = [
             KVCacheBlock(idx) for idx in range(num_gpu_blocks)
         ]
-        self._block_object_ids = {id(block) for block in self.blocks}
         # Free block queue that constructs and manipulates a doubly linked
         # list of free blocks (including eviction candidates when caching is
         # enabled).
@@ -1233,20 +1232,29 @@ class BlockPool:
             return
         local_blocks: list[KVCacheBlock] = []
         namespaced_blocks: dict[BlockPoolNamespace, list[KVCacheBlock]] = {}
-        for block in ordered_blocks:
-            if (
-                self.namespace_id is not None
-                and id(block) not in self._block_object_ids
-            ):
-                raise ValueError(
-                    f"Block {block.block_id} does not belong to namespace "
-                    f"{self.namespace_id}"
-                )
-            namespace = self._namespace_owner_by_block_object.get(id(block))
-            if namespace is None:
+        owners = self._namespace_owner_by_block_object
+        if self.namespace_id is not None:
+            # A namespace owns exactly the block objects of its own table, and
+            # those belong to none of its sub-namespaces.
+            own = self.blocks
+            num_blocks = len(own)
+            for block in ordered_blocks:
+                block_id = block.block_id
+                if not (0 <= block_id < num_blocks and own[block_id] is block):
+                    raise ValueError(
+                        f"Block {block_id} does not belong to namespace "
+                        f"{self.namespace_id}"
+                    )
                 local_blocks.append(block)
-            else:
-                namespaced_blocks.setdefault(namespace, []).append(block)
+        elif not owners:
+            local_blocks.extend(ordered_blocks)
+        else:
+            for block in ordered_blocks:
+                namespace = owners.get(id(block))
+                if namespace is None:
+                    local_blocks.append(block)
+                else:
+                    namespaced_blocks.setdefault(namespace, []).append(block)
         for namespace, blocks in namespaced_blocks.items():
             namespace.free_blocks(blocks)
 
