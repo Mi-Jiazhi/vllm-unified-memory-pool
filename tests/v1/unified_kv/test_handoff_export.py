@@ -23,7 +23,7 @@ from vllm.v1.unified_kv.finalize import UnifiedKVHandoffPrefix
 pytestmark = pytest.mark.cpu_test
 
 
-def _free(case: str):
+def _free(case: str, params: dict | None = None):
     scheduler = create_scheduler()
     connector = Mock()
     handoff = SimpleNamespace(handoff_epoch=1)
@@ -33,7 +33,7 @@ def _free(case: str):
     connector.on_unified_kv_handoff.return_value = case != "not_queued"
     scheduler.connector = connector
     scheduler.unified_kv_store_export_at_handoff = case != "off"
-    scheduler._connector_finished = lambda request: (case != "no_delay", None)
+    scheduler._connector_finished = lambda request: (case != "no_delay", params)
     [request] = create_requests(num_requests=1, num_tokens=300)
     scheduler.add_request(request)
     connector.reset_mock()
@@ -72,6 +72,14 @@ def test_free_request_holds_nothing_when_no_export_queued():
     _, connector, _ = _free("not_queued")
     connector.on_unified_kv_handoff.assert_called_once()
     connector.hold_peer_fetch_binding.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["producer", "not_queued", "off", "abort"])
+def test_free_request_tells_the_consumer_only_of_a_queued_export(case):
+    params = {"remote_engine_id": "producer"}
+    _free(case, params)
+    assert params.pop("ukv_prompt_exported", False) is (case == "producer")
+    assert params == {"remote_engine_id": "producer"}
 
 
 def test_handoff_pins_survive_warm_release(monkeypatch):

@@ -3012,8 +3012,15 @@ class Scheduler(SchedulerInterface):
             request.request_id, request.request_generation
         )
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
-        if connector_delay_free_blocks and self.unified_kv_store_export_at_handoff:
-            self._offer_unified_kv_handoff(request)
+        if (
+            connector_delay_free_blocks
+            and self.unified_kv_store_export_at_handoff
+            and self._offer_unified_kv_handoff(request)
+            and kv_xfer_params is not None
+        ):
+            # The store has the prompt: a consumer whose restore would carry
+            # nothing past it can skip the restore.
+            kv_xfer_params["ukv_prompt_exported"] = True
         self.encoder_cache_manager.free(request)
         request_id = request.request_id
         self._admission_result_identities = {
@@ -3423,28 +3430,33 @@ class Scheduler(SchedulerInterface):
 
         return self.connector.request_finished_all_groups(request, block_ids)
 
-    def _offer_unified_kv_handoff(self, request: Request) -> None:
+    def _offer_unified_kv_handoff(self, request: Request) -> bool:
         """Let exporters copy a handed-off prompt before its consumer decodes.
 
         The connector just built the handoff and queued the request's page
         table; an exporter that pins the prompt here queues the binding hold
         right behind it, so both reach the producer workers in one flush.
+
+        Returns:
+            Whether an export of the prompt was queued.
         """
         assert self.connector is not None
         if request.status not in (
             RequestStatus.FINISHED_LENGTH_CAPPED,
             RequestStatus.FINISHED_STOPPED,
         ):
-            return
+            return False
         get_handoff = getattr(self.connector, "get_unified_kv_producer_handoff", None)
         handoff = get_handoff(request.request_id) if get_handoff is not None else None
         if handoff is None:
-            return
+            return False
         prefix = UnifiedKVHandoffPrefix(
             request, request.num_prompt_tokens, self.kv_cache_manager, handoff
         )
-        if self.connector.on_unified_kv_handoff(prefix):
-            self.connector.hold_peer_fetch_binding(request.request_id)
+        if not self.connector.on_unified_kv_handoff(prefix):
+            return False
+        self.connector.hold_peer_fetch_binding(request.request_id)
+        return True
 
     def _log_hit_probe(
         self, request: Request, num_local: int, num_external: int
