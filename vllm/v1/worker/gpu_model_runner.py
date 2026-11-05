@@ -688,6 +688,17 @@ class GPUModelRunner(
         self.use_async_spec_decode = (
             self.use_async_scheduling and self.num_spec_tokens > 0
         )
+        self.use_pp_sampled_broadcast = (
+            self.use_async_scheduling
+            and self.parallel_config.pipeline_parallel_size > 1
+        )
+        self._pp_skip_finishing_broadcast = (
+            self.use_pp_sampled_broadcast
+            and envs.VLLM_PP_SKIP_FINISHING_BROADCAST
+            and self.num_spec_tokens == 0
+        )
+        # Whether no later step reads a token sampled in the current step.
+        self._pp_sampled_tokens_unused = False
 
         # Request states.
         self.requests: dict[str, CachedRequestState] = {}
@@ -2484,6 +2495,10 @@ class GPUModelRunner(
             self.optimistic_seq_lens_cpu[:num_reqs].numpy() < num_tokens_np
         )
         self.discard_request_mask.copy_to_gpu(num_reqs)
+        if self.use_pp_sampled_broadcast:
+            self._pp_sampled_tokens_unused = self._compute_pp_sampled_tokens_unused(
+                num_reqs
+            )
 
         # Sync num_accepted_tokens from CPU (set by
         # _update_states_after_model_execute for hybrid models).
@@ -5229,6 +5244,33 @@ class GPUModelRunner(
         num_reqs = self.input_batch.num_reqs
         return bool(self.discard_request_mask.np[:num_reqs].all())
 
+    def _compute_pp_sampled_tokens_unused(self, num_reqs: int) -> bool:
+        """Whether no later step reads a token sampled in this step.
+
+        True when every request is a non-final prefill chunk or, with
+        ``VLLM_PP_SKIP_FINISHING_BROADCAST``, stops on ``max_tokens`` with this
+        step's sample. Only scheduler state is used, so every PP stage reaches
+        the same answer and skips the sampled-token broadcast together.
+        """
+        discard = self.discard_request_mask.np[:num_reqs]
+        if not self._pp_skip_finishing_broadcast:
+            return bool(discard.all())
+        num_outputs = (
+            self.optimistic_seq_lens_cpu[:num_reqs].numpy()
+            + 1
+            - self.input_batch.num_prompt_tokens[:num_reqs]
+        )
+        req_ids = self.input_batch.req_ids
+        for i in np.flatnonzero(~discard):
+            params = self.requests[req_ids[i]].sampling_params
+            if (
+                params is None
+                or params.max_tokens is None
+                or num_outputs[i] < params.max_tokens
+            ):
+                return False
+        return True
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -6055,9 +6097,7 @@ class GPUModelRunner(
         assert sampled_token_ids.dim() == 2 and sampled_token_ids.shape[-1] == 1, (
             "PP+async expects sampled_token_ids to have shape [num_reqs, 1]"
         )
-        # Skip for chunked prefill: sampled tokens are dummy
-        # and will be discarded, no need to broadcast.
-        if not self._is_all_reqs_chunked_prefill():
+        if not self._pp_sampled_tokens_unused:
             torch.distributed.broadcast(
                 sampled_token_ids, src=pp.rank, group=pp.device_group
             )
@@ -6069,8 +6109,7 @@ class GPUModelRunner(
         num_reqs = self.input_batch.num_reqs
         # `prev_sampled_token_ids` is expected to have shape [num_reqs, 1].
         recv = torch.empty((num_reqs, 1), dtype=torch.int32, device=self.device)
-        # skip for chunked prefill.
-        if not self._is_all_reqs_chunked_prefill():
+        if not self._pp_sampled_tokens_unused:
             self.mark_block_table_reads_done()
             run_host_slack_tasks()
             torch.distributed.broadcast(recv, src=pp.last_rank, group=pp.device_group)

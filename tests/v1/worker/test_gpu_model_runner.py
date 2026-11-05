@@ -312,6 +312,44 @@ def test_sample_tokens_skips_pp_group_lookup_without_async_scheduling(
     assert output in (EMPTY_MODEL_RUNNER_OUTPUT, None)
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("discard", "seq_lens", "max_tokens", "skip_finishing", "unused"),
+    [
+        # P/D producer: final prefill chunk of a max_tokens=1 request.
+        ([False], [100], [1], True, True),
+        ([False], [100], [1], False, False),
+        # A non-final chunk alongside a finishing request.
+        ([True, False], [40, 100], [16, 1], True, True),
+        # The second decode of a max_tokens=2 request ends it.
+        ([False], [101], [2], True, True),
+        # A decode that continues needs its token.
+        ([False, False], [100, 101], [1, 3], True, False),
+        # All non-final chunks: skipped as before, flag or not.
+        ([True, True], [40, 60], [None, 8], False, True),
+        ([False], [100], [None], True, False),
+    ],
+)
+def test_pp_sampled_tokens_unused(
+    discard, seq_lens, max_tokens, skip_finishing, unused
+):
+    req_ids = [f"r{i}" for i in range(len(discard))]
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner._pp_skip_finishing_broadcast = skip_finishing
+    runner.discard_request_mask = SimpleNamespace(np=np.array(discard))
+    runner.optimistic_seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int32)
+    runner.input_batch = SimpleNamespace(
+        req_ids=req_ids, num_prompt_tokens=np.full(len(req_ids), 100, dtype=np.int32)
+    )
+    runner.requests = {
+        req_id: SimpleNamespace(
+            sampling_params=None if n is None else SamplingParams(max_tokens=n)
+        )
+        for req_id, n in zip(req_ids, max_tokens)
+    }
+    assert runner._compute_pp_sampled_tokens_unused(len(discard)) is unused
+
+
 def test_select_common_block_size_no_valid_option():
     backend_a = _make_mock_backend_for_kernel_block_size([64])
     backend_b = _make_mock_backend_for_kernel_block_size([MultipleOf(16)])
