@@ -2249,12 +2249,21 @@ class PeerFetchProducerHost:
                 f"with TMA; the producer resolved copy_mode {copy_mode} for "
                 f"{layout.row_layout} pages"
             )
+        # copy_mode 9 on DeepSeek V4 pages: the production row engine, or the
+        # candidate compiled from ukv_copy_candidate_rows.cuh (for A/B runs).
+        row_engine = os.environ.get("UNIFIED_KV_PEER_FETCH_ROW_ENGINE", "production")
+        if row_engine not in ("production", "candidate"):
+            raise PeerFetchRejected(
+                "UNIFIED_KV_PEER_FETCH_ROW_ENGINE must be production or candidate, "
+                f"got {row_engine!r}"
+            )
         payload = {
             "abi_version": int(self._worker.UKV_PEER_FETCH_ABI_VERSION),
             "prefill_device": self._prefill_device,
             "decode_device": int(decode_device),
             "use_tma": bool(registration.get("use_tma")),
             "copy_mode": copy_mode,
+            "row_engine": row_engine,
             "row_layout": (
                 list(layout.row_layout) if layout.row_layout is not None else None
             ),

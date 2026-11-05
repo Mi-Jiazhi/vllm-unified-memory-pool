@@ -133,6 +133,7 @@ setuptools.setup(
             depends=[
                 os.path.join(ROOT_DIR, "..", "unified_kv_writeback.cuh"),
                 os.path.join(ROOT_DIR, "ukv_copy_candidate.cuh"),
+                os.path.join(ROOT_DIR, "ukv_copy_candidate_rows.cuh"),
             ],
             libraries=["cuda"],
             library_dirs=library_dirs,

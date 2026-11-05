@@ -186,6 +186,10 @@ enum UkvMaskedLayout : int {
   UKV_MASKED_NONE = 0,
   UKV_MASKED_MLA = 1,
   UKV_MASKED_DSV4 = 2,
+  // DeepSeek V4 pages through ukv_copy_candidate_rows.cuh
+  // (UNIFIED_KV_PEER_FETCH_ROW_ENGINE=candidate), an instantiation of its own
+  // so the production engine's code is unchanged.
+  UKV_MASKED_DSV4_CANDIDATE = 3,
 };
 
 __host__ __device__ __forceinline__ uint64_t ukv_full_row_mask(int page_rows) {
@@ -4694,6 +4698,22 @@ __device__ void ukv_copy_round_split_rows(
 constexpr uint32_t kDsv4ChunkRows = 8;
 
 }  // namespace ukv_masked
+
+// The DeepSeek V4 row engine candidate: the ukv-peer-copy-rows-dsv4
+// contract's ukv_copy_init / ukv_copy_round_rows, generated from a candidate
+// kernel.py by pd_dsv4_run/aka_mode9/contract.py.
+namespace ukv_masked_candidate {
+  #include "ukv_copy_candidate_rows.cuh"
+}  // namespace ukv_masked_candidate
+constexpr int UKV_ROWS_CANDIDATE_THREADS =
+    ukv_masked_candidate::UKV_CANDIDATE_ROWS_THREADS;
+// The candidate is compiled for exactly this many fetch CTAs (its static work
+// split cannot see gridDim.x, which also counts the writeback CTA).
+constexpr int UKV_ROWS_CANDIDATE_CTAS =
+    ukv_masked_candidate::UKV_CANDIDATE_ROWS_CTAS;
+#else
+constexpr int UKV_ROWS_CANDIDATE_THREADS = UKV_MASKED_THREADS;
+constexpr int UKV_ROWS_CANDIDATE_CTAS = UKV_PERSISTENT_CTAS;
 #endif  // UKV_ENABLE_TMA
 
 // The persistent kernel owns the whole Prefill side of the protocol. Only CTA 0
@@ -4707,7 +4727,8 @@ constexpr uint32_t kDsv4ChunkRows = 8;
 template <bool WritebackTiming, bool CandidateEngine,
           int MaskedLayout = UKV_MASKED_NONE>
 __global__ __launch_bounds__(
-    MaskedLayout != UKV_MASKED_NONE
+    MaskedLayout == UKV_MASKED_DSV4_CANDIDATE ? UKV_ROWS_CANDIDATE_THREADS
+    : MaskedLayout != UKV_MASKED_NONE
         ? UKV_MASKED_THREADS
         : 320) void ukv_peer_fetch_persistent_kernel(const __grid_constant__
                                                          UkvPersistentArgs
@@ -4749,7 +4770,11 @@ __global__ __launch_bounds__(
       s_candidate_phase[i] = 0u;
     }
     __syncthreads();
-    ukv_candidate::ukv_copy_init(copy_args, s_candidate_phase);
+    if constexpr (MaskedLayout == UKV_MASKED_DSV4_CANDIDATE) {
+      ukv_masked_candidate::ukv_copy_init(copy_args, s_candidate_phase);
+    } else {
+      ukv_candidate::ukv_copy_init(copy_args, s_candidate_phase);
+    }
     __syncthreads();
   }
   if (!CandidateEngine && (args.copy_mode == 1 || args.copy_mode == 3 ||
@@ -4809,8 +4834,9 @@ __global__ __launch_bounds__(
       constexpr uint32_t kPrefetchBatch = 8;
       constexpr bool prefetch = MaskedEngine;
       // Token-addressed staging also snapshots each page's first row.
-      const bool token_rows =
-          MaskedLayout == UKV_MASKED_DSV4 && args.token_rows != 0;
+      const bool token_rows = (MaskedLayout == UKV_MASKED_DSV4 ||
+                               MaskedLayout == UKV_MASKED_DSV4_CANDIDATE) &&
+                              args.token_rows != 0;
       uint32_t pre_offsets[2] = {0u, 0u};
       uint64_t pre_ids[2] = {0ull, 0ull};
       uint32_t pre_pages[kPrefetchBatch];
@@ -4990,7 +5016,11 @@ __global__ __launch_bounds__(
 
 #if defined(UKV_ENABLE_TMA)
       if (CandidateEngine) {
-        if constexpr (MaskedLayout == UKV_MASKED_DSV4) {
+        if constexpr (MaskedLayout == UKV_MASKED_DSV4_CANDIDATE) {
+          ukv_masked_candidate::ukv_copy_round_rows(
+              copy_args, snapshot, request_count, total_pages, layer_offset,
+              args.token_rows != 0, s_candidate_phase);
+        } else if constexpr (MaskedLayout == UKV_MASKED_DSV4) {
           ukv_masked::ukv_copy_round_split_rows<
               UKV_ROW_LAYOUT_DSV4.page_rows,
               UKV_ROW_LAYOUT_DSV4.value_bytes / 16u,
@@ -7224,6 +7254,10 @@ void ukv_launch_persistent(const UkvPersistentArgs& args, int blocks,
   if (args.copy_mode == 9 && args.masked_layout == UKV_MASKED_DSV4) {
     ukv_launch_persistent_instance<Timing, true, UKV_MASKED_DSV4>(
         args, blocks, threads, shared_bytes, stream);
+  } else if (args.copy_mode == 9 &&
+             args.masked_layout == UKV_MASKED_DSV4_CANDIDATE) {
+    ukv_launch_persistent_instance<Timing, true, UKV_MASKED_DSV4_CANDIDATE>(
+        args, blocks, threads, shared_bytes, stream);
   } else if (args.copy_mode == 9) {
     ukv_launch_persistent_instance<Timing, true, UKV_MASKED_MLA>(
         args, blocks, threads, shared_bytes, stream);
@@ -7358,7 +7392,8 @@ void ukv_prefill_start_worker(
     int64_t writeback_scratch_bytes, int64_t row_metadata_max_bytes,
     int64_t swapped_block_ring_ptr, int64_t swapped_block_ring_capacity,
     int64_t writeback_timing_capacity, int64_t row_page_rows,
-    int64_t row_value_bytes, int64_t row_scale_bytes, bool staging_token_rows) {
+    int64_t row_value_bytes, int64_t row_scale_bytes, bool staging_token_rows,
+    int64_t row_engine) {
   std::lock_guard<std::mutex> lock(g_worker_mutex);
   TORCH_CHECK(!g_worker.running, "peer fetch worker is already running");
   TORCH_CHECK(control_ptr != 0 && request_ptr != 0 && staging_ptr != 0,
@@ -7414,11 +7449,17 @@ void ukv_prefill_start_worker(
            row_layout.value_bytes == known.value_bytes &&
            row_layout.scale_bytes == known.scale_bytes;
   };
-  const int masked_layout = copy_mode != 9                    ? UKV_MASKED_NONE
-                            : same_layout(UKV_ROW_LAYOUT_MLA) ? UKV_MASKED_MLA
-                            : same_layout(UKV_ROW_LAYOUT_DSV4)
-                                ? UKV_MASKED_DSV4
-                                : UKV_MASKED_NONE;
+  int masked_layout = copy_mode != 9                     ? UKV_MASKED_NONE
+                      : same_layout(UKV_ROW_LAYOUT_MLA)  ? UKV_MASKED_MLA
+                      : same_layout(UKV_ROW_LAYOUT_DSV4) ? UKV_MASKED_DSV4
+                                                         : UKV_MASKED_NONE;
+  // 0: the production row engine; 1: ukv_copy_candidate_rows.cuh.
+  TORCH_CHECK(row_engine == 0 || row_engine == 1,
+              "row_engine must be 0 (production) or 1 (candidate), got ",
+              row_engine);
+  TORCH_CHECK(row_engine == 0 || masked_layout == UKV_MASKED_DSV4,
+              "the candidate row engine serves copy_mode 9 on DeepSeek V4 "
+              "pages only");
   TORCH_CHECK(copy_mode != 9 || masked_layout != UKV_MASKED_NONE,
               "copy_mode 9 has no row engine for pages of ",
               row_layout.page_rows, " rows of ", row_layout.value_bytes, " + ",
@@ -7434,6 +7475,9 @@ void ukv_prefill_start_worker(
   TORCH_CHECK(!staging_token_rows || masked_layout == UKV_MASKED_DSV4,
               "token-addressed staging needs copy_mode 9 on two-segment "
               "(DeepSeek V4) pages");
+  if (row_engine == 1) {
+    masked_layout = UKV_MASKED_DSV4_CANDIDATE;
+  }
   TORCH_CHECK(copy_mode >= 0 && copy_mode <= 9,
               "copy_mode must be 0 (legacy), 1 (pipelined TMA), 2 (hybrid "
               "LDG+TMA store), 3 (pipelined 1D bulk), 4 (hybrid LDG + 1D "
@@ -7446,7 +7490,9 @@ void ukv_prefill_start_worker(
     // The candidate engine fixes its own block size.
     persistent_threads = ukv_candidate::UKV_CANDIDATE_THREADS;
   } else if (copy_mode == 9) {
-    persistent_threads = UKV_MASKED_THREADS;
+    persistent_threads = masked_layout == UKV_MASKED_DSV4_CANDIDATE
+                             ? UKV_ROWS_CANDIDATE_THREADS
+                             : UKV_MASKED_THREADS;
   }
 #endif
   TORCH_CHECK(copy_mode == 0 || use_tma, "copy modes 1-4 require use_tma=True");
@@ -7458,6 +7504,12 @@ void ukv_prefill_start_worker(
               ", got ", payload_bytes);
   TORCH_CHECK(persistent_ctas > 0 && persistent_ctas <= 1024,
               "persistent_ctas must be in (0, 1024], got ", persistent_ctas);
+  TORCH_CHECK(masked_layout != UKV_MASKED_DSV4_CANDIDATE ||
+                  persistent_ctas == UKV_ROWS_CANDIDATE_CTAS,
+              "the candidate row engine was generated for ",
+              UKV_ROWS_CANDIDATE_CTAS,
+              " fetch CTAs (contract.py header --ctas), got persistent_ctas=",
+              persistent_ctas, " (UNIFIED_KV_PERSISTENT_CTAS)");
   TORCH_CHECK(persistent_threads % 32 == 0 && persistent_threads >= 32 &&
                   persistent_threads <= 320,
               "persistent_threads must be a multiple of 32 in [32, 320], got ",
@@ -7681,7 +7733,9 @@ void ukv_prefill_start_worker(
     g_worker.use_tma = 1;
     g_worker.tma_tile_columns = columns;
     if (copy_mode == 8 || copy_mode == 9) {
-      shared_bytes = ukv_candidate::UKV_CANDIDATE_DYNAMIC_SMEM;
+      shared_bytes = masked_layout == UKV_MASKED_DSV4_CANDIDATE
+                         ? ukv_masked_candidate::UKV_CANDIDATE_ROWS_DYNAMIC_SMEM
+                         : ukv_candidate::UKV_CANDIDATE_DYNAMIC_SMEM;
       const UkvResolveContext rctx{g_worker.slots,
                                    g_worker.block_rows,
                                    g_worker.row_epochs,
@@ -8715,7 +8769,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("swapped_block_ring_capacity") = 0,
       py::arg("writeback_timing_capacity") = 0, py::arg("row_page_rows") = 0,
       py::arg("row_value_bytes") = 0, py::arg("row_scale_bytes") = 0,
-      py::arg("staging_token_rows") = false);
+      py::arg("staging_token_rows") = false, py::arg("row_engine") = 0);
   m.def("prefill_install_request", &ukv_prefill_install_request,
         py::arg("prefill_request_id"), py::arg("block_rows"),
         py::arg("request_generation") = 0);

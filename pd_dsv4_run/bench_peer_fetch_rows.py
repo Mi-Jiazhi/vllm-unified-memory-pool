@@ -17,7 +17,10 @@ staging arena over the same P2P path. Reported per configuration: the bytes
 the round moves, its time from publish to completion, and that bandwidth.
 With --verify, every remote selection of the untimed first pass is checked
 byte for byte: the value and scale rows the decode-side map points it at
-must equal its source row in the packed KV.
+must equal its source row in the packed KV. With --conserve the producer runs
+as production does by default: pool conservation on, so the persistent kernel
+carries the writeback worker as one more CTA after the fetch CTAs (idle here:
+it polls its descriptors in decode memory and is never given work).
 
 Usage:
     .venv/bin/python pd_dsv4_run/bench_peer_fetch_rows.py \
@@ -44,6 +47,9 @@ COMPLETION_WAIT_ITERS = 200_000_000
 ROW_ENGINE = dict(
     row_page_rows=PAGE_ROWS, row_value_bytes=VALUE_BYTES, row_scale_bytes=SCALE_BYTES
 )
+# vllm/v1/unified_kv/config.py defaults.
+WRITEBACK_DESCRIPTOR_SLOTS = 24
+WRITEBACK_ENTRIES_PER_DESC = 300
 
 
 def load_rounds(record: str, steps: int, layers: list[int]):
@@ -209,7 +215,19 @@ def main() -> None:
     parser.add_argument("--decode-device", type=int, default=4)
     parser.add_argument("--ctas", type=int, default=4)
     parser.add_argument("--configs", default="mode6,mode9-page,mode9-token")
+    parser.add_argument(
+        "--row-engine",
+        choices=("production", "candidate"),
+        default="production",
+        help="copy_mode 9 row engine (candidate: ukv_copy_candidate_rows.cuh)",
+    )
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument(
+        "--conserve",
+        action="store_true",
+        help="pool conservation with an idle writeback worker (production's "
+        "default): one more CTA after the fetch CTAs",
+    )
     parser.add_argument(
         "--publish-only",
         action="store_true",
@@ -287,6 +305,23 @@ def main() -> None:
             (torch.from_numpy(t).to(decode), torch.from_numpy(r).to(decode))
             for t, r, _ in rounds
         ]
+        conserve = {}
+        if args.conserve:
+            descriptors = torch.zeros(
+                WRITEBACK_DESCRIPTOR_SLOTS * int(ext.writeback_descriptor_bytes()),
+                dtype=torch.uint8,
+                device=decode,
+            )
+            scratch = torch.zeros(SLOT_BYTES, dtype=torch.uint8, device=decode)
+            conserve = dict(
+                conserve_pool=True,
+                writeback_descriptor_ptr=int(descriptors.data_ptr()),
+                writeback_descriptor_bytes=descriptors.numel(),
+                writeback_descriptor_slots=WRITEBACK_DESCRIPTOR_SLOTS,
+                writeback_entries_per_descriptor=WRITEBACK_ENTRIES_PER_DESC,
+                writeback_scratch_ptr=int(scratch.data_ptr()),
+                writeback_scratch_bytes=scratch.numel(),
+            )
 
     seq = [0]
     results = []
@@ -312,21 +347,27 @@ def main() -> None:
             copy_mode,
             args.ctas,
             128,
+            **conserve,
             **(
-                dict(ROW_ENGINE, staging_token_rows=token_rows)
+                dict(
+                    ROW_ENGINE,
+                    staging_token_rows=token_rows,
+                    **({"row_engine": 1} if args.row_engine == "candidate" else {}),
+                )
                 if copy_mode == 9
                 else {}
             ),
         )
         try:
             for r in range(num_requests):
+                rows = torch.arange(
+                    r * pages_per_request,
+                    (r + 1) * pages_per_request,
+                    dtype=torch.int32,
+                )
+                # Conservation installs one block row per layer (one layer here).
                 ext.prefill_install_request(
-                    r + 1,
-                    torch.arange(
-                        r * pages_per_request,
-                        (r + 1) * pages_per_request,
-                        dtype=torch.int32,
-                    ),
+                    r + 1, rows.unsqueeze(0) if args.conserve else rows
                 )
             moved = 0
             pages = 0
@@ -430,6 +471,7 @@ def main() -> None:
     print(
         f"{num_requests} requests, {len(inputs)} recorded rounds x "
         f"{args.repeats}, K={args.full_pages}, {args.ctas} CTAs"
+        + (" + writeback CTA (conserve)" if args.conserve else "")
     )
     print(
         f"{'config':>12} {'pages':>7} {'MB/round':>9} {'ms/round':>9} "

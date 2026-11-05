@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Base scheduler-side logic for the NIXL connector."""
 
+import json
+import os
 import threading
 import time
 from dataclasses import replace
@@ -453,6 +455,18 @@ class NixlBaseConnectorScheduler:
         assigned = self._next_prefill_request_id
         self._next_prefill_request_id += 1
         self._prefill_request_ids[request_id] = assigned
+        record_dir = os.environ.get("UNIFIED_KV_PF_INSTALL_RECORD_DIR")
+        if record_dir:
+            # Debug only: joins the consumer's recorded request ids to the
+            # rows the copy engine installs under this id.
+            os.makedirs(record_dir, exist_ok=True)
+            with open(
+                os.path.join(record_dir, "prefill_request_ids.jsonl"),
+                "a",
+                encoding="utf-8",
+            ) as out:
+                record = {"request_id": request_id, "prefill_request_id": assigned}
+                out.write(json.dumps(record) + "\n")
         return assigned
 
     def record_peer_fetch_page_table(

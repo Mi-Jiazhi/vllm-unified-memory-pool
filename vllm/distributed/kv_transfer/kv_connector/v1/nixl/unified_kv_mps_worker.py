@@ -382,6 +382,13 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
     capabilities["copy_mode"] = copy_mode
     capabilities["row_layout"] = list(row_layout) if row_layout else None
     capabilities["staging_addressing"] = "token" if token_rows else "page"
+    candidate_rows = payload.get("row_engine") == "candidate"
+    if candidate_rows and (copy_mode != 9 or row_layout is None):
+        raise RuntimeError(
+            "UNIFIED_KV_PEER_FETCH_ROW_ENGINE=candidate needs copy_mode 9 on "
+            f"DeepSeek V4 pages; resolved copy_mode {copy_mode}"
+        )
+    capabilities["row_engine"] = "candidate" if candidate_rows else "production"
     row_engine = {}
     if row_layout:
         page_rows, value_bytes, scale_bytes = (int(v) for v in row_layout)
@@ -391,6 +398,8 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
             row_scale_bytes=scale_bytes,
             staging_token_rows=token_rows,
         )
+        if candidate_rows:
+            row_engine["row_engine"] = 1
     ext.prefill_start_worker(
         prefill_device=prefill_device,
         decode_device=decode_device,
@@ -545,6 +554,40 @@ def _maybe_start_engine_watchdog(ext, control_ptr: int) -> None:
     threading.Thread(target=_poll, name="ukv-pf-engine-watchdog", daemon=True).start()
 
 
+_INSTALL_RECORD_FIELDS = (
+    "prefill_device",
+    "decode_device",
+    "copy_mode",
+    "row_engine",
+    "row_layout",
+    "staging_token_rows",
+    "conserve_pool",
+    "staging_bytes",
+    "packed_bytes",
+    "layer_offsets",
+    "frame_stride_bytes",
+    "payload_bytes",
+    "destination_slot_bytes",
+    "max_requests",
+    "max_pages_per_request",
+    "row_metadata_max_bytes",
+)
+
+
+def _open_install_record(payload: dict[str, Any]):
+    """Debug only (UNIFIED_KV_PF_INSTALL_RECORD_DIR): the engine's pool geometry
+    and every request-table update, one JSON line each, for offline replay."""
+    record_dir = os.environ.get("UNIFIED_KV_PF_INSTALL_RECORD_DIR")
+    if not record_dir:
+        return None
+    os.makedirs(record_dir, exist_ok=True)
+    path = os.path.join(record_dir, f"p{int(payload['prefill_device'])}.jsonl")
+    out = open(path, "a", buffering=1, encoding="utf-8")  # noqa: SIM115
+    geometry = {name: payload.get(name) for name in _INSTALL_RECORD_FIELDS}
+    out.write(json.dumps({"t": time.time(), "cmd": "init", **geometry}) + "\n")
+    return out
+
+
 def run_mps_worker_main(conn: Connection) -> None:
     """Run the blocking MPS worker command loop.
 
@@ -560,6 +603,7 @@ def run_mps_worker_main(conn: Connection) -> None:
         if init_msg.get("cmd") != "init":
             raise RuntimeError(f"expected an initial 'init' command, got {init_msg!r}")
         opened = _run_init(conn, init_msg["payload"])
+        install_record = _open_install_record(init_msg["payload"])
         ext = load_extension()
         timing_enabled = bool(os.environ.get("UNIFIED_KV_WRITEBACK_TIMING_DIR"))
         next_timing_export = time.monotonic() + 2.0 if timing_enabled else 0.0
@@ -573,6 +617,12 @@ def run_mps_worker_main(conn: Connection) -> None:
                     continue
             msg = conn.recv()
             cmd = msg.get("cmd")
+            if install_record is not None and cmd in (
+                "install_request",
+                "remove_request",
+                "mark_pages_decode",
+            ):
+                install_record.write(json.dumps({"t": time.time(), **msg}) + "\n")
             if cmd == "install_request":
                 evicted = _install_request(ext, msg)
                 conn.send({"type": "ack", "cmd": cmd, "evicted": evicted})
