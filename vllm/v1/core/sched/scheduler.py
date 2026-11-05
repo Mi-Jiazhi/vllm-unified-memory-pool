@@ -5,8 +5,10 @@ import math
 import os
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
@@ -32,6 +34,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -79,6 +82,7 @@ from vllm.v1.unified_kv.config import (
     drain_before_schedule_enabled,
     get_unified_kv_config,
     load_lookahead_steps,
+    post_dispatch_items,
 )
 from vllm.v1.unified_kv.decode_cache import AdmissionPlan
 from vllm.v1.unified_kv.finalize import UnifiedKVHandoffPrefix
@@ -341,6 +345,15 @@ class Scheduler(SchedulerInterface):
         self._load_lookahead_min_free_blocks = (
             unified_kv_config.load_lookahead_min_free_blocks
         )
+        self._post_dispatch_items = post_dispatch_items(unified_kv_config)
+        # Number of schedule() calls so far.
+        self._num_schedules = 0
+        # FIFO of (ready, due, work): work may run once the batch of schedule()
+        # call `ready` is dispatched and must run before call `due` starts.
+        self._post_dispatch_queue: deque[tuple[int, int, Callable[[], None]]] = deque()
+        # Promoted loaded requests whose keys are not registered yet:
+        # request id -> (request, tokens to cache).
+        self._pending_promotions: dict[str, tuple[Request, int]] = {}
         unified_kv_policy_map = (
             UnifiedKVPolicyMap.from_kv_cache_config(
                 unified_kv_config,
@@ -555,6 +568,9 @@ class Scheduler(SchedulerInterface):
         # chunked prefills, prefix caching, speculative decoding,
         # and the "jump decoding" optimization in the future.
 
+        self._num_schedules += 1
+        self._run_due_post_dispatch_work()
+
         scheduled_new_reqs: list[Request] = []
         scheduled_resumed_reqs: list[Request] = []
         scheduled_running_reqs: list[Request] = []
@@ -581,15 +597,29 @@ class Scheduler(SchedulerInterface):
 
         self.kv_cache_manager.new_step_starts()
         if self.unified_kv_archive_enabled and self.connector is not None:
-            self.connector.advance_unified_kv_archives(
-                self.kv_cache_manager,
-                self.requests,
-                self._inflight_prefill_reserved_blocks(),
-            )
+            defer_restores = "restore_keys" in self._post_dispatch_items
+            restores: list[tuple[Request, tuple[int, ...]]] = []
+            if defer_restores:
+                self.kv_cache_manager.deferred_key_restores = restores
+            try:
+                self.connector.advance_unified_kv_archives(
+                    self.kv_cache_manager,
+                    self.requests,
+                    self._inflight_prefill_reserved_blocks(),
+                )
+            finally:
+                self.kv_cache_manager.deferred_key_restores = None
             # Exporters pin in this step: a restored request keeps its blocks
             # only until the consumer's terminal notification lands.
-            for prefix in self.connector.take_unified_kv_finalized_prefixes():
-                self.connector.on_unified_kv_finalized(prefix)
+            finalized = self.connector.take_unified_kv_finalized_prefixes()
+            if defer_restores:
+                if restores or finalized:
+                    self._defer_to_post_dispatch(
+                        partial(self._finish_archive_restores, restores, finalized)
+                    )
+            else:
+                for prefix in finalized:
+                    self.connector.on_unified_kv_finalized(prefix)
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
@@ -2455,7 +2485,8 @@ class Scheduler(SchedulerInterface):
             self._consume_admission_worker_meta(worker_meta)
             if self.connector is not None:
                 self.connector.update_connector_worker_meta(worker_meta)
-                self._apply_unified_kv_warm_releases()
+                with self._deferring_block_returns():
+                    self._apply_unified_kv_warm_releases()
                 self._apply_unified_kv_swapped_block_evictions()
 
         # Persist per-step routed experts into the scheduler-side slot
@@ -3051,6 +3082,7 @@ class Scheduler(SchedulerInterface):
     ) -> dict[str, Any] | None:
         assert request.is_finished()
 
+        self._register_promoted_keys(request.request_id)
         self._inflight_prefills.discard(request)
         for manager in self.kv_cache_manager.coordinator.single_type_managers:
             cleanup = getattr(manager, "cleanup_staged_admission", None)
@@ -3125,6 +3157,7 @@ class Scheduler(SchedulerInterface):
         """Free the request's KV blocks, deferring the return to the block
         pool when an in-flight GPU step may still write them.
         """
+        self._register_promoted_keys(request.request_id)
         if not self.defer_block_free or (
             # Last scheduled step already processed: no in-flight write remains
             # (always the case for a normal finish), so free now.
@@ -3291,6 +3324,7 @@ class Scheduler(SchedulerInterface):
         Otherwise, this method will only reset the KV prefix cache when there
         is no running requests taking KV cache.
         """
+        self.run_post_dispatch_work(dispatched=False)
         if reset_running_requests:
             # For logging.
             timestamp = time.monotonic()
@@ -3711,7 +3745,18 @@ class Scheduler(SchedulerInterface):
         else:
             # Now that the blocks are ready, actually cache them.
             # This will cache the blocks iff caching is enabled.
-            self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
+            if "promote_keys" in self._post_dispatch_items:
+                # The request schedules as usual; a hit on these keys by
+                # another request waits until after dispatch.
+                self._pending_promotions[request.request_id] = (
+                    request,
+                    request.num_computed_tokens,
+                )
+                self._defer_to_post_dispatch(
+                    partial(self._register_promoted_keys, request.request_id)
+                )
+            else:
+                self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
 
             # on a full prompt hit, we need to re-compute the last token
             # in order to be able to sample the next token
@@ -3719,6 +3764,75 @@ class Scheduler(SchedulerInterface):
                 request.num_computed_tokens = request.num_tokens - 1
 
         self.finished_recving_kv_req_ids.remove(request.request_id)
+
+    def _register_promoted_keys(self, request_id: str) -> None:
+        """Register a promoted request's loaded keys if still pending."""
+        pending = self._pending_promotions.pop(request_id, None)
+        if pending is not None:
+            self.kv_cache_manager.cache_blocks(*pending)
+
+    def _defer_to_post_dispatch(
+        self, work: Callable[[], None], next_dispatch: bool = False
+    ) -> None:
+        """Run ``work`` after the dispatch of this schedule() call's batch, or
+        with ``next_dispatch`` of the next one's, and before the schedule()
+        call after that starts."""
+        ready = self._num_schedules + next_dispatch
+        self._post_dispatch_queue.append((ready, ready + 1, work))
+
+    def run_post_dispatch_work(self, dispatched: bool = True) -> None:
+        self._run_post_dispatch_work(
+            lambda ready, due: not dispatched or ready <= self._num_schedules
+        )
+
+    def _run_due_post_dispatch_work(self) -> None:
+        self._run_post_dispatch_work(lambda ready, due: due <= self._num_schedules)
+
+    def _run_post_dispatch_work(self, runnable: Callable[[int, int], bool]) -> None:
+        """Run, in queue order, the queued work ``runnable(ready, due)``
+        accepts; keep the rest queued."""
+        queue = self._post_dispatch_queue
+        kept: deque[tuple[int, int, Callable[[], None]]] = deque()
+        while queue:
+            item = queue.popleft()
+            if runnable(item[0], item[1]):
+                item[2]()
+            else:
+                kept.append(item)
+        queue.extendleft(reversed(kept))
+
+    @contextmanager
+    def _deferring_block_returns(self) -> Iterator[None]:
+        """Queue the block returns made inside until the next dispatch; the
+        request bookkeeping still happens at once."""
+        pool = self.kv_cache_manager.block_pool
+        if "frees" not in self._post_dispatch_items or pool.free_sink is not None:
+            yield
+            return
+        captured: list[tuple[BlockPool, list[KVCacheBlock]]] = []
+        pool.capture_frees(captured)
+        try:
+            yield
+        finally:
+            pool.capture_frees(None)
+            if captured:
+                self._defer_to_post_dispatch(
+                    partial(pool.release_captured_frees, captured),
+                    next_dispatch=True,
+                )
+
+    def _finish_archive_restores(
+        self,
+        restores: list[tuple[Request, tuple[int, ...]]],
+        finalized: tuple[Any, ...],
+    ) -> None:
+        """Register the keys of committed archive restores, then pin the
+        finalized prefixes for export, as schedule() would have."""
+        assert self.connector is not None
+        for request, group_ids in restores:
+            self.kv_cache_manager.restore_block_keys(request, group_ids)
+        for prefix in finalized:
+            self.connector.on_unified_kv_finalized(prefix)
 
     def _try_promote_blocked_waiting_request(self, request: Request) -> bool:
         """
@@ -3767,6 +3881,10 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             self.connector.update_connector_output(kv_connector_output)
 
+        with self._deferring_block_returns():
+            self._apply_kv_xfer_finished(kv_connector_output)
+
+    def _apply_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)

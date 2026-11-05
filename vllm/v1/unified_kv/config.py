@@ -42,6 +42,10 @@ _STAGING_ADDRESSINGS = {"auto", "page", "token"}
 _DEFAULT_PEER_FETCH_COPY_MODE = 9
 _STORE_GENERATED = {"auto", "0", "1"}
 _EARLY_PEER_FETCH_INSTALLS = {"0", "shadow", "1"}
+# UNIFIED_KV_POST_DISPATCH items: keys of promoted loaded requests, archive
+# key restores with their finalize pins, and block releases of finished
+# transfers / warm releases.
+POST_DISPATCH_ITEMS = frozenset({"promote_keys", "restore_keys", "frees"})
 STORE_EXPORT_TAIL_INTERVAL = 4096
 # The detect kernel stages one request-layer directory in shared memory.
 _TOKEN_BUFFER_MAX_SLOTS = 1024
@@ -209,6 +213,12 @@ def _parse_choice(
             f"Invalid {name}={raw!r}. Expected one of: {', '.join(sorted(choices))}."
         )
     return raw
+
+
+def _parse_set(env: Mapping[str, str], name: str) -> frozenset[str]:
+    return frozenset(
+        item.strip().lower() for item in _get(env, name, "").split(",") if item.strip()
+    )
 
 
 def _parse_float(env: Mapping[str, str], name: str, default: float) -> float:
@@ -442,6 +452,9 @@ class UnifiedKVConfig:
     store_lookup_async: bool = False
     store_lookup_prefetch: bool = False
     store_lookup_refresh_s: float = 10.0
+    # Producer bookkeeping moved after the next batch's dispatch (see
+    # POST_DISPATCH_ITEMS); each item is opt-in.
+    post_dispatch: frozenset[str] = frozenset()
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -595,6 +608,12 @@ class UnifiedKVConfig:
             raise ValueError(
                 "UNIFIED_KV_EARLY_PEER_FETCH_INSTALL must be 0, shadow or 1, got "
                 f"{self.early_peer_fetch_install!r}."
+            )
+        if not self.post_dispatch <= POST_DISPATCH_ITEMS:
+            raise ValueError(
+                "UNIFIED_KV_POST_DISPATCH items must be among "
+                f"{', '.join(sorted(POST_DISPATCH_ITEMS))}, got "
+                f"{', '.join(sorted(self.post_dispatch - POST_DISPATCH_ITEMS))}."
             )
         if (
             not math.isfinite(self.apc_restore_timeout_s)
@@ -1141,6 +1160,16 @@ def drain_before_schedule_enabled(config: UnifiedKVConfig) -> bool:
     return config.drain_before_schedule and config.role == "producer"
 
 
+def post_dispatch_items(config: UnifiedKVConfig) -> frozenset[str]:
+    """UNIFIED_KV_POST_DISPATCH items in effect (producer only)."""
+    if config.role != "producer" or not config.post_dispatch:
+        return frozenset()
+    logger.info_once(
+        "Unified KV post-dispatch work: %s.", ",".join(sorted(config.post_dispatch))
+    )
+    return config.post_dispatch
+
+
 def load_lookahead_steps(config: UnifiedKVConfig) -> int:
     """UNIFIED_KV_LOAD_LOOKAHEAD_STEPS in effect: 0 off, producer only."""
     return config.load_lookahead_steps if config.role == "producer" else 0
@@ -1472,4 +1501,5 @@ def _parse_unified_kv_config(
         store_lookup_refresh_s=_parse_float(
             env, "UNIFIED_KV_STORE_LOOKUP_REFRESH_S", 10.0
         ),
+        post_dispatch=_parse_set(env, "UNIFIED_KV_POST_DISPATCH"),
     )

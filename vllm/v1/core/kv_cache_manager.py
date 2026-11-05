@@ -186,6 +186,9 @@ class KVCacheManager:
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         self.kv_cache_config = kv_cache_config
+        # While set, restore_block_keys() calls are queued here for the
+        # scheduler to apply after dispatch.
+        self.deferred_key_restores: list[tuple[Request, tuple[int, ...]]] | None = None
 
         # Watermark: minimum number of KV cache blocks to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
@@ -598,7 +601,14 @@ class KVCacheManager:
 
     def restore_block_keys(self, request: Request, group_ids: Sequence[int]) -> int:
         """Re-register keys of a request's held full prompt blocks once the
-        caller has proven every such block holds its page again."""
+        caller has proven every such block holds its page again.
+
+        Returns the number of keys registered (0 when queued in
+        ``deferred_key_restores``).
+        """
+        if self.deferred_key_restores is not None:
+            self.deferred_key_restores.append((request, tuple(group_ids)))
+            return 0
         return self.coordinator.restore_block_keys(request, group_ids)
 
     def pin_export_blocks(

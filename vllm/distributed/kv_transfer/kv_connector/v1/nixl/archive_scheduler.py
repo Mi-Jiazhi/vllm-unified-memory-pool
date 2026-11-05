@@ -916,6 +916,8 @@ class NixlArchiveScheduler:
         original_refs = Counter(
             id(block) for row in rows for block in row if not block.is_null
         )
+        # References queued for release belong to holders done with the block.
+        pending = self._manager.block_pool.pending_free_refs
         for rank_plan in txn.plans.values():
             self._required_pages(rank_plan, groups)
             for page in rank_plan.pages:
@@ -928,7 +930,10 @@ class NixlArchiveScheduler:
                     raise ValueError("producer_source_not_held")
                 if page.source == "producer":
                     block = held_by_group[group.group_id][page.block_id]
-                    if block.ref_cnt != original_refs[id(block)]:
+                    if (
+                        block.ref_cnt - pending.get(id(block), 0)
+                        != original_refs[id(block)]
+                    ):
                         raise ValueError("producer_source_shared")
         synthetic = Request(
             request_id=f"ukv-archive:{txn.archive_id}:{uuid.uuid4().hex}",

@@ -3,6 +3,7 @@
 """Block pool for KV cache blocks with optional prefix-cache quota."""
 
 import os
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -36,8 +37,14 @@ logger = init_logger(__name__)
 _POOL_TRACE = os.environ.get("UNIFIED_KV_POOL_TRACE") == "1"
 
 
-def _held_only_by(block: KVCacheBlock, readers: Mapping[int, int] | None) -> bool:
-    return block.ref_cnt == (readers.get(id(block), 0) if readers else 0)
+def _held_only_by(
+    block: KVCacheBlock,
+    readers: Mapping[int, int] | None,
+    pending: Mapping[int, int] | None = None,
+) -> bool:
+    return block.ref_cnt == (readers.get(id(block), 0) if readers else 0) + (
+        pending.get(id(block), 0) if pending else 0
+    )
 
 
 class BlockHashToBlockMap:
@@ -74,24 +81,30 @@ class BlockHashToBlockMap:
         *,
         require_free: bool = False,
         readers: Mapping[int, int] | None = None,
+        pending: Mapping[int, int] | None = None,
     ) -> KVCacheBlock | None:
         """Get the first eligible block with the given block hash key.
 
         With ``require_free``, a block is eligible only if nothing but the
-        references counted in ``readers`` (by block object) holds it.
+        references counted in ``readers`` and ``pending`` (by block object)
+        holds it.
         """
         blocks = self._cache.get(key)
         if blocks is not None:
             if isinstance(blocks, KVCacheBlock):
                 return (
                     blocks
-                    if not require_free or _held_only_by(blocks, readers)
+                    if not require_free or _held_only_by(blocks, readers, pending)
                     else None
                 )
             if isinstance(blocks, dict):
                 if require_free:
                     return next(
-                        (b for b in blocks.values() if _held_only_by(b, readers)),
+                        (
+                            b
+                            for b in blocks.values()
+                            if _held_only_by(b, readers, pending)
+                        ),
                         None,
                     )
                 return next(iter(blocks.values()))
@@ -242,6 +255,13 @@ class BlockPool:
         # With require_free_cache_hits, a block nothing else holds has no
         # writer either, so it may still serve a hit.
         self.reader_pins: Mapping[int, int] | None = None
+        # While set, free_blocks() calls are queued here instead of applied
+        # (see capture_frees); shared with the namespaces.
+        self.free_sink: list[tuple[BlockPool, list[KVCacheBlock]]] | None = None
+        # References that queued free_blocks() calls will drop, by block
+        # object: their holders are done with the block, so like reader_pins
+        # they neither block a hit nor make a block unstable.
+        self.pending_free_refs: Counter[int] = Counter()
         self.hash_block_size = hash_block_size
         self._prefix_cache_ratio = prefix_cache_ratio
         # Blocks whose bytes back live prefix-cache entries, counted once per
@@ -264,6 +284,13 @@ class BlockPool:
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        # Block id -> {group suffix (a key's last 4 bytes): the block's
+        # recorded key (primary or extra) with that suffix, or a set of them
+        # when there are several}. The union keeps the common single-key case
+        # free of per-entry containers.
+        self.key_groups_by_block: dict[
+            int, dict[bytes, BlockHashWithGroupId | set[BlockHashWithGroupId]]
+        ] = {}
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
@@ -319,6 +346,8 @@ class BlockPool:
             require_free_cache_hits=self.require_free_cache_hits,
         )
         namespace._quota_root = self
+        namespace.pending_free_refs = self.pending_free_refs
+        namespace.free_sink = self.free_sink
         self.namespace_pools[namespace_id] = namespace
         self._namespace_owner_by_block_object.update(
             (id(block), namespace) for block in namespace.blocks
@@ -366,6 +395,7 @@ class BlockPool:
                 block_hash_with_group_id,
                 require_free=group_pool.require_free_cache_hits,
                 readers=self.reader_pins,
+                pending=self.pending_free_refs,
             )
             if not block:
                 return None
@@ -381,7 +411,7 @@ class BlockPool:
         ]
         for block in cache.get_all_blocks(keys[0]):
             if self.require_free_cache_hits and not _held_only_by(
-                block, self.reader_pins
+                block, self.reader_pins, self.pending_free_refs
             ):
                 continue
             if all(cache.contain(key, block.block_id) for key in keys[1:]):
@@ -684,6 +714,7 @@ class BlockPool:
         block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
         if not block_hashes:
             return []
+        self.key_groups_by_block.pop(block.block_id, None)
 
         removed_hashes: list[BlockHashWithGroupId] = []
         for block_hash in block_hashes:
@@ -732,11 +763,95 @@ class BlockPool:
         if block.block_hash is None:
             block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
             self.cached_block_count += 1
+            recorded = True
         else:
-            self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(
-                block_hash_with_group_id
-            )
+            extras = self.cached_block_hashes_by_block.setdefault(block.block_id, set())
+            num_extras = len(extras)
+            extras.add(block_hash_with_group_id)
+            recorded = len(extras) != num_extras
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
+        if recorded:
+            suffix = block_hash_with_group_id[-4:]
+            groups = self.key_groups_by_block.get(block.block_id)
+            if groups is None:
+                self.key_groups_by_block[block.block_id] = {
+                    suffix: block_hash_with_group_id
+                }
+            elif suffix not in groups:
+                groups[suffix] = block_hash_with_group_id
+            else:
+                self._index_block_key(block.block_id, block_hash_with_group_id)
+
+    def _index_block_key(self, block_id: int, key: BlockHashWithGroupId) -> None:
+        suffix = key[-4:]
+        groups = self.key_groups_by_block.get(block_id)
+        if groups is None:
+            self.key_groups_by_block[block_id] = {suffix: key}
+            return
+        held = groups.get(suffix)
+        if held is None:
+            groups[suffix] = key
+        elif isinstance(held, set):
+            held.add(key)
+        else:
+            groups[suffix] = {held, key}
+
+    def _unindex_block_key(self, block_id: int, key: BlockHashWithGroupId) -> None:
+        groups = self.key_groups_by_block[block_id]
+        suffix = key[-4:]
+        held = groups[suffix]
+        if isinstance(held, set):
+            held.remove(key)
+            if len(held) == 1:
+                groups[suffix] = next(iter(held))
+            return
+        assert held == key
+        del groups[suffix]
+        if not groups:
+            del self.key_groups_by_block[block_id]
+
+    def _reindex_block_key(
+        self, block_id: int, old: BlockHashWithGroupId, new: BlockHashWithGroupId
+    ) -> None:
+        groups = self.key_groups_by_block[block_id]
+        suffix = old[-4:]
+        if new[-4:] == suffix and not isinstance(groups[suffix], set):
+            groups[suffix] = new
+            return
+        self._unindex_block_key(block_id, old)
+        self._index_block_key(block_id, new)
+
+    def reindex_block_keys(self, block_id: int) -> None:
+        """Rebuild ``key_groups_by_block[block_id]`` from the block's keys."""
+        groups = {
+            suffix: next(iter(keys)) if len(keys) == 1 else set(keys)
+            for suffix, keys in self.recount_block_key_groups(block_id).items()
+        }
+        if groups:
+            self.key_groups_by_block[block_id] = groups
+        else:
+            self.key_groups_by_block.pop(block_id, None)
+
+    def recount_block_key_groups(
+        self, block_id: int
+    ) -> dict[bytes, frozenset[BlockHashWithGroupId]]:
+        """The block's recorded keys by group suffix, from its keys."""
+        keys: dict[bytes, set[BlockHashWithGroupId]] = {}
+        primary = self.blocks[block_id].block_hash
+        extras = self.cached_block_hashes_by_block.get(block_id, ())
+        for key in (primary, *extras) if primary is not None else extras:
+            keys.setdefault(key[-4:], set()).add(key)
+        return {suffix: frozenset(group) for suffix, group in keys.items()}
+
+    def indexed_block_key_groups(
+        self, block_id: int
+    ) -> dict[bytes, frozenset[BlockHashWithGroupId]]:
+        """``key_groups_by_block[block_id]`` in the form of
+        :meth:`recount_block_key_groups`."""
+        return {
+            suffix: frozenset(held) if isinstance(held, set) else frozenset((held,))
+            for suffix, held in self.key_groups_by_block.get(block_id, {}).items()
+        }
 
     def relocate_block_keys(
         self,
@@ -773,12 +888,15 @@ class BlockPool:
         self.cached_block_hash_to_block.pop(key, block.block_id)
         if block.block_hash != key:
             extras = self.cached_block_hashes_by_block[block.block_id]
-            extras.discard(key)
+            if key in extras:
+                extras.remove(key)
+                self._unindex_block_key(block.block_id, key)
             if not extras:
                 del self.cached_block_hashes_by_block[block.block_id]
             return None
         num_tokens = block.block_hash_num_tokens
         block.reset_hash()
+        self._unindex_block_key(block.block_id, key)
         extras = self.cached_block_hashes_by_block.get(block.block_id)
         if extras:
             promoted = extras.pop()
@@ -807,27 +925,62 @@ class BlockPool:
         Returns:
             How many of the groups had a live key evicted.
         """
+        if block_id not in self.key_groups_by_block:
+            return 0
+        # A key ends with its group id as 4 big-endian bytes.
+        return self.evict_block_suffix_keys(
+            block_id, {group_id.to_bytes(4, "big") for group_id in group_ids}
+        )
+
+    def evict_block_suffix_keys(
+        self, block_id: int, suffixes: set[bytes], scan: bool = False
+    ) -> int:
+        """:meth:`evict_block_groups_keys` for groups given as key suffixes.
+
+        The keys to evict come from ``key_groups_by_block``, or with ``scan``
+        from the block's own keys.
+
+        Returns:
+            How many of the groups had a live key evicted.
+        """
         block = self.blocks[block_id]
         primary = block.block_hash
         extras = self.cached_block_hashes_by_block.get(block_id)
-        if primary is None and not extras:
-            return 0
-        # A key ends with its group id as 4 big-endian bytes.
-        suffixes = {group_id.to_bytes(4, "big") for group_id in group_ids}
+        groups = self.key_groups_by_block.get(block_id)
+        if scan:
+            doomed = [key for key in extras if key[-4:] in suffixes] if extras else []
+            if primary is not None and primary[-4:] in suffixes:
+                doomed.append(primary)
+            if not doomed:
+                return 0
+            if groups is not None:
+                for suffix in suffixes:
+                    groups.pop(suffix, None)
+        else:
+            if groups is None:
+                return 0
+            doomed = []
+            for suffix in suffixes:
+                held = groups.pop(suffix, None)
+                if held is None:
+                    continue
+                if isinstance(held, set):
+                    doomed.extend(held)
+                else:
+                    doomed.append(held)
+            if not doomed:
+                return 0
+        if groups is not None and not groups:
+            del self.key_groups_by_block[block_id]
         drop_primary = primary is not None and primary[-4:] in suffixes
-        doomed = [key for key in extras if key[-4:] in suffixes] if extras else []
-        if not drop_primary and not doomed:
-            return 0
         cache = self.cached_block_hash_to_block
-        if drop_primary:
-            assert primary is not None
-            doomed.append(primary)
         live = [key for key in doomed if cache.pop(key, block_id) is not None]
         if extras is not None:
-            if len(doomed) - drop_primary == len(extras):
+            num_extras_doomed = len(doomed) - drop_primary
+            if num_extras_doomed == len(extras):
                 del self.cached_block_hashes_by_block[block_id]
                 extras = None
-            else:
+            elif num_extras_doomed:
                 extras.difference_update(doomed)
         if drop_primary:
             block.reset_hash()
@@ -867,6 +1020,7 @@ class BlockPool:
         """
         cache = self.cached_block_hash_to_block._cache
         extras_by_block = self.cached_block_hashes_by_block
+        index = self.key_groups_by_block
         fallback: list[tuple[BlockHashWithGroupId, KVCacheBlock, KVCacheBlock]] = []
         moved = 0
         for key_a, a, key_b, b in swaps:
@@ -893,6 +1047,19 @@ class BlockPool:
                         extras_a.add(key_b)
                         extras_b.remove(key_b)
                         extras_b.add(key_a)
+                    suffix = key_a[-4:]
+                    groups_a = index[a.block_id]
+                    groups_b = index[b.block_id]
+                    if (
+                        key_b[-4:] == suffix
+                        and not isinstance(groups_a[suffix], set)
+                        and not isinstance(groups_b[suffix], set)
+                    ):
+                        groups_a[suffix] = key_b
+                        groups_b[suffix] = key_a
+                    else:
+                        self._reindex_block_key(a.block_id, key_a, key_b)
+                        self._reindex_block_key(b.block_id, key_b, key_a)
                     moved += 2
                     continue
             if key_a is not None:
@@ -1056,6 +1223,14 @@ class BlockPool:
             ordered_blocks: A list of blocks to free ordered by their eviction
                 priority.
         """
+        if self.free_sink is not None:
+            blocks = list(ordered_blocks)
+            pending = self.pending_free_refs
+            for block in blocks:
+                if not block.is_null:
+                    pending[id(block)] += 1
+            self.free_sink.append((self, blocks))
+            return
         local_blocks: list[KVCacheBlock] = []
         namespaced_blocks: dict[BlockPoolNamespace, list[KVCacheBlock]] = {}
         for block in ordered_blocks:
@@ -1095,6 +1270,34 @@ class BlockPool:
         # Blocks without hash always get evicted first - prepend them last to the tail
         self.free_block_queue.prepend_n(blocks_without_hash)
         self.free_block_queue.append_n(blocks_with_hash)
+
+    def capture_frees(
+        self, sink: list[tuple["BlockPool", list[KVCacheBlock]]] | None
+    ) -> None:
+        """Queue :meth:`free_blocks` calls on this pool and its namespaces in
+        ``sink`` until called again with ``None``.
+
+        A queued call only drops references whose holders are done with the
+        blocks; :meth:`release_captured_frees` applies it later.
+        """
+        for pool in (self, *self.namespace_pools.values()):
+            pool.free_sink = sink
+
+    def release_captured_frees(
+        self, captured: Iterable[tuple["BlockPool", list[KVCacheBlock]]]
+    ) -> None:
+        """Apply queued :meth:`free_blocks` calls in the order they were made."""
+        assert self.free_sink is None
+        pending = self.pending_free_refs
+        for pool, blocks in captured:
+            for block in blocks:
+                if not block.is_null:
+                    count = pending[id(block)] - 1
+                    if count:
+                        pending[id(block)] = count
+                    else:
+                        del pending[id(block)]
+            pool.free_blocks(blocks)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """evict blocks from the prefix cache by their block IDs.
@@ -1159,6 +1362,7 @@ class BlockPool:
         for pool in pools:
             pool.cached_block_hash_to_block = BlockHashToBlockMap()
             pool.cached_block_hashes_by_block.clear()
+            pool.key_groups_by_block.clear()
             pool.cached_block_count = 0
             for block in pool.blocks:
                 block.reset_hash()

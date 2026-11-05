@@ -585,6 +585,7 @@ class EngineCore:
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+        self.scheduler.run_post_dispatch_work()
         with (
             self.log_error_detail(scheduler_output),
             self.log_iteration_details(scheduler_output),
@@ -691,9 +692,11 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
+        dispatched = False
         if self.scheduler.has_requests() and not (
             batch_queue and self.scheduler.should_drain_before_schedule()
         ):
+            dispatched = True
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -728,6 +731,7 @@ class EngineCore:
                 ):
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.
+                    self.scheduler.run_post_dispatch_work()
                     return None, model_executed
 
         elif not batch_queue:
@@ -736,6 +740,8 @@ class EngineCore:
             # is non-empty.
             return None, False
 
+        # Bookkeeping deferred by the scheduler overlaps the in-flight batches.
+        self.scheduler.run_post_dispatch_work(dispatched)
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
         with (

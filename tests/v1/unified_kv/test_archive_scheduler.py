@@ -89,6 +89,7 @@ class MockAllocator:
                 hash_block_size=4,
                 prefix_cache_quota_evictions=0,
                 _cached_block_count_total=lambda: 0,
+                pending_free_refs={},
             ),
             scheduler_block_size=4,
             single_type_managers=[
@@ -101,6 +102,7 @@ class MockAllocator:
             ],
             find_longest_cache_hit=lambda hashes, tokens: (([], []), 0),
         )
+        self.block_pool = self.coordinator.block_pool
         self.rows = {}
         self.allocations = []
         self.cached = []

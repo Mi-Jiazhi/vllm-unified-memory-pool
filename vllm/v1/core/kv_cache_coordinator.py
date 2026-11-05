@@ -68,6 +68,54 @@ _ALLOC_TRACE = os.environ.get("UNIFIED_KV_ALLOC_TRACE") == "1"
 _ASSERT_NO_ALIAS = os.environ.get("UNIFIED_KV_ASSERT_NO_ALIAS") == "1"
 _ALLOC_TRACE_MAX_REQS = int(os.environ.get("UNIFIED_KV_ALLOC_TRACE_MAX_REQS", "3"))
 _alloc_traced_reqs: set[str] = set()
+# Recount every block an eviction touches against BlockPool.key_groups_by_block.
+_KEY_INDEX_CHECK = os.environ.get("UNIFIED_KV_KEY_INDEX_CHECK") == "1"
+_key_index_check_stats = {"calls": 0, "blocks": 0, "mismatched_calls": 0}
+
+
+def _check_key_index(pools: list[BlockPool], slots: list[tuple[int, int]]) -> bool:
+    """Recount the key index of each in-range slot's block; repair and log
+    any entry that drifted.
+
+    Returns:
+        True if every entry matched.
+    """
+    stats = _key_index_check_stats
+    checked: set[tuple[int, int]] = set()
+    mismatches = []
+    for group_id, block_id in slots:
+        if not 0 <= group_id < len(pools):
+            break
+        pool = pools[group_id]
+        if not 0 <= block_id < len(pool.blocks):
+            break
+        if (id(pool), block_id) in checked:
+            continue
+        checked.add((id(pool), block_id))
+        indexed = pool.indexed_block_key_groups(block_id)
+        if indexed != pool.recount_block_key_groups(block_id):
+            mismatches.append((pool, block_id, indexed))
+    stats["calls"] += 1
+    stats["blocks"] += len(checked)
+    if stats["calls"] == 1 or stats["calls"] % 500 == 0:
+        logger.info("Unified KV key index check: %s", stats)
+    if not mismatches:
+        return True
+    stats["mismatched_calls"] += 1
+    pool, block_id, indexed = mismatches[0]
+    logger.error(
+        "Unified KV key index mismatch on %d of %d blocks (first: namespace=%s "
+        "block=%d index=%s keys=%s); evicting this batch without the index",
+        len(mismatches),
+        len(checked),
+        pool.namespace_id,
+        block_id,
+        indexed,
+        pool.recount_block_key_groups(block_id),
+    )
+    for pool, block_id, _ in mismatches:
+        pool.reindex_block_keys(block_id)
+    return False
 
 
 def _validate_prefix_cache_retention_interval(
@@ -979,7 +1027,11 @@ class KVCacheCoordinator(ABC):
         for row in rows[1:]:
             if any(map(operator.is_not, row[first_page:end_page], reference)):
                 return None
-        if any(block.is_null or block.ref_cnt != len(managers) for block in reference):
+        pending = self.block_pool.pending_free_refs
+        if any(
+            block.is_null or block.ref_cnt - pending.get(id(block), 0) != len(managers)
+            for block in reference
+        ):
             return None
         return reference
 
@@ -1114,9 +1166,17 @@ class KVCacheCoordinator(ABC):
         pools = [manager.block_pool for manager in self.single_type_managers]
         num_groups = len(pools)
         num_blocks = [len(pool.blocks) for pool in pools]
+        use_index = True
+        if _KEY_INDEX_CHECK:
+            slots = list(slots)
+            use_index = _check_key_index(pools, slots)
+        # A slot whose group has no key on its block evicts nothing.
+        indexes = [pool.key_groups_by_block for pool in pools]
+        # A key ends with its group id as 4 big-endian bytes.
+        suffixes = [group_id.to_bytes(4, "big") for group_id in range(num_groups)]
         # Bundle groups share one pool, so their slots on a block are evicted
         # in one pass over its keys.
-        groups_by_pool: dict[int, tuple[BlockPool, dict[int, list[int]]]] = {}
+        groups_by_pool: dict[int, tuple[BlockPool, dict[int, set[bytes]]]] = {}
         for pool in pools:
             groups_by_pool.setdefault(id(pool), (pool, {}))
         groups_by_block = [groups_by_pool[id(pool)][1] for pool in pools]
@@ -1130,17 +1190,23 @@ class KVCacheCoordinator(ABC):
                     f"block {block_id} is outside KV cache group {group_id}'s pool"
                 )
                 break
+            suffix = suffixes[group_id]
+            if use_index:
+                key_groups = indexes[group_id].get(block_id)
+                if key_groups is None or suffix not in key_groups:
+                    continue
             block_groups = groups_by_block[group_id]
-            group_ids = block_groups.get(block_id)
-            if group_ids is None:
-                block_groups[block_id] = [group_id]
+            block_suffixes = block_groups.get(block_id)
+            if block_suffixes is None:
+                block_groups[block_id] = {suffix}
             else:
-                group_ids.append(group_id)
+                block_suffixes.add(suffix)
         evicted = 0
+        scan = not use_index
         for pool, block_groups in groups_by_pool.values():
-            evict = pool.evict_block_groups_keys
-            for block_id, group_ids in block_groups.items():
-                evicted += evict(block_id, group_ids)
+            evict = pool.evict_block_suffix_keys
+            for block_id, block_suffixes in block_groups.items():
+                evicted += evict(block_id, block_suffixes, scan)
         if error is not None:
             raise error
         return evicted
@@ -1238,6 +1304,7 @@ class KVCacheCoordinator(ABC):
                 if not block.is_null
             )
         export_pins = self._export_pins
+        pending = self.block_pool.pending_free_refs
         # Nothing below changes a reference count, so stability is per block.
         stability: dict[int, bool] = {}
 
@@ -1247,7 +1314,9 @@ class KVCacheCoordinator(ABC):
             if known is None:
                 known = stability[block_key] = not block.is_null and (
                     block.ref_cnt
-                    == own.get(block_key, 0) + export_pins.get(block_key, 0)
+                    == own.get(block_key, 0)
+                    + export_pins.get(block_key, 0)
+                    + pending.get(block_key, 0)
                 )
             return known
 

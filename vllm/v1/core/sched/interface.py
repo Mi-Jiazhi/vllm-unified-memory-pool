@@ -203,6 +203,12 @@ class SchedulerInterface(ABC):
         batch's output before scheduling another batch."""
         return False
 
+    def run_post_dispatch_work(self, dispatched: bool = True) -> None:
+        """Run bookkeeping deferred off the critical path. The engine calls
+        this after dispatching a batch (``dispatched``) and before blocking
+        on an output; without a dispatch, all deferred work runs."""
+        return None
+
     @property
     @abstractmethod
     def pause_state(self) -> PauseState:
