@@ -166,6 +166,15 @@ class MooncakeStoreCoordinator:
         )
         return masks, hit_length
 
+    def find_longest_cache_hit_length(
+        self,
+        block_hashes: Sequence[BlockHash],
+        max_length: int,
+        cached_block_pool: ExternalCachedBlockPool,
+    ) -> int:
+        """``find_longest_cache_hit``'s hit length, without the masks."""
+        return self._find_hit_blocks(block_hashes, max_length, cached_block_pool)[1]
+
     def load_mask(
         self,
         block_hashes: Sequence[BlockHash],
@@ -255,9 +264,7 @@ class MooncakeStoreCoordinator:
         ):
             return tuple(masks)
         replay = self.replay_mask(aligned_token_len, num_prompt_tokens)
-        keep_from = max(
-            0, num_prompt_tokens - last_segments * self.retention_interval
-        )
+        keep_from = max(0, num_prompt_tokens - last_segments * self.retention_interval)
         out: list[list[bool] | None] = []
         for g_idx, (mask, replay_mask) in enumerate(zip(masks, replay)):
             if mask is None:
@@ -290,6 +297,26 @@ class MooncakeStoreCoordinator:
             num_prompt_tokens=None,
         )
 
+    def lookup_mask_range(
+        self,
+        start_token: int,
+        aligned_end_token: int,
+        group_ids: Sequence[int],
+    ) -> dict[int, list[bool] | None]:
+        """``lookup_mask`` of ``group_ids`` for the chunks from
+        ``start_token`` to ``aligned_end_token``: ``mask[g][j]`` is that of
+        chunk ``cdiv(start_token, block_size) + j``."""
+        return {
+            g_idx: self._reachable_mask(
+                g_idx,
+                aligned_end_token,
+                start_token,
+                retention_interval=None,
+                num_prompt_tokens=None,
+            )
+            for g_idx in group_ids
+        }
+
     def _reachable_masks(
         self,
         aligned_token_len: int,
@@ -298,31 +325,47 @@ class MooncakeStoreCoordinator:
         retention_interval: int | None,
         num_prompt_tokens: int | None,
     ) -> tuple[list[bool] | None, ...]:
+        return tuple(
+            self._reachable_mask(
+                g_idx,
+                aligned_token_len,
+                start_token,
+                retention_interval=retention_interval,
+                num_prompt_tokens=num_prompt_tokens,
+            )
+            for g_idx in range(len(self.kv_cache_groups))
+        )
+
+    def _reachable_mask(
+        self,
+        g_idx: int,
+        aligned_token_len: int,
+        start_token: int,
+        *,
+        retention_interval: int | None,
+        num_prompt_tokens: int | None,
+    ) -> list[bool] | None:
         assert aligned_token_len % self.lcm_block_size == 0, (
             f"aligned_token_len ({aligned_token_len}) must be a multiple of "
             f"lcm_block_size ({self.lcm_block_size})"
         )
-        masks: list[list[bool] | None] = []
-        for g_idx, g in enumerate(self.kv_cache_groups):
-            spec = _unwrap_spec(g.kv_cache_spec)
-            end_chunk = aligned_token_len // spec.block_size
-            start_chunk = min(end_chunk, max(0, cdiv(start_token, spec.block_size)))
-            manager_cls = KVCacheSpecRegistry.get_manager_class(spec)
-            assert manager_cls is not None
-            use_eagle = g_idx in self.eagle_group_ids
-            mask = manager_cls.reachable_block_mask(
-                start_block=start_chunk,
-                end_block=end_chunk,
-                alignment_tokens=self.lcm_block_size,
-                kv_cache_spec=spec,
-                use_eagle=use_eagle,
-                retention_interval=retention_interval,
-                num_prompt_tokens=num_prompt_tokens,
-            )
-            if mask is not None:
-                assert len(mask) == end_chunk - start_chunk
-            masks.append(mask)
-        return tuple(masks)
+        spec = _unwrap_spec(self.kv_cache_groups[g_idx].kv_cache_spec)
+        end_chunk = aligned_token_len // spec.block_size
+        start_chunk = min(end_chunk, max(0, cdiv(start_token, spec.block_size)))
+        manager_cls = KVCacheSpecRegistry.get_manager_class(spec)
+        assert manager_cls is not None
+        mask = manager_cls.reachable_block_mask(
+            start_block=start_chunk,
+            end_block=end_chunk,
+            alignment_tokens=self.lcm_block_size,
+            kv_cache_spec=spec,
+            use_eagle=g_idx in self.eagle_group_ids,
+            retention_interval=retention_interval,
+            num_prompt_tokens=num_prompt_tokens,
+        )
+        if mask is not None:
+            assert len(mask) == end_chunk - start_chunk
+        return mask
 
     def block_hashes_for_spec(
         self, block_hashes: Sequence[BlockHash], spec: KVCacheSpec

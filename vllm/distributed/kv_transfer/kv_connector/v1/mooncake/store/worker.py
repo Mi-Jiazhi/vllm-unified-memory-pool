@@ -22,6 +22,7 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import compress
 from typing import Any, Literal, TypeVar
 
 import regex as re
@@ -62,9 +63,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.protocol import
     RESP_OK,
 )
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_socket
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    KVCacheBlock,
     maybe_convert_block_hash,
     resolve_kv_cache_block_sizes,
 )
@@ -1090,6 +1093,77 @@ class KVCacheStoreRecvingThread(KVTransferThread):
 # ============================================================
 
 
+def _window_tokens(spec: Any) -> int:
+    return getattr(spec, "sliding_window", None) or spec.block_size
+
+
+class _ChunkHashes:
+    """A lookup's per-chunk hashes, converted once per block size and span."""
+
+    def __init__(
+        self, coord: MooncakeStoreCoordinator, block_hashes: Sequence[BlockHash]
+    ):
+        self._coord = coord
+        self._block_hashes = block_hashes
+        self._views: dict[int, Sequence[BlockHash]] = {}
+        self._spans: dict[tuple[int, int, int], list[bytes]] = {}
+        self._hexes: dict[tuple[int, int, int], list[str]] = {}
+
+    def _view(self, spec: Any) -> Sequence[BlockHash]:
+        view = self._views.get(spec.block_size)
+        if view is None:
+            view = self._coord.block_hashes_for_spec(self._block_hashes, spec)
+            self._views[spec.block_size] = view
+        return view
+
+    def num_chunks(self, spec: Any) -> int:
+        return len(self._view(spec))
+
+    def span(self, spec: Any, first: int, last: int) -> list[bytes]:
+        key = (spec.block_size, first, last)
+        span = self._spans.get(key)
+        if span is None:
+            view = self._view(spec)
+            span = self._spans[key] = [bytes(view[c]) for c in range(first, last)]
+        return span
+
+    def span_hex(self, spec: Any, first: int, last: int) -> list[str]:
+        key = (spec.block_size, first, last)
+        hexes = self._hexes.get(key)
+        if hexes is None:
+            hexes = self._hexes[key] = [h.hex() for h in self.span(spec, first, last)]
+        return hexes
+
+
+class _RangeCheckedPool(ExternalCachedBlockPool):
+    """Pool of each group's present block hashes that flags a read of a
+    group's block outside the hashes ``checked`` for it (groups not in
+    ``checked`` were fully checked).
+    """
+
+    def __init__(
+        self, present: dict[int, set[bytes]], checked: dict[int, set[bytes]]
+    ) -> None:
+        super().__init__()
+        self._present = present
+        self._checked = checked
+        self.escaped = False
+
+    def get_cached_block(
+        self,
+        block_hash: BlockHash,
+        group_ids: list[int],
+    ) -> list[KVCacheBlock] | None:
+        h = bytes(block_hash)
+        for g in group_ids:
+            if h not in self._present.get(g, ()):
+                checked = self._checked.get(g)
+                if checked is not None and h not in checked:
+                    self.escaped = True
+                return None
+        return [self._present_block] * len(group_ids)
+
+
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
@@ -1761,15 +1835,151 @@ class MooncakeStoreWorker:
         """Check how many prefix tokens exist in the store.
 
         Checks across all rank-specific key namespaces that may be loaded.
+        The full-attention groups are checked first, the other groups only
+        near the hit those allow. If the hit search reads a block of theirs
+        outside that span, every candidate block is checked (_lookup_all), so
+        the result is always that of checking every candidate block.
         """
         if not block_hashes or token_len <= 0:
             return 0
-
-        # Build per-(group, hash) candidate keys expanded across rank namespaces.
-        # candidate_meta stores the (group, hash_bytes) for key slice.
         if not self._first_chunks_exist(token_len, block_hashes):
             return 0
 
+        chunks = _ChunkHashes(self.coord, block_hashes)
+        present: dict[int, set[bytes]] = {}
+        prefix_ids = self.coord.prefix_group_ids
+        runs = self._check_chunks(prefix_ids, 0, token_len, chunks, present)
+        if runs is None:
+            return 0
+        lcm = self.coord.lcm_block_size
+        bound = min(runs.values(), default=token_len) // lcm * lcm
+        window_ids = [
+            g for g in range(len(self._kv_cache_groups)) if g not in prefix_ids
+        ]
+        checked: dict[int, set[bytes]] = {}
+        if window_ids:
+            # Window tails are stored at every retention interval, so the hit
+            # is normally within one interval of the full-attention bound.
+            span = (
+                (self.coord.retention_interval or 0)
+                + 4 * lcm
+                + max(
+                    _window_tokens(self._kv_cache_groups[g].kv_cache_spec)
+                    for g in window_ids
+                )
+            )
+            start = max(0, bound - span)
+            end = min(token_len, bound + lcm)
+            if (
+                self._check_chunks(window_ids, start, end, chunks, present, checked)
+                is None
+            ):
+                return 0
+
+        pool = _RangeCheckedPool(present, checked)
+        hit_length = self.coord.find_longest_cache_hit_length(
+            block_hashes, token_len, pool
+        )
+        if pool.escaped:
+            return self._lookup_all(token_len, block_hashes)
+        return hit_length
+
+    def _check_chunks(
+        self,
+        group_ids: Sequence[int],
+        start: int,
+        end: int,
+        chunks: "_ChunkHashes",
+        present: dict[int, set[bytes]],
+        checked: dict[int, set[bytes]] | None = None,
+    ) -> dict[int, int] | None:
+        """Check ``group_ids``' candidate chunks in [start, end) (as
+        lookup_mask selects them) and add the present ones to ``present``.
+
+        Returns per group the tokens of its present chunks from chunk 0 on,
+        or None if the store failed. ``checked`` gets per group the hashes of
+        every chunk in the span, candidate or not.
+        """
+        masks = self.coord.lookup_mask_range(start, end, group_ids)
+        keys: list[str] = []
+        selected: list[tuple[int, int, Sequence[int], list[bytes]]] = []
+        for g_idx in group_ids:
+            spec = self._kv_cache_groups[g_idx].kv_cache_spec
+            block_size = spec.block_size
+            first = min(end // block_size, cdiv(start, block_size))
+            last = min(end // block_size, chunks.num_chunks(spec))
+            span = chunks.span(spec, first, last)
+            mask = masks[g_idx]
+            indices: Sequence[int]
+            if mask is None:
+                indices = range(first, last)
+                hashes, hexes = span, chunks.span_hex(spec, first, last)
+            else:
+                indices = [c for c in range(first, last) if mask[c - first]]
+                hashes = [span[c - first] for c in indices]
+                hexes = [h.hex() for h in hashes]
+            for key_prefix in self._lookup_key_prefixes[g_idx]:
+                prefix = PoolKey.build_key_string(key_prefix, "")
+                keys.extend([prefix + h for h in hexes])
+            selected.append((g_idx, block_size, indices, hashes))
+            if checked is not None:
+                checked[g_idx] = set(span)
+
+        res = self._batch_exist(keys) if keys else []
+        if res is None:
+            return None
+        # A (group, hash) is "present" only when every rank namespace that
+        # writes the group has it.
+        runs: dict[int, int] = {}
+        offset = 0
+        for g_idx, block_size, indices, hashes in selected:
+            count = len(self._lookup_key_prefixes[g_idx])
+            n = len(hashes)
+            if count == 1:
+                found = [r == 1 for r in res[offset : offset + n]]
+            else:
+                found = [
+                    all(res[offset + j * n + c] == 1 for j in range(count))
+                    for c in range(n)
+                ]
+            offset += count * n
+            present.setdefault(g_idx, set()).update(compress(hashes, found))
+            if isinstance(indices, range) and indices.start == 0:
+                run = found.index(False) if False in found else n
+            else:
+                run = 0
+                for c, p in zip(indices, found):
+                    if not p or c != run:
+                        break
+                    run += 1
+            runs[g_idx] = run * block_size
+        return runs
+
+    def _batch_exist(self, keys: list[str]) -> list[int] | None:
+        lookup_start = time.perf_counter()
+        try:
+            res = self.store.batch_is_exist(keys)
+        except Exception as e:
+            self._record_kv_connector_operation(
+                "lookup_exists",
+                time.perf_counter() - lookup_start,
+                len(keys),
+                status="error",
+                num_failed_keys=len(keys),
+            )
+            logger.error("Remote connection failed in lookup: %s", e)
+            return None
+        self._record_kv_connector_operation(
+            "lookup_exists",
+            time.perf_counter() - lookup_start,
+            len(keys),
+        )
+        return res
+
+    def _lookup_all(self, token_len: int, block_hashes: Sequence[BlockHash]) -> int:
+        """lookup() checking every candidate block of every group at once."""
+        # Build per-(group, hash) candidate keys expanded across rank namespaces.
+        # candidate_meta stores the (group, hash_bytes) for key slice.
         candidate_keys: list[str] = []
         candidate_meta: list[tuple[int, bytes]] = []
         lookup_masks = self.coord.lookup_mask(token_len)
@@ -1798,23 +2008,8 @@ class MooncakeStoreWorker:
         if not candidate_keys:
             return 0
 
-        lookup_start = time.perf_counter()
-        try:
-            res = self.store.batch_is_exist(candidate_keys)
-            self._record_kv_connector_operation(
-                "lookup_exists",
-                time.perf_counter() - lookup_start,
-                len(candidate_keys),
-            )
-        except Exception as e:
-            self._record_kv_connector_operation(
-                "lookup_exists",
-                time.perf_counter() - lookup_start,
-                len(candidate_keys),
-                status="error",
-                num_failed_keys=len(candidate_keys),
-            )
-            logger.error("Remote connection failed in lookup: %s", e)
+        res = self._batch_exist(candidate_keys)
+        if res is None:
             return 0
 
         # A (group, hash) is "present" only when every rank namespace that
