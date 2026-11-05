@@ -253,9 +253,8 @@ def test_worker_maps_ring_ordinals_to_kv_cache_groups():
     map_slots = NixlBaseConnectorWorker._swapped_slot_groups
 
     assert map_slots(worker, negotiator, ()) == ((), False)
-    assert map_slots(worker, negotiator, ((1, 9), (0, 9), (1, 9))) == (
-        ((1, 9), (2, 9)),
-        False,
-    )
+    mapped, unmapped = map_slots(worker, negotiator, ((1, 9), (0, 9), (1, 9)))
+    assert sorted(mapped) == [(1, 9), (2, 9)]
+    assert unmapped is False
     # An ordinal the layout does not know cannot be evicted precisely.
     assert map_slots(worker, negotiator, ((0, 3), (5, 3))) == (((1, 3),), True)

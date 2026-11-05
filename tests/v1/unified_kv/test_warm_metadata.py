@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import random
 from types import SimpleNamespace
 
 import pytest
@@ -204,13 +205,62 @@ def test_swapped_blocks_union_and_overflow_across_ranks():
 
     merged = first.aggregate(second)
 
-    assert merged.swapped_blocks == ((1, 5), (1, 9), (2, 9))
+    assert set(merged.swapped_blocks) == {(1, 5), (1, 9), (2, 9)}
     assert merged.swapped_ring_overflowed is True
     # Defaults stay inert for workers that never enabled producer APC.
     plain = UnifiedKVWarmPageWorkerMetadata.from_candidates({})
     assert plain.swapped_blocks == ()
     assert plain.swapped_ring_overflowed is False
     assert first.aggregate(plain).swapped_ring_overflowed is False
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_swapped_blocks_merge_order_does_not_change_the_slot_set(seed):
+    """Any merge tree over the ranks yields the same slot set and other fields."""
+    rng = random.Random(seed)
+    num_ranks = 8
+    shared = [(rng.randrange(48), rng.randrange(4096)) for _ in range(300)]
+    metas = []
+    for rank in range(num_ranks):
+        slots = rng.sample(shared, 200) + [
+            (rng.randrange(48), rng.randrange(4096)) for _ in range(50)
+        ]
+        slots += rng.sample(slots, 20)
+        metas.append(
+            UnifiedKVWarmPageWorkerMetadata.from_candidates(
+                {},
+                releases=(_warm_release(rank=0),) if rank % 2 else (),
+                worker_ranks=(rank,),
+                expected_workers=num_ranks,
+                swapped_blocks=tuple(slots),
+                swapped_ring_overflowed=rank == 5 and seed % 2 == 0,
+            )
+        )
+
+    def merge_tree(items):
+        items = list(items)
+        while len(items) > 1:
+            i = rng.randrange(len(items) - 1)
+            items[i : i + 2] = [items[i].aggregate(items[i + 1])]
+        return items[0]
+
+    reference = metas[0]
+    for meta in metas[1:]:
+        reference = reference.aggregate(meta)
+    expected = set().union(*(meta.swapped_blocks for meta in metas))
+    assert set(reference.swapped_blocks) == expected
+    assert len(reference.swapped_blocks) == sum(len(m.swapped_blocks) for m in metas)
+    for _ in range(5):
+        order = metas[:]
+        rng.shuffle(order)
+        merged = merge_tree(order)
+        assert set(merged.swapped_blocks) == expected
+        assert merged.swapped_ring_overflowed is reference.swapped_ring_overflowed
+        assert merged.releases == reference.releases
+        assert merged.release_ranks == reference.release_ranks
+        assert merged.worker_ranks == reference.worker_ranks == tuple(range(8))
+        assert merged.candidates == reference.candidates == {}
+        assert merged.archive_events == reference.archive_events == ()
 
 
 def _warm_release(*, rank: int) -> UnifiedKVWarmRelease:

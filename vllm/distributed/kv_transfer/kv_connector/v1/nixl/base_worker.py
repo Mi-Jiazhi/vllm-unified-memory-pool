@@ -3207,7 +3207,7 @@ class NixlBaseConnectorWorker:
             if ordinal in group_by_ordinal
         }
         unmapped = any(ordinal not in group_by_ordinal for ordinal, _ in slots)
-        return tuple(sorted(mapped)), unmapped
+        return tuple(mapped), unmapped
 
     def _apply_unified_kv_c4a_permutations(
         self, specs: dict[str, Any], candidates: dict[str, dict[str, Any]]

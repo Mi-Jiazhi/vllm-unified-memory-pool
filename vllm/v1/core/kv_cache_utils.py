@@ -2801,6 +2801,12 @@ class BlockHashListWithBlockSize:
 
         if isinstance(idx, slice):
             start, stop, step = idx.indices(len(self))
+            scale = self.scale_factor
+            if step > 0 and isinstance(self.block_hashes, list):
+                # The target blocks' last fine hashes form one strided slice.
+                return self.block_hashes[
+                    (start + 1) * scale - 1 : stop * scale : step * scale
+                ]
             return [self._get_value_at(i) for i in range(start, stop, step)]
 
         raise TypeError(f"Invalid index type: {type(idx)!r}")

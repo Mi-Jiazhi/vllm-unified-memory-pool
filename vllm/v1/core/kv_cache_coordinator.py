@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import operator
 import os
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from itertools import compress
 from typing import TYPE_CHECKING, NamedTuple
 
 from vllm import envs
@@ -975,7 +977,7 @@ class KVCacheCoordinator(ABC):
         rows = [manager.req_to_blocks[request_id] for manager in managers]
         reference = rows[0][first_page:end_page]
         for row in rows[1:]:
-            if any(a is not b for a, b in zip(row[first_page:end_page], reference)):
+            if any(map(operator.is_not, row[first_page:end_page], reference)):
                 return None
         if any(block.is_null or block.ref_cnt != len(managers) for block in reference):
             return None
@@ -1040,6 +1042,8 @@ class KVCacheCoordinator(ABC):
             ]
         ] = []
         row_swaps: list[tuple[list[KVCacheBlock], list[int], list[int]]] = []
+        # Groups of one block size share their page hashes.
+        hashes_by_size: dict[int, list[BlockHash]] = {}
         for layer_name, manager in zip(plan.swap_a, targets):
             row = manager.req_to_blocks[request_id]
             swap_a = plan.swap_a[layer_name].tolist()
@@ -1048,27 +1052,31 @@ class KVCacheCoordinator(ABC):
             num_cached = manager.num_cached_block.get(request_id, 0)
             if not manager.enable_caching or not num_cached:
                 continue
-            block_hashes: BlockHashList = request.block_hashes
-            if manager.block_size != self.block_pool.hash_block_size:
-                block_hashes = BlockHashListWithBlockSize(
-                    request.block_hashes,
-                    self.block_pool.hash_block_size,
-                    manager.block_size,
+            block_hashes = hashes_by_size.get(manager.block_size)
+            if block_hashes is None:
+                block_hashes = hashes_by_size[manager.block_size] = (
+                    request.block_hashes
+                    if manager.block_size == self.block_pool.hash_block_size
+                    else BlockHashListWithBlockSize(
+                        request.block_hashes,
+                        self.block_pool.hash_block_size,
+                        manager.block_size,
+                    )[:]
                 )
             # A key is its page hash followed by the group id.
             suffix = make_block_hash_with_group_id(
                 BlockHash(b""), manager.kv_cache_group_id
             )
-            for a, b in zip(swap_a, swap_b):
-                # A page's key moves with its bytes; the partial tail has none.
-                key_swaps.append(
-                    (
-                        block_hashes[a] + suffix if a < num_cached else None,
-                        row[a],
-                        block_hashes[b] + suffix if b < num_cached else None,
-                        row[b],
-                    )
+            # A page's key moves with its bytes; the partial tail has none.
+            key_swaps.extend(
+                (
+                    block_hashes[a] + suffix if a < num_cached else None,
+                    row[a],
+                    block_hashes[b] + suffix if b < num_cached else None,
+                    row[b],
                 )
+                for a, b in zip(swap_a, swap_b)
+            )
         for row, swap_a, swap_b in row_swaps:
             for a, b in zip(swap_a, swap_b):
                 row[a], row[b] = row[b], row[a]
@@ -1097,18 +1105,44 @@ class KVCacheCoordinator(ABC):
     def evict_block_keys(self, slots: Iterable[tuple[int, int]]) -> int:
         """Evict the key of each overwritten ``(group_id, block_id)`` slot.
 
-        Returns the number of keys evicted.
+        Returns the number of slots that had a live key evicted.
+
+        Raises:
+            IndexError: On a slot outside every pool, after evicting the slots
+                before it.
         """
-        evicted = 0
+        pools = [manager.block_pool for manager in self.single_type_managers]
+        num_groups = len(pools)
+        num_blocks = [len(pool.blocks) for pool in pools]
+        # Bundle groups share one pool, so their slots on a block are evicted
+        # in one pass over its keys.
+        groups_by_pool: dict[int, tuple[BlockPool, dict[int, list[int]]]] = {}
+        for pool in pools:
+            groups_by_pool.setdefault(id(pool), (pool, {}))
+        groups_by_block = [groups_by_pool[id(pool)][1] for pool in pools]
+        error: IndexError | None = None
         for group_id, block_id in slots:
-            if not 0 <= group_id < len(self.single_type_managers):
-                raise IndexError(f"unknown KV cache group {group_id}")
-            pool = self.single_type_managers[group_id].block_pool
-            if not 0 <= block_id < len(pool.blocks):
-                raise IndexError(
+            if not 0 <= group_id < num_groups:
+                error = IndexError(f"unknown KV cache group {group_id}")
+                break
+            if not 0 <= block_id < num_blocks[group_id]:
+                error = IndexError(
                     f"block {block_id} is outside KV cache group {group_id}'s pool"
                 )
-            evicted += pool.evict_block_group_keys(block_id, group_id)
+                break
+            block_groups = groups_by_block[group_id]
+            group_ids = block_groups.get(block_id)
+            if group_ids is None:
+                block_groups[block_id] = [group_id]
+            else:
+                group_ids.append(group_id)
+        evicted = 0
+        for pool, block_groups in groups_by_pool.values():
+            evict = pool.evict_block_groups_keys
+            for block_id, group_ids in block_groups.items():
+                evicted += evict(block_id, group_ids)
+        if error is not None:
+            raise error
         return evicted
 
     def restore_block_keys(self, request: Request, group_ids: Sequence[int]) -> int:
@@ -1134,14 +1168,18 @@ class KVCacheCoordinator(ABC):
                     request.block_hashes, pool.hash_block_size, manager.block_size
                 )
             )
+            # A key is its page hash followed by the group id.
+            suffix = make_block_hash_with_group_id(BlockHash(b""), group_id)
+            contain = pool.cached_block_hash_to_block.contain
             mask = [
                 not block.is_null
                 and block.block_id > 0
-                and not pool.cached_block_hash_to_block.contain(
-                    make_block_hash_with_group_id(hashes[page], group_id),
-                    block.block_id,
+                and not contain(
+                    BlockHashWithGroupId(page_hash + suffix), block.block_id
                 )
-                for page, block in enumerate(blocks[:num_full])
+                for block, page_hash in zip(
+                    blocks[:num_full], hashes[:num_full], strict=True
+                )
             ]
             if any(mask):
                 pool.cache_full_blocks(
@@ -1199,46 +1237,63 @@ class KVCacheCoordinator(ABC):
                 for block in manager.req_to_blocks.get(co_owner.request_id, ())
                 if not block.is_null
             )
+        export_pins = self._export_pins
+        # Nothing below changes a reference count, so stability is per block.
+        stability: dict[int, bool] = {}
 
         def stable(block: KVCacheBlock) -> bool:
-            return not block.is_null and block.ref_cnt == (
-                own[id(block)] + self._export_pins[id(block)]
-            )
+            block_key = id(block)
+            known = stability.get(block_key)
+            if known is None:
+                known = stability[block_key] = not block.is_null and (
+                    block.ref_cnt
+                    == own.get(block_key, 0) + export_pins.get(block_key, 0)
+                )
+            return known
 
         chosen: dict[int, tuple[BlockPool, KVCacheBlock]] = {}
         block_ids: list[list[int]] = []
         relocated = 0
+        # Groups of one block size share their page hashes.
+        hashes_by_size: dict[tuple[int, int], list[BlockHash]] = {}
         for group_id, (manager, row, mask) in enumerate(
             zip(self.single_type_managers, rows, page_masks, strict=True)
         ):
             pool = manager.block_pool
             num_pages = num_tokens // manager.block_size
-            hashes = (
-                request.block_hashes
-                if manager.block_size == pool.hash_block_size
-                else BlockHashListWithBlockSize(
-                    request.block_hashes, pool.hash_block_size, manager.block_size
+            size_key = (manager.block_size, pool.hash_block_size)
+            hashes = hashes_by_size.get(size_key)
+            if hashes is None:
+                hashes = hashes_by_size[size_key] = (
+                    request.block_hashes
+                    if manager.block_size == pool.hash_block_size
+                    else BlockHashListWithBlockSize(
+                        request.block_hashes, pool.hash_block_size, manager.block_size
+                    )[:]
                 )
-            )
             if len(hashes) < num_pages and not allow_missing:
                 raise ValueError("incomplete_hash_chain")
             ids = [0] * num_pages
-            for page in range(min(num_pages, len(hashes))):
-                if mask is not None and not mask[page]:
-                    continue
-                key = make_block_hash_with_group_id(hashes[page], group_id)
-                block = row[page] if page < len(row) else None
+            num_selectable = min(num_pages, len(hashes))
+            pages: Iterable[int] = range(num_selectable)
+            if mask is not None:
+                pages = compress(range(min(num_selectable, len(mask))), mask)
+            # A key is its page hash followed by the group id.
+            suffix = make_block_hash_with_group_id(BlockHash(b""), group_id)
+            cache = pool.cached_block_hash_to_block
+            num_row = len(row)
+            for page in pages:
+                key = BlockHashWithGroupId(hashes[page] + suffix)
+                block = row[page] if page < num_row else None
                 if not (
                     block is not None
                     and stable(block)
-                    and pool.cached_block_hash_to_block.contain(key, block.block_id)
+                    and cache.contain(key, block.block_id)
                 ):
                     block = next(
                         (
                             candidate
-                            for candidate in (
-                                pool.cached_block_hash_to_block.get_all_blocks(key)
-                            )
+                            for candidate in cache.get_all_blocks(key)
                             if stable(candidate)
                         ),
                         None,
@@ -1249,7 +1304,10 @@ class KVCacheCoordinator(ABC):
                         raise ValueError(f"unpinnable_page:group={group_id}")
                     relocated += 1
                 ids[page] = block.block_id
-                chosen.setdefault(id(block), (pool, block))
+                if id(block) not in chosen:
+                    chosen[id(block)] = (pool, block)
+            if mask is not None and len(mask) < num_selectable:
+                raise IndexError(f"page mask of group {group_id} is too short")
             block_ids.append(ids)
         pins = list(chosen.values())
         for pool, block in pins:

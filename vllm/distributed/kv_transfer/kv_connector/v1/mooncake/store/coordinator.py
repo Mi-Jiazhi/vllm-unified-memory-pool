@@ -3,6 +3,7 @@
 """External-store cache-hit coordinator for MooncakeStoreConnector."""
 
 import dataclasses
+import operator
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
@@ -270,13 +271,21 @@ class MooncakeStoreCoordinator:
             if mask is None:
                 out.append(None)
                 continue
+            # A group that retains sparse tails keeps a sparse replay mask.
+            assert replay_mask is not None
             spec = _unwrap_spec(self.kv_cache_groups[g_idx].kv_cache_spec)
-            first_kept = keep_from // spec.block_size
+            num_pages = min(len(mask), len(replay_mask))
+            first_kept = min(keep_from // spec.block_size, num_pages)
+            # Below first_kept only the replay tail; from it, any kept tail.
             out.append(
-                [
-                    r or (m and i >= first_kept)
-                    for i, (m, r) in enumerate(zip(mask, replay_mask))
-                ]
+                replay_mask[:first_kept]
+                + list(
+                    map(
+                        operator.or_,
+                        replay_mask[first_kept:num_pages],
+                        mask[first_kept:num_pages],
+                    )
+                )
             )
         return tuple(out)
 

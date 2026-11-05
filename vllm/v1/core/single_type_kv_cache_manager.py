@@ -2396,9 +2396,14 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             if need >= per_segment:
                 # Every block is reachable; cache them all.
                 return None
-            for i in range(start_block, end_block):
-                if i >= shift and (i - shift) % per_segment >= per_segment - need:
-                    mask[i - start_block] = True
+            # Block i is a tail iff i >= shift and i - shift is among the last
+            # ``need`` blocks of its segment.
+            first_segment = max(start_block - shift, 0) // per_segment * per_segment
+            for segment_start in range(first_segment + shift, end_block, per_segment):
+                lo = max(segment_start + per_segment - need, start_block)
+                hi = min(segment_start + per_segment, end_block)
+                if lo < hi:
+                    mask[lo - start_block : hi - start_block] = [True] * (hi - lo)
 
         # (2) Replay-boundary tails. ``get_computed_blocks`` caps hits at
         # ``num_prompt - 1`` (to recompute the last token's logits), so an exact

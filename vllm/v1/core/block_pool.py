@@ -450,10 +450,12 @@ class BlockPool:
             )
         assert len(block_hashes) >= num_full_blocks
 
-        new_block_hashes = block_hashes[num_cached_blocks:]
+        new_block_hashes = block_hashes[num_cached_blocks:num_full_blocks]
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
         )
+        # A key is its block hash followed by this suffix.
+        group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
         for i, blk in enumerate(new_full_blocks):
             # Some blocks may be null or masked out when enabling sparse attention
             # like sliding window attention, or Mamba models with prefix-caching
@@ -464,16 +466,12 @@ class BlockPool:
             num_hash_tokens = (num_cached_blocks + i + 1) * block_size
 
             # Update and added the full block to the cache.
-            block_hash_with_group_id = make_block_hash_with_group_id(
-                block_hash, kv_cache_group_id
-            )
+            block_hash_with_group_id = BlockHashWithGroupId(block_hash + group_suffix)
             if blk.block_hash is not None:
                 if blk.block_hash == block_hash_with_group_id:
                     # Idempotent re-registration for this group: nothing to do.
                     continue
-                if get_group_id(blk.block_hash) != get_group_id(
-                    block_hash_with_group_id
-                ):
+                if blk.block_hash[-4:] != group_suffix:
                     # Bundle sibling group: one physical block serves several
                     # KV cache groups (C4ABundleAllocator), each registering
                     # its own (hash, group_id) key for the same bytes. Keep
@@ -800,26 +798,50 @@ class BlockPool:
         Returns:
             True if a live key was evicted.
         """
+        return bool(self.evict_block_groups_keys(block_id, (group_id,)))
+
+    def evict_block_groups_keys(self, block_id: int, group_ids: Iterable[int]) -> int:
+        """Evict the prefix-cache keys several KV cache groups registered on
+        a block, as :meth:`evict_block_group_keys` would one group at a time.
+
+        Returns:
+            How many of the groups had a live key evicted.
+        """
         block = self.blocks[block_id]
-        keys = [
-            key
-            for key in (
-                block.block_hash,
-                *self.cached_block_hashes_by_block.get(block_id, ()),
-            )
-            if key is not None and get_group_id(key) == group_id
-        ]
-        live = [
-            key
-            for key in keys
-            if self.cached_block_hash_to_block.contain(key, block_id)
-        ]
-        for key in keys:
-            self._detach_block_key(key, block)
-        if keys and block.block_hash is None and self.metrics_collector:
+        primary = block.block_hash
+        extras = self.cached_block_hashes_by_block.get(block_id)
+        if primary is None and not extras:
+            return 0
+        # A key ends with its group id as 4 big-endian bytes.
+        suffixes = {group_id.to_bytes(4, "big") for group_id in group_ids}
+        drop_primary = primary is not None and primary[-4:] in suffixes
+        doomed = [key for key in extras if key[-4:] in suffixes] if extras else []
+        if not drop_primary and not doomed:
+            return 0
+        cache = self.cached_block_hash_to_block
+        if drop_primary:
+            assert primary is not None
+            doomed.append(primary)
+        live = [key for key in doomed if cache.pop(key, block_id) is not None]
+        if extras is not None:
+            if len(doomed) - drop_primary == len(extras):
+                del self.cached_block_hashes_by_block[block_id]
+                extras = None
+            else:
+                extras.difference_update(doomed)
+        if drop_primary:
+            block.reset_hash()
+            if extras:
+                promoted = extras.pop()
+                if not extras:
+                    del self.cached_block_hashes_by_block[block_id]
+                block.set_block_hash(promoted)
+            else:
+                self.cached_block_count -= 1
+        if block.block_hash is None and self.metrics_collector:
             self.metrics_collector.on_block_evicted(block, self.namespace_id)
         self._emit_block_removed_events(live)
-        return bool(live)
+        return len({key[-4:] for key in live})
 
     def swap_block_keys(
         self,
@@ -854,8 +876,8 @@ class BlockPool:
                 and cache.get(key_a) is a
                 and cache.get(key_b) is b
             ):
-                a_primary = a.block_hash == key_a
-                if a_primary == (b.block_hash == key_b):
+                a_primary = a._block_hash == key_a
+                if a_primary == (b._block_hash == key_b):
                     cache[key_a] = b
                     cache[key_b] = a
                     if a_primary:

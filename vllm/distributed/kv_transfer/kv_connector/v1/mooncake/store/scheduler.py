@@ -9,6 +9,7 @@ import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import compress
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
@@ -105,17 +106,33 @@ def resolve_export_masks(
     for group_id, (wanted, strict, ids) in enumerate(
         zip(wanted_masks, strict_masks, block_ids, strict=True)
     ):
-        resolved = [block_id != 0 for block_id in ids]
-        selected = wanted if wanted is not None else [True] * len(resolved)
-        required = strict if strict is not None else [True] * len(resolved)
-        lost = sum(s and not r for s, r in zip(required, resolved, strict=True))
+        num_pages = len(ids)
+        if (wanted is not None and len(wanted) != num_pages) or (
+            strict is not None and len(strict) != num_pages
+        ):
+            raise ValueError(f"export masks of group {group_id} do not match its pages")
+        unresolved = ids.count(0)
+        if not unresolved:
+            page_masks.append(None if wanted is None else [True] * num_pages)
+            continue
+        wanted_lost = (
+            unresolved if wanted is None else list(compress(ids, wanted)).count(0)
+        )
+        if strict is None:
+            lost = unresolved
+            wanted_strict_lost = wanted_lost
+        else:
+            lost = list(compress(ids, strict)).count(0)
+            if wanted is None:
+                wanted_strict_lost = lost
+            else:
+                strict_ids = compress(ids, strict)
+                strict_wanted = compress(wanted, strict)
+                wanted_strict_lost = list(compress(strict_ids, strict_wanted)).count(0)
         if lost:
             missing[group_id] = lost
-        dropped += sum(
-            w and not s and not r
-            for w, s, r in zip(selected, required, resolved, strict=True)
-        )
-        page_masks.append(None if wanted is None and all(resolved) else resolved)
+        dropped += wanted_lost - wanted_strict_lost
+        page_masks.append(list(map(bool, ids)))
     return not missing, tuple(page_masks), dropped, missing
 
 

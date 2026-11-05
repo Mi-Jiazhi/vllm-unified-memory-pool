@@ -119,7 +119,8 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
     # Producer APC: ``(group_id, block_id)`` slots whose bytes a completed
     # conservation writeback replaced on this worker's engine; the scheduler
     # evicts their stale prefix-cache keys. Union semantics across ranks (any
-    # rank's report poisons the shared logical slot).
+    # rank's report poisons the shared logical slot); aggregation concatenates,
+    # so slots repeat across ranks and their order is unspecified.
     swapped_blocks: tuple[tuple[int, int], ...] = ()
     # A ring overflow means some swapped ids were lost; the scheduler must
     # then conservatively clear the producer-side prefix cache instead of
@@ -254,9 +255,7 @@ class UnifiedKVWarmPageWorkerMetadata(KVConnectorWorkerMetadata):
             release_ranks=tuple(
                 tuple(sorted(rank_map[release.identity])) for release in ordered
             ),
-            swapped_blocks=tuple(
-                sorted(set(self.swapped_blocks) | set(other.swapped_blocks))
-            ),
+            swapped_blocks=self.swapped_blocks + other.swapped_blocks,
             swapped_ring_overflowed=(
                 self.swapped_ring_overflowed or other.swapped_ring_overflowed
             ),
