@@ -709,6 +709,38 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for connector in self._connectors:
             connector.hold_peer_fetch_binding(request_id)
 
+    @property
+    def unified_kv_early_peer_fetch_install(self) -> str:
+        modes = [c.unified_kv_early_peer_fetch_install for c in self._connectors]
+        return next((mode for mode in modes if mode != "0"), "0")
+
+    def expects_unified_kv_handoff_export(self, num_tokens: int) -> bool:
+        return any(
+            c.expects_unified_kv_handoff_export(num_tokens) for c in self._connectors
+        )
+
+    def queue_early_peer_fetch_install(
+        self,
+        request_id: str,
+        block_ids: tuple[list[int], ...],
+        *,
+        export_expected: bool,
+    ) -> None:
+        for connector in self._connectors:
+            connector.queue_early_peer_fetch_install(
+                request_id, block_ids, export_expected=export_expected
+            )
+
+    def settle_early_peer_fetch_install(
+        self, request_id: str, export_queued: bool
+    ) -> None:
+        for connector in self._connectors:
+            connector.settle_early_peer_fetch_install(request_id, export_queued)
+
+    def discard_early_peer_fetch_install(self, request_id: str) -> None:
+        for connector in self._connectors:
+            connector.discard_early_peer_fetch_install(request_id)
+
     def pop_pending_handoff_exports(self) -> tuple[object | None, ...] | None:
         # Per child, so each worker-side child gets back its own exports.
         pending = tuple(c.pop_pending_handoff_exports() for c in self._connectors)

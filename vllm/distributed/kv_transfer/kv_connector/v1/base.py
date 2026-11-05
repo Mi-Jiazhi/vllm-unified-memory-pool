@@ -655,6 +655,38 @@ class KVConnectorBase_V1(ABC):
         stopped reading; travels with the request's page-table install."""
         del request_id
 
+    @property
+    def unified_kv_early_peer_fetch_install(self) -> str:
+        """Effective UNIFIED_KV_EARLY_PEER_FETCH_INSTALL mode: 0, shadow or 1."""
+        return "0"
+
+    def expects_unified_kv_handoff_export(self, num_tokens: int) -> bool:
+        """Whether :meth:`on_unified_kv_handoff` would export a prompt of
+        ``num_tokens``, barring a pin failure at the handoff."""
+        del num_tokens
+        return False
+
+    def queue_early_peer_fetch_install(
+        self,
+        request_id: str,
+        block_ids: tuple[list[int], ...],
+        *,
+        export_expected: bool,
+    ) -> None:
+        """Send a producer request's page-table rows, and its export hold if
+        ``export_expected``, with the step that runs its final prefill chunk."""
+        del request_id, block_ids, export_expected
+
+    def settle_early_peer_fetch_install(
+        self, request_id: str, export_queued: bool
+    ) -> None:
+        """Reconcile the early export hold with the handoff's decision."""
+        del request_id, export_queued
+
+    def discard_early_peer_fetch_install(self, request_id: str) -> None:
+        """Retire an early install whose request will not hand off as sent."""
+        del request_id
+
     def pop_pending_handoff_exports(self) -> object | None:
         """Drain handoff exports queued since the last drain, for an eager
         :meth:`submit_handoff_exports_now` on every worker."""

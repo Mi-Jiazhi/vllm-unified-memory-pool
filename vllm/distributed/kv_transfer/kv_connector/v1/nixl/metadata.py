@@ -240,6 +240,8 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Producer request id -> engine request id of a handoff export that
         # the request's owner binding must wait for (see export_gate).
         self.unified_kv_peer_fetch_export_holds: dict[int, ReqId] = {}
+        # Producer request ids whose early export hold no export will release.
+        self.unified_kv_peer_fetch_export_hold_cancels: tuple[int, ...] = ()
         # Producer side: request ids whose peer-fetch binding is still live.
         # Their KV blocks back on-demand fetches for the whole decode, so the
         # NIXL lease must not reclaim them mid-decode (see base_worker's

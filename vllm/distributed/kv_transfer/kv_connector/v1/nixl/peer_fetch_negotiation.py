@@ -1421,6 +1421,7 @@ class PeerFetchNegotiator:
         installs: dict[int, Any],
         removals: tuple[int, ...],
         export_holds: dict[int, str] | None = None,
+        export_hold_cancels: tuple[int, ...] = (),
     ) -> None:
         """Push §5.2 request-table updates into every hosted engine.
 
@@ -1430,17 +1431,21 @@ class PeerFetchNegotiator:
         once, so a host built later (or still building) only ever sees them
         via the shadow replay in ``_build_host``. ``export_holds`` (producer
         id -> engine request id) withhold owner bindings until the request's
-        handoff export on this rank stopped reading.
+        handoff export on this rank stopped reading; ``export_hold_cancels``
+        drop holds no export will release.
         """
-        if not installs and not removals and not export_holds:
+        if not (installs or removals or export_holds or export_hold_cancels):
             return
+        # Forget first: a request retired and held again under a new id in
+        # one update keeps its engine request id, which keys the gate too.
+        forgotten = (*export_hold_cancels, *removals)
+        if forgotten and (gate := peek_handoff_export_gate()) is not None:
+            for prefill_request_id in forgotten:
+                gate.forget(int(prefill_request_id))
         if export_holds:
             gate = get_handoff_export_gate()
             for prefill_request_id, request_id in export_holds.items():
                 gate.hold(int(prefill_request_id), request_id)
-        if removals and (gate := peek_handoff_export_gate()) is not None:
-            for prefill_request_id in removals:
-                gate.forget(int(prefill_request_id))
         with self._hosts_lock:
             for prefill_request_id, block_ids in installs.items():
                 self._page_table[int(prefill_request_id)] = block_ids

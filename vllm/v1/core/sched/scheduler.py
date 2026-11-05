@@ -363,6 +363,11 @@ class Scheduler(SchedulerInterface):
         self._c4a_permute_enabled = bool(
             getattr(self.connector, "unified_kv_c4a_permute_enabled", False)
         )
+        self._early_peer_fetch_install = (
+            self.connector.unified_kv_early_peer_fetch_install
+            if self.connector is not None
+            else "0"
+        )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
@@ -1335,6 +1340,7 @@ class Scheduler(SchedulerInterface):
             self._offer_unified_kv_checkpoint_tails()
         if self.connector is not None:
             self._queue_unified_kv_c4a_permutations(num_scheduled_tokens)
+            self._queue_unified_kv_early_installs(num_scheduled_tokens)
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
@@ -1609,6 +1615,9 @@ class Scheduler(SchedulerInterface):
             "Only running requests can be preempted"
         )
         self._discard_unified_kv_c4a_permutation(request)
+        if self._early_peer_fetch_install != "0":
+            assert self.connector is not None
+            self.connector.discard_early_peer_fetch_install(request.request_id)
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._inflight_prefills.discard(request)
@@ -3012,8 +3021,14 @@ class Scheduler(SchedulerInterface):
             request.request_id, request.request_generation
         )
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
+        export_queued = False
         if connector_delay_free_blocks and self.unified_kv_store_export_at_handoff:
-            self._offer_unified_kv_handoff(request)
+            export_queued = self._offer_unified_kv_handoff(request)
+        if self._early_peer_fetch_install != "0":
+            assert self.connector is not None
+            self.connector.settle_early_peer_fetch_install(
+                request.request_id, export_queued
+            )
         self.encoder_cache_manager.free(request)
         request_id = request.request_id
         self._admission_result_identities = {
@@ -3289,6 +3304,41 @@ class Scheduler(SchedulerInterface):
     def get_kv_connector(self) -> KVConnectorBase_V1 | None:
         return self.connector
 
+    @staticmethod
+    def _runs_final_producer_chunk(request: Request, num_new_tokens: int) -> bool:
+        """Whether this step is the producer request's last forward here."""
+        start = request.num_computed_tokens
+        if not start < request.num_prompt_tokens <= start + num_new_tokens:
+            return False
+        params = request.kv_transfer_params
+        return bool(params and params.get("do_remote_decode")) and (
+            request.max_tokens == 1
+        )
+
+    def _queue_unified_kv_early_installs(
+        self, num_scheduled_tokens: dict[str, int]
+    ) -> None:
+        """Send producer page-table rows with the final prefill chunk.
+
+        The rows are final once this chunk is allocated, and the request's
+        id reaches a consumer only with its handoff, after this step's output.
+        """
+        if self._early_peer_fetch_install == "0":
+            return
+        assert self.connector is not None
+        for req_id, num_new_tokens in num_scheduled_tokens.items():
+            request = self.requests[req_id]
+            if not self._runs_final_producer_chunk(request, num_new_tokens):
+                continue
+            self.connector.queue_early_peer_fetch_install(
+                req_id,
+                self.kv_cache_manager.get_block_ids(req_id),
+                export_expected=self.unified_kv_store_export_at_handoff
+                and self.connector.expects_unified_kv_handoff_export(
+                    request.num_prompt_tokens
+                ),
+            )
+
     def _queue_unified_kv_c4a_permutations(
         self, num_scheduled_tokens: dict[str, int]
     ) -> None:
@@ -3303,13 +3353,7 @@ class Scheduler(SchedulerInterface):
         assert self.connector is not None
         for req_id, num_new_tokens in num_scheduled_tokens.items():
             request = self.requests[req_id]
-            start = request.num_computed_tokens
-            if not start < request.num_prompt_tokens <= start + num_new_tokens:
-                continue
-            params = request.kv_transfer_params
-            if not params or not params.get("do_remote_decode"):
-                continue
-            if request.max_tokens != 1:
+            if not self._runs_final_producer_chunk(request, num_new_tokens):
                 continue
             layout = self.kv_cache_manager.get_unified_kv_c4a_layout(
                 req_id, request.num_prompt_tokens
@@ -3423,28 +3467,33 @@ class Scheduler(SchedulerInterface):
 
         return self.connector.request_finished_all_groups(request, block_ids)
 
-    def _offer_unified_kv_handoff(self, request: Request) -> None:
+    def _offer_unified_kv_handoff(self, request: Request) -> bool:
         """Let exporters copy a handed-off prompt before its consumer decodes.
 
         The connector just built the handoff and queued the request's page
         table; an exporter that pins the prompt here queues the binding hold
         right behind it, so both reach the producer workers in one flush.
+
+        Returns:
+            Whether an export was queued.
         """
         assert self.connector is not None
         if request.status not in (
             RequestStatus.FINISHED_LENGTH_CAPPED,
             RequestStatus.FINISHED_STOPPED,
         ):
-            return
+            return False
         get_handoff = getattr(self.connector, "get_unified_kv_producer_handoff", None)
         handoff = get_handoff(request.request_id) if get_handoff is not None else None
         if handoff is None:
-            return
+            return False
         prefix = UnifiedKVHandoffPrefix(
             request, request.num_prompt_tokens, self.kv_cache_manager, handoff
         )
-        if self.connector.on_unified_kv_handoff(prefix):
-            self.connector.hold_peer_fetch_binding(request.request_id)
+        if not self.connector.on_unified_kv_handoff(prefix):
+            return False
+        self.connector.hold_peer_fetch_binding(request.request_id)
+        return True
 
     def _log_hit_probe(
         self, request: Request, num_local: int, num_external: int

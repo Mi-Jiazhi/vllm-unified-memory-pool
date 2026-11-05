@@ -326,6 +326,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             self._reqs_not_processed.add(request.request_id)
             # Clear _reqs_need_save if a request is aborted as partial prefill.
             self._reqs_need_save.pop(request.request_id, None)
+            self.discard_early_peer_fetch_install(request.request_id)
             return False, None
 
         # TODO: check whether block_ids actually ever be 0. If not we could
@@ -408,7 +409,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # worker. ``complete_remote_block_ids`` is the full logical table the
             # consumer indexes into, so it is what the engine must be able to
             # resolve — not the SWA-clipped view used for the warm transfer.
-            self.record_peer_fetch_page_table(
+            self.record_handoff_peer_fetch_page_table(
                 request.request_id, prefill_request_id, complete_remote_block_ids
             )
             if getattr(self, "_serves_apc_restore", False):

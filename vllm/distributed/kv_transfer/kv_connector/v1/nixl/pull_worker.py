@@ -589,6 +589,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             metadata.unified_kv_peer_fetch_installs,
             metadata.unified_kv_peer_fetch_removals,
             metadata.unified_kv_peer_fetch_export_holds,
+            metadata.unified_kv_peer_fetch_export_hold_cancels,
         )
         negotiator.check_alive()
         # Consumer role: ask each producer this batch reads from to host an

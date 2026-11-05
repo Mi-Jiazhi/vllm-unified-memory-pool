@@ -234,6 +234,8 @@ class EngineCore:
         if self.batch_queue_size > 1:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
             self.batch_queue = deque(maxlen=self.batch_queue_size)
+        # Non-blocking handoff-export submits, oldest first.
+        self._handoff_export_submits: deque[Future[Any]] = deque()
 
         self.is_ec_consumer = (
             vllm_config.ec_transfer_config is None
@@ -613,6 +615,11 @@ class EngineCore:
         for handoff exports: the consumer's first decode step waits for them
         (their gate holds travel with the installs), so they are submitted
         right after.
+
+        With UNIFIED_KV_EARLY_PEER_FETCH_INSTALL=1 the rows and holds already
+        rode the final-chunk step's metadata; only what that step could not
+        carry is pending here. Exports are then submitted without waiting:
+        the hold applied with that step withholds the binding until they end.
         """
         connector = self.scheduler.connector
         if connector is None:
@@ -625,9 +632,26 @@ class EngineCore:
                 "apply_peer_fetch_installs_now",
                 args=(installs, removals, export_holds),
             )
+        early = getattr(connector, "unified_kv_early_peer_fetch_install", "0") == "1"
+        if early:
+            self._reap_handoff_export_submits()
         exports = connector.pop_pending_handoff_exports()
-        if exports is not None:
+        if exports is None:
+            return
+        if not early:
             self.collective_rpc("submit_handoff_exports_now", args=(exports,))
+            return
+        self._handoff_export_submits.append(
+            self.model_executor.collective_rpc(
+                "submit_handoff_exports_now", args=(exports,), non_block=True
+            )
+        )
+
+    def _reap_handoff_export_submits(self) -> None:
+        """Raise a failed non-blocking export submit; nothing else waits on it."""
+        submits = self._handoff_export_submits
+        while submits and submits[0].done():
+            submits.popleft().result()
 
     def post_step(self, model_executed: bool) -> None:
         # When using async scheduling we can't get draft token ids in advance,

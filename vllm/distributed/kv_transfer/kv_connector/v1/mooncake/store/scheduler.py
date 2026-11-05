@@ -284,6 +284,16 @@ class MooncakeStoreScheduler:
 
         self.load_specs[request.request_id].can_load = True
 
+    def _handoff_export_tokens(self, num_tokens: int) -> int:
+        """Tokens a handoff export of ``num_tokens`` covers; 0 if none."""
+        if self._export_coord is None:
+            return 0
+        lcm_block_size = self._export_coord.lcm_block_size
+        return num_tokens // lcm_block_size * lcm_block_size
+
+    def expects_unified_kv_handoff_export(self, num_tokens: int) -> bool:
+        return self._handoff_export_tokens(num_tokens) > 0
+
     def on_unified_kv_handoff(self, prefix: "UnifiedKVHandoffPrefix") -> bool:
         """Pin a prompt at its handoff and queue its export.
 
@@ -292,10 +302,7 @@ class MooncakeStoreScheduler:
         writeback can rewrite the pinned pages, and the gate only lets it
         through once the copy stopped reading (see export_gate).
         """
-        if self._export_coord is None:
-            return False
-        lcm_block_size = self._export_coord.lcm_block_size
-        num_tokens = prefix.num_tokens // lcm_block_size * lcm_block_size
+        num_tokens = self._handoff_export_tokens(prefix.num_tokens)
         if num_tokens == 0:
             return False
         export_id = self._queue_export(prefix, num_tokens, "handoff")

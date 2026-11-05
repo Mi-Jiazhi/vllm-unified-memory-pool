@@ -319,6 +319,36 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is not None:
             self.connector_scheduler.hold_peer_fetch_binding(request_id)
 
+    @property
+    def unified_kv_early_peer_fetch_install(self) -> str:
+        if self.connector_scheduler is None:
+            return "0"
+        return self.connector_scheduler.early_peer_fetch_install_mode
+
+    def queue_early_peer_fetch_install(
+        self,
+        request_id: str,
+        block_ids: tuple[list[int], ...],
+        *,
+        export_expected: bool,
+    ) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.queue_early_peer_fetch_install(
+                request_id, block_ids, export_expected=export_expected
+            )
+
+    def settle_early_peer_fetch_install(
+        self, request_id: str, export_queued: bool
+    ) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.settle_early_peer_fetch_install(
+                request_id, export_queued
+            )
+
+    def discard_early_peer_fetch_install(self, request_id: str) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.discard_early_peer_fetch_install(request_id)
+
     ############################################################
     # Worker Side Methods
     ############################################################

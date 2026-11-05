@@ -39,6 +39,12 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     SlidingWindowSpec,
 )
+from vllm.v1.unified_kv.early_install import (
+    EARLY_INSTALL_STATS,
+    EarlyInstall,
+    as_rows,
+    compare_early_rows,
+)
 from vllm.v1.unified_kv.handoff import get_unified_kv_request_handoff
 from vllm.v1.unified_kv.static_transfer import (
     StaticWarmTransferSpec,
@@ -99,6 +105,8 @@ def _finalize_producer_warm_pages(
 
 class NixlBaseConnectorScheduler:
     """Base implementation of Scheduler side methods shared by pull and push."""
+
+    early_peer_fetch_install_mode: str = "0"
 
     def __init__(
         self,
@@ -201,6 +209,16 @@ class NixlBaseConnectorScheduler:
         # owner binding must wait for; pushed with the page-table installs.
         self._pending_peer_fetch_export_holds: dict[int, ReqId] = {}
         self._peer_fetch_ids_by_request: dict[ReqId, int] = {}
+        from vllm.v1.unified_kv.config import early_peer_fetch_install_mode
+
+        self.early_peer_fetch_install_mode = early_peer_fetch_install_mode(
+            get_unified_kv_config(), c4a_permute_active=self._c4a_permute_enabled
+        )
+        # Requests whose rows went out with their final prefill chunk, until
+        # their handoff (or retirement) settles them.
+        self._early_peer_fetch_installs: dict[ReqId, EarlyInstall] = {}
+        # Early export holds whose handoff queued no export.
+        self._pending_peer_fetch_export_hold_cancels: set[int] = set()
         self._last_worker_meta: object | None = None
         self._pending_unified_kv_admission_commands = {}
         self._pending_unified_kv_warm_releases: dict[tuple, Any] = {}
@@ -558,8 +576,13 @@ class NixlBaseConnectorScheduler:
         every producer worker has it before the consumer can name the id.
         """
         prefill_request_id = self._peer_fetch_ids_by_request.get(request_id)
-        if prefill_request_id is not None:
-            self._pending_peer_fetch_export_holds[prefill_request_id] = request_id
+        if prefill_request_id is None:
+            return
+        if self.early_peer_fetch_install_mode == "1":
+            early = self._early_peer_fetch_installs.get(request_id)
+            if early is not None and early.export_held:
+                return
+        self._pending_peer_fetch_export_holds[prefill_request_id] = request_id
 
     def pop_pending_peer_fetch_installs(
         self,
@@ -569,13 +592,17 @@ class NixlBaseConnectorScheduler:
         Lets the caller push a request's page-table rows (and export holds)
         to the producer workers before the request's ``prefill_request_id``
         can reach a consumer, rather than waiting for the next
-        ``build_connector_meta``.
+        ``build_connector_meta``. With early installs only rows and holds the
+        final-chunk step did not carry need that; removals wait for it.
         """
-        if not (
-            self._pending_peer_fetch_installs
-            or self._pending_peer_fetch_removals
-            or self._pending_peer_fetch_export_holds
-        ):
+        urgent = bool(
+            self._pending_peer_fetch_installs or self._pending_peer_fetch_export_holds
+        )
+        if self.early_peer_fetch_install_mode == "1":
+            if not urgent:
+                return None
+            EARLY_INSTALL_STATS.fallback_flushes += 1
+        elif not (urgent or self._pending_peer_fetch_removals):
             return None
         installs = self._pending_peer_fetch_installs
         removals = tuple(self._pending_peer_fetch_removals)
@@ -594,6 +621,11 @@ class NixlBaseConnectorScheduler:
         """
         retired = self._prefill_request_ids.pop(request_id, None)
         installed = self._peer_fetch_ids_by_request.pop(request_id, None)
+        if self.early_peer_fetch_install_mode != "0":
+            self._early_peer_fetch_installs.pop(request_id, None)
+            if installed is not None:
+                # The removal forgets the worker's hold as well.
+                self._pending_peer_fetch_export_hold_cancels.discard(installed)
         # An install that never reached the worker is cancelled in place rather
         # than queued and immediately removed.
         if installed is not None:
@@ -601,6 +633,112 @@ class NixlBaseConnectorScheduler:
             if self._pending_peer_fetch_installs.pop(installed, None) is None:
                 self._pending_peer_fetch_removals.add(installed)
         return retired
+
+    def queue_early_peer_fetch_install(
+        self,
+        request_id: ReqId,
+        block_ids: BlockIds,
+        *,
+        export_expected: bool,
+    ) -> None:
+        """Send a request's rows with the step that runs its final prefill chunk.
+
+        Its ``prefill_request_id`` is assigned now but reaches a consumer only
+        with the handoff, after this step's output: by then every producer
+        worker has applied this step's metadata, so the handoff needs no
+        blocking flush. ``export_expected`` also holds the owner binding for
+        the export the handoff is predicted to queue.
+        """
+        if self.early_peer_fetch_install_mode == "0":
+            return
+        if request_id in self._early_peer_fetch_installs:
+            # The final chunk runs again (its first run was rolled back), and
+            # may land in other blocks.
+            self.discard_early_peer_fetch_install(request_id)
+        rows = as_rows(block_ids)
+        if not self._unified_kv_peer_fetch_enabled or not rows or not rows[0]:
+            return
+        prefill_request_id = self.allocate_prefill_request_id(request_id)
+        self.record_peer_fetch_page_table(request_id, prefill_request_id, block_ids)
+        if export_expected:
+            self._pending_peer_fetch_export_holds[prefill_request_id] = request_id
+        self._early_peer_fetch_installs[request_id] = EarlyInstall(
+            prefill_request_id, rows, export_expected
+        )
+        EARLY_INSTALL_STATS.queued += 1
+
+    def record_handoff_peer_fetch_page_table(
+        self, request_id: ReqId, prefill_request_id: int, block_ids: BlockIds
+    ) -> None:
+        """Queue the handoff's rows unless the final-chunk step already sent them.
+
+        Rows that differ where the copy engine reads them are queued again,
+        so the blocking flush installs them before the id leaves the engine.
+        """
+        early = (
+            self._early_peer_fetch_installs.get(request_id)
+            if self.early_peer_fetch_install_mode != "0"
+            else None
+        )
+        if early is None:
+            self.record_peer_fetch_page_table(request_id, prefill_request_id, block_ids)
+            return
+        assert early.prefill_request_id == prefill_request_id
+        rows = as_rows(block_ids)
+        geometry = _producer_layer_geometry(self)
+        fetch_groups = {
+            geometry.group_id_by_layer[layer] for layer in geometry.partial_layers
+        }
+        outcome = compare_early_rows(early.rows, rows, fetch_groups)
+        EARLY_INSTALL_STATS.record_handoff(outcome)
+        if outcome == "mismatch":
+            logger.warning(
+                "UKV early peer-fetch rows of request %s (%d) differ at its "
+                "handoff: %d vs %d groups, differing groups %s (fetch groups "
+                "%s); installing the handoff rows before it leaves the engine.",
+                request_id,
+                prefill_request_id,
+                len(early.rows),
+                len(rows),
+                [
+                    group_id
+                    for group_id, (sent, kept) in enumerate(zip(early.rows, rows))
+                    if sent != kept
+                ],
+                sorted(fetch_groups),
+            )
+        if outcome == "mismatch" or self.early_peer_fetch_install_mode == "shadow":
+            self.record_peer_fetch_page_table(request_id, prefill_request_id, block_ids)
+
+    def settle_early_peer_fetch_install(
+        self, request_id: ReqId, export_queued: bool
+    ) -> None:
+        """Reconcile the early export hold with the handoff's decision.
+
+        A hold without an export would withhold the owner binding until the
+        gate times out, so it is cancelled with the next step's metadata. An
+        export without an early hold was already held by
+        :meth:`hold_peer_fetch_binding`, which the blocking flush delivers.
+        """
+        if self.early_peer_fetch_install_mode == "0":
+            return
+        early = self._early_peer_fetch_installs.pop(request_id, None)
+        if early is None:
+            return
+        if early.export_held and not export_queued:
+            EARLY_INSTALL_STATS.export_held_unused += 1
+            self._pending_peer_fetch_export_hold_cancels.add(early.prefill_request_id)
+        elif export_queued and not early.export_held:
+            EARLY_INSTALL_STATS.export_unpredicted += 1
+
+    def discard_early_peer_fetch_install(self, request_id: ReqId) -> None:
+        """Retire an early install whose request will not hand off as sent."""
+        if self.early_peer_fetch_install_mode == "0":
+            return
+        if request_id not in self._early_peer_fetch_installs:
+            return
+        EARLY_INSTALL_STATS.discarded += 1
+        self.retire_prefill_request_id(request_id)
 
     def _build_unified_kv_producer_handoff(
         self,
@@ -902,6 +1040,14 @@ class NixlBaseConnectorScheduler:
             self._pending_peer_fetch_installs = {}
             self._pending_peer_fetch_removals = set()
             self._pending_peer_fetch_export_holds = {}
+        if (
+            self.early_peer_fetch_install_mode != "0"
+            and self._pending_peer_fetch_export_hold_cancels
+        ):
+            meta.unified_kv_peer_fetch_export_hold_cancels = tuple(
+                self._pending_peer_fetch_export_hold_cancels
+            )
+            self._pending_peer_fetch_export_hold_cancels = set()
 
         # Package heartbeats, throttled by heartbeat_interval.
         if self._heartbeat_by_engine:

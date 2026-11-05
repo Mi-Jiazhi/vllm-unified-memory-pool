@@ -41,6 +41,7 @@ _STAGING_ADDRESSINGS = {"auto", "page", "token"}
 # The producer's peer-fetch copy engine (see peer_fetch._resolve_copy_mode).
 _DEFAULT_PEER_FETCH_COPY_MODE = 9
 _STORE_GENERATED = {"auto", "0", "1"}
+_EARLY_PEER_FETCH_INSTALLS = {"0", "shadow", "1"}
 STORE_EXPORT_TAIL_INTERVAL = 4096
 # The detect kernel stages one request-layer directory in shared memory.
 _TOKEN_BUFFER_MAX_SLOTS = 1024
@@ -414,6 +415,11 @@ class UnifiedKVConfig:
     # released and the export dropped. Must stay below the consumer's 300 s
     # owner-binding deadline.
     store_export_gate_expect_timeout_s: float = 60.0
+    # Producer page-table rows (and handoff-export holds) ride the metadata
+    # of the step that runs a request's final prefill chunk, instead of a
+    # blocking collective_rpc after its handoff. "shadow" sends both and
+    # only counts where the early rows and export predictions differ.
+    early_peer_fetch_install: str = "0"
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -569,6 +575,11 @@ class UnifiedKVConfig:
             raise ValueError(
                 "UNIFIED_KV_STORE_GENERATED must be auto, 0 or 1, got "
                 f"{self.store_generated!r}."
+            )
+        if self.early_peer_fetch_install not in _EARLY_PEER_FETCH_INSTALLS:
+            raise ValueError(
+                "UNIFIED_KV_EARLY_PEER_FETCH_INSTALL must be 0, shadow or 1, got "
+                f"{self.early_peer_fetch_install!r}."
             )
         if (
             not math.isfinite(self.apc_restore_timeout_s)
@@ -1092,6 +1103,28 @@ def producer_c4a_permutation_disabled_reason(config: UnifiedKVConfig) -> str | N
     return None
 
 
+def early_peer_fetch_install_mode(
+    config: UnifiedKVConfig, *, c4a_permute_active: bool
+) -> str:
+    """Return the effective UNIFIED_KV_EARLY_PEER_FETCH_INSTALL mode.
+
+    Only a producer installs peer-fetch rows. A C4A permutation moves pages
+    after the final prefill chunk, so rows taken at that chunk would be stale.
+    """
+    mode = config.early_peer_fetch_install
+    if mode == "0" or config.role != "producer" or not config.peer_fetch_enabled:
+        return "0"
+    if c4a_permute_active:
+        logger.warning_once(
+            "UNIFIED_KV_EARLY_PEER_FETCH_INSTALL=%s has no effect: the producer "
+            "C4A permutation moves pages after the final prefill chunk.",
+            mode,
+        )
+        return "0"
+    logger.info_once("Unified KV early peer-fetch install: mode=%s.", mode)
+    return mode
+
+
 def use_producer_c4a_permutation(config: UnifiedKVConfig) -> bool:
     """Return whether producer C4A pages are regrouped before publication.
 
@@ -1390,4 +1423,10 @@ def _parse_unified_kv_config(
             env, "UNIFIED_KV_STORE_EXPORT_GATE_EXPECT_TIMEOUT_S", 60.0
         ),
         store_checkpoint_step_write=store_checkpoint_step_write,
+        early_peer_fetch_install=_parse_choice(
+            env,
+            "UNIFIED_KV_EARLY_PEER_FETCH_INSTALL",
+            "0",
+            _EARLY_PEER_FETCH_INSTALLS,
+        ),
     )
