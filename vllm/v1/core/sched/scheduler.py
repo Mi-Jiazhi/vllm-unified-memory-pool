@@ -11,6 +11,7 @@ from dataclasses import replace
 from functools import partial
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import (
@@ -403,6 +404,9 @@ class Scheduler(SchedulerInterface):
         self.recent_step_scheduled_req_ids: deque[set[str]] = deque(
             maxlen=self.parallel_config.pipeline_parallel_size
         )
+        self.balance_pp_decode_phases = (
+            self.use_v1_pp_decode_cadence and envs.VLLM_PP_DECODE_PHASE_BALANCE
+        )
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -633,6 +637,9 @@ class Scheduler(SchedulerInterface):
         defer_prefills = (
             throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
+
+        if self.balance_pp_decode_phases:
+            self._balance_pp_decode_phases()
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -1720,6 +1727,40 @@ class Scheduler(SchedulerInterface):
 
         # Put the request back to the waiting queue.
         self.waiting.prepend_request(request)
+
+    def _balance_pp_decode_phases(self) -> None:
+        """Move requests out of the cadence phase due this step if it is larger.
+
+        Under the PP decode cadence a request decodes every pp_size steps, so
+        it stays in the phase of the step it first decoded in, which follows
+        the arrival pattern. Its token interval is one step of every phase, and
+        step time grows faster than the batch (CUDA graph padding, per-step
+        host prep), so the phases' sizes should stay within one. Delaying a due
+        request by k steps moves it to the phase k steps ahead; it then misses
+        the token ring and gets its token ids resent, as for any missed turn.
+        """
+        pp_size = self.parallel_config.pipeline_parallel_size
+        step = self.current_step
+        loads = [0] * pp_size
+        movable: list[tuple[int, Request]] = []
+        for request in self.running:
+            remaining = request.max_tokens - (
+                request.num_output_tokens + request.num_output_placeholders
+            )
+            if request.is_prefill_chunk or remaining <= 0:
+                continue
+            phase = min(max(request.next_decode_eligible_step - step, 0), pp_size - 1)
+            loads[phase] += 1
+            # A request about to finish leaves its phase soon anyway.
+            if phase == 0 and remaining > 2 * pp_size:
+                movable.append((remaining, request))
+        target = min(range(1, pp_size), key=loads.__getitem__)
+        excess = (loads[0] - loads[target]) // 2
+        if excess <= 0:
+            return
+        movable.sort(key=lambda item: item[0], reverse=True)
+        for _, request in movable[:excess]:
+            request.next_decode_eligible_step = step + target
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         # Advance the number of computed tokens for the request AFTER

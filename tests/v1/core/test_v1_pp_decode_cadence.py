@@ -18,7 +18,7 @@ pytestmark = pytest.mark.cpu_test
 PP_SIZE = 2
 
 
-def _cadence_scheduler(**kwargs):
+def _cadence_scheduler(balance=False, **kwargs):
     scheduler = create_scheduler(
         async_scheduling=True,
         pipeline_parallel_size=PP_SIZE,
@@ -26,6 +26,7 @@ def _cadence_scheduler(**kwargs):
         **kwargs,
     )
     scheduler.use_v1_pp_decode_cadence = True
+    scheduler.balance_pp_decode_phases = balance
     return scheduler
 
 
@@ -122,6 +123,46 @@ def test_resume_waits_for_in_flight_decode():
     cached = third.scheduled_cached_reqs
     assert req.request_id in cached.resumed_req_ids
     assert cached.all_token_ids[req.request_id][-1] == 42
+
+
+@pytest.mark.parametrize("num_requests", [4, 5])
+def test_phase_balance_splits_a_burst(num_requests):
+    scheduler = _cadence_scheduler(balance=True)
+    requests = create_requests(num_requests=num_requests, max_tokens=12)
+    steps = _run(scheduler, {0: requests})
+
+    sizes = [len(step.num_scheduled_tokens) for step in steps]
+    # The burst lands in one phase; its next turn moves half of it over.
+    assert sizes[0] == num_requests
+    assert sizes[1] == 0
+    big, small = -(-num_requests // 2), num_requests // 2
+    assert sizes[2:4] == [big, small]
+    scheduled = [set(step.num_scheduled_tokens) for step in steps]
+    for prev, cur in zip(scheduled, scheduled[1:]):
+        assert not prev & cur
+    # Only the moved requests miss the token ring, once.
+    resent = [set(step.scheduled_cached_reqs.all_token_ids) for step in steps]
+    assert resent[3] == scheduled[3]
+    assert not any(resent[:3]) and not any(resent[4:])
+    for request in requests:
+        assert request.num_output_tokens == 12
+        assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+
+
+def test_phase_balance_keeps_requests_about_to_finish():
+    scheduler = _cadence_scheduler(balance=True)
+    requests = create_requests(num_requests=4, max_tokens=4)
+    steps = _run(scheduler, {0: requests})
+    # Two decodes left after the first turn: not worth a move.
+    assert [len(step.num_scheduled_tokens) for step in steps[:4]] == [4, 0, 4, 0]
+    assert not any(step.scheduled_cached_reqs.all_token_ids for step in steps)
+
+
+def test_phase_balance_off_keeps_the_burst_together():
+    scheduler = _cadence_scheduler(balance=False)
+    requests = create_requests(num_requests=4, max_tokens=12)
+    steps = _run(scheduler, {0: requests})
+    assert [len(step.num_scheduled_tokens) for step in steps[:4]] == [4, 0, 4, 0]
 
 
 def test_disabled_keeps_v1_schedule():
