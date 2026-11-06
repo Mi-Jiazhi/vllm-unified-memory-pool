@@ -497,6 +497,8 @@ class GroupCoordinator:
             and self.device_communicator
             and getattr(self.device_communicator, "supports_tensor_dict", False)
         )
+        # In-flight isend_object works and the buffers they read.
+        self._pending_object_sends: list[tuple[Any, ...]] = []
 
     def make_sibling_device_group(self, group_desc: str | None = None) -> ProcessGroup:
         """Create a new device-side ProcessGroup with the same per-rank membership
@@ -806,6 +808,35 @@ class GroupCoordinator:
 
         return None
 
+    def isend_object(self, obj: Any, dst: int) -> None:
+        """Like send_object, but returns before the receiver posts its recv.
+
+        Point-to-point messages between a pair are matched in order, so the
+        receiver uses recv_object unchanged. At most one object is in flight:
+        the previous one is waited for before this one is posted.
+        """
+        assert dst < self.world_size, f"Invalid dst rank ({dst})"
+        assert dst != self.rank_in_group, (
+            "Invalid destination rank. Destination rank is the same "
+            "as the current rank."
+        )
+        self.wait_object_sends()
+        object_tensor = torch.frombuffer(pickle.dumps(obj), dtype=torch.uint8)
+        size_tensor = torch.tensor(
+            [object_tensor.numel()], dtype=torch.long, device="cpu"
+        )
+        works = [
+            torch.distributed.isend(t, dst=self.ranks[dst], group=self.cpu_group)
+            for t in (size_tensor, object_tensor)
+        ]
+        self._pending_object_sends.append((works, size_tensor, object_tensor))
+
+    def wait_object_sends(self) -> None:
+        pending, self._pending_object_sends = self._pending_object_sends, []
+        for works, *_ in pending:
+            for work in works:
+                work.wait()
+
     def recv_object(self, src: int) -> Any:
         """Receive the input object list from the source rank."""
         """NOTE: `src` is the local rank of the source rank."""
@@ -1008,7 +1039,10 @@ class GroupCoordinator:
         metadata_group = self.cpu_group
 
         metadata_list, tensor_list = _split_tensor_dict(tensor_dict)
-        self.send_object(metadata_list, dst=dst)
+        if envs.VLLM_PP_ASYNC_METADATA:
+            self.isend_object(metadata_list, dst=dst)
+        else:
+            self.send_object(metadata_list, dst=dst)
 
         tensor_keys = [k for k, v in tensor_dict.items() if isinstance(v, torch.Tensor)]
         assert len(tensor_keys) == len(tensor_list)

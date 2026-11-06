@@ -5,6 +5,7 @@
 Run `pytest tests/distributed/test_comm_ops.py`.
 """
 
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -232,6 +233,7 @@ def _make_group_for_unit_test(
     g.use_cpu_custom_send_recv = False
     g.device_group = None
     g.cpu_group = None
+    g._pending_object_sends = []
     return g
 
 
@@ -305,6 +307,34 @@ def test_async_intermediate_tensors_lazy_wait() -> None:
     _ = it.tensors
     assert work.wait_calls == 1
     assert post_calls["n"] == 1
+
+
+def _isend_object_worker(rank: int, init_file: str, delay_s: float) -> None:
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2
+    )
+    g = _make_group_for_unit_test(rank_in_group=rank, world_size=2)
+    g.cpu_group = torch.distributed.group.WORLD
+    objs = [{"step": i, "payload": "x" * (i * 4096)} for i in range(4)]
+    if rank == 0:
+        start = time.monotonic()
+        g.isend_object(objs[0], dst=1)
+        # Returns before the receiver, still sleeping, posts its recv.
+        assert time.monotonic() - start < delay_s / 2
+        for obj in objs[1:]:
+            g.isend_object(obj, dst=1)
+        g.wait_object_sends()
+        assert not g._pending_object_sends
+    else:
+        time.sleep(delay_s)
+        assert [g.recv_object(src=0) for _ in objs] == objs
+    torch.distributed.destroy_process_group()
+
+
+def test_isend_object_is_ordered_and_does_not_block(tmp_path) -> None:
+    torch.multiprocessing.spawn(
+        _isend_object_worker, args=(str(tmp_path / "pg"), 2.0), nprocs=2
+    )
 
 
 @ray.remote(num_gpus=1, max_calls=1)
