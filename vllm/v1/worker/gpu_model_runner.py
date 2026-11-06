@@ -202,7 +202,7 @@ from vllm.v1.spec_decode.utils import update_num_computed_tokens_for_batch_chang
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
 from vllm.v1.unified_kv.host_slack import run_host_slack_tasks
 from vllm.v1.utils import CpuGpuBuffer, record_function_or_nullcontext
-from vllm.v1.worker import mamba_utils
+from vllm.v1.worker import host_step_trace, mamba_utils
 from vllm.v1.worker.block_table import batched_row_zeroer
 from vllm.v1.worker.cp_utils import (
     check_attention_cp_compatibility,
@@ -5604,6 +5604,7 @@ class GPUModelRunner(
             unified_kv_retire_deferred = self._drain_unified_kv_admission(
                 scheduler_output
             )
+        host_step_trace.mark("r.drain")
 
         if self.routed_experts_initialized:
             self.routed_experts_capturer.clear_buffer()
@@ -5639,6 +5640,7 @@ class GPUModelRunner(
             deferred_state_corrections_fn = self._update_states(scheduler_output)
             if unified_kv_retire_deferred:
                 self._retire_writebacks_before_commit()
+            host_step_trace.mark("r.update")
             if has_kv_transfer_group():
                 set_generations = getattr(
                     get_kv_transfer_group(),
@@ -5713,6 +5715,7 @@ class GPUModelRunner(
                 scheduler_output,
                 num_scheduled_tokens_np,
             )
+            host_step_trace.mark("r.prep")
 
             cascade_attn_prefix_lens = None
             # Disable cascade attention when using microbatching (DBO)
@@ -5852,6 +5855,7 @@ class GPUModelRunner(
                     steady_decode_reuse=True,
                 )
             )
+            host_step_trace.mark("r.meta")
 
             # The writeback step prepare is ~1 ms of pure host work; overlap
             # it with input preprocessing. prepare_unified_kv_writeback_step
@@ -5874,6 +5878,7 @@ class GPUModelRunner(
             ) = self._preprocess(
                 scheduler_output, num_tokens_padded, intermediate_tensors
             )
+            host_step_trace.mark("r.preproc")
 
         # Set cudagraph mode to none if calc_kv_scales is true.
         # KV scales calculation involves dynamic operations that are incompatible
@@ -5925,6 +5930,7 @@ class GPUModelRunner(
             )
 
             prepare_unified_kv_writeback_step()
+            host_step_trace.forward_begin()
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
@@ -5932,6 +5938,7 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
+            host_step_trace.forward_end()
 
             from vllm.v1.unified_kv.config import get_unified_kv_config
             from vllm.v1.unified_kv.peer_fetch import (
@@ -6035,6 +6042,7 @@ class GPUModelRunner(
                     # Return the intermediate tensors.
                     assert isinstance(hidden_states, IntermediateTensors)
                     self.kv_connector_output = kv_connector_output
+                    host_step_trace.mark("r.post")
                     return hidden_states
 
                 if self.is_pooling_model:
@@ -6104,6 +6112,7 @@ class GPUModelRunner(
         # previous model forward without breaking async scheduling.
         if deferred_state_corrections_fn:
             deferred_state_corrections_fn()
+        host_step_trace.mark("r.post")
 
         return None
 
@@ -6164,6 +6173,7 @@ class GPUModelRunner(
 
         with record_function_or_nullcontext("gpu_model_runner: sample"):
             sampler_output = self._sample(logits, spec_decode_metadata)
+        host_step_trace.mark("s.sample")
 
         self._update_states_after_model_execute(
             sampler_output.sampled_token_ids, scheduler_output
@@ -6177,6 +6187,7 @@ class GPUModelRunner(
                 self._pp_broadcast_prev_sampled_token_ids(
                     sampler_output.sampled_token_ids
                 )
+        host_step_trace.mark("s.bcast")
 
         self._draft_token_ids = None
         self._draft_probs = None
@@ -6303,6 +6314,7 @@ class GPUModelRunner(
                 hidden_states,
                 scheduler_output.total_num_scheduled_tokens,
             )
+        host_step_trace.mark("s.bookkeep")
 
         if propose_drafts_after_bookkeeping:
             # ngram and other speculative decoding methods use the sampled
@@ -6439,6 +6451,7 @@ class GPUModelRunner(
         if not self._pp_sampled_tokens_unused:
             self.mark_block_table_reads_done()
             run_host_slack_tasks()
+        host_step_trace.mark("r.slack")
         if ring is not None and not self._pp_sampled_tokens_unused:
             recv, ready = ring.receive(num_reqs)
         else:
@@ -6449,6 +6462,7 @@ class GPUModelRunner(
                     recv, src=pp.last_rank, group=pp.device_group
                 )
         self.input_batch.prev_sampled_token_ids = recv
+        host_step_trace.mark("r.ring")
 
         # construct `prev_req_id_to_index` here so `_prepare_input_ids`
         # can map req_id -> previous batch row

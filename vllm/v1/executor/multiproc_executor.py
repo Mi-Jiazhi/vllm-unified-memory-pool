@@ -63,6 +63,7 @@ from vllm.v1.executor.abstract import Executor, FailureCallback
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 from vllm.v1.unified_kv.config import drop_consumer_mps_environment
+from vllm.v1.worker import host_step_trace
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 logger = init_logger(__name__)
@@ -996,6 +997,15 @@ class WorkerProc:
             method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
                 indefinite=True
             )
+            traced = host_step_trace.ENABLED and method in (
+                "execute_model",
+                "sample_tokens",
+            )
+            if traced:
+                if method == "execute_model":
+                    host_step_trace.begin_step()
+                else:
+                    host_step_trace.mark("deq.sample")
             try:
                 if isinstance(method, str):
                     func = getattr(self.worker, method)
@@ -1003,9 +1013,13 @@ class WorkerProc:
                     func = partial(cloudpickle.loads(method), self.worker)
 
                 output = func(*args, **kwargs)
+                if traced:
+                    host_step_trace.mark(f"ret.{method[:4]}")
 
                 if output_rank is None or self.rank == output_rank:
                     self.handle_output(output)
+                if traced:
+                    host_step_trace.mark(f"out.{method[:4]}")
             except Exception as e:
                 # Notes have been introduced in python 3.11
                 if hasattr(e, "add_note"):

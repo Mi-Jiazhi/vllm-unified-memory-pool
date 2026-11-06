@@ -76,6 +76,7 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.unified_kv.host_slack import run_host_slack_tasks
 from vllm.v1.utils import compute_iteration_details, report_usage_stats
+from vllm.v1.worker import host_step_trace
 from vllm.v1.worker.utils import is_residual_scattered_for_sp
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
@@ -1100,6 +1101,7 @@ class Worker(WorkerBase):
             for handle in self._pp_send_work:
                 handle.wait()
             self._pp_send_work = []
+        host_step_trace.mark("w.sendwait")
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
@@ -1153,6 +1155,7 @@ class Worker(WorkerBase):
                 comm_handles=comm_handles,
                 comm_postprocess=comm_postprocess,
             )
+            host_step_trace.mark("w.irecv")
 
         with self.annotate_profile(scheduler_output):
             output = self.model_runner.execute_model(
@@ -1182,6 +1185,7 @@ class Worker(WorkerBase):
             all_gather_group=get_tp_group(),
             all_gather_tensors=all_gather_tensors,
         )
+        host_step_trace.mark("w.isend")
 
         return None
 
