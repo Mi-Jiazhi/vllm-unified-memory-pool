@@ -774,6 +774,30 @@ class NativeCopyWorker:
             if self._closing:
                 self.reap()
 
+    def order_staging_reuse(self, task, stream: int, timeout_s=30.0) -> bool:
+        """Order ``stream`` (a raw handle) behind the task's staging reads.
+
+        Blocks only until the task's copies are enqueued, not until they
+        retire. False when the build lacks the native call, the stream is
+        capturing, or the task was cancelled or failed; the caller then falls
+        back to :meth:`retire`.
+        """
+        import math
+
+        self._check_task(task)
+        if not math.isfinite(timeout_s) or not 0 <= timeout_s <= 86400:
+            raise ValueError("timeout_s must be finite and in [0, 86400]")
+        if task.terminal_consumed:
+            return True
+        order = getattr(self._native, "order_staging_reuse_on_stream", None)
+        if order is None or torch.cuda.is_current_stream_capturing():
+            return False
+        try:
+            return order(task.ticket, stream, timeout_s=timeout_s)
+        finally:
+            if self._closing:
+                self.reap()
+
     def release_finished(self) -> None:
         """Retire records the executor is done with, at a step boundary."""
         self._check_error()

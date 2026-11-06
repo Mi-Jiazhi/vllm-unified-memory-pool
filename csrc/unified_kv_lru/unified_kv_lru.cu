@@ -3466,6 +3466,10 @@ class WritebackLedger {
     bool started = false;
     bool host_enqueued = false;
     bool gpu_retired = false;
+    // The next writer of this task's staging is ordered behind its copies on
+    // the device (order_staging_reuse_on_stream), so staging overlap no
+    // longer makes it a predecessor.
+    bool staging_fenced = false;
     bool ack = false;
     bool resources_released = false;
     bool failed = false;
@@ -3578,7 +3582,7 @@ class WritebackLedger {
                 old.batch.cancelled ? "inputs_retired" : "host_enqueued"};
       }
       if ((registering_plan || old.planner_owner) && !old.inputs_retired &&
-          (staging_overlaps(old.spec, spec) ||
+          ((!old.staging_fenced && staging_overlaps(old.spec, spec)) ||
            aliases(old.spec.persistent_cache, spec.source_cache) ||
            aliases(old.spec.source_cache, spec.persistent_cache))) {
         return {{}, "predecessor_pending", old.batch.ticket, "inputs_retired"};
@@ -4358,6 +4362,7 @@ class WritebackLedger {
             {"started", item.started},
             {"host_enqueued", item.host_enqueued},
             {"gpu_retired", item.gpu_retired},
+            {"staging_fenced", item.staging_fenced},
             {"ack", item.ack},
             {"resources_released", item.resources_released},
             {"terminal", item.batch.terminal},
@@ -5637,6 +5642,44 @@ class WritebackWorker {
       TORCH_CHECK(item.armed, "native writeback task still needs arm");
     }
     wait_native(ticket, "gpu_retired", remaining());
+  }
+
+  // Device-ordered counterpart of wait_staging_both_readers_done. Once the
+  // executor has enqueued the task (host_enqueued: planning, the host table
+  // patch and the copy launch are done), the only remaining staging readers
+  // are the copies on the executor stream, all before `done`. `stream` is
+  // made to wait on `done` instead of blocking the caller until it lands.
+  // Returns false, leaving the host wait to the caller, for a cancelled or
+  // failed task.
+  bool order_staging_reuse_on_stream(WritebackTicket ticket, int64_t stream,
+                                     double timeout_s = 30.0) {
+    State& s = *state_;
+    c10::cuda::CUDAGuard guard(s.device);
+    {
+      std::lock_guard<std::mutex> lock(s.mutex);
+      TORCH_CHECK(s.ledger,
+                  "order_staging_reuse_on_stream requires a bound ledger");
+      std::lock_guard<std::mutex> ledger_lock(s.ledger->mutex_);
+      const auto& item = s.ledger->task(ticket);
+      if (item.batch.cancelled || item.failed) return false;
+      if (item.gpu_retired) return true;
+      TORCH_CHECK(item.armed, "native writeback task still needs arm");
+    }
+    wait_native(ticket, "host_enqueued", timeout_s);
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.failure) return false;
+    std::lock_guard<std::mutex> ledger_lock(s.ledger->mutex_);
+    auto& item = s.ledger->task(ticket);
+    if (item.batch.cancelled || item.failed) return false;
+    if (item.gpu_retired) return true;
+    // Not yet GPU-retired, so the slot still holds this task and `done` still
+    // carries its recording: only the executor recycles slots, under s.mutex.
+    Job& job = native_job(s, ticket);
+    if (!job.native_started || !job.done_recorded) return false;
+    ukv_writeback::check_cuda(cudaStreamWaitEvent(
+        reinterpret_cast<cudaStream_t>(stream), job.done, 0));
+    item.staging_fenced = true;
+    return true;
   }
 
   void wait_native_holding_gil_for_test(WritebackTicket ticket,
@@ -10416,6 +10459,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("wait_staging_both_readers_done",
            &WritebackWorker::wait_staging_both_readers_done, py::arg("ticket"),
            py::arg("timeout_s") = 30.0,
+           py::call_guard<py::gil_scoped_release>())
+      .def("order_staging_reuse_on_stream",
+           &WritebackWorker::order_staging_reuse_on_stream, py::arg("ticket"),
+           py::arg("stream"), py::arg("timeout_s") = 30.0,
            py::call_guard<py::gil_scoped_release>())
       .def("wait_native_holding_gil_for_test",
            &WritebackWorker::wait_native_holding_gil_for_test,

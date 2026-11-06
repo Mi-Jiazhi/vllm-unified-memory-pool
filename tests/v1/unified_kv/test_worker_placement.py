@@ -1432,7 +1432,8 @@ def prepared_step_case(writeback_metadata_inputs, monkeypatch):
     from unittest.mock import Mock
 
     from vllm.models.deepseek_v4.nvidia import flashmla
-    from vllm.v1.unified_kv import config, worker_placement as wp
+    from vllm.v1.unified_kv import config
+    from vllm.v1.unified_kv import worker_placement as wp
     from vllm.v1.unified_kv import writeback_worker as ww
 
     native = wp.cpp_worker_lru_module()
@@ -1582,7 +1583,8 @@ def test_step_preparation_rejects_stale_descriptors(
 ):
     from types import SimpleNamespace as NS
 
-    from vllm.v1.unified_kv import warm_pins, worker_placement as wp
+    from vllm.v1.unified_kv import warm_pins
+    from vllm.v1.unified_kv import worker_placement as wp
 
     case = prepared_step_case
     entry = next(iter(case.entries.values()))
@@ -1769,6 +1771,8 @@ def parked_writebacks(monkeypatch):
     retired = []
     # One batch identity per partition, as if two PP phase batches had parked.
     row_maps = [{"a": 0}, {"b": 0}]
+    # Whether a ticket can hand its partition to the claiming stream.
+    stream_ordered = NS(enabled=False, retired=[])
 
     class Ticket:
         def __init__(self, partition, group):
@@ -1779,6 +1783,13 @@ def parked_writebacks(monkeypatch):
             retired.append(self.task.group_idx)
             pipeline._unpark_writeback(self)
 
+        def retire_on_stream(self):
+            if not stream_ordered.enabled:
+                return False
+            stream_ordered.retired.append(self.task.group_idx)
+            pipeline._unpark_writeback(self)
+            return True
+
     for partition, group in ((0, 19), (1, 20)):
         pipeline._park_writeback(Ticket(partition, group))
     worker = NS(
@@ -1786,7 +1797,13 @@ def parked_writebacks(monkeypatch):
     )
     monkeypatch.setattr(wp, "_ADMISSION_PIPELINE", pipeline)
     monkeypatch.setattr(ww, "get_bg_copy_worker", lambda: worker)
-    return NS(pipeline=pipeline, worker=worker, retired=retired, row_maps=row_maps)
+    return NS(
+        pipeline=pipeline,
+        worker=worker,
+        retired=retired,
+        row_maps=row_maps,
+        stream_ordered=stream_ordered,
+    )
 
 
 def test_steady_boundary_parks_writebacks_until_next_claim(parked_writebacks):
@@ -1809,6 +1826,97 @@ def test_steady_boundary_parks_writebacks_until_next_claim(parked_writebacks):
     wp.retire_deferred_writebacks()
     assert case.retired == [20, 19] and not case.pipeline._retire_deferred
     case.worker.drain.assert_called_once_with()
+
+
+def test_staging_reuse_hands_the_wait_to_the_stream(parked_writebacks, monkeypatch):
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    case = parked_writebacks
+    case.stream_ordered.enabled = True
+    wp.drain_admission_pipeline(defer_writeback_retire=True)
+    case.pipeline.retire_staging_partition(1)
+    assert case.stream_ordered.retired == [20] and case.retired == []
+    # A boundary that must see every patch keeps the host wait.
+    wp.retire_deferred_writebacks()
+    assert case.stream_ordered.retired == [20] and case.retired == [19]
+    assert not case.pipeline._parked
+    # The kill switch restores the host wait at the reuse point too.
+    monkeypatch.setattr(wp, "_STREAM_ORDERED_STAGING_REUSE", False)
+    case.pipeline._park_writeback(_ParkedTicket(case, partition=0, group=7))
+    case.pipeline.retire_staging_partition(0)
+    assert case.retired == [19, 7] and case.stream_ordered.retired == [20]
+
+
+class _ParkedTicket:
+    def __init__(self, case, partition, group):
+        from types import SimpleNamespace as NS
+
+        self.case = case
+        self.prepared = NS(staging_partition=partition)
+        self.task = NS(group_idx=group, row_map=None)
+
+    def retire(self):
+        self.case.retired.append(self.task.group_idx)
+        self.case.pipeline._unpark_writeback(self)
+
+    def retire_on_stream(self):
+        self.case.stream_ordered.retired.append(self.task.group_idx)
+        self.case.pipeline._unpark_writeback(self)
+        return True
+
+
+@pytest.mark.parametrize("outcome", ["ordered", "refused", "no_fetch"])
+def test_native_ticket_retires_on_the_claiming_stream(monkeypatch, outcome):
+    from types import SimpleNamespace
+
+    from vllm.v1.unified_kv import worker_placement as wp
+    from vllm.v1.unified_kv.staging import WorkerStagingWorkspace
+    from vllm.v1.unified_kv.writeback_worker import NativeCopyWorker
+
+    calls = []
+
+    def order(ticket, stream, timeout_s):
+        calls.append(("order", stream))
+        return outcome == "ordered"
+
+    monkeypatch.setattr(wp, "_current_raw_stream", lambda device: 77)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    worker = NativeCopyWorker()
+    worker._ledger = SimpleNamespace(incarnation=1)
+    worker._native = SimpleNamespace(order_staging_reuse_on_stream=order)
+    task = SimpleNamespace(
+        ticket=SimpleNamespace(incarnation=1, sequence=2), terminal_consumed=False,
+    )
+    worker._native_tasks[2] = task
+    pipeline = SimpleNamespace(
+        _plan_ticket=None, _unpark_writeback=lambda ticket: calls.append("unpark"),
+    )
+    prepared = SimpleNamespace(
+        admission_plan_discard=None,
+        released=False,
+        fetch_seq=None if outcome == "no_fetch" else 5,
+    )
+    provider = SimpleNamespace(
+        arena=WorkerStagingWorkspace.__new__(WorkerStagingWorkspace),
+        release_after_current_stream=lambda prepared, stream_ordered_reuse: (
+            calls.append(("release", stream_ordered_reuse))
+        ),
+    )
+    ticket = wp.AdmissionWritebackTicket(pipeline, prepared, worker, provider)
+    ticket.task = task
+    pipeline._plan_ticket = ticket
+    prepared.admission_plan_discard = ticket.discard
+    ordered = ticket.retire_on_stream(timeout_s=1)
+    assert ordered == (outcome == "ordered")
+    if outcome == "ordered":
+        assert calls == [("order", 77), "unpark", ("release", True)]
+        assert pipeline._plan_ticket is None
+        assert prepared.admission_plan_discard is None
+    else:
+        assert calls == ([("order", 77)] if outcome == "refused" else [])
+        assert pipeline._plan_ticket is ticket
+        assert prepared.admission_plan_discard == ticket.discard
+    assert worker._native_tasks[2] is task
 
 
 def test_deferred_writebacks_report_their_batches(parked_writebacks):

@@ -5165,6 +5165,64 @@ def test_s2_combined_retirement_preserves_input_and_ack_ownership(s2_native_writ
     _s1_replay_all(session.ledger)
 
 
+def test_s2_staging_reuse_orders_the_claiming_stream(s2_native_writeback):
+    session = s2_native_writeback(capacity=1)
+    if not hasattr(session.worker, "order_staging_reuse_on_stream"):
+        pytest.skip("extension predates stream-ordered staging reuse")
+    case = _s2_case(session)
+    marker = torch.zeros(1, dtype=torch.int32, device="cuda")
+    inputs, claim = torch.cuda.Stream(), torch.cuda.Stream()
+    inputs.wait_stream(torch.cuda.current_stream())
+    claim.wait_stream(torch.cuda.current_stream())
+    # Hold the copies (ordered behind inputs_ready) back on the device.
+    with torch.cuda.stream(inputs):
+        torch.cuda._sleep(2_000_000_000)
+    ticket = _s2_submit(case, inputs).ticket
+    # The copies are enqueued but not run: the host returns, the claiming
+    # stream waits.
+    assert session.worker.order_staging_reuse_on_stream(
+        ticket, claim.cuda_stream, timeout_s=5
+    )
+    state = session.ledger.task_state(ticket)
+    assert state["host_enqueued"] and state["staging_fenced"]
+    assert not state["gpu_retired"]
+    with torch.cuda.stream(claim):
+        marker.fill_(1)
+    assert not claim.query()
+    claim.synchronize()
+    assert inputs.query()
+    assert marker.item() == 1
+    session.worker.wait_native(ticket, phase="gpu_retired", timeout_s=5)
+    assert session.worker.order_staging_reuse_on_stream(
+        ticket, claim.cuda_stream, timeout_s=5
+    )
+    _s2_assert_case(case)
+    batch = _s2_result(session, ticket)
+    _s2_ack(session, batch.descriptor_slot, batch.writeback_seq).synchronize()
+    session.worker.wait_native(ticket, phase="terminal", timeout_s=5)
+    _s1_replay_all(session.ledger)
+
+
+def test_s2_staging_reuse_leaves_a_cancelled_task_to_the_host(s2_native_writeback):
+    session = s2_native_writeback(capacity=1)
+    if not hasattr(session.worker, "order_staging_reuse_on_stream"):
+        pytest.skip("extension predates stream-ordered staging reuse")
+    case = _s2_case(session)
+    session.worker.pause_for_test(True)
+    ticket = _s2_submit(case).ticket
+    session.worker.cancel_native(ticket)
+    claim = torch.cuda.Stream()
+    assert not session.worker.order_staging_reuse_on_stream(
+        ticket, claim.cuda_stream, timeout_s=5
+    )
+    assert not session.ledger.task_state(ticket)["staging_fenced"]
+    session.worker.pause_for_test(False)
+    session.worker.wait_staging_both_readers_done(ticket, timeout_s=5)
+    session.worker.wait_native(ticket, phase="terminal", timeout_s=5)
+    _s2_assert_case(case, accepted=0)
+    _s1_replay_all(session.ledger)
+
+
 def test_s2_combined_retirement_cancel_keeps_inputs_until_event(s2_native_writeback):
     session = s2_native_writeback(capacity=1)
     case = _s2_case(session)

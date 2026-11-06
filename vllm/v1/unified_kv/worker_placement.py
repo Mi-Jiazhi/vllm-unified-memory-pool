@@ -39,6 +39,7 @@ from typing import Any, NamedTuple
 import torch
 
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.v1.unified_kv.staging import WorkerStagingWorkspace
 from vllm.v1.unified_kv.warm_pins import (
     warm_pin_groups,
     warm_pin_revision,
@@ -82,6 +83,13 @@ _DRAIN_LOG_EVERY = 500
 # Kill switch for leaving a steady decode boundary's native writebacks parked
 # until the next staging reuse boundary (see drain_admission_pipeline).
 _DEFER_STEP_RETIRE = os.environ.get("UNIFIED_KV_DEFER_STEP_RETIRE", "1") == "1"
+
+# Kill switch for retiring a reused staging partition on the device: the next
+# fetch's stream waits for the parked writeback's copies instead of the model
+# thread blocking until they land (AdmissionWritebackTicket.retire_on_stream).
+_STREAM_ORDERED_STAGING_REUSE = (
+    os.environ.get("UNIFIED_KV_STREAM_ORDERED_STAGING_REUSE", "1") == "1"
+)
 
 # Kill switch for the fetch-landed ordering of the admission copies. With "0"
 # the worker falls back to ordering them behind the consuming attention (the
@@ -1162,6 +1170,32 @@ class AdmissionWritebackTicket:
             # layer's attention as well and costs the thread its run-ahead.
             self.provider.release_after_host_sync(self.prepared)
 
+    def retire_on_stream(self, timeout_s=30.0) -> bool:
+        """Release the staging partition to the current stream's next writer.
+
+        The stream waits for the copies instead of the host. Only for a
+        peer-fetch workspace event, whose next claim is published from this
+        stream; returns False, leaving the ticket parked, otherwise.
+        """
+        self._check_thread()
+        self._join_pending_submit()
+        prepared, provider = self.prepared, self.provider
+        if (
+            provider is None
+            or prepared.released
+            or prepared.fetch_seq is None
+            or not isinstance(getattr(provider, "arena", None), WorkerStagingWorkspace)
+            or not self.worker.order_staging_reuse(
+                self.task,
+                _current_raw_stream(self.worker._device),
+                timeout_s=timeout_s,
+            )
+        ):
+            return False
+        self._finish_retired()
+        provider.release_after_current_stream(prepared, stream_ordered_reuse=True)
+        return True
+
     def finish(self):
         self._check_thread()
         self._join_pending_submit()
@@ -1308,15 +1342,22 @@ class AdmissionPipeline:
         this fetch: the per-layer barrier before detect already waits for its
         layer's own previous writeback, and the ledger holds back a submission
         whose predecessor shares its layer, tables or staging.
+
+        The wait itself goes to the device where it can: the fetch claiming
+        the partition is published from the current stream, so that stream
+        waits for the copies (``retire_on_stream``) and the model thread only
+        waits until they are enqueued.
         """
         for ticket in list(self._parked.get(int(partition), ())):
-            ticket.retire()
+            if not (_STREAM_ORDERED_STAGING_REUSE and ticket.retire_on_stream()):
+                ticket.retire()
 
     def retire_parked_writebacks(self) -> None:
         """Step/teardown boundary: retire every deferred writeback."""
         self._retire_deferred = False
-        for partition in list(self._parked):
-            self.retire_staging_partition(partition)
+        for tickets in list(self._parked.values()):
+            for ticket in list(tickets):
+                ticket.retire()
 
     def retire_deferred_writebacks(self) -> None:
         """Finish the waits a deferred step boundary skipped."""
