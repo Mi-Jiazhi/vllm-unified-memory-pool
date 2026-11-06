@@ -1373,6 +1373,26 @@ def test_native_ticket_retirement_uses_one_call_and_preserves_failure(failed):
     assert worker._native_tasks[2] is task
 
 
+def test_padded_token_to_req_is_shared_by_the_layers_of_a_step(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.models.deepseek_v4.nvidia import flashmla
+
+    context = SimpleNamespace(additional_kwargs={})
+    monkeypatch.setattr(flashmla, "get_forward_context", lambda: context)
+    token_to_req = torch.tensor([0, 1, 2], dtype=torch.int32)
+    padded = flashmla._padded_token_to_req(token_to_req, 5)
+    assert padded.tolist() == [0, 1, 2, 0, 0]
+    # Another SWA group's buffer holds the step's same map.
+    assert flashmla._padded_token_to_req(token_to_req.clone(), 5) is padded
+    assert flashmla._padded_token_to_req(token_to_req, 6).tolist() == [
+        0, 1, 2, 0, 0, 0
+    ]
+    # The next step's forward context pads afresh.
+    context.additional_kwargs = {}
+    assert flashmla._padded_token_to_req(token_to_req, 6) is not padded
+
+
 @pytest.mark.parametrize("native", [False, True])
 def test_early_ready_mark_is_only_kept_for_its_consumer(monkeypatch, native):
     from types import SimpleNamespace

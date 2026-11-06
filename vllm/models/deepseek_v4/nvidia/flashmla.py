@@ -623,6 +623,26 @@ def _pad_request_sequences(swa_metadata, num_decodes, compress_ratio=1):
 _staging_rows_memo: tuple | None = None
 
 
+def _padded_token_to_req(token_to_req: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """``token_to_req`` padded to a padded CUDA-graph replay's token count.
+
+    Pads with req 0 (the req_id_per_token zero-fill convention); padded tokens
+    are is_valid == False and are skipped by detect, the fetch, and admission.
+    Every SWA group of a step holds the same token->request map in its own
+    buffer, so the forward context keeps one padded copy for all CSA layers.
+    """
+    extra = get_forward_context().additional_kwargs
+    key = (token_to_req.shape[0], num_tokens, token_to_req.device)
+    cached = extra.get("unified_kv_padded_token_to_req")
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    padded = torch.cat(
+        [token_to_req, token_to_req.new_zeros(num_tokens - token_to_req.shape[0])]
+    )
+    extra["unified_kv_padded_token_to_req"] = (key, padded)
+    return padded
+
+
 def _step_staging_rows_bound(
     seq_lens_cpu, rows_per_request, topk, page_block, compress_ratio, full_pages
 ) -> int:
@@ -2264,15 +2284,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
         token_to_req = swa_metadata.token_to_req_indices
         if token_to_req.shape[0] < num_decode_tokens:
-            # Padded CUDA-graph replay: pad with req 0 (the req_id_per_token
-            # zero-fill convention); padded tokens are is_valid == False and
-            # are skipped by detect, the fetch, and admission.
-            token_to_req = torch.cat(
-                [
-                    token_to_req,
-                    token_to_req.new_zeros(num_decode_tokens - token_to_req.shape[0]),
-                ]
-            )
+            token_to_req = _padded_token_to_req(token_to_req, num_decode_tokens)
         token_to_req = token_to_req[:num_decode_tokens]
         is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
         req_ids = attn_metadata.req_id_per_token[:num_decode_tokens]
