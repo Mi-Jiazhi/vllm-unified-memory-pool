@@ -1625,6 +1625,27 @@ def test_step_preparation_rejects_stale_descriptors(
     assert entry.shared_rows[0]["host-a"] == [10, 11, 12]
 
 
+def test_step_preparation_can_defer_to_first_layer(prepared_step_case, monkeypatch):
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    case = prepared_step_case
+    monkeypatch.setattr(wp, "_LAZY_PREPARE", True)
+    wp.prepare_unified_kv_writeback_step()
+    token, deferred = case.context.additional_kwargs["unified_kv_prepared_writeback"]
+    assert deferred is None
+    assert case.batch.call_count == 1
+    name, eager = next(iter(case.entries.items()))
+    args = (name, eager.metadata, eager.provider, eager.persistent_cache)
+    entry = wp.get_prepared_writeback_layer(*args)
+    assert entry is not None and entry is not eager
+    assert entry.request_sequences == eager.request_sequences
+    assert case.batch.call_count == 2
+    state = case.context.additional_kwargs["unified_kv_prepared_writeback"]
+    assert state[0] is token and set(state[1]) == set(case.entries)
+    assert wp.get_prepared_writeback_layer(*args) is entry
+    assert case.batch.call_count == 2
+
+
 @pytest.mark.parametrize("mode", ["profile", "microbatch", "prefill", "not_ready"])
 def test_step_preparation_skips_unsupported_forward(prepared_step_case, mode):
     from vllm.v1.unified_kv import worker_placement as wp

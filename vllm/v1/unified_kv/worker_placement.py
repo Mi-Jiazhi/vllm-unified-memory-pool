@@ -563,6 +563,17 @@ def get_prepared_writeback_layer(layer_name, metadata, provider, persistent_cach
         context, "_unified_kv_step_token", None
     ):
         return None
+    if state[1] is None:
+        # Deferred by prepare_unified_kv_writeback_step: the first layer to
+        # ask builds the step's descriptors, before any of its admissions.
+        entries = _build_writeback_step_entries(
+            context.no_compile_layers, context.attn_metadata
+        )
+        if not entries:
+            context.additional_kwargs.pop("unified_kv_prepared_writeback", None)
+            return None
+        state = (state[0], entries)
+        context.additional_kwargs["unified_kv_prepared_writeback"] = state
     entry = state[1].get(layer_name)
     if (
         entry is None
@@ -969,6 +980,10 @@ def _build_writeback_step_entries(no_compile_layers, attn_metadata) -> dict:
 # churn steals model-thread time and costs more than the overlap saves
 # (24K bs16 A/B: +0.3-1.3ms ITL).
 _ASYNC_PREPARE = os.environ.get("UNIFIED_KV_WRITEBACK_ASYNC_PREPARE", "0") == "1"
+# Set UNIFIED_KV_WRITEBACK_LAZY_PREPARE=1 to build the step's writeback
+# descriptors at the first layer that uses them instead of before the
+# forward, so the build overlaps the GPU running the layers ahead of it.
+_LAZY_PREPARE = os.environ.get("UNIFIED_KV_WRITEBACK_LAZY_PREPARE", "0") == "1"
 # Set UNIFIED_KV_WRITEBACK_ASYNC_SUBMIT=0 to run the per-layer native
 # writeback submission on the model thread (A/B and debugging).
 _ASYNC_SUBMIT = os.environ.get("UNIFIED_KV_WRITEBACK_ASYNC_SUBMIT", "1") == "1"
@@ -1068,9 +1083,16 @@ def prepare_unified_kv_writeback_step() -> None:
         return
     global _pending_writeback_prepare
     pending, _pending_writeback_prepare = _pending_writeback_prepare, None
+    token = getattr(context, "_unified_kv_step_token", None)
+    if token is None:
+        token = object()
+        context._unified_kv_step_token = token
+    if _LAZY_PREPARE and pending is None:
+        context.additional_kwargs["unified_kv_prepared_writeback"] = (token, None)
+        return
     entries = None
     if pending is not None:
-        token, thread, slot = pending
+        pending_metadata, thread, slot = pending
         thread.join()
         if slot.get("error") is not None:
             # The inline rerun below deterministically raises the same error
@@ -1081,17 +1103,13 @@ def prepare_unified_kv_writeback_step() -> None:
                 "async Unified KV writeback prepare failed; retrying inline",
                 exc_info=slot["error"],
             )
-        elif token is context.attn_metadata:
+        elif pending_metadata is context.attn_metadata:
             entries = _bind_writeback_step_cohorts(slot.get("cohorts", []))
     if entries is None:
         entries = _build_writeback_step_entries(
             context.no_compile_layers, context.attn_metadata
         )
     if entries:
-        token = getattr(context, "_unified_kv_step_token", None)
-        if token is None:
-            token = object()
-            context._unified_kv_step_token = token
         context.additional_kwargs["unified_kv_prepared_writeback"] = (token, entries)
 
 
