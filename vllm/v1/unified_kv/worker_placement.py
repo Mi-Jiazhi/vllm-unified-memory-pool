@@ -1211,8 +1211,9 @@ class AdmissionPipeline:
     of that partition), giving the copies N-1 extra layers of cover.
     """
 
-    # Set when a steady decode step boundary left the trailing layers'
-    # writebacks parked; the next reuse boundary retires all of them.
+    # Set when the last step boundary, a steady decode one, left the trailing
+    # layers' writebacks parked. Each retires at the reuse of its own staging
+    # partition, like any parked writeback.
     _retire_deferred = False
 
     def __init__(self, worker_lru) -> None:
@@ -1302,14 +1303,12 @@ class AdmissionPipeline:
 
         Called before a fetch claims that partition: the arena refuses to
         re-own a partition whose previous event was not released, so this is
-        both the wait and the release point.
+        both the wait and the release point. Writebacks parked on other
+        partitions, a deferred step boundary's included, are no dependency of
+        this fetch: the per-layer barrier before detect already waits for its
+        layer's own previous writeback, and the ledger holds back a submission
+        whose predecessor shares its layer, tables or staging.
         """
-        if self._retire_deferred:
-            # The first reuse boundary after a deferred step boundary stands in
-            # for it: every submission of this step comes after a claim, so no
-            # group's next writeback is planned before its previous one retires.
-            self.retire_deferred_writebacks()
-            return
         for ticket in list(self._parked.get(int(partition), ())):
             ticket.retire()
 
@@ -2618,9 +2617,10 @@ def drain_admission_pipeline(*, defer_writeback_retire: bool = False) -> bool:
 
     ``defer_writeback_retire`` is for a boundary that reassigns no block-table
     row (a steady decode step). The trailing layers' native writebacks then
-    stay parked for the next staging reuse boundary instead of a host wait
-    here; each layer's detect still waits for its own previous writeback
-    (``drain_pending_remaps``). Returns whether they were left parked.
+    stay parked until a fetch reuses their staging partitions instead of a
+    host wait here; each layer's detect still waits for its own previous
+    writeback (``drain_pending_remaps``). Returns whether they were left
+    parked.
     """
     assert_no_pending_admission_plan()
     deferred = defer_writeback_retire and _writeback_retire_deferrable()

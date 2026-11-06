@@ -1797,15 +1797,18 @@ def test_steady_boundary_parks_writebacks_until_next_claim(parked_writebacks):
     assert case.retired == [] and case.pipeline._retire_deferred
     case.worker.drain.assert_not_called()
     assert wp.deferred_writeback_groups() == {19, 20}
-    # Whichever partition the next fetch claims, every deferred writeback
-    # retires before that fetch can submit.
+    # A fetch waits only for the writebacks reading the partition it claims.
     case.pipeline.retire_staging_partition(1)
-    assert sorted(case.retired) == [19, 20]
-    assert not case.pipeline._parked and not case.pipeline._retire_deferred
-    case.worker.drain.assert_called_once_with()
-    assert wp.deferred_writeback_groups() == set()
+    assert case.retired == [20]
+    case.worker.drain.assert_not_called()
+    assert wp.deferred_writeback_groups() == {19}
+    case.pipeline.retire_staging_partition(0)
+    assert case.retired == [20, 19]
+    assert not case.pipeline._parked
+    # A commit or dummy run that must see every patch still waits for all.
     wp.retire_deferred_writebacks()
-    assert sorted(case.retired) == [19, 20]
+    assert case.retired == [20, 19] and not case.pipeline._retire_deferred
+    case.worker.drain.assert_called_once_with()
 
 
 def test_deferred_writebacks_report_their_batches(parked_writebacks):

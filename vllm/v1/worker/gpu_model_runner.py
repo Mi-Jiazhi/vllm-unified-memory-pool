@@ -1606,8 +1606,8 @@ class GPUModelRunner(
         Under the cadence a step's requests come back pp_size steps later, so
         a single persistent batch would swap out all of its rows every step.
         Phase batches keep their own host rows between turns but share the
-        device block tables and slot mappings, whose addresses CUDA graphs and
-        the native patch paths hold; see ``_claim_device_block_tables``.
+        device block tables and slot mappings, whose addresses CUDA graphs
+        hold; see ``_claim_device_block_tables``.
         """
         ring = getattr(self, "_pp_token_ring", None)
         if (
