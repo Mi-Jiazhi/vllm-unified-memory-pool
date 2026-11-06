@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -593,6 +593,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 common_attn_metadata.query_start_loc[: num_decodes + 1],
                 out=self.decode_lens_buffer[:num_decodes],
             )
+            self._decode_lens_layout = self._steady_decode_lens_layout(
+                query_start_loc_cpu, num_decodes
+            )
             decode_lens = self.decode_lens_buffer[:num_decodes]
             decode_lens_cpu = torch.diff(
                 common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
@@ -675,6 +678,18 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         return attn_metadata
 
+    steady_decode_refresh_multi_layout: ClassVar[bool] = True
+    # What decode_lens_buffer holds; see _steady_decode_lens_layout.
+    _decode_lens_layout: tuple[int, int] | None = None
+
+    @staticmethod
+    def _steady_decode_lens_layout(
+        query_start_loc_cpu: torch.Tensor, num_decodes: int
+    ) -> tuple[int, int]:
+        """Decode lengths of a single-token decode batch: one per real request
+        and zero for the padded ones after them."""
+        return num_decodes, int(query_start_loc_cpu[num_decodes])
+
     def supports_steady_decode_refresh(
         self, metadata: DeepseekV32IndexerMetadata
     ) -> bool:
@@ -695,7 +710,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         """Relaunch the seq_lens-dependent kernels of a single-token decode build.
 
         Decode lengths and the native-path tensor views depend only on the
-        unchanged query layout.
+        unchanged query layout; the lengths are rewritten if another layout
+        overwrote them.
         """
         cm = common_attn_metadata
         if cm.block_table_by_layer is not None:
@@ -703,6 +719,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         decode = metadata.decode
         assert decode is not None
         num_decodes = metadata.num_decodes
+        layout = self._steady_decode_lens_layout(cm.query_start_loc_cpu, num_decodes)
+        if layout != self._decode_lens_layout:
+            torch.diff(
+                cm.query_start_loc[: num_decodes + 1],
+                out=self.decode_lens_buffer[:num_decodes],
+            )
+            self._decode_lens_layout = layout
         slot_mapping = metadata.slot_mapping
         if self.compress_ratio > 1:
             slot_mapping = get_compressed_slot_mapping(

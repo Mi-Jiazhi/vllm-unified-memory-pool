@@ -1822,3 +1822,72 @@ def test_get_slot_mappings_reuses_prepared_padding(
     if encoder_only:
         assert (by_group[2][:num_tokens] == 0).all()
         assert (by_group[2][num_tokens:] == -1).all()
+
+
+def test_pp_phase_batches_keep_rows_between_turns():
+    from vllm.v1.worker.gpu_input_batch import CachedRequestState
+
+    def phase_batch() -> InputBatch:
+        return InputBatch(
+            max_num_reqs=4,
+            max_model_len=64,
+            max_num_batched_tokens=16,
+            device=torch.device("cpu"),
+            vocab_size=32,
+            block_sizes=[16],
+            kernel_block_sizes=[16],
+        )
+
+    batches = [phase_batch(), phase_batch()]
+    batches[1].block_table.share_device_buffers(batches[0].block_table)
+    runner = object.__new__(GPUModelRunner)
+    runner._pp_phase_batches = batches
+    runner._pp_device_batch = batches[0]
+    runner.input_batch = batches[0]
+    runner._unified_kv_worker_lru = None
+    runner.requests = {}
+    for batch, req_ids in zip(batches, (("a0", "a1"), ("b0", "b1"))):
+        for i, req_id in enumerate(req_ids):
+            runner.requests[req_id] = CachedRequestState(
+                req_id=req_id,
+                prompt_token_ids=[1, 2, 3],
+                sampling_params=SamplingParams(),
+                pooling_params=None,
+                mm_features=[],
+                block_ids=([10 * len(runner.requests) + i],),
+                generator=None,
+                num_computed_tokens=3,
+                output_token_ids=[4],
+            )
+            batch.add_request(runner.requests[req_id])
+        batch.condense()
+        batch.refresh_metadata()
+
+    def step(*req_ids: str, preempted: tuple[str, ...] = ()) -> InputBatch:
+        scheduler_output = _schedule_cached_requests(
+            req_ids=list(req_ids),
+            num_scheduled_tokens={req_id: 1 for req_id in req_ids},
+            new_token_ids=[],
+            num_computed_tokens=[4] * len(req_ids),
+            num_output_tokens=[1] * len(req_ids),
+        )
+        scheduler_output.preempted_req_ids = set(preempted)
+        GPUModelRunner._select_pp_phase_batch(runner, scheduler_output)
+        return runner.input_batch
+
+    assert step("b0", "b1") is batches[1]
+    # The batch taking over the shared device rows re-uploads all of its own.
+    GPUModelRunner._claim_device_block_tables(runner)
+    assert runner._pp_device_batch is batches[1]
+    assert batches[1].block_table[0]._dirty_start == 0
+    assert step("a0", "a1") is batches[0]
+    assert set(batches[1].req_id_to_index) == {"b0", "b1"}
+    # A request scheduled in the other phase's turn moves, row parked.
+    assert step("a0", "a1", "b1") is batches[0]
+    assert set(batches[1].req_id_to_index) == {"b0"}
+    assert runner.requests["b1"].parked_block_rows is not None
+    # A preempted request leaves its phase batch even when it is not current.
+    assert step("a0", "a1", preempted=("b0",)) is batches[0]
+    assert not batches[1].req_id_to_index
+    # New requests go to the emptier batch.
+    assert step("n0") is batches[1]

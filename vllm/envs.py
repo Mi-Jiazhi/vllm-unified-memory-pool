@@ -264,6 +264,7 @@ if TYPE_CHECKING:
     VLLM_USE_V2_MODEL_RUNNER: bool | None = None
     VLLM_PP_SKIP_FINISHING_BROADCAST: bool = True
     VLLM_V1_PP_DECODE_CADENCE: bool = False
+    VLLM_PP_PHASE_BATCHES: bool = True
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
@@ -1889,6 +1890,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_V1_PP_DECODE_CADENCE": lambda: bool(
         int(os.getenv("VLLM_V1_PP_DECODE_CADENCE", "0"))
     ),
+    # With VLLM_V1_PP_DECODE_CADENCE: keep one persistent batch per cadence
+    # phase instead of parking and restoring the other phases' rows each step.
+    "VLLM_PP_PHASE_BATCHES": lambda: bool(int(os.getenv("VLLM_PP_PHASE_BATCHES", "1"))),
     # Log model inspection after loading.
     # If enabled, logs a transformers-style hierarchical view of the model
     # with quantization methods and attention backends.
@@ -2137,6 +2141,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_GC_DISABLE_FULL_COLLECTIONS",
         "VLLM_PP_SKIP_FINISHING_BROADCAST",
         "VLLM_V1_PP_DECODE_CADENCE",
+        "VLLM_PP_PHASE_BATCHES",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",

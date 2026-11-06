@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import weakref
+from collections import OrderedDict
 from copy import copy
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -314,7 +315,11 @@ def _make_metadata_runner():
         max_model_len=256,
         device=torch.device("cpu"),
         _get_unified_kv_worker_lru=lambda: None,
+        _get_unified_kv_token_buffer=lambda: None,
         _get_encoder_seq_lens=lambda *args, **kwargs: (None, None),
+        _steady_decode_attn_plans=OrderedDict(),
+        _steady_decode_plan_capacity=1,
+        _steady_decode_last_layout=None,
     )
     return runner, builders
 
@@ -470,6 +475,7 @@ def test_runner_initialize_rebuilds_cache_after_replacing_input_buffers(monkeypa
     runner.may_reinitialize_input_batch = Mock(side_effect=replace_input_buffers)
     runner._configure_incremental_block_table_commit = Mock()
     runner.initialize_kv_cache_tensors = Mock(return_value={})
+    runner._initialize_swa_decode_groups = Mock()
     module = "vllm.v1.worker.gpu_model_runner"
     monkeypatch.setattr(f"{module}.initialize_mamba_ssu_backend", Mock())
     monkeypatch.setattr(
@@ -591,8 +597,13 @@ def _make_steady_runner():
         groups[0].get_metadata_builder = Mock(return_value=builder)
     runner = object.__new__(GPUModelRunner)
     runner.__dict__.update(fake.__dict__)
-    runner._steady_decode_attn_plan = None
     return runner, builders
+
+
+def _plan(runner):
+    plans = list(runner._steady_decode_attn_plans.values())
+    assert len(plans) <= 1
+    return plans[0] if plans else None
 
 
 def _steady_step(runner, **overrides):
@@ -622,7 +633,7 @@ def _build_counts(builders):
 def test_steady_decode_refreshes_an_unchanged_layout_without_rebuilding():
     runner, builders = _make_steady_runner()
     first = _steady_step(runner)
-    assert runner._steady_decode_attn_plan is not None
+    assert _plan(runner) is not None
     counts = _build_counts(builders)
     _advance_decode(runner)
     second = _steady_step(runner)
@@ -671,12 +682,12 @@ def test_steady_decode_rebuilds_when_the_layout_changes(change):
     else:
         # e.g. a dummy run: it may not reuse and must drop the plan.
         _steady_step(runner, steady_decode_reuse=False)
-        assert runner._steady_decode_attn_plan is None
+        assert _plan(runner) is None
     counts = _build_counts(builders)
     _steady_step(runner, **kwargs)
     assert _build_counts(builders) == [counts[0] + 2, 0, counts[2] + 1]
     assert all(not b.refresh_calls for b in builders)
-    assert (runner._steady_decode_attn_plan is None) == (change == "prefill")
+    assert (_plan(runner) is None) == (change == "prefill")
 
 
 def test_steady_decode_falls_back_to_a_full_build_when_a_refresh_declines():
@@ -688,14 +699,58 @@ def test_steady_decode_falls_back_to_a_full_build_when_a_refresh_declines():
     metadata = _steady_step(runner)
     assert _build_counts(builders) == [counts[0] + 2, 0, counts[2] + 1]
     assert metadata["layer2"].max_seq_len == 15
-    assert runner._steady_decode_attn_plan is not None
+    assert _plan(runner) is not None
+
+
+class _MultiLayoutBuilder(_RefreshingBuilder):
+    steady_decode_refresh_multi_layout = True
+
+
+@pytest.mark.parametrize("multi_layout", [False, True])
+def test_steady_decode_keeps_a_plan_per_cadence_layout(multi_layout):
+    runner, builders = _make_steady_runner()
+    if multi_layout:
+        builders = [_MultiLayoutBuilder() for _ in builders]
+        for groups, builder in zip(runner.attn_groups, builders):
+            groups[0].get_metadata_builder = Mock(return_value=builder)
+    runner._steady_decode_plan_capacity = 2
+    token_buffer = Mock()
+    runner._get_unified_kv_token_buffer = lambda: token_buffer
+    for req_id, generation in (("c", 3), ("d", 5), ("e", 2), ("f", 4)):
+        runner.requests[req_id] = SimpleNamespace(request_generation=generation)
+
+    def use(*req_ids):
+        runner.input_batch.req_ids[:] = req_ids
+        runner.input_batch.req_id_to_index.clear()
+        runner.input_batch.req_id_to_index.update(
+            {req_id: i for i, req_id in enumerate(req_ids)}
+        )
+
+    # Two cadence phases take turns.
+    _steady_step(runner)
+    use("c", "d")
+    _steady_step(runner)
+    assert len(runner._steady_decode_attn_plans) == 2
+    counts = _build_counts(builders)
+    use("a", "b")
+    metadata = _steady_step(runner)
+    assert (_build_counts(builders) == counts) == multi_layout
+    assert metadata["layer0"].unified_kv_request_ids == ("a", "b", None)
+    token_buffer.sync_rows.assert_called_with(["a", "b"])
+    # A third layout evicts the least recently used one.
+    use("e", "f")
+    _steady_step(runner)
+    assert [layout[3] for layout in runner._steady_decode_attn_plans] == [
+        ("a", "b"),
+        ("e", "f"),
+    ]
 
 
 def test_steady_decode_needs_every_builder_to_support_refresh():
     runner, builders = _make_steady_runner()
     builders[2].supported = False
     _steady_step(runner)
-    assert runner._steady_decode_attn_plan is None
+    assert _plan(runner) is None
     _steady_step(runner)
     assert all(not b.refresh_calls for b in builders)
 
@@ -734,7 +789,7 @@ def test_steady_decode_needs_in_place_writers_to_own_their_tables(writer):
         builders[2] = _TableWritingBuilder()
         runner.attn_groups[2][0].get_metadata_builder = Mock(return_value=builders[2])
     _steady_step(runner)
-    assert (runner._steady_decode_attn_plan is None) == writer
+    assert (_plan(runner) is None) == writer
 
 
 def test_steady_decode_renulls_padding_rows_each_step():

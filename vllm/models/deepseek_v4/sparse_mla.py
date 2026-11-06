@@ -211,6 +211,8 @@ class DeepseekV4FlashMLAMetadataBuilder(
     # collected while referenced, so its address cannot be recycled by a
     # later, different tensor.
     _req_id_cache_key: ClassVar[torch.Tensor | None] = None
+    # The req_id_per_token values the shared buffer holds (zeros past them).
+    _req_id_cache_value: ClassVar[np.ndarray | None] = None
     # Stacked C4A family compressed slot mapping: one shared buffer per
     # device, filled by a single grouped kernel launch per step for all
     # sibling per-layer groups (P1 group stacking). See
@@ -342,6 +344,8 @@ class DeepseekV4FlashMLAMetadataBuilder(
             backend_name=DeepseekV4FlashMLABackend.get_name(),
         )
 
+    steady_decode_refresh_multi_layout: ClassVar[bool] = True
+
     def supports_steady_decode_refresh(
         self, metadata: DeepseekV4FlashMLAMetadata
     ) -> bool:
@@ -357,15 +361,19 @@ class DeepseekV4FlashMLAMetadataBuilder(
         metadata: DeepseekV4FlashMLAMetadata,
         common_attn_metadata: CommonAttentionMetadata,
         step_objects: dict[tuple[str, int], Any],
-    ) -> DeepseekV4FlashMLAMetadata:
+    ) -> DeepseekV4FlashMLAMetadata | None:
         """Relaunch the position-dependent kernels of ``build``.
 
-        ``req_id_per_token`` depends only on the unchanged query layout.
+        ``req_id_per_token`` depends only on the unchanged query layout, but
+        another layout may have refilled the shared buffer since.
         """
         cm = common_attn_metadata
         if cm.block_table_by_layer is not None:
             cm = cm.for_layer(self.layer_names[0])
         self._assert_remote_pages_handled(cm)
+        req_id_per_token = self._shared_req_id_per_token(cm, cm.num_actual_tokens)
+        if req_id_per_token.data_ptr() != metadata.req_id_per_token.data_ptr():
+            return None
         changes: dict[str, Any] = {"max_seq_len": cm.max_seq_len}
         if self.compress_ratio > 1:
             changes["slot_mapping"] = self._compressed_slot_mapping(
@@ -394,6 +402,7 @@ class DeepseekV4FlashMLAMetadataBuilder(
         All per-layer groups in one step build from shallow copies of the
         same CommonAttentionMetadata, so ``cm.query_start_loc_cpu`` is the
         same object for every group; identity of that object is the step key.
+        A step whose values match the buffer's skips the upload.
         """
         cls = type(self)
         buffer = cls._shared_req_id_buffers.get(self.device.index)
@@ -407,18 +416,23 @@ class DeepseekV4FlashMLAMetadataBuilder(
                 device=self.device,
             )
             cls._shared_req_id_buffers[self.device.index] = buffer
-            cls._req_id_cache_key = None  # realloc invalidated the contents
+            # realloc invalidated the contents
+            cls._req_id_cache_key = None
+            cls._req_id_cache_value = None
         if cls._req_id_cache_key is not cm.query_start_loc_cpu:
             starts = np.asarray(cm.query_start_loc_cpu, dtype=np.int32)
             seg_lengths = np.diff(starts)
             req_id_per_token = np.repeat(
                 np.arange(seg_lengths.shape[0], dtype=np.int32), seg_lengths
             )
-            # Zero-fill for cudagraphs
-            buffer.fill_(0)
-            buffer[: req_id_per_token.shape[0]].copy_(
-                np_to_pinned_tensor(req_id_per_token), non_blocking=True
-            )
+            cached = cls._req_id_cache_value
+            if cached is None or not np.array_equal(cached, req_id_per_token):
+                # Zero-fill for cudagraphs
+                buffer.fill_(0)
+                buffer[: req_id_per_token.shape[0]].copy_(
+                    np_to_pinned_tensor(req_id_per_token), non_blocking=True
+                )
+                cls._req_id_cache_value = req_id_per_token
             cls._req_id_cache_key = cm.query_start_loc_cpu
         return buffer[:num_tokens]
 

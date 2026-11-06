@@ -779,6 +779,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             prefill_swa_lens=prefill_swa_lens,
         )
 
+    # The decode group recomputes every member's buffers whenever the query
+    # layout object changes, which it does every step.
+    steady_decode_refresh_multi_layout: ClassVar[bool] = True
+
     def supports_steady_decode_refresh(
         self, metadata: DeepseekSparseSWAMetadata
     ) -> bool:

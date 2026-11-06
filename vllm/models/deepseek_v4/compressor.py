@@ -135,10 +135,13 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
     # and slot mapping; the token->request map is shared per step.
     supports_update_block_table = True
     steady_decode_refresh_writes_block_table = True
+    steady_decode_refresh_multi_layout = True
     # (query_start_loc_cpu, num_reqs, pinned token->request map) of the
     # latest build. Builders of different specs in one step see the same
     # query_start_loc_cpu object, so its identity keys the step.
     _host_token_to_req: ClassVar[tuple[torch.Tensor, int, torch.Tensor] | None] = None
+    # The host map last uploaded into this builder's token_to_req_indices.
+    _token_to_req_src: torch.Tensor | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -165,6 +168,7 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         )
         token_to_req_indices = self.token_to_req_indices[: x.shape[0]]
         token_to_req_indices.copy_(x, non_blocking=True)
+        self._token_to_req_src = x
         return CompressorMetadata(
             block_table=common_attn_metadata.block_table_tensor.clamp_(min=0),
             slot_mapping=common_attn_metadata.slot_mapping,
@@ -184,7 +188,12 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         ):
             return cached[2]
         query_lens = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
-        x = torch.repeat_interleave(torch.arange(num_reqs), query_lens).pin_memory()
+        x = torch.repeat_interleave(torch.arange(num_reqs), query_lens)
+        # An equal map keeps its object, so per-builder uploads can be skipped.
+        if cached is not None and torch.equal(cached[2], x):
+            x = cached[2]
+        else:
+            x = x.pin_memory()
         CompressorMetadataBuilder._host_token_to_req = (
             query_start_loc_cpu,
             num_reqs,
@@ -223,11 +232,21 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         metadata: CompressorMetadata,
         common_attn_metadata: CommonAttentionMetadata,
         step_objects: dict[tuple[str, int], Any],
-    ) -> CompressorMetadata:
+    ) -> CompressorMetadata | None:
         """Re-clamp the block table; the token->request map is unchanged.
 
-        The clamps of all groups run as one launch after the last group.
+        The clamps of all groups run as one launch after the last group. The
+        builder owning the map re-uploads it if another layout overwrote it.
         """
+        token_to_req_indices = metadata.token_to_req_indices
+        if token_to_req_indices.data_ptr() == self.token_to_req_indices.data_ptr():
+            cm = common_attn_metadata
+            x = self._token_to_req_host(cm.query_start_loc_cpu, cm.num_reqs)
+            if x is not self._token_to_req_src:
+                if x.shape[0] != token_to_req_indices.shape[0]:
+                    return None
+                token_to_req_indices.copy_(x, non_blocking=True)
+                self._token_to_req_src = x
         defer_step_work(step_objects, _clamp_block_tables, metadata.block_table)
         return CompressorMetadata(
             block_table=metadata.block_table,

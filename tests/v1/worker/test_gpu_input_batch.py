@@ -655,6 +655,36 @@ def test_patch_while_parked_makes_block_ids_authoritative():
     assert _row(input_batch, req) == [10, 55, 77, 13]
 
 
+@pytest.mark.cpu_test
+def test_shared_device_block_tables_keep_own_host_rows():
+    def tables() -> MultiGroupBlockTable:
+        return MultiGroupBlockTable(
+            max_num_reqs=4,
+            max_model_len=128,
+            max_num_batched_tokens=8,
+            pin_memory=False,
+            device=torch.device("cpu"),
+            block_sizes=[16] * 3,
+            kernel_block_sizes=[16] * 3,
+            max_num_blocks=[8] * 3,
+            stacked_group_families=[[1, 2]],
+        )
+
+    owner, other = tables(), tables()
+    other.share_device_buffers(owner)
+    for mine, theirs in zip(other.block_tables, owner.block_tables):
+        assert mine.block_table.gpu.data_ptr() == theirs.block_table.gpu.data_ptr()
+        assert mine.slot_mapping.gpu.data_ptr() == theirs.slot_mapping.gpu.data_ptr()
+        assert mine.block_table.cpu.data_ptr() != theirs.block_table.cpu.data_ptr()
+    owner.add_row(([1], [2], [3]), 0)
+    owner.commit_block_table(1)
+    other.add_row(([7], [8], [9]), 0)
+    other.commit_block_table(1)
+    # The device rows hold the last committer's; host rows stay separate.
+    assert [t.block_table.gpu[0, 0].item() for t in owner.block_tables] == [7, 8, 9]
+    assert [t.block_table.cpu[0, 0].item() for t in owner.block_tables] == [1, 2, 3]
+
+
 def test_parked_hybrid_row_restores_kernel_blocks():
     input_batch = _park_batch(block_size=32, kernel_block_size=16)
     req = _park_request("parked", [3, 4])

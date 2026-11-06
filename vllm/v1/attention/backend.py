@@ -759,6 +759,10 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
     # Such writes may be deferred past later groups' refreshes, so the runner
     # refreshes only if no other builder class shares that table.
     steady_decode_refresh_writes_block_table: ClassVar[bool] = False
+    # Whether refresh_steady_decode stays correct when builds or refreshes of
+    # other batch layouts ran since ``metadata`` was produced, i.e. it does not
+    # rely on builder-owned buffers still holding this layout's contents.
+    steady_decode_refresh_multi_layout: ClassVar[bool] = False
 
     @abstractmethod
     def __init__(
@@ -862,8 +866,10 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
         """Rebuild ``metadata`` for a decode step with an unchanged batch layout.
 
         ``metadata`` is this builder's result for the same KV cache group at
-        the previous step with the same requests, order, token counts and
-        padding, and ``common_attn_metadata`` is the group's input to that
+        the last step with the same requests, order, token counts and
+        padding. Unless ``steady_decode_refresh_multi_layout`` is set, no
+        other layout was built or refreshed since. ``common_attn_metadata``
+        is the group's input to that
         result with this step's ``query_start_loc_cpu``, ``max_seq_len`` and
         ``unified_kv_computed_starts``. Implementations return a new object
         equal to what a full build would return now, relaunching the device

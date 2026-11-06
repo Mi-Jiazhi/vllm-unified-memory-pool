@@ -34,7 +34,7 @@ def test_builders_of_one_step_share_the_host_map():
     assert first.tolist() == [0, 1, 1, 3, 3, 3]
 
 
-def test_new_step_recomputes_even_with_equal_contents():
+def test_new_step_recomputes_the_host_map():
     step_one = torch.tensor([0, 1, 2], dtype=torch.int32)
     first = CompressorMetadataBuilder._token_to_req_host(step_one, 2)
     # The runner slices a fresh query_start_loc_cpu view every step, after
@@ -45,6 +45,31 @@ def test_new_step_recomputes_even_with_equal_contents():
     assert second is not first
     assert second.tolist() == [0, 1, 1, 1]
     assert first.tolist() == [0, 1]
+    # A later step with the same map keeps its object.
+    third = CompressorMetadataBuilder._token_to_req_host(step_two.clone(), 2)
+    assert third is second
+
+
+def test_steady_decode_refresh_restores_a_map_another_layout_overwrote():
+    builder = _make_builder()
+    table = torch.zeros((4, 2), dtype=torch.int32)
+
+    def common(starts, num_reqs):
+        return SimpleNamespace(
+            block_table_by_layer=None,
+            query_start_loc_cpu=torch.tensor(starts, dtype=torch.int32),
+            num_reqs=num_reqs,
+            block_table_tensor=table[:num_reqs],
+            slot_mapping=torch.zeros(num_reqs, dtype=torch.int64),
+        )
+
+    # Three decodes padded to four, then another layout's build in between.
+    first = builder.build(0, common([0, 1, 2, 3, 3], 4))
+    builder.build(0, common([0, 2, 3], 2))
+    assert builder.token_to_req_indices[:3].tolist() == [0, 0, 1]
+    refreshed = builder.refresh_steady_decode(first, common([0, 1, 2, 3, 3], 4), {})
+    assert refreshed is not None
+    assert refreshed.token_to_req_indices.tolist() == [0, 1, 2]
 
 
 def _make_builder(cls=CompressorMetadataBuilder):

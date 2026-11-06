@@ -244,6 +244,24 @@ class BlockTable:
             self.dcp_rank = 0
         self.cp_kv_cache_interleave_size = cp_kv_cache_interleave_size
 
+    def share_device_buffers(self, owner: "BlockTable") -> None:
+        """Use ``owner``'s device table and slot mapping; host rows stay own."""
+        if self.stack_family is not None:
+            assert self.stack_group_idx is not None
+            assert self.stack_family.block_buffer is not None
+            assert self.stack_family.slot_buffer is not None
+            self.block_table = _StackedBufferView(
+                self.stack_family.block_buffer, self.stack_group_idx
+            )
+            self.slot_mapping = _StackedBufferView(
+                self.stack_family.slot_buffer, self.stack_group_idx
+            )
+        else:
+            assert owner.stack_family is None
+            self.block_table.gpu = owner.block_table.gpu
+            self.slot_mapping.gpu = owner.slot_mapping.gpu
+        self.mark_dirty()
+
     def append_row(
         self,
         block_ids: list[int],
@@ -756,6 +774,26 @@ class MultiGroupBlockTable:
                 table.block_size,
             )
         self._slot_mapping_metadata.copy_to_gpu()
+
+    def share_device_buffers(self, owner: "MultiGroupBlockTable") -> None:
+        """Back the device side with ``owner``'s buffers, keeping own host rows.
+
+        The device rows then hold whichever table committed last, so a table
+        must ``mark_dirty`` every row before committing after the other one.
+        """
+        for family, owner_family in zip(
+            self.stacked_families, owner.stacked_families, strict=True
+        ):
+            assert family.group_indices == owner_family.group_indices
+            assert family.block_buffer is not None
+            assert owner_family.block_buffer is not None
+            family.block_buffer.gpu = owner_family.block_buffer.gpu
+            family.slot_buffer = owner_family.slot_buffer
+        for table, owner_table in zip(
+            self.block_tables, owner.block_tables, strict=True
+        ):
+            table.share_device_buffers(owner_table)
+        self.refresh_slot_mapping_metadata()
 
     def append_row(self, block_ids: tuple[list[int], ...], row_idx: int) -> None:
         for i, block_table in enumerate(self.block_tables):

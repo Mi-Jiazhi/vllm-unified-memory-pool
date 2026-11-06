@@ -8,7 +8,7 @@ import os
 import threading
 import time
 from bisect import bisect_left
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import copy, deepcopy
@@ -464,6 +464,8 @@ class _SteadyDecodeAttnPlan(NamedTuple):
     layers: list[tuple[str, int]]
     padding_fills: list[torch.Tensor]
     padding_groups: list[int]
+    # Whether every builder can refresh after other layouts' builds.
+    multi_layout: bool
 
 
 class GPUModelRunner(
@@ -581,7 +583,18 @@ class GPUModelRunner(
         self._attention_metadata_static_cache: _AttentionMetadataStaticCache | None = (
             None
         )
-        self._steady_decode_attn_plan: _SteadyDecodeAttnPlan | None = None
+        # Static caches of the PP phase batches by id(), when they are in use.
+        self._pp_phase_static_caches: (
+            dict[int, _AttentionMetadataStaticCache] | None
+        ) = None
+        # Least recently used first, keyed by layout. More than one only under
+        # the PP decode cadence, where pp_size layouts take turns.
+        self._steady_decode_attn_plans: OrderedDict[tuple, _SteadyDecodeAttnPlan] = (
+            OrderedDict()
+        )
+        self._steady_decode_plan_capacity = 1
+        # Layout of the last attention metadata built or refreshed, or None.
+        self._steady_decode_last_layout: tuple | None = None
         # ((block tables, kv cache config, num_tokens_padded), by group, by layer)
         self._slot_mappings_cache: tuple | None = None
         # self.kv_cache_config: KVCacheConfig
@@ -703,8 +716,14 @@ class GPUModelRunner(
         self._pp_token_ring: PPTokenRing | None = None
         # Ring step at which each request was last scheduled.
         self._pp_last_scheduled_step: dict[str, int] = {}
+        # One persistent batch per cadence phase (see _init_pp_phase_batches);
+        # self.input_batch is the current step's. Empty when not in use.
+        self._pp_phase_batches: list[InputBatch] = []
+        # The phase batch whose rows the shared device block tables hold.
+        self._pp_device_batch: InputBatch | None = None
         if self.vllm_config.use_v1_pp_decode_cadence:
             self._pp_token_ring = PPTokenRing(self.device)
+            self._steady_decode_plan_capacity = self._pp_token_ring.pp_size
             logger.info_once(
                 "PP decode cadence: each request decodes every %d steps.",
                 self._pp_token_ring.pp_size,
@@ -1056,15 +1075,17 @@ class GPUModelRunner(
         self.late_interaction_runner.clear()
 
     def post_kv_cache_wake_up(self) -> None:
-        self._attention_metadata_static_cache = None
-        self._steady_decode_attn_plan = None
+        GPUModelRunner._reset_attention_metadata_caches(self)
         self._slot_mappings_cache = None
         self.init_fp8_kv_scales()
-        self.input_batch.block_table.refresh_slot_mapping_metadata()
+        batches = getattr(self, "_pp_phase_batches", None) or [self.input_batch]
+        batches[0].block_table.refresh_slot_mapping_metadata()
+        for table in batches[0].block_table.block_tables:
+            table.mark_dirty()
+        for input_batch in batches[1:]:
+            input_batch.block_table.share_device_buffers(batches[0].block_table)
         for group in getattr(self, "_swa_decode_groups", ()):
             group.refresh()
-        for table in self.input_batch.block_table.block_tables:
-            table.mark_dirty()
 
     @torch.inference_mode()
     def init_fp8_kv_scales(self) -> None:
@@ -1523,11 +1544,12 @@ class GPUModelRunner(
         request = self.requests.get(req_id)
         if request is None:
             return
-        req_index = self.input_batch.req_id_to_index.get(req_id)
-        if req_index is None:
+        input_batch = self._batch_holding(req_id)
+        if input_batch is None:
             self.input_batch.sync_parked_block_ids(request)
             return
-        block_tables = self.input_batch.block_table.block_tables
+        req_index = input_batch.req_id_to_index[req_id]
+        block_tables = input_batch.block_table.block_tables
         for group_idx, row in enumerate(request.block_ids):
             if group_idx >= len(block_tables):
                 break
@@ -1545,6 +1567,122 @@ class GPUModelRunner(
             # Decode growth can leave the Python list longer than the committed
             # row; keep that tail, only the table-backed prefix is authoritative.
             row[:num_blocks] = live
+
+    def _batch_holding(self, req_id: str) -> InputBatch | None:
+        """The persistent batch with a row for ``req_id``, if any."""
+        for input_batch in getattr(self, "_pp_phase_batches", None) or (
+            self.input_batch,
+        ):
+            if req_id in input_batch.req_id_to_index:
+                return input_batch
+        return None
+
+    def _init_pp_phase_batches(self) -> None:
+        """Give each PP decode cadence phase its own persistent batch.
+
+        Under the cadence a step's requests come back pp_size steps later, so
+        a single persistent batch would swap out all of its rows every step.
+        Phase batches keep their own host rows between turns but share the
+        device block tables and slot mappings, whose addresses CUDA graphs and
+        the native patch paths hold; see ``_claim_device_block_tables``.
+        """
+        ring = getattr(self, "_pp_token_ring", None)
+        if (
+            ring is None
+            or not envs.VLLM_PP_PHASE_BATCHES
+            or self.is_pooling_model
+            or self.lora_config is not None
+            or not self._unified_kv_drain_at_step_start
+        ):
+            return
+        base = self.input_batch
+        base_tables = base.block_table.block_tables
+        logits_processors = self.model_config.logits_processors
+        custom_logitsprocs: Sequence[str | type[LogitsProcessor]] = (
+            tuple(logits_processors) if logits_processors is not None else ()
+        )
+        batches = [base]
+        for _ in range(ring.pp_size - 1):
+            input_batch = InputBatch(
+                max_num_reqs=base.max_num_reqs,
+                max_model_len=base.max_model_len,
+                max_num_batched_tokens=base.max_num_batched_tokens,
+                device=self.device,
+                vocab_size=base.vocab_size,
+                block_sizes=self._init_block_sizes,
+                kernel_block_sizes=self._init_kernel_block_sizes,
+                max_num_blocks_per_req=[
+                    table.max_num_blocks_per_req // table.blocks_per_kv_block
+                    for table in base_tables
+                ],
+                stacked_group_families=getattr(self, "_init_stacked_families", None),
+                logitsprocs=build_logitsprocs(
+                    self.vllm_config,
+                    self.device,
+                    PIN_MEMORY,
+                    self.is_pooling_model,
+                    custom_logitsprocs,
+                ),
+                logitsprocs_need_output_token_ids=(
+                    base.logitsprocs_need_output_token_ids
+                ),
+                num_spec_tokens=self.num_spec_tokens,
+                is_pooling_model=self.is_pooling_model,
+                cp_kv_cache_interleave_size=(
+                    self.parallel_config.cp_kv_cache_interleave_size
+                ),
+                reasoning_config=self.vllm_config.reasoning_config,
+            )
+            input_batch.block_table.share_device_buffers(base.block_table)
+            for table, base_table in zip(
+                input_batch.block_table.block_tables, base_tables, strict=True
+            ):
+                table.set_incremental_commit(base_table.incremental_commit)
+            batches.append(input_batch)
+        self._pp_phase_batches = batches
+        self._pp_device_batch = base
+        self._pp_phase_static_caches = {}
+        logger.info_once("PP decode cadence: %d phase batches.", len(batches))
+
+    def _select_pp_phase_batch(self, scheduler_output: "SchedulerOutput") -> None:
+        """Make current the phase batch already holding most of this step.
+
+        The step's requests that other phase batches hold leave them, keeping
+        their block-table rows unless they were preempted or resumed.
+        """
+        scheduled = scheduler_output.num_scheduled_tokens
+        batches = self._pp_phase_batches
+        overlaps = [
+            sum(req_id in input_batch.req_id_to_index for req_id in scheduled)
+            for input_batch in batches
+        ]
+        current = max(
+            range(len(batches)), key=lambda i: (overlaps[i], -batches[i].num_reqs)
+        )
+        self.input_batch = batches[current]
+        preempted_req_ids = scheduler_output.preempted_req_ids or ()
+        resumed_req_ids = scheduler_output.scheduled_cached_reqs.resumed_req_ids
+        for i, input_batch in enumerate(batches):
+            if i == current or not overlaps[i] and not preempted_req_ids:
+                continue
+            to_park: list[CachedRequestState] = []
+            for req_id in list(input_batch.req_id_to_index):
+                if req_id in preempted_req_ids or req_id in resumed_req_ids:
+                    self._snapshot_unified_kv_block_ids(req_id)
+                    input_batch.remove_request(req_id)
+                elif req_id in scheduled:
+                    to_park.append(self.requests[req_id])
+            input_batch.park_requests(to_park)
+
+    def _claim_device_block_tables(self) -> None:
+        """Have the next commit upload every row of the current phase batch if
+        the shared device block tables hold another phase batch's rows."""
+        device_batch = getattr(self, "_pp_device_batch", None)
+        if device_batch is None or device_batch is self.input_batch:
+            return
+        for table in self.input_batch.block_table.block_tables:
+            table.mark_dirty()
+        self._pp_device_batch = self.input_batch
 
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Callable | None:
         """Update the cached states and the persistent batch with the scheduler
@@ -1596,7 +1734,11 @@ class GPUModelRunner(
         # distinct requests - clearing the cached states for the first request
         # and handling the second as a new request.
         for req_id in scheduler_output.finished_req_ids:
-            self.input_batch.remove_request(req_id)
+            input_batch = self._batch_holding(req_id)
+            if input_batch is not None:
+                input_batch.remove_request(req_id)
+        if self._pp_phase_batches:
+            self._select_pp_phase_batch(scheduler_output)
 
         # Zero GPU memory for freshly allocated cache blocks to prevent
         # stale NaN/data from corrupting attention or SSM computation.
@@ -1622,6 +1764,13 @@ class GPUModelRunner(
         # that they get cleared from the persistent batch before being re-scheduled
         # in the normal resumed request path.
         unscheduled_req_ids = cached_req_ids - (scheduled_req_ids - resumed_req_ids)
+        if self._pp_phase_batches:
+            # The scheduler resends the token ids of a request that missed its
+            # cadence turn: take the re-add path, which reads them.
+            unscheduled_req_ids |= (
+                cached_req_ids
+                & scheduler_output.scheduled_cached_reqs.all_token_ids.keys()
+            )
         # NOTE(woosuk): The persistent batch optimization assumes that
         # consecutive batches contain mostly the same requests. If batches
         # have low request overlap (e.g., alternating between two distinct
@@ -2040,7 +2189,9 @@ class GPUModelRunner(
         NOTE: prompt_token_ids includes intermediate output tokens - tokens
         previously generated but now are input context (part of the prompt).
         """
-        self.input_batch.remove_request(req_id)
+        input_batch = self._batch_holding(req_id)
+        if input_batch is not None:
+            input_batch.remove_request(req_id)
         req_state = self.requests[req_id]
 
         req_state.prompt_token_ids = new_req_data.prompt_token_ids
@@ -2376,6 +2527,7 @@ class GPUModelRunner(
             self._table_reads_done_armed = True
 
     def _commit_block_table(self, num_reqs: int) -> None:
+        GPUModelRunner._claim_device_block_tables(self)
         block_table = self.input_batch.block_table
         stream = self._table_commit_stream
         if stream is None or not self._table_reads_done_armed:
@@ -2732,15 +2884,34 @@ class GPUModelRunner(
             spec_decode_metadata,
         )
 
+    def _reset_attention_metadata_caches(self) -> None:
+        self._attention_metadata_static_cache = None
+        if getattr(self, "_pp_phase_static_caches", None) is not None:
+            self._pp_phase_static_caches = {}
+        GPUModelRunner._clear_steady_decode_attn_plans(self)
+
+    def _clear_steady_decode_attn_plans(self) -> None:
+        self._steady_decode_attn_plans = OrderedDict()
+        self._steady_decode_last_layout = None
+
     def _get_attention_metadata_static_cache(self) -> _AttentionMetadataStaticCache:
+        def current(cache: _AttentionMetadataStaticCache | None) -> bool:
+            return (
+                cache is not None
+                and cache.input_batch is self.input_batch
+                and cache.kv_cache_config is self.kv_cache_config
+                and cache.attn_groups is self.attn_groups
+            )
+
         cache = getattr(self, "_attention_metadata_static_cache", None)
-        if (
-            cache is not None
-            and cache.input_batch is self.input_batch
-            and cache.kv_cache_config is self.kv_cache_config
-            and cache.attn_groups is self.attn_groups
-        ):
+        if current(cache):
             return cache
+        phase_caches = getattr(self, "_pp_phase_static_caches", None)
+        if phase_caches is not None:
+            cache = phase_caches.get(id(self.input_batch))
+            if current(cache):
+                self._attention_metadata_static_cache = cache
+                return cache
 
         block_tables: list[
             tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
@@ -2806,6 +2977,8 @@ class GPUModelRunner(
             stacked_family_candidates,
         )
         self._attention_metadata_static_cache = cache
+        if phase_caches is not None:
+            phase_caches[id(self.input_batch)] = cache
         return cache
 
     def _build_attention_metadata(
@@ -2880,19 +3053,27 @@ class GPUModelRunner(
                 request_ids,
                 tuple(self.requests[r].request_generation for r in request_ids),
             )
-            plan = self._steady_decode_attn_plan
+            plans = self._steady_decode_attn_plans
+            plan = plans.pop(steady_layout, None)
             if (
                 plan is not None
                 and plan.static_cache is static_cache
                 and plan.worker_lru is self._get_unified_kv_worker_lru()
-                and plan.layout == steady_layout
+                and (
+                    plan.multi_layout
+                    or self._steady_decode_last_layout == steady_layout
+                )
             ):
                 refreshed = self._refresh_steady_decode_attn_metadata(
                     plan, num_reqs, num_reqs_padded, max_seq_len
                 )
                 if refreshed is not None:
+                    plans[steady_layout] = plan
+                    self._steady_decode_last_layout = steady_layout
                     return refreshed, None
-        self._steady_decode_attn_plan = None
+        else:
+            GPUModelRunner._clear_steady_decode_attn_plans(self)
+        self._steady_decode_last_layout = steady_layout
         steady_entries: list[
             tuple[AttentionMetadataBuilder, Any, CommonAttentionMetadata]
         ] = []
@@ -3529,7 +3710,12 @@ class GPUModelRunner(
             if entry is None:
                 return
             layers.append((layer_name, entry))
-        self._steady_decode_attn_plan = _SteadyDecodeAttnPlan(
+        multi_layout = all(
+            getattr(builder, "steady_decode_refresh_multi_layout", False)
+            for builder, _, _ in entries
+        )
+        plans = self._steady_decode_attn_plans
+        plans[layout] = _SteadyDecodeAttnPlan(
             static_cache,
             self._get_unified_kv_worker_lru(),
             layout,
@@ -3537,7 +3723,10 @@ class GPUModelRunner(
             layers,
             padding_fills,
             padding_groups,
+            multi_layout,
         )
+        while len(plans) > self._steady_decode_plan_capacity:
+            plans.popitem(last=False)
 
     def _refresh_steady_decode_attn_metadata(
         self,
@@ -3549,7 +3738,8 @@ class GPUModelRunner(
         """This step's metadata from ``plan``, or None if it needs a full build.
 
         Mirrors the full build's per-step side effects: padding rows are
-        re-nulled, since the next commit restores them from the host table.
+        re-nulled, since the next commit restores them from the host table,
+        and the token buffer's row map follows the batch rows.
         """
         query_start_loc_cpu = self.query_start_loc.cpu[: num_reqs_padded + 1]
         computed_starts = tuple(
@@ -3560,6 +3750,9 @@ class GPUModelRunner(
         block_table = self.input_batch.block_table
         for kv_cache_gid in plan.padding_groups:
             block_table[kv_cache_gid].mark_dirty(num_reqs, num_reqs_padded)
+        token_buffer = self._get_unified_kv_token_buffer()
+        if token_buffer is not None:
+            token_buffer.sync_rows(self.input_batch.req_ids[:num_reqs])
         step_objects: dict[tuple[str, int], Any] = {}
         refreshed = []
         for builder, metadata, cm in plan.entries:
@@ -5214,8 +5407,11 @@ class GPUModelRunner(
             for group in self.kv_cache_config.kv_cache_groups
         )
         if cacheable:
+            # Phase batches share the first one's device slot mappings.
             cache_key = (
-                self.input_batch.block_table,
+                (getattr(self, "_pp_phase_batches", None) or [self.input_batch])[
+                    0
+                ].block_table,
                 self.kv_cache_config,
                 num_tokens_padded,
             )
@@ -7211,7 +7407,7 @@ class GPUModelRunner(
                 scales with context length.
         """
         # Dummy batches reuse the persistent input and metadata buffers.
-        self._steady_decode_attn_plan = None
+        self._clear_steady_decode_attn_plans()
         mm_config = self.vllm_config.model_config.multimodal_config
         if mm_config and mm_config.mm_encoder_only:
             # The current dummy run only covers LM execution, so we can skip it.
@@ -7382,6 +7578,7 @@ class GPUModelRunner(
                     )
 
                     retire_deferred_writebacks()
+                self._claim_device_block_tables()
                 self.input_batch.block_table.commit_block_table(num_reqs_padded)
 
                 pad_attn = cudagraph_runtime_mode == CUDAGraphMode.FULL
@@ -8000,8 +8197,7 @@ class GPUModelRunner(
         if hasattr(self, "cross_layers_kv_cache"):
             self.cross_layers_kv_cache = None
             self.cross_layers_attn_backend = None
-        self._attention_metadata_static_cache = None
-        self._steady_decode_attn_plan = None
+        GPUModelRunner._reset_attention_metadata_caches(self)
         self._slot_mappings_cache = None
         self._swa_decode_groups: list[DeepseekSparseSWADecodeGroup] = []
         if hasattr(self, "attn_groups"):
@@ -9081,8 +9277,13 @@ class GPUModelRunner(
             kv_cache_config: Configuration for the KV cache, including the KV
             cache size of each layer
         """
-        self._attention_metadata_static_cache = None
-        self._steady_decode_attn_plan = None
+        phase_batches = getattr(self, "_pp_phase_batches", None)
+        if phase_batches:
+            self.input_batch = phase_batches[0]
+        self._pp_phase_batches = []
+        self._pp_device_batch = None
+        self._pp_phase_static_caches = None
+        GPUModelRunner._reset_attention_metadata_caches(self)
         self._slot_mappings_cache = None
         self._swa_decode_groups = []
         kv_cache_config = deepcopy(kv_cache_config)
@@ -9110,6 +9311,7 @@ class GPUModelRunner(
         # Reinitialize need to after initialize_attn_backend
         self.may_reinitialize_input_batch(kv_cache_config, kernel_block_sizes)
         self._configure_incremental_block_table_commit()
+        GPUModelRunner._init_pp_phase_batches(self)
         self._get_attention_metadata_static_cache()
         kv_caches = self.initialize_kv_cache_tensors(
             kv_cache_config, kernel_block_sizes
