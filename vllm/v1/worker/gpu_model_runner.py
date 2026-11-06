@@ -250,6 +250,9 @@ AttnMetadataDict: TypeAlias = dict[str, AttentionMetadata]
 PerLayerAttnMetadata: TypeAlias = list[AttnMetadataDict] | AttnMetadataDict
 
 
+_ASYNC_COPY_EVENT_POOL: list[torch.Event] = []
+
+
 # Wrapper for ModelRunnerOutput to support overlapped execution.
 class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
     def __init__(
@@ -266,7 +269,11 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         self._invalid_req_indices = invalid_req_indices
 
         # Event on the copy stream so we can synchronize the non-blocking copy.
-        self.async_copy_ready_event = torch.Event()
+        # With VLLM_STEP_EVENT_POOL it returns to the pool after get_output(),
+        # unless the input batch retains it (the runner clears _event_pool).
+        self._event_pool = _ASYNC_COPY_EVENT_POOL if envs.VLLM_STEP_EVENT_POOL else None
+        pool = self._event_pool
+        self.async_copy_ready_event = pool.pop() if pool else torch.Event()
 
         # Keep a reference to the device tensor to avoid it being
         # deallocated until we finish copying it to the host.
@@ -301,6 +308,8 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         """
         max_gen_len = self.sampled_token_ids_cpu.shape[-1]
         self.async_copy_ready_event.synchronize()
+        if self._event_pool is not None:
+            self._event_pool.append(self.async_copy_ready_event)
 
         # Release the device tensors once the copy has completed.
         del self._logprobs_tensors
@@ -6410,6 +6419,11 @@ class GPUModelRunner(
                 async_output.sampled_token_ids_cpu,
                 async_output.async_copy_ready_event,
             )
+            if (
+                self.input_batch.async_copy_ready_event
+                is async_output.async_copy_ready_event
+            ):
+                async_output._event_pool = None
 
         if self._pp_token_ring is not None and not self._pp_sampled_tokens_unused:
             self._pp_token_ring.put(
@@ -6507,6 +6521,8 @@ class GPUModelRunner(
 
         input_batch = self.input_batch
         if not rows:
+            if entry is not None and entry.ready is not None:
+                ring.recycle(entry.ready)
             input_batch.prev_sampled_token_ids = None
             input_batch.prev_req_id_to_index = None
             input_batch.sampled_token_ids_cpu = None
@@ -6515,6 +6531,7 @@ class GPUModelRunner(
         assert entry is not None
         if entry.ready is not None:
             torch.cuda.current_stream().wait_event(entry.ready)
+            ring.recycle(entry.ready)
         input_batch.prev_sampled_token_ids = entry.token_ids
         input_batch.prev_req_id_to_index = rows
         input_batch.sampled_token_ids_cpu = entry.token_ids_cpu

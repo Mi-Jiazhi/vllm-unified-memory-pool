@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm import envs
 from vllm.distributed.parallel_state import get_pp_group
 
 
@@ -67,6 +68,9 @@ class PPTokenRing:
         # Its own communicator, so the broadcast never queues behind the
         # stage-to-stage activation transfers on the PP device group.
         self.group = pp.make_sibling_device_group(group_desc="pp_sampled_tokens")
+        self._free_events: list[torch.Event] | None = (
+            [] if envs.VLLM_STEP_EVENT_POOL else None
+        )
 
     def advance(self) -> PPSampledTokens | None:
         """Start a scheduler step; return the entry of step ``step - pp_size``.
@@ -101,6 +105,16 @@ class PPTokenRing:
                 (num_reqs, 1), dtype=torch.int32, device=self.device
             )
             torch.distributed.broadcast(token_ids, src=self.last_rank, group=self.group)
-            ready = self.stream.record_event()
+            free = self._free_events
+            if free is None:
+                ready = self.stream.record_event()
+            else:
+                ready = free.pop() if free else torch.cuda.Event()
+                ready.record(self.stream)
             token_ids.record_stream(main_stream)
         return token_ids, ready
+
+    def recycle(self, event: torch.Event) -> None:
+        """Return a ``receive`` event once a stream wait on it is enqueued."""
+        if self._free_events is not None:
+            self._free_events.append(event)

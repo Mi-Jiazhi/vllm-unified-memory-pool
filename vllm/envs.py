@@ -267,6 +267,7 @@ if TYPE_CHECKING:
     VLLM_PP_PHASE_BATCHES: bool = True
     VLLM_PP_DECODE_PHASE_BALANCE: bool = True
     VLLM_PP_ASYNC_METADATA: bool = False
+    VLLM_STEP_EVENT_POOL: bool = False
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
@@ -1905,6 +1906,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PP_ASYNC_METADATA": lambda: bool(
         int(os.getenv("VLLM_PP_ASYNC_METADATA", "0"))
     ),
+    # Reuse the CUDA events the model thread records every step (async output
+    # copy, PP sampled-token receive) instead of creating and destroying them;
+    # both calls take a driver lock that other threads' CUDA calls contend.
+    "VLLM_STEP_EVENT_POOL": lambda: bool(int(os.getenv("VLLM_STEP_EVENT_POOL", "0"))),
     # Log model inspection after loading.
     # If enabled, logs a transformers-style hierarchical view of the model
     # with quantization methods and attention backends.
@@ -2156,6 +2161,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_PP_PHASE_BATCHES",
         "VLLM_PP_DECODE_PHASE_BALANCE",
         "VLLM_PP_ASYNC_METADATA",
+        "VLLM_STEP_EVENT_POOL",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",
