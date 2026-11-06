@@ -169,6 +169,150 @@ def test_grouped_compressed_slot_mapping_matches_per_group():
         assert (grouped_out[g][num_tokens:] == -1).all()
 
 
+def test_deferred_compressed_slot_mappings_match_per_group():
+    from vllm.v1.attention.backends.mla.compressor_utils import (
+        defer_compressed_slot_mapping,
+    )
+    from vllm.v1.attention.backends.utils import flush_step_work
+
+    torch.manual_seed(0)
+    rng = np.random.RandomState(2)
+    qsl, _, seq_lens, num_tokens = _make_batch(rng)
+    step_objects: dict = {}
+    expected, deferred = [], []
+    for group in range(NUM_GROUPS):
+        compress_ratio, clamp = (4, False) if group % 2 else (128, True)
+        storage_block_size = 2 if compress_ratio == 128 else BLOCK_SIZE // 4
+        table = torch.randint(
+            -1, 1024, (NUM_REQS + 2, MAX_PAGES), dtype=torch.int32, device="cuda"
+        )[:NUM_REQS]
+        expected.append(
+            get_compressed_slot_mapping(
+                num_tokens,
+                qsl,
+                seq_lens,
+                table.clamp(min=0) if clamp else table,
+                storage_block_size,
+                compress_ratio,
+                out=torch.full((MAX_TOKENS,), 5, dtype=torch.int64, device="cuda"),
+            )._base
+        )
+        out = torch.full((MAX_TOKENS,), 9, dtype=torch.int64, device="cuda")
+        view = defer_compressed_slot_mapping(
+            step_objects,
+            num_tokens,
+            qsl,
+            seq_lens,
+            table,
+            storage_block_size,
+            compress_ratio,
+            out,
+            clamp=clamp,
+        )
+        assert view.data_ptr() == out.data_ptr() and view.shape == (num_tokens,)
+        deferred.append(out)
+    # Nothing runs until the step's deferred work is flushed.
+    assert all((out == 9).all() for out in deferred)
+    flush_step_work(step_objects)
+    for group in range(NUM_GROUPS):
+        assert torch.equal(deferred[group], expected[group]), f"group {group}"
+
+
+def test_deferred_c128a_decode_topk_matches_per_group(monkeypatch):
+    from vllm.v1.attention.backends.utils import flush_step_work
+
+    torch.manual_seed(0)
+    num_tokens, max_compressed, block_size = 6, 64, 2
+    monkeypatch.setattr(
+        sparse_mla,
+        "split_decodes_and_prefills",
+        lambda cm, decode_threshold: (num_tokens, 0, num_tokens, 0),
+    )
+    positions = torch.tensor(
+        [5, 127, 128, 900, 4000, 8191], dtype=torch.int64, device="cuda"
+    )
+    token_to_req = torch.tensor([0, 1, 2, 3, 4, 5], dtype=torch.int32, device="cuda")
+    groups = []
+    for _ in range(3):
+        table = torch.randint(
+            0, 500, (num_tokens + 2, 40), dtype=torch.int32, device="cuda"
+        )
+        slot_mapping = torch.randint(0, 9, (num_tokens,), device="cuda")
+        slot_mapping[1] = -1
+        groups.append((table, slot_mapping))
+
+    def buffers():
+        return (
+            torch.full((16, max_compressed), 3, dtype=torch.int32, device="cuda"),
+            torch.full((16,), 3, dtype=torch.int32, device="cuda"),
+        )
+
+    step_objects: dict = {}
+    expected, deferred = [], []
+    for table, slot_mapping in groups:
+        ref_global, ref_lens = buffers()
+        sparse_mla.build_c128a_topk_metadata(
+            positions,
+            128,
+            num_tokens,
+            token_to_req,
+            table[:num_tokens],
+            block_size,
+            slot_mapping,
+            ref_global,
+            ref_lens,
+            torch.empty((16, max_compressed), dtype=torch.int32, device="cuda"),
+            max_compressed_tokens=max_compressed,
+        )
+        expected.append((ref_global, ref_lens))
+        builder = SimpleNamespace(
+            kv_cache_spec=SimpleNamespace(block_size=block_size * 128),
+            compress_ratio=128,
+            reorder_batch_threshold=1,
+            c128a_max_compressed=max_compressed,
+        )
+        builder.c128a_global_decode_buffer, builder.c128a_decode_lens_buffer = buffers()
+        cm = SimpleNamespace(
+            positions=positions,
+            block_table_tensor=table[:num_tokens],
+            slot_mapping=slot_mapping,
+        )
+        fields = DeepseekV4FlashMLAMetadataBuilder._build_c128a_metadata(
+            builder, cm, token_to_req, step_objects
+        )
+        assert fields["c128a_global_decode_topk_indices"].shape == (
+            num_tokens,
+            1,
+            max_compressed,
+        )
+        deferred.append(
+            (builder.c128a_global_decode_buffer, builder.c128a_decode_lens_buffer)
+        )
+    flush_step_work(step_objects)
+    for (ref_global, ref_lens), (got_global, got_lens) in zip(expected, deferred):
+        assert torch.equal(got_global[:num_tokens], ref_global[:num_tokens])
+        assert torch.equal(got_lens[:num_tokens], ref_lens[:num_tokens])
+
+
+def test_batched_row_zeroer_clears_only_the_padding_rows():
+    from vllm.v1.worker.block_table import batched_row_zeroer
+
+    tables = [
+        torch.full((6, 5 + i), 7, dtype=torch.int32, device="cuda") for i in range(3)
+    ]
+    family = torch.full((3, 6, 4), 7, dtype=torch.int32, device="cuda")
+    views = [table[:4][2:4] for table in tables] + [family[:, :4][:, 2:]]
+    zero = batched_row_zeroer(views)
+    zero()
+    for table in [*tables, *family]:
+        assert (table[2:4] == 0).all()
+        assert (table[:2] == 7).all() and (table[4:] == 7).all()
+    # Other views fall back to zeroing one by one.
+    cpu = torch.full((4, 3), 7, dtype=torch.int32)
+    batched_row_zeroer([cpu[1:3]])()
+    assert cpu[1:3].eq(0).all() and cpu[0].eq(7).all() and cpu[3].eq(7).all()
+
+
 def _make_multi_group_block_table(
     families, num_groups=NUM_GROUPS, kernel_block_size=BLOCK_SIZE
 ):

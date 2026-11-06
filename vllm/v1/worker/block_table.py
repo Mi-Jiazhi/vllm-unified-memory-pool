@@ -1270,3 +1270,50 @@ def _compute_slot_mapping_all_groups_kernel(
         slot_ids = block_numbers * block_size + local_block_offsets
         slot_ids = tl.where(is_local, slot_ids, PAD_ID)
         tl.store(slot_mapping_ptr + offsets, slot_ids, mask=mask)
+
+
+@triton.jit
+def _zero_rows_kernel(descriptors_ptr, BLOCK_SIZE: tl.constexpr):
+    descriptor = descriptors_ptr + tl.program_id(0) * 4
+    row = tl.program_id(1)
+    if row >= tl.load(descriptor + 2).to(tl.int64):
+        return
+    table_ptr = tl.load(descriptor).to(tl.pointer_type(tl.int32))
+    row_ptr = table_ptr + row * tl.load(descriptor + 1).to(tl.int64)
+    num_cols = tl.load(descriptor + 3).to(tl.int64)
+    for start in range(0, num_cols, BLOCK_SIZE):
+        offsets = start + tl.arange(0, BLOCK_SIZE)
+        tl.store(row_ptr + offsets, 0, mask=offsets < num_cols)
+
+
+def batched_row_zeroer(views: Sequence[torch.Tensor]):
+    """A callable zeroing every view in one launch.
+
+    Each view is a 2D range of int32 table rows, or a 3D stack of such ranges,
+    with contiguous rows. The descriptors capture the views' addresses once;
+    the callable keeps the views alive. Other views zero one by one.
+    """
+    views = list(views)
+    rows = []
+    for view in views:
+        if (
+            not view.is_cuda
+            or view.dtype != torch.int32
+            or view.dim() not in (2, 3)
+            or view.stride(-1) != 1
+        ):
+            return lambda: [view.zero_() for view in views]
+        for plane in view.unsqueeze(0) if view.dim() == 2 else view:
+            if plane.numel():
+                rows.append(
+                    (plane.data_ptr(), plane.stride(0), plane.shape[0], plane.shape[1])
+                )
+    if not rows:
+        return lambda: None
+    descriptors = torch.tensor(rows, dtype=torch.uint64).to(views[0].device)
+    grid = (len(rows), max(num_rows for _, _, num_rows, _ in rows))
+
+    def zero(views=views) -> None:
+        _zero_rows_kernel[grid](descriptors, BLOCK_SIZE=1024)
+
+    return zero

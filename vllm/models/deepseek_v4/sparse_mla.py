@@ -24,10 +24,12 @@ from vllm.v1.attention.backend import (
     assert_no_unhandled_remote_pages,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import (
+    defer_compressed_slot_mapping,
     get_compressed_slot_mapping,
     get_compressed_slot_mapping_grouped,
 )
 from vllm.v1.attention.backends.utils import (
+    defer_step_work,
     replace_metadata,
     split_decodes_and_prefills,
 )
@@ -377,10 +379,12 @@ class DeepseekV4FlashMLAMetadataBuilder(
         changes: dict[str, Any] = {"max_seq_len": cm.max_seq_len}
         if self.compress_ratio > 1:
             changes["slot_mapping"] = self._compressed_slot_mapping(
-                cm, cm.num_actual_tokens
+                cm, cm.num_actual_tokens, step_objects
             )
         if self.compress_ratio == 128:
-            c128a_fields = self._build_c128a_metadata(cm, metadata.req_id_per_token)
+            c128a_fields = self._build_c128a_metadata(
+                cm, metadata.req_id_per_token, step_objects
+            )
             changes.update(
                 c128a_global_decode_topk_indices=c128a_fields.get(
                     "c128a_global_decode_topk_indices"
@@ -440,10 +444,25 @@ class DeepseekV4FlashMLAMetadataBuilder(
         self,
         cm: CommonAttentionMetadata,
         num_tokens: int,
+        step_objects: dict[tuple[str, int], Any] | None = None,
     ) -> torch.Tensor:
+        """``step_objects``: a steady-decode refresh, which batches the
+        per-group kernels of every non-stacked group into one launch."""
         stacked = self._stacked_compressed_slot_mapping(cm, num_tokens)
         if stacked is not None:
             return stacked
+        if step_objects is not None:
+            return defer_compressed_slot_mapping(
+                step_objects,
+                cm.num_actual_tokens,
+                cm.query_start_loc,
+                cm.seq_lens,
+                cm.block_table_tensor,
+                int(self.kv_cache_spec.storage_block_size),
+                self.compress_ratio,
+                self.compressed_slot_mapping_buffer,
+                clamp=True,
+            )
         return get_compressed_slot_mapping(
             cm.num_actual_tokens,
             cm.query_start_loc,
@@ -553,8 +572,13 @@ class DeepseekV4FlashMLAMetadataBuilder(
         self,
         cm: CommonAttentionMetadata,
         req_id_per_token: torch.Tensor,
+        step_objects: dict[tuple[str, int], Any] | None = None,
     ) -> dict[str, torch.Tensor | None]:
-        """Pre-compute C128A topk indices for DeepseekV4 (compress_ratio >= 128)."""
+        """Pre-compute C128A topk indices for DeepseekV4 (compress_ratio >= 128).
+
+        ``step_objects``: a steady-decode refresh, whose decode-only kernels of
+        every C128A group run as one launch at the step's flush.
+        """
         # Must match SWA's decode split (no `require_uniform=True`) so
         # `c128a_global_decode_topk_indices.shape[0]` lines up with q in
         # `_forward_decode`. The per-token C128A kernel handles non-uniform
@@ -574,6 +598,41 @@ class DeepseekV4FlashMLAMetadataBuilder(
             "positions is required for C128A metadata build"
         )
         block_size = self.kv_cache_spec.block_size // self.compress_ratio
+        if step_objects is not None and num_prefill_tokens == 0:
+            global_decode_buffer = self.c128a_global_decode_buffer
+            decode_lens_buffer = self.c128a_decode_lens_buffer
+            block_table = cm.block_table_tensor[:num_decodes]
+            slot_mapping = cm.slot_mapping
+            assert block_table.stride(1) == 1 and slot_mapping.dtype == torch.int64
+            row = (
+                global_decode_buffer.data_ptr(),
+                global_decode_buffer.stride(0),
+                decode_lens_buffer.data_ptr(),
+                block_table.data_ptr(),
+                block_table.stride(0),
+                slot_mapping.data_ptr(),
+                block_size,
+                self.c128a_max_compressed,
+            )
+            # The tensors ride along so their memory outlives the flush.
+            defer_step_work(
+                step_objects,
+                _flush_c128a_decode_topk,
+                (
+                    cm.positions,
+                    req_id_per_token,
+                    num_decode_tokens,
+                    self.compress_ratio,
+                    row,
+                    (block_table, slot_mapping),
+                ),
+            )
+            return {
+                "c128a_global_decode_topk_indices": global_decode_buffer[
+                    :num_decode_tokens
+                ].view(num_decode_tokens, 1, -1),
+                "c128a_decode_topk_lens": decode_lens_buffer[:num_decode_tokens],
+            }
         global_decode, decode_lens, prefill_local = build_c128a_topk_metadata(
             cm.positions[:num_total],
             self.compress_ratio,
@@ -717,3 +776,88 @@ def _build_c128a_topk_metadata_kernel(
                 tl.where(offset < num_compressed, offset, -1),
                 mask=mask,
             )
+
+
+@triton.jit
+def _c128a_decode_topk_batched_kernel(
+    positions_ptr,
+    token_to_req_indices_ptr,
+    compress_ratio,
+    # [num_groups, 8] uint64: global decode, its row stride, decode lens,
+    # block table, its row stride, slot mapping, block size, max compressed
+    descriptors_ptr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    # The decode branch of _build_c128a_topk_metadata_kernel, one program per
+    # (token, group).
+    token_idx = tl.program_id(0)
+    descriptor = descriptors_ptr + tl.program_id(1) * 8
+    global_decode_ptr = tl.load(descriptor).to(tl.pointer_type(tl.int32))
+    global_decode_stride = tl.load(descriptor + 1).to(tl.int64)
+    decode_lens_ptr = tl.load(descriptor + 2).to(tl.pointer_type(tl.int32))
+    block_table_ptr = tl.load(descriptor + 3).to(tl.pointer_type(tl.int32))
+    block_table_stride = tl.load(descriptor + 4).to(tl.int64)
+    slot_mapping_ptr = tl.load(descriptor + 5).to(tl.pointer_type(tl.int64))
+    block_size = tl.load(descriptor + 6).to(tl.int64)
+    max_compressed_tokens = tl.load(descriptor + 7).to(tl.int64)
+
+    position = tl.load(positions_ptr + token_idx)
+    num_compressed = tl.minimum((position + 1) // compress_ratio, max_compressed_tokens)
+    is_valid_token = tl.load(slot_mapping_ptr + token_idx) >= 0
+    req_idx = tl.load(token_to_req_indices_ptr + token_idx).to(tl.int64)
+    count = tl.zeros((), dtype=tl.int32)
+    for i in range(0, max_compressed_tokens, BLOCK_SIZE):
+        offset = i + tl.arange(0, BLOCK_SIZE)
+        mask = offset < max_compressed_tokens
+        is_valid = offset < num_compressed
+        block_numbers = tl.load(
+            block_table_ptr + req_idx * block_table_stride + offset // block_size,
+            mask=mask & is_valid,
+        )
+        slot_ids = block_numbers * block_size + offset % block_size
+        tl.store(
+            global_decode_ptr + token_idx * global_decode_stride + offset,
+            tl.where(is_valid, slot_ids, -1),
+            mask=mask,
+        )
+        count += tl.sum(is_valid.to(tl.int32), axis=0)
+    tl.store(decode_lens_ptr + token_idx, tl.where(is_valid_token, count, 0))
+
+
+_C128A_DESCRIPTORS: dict[tuple, torch.Tensor] = {}
+
+
+def _flush_c128a_decode_topk(items: list[tuple]) -> None:
+    groups: dict[tuple, tuple[torch.Tensor, torch.Tensor, int, int, list]] = {}
+    for positions, token_to_req, num_tokens, compress_ratio, row, _ in items:
+        key = (
+            positions.data_ptr(),
+            token_to_req.data_ptr(),
+            num_tokens,
+            compress_ratio,
+        )
+        group = groups.get(key)
+        if group is None:
+            group = groups[key] = (
+                positions,
+                token_to_req,
+                num_tokens,
+                compress_ratio,
+                [],
+            )
+        group[4].append(row)
+    for positions, token_to_req, num_tokens, compress_ratio, rows in groups.values():
+        key = tuple(rows)
+        descriptors = _C128A_DESCRIPTORS.get(key)
+        if descriptors is None:
+            if len(_C128A_DESCRIPTORS) >= 16:
+                _C128A_DESCRIPTORS.clear()
+            descriptors = torch.tensor(rows, dtype=torch.uint64).to(positions.device)
+            _C128A_DESCRIPTORS[key] = descriptors
+        _c128a_decode_topk_batched_kernel[(num_tokens, len(rows))](
+            positions,
+            token_to_req,
+            compress_ratio,
+            descriptors,
+            BLOCK_SIZE=1024,
+        )

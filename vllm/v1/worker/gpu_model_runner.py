@@ -203,6 +203,7 @@ from vllm.v1.structured_output.utils import apply_grammar_bitmask
 from vllm.v1.unified_kv.host_slack import run_host_slack_tasks
 from vllm.v1.utils import CpuGpuBuffer, record_function_or_nullcontext
 from vllm.v1.worker import mamba_utils
+from vllm.v1.worker.block_table import batched_row_zeroer
 from vllm.v1.worker.cp_utils import (
     check_attention_cp_compatibility,
     get_total_cp_world_size,
@@ -466,6 +467,8 @@ class _SteadyDecodeAttnPlan(NamedTuple):
     padding_groups: list[int]
     # Whether every builder can refresh after other layouts' builds.
     multi_layout: bool
+    # Zeroes every padding fill in one launch (NULL_BLOCK_ID is 0).
+    zero_padding: Callable[[], None]
 
 
 class GPUModelRunner(
@@ -3792,6 +3795,7 @@ class GPUModelRunner(
             padding_fills,
             padding_groups,
             multi_layout,
+            batched_row_zeroer(padding_fills),
         )
         while len(plans) > self._steady_decode_plan_capacity:
             plans.popitem(last=False)
@@ -3813,8 +3817,7 @@ class GPUModelRunner(
         computed_starts = tuple(
             int(value) for value in self.input_batch.num_computed_tokens_cpu[:num_reqs]
         )
-        for padding in plan.padding_fills:
-            padding.fill_(NULL_BLOCK_ID)
+        plan.zero_padding()
         block_table = self.input_batch.block_table
         for kv_cache_gid in plan.padding_groups:
             block_table[kv_cache_gid].mark_dirty(num_reqs, num_reqs_padded)

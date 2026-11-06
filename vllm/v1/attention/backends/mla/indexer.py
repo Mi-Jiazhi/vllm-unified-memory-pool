@@ -23,8 +23,12 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.mla.compressor_utils import (
+    defer_compressed_slot_mapping,
+    get_compressed_slot_mapping,
+)
 from vllm.v1.attention.backends.utils import (
+    defer_step_work,
     replace_metadata,
     split_decodes_and_prefills,
 )
@@ -38,6 +42,10 @@ from vllm.v1.unified_kv.warm_metadata import (
 from vllm.v1.worker.cp_utils import get_total_cp_world_size
 
 logger = init_logger(__name__)
+
+
+def _copy_buffers(pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+    torch._foreach_copy_([dst for dst, _ in pairs], [src for _, src in pairs])
 
 
 @triton.jit
@@ -728,25 +736,62 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             self._decode_lens_layout = layout
         slot_mapping = metadata.slot_mapping
         if self.compress_ratio > 1:
-            slot_mapping = get_compressed_slot_mapping(
+            slot_mapping = defer_compressed_slot_mapping(
+                step_objects,
                 cm.num_actual_tokens,
                 cm.query_start_loc,
                 cm.seq_lens,
                 cm.block_table_tensor,
                 self.kv_cache_spec.storage_block_size,
                 self.compress_ratio,
-                out=self.compressed_slot_mapping_buffer,
+                self.compressed_slot_mapping_buffer,
+                clamp=False,
             )
-            self.expanded_seq_lens_buffer[:num_decodes] = (
-                cm.seq_lens[:num_decodes] // self.compress_ratio
-            )
-            self.expanded_seq_lens_buffer[num_decodes : metadata.num_decode_tokens] = 0
-        if current_platform.is_cuda() and has_deep_gemm():
-            self.scheduler_metadata_buffer[:] = get_paged_mqa_logits_metadata(
-                decode.seq_lens,
-                self.kv_cache_spec.storage_block_size,
-                self.num_sms,
-            )
+        # The seq_lens-derived decode buffers are equal in every indexer group
+        # of the step: the first group computes them, the rest copy.
+        decode_seq_lens_key = (
+            "indexer_decode_seq_lens",
+            cm.seq_lens.data_ptr(),
+            num_decodes,
+            metadata.num_decode_tokens,
+            self.compress_ratio,
+            self.kv_cache_spec.storage_block_size,
+            self.num_sms,
+        )
+        source = step_objects.get(decode_seq_lens_key)
+        uses_deep_gemm = current_platform.is_cuda() and has_deep_gemm()
+        if source is None:
+            step_objects[decode_seq_lens_key] = self
+            if self.compress_ratio > 1:
+                self.expanded_seq_lens_buffer[:num_decodes] = (
+                    cm.seq_lens[:num_decodes] // self.compress_ratio
+                )
+                self.expanded_seq_lens_buffer[
+                    num_decodes : metadata.num_decode_tokens
+                ] = 0
+            if uses_deep_gemm:
+                self.scheduler_metadata_buffer[:] = get_paged_mqa_logits_metadata(
+                    decode.seq_lens,
+                    self.kv_cache_spec.storage_block_size,
+                    self.num_sms,
+                )
+        else:
+            if self.compress_ratio > 1:
+                num_tokens = metadata.num_decode_tokens
+                defer_step_work(
+                    step_objects,
+                    _copy_buffers,
+                    (
+                        self.expanded_seq_lens_buffer[:num_tokens],
+                        source.expanded_seq_lens_buffer[:num_tokens],
+                    ),
+                )
+            if uses_deep_gemm:
+                defer_step_work(
+                    step_objects,
+                    _copy_buffers,
+                    (self.scheduler_metadata_buffer, source.scheduler_metadata_buffer),
+                )
         prefill_chunk = metadata.unified_kv_prefill_chunk
         if prefill_chunk is not None:
             assert cm.unified_kv_request_ids is not None

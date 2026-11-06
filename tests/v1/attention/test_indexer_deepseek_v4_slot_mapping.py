@@ -90,3 +90,92 @@ def test_indexer_builder_deepseek_v4_compressed_slot_mapping_uses_storage_block_
         device=device,
     )
     torch.testing.assert_close(valid_slots, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_indexer_steady_decode_refresh_shares_seq_lens_work_across_groups(
+    monkeypatch,
+):
+    """Refreshed groups match full builds; the seq_lens-derived buffers are
+    computed by the first group of the step and copied by the others."""
+    import vllm.v1.attention.backends.mla.indexer as indexer
+    from vllm.v1.attention.backends.utils import flush_step_work
+
+    device = torch.device("cuda")
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        compress_ratio=4,
+    )
+    vllm_config = create_vllm_config(max_model_len=1024)
+
+    def make_builder(i):
+        return DeepseekV32IndexerMetadataBuilder(
+            kv_cache_spec=kv_cache_spec,
+            layer_names=[f"layer{i}"],
+            vllm_config=vllm_config,
+            device=device,
+        )
+
+    num_reqs = 3
+    query_start_loc = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
+
+    def common(seq_lens, table):
+        return CommonAttentionMetadata(
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc.cpu(),
+            seq_lens=seq_lens,
+            seq_lens_cpu_upper_bound=seq_lens.cpu(),
+            num_reqs=num_reqs,
+            num_actual_tokens=num_reqs,
+            max_query_len=1,
+            max_seq_len=int(seq_lens.max()),
+            block_table_tensor=table,
+            slot_mapping=torch.full((num_reqs,), -1, dtype=torch.int64, device=device),
+            causal=True,
+        )
+
+    torch.manual_seed(0)
+    tables = [
+        torch.randint(0, 64, (num_reqs, 4), dtype=torch.int32, device=device)
+        for _ in range(3)
+    ]
+    seq_lens = torch.tensor([99, 259, 511], dtype=torch.int32, device=device)
+    builders = [make_builder(i) for i in range(3)]
+    metadata = [
+        b.build(common_prefix_len=0, common_attn_metadata=common(seq_lens, t))
+        for b, t in zip(builders, tables)
+    ]
+    assert all(b.supports_steady_decode_refresh(m) for b, m in zip(builders, metadata))
+
+    calls = []
+    original = indexer.get_paged_mqa_logits_metadata
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(indexer, "get_paged_mqa_logits_metadata", counting)
+    seq_lens = seq_lens + 1
+    step_objects: dict = {}
+    refreshed = [
+        b.refresh_steady_decode(m, common(seq_lens, t), step_objects)
+        for b, m, t in zip(builders, metadata, tables)
+    ]
+    flush_step_work(step_objects)
+    assert len(calls) == (1 if indexer.has_deep_gemm() else 0)
+    references = [
+        make_builder(i).build(
+            common_prefix_len=0, common_attn_metadata=common(seq_lens, t)
+        )
+        for i, t in enumerate(tables)
+    ]
+    for got, want in zip(refreshed, references):
+        assert torch.equal(got.slot_mapping, want.slot_mapping)
+        assert torch.equal(got.decode.seq_lens, want.decode.seq_lens)
+        if indexer.has_deep_gemm():
+            assert torch.equal(
+                got.decode.schedule_metadata, want.decode.schedule_metadata
+            )
