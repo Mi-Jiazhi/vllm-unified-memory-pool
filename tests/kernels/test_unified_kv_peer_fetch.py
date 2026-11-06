@@ -2591,7 +2591,11 @@ def test_native_plan_exchange_waits_for_producer_completion(
         table.commit_block_table(1)
         cpu_table, gpu_table = table.block_table.cpu, table.block_table.gpu
         row_lens = torch.from_numpy(table.num_blocks_per_row)
-        batch = SimpleNamespace(req_id_to_index={request_id: 0}, block_table=[table])
+        batch = SimpleNamespace(
+            req_id_to_index={request_id: 0},
+            block_table=[table],
+            sync_parked_block_ids=lambda request: None,
+        )
         expected_pool = pool_pattern(WB_POOL_BYTES)
         source = (
             WB_BLOCK_ROWS[layer_index][incoming] * WB_FRAME_STRIDE_BYTES

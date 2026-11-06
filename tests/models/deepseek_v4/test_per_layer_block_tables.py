@@ -219,6 +219,7 @@ def test_duplicate_layer_group_mapping_is_rejected():
 class _MetadataBuilder:
     supports_stacked_family_build = True
     supports_update_block_table = False
+    steady_decode_refresh_writes_block_table = False
 
     def __init__(self):
         self.build_calls = []
