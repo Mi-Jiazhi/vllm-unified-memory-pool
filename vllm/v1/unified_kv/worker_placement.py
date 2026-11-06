@@ -753,6 +753,32 @@ def _split_mla_writeback_candidates(no_compile_layers, attn_metadata) -> list:
     return candidates
 
 
+# Device block tables whose native writeback patches go to a sink instead, by
+# id(table): (table, sink). A runner with one persistent batch per PP cadence
+# phase shares the device tables between phases, so a writeback that finishes
+# after another phase took the device rows over must not write them; it still
+# patches its phase's host rows, which that phase re-uploads before its next
+# step. Nothing reads a sink.
+_WRITEBACK_PATCH_SINKS: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def set_writeback_patch_sinks(pairs) -> None:
+    """Replace the redirected tables with ``(device table, sink)`` pairs."""
+    _WRITEBACK_PATCH_SINKS.clear()
+    for table, sink in pairs:
+        if sink.shape != table.shape or sink.stride() != table.stride():
+            raise ValueError("a writeback patch sink must match its table's layout")
+        _WRITEBACK_PATCH_SINKS[id(table)] = (table, sink)
+
+
+def writeback_patch_target(table_gpu):
+    """The device table a native writeback for ``table_gpu`` patches."""
+    entry = _WRITEBACK_PATCH_SINKS.get(id(table_gpu))
+    if entry is None or entry[0] is not table_gpu:
+        return table_gpu
+    return entry[1]
+
+
 class _WritebackStepCohort(NamedTuple):
     """One cohort's scanned inputs and native descriptors for a step."""
 
@@ -844,7 +870,7 @@ def _scan_writeback_step_cohorts(no_compile_layers, attn_metadata) -> list:
                 c.group_idx,
                 c.tokens_per_page,
                 c.metadata.unified_kv_block_table_cpu,
-                c.metadata.unified_kv_block_table_gpu,
+                writeback_patch_target(c.metadata.unified_kv_block_table_gpu),
                 c.metadata.unified_kv_block_table_row_lens,
                 c.persistent_cache,
             )
@@ -1313,6 +1339,17 @@ class AdmissionPipeline:
                 groups.add(int(group))
         return groups
 
+    def parked_row_maps(self) -> list | None:
+        """Row index maps of the batches parked writebacks patch; None if unknown."""
+        row_maps = []
+        for tickets in self._parked.values():
+            for ticket in tickets:
+                row_map = getattr(getattr(ticket, "task", None), "row_map", None)
+                if row_map is None:
+                    return None
+                row_maps.append(row_map)
+        return row_maps
+
     def mark_inputs_ready(self, layer_name: str) -> None:
         """Record the grouping D2H's ordering edge on the current stream.
 
@@ -1600,7 +1637,7 @@ class AdmissionPipeline:
         try:
             args = dict(
                 spec=spec,
-                table_gpu=metadata.unified_kv_block_table_gpu,
+                table_gpu=writeback_patch_target(metadata.unified_kv_block_table_gpu),
                 metadata=metadata,
                 request_metadata=request_metadata,
                 stream=_current_raw_stream(persistent_kv_cache.device.index),
@@ -2555,6 +2592,18 @@ def deferred_writeback_groups() -> set[int] | None:
     if pipeline is None or not pipeline._retire_deferred:
         return set()
     return pipeline.parked_group_indices()
+
+
+def deferred_writeback_row_maps() -> list | None:
+    """Row index maps of the batches a deferred step boundary's parked
+    writebacks may still patch.
+
+    None means unknown (treat every batch as patched).
+    """
+    pipeline = _ADMISSION_PIPELINE
+    if pipeline is None or not pipeline._retire_deferred:
+        return []
+    return pipeline.parked_row_maps()
 
 
 def retire_deferred_writebacks() -> None:

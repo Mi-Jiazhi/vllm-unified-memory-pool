@@ -1891,3 +1891,41 @@ def test_pp_phase_batches_keep_rows_between_turns():
     assert not batches[1].req_id_to_index
     # New requests go to the emptier batch.
     assert step("n0") is batches[1]
+
+
+def test_pp_phase_batch_writebacks_patch_a_sink(monkeypatch):
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    def phase_batch() -> InputBatch:
+        return InputBatch(
+            max_num_reqs=4,
+            max_model_len=64,
+            max_num_batched_tokens=16,
+            device=torch.device("cpu"),
+            vocab_size=32,
+            block_sizes=[16] * 3,
+            kernel_block_sizes=[16] * 3,
+            stacked_group_families=[[1, 2]],
+        )
+
+    batches = [phase_batch(), phase_batch()]
+    batches[1].block_table.share_device_buffers(batches[0].block_table)
+    runner = object.__new__(GPUModelRunner)
+    runner._pp_phase_batches = batches
+    runner._pp_writeback_patch_sinks = None
+    monkeypatch.setattr(wp, "_WRITEBACK_PATCH_SINKS", {})
+    monkeypatch.setattr(
+        "vllm.v1.unified_kv.config.get_unified_kv_config",
+        lambda: SimpleNamespace(enabled=True),
+    )
+    GPUModelRunner._register_pp_writeback_patch_sinks(runner)
+    for group in range(3):
+        device = batches[0].block_table[group].block_table.gpu
+        sinks = []
+        for batch in batches:
+            table = batch.block_table[group].block_table.gpu
+            sink = wp.writeback_patch_target(table)
+            assert sink.shape == table.shape and sink.stride() == table.stride()
+            assert sink.data_ptr() != device.data_ptr()
+            sinks.append(sink.data_ptr())
+        assert sinks[0] == sinks[1]

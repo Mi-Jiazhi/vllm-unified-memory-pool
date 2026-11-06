@@ -1767,11 +1767,13 @@ def parked_writebacks(monkeypatch):
     pipeline._pending, pipeline._plan_ticket, pipeline._parked = {}, None, {}
     pipeline._retire_deferred, pipeline._worker = False, NS()
     retired = []
+    # One batch identity per partition, as if two PP phase batches had parked.
+    row_maps = [{"a": 0}, {"b": 0}]
 
     class Ticket:
         def __init__(self, partition, group):
             self.prepared = NS(staging_partition=partition)
-            self.task = NS(group_idx=group)
+            self.task = NS(group_idx=group, row_map=row_maps[partition])
 
         def retire(self):
             retired.append(self.task.group_idx)
@@ -1784,7 +1786,7 @@ def parked_writebacks(monkeypatch):
     )
     monkeypatch.setattr(wp, "_ADMISSION_PIPELINE", pipeline)
     monkeypatch.setattr(ww, "get_bg_copy_worker", lambda: worker)
-    return NS(pipeline=pipeline, worker=worker, retired=retired)
+    return NS(pipeline=pipeline, worker=worker, retired=retired, row_maps=row_maps)
 
 
 def test_steady_boundary_parks_writebacks_until_next_claim(parked_writebacks):
@@ -1804,6 +1806,39 @@ def test_steady_boundary_parks_writebacks_until_next_claim(parked_writebacks):
     assert wp.deferred_writeback_groups() == set()
     wp.retire_deferred_writebacks()
     assert sorted(case.retired) == [19, 20]
+
+
+def test_deferred_writebacks_report_their_batches(parked_writebacks):
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    case = parked_writebacks
+    assert wp.deferred_writeback_row_maps() == []
+    wp.drain_admission_pipeline(defer_writeback_retire=True)
+    row_maps = wp.deferred_writeback_row_maps()
+    assert len(row_maps) == 2
+    assert all(any(m is r for r in row_maps) for m in case.row_maps)
+    next(iter(case.pipeline._parked.values()))[0].task.row_map = None
+    assert wp.deferred_writeback_row_maps() is None
+
+
+def test_writeback_patch_sinks_redirect_only_registered_tables(monkeypatch):
+    from vllm.v1.unified_kv import worker_placement as wp
+
+    monkeypatch.setattr(wp, "_WRITEBACK_PATCH_SINKS", {})
+    family = torch.zeros((2, 4, 8), dtype=torch.int32)
+    family_sink = torch.empty_like(family)
+    table, other = family[1], torch.zeros((4, 8), dtype=torch.int32)
+    wp.set_writeback_patch_sinks([(table, family_sink[1])])
+    assert wp.writeback_patch_target(table) is not table
+    assert wp.writeback_patch_target(table).data_ptr() == family_sink[1].data_ptr()
+    # Same storage but another view object is not redirected.
+    view = family[1]
+    assert wp.writeback_patch_target(view) is view
+    assert wp.writeback_patch_target(other) is other
+    with pytest.raises(ValueError, match="layout"):
+        wp.set_writeback_patch_sinks([(table, torch.empty((4, 9), dtype=torch.int32))])
+    wp.set_writeback_patch_sinks(())
+    assert wp.writeback_patch_target(table) is table
 
 
 def test_ordinary_boundary_retires_parked_writebacks(parked_writebacks):
@@ -1876,6 +1911,42 @@ def test_unified_kv_rows_stable_only_for_pure_decode_of_the_batch(change):
 
 
 @pytest.mark.parametrize(
+    "scheduled, stable",
+    [
+        ({"a": 1, "b": 1}, True),
+        ({"c": 1, "d": 1}, True),
+        ({"c": 1}, False),
+        ({"a": 1, "c": 1}, False),
+        ({}, False),
+    ],
+)
+def test_unified_kv_rows_stable_follows_the_steps_phase_batch(scheduled, stable):
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+    phase_a = NS(req_id_to_index={"a": 0, "b": 1})
+    phase_b = NS(req_id_to_index={"c": 0, "d": 1})
+    runner = NS(
+        speculative_config=None,
+        input_batch=phase_a,
+        _pp_phase_batches=[phase_a, phase_b],
+    )
+    runner._batch_holding = lambda req_id: GPUModelRunner._batch_holding(runner, req_id)
+    output = NS(
+        finished_req_ids=set(),
+        scheduled_new_reqs=[],
+        preempted_req_ids=None,
+        request_error_ids=[],
+        scheduled_cached_reqs=NS(resumed_req_ids=set()),
+        scheduled_spec_decode_tokens={},
+        num_scheduled_tokens=scheduled,
+    )
+    # The other phase batch keeps its rows when this step is all of one batch.
+    assert GPUModelRunner._unified_kv_rows_stable(runner, output) is stable
+
+
+@pytest.mark.parametrize(
     "groups, copies, retires",
     [(set(), True, False), ({3}, False, False), ({3}, True, True), (None, True, True)],
 )
@@ -1900,3 +1971,30 @@ def test_deferred_writebacks_retire_before_a_commit_of_their_rows(
     GPUModelRunner._retire_writebacks_before_commit(runner)
     assert bool(calls) is retires
     assert queries == ([] if groups == set() else [(groups, 2)])
+
+
+@pytest.mark.parametrize(
+    "owners, retires",
+    [([], False), (["other"], False), (["current"], True), (None, True)],
+)
+def test_phase_batch_commit_waits_only_for_its_own_writebacks(
+    monkeypatch, owners, retires
+):
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.unified_kv import worker_placement as wp
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+    current, other = {"c": 0}, {"a": 0}
+    batches = {"current": current, "other": other}
+    row_maps = None if owners is None else [batches[name] for name in owners]
+    calls = []
+    monkeypatch.setattr(wp, "deferred_writeback_row_maps", lambda: row_maps)
+    monkeypatch.setattr(wp, "retire_deferred_writebacks", lambda: calls.append(1))
+    runner = NS(
+        input_batch=NS(req_id_to_index=current),
+        _pp_phase_batches=[NS(req_id_to_index=other), NS(req_id_to_index=current)],
+    )
+    # Every phase-batch commit copies all rows, so only ownership decides.
+    GPUModelRunner._retire_writebacks_before_commit(runner)
+    assert bool(calls) is retires

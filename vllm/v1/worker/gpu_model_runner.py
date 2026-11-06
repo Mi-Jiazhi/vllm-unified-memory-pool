@@ -721,6 +721,9 @@ class GPUModelRunner(
         self._pp_phase_batches: list[InputBatch] = []
         # The phase batch whose rows the shared device block tables hold.
         self._pp_device_batch: InputBatch | None = None
+        # (stacked family sinks, standalone table sinks) for native writeback
+        # device patches; see _register_pp_writeback_patch_sinks.
+        self._pp_writeback_patch_sinks: tuple[list, list] | None = None
         if self.vllm_config.use_v1_pp_decode_cadence:
             self._pp_token_ring = PPTokenRing(self.device)
             self._steady_decode_plan_capacity = self._pp_token_ring.pp_size
@@ -1084,6 +1087,8 @@ class GPUModelRunner(
             table.mark_dirty()
         for input_batch in batches[1:]:
             input_batch.block_table.share_device_buffers(batches[0].block_table)
+        if len(batches) > 1:
+            self._register_pp_writeback_patch_sinks()
         for group in getattr(self, "_swa_decode_groups", ()):
             group.refresh()
 
@@ -1462,7 +1467,9 @@ class GPUModelRunner(
 
         Only a pure decode step over exactly the current batch qualifies: no
         request finishes, joins, resumes, or drops out, and an all-decode
-        batch is never reordered.
+        batch is never reordered. With PP phase batches the current batch is
+        the phase batch already holding the step's requests; the others then
+        keep their rows too.
         """
         if (
             self.speculative_config is not None
@@ -1474,8 +1481,14 @@ class GPUModelRunner(
             or scheduler_output.scheduled_spec_decode_tokens
         ):
             return False
-        batch = self.input_batch.req_id_to_index
         scheduled = scheduler_output.num_scheduled_tokens
+        if getattr(self, "_pp_phase_batches", None):
+            input_batch = self._batch_holding(next(iter(scheduled), ""))
+            if input_batch is None:
+                return False
+            batch = input_batch.req_id_to_index
+        else:
+            batch = self.input_batch.req_id_to_index
         return len(scheduled) == len(batch) and all(
             count == 1 and req_id in batch for req_id, count in scheduled.items()
         )
@@ -1486,19 +1499,29 @@ class GPUModelRunner(
         The native executor patches the pinned CPU table and, on its own
         stream, the device table; a host-to-device copy of the same row that
         read the CPU table first can land the stale value after the patch.
+        With PP phase batches every commit copies all rows and the device
+        patches go to a sink, so only writebacks of the current phase batch
+        must land first; another phase batch's rows are not read.
         """
         from vllm.v1.unified_kv.worker_placement import (
             deferred_writeback_groups,
+            deferred_writeback_row_maps,
             retire_deferred_writebacks,
         )
 
-        groups = deferred_writeback_groups()
-        if groups is not None and not groups:
-            return
-        if not self.input_batch.block_table.commit_copies_rows(
-            groups, self.input_batch.num_reqs
-        ):
-            return
+        if getattr(self, "_pp_phase_batches", None):
+            row_maps = deferred_writeback_row_maps()
+            current = self.input_batch.req_id_to_index
+            if row_maps is not None and all(m is not current for m in row_maps):
+                return
+        else:
+            groups = deferred_writeback_groups()
+            if groups is not None and not groups:
+                return
+            if not self.input_batch.block_table.commit_copies_rows(
+                groups, self.input_batch.num_reqs
+            ):
+                return
         try:
             retire_deferred_writebacks()
         except Exception as admission_error:
@@ -1642,7 +1665,49 @@ class GPUModelRunner(
         self._pp_phase_batches = batches
         self._pp_device_batch = base
         self._pp_phase_static_caches = {}
+        self._register_pp_writeback_patch_sinks()
         logger.info_once("PP decode cadence: %d phase batches.", len(batches))
+
+    def _register_pp_writeback_patch_sinks(self) -> None:
+        """Send the phase batches' native writeback device patches to a sink.
+
+        A writeback may outlive its phase's step, and the device block tables
+        then hold another phase's rows. Its host-row patch is enough: every
+        commit re-uploads the current phase batch's rows.
+        """
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.worker_placement import set_writeback_patch_sinks
+
+        if not get_unified_kv_config().enabled:
+            return
+        base = self._pp_phase_batches[0].block_table
+        sinks = self._pp_writeback_patch_sinks
+        if sinks is None:
+            sinks = (
+                [torch.empty_like(f.block_buffer.gpu) for f in base.stacked_families],
+                [
+                    torch.empty_like(table.block_table.gpu)
+                    if table.stack_family is None
+                    else None
+                    for table in base.block_tables
+                ],
+            )
+            self._pp_writeback_patch_sinks = sinks
+        family_sinks, table_sinks = sinks
+        pairs = []
+        for input_batch in self._pp_phase_batches:
+            block_table = input_batch.block_table
+            families = block_table.stacked_families
+            for table, table_sink in zip(
+                block_table.block_tables, table_sinks, strict=True
+            ):
+                family = table.stack_family
+                if family is None:
+                    sink = table_sink
+                else:
+                    sink = family_sinks[families.index(family)][table.stack_group_idx]
+                pairs.append((table.block_table.gpu, sink))
+        set_writeback_patch_sinks(pairs)
 
     def _select_pp_phase_batch(self, scheduler_output: "SchedulerOutput") -> None:
         """Make current the phase batch already holding most of this step.
@@ -1675,10 +1740,13 @@ class GPUModelRunner(
             input_batch.park_requests(to_park)
 
     def _claim_device_block_tables(self) -> None:
-        """Have the next commit upload every row of the current phase batch if
-        the shared device block tables hold another phase batch's rows."""
-        device_batch = getattr(self, "_pp_device_batch", None)
-        if device_batch is None or device_batch is self.input_batch:
+        """Have the next commit upload every row of the current phase batch.
+
+        The shared device block tables may hold another phase batch's rows,
+        and native writebacks patch only host rows (see
+        ``_register_pp_writeback_patch_sinks``).
+        """
+        if getattr(self, "_pp_device_batch", None) is None:
             return
         for table in self.input_batch.block_table.block_tables:
             table.mark_dirty()
@@ -9279,10 +9347,16 @@ class GPUModelRunner(
         """
         phase_batches = getattr(self, "_pp_phase_batches", None)
         if phase_batches:
+            from vllm.v1.unified_kv.worker_placement import (
+                set_writeback_patch_sinks,
+            )
+
             self.input_batch = phase_batches[0]
+            set_writeback_patch_sinks(())
         self._pp_phase_batches = []
         self._pp_device_batch = None
         self._pp_phase_static_caches = None
+        self._pp_writeback_patch_sinks = None
         GPUModelRunner._reset_attention_metadata_caches(self)
         self._slot_mappings_cache = None
         self._swa_decode_groups = []
