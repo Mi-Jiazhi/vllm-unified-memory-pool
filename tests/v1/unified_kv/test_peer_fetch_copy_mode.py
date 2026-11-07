@@ -128,3 +128,42 @@ def test_row_masks_fall_back_to_mode6_without_a_row_engine(h20, row_layout, payl
         )
         == 6
     )
+
+
+@pytest.mark.parametrize(
+    ("copy_mode", "row_layout", "auto_engine"),
+    [
+        (peer_fetch.COPY_MODE_ROW_MASKS, peer_fetch.ROW_LAYOUT_DSV4, "auto"),
+        (peer_fetch.COPY_MODE_ROW_MASKS, peer_fetch.ROW_LAYOUT_MLA, "production"),
+        (6, peer_fetch.ROW_LAYOUT_DSV4, "production"),
+        (0, None, "production"),
+    ],
+)
+def test_auto_row_engine_asks_for_the_candidate_on_deepseek_v4_pages(
+    copy_mode, row_layout, auto_engine
+):
+    resolve = peer_fetch._resolve_row_engine
+    assert resolve("auto", copy_mode, row_layout) == auto_engine
+    assert resolve("production", copy_mode, row_layout) == "production"
+    assert resolve("candidate", copy_mode, row_layout) == "candidate"
+    with pytest.raises(peer_fetch.PeerFetchRejected, match="auto, production"):
+        resolve("v42", copy_mode, row_layout)
+
+
+def test_copy_engine_takes_the_candidate_only_where_it_runs():
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import unified_kv_mps_worker
+
+    use_candidate_rows = unified_kv_mps_worker.use_candidate_rows
+    v4 = list(peer_fetch.ROW_LAYOUT_DSV4)
+    assert use_candidate_rows("auto", 9, v4, ext_has_candidate=True)
+    assert use_candidate_rows("candidate", 9, v4, ext_has_candidate=True)
+    assert not use_candidate_rows("production", 9, v4, ext_has_candidate=True)
+    assert not use_candidate_rows(None, 9, v4, ext_has_candidate=True)
+    # auto stays on the production engine where the candidate cannot run;
+    # an explicit candidate refuses to start there.
+    assert not use_candidate_rows("auto", 9, v4, ext_has_candidate=False)
+    assert not use_candidate_rows("auto", 0, None, ext_has_candidate=True)
+    with pytest.raises(RuntimeError, match="lacks the engine"):
+        use_candidate_rows("candidate", 9, v4, ext_has_candidate=False)
+    with pytest.raises(RuntimeError, match="resolved copy_mode 0"):
+        use_candidate_rows("candidate", 0, None, ext_has_candidate=True)

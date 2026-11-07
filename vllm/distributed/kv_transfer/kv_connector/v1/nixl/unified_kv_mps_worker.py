@@ -278,6 +278,26 @@ def _nvlink_between(prefill_device: int, decode_device: int) -> bool:
         return False
 
 
+def use_candidate_rows(
+    requested: str | None, copy_mode: int, row_layout, ext_has_candidate: bool
+) -> bool:
+    """Whether the copy engine runs the candidate row engine (A2 v42).
+
+    It exists for copy_mode 9 on DeepSeek V4 pages only, the only pages the
+    producer host sends ``auto`` for. ``auto`` takes it when the extension
+    has it too, ``candidate`` refuses to start without it, and
+    ``production`` (or a parent that predates the choice) never takes it.
+    """
+    runs = copy_mode == 9 and row_layout is not None and ext_has_candidate
+    if requested == "candidate" and not runs:
+        raise RuntimeError(
+            "UNIFIED_KV_PEER_FETCH_ROW_ENGINE=candidate needs copy_mode 9 on "
+            f"DeepSeek V4 pages; resolved copy_mode {copy_mode}"
+            + ("" if ext_has_candidate else " and the extension lacks the engine")
+        )
+    return runs and requested in ("auto", "candidate")
+
+
 def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
     global _launch_info
     _launch_info = {
@@ -370,16 +390,6 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
         if int(payload["writeback_scratch_bytes_total"]) <= 0:
             raise RuntimeError("writeback scratch region must be non-empty")
 
-    # Fetch bandwidth scales with the copy engine's CTAs, which it takes
-    # from the producer GPU's SMs for as long as it is resident. The
-    # candidate row engine is compiled for a fixed fetch CTA count.
-    candidate_rows = payload.get("row_engine") == "candidate"
-    persistent_ctas = int(
-        os.environ.get(
-            "UNIFIED_KV_PERSISTENT_CTAS",
-            ext.candidate_rows_ctas() if candidate_rows else ext.persistent_ctas(),
-        )
-    )
     # Pipelined copy modes are TMA-only; a non-sm90 pairing falls back to the
     # legacy synchronous loop rather than faulting at start. The decode side
     # publishes row masks exactly when this reports copy_mode 9, and stages
@@ -391,12 +401,22 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
     capabilities["copy_mode"] = copy_mode
     capabilities["row_layout"] = list(row_layout) if row_layout else None
     capabilities["staging_addressing"] = "token" if token_rows else "page"
-    if candidate_rows and (copy_mode != 9 or row_layout is None):
-        raise RuntimeError(
-            "UNIFIED_KV_PEER_FETCH_ROW_ENGINE=candidate needs copy_mode 9 on "
-            f"DeepSeek V4 pages; resolved copy_mode {copy_mode}"
-        )
+    candidate_rows = use_candidate_rows(
+        payload.get("row_engine"),
+        copy_mode,
+        row_layout,
+        hasattr(ext, "candidate_rows_ctas"),
+    )
     capabilities["row_engine"] = "candidate" if candidate_rows else "production"
+    # Fetch bandwidth scales with the copy engine's CTAs, which it takes
+    # from the producer GPU's SMs for as long as it is resident. The
+    # candidate row engine is compiled for a fixed fetch CTA count.
+    persistent_ctas = int(
+        os.environ.get(
+            "UNIFIED_KV_PERSISTENT_CTAS",
+            ext.candidate_rows_ctas() if candidate_rows else ext.persistent_ctas(),
+        )
+    )
     row_engine = {}
     if row_layout:
         page_rows, value_bytes, scale_bytes = (int(v) for v in row_layout)

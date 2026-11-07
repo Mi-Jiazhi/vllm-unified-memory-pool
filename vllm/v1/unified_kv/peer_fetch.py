@@ -277,6 +277,28 @@ class PeerFetchRejected(RuntimeError):
     """This pairing can never use the fast path; it stays on the NIXL path."""
 
 
+def _resolve_row_engine(
+    requested: str, copy_mode: int, row_layout: tuple[int, int, int] | None
+) -> str:
+    """The copy_mode 9 row engine to ask the copy engine for.
+
+    The candidate (A2 v42, compiled from ukv_copy_candidate_rows.cuh) exists
+    for DeepSeek V4 pages only. ``auto`` stays a request for it there and is
+    ``production`` elsewhere; the copy engine settles it against its
+    extension.
+    """
+    if requested not in ("auto", "production", "candidate"):
+        raise PeerFetchRejected(
+            "UNIFIED_KV_PEER_FETCH_ROW_ENGINE must be auto, production or "
+            f"candidate, got {requested!r}"
+        )
+    if requested == "auto" and (
+        copy_mode != COPY_MODE_ROW_MASKS or tuple(row_layout or ()) != ROW_LAYOUT_DSV4
+    ):
+        return "production"
+    return requested
+
+
 def local_host_identity() -> str:
     """Identify this kernel boot, not just this hostname.
 
@@ -2291,14 +2313,11 @@ class PeerFetchProducerHost:
             if conserve_pool
             else 0
         )
-        # copy_mode 9 on DeepSeek V4 pages: the production row engine, or the
-        # candidate compiled from ukv_copy_candidate_rows.cuh (for A/B runs).
-        row_engine = os.environ.get("UNIFIED_KV_PEER_FETCH_ROW_ENGINE", "production")
-        if row_engine not in ("production", "candidate"):
-            raise PeerFetchRejected(
-                "UNIFIED_KV_PEER_FETCH_ROW_ENGINE must be production or candidate, "
-                f"got {row_engine!r}"
-            )
+        row_engine = _resolve_row_engine(
+            os.environ.get("UNIFIED_KV_PEER_FETCH_ROW_ENGINE", "auto"),
+            copy_mode,
+            layout.row_layout,
+        )
         payload = {
             "abi_version": int(self._worker.UKV_PEER_FETCH_ABI_VERSION),
             "prefill_device": self._prefill_device,
