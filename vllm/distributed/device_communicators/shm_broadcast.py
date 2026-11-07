@@ -382,6 +382,8 @@ class MessageQueue:
         n_remote_reader = n_reader - n_local_reader
         self.n_remote_reader = n_remote_reader
         self.shutting_down = False
+        # Serialized size of the last enqueued object (writer only).
+        self.last_enqueue_bytes = 0
         context = Context()
 
         if n_local_reader > 0:
@@ -743,6 +745,7 @@ class MessageQueue:
         all_buffers[0] = pickle.dumps(
             obj, protocol=pickle.HIGHEST_PROTOCOL, buffer_callback=oob_callback
         )
+        self.last_enqueue_bytes = total_bytes + len(all_buffers[0])
         if self.n_local_reader > 0:
             if total_bytes + len(all_buffers[0]) >= self.buffer.max_chunk_bytes:
                 with self.acquire_write(timeout) as buf:

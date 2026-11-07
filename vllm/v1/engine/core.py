@@ -1578,7 +1578,8 @@ class EngineCoreProc(EngineCore):
             req, request_wave = request
             if self._reject_add_in_shutdown(req):
                 return
-            self.add_request(req, request_wave)
+            with engine_step_trace.span("i.add"):
+                self.add_request(req, request_wave)
             engine_step_trace.count("adds")
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)

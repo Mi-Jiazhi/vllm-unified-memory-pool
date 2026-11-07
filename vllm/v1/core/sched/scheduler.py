@@ -896,12 +896,15 @@ class Scheduler(SchedulerInterface):
                     )
                     continue
                 if handoff is not None:
-                    self.kv_cache_manager.apply_unified_kv_handoff(handoff)
+                    with engine_step_trace.span("w.handoff"):
+                        self.kv_cache_manager.apply_unified_kv_handoff(handoff)
 
                 # try to promote blocked statuses while traversing skipped queue.
-                if self._is_blocked_waiting_status(
-                    request.status
-                ) and not self._try_promote_blocked_waiting_request(request):
+                promoted = True
+                if self._is_blocked_waiting_status(request.status):
+                    with engine_step_trace.span("w.promote"):
+                        promoted = self._try_promote_blocked_waiting_request(request)
+                if not promoted:
                     if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                         logger.debug(
                             "%s is still in WAITING_FOR_REMOTE_KVS state.",
@@ -987,9 +990,10 @@ class Scheduler(SchedulerInterface):
                                 preempted=request.num_preemptions > 0,
                             )
                     else:
-                        new_computed_blocks, num_new_local_computed_tokens = (
-                            self.kv_cache_manager.get_computed_blocks(request)
-                        )
+                        with engine_step_trace.span("w.computed"):
+                            new_computed_blocks, num_new_local_computed_tokens = (
+                                self.kv_cache_manager.get_computed_blocks(request)
+                            )
 
                     # In case of hybrid models, obtain hint for Marconi-style APC logic
                     if self.has_mamba_layers:
@@ -1001,11 +1005,12 @@ class Scheduler(SchedulerInterface):
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
-                        ext_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                request, num_new_local_computed_tokens
+                        with engine_step_trace.span("w.matched"):
+                            ext_tokens, load_kv_async = (
+                                self.connector.get_num_new_matched_tokens(
+                                    request, num_new_local_computed_tokens
+                                )
                             )
-                        )
 
                         if ext_tokens is None:
                             # The request cannot be scheduled because
@@ -1182,20 +1187,21 @@ class Scheduler(SchedulerInterface):
                         )
 
                 try:
-                    new_blocks = self.kv_cache_manager.allocate_slots(
-                        request,
-                        num_new_tokens,
-                        num_new_computed_tokens=num_new_local_computed_tokens,
-                        new_computed_blocks=new_computed_blocks,
-                        num_lookahead_tokens=effective_lookahead_tokens,
-                        num_external_computed_tokens=num_external_computed_tokens,
-                        delay_cache_blocks=load_kv_async,
-                        num_encoder_tokens=num_encoder_tokens,
-                        full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                        reserved_blocks=reserved_blocks,
-                        has_scheduled_reqs=bool(self.running),
-                        raise_on_permanent_failure=True,
-                    )
+                    with engine_step_trace.span("w.alloc"):
+                        new_blocks = self.kv_cache_manager.allocate_slots(
+                            request,
+                            num_new_tokens,
+                            num_new_computed_tokens=num_new_local_computed_tokens,
+                            new_computed_blocks=new_computed_blocks,
+                            num_lookahead_tokens=effective_lookahead_tokens,
+                            num_external_computed_tokens=num_external_computed_tokens,
+                            delay_cache_blocks=load_kv_async,
+                            num_encoder_tokens=num_encoder_tokens,
+                            full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                            reserved_blocks=reserved_blocks,
+                            has_scheduled_reqs=bool(self.running),
+                            raise_on_permanent_failure=True,
+                        )
                 except KVCacheRequestUnschedulableError as error:
                     self._finish_admission_error(
                         request,
@@ -1229,11 +1235,12 @@ class Scheduler(SchedulerInterface):
                 # This information is used to determine if a load is
                 # needed for this request.
                 if self.connector is not None:
-                    self.connector.update_state_after_alloc(
-                        request,
-                        self.kv_cache_manager.get_blocks(request_id),
-                        num_external_computed_tokens,
-                    )
+                    with engine_step_trace.span("w.after_alloc"):
+                        self.connector.update_state_after_alloc(
+                            request,
+                            self.kv_cache_manager.get_blocks(request_id),
+                            num_external_computed_tokens,
+                        )
                     if (
                         self.connector_prefix_cache_stats is not None
                         and connector_prefix_cache_queries != 0
@@ -1278,6 +1285,8 @@ class Scheduler(SchedulerInterface):
                     )
                 if request.status == RequestStatus.WAITING:
                     scheduled_new_reqs.append(request)
+                    engine_step_trace.count("w.new")
+                    engine_step_trace.count("w.new_ktok", request.num_tokens // 1000)
                 elif request.status == RequestStatus.PREEMPTED:
                     scheduled_resumed_reqs.append(request)
                 else:
@@ -1366,26 +1375,30 @@ class Scheduler(SchedulerInterface):
                     tokbuf_block_ids[req.request_id] = ids
 
         # Construct the scheduler output.
-        if self.use_v2_model_runner:
-            scheduled_new_reqs.extend(scheduled_resumed_reqs)
-            scheduled_resumed_reqs.clear()
-            new_reqs_data = [
-                NewRequestData.from_request(
-                    req,
-                    req_to_new_blocks[req.request_id].get_block_ids(),
-                    req._all_token_ids,
-                )
-                for req in scheduled_new_reqs
-            ]
-        else:
-            new_reqs_data = [
-                NewRequestData.from_request(
-                    req, req_to_new_blocks[req.request_id].get_block_ids()
-                )
-                for req in scheduled_new_reqs
-            ]
+        with engine_step_trace.span("o.new"):
+            if self.use_v2_model_runner:
+                scheduled_new_reqs.extend(scheduled_resumed_reqs)
+                scheduled_resumed_reqs.clear()
+                new_reqs_data = [
+                    NewRequestData.from_request(
+                        req,
+                        req_to_new_blocks[req.request_id].get_block_ids(),
+                        req._all_token_ids,
+                    )
+                    for req in scheduled_new_reqs
+                ]
+            else:
+                new_reqs_data = [
+                    NewRequestData.from_request(
+                        req, req_to_new_blocks[req.request_id].get_block_ids()
+                    )
+                    for req in scheduled_new_reqs
+                ]
 
-        with record_function_or_nullcontext("schedule: make_cached_request_data"):
+        with (
+            record_function_or_nullcontext("schedule: make_cached_request_data"),
+            engine_step_trace.span("o.cached"),
+        ):
             cached_reqs_data = self._make_cached_request_data(
                 scheduled_running_reqs,
                 scheduled_resumed_reqs,
@@ -1439,14 +1452,15 @@ class Scheduler(SchedulerInterface):
         # 1. Plan the KV cache store
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
-        if self.kv_cache_manager.checkpoint_step_write_enabled:
-            self._offer_unified_kv_checkpoint_tails()
-        if self.connector is not None:
-            # A permutation spec names the early-installed rows it regroups.
-            self._queue_unified_kv_early_installs(num_scheduled_tokens)
-            self._queue_unified_kv_c4a_permutations(num_scheduled_tokens)
-            meta = self._build_kv_connector_meta(self.connector, scheduler_output)
-            scheduler_output.kv_connector_metadata = meta
+        with engine_step_trace.span("o.conn"):
+            if self.kv_cache_manager.checkpoint_step_write_enabled:
+                self._offer_unified_kv_checkpoint_tails()
+            if self.connector is not None:
+                # A permutation spec names the early-installed rows it regroups.
+                self._queue_unified_kv_early_installs(num_scheduled_tokens)
+                self._queue_unified_kv_c4a_permutations(num_scheduled_tokens)
+                meta = self._build_kv_connector_meta(self.connector, scheduler_output)
+                scheduler_output.kv_connector_metadata = meta
 
         # Build the connector meta for ECConnector
         if self.ec_connector is not None:
@@ -1460,7 +1474,10 @@ class Scheduler(SchedulerInterface):
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
 
-        with record_function_or_nullcontext("schedule: update_after_schedule"):
+        with (
+            record_function_or_nullcontext("schedule: update_after_schedule"),
+            engine_step_trace.span("o.after"),
+        ):
             self._update_after_schedule(scheduler_output)
         return scheduler_output
 
