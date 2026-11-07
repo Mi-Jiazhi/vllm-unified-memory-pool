@@ -458,6 +458,14 @@ class UnifiedKVConfig:
     # Producer bookkeeping moved after the next batch's dispatch (see
     # POST_DISPATCH_ITEMS); each item is opt-in.
     post_dispatch: frozenset[str] = frozenset()
+    # Consumer: once a waiting request's handoff is installed, later
+    # waiting-queue passes skip decoding and re-applying it.
+    handoff_apply_once: bool = False
+    # Consumer: admit a new remote-KV request after dispatches instead of
+    # ahead of one -- allocate after this step's, build its load metadata
+    # after the next one's, register it in the schedule after that. Its load
+    # starts two steps later.
+    defer_load_admission: bool = False
     # With pipeline parallelism, commit the block tables on a side stream
     # during the wait for the peer stage instead of behind it. When
     # UNIFIED_KV_ASYNC_TABLE_COMMIT is unset, a consumer enables it.
@@ -1171,6 +1179,16 @@ def drain_before_schedule_enabled(config: UnifiedKVConfig) -> bool:
     return config.drain_before_schedule and config.role == "producer"
 
 
+def handoff_apply_once_enabled(config: UnifiedKVConfig) -> bool:
+    """Whether UNIFIED_KV_HANDOFF_APPLY_ONCE is in effect (consumer only)."""
+    return config.handoff_apply_once and config.role == "consumer"
+
+
+def defer_load_admission_enabled(config: UnifiedKVConfig) -> bool:
+    """Whether UNIFIED_KV_DEFER_LOAD_ADMISSION is in effect (consumer only)."""
+    return config.defer_load_admission and config.role == "consumer"
+
+
 def post_dispatch_items(config: UnifiedKVConfig) -> frozenset[str]:
     """UNIFIED_KV_POST_DISPATCH items in effect (producer only)."""
     if config.role != "producer" or not config.post_dispatch:
@@ -1546,6 +1564,12 @@ def _parse_unified_kv_config(
         ),
         drain_before_schedule=_parse_bool(
             env, "UNIFIED_KV_DRAIN_BEFORE_SCHEDULE", default=False
+        ),
+        handoff_apply_once=_parse_bool(
+            env, "UNIFIED_KV_HANDOFF_APPLY_ONCE", default=False
+        ),
+        defer_load_admission=_parse_bool(
+            env, "UNIFIED_KV_DEFER_LOAD_ADMISSION", default=False
         ),
         load_lookahead_steps=_parse_nonnegative_int(
             env, "UNIFIED_KV_LOAD_LOOKAHEAD_STEPS", 0

@@ -186,6 +186,7 @@ class KVCacheManager:
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         self.kv_cache_config = kv_cache_config
+        self._partial_residency_managers: tuple | None = None
         # While set, restore_block_keys() calls are queued here for the
         # scheduler to apply after dispatch.
         self.deferred_key_restores: list[tuple[Request, tuple[int, ...]]] | None = None
@@ -743,6 +744,24 @@ class KVCacheManager:
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
         """Get the blocks of a request."""
         return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
+
+    def has_unified_kv_handoff(self, request_id: str) -> bool:
+        """Whether every partial-residency manager holds the request's warm set,
+        i.e. applying its handoff again would change nothing."""
+        managers = self._partial_residency_managers
+        if managers is None:
+            from vllm.v1.core.single_type_kv_cache_manager import (
+                PartialResidencyManager,
+            )
+
+            managers = self._partial_residency_managers = tuple(
+                manager
+                for manager in self.coordinator.single_type_managers
+                if isinstance(manager, PartialResidencyManager)
+            )
+        return bool(managers) and all(
+            request_id in manager.req_to_static_warm_pages for manager in managers
+        )
 
     def apply_unified_kv_handoff(
         self,

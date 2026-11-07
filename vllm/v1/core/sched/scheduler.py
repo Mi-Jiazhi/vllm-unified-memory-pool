@@ -7,7 +7,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
@@ -85,8 +85,10 @@ from vllm.v1.unified_kv.c4a_permutation import (
     C4APermutationMismatch,
 )
 from vllm.v1.unified_kv.config import (
+    defer_load_admission_enabled,
     drain_before_schedule_enabled,
     get_unified_kv_config,
+    handoff_apply_once_enabled,
     load_lookahead_steps,
     post_dispatch_items,
 )
@@ -113,6 +115,19 @@ _ALLOC_TRACE = os.environ.get("UNIFIED_KV_ALLOC_TRACE") == "1"
 # UNIFIED_KV_HIT_PROBE=1 logs, per new request, its local and external hits
 # and what blocks a longer local hit (see KVCacheCoordinator.probe_cache_hit).
 _HIT_PROBE = os.environ.get("UNIFIED_KV_HIT_PROBE") == "1"
+
+
+@dataclass
+class _DeferredLoad:
+    """A new remote-KV request admitted after dispatches
+    (UNIFIED_KV_DEFER_LOAD_ADMISSION)."""
+
+    num_external_tokens: int
+    # Admitted past the token budget: allocate with the lookahead watermark.
+    prefetch: bool
+    # "alloc": allocation queued; "plan": allocated, load metadata queued;
+    # "ready": register at the next waiting-queue pass.
+    stage: str = "alloc"
 
 
 class Scheduler(SchedulerInterface):
@@ -352,6 +367,12 @@ class Scheduler(SchedulerInterface):
             unified_kv_config.load_lookahead_min_free_blocks
         )
         self._post_dispatch_items = post_dispatch_items(unified_kv_config)
+        self._handoff_apply_once = handoff_apply_once_enabled(unified_kv_config)
+        self._defer_load_admission = defer_load_admission_enabled(unified_kv_config)
+        # New remote-KV requests admitted after dispatches, by request id.
+        self._deferred_loads: dict[str, _DeferredLoad] = {}
+        # Requests to admit in place next time: their deferred allocation failed.
+        self._inline_loads: set[str] = set()
         # Number of schedule() calls so far.
         self._num_schedules = 0
         # FIFO of (ready, due, work): work may run once the batch of schedule()
@@ -885,19 +906,23 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
-                handoff = get_unified_kv_request_handoff(
-                    request.kv_transfer_params,
-                    request_id=request_id,
-                )
-                if self._requires_unified_kv_handoff(request) and handoff is None:
-                    self._finish_missing_unified_kv_handoff(
-                        request,
-                        request_error_ids,
+                if not (
+                    self._handoff_apply_once
+                    and self.kv_cache_manager.has_unified_kv_handoff(request_id)
+                ):
+                    handoff = get_unified_kv_request_handoff(
+                        request.kv_transfer_params,
+                        request_id=request_id,
                     )
-                    continue
-                if handoff is not None:
-                    with engine_step_trace.span("w.handoff"):
-                        self.kv_cache_manager.apply_unified_kv_handoff(handoff)
+                    if self._requires_unified_kv_handoff(request) and handoff is None:
+                        self._finish_missing_unified_kv_handoff(
+                            request,
+                            request_error_ids,
+                        )
+                        continue
+                    if handoff is not None:
+                        with engine_step_trace.span("w.handoff"):
+                            self.kv_cache_manager.apply_unified_kv_handoff(handoff)
 
                 # try to promote blocked statuses while traversing skipped queue.
                 promoted = True
@@ -943,6 +968,20 @@ class Scheduler(SchedulerInterface):
                 if prefetch_only and request.num_computed_tokens > 0:
                     # Loaded or resumed: it needs compute, which waits for
                     # budget. Keep looking for loads behind it.
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
+                deferred = self._deferred_loads.get(request_id)
+                if deferred is not None:
+                    # Its allocation or load metadata waits for a dispatch;
+                    # once both are done it becomes an ordinary async load.
+                    if deferred.stage == "ready":
+                        self._register_deferred_load(request, deferred)
+                        if prefetch_only and lookahead_tokens is not None:
+                            lookahead_tokens -= max(
+                                request.num_tokens - deferred.num_external_tokens, 1
+                            )
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
                     continue
@@ -1074,6 +1113,28 @@ class Scheduler(SchedulerInterface):
                 if prefetch_only and not load_kv_async:
                     # A new prompt to compute keeps its place ahead of loads.
                     break
+                if (
+                    load_kv_async
+                    and self._defer_load_admission
+                    and num_scheduled_tokens
+                    and num_new_local_computed_tokens == 0
+                    and request.status == RequestStatus.WAITING
+                    and not request.has_encoder_inputs
+                    and request_id not in self._inline_loads
+                ):
+                    # This step already dispatches work: allocate after its
+                    # dispatch instead of ahead of it.
+                    self._defer_load(
+                        request, num_external_computed_tokens, prefetch_only
+                    )
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    if prefetch_only and lookahead_tokens is not None:
+                        lookahead_tokens -= max(
+                            request.num_tokens - num_external_computed_tokens, 1
+                        )
+                    continue
+                self._inline_loads.discard(request_id)
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
@@ -3178,6 +3239,8 @@ class Scheduler(SchedulerInterface):
 
         self._register_promoted_keys(request.request_id)
         self._inflight_prefills.discard(request)
+        self._deferred_loads.pop(request.request_id, None)
+        self._inline_loads.discard(request.request_id)
         for manager in self.kv_cache_manager.coordinator.single_type_managers:
             cleanup = getattr(manager, "cleanup_staged_admission", None)
             if cleanup is not None:
@@ -3869,6 +3932,97 @@ class Scheduler(SchedulerInterface):
         pending = self._pending_promotions.pop(request_id, None)
         if pending is not None:
             self.kv_cache_manager.cache_blocks(*pending)
+
+    def _defer_load(
+        self, request: Request, num_external_tokens: int, prefetch: bool
+    ) -> None:
+        """Admit a new remote-KV request after this step's dispatch."""
+        self._deferred_loads[request.request_id] = _DeferredLoad(
+            num_external_tokens, prefetch
+        )
+        self._defer_to_post_dispatch(partial(self._allocate_deferred_load, request))
+
+    def _live_deferred_load(self, request: Request, stage: str) -> _DeferredLoad | None:
+        deferred = self._deferred_loads.get(request.request_id)
+        if (
+            deferred is None
+            or deferred.stage != stage
+            or self.requests.get(request.request_id) is not request
+        ):
+            return None
+        return deferred
+
+    def _allocate_deferred_load(self, request: Request) -> None:
+        deferred = self._live_deferred_load(request, "alloc")
+        if deferred is None:
+            return
+        reserved_blocks = self._inflight_prefill_reserved_blocks()
+        if deferred.prefetch:
+            reserved_blocks = self._with_load_lookahead_watermark(reserved_blocks)
+        try:
+            with engine_step_trace.span("d.alloc"):
+                new_blocks = self.kv_cache_manager.allocate_slots(
+                    request,
+                    0,
+                    num_new_computed_tokens=0,
+                    new_computed_blocks=self.kv_cache_manager.empty_kv_cache_blocks,
+                    num_lookahead_tokens=0
+                    if self.use_eagle
+                    else self.num_lookahead_tokens,
+                    num_external_computed_tokens=deferred.num_external_tokens,
+                    delay_cache_blocks=True,
+                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                    reserved_blocks=reserved_blocks,
+                    has_scheduled_reqs=bool(self.running),
+                    raise_on_permanent_failure=True,
+                )
+        except KVCacheRequestUnschedulableError:
+            # Admitted in place next time, which reports the error.
+            self._inline_loads.add(request.request_id)
+            new_blocks = None
+        if new_blocks is None:
+            del self._deferred_loads[request.request_id]
+            return
+        deferred.stage = "plan"
+        self._defer_to_post_dispatch(
+            partial(self._plan_deferred_load, request), next_dispatch=True
+        )
+
+    def _plan_deferred_load(self, request: Request) -> None:
+        deferred = self._live_deferred_load(request, "plan")
+        if deferred is None:
+            return
+        prepare = getattr(self.connector, "prepare_load_meta", None)
+        if prepare is not None:
+            with engine_step_trace.span("d.plan"):
+                prepare(
+                    request,
+                    self.kv_cache_manager.get_blocks(request.request_id),
+                    deferred.num_external_tokens,
+                )
+        deferred.stage = "ready"
+
+    def _register_deferred_load(
+        self, request: Request, deferred: _DeferredLoad
+    ) -> None:
+        """End a deferred admission the way an in-place async load ends."""
+        del self._deferred_loads[request.request_id]
+        assert self.connector is not None
+        with engine_step_trace.span("w.after_alloc"):
+            self.connector.update_state_after_alloc(
+                request,
+                self.kv_cache_manager.get_blocks(request.request_id),
+                deferred.num_external_tokens,
+            )
+        if self.connector_prefix_cache_stats is not None:
+            self.connector_prefix_cache_stats.record(
+                num_tokens=request.num_tokens,
+                num_hits=deferred.num_external_tokens,
+                preempted=request.num_preemptions > 0,
+            )
+        request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        request.num_computed_tokens = deferred.num_external_tokens
+        self._inflight_prefills.add(request)
 
     def _defer_to_post_dispatch(
         self, work: Callable[[], None], next_dispatch: bool = False
