@@ -4,6 +4,7 @@
 
 import dataclasses
 import operator
+import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
@@ -93,7 +94,7 @@ class MooncakeStoreCoordinator:
         # Mirror vLLM core's KVCacheCoordinator.retention_interval.
         self.retention_interval = retention_interval
         self.eagle_group_ids = {
-            i for i, g in enumerate(kv_cache_groups) if g.is_eagle_group
+            i for i, g in enumerate(kv_cache_groups) if g.is_eagle_group and use_eagle
         }
         if use_eagle and not self.eagle_group_ids:
             self.eagle_group_ids = set(range(len(kv_cache_groups)))
@@ -127,7 +128,8 @@ class MooncakeStoreCoordinator:
         self.eagle_attn_group_indices: set[int] = {
             i
             for i, (_, group_ids, _) in enumerate(self.attention_groups)
-            if any(self.kv_cache_groups[gid].is_eagle_group for gid in group_ids)
+            if self.use_eagle
+            and any(self.kv_cache_groups[gid].is_eagle_group for gid in group_ids)
         }
         if self.use_eagle and not self.eagle_attn_group_indices:
             self.eagle_attn_group_indices = set(range(len(self.attention_groups)))
@@ -504,10 +506,17 @@ def make_store_coordinator(
             )
         ]
     spec_cfg = getattr(vllm_config, "speculative_config", None)
-    use_eagle = bool(
-        spec_cfg.use_eagle()
-        if spec_cfg is not None and callable(getattr(spec_cfg, "use_eagle", None))
-        else False
+    # VLLM_MOONCAKE_STORE_IGNORE_EAGLE=1: the drafter's layers share a window
+    # group whose last-block pop moves the hit search off the retention
+    # checkpoints, so nothing hits. Ignoring it can leave the draft KV of the
+    # last hit block stale by one position, which only costs acceptance.
+    use_eagle = (
+        bool(
+            spec_cfg.use_eagle()
+            if spec_cfg is not None and callable(getattr(spec_cfg, "use_eagle", None))
+            else False
+        )
+        and os.environ.get("VLLM_MOONCAKE_STORE_IGNORE_EAGLE", "0") != "1"
     )
     retention_interval = envs.VLLM_PREFIX_CACHE_RETENTION_INTERVAL
     if retention_interval is None:
