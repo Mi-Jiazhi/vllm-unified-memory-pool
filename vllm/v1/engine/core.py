@@ -71,6 +71,7 @@ from vllm.v1.engine import (
     ReconfigureRankType,
     UtilityOutput,
     UtilityResult,
+    engine_step_trace,
 )
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
@@ -698,6 +699,8 @@ class EngineCore:
         ):
             dispatched = True
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            engine_step_trace.mark("sched")
+            engine_step_trace.count("reqs", len(scheduler_output.num_scheduled_tokens))
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -722,6 +725,7 @@ class EngineCore:
                     # We need to defer sampling until we have processed the model output
                     # from the prior step.
                     deferred_scheduler_output = scheduler_output
+            engine_step_trace.mark("disp")
 
             if not deferred_scheduler_output:
                 # Add this step's future to the queue.
@@ -732,6 +736,7 @@ class EngineCore:
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.
                     self.scheduler.run_post_dispatch_work()
+                    engine_step_trace.mark("postdisp")
                     return None, model_executed
 
         elif not batch_queue:
@@ -742,6 +747,7 @@ class EngineCore:
 
         # Bookkeeping deferred by the scheduler overlaps the in-flight batches.
         self.scheduler.run_post_dispatch_work(dispatched)
+        engine_step_trace.mark("postdisp")
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
         with (
@@ -749,6 +755,7 @@ class EngineCore:
             self.log_iteration_details(scheduler_output),
         ):
             model_output = future.result()
+            engine_step_trace.mark("wait")
             if model_output is None:
                 # None from sample_tokens() implies that the original execute_model()
                 # call failed - raise that exception.
@@ -761,7 +768,9 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        engine_step_trace.mark("update")
         self._flush_pending_peer_fetch_installs()
+        engine_step_trace.mark("flush")
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is
@@ -1442,8 +1451,10 @@ class EngineCoreProc(EngineCore):
     def run_busy_loop(self):
         """Core busy loop of the EngineCore."""
         while self._handle_shutdown():
+            engine_step_trace.begin_iteration()
             # 1) Poll the input queue until there is work to do.
             self._process_input_queue()
+            engine_step_trace.mark("input")
             # 2) Step the engine core and return the outputs.
             self._process_engine_step()
 
@@ -1490,8 +1501,10 @@ class EngineCoreProc(EngineCore):
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)
+        engine_step_trace.mark("out")
         # Post-step hook.
         self.post_step(model_executed)
+        engine_step_trace.mark("poststep")
 
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
@@ -1566,12 +1579,15 @@ class EngineCoreProc(EngineCore):
             if self._reject_add_in_shutdown(req):
                 return
             self.add_request(req, request_wave)
+            engine_step_trace.count("adds")
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
+            engine_step_trace.count("aborts")
         elif request_type == EngineCoreRequestType.UTILITY:
             client_idx, call_id, method_name, args = request
             if self._reject_utility_in_shutdown(client_idx, call_id, method_name):
                 return
+            engine_step_trace.count("utils")
             output = UtilityOutput(call_id)
             # Lazily look-up utility method so that failure will be handled/returned.
             get_result = lambda: (

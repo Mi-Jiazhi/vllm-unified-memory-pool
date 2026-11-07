@@ -61,7 +61,12 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
-from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine import (
+    EngineCoreEventType,
+    EngineCoreOutput,
+    EngineCoreOutputs,
+    engine_step_trace,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
@@ -640,6 +645,7 @@ class Scheduler(SchedulerInterface):
 
         if self.balance_pp_decode_phases:
             self._balance_pp_decode_phases()
+        engine_step_trace.mark("s.pre")
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -852,6 +858,7 @@ class Scheduler(SchedulerInterface):
                 if req.lora_request and req.lora_request.lora_int_id > 0
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
+        engine_step_trace.mark("s.running")
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
@@ -1323,6 +1330,7 @@ class Scheduler(SchedulerInterface):
                 preempted_reqs.append(evicted)
         else:
             self._stalled_since = None
+        engine_step_trace.mark("s.waiting")
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
