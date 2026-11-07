@@ -291,11 +291,17 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
                  hit % page_block;
           const int64_t entry = entry_base + hit;
           if (tb.policy == kPolicyLrfu) {
-            tb.score[entry] = tokbuf_decayed(tb.score[entry], tb.last[entry],
-                                             now, tb.log2_decay) +
-                              1.0f;
+            // Other rows of the request may hit the entry in this launch;
+            // the first refreshes its score.
+            const int32_t prev = atomicExch(&tb.last[entry], now);
+            if (prev != now) {
+              tb.score[entry] =
+                  tokbuf_decayed(tb.score[entry], prev, now, tb.log2_decay) +
+                  1.0f;
+            }
+          } else {
+            tb.last[entry] = now;
           }
-          tb.last[entry] = now;
         }
       }
       if (remote && cand_out != nullptr) {
@@ -441,6 +447,31 @@ __device__ __forceinline__ uint64_t tokbuf_key(float priority, int slot) {
   return (static_cast<uint64_t>(bits) << 32) | static_cast<uint32_t>(slot);
 }
 
+__device__ __forceinline__ bool tokbuf_seen(const int32_t* set, int bits,
+                                            int32_t token) {
+  const uint32_t mask = (1u << bits) - 1u;
+  for (uint32_t h = tokbuf_hash(token, bits);; h = (h + 1u) & mask) {
+    const int32_t key = set[h];
+    if (key == token) {
+      return true;
+    }
+    if (key == -1) {
+      return false;
+    }
+  }
+}
+
+__device__ __forceinline__ void tokbuf_see(int32_t* set, int bits,
+                                           int32_t token) {
+  const uint32_t mask = (1u << bits) - 1u;
+  for (uint32_t h = tokbuf_hash(token, bits);; h = (h + 1u) & mask) {
+    const int32_t prev = atomicCAS(&set[h], -1, token);
+    if (prev == -1 || prev == token) {
+      return;
+    }
+  }
+}
+
 // Number of keys below `key` in an ascending run of 32.
 __device__ __forceinline__ int tokbuf_count_below(const uint64_t* run,
                                                   uint64_t key) {
@@ -465,6 +496,9 @@ struct FillArgs {
   int max_pages;
   const int32_t* token_to_req;
   const uint8_t* is_valid;
+  int num_rows;
+  // Rows token_to_req covers; the rows past them are padding.
+  int num_mapped_rows;
   int width;
   int page_block;
   // Per-token bytes of the value and scale regions; scale_bytes == 0 keeps
@@ -478,9 +512,13 @@ struct FillArgs {
   int sort_size;
 };
 
-// One block per token row: refresh the request-layer directory, then copy
+// One block per request: refresh the request-layer directory, then copy
 // this step's still-missing tokens from their staging pages into the
-// lowest-priority entries. Entries hit this step are never evicted.
+// lowest-priority entries. Entries hit this step are never evicted. A
+// request's rows (1 + k under speculative decoding) are consecutive; the
+// block of its first row fills for all of them, taking their tokens in row,
+// then column order, each once, and the other rows' blocks return, so no
+// two blocks write one directory.
 template <int kBlock>
 __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
                                          const TokbufArgs& tb) {
@@ -497,10 +535,25 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
   uint8_t* __restrict__ kv_base = f.kv_base;
   const uint8_t* __restrict__ staging_base = f.staging_base;
   const int sort_size = f.sort_size;
-  if (f.is_valid[row] == 0) {
+  if (row >= f.num_mapped_rows) {
     return;
   }
   const int32_t req = f.token_to_req[row];
+  if (row > 0 && f.token_to_req[row - 1] == req) {
+    return;
+  }
+  const int mapped_end = min(f.num_rows, f.num_mapped_rows);
+  int row_end = row + 1;
+  while (row_end < mapped_end && f.token_to_req[row_end] == req) {
+    ++row_end;
+  }
+  int valid_rows = 0;
+  for (int r = row; r < row_end; ++r) {
+    valid_rows += f.is_valid[r] != 0 ? 1 : 0;
+  }
+  if (valid_rows == 0) {
+    return;
+  }
   const int buffer_id = tb.row_ids[req];
   if (buffer_id < 0) {
     return;
@@ -535,19 +588,9 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
   }
   __syncthreads();
 
-  // Threads past sort_size keep a unique key above every real one.
-  uint64_t my_key = (0xffffffffull << 32) | threadIdx.x;
   const int64_t bt_row = static_cast<int64_t>(req) * f.block_table_stride;
-  for (int slot = threadIdx.x; slot < sort_size; slot += blockDim.x) {
-    if (slot >= slots) {
-      s_prio[slot] = INFINITY;
-      s_idx[slot] = slot;
-      my_key = tokbuf_key(INFINITY, slot);
-      continue;
-    }
+  for (int slot = threadIdx.x; slot < slots; slot += blockDim.x) {
     int32_t token = tb.tags[entry_base + slot];
-    const int32_t last = tb.last[entry_base + slot];
-    const float score = tb.score[entry_base + slot];
     if (token >= 0) {
       const int32_t page = token / page_block;
       if (page < max_pages && block_table[bt_row + page] >= 0) {
@@ -555,6 +598,123 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
         atomicAdd(&s_invalidated, 1);
       }
     }
+    s_tag[slot] = token;
+    s_last[slot] = tb.last[entry_base + slot];
+    s_score[slot] = tb.score[entry_base + slot];
+    s_live[slot] = token >= 0 ? 1 : 0;
+  }
+  // The tokens earlier rows contributed, an open-addressing set in the sort
+  // arrays until the priorities below: at most cap <= sort_size tokens in
+  // 2 * sort_size entries.
+  const bool dedupe = valid_rows > 1;
+  int32_t* s_seen = reinterpret_cast<int32_t*>(s_prio);
+  const int seen_bits = 31 - __clz(2 * sort_size);
+  if (dedupe) {
+    for (int i = threadIdx.x; i < 2 * sort_size; i += blockDim.x) {
+      s_seen[i] = -1;
+    }
+  }
+  __syncthreads();
+
+  // Stable compaction of the still-missing tokens, row by row in column
+  // order: a row's k-th one was staged at remote_indices[row, k] by the
+  // staging index map. No more than `cap` can be inserted, so only those
+  // are kept. The totals are block-uniform.
+  const int cap = min(slots, width);
+  const int cols_per_thread = (width + kBlock - 1) / kBlock;
+  const int col_begin = threadIdx.x * cols_per_thread;
+  const int col_end = min(col_begin + cols_per_thread, width);
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  constexpr int kWarps = kBlock / 32;
+  int32_t num_candidates = 0;
+  int32_t overflow = 0;
+  int32_t mismatches = 0;
+  for (int r = row; r < row_end; ++r) {
+    if (f.is_valid[r] == 0) {
+      continue;
+    }
+    const int64_t mask_row = static_cast<int64_t>(r) * mask_stride;
+    const int64_t topk_row = static_cast<int64_t>(r) * topk_stride;
+    // Remote columns count in the low half, new tokens among them in the
+    // high half; neither exceeds width < 2^15.
+    int32_t count = 0;
+    for (int c = col_begin; c < col_end; ++c) {
+      if (is_remote[mask_row + c] != 0) {
+        const bool fresh =
+            !dedupe || !tokbuf_seen(s_seen, seen_bits, topk[topk_row + c]);
+        count += fresh ? 0x10001 : 1;
+      }
+    }
+    // Exclusive block scan of the per-thread counts: warp shuffles, then one
+    // pass over the per-warp totals.
+    int32_t inclusive = count;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const int32_t up = __shfl_up_sync(0xffffffffu, inclusive, offset);
+      if (lane >= offset) {
+        inclusive += up;
+      }
+    }
+    if (lane == 31) {
+      s_warp_counts[warp] = inclusive;
+    }
+    __syncthreads();
+    int32_t pos = inclusive - count;
+    int32_t total = 0;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      const int32_t value = s_warp_counts[w];
+      pos += w < warp ? value : 0;
+      total += value;
+    }
+    const int32_t fresh_total = total >> 16;
+    const bool consistent = (total & 0xffff) == f.remote_lens[r];
+    if (consistent) {
+      const int64_t remote_row = static_cast<int64_t>(r) * remote_stride;
+      int32_t src = pos & 0xffff;
+      int32_t dst = num_candidates + (pos >> 16);
+      for (int c = col_begin; c < col_end; ++c) {
+        if (is_remote[mask_row + c] != 0) {
+          const int32_t token = topk[topk_row + c];
+          if (!dedupe || !tokbuf_seen(s_seen, seen_bits, token)) {
+            if (dst < cap) {
+              s_cand_tok[dst] = token;
+              s_cand_src[dst] = remote_indices[remote_row + src];
+            }
+            ++dst;
+          }
+          ++src;
+        }
+      }
+    }
+    __syncthreads();
+    if (!consistent) {
+      ++mismatches;
+      continue;
+    }
+    const int32_t kept = min(num_candidates + fresh_total, cap);
+    overflow += num_candidates + fresh_total - kept;
+    if (dedupe) {
+      for (int i = num_candidates + threadIdx.x; i < kept; i += blockDim.x) {
+        tokbuf_see(s_seen, seen_bits, s_cand_tok[i]);
+      }
+      __syncthreads();
+    }
+    num_candidates = kept;
+  }
+
+  // Threads past sort_size keep a unique key above every real one.
+  uint64_t my_key = (0xffffffffull << 32) | threadIdx.x;
+  for (int slot = threadIdx.x; slot < sort_size; slot += blockDim.x) {
+    if (slot >= slots) {
+      s_prio[slot] = INFINITY;
+      s_idx[slot] = slot;
+      my_key = tokbuf_key(INFINITY, slot);
+      continue;
+    }
+    const int32_t token = s_tag[slot];
+    const int32_t last = s_last[slot];
     float prio;
     if (token < 0) {
       prio = -INFINITY;
@@ -564,66 +724,16 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
     } else if (tb.policy == kPolicyLru) {
       prio = static_cast<float>(last);
     } else {
-      prio = tokbuf_decayed(score, last, now, tb.log2_decay);
+      prio = tokbuf_decayed(s_score[slot], last, now, tb.log2_decay);
     }
-    s_tag[slot] = token;
-    s_last[slot] = last;
-    s_score[slot] = score;
-    s_live[slot] = token >= 0 ? 1 : 0;
     s_prio[slot] = prio;
     s_idx[slot] = slot;
     my_key = tokbuf_key(prio, slot);
   }
-
-  // Stable compaction of the still-missing tokens, in column order: the k-th
-  // one was staged at remote_indices[row, k] by the staging index map.
-  const int cols_per_thread = (width + kBlock - 1) / kBlock;
-  const int col_begin = threadIdx.x * cols_per_thread;
-  const int col_end = min(col_begin + cols_per_thread, width);
-  const int64_t mask_row = static_cast<int64_t>(row) * mask_stride;
-  int32_t count = 0;
-  for (int c = col_begin; c < col_end; ++c) {
-    count += is_remote[mask_row + c] != 0 ? 1 : 0;
-  }
-  // Exclusive block scan of the per-thread counts: warp shuffles, then one
-  // pass over the per-warp totals.
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  constexpr int kWarps = kBlock / 32;
-  int32_t inclusive = count;
-#pragma unroll
-  for (int offset = 1; offset < 32; offset <<= 1) {
-    const int32_t up = __shfl_up_sync(0xffffffffu, inclusive, offset);
-    if (lane >= offset) {
-      inclusive += up;
-    }
-  }
-  if (lane == 31) {
-    s_warp_counts[warp] = inclusive;
-  }
   __syncthreads();
-  int32_t pos = inclusive - count;
-  int32_t num_candidates = 0;
-#pragma unroll
-  for (int w = 0; w < kWarps; ++w) {
-    const int32_t value = s_warp_counts[w];
-    pos += w < warp ? value : 0;
-    num_candidates += value;
-  }
-  const int64_t topk_row = static_cast<int64_t>(row) * topk_stride;
-  const int64_t remote_row = static_cast<int64_t>(row) * remote_stride;
-  for (int c = col_begin; c < col_end; ++c) {
-    if (is_remote[mask_row + c] != 0) {
-      s_cand_tok[pos] = topk[topk_row + c];
-      s_cand_src[pos] = remote_indices[remote_row + pos];
-      ++pos;
-    }
-  }
-  const bool consistent = num_candidates == f.remote_lens[row];
-  // s_protected is final: the scan above synchronized after the directory
-  // pass. Victims are the `inserts` lowest (priority, slot) entries, in order.
+  // Victims are the `inserts` lowest (priority, slot) entries, in order.
   const int evictable = slots - s_protected;
-  const int inserts = consistent ? min(num_candidates, evictable) : 0;
+  const int inserts = min(num_candidates, evictable);
   // With one key per thread, every warp first sorts its 32 keys in registers.
   // Up to 32 inserts the leading keys rank themselves against the other runs
   // and the victims fit in s_victims; otherwise the runs are merged pairwise
@@ -827,11 +937,11 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
               static_cast<unsigned long long>(s_evicted));
     atomicAdd(&stats[kStatInvalidations],
               static_cast<unsigned long long>(s_invalidated));
-    if (consistent) {
-      atomicAdd(&stats[kStatDropped],
-                static_cast<unsigned long long>(num_candidates - inserts));
-    } else {
-      atomicAdd(&stats[kStatFillMismatch], 1ull);
+    atomicAdd(&stats[kStatDropped], static_cast<unsigned long long>(
+                                        num_candidates - inserts + overflow));
+    if (mismatches > 0) {
+      atomicAdd(&stats[kStatFillMismatch],
+                static_cast<unsigned long long>(mismatches));
     }
   }
 }
@@ -1248,7 +1358,11 @@ FillArgs make_fill_args(
                   remote_lens.numel() >= num_tokens &&
                   is_valid.numel() >= num_tokens,
               "fill inputs must cover every token row");
+  // The fill packs two per-row column counts into one 32-bit scan word.
+  TORCH_CHECK(width < (1 << 15), "fill top-k width must be below 32768");
   FillArgs f;
+  f.num_rows = num_tokens;
+  f.num_mapped_rows = static_cast<int>(token_to_req.numel());
   f.topk = topk.const_data_ptr<int32_t>();
   f.topk_stride = topk.stride(0);
   f.is_remote = reinterpret_cast<const uint8_t*>(is_remote.const_data_ptr());
@@ -1464,4 +1578,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("fill_value_bytes") = kValueBytes,
         py::arg("fill_scale_bytes") = kScaleBytes);
   m.def("wait_event", &ukv_wait_event, py::arg("event"));
+  // tokbuf_fill fills each request once, however many rows it has.
+  m.attr("tokbuf_fill_per_request") = true;
 }

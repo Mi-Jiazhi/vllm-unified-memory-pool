@@ -1351,16 +1351,19 @@ class GPUModelRunner(
             token_buffer_row_layout,
         )
 
-        if self.speculative_config is not None:
-            # Detect and fill assume one decode row per request.
-            raise ValueError(
-                "UNIFIED_KV_TOKEN_BUFFER_SLOTS does not support speculative decoding."
-            )
         detect_ext = detect_kernel_module()
         if detect_ext is None or not hasattr(detect_ext, "tokbuf_fill"):
             raise RuntimeError(
                 "UNIFIED_KV_TOKEN_BUFFER_SLOTS requires the unified_kv_detect "
                 "extension built with the token-buffer kernels."
+            )
+        if self.speculative_config is not None and not getattr(
+            detect_ext, "tokbuf_fill_per_request", False
+        ):
+            # An older fill writes one request's directory from every row.
+            raise RuntimeError(
+                "UNIFIED_KV_TOKEN_BUFFER_SLOTS with speculative decoding needs "
+                "the unified_kv_detect extension's per-request fill."
             )
         value_bytes, scale_bytes = token_buffer_row_layout(
             self.kv_cache_config.kv_cache_groups

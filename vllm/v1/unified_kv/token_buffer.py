@@ -29,7 +29,9 @@ Two device kernels (``csrc/unified_kv_detect``) maintain it inside the step:
 the miss detect resolves buffered tokens to their slots and refreshes their
 entries, and ``tokbuf_fill`` copies this step's still-missing tokens out of
 the staging arena after the remote pass. :func:`reference_detect` and
-:func:`reference_fill` define their semantics exactly.
+:func:`reference_fill` define their semantics exactly. Under speculative
+decoding a request has several consecutive rows: an entry they hit is
+refreshed once, and one fill per request takes their missing tokens.
 
 Fill placement (``fill_mode``) for every CSA layer but the last, which always
 fills inline so no fill outlives its step:
@@ -582,7 +584,11 @@ def reference_detect(
                         int(blocks[buffer_id, hit // page_block]) * page_block
                         + hit % page_block
                     )
-                    if policy == POLICY_LRFU:
+                    # Another row of the request may have hit it this step.
+                    if (
+                        policy == POLICY_LRFU
+                        and int(last[buffer_id, layer, hit]) != now
+                    ):
                         score[buffer_id, layer, hit] = np.float32(
                             _decayed(
                                 float(score[buffer_id, layer, hit]),
@@ -634,17 +640,29 @@ def reference_fill(
     value_bytes: int = VALUE_BYTES,
     scale_bytes: int = SCALE_BYTES,
 ) -> None:
-    """Buffer this step's still-missing tokens from the staging arena."""
+    """Buffer this step's still-missing tokens from the staging arena.
+
+    A request's rows (1 + k under speculative decoding) are consecutive and
+    fill together: their still-missing tokens are taken in row, then column
+    order, each once and at most ``min(slots, width)`` of them.
+    """
     rows, width = topk.shape
     slots = tags.shape[2]
+    cap = min(slots, width)
     # (page offset, bytes per token) of each region a token occupies.
     segments: tuple[tuple[int, int], ...] = ((0, value_bytes),)
     if scale_bytes > 0:
         segments += ((page_block * value_bytes, scale_bytes),)
-    for row in range(rows):
-        if not is_valid[row]:
+    # token_to_req may cover only the leading rows; the rest are padding.
+    mapped = min(rows, len(token_to_req))
+    end = 0
+    while end < mapped:
+        start, req = end, int(token_to_req[end])
+        while end < mapped and int(token_to_req[end]) == req:
+            end += 1
+        group = [row for row in range(start, end) if is_valid[row]]
+        if not group:
             continue
-        req = int(token_to_req[row])
         buffer_id = int(row_ids[req])
         if buffer_id < 0:
             continue
@@ -671,24 +689,38 @@ def reference_fill(
                     now,
                     log2_decay,
                 )
-        candidates = [
-            int(topk[row, col]) for col in range(width) if is_remote[row, col]
-        ]
-        if len(candidates) != int(remote_lens[row]):
-            stats[layer, 7] += 1
-            continue
+        # (token, staging slot); tokens past ``cap`` are dropped unseen.
+        candidates: list[tuple[int, int]] = []
+        seen: set[int] = set()
+        overflow = 0
+        for row in group:
+            missing = [
+                int(topk[row, col]) for col in range(width) if is_remote[row, col]
+            ]
+            if len(missing) != int(remote_lens[row]):
+                stats[layer, 7] += 1
+                continue
+            for index, t in enumerate(missing):
+                if t in seen:
+                    continue
+                if len(candidates) == cap:
+                    overflow += 1
+                    continue
+                seen.add(t)
+                candidates.append((t, int(remote_indices[row, index])))
         order = sorted(range(slots), key=lambda s: (priority[s], s))
         evictable = [s for s in order if priority[s] != math.inf]
         count = min(len(candidates), len(evictable))
         for index in range(count):
             slot = evictable[index]
+            token, source = candidates[index]
             if was_live[slot] and tag[slot] >= 0:
                 stats[layer, 3] += 1
-            tag[slot] = candidates[index]
+            tag[slot] = token
             last[buffer_id, layer, slot] = now
             score[buffer_id, layer, slot] = 1.0
             if kv_pages is not None and staging_pages is not None:
-                src_page, src_off = divmod(int(remote_indices[row, index]), page_block)
+                src_page, src_off = divmod(source, page_block)
                 dst_page = int(blocks[buffer_id, slot // page_block])
                 dst_off = slot % page_block
                 for base, size in segments:
@@ -698,4 +730,4 @@ def reference_fill(
                         src_page, base + src_off * size : base + (src_off + 1) * size
                     ]
         stats[layer, 2] += count
-        stats[layer, 5] += len(candidates) - count
+        stats[layer, 5] += len(candidates) - count + overflow

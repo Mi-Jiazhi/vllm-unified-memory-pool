@@ -237,16 +237,17 @@ def _gpu_directory(s: Scenario) -> dict[str, torch.Tensor]:
     )
 
 
-def _workspaces(geo: Geometry):
+def _workspaces(geo: Geometry, rows: int | None = None):
     i32 = dict(dtype=torch.int32, device="cuda")
-    shape = (geo.num_rows, geo.width)
+    rows = geo.num_rows if rows is None else rows
+    shape = (rows, geo.width)
     return (
         torch.empty(shape, **i32),
         torch.empty(shape, **i32),
         torch.empty(shape, **i32),
         torch.empty(shape, dtype=torch.uint8, device="cuda"),
         torch.empty(shape, **i32),
-        torch.empty(geo.num_rows, **i32),
+        torch.empty(rows, **i32),
     )
 
 
@@ -266,7 +267,7 @@ def _gpu_detect(
     gpu: dict[str, torch.Tensor] | None,
     cand: torch.Tensor | None = None,
 ):
-    workspaces = _workspaces(s.geo)
+    workspaces = _workspaces(s.geo, s.topk.shape[0])
     args = (
         _cuda(s.topk),
         _cuda(s.block_table),
@@ -937,6 +938,214 @@ def test_full_size_victim_selection_matches_reference(geo, missing, policy):
     np.testing.assert_array_equal(kv.cpu().numpy(), kv_np)
     assert stats[LAYER, 2] == rows * missing
     assert stats[LAYER, 4] > 0
+
+
+ROWS_PER_REQ = 3  # MTP with two draft tokens
+
+
+def _mtp_scenario(geo: Geometry, seed: int, policy: int, pad_map: bool = False):
+    """A speculative decoding step: ROWS_PER_REQ consecutive rows per request
+    whose top-k overlap heavily, as neighbouring query positions' do."""
+    s = Scenario(geo, seed, policy)
+    rng = np.random.default_rng(500 + seed)
+    rows = geo.num_reqs * ROWS_PER_REQ
+    topk = np.full((rows + 2, geo.width), -1, np.int32)
+    for req in range(geo.num_reqs):
+        base = s.topk[req]
+        others = np.setdiff1d(np.arange(geo.pages_per_req * geo.page), base)
+        for k in range(ROWS_PER_REQ):
+            row = base.copy()
+            if k:
+                cols = rng.choice(geo.width, geo.width // 5, replace=False)
+                row[cols] = rng.choice(others, cols.size, replace=False)
+            topk[req * ROWS_PER_REQ + k] = rng.permutation(row)
+    s.topk = topk
+    s.token_to_req = np.repeat(np.arange(geo.num_reqs, dtype=np.int32), ROWS_PER_REQ)
+    if pad_map:
+        # The V3.2 decoder maps padding rows to request 0.
+        s.token_to_req = np.concatenate([s.token_to_req, np.zeros(2, np.int32)])
+    s.is_valid = np.zeros(rows + 2, bool)
+    s.is_valid[:rows] = True
+    return s
+
+
+def _request_staging_plan(s: Scenario, mask: np.ndarray):
+    """Stage each request's remote pages once; all its rows index into them.
+
+    Returns ``(remote_indices, remote_lens, staged_at)``, the last mapping
+    ``(request, token)`` to its staging slot.
+    """
+    geo = s.geo
+    rows = s.topk.shape[0]
+    remote_indices = np.full((rows, geo.width), -1, np.int32)
+    remote_lens = np.zeros(rows, np.int32)
+    staged_at: dict[tuple[int, int], int] = {}
+    next_page = 3
+    for req in range(geo.num_reqs):
+        req_rows = [
+            row for row in range(rows) if s.is_valid[row] and s.token_to_req[row] == req
+        ]
+        pages = sorted(
+            {
+                int(s.topk[row, c]) // geo.page
+                for row in req_rows
+                for c in range(geo.width)
+                if mask[row, c]
+            }
+        )
+        position = {page: next_page + i for i, page in enumerate(pages)}
+        next_page += len(pages)
+        for row in req_rows:
+            k = 0
+            for c in range(geo.width):
+                if mask[row, c]:
+                    t = int(s.topk[row, c])
+                    slot = position[t // geo.page] * geo.page + t % geo.page
+                    remote_indices[row, k] = slot
+                    staged_at[(req, t)] = slot
+                    k += 1
+            remote_lens[row] = k
+    assert next_page <= STAGING_PAGES
+    return remote_indices, remote_lens, staged_at
+
+
+def _check_mtp_fill(s, gpu, kv, staging, staged_at, tags_before) -> int:
+    """No token twice in a directory, and every entry this step filled holds
+    its own token's staged bytes; returns how many entries it filled."""
+    geo = s.geo
+    kv_pages = _layer_pages(
+        geo, kv.cpu().numpy(), LAYER * geo.kv_page_bytes, geo.kv_stride
+    )
+    staging_pages = _layer_pages(geo, staging.cpu().numpy(), 0, geo.staging_stride)
+    tags = gpu["tags"].cpu().numpy()
+    filled = 0
+    for req in range(geo.num_reqs):
+        buffer_id = s.row_ids[req]
+        if buffer_id < 0:
+            continue
+        row = tags[buffer_id, LAYER]
+        live = row[row >= 0]
+        assert live.size == np.unique(live).size, f"request {req} buffers a twin"
+        for slot, t in enumerate(row.tolist()):
+            if t < 0 or t == tags_before[buffer_id, LAYER, slot]:
+                continue
+            src_page, src_off = divmod(staged_at[(req, t)], geo.page)
+            dst_page = int(s.blocks[buffer_id, slot // geo.page])
+            dst_off = slot % geo.page
+            for base, size in geo.segments:
+                np.testing.assert_array_equal(
+                    kv_pages[
+                        dst_page, base + dst_off * size : base + (dst_off + 1) * size
+                    ],
+                    staging_pages[
+                        src_page, base + src_off * size : base + (src_off + 1) * size
+                    ],
+                    err_msg=f"request {req} slot {slot} token {t}",
+                )
+            filled += 1
+    return filled
+
+
+def _missing_twins(s, mask) -> int:
+    """Remote columns whose token an earlier row of the request also misses."""
+    rows = np.flatnonzero(s.is_valid)
+    seen = set()
+    twins = 0
+    for row in rows:
+        req = int(s.token_to_req[row])
+        for t in s.topk[row][mask[row].astype(bool)].tolist():
+            twins += (req, t) in seen
+            seen.add((req, t))
+    return twins
+
+
+@pytest.mark.parametrize("policy", [POLICY_LRU, POLICY_LRFU])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@GEOMETRIES
+def test_mtp_rows_fill_their_request_once(geo, seed, policy):
+    """A request's rows share its directory: detect refreshes an entry they
+    all hit once, one fill buffers each missing token once, and the kernels
+    match the reference byte for byte."""
+    assert EXT.tokbuf_fill_per_request
+    rng = np.random.default_rng(600 + seed)
+    s = _mtp_scenario(geo, seed, policy, pad_map=seed == 2)
+    gpu = _gpu_directory(s)
+    detect = _gpu_detect(s, gpu)
+    _assert_detect(detect, s.reference_detect())
+    _assert_directory(s, gpu)
+    assert _missing_twins(s, detect["mask"]) > 0
+    remote_indices, remote_lens, staged_at = _request_staging_plan(s, detect["mask"])
+    kv, staging = _fill_buffers(geo, rng)
+    kv_np = kv.cpu().numpy().copy()
+    tags_before = s.tags.copy()
+
+    _run_fill(s, gpu, detect, remote_indices, remote_lens, kv, staging)
+    _reference_fill(
+        s, detect, remote_indices, remote_lens, kv_np, staging.cpu().numpy()
+    )
+
+    _assert_directory(s, gpu)
+    np.testing.assert_array_equal(kv.cpu().numpy(), kv_np)
+    assert _check_mtp_fill(s, gpu, kv, staging, staged_at, tags_before) > 0
+    assert s.stats[LAYER, 7] == 0
+
+
+@pytest.mark.parametrize("policy", [POLICY_LRU, POLICY_LRFU])
+@GEOMETRIES
+def test_mtp_merged_detect_and_deferred_fill_match_reference(geo, policy):
+    if not hasattr(EXT, "detect_fill_tokbuf"):
+        pytest.skip("extension predates the merged detect/fill launch")
+    rng = np.random.default_rng(700)
+    s = _mtp_scenario(geo, 3, policy)
+    next_layer = LAYER + 1
+    gpu = _gpu_directory(s)
+    rows = s.topk.shape[0]
+    cand = torch.empty((rows, geo.width), dtype=torch.int32, device="cuda")
+    detect = _gpu_detect(s, gpu, cand)
+    s.reference_detect()
+    remote_indices, remote_lens, staged_at = _request_staging_plan(s, detect["mask"])
+    kv, staging = _fill_buffers(geo, rng)
+    kv_np = kv.cpu().numpy().copy()
+    tags_before = s.tags.copy()
+    fill_args = _fill_args(
+        s, gpu, cand, _cuda(detect["mask"]), remote_indices, remote_lens, kv, staging
+    )
+    next_topk = _mtp_scenario(geo, 4, policy).topk
+    workspaces = _workspaces(geo, rows)
+    EXT.detect_fill_tokbuf(
+        _cuda(next_topk),
+        _cuda(s.block_table),
+        _cuda(s.token_to_req),
+        _cuda(s.is_valid),
+        *workspaces,
+        geo.page,
+        gpu["tags"],
+        gpu["last"],
+        gpu["score"],
+        gpu["blocks"],
+        gpu["row_ids"],
+        gpu["seq_lens"],
+        gpu["stats"],
+        next_layer,
+        s.policy,
+        LOG2_DECAY,
+        torch.empty_like(cand),
+        *(fill_args[i] for i in (0, 1, 2, 3, 4, 7, 8)),
+        LAYER,
+        fill_value_bytes=geo.value_bytes,
+        fill_scale_bytes=geo.scale_bytes,
+    )
+    torch.accelerator.synchronize()
+
+    _reference_fill(
+        s, detect, remote_indices, remote_lens, kv_np, staging.cpu().numpy()
+    )
+    _assert_detect(
+        _detect_outputs(*workspaces), s.reference_detect(next_topk, layer=next_layer)
+    )
+    _assert_directory(s, gpu)
+    np.testing.assert_array_equal(kv.cpu().numpy(), kv_np)
+    assert _check_mtp_fill(s, gpu, kv, staging, staged_at, tags_before) > 0
 
 
 @pytest.fixture
