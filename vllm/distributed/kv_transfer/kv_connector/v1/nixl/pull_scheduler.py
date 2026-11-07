@@ -33,6 +33,13 @@ logger = init_logger(__name__)
 # can re-obtain its KV from the producer or has to recompute locally.
 _PREEMPT_TRACE = os.environ.get("UNIFIED_KV_PREEMPT_TRACE") == "1"
 
+# kv_transfer_params a remote prefill needs besides remote_block_ids.
+_REMOTE_PARAMS = ("remote_engine_id", "remote_request_id", "remote_host", "remote_port")
+
+
+def _group_sizes(blocks: "KVCacheBlocks") -> tuple[int, ...]:
+    return tuple(len(group) for group in blocks.blocks)
+
 
 class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
     """Pull-specific scheduler logic (READ-based KV transfer)."""
@@ -176,6 +183,48 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         # No remote prefill for this request.
         return 0, False
 
+    def _load_block_ids(
+        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+    ) -> BlockIds:
+        """The local blocks a remote prefill of ``request`` is read into."""
+        handoff = get_unified_kv_request_handoff(
+            request.kv_transfer_params,
+            request_id=request.request_id,
+        )
+        if handoff is not None:
+            # Unified partial groups retain the full logical table:
+            # remote sentinels are needed to index sparse warm pages.
+            # The static plan handles all groups before the worker
+            # performs any transfer-specific SWA clipping.
+            return blocks.get_block_ids()
+        unhashed_local_block_ids: BlockIds = (
+            blocks.get_unhashed_block_ids_all_groups()
+            if num_external_tokens > 0
+            else ()
+        )
+        return self.get_sw_clipped_blocks(unhashed_local_block_ids)
+
+    def prepare_load_meta(
+        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+    ) -> None:
+        """Build ahead the block lists update_state_after_alloc records for a
+        remote prefill of ``request`` and the ReqMeta build_connector_meta makes
+        from them; both reuse them while the request's blocks are unchanged."""
+        params = request.kv_transfer_params
+        if not (
+            params
+            and params.get("do_remote_prefill")
+            and params.get("remote_block_ids")
+            and all(p in params for p in _REMOTE_PARAMS)
+        ):
+            return
+        local_block_ids = self._load_block_ids(request, blocks, num_external_tokens)
+        self._prepared_loads[request.request_id] = (
+            _group_sizes(blocks),
+            local_block_ids,
+            self._recv_req_meta(request.request_id, request, local_block_ids),
+        )
+
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
@@ -204,37 +253,20 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             and not params.get("_remote_blocks_processed")
         ):
             if params.get("remote_block_ids"):
-                if all(
-                    p in params
-                    for p in (
-                        "remote_engine_id",
-                        "remote_request_id",
-                        "remote_host",
-                        "remote_port",
-                    )
-                ):
+                if all(p in params for p in _REMOTE_PARAMS):
                     # If remote_blocks and num_external_tokens = 0, we have
                     # a full prefix cache hit on the local node. We need to call
                     # send_notif in _read_blocks to free the memory on the remote node.
 
-                    handoff = get_unified_kv_request_handoff(
-                        params,
-                        request_id=request.request_id,
+                    # (getattr: unit tests build schedulers without __init__.)
+                    prepared = getattr(self, "_prepared_loads", {}).get(
+                        request.request_id
                     )
-                    if handoff is not None:
-                        # Unified partial groups retain the full logical table:
-                        # remote sentinels are needed to index sparse warm pages.
-                        # The static plan handles all groups before the worker
-                        # performs any transfer-specific SWA clipping.
-                        local_block_ids = blocks.get_block_ids()
+                    if prepared is not None and prepared[0] == _group_sizes(blocks):
+                        local_block_ids = prepared[1]
                     else:
-                        unhashed_local_block_ids: BlockIds = (
-                            blocks.get_unhashed_block_ids_all_groups()
-                            if num_external_tokens > 0
-                            else ()
-                        )
-                        local_block_ids = self.get_sw_clipped_blocks(
-                            unhashed_local_block_ids
+                        local_block_ids = self._load_block_ids(
+                            request, blocks, num_external_tokens
                         )
 
                     # Get unhashed blocks to pull from remote. Mind that a full prefix
@@ -275,6 +307,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         """
         from vllm.v1.request import RequestStatus
 
+        getattr(self, "_prepared_loads", {}).pop(request.request_id, None)
         params = request.kv_transfer_params
         logger.debug(
             "NIXLConnector request_finished(%s), request_status=%s, "

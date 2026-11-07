@@ -29,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
     NixlHandshakePayload,
     ReqId,
+    ReqMeta,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
 from vllm.logger import init_logger
@@ -165,6 +166,12 @@ class NixlBaseConnectorScheduler:
         # New requests are added by update_state_after_alloc in
         # the scheduler. Used to make metadata passed to Worker.
         self._reqs_need_recv: dict[ReqId, tuple[Request, BlockIds]] = {}
+        # Loads prepared ahead of update_state_after_alloc (prepare_load_meta):
+        # the block counts per group they were built for, the block lists that
+        # call records, and the ReqMeta build_connector_meta makes from them.
+        self._prepared_loads: dict[
+            ReqId, tuple[tuple[int, ...], BlockIds, ReqMeta]
+        ] = {}
         self._reqs_need_save: dict[ReqId, Request] = {}
         # Reqs to send and their expiration time
         self._reqs_need_send: dict[ReqId, float] = {}
@@ -998,6 +1005,59 @@ class NixlBaseConnectorScheduler:
                 raise ValueError(f"Conflicting admission command for {identity!r}.")
             self._pending_unified_kv_admission_commands[identity] = command
 
+    def _recv_req_meta(
+        self, req_id: ReqId, req: "Request", block_ids: BlockIds
+    ) -> ReqMeta:
+        """The ReqMeta that starts the load of ``req`` into ``block_ids``."""
+        assert req.kv_transfer_params is not None
+        params = req.kv_transfer_params
+        static_warm_transfers: tuple[StaticWarmTransferSpec, ...] = ()
+        initial_remote_block_ids = None
+        handoff = get_unified_kv_request_handoff(
+            params,
+            request_id=req_id,
+        )
+        remote_block_ids = params.get("remote_block_ids")
+        if (
+            handoff is not None
+            and remote_block_ids
+            and any(len(group) > 0 for group in block_ids)
+        ):
+            warm_local_block_ids: list[list[int]] = []
+            for group, local_ids in zip(
+                self.kv_cache_config.kv_cache_groups,
+                block_ids,
+                strict=True,
+            ):
+                representative = group.layer_names[0]
+                warm_pages = handoff.warm_pages_by_layer[representative]
+                if any(page_id >= len(local_ids) for page_id in warm_pages):
+                    raise ValueError(
+                        f"Local block table for {representative!r} does not "
+                        "cover every handoff warm page."
+                    )
+                warm_local_block_ids.append(
+                    [local_ids[page_id] for page_id in warm_pages]
+                )
+            plan = build_static_warm_group_transfer_plan(
+                handoff=handoff,
+                kv_cache_config=self.kv_cache_config,
+                local_block_ids=warm_local_block_ids,
+                remote_block_ids=remote_block_ids,
+            )
+            block_ids = plan.local_block_ids
+            initial_remote_block_ids = plan.remote_block_ids
+            static_warm_transfers = plan.transfers
+        scratch = NixlConnectorMetadata()
+        scratch.add_new_req_to_recv(
+            request_id=req_id,
+            local_block_ids=block_ids,
+            kv_transfer_params=params,
+            static_warm_transfers=static_warm_transfers,
+            initial_remote_block_ids=initial_remote_block_ids,
+        )
+        return scratch.reqs_to_recv[req_id]
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
@@ -1020,54 +1080,15 @@ class NixlBaseConnectorScheduler:
             self._pending_unified_kv_admission_commands.clear()
 
         # Loop through scheduled reqs and convert to ReqMeta.
+        prepared_loads = getattr(self, "_prepared_loads", {})
         for req_id, (req, block_ids) in self._reqs_need_recv.items():
-            assert req.kv_transfer_params is not None
-            params = req.kv_transfer_params
-            static_warm_transfers: tuple[StaticWarmTransferSpec, ...] = ()
-            initial_remote_block_ids = None
-            handoff = get_unified_kv_request_handoff(
-                params,
-                request_id=req_id,
-            )
-            remote_block_ids = params.get("remote_block_ids")
-            if (
-                handoff is not None
-                and remote_block_ids
-                and any(len(group) > 0 for group in block_ids)
-            ):
-                warm_local_block_ids: list[list[int]] = []
-                for group, local_ids in zip(
-                    self.kv_cache_config.kv_cache_groups,
-                    block_ids,
-                    strict=True,
-                ):
-                    representative = group.layer_names[0]
-                    warm_pages = handoff.warm_pages_by_layer[representative]
-                    if any(page_id >= len(local_ids) for page_id in warm_pages):
-                        raise ValueError(
-                            f"Local block table for {representative!r} does not "
-                            "cover every handoff warm page."
-                        )
-                    warm_local_block_ids.append(
-                        [local_ids[page_id] for page_id in warm_pages]
-                    )
-                plan = build_static_warm_group_transfer_plan(
-                    handoff=handoff,
-                    kv_cache_config=self.kv_cache_config,
-                    local_block_ids=warm_local_block_ids,
-                    remote_block_ids=remote_block_ids,
-                )
-                block_ids = plan.local_block_ids
-                initial_remote_block_ids = plan.remote_block_ids
-                static_warm_transfers = plan.transfers
-            meta.add_new_req_to_recv(
-                request_id=req_id,
-                local_block_ids=block_ids,
-                kv_transfer_params=params,
-                static_warm_transfers=static_warm_transfers,
-                initial_remote_block_ids=initial_remote_block_ids,
-            )
-            meta.reqs_to_recv[req_id].local_request_generation = req.request_generation
+            prepared = prepared_loads.pop(req_id, None)
+            if prepared is not None and prepared[1] is block_ids:
+                req_meta = prepared[2]
+            else:
+                req_meta = self._recv_req_meta(req_id, req, block_ids)
+            req_meta.local_request_generation = req.request_generation
+            meta.reqs_to_recv[req_id] = req_meta
 
         if self.use_host_buffer:
             self._build_save_meta(meta, scheduler_output)

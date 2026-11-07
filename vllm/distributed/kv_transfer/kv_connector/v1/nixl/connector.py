@@ -189,6 +189,16 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
             request, blocks, num_external_tokens
         )
 
+    def prepare_load_meta(
+        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+    ) -> None:
+        """Build a remote prefill's load metadata ahead of
+        update_state_after_alloc (UNIFIED_KV_DEFER_LOAD_ADMISSION)."""
+        assert self.connector_scheduler is not None
+        prepare = getattr(self.connector_scheduler, "prepare_load_meta", None)
+        if prepare is not None:
+            prepare(request, blocks, num_external_tokens)
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
