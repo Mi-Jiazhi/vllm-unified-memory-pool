@@ -446,7 +446,7 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
     assert sparse_lens_third is not sparse_lens_fourth
 
 
-def _make_swa_builder(window: int = 8, block_size: int = 16):
+def _make_swa_builder(window: int = 8, block_size: int = 16, decode_threshold: int = 1):
     from vllm.v1.attention.backends.mla.sparse_swa import (
         DeepseekSparseSWAMetadataBuilder,
     )
@@ -459,7 +459,7 @@ def _make_swa_builder(window: int = 8, block_size: int = 16):
     builder.block_size = block_size
     builder.max_model_len = 1024
     builder.max_num_batched_tokens = 64
-    builder.decode_threshold = 1
+    builder.decode_threshold = decode_threshold
     builder._decode_group = None
     builder._layer_types = {"swaonly"}
     max_tokens = builder.max_num_batched_tokens
@@ -558,12 +558,12 @@ def test_swa_update_block_table_matches_fresh_build():
     assert meta_b_upd.unified_kv_request_ids is meta_a.unified_kv_request_ids
 
 
-def _make_swa_decode_members(num_groups: int, window: int):
+def _make_swa_decode_members(num_groups: int, window: int, decode_threshold: int = 1):
     from types import SimpleNamespace
 
     members = []
     for gid in range(num_groups):
-        builder = _make_swa_builder(window=window)
+        builder = _make_swa_builder(window=window, decode_threshold=decode_threshold)
         # Deliberately vary row stride; groups do not share physical indices.
         storage = torch.arange(
             8 * (80 + gid), dtype=torch.int32, device="cuda"
@@ -764,6 +764,94 @@ def test_grouped_swa_decode_rejects_nonidentity_requests(monkeypatch):
     assert not group._ready
 
 
+def _draft_step_cms(members, step, actual, padded, query_len, seq_lens):
+    """One MTP decode step: ``query_len`` tokens per request, empty padding."""
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    tokens, padded_tokens = actual * query_len, padded * query_len
+    query_cpu = torch.arange(padded + 1, dtype=torch.int32) * query_len
+    query_cpu.clamp_max_(tokens)
+    seq_cpu = torch.tensor([3, 7, 16, 17, 63, 90, 1024, 1055], dtype=torch.int32)
+    seq_cpu.add_(step)
+    seq_lens.copy_(seq_cpu)
+    query_gpu = query_cpu.to("cuda")
+    cms = []
+    for gid, (builder, table) in enumerate(members):
+        table.block_table.gpu.add_(step + 1)
+        slots = table.slot_mapping.gpu
+        slots.fill_(-1)
+        slots[:tokens] = torch.arange(tokens, dtype=torch.int64, device="cuda")
+        if tokens and gid % 2:
+            slots[gid % tokens] = -1
+        builder.decode_swa_lens.fill_(123)
+        builder.token_to_req_indices.fill_(123)
+        cms.append(
+            CommonAttentionMetadata(
+                query_start_loc=query_gpu,
+                query_start_loc_cpu=query_cpu,
+                seq_lens=seq_lens[:padded],
+                seq_lens_cpu_upper_bound=seq_cpu[:padded],
+                num_reqs=padded,
+                num_actual_tokens=padded_tokens,
+                max_query_len=query_len,
+                max_seq_len=1200,
+                block_table_tensor=table.block_table.gpu[:padded],
+                slot_mapping=slots[:padded_tokens],
+            )
+        )
+    return cms
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("window", [8, 80, 1031])
+def test_grouped_swa_decode_matches_per_group_with_drafts(monkeypatch, window):
+    """Under MTP every request has 1 + k query tokens, each with its own
+    window ending at its own position; one launch still covers all groups."""
+    import vllm.v1.attention.backends.mla.sparse_swa as swa
+
+    query_len = 3
+    _disable_swa_tile_scheduler(monkeypatch)
+    members = _make_swa_decode_members(3, window, decode_threshold=query_len)
+    group = swa.DeepseekSparseSWADecodeGroup(members)
+    seq_lens = torch.empty(8, dtype=torch.int32, device="cuda")
+    for step, (actual, padded) in enumerate([(6, 8), (2, 4), (8, 8), (0, 4)]):
+        cms = _draft_step_cms(members, step, actual, padded, query_len, seq_lens)
+        expected = [
+            _make_swa_builder(window=window, decode_threshold=query_len).build(0, cm)
+            for cm in cms
+        ]
+        metadata = [members[0][0].build(0, cms[0])]
+        for (builder, _), cm in zip(members[1:], cms[1:], strict=True):
+            metadata.append(
+                builder.update_block_table(
+                    metadata[0], cm.block_table_tensor, cm.slot_mapping
+                )
+            )
+        assert group._ready and group.num_actual_tokens == actual * query_len
+        for got, want in zip(metadata, expected, strict=True):
+            assert torch.equal(got.is_valid_token, want.is_valid_token)
+            assert torch.equal(got.token_to_req_indices, want.token_to_req_indices)
+            assert torch.equal(got.decode_swa_lens, want.decode_swa_lens)
+            valid = want.is_valid_token
+            assert torch.equal(
+                got.decode_swa_indices[valid], want.decode_swa_indices[valid]
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_grouped_swa_decode_rejects_uneven_draft_counts(monkeypatch):
+    import vllm.v1.attention.backends.mla.sparse_swa as swa
+
+    _disable_swa_tile_scheduler(monkeypatch)
+    members = _make_swa_decode_members(3, 8, decode_threshold=3)
+    group = swa.DeepseekSparseSWADecodeGroup(members)
+    seq_lens = torch.full((4,), 64, dtype=torch.int32, device="cuda")
+    for starts in ([0, 3, 5, 8], [0, 3, 3, 6], [0, 2, 4, 7]):
+        assert not group.ensure(torch.tensor(starts, dtype=torch.int32), seq_lens, 8)
+        assert not group._ready
+    assert group.ensure(torch.tensor([0, 3, 6, 6], dtype=torch.int32), seq_lens, 9)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_grouped_swa_decode_refresh_preserves_descriptor(monkeypatch):
     import vllm.v1.attention.backends.mla.sparse_swa as swa
@@ -945,19 +1033,20 @@ def test_grouped_swa_decode_binding_uses_each_builder_spec(monkeypatch):
         "DeepseekSparseSWADecodeGroup",
         lambda members: SimpleNamespace(members=members),
     )
-    runner._initialize_swa_decode_groups()
-    assert len(runner._swa_decode_groups) == 1
-    members = runner._swa_decode_groups[0].members
-    assert len(members) == 2
-    for index, (builder, table) in enumerate(members):
-        assert builder is builders[index]
-        assert table is tables[index]
+    for speculative_config in (None, object()):
+        runner.speculative_config = speculative_config
+        runner._initialize_swa_decode_groups()
+        assert len(runner._swa_decode_groups) == 1
+        members = runner._swa_decode_groups[0].members
+        assert len(members) == 2
+        for index, (builder, table) in enumerate(members):
+            assert builder is builders[index]
+            assert table is tables[index]
 
     for owner, attribute, disabled_value in (
         (config, "enabled", False),
         (config, "role", "producer"),
         (runner, "device", torch.device("cpu")),
-        (runner, "speculative_config", object()),
         (runner.parallel_config, "use_ubatching", True),
         (runner, "dcp_world_size", 2),
         (tables[0], "pcp_world_size", 2),

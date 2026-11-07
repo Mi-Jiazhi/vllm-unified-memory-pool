@@ -310,7 +310,7 @@ class DeepseekSparseSWAMetadata:
 
 
 class DeepseekSparseSWADecodeGroup:
-    """Build one-token decode windows into each member's existing buffers."""
+    """Build uniform-length decode windows into each member's existing buffers."""
 
     def __init__(
         self,
@@ -373,30 +373,35 @@ class DeepseekSparseSWADecodeGroup:
         self.num_decode_tokens = num_decode_tokens
         self.num_actual_tokens = int(query_start_loc_cpu[-1].item())
         self._ready = False
+        starts = query_start_loc_cpu.tolist()
+        # Speculative decoding gives every request 1 + k query tokens.
+        query_len = max(starts[1] if len(starts) > 1 else 1, 1)
+        num_reqs = self.num_actual_tokens // query_len
         if not (
             0 < num_decode_tokens <= self.max_tokens
             and 0 <= self.num_actual_tokens <= num_decode_tokens
-            and self.num_actual_tokens <= self.max_reqs
-            and self.num_actual_tokens <= seq_lens.numel()
+            and num_reqs * query_len == self.num_actual_tokens
+            and num_reqs <= self.max_reqs
+            and num_reqs <= seq_lens.numel()
         ):
             return False
 
-        # max_query_len == 1 alone does not rule out an empty request in the
-        # middle. Only a unit-stride prefix with empty trailing requests has
-        # token_idx == req_idx. Check on the host once for the entire group.
+        # A uniform max_query_len alone does not rule out a shorter or empty
+        # request in the middle. Only a constant-stride prefix with empty
+        # trailing requests has req_idx == token_idx // query_len. Check on
+        # the host once for the entire group.
         if any(
-            value != min(index, self.num_actual_tokens)
-            for index, value in enumerate(query_start_loc_cpu.tolist())
+            value != min(index * query_len, self.num_actual_tokens)
+            for index, value in enumerate(starts)
         ):
             return False
 
-        _compute_grouped_swa_decode_kernel[
-            (num_decode_tokens + 1, len(self.members))
-        ](
+        _compute_grouped_swa_decode_kernel[(num_decode_tokens + 1, len(self.members))](
             self.descriptors,
             seq_lens,
             num_decode_tokens,
             self.num_actual_tokens,
+            query_len,
             WINDOW_SIZE=self.window_size,
             BLOCK_SIZE=self.block_size,
             MAX_TOKENS=self.max_tokens,
@@ -549,7 +554,6 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         grouped_decode = (
             group is not None
             and num_prefills == 0
-            and common_attn_metadata.max_query_len == 1
             and group.ensure(query_start_loc_cpu, seq_lens, num_decode_tokens)
         )
         # NOTE: Ensure all metadata tensors maintain fixed memory addresses
@@ -918,12 +922,13 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         return result
 
 
-@triton.jit(do_not_specialize=["num_decode_tokens", "num_actual_tokens"])
+@triton.jit(do_not_specialize=["num_decode_tokens", "num_actual_tokens", "query_len"])
 def _compute_grouped_swa_decode_kernel(
     descriptors_ptr,
     seq_lens_ptr,
     num_decode_tokens,
     num_actual_tokens,
+    query_len,
     WINDOW_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     MAX_TOKENS: tl.constexpr,
@@ -950,20 +955,22 @@ def _compute_grouped_swa_decode_kernel(
     slot_ptr = tl.load(descriptor).to(tl.pointer_type(tl.int64))
     slot = tl.load(slot_ptr + token_idx)
     is_valid = (token_idx < num_actual_tokens) & (slot >= 0)
+    req_idx = token_idx // query_len
     tl.store(valid_ptr + token_idx, is_valid)
     tl.store(
         token_to_req_ptr + token_idx,
-        tl.where(token_idx < num_actual_tokens, token_idx, 0),
+        tl.where(token_idx < num_actual_tokens, req_idx, 0),
     )
     if not is_valid:
         tl.store(lens_ptr + token_idx, 0)
         return
 
-    # Eligibility guarantees one token per real request, so its position is
-    # seq_len - 1 and the request row is exactly the token index.
-    seq_len = tl.load(seq_lens_ptr + token_idx)
-    start_pos = tl.maximum(seq_len - WINDOW_SIZE, 0)
-    swa_len = seq_len - start_pos
+    # Eligibility guarantees query_len tokens per real request, the last of
+    # which sits at seq_len - 1.
+    seq_len = tl.load(seq_lens_ptr + req_idx)
+    token_pos = seq_len - query_len + token_idx % query_len
+    start_pos = tl.maximum(token_pos + 1 - WINDOW_SIZE, 0)
+    swa_len = token_pos + 1 - start_pos
     tl.store(lens_ptr + token_idx, swa_len)
     table_ptr = tl.load(descriptor + 1).to(tl.pointer_type(tl.int32))
     indices_ptr = tl.load(descriptor + 4).to(tl.pointer_type(tl.int32))
@@ -972,10 +979,10 @@ def _compute_grouped_swa_decode_kernel(
     for start in range(0, WINDOW_SIZE, TRITON_BLOCK_SIZE):
         offset = start + offsets
         pos = start_pos + offset
-        # Keep masked address arithmetic within the request's final page.
-        safe_pos = tl.minimum(pos, tl.maximum(seq_len - 1, 0))
+        # Keep masked address arithmetic within the token's own page.
+        safe_pos = tl.minimum(pos, tl.maximum(token_pos, 0))
         block_number = tl.load(
-            table_ptr + token_idx * table_stride + safe_pos // BLOCK_SIZE,
+            table_ptr + req_idx * table_stride + safe_pos // BLOCK_SIZE,
             mask=(offset < WINDOW_SIZE) & (offset < swa_len),
             other=0,
         )

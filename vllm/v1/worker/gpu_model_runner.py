@@ -9668,7 +9668,6 @@ class GPUModelRunner(
             or config.role != "consumer"
             or not current_platform.is_cuda()
             or self.device.type != "cuda"
-            or self.speculative_config is not None
             or self.parallel_config.use_ubatching
             or self.dcp_world_size != 1
         ):
