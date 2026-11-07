@@ -171,6 +171,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
+    VLLM_HUMMING_MOE_RESERVED_SMS: int = 0
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
     VLLM_V1_USE_OUTLINES_CACHE: bool = False
     VLLM_TPU_BUCKET_PADDING_GAP: int = 0
@@ -1429,6 +1430,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_MOE_GEMM_TYPE": lambda: os.environ.get(
         "VLLM_HUMMING_MOE_GEMM_TYPE", None
     ),
+    # SMs humming MoE persistent grids leave free. A kernel resident on one
+    # SM during the GEMM (e.g. a pending NCCL receive) otherwise leaves that
+    # SM short of the grid's CTAs per SM, and the busiest SM sets the time.
+    "VLLM_HUMMING_MOE_RESERVED_SMS": lambda: int(
+        os.environ.get("VLLM_HUMMING_MOE_RESERVED_SMS", "0")
+    ),
     # Whether to use DeepEPLL kernels for NVFP4 quantization and dispatch method
     # only supported on Blackwell GPUs and with
     # https://github.com/deepseek-ai/DeepEP/pull/341
@@ -2162,6 +2169,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_PP_DECODE_PHASE_BALANCE",
         "VLLM_PP_ASYNC_METADATA",
         "VLLM_STEP_EVENT_POOL",
+        "VLLM_HUMMING_MOE_RESERVED_SMS",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",

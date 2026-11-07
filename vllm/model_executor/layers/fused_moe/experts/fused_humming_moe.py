@@ -63,6 +63,32 @@ def get_humming_moe_gemm_type() -> str:
     return gemm_type
 
 
+def reserve_humming_moe_sms(tuning_configs: list) -> list:
+    """Cap each config's persistent grid at all but the reserved SMs.
+
+    Grids sized above the SM count are deliberate oversubscription and stay.
+    """
+    reserved = envs.VLLM_HUMMING_MOE_RESERVED_SMS
+    if reserved <= 0:
+        return tuning_configs
+    num_sms = current_platform.num_compute_units(torch.cuda.current_device())
+    limit = max(num_sms - reserved, 1)
+    capped = []
+    # The heuristics are lru-cached: copy rather than edit their configs.
+    for min_shape_m, max_shape_m, config in tuning_configs:
+        config = dict(config)
+        if config.get("num_sms", 0) <= 0 or limit < config["num_sms"] <= num_sms:
+            config["num_sms"] = limit
+        capped.append([min_shape_m, max_shape_m, config])
+    logger.info_once(
+        "Humming MoE grids use %d of %d SMs (VLLM_HUMMING_MOE_RESERVED_SMS=%d)",
+        limit,
+        num_sms,
+        reserved,
+    )
+    return capped
+
+
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
     def __init__(
         self,
@@ -94,19 +120,23 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             "use_f16_accum": envs.VLLM_HUMMING_USE_F16_ACCUM,
             "gemm_type": self.humming_gemm_type().value,
         }
-        self.w13_tuning_config = HummingMethod.get_default_tuning_configs(
-            layer=self.layer,
-            use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
-            use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
-            gemm_type=self.humming_gemm_type(),
-            sublayer_name="w13",
+        self.w13_tuning_config = reserve_humming_moe_sms(
+            HummingMethod.get_default_tuning_configs(
+                layer=self.layer,
+                use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
+                use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+                gemm_type=self.humming_gemm_type(),
+                sublayer_name="w13",
+            )
         )
-        self.w2_tuning_config = HummingMethod.get_default_tuning_configs(
-            layer=self.layer,
-            use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
-            use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
-            gemm_type=self.humming_gemm_type(),
-            sublayer_name="w2",
+        self.w2_tuning_config = reserve_humming_moe_sms(
+            HummingMethod.get_default_tuning_configs(
+                layer=self.layer,
+                use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
+                use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+                gemm_type=self.humming_gemm_type(),
+                sublayer_name="w2",
+            )
         )
         self.compute_config_str = json.dumps(self.compute_config)
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
