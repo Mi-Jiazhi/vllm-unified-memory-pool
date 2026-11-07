@@ -519,12 +519,16 @@ class VllmConfig:
         steps and consume its sampled token pp_size steps later, so stages
         never wait on each other's sampled-token broadcast."""
         parallel_config = self.parallel_config
+        spec_config = self.speculative_config
         return (
             envs.VLLM_V1_PP_DECODE_CADENCE
             and parallel_config.pipeline_parallel_size > 1
             and self.scheduler_config.async_scheduling
             and parallel_config.distributed_executor_backend != "external_launcher"
-            and self.num_speculative_tokens == 0
+            and (
+                spec_config is None
+                or (spec_config.use_eagle() and not spec_config.use_dflash())
+            )
             and not self.use_v2_model_runner
         )
 

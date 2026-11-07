@@ -20,6 +20,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.distributed import (
+    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
@@ -370,6 +371,13 @@ class DeepSeekV4MTP(nn.Module):
 
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
             if spec_layer is None:
+                # The checkpoint has no MTP copy of the input embedding. Without
+                # PP the drafter shares the target's; under PP the last stage
+                # has none to share, so the drafter loads its own.
+                if name == "embed.weight" and get_pp_group().world_size > 1:
+                    param = params_dict["model.embed_tokens.weight"]
+                    param.weight_loader(param, loaded_weight)
+                    loaded_params.add("model.embed_tokens.weight")
                 continue
 
             name = _remap_weight_name(name)

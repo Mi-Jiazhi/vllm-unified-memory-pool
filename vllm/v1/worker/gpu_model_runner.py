@@ -9,7 +9,7 @@ import threading
 import time
 from bisect import bisect_left
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
@@ -216,7 +216,15 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
-from vllm.v1.worker.pp_token_ring import PPSampledTokens, PPTokenRing, live_ring_rows
+from vllm.v1.worker.pp_token_ring import (
+    SPEC_DRAFTS_COL,
+    SPEC_NEXT_TOKEN_COL,
+    SPEC_VALID_COUNT_COL,
+    PPSampledTokens,
+    PPSpecState,
+    PPTokenRing,
+    live_ring_rows,
+)
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlices,
     check_ubatch_thresholds,
@@ -623,7 +631,9 @@ class GPUModelRunner(
         # NOTE(Jiayi): currently we put the entire draft model on
         # the last PP rank. This is not ideal if there are many
         # layers in the draft model.
-        if self.speculative_config and get_pp_group().is_last_rank:
+        self.has_drafter = bool(self.speculative_config) and get_pp_group().is_last_rank
+        if self.has_drafter:
+            assert self.speculative_config is not None
             self.drafter: (
                 NgramProposer  # noqa: F823
                 | NgramProposerGPU
@@ -719,15 +729,19 @@ class GPUModelRunner(
             and self.parallel_config.pipeline_parallel_size > 1
         )
         self._pp_skip_finishing_broadcast = (
-            self.use_pp_sampled_broadcast
-            and envs.VLLM_PP_SKIP_FINISHING_BROADCAST
-            and self.num_spec_tokens == 0
+            self.use_pp_sampled_broadcast and envs.VLLM_PP_SKIP_FINISHING_BROADCAST
         )
         # Whether no later step reads a token sampled in the current step.
         self._pp_sampled_tokens_unused = False
         self._pp_token_ring: PPTokenRing | None = None
         # Ring step at which each request was last scheduled.
         self._pp_last_scheduled_step: dict[str, int] = {}
+        # This step's live rows of the ring entry it consumes, found before
+        # _update_states so that the async spec-decode bookkeeping there maps
+        # each request to its row of pp_size steps ago.
+        self._pp_ring_rows: dict[str, int] = {}
+        # Spec-decode state of the installed ring entry (see PPSpecState).
+        self._pp_spec_state: PPSpecState | None = None
         # One persistent batch per cadence phase (see _init_pp_phase_batches);
         # self.input_batch is the current step's. Empty when not in use.
         self._pp_phase_batches: list[InputBatch] = []
@@ -737,7 +751,9 @@ class GPUModelRunner(
         # device patches; see _register_pp_writeback_patch_sinks.
         self._pp_writeback_patch_sinks: tuple[list, list] | None = None
         if self.vllm_config.use_v1_pp_decode_cadence:
-            self._pp_token_ring = PPTokenRing(self.device)
+            self._pp_token_ring = PPTokenRing(
+                self.device, self.max_num_reqs if self.num_spec_tokens else 0
+            )
             self._steady_decode_plan_capacity = self._pp_token_ring.pp_size
             logger.info_once(
                 "PP decode cadence: each request decodes every %d steps.",
@@ -2014,11 +2030,15 @@ class GPUModelRunner(
                         (req_id, optimistic_num_accepted, req_state)
                     )
 
-                    prev_req_index = (
-                        self.input_batch.prev_req_id_to_index.get(req_id)
-                        if self.input_batch.prev_req_id_to_index
-                        else None
+                    # Under the PP decode cadence the drafts being verified
+                    # were scheduled pp_size steps ago, in the ring entry this
+                    # step installs, not in this phase batch's last step.
+                    prev_rows = (
+                        self._pp_ring_rows
+                        if self._pp_token_ring is not None
+                        else self.input_batch.prev_req_id_to_index
                     )
+                    prev_req_index = prev_rows.get(req_id) if prev_rows else None
                     if prev_req_index is not None:
                         self.prev_num_draft_tokens.np[prev_req_index] = (
                             optimistic_num_accepted
@@ -2036,6 +2056,17 @@ class GPUModelRunner(
                 if not req_data.new_token_ids:
                     # Async scheduled PP: Sampled tokens propagated via GPU broadcast.
                     new_token_ids: list[int] = []
+                    if self.num_spec_tokens and num_output_tokens < len(
+                        req_state.output_token_ids
+                    ):
+                        # Drop the placeholders of rejected drafts, as the
+                        # last stage does below.
+                        del req_state.output_token_ids[num_output_tokens:]
+                        if req_index is not None:
+                            self.input_batch.num_tokens_no_spec[req_index] = (
+                                self.input_batch.num_prompt_tokens[req_index]
+                                + num_output_tokens
+                            )
                 else:
                     # Non-async scheduling with PP: The scheduler sends
                     # sampled token ids back because there's no direct communication
@@ -2769,7 +2800,7 @@ class GPUModelRunner(
         self.discard_request_mask.copy_to_gpu(num_reqs)
         if self.use_pp_sampled_broadcast:
             self._pp_sampled_tokens_unused = self._compute_pp_sampled_tokens_unused(
-                num_reqs
+                num_reqs, scheduler_output.scheduled_spec_decode_tokens
             )
 
         # Sync num_accepted_tokens from CPU (set by
@@ -2831,6 +2862,7 @@ class GPUModelRunner(
             cpu_values = self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs].to(
                 device=self.device, non_blocking=True
             )
+            spec_state = self._pp_spec_state
             update_num_computed_tokens_for_batch_change(
                 self.num_computed_tokens,
                 self.num_accepted_tokens.gpu[:num_reqs],
@@ -2838,6 +2870,9 @@ class GPUModelRunner(
                 self.valid_sampled_token_count_gpu,
                 self.prev_num_draft_tokens.gpu,
                 cpu_values,
+                prev_num_computed_tokens=(
+                    spec_state.num_computed_tokens if spec_state is not None else None
+                ),
             )
         else:
             self.num_computed_tokens[:num_reqs].copy_(
@@ -2887,6 +2922,12 @@ class GPUModelRunner(
             total_num_scheduled_tokens,
             cu_num_tokens,
         )
+        if self.num_spec_tokens:
+            # Placeholder drafts (-1) of a request no earlier step drafted for
+            # (new, or back after a gap) reach here unreplaced; token-indexed
+            # layers such as DeepSeek V4's hash-routed MoE need a valid id, and
+            # any id is as good a draft to verify.
+            self.input_ids.gpu[:total_num_scheduled_tokens].clamp_(min=0)
 
         if self.uses_mrope:
             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
@@ -3693,7 +3734,7 @@ class GPUModelRunner(
                 stacked_view[2] if stacked_view is not None else None
             )
 
-            if self.speculative_config and spec_decode_common_attn_metadata is None:
+            if self.has_drafter and spec_decode_common_attn_metadata is None:
                 if isinstance(
                     self.drafter,
                     (
@@ -3708,11 +3749,11 @@ class GPUModelRunner(
                 else:
                     spec_decode_common_attn_metadata = cm
             # Capture per-group block tables for multi-group proposers.
-            if self.speculative_config and isinstance(self.drafter, Step3p5MTPProposer):
+            if self.has_drafter and isinstance(self.drafter, Step3p5MTPProposer):
                 self.drafter.set_per_group_attn_metadata(
                     kv_cache_gid, cm.block_table_tensor, cm.slot_mapping
                 )
-            elif self.speculative_config and isinstance(self.drafter, Gemma4Proposer):
+            elif self.has_drafter and isinstance(self.drafter, Gemma4Proposer):
                 self.drafter.set_per_group_block_table(
                     kv_cache_gid, cm.block_table_tensor
                 )
@@ -5562,13 +5603,17 @@ class GPUModelRunner(
         num_reqs = self.input_batch.num_reqs
         return bool(self.discard_request_mask.np[:num_reqs].all())
 
-    def _compute_pp_sampled_tokens_unused(self, num_reqs: int) -> bool:
+    def _compute_pp_sampled_tokens_unused(
+        self, num_reqs: int, scheduled_spec_tokens: Mapping[str, list[int]]
+    ) -> bool:
         """Whether no later step reads a token sampled in this step.
 
         True when every request is a non-final prefill chunk or, with
         ``VLLM_PP_SKIP_FINISHING_BROADCAST``, stops on ``max_tokens`` with this
         step's sample. Only scheduler state is used, so every PP stage reaches
-        the same answer and skips the sampled-token broadcast together.
+        the same answer and skips the sampled-token broadcast together. A
+        request verifying drafts may accept fewer tokens than scheduled, so
+        whether it stops is unknown here.
         """
         discard = self.discard_request_mask.np[:num_reqs]
         if not self._pp_skip_finishing_broadcast:
@@ -5582,7 +5627,8 @@ class GPUModelRunner(
         for i in np.flatnonzero(~discard):
             params = self.requests[req_ids[i]].sampling_params
             if (
-                params is None
+                req_ids[i] in scheduled_spec_tokens
+                or params is None
                 or params.max_tokens is None
                 or num_outputs[i] < params.max_tokens
             ):
@@ -5600,9 +5646,12 @@ class GPUModelRunner(
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
-        pp_ring_entry = (
-            self._pp_token_ring.advance() if self._pp_token_ring is not None else None
-        )
+        pp_ring_entry = None
+        if self._pp_token_ring is not None:
+            pp_ring_entry = self._pp_token_ring.advance()
+            self._pp_ring_rows = self._live_pp_ring_rows(
+                pp_ring_entry, scheduler_output
+            )
 
         # Finish the previous step's trailing admission work before any
         # state update: _update_states may finish requests and condense
@@ -6426,14 +6475,17 @@ class GPUModelRunner(
                 async_output._event_pool = None
 
         if self._pp_token_ring is not None and not self._pp_sampled_tokens_unused:
-            self._pp_token_ring.put(
-                PPSampledTokens(
-                    sampler_output.sampled_token_ids,
-                    dict(self.input_batch.prev_req_id_to_index or {}),
-                    token_ids_cpu=self.input_batch.sampled_token_ids_cpu,
-                    token_ids_cpu_ready=self.input_batch.async_copy_ready_event,
+            if self.num_spec_tokens:
+                self._put_pp_spec_ring_entry(sampler_output.sampled_token_ids)
+            else:
+                self._pp_token_ring.put(
+                    PPSampledTokens(
+                        sampler_output.sampled_token_ids,
+                        dict(self.input_batch.prev_req_id_to_index or {}),
+                        token_ids_cpu=self.input_batch.sampled_token_ids_cpu,
+                        token_ids_cpu_ready=self.input_batch.async_copy_ready_event,
+                    )
                 )
-            )
         return async_output
 
     def _pp_broadcast_prev_sampled_token_ids(
@@ -6442,12 +6494,17 @@ class GPUModelRunner(
         """Broadcast sampled token ids (GPU) from last PP stage"""
         pp = get_pp_group()
         assert pp.is_last_rank
+        if self._pp_sampled_tokens_unused:
+            return
+        if self.num_spec_tokens:
+            # The drafts travel with the tokens; _put_pp_spec_ring_entry sends
+            # both once the drafter has run.
+            self._check_pp_spec_ring()
+            return
         # `prev_sampled_token_ids` is expected to have shape [num_reqs, 1].
         assert sampled_token_ids.dim() == 2 and sampled_token_ids.shape[-1] == 1, (
             "PP+async expects sampled_token_ids to have shape [num_reqs, 1]"
         )
-        if self._pp_sampled_tokens_unused:
-            return
         if self._pp_token_ring is not None:
             self._pp_token_ring.broadcast(sampled_token_ids)
         else:
@@ -6466,9 +6523,18 @@ class GPUModelRunner(
             self.mark_block_table_reads_done()
             run_host_slack_tasks()
         host_step_trace.mark("r.slack")
+        spec_payload = None
         if ring is not None and not self._pp_sampled_tokens_unused:
-            recv, ready = ring.receive(num_reqs)
+            if self.num_spec_tokens:
+                spec_payload, ready = ring.receive(
+                    num_reqs, SPEC_DRAFTS_COL + self.num_spec_tokens
+                )
+                recv = spec_payload[:, SPEC_NEXT_TOKEN_COL : SPEC_NEXT_TOKEN_COL + 1]
+            else:
+                recv, ready = ring.receive(num_reqs)
         else:
+            if self.num_spec_tokens and not self._pp_sampled_tokens_unused:
+                self._check_pp_spec_ring()
             # `prev_sampled_token_ids` is expected to have shape [num_reqs, 1].
             recv = torch.empty((num_reqs, 1), dtype=torch.int32, device=self.device)
             if not self._pp_sampled_tokens_unused:
@@ -6497,7 +6563,97 @@ class GPUModelRunner(
         self.input_batch.prev_req_id_to_index = prev_req_id_to_index
         if ready is not None:
             assert ring is not None
-            ring.put(PPSampledTokens(recv, dict(prev_req_id_to_index), ready))
+            spec_state = (
+                self._new_pp_spec_state(spec_payload)
+                if spec_payload is not None
+                else None
+            )
+            ring.put(
+                PPSampledTokens(
+                    recv, dict(prev_req_id_to_index), ready, spec=spec_state
+                )
+            )
+
+    def _check_pp_spec_ring(self) -> None:
+        if self._pp_token_ring is None:
+            raise NotImplementedError(
+                "The V1 model runner passes draft tokens between pipeline "
+                "stages only under VLLM_V1_PP_DECODE_CADENCE=1."
+            )
+
+    def _new_pp_spec_state(
+        self,
+        payload: torch.Tensor,
+        draft_probs: torch.Tensor | None = None,
+        draft_prob_req_ids: list[str] | None = None,
+    ) -> PPSpecState:
+        """Keep this step's spec-decode state for step + pp_size."""
+        ring = self._pp_token_ring
+        assert ring is not None
+        num_reqs = payload.shape[0]
+        valid_counts = payload[:, SPEC_VALID_COUNT_COL]
+        counts_cpu, counts_ready = ring.counts_to_cpu(valid_counts)
+        return PPSpecState(
+            valid_counts=valid_counts,
+            draft_token_ids=payload[:, SPEC_DRAFTS_COL:],
+            num_computed_tokens=self.num_computed_tokens[:num_reqs].clone(),
+            valid_counts_cpu=counts_cpu,
+            valid_counts_cpu_ready=counts_ready,
+            draft_probs=draft_probs,
+            draft_prob_req_ids=draft_prob_req_ids,
+        )
+
+    def _put_pp_spec_ring_entry(self, sampled_token_ids: torch.Tensor) -> None:
+        """Last stage: record and send this step's tokens and drafts."""
+        ring = self._pp_token_ring
+        assert ring is not None
+        num_reqs = self.input_batch.num_reqs
+        payload = torch.zeros(
+            (num_reqs, SPEC_DRAFTS_COL + self.num_spec_tokens),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        next_token_ids = self.input_batch.prev_sampled_token_ids
+        valid_counts = self.valid_sampled_token_count_gpu
+        if next_token_ids is None or valid_counts is None:
+            # No draft bookkeeping ran: no row verified drafts this step.
+            payload[:, SPEC_NEXT_TOKEN_COL] = sampled_token_ids[:num_reqs, 0]
+            payload[:, SPEC_VALID_COUNT_COL] = 1
+        else:
+            payload[:, SPEC_NEXT_TOKEN_COL] = next_token_ids[:num_reqs, 0]
+            payload[:, SPEC_VALID_COUNT_COL] = valid_counts[:num_reqs]
+        if isinstance(self._draft_token_ids, torch.Tensor):
+            payload[:, SPEC_DRAFTS_COL:] = self._draft_token_ids[:num_reqs]
+        ring.broadcast(payload)
+        ring.put(
+            PPSampledTokens(
+                payload[:, SPEC_NEXT_TOKEN_COL : SPEC_NEXT_TOKEN_COL + 1],
+                dict(self.input_batch.prev_req_id_to_index or {}),
+                token_ids_cpu=self.input_batch.sampled_token_ids_cpu,
+                token_ids_cpu_ready=self.input_batch.async_copy_ready_event,
+                spec=self._new_pp_spec_state(
+                    payload, self._draft_probs, self._draft_prob_req_ids
+                ),
+            )
+        )
+
+    def _live_pp_ring_rows(
+        self,
+        entry: PPSampledTokens | None,
+        scheduler_output: "SchedulerOutput",
+    ) -> dict[str, int]:
+        ring = self._pp_token_ring
+        assert ring is not None
+        if entry is None:
+            return {}
+        resumed = scheduler_output.scheduled_cached_reqs.resumed_req_ids
+        finished = scheduler_output.finished_req_ids
+        return live_ring_rows(
+            entry,
+            self._pp_last_scheduled_step,
+            ring.step - ring.pp_size,
+            resumed | finished if finished else resumed,
+        )
 
     def _install_pp_ring_entry(
         self,
@@ -6507,19 +6663,27 @@ class GPUModelRunner(
         """Feed this step's decodes the tokens they sampled pp_size steps ago."""
         ring = self._pp_token_ring
         assert ring is not None
+        rows = self._pp_ring_rows
         last_scheduled_step = self._pp_last_scheduled_step
-        rows: dict[str, int] = {}
-        if entry is not None:
-            rows = live_ring_rows(
-                entry,
-                last_scheduled_step,
-                ring.step - ring.pp_size,
-                scheduler_output.scheduled_cached_reqs.resumed_req_ids,
-            )
         for req_id in scheduler_output.num_scheduled_tokens:
             last_scheduled_step[req_id] = ring.step
 
         input_batch = self.input_batch
+        spec = entry.spec if entry is not None and rows else None
+        self._pp_spec_state = spec
+        if self.num_spec_tokens:
+            # Replace what this stage's own last step left: under the cadence
+            # the drafts verified now were proposed pp_size steps ago.
+            self.valid_sampled_token_count_gpu = (
+                spec.valid_counts if spec is not None else None
+            )
+            self._draft_token_ids = spec.draft_token_ids if spec is not None else None
+            if spec is not None:
+                self.prev_num_spec_tokens = spec.draft_token_ids.shape[1]
+            self._draft_probs = spec.draft_probs if spec is not None else None
+            self._draft_prob_req_ids = (
+                spec.draft_prob_req_ids if spec is not None else None
+            )
         if not rows:
             if entry is not None and entry.ready is not None:
                 ring.recycle(entry.ready)
@@ -6620,6 +6784,11 @@ class GPUModelRunner(
     def _get_valid_sampled_token_count(self) -> list[int]:
         # Wait until valid_sampled_tokens_count is copied to cpu,
         prev_sampled_token_ids = self.input_batch.prev_sampled_token_ids
+        spec_state = self._pp_spec_state
+        if spec_state is not None and prev_sampled_token_ids is not None:
+            spec_state.valid_counts_cpu_ready.synchronize()
+            num_prev_reqs = prev_sampled_token_ids.shape[0]
+            return spec_state.valid_counts_cpu[:num_prev_reqs].tolist()
         sampled_count_event = self.valid_sampled_token_count_event
         if sampled_count_event is None or prev_sampled_token_ids is None:
             return []
@@ -7778,10 +7947,14 @@ class GPUModelRunner(
             else:
                 hidden_states = outputs
 
-            if self.speculative_config and (
-                self.speculative_config.use_eagle()
-                or self.speculative_config.uses_draft_model()
-                or self.speculative_config.uses_extract_hidden_states()
+            if (
+                self.has_drafter
+                and self.speculative_config is not None
+                and (
+                    self.speculative_config.use_eagle()
+                    or self.speculative_config.uses_draft_model()
+                    or self.speculative_config.uses_extract_hidden_states()
+                )
             ):
                 assert isinstance(
                     self.drafter,
@@ -7791,7 +7964,6 @@ class GPUModelRunner(
                     | ExtractHiddenStatesProposer
                     | Gemma4Proposer,
                 )
-                assert self.speculative_config is not None
                 # Eagle currently only supports PIECEWISE cudagraphs.
                 # Therefore only use cudagraphs if the main model uses PIECEWISE
                 # NOTE(lucas): this is a hack, need to clean up.
@@ -8801,9 +8973,13 @@ class GPUModelRunner(
         self.calculate_reorder_batch_threshold()
 
         # Initialize drafter attention backend
-        if self.speculative_config and (
-            self.speculative_config.use_eagle()
-            or self.speculative_config.uses_draft_model()
+        if (
+            self.has_drafter
+            and self.speculative_config is not None
+            and (
+                self.speculative_config.use_eagle()
+                or self.speculative_config.uses_draft_model()
+            )
         ):
             assert isinstance(
                 self.drafter,
@@ -8854,9 +9030,13 @@ class GPUModelRunner(
         )
 
         # Initialize drafter's cudagraph dispatcher if using spec decode.
-        if self.speculative_config and (
-            self.speculative_config.use_eagle()
-            or self.speculative_config.uses_extract_hidden_states()
+        if (
+            self.has_drafter
+            and self.speculative_config is not None
+            and (
+                self.speculative_config.use_eagle()
+                or self.speculative_config.uses_extract_hidden_states()
+            )
         ):
             assert isinstance(
                 self.drafter,
