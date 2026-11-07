@@ -157,13 +157,71 @@ def test_copy_engine_takes_the_candidate_only_where_it_runs():
     v4 = list(peer_fetch.ROW_LAYOUT_DSV4)
     assert use_candidate_rows("auto", 9, v4, ext_has_candidate=True)
     assert use_candidate_rows("candidate", 9, v4, ext_has_candidate=True)
-    assert not use_candidate_rows("production", 9, v4, ext_has_candidate=True)
-    assert not use_candidate_rows(None, 9, v4, ext_has_candidate=True)
-    # auto stays on the production engine where the candidate cannot run;
-    # an explicit candidate refuses to start there.
-    assert not use_candidate_rows("auto", 9, v4, ext_has_candidate=False)
-    assert not use_candidate_rows("auto", 0, None, ext_has_candidate=True)
-    with pytest.raises(RuntimeError, match="lacks the engine"):
-        use_candidate_rows("candidate", 9, v4, ext_has_candidate=False)
+    assert not use_candidate_rows("production", 9, v4, ext_has_candidate=False)
+    assert not use_candidate_rows(None, 9, v4, ext_has_candidate=False)
+    # auto keeps the production engine only for pages the candidate does
+    # not exist for; an extension built without it never falls back.
+    assert not use_candidate_rows("auto", 0, None, ext_has_candidate=False)
+    for requested in ("auto", "candidate"):
+        with pytest.raises(RuntimeError, match="built without"):
+            use_candidate_rows(requested, 9, v4, ext_has_candidate=False)
     with pytest.raises(RuntimeError, match="resolved copy_mode 0"):
         use_candidate_rows("candidate", 0, None, ext_has_candidate=True)
+
+
+def _layout(row_layout):
+    return SimpleNamespace(
+        payload_bytes=peer_fetch.row_layout_payload_bytes(row_layout),
+        row_layout=row_layout,
+    )
+
+
+def test_producer_row_engine_follows_the_page_layout(h20, monkeypatch):
+    monkeypatch.delenv("UNIFIED_KV_PEER_FETCH_COPY_MODE", raising=False)
+    monkeypatch.delenv("UNIFIED_KV_PEER_FETCH_ROW_ENGINE", raising=False)
+    v4, mla = _layout(peer_fetch.ROW_LAYOUT_DSV4), _layout(peer_fetch.ROW_LAYOUT_MLA)
+    assert peer_fetch.producer_row_engine(v4, 0) == (9, "auto")
+    assert peer_fetch.producer_row_engine(mla, 0) == (9, "production")
+    monkeypatch.setenv("UNIFIED_KV_PEER_FETCH_COPY_MODE", "6")
+    assert peer_fetch.producer_row_engine(v4, 0) == (6, "production")
+
+
+def test_require_row_engine_refuses_an_extension_without_v42():
+    built = SimpleNamespace(candidate_rows_ctas=lambda: 3)
+    unbuilt = SimpleNamespace(__file__="/old/unified_kv_peer_fetch.so")
+    for row_engine in ("auto", "candidate", "production"):
+        peer_fetch.require_row_engine(built, row_engine)
+    peer_fetch.require_row_engine(unbuilt, "production")
+    for row_engine in ("auto", "candidate"):
+        with pytest.raises(RuntimeError, match="/old/unified_kv_peer_fetch.so"):
+            peer_fetch.require_row_engine(unbuilt, row_engine)
+
+
+@pytest.mark.parametrize("role", ["producer", "consumer"])
+def test_producer_startup_refuses_an_extension_without_v42(h20, monkeypatch, role):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+        base_worker,
+        unified_kv_mps_worker,
+    )
+    from vllm.v1.unified_kv import config as ukv_config
+
+    monkeypatch.delenv("UNIFIED_KV_PEER_FETCH_COPY_MODE", raising=False)
+    monkeypatch.delenv("UNIFIED_KV_PEER_FETCH_ROW_ENGINE", raising=False)
+    monkeypatch.setattr(
+        ukv_config, "get_unified_kv_config", lambda: SimpleNamespace(role=role)
+    )
+    monkeypatch.setattr(
+        unified_kv_mps_worker, "load_extension", lambda: SimpleNamespace()
+    )
+    worker = object.__new__(base_worker.NixlBaseConnectorWorker)
+    worker.device_id = 0
+    worker._peer_fetch_negotiator = SimpleNamespace(
+        packed_layout=lambda: _layout(peer_fetch.ROW_LAYOUT_DSV4)
+    )
+    if role == "consumer":
+        worker._check_unified_kv_row_engine()
+        return
+    with pytest.raises(RuntimeError, match="built without it"):
+        worker._check_unified_kv_row_engine()
+    monkeypatch.setenv("UNIFIED_KV_PEER_FETCH_ROW_ENGINE", "production")
+    worker._check_unified_kv_row_engine()

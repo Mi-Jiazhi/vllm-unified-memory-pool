@@ -299,6 +299,52 @@ def _resolve_row_engine(
     return requested
 
 
+def producer_row_engine(layout: PeerFetchPackedLayout, device: int) -> tuple[int, str]:
+    """``(copy_mode, row_engine)`` a producer's copy engine runs its pages with.
+
+    Copy-engine variant for the persistent kernel's page loop:
+    9 = row masks (default): only the token rows each page's mask selects,
+    for the row engines' page geometries; others fall back to 6.
+    6 = producer/consumer warp specialization (one warp produces resolve
+    metadata double-buffered while the other warps run independent copy
+    pipelines). 5 = the warp-specialized variant, 0 = legacy synchronous
+    per-page copy.
+    """
+    copy_mode = _resolve_copy_mode(
+        int(
+            os.environ.get("UNIFIED_KV_PEER_FETCH_COPY_MODE", str(COPY_MODE_ROW_MASKS))
+        ),
+        payload_bytes=int(layout.payload_bytes),
+        device=device,
+        row_layout=layout.row_layout,
+    )
+    row_engine = _resolve_row_engine(
+        os.environ.get("UNIFIED_KV_PEER_FETCH_ROW_ENGINE", "auto"),
+        copy_mode,
+        layout.row_layout,
+    )
+    return copy_mode, row_engine
+
+
+def require_row_engine(ext: Any, row_engine: str) -> None:
+    """Refuse a peer-fetch extension built without the row engine asked for.
+
+    Raises:
+        RuntimeError: If ``row_engine`` asks for the candidate (A2 v42) and
+            ``ext`` lacks it.
+    """
+    if row_engine in ("auto", "candidate") and not hasattr(ext, "candidate_rows_ctas"):
+        raise RuntimeError(
+            "Unified KV peer fetch runs DeepSeek V4 copy_mode 9 pages with the "
+            f"A2 v42 row engine (UNIFIED_KV_PEER_FETCH_ROW_ENGINE={row_engine}), "
+            "but the unified_kv_peer_fetch extension at "
+            f"{getattr(ext, '__file__', '?')} was built without it. Rebuild "
+            "and install it from this tree (cd csrc/unified_kv_peer_fetch && "
+            "python setup.py install), or set "
+            "UNIFIED_KV_PEER_FETCH_ROW_ENGINE=production."
+        )
+
+
 def local_host_identity() -> str:
     """Identify this kernel boot, not just this hostname.
 
@@ -2272,23 +2318,8 @@ class PeerFetchProducerHost:
         packed_handle, packed_offset, _ = self._ext.export_region(int(layout.pointer))
         from vllm.v1.unified_kv.config import get_unified_kv_config
 
-        # Copy-engine variant for the persistent kernel's page loop:
-        # 9 = row masks (default): only the token rows each page's mask
-        # selects, for the row engines' page geometries; others fall back to 6.
-        # 6 = producer/consumer warp specialization (one warp produces
-        # resolve metadata double-buffered while the other warps run
-        # independent copy pipelines). 5 = the warp-specialized variant,
-        # 0 = legacy synchronous per-page copy.
-        copy_mode = _resolve_copy_mode(
-            int(
-                os.environ.get(
-                    "UNIFIED_KV_PEER_FETCH_COPY_MODE", str(COPY_MODE_ROW_MASKS)
-                )
-            ),
-            payload_bytes=int(layout.payload_bytes),
-            device=self._prefill_device,
-            row_layout=layout.row_layout,
-        )
+        copy_mode, row_engine = producer_row_engine(layout, self._prefill_device)
+        require_row_engine(self._ext, row_engine)
         # The consumer sized its arena for token-addressed rows, so a
         # page-copying engine would overrun it: refuse instead.
         token_rows = registration.get("staging_addressing") == "token"
@@ -2312,11 +2343,6 @@ class PeerFetchProducerHost:
             )
             if conserve_pool
             else 0
-        )
-        row_engine = _resolve_row_engine(
-            os.environ.get("UNIFIED_KV_PEER_FETCH_ROW_ENGINE", "auto"),
-            copy_mode,
-            layout.row_layout,
         )
         payload = {
             "abi_version": int(self._worker.UKV_PEER_FETCH_ABI_VERSION),

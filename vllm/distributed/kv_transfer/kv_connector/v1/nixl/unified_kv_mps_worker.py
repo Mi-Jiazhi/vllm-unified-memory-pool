@@ -284,18 +284,26 @@ def use_candidate_rows(
     """Whether the copy engine runs the candidate row engine (A2 v42).
 
     It exists for copy_mode 9 on DeepSeek V4 pages only, the only pages the
-    producer host sends ``auto`` for. ``auto`` takes it when the extension
-    has it too, ``candidate`` refuses to start without it, and
-    ``production`` (or a parent that predates the choice) never takes it.
+    producer host sends ``auto`` for. ``auto`` and ``candidate`` refuse to
+    start without it; ``production`` (or a parent that predates the choice)
+    never takes it.
     """
-    runs = copy_mode == 9 and row_layout is not None and ext_has_candidate
-    if requested == "candidate" and not runs:
+    if requested not in ("auto", "candidate"):
+        return False
+    if copy_mode != 9 or row_layout is None:
+        if requested == "auto":
+            return False
         raise RuntimeError(
             "UNIFIED_KV_PEER_FETCH_ROW_ENGINE=candidate needs copy_mode 9 on "
             f"DeepSeek V4 pages; resolved copy_mode {copy_mode}"
-            + ("" if ext_has_candidate else " and the extension lacks the engine")
         )
-    return runs and requested in ("auto", "candidate")
+    if not ext_has_candidate:
+        raise RuntimeError(
+            f"UNIFIED_KV_PEER_FETCH_ROW_ENGINE={requested} needs the A2 v42 row "
+            "engine, which this unified_kv_peer_fetch extension was built "
+            "without; rebuild and install it from this tree"
+        )
+    return True
 
 
 def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:

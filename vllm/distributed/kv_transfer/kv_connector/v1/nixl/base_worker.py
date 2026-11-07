@@ -1197,6 +1197,7 @@ class NixlBaseConnectorWorker:
                 self.device_kv_caches = kv_caches
                 self._packed_kv_storage = storage
                 self._init_unified_kv_c4a_permutation()
+                self._check_unified_kv_row_engine()
                 self._warm_unified_kv_restore_copy()
                 return
 
@@ -3137,6 +3138,33 @@ class NixlBaseConnectorWorker:
             packed_storage_bytes(self._packed_kv_storage),
             regions,
         )
+
+    def _check_unified_kv_row_engine(self) -> None:
+        """Fail at startup if this producer's copy engine lacks its row engine.
+
+        The engine starts only when a consumer registers, off the step path,
+        where a failure just refuses the pairing.
+        """
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.unified_kv_mps_worker import (  # noqa: E501
+            load_extension,
+        )
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.peer_fetch import (
+            PeerFetchRejected,
+            producer_row_engine,
+            require_row_engine,
+        )
+
+        negotiator = getattr(self, "_peer_fetch_negotiator", None)
+        if negotiator is None or get_unified_kv_config().role != "producer":
+            return
+        try:
+            layout = negotiator.packed_layout()
+        except PeerFetchRejected:
+            # No pairing can use this pool, so no engine will start.
+            return
+        _, row_engine = producer_row_engine(layout, self.device_id)
+        require_row_engine(load_extension(), row_engine)
 
     def _gather_unified_kv_c4a_topk(
         self, local: dict[str, dict[str, list[int]]]
