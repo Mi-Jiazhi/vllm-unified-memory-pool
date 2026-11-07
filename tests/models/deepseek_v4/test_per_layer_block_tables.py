@@ -291,9 +291,7 @@ def _make_metadata_runner():
         input_batch=input_batch,
         attn_groups=attn_groups,
         kv_cache_config=SimpleNamespace(
-            kv_cache_groups=[
-                SimpleNamespace(kv_cache_spec=make_spec()) for _ in tables
-            ]
+            kv_cache_groups=[SimpleNamespace(kv_cache_spec=make_spec()) for _ in tables]
         ),
         query_start_loc=SimpleNamespace(
             cpu=torch.tensor([0, 1, 2, 2], dtype=torch.int32),
@@ -307,6 +305,7 @@ def _make_metadata_runner():
             "b": SimpleNamespace(request_generation=11),
         },
         speculative_config=None,
+        has_drafter=False,
         routed_experts_initialized=False,
         use_async_spec_decode=False,
         is_mm_prefix_lm=False,
@@ -807,3 +806,82 @@ def test_steady_decode_renulls_padding_rows_each_step():
     for table, marks in zip(tables, full_build_marks):
         assert table.block_table.gpu[2:].eq(NULL_BLOCK_ID).all()
         assert table.mark_dirty.call_args_list == marks
+
+
+def _draft_runner():
+    """Two requests, each one new token plus two drafts; group 2 drafts."""
+    from vllm.v1.spec_decode.eagle import EagleProposer
+
+    runner, builders = _make_steady_runner()
+    runner.has_drafter = True
+    runner.drafter = object.__new__(EagleProposer)
+    runner.drafter.kv_cache_gid = 2
+    runner.query_start_loc = SimpleNamespace(
+        cpu=torch.tensor([0, 3, 6, 6], dtype=torch.int32),
+        gpu=torch.tensor([0, 3, 6, 6], dtype=torch.int32),
+    )
+    return runner, builders
+
+
+def _draft_step(runner, padded, **overrides):
+    kwargs = dict(
+        num_tokens=6,
+        num_reqs=2,
+        max_query_len=3,
+        num_tokens_padded=9 if padded else 6,
+        num_reqs_padded=3 if padded else 2,
+        slot_mappings={gid: torch.zeros(9, dtype=torch.int64) for gid in range(3)},
+        use_spec_decode=True,
+        steady_decode_reuse=True,
+    )
+    kwargs.update(overrides)
+    return GPUModelRunner._build_attention_metadata(runner, **kwargs)
+
+
+@pytest.mark.parametrize("padded", [True, False])
+def test_steady_decode_refreshes_draft_steps_and_copies_the_drafter_metadata(
+    padded,
+):
+    runner, builders = _draft_runner()
+    _, drafter_cm = _draft_step(runner, padded)
+    plan = _plan(runner)
+    assert plan is not None and plan.drafter_cm is not None
+    assert drafter_cm is not plan.drafter_cm
+    assert (drafter_cm.num_reqs, drafter_cm.num_actual_tokens) == (2, 6)
+    # The drafter reassigns fields of the metadata it is handed.
+    drafter_cm.num_actual_tokens = 2
+    drafter_cm.max_query_len = 1
+    drafter_cm.query_start_loc = torch.arange(3)
+    counts = _build_counts(builders)
+    _advance_decode(runner)
+    metadata, refreshed_cm = _draft_step(runner, padded)
+    assert _build_counts(builders) == counts
+    assert refreshed_cm is not drafter_cm and refreshed_cm is not plan.drafter_cm
+    assert (refreshed_cm.num_reqs, refreshed_cm.num_actual_tokens) == (2, 6)
+    assert refreshed_cm.max_query_len == 3
+    assert refreshed_cm.max_seq_len == 15
+    assert refreshed_cm.query_start_loc_cpu.tolist()[:3] == [0, 3, 6]
+    assert refreshed_cm.query_start_loc is not drafter_cm.query_start_loc
+    # The drafter's group was refreshed from its own, untouched metadata.
+    assert metadata["layer2"].num_actual_tokens == (9 if padded else 6)
+    assert metadata["layer2"].unified_kv_computed_starts == (10, 14)
+
+
+@pytest.mark.parametrize("change", ["uneven", "drafter", "query_len"])
+def test_steady_decode_needs_uniform_drafts_from_an_eagle_drafter(change):
+    runner, builders = _draft_runner()
+    kwargs = {}
+    if change == "uneven":
+        runner.query_start_loc.cpu[:] = torch.tensor([0, 3, 5, 5])
+        kwargs = dict(num_tokens=5)
+    elif change == "drafter":
+        runner.drafter = SimpleNamespace(kv_cache_gid=2)
+    _draft_step(runner, True, **kwargs)
+    assert (_plan(runner) is None) == (change != "query_len")
+    if change == "query_len":
+        # The same requests without drafts are another layout.
+        counts = _build_counts(builders)
+        runner.query_start_loc.cpu[:] = torch.tensor([0, 1, 2, 2])
+        _steady_step(runner, use_spec_decode=False)
+        assert _build_counts(builders) == [counts[0] + 2, 0, counts[2] + 1]
+        assert all(not b.refresh_calls for b in builders)

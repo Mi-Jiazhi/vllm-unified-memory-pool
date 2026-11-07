@@ -485,6 +485,85 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 seq_lens = seq_lens_buffer
             return seq_lens, block_table, decode_lens, num_decodes, requires_padding
 
+    def _build_decode_metadata(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        num_decodes: int,
+        num_decode_tokens: int,
+    ) -> DeepSeekV32IndexerDecodeMetadata:
+        query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+        torch.diff(
+            common_attn_metadata.query_start_loc[: num_decodes + 1],
+            out=self.decode_lens_buffer[:num_decodes],
+        )
+        self._decode_lens_layout = self._steady_decode_lens_layout(
+            query_start_loc_cpu, num_decodes
+        )
+        decode_lens = self.decode_lens_buffer[:num_decodes]
+        decode_lens_cpu = torch.diff(query_start_loc_cpu[: num_decodes + 1])
+
+        seq_lens = common_attn_metadata.seq_lens[:num_decodes]
+        block_table = common_attn_metadata.block_table_tensor[:num_decodes, ...]
+
+        max_decode_len = int(decode_lens_cpu.max().item())
+        next_n = 1 + self.num_speculative_tokens
+        use_native = not self.use_flattening and max_decode_len <= next_n
+
+        seq_lens, block_table, decode_lens, batch_size, requires_padding = (
+            self._prepare_decode_tensors(
+                seq_lens=seq_lens,
+                block_table=block_table,
+                decode_lens=decode_lens,
+                decode_lens_cpu=decode_lens_cpu,
+                query_start_loc=common_attn_metadata.query_start_loc[:num_decodes],
+                num_decodes=num_decodes,
+                num_decode_tokens=num_decode_tokens,
+                use_native=use_native,
+                next_n=next_n,
+                max_decode_len=max_decode_len,
+            )
+        )
+
+        # For DeepseekV4 (compress_ratio > 1), the indexer KV cache stores
+        # compressed tokens. Convert uncompressed seq_lens to compressed.
+        if self.compress_ratio > 1:
+            # True iff seq_lens aliases decode_seq_lens_buffer (flatten or
+            # native wrote it); False iff it aliases common_attn_metadata.
+            seq_lens_is_local_view = (use_native and next_n > 1) or (
+                not use_native and max_decode_len > 1
+            )
+            if seq_lens_is_local_view:
+                seq_lens //= self.compress_ratio
+            else:
+                # Copy to avoid mutating shared state; keeps CG address stable.
+                self.expanded_seq_lens_buffer[:num_decodes] = (
+                    seq_lens // self.compress_ratio
+                )
+                self.expanded_seq_lens_buffer[num_decodes:num_decode_tokens] = 0
+                seq_lens = self.expanded_seq_lens_buffer[:num_decode_tokens]
+
+        # Non-MTP: deep_gemm paged MQA logits requires 2D context_lens
+        # (csrc/apis/attention.hpp). Unsqueeze to (B, 1) so downstream
+        # kernels see the same (B, next_n) layout as the MTP path.
+        if seq_lens.dim() == 1:
+            seq_lens = seq_lens.unsqueeze(-1)
+
+        # DeepGEMM is required for the paged MQA logits on CUDA devices
+        if current_platform.is_cuda() and has_deep_gemm():
+            self.scheduler_metadata_buffer[:] = get_paged_mqa_logits_metadata(
+                seq_lens,
+                self.kv_cache_spec.storage_block_size,
+                self.num_sms,
+            )
+
+        return DeepSeekV32IndexerDecodeMetadata(
+            block_table=block_table,
+            seq_lens=seq_lens,
+            decode_lens=decode_lens,
+            requires_padding=requires_padding,
+            schedule_metadata=self.scheduler_metadata_buffer,
+        )
+
     def build(
         self,
         common_prefix_len: int,
@@ -597,78 +676,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         decode_metadata = None
         if num_decodes > 0:
-            torch.diff(
-                common_attn_metadata.query_start_loc[: num_decodes + 1],
-                out=self.decode_lens_buffer[:num_decodes],
-            )
-            self._decode_lens_layout = self._steady_decode_lens_layout(
-                query_start_loc_cpu, num_decodes
-            )
-            decode_lens = self.decode_lens_buffer[:num_decodes]
-            decode_lens_cpu = torch.diff(
-                common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
-            )
-
-            seq_lens = common_attn_metadata.seq_lens[:num_decodes]
-            block_table = common_attn_metadata.block_table_tensor[:num_decodes, ...]
-
-            max_decode_len = int(decode_lens_cpu.max().item())
-            next_n = 1 + self.num_speculative_tokens
-            use_native = not self.use_flattening and max_decode_len <= next_n
-
-            seq_lens, block_table, decode_lens, batch_size, requires_padding = (
-                self._prepare_decode_tensors(
-                    seq_lens=seq_lens,
-                    block_table=block_table,
-                    decode_lens=decode_lens,
-                    decode_lens_cpu=decode_lens_cpu,
-                    query_start_loc=common_attn_metadata.query_start_loc[:num_decodes],
-                    num_decodes=num_decodes,
-                    num_decode_tokens=num_decode_tokens,
-                    use_native=use_native,
-                    next_n=next_n,
-                    max_decode_len=max_decode_len,
-                )
-            )
-
-            # For DeepseekV4 (compress_ratio > 1), the indexer KV cache stores
-            # compressed tokens. Convert uncompressed seq_lens to compressed.
-            if self.compress_ratio > 1:
-                # True iff seq_lens aliases decode_seq_lens_buffer (flatten or
-                # native wrote it); False iff it aliases common_attn_metadata.
-                seq_lens_is_local_view = (use_native and next_n > 1) or (
-                    not use_native and max_decode_len > 1
-                )
-                if seq_lens_is_local_view:
-                    seq_lens //= self.compress_ratio
-                else:
-                    # Copy to avoid mutating shared state; keeps CG address stable.
-                    self.expanded_seq_lens_buffer[:num_decodes] = (
-                        seq_lens // self.compress_ratio
-                    )
-                    self.expanded_seq_lens_buffer[num_decodes:num_decode_tokens] = 0
-                    seq_lens = self.expanded_seq_lens_buffer[:num_decode_tokens]
-
-            # Non-MTP: deep_gemm paged MQA logits requires 2D context_lens
-            # (csrc/apis/attention.hpp). Unsqueeze to (B, 1) so downstream
-            # kernels see the same (B, next_n) layout as the MTP path.
-            if seq_lens.dim() == 1:
-                seq_lens = seq_lens.unsqueeze(-1)
-
-            # DeepGEMM is required for the paged MQA logits on CUDA devices
-            if current_platform.is_cuda() and has_deep_gemm():
-                self.scheduler_metadata_buffer[:] = get_paged_mqa_logits_metadata(
-                    seq_lens,
-                    self.kv_cache_spec.storage_block_size,
-                    self.num_sms,
-                )
-
-            decode_metadata = DeepSeekV32IndexerDecodeMetadata(
-                block_table=block_table,
-                seq_lens=seq_lens,
-                decode_lens=decode_lens,
-                requires_padding=requires_padding,
-                schedule_metadata=self.scheduler_metadata_buffer,
+            decode_metadata = self._build_decode_metadata(
+                common_attn_metadata, num_decodes, num_decode_tokens
             )
 
         attn_metadata = DeepseekV32IndexerMetadata(
@@ -705,8 +714,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             type(self).build is DeepseekV32IndexerMetadataBuilder.build
             and metadata.prefill is None
             and metadata.decode is not None
-            and self.num_speculative_tokens == 0
-            and not self.use_flattening
         )
 
     def refresh_steady_decode(
@@ -714,12 +721,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         metadata: DeepseekV32IndexerMetadata,
         common_attn_metadata: CommonAttentionMetadata,
         step_objects: dict[tuple[str, int], Any],
-    ) -> DeepseekV32IndexerMetadata:
-        """Relaunch the seq_lens-dependent kernels of a single-token decode build.
+    ) -> DeepseekV32IndexerMetadata | None:
+        """Relaunch the seq_lens-dependent kernels of a decode build.
 
-        Decode lengths and the native-path tensor views depend only on the
-        unchanged query layout; the lengths are rewritten if another layout
-        overwrote them.
+        For a single-token decode, the decode lengths and the native-path
+        tensor views depend only on the unchanged query layout; the lengths
+        are rewritten if another layout overwrote them. With drafts, the
+        per-token context lengths (and, flattened, block-table rows) follow
+        the sequence lengths, so the decode tensors are prepared again.
         """
         cm = common_attn_metadata
         if cm.block_table_by_layer is not None:
@@ -727,6 +736,19 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         decode = metadata.decode
         assert decode is not None
         num_decodes = metadata.num_decodes
+        if self.num_speculative_tokens:
+            new_decode = self._build_decode_metadata(
+                cm, num_decodes, metadata.num_decode_tokens
+            )
+            if new_decode.seq_lens.shape != decode.seq_lens.shape:
+                return None
+            return replace_metadata(
+                metadata,
+                max_seq_len=cm.max_seq_len,
+                slot_mapping=self._refresh_slot_mapping(metadata, cm, step_objects),
+                decode=new_decode,
+                unified_kv_prefill_chunk=self._refresh_prefill_chunk(metadata, cm),
+            )
         layout = self._steady_decode_lens_layout(cm.query_start_loc_cpu, num_decodes)
         if layout != self._decode_lens_layout:
             torch.diff(
@@ -734,19 +756,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 out=self.decode_lens_buffer[:num_decodes],
             )
             self._decode_lens_layout = layout
-        slot_mapping = metadata.slot_mapping
-        if self.compress_ratio > 1:
-            slot_mapping = defer_compressed_slot_mapping(
-                step_objects,
-                cm.num_actual_tokens,
-                cm.query_start_loc,
-                cm.seq_lens,
-                cm.block_table_tensor,
-                self.kv_cache_spec.storage_block_size,
-                self.compress_ratio,
-                self.compressed_slot_mapping_buffer,
-                clamp=False,
-            )
+        slot_mapping = self._refresh_slot_mapping(metadata, cm, step_objects)
         # The seq_lens-derived decode buffers are equal in every indexer group
         # of the step: the first group computes them, the rest copy.
         decode_seq_lens_key = (
@@ -792,26 +802,52 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     _copy_buffers,
                     (self.scheduler_metadata_buffer, source.scheduler_metadata_buffer),
                 )
-        prefill_chunk = metadata.unified_kv_prefill_chunk
-        if prefill_chunk is not None:
-            assert cm.unified_kv_request_ids is not None
-            assert cm.unified_kv_prompt_lens is not None
-            assert cm.unified_kv_computed_starts is not None
-            prefill_chunk = build_unified_kv_prefill_chunk_metadata(
-                request_ids=cm.unified_kv_request_ids,
-                prompt_lens=cm.unified_kv_prompt_lens,
-                computed_starts=cm.unified_kv_computed_starts,
-                query_start_locs=tuple(
-                    int(value) for value in cm.query_start_loc_cpu.tolist()
-                ),
-                num_decodes=num_decodes,
-                num_prefills=metadata.num_prefills,
-            )
         return replace_metadata(
             metadata,
             max_seq_len=cm.max_seq_len,
             slot_mapping=slot_mapping,
-            unified_kv_prefill_chunk=prefill_chunk,
+            unified_kv_prefill_chunk=self._refresh_prefill_chunk(metadata, cm),
+        )
+
+    def _refresh_slot_mapping(
+        self,
+        metadata: DeepseekV32IndexerMetadata,
+        cm: CommonAttentionMetadata,
+        step_objects: dict[tuple[str, int], Any],
+    ) -> torch.Tensor:
+        if self.compress_ratio <= 1:
+            return metadata.slot_mapping
+        return defer_compressed_slot_mapping(
+            step_objects,
+            cm.num_actual_tokens,
+            cm.query_start_loc,
+            cm.seq_lens,
+            cm.block_table_tensor,
+            self.kv_cache_spec.storage_block_size,
+            self.compress_ratio,
+            self.compressed_slot_mapping_buffer,
+            clamp=False,
+        )
+
+    @staticmethod
+    def _refresh_prefill_chunk(
+        metadata: DeepseekV32IndexerMetadata, cm: CommonAttentionMetadata
+    ):
+        prefill_chunk = metadata.unified_kv_prefill_chunk
+        if prefill_chunk is None:
+            return None
+        assert cm.unified_kv_request_ids is not None
+        assert cm.unified_kv_prompt_lens is not None
+        assert cm.unified_kv_computed_starts is not None
+        return build_unified_kv_prefill_chunk_metadata(
+            request_ids=cm.unified_kv_request_ids,
+            prompt_lens=cm.unified_kv_prompt_lens,
+            computed_starts=cm.unified_kv_computed_starts,
+            query_start_locs=tuple(
+                int(value) for value in cm.query_start_loc_cpu.tolist()
+            ),
+            num_decodes=metadata.num_decodes,
+            num_prefills=metadata.num_prefills,
         )
 
 

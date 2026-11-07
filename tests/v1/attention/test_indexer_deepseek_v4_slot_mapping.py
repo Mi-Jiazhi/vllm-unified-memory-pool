@@ -179,3 +179,98 @@ def test_indexer_steady_decode_refresh_shares_seq_lens_work_across_groups(
             assert torch.equal(
                 got.decode.schedule_metadata, want.decode.schedule_metadata
             )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "next_n, use_flattening",
+    [(3, True), (2, False)],
+    ids=["flattened", "native"],
+)
+def test_indexer_steady_decode_refresh_with_drafts_matches_a_full_build(
+    next_n, use_flattening
+):
+    """MTP decode: each request's 1 + k tokens attend to their own context
+    length, flattened into one row each where the paged MQA kernel needs it
+    (k = 2 outside SM100); the refresh rewrites the same buffers."""
+    import vllm.v1.attention.backends.mla.indexer as indexer
+    from vllm.v1.attention.backends.utils import flush_step_work
+
+    device = torch.device("cuda")
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        compress_ratio=4,
+    )
+    vllm_config = create_vllm_config(max_model_len=1024)
+
+    def make_builder():
+        builder = DeepseekV32IndexerMetadataBuilder(
+            kv_cache_spec=kv_cache_spec,
+            layer_names=["layer"],
+            vllm_config=vllm_config,
+            device=device,
+        )
+        builder.num_speculative_tokens = next_n - 1
+        builder.reorder_batch_threshold += next_n - 1
+        builder.use_flattening = use_flattening
+        builder.offsets_buffer = torch.arange(next_n, dtype=torch.int32, device=device)
+        return builder
+
+    num_reqs = 3
+    num_tokens = num_reqs * next_n
+    query_start_loc = torch.arange(
+        0, num_tokens + 1, next_n, dtype=torch.int32, device=device
+    )
+
+    def common(seq_lens, table):
+        return CommonAttentionMetadata(
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc.cpu(),
+            seq_lens=seq_lens,
+            seq_lens_cpu_upper_bound=seq_lens.cpu(),
+            num_reqs=num_reqs,
+            num_actual_tokens=num_tokens,
+            max_query_len=next_n,
+            max_seq_len=int(seq_lens.max()),
+            block_table_tensor=table,
+            slot_mapping=torch.full(
+                (num_tokens,), -1, dtype=torch.int64, device=device
+            ),
+            causal=True,
+        )
+
+    torch.manual_seed(0)
+    table = torch.randint(0, 64, (num_reqs, 4), dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([99, 259, 511], dtype=torch.int32, device=device)
+    builder = make_builder()
+    metadata = builder.build(
+        common_prefix_len=0, common_attn_metadata=common(seq_lens, table)
+    )
+    assert builder.supports_steady_decode_refresh(metadata)
+
+    # The step accepted one draft per request and the block table moved on,
+    # both in the runner's persistent buffers.
+    seq_lens += 2
+    table.copy_(torch.randint(0, 64, (num_reqs, 4), dtype=torch.int32, device=device))
+    step_objects: dict = {}
+    got = builder.refresh_steady_decode(metadata, common(seq_lens, table), step_objects)
+    flush_step_work(step_objects)
+    want = make_builder().build(
+        common_prefix_len=0, common_attn_metadata=common(seq_lens, table)
+    )
+    assert torch.equal(got.slot_mapping, want.slot_mapping)
+    assert torch.equal(got.decode.seq_lens, want.decode.seq_lens)
+    assert torch.equal(got.decode.block_table, want.decode.block_table)
+    assert torch.equal(got.decode.decode_lens, want.decode.decode_lens)
+    assert got.decode.requires_padding == want.decode.requires_padding
+    if indexer.has_deep_gemm():
+        assert torch.equal(got.decode.schedule_metadata, want.decode.schedule_metadata)
+    # Captured graphs keep reading the first build's buffers.
+    for name in ("seq_lens", "block_table", "decode_lens"):
+        assert (
+            getattr(got.decode, name).data_ptr()
+            == getattr(metadata.decode, name).data_ptr()
+        )

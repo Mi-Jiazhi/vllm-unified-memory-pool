@@ -470,11 +470,12 @@ _STEADY_DECODE_REFRESH = os.environ.get("VLLM_STEADY_DECODE_REFRESH", "1") == "1
 
 
 class _SteadyDecodeAttnPlan(NamedTuple):
-    """How to refresh the last single-token decode build of one batch layout."""
+    """How to refresh the last decode build of one batch layout."""
 
     static_cache: _AttentionMetadataStaticCache
     worker_lru: Any
-    # (num_reqs, num_reqs_padded, num_tokens_padded, request ids, generations)
+    # (num_reqs, num_reqs_padded, num_tokens_padded, request ids, generations,
+    # query tokens per request)
     layout: tuple
     # (builder, latest metadata, group CommonAttentionMetadata) in build order.
     entries: list[tuple[AttentionMetadataBuilder, Any, CommonAttentionMetadata]]
@@ -486,6 +487,8 @@ class _SteadyDecodeAttnPlan(NamedTuple):
     multi_layout: bool
     # Zeroes every padding fill in one launch (NULL_BLOCK_ID is 0).
     zero_padding: Callable[[], None]
+    # The common metadata of the drafter's KV cache group, if any.
+    drafter_cm: CommonAttentionMetadata | None = None
 
 
 class GPUModelRunner(
@@ -3150,8 +3153,9 @@ class GPUModelRunner(
         """
         Args:
             steady_decode_reuse: Whether this build may refresh the previous
-                step's metadata when both are single-token decode steps of the
-                same batch layout. Any other build invalidates that state.
+                step's metadata when both are decode steps of the same batch
+                layout, each request one new token plus the same number of
+                drafts. Any other build invalidates that state.
 
         Returns:
             tuple[attn_metadata, spec_decode_common_attn_metadata]
@@ -3184,12 +3188,13 @@ class GPUModelRunner(
             steady_decode_reuse
             and _STEADY_DECODE_REFRESH
             and ubatch_slices is None
-            and not use_spec_decode
             and not for_cudagraph_capture
             and cascade_attn_prefix_lens is None
-            and max_query_len == 1
-            and num_tokens == num_reqs
-            and self.speculative_config is None
+            # One new token per request, plus the same number of drafts each.
+            and (max_query_len == 1 or use_spec_decode)
+            and num_tokens == num_reqs * max_query_len
+            # Other drafters take per-group metadata from the full build.
+            and (not self.has_drafter or type(self.drafter) is EagleProposer)
             and self.dcp_world_size == 1
             and not self.cache_config.kv_sharing_fast_prefill
             and not self.is_mm_prefix_lm
@@ -3202,6 +3207,7 @@ class GPUModelRunner(
                 num_tokens_padded,
                 request_ids,
                 tuple(self.requests[r].request_generation for r in request_ids),
+                max_query_len,
             )
             plans = self._steady_decode_attn_plans
             plan = plans.pop(steady_layout, None)
@@ -3215,12 +3221,12 @@ class GPUModelRunner(
                 )
             ):
                 refreshed = self._refresh_steady_decode_attn_metadata(
-                    plan, num_reqs, num_reqs_padded, max_seq_len
+                    plan, num_reqs, num_reqs_padded, num_tokens, max_seq_len
                 )
                 if refreshed is not None:
                     plans[steady_layout] = plan
                     self._steady_decode_last_layout = steady_layout
-                    return refreshed, None
+                    return refreshed
         else:
             GPUModelRunner._clear_steady_decode_attn_plans(self)
         self._steady_decode_last_layout = steady_layout
@@ -3798,16 +3804,6 @@ class GPUModelRunner(
                     if members is not None:
                         _fan_out_stacked_family(members, cm, template)
 
-        if spec_decode_common_attn_metadata is not None and (
-            num_reqs != num_reqs_padded or num_tokens != num_tokens_padded
-        ):
-            # Currently the drafter still only uses piecewise cudagraphs (and modifies
-            # the attention metadata in directly), and therefore does not want to use
-            # padded attention metadata.
-            spec_decode_common_attn_metadata = (
-                spec_decode_common_attn_metadata.unpadded(num_tokens, num_reqs)
-            )
-
         if steady_layout is not None:
             assert isinstance(attn_metadata, dict)
             self._record_steady_decode_attn_plan(
@@ -3817,8 +3813,39 @@ class GPUModelRunner(
                 steady_entries,
                 padding_fills,
                 padding_groups,
+                spec_decode_common_attn_metadata,
             )
-        return attn_metadata, spec_decode_common_attn_metadata
+        return attn_metadata, GPUModelRunner._drafter_attn_metadata(
+            spec_decode_common_attn_metadata,
+            num_tokens,
+            num_reqs,
+            num_tokens_padded,
+            num_reqs_padded,
+            retained=steady_layout is not None,
+        )
+
+    @staticmethod
+    def _drafter_attn_metadata(
+        cm: CommonAttentionMetadata | None,
+        num_tokens: int,
+        num_reqs: int,
+        num_tokens_padded: int,
+        num_reqs_padded: int,
+        retained: bool,
+    ) -> CommonAttentionMetadata | None:
+        """What the drafter is handed of its group's common metadata.
+
+        The drafter reassigns fields of it, so a ``retained`` object, which a
+        steady-decode plan keeps for later steps, is handed as a copy.
+        """
+        if cm is None:
+            return None
+        if num_reqs != num_reqs_padded or num_tokens != num_tokens_padded:
+            # Currently the drafter still only uses piecewise cudagraphs (and modifies
+            # the attention metadata in directly), and therefore does not want to use
+            # padded attention metadata.
+            return cm.unpadded(num_tokens, num_reqs)
+        return copy(cm) if retained else cm
 
     def _record_steady_decode_attn_plan(
         self,
@@ -3828,6 +3855,7 @@ class GPUModelRunner(
         entries: list[tuple[AttentionMetadataBuilder, Any, CommonAttentionMetadata]],
         padding_fills: list[torch.Tensor],
         padding_groups: list[int],
+        drafter_cm: CommonAttentionMetadata | None = None,
     ) -> None:
         """Keep this build for refreshing if every builder can refresh its part."""
         if any(
@@ -3875,6 +3903,7 @@ class GPUModelRunner(
             padding_groups,
             multi_layout,
             batched_row_zeroer(padding_fills),
+            drafter_cm,
         )
         while len(plans) > self._steady_decode_plan_capacity:
             plans.popitem(last=False)
@@ -3884,13 +3913,15 @@ class GPUModelRunner(
         plan: _SteadyDecodeAttnPlan,
         num_reqs: int,
         num_reqs_padded: int,
+        num_tokens: int,
         max_seq_len: int,
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any], CommonAttentionMetadata | None] | None:
         """This step's metadata from ``plan``, or None if it needs a full build.
 
         Mirrors the full build's per-step side effects: padding rows are
         re-nulled, since the next commit restores them from the host table,
-        and the token buffer's row map follows the batch rows.
+        and the token buffer's row map follows the batch rows. Returns the
+        per-layer metadata and the drafter's common metadata.
         """
         query_start_loc_cpu = self.query_start_loc.cpu[: num_reqs_padded + 1]
         computed_starts = tuple(
@@ -3918,7 +3949,20 @@ class GPUModelRunner(
             (builder, new_metadata, cm)
             for (builder, _, cm), new_metadata in zip(plan.entries, refreshed)
         ]
-        return {layer_name: refreshed[i] for layer_name, i in plan.layers}
+        drafter_cm = plan.drafter_cm
+        if drafter_cm is not None:
+            drafter_cm.query_start_loc_cpu = query_start_loc_cpu
+            drafter_cm.max_seq_len = max_seq_len
+            drafter_cm.unified_kv_computed_starts = computed_starts
+        attn_metadata = {layer_name: refreshed[i] for layer_name, i in plan.layers}
+        return attn_metadata, GPUModelRunner._drafter_attn_metadata(
+            drafter_cm,
+            num_tokens,
+            num_reqs,
+            plan.layout[2],
+            num_reqs_padded,
+            retained=True,
+        )
 
     def _compute_cascade_attn_prefix_lens(
         self,
