@@ -1498,21 +1498,21 @@ class GPUModelRunner(
 
         Only a pure decode step over exactly the current batch qualifies: no
         request finishes, joins, resumes, or drops out, and an all-decode
-        batch is never reordered. With PP phase batches the current batch is
-        the phase batch already holding the step's requests; the others then
-        keep their rows too.
+        batch is never reordered. A decode schedules one new token plus the
+        request's drafts. With PP phase batches the current batch is the
+        phase batch already holding the step's requests; the others then keep
+        their rows too.
         """
         if (
-            self.speculative_config is not None
-            or scheduler_output.finished_req_ids
+            scheduler_output.finished_req_ids
             or scheduler_output.scheduled_new_reqs
             or scheduler_output.preempted_req_ids
             or scheduler_output.request_error_ids
             or scheduler_output.scheduled_cached_reqs.resumed_req_ids
-            or scheduler_output.scheduled_spec_decode_tokens
         ):
             return False
         scheduled = scheduler_output.num_scheduled_tokens
+        drafts = scheduler_output.scheduled_spec_decode_tokens
         if getattr(self, "_pp_phase_batches", None):
             input_batch = self._batch_holding(next(iter(scheduled), ""))
             if input_batch is None:
@@ -1521,8 +1521,34 @@ class GPUModelRunner(
         else:
             batch = self.input_batch.req_id_to_index
         return len(scheduled) == len(batch) and all(
-            count == 1 and req_id in batch for req_id, count in scheduled.items()
+            count == 1 + len(drafts.get(req_id, ())) and req_id in batch
+            for req_id, count in scheduled.items()
         )
+
+    def _drafter_needs_admission_drain(self) -> bool:
+        """Whether the drafter may read a block table Unified KV still patches.
+
+        A consumer's admissions and writebacks patch only partial-residency
+        (C4A) groups, and the drafter reads only its own group's table.
+        """
+        cached = getattr(self, "_drafter_admission_drain", None)
+        if cached is not None and cached[0] is self.kv_cache_config:
+            return cached[1]
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.policy import transfer_mode_for_kv_cache_spec
+
+        groups = self.kv_cache_config.kv_cache_groups
+        gid = getattr(self.drafter, "kv_cache_gid", -1)
+        needs = get_unified_kv_config().role != "consumer" or not 0 <= gid < len(groups)
+        if not needs:
+            try:
+                spec = groups[gid].kv_cache_spec
+                needs = transfer_mode_for_kv_cache_spec(spec) == "partial"
+            except ValueError:
+                # The group mixes partial and full layers.
+                needs = True
+        self._drafter_admission_drain = (self.kv_cache_config, needs)
+        return needs
 
     def _retire_writebacks_before_commit(self) -> None:
         """Retire deferred writebacks if this step's commit copies their rows.
@@ -6276,14 +6302,16 @@ class GPUModelRunner(
         spec_config = self.speculative_config
         propose_drafts_after_bookkeeping = False
         if spec_config is not None:
-            # The drafter reads the (possibly still being patched) block
-            # tables via the spec-decode attention metadata, and it runs
-            # before the next step's top-of-execute_model admission drain
-            # would land those patches. Drain here instead; without spec
-            # decode nothing below touches block-table state, so the drain
-            # stays deferred to the next step. (Legacy placement drains
-            # right after the forward, which already covers the drafter.)
-            if self._unified_kv_drain_at_step_start:
+            # A drafter reading a block table that admission may still be
+            # patching runs before the next step's top-of-execute_model drain
+            # would land those patches: drain here instead. Otherwise, as
+            # without spec decode, the drain stays deferred to the next step.
+            # (Legacy placement drains right after the forward, which already
+            # covers the drafter.)
+            if (
+                self._unified_kv_drain_at_step_start
+                and self._drafter_needs_admission_drain()
+            ):
                 self._drain_unified_kv_admission()
             # Decide whether to run the drafter or zero out draft tokens.
             input_fits_in_drafter = self._input_fits_in_drafter(

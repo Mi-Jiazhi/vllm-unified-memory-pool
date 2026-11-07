@@ -2032,6 +2032,14 @@ _STEADY_CHANGES = {
     "error": {"request_error_ids": ["a"]},
     "resumed": {"resumed_req_ids": {"a"}},
     "spec": {"scheduled_spec_decode_tokens": {"a": [1]}},
+    "drafts": {
+        "scheduled_spec_decode_tokens": {"a": [1, 2], "b": [-1, -1]},
+        "num_scheduled_tokens": {"a": 3, "b": 3},
+    },
+    "draft_prefill": {
+        "scheduled_spec_decode_tokens": {"a": [1, 2]},
+        "num_scheduled_tokens": {"a": 3, "b": 3},
+    },
     "unscheduled": {"num_scheduled_tokens": {"a": 1}},
     "prefill": {"num_scheduled_tokens": {"a": 2, "b": 1}},
     "foreign": {"num_scheduled_tokens": {"a": 1, "c": 1}},
@@ -2059,7 +2067,8 @@ def test_unified_kv_rows_stable_only_for_pure_decode_of_the_batch(change):
         speculative_config=None, input_batch=NS(req_id_to_index={"a": 0, "b": 1})
     )
     stable = GPUModelRunner._unified_kv_rows_stable(runner, NS(**fields))
-    assert stable is (change == "steady")
+    # A decode with drafts schedules one new token plus each of them.
+    assert stable is (change in ("steady", "drafts"))
 
 
 @pytest.mark.parametrize(
@@ -2096,6 +2105,56 @@ def test_unified_kv_rows_stable_follows_the_steps_phase_batch(scheduled, stable)
     )
     # The other phase batch keeps its rows when this step is all of one batch.
     assert GPUModelRunner._unified_kv_rows_stable(runner, output) is stable
+
+
+@pytest.mark.parametrize(
+    "role, drafter_gid, needs",
+    [
+        # DeepSeek V4 MTP: the drafter's only cache is in a window group.
+        ("consumer", 1, False),
+        ("consumer", 0, True),
+        ("consumer", 2, True),
+        ("consumer", -1, True),
+        ("producer", 1, True),
+    ],
+)
+def test_drafter_drains_admission_only_when_it_reads_patched_tables(
+    monkeypatch, role, drafter_gid, needs
+):
+    from types import SimpleNamespace as NS
+
+    import vllm.v1.unified_kv.config as config_mod
+    from vllm.v1.kv_cache_interface import (
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MLAAttentionSpec,
+        SlidingWindowMLASpec,
+        UniformTypeKVCacheSpecs,
+    )
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+    common = dict(block_size=64, num_kv_heads=1, head_size=512, dtype=torch.uint8)
+    c4a = MLAAttentionSpec(**common, compress_ratio=4, model_version="deepseek_v4")
+    window = SlidingWindowMLASpec(
+        **common, sliding_window=128, model_version="deepseek_v4"
+    )
+    mixed = UniformTypeKVCacheSpecs(
+        block_size=64, kv_cache_specs={"l4.attn": c4a, "l5.attn.swa_cache": window}
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["l2.attn"], c4a),
+            KVCacheGroupSpec(["l3.attn.swa_cache", "l5.attn.swa_cache"], window),
+            KVCacheGroupSpec(["l4.attn", "l5.attn.swa_cache"], mixed),
+        ],
+    )
+    monkeypatch.setattr(config_mod, "get_unified_kv_config", lambda: NS(role=role))
+    runner = NS(kv_cache_config=kv_cache_config, drafter=NS(kv_cache_gid=drafter_gid))
+    assert GPUModelRunner._drafter_needs_admission_drain(runner) is needs
+    # Cached per KV cache config.
+    assert GPUModelRunner._drafter_needs_admission_drain(runner) is needs
 
 
 @pytest.mark.parametrize(
