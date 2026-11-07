@@ -700,7 +700,10 @@ class EngineCore:
             dispatched = True
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             engine_step_trace.mark("sched")
-            engine_step_trace.count("reqs", len(scheduler_output.num_scheduled_tokens))
+            if engine_step_trace.ENABLED:
+                engine_step_trace.count(
+                    "reqs", len(scheduler_output.num_scheduled_tokens)
+                )
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
