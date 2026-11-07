@@ -10,9 +10,13 @@ prints the mean time between consecutive marks. The turnaround is the time
 from one iteration's ``wait`` (the oldest batch's output arrived) to the next
 iteration's ``disp`` (the next batch went out): the workers starve when it
 exceeds the batches in flight. Its quantiles are printed together with the
-interval means and per-iteration counts over the slowest tenth of iterations.
+interval means and per-iteration counts over the slowest tenth of iterations,
+and the breakdown of the slowest iteration. ``span(name)`` blocks add their
+time to the iteration's ``[name]`` (and one to its ``n.name`` count), for work
+that repeats inside a phase, e.g. per admitted request.
 """
 
+import contextlib
 import os
 import time
 
@@ -43,6 +47,7 @@ class _Trace:
     def __init__(self) -> None:
         self.marks: list[tuple[str, int]] = []
         self.counts: dict[str, int] = {}
+        self.spans: dict[str, int] = {}
         self.prev_wait_ns: int | None = None
         self.first_ns = 0
         # (intervals ns, counts, turnaround ns or None) per closed iteration.
@@ -56,12 +61,17 @@ class _Trace:
             self.first_ns = now
         self.marks = [("loop", now)]
         self.counts = {}
+        self.spans = {}
 
     def mark(self, name: str) -> None:
         self.marks.append((name, time.perf_counter_ns()))
 
     def count(self, name: str, value: int = 1) -> None:
         self.counts[name] = self.counts.get(name, 0) + value
+
+    def add(self, name: str, ns: int) -> None:
+        self.spans[name] = self.spans.get(name, 0) + ns
+        self.count(f"n.{name}")
 
     def _close(self, now: int) -> None:
         marks = self.marks
@@ -71,6 +81,7 @@ class _Trace:
             intervals[key] = intervals.get(key, 0) + tb - ta
         key = f"{marks[-1][0]}>next"
         intervals[key] = intervals.get(key, 0) + now - marks[-1][1]
+        intervals.update((f"[{name}]", ns) for name, ns in self.spans.items())
         last = dict(marks)
         turnaround = None
         if self.prev_wait_ns is not None and "disp" in last:
@@ -101,12 +112,15 @@ class _Trace:
         slow = [
             it for it in iters if cut is not None and it[2] is not None and it[2] >= cut
         ]
+        worst = max(iters, key=lambda it: -1 if it[2] is None else it[2])
         print(
             f"engine-step t={time.strftime('%H:%M:%S')} pid={os.getpid()} n={n} "
             f"period={period:.3f}ms {turn} | {_means([i for i, _, _ in iters], 1e6)} "
             f"| counts {_means([c for _, c, _ in iters], 1.0, per_row=True)} "
             f"| slow {_means([i for i, _, _ in slow], 1e6)} "
-            f"| slow counts {_means([c for _, c, _ in slow], 1.0, per_row=True)}",
+            f"| slow counts {_means([c for _, c, _ in slow], 1.0, per_row=True)} "
+            f"| worst {_means([worst[0]], 1e6)} "
+            f"| worst counts {_means([worst[1]], 1.0, per_row=True)}",
             flush=True,
         )
 
@@ -127,3 +141,23 @@ def mark(name: str) -> None:
 def count(name: str, value: int = 1) -> None:
     if ENABLED:
         _trace.count(name, value)
+
+
+class _Span:
+    __slots__ = ("name", "start")
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __enter__(self) -> None:
+        self.start = time.perf_counter_ns()
+
+    def __exit__(self, *exc) -> None:
+        _trace.add(self.name, time.perf_counter_ns() - self.start)
+
+
+_NULL_SPAN = contextlib.nullcontext()
+
+
+def span(name: str) -> contextlib.AbstractContextManager:
+    return _Span(name) if ENABLED else _NULL_SPAN
