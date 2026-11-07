@@ -190,7 +190,9 @@ class NixlBaseConnectorScheduler:
             producer_c4a_permutation_active,
         )
 
-        self._c4a_permute_enabled = producer_c4a_permutation_active(vllm_config)
+        self._c4a_permute_enabled = producer_c4a_permutation_active(
+            vllm_config, kv_cache_config
+        )
         self._next_c4a_permute_epoch = 1
         # Specs the workers were (or will be) told to apply, until the
         # request publishes or is discarded; digests are per TP rank.

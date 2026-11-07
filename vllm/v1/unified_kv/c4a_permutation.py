@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
@@ -50,15 +51,19 @@ logger = init_logger(__name__)
 PERMUTE_VERIFY = os.environ.get("UNIFIED_KV_PERMUTE_VERIFY") == "1"
 _STATS_LOG_INTERVAL = int(os.environ.get("UNIFIED_KV_PERMUTE_LOG_INTERVAL", "64"))
 _DIGEST_VERSION = b"ukv-c4a-permute-v1"
+_LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
-def producer_c4a_permutation_active(vllm_config: VllmConfig) -> bool:
+def producer_c4a_permutation_active(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig | None = None
+) -> bool:
     """Return whether this engine regroups producer C4A pages.
 
     Beyond the config predicate, every TP rank must see the whole sequence:
     each stage's workers rebuild the scheduler's rank-concatenated top-k of
     their own layers with a TP all-gather, which context parallelism would
-    split. And no forward may follow the final prefill chunk.
+    split. And no forward after the final prefill chunk may address a
+    regrouped KV cache group.
     """
     from vllm.v1.unified_kv.config import (
         get_unified_kv_config,
@@ -74,9 +79,7 @@ def producer_c4a_permutation_active(vllm_config: VllmConfig) -> bool:
     ):
         reason = "context parallelism is enabled"
     if reason is None and getattr(vllm_config, "speculative_config", None):
-        # A drafter forward after the final prefill would write through the
-        # worker's pre-permutation block table.
-        reason = "speculative decoding is enabled"
+        reason = _drafter_conflict(vllm_config, config, kv_cache_config)
     if config.producer_c4a_permute:
         if reason is None:
             logger.info_once("Unified KV producer C4A permutation is enabled.")
@@ -85,6 +88,35 @@ def producer_c4a_permutation_active(vllm_config: VllmConfig) -> bool:
                 "UNIFIED_KV_PRODUCER_C4A_PERMUTE=1 has no effect: %s.", reason
             )
     return reason is None
+
+
+def _drafter_conflict(
+    vllm_config: VllmConfig,
+    config: UnifiedKVConfig,
+    kv_cache_config: KVCacheConfig | None,
+) -> str | None:
+    """Return why the drafter forward could see regrouped pages, or None.
+
+    The drafter runs after the final prefill's bytes moved, through the
+    worker's pre-permutation block table, so none of its layers may share a
+    KV cache group with a C4A layer. MTP names its layers from the target's
+    ``num_hidden_layers`` on. A worker checks only its stage's layers, a subset
+    of the scheduler's, so it never refuses what its scheduler accepts.
+    """
+    method = vllm_config.speculative_config.method
+    if method != "mtp":
+        return f"speculative method {method!r} is not MTP"
+    if kv_cache_config is None:
+        return "speculative decoding is enabled"
+    num_target_layers = vllm_config.model_config.hf_text_config.num_hidden_layers
+    geometry = build_producer_layer_geometry(config, kv_cache_config)
+    group_ids = {geometry.group_id_by_layer[name] for name in geometry.partial_layers}
+    for group_id in sorted(group_ids):
+        for layer_name in kv_cache_config.kv_cache_groups[group_id].layer_names:
+            match = _LAYER_INDEX.search(layer_name)
+            if match is None or int(match.group(1)) >= num_target_layers:
+                return f"drafter layer {layer_name} is in C4A KV cache group {group_id}"
+    return None
 
 
 class C4APermutationMismatch(RuntimeError):

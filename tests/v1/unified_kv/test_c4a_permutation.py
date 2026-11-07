@@ -18,7 +18,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    MLAAttentionSpec,
+    SlidingWindowMLASpec,
+)
 from vllm.v1.unified_kv import config as ukv_config
 from vllm.v1.unified_kv.c4a_permutation import (
     C4APermutationMismatch,
@@ -781,6 +786,84 @@ def test_pipeline_parallelism_keeps_the_permutation_on(monkeypatch):
 
     assert producer_c4a_permutation_active(vllm_config(pp=2))
     assert not producer_c4a_permutation_active(vllm_config(pp=2, dcp=2))
+
+
+# The target's layers are 0..NUM_TARGET_LAYERS - 1; MTP numbers its own on.
+NUM_TARGET_LAYERS = 2 * NUM_LAYERS - 1
+TARGET_WINDOW = f"model.layers.{NUM_TARGET_LAYERS - 2}.attn.swa_cache"
+
+
+def _mtp_kv_cache_config(drafter_is_c4a, local_layers=None):
+    """``_kv_cache_config`` plus a window group and the MTP drafter's layer.
+
+    DeepSeek V4's drafter has only a sliding-window cache, which shares a
+    window group with a target layer; a C4A drafter gets a C4A group.
+    """
+    window = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        sliding_window=128,
+        model_version="deepseek_v4",
+    )
+    if drafter_is_c4a:
+        drafter = f"model.layers.{NUM_TARGET_LAYERS}.attn"
+        c4a = _kv_cache_config().kv_cache_groups[0].kv_cache_spec
+        extra = [([TARGET_WINDOW], window), ([drafter], c4a)]
+    else:
+        drafter = f"model.layers.{NUM_TARGET_LAYERS}.attn.swa_cache"
+        extra = [([TARGET_WINDOW, drafter], window)]
+    config = _kv_cache_config(local_layers)
+    config.kv_cache_groups += [
+        KVCacheGroupSpec(
+            [name for name in names if local_layers is None or name in local_layers],
+            spec,
+        )
+        for names, spec in extra
+    ]
+    return config, drafter
+
+
+@pytest.mark.parametrize("drafter_is_c4a", [False, True])
+def test_mtp_keeps_the_permutation_on_unless_a_drafter_layer_is_c4a(
+    monkeypatch, drafter_is_c4a
+):
+    from vllm.v1.unified_kv.c4a_permutation import producer_c4a_permutation_active
+
+    config = _producer_config()
+    monkeypatch.setattr(ukv_config, "get_unified_kv_config", lambda: config)
+
+    def vllm_config(method="mtp"):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=2,
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+            ),
+            speculative_config=SimpleNamespace(method=method),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(num_hidden_layers=NUM_TARGET_LAYERS)
+            ),
+        )
+
+    scheduler_config, drafter = _mtp_kv_cache_config(drafter_is_c4a)
+    geometry = build_producer_layer_geometry(config, scheduler_config)
+    assert (drafter in geometry.partial_layers) == drafter_is_c4a
+    scheduler_on = producer_c4a_permutation_active(vllm_config(), scheduler_config)
+    assert scheduler_on != drafter_is_c4a
+    # The drafter runs on the last stage; a worker must never refuse what
+    # its scheduler accepts, or the scheduler waits for a missing digest.
+    stages = _stage_layers(2)
+    stages[1] += [TARGET_WINDOW, drafter]
+    for stage, local_layers in stages.items():
+        worker_config, _ = _mtp_kv_cache_config(drafter_is_c4a, set(local_layers))
+        worker_on = producer_c4a_permutation_active(vllm_config(), worker_config)
+        assert worker_on == (stage == 0 or not drafter_is_c4a)
+        assert worker_on or not scheduler_on
+    # Other drafters need not name their layers like MTP.
+    assert not producer_c4a_permutation_active(vllm_config("eagle3"), scheduler_config)
+    assert not producer_c4a_permutation_active(vllm_config(), None)
 
 
 class _RowNegotiator:

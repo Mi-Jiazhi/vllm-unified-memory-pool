@@ -3111,7 +3111,7 @@ class NixlBaseConnectorWorker:
         from vllm.v1.unified_kv.config import get_unified_kv_config
 
         if self._packed_kv_storage is None or not producer_c4a_permutation_active(
-            self.vllm_config
+            self.vllm_config, self.kv_cache_config
         ):
             return
         geometry = build_producer_layer_geometry(
