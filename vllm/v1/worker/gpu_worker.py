@@ -5,6 +5,7 @@
 import gc
 import importlib
 import os
+from collections import deque
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import timedelta
@@ -170,8 +171,8 @@ class Worker(WorkerBase):
         self._eager_profile_started = False
 
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
-        # pending non-blocking PP send work from the previous iteration
-        self._pp_send_work: list[Handle] = []
+        # pending non-blocking PP send work of earlier iterations, oldest first
+        self._pp_send_work: deque[list[Handle]] = deque()
 
     def sleep(self, level: int = 1) -> None:
         free_bytes_before_sleep = torch.cuda.mem_get_info()[0]
@@ -1096,11 +1097,10 @@ class Worker(WorkerBase):
     def execute_model(
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-        # ensure any previous non-blocking PP sends are complete
-        if self._pp_send_work:
-            for handle in self._pp_send_work:
+        # ensure enough earlier non-blocking PP sends are complete
+        while len(self._pp_send_work) >= envs.VLLM_PP_MAX_PENDING_SENDS:
+            for handle in self._pp_send_work.popleft():
                 handle.wait()
-            self._pp_send_work = []
         host_step_trace.mark("w.sendwait")
 
         intermediate_tensors = None
@@ -1180,10 +1180,12 @@ class Worker(WorkerBase):
         )
 
         # launch non-blocking send of intermediate tensors
-        self._pp_send_work = get_pp_group().isend_tensor_dict(
-            output.tensors,
-            all_gather_group=get_tp_group(),
-            all_gather_tensors=all_gather_tensors,
+        self._pp_send_work.append(
+            get_pp_group().isend_tensor_dict(
+                output.tensors,
+                all_gather_group=get_tp_group(),
+                all_gather_tensors=all_gather_tensors,
+            )
         )
         host_step_trace.mark("w.isend")
 

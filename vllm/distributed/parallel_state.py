@@ -812,15 +812,19 @@ class GroupCoordinator:
         """Like send_object, but returns before the receiver posts its recv.
 
         Point-to-point messages between a pair are matched in order, so the
-        receiver uses recv_object unchanged. At most one object is in flight:
-        the previous one is waited for before this one is posted.
+        receiver uses recv_object unchanged. At most VLLM_PP_MAX_PENDING_SENDS
+        objects are in flight: the oldest ones are waited for before this one
+        is posted.
         """
         assert dst < self.world_size, f"Invalid dst rank ({dst})"
         assert dst != self.rank_in_group, (
             "Invalid destination rank. Destination rank is the same "
             "as the current rank."
         )
-        self.wait_object_sends()
+        while len(self._pending_object_sends) >= envs.VLLM_PP_MAX_PENDING_SENDS:
+            works, *_ = self._pending_object_sends.pop(0)
+            for work in works:
+                work.wait()
         object_tensor = torch.frombuffer(pickle.dumps(obj), dtype=torch.uint8)
         size_tensor = torch.tensor(
             [object_tensor.numel()], dtype=torch.long, device="cpu"

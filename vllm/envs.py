@@ -269,6 +269,7 @@ if TYPE_CHECKING:
     VLLM_PP_DECODE_PHASE_BALANCE: bool = True
     VLLM_PP_ASYNC_METADATA: bool = False
     VLLM_PP_EXTRA_INFLIGHT_BATCHES: int = 0
+    VLLM_PP_MAX_PENDING_SENDS: int = 1
     VLLM_STEP_EVENT_POOL: bool = False
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
@@ -1920,6 +1921,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PP_EXTRA_INFLIGHT_BATCHES": lambda: int(
         os.getenv("VLLM_PP_EXTRA_INFLIGHT_BATCHES", "0")
     ),
+    # PP: steps a stage may have sent (metadata and tensors) that the next
+    # stage has not received yet when it starts the next step. 1 waits for
+    # the previous send; more lets a stage run ahead of a slower next stage.
+    # Takes effect for the metadata only with VLLM_PP_ASYNC_METADATA.
+    "VLLM_PP_MAX_PENDING_SENDS": lambda: max(
+        int(os.getenv("VLLM_PP_MAX_PENDING_SENDS", "1")), 1
+    ),
     # Reuse the CUDA events the model thread records every step (async output
     # copy, PP sampled-token receive) instead of creating and destroying them;
     # both calls take a driver lock that other threads' CUDA calls contend.
@@ -2175,6 +2183,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_PP_PHASE_BATCHES",
         "VLLM_PP_DECODE_PHASE_BALANCE",
         "VLLM_PP_ASYNC_METADATA",
+        "VLLM_PP_MAX_PENDING_SENDS",
         "VLLM_STEP_EVENT_POOL",
         "VLLM_HUMMING_MOE_RESERVED_SMS",
         "LOCAL_RANK",
