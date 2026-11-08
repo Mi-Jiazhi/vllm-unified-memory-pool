@@ -48,6 +48,7 @@ from vllm.v1.core.kv_cache_manager import (
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched import ukv_req_trace
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -338,6 +339,11 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         unified_kv_config = get_unified_kv_config()
+        self._ukv_trace = (
+            ukv_req_trace.UnifiedKVRequestTrace()
+            if ukv_req_trace.ENABLED and unified_kv_config.role == "producer"
+            else None
+        )
         self.unified_kv_require_handoff = unified_kv_config.require_handoff
         self.unified_kv_archive_enabled = unified_kv_config.archive_transport_enabled
         self.unified_kv_store_export_at_handoff = (
@@ -866,6 +872,8 @@ class Scheduler(SchedulerInterface):
             # Once the budget is spent, only async loads are admitted, up to
             # these tokens (UNIFIED_KV_LOAD_LOOKAHEAD_STEPS).
             lookahead_tokens: int | None = None
+            ukv_stop = "drained"
+            ukv_loads = 0
 
             while self.waiting or self.skipped_waiting:
                 prefetch_only = token_budget <= 0
@@ -875,8 +883,10 @@ class Scheduler(SchedulerInterface):
                             num_scheduled_tokens, step_skipped_waiting
                         )
                     if lookahead_tokens <= 0:
+                        ukv_stop = "lookahead"
                         break
                 if len(self.running) == self.max_num_running_reqs:
+                    ukv_stop = "max_running"
                     break
 
                 request_queue = self._select_waiting_queue_for_scheduling()
@@ -1068,6 +1078,7 @@ class Scheduler(SchedulerInterface):
 
                 if prefetch_only and not load_kv_async:
                     # A new prompt to compute keeps its place ahead of loads.
+                    ukv_stop = "hol_compute"
                     break
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
@@ -1076,6 +1087,7 @@ class Scheduler(SchedulerInterface):
                 elif defer_prefills and num_computed_tokens < request.num_tokens - 1:
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
+                    ukv_stop = "defer"
                     break
                 else:
                     # Number of tokens to be scheduled.
@@ -1222,6 +1234,7 @@ class Scheduler(SchedulerInterface):
                         request_queue.pop_request()
                         step_skipped_waiting.prepend_request(request)
                         continue
+                    ukv_stop = "kv_alloc_load" if load_kv_async else "kv_alloc"
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1245,7 +1258,16 @@ class Scheduler(SchedulerInterface):
                         )
 
                 request = request_queue.pop_request()
+                if self._ukv_trace is not None and request.num_computed_tokens == 0:
+                    self._ukv_trace.mark(
+                        request,
+                        "load_admit" if load_kv_async else "compute_admit",
+                        local=num_new_local_computed_tokens,
+                        ext=num_external_computed_tokens,
+                        prefetch_only=prefetch_only,
+                    )
                 if load_kv_async:
+                    ukv_loads += 1
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
@@ -1318,6 +1340,17 @@ class Scheduler(SchedulerInterface):
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_waiting:
                 self.skipped_waiting.prepend_requests(step_skipped_waiting)
+            if self._ukv_trace is not None:
+                self._ukv_trace.log(
+                    "ukvsched",
+                    budget_left=token_budget,
+                    loads=ukv_loads,
+                    lookahead=lookahead_tokens,
+                    stop=ukv_stop,
+                    waiting=len(self.waiting) + len(self.skipped_waiting),
+                    running=len(self.running),
+                    free_blocks=self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                )
 
             # DP prefill balancing: on a step that admitted prefills (release),
             # record whether it was capacity-bound.
@@ -1400,6 +1433,11 @@ class Scheduler(SchedulerInterface):
             self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
             if self.use_v1_pp_decode_cadence:
                 self.recent_step_scheduled_req_ids.append(set(num_scheduled_tokens))
+
+        if self._ukv_trace is not None:
+            for req_id, num_tokens in num_scheduled_tokens.items():
+                if num_tokens > 0:
+                    self._ukv_trace.compute(self.requests[req_id], num_tokens)
 
         new_block_ids_to_zero = (
             (self.kv_cache_manager.take_new_block_ids() or None)
@@ -2516,6 +2554,24 @@ class Scheduler(SchedulerInterface):
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+        if self._ukv_trace is not None:
+            loading = loaded = new = 0
+            for request in itertools.chain(self.waiting, self.skipped_waiting):
+                if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                    loading += 1
+                elif request.num_computed_tokens > 0:
+                    loaded += 1
+                else:
+                    new += 1
+            self._ukv_trace.log(
+                "ukvstep",
+                tokens=scheduler_output.total_num_scheduled_tokens,
+                reqs=len(num_scheduled_tokens),
+                running=len(self.running),
+                loading=loading,
+                loaded=loaded,
+                new=new,
+            )
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
@@ -3158,6 +3214,8 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> dict[str, Any] | None:
         assert request.is_finished()
+        if self._ukv_trace is not None:
+            self._ukv_trace.mark(request, "finished")
 
         self._register_promoted_keys(request.request_id)
         self._inflight_prefills.discard(request)
@@ -3225,6 +3283,8 @@ class Scheduler(SchedulerInterface):
             if cleanup is not None:
                 cleanup(request.request_id, request.request_generation)
         self._free_request_blocks(request)
+        if self._ukv_trace is not None:
+            self._ukv_trace.emit(request)
         del self.requests[request.request_id]
 
     @property
@@ -3974,6 +4034,8 @@ class Scheduler(SchedulerInterface):
             req = self.requests[req_id]
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
+                if self._ukv_trace is not None:
+                    self._ukv_trace.mark(req, "load_done")
             else:
                 assert RequestStatus.is_finished(req.status)
                 self._free_blocks(self.requests[req_id])
@@ -4122,6 +4184,8 @@ class Scheduler(SchedulerInterface):
                     request.request_id
                 )
             )
+            if self._ukv_trace is not None:
+                self._ukv_trace.mark(request, "warm_release")
             logger.debug(
                 "Unified KV initial handoff released producer blocks for %s: "
                 "pages=%s recycled=%s",
