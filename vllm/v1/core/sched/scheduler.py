@@ -118,6 +118,7 @@ _HIT_PROBE = os.environ.get("UNIFIED_KV_HIT_PROBE") == "1"
 
 class Scheduler(SchedulerInterface):
     _ukv_trace: ukv_req_trace.UnifiedKVRequestTrace | None = None
+    _ukv_census_calls = 0
 
     def __init__(
         self,
@@ -880,6 +881,7 @@ class Scheduler(SchedulerInterface):
             lookahead_tokens: int | None = None
             ukv_stop = "drained"
             ukv_loads = 0
+            ukv_fails: dict[str, dict[str, Any]] = {}
 
             while self.waiting or self.skipped_waiting:
                 prefetch_only = token_budget <= 0
@@ -1233,6 +1235,24 @@ class Scheduler(SchedulerInterface):
                         logger.info_once(
                             "Unified KV waiting admission blocked by KV block capacity"
                         )
+                    if self._ukv_trace is not None:
+                        kind = (
+                            "loaded"
+                            if request.num_computed_tokens > 0
+                            else "load"
+                            if load_kv_async
+                            else "compute"
+                        )
+                        if kind not in ukv_fails:
+                            ukv_fails[kind] = self._ukv_alloc_failure(
+                                request,
+                                num_new_tokens,
+                                new_computed_blocks,
+                                num_new_local_computed_tokens,
+                                num_external_computed_tokens,
+                                effective_lookahead_tokens,
+                                reserved_blocks,
+                            )
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager
@@ -1361,7 +1381,14 @@ class Scheduler(SchedulerInterface):
                     waiting=len(self.waiting) + len(self.skipped_waiting),
                     running=len(self.running),
                     free_blocks=self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                    **({"fails": ukv_fails} if ukv_fails else {}),
                 )
+                self._ukv_census_calls += 1
+                if (
+                    ukv_req_trace.CENSUS_EVERY > 0
+                    and self._ukv_census_calls % ukv_req_trace.CENSUS_EVERY == 0
+                ):
+                    self._ukv_trace.log("ukvkv", **self._ukv_kv_census())
 
             # DP prefill balancing: on a step that admitted prefills (release),
             # record whether it was capacity-bound.
@@ -3860,6 +3887,106 @@ class Scheduler(SchedulerInterface):
             num_tokens_main_model=full_num_tokens,
             apply_admission_cap=True,
         )
+
+    def _ukv_pool_free_blocks(self) -> dict[str, int]:
+        block_pool = self.kv_cache_manager.block_pool
+        free = {"main": block_pool.get_num_free_blocks()}
+        for namespace_id, namespace in block_pool.namespace_pools.items():
+            free[str(namespace_id)] = namespace.get_num_free_blocks()
+        return free
+
+    def _ukv_alloc_failure(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        new_computed_blocks: KVCacheBlocks,
+        num_new_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        num_lookahead_tokens: int,
+        reserved_blocks: int | dict[int | None, int],
+    ) -> dict[str, Any]:
+        """Per-pool blocks this failed allocation needed, next to the free and
+        reserved blocks it was checked against (UNIFIED_KV_REQ_TRACE)."""
+        total_computed = (
+            request.num_computed_tokens
+            + num_new_local_computed_tokens
+            + num_external_computed_tokens
+        )
+        num_tokens_main_model = total_computed + num_new_tokens
+        need = self.kv_cache_manager.coordinator.get_num_blocks_to_allocate_by_pool(
+            request_id=request.request_id,
+            num_tokens=min(
+                num_tokens_main_model + num_lookahead_tokens, self.max_model_len
+            ),
+            new_computed_blocks=new_computed_blocks.blocks,
+            num_encoder_tokens=0,
+            total_computed_tokens=total_computed,
+            num_tokens_main_model=num_tokens_main_model,
+        )
+        free = self._ukv_pool_free_blocks()
+        key = lambda namespace_id: "main" if namespace_id is None else str(namespace_id)
+        record: dict[str, Any] = {
+            "tokens": num_new_tokens,
+            "ext": num_external_computed_tokens,
+            "need": {key(ns): n for ns, n in need.items() if n},
+            "free": {key(ns): free.get(key(ns)) for ns, n in need.items() if n},
+        }
+        if isinstance(reserved_blocks, dict):
+            record["reserved"] = {key(ns): n for ns, n in reserved_blocks.items() if n}
+        elif reserved_blocks:
+            record["reserved"] = reserved_blocks
+        return record
+
+    def _ukv_kv_census(self) -> dict[str, Any]:
+        """Blocks held per pool by request state (UNIFIED_KV_KV_CENSUS_EVERY).
+
+        A physical block counts once, for the first holder seen; blocks held
+        by no request (export pins, pending frees) are what is left of the
+        pool after the free and counted blocks.
+        """
+        assert self._ukv_trace is not None
+        block_pool = self.kv_cache_manager.block_pool
+        owners = block_pool._namespace_owner_by_block_object
+        seen: set[int] = set()
+        held: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        num_requests: dict[str, int] = defaultdict(int)
+        for manager in self.kv_cache_manager.coordinator.single_type_managers:
+            for req_id, blocks in manager.req_to_blocks.items():
+                request = self.requests.get(req_id)
+                if request is None or request.is_finished():
+                    state = (
+                        "fin_cold"
+                        if self._ukv_trace.has_event(req_id, "warm_release")
+                        else "fin_warm"
+                    )
+                elif request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                    state = "loading"
+                elif request.status == RequestStatus.RUNNING:
+                    state = "running"
+                elif request.num_computed_tokens > 0:
+                    state = "loaded"
+                else:
+                    state = "waiting"
+                counted = False
+                for block in blocks:
+                    if block.is_null or id(block) in seen:
+                        continue
+                    seen.add(id(block))
+                    namespace = owners.get(id(block))
+                    pool = "main" if namespace is None else str(namespace.namespace_id)
+                    held[state][pool] += 1
+                    counted = True
+                if counted:
+                    num_requests[state] += 1
+        totals = {"main": block_pool.num_gpu_blocks}
+        for namespace_id, namespace in block_pool.namespace_pools.items():
+            totals[str(namespace_id)] = namespace.num_gpu_blocks
+        return {
+            "held": {state: dict(pools) for state, pools in held.items()},
+            "requests": dict(num_requests),
+            "free": self._ukv_pool_free_blocks(),
+            "total": totals,
+        }
 
     def _inflight_prefill_reserved_blocks(self) -> dict[int | None, int]:
         """Per-pool reservations for in-flight prefills."""

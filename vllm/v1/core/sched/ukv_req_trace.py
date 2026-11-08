@@ -12,6 +12,8 @@
   lookahead tokens left, and why the waiting loop stopped.
 - ``ukvstep {...}`` once per ``update_from_output()``: tokens and requests of
   the finished step, and the waiting set by state.
+- ``ukvkv {...}`` every ``UNIFIED_KV_KV_CENSUS_EVERY`` ``schedule()`` calls:
+  blocks held per pool by request state.
 """
 
 import json
@@ -24,6 +26,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 ENABLED = os.environ.get("UNIFIED_KV_REQ_TRACE", "0") == "1"
+CENSUS_EVERY = int(os.environ.get("UNIFIED_KV_KV_CENSUS_EVERY", "0"))
 
 
 class UnifiedKVRequestTrace:
@@ -54,6 +57,10 @@ class UnifiedKVRequestTrace:
         record["last_compute"] = now
         record["chunks"] += 1
         record["computed"] += num_tokens
+
+    def has_event(self, request_id: str, event: str) -> bool:
+        record = self._requests.get(request_id)
+        return record is not None and event in record
 
     def emit(self, request: Any) -> None:
         record = self._requests.pop(request.request_id, None)
