@@ -450,6 +450,10 @@ class UnifiedKVConfig:
     # Such loads may also be admitted behind a new prompt that needs compute
     # (it keeps its place for the next step's budget) instead of stopping at it.
     load_lookahead_past_compute: bool = False
+    # A prefill chunk that does not fit the free blocks is cut to the largest
+    # chunk that does (at least FIT_CHUNK_MIN_TOKENS) instead of being skipped,
+    # or, for a running request, instead of preempting.
+    fit_chunks_to_kv: bool = False
     # Defaults for the Mooncake store connector's lookup_async /
     # lookup_prefetch / lookup_refresh_s (kv_connector_extra_config wins):
     # skip a request whose store lookup is in flight instead of blocking the
@@ -1174,6 +1178,11 @@ def drain_before_schedule_enabled(config: UnifiedKVConfig) -> bool:
     return config.drain_before_schedule and config.role == "producer"
 
 
+def fit_chunks_to_kv_enabled(config: UnifiedKVConfig) -> bool:
+    """Whether UNIFIED_KV_FIT_CHUNKS_TO_KV is in effect (producer only)."""
+    return config.fit_chunks_to_kv and config.role == "producer"
+
+
 def post_dispatch_items(config: UnifiedKVConfig) -> frozenset[str]:
     """UNIFIED_KV_POST_DISPATCH items in effect (producer only)."""
     if config.role != "producer" or not config.post_dispatch:
@@ -1556,6 +1565,7 @@ def _parse_unified_kv_config(
         load_lookahead_min_free_blocks=_parse_nonnegative_int(
             env, "UNIFIED_KV_LOAD_LOOKAHEAD_MIN_FREE_BLOCKS", 4096
         ),
+        fit_chunks_to_kv=_parse_bool(env, "UNIFIED_KV_FIT_CHUNKS_TO_KV", default=False),
         load_lookahead_past_compute=_parse_bool(
             env, "UNIFIED_KV_LOAD_LOOKAHEAD_PAST_COMPUTE", default=False
         ),

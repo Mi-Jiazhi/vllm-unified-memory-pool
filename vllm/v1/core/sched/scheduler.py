@@ -87,6 +87,7 @@ from vllm.v1.unified_kv.c4a_permutation import (
 )
 from vllm.v1.unified_kv.config import (
     drain_before_schedule_enabled,
+    fit_chunks_to_kv_enabled,
     get_unified_kv_config,
     load_lookahead_steps,
     post_dispatch_items,
@@ -114,11 +115,15 @@ _ALLOC_TRACE = os.environ.get("UNIFIED_KV_ALLOC_TRACE") == "1"
 # UNIFIED_KV_HIT_PROBE=1 logs, per new request, its local and external hits
 # and what blocks a longer local hit (see KVCacheCoordinator.probe_cache_hit).
 _HIT_PROBE = os.environ.get("UNIFIED_KV_HIT_PROBE") == "1"
+# UNIFIED_KV_FIT_CHUNKS_TO_KV: smallest cut chunk, and its granularity.
+_FIT_CHUNK_MIN_TOKENS = 256
+_FIT_CHUNK_ALIGN = 64
 
 
 class Scheduler(SchedulerInterface):
     _ukv_trace: ukv_req_trace.UnifiedKVRequestTrace | None = None
     _ukv_census_calls = 0
+    _fit_chunks_to_kv = False
 
     def __init__(
         self,
@@ -356,6 +361,7 @@ class Scheduler(SchedulerInterface):
         self.unified_kv_replacement_enabled = unified_kv_config.replacement_enabled
         self.unified_kv_token_buffer = unified_kv_config.token_buffer_enabled
         self._drain_before_schedule = drain_before_schedule_enabled(unified_kv_config)
+        self._fit_chunks_to_kv = fit_chunks_to_kv_enabled(unified_kv_config)
         self._load_lookahead_steps = load_lookahead_steps(unified_kv_config)
         self._load_lookahead_past_compute = (
             self._load_lookahead_steps > 0
@@ -660,6 +666,9 @@ class Scheduler(SchedulerInterface):
             self._balance_pp_decode_phases()
         engine_step_trace.mark("s.pre")
 
+        # Prefill chunks cut to the free blocks (UNIFIED_KV_FIT_CHUNKS_TO_KV).
+        ukv_fit_running = ukv_fit_waiting = 0
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -776,6 +785,30 @@ class Scheduler(SchedulerInterface):
                     if new_blocks is not None:
                         # The request can be scheduled.
                         break
+
+                    if (
+                        self._fit_chunks_to_kv
+                        and request.is_prefill_chunk
+                        and num_new_tokens > _FIT_CHUNK_MIN_TOKENS
+                    ):
+                        fit = self._fit_chunk_tokens(
+                            request,
+                            num_new_tokens,
+                            self.kv_cache_manager.empty_kv_cache_blocks,
+                            0,
+                            0,
+                            self.num_lookahead_tokens,
+                        )
+                        if fit:
+                            new_blocks = self.kv_cache_manager.allocate_slots(
+                                request,
+                                fit,
+                                num_lookahead_tokens=self.num_lookahead_tokens,
+                            )
+                            if new_blocks is not None:
+                                num_new_tokens = fit
+                                ukv_fit_running += 1
+                                break
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
@@ -1229,6 +1262,39 @@ class Scheduler(SchedulerInterface):
                     )
                     continue
 
+                if (
+                    new_blocks is None
+                    and self._fit_chunks_to_kv
+                    and not load_kv_async
+                    and self.scheduler_config.enable_chunked_prefill
+                    and num_new_tokens > _FIT_CHUNK_MIN_TOKENS
+                ):
+                    fit = self._fit_chunk_tokens(
+                        request,
+                        num_new_tokens,
+                        new_computed_blocks,
+                        num_new_local_computed_tokens,
+                        num_external_computed_tokens,
+                        effective_lookahead_tokens,
+                    )
+                    if fit:
+                        # The full-sequence check would charge a whole budget
+                        # of window slots; the cut chunk is what is held now.
+                        new_blocks = self.kv_cache_manager.allocate_slots(
+                            request,
+                            fit,
+                            num_new_computed_tokens=num_new_local_computed_tokens,
+                            new_computed_blocks=new_computed_blocks,
+                            num_lookahead_tokens=effective_lookahead_tokens,
+                            num_external_computed_tokens=num_external_computed_tokens,
+                            num_encoder_tokens=num_encoder_tokens,
+                            reserved_blocks=reserved_blocks,
+                            has_scheduled_reqs=bool(self.running),
+                        )
+                        if new_blocks is not None:
+                            num_new_tokens = fit
+                            ukv_fit_waiting += 1
+
                 if new_blocks is None:
                     # The request cannot be scheduled.
                     if _ALLOC_TRACE:
@@ -1382,6 +1448,11 @@ class Scheduler(SchedulerInterface):
                     running=len(self.running),
                     free_blocks=self.kv_cache_manager.block_pool.get_num_free_blocks(),
                     **({"fails": ukv_fails} if ukv_fails else {}),
+                    **(
+                        {"fit": [ukv_fit_running, ukv_fit_waiting]}
+                        if ukv_fit_running or ukv_fit_waiting
+                        else {}
+                    ),
                 )
                 self._ukv_census_calls += 1
                 if (
@@ -3887,6 +3958,61 @@ class Scheduler(SchedulerInterface):
             num_tokens_main_model=full_num_tokens,
             apply_admission_cap=True,
         )
+
+    def _fit_chunk_tokens(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        new_computed_blocks: KVCacheBlocks,
+        num_new_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        num_lookahead_tokens: int,
+    ) -> int:
+        """Largest prefill chunk up to ``num_new_tokens`` whose blocks fit the
+        free blocks now (UNIFIED_KV_FIT_CHUNKS_TO_KV), or 0.
+
+        A chunk's sliding-window and compressor-state slots grow with its
+        length, so a shorter chunk often fits where the budget's does not;
+        the whole chunk may also fit where only the full-sequence check
+        failed.
+        """
+        coordinator = self.kv_cache_manager.coordinator
+        total_computed = (
+            request.num_computed_tokens
+            + num_new_local_computed_tokens
+            + num_external_computed_tokens
+        )
+
+        def fits_tokens(num_tokens: int) -> bool:
+            num_tokens_main_model = total_computed + num_tokens
+            requirements = coordinator.get_num_blocks_to_allocate_by_pool(
+                request_id=request.request_id,
+                num_tokens=min(
+                    num_tokens_main_model + num_lookahead_tokens, self.max_model_len
+                ),
+                new_computed_blocks=new_computed_blocks.blocks,
+                num_encoder_tokens=0,
+                total_computed_tokens=total_computed,
+                num_tokens_main_model=num_tokens_main_model,
+            )
+            return coordinator.can_allocate(requirements)
+
+        def fits(units: int) -> bool:
+            return fits_tokens(units * _FIT_CHUNK_ALIGN)
+
+        if fits_tokens(num_new_tokens):
+            return num_new_tokens
+        lo = _FIT_CHUNK_MIN_TOKENS // _FIT_CHUNK_ALIGN
+        hi = (num_new_tokens - 1) // _FIT_CHUNK_ALIGN
+        if hi < lo or not fits(lo):
+            return 0
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo * _FIT_CHUNK_ALIGN
 
     def _ukv_pool_free_blocks(self) -> dict[str, int]:
         block_pool = self.kv_cache_manager.block_pool
