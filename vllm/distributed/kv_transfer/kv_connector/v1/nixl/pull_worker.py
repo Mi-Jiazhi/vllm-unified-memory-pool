@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pull-specific (READ) worker-side logic for the NIXL connector."""
 
+import json
 import os
 import time
 from collections import deque
@@ -45,6 +46,9 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _READ_TRACE = os.environ.get("UNIFIED_KV_READ_TRACE") == "1"
+# UNIFIED_KV_WARM_TIMING=1 logs, per request, when the static warm READ was
+# posted, when it completed and when WARM_DONE left ("ukvwarmd").
+_WARM_TIMING = os.environ.get("UNIFIED_KV_WARM_TIMING") == "1"
 _PAGE_HASH = os.environ.get("UNIFIED_KV_PAGE_HASH") == "1"
 _PAGE_HASH_ALL = os.environ.get("UNIFIED_KV_PAGE_HASH_ALL") == "1"
 # Descriptors per posted piece of a static warm READ (0 = one post). Posting
@@ -97,6 +101,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._pending_owner_recvs: dict[str, float] = {}
         self._pending_warm_releases: dict[str, dict[str, object]] = {}
         self._warm_release_sent: set[str] = set()
+        # UNIFIED_KV_WARM_TIMING: request -> [READ posted, READ done] wall times.
+        self._warm_timing: dict[str, list[float]] = {}
         # Requests whose warm ACK lost the archive-ownership contest. Sticky, so
         # a retried ACK cannot silently drop their payload and pins.
         self._warm_ack_owner_conflicts: set[str] = set()
@@ -859,6 +865,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # reader after this READ; CSA warm pages are decode-owned, leaving only
         # the non-resident CSA complement on the producer.
         if meta.remote.prefill_request_id > 0:
+            if _WARM_TIMING:
+                self._warm_timing[req_id] = [time.time(), 0.0]
             engine_id = meta.remote.engine_id
             pages_by_group: dict[int, set[int]] = {}
             decode_owned_pages_by_group: dict[int, set[int]] = {}
@@ -1569,6 +1577,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 continue
             if req_id in self._recving_transfers:
                 continue
+            if _WARM_TIMING:
+                stamps = self._warm_timing.setdefault(req_id, [0.0, 0.0])
+                if not stamps[1]:
+                    stamps[1] = time.time()
             if req_id in self._demand_terminal_pending:
                 # The request already finished: its terminal notification is
                 # queued, the producer will retire the request on it, and a
@@ -1597,4 +1609,17 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 continue
             negotiator.send_warm_done(payload)
             self._warm_release_sent.add(req_id)
-
+            if _WARM_TIMING:
+                posted, read_done = self._warm_timing.pop(req_id, (0.0, 0.0))
+                logger.info(
+                    "ukvwarmd %s",
+                    json.dumps(
+                        {
+                            "id": payload["producer_request_id"],
+                            "rank": self.tp_rank,
+                            "posted": posted,
+                            "read_done": read_done,
+                            "sent": time.time(),
+                        }
+                    ),
+                )

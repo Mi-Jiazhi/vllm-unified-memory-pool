@@ -24,6 +24,7 @@ trip to learn something that cannot change while both processes live.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -35,6 +36,7 @@ import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     page_sha256,
+    unified_kv_worker_rank,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     _PAGE_HASH_ALL,
@@ -1073,6 +1075,7 @@ class PeerFetchNegotiator:
         return tuple(marks)
 
     def _handle_warm_done(self, notif: bytes) -> None:
+        received = time.time()
         payload = _decode(UKV_WARM_DONE, notif)
         consumer_engine_id = str(payload.get("consumer_engine_id", ""))
         consumer_tp_rank = int(payload.get("consumer_tp_rank", -1))
@@ -1282,6 +1285,19 @@ class PeerFetchNegotiator:
                     )
                 if self._conserve_pool:
                     host.mark_layers_decode(prefill_request_id, marks, timeout=timeout)
+                    if _os.environ.get("UNIFIED_KV_WARM_TIMING") == "1":
+                        logger.info(
+                            "ukvwarmp %s",
+                            json.dumps(
+                                {
+                                    "id": request_id,
+                                    "rank": unified_kv_worker_rank(self._worker),
+                                    "received": received,
+                                    "marked": time.time(),
+                                    "rows": sum(len(pages) for _, pages in marks),
+                                }
+                            ),
+                        )
                 else:
                     for layer_index, pages in marks:
                         if pages:
