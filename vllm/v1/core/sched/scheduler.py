@@ -86,10 +86,12 @@ from vllm.v1.unified_kv.c4a_permutation import (
     C4APermutationMismatch,
 )
 from vllm.v1.unified_kv.config import (
+    PREEMPTED_STOP_REASON,
     drain_before_schedule_enabled,
     get_unified_kv_config,
     load_lookahead_steps,
     post_dispatch_items,
+    preempt_resubmit_enabled,
 )
 from vllm.v1.unified_kv.decode_cache import AdmissionPlan
 from vllm.v1.unified_kv.finalize import UnifiedKVHandoffPrefix
@@ -118,6 +120,8 @@ _HIT_PROBE = os.environ.get("UNIFIED_KV_HIT_PROBE") == "1"
 
 class Scheduler(SchedulerInterface):
     _ukv_trace: ukv_req_trace.UnifiedKVRequestTrace | None = None
+    _preempt_resubmit = False
+    _debug_preempt_every = 0
 
     def __init__(
         self,
@@ -355,6 +359,10 @@ class Scheduler(SchedulerInterface):
         self.unified_kv_replacement_enabled = unified_kv_config.replacement_enabled
         self.unified_kv_token_buffer = unified_kv_config.token_buffer_enabled
         self._drain_before_schedule = drain_before_schedule_enabled(unified_kv_config)
+        self._preempt_resubmit = preempt_resubmit_enabled(unified_kv_config)
+        self._debug_preempt_every = (
+            unified_kv_config.debug_preempt_every if self._preempt_resubmit else 0
+        )
         self._load_lookahead_steps = load_lookahead_steps(unified_kv_config)
         self._load_lookahead_past_compute = (
             self._load_lookahead_steps > 0
@@ -583,6 +591,55 @@ class Scheduler(SchedulerInterface):
         request_error_ids.append(request_id)
         self.finish_requests(request_id, RequestStatus.FINISHED_ERROR)
 
+    def _holds_unified_kv_handoff(self, request: Request) -> bool:
+        """Whether preempting ``request`` finishes it (UNIFIED_KV_PREEMPT_RESUBMIT)."""
+        return (
+            self._preempt_resubmit
+            and get_unified_kv_request_handoff(request.kv_transfer_params) is not None
+        )
+
+    def _finish_preempted_unified_kv_request(
+        self, request: Request, request_error_ids: list[str]
+    ) -> None:
+        """Finish a request holding a handoff in place of preempting it.
+
+        Its warm pages, peer-fetch rows and producer pages belong to a handoff
+        that cannot be replayed here; the finish path releases them on both
+        sides. The client resubmits prompt + output tokens to the producer.
+        The caller has taken the request out of ``self.running``.
+        """
+        logger.warning(
+            "Finishing unified KV request %s instead of preempting it after %d "
+            "output tokens (stop_reason %s).",
+            request.request_id,
+            request.num_output_tokens,
+            PREEMPTED_STOP_REASON,
+        )
+        request.stop_reason = PREEMPTED_STOP_REASON
+        self._pending_request_errors[request.request_id] = request
+        request_error_ids.append(request.request_id)
+        self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+
+    def _num_free_blocks_all_pools(self) -> int:
+        block_pool = self.kv_cache_manager.block_pool
+        return block_pool.get_num_free_blocks() + sum(
+            namespace.get_num_free_blocks()
+            for namespace in block_pool.namespace_pools.values()
+        )
+
+    def _debug_preempt_one(self, request_error_ids: list[str]) -> None:
+        """UNIFIED_KV_DEBUG_PREEMPT_EVERY: finish the newest decoding request
+        that holds a handoff as preempted."""
+        for request in reversed(self.running):
+            if (
+                request.num_output_tokens >= 16
+                and not request.is_prefill_chunk
+                and self._holds_unified_kv_handoff(request)
+            ):
+                self.running.remove(request)
+                self._finish_preempted_unified_kv_request(request, request_error_ids)
+                return
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -658,6 +715,14 @@ class Scheduler(SchedulerInterface):
         if self.balance_pp_decode_phases:
             self._balance_pp_decode_phases()
         engine_step_trace.mark("s.pre")
+
+        if (
+            self._debug_preempt_every
+            and self._num_schedules % self._debug_preempt_every == 0
+        ):
+            self._debug_preempt_one(request_error_ids)
+        # Requests holding a handoff that preemption finished in this step.
+        num_preempt_finished = 0
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -805,6 +870,21 @@ class Scheduler(SchedulerInterface):
                     else:
                         preempted_req = self.running.pop()
 
+                    if self._holds_unified_kv_handoff(preempted_req):
+                        free_before = self._num_free_blocks_all_pools()
+                        self._finish_preempted_unified_kv_request(
+                            preempted_req, request_error_ids
+                        )
+                        num_preempt_finished += 1
+                        if (
+                            preempted_req == request
+                            or self._num_free_blocks_all_pools() <= free_before
+                        ):
+                            # Its blocks come back once its in-flight steps
+                            # (and write-backs) retire; finishing more requests
+                            # would not help this allocation now.
+                            break
+                        continue
                     self._preempt_request(preempted_req, scheduled_timestamp)
                     preempted_reqs.append(preempted_req)
                     if preempted_req == request:
@@ -873,7 +953,11 @@ class Scheduler(SchedulerInterface):
         engine_step_trace.mark("s.running")
 
         # Next, schedule the WAITING requests.
-        if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+        if (
+            not preempted_reqs
+            and not num_preempt_finished
+            and self._pause_state == PauseState.UNPAUSED
+        ):
             step_skipped_waiting = create_request_queue(self.policy)
             # Once the budget is spent, only async loads are admitted, up to
             # these tokens (UNIFIED_KV_LOAD_LOOKAHEAD_STEPS).
@@ -1369,7 +1453,7 @@ class Scheduler(SchedulerInterface):
                 self.prefill_capacity_bound = bool(self.waiting)
 
         if not num_scheduled_tokens and not self.running:
-            evicted = self._maybe_evict_stalled_loaded_request()
+            evicted = self._maybe_evict_stalled_loaded_request(request_error_ids)
             if evicted is not None:
                 preempted_reqs.append(evicted)
         else:
@@ -1704,14 +1788,17 @@ class Scheduler(SchedulerInterface):
     ) -> KVConnectorMetadata:
         return connector.build_connector_meta(scheduler_output)
 
-    def _maybe_evict_stalled_loaded_request(self) -> Request | None:
+    def _maybe_evict_stalled_loaded_request(
+        self, request_error_ids: list[str]
+    ) -> Request | None:
         """Free the KV of one waiting request whose external load is done.
 
         Async loads allocate their whole prefix up front and such requests are
         not running, so preemption never reclaims them. When they hold the KV
         that every waiting request needs, nothing runs and nothing frees it;
         after a stall of _STALL_EVICT_S this frees the largest holder, which
-        looks its prefix up again when rescheduled.
+        looks its prefix up again when rescheduled. A holder of a unified KV
+        handoff is finished instead (UNIFIED_KV_PREEMPT_RESUBMIT).
         """
         if _STALL_EVICT_S <= 0:
             return None
@@ -1737,6 +1824,10 @@ class Scheduler(SchedulerInterface):
         if now - self._stalled_since < _STALL_EVICT_S:
             return None
         victim = max(candidates, key=lambda request: request.num_computed_tokens)
+        if self._holds_unified_kv_handoff(victim):
+            self._stalled_since = None
+            self._finish_preempted_unified_kv_request(victim, request_error_ids)
+            return None
         if victim.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             self.finished_recving_kv_req_ids.discard(victim.request_id)
             self.failed_recving_kv_req_ids.discard(victim.request_id)
@@ -2602,6 +2693,7 @@ class Scheduler(SchedulerInterface):
                     request_id=error_request.request_id,
                     new_token_ids=[],
                     finish_reason=error_request.get_finished_reason(),
+                    stop_reason=error_request.stop_reason,
                     events=error_request.take_events(),
                     trace_headers=error_request.trace_headers,
                 )

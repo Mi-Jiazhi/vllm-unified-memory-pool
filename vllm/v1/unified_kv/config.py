@@ -450,6 +450,13 @@ class UnifiedKVConfig:
     # Such loads may also be admitted behind a new prompt that needs compute
     # (it keeps its place for the next step's budget) instead of stopping at it.
     load_lookahead_past_compute: bool = False
+    # Consumer: a request holding a handoff that has to be preempted finishes
+    # as aborted with stop_reason PREEMPTED_STOP_REASON instead of going back
+    # to the waiting queue, so the client can resubmit the rest to the producer.
+    preempt_resubmit: bool = True
+    # Consumer, testing only: every this many schedule() calls, finish one
+    # decoding request that holds a handoff as preempted. 0 disables.
+    debug_preempt_every: int = 0
     # Defaults for the Mooncake store connector's lookup_async /
     # lookup_prefetch / lookup_refresh_s (kv_connector_extra_config wins):
     # skip a request whose store lookup is in flight instead of blocking the
@@ -1174,6 +1181,14 @@ def drain_before_schedule_enabled(config: UnifiedKVConfig) -> bool:
     return config.drain_before_schedule and config.role == "producer"
 
 
+PREEMPTED_STOP_REASON = "ukv_preempted"
+
+
+def preempt_resubmit_enabled(config: UnifiedKVConfig) -> bool:
+    """Whether UNIFIED_KV_PREEMPT_RESUBMIT is in effect (consumer only)."""
+    return config.preempt_resubmit and config.role == "consumer"
+
+
 def post_dispatch_items(config: UnifiedKVConfig) -> frozenset[str]:
     """UNIFIED_KV_POST_DISPATCH items in effect (producer only)."""
     if config.role != "producer" or not config.post_dispatch:
@@ -1555,6 +1570,10 @@ def _parse_unified_kv_config(
         ),
         load_lookahead_min_free_blocks=_parse_nonnegative_int(
             env, "UNIFIED_KV_LOAD_LOOKAHEAD_MIN_FREE_BLOCKS", 4096
+        ),
+        preempt_resubmit=_parse_bool(env, "UNIFIED_KV_PREEMPT_RESUBMIT", default=True),
+        debug_preempt_every=_parse_nonnegative_int(
+            env, "UNIFIED_KV_DEBUG_PREEMPT_EVERY", 0
         ),
         load_lookahead_past_compute=_parse_bool(
             env, "UNIFIED_KV_LOAD_LOOKAHEAD_PAST_COMPUTE", default=False
