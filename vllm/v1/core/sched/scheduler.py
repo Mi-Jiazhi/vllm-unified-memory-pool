@@ -356,6 +356,10 @@ class Scheduler(SchedulerInterface):
         self.unified_kv_token_buffer = unified_kv_config.token_buffer_enabled
         self._drain_before_schedule = drain_before_schedule_enabled(unified_kv_config)
         self._load_lookahead_steps = load_lookahead_steps(unified_kv_config)
+        self._load_lookahead_past_compute = (
+            self._load_lookahead_steps > 0
+            and unified_kv_config.load_lookahead_past_compute
+        )
         self._load_lookahead_min_free_blocks = (
             unified_kv_config.load_lookahead_min_free_blocks
         )
@@ -1079,6 +1083,11 @@ class Scheduler(SchedulerInterface):
                 pad_spec_decode = False
 
                 if prefetch_only and not load_kv_async:
+                    if self._load_lookahead_past_compute:
+                        # It keeps its place for compute; prefetch past it.
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
                     # A new prompt to compute keeps its place ahead of loads.
                     ukv_stop = "hol_compute"
                     break

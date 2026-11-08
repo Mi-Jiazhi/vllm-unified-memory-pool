@@ -186,6 +186,28 @@ def test_new_prompt_to_compute_keeps_its_place_ahead_of_loads(lookahead_env):
     assert load.status == RequestStatus.WAITING
 
 
+def test_past_compute_admits_loads_behind_a_new_prompt(monkeypatch, lookahead_env):
+    monkeypatch.setenv("UNIFIED_KV_LOAD_LOOKAHEAD_PAST_COMPUTE", "1")
+    scheduler, matched = _make_scheduler()
+    _prompt(scheduler, 150)
+    no_hit = _prompt(scheduler, 40)
+    load = _load(scheduler, matched, remaining=32)
+
+    scheduler.schedule()
+
+    assert no_hit.status == RequestStatus.WAITING
+    assert load.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    # The new prompt keeps its place at the front.
+    assert scheduler.skipped_waiting.peek_request() is no_hit
+
+
+def test_past_compute_needs_lookahead(monkeypatch, lookahead_env):
+    monkeypatch.setenv("UNIFIED_KV_LOAD_LOOKAHEAD_PAST_COMPUTE", "1")
+    monkeypatch.setenv("UNIFIED_KV_LOAD_LOOKAHEAD_STEPS", "0")
+    scheduler, _ = _make_scheduler()
+    assert not scheduler._load_lookahead_past_compute
+
+
 def test_loaded_request_waiting_for_budget_does_not_block_loads(lookahead_env):
     scheduler, matched = _make_scheduler()
     _prompt(scheduler, 150)

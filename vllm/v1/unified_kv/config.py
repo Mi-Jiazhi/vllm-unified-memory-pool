@@ -447,6 +447,9 @@ class UnifiedKVConfig:
     load_lookahead_steps: int = 0
     # Free blocks such a load must leave in the main block pool.
     load_lookahead_min_free_blocks: int = 4096
+    # Such loads may also be admitted behind a new prompt that needs compute
+    # (it keeps its place for the next step's budget) instead of stopping at it.
+    load_lookahead_past_compute: bool = False
     # Defaults for the Mooncake store connector's lookup_async /
     # lookup_prefetch / lookup_refresh_s (kv_connector_extra_config wins):
     # skip a request whose store lookup is in flight instead of blocking the
@@ -1552,6 +1555,9 @@ def _parse_unified_kv_config(
         ),
         load_lookahead_min_free_blocks=_parse_nonnegative_int(
             env, "UNIFIED_KV_LOAD_LOOKAHEAD_MIN_FREE_BLOCKS", 4096
+        ),
+        load_lookahead_past_compute=_parse_bool(
+            env, "UNIFIED_KV_LOAD_LOOKAHEAD_PAST_COMPUTE", default=False
         ),
         store_lookup_async=_parse_bool(
             env, "UNIFIED_KV_STORE_LOOKUP_ASYNC", default=False
