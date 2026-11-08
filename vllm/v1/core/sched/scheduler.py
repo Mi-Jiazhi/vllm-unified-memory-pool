@@ -117,6 +117,8 @@ _HIT_PROBE = os.environ.get("UNIFIED_KV_HIT_PROBE") == "1"
 
 
 class Scheduler(SchedulerInterface):
+    _ukv_trace: ukv_req_trace.UnifiedKVRequestTrace | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
