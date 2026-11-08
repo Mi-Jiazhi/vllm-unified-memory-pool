@@ -7078,6 +7078,7 @@ struct UkvWorker {
   int decode_device = -1;
   cudaStream_t stream = nullptr;
   cudaStream_t writeback_stream = nullptr;
+  cudaStream_t mark_stream = nullptr;
 
   FetchRequest* request = nullptr;   // shared with decode
   FetchControl* control = nullptr;   // shared with decode
@@ -8160,6 +8161,155 @@ int64_t ukv_prefill_mark_pages_decode(int64_t prefill_request_id,
   return count;
 }
 
+// Conservation warm release of one request across layers in one call. Layer
+// i marks logical_page_ids[page_offsets[i]:page_offsets[i + 1]] in layer
+// layer_indices[i]. Every row is validated before any is written, so a
+// rejected release publishes nothing. The writes are stream write-value
+// operations, which the GPU front end runs in order without SMs (a second
+// kernel next to the resident engine is not an option): odd epochs, a system
+// barrier, decode-owned rows, a barrier, even epochs -- each row's seqlock
+// order is that of the per-row path.
+int64_t ukv_prefill_mark_pages_decode_layers(
+    int64_t prefill_request_id, const torch::Tensor& layer_indices,
+    const torch::Tensor& page_offsets, const torch::Tensor& logical_page_ids) {
+  for (const auto* tensor : {&layer_indices, &page_offsets, &logical_page_ids}) {
+    TORCH_CHECK(tensor->scalar_type() == torch::kInt32 &&
+                    !tensor->device().is_cuda() && tensor->is_contiguous() &&
+                    tensor->dim() == 1,
+                "layer marks must be contiguous 1D int32 CPU tensors");
+  }
+  const int64_t num_marks = layer_indices.numel();
+  TORCH_CHECK(page_offsets.numel() == num_marks + 1,
+              "page_offsets needs one entry per layer plus one");
+  const auto* layers = layer_indices.const_data_ptr<int32_t>();
+  const auto* offsets = page_offsets.const_data_ptr<int32_t>();
+  const auto* pages = logical_page_ids.const_data_ptr<int32_t>();
+  TORCH_CHECK(offsets[0] == 0 && offsets[num_marks] == logical_page_ids.numel(),
+              "page_offsets must span logical_page_ids");
+  std::lock_guard<std::mutex> lock(g_worker_mutex);
+  TORCH_CHECK(g_worker.running, "peer fetch worker is not running");
+  TORCH_CHECK(g_worker.conserve_pool,
+              "per-layer warm release requires the conserved pool");
+  const auto it =
+      g_worker.installed.find(static_cast<uint64_t>(prefill_request_id));
+  TORCH_CHECK(it != g_worker.installed.end(), "unknown prefill request id ",
+              prefill_request_id);
+  if (logical_page_ids.numel() == 0) {
+    return 0;
+  }
+  const at::cuda::CUDAGuard guard(
+      static_cast<c10::DeviceIndex>(g_worker.prefill_device));
+  const int32_t slot = it->second;
+  int32_t num_pages = 0;
+  CHECK_CUDA(cudaMemcpy(&num_pages, &g_worker.slots[slot].num_pages,
+                        sizeof(num_pages), cudaMemcpyDeviceToHost));
+  TORCH_CHECK(num_pages > 0 && num_pages <= g_worker.max_pages_per_request,
+              "request slot has invalid page count ", num_pages);
+  int32_t layer_min = g_worker.num_layers;
+  int32_t layer_max = -1;
+  for (int64_t i = 0; i < num_marks; ++i) {
+    TORCH_CHECK(layers[i] >= 0 && layers[i] < g_worker.num_layers,
+                "conservation warm release requires a valid layer_index, got ",
+                layers[i]);
+    TORCH_CHECK(offsets[i] <= offsets[i + 1],
+                "page_offsets must be non-decreasing");
+    if (offsets[i] == offsets[i + 1]) continue;
+    layer_min = std::min(layer_min, layers[i]);
+    layer_max = std::max(layer_max, layers[i]);
+  }
+  if (layer_max < 0) {
+    return 0;
+  }
+  const int64_t stride = g_worker.max_pages_per_request;
+  const int64_t span_base =
+      static_cast<int64_t>(g_worker.slot_row_chunks[static_cast<size_t>(slot)]) *
+          g_worker.row_chunk_rows +
+      static_cast<int64_t>(layer_min) * stride;
+  const int64_t span = static_cast<int64_t>(layer_max - layer_min) * stride +
+                       num_pages;
+  std::vector<int32_t> rows(static_cast<size_t>(span));
+  std::vector<uint32_t> epochs(static_cast<size_t>(span));
+  CHECK_CUDA(cudaMemcpy(rows.data(), g_worker.block_rows + span_base,
+                        static_cast<size_t>(span) * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost));
+  CHECK_CUDA(cudaMemcpy(epochs.data(), g_worker.row_epochs + span_base,
+                        static_cast<size_t>(span) * sizeof(uint32_t),
+                        cudaMemcpyDeviceToHost));
+  const int64_t count = logical_page_ids.numel();
+  std::vector<int64_t> targets;
+  targets.reserve(static_cast<size_t>(count));
+  std::vector<uint8_t> seen(static_cast<size_t>(span), 0);
+  for (int64_t i = 0; i < num_marks; ++i) {
+    for (int32_t k = offsets[i]; k < offsets[i + 1]; ++k) {
+      TORCH_CHECK(pages[k] >= 0 && pages[k] < num_pages, "logical page ",
+                  pages[k], " is outside the request");
+      const int64_t local =
+          static_cast<int64_t>(layers[i] - layer_min) * stride + pages[k];
+      TORCH_CHECK(!seen[static_cast<size_t>(local)], "logical page ", pages[k],
+                  " of layer ", layers[i], " is marked twice");
+      seen[static_cast<size_t>(local)] = 1;
+      TORCH_CHECK(rows[static_cast<size_t>(local)] >= 0, "logical page ",
+                  pages[k], " of layer ", layers[i], " is not producer-owned");
+      TORCH_CHECK((epochs[static_cast<size_t>(local)] & 1u) == 0u,
+                  "logical page ", pages[k], " of layer ", layers[i],
+                  " row epoch is unstable");
+      targets.push_back(local);
+    }
+  }
+
+  // Rows are published in chunks so no row stays odd for long: a writeback
+  // that validates an odd epoch faults instead of waiting.
+  constexpr size_t kMarkChunkRows = 2048;
+  std::vector<CUstreamBatchMemOpParams> ops;
+  ops.reserve(3 * targets.size() +
+              2 * (targets.size() / kMarkChunkRows + 1));
+  const auto write = [&](const void* address, uint32_t value) {
+    CUstreamBatchMemOpParams op{};
+    op.writeValue.operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
+    op.writeValue.address = reinterpret_cast<CUdeviceptr>(address);
+    op.writeValue.value = value;
+    op.writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
+    ops.push_back(op);
+  };
+  const auto barrier = [&]() {
+    CUstreamBatchMemOpParams op{};
+    op.memoryBarrier.operation = CU_STREAM_MEM_OP_BARRIER;
+    op.memoryBarrier.flags = CU_STREAM_MEMORY_BARRIER_TYPE_SYS;
+    ops.push_back(op);
+  };
+  for (size_t begin = 0; begin < targets.size(); begin += kMarkChunkRows) {
+    const size_t end = std::min(targets.size(), begin + kMarkChunkRows);
+    for (size_t i = begin; i < end; ++i) {
+      write(g_worker.row_epochs + span_base + targets[i],
+            epochs[static_cast<size_t>(targets[i])] + 1u);
+    }
+    barrier();
+    for (size_t i = begin; i < end; ++i) {
+      write(g_worker.block_rows + span_base + targets[i],
+            static_cast<uint32_t>(UKV_ROW_OWNED_BY_DECODE));
+    }
+    barrier();
+    for (size_t i = begin; i < end; ++i) {
+      write(g_worker.row_epochs + span_base + targets[i],
+            epochs[static_cast<size_t>(targets[i])] + 2u);
+    }
+  }
+  if (g_worker.mark_stream == nullptr) {
+    CHECK_CUDA(cudaStreamCreateWithFlags(&g_worker.mark_stream,
+                                         cudaStreamNonBlocking));
+  }
+  constexpr size_t kMaxBatchMemOps = 255;
+  for (size_t first = 0; first < ops.size(); first += kMaxBatchMemOps) {
+    const auto n = static_cast<unsigned int>(
+        std::min(kMaxBatchMemOps, ops.size() - first));
+    CHECK_CU(cuStreamBatchMemOp(
+        reinterpret_cast<CUstream>(g_worker.mark_stream), n,
+        ops.data() + first, 0));
+  }
+  CHECK_CUDA(cudaStreamSynchronize(g_worker.mark_stream));
+  return count;
+}
+
 // Current rows of an installed request as int32 [layers, pages]; one layer
 // unless conserving. Callers read after the request's writebacks retired, so
 // a row whose epoch is odd or moves during the read is an error, not a retry.
@@ -8224,6 +8374,9 @@ void ukv_prefill_stop_worker() {
   if (g_worker.writeback_stream != nullptr) {
     CHECK_CUDA(cudaStreamSynchronize(g_worker.writeback_stream));
     CHECK_CUDA(cudaStreamDestroy(g_worker.writeback_stream));
+  }
+  if (g_worker.mark_stream != nullptr) {
+    CHECK_CUDA(cudaStreamDestroy(g_worker.mark_stream));
   }
 
   ukv_collect_writeback_timing(true);
@@ -8850,6 +9003,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("prefill_mark_pages_decode", &ukv_prefill_mark_pages_decode,
         py::arg("prefill_request_id"), py::arg("logical_page_ids"),
         py::arg("layer_index") = -1);
+  m.def("prefill_mark_pages_decode_layers",
+        &ukv_prefill_mark_pages_decode_layers, py::arg("prefill_request_id"),
+        py::arg("layer_indices"), py::arg("page_offsets"),
+        py::arg("logical_page_ids"));
   m.def("prefill_request_rows", &ukv_prefill_request_rows,
         py::arg("prefill_request_id"));
   m.def("prefill_stop_worker", &ukv_prefill_stop_worker);

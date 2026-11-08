@@ -527,6 +527,37 @@ def _mark_pages_decode(ext, msg: dict[str, Any]) -> int:
     )
 
 
+def _mark_layers_decode(ext, msg: dict[str, Any]) -> int:
+    layers = msg["layer_indices"]
+    offsets = msg["page_offsets"]
+    pages = msg["logical_page_ids"]
+    request_id = int(msg["prefill_request_id"])
+    if not hasattr(ext, "prefill_mark_pages_decode_layers"):
+        return sum(
+            int(
+                ext.prefill_mark_pages_decode(
+                    request_id,
+                    torch.tensor(
+                        pages[offsets[i] : offsets[i + 1]],
+                        dtype=torch.int32,
+                        device="cpu",
+                    ),
+                    int(layer),
+                )
+            )
+            for i, layer in enumerate(layers)
+            if offsets[i + 1] > offsets[i]
+        )
+    return int(
+        ext.prefill_mark_pages_decode_layers(
+            request_id,
+            torch.tensor(layers, dtype=torch.int32, device="cpu"),
+            torch.tensor(offsets, dtype=torch.int32, device="cpu"),
+            torch.tensor(pages, dtype=torch.int32, device="cpu"),
+        )
+    )
+
+
 def _maybe_start_engine_watchdog(ext, control_ptr: int) -> None:
     """Debug watchdog (UNIFIED_KV_PF_WATCHDOG=1): record engine state.
 
@@ -657,6 +688,7 @@ def run_mps_worker_main(conn: Connection) -> None:
                 "install_request",
                 "remove_request",
                 "mark_pages_decode",
+                "mark_layers_decode",
             ):
                 install_record.write(json.dumps({"t": time.time(), **msg}) + "\n")
             if cmd == "install_request":
@@ -669,6 +701,9 @@ def run_mps_worker_main(conn: Connection) -> None:
                 conn.send({"type": "ack", "cmd": cmd, "removed": removed})
             elif cmd == "mark_pages_decode":
                 marked = _mark_pages_decode(ext, msg)
+                conn.send({"type": "ack", "cmd": cmd, "marked": marked})
+            elif cmd == "mark_layers_decode":
+                marked = _mark_layers_decode(ext, msg)
                 conn.send({"type": "ack", "cmd": cmd, "marked": marked})
             elif cmd == "request_rows":
                 rows = ext.prefill_request_rows(int(msg["prefill_request_id"]))

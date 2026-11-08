@@ -246,6 +246,14 @@ def _child_main(conn) -> None:
                         payload["request_id"], pages, payload["layer_index"]
                     )
                     conn.send(("marked", count))
+                elif command == "mark_layers":
+                    count = ext.prefill_mark_pages_decode_layers(
+                        payload["request_id"],
+                        torch.tensor(payload["layers"], dtype=torch.int32),
+                        torch.tensor(payload["offsets"], dtype=torch.int32),
+                        torch.tensor(payload["pages"], dtype=torch.int32),
+                    )
+                    conn.send(("marked", count))
                 elif command == "request_rows":
                     rows = ext.prefill_request_rows(payload)
                     conn.send(("rows", rows.tolist()))
@@ -536,6 +544,28 @@ class PeerFetchEngine:
                     "request_id": request_id,
                     "pages": list(pages),
                     "layer_index": layer_index,
+                },
+            )
+        )
+        return self._expect("marked")[1]
+
+    def mark_layers(self, request_id: int, marks: list[tuple[int, list[int]]]) -> int:
+        """Release warm pages of several layers in one engine call."""
+        layers: list[int] = []
+        offsets = [0]
+        pages: list[int] = []
+        for layer_index, layer_pages in marks:
+            layers.append(layer_index)
+            pages.extend(layer_pages)
+            offsets.append(len(pages))
+        self._conn.send(
+            (
+                "mark_layers",
+                {
+                    "request_id": request_id,
+                    "layers": layers,
+                    "offsets": offsets,
+                    "pages": pages,
                 },
             )
         )
@@ -2536,6 +2566,67 @@ def test_mark_pages_decode_per_layer(ext):
 
         state, _ = _fetch_one(engine, fetch_seq=2, layer_index=0, page=3)
         assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
+    finally:
+        engine.close()
+
+
+def test_mark_pages_decode_layers_matches_per_layer_marks(ext, writeback_capable):
+    """One multi-layer mark publishes what the per-layer marks would.
+
+    The published rows keep even epochs, so a writeback can still use a
+    marked row as its victim.
+    """
+    engine = _conserve_engine(ext)
+    try:
+        _install_conserve(engine)
+        assert engine.mark_layers(WB_REQUEST_ID, [(0, [1, 3]), (1, [2, 3, 6])]) == 5
+        expected = [list(r) for r in WB_BLOCK_ROWS]
+        for layer_index, page in ((0, 1), (0, 3), (1, 2), (1, 3), (1, 6)):
+            expected[layer_index][page] = -2
+        assert engine.request_rows(WB_REQUEST_ID) == expected
+
+        _write_scratch(engine, 0, _scratch_payload(8))
+        engine.publish_writeback(
+            descriptor_slot=0,
+            layer_index=1,
+            required_fetch_seq=0,
+            writeback_seq=1,
+            entries=[(WB_REQUEST_ID, 0, 2, 5, 0)],
+        )
+        row = engine.wait_writeback(0, 1)
+        assert row[3] == 0, f"writeback fault {row[3]}/{row[4]}"
+        expected[1][2] = WB_BLOCK_ROWS[1][5]
+        expected[1][5] = -2
+        assert engine.request_rows(WB_REQUEST_ID) == expected
+
+        state, slot = _fetch_one(engine, fetch_seq=1, layer_index=1, page=1)
+        assert state[2] == 0, f"fault {state[2]}/{state[3]}"
+        assert torch.equal(slot[:WB_PAYLOAD_BYTES], _pool_frame(1, WB_BLOCK_ROWS[1][1]))
+        state, _ = _fetch_one(engine, fetch_seq=2, layer_index=0, page=3)
+        assert state[2] == UKV_FAULT_ROW_OWNED_BY_DECODE, f"state {state}"
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize(
+    "marks,error",
+    [
+        ([(0, [4, 2]), (1, [5])], "not producer-owned"),
+        ([(0, [4]), (1, [5, 5])], "marked twice"),
+        ([(0, [4]), (1, [WB_NUM_PAGES])], "outside the request"),
+        ([(0, [4]), (2, [5])], "valid layer_index"),
+    ],
+)
+def test_mark_pages_decode_layers_rejects_without_publishing(ext, marks, error):
+    """A rejected multi-layer mark leaves every row with the producer."""
+    engine = _conserve_engine(ext, writeback=False)
+    try:
+        _install_conserve(engine)
+        engine.mark_decode(WB_REQUEST_ID, [2], layer_index=0)
+        before = engine.request_rows(WB_REQUEST_ID)
+        with pytest.raises(RuntimeError, match=error):
+            engine.mark_layers(WB_REQUEST_ID, marks)
+        assert engine.request_rows(WB_REQUEST_ID) == before
     finally:
         engine.close()
 

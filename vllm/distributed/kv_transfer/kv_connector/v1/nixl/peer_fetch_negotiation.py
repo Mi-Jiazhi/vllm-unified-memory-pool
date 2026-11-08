@@ -1280,14 +1280,17 @@ class PeerFetchNegotiator:
                         prefill_request_id,
                         [(layer, tuple(pages)) for layer, pages in marks],
                     )
-                for layer_index, pages in marks:
-                    if pages:
-                        host.mark_pages_decode(
-                            prefill_request_id,
-                            pages,
-                            layer_index=layer_index,
-                            timeout=timeout,
-                        )
+                if self._conserve_pool:
+                    host.mark_layers_decode(prefill_request_id, marks, timeout=timeout)
+                else:
+                    for layer_index, pages in marks:
+                        if pages:
+                            host.mark_pages_decode(
+                                prefill_request_id,
+                                pages,
+                                layer_index=layer_index,
+                                timeout=timeout,
+                            )
                 self._warm_done_seen.add(identity)
                 record = getattr(self._worker, "record_unified_kv_warm_release", None)
                 if record is None:

@@ -95,6 +95,15 @@ class _FakeHost:
         self.marks.append((int(prefill_request_id), pages, int(layer_index), timeout))
         return len(pages)
 
+    def mark_layers_decode(
+        self, prefill_request_id: int, marks, timeout: float | None = None
+    ) -> int:
+        return sum(
+            self.mark_pages_decode(prefill_request_id, pages, layer, timeout)
+            for layer, pages in marks
+            if pages
+        )
+
     def install_request(
         self,
         prefill_request_id: int,

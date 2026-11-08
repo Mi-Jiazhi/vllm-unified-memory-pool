@@ -568,6 +568,13 @@ class _FakeHost:
         self.marks.append((request_id, tuple(pages), layer_index))
         return len(pages)
 
+    def mark_layers_decode(self, request_id, marks, timeout=None):
+        return sum(
+            self.mark_pages_decode(request_id, pages, layer, timeout)
+            for layer, pages in marks
+            if pages
+        )
+
 
 def _region(name: str, ordinal: int) -> NixlPackedLayerRegion:
     return NixlPackedLayerRegion(

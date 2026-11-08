@@ -2575,6 +2575,47 @@ class PeerFetchProducerHost:
             )
         return marked
 
+    def mark_layers_decode(
+        self,
+        prefill_request_id: int,
+        marks: Sequence[tuple[int, Sequence[int]]],
+        timeout: float | None = None,
+    ) -> int:
+        """Conservation's per-layer ``mark_pages_decode`` in one command.
+
+        The engine validates every ``(layer_index, pages)`` row before it
+        publishes any, with the same timeout and failure semantics.
+        """
+        if not self.ready:
+            raise RuntimeError("peer fetch producer host is not READY")
+        layer_indices: list[int] = []
+        page_offsets = [0]
+        pages: list[int] = []
+        for layer_index, layer_pages in marks:
+            if not layer_pages:
+                continue
+            layer_indices.append(int(layer_index))
+            pages.extend(int(page_id) for page_id in layer_pages)
+            page_offsets.append(len(pages))
+        if not pages:
+            return 0
+        message = self._send_and_wait(
+            {
+                "cmd": "mark_layers_decode",
+                "prefill_request_id": int(prefill_request_id),
+                "layer_indices": layer_indices,
+                "page_offsets": page_offsets,
+                "logical_page_ids": pages,
+            },
+            timeout=timeout,
+        )
+        marked = int(message.get("marked", 0))
+        if marked != len(pages):
+            raise RuntimeError(
+                "peer fetch host marked an unexpected number of decode-owned pages"
+            )
+        return marked
+
     def drain_swapped_block_ring(self) -> tuple[tuple[int, ...], bool]:
         """Read newly published raw entries from the APC eviction ring.
 
