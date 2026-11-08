@@ -54,6 +54,7 @@ def _runner(ring: PPTokenRing, num_spec_tokens: int = 0) -> GPUModelRunner:
     runner.num_spec_tokens = num_spec_tokens
     runner.prev_num_spec_tokens = num_spec_tokens
     runner._pp_spec_state = None
+    runner._draft_token_req_ids = None
     runner.input_batch = SimpleNamespace(
         prev_sampled_token_ids=None,
         prev_req_id_to_index=None,
@@ -162,6 +163,45 @@ def test_install_restores_spec_state_of_pp_size_steps_ago():
     assert runner._draft_probs is None
 
 
+def test_install_reads_host_drafts_of_pp_size_steps_ago():
+    ring = _ring(2)
+    runner = _runner(ring, num_spec_tokens=2)
+    runner._pp_last_scheduled_step = {"a": 1, "b": 1}
+    # The stage's own last step (the other phase) copied its drafts to host.
+    runner._draft_token_ids = torch.full((3, 2), -7, dtype=torch.int32)
+    runner._draft_token_req_ids = ["x", "y", "z"]
+    runner.draft_token_ids_cpu = torch.full((8, 2), -7, dtype=torch.int64)
+    runner.draft_token_ids_event = SimpleNamespace(synchronize=lambda: None)
+    for _ in range(3):
+        ring.advance()
+    entry = _entry(["a", "b"])
+    entry.spec = _spec_state(2, 2)
+    entry.spec.draft_token_ids_cpu = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    entry.spec.draft_token_ids_cpu_ready = SimpleNamespace(synchronize=lambda: None)
+    entry.spec.draft_token_req_ids = ["a", "b"]
+
+    _install(runner, entry, _scheduler_output({"a": 3, "b": 3}))
+    assert runner._get_draft_token_ids_cpu() == ([[1, 2], [3, 4]], ["a", "b"])
+
+    # This step's own drafts replace the installed ones once copied.
+    runner._draft_token_ids = torch.full((1, 2), 9, dtype=torch.int32)
+    runner._draft_token_req_ids = ["a"]
+    assert runner._get_draft_token_ids_cpu() == ([[-7, -7]], ["a"])
+
+    # An entry without host drafts, or none at all, leaves nothing to read.
+    ring.advance()
+    _install(runner, None, _scheduler_output({"c": 16}))
+    assert runner._draft_token_req_ids is None
+    assert runner._get_draft_token_ids_cpu() == ([], [])
+    entry = _entry(["c"])
+    entry.spec = _spec_state(1, 2)
+    runner._pp_last_scheduled_step["c"] = ring.step
+    ring.advance()
+    ring.advance()
+    _install(runner, entry, _scheduler_output({"c": 3}))
+    assert runner._draft_token_req_ids is None
+
+
 def test_last_stage_packs_tokens_counts_and_drafts():
     ring = _ring(2)
     sent = []
@@ -195,6 +235,17 @@ def test_last_stage_packs_tokens_counts_and_drafts():
     # The snapshot must not follow later writes to the persistent buffer.
     runner.num_computed_tokens[0] = 99
     assert entry.spec.num_computed_tokens.tolist() == [40, 50]
+    assert entry.spec.draft_token_req_ids is None
+
+    # A step that copied its drafts to host keeps them with the entry.
+    ring.drafts_to_cpu = lambda drafts: (drafts.clone(), "ready")
+    runner._draft_token_req_ids = ["a", "b"]
+    ring.advance()
+    runner._put_pp_spec_ring_entry(torch.zeros(2, 3, dtype=torch.int64))
+    spec = ring._entries[-1].spec
+    assert spec.draft_token_ids_cpu.tolist() == [[5, 6], [7, 8]]
+    assert spec.draft_token_ids_cpu_ready == "ready"
+    assert spec.draft_token_req_ids is runner._draft_token_req_ids
 
 
 def test_spec_correction_adds_counts_to_the_step_that_drafted():

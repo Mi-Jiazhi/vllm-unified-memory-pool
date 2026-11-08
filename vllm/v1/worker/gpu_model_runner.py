@@ -755,7 +755,9 @@ class GPUModelRunner(
         self._pp_writeback_patch_sinks: tuple[list, list] | None = None
         if self.vllm_config.use_v1_pp_decode_cadence:
             self._pp_token_ring = PPTokenRing(
-                self.device, self.max_num_reqs if self.num_spec_tokens else 0
+                self.device,
+                self.max_num_reqs if self.num_spec_tokens else 0,
+                self.num_spec_tokens,
             )
             self._steady_decode_plan_capacity = self._pp_token_ring.pp_size
             logger.info_once(
@@ -6700,15 +6702,23 @@ class GPUModelRunner(
         if isinstance(self._draft_token_ids, torch.Tensor):
             payload[:, SPEC_DRAFTS_COL:] = self._draft_token_ids[:num_reqs]
         ring.broadcast(payload)
+        spec = self._new_pp_spec_state(
+            payload, self._draft_probs, self._draft_prob_req_ids
+        )
+        if self._draft_token_req_ids is not None and isinstance(
+            self._draft_token_ids, torch.Tensor
+        ):
+            spec.draft_token_ids_cpu, spec.draft_token_ids_cpu_ready = (
+                ring.drafts_to_cpu(spec.draft_token_ids)
+            )
+            spec.draft_token_req_ids = self._draft_token_req_ids
         ring.put(
             PPSampledTokens(
                 payload[:, SPEC_NEXT_TOKEN_COL : SPEC_NEXT_TOKEN_COL + 1],
                 dict(self.input_batch.prev_req_id_to_index or {}),
                 token_ids_cpu=self.input_batch.sampled_token_ids_cpu,
                 token_ids_cpu_ready=self.input_batch.async_copy_ready_event,
-                spec=self._new_pp_spec_state(
-                    payload, self._draft_probs, self._draft_prob_req_ids
-                ),
+                spec=spec,
             )
         )
 
@@ -6753,6 +6763,9 @@ class GPUModelRunner(
                 spec.valid_counts if spec is not None else None
             )
             self._draft_token_ids = spec.draft_token_ids if spec is not None else None
+            self._draft_token_req_ids = (
+                spec.draft_token_req_ids if spec is not None else None
+            )
             if spec is not None:
                 self.prev_num_spec_tokens = spec.draft_token_ids.shape[1]
             self._draft_probs = spec.draft_probs if spec is not None else None
@@ -6825,6 +6838,12 @@ class GPUModelRunner(
         req_ids = self._draft_token_req_ids
         if req_ids is None:
             return [], []
+        spec = self._pp_spec_state
+        if spec is not None and spec.draft_token_req_ids is req_ids:
+            assert spec.draft_token_ids_cpu is not None
+            assert spec.draft_token_ids_cpu_ready is not None
+            spec.draft_token_ids_cpu_ready.synchronize()
+            return spec.draft_token_ids_cpu.tolist(), req_ids
         assert self.draft_token_ids_event is not None
         assert self.draft_token_ids_cpu is not None
         self.draft_token_ids_event.synchronize()

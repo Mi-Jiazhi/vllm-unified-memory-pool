@@ -45,6 +45,11 @@ class PPSpecState:
     # Last stage only: draft probabilities for probabilistic rejection.
     draft_probs: torch.Tensor | None = None
     draft_prob_req_ids: list[str] | None = None
+    # Last stage only, when step T needed the drafts on the host (output token
+    # ids or structured output): their copy and step T's request order.
+    draft_token_ids_cpu: torch.Tensor | None = None
+    draft_token_ids_cpu_ready: torch.Event | None = None
+    draft_token_req_ids: list[str] | None = None
 
 
 @dataclass
@@ -82,7 +87,9 @@ def live_ring_rows(
 
 
 class PPTokenRing:
-    def __init__(self, device: torch.device, max_num_reqs: int = 0):
+    def __init__(
+        self, device: torch.device, max_num_reqs: int = 0, num_spec_tokens: int = 0
+    ):
         pp = get_pp_group()
         self.pp_size = pp.world_size
         self.is_last_rank = pp.is_last_rank
@@ -106,6 +113,16 @@ class PPTokenRing:
             for _ in range(self.pp_size + 1 if max_num_reqs else 0)
         ]
         self._counts_slot = 0
+        num_draft_slots = self.pp_size + 1 if max_num_reqs and num_spec_tokens else 0
+        self._drafts_cpu = [
+            torch.empty(
+                (max_num_reqs, num_spec_tokens),
+                dtype=torch.int32,
+                pin_memory=PIN_MEMORY,
+            )
+            for _ in range(num_draft_slots)
+        ]
+        self._drafts_slot = 0
 
     def advance(self) -> PPSampledTokens | None:
         """Start a scheduler step; return the entry of step ``step - pp_size``.
@@ -170,6 +187,21 @@ class PPTokenRing:
             ready = self.stream.record_event()
             valid_counts.record_stream(self.stream)
         return cpu, ready
+
+    def drafts_to_cpu(
+        self, draft_token_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Event]:
+        """Last stage: copy drafts to a host buffer kept until the entry is read."""
+        assert self.is_last_rank
+        cpu = self._drafts_cpu[self._drafts_slot]
+        self._drafts_slot = (self._drafts_slot + 1) % len(self._drafts_cpu)
+        num_reqs = draft_token_ids.shape[0]
+        with torch.cuda.stream(self.stream):
+            self.stream.wait_stream(torch.cuda.current_stream(self.device))
+            cpu[:num_reqs].copy_(draft_token_ids, non_blocking=True)
+            ready = self.stream.record_event()
+            draft_token_ids.record_stream(self.stream)
+        return cpu[:num_reqs], ready
 
     def recycle(self, event: torch.Event) -> None:
         """Return a ``receive`` event once a stream wait on it is enqueued."""
