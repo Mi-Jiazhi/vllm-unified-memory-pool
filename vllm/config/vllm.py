@@ -511,6 +511,8 @@ class VllmConfig:
             # V1 Model Runner does not fully support async scheduling with PP.
             if pp_size <= 1:
                 return 2
+        elif pp_size > 1:
+            return pp_size + envs.VLLM_PP_EXTRA_INFLIGHT_BATCHES
         return pp_size
 
     @property
