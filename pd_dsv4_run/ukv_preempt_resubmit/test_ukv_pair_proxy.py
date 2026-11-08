@@ -97,7 +97,7 @@ def fake_servers(chat_stream: list, continuations: list[list]):
     def sse(chunks):
         async def gen():
             for chunk in chunks:
-                yield f"data: {json.dumps(chunk)}\n\n"
+                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(gen(), media_type="text/event-stream")
@@ -151,7 +151,7 @@ def run_proxy(chat_stream, continuations, body, max_resubmits=3):
             return response.text
 
     text = asyncio.run(go())
-    events = [line[6:] for line in text.splitlines() if line.startswith("data: ")]
+    events = [line[6:] for line in text.split("\n") if line.startswith("data: ")]
     assert events.count("[DONE]") == 1 and events[-1] == "[DONE]"
     return [json.loads(e) for e in events[:-1]], seen
 
@@ -187,6 +187,19 @@ def test_no_preemption_relays_without_token_ids():
     assert all("prompt_token_ids" not in c for c in chunks)
     assert all("token_ids" not in ch for c in chunks for ch in c["choices"])
     assert chunks[-1]["usage"]["completion_tokens"] == 2
+
+
+def test_unicode_line_separator_in_text():
+    stream = [
+        chat_chunk({"role": "assistant", "content": ""}, prompt=PROMPT),
+        chat_chunk({"content": "a\u2028b\u2029c\x85d"}, [201], **MARKER),
+    ]
+    cont = [cmpl_chunk("e\u2028f", [202], finish_reason="stop")]
+    chunks, _ = run_proxy(stream, [cont], dict(BODY, chat_template_kwargs={}))
+    assert deltas(chunks)[1:] == [
+        {"content": "a\u2028b\u2029c\x85d"},
+        {"content": "e\u2028f"},
+    ]
 
 
 def test_preempted_in_reasoning_resumes_through_think_end():

@@ -286,9 +286,16 @@ def _sse(obj: dict | str) -> bytes:
 
 
 async def _sse_payloads(response: httpx.Response):
-    async for line in response.aiter_lines():
-        if line.startswith("data:"):
-            yield line[5:].strip()
+    # Split on b"\n" only: aiter_lines() also breaks at U+2028 / U+2029 / \x85,
+    # which JSON leaves unescaped inside the text of a chunk.
+    buffer = b""
+    async for data in response.aiter_bytes():
+        *lines, buffer = (buffer + data).split(b"\n")
+        for line in lines:
+            if line.startswith(b"data:"):
+                yield line[5:].strip().decode()
+    if buffer.startswith(b"data:"):
+        yield buffer[5:].strip().decode()
 
 
 async def _raise_for_decode(response: httpx.Response, request_id: str) -> None:
