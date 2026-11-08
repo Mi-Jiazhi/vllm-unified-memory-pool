@@ -67,6 +67,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     # Static warm READ pieces not posted yet, per request in arrival order:
     # (local handle, remote handle, [(local ids, remote ids), ...]).
     _pending_warm_posts: dict[str, tuple[int, int, deque]] | None = None
+    # Requests whose reads finished, seen between step boundaries.
+    _polled_notified_req_ids: frozenset[str] = frozenset()
     _warm_posted_since_load = False
 
     def __init__(
@@ -1190,6 +1192,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         Also handles heartbeat notifications ("HB:req1,req2,...") by
         extending the lease on the referenced requests.
         """
+        notified_req_ids = self._poll_new_notifs() | self._polled_notified_req_ids
+        self._polled_notified_req_ids = frozenset()
+        return notified_req_ids
+
+    def _stash_new_notifs(self) -> None:
+        """Handle the notifications received so far between step boundaries;
+        ``get_finished`` reports the requests whose reads finished."""
+        self._polled_notified_req_ids |= self._poll_new_notifs()
+
+    def _poll_new_notifs(self) -> set[str]:
         assert self.transfer_topo is not None
         notified_req_ids: set[str] = set()
         negotiator = self._peer_fetch_negotiator
@@ -1585,3 +1597,4 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 continue
             negotiator.send_warm_done(payload)
             self._warm_release_sent.add(req_id)
+

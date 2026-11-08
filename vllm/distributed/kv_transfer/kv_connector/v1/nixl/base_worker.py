@@ -90,6 +90,9 @@ logger = init_logger(__name__)
 
 _PAGE_HASH = os.environ.get("UNIFIED_KV_PAGE_HASH") == "1"
 _PAGE_HASH_ALL = os.environ.get("UNIFIED_KV_PAGE_HASH_ALL") == "1"
+# Producer: handle notifications while the step's GPU work runs instead of
+# only at the next step boundary (owner binds, warm completions).
+_POLL_NOTIFS_WHILE_BUSY = os.environ.get("UNIFIED_KV_POLL_NOTIFS_WHILE_BUSY") == "1"
 
 
 def page_sha256(kv_tensor: "torch.Tensor", block_id: int) -> str:
@@ -3348,6 +3351,23 @@ class NixlBaseConnectorWorker:
             done.synchronize()
         return tuple(reports)
 
+    def _poll_notifs_until_gpu_idle(self) -> None:
+        """Handle notifications while this step's GPU work runs.
+
+        Owner binds and warm completions then round-trip within the step
+        instead of waiting for the next one, and a warm release recorded here
+        leaves with this step's output.
+        """
+        poll = getattr(self, "_stash_new_notifs", None)
+        if poll is None or not torch.cuda.is_available():
+            return
+        done = torch.cuda.Event()
+        done.record()
+        while not done.query():
+            poll()
+            time.sleep(0.002)
+        poll()
+
     def build_connector_worker_meta(self, c4a_permutes: dict[str, Any] | None = None):
         """Build producer-side Unified KV warm metadata at the wire boundary."""
         from vllm.v1.unified_kv.config import get_unified_kv_config
@@ -3368,6 +3388,8 @@ class NixlBaseConnectorWorker:
                     archive_events=archive_events,
                 )
             return None
+        if _POLL_NOTIFS_WHILE_BUSY:
+            self._poll_notifs_until_gpu_idle()
         candidates = get_unified_kv_warm_page_collector().take_all()
         releases = tuple(
             self._unified_kv_warm_releases.pop(identity)

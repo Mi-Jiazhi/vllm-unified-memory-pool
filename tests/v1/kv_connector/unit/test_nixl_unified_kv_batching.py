@@ -1136,3 +1136,43 @@ def test_slack_point_posts_pieces_within_its_budget(monkeypatch):
     assert not worker._pending_warm_posts
     worker._post_warm_slack()
     assert worker._post_warm_slack not in host_slack._tasks
+
+
+def _read_done_worker(notifications):
+    worker = object.__new__(NixlPullConnectorWorker)
+    worker.transfer_topo = SimpleNamespace(tp_ratio=lambda num_consumers: 1)
+    worker.world_size = 1
+    worker._peer_fetch_negotiator = None
+    worker._reqs_to_send = {"req": 0.0}
+    worker._reqs_to_process = {"req"}
+    worker.consumer_notification_counts_by_req = {"req": 0}
+    worker.nixl_wrapper = SimpleNamespace(
+        get_new_notifs=lambda: {"consumer": [notifications.pop()]}
+        if notifications
+        else {}
+    )
+    return worker
+
+
+def test_reads_seen_between_steps_are_reported_once_at_the_next():
+    notifications = [b"req:1"]
+    worker = _read_done_worker(notifications)
+
+    worker._stash_new_notifs()
+
+    assert not notifications
+    assert "req" not in worker._reqs_to_send
+    assert worker._get_new_notifs() == {"req"}
+    assert worker._get_new_notifs() == set()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA stream")
+def test_producer_polls_notifications_until_the_step_gpu_work_ends():
+    notifications = [b"req:1"]
+    worker = _read_done_worker(notifications)
+    torch.cuda._sleep(50_000_000)
+
+    worker._poll_notifs_until_gpu_idle()
+
+    assert torch.cuda.current_stream().query()
+    assert worker._get_new_notifs() == {"req"}
