@@ -63,10 +63,13 @@ from vllm.v1.executor.abstract import Executor, FailureCallback
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 from vllm.v1.unified_kv.config import drop_consumer_mps_environment
-from vllm.v1.worker import host_step_trace
+from vllm.v1.worker import host_step_trace, side_rpc
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 logger = init_logger(__name__)
+
+# Messages a worker may hold dequeued ahead of the one it is running.
+_MAX_LOOKAHEAD_MESSAGES = 16
 
 
 class FutureWrapper(Future):
@@ -653,10 +656,52 @@ class WorkerProc:
         # Initialize message queues after init_device() since multi-node setups
         # (nnodes_within_dp > 1) require distributed groups to be initialized
         self._init_message_queues(input_shm_handle, vllm_config)
+        self._init_side_rpcs()
 
         # Enable environment variable cache (e.g. assume no more
         # environment variable overrides after this point)
         enable_envs_cache()
+
+    def _init_side_rpcs(self) -> None:
+        self._side_rpcs = frozenset(
+            name.strip()
+            for name in envs.VLLM_WORKER_SIDE_RPCS.split(",")
+            if name.strip()
+        )
+        # Dequeued messages in queue order: [method, args, kwargs, output_rank,
+        # ran, result]; a side RPC has already run and only awaits its reply.
+        self._lookahead: deque[list[Any]] = deque()
+        self._polling_side_rpcs = False
+        if self._side_rpcs:
+            side_rpc.set_poller(self.poll_side_rpcs)
+            logger.info("Worker side RPCs: %s", ", ".join(sorted(self._side_rpcs)))
+
+    def poll_side_rpcs(self) -> None:
+        """Dequeue what is queued without waiting and run the side RPCs in it.
+
+        Replies are sent by the busy loop when it reaches each message, so the
+        executor still reads them in the order it sent the calls.
+        """
+        mq = self.rpc_broadcast_mq
+        if mq is None or self._polling_side_rpcs:
+            return
+        self._polling_side_rpcs = True
+        try:
+            while len(self._lookahead) < _MAX_LOOKAHEAD_MESSAGES and mq.ready():
+                method, args, kwargs, output_rank = mq.dequeue(indefinite=True)
+                entry: list[Any] = [method, args, kwargs, output_rank, False, None]
+                if isinstance(method, str) and method in self._side_rpcs:
+                    try:
+                        entry[5] = getattr(self.worker, method)(*args, **kwargs)
+                    except Exception as e:
+                        if hasattr(e, "add_note"):
+                            e.add_note(traceback.format_exc())
+                        logger.exception("WorkerProc hit an exception.")
+                        entry[5] = e
+                    entry[4] = True
+                self._lookahead.append(entry)
+        finally:
+            self._polling_side_rpcs = False
 
     @staticmethod
     def make_worker_process(
@@ -994,9 +1039,18 @@ class WorkerProc:
         """Main busy loop for Multiprocessing Workers"""
         assert self.rpc_broadcast_mq is not None
         while True:
-            method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
-                indefinite=True
-            )
+            if self._lookahead:
+                method, args, kwargs, output_rank, ran, result = (
+                    self._lookahead.popleft()
+                )
+                if ran:
+                    if output_rank is None or self.rank == output_rank:
+                        self.handle_output(result)
+                    continue
+            else:
+                method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
+                    indefinite=True
+                )
             traced = host_step_trace.ENABLED and method in (
                 "execute_model",
                 "sample_tokens",

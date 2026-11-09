@@ -3356,16 +3356,21 @@ class NixlBaseConnectorWorker:
 
         Owner binds and warm completions then round-trip within the step
         instead of waiting for the next one, and a warm release recorded here
-        leaves with this step's output.
+        leaves with this step's output. Side RPCs (handoff exports, page-table
+        installs) queued behind later steps also start here.
         """
+        from vllm.v1.worker import side_rpc
+
         poll = getattr(self, "_stash_new_notifs", None)
         if poll is None or not torch.cuda.is_available():
             return
         done = torch.cuda.Event()
         done.record()
         while not done.query():
+            side_rpc.poll()
             poll()
             time.sleep(0.002)
+        side_rpc.poll()
         poll()
 
     def build_connector_worker_meta(self, c4a_permutes: dict[str, Any] | None = None):

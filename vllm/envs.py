@@ -270,6 +270,7 @@ if TYPE_CHECKING:
     VLLM_PP_ASYNC_METADATA: bool = False
     VLLM_PP_EXTRA_INFLIGHT_BATCHES: int = 0
     VLLM_PP_MAX_PENDING_SENDS: int = 1
+    VLLM_WORKER_SIDE_RPCS: str = ""
     VLLM_DSV4_COMPRESSOR_HALO: bool = False
     VLLM_STEP_EVENT_POOL: bool = False
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -1929,6 +1930,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PP_MAX_PENDING_SENDS": lambda: max(
         int(os.getenv("VLLM_PP_MAX_PENDING_SENDS", "1")), 1
     ),
+    # Comma-separated worker methods a multiproc worker may run as soon as it
+    # dequeues them while it waits on the device (vllm.v1.worker.side_rpc),
+    # ahead of execute_model calls queued before them; responses keep queue
+    # order. Only methods whose effect does not depend on those calls belong.
+    "VLLM_WORKER_SIDE_RPCS": lambda: os.getenv("VLLM_WORKER_SIDE_RPCS", ""),
     # DeepSeek V4 compressors read a chunk's own partial states from the
     # projection output and keep only the window tail (and prefix-cache
     # checkpoint tails) in the paged state cache, so a prefill chunk no longer

@@ -769,6 +769,22 @@ class MessageQueue:
         if self.n_remote_reader > 0:
             self.remote_socket.send_multipart(all_buffers, copy=False)
 
+    def ready(self) -> bool:
+        """Whether ``dequeue`` would return without waiting; consumes nothing.
+
+        A zero ``dequeue`` timeout is not a substitute: an overflowed message
+        is marked read before its socket half is received.
+        """
+        if self._is_local_reader:
+            with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
+                memory_fence()
+                return bool(metadata_buffer[0]) and not bool(
+                    metadata_buffer[self.local_reader_rank + 1]
+                )
+        if self._is_remote_reader:
+            return bool(self.remote_socket.poll(timeout=0))
+        raise RuntimeError("Only readers can dequeue")
+
     def dequeue(
         self,
         timeout: float | None = None,
