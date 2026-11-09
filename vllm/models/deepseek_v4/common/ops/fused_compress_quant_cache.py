@@ -51,12 +51,24 @@ def compress_norm_rope_store_triton(
     quant_block: int,
     token_stride: int,
     scale_dim: int,
+    kv_score: torch.Tensor | None = None,
+    ape: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
 ) -> None:
     """Shared triton launcher for the fused compress+norm+RoPE+insert path.
 
     Picks one of the three kernels in this module based on ``head_dim`` and
     ``use_fp4_cache``. Identical launch signature for all three.
+
+    With ``kv_score`` (and ``ape``, ``query_start_loc``) the window rows of
+    the token's own chunk come from the projection output instead of the
+    state cache (see ``_load_window``).
     """
+    halo = kv_score is not None
+    if halo:
+        assert ape is not None and query_start_loc is not None
+    else:
+        kv_score = ape = query_start_loc = state_cache
     if head_dim == 512:
         kernel = _fused_kv_compress_norm_rope_insert_sparse_attn
         num_warps = 4
@@ -89,6 +101,12 @@ def compress_norm_rope_store_triton(
         kv_cache,
         k_cache_metadata.slot_mapping,
         kv_cache.shape[1],  # paged KV cache block size (tokens per block)
+        # chunk-local window rows
+        kv_score,
+        kv_score.stride(0) if halo else 0,
+        ape,
+        ape.stride(0) if halo else 0,
+        query_start_loc,
         # constexprs
         HEAD_SIZE=head_dim,
         TRITON_BLOCK_SIZE=triton.next_power_of_2(head_dim),
@@ -101,9 +119,96 @@ def compress_norm_rope_store_triton(
         TOKEN_STRIDE=token_stride,
         SCALE_DIM=scale_dim,
         KV_BLOCK_STRIDE=kv_cache.stride(0),
+        HALO=halo,
         num_warps=num_warps,
         **pdl_kwargs,
     )
+
+
+@triton.jit
+def _load_window(
+    state_cache_ptr,
+    state_cache_stride0,
+    state_cache_stride1,
+    block_table_ptr,
+    block_table_stride,
+    block_size,
+    kv_score_ptr,
+    kv_score_stride,
+    ape_ptr,
+    ape_stride,
+    query_start_loc_ptr,
+    token_idx,
+    req_idx,
+    position,
+    HEAD_SIZE: tl.constexpr,
+    TRITON_BLOCK_SIZE: tl.constexpr,
+    STATE_WIDTH: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    OVERLAP: tl.constexpr,
+    HALO: tl.constexpr,
+):
+    """Return the (score, kv) rows of the window ending at ``position``.
+
+    Shape ``[(1 + OVERLAP) * COMPRESS_RATIO, TRITON_BLOCK_SIZE]``, fp32;
+    positions before 0 are (-inf, 0). With ``HALO``, rows inside the token's
+    own chunk are read from the projection output (score + ape, exactly what
+    the state cache would hold) and only earlier rows from the state cache.
+    """
+    start = position - (1 + OVERLAP) * COMPRESS_RATIO + 1
+    tokens = tl.arange(0, (1 + OVERLAP) * COMPRESS_RATIO)
+    pos = start + tokens
+    mask_pos = pos >= 0
+    head_offset = (tokens >= COMPRESS_RATIO).to(tl.int32) * HEAD_SIZE
+    block = tl.arange(0, TRITON_BLOCK_SIZE)
+    mask = block < HEAD_SIZE
+
+    if HALO:
+        chunk_offset = token_idx - tl.load(query_start_loc_ptr + req_idx)
+        lookback = position - pos
+        in_chunk = mask_pos & (lookback <= chunk_offset)
+        cached = mask_pos & (lookback > chunk_offset)
+    else:
+        cached = mask_pos
+
+    block_numbers = tl.load(
+        block_table_ptr + req_idx * block_table_stride + pos // block_size,
+        mask=cached,
+        other=0,
+    )
+    row_base = (
+        state_cache_ptr
+        + block_numbers.to(tl.int64) * state_cache_stride0
+        + (pos % block_size) * state_cache_stride1
+        + head_offset
+    )
+    cached_mask = cached[:, None] & mask[None, :]
+    score = tl.load(
+        row_base[:, None] + STATE_WIDTH + block[None, :],
+        mask=cached_mask,
+        other=float("-inf"),
+    )
+    kv = tl.load(row_base[:, None] + block[None, :], mask=cached_mask, other=0.0)
+
+    if HALO:
+        act_mask = in_chunk[:, None] & mask[None, :]
+        act_base = (
+            kv_score_ptr
+            + (token_idx - lookback).to(tl.int64) * kv_score_stride
+            + head_offset
+        )
+        ape_base = ape_ptr + (pos % COMPRESS_RATIO) * ape_stride + head_offset
+        act_score = tl.load(
+            act_base[:, None] + STATE_WIDTH + block[None, :], mask=act_mask, other=0.0
+        ).to(tl.float32) + tl.load(
+            ape_base[:, None] + block[None, :], mask=act_mask, other=0.0
+        )
+        act_kv = tl.load(
+            act_base[:, None] + block[None, :], mask=act_mask, other=0.0
+        ).to(tl.float32)
+        score = tl.where(act_mask, act_score, score)
+        kv = tl.where(act_mask, act_kv, kv)
+    return score, kv
 
 
 # =============================================================================
@@ -132,6 +237,12 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn(
     k_cache_ptr,
     kv_slot_mapping_ptr,
     kv_cache_block_size,
+    # ── chunk-local window rows (HALO) ──
+    kv_score_ptr,
+    kv_score_stride,
+    ape_ptr,
+    ape_stride,
+    query_start_loc_ptr,
     # ── constexprs ──
     HEAD_SIZE: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
@@ -144,6 +255,7 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn(
     TOKEN_STRIDE: tl.constexpr,  # 576 for DeepseekV4
     SCALE_DIM: tl.constexpr,  # 8 for DeepseekV4 (7 real + 1 pad)
     KV_BLOCK_STRIDE: tl.constexpr,
+    HALO: tl.constexpr,
 ):
     """Fused compress → RMSNorm → FP8 quant (nope) → RoPE → bf16 store (rope).
 
@@ -165,48 +277,32 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn(
 
     req_idx = tl.load(token_to_req_indices_ptr + token_idx)
 
-    # ── Gather state cache entries ────────────────────────────────────
-    start = position - (1 + OVERLAP) * COMPRESS_RATIO + 1
-    tokens = tl.arange(0, (1 + OVERLAP) * COMPRESS_RATIO)
-    pos = start + tokens
-    mask_pos = pos >= 0
-
-    block_indices = pos // block_size
-    block_numbers = tl.load(
-        block_table_ptr + req_idx * block_table_stride + block_indices,
-        mask=mask_pos,
-        other=0,
-    )
-    block_offsets = pos % block_size
-    head_offset = (tokens >= COMPRESS_RATIO).to(tl.int32) * HEAD_SIZE
-
-    block = tl.arange(0, TRITON_BLOCK_SIZE)
-    mask = block < HEAD_SIZE
-    block_numbers_i64 = block_numbers.to(tl.int64)
-
-    # Precomputed row base shared by score and kv loads
-    row_base = (
-        state_cache_ptr
-        + block_numbers_i64 * state_cache_stride0
-        + block_offsets * state_cache_stride1
-        + head_offset
-    )
-
-    combined_mask = mask_pos[:, None] & mask[None, :]
-
-    # ── Softmax + weighted sum ───────────────────────────────────────
-    score = tl.load(
-        row_base[:, None] + STATE_WIDTH + block[None, :],
-        mask=combined_mask,
-        other=float("-inf"),
+    # ── Gather the window, softmax + weighted sum ─────────────────────
+    score, kv = _load_window(
+        state_cache_ptr,
+        state_cache_stride0,
+        state_cache_stride1,
+        block_table_ptr,
+        block_table_stride,
+        block_size,
+        kv_score_ptr,
+        kv_score_stride,
+        ape_ptr,
+        ape_stride,
+        query_start_loc_ptr,
+        token_idx,
+        req_idx,
+        position,
+        HEAD_SIZE,
+        TRITON_BLOCK_SIZE,
+        STATE_WIDTH,
+        COMPRESS_RATIO,
+        OVERLAP,
+        HALO,
     )
     score = tl.softmax(score, dim=0)
-
-    kv = tl.load(
-        row_base[:, None] + block[None, :],
-        mask=combined_mask,
-        other=0.0,
-    )
+    block = tl.arange(0, TRITON_BLOCK_SIZE)
+    mask = block < HEAD_SIZE
 
     compressed_kv = tl.sum(kv * score, axis=0)  # [TRITON_BLOCK_SIZE] fp32
 
@@ -322,6 +418,12 @@ def _fused_kv_compress_norm_rope_insert_indexer_attn(
     k_cache_ptr,
     kv_slot_mapping_ptr,
     kv_cache_block_size,
+    # ── chunk-local window rows (HALO) ──
+    kv_score_ptr,
+    kv_score_stride,
+    ape_ptr,
+    ape_stride,
+    query_start_loc_ptr,
     # ── constexprs ──
     HEAD_SIZE: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
@@ -334,6 +436,7 @@ def _fused_kv_compress_norm_rope_insert_indexer_attn(
     TOKEN_STRIDE: tl.constexpr,  # 128 for indexer
     SCALE_DIM: tl.constexpr,  # 4 for indexer (1 float32)
     KV_BLOCK_STRIDE: tl.constexpr,
+    HALO: tl.constexpr,
 ):
     """Fused compress → RMSNorm → RoPE → FP8 quant → store.
 
@@ -359,46 +462,32 @@ def _fused_kv_compress_norm_rope_insert_indexer_attn(
 
     req_idx = tl.load(token_to_req_indices_ptr + token_idx)
 
-    # ── Gather state cache entries ────────────────────────────────────
-    start = position - (1 + OVERLAP) * COMPRESS_RATIO + 1
-    tokens = tl.arange(0, (1 + OVERLAP) * COMPRESS_RATIO)
-    pos = start + tokens
-    mask_pos = pos >= 0
-
-    block_indices = pos // block_size
-    block_numbers = tl.load(
-        block_table_ptr + req_idx * block_table_stride + block_indices,
-        mask=mask_pos,
-        other=0,
-    )
-    block_offsets = pos % block_size
-    head_offset = (tokens >= COMPRESS_RATIO).to(tl.int32) * HEAD_SIZE
-
-    block = tl.arange(0, TRITON_BLOCK_SIZE)
-    mask = block < HEAD_SIZE
-    block_numbers_i64 = block_numbers.to(tl.int64)
-
-    row_base = (
-        state_cache_ptr
-        + block_numbers_i64 * state_cache_stride0
-        + block_offsets * state_cache_stride1
-        + head_offset
-    )
-
-    combined_mask = mask_pos[:, None] & mask[None, :]
-
-    score = tl.load(
-        row_base[:, None] + STATE_WIDTH + block[None, :],
-        mask=combined_mask,
-        other=float("-inf"),
+    # ── Gather the window, softmax + weighted sum ─────────────────────
+    score, kv = _load_window(
+        state_cache_ptr,
+        state_cache_stride0,
+        state_cache_stride1,
+        block_table_ptr,
+        block_table_stride,
+        block_size,
+        kv_score_ptr,
+        kv_score_stride,
+        ape_ptr,
+        ape_stride,
+        query_start_loc_ptr,
+        token_idx,
+        req_idx,
+        position,
+        HEAD_SIZE,
+        TRITON_BLOCK_SIZE,
+        STATE_WIDTH,
+        COMPRESS_RATIO,
+        OVERLAP,
+        HALO,
     )
     score = tl.softmax(score, dim=0)
-
-    kv = tl.load(
-        row_base[:, None] + block[None, :],
-        mask=combined_mask,
-        other=0.0,
-    )
+    block = tl.arange(0, TRITON_BLOCK_SIZE)
+    mask = block < HEAD_SIZE
 
     compressed_kv = tl.sum(kv * score, axis=0)  # [TRITON_BLOCK_SIZE] fp32
 
@@ -499,6 +588,12 @@ def _fused_kv_compress_norm_rope_insert_indexer_mxfp4_attn(
     k_cache_ptr,
     kv_slot_mapping_ptr,
     kv_cache_block_size,
+    # ── chunk-local window rows (HALO) ──
+    kv_score_ptr,
+    kv_score_stride,
+    ape_ptr,
+    ape_stride,
+    query_start_loc_ptr,
     # ── constexprs ──
     HEAD_SIZE: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
@@ -511,6 +606,7 @@ def _fused_kv_compress_norm_rope_insert_indexer_mxfp4_attn(
     TOKEN_STRIDE: tl.constexpr,  # HEAD_SIZE // 2 = 64 packed bytes/token
     SCALE_DIM: tl.constexpr,  # HEAD_SIZE // QUANT_BLOCK = 4 ue8m0 bytes/token
     KV_BLOCK_STRIDE: tl.constexpr,
+    HALO: tl.constexpr,
 ):
     """Fused compress → RMSNorm → RoPE → MXFP4 quant → store.
 
@@ -538,46 +634,32 @@ def _fused_kv_compress_norm_rope_insert_indexer_mxfp4_attn(
 
     req_idx = tl.load(token_to_req_indices_ptr + token_idx)
 
-    # ── Gather state cache entries ────────────────────────────────────
-    start = position - (1 + OVERLAP) * COMPRESS_RATIO + 1
-    tokens = tl.arange(0, (1 + OVERLAP) * COMPRESS_RATIO)
-    pos = start + tokens
-    mask_pos = pos >= 0
-
-    block_indices = pos // block_size
-    block_numbers = tl.load(
-        block_table_ptr + req_idx * block_table_stride + block_indices,
-        mask=mask_pos,
-        other=0,
-    )
-    block_offsets = pos % block_size
-    head_offset = (tokens >= COMPRESS_RATIO).to(tl.int32) * HEAD_SIZE
-
-    block = tl.arange(0, TRITON_BLOCK_SIZE)
-    mask = block < HEAD_SIZE
-    block_numbers_i64 = block_numbers.to(tl.int64)
-
-    row_base = (
-        state_cache_ptr
-        + block_numbers_i64 * state_cache_stride0
-        + block_offsets * state_cache_stride1
-        + head_offset
-    )
-
-    combined_mask = mask_pos[:, None] & mask[None, :]
-
-    score = tl.load(
-        row_base[:, None] + STATE_WIDTH + block[None, :],
-        mask=combined_mask,
-        other=float("-inf"),
+    # ── Gather the window, softmax + weighted sum ─────────────────────
+    score, kv = _load_window(
+        state_cache_ptr,
+        state_cache_stride0,
+        state_cache_stride1,
+        block_table_ptr,
+        block_table_stride,
+        block_size,
+        kv_score_ptr,
+        kv_score_stride,
+        ape_ptr,
+        ape_stride,
+        query_start_loc_ptr,
+        token_idx,
+        req_idx,
+        position,
+        HEAD_SIZE,
+        TRITON_BLOCK_SIZE,
+        STATE_WIDTH,
+        COMPRESS_RATIO,
+        OVERLAP,
+        HALO,
     )
     score = tl.softmax(score, dim=0)
-
-    kv = tl.load(
-        row_base[:, None] + block[None, :],
-        mask=combined_mask,
-        other=0.0,
-    )
+    block = tl.arange(0, TRITON_BLOCK_SIZE)
+    mask = block < HEAD_SIZE
 
     compressed_kv = tl.sum(kv * score, axis=0)  # [TRITON_BLOCK_SIZE] fp32
 

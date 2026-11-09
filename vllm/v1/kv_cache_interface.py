@@ -607,6 +607,11 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
     alignment: int | None = None  # Default to None for no padding.
     compress_ratio: int = 1
     model_version: str | None = None
+    # A step reads only the window tail before its first new token from the
+    # cache (rows of its own tokens come from activations), so a prefill
+    # chunk needs blocks for the window tail it leaves behind, not one slot
+    # per token (DeepSeek V4 compressor state, VLLM_DSV4_COMPRESSOR_HALO).
+    carry_window_only: bool = False
 
     def __post_init__(self):
         _apply_alignment_padding(self)
@@ -643,16 +648,18 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
         model_version_set = set(spec.model_version for spec in specs)
         sliding_window_set = set(spec.sliding_window for spec in specs)
         block_stride_set = set(spec.indexes_kv_by_block_stride for spec in specs)
+        carry_window_only_set = set(spec.carry_window_only for spec in specs)
         assert (
             len(cache_dtype_str_set) == 1
             and len(compress_ratio_set) == 1
             and len(model_version_set) == 1
             and len(sliding_window_set) == 1
             and len(block_stride_set) == 1
+            and len(carry_window_only_set) == 1
         ), (
             "All attention layers in the same KV cache group must use the same "
             "quantization method, compress ratio, model version, sliding "
-            "window size, and KV block stride indexing."
+            "window size, KV block stride indexing, and window carry mode."
         )
         return cls(
             block_size=specs[0].block_size,
@@ -665,6 +672,7 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
             cache_dtype_str=cache_dtype_str_set.pop(),
             compress_ratio=compress_ratio_set.pop(),
             model_version=model_version_set.pop(),
+            carry_window_only=carry_window_only_set.pop(),
         )
 
     def is_uniform_with_collection(

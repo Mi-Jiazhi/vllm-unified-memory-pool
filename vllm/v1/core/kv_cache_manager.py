@@ -417,6 +417,7 @@ class KVCacheManager:
             new_computed_block_list = new_computed_blocks.blocks
         else:
             new_computed_block_list = self.empty_kv_cache_blocks.blocks
+        self.coordinator.note_num_prompt_tokens(request)
 
         # The number of computed tokens is the number of computed tokens plus
         # the new prefix caching hits

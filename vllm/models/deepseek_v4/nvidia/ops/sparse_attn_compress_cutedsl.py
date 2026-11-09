@@ -25,6 +25,45 @@ _TORCH_TO_CUTE = {
 }
 
 
+def _fake_halo_inputs(row_width: int, halo: bool) -> tuple[Any, Any, Any]:
+    """Fake (kv_score, ape, query_start_loc) to compile with; None without halo.
+
+    ``kv_score`` rows have the state row layout ([kv | score], ``row_width``
+    fp32), so the kernels read them with the same 16-byte vector copies.
+    """
+    if not halo:
+        return None, None, None
+    kv_score = cute.runtime.make_fake_tensor(
+        Float32,
+        (cute.sym_int(), row_width),
+        stride=(cute.sym_int64(divisibility=4), 1),
+        assumed_align=16,
+    )
+    ape = cute.runtime.make_fake_tensor(
+        Float32,
+        (cute.sym_int(), cute.sym_int()),
+        stride=(cute.sym_int64(divisibility=4), 1),
+        assumed_align=16,
+    )
+    return kv_score, ape, make_fake_tensor(Int32, (cute.sym_int(),))
+
+
+def _check_halo_inputs(
+    kv_score: torch.Tensor | None,
+    ape: torch.Tensor | None,
+    query_start_loc: torch.Tensor | None,
+    row_width: int,
+) -> bool:
+    if kv_score is None:
+        return False
+    assert ape is not None and query_start_loc is not None
+    for t in (kv_score, ape):
+        assert t.dtype == torch.float32 and t.stride(1) == 1
+        assert t.stride(0) % 4 == 0 and t.data_ptr() % 16 == 0
+    assert kv_score.shape[1] == row_width and query_start_loc.dtype == torch.int32
+    return True
+
+
 @dsl_user_op
 def _recast_val(x, dtype, *, loc=None, ip=None):
     return dtype(llvm.bitcast(dtype.mlir_type, x.ir_value(loc=loc, ip=ip)))
@@ -87,6 +126,7 @@ class SparseAttnCompressNormRopeStoreC4Kernel:
         scale_dim: int,
         compress_ratio: int,
         overlap: bool,
+        halo: bool = False,
     ):
         self.head_dim = head_size
         self.state_width = state_width
@@ -109,6 +149,9 @@ class SparseAttnCompressNormRopeStoreC4Kernel:
         self.compress_ratio = compress_ratio
         self.overlap = overlap
         self.window = (1 + int(overlap)) * compress_ratio
+        # Window rows inside the token's own chunk come from kv_score + ape
+        # instead of the state cache (kv_score rows share the state row layout).
+        self.halo = halo
 
     @cute.jit
     def __call__(
@@ -125,6 +168,9 @@ class SparseAttnCompressNormRopeStoreC4Kernel:
         k_cache: cute.Tensor,
         kv_slot_mapping: cute.Tensor,
         kv_cache_block_size: Int64,
+        kv_score: cute.Tensor | None,
+        ape: cute.Tensor | None,
+        query_start_loc: cute.Tensor | None,
         stream: CUstream,
     ):
         grid = (slot_mapping.shape[0], 1, 1)
@@ -141,6 +187,9 @@ class SparseAttnCompressNormRopeStoreC4Kernel:
             k_cache,
             kv_slot_mapping,
             kv_cache_block_size,
+            kv_score,
+            ape,
+            query_start_loc,
         ).launch(grid=grid, block=(self.tb_size, 1, 1), stream=stream)
 
     @cute.kernel
@@ -158,6 +207,9 @@ class SparseAttnCompressNormRopeStoreC4Kernel:
         k_cache: cute.Tensor,
         kv_slot_mapping: cute.Tensor,
         kv_cache_block_size: Int64,
+        kv_score: cute.Tensor | None,
+        ape: cute.Tensor | None,
+        query_start_loc: cute.Tensor | None,
     ):
         token_idx, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -227,6 +279,11 @@ class SparseAttnCompressNormRopeStoreC4Kernel:
             )
             kv_vals = cute.make_rmem_tensor(copy_layout, Float32)
             score_vals = cute.make_rmem_tensor(copy_layout, Float32)
+            score_tile_offset = Int64(self.state_width // self.copy_elems)
+            chunk_offset = Int64(0)
+            if const_expr(self.halo):
+                ape_vals = cute.make_rmem_tensor(copy_layout, Float32)
+                chunk_offset = token_idx.to(Int64) - query_start_loc[req_idx].to(Int64)
 
             for row in cutlass.range_constexpr(self.window):
                 pos = start + Int64(row)
@@ -235,26 +292,74 @@ class SparseAttnCompressNormRopeStoreC4Kernel:
                     block_offset = pos - block_index * block_size
                     block_number = s_block_numbers[row].to(Int64)
                     head_offset = Int64((row // self.compress_ratio) * self.head_dim)
-                    row_tensor = state_cache[block_number, block_offset, None]
-                    for chunk in cutlass.range_constexpr(self.copy_chunks):
-                        copy_elem = const_expr(chunk * self.copy_elems)
-                        col_tile = (
-                            head_offset + (elem_base + Int32(copy_elem)).to(Int64)
-                        ) // Int64(self.copy_elems)
-                        kv_src = cute.local_tile(
-                            row_tensor,
-                            tiler=(self.copy_elems,),
-                            coord=(col_tile,),
-                        )
-                        score_src = cute.local_tile(
-                            row_tensor,
-                            tiler=(self.copy_elems,),
-                            coord=(
-                                col_tile + Int64(self.state_width // self.copy_elems),
-                            ),
-                        )
-                        cute.copy(cp_f32x4, kv_src, kv_vals[chunk, None])
-                        cute.copy(cp_f32x4, score_src, score_vals[chunk, None])
+                    if const_expr(self.halo):
+                        lookback = Int64(self.window - 1 - row)
+                        if lookback <= chunk_offset:
+                            act_row = kv_score[token_idx.to(Int64) - lookback, None]
+                            ape_row = ape[pos % Int64(self.compress_ratio), None]
+                            for chunk in cutlass.range_constexpr(self.copy_chunks):
+                                copy_elem = const_expr(chunk * self.copy_elems)
+                                col_tile = (
+                                    head_offset
+                                    + (elem_base + Int32(copy_elem)).to(Int64)
+                                ) // Int64(self.copy_elems)
+                                kv_src = cute.local_tile(
+                                    act_row, tiler=(self.copy_elems,), coord=(col_tile,)
+                                )
+                                score_src = cute.local_tile(
+                                    act_row,
+                                    tiler=(self.copy_elems,),
+                                    coord=(col_tile + score_tile_offset,),
+                                )
+                                ape_src = cute.local_tile(
+                                    ape_row, tiler=(self.copy_elems,), coord=(col_tile,)
+                                )
+                                cute.copy(cp_f32x4, kv_src, kv_vals[chunk, None])
+                                cute.copy(cp_f32x4, score_src, score_vals[chunk, None])
+                                cute.copy(cp_f32x4, ape_src, ape_vals[chunk, None])
+                                for i in cutlass.range_constexpr(self.copy_elems):
+                                    score_vals[chunk, i] = (
+                                        score_vals[chunk, i] + ape_vals[chunk, i]
+                                    )
+                        else:
+                            row_tensor = state_cache[block_number, block_offset, None]
+                            for chunk in cutlass.range_constexpr(self.copy_chunks):
+                                copy_elem = const_expr(chunk * self.copy_elems)
+                                col_tile = (
+                                    head_offset
+                                    + (elem_base + Int32(copy_elem)).to(Int64)
+                                ) // Int64(self.copy_elems)
+                                kv_src = cute.local_tile(
+                                    row_tensor,
+                                    tiler=(self.copy_elems,),
+                                    coord=(col_tile,),
+                                )
+                                score_src = cute.local_tile(
+                                    row_tensor,
+                                    tiler=(self.copy_elems,),
+                                    coord=(col_tile + score_tile_offset,),
+                                )
+                                cute.copy(cp_f32x4, kv_src, kv_vals[chunk, None])
+                                cute.copy(cp_f32x4, score_src, score_vals[chunk, None])
+                    else:
+                        row_tensor = state_cache[block_number, block_offset, None]
+                        for chunk in cutlass.range_constexpr(self.copy_chunks):
+                            copy_elem = const_expr(chunk * self.copy_elems)
+                            col_tile = (
+                                head_offset + (elem_base + Int32(copy_elem)).to(Int64)
+                            ) // Int64(self.copy_elems)
+                            kv_src = cute.local_tile(
+                                row_tensor,
+                                tiler=(self.copy_elems,),
+                                coord=(col_tile,),
+                            )
+                            score_src = cute.local_tile(
+                                row_tensor,
+                                tiler=(self.copy_elems,),
+                                coord=(col_tile + score_tile_offset,),
+                            )
+                            cute.copy(cp_f32x4, kv_src, kv_vals[chunk, None])
+                            cute.copy(cp_f32x4, score_src, score_vals[chunk, None])
 
                     for e in cutlass.range_constexpr(self.elems_per_lane):
                         chunk = const_expr(e // self.copy_elems)
@@ -402,6 +507,7 @@ class SparseAttnCompressNormRopeStoreC4Kernel:
         compress_ratio: int = 4,
         overlap: bool = True,
         norm_weight_dtype: type[cutlass.Numeric] = Float32,
+        halo: bool = False,
     ):
         if compress_ratio != 4 or not overlap:
             raise ValueError("CuTe DSL C4 fused sparse-attn requires C4 overlap.")
@@ -476,6 +582,7 @@ class SparseAttnCompressNormRopeStoreC4Kernel:
             assumed_align=16,
         )
         kv_slot_mapping = make_fake_tensor(Int64, (num_kv_slots,), divisibility=8)
+        kv_score, ape, query_start_loc = _fake_halo_inputs(state_cache_width, halo)
 
         kernel = SparseAttnCompressNormRopeStoreC4Kernel(
             head_size,
@@ -487,6 +594,7 @@ class SparseAttnCompressNormRopeStoreC4Kernel:
             scale_dim,
             compress_ratio,
             overlap,
+            halo,
         )
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
@@ -503,6 +611,9 @@ class SparseAttnCompressNormRopeStoreC4Kernel:
             k_cache,
             kv_slot_mapping,
             Int64(0),
+            kv_score,
+            ape,
+            query_start_loc,
             stream,
             options="--enable-tvm-ffi",
         )
@@ -946,10 +1057,13 @@ class SparseAttnCompressC128Block8Kernel:
         self,
         head_size: int,
         state_width: int,
+        halo: bool = False,
     ):
         self.head_dim = head_size
         self.num_splits = head_size // self.head_tile
         self.state_width = state_width
+        # See SparseAttnCompressNormRopeStoreC4Kernel.halo.
+        self.halo = halo
 
     @cute.jit
     def __call__(
@@ -960,6 +1074,9 @@ class SparseAttnCompressC128Block8Kernel:
         slot_mapping: cute.Tensor,
         block_table: cute.Tensor,
         compressed_kv: cute.Tensor,
+        kv_score: cute.Tensor | None,
+        ape: cute.Tensor | None,
+        query_start_loc: cute.Tensor | None,
         stream: CUstream,
     ):
         grid = (slot_mapping.shape[0] * self.num_splits, 1, 1)
@@ -970,6 +1087,9 @@ class SparseAttnCompressC128Block8Kernel:
             slot_mapping,
             block_table,
             compressed_kv,
+            kv_score,
+            ape,
+            query_start_loc,
         ).launch(grid=grid, block=(self.tb_size, 1, 1), stream=stream)
 
     @cute.kernel
@@ -981,6 +1101,9 @@ class SparseAttnCompressC128Block8Kernel:
         slot_mapping: cute.Tensor,
         block_table: cute.Tensor,
         compressed_kv: cute.Tensor,
+        kv_score: cute.Tensor | None,
+        ape: cute.Tensor | None,
+        query_start_loc: cute.Tensor | None,
     ):
         block_id, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -1096,6 +1219,11 @@ class SparseAttnCompressC128Block8Kernel:
             )
             col_tile = col_base.to(Int64) // Int64(self.elems_per_lane)
             score_col_tile = col_tile + Int64(self.state_width // self.elems_per_lane)
+            chunk_offset = Int64(0)
+            warp_row0 = (warp_id * self.rows_per_warp).to(Int64)
+            if const_expr(self.halo):
+                ape_vals = cute.make_rmem_tensor((self.elems_per_lane,), Float32)
+                chunk_offset = token_idx.to(Int64) - query_start_loc[req_idx].to(Int64)
 
             for i in cutlass.range_constexpr(self.rows_per_warp):
                 block_number_i32 = block0_i32
@@ -1103,19 +1231,63 @@ class SparseAttnCompressC128Block8Kernel:
                 if const_expr(i >= self.state_block_size):
                     block_number_i32 = block1_i32
                     block_offset = Int64(i - self.state_block_size)
-                row_tensor = state_cache[block_number_i32.to(Int64), block_offset, None]
-                kv_src = cute.local_tile(
-                    row_tensor,
-                    tiler=(self.elems_per_lane,),
-                    coord=(col_tile,),
-                )
-                score_src = cute.local_tile(
-                    row_tensor,
-                    tiler=(self.elems_per_lane,),
-                    coord=(score_col_tile,),
-                )
-                cute.copy(cp_f32x2, kv_src, kv_vals[i, None])
-                cute.copy(cp_f32x2, score_src, score_vals[i, None])
+                if const_expr(self.halo):
+                    # The window starts on a multiple of compress_ratio, so the
+                    # row index is also the ape row.
+                    row = warp_row0 + Int64(i)
+                    lookback = Int64(self.compress_ratio - 1) - row
+                    if lookback <= chunk_offset:
+                        act_row = kv_score[token_idx.to(Int64) - lookback, None]
+                        kv_src = cute.local_tile(
+                            act_row, tiler=(self.elems_per_lane,), coord=(col_tile,)
+                        )
+                        score_src = cute.local_tile(
+                            act_row,
+                            tiler=(self.elems_per_lane,),
+                            coord=(score_col_tile,),
+                        )
+                        ape_src = cute.local_tile(
+                            ape[row, None],
+                            tiler=(self.elems_per_lane,),
+                            coord=(col_tile,),
+                        )
+                        cute.copy(cp_f32x2, kv_src, kv_vals[i, None])
+                        cute.copy(cp_f32x2, score_src, score_vals[i, None])
+                        cute.copy(cp_f32x2, ape_src, ape_vals)
+                        for e in cutlass.range_constexpr(self.elems_per_lane):
+                            score_vals[i, e] = score_vals[i, e] + ape_vals[e]
+                    else:
+                        row_tensor = state_cache[
+                            block_number_i32.to(Int64), block_offset, None
+                        ]
+                        kv_src = cute.local_tile(
+                            row_tensor,
+                            tiler=(self.elems_per_lane,),
+                            coord=(col_tile,),
+                        )
+                        score_src = cute.local_tile(
+                            row_tensor,
+                            tiler=(self.elems_per_lane,),
+                            coord=(score_col_tile,),
+                        )
+                        cute.copy(cp_f32x2, kv_src, kv_vals[i, None])
+                        cute.copy(cp_f32x2, score_src, score_vals[i, None])
+                else:
+                    row_tensor = state_cache[
+                        block_number_i32.to(Int64), block_offset, None
+                    ]
+                    kv_src = cute.local_tile(
+                        row_tensor,
+                        tiler=(self.elems_per_lane,),
+                        coord=(col_tile,),
+                    )
+                    score_src = cute.local_tile(
+                        row_tensor,
+                        tiler=(self.elems_per_lane,),
+                        coord=(score_col_tile,),
+                    )
+                    cute.copy(cp_f32x2, kv_src, kv_vals[i, None])
+                    cute.copy(cp_f32x2, score_src, score_vals[i, None])
 
                 for e in cutlass.range_constexpr(self.elems_per_lane):
                     local_max[e] = cute.arch.fmax(local_max[e], score_vals[i, e])
@@ -1188,6 +1360,7 @@ class SparseAttnCompressC128Block8Kernel:
     def compile(
         head_size: int = 512,
         state_width: int = 512,
+        halo: bool = False,
     ):
         if head_size % SparseAttnCompressC128Block8Kernel.head_tile != 0:
             raise ValueError("head_size must be divisible by the 64-wide head tile.")
@@ -1223,10 +1396,12 @@ class SparseAttnCompressC128Block8Kernel:
             stride=(head_size, 1),
             assumed_align=4,
         )
+        kv_score, ape, query_start_loc = _fake_halo_inputs(state_cache_width, halo)
 
         kernel = SparseAttnCompressC128Block8Kernel(
             head_size,
             state_width,
+            halo,
         )
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
@@ -1237,6 +1412,9 @@ class SparseAttnCompressC128Block8Kernel:
             slot_mapping,
             block_table,
             compressed_kv,
+            kv_score,
+            ape,
+            query_start_loc,
             stream,
             options="--enable-tvm-ffi",
         )
@@ -1812,6 +1990,7 @@ def compile_split_sparse_attn_cutedsl(
     rms_norm_weight_dtype: torch.dtype,
     store_full_kv: bool = False,
     store_full_fp8: bool = False,
+    halo: bool = False,
 ):
     if not (
         head_size == 512
@@ -1828,6 +2007,7 @@ def compile_split_sparse_attn_cutedsl(
     compress = SparseAttnCompressC128Block8Kernel.compile(
         head_size=head_size,
         state_width=state_width,
+        halo=halo,
     )
     norm_weight_dtype = _TORCH_TO_CUTE[rms_norm_weight_dtype]
     if store_full_kv:
@@ -1887,12 +2067,16 @@ def split_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
     store_full_kv: bool = False,
     store_full_fp8: bool = False,
     fp8_scale: torch.Tensor | None = None,
+    kv_score: torch.Tensor | None = None,
+    ape: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
 ) -> None:
     if k_cache.ndim != 3:
         raise ValueError(
             "CuTe DSL sparse-attn store expects the real DeepSeek V4 "
             f"3D k_cache layout [num_blocks, block_size, 584], got ndim={k_cache.ndim}."
         )
+    halo = _check_halo_inputs(kv_score, ape, query_start_loc, 2 * state_width)
     if not store_full_kv and kv_cache_block_size != k_cache.shape[1]:
         raise ValueError(
             "CuTe DSL split sparse-attn wrapper expected kv_cache_block_size "
@@ -1924,6 +2108,7 @@ def split_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
         rms_norm_weight.dtype,
         store_full_kv=store_full_kv,
         store_full_fp8=store_full_fp8,
+        halo=halo,
     )
     compress(
         state_cache,
@@ -1932,6 +2117,9 @@ def split_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
         slot_mapping,
         block_table,
         compressed_kv,
+        kv_score,
+        ape,
+        query_start_loc,
     )
 
     if store_full_kv:
@@ -1991,6 +2179,9 @@ def fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
     store_full_kv: bool = False,
     store_full_fp8: bool = False,
     fp8_scale: torch.Tensor | None = None,
+    kv_score: torch.Tensor | None = None,
+    ape: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
 ) -> None:
     if positions.numel() == 0:
         return
@@ -2007,6 +2198,11 @@ def fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
         )
     if store_full_fp8 and not store_full_kv:
         raise ValueError("store_full_fp8 requires store_full_kv.")
+    halo = _check_halo_inputs(kv_score, ape, query_start_loc, 2 * state_width)
+    if halo and store_full_kv:
+        raise NotImplementedError(
+            "VLLM_DSV4_COMPRESSOR_HALO does not support the full-cache C4 store."
+        )
     if store_full_kv:
         # FlashInfer contiguous bf16/fp8 cache: byte-addressed full-cache C4 store.
         if fp8_scale is None:
@@ -2054,6 +2250,7 @@ def fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
         compress_ratio=compress_ratio,
         overlap=overlap,
         norm_weight_dtype=norm_weight_dtype,
+        halo=halo,
     )
     compiled(
         state_cache,
@@ -2068,6 +2265,9 @@ def fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
         k_cache,
         kv_slot_mapping,
         kv_cache_block_size,
+        kv_score,
+        ape,
+        query_start_loc,
     )
 
 
@@ -2097,6 +2297,9 @@ def compress_norm_rope_store_cutedsl(
     store_full_kv: bool = False,
     store_full_fp8: bool = False,
     fp8_scale: torch.Tensor | None = None,
+    kv_score: torch.Tensor | None = None,
+    ape: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
 ) -> None:
     if compress_ratio == 4:
         # For C4A, the single fused kernel is faster than the two-kernel version.
@@ -2126,6 +2329,9 @@ def compress_norm_rope_store_cutedsl(
             store_full_kv=store_full_kv,
             store_full_fp8=store_full_fp8,
             fp8_scale=fp8_scale,
+            kv_score=kv_score,
+            ape=ape,
+            query_start_loc=query_start_loc,
         )
     else:
         # For C128, the two-kernel version is faster than the single fused kernel.
@@ -2161,4 +2367,7 @@ def compress_norm_rope_store_cutedsl(
             store_full_kv=store_full_kv,
             store_full_fp8=store_full_fp8,
             fp8_scale=fp8_scale,
+            kv_score=kv_score,
+            ape=ape,
+            query_start_loc=query_start_loc,
         )

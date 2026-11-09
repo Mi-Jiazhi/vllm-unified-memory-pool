@@ -750,6 +750,10 @@ class SingleTypeKVCacheManager(ABC):
                 break
             freed.append(blocks[i])
             blocks[i] = self._null_block
+        self._free_skipped_blocks(request_id, freed)
+
+    def _free_skipped_blocks(self, request_id: str, freed: list[KVCacheBlock]) -> None:
+        """Return blocks that left the attention window (already nulled)."""
         if freed:
             if _FREE_TRACE:
                 logger.info(
@@ -2537,6 +2541,251 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         return 0
 
 
+class CarryWindowManager(SlidingWindowManager):
+    """Window state that a step reads from the cache only before its first
+    new token (``SlidingWindowMLASpec.carry_window_only``).
+
+    A chunk's own rows come from activations, so of the blocks the chunk
+    spans only those that outlive it get a physical block: the window tail it
+    leaves behind (read by the next chunk, a decode step, and the handoff
+    window) and the prefix-cache / store checkpoint tails it crosses. The
+    other blocks stay null and the kernels skip their writes. Freeing walks
+    the live blocks, since the backward walk of the dense window stops at the
+    first null.
+    """
+
+    def __init__(self, kv_cache_spec: SlidingWindowSpec, **kwargs) -> None:
+        super().__init__(kv_cache_spec, **kwargs)
+        self.retention_interval: int | None = None
+        self.checkpoint_interval = 0
+        # Ascending indices of each request's non-null blocks.
+        self._live: dict[str, deque[int]] = {}
+        self._num_prompt_tokens: dict[str, int] = {}
+
+    def configure_carry(
+        self,
+        retention_interval: int | None,
+        checkpoint_interval: int,
+        max_num_batched_tokens: int,
+    ) -> None:
+        """Adopt the coordinator's checkpoint settings and the admission cap.
+
+        The cap bounds what a request holds at once: the tail kept from its
+        previous chunk, the new tail, and the checkpoint tails inside one
+        chunk (each at most one window of blocks, with the EAGLE peek block).
+        """
+        self.retention_interval = retention_interval
+        self.checkpoint_interval = checkpoint_interval
+        window_blocks = cdiv(self.sliding_window - 1, self.block_size) + 1
+        num_tails = 2
+        if self.enable_caching:
+            interval = retention_interval or self.scheduler_block_size
+            # +2: the replay boundaries at the prompt end.
+            num_tails += cdiv(max_num_batched_tokens, interval) + 1 + 2
+        if checkpoint_interval:
+            num_tails += cdiv(max_num_batched_tokens, checkpoint_interval) + 1
+        cap = num_tails * window_blocks
+        if self._max_admission_blocks_per_request is not None:
+            cap = min(cap, self._max_admission_blocks_per_request)
+        self._max_admission_blocks_per_request = cap
+
+    def note_num_prompt_tokens(self, request_id: str, num_prompt_tokens: int) -> None:
+        self._num_prompt_tokens[request_id] = num_prompt_tokens
+
+    def _materialized(
+        self, request_id: str, first: int, end: int, num_tokens_main_model: int
+    ) -> list[int]:
+        """Block indices in ``[first, end)`` that get a physical block."""
+        if first >= end:
+            return []
+        tail_first = max(
+            first,
+            max(0, num_tokens_main_model - self.sliding_window + 1) // self.block_size,
+        )
+        masks: list[list[bool] | None] = []
+        if self.enable_caching:
+            masks.append(
+                self.reachable_block_mask(
+                    start_block=first,
+                    end_block=end,
+                    alignment_tokens=self.scheduler_block_size,
+                    kv_cache_spec=self.kv_cache_spec,
+                    use_eagle=self.use_eagle,
+                    retention_interval=self.retention_interval,
+                    num_prompt_tokens=self._num_prompt_tokens.get(request_id),
+                )
+            )
+        if self.checkpoint_interval and (
+            not self.enable_caching
+            or self.checkpoint_interval != self.retention_interval
+        ):
+            masks.append(
+                self.reachable_block_mask(
+                    start_block=first,
+                    end_block=end,
+                    alignment_tokens=self.scheduler_block_size,
+                    kv_cache_spec=self.kv_cache_spec,
+                    use_eagle=self.use_eagle,
+                    retention_interval=self.checkpoint_interval,
+                )
+            )
+        if not masks:
+            return list(range(tail_first, end))
+        if any(mask is None for mask in masks):
+            return list(range(first, end))
+        mask = masks[0]
+        for other in masks[1:]:
+            mask = [a or b for a, b in zip(mask, other)]  # type: ignore[arg-type]
+        assert mask is not None
+        mask[tail_first - first :] = [True] * (end - tail_first)
+        return list(itertools.compress(range(first, end), mask))
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+    ) -> int:
+        if self.export_tail_alignment:
+            return super().get_num_blocks_to_allocate(
+                request_id,
+                num_tokens,
+                new_computed_blocks,
+                total_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
+            )
+        num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+        if request_id in self.num_cached_block:
+            assert len(new_computed_blocks) == 0
+            first = num_req_blocks
+            num_external_blocks = 0
+            num_evictable_blocks = 0
+        else:
+            num_skipped_blocks = (
+                self.get_num_skipped_tokens(total_computed_tokens) // self.block_size
+            )
+            hit_end = max(num_skipped_blocks, len(new_computed_blocks) + num_req_blocks)
+            # allocate_external_computed_blocks fills the in-window blocks of
+            # connector-loaded tokens densely.
+            first = max(hit_end, cdiv(total_computed_tokens, self.block_size))
+            num_external_blocks = first - hit_end
+            num_skipped_hits = max(0, num_skipped_blocks - num_req_blocks)
+            num_evictable_blocks = self._get_num_evictable_blocks(
+                new_computed_blocks[num_skipped_hits:]
+            )
+        num_new_blocks = num_external_blocks + len(
+            self._materialized(
+                request_id,
+                first,
+                cdiv(num_tokens, self.block_size),
+                num_tokens_main_model,
+            )
+        )
+        if apply_admission_cap and self._max_admission_blocks_per_request is not None:
+            num_new_blocks = max(
+                min(num_new_blocks, self._max_admission_blocks_per_request)
+                - len(self._live.get(request_id, ())),
+                0,
+            )
+        locally_reusable = min(
+            num_new_blocks, len(self._local_recycled_blocks.get(request_id, ()))
+        )
+        return num_new_blocks - locally_reusable + num_evictable_blocks
+
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        super().add_local_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        # A hit is a contiguous run of cached blocks at the end of the row.
+        row = self.req_to_blocks[request_id]
+        first = len(row)
+        while first > 0 and not row[first - 1].is_null:
+            first -= 1
+        self._live[request_id] = deque(range(first, len(row)))
+
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        num_blocks = len(self.req_to_blocks[request_id])
+        super().allocate_external_computed_blocks(
+            request_id, num_local_computed_tokens, num_external_computed_tokens
+        )
+        self._live.setdefault(request_id, deque()).extend(
+            range(num_blocks, len(self.req_to_blocks[request_id]))
+        )
+
+    def allocate_new_blocks(
+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    ) -> list[KVCacheBlock]:
+        if self.export_tail_alignment:
+            return super().allocate_new_blocks(
+                request_id, num_tokens, num_tokens_main_model
+            )
+        req_blocks = self.req_to_blocks[request_id]
+        first = len(req_blocks)
+        end = cdiv(num_tokens, self.block_size)
+        if end <= first:
+            return []
+        indices = self._materialized(request_id, first, end, num_tokens_main_model)
+        row = [self._null_block] * (end - first)
+        for index, block in zip(
+            indices, self._acquire_blocks(request_id, len(indices)), strict=True
+        ):
+            row[index - first] = block
+        req_blocks.extend(row)
+        self._live.setdefault(request_id, deque()).extend(indices)
+        # Null entries keep the worker's block table aligned with positions.
+        return row
+
+    def remove_skipped_blocks(
+        self,
+        request_id: str,
+        total_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> None:
+        if self.export_tail_alignment:
+            super().remove_skipped_blocks(
+                request_id, total_computed_tokens, num_prompt_tokens
+            )
+            return
+        live = self._live.get(request_id)
+        if not live:
+            return
+        end = self.get_num_skipped_tokens(total_computed_tokens) // self.block_size
+        blocks = self.req_to_blocks[request_id]
+        freed: list[KVCacheBlock] = []
+        while live and live[0] < end:
+            index = live.popleft()
+            block = blocks[index]
+            if not block.is_null:
+                freed.append(block)
+                blocks[index] = self._null_block
+        # Tail first, as the dense window frees them.
+        freed.reverse()
+        self._free_skipped_blocks(request_id, freed)
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._live.pop(request_id, None)
+        self._num_prompt_tokens.pop(request_id, None)
+        return super().pop_blocks_for_free(request_id)
+
+
 class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
     def __init__(self, kv_cache_spec: ChunkedLocalAttentionSpec, **kwargs) -> None:
         super().__init__(kv_cache_spec, **kwargs)
@@ -3160,6 +3409,12 @@ def get_manager_for_kv_cache_spec(
     assert manager_class is not None, (
         f"No manager registered for KVCacheSpec {type(kv_cache_spec)}"
     )
+    if (
+        manager_class is SlidingWindowManager
+        and isinstance(kv_cache_spec, SlidingWindowMLASpec)
+        and kv_cache_spec.carry_window_only
+    ):
+        manager_class = CarryWindowManager
     if (
         unified_kv_policy is not None
         and unified_kv_policy.enabled

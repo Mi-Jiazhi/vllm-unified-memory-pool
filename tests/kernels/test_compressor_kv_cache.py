@@ -614,6 +614,12 @@ def test_fused_kv_insert_indexer(num_tokens: int, kv_block_size: int, use_fp4: b
         kv_cache,
         slot_mapping,
         kv_block_size,
+        # chunk-local window rows (unused without HALO)
+        state_cache,
+        0,
+        state_cache,
+        0,
+        state_cache,
         HEAD_SIZE=HEAD_DIM,
         TRITON_BLOCK_SIZE=HEAD_DIM,
         STATE_WIDTH=coff * HEAD_DIM,
@@ -625,6 +631,7 @@ def test_fused_kv_insert_indexer(num_tokens: int, kv_block_size: int, use_fp4: b
         TOKEN_STRIDE=TOKEN_STRIDE,
         SCALE_DIM=SCALE_DIM,
         KV_BLOCK_STRIDE=kv_cache.stride(0),
+        HALO=False,
         num_warps=1,
     )
 

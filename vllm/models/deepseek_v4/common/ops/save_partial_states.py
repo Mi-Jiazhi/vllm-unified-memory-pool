@@ -17,10 +17,14 @@ def save_partial_states(
     state_width: int,
     compress_ratio: int,
     pdl_kwargs: dict | None = None,
+    skip_null_block: bool = False,
 ) -> None:
     """Write packed [kv, score+ape] partial states into the compressor cache.
 
-    One program per token; pads (slot_id == -1) are skipped.
+    One program per token; pads (slot_id == -1) are skipped. With
+    ``skip_null_block`` so are tokens whose state block is the null block:
+    the scheduler left them unallocated because nothing reads them back
+    from the cache.
     """
     num_actual = slot_mapping.shape[0]
     head_size = kv.shape[-1]
@@ -41,6 +45,7 @@ def save_partial_states(
         TRITON_BLOCK_SIZE=triton.next_power_of_2(head_size),
         STATE_WIDTH=state_width,
         COMPRESS_RATIO=compress_ratio,
+        SKIP_NULL_BLOCK=skip_null_block,
         **(pdl_kwargs or {}),
     )
 
@@ -64,6 +69,7 @@ def _save_partial_states_kernel(
     # state_cache last dim packs [kv_state, score_state], each STATE_WIDTH wide.
     STATE_WIDTH: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
+    SKIP_NULL_BLOCK: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
     slot_id = tl.load(slot_mapping_ptr + token_idx)
@@ -76,6 +82,8 @@ def _save_partial_states_kernel(
         return
 
     block_idx = slot_id // block_size
+    if SKIP_NULL_BLOCK and block_idx == 0:
+        return
     pos_in_block = slot_id % block_size
     base_ptr = (
         state_cache_ptr

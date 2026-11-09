@@ -7,6 +7,7 @@ from typing import Any, ClassVar, cast
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -86,6 +87,7 @@ class CompressorMetadata:
     block_size: int
 
     token_to_req_indices: torch.Tensor | None = None  # [num_tokens]
+    query_start_loc: torch.Tensor | None = None  # [num_reqs + 1]
 
 
 @triton.jit
@@ -174,6 +176,7 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             slot_mapping=common_attn_metadata.slot_mapping,
             block_size=self.block_size,
             token_to_req_indices=token_to_req_indices,
+            query_start_loc=common_attn_metadata.query_start_loc,
         )
 
     @staticmethod
@@ -218,6 +221,7 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             slot_mapping=slot_mapping,
             block_size=self.block_size,
             token_to_req_indices=metadata.token_to_req_indices,
+            query_start_loc=metadata.query_start_loc,
         )
 
     def supports_steady_decode_refresh(self, metadata: CompressorMetadata) -> bool:
@@ -253,6 +257,7 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             slot_mapping=metadata.slot_mapping,
             block_size=self.block_size,
             token_to_req_indices=metadata.token_to_req_indices,
+            query_start_loc=metadata.query_start_loc,
         )
 
 
@@ -355,6 +360,7 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
             dtype=self.dtype,
             sliding_window=self.sliding_window,
             alignment=576 if uses_fp8_ds_mla_layout else None,
+            carry_window_only=envs.VLLM_DSV4_COMPRESSOR_HALO,
         )
 
     def forward(self): ...
@@ -445,6 +451,7 @@ class DeepseekCompressor(nn.Module):
         # Lazy CUDA-graph capture for the kernel section of forward: the two
         # launches cost ~120us of host time per call eagerly.
         self._eager_graph = EagerSegmentGraph(f"{prefix}.compressor")
+        self._halo = envs.VLLM_DSV4_COMPRESSOR_HALO
 
         if self.head_dim == 512:
             assert not use_fp4_cache, (
@@ -536,6 +543,11 @@ class DeepseekCompressor(nn.Module):
             compress_norm_rope_store_fn = compress_norm_rope_store_triton
             extra_kwargs = {}
 
+        halo = self._halo
+        if halo:
+            extra_kwargs["query_start_loc"] = state_metadata.query_start_loc
+            extra_kwargs["ape"] = self.ape
+
         def _run_kernels(
             kv_score_: torch.Tensor,
             positions_: torch.Tensor,
@@ -545,10 +557,12 @@ class DeepseekCompressor(nn.Module):
             state_cache_: torch.Tensor,
             kv_cache_: torch.Tensor,
             k_slot_mapping_: torch.Tensor,
+            *halo_inputs_: torch.Tensor,
         ) -> None:
-            # k_slot_mapping_ is only address-verified by the grapher; the
-            # launchers read it through k_cache_metadata.
-            del k_slot_mapping_
+            # k_slot_mapping_ and the halo inputs (query_start_loc, ape) are only
+            # address-verified by the grapher; the launchers read them through
+            # k_cache_metadata and extra_kwargs.
+            del k_slot_mapping_, halo_inputs_
             # Each of shape [num_tokens, coff * self.head_dim]
             # input bf16, output are fp32
             kv, score = kv_score_.split(
@@ -572,6 +586,7 @@ class DeepseekCompressor(nn.Module):
                 state_width=state_width,
                 compress_ratio=self.compress_ratio,
                 pdl_kwargs=pdl_kwargs,
+                skip_null_block=halo,
             )
 
             # Fused: compress → RMSNorm → RoPE → FP8 quant → KV cache write.
@@ -604,23 +619,27 @@ class DeepseekCompressor(nn.Module):
                 quant_block=self._quant_block,
                 token_stride=self._token_stride,
                 scale_dim=self._scale_dim,
+                kv_score=kv_score_ if halo else None,
                 **extra_kwargs,
             )
 
+        inputs = [
+            kv_score,
+            positions,
+            slot_mapping,
+            block_table,
+            token_to_req_indices,
+            state_cache,
+            kv_cache,
+            k_cache_metadata.slot_mapping,
+        ]
+        if halo:
+            inputs += [state_metadata.query_start_loc, self.ape]
         self._eager_graph.run(
             num_actual,
-            [
-                kv_score,
-                positions,
-                slot_mapping,
-                block_table,
-                token_to_req_indices,
-                state_cache,
-                kv_cache,
-                k_cache_metadata.slot_mapping,
-            ],
+            inputs,
             _run_kernels,
             # Only kv_score is a fresh GEMM output; the rest are persistent
-            # runner/cache buffers verified by address.
-            staged=[True, False, False, False, False, False, False, False],
+            # runner/cache/module buffers verified by address.
+            staged=[True] + [False] * (len(inputs) - 1),
         )

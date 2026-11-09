@@ -22,6 +22,7 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CarryWindowManager,
     CrossAttentionManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
@@ -397,6 +398,17 @@ class KVCacheCoordinator(ABC):
         # taken by take_checkpoint_pins.
         self._checkpoint_cursor: dict[str, int] = {}
         self._pending_checkpoint_pins: dict[str, list[CheckpointPin]] = {}
+        self._carry_managers = tuple(
+            manager
+            for manager in self.single_type_managers
+            if isinstance(manager, CarryWindowManager)
+        )
+        for manager in self._carry_managers:
+            manager.configure_carry(
+                self.retention_interval,
+                self.checkpoint_interval,
+                max_num_batched_tokens,
+            )
 
         # Packed regions reuse one block's byte range and rely on block
         # ownership to keep them apart, so an aliasing bug shows up as two
@@ -804,6 +816,13 @@ class KVCacheCoordinator(ABC):
         self._drop_checkpoint_pins(request_id)
         for manager in self.single_type_managers:
             manager.free(request_id)
+
+    def note_num_prompt_tokens(self, request: Request) -> None:
+        """Let window-carry groups place the request's replay-boundary tails."""
+        for manager in self._carry_managers:
+            manager.note_num_prompt_tokens(
+                request.request_id, request.num_prompt_tokens
+            )
 
     def pin_checkpoint_tails(
         self, request: Request, num_computed_tokens: int, num_cached_tokens: int

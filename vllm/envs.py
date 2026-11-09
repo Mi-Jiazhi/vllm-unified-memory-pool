@@ -270,6 +270,7 @@ if TYPE_CHECKING:
     VLLM_PP_ASYNC_METADATA: bool = False
     VLLM_PP_EXTRA_INFLIGHT_BATCHES: int = 0
     VLLM_PP_MAX_PENDING_SENDS: int = 1
+    VLLM_DSV4_COMPRESSOR_HALO: bool = False
     VLLM_STEP_EVENT_POOL: bool = False
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
@@ -1927,6 +1928,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Takes effect for the metadata only with VLLM_PP_ASYNC_METADATA.
     "VLLM_PP_MAX_PENDING_SENDS": lambda: max(
         int(os.getenv("VLLM_PP_MAX_PENDING_SENDS", "1")), 1
+    ),
+    # DeepSeek V4 compressors read a chunk's own partial states from the
+    # projection output and keep only the window tail (and prefix-cache
+    # checkpoint tails) in the paged state cache, so a prefill chunk no longer
+    # takes a state slot per token.
+    "VLLM_DSV4_COMPRESSOR_HALO": lambda: bool(
+        int(os.getenv("VLLM_DSV4_COMPRESSOR_HALO", "0"))
     ),
     # Reuse the CUDA events the model thread records every step (async output
     # copy, PP sampled-token receive) instead of creating and destroying them;
