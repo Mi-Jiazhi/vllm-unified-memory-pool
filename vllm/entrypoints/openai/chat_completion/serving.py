@@ -580,8 +580,11 @@ class OpenAIServingChat(OpenAIServing):
                         not delta_text
                         and not output.token_ids
                         and not previous_num_tokens[i]
+                        and output.finish_reason is None
                     ):
-                        # Chunked prefill case, don't return empty chunks
+                        # Chunked prefill case, don't return empty chunks.
+                        # A request finished before its first token (e.g.
+                        # aborted) still gets its finish chunk.
                         continue
 
                     delta_message: DeltaMessage | None

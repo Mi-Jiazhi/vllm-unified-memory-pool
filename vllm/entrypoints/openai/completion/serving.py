@@ -369,8 +369,11 @@ class OpenAIServingCompletion(OpenAIServing):
                             not delta_text
                             and not delta_token_ids
                             and not previous_num_tokens[i]
+                            and output.finish_reason is None
                         ):
-                            # Chunked prefill case, don't return empty chunks
+                            # Chunked prefill case, don't return empty chunks.
+                            # A request finished before its first token (e.g.
+                            # aborted) still gets its finish chunk.
                             continue
 
                     if request.logprobs is not None:
