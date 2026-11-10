@@ -64,7 +64,6 @@ from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 from vllm.v1.unified_kv import step_report
 from vllm.v1.unified_kv.config import drop_consumer_mps_environment
-from vllm.v1.unified_kv.host_slack import has_host_slack_tasks, run_host_slack_tasks
 from vllm.v1.worker import host_step_trace, side_rpc
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
@@ -1057,12 +1056,6 @@ class WorkerProc:
                         self.handle_output(result)
                     continue
             else:
-                if step_report.active() and has_host_slack_tasks():
-                    # The model thread no longer waits on the device, so the
-                    # work it did there runs while it waits for a command.
-                    while not self.rpc_broadcast_mq.ready():
-                        run_host_slack_tasks()
-                        time.sleep(0.0005)
                 method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
                     indefinite=True
                 )

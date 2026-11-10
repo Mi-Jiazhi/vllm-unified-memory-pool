@@ -25,10 +25,6 @@ def unregister_host_slack_task(task: Callable[[], None]) -> None:
         _tasks.remove(task)
 
 
-def has_host_slack_tasks() -> bool:
-    return bool(_tasks)
-
-
 def run_host_slack_tasks() -> None:
     """Called by the model thread just before it blocks on another stage."""
     if not _tasks:
