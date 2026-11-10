@@ -690,64 +690,40 @@ class EngineCore:
         2. If there is no new scheduled batch, meaning that the batch queue
         is full or no other requests can be scheduled, we block until the first
         batch in the job queue is finished.
-        3. Update the scheduler from the output.
+        3. Update the scheduler from the output. With
+        VLLM_ENGINE_SCHEDULE_AHEAD the next batch is scheduled and dispatched
+        first, so the batch queue is full again when this step returns.
         """
 
         batch_queue = self.batch_queue
         assert batch_queue is not None
-
-        # Try to schedule a new batch if the batch queue is not full, but
-        # the scheduler may return an empty batch if all requests are scheduled.
-        # Note that this is not blocking.
-        assert len(batch_queue) < self.batch_queue_size
+        schedule_ahead = envs.VLLM_ENGINE_SCHEDULE_AHEAD
 
         model_executed = False
         deferred_scheduler_output = None
+        deferred_exec_future = None
         dispatched = False
-        if self.scheduler.has_requests() and not (
-            batch_queue and self.scheduler.should_drain_before_schedule()
+        # Try to schedule a new batch if the batch queue is not full, but
+        # the scheduler may return an empty batch if all requests are scheduled.
+        # Note that this is not blocking.
+        if (
+            len(batch_queue) < self.batch_queue_size
+            and self.scheduler.has_requests()
+            and not (batch_queue and self.scheduler.should_drain_before_schedule())
         ):
             dispatched = True
-            scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
-            engine_step_trace.mark("sched")
-            engine_step_trace.count("reqs", len(scheduler_output.num_scheduled_tokens))
-            with self.log_error_detail(scheduler_output):
-                exec_future = self.model_executor.execute_model(
-                    scheduler_output, non_block=True
-                )
-            if self.is_ec_consumer:
-                model_executed = scheduler_output.total_num_scheduled_tokens > 0
-
-            if self.is_pooling_model or not model_executed:
-                # No sampling required (no requests scheduled).
-                future = cast(Future[ModelRunnerOutput], exec_future)
-            else:
-                if not scheduler_output.pending_structured_output_tokens:
-                    # We aren't waiting for any tokens, get any grammar output
-                    # and sample immediately.
-                    grammar_output = self.scheduler.get_grammar_bitmask(
-                        scheduler_output
-                    )
-                    future = self.model_executor.sample_tokens(
-                        grammar_output, non_block=True
-                    )
-                else:
-                    # We need to defer sampling until we have processed the model output
-                    # from the prior step.
-                    deferred_scheduler_output = scheduler_output
-            engine_step_trace.mark("disp")
-
-            if not deferred_scheduler_output:
-                # Add this step's future to the queue.
-                batch_queue.appendleft((future, scheduler_output, exec_future))
-                if len(batch_queue) < self.batch_queue_size and (
-                    model_executed or self.scheduler.has_requests()
-                ):
-                    # Don't block on next worker response unless the queue is full
-                    # or there are no more requests to schedule.
-                    self.scheduler.run_post_dispatch_work()
-                    engine_step_trace.mark("postdisp")
-                    return None, model_executed
+            model_executed, deferred_scheduler_output, deferred_exec_future = (
+                self._dispatch_next_batch()
+            )
+            if not deferred_scheduler_output and (
+                len(batch_queue) < self.batch_queue_size
+                and (model_executed or self.scheduler.has_requests())
+            ):
+                # Don't block on next worker response unless the queue is full
+                # or there are no more requests to schedule.
+                self.scheduler.run_post_dispatch_work()
+                engine_step_trace.mark("postdisp")
+                return None, model_executed
 
         elif not batch_queue:
             # Queue is empty. We should not reach here since this method should
@@ -756,7 +732,9 @@ class EngineCore:
             return None, False
 
         # Bookkeeping deferred by the scheduler overlaps the in-flight batches.
-        self.scheduler.run_post_dispatch_work(dispatched)
+        # Ahead of a dispatch that follows the wait, work due only after the
+        # next dispatch must stay queued.
+        self.scheduler.run_post_dispatch_work(dispatched or schedule_ahead)
         engine_step_trace.mark("postdisp")
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
@@ -775,12 +753,26 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
+        dispatched_ahead = (
+            schedule_ahead
+            and deferred_scheduler_output is None
+            and self.scheduler.has_requests()
+            and not self.scheduler.should_drain_before_schedule()
+        )
+        if dispatched_ahead:
+            ahead_executed, deferred_scheduler_output, deferred_exec_future = (
+                self._dispatch_next_batch()
+            )
+            model_executed = model_executed or ahead_executed
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
         engine_step_trace.mark("update")
         self._flush_pending_peer_fetch_installs()
         engine_step_trace.mark("flush")
+        if dispatched_ahead:
+            self.scheduler.run_post_dispatch_work()
+            engine_step_trace.mark("postdisp")
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is
@@ -803,9 +795,57 @@ class EngineCore:
                 deferred_scheduler_output
             )
             future = self.model_executor.sample_tokens(grammar_output, non_block=True)
-            batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
+            batch_queue.appendleft(
+                (future, deferred_scheduler_output, deferred_exec_future)
+            )
 
         return engine_core_outputs, model_executed
+
+    def _dispatch_next_batch(
+        self,
+    ) -> tuple[bool, SchedulerOutput | None, Future[Any]]:
+        """Schedule a batch and dispatch it to the workers.
+
+        Returns:
+            Whether the batch runs the model, the batch's scheduler output if
+            its sampling must wait for an earlier batch's output (it is then
+            not queued yet), and its execute_model future.
+        """
+        batch_queue = self.batch_queue
+        assert batch_queue is not None
+        model_executed = False
+        deferred_scheduler_output = None
+        scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        engine_step_trace.mark("sched")
+        engine_step_trace.count("reqs", len(scheduler_output.num_scheduled_tokens))
+        with self.log_error_detail(scheduler_output):
+            exec_future = self.model_executor.execute_model(
+                scheduler_output, non_block=True
+            )
+        if self.is_ec_consumer:
+            model_executed = scheduler_output.total_num_scheduled_tokens > 0
+
+        if self.is_pooling_model or not model_executed:
+            # No sampling required (no requests scheduled).
+            future = cast(Future[ModelRunnerOutput], exec_future)
+        else:
+            if not scheduler_output.pending_structured_output_tokens:
+                # We aren't waiting for any tokens, get any grammar output
+                # and sample immediately.
+                grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+                future = self.model_executor.sample_tokens(
+                    grammar_output, non_block=True
+                )
+            else:
+                # We need to defer sampling until we have processed the model output
+                # from the prior step.
+                deferred_scheduler_output = scheduler_output
+        engine_step_trace.mark("disp")
+
+        if not deferred_scheduler_output:
+            # Add this step's future to the queue.
+            batch_queue.appendleft((future, scheduler_output, exec_future))
+        return model_executed, deferred_scheduler_output, exec_future
 
     def _process_aborts_queue(self):
         if not self.aborts_queue.empty():
