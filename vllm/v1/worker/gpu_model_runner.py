@@ -200,6 +200,7 @@ from vllm.v1.spec_decode.step3p5 import Step3p5MTPProposer
 from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 from vllm.v1.spec_decode.utils import update_num_computed_tokens_for_batch_change
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
+from vllm.v1.unified_kv import step_report
 from vllm.v1.unified_kv.host_slack import run_host_slack_tasks
 from vllm.v1.utils import CpuGpuBuffer, record_function_or_nullcontext
 from vllm.v1.worker import host_step_trace, mamba_utils
@@ -859,6 +860,10 @@ class GPUModelRunner(
         self.prepare_inputs_event: torch.Event | None = None
         if self.use_async_scheduling:
             self.async_output_copy_stream = torch.cuda.Stream()
+            self.prepare_inputs_event = torch.Event()
+        elif step_report.ENABLED:
+            # The model thread no longer waits for the step to finish, so the
+            # next step must not refill CPU tensors still being copied.
             self.prepare_inputs_event = torch.Event()
         # With pipeline parallelism the block-table commit can run on a side
         # stream during the wait for the peer stage, ordered only behind the

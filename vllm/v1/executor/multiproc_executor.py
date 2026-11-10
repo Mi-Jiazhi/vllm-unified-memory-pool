@@ -62,7 +62,9 @@ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.executor.abstract import Executor, FailureCallback
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
+from vllm.v1.unified_kv import step_report
 from vllm.v1.unified_kv.config import drop_consumer_mps_environment
+from vllm.v1.unified_kv.host_slack import has_host_slack_tasks, run_host_slack_tasks
 from vllm.v1.worker import host_step_trace, side_rpc
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
@@ -641,7 +643,7 @@ class WorkerProc:
 
         scheduler_config = vllm_config.scheduler_config
         self.use_async_scheduling = scheduler_config.async_scheduling
-        if self.use_async_scheduling:
+        if self.use_async_scheduling or step_report.ENABLED:
             self.async_output_queue: queue.Queue = queue.Queue()
             self.async_output_copy_thread = Thread(
                 target=self.async_output_busy_loop,
@@ -649,6 +651,7 @@ class WorkerProc:
                 name="WorkerAsyncOutputCopy",
             )
             self.async_output_copy_thread.start()
+            step_report.activate()
 
         # Set block size based on the attention backends
         current_platform.update_block_size_for_backend(vllm_config)
@@ -999,6 +1002,12 @@ class WorkerProc:
         """
         if isinstance(output, AsyncModelRunnerOutput):
             output = output.get_output()
+        if step_report.active() and not isinstance(output, Exception):
+            try:
+                output = step_report.resolve_output(output)
+            except Exception as e:
+                logger.exception("Finishing a deferred step report failed.")
+                output = e
 
         if isinstance(output, Exception):
             result = (WorkerProc.ResponseStatus.FAILURE, str(output))
@@ -1012,7 +1021,7 @@ class WorkerProc:
         it is passed to the async_output_busy_loop thread. Otherwise, it is
         enqueued directly to the worker_response_mq.
         """
-        if self.use_async_scheduling:
+        if self.use_async_scheduling or step_report.active():
             self.async_output_queue.put(output)
         else:
             self.enqueue_output(output)
@@ -1048,6 +1057,12 @@ class WorkerProc:
                         self.handle_output(result)
                     continue
             else:
+                if step_report.active() and has_host_slack_tasks():
+                    # The model thread no longer waits on the device, so the
+                    # work it did there runs while it waits for a command.
+                    while not self.rpc_broadcast_mq.ready():
+                        run_host_slack_tasks()
+                        time.sleep(0.0005)
                 method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
                     indefinite=True
                 )

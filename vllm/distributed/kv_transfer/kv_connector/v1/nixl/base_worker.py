@@ -79,6 +79,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.unified_kv import step_report
 from vllm.v1.worker.block_table import BlockTable
 from vllm.v1.worker.utils import select_common_block_size
 
@@ -3393,7 +3394,8 @@ class NixlBaseConnectorWorker:
                     archive_events=archive_events,
                 )
             return None
-        if _POLL_NOTIFS_WHILE_BUSY:
+        asynchronous = step_report.active()
+        if _POLL_NOTIFS_WHILE_BUSY and not asynchronous:
             self._poll_notifs_until_gpu_idle()
         candidates = get_unified_kv_warm_page_collector().take_all()
         releases = tuple(
@@ -3405,7 +3407,18 @@ class NixlBaseConnectorWorker:
         if config.producer_apc:
             negotiator = getattr(self, "_peer_fetch_negotiator", None)
             if negotiator is not None:
-                slots, ring_overflowed = negotiator.drain_swapped_block_rings()
+                if asynchronous:
+                    # The copy engine writes the ring; this step's forward
+                    # does not, so the read need not wait for it.
+                    ring_stream = getattr(self, "_swapped_ring_stream", None)
+                    if ring_stream is None:
+                        ring_stream = self._swapped_ring_stream = torch.cuda.Stream()
+                    with torch.cuda.stream(ring_stream):
+                        slots, ring_overflowed = (
+                            negotiator.drain_swapped_block_rings()
+                        )
+                else:
+                    slots, ring_overflowed = negotiator.drain_swapped_block_rings()
                 swapped_blocks, unmapped = self._swapped_slot_groups(negotiator, slots)
                 ring_overflowed = ring_overflowed or unmapped
                 if ring_overflowed:
@@ -3433,8 +3446,7 @@ class NixlBaseConnectorWorker:
                     swapped_ring_overflowed=True,
                 )
             return None
-        meta = UnifiedKVWarmPageWorkerMetadata.from_candidates(
-            candidates,
+        fields = dict(
             releases=releases,
             worker_ranks=(unified_kv_worker_rank(self),),
             expected_workers=unified_kv_world_size(self),
@@ -3442,6 +3454,33 @@ class NixlBaseConnectorWorker:
             swapped_ring_overflowed=ring_overflowed,
             archive_events=archive_events,
         )
+        if asynchronous and (candidates or c4a_permutes):
+            forward_done = torch.cuda.Event()
+            forward_done.record()
+            return step_report.submit(
+                self._finish_unified_kv_worker_meta,
+                forward_done,
+                candidates,
+                c4a_permutes,
+                fields,
+            )
+        return self._finish_unified_kv_worker_meta(
+            None, candidates, c4a_permutes, fields
+        )
+
+    def _finish_unified_kv_worker_meta(
+        self,
+        forward_done: torch.cuda.Event | None,
+        candidates: dict[str, dict[str, Any]],
+        c4a_permutes: dict[str, Any] | None,
+        fields: dict[str, Any],
+    ):
+        """Read the step's candidates back and apply its C4A permutations."""
+        from vllm.v1.unified_kv.warm_metadata import UnifiedKVWarmPageWorkerMetadata
+
+        if forward_done is not None:
+            torch.cuda.current_stream().wait_event(forward_done)
+        meta = UnifiedKVWarmPageWorkerMetadata.from_candidates(candidates, **fields)
         if c4a_permutes:
             meta = replace(
                 meta,
