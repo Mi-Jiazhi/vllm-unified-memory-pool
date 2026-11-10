@@ -4183,8 +4183,20 @@ class Scheduler(SchedulerInterface):
         owners = block_pool._namespace_owner_by_block_object
         seen: set[int] = set()
         held: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        by_kind: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         num_requests: dict[str, int] = defaultdict(int)
+        request_ids: dict[str, set[str]] = defaultdict(set)
+        groups = self.kv_cache_config.kv_cache_groups
         for manager in self.kv_cache_manager.coordinator.single_type_managers:
+            first_layer = groups[manager.kv_cache_group_id].layer_names[0]
+            if first_layer.endswith("swa_cache"):
+                kind = "swa"
+            elif first_layer.endswith("state_cache"):
+                kind = "c4_state" if manager.block_size < 8 else "c128_state"
+            elif len(groups[manager.kv_cache_group_id].layer_names) == 1:
+                kind = "c4a"
+            else:
+                kind = "full"
             for req_id, blocks in manager.req_to_blocks.items():
                 request = self.requests.get(req_id)
                 if request is None or request.is_finished():
@@ -4209,14 +4221,18 @@ class Scheduler(SchedulerInterface):
                     namespace = owners.get(id(block))
                     pool = "main" if namespace is None else str(namespace.namespace_id)
                     held[state][pool] += 1
+                    by_kind[state][kind] += 1
                     counted = True
                 if counted:
                     num_requests[state] += 1
+                    request_ids[state].add(req_id)
         totals = {"main": block_pool.num_gpu_blocks}
         for namespace_id, namespace in block_pool.namespace_pools.items():
             totals[str(namespace_id)] = namespace.num_gpu_blocks
         return {
             "held": {state: dict(pools) for state, pools in held.items()},
+            "by_kind": {state: dict(kinds) for state, kinds in by_kind.items()},
+            "reqs": {state: len(ids) for state, ids in request_ids.items()},
             "requests": dict(num_requests),
             "free": self._ukv_pool_free_blocks(),
             "total": totals,
