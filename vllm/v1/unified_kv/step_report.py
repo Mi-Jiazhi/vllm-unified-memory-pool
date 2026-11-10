@@ -55,7 +55,39 @@ class DeferredWorkerMeta:
         self._future = future
 
     def result(self) -> Any:
+        if not self._future.done():
+            run_inline_pending()
         return self._future.result()
+
+
+_inline: list[tuple[Future, Callable[..., Any], tuple[Any, ...]]] = []
+_inline_lock = threading.Lock()
+
+
+def defer_inline(fn: Callable[..., Any], *args: Any) -> DeferredWorkerMeta:
+    """Run ``fn`` later on the model thread, at ``run_inline_pending``.
+
+    For the last stage: its model thread waits for the step's sampled tokens
+    anyway, so the work runs there once the sampler and drafter are queued,
+    overlapping them instead of delaying their launch.
+    """
+    future: Future = Future()
+    with _inline_lock:
+        _inline.append((future, fn, args))
+    return DeferredWorkerMeta(future)
+
+
+def run_inline_pending() -> None:
+    """Run the deferred inline work on the report stream, in order."""
+    with _inline_lock:
+        pending = list(_inline)
+        _inline.clear()
+    for future, fn, args in pending:
+        try:
+            with torch.cuda.stream(side_stream()):
+                future.set_result(fn(*args))
+        except Exception as e:
+            future.set_exception(e)
 
 
 def side_stream() -> torch.cuda.Stream:

@@ -69,6 +69,27 @@ def test_activate_needs_flag_and_no_debug_fault_check(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_inline_work_runs_once_at_the_drain_point_or_on_demand():
+    calls = []
+
+    def job(tag):
+        assert torch.cuda.current_stream() == step_report.side_stream()
+        calls.append(tag)
+        return tag
+
+    first = step_report.defer_inline(job, "a")
+    second = step_report.defer_inline(job, "b")
+    assert calls == []
+    step_report.run_inline_pending()
+    assert calls == ["a", "b"]
+    assert (first.result(), second.result()) == ("a", "b")
+    lazy = step_report.defer_inline(job, "c")
+    assert lazy.result() == "c"
+    step_report.run_inline_pending()
+    assert calls == ["a", "b", "c"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_submit_orders_jobs_after_the_model_stream():
     src = torch.zeros(1, device="cuda")
     torch.cuda._sleep(200_000_000)

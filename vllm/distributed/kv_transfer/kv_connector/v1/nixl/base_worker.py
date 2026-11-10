@@ -3395,8 +3395,10 @@ class NixlBaseConnectorWorker:
                 )
             return None
         # The last stage waits for the step's sampled tokens anyway, and a
-        # report thread holding the GIL would slow that critical path.
-        asynchronous = step_report.active() and not get_pp_group().is_last_rank
+        # report thread holding the GIL would slow that critical path: there
+        # the report runs on the model thread once the drafter is queued.
+        asynchronous = step_report.active()
+        last_stage = get_pp_group().is_last_rank
         if _POLL_NOTIFS_WHILE_BUSY and not asynchronous:
             self._poll_notifs_until_gpu_idle()
         candidates = get_unified_kv_warm_page_collector().take_all()
@@ -3457,7 +3459,8 @@ class NixlBaseConnectorWorker:
         if asynchronous and (candidates or c4a_permutes):
             forward_done = torch.cuda.Event()
             forward_done.record()
-            return step_report.submit(
+            defer = step_report.defer_inline if last_stage else step_report.submit
+            return defer(
                 self._finish_unified_kv_worker_meta,
                 forward_done,
                 candidates,
