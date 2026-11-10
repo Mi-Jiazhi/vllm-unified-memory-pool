@@ -72,6 +72,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.unified_kv import ctrl_channel
 from vllm.v1.unified_kv.export_gate import get_handoff_export_gate
 
 from .metrics import MooncakeStoreConnectorStats
@@ -545,10 +546,18 @@ class KVCacheStoreSendingThread(KVTransferThread):
         with self.done_task_lock:
             self.stored_requests[req_id] += 1
 
-    def dec_stored_request(self, req_id: str):
+    def dec_stored_request(self, req_id: str, *, export: bool = False):
+        failed: bool | None = None
         with self.done_task_lock:
             if req_id in self.stored_requests:
                 self.stored_requests[req_id] -= 1
+                # Decided under the lock: once the count is 0 the model
+                # thread may drop the entry and no longer report the export.
+                if export and ctrl_channel.ENABLED and not self.stored_requests[req_id]:
+                    failed = req_id in self._failed_exports
+                    self._failed_exports.discard(req_id)
+        if failed is not None:
+            ctrl_channel.send_export_done(req_id, failed=failed)
 
     def delete_finished_stored_request(self, req_id: str):
         with self.done_task_lock:
@@ -606,7 +615,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 req_id,
             )
             self._mark_export_failed(req_id)
-            self.dec_stored_request(req_id)
+            self.dec_stored_request(req_id, export=req_meta.is_export)
             self.request_queue.task_done()
             return
 
@@ -829,7 +838,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 get_handoff_export_gate().finish(handoff_of)
             if req_meta.is_export and not stored:
                 self._mark_export_failed(req_id)
-            self.dec_stored_request(req_id)
+            self.dec_stored_request(req_id, export=req_meta.is_export)
             self.request_queue.task_done()
 
     def _mark_export_failed(self, export_id: str) -> None:
@@ -1360,6 +1369,9 @@ class MooncakeStoreWorker:
         self._export_ids: set[str] = set()
         self._finished_exports: list[str] = []
         self._failed_exports: list[str] = []
+        if ctrl_channel.ENABLED:
+            # The send thread reports finished exports itself.
+            ctrl_channel.init_sender(vllm_config)
         # One ChunkedTokenDatabase per group; addresses populated in
         # register_kv_caches once the kv-cache layout is known.
         self.token_dbs: list[ChunkedTokenDatabase] = [
@@ -1805,6 +1817,8 @@ class MooncakeStoreWorker:
             if self.kv_send_thread.stored_requests.get(export_id) == 0:
                 self._export_ids.discard(export_id)
                 self.kv_send_thread.delete_finished_stored_request(export_id)
+                if ctrl_channel.ENABLED:
+                    continue
                 self._finished_exports.append(export_id)
                 if self.kv_send_thread.take_export_failed(export_id):
                     self._failed_exports.append(export_id)

@@ -76,6 +76,7 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.unified_kv import ctrl_channel
 from vllm.v1.unified_kv.admission import (
     UnifiedKVAdmissionCommandMetadata,
     UnifiedKVAdmissionWorkerMetadata,
@@ -124,6 +125,7 @@ _FIT_CHUNK_ALIGN = 64
 
 class Scheduler(SchedulerInterface):
     _ukv_trace: ukv_req_trace.UnifiedKVRequestTrace | None = None
+    _ukv_ctrl: ctrl_channel.ControlReceiver | None = None
     _ukv_census_calls = 0
     _fit_chunks_to_kv = False
     _preempt_resubmit = False
@@ -354,6 +356,13 @@ class Scheduler(SchedulerInterface):
         self._ukv_trace = (
             ukv_req_trace.UnifiedKVRequestTrace()
             if ukv_req_trace.ENABLED and unified_kv_config.role == "producer"
+            else None
+        )
+        self._ukv_ctrl = (
+            ctrl_channel.ControlReceiver(ctrl_channel.channel_address(vllm_config))
+            if ctrl_channel.ENABLED
+            and unified_kv_config.role == "producer"
+            and self.connector is not None
             else None
         )
         self.unified_kv_require_handoff = unified_kv_config.require_handoff
@@ -662,6 +671,9 @@ class Scheduler(SchedulerInterface):
 
         self._num_schedules += 1
         self._run_due_post_dispatch_work()
+        if self._drain_unified_kv_ctrl():
+            # Freed now, so this schedule() can already use the blocks.
+            self._apply_unified_kv_warm_releases()
 
         scheduled_new_reqs: list[Request] = []
         scheduled_resumed_reqs: list[Request] = []
@@ -2807,6 +2819,9 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens,
             )
 
+        if self._drain_unified_kv_ctrl():
+            with self._deferring_block_returns():
+                self._apply_unified_kv_warm_releases()
         # Worker metadata may be required by request_finished() below. Consume
         # it before finished requests are freed; transfer completion signals are
         # deliberately handled later because those requests may still be running.
@@ -3800,6 +3815,8 @@ class Scheduler(SchedulerInterface):
             self.kv_event_publisher.shutdown()
         if self.connector is not None:
             self.connector.shutdown()
+        if self._ukv_ctrl is not None:
+            self._ukv_ctrl.close()
 
         if self.ec_connector is not None:
             self.ec_connector.shutdown()
@@ -4442,6 +4459,22 @@ class Scheduler(SchedulerInterface):
                 evicted,
                 len(slots),
             )
+
+    def _drain_unified_kv_ctrl(self) -> bool:
+        """Feed the workers' out-of-band reports to the connector.
+
+        Returns:
+            Whether any report arrived.
+        """
+        if self._ukv_ctrl is None:
+            return False
+        assert self.connector is not None
+        messages = self._ukv_ctrl.drain()
+        for message in messages:
+            self.connector.update_connector_worker_meta(
+                ctrl_channel.to_worker_metadata(message)
+            )
+        return bool(messages)
 
     def _apply_unified_kv_warm_releases(self) -> None:
         """Release initial-transfer blocks after all producer ranks ACK."""

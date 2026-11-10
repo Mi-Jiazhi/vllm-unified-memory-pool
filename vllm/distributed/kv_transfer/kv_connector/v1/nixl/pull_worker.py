@@ -14,6 +14,7 @@ import torch
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    _POLL_NOTIFS_WHILE_BUSY,
     NixlBaseConnectorWorker,
     page_sha256,
     pipeline_stage,
@@ -111,6 +112,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         unified_kv_config = get_unified_kv_config()
         self._unified_kv_demand_enabled = unified_kv_config.split_attention_enabled
         self._unified_kv_conserve_pool = unified_kv_config.conserve_pool
+        if _POLL_NOTIFS_WHILE_BUSY and unified_kv_config.role == "producer":
+            # A later pipeline stage also handles them before it launches the
+            # step, not only once it waits for the device.
+            register_host_slack_task(self._stash_new_notifs_if_registered)
         self._active_demand_fetch_handles: set[int] = set()
         # §9: the GPU-driven miss-page path needs a negotiation before it can be
         # used at all, and this worker may play either side of it. Hosting a copy
@@ -1208,6 +1213,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         """Handle the notifications received so far between step boundaries;
         ``get_finished`` reports the requests whose reads finished."""
         self._polled_notified_req_ids |= self._poll_new_notifs()
+
+    def _stash_new_notifs_if_registered(self) -> None:
+        if self.transfer_topo is not None:
+            self._stash_new_notifs()
 
     def _poll_new_notifs(self) -> set[str]:
         assert self.transfer_topo is not None

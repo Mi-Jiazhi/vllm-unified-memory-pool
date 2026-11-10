@@ -3453,9 +3453,18 @@ class NixlBaseConnectorWorker:
 
     def record_unified_kv_warm_release(self, **kwargs: Any) -> None:
         """Retain an idempotent producer-side warm ownership acknowledgement."""
+        from vllm.v1.unified_kv import ctrl_channel
         from vllm.v1.unified_kv.warm_metadata import UnifiedKVWarmRelease
 
         release = UnifiedKVWarmRelease(**kwargs)
+        if ctrl_channel.ENABLED:
+            ctrl_channel.init_sender(self.vllm_config)
+            ctrl_channel.send_warm_release(
+                release,
+                rank=unified_kv_worker_rank(self),
+                world=unified_kv_world_size(self),
+            )
+            return
         existing = self._unified_kv_warm_releases.get(release.identity)
         if existing is not None and existing != release:
             raise RuntimeError(
