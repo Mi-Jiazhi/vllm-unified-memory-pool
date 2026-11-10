@@ -120,6 +120,14 @@ class _Trace:
             for key in self.sums
         ]
         g = self.gpu
+        if g["n"] == 0 and not any(key.startswith("fwd.") for key in self.sums):
+            # Idle loop iterations: nothing to report, and at their rate the
+            # lines would interleave with other workers' log lines.
+            self.sums.clear()
+            self.counts.clear()
+            self.steps = 0
+            self.first_ns = now
+            return
         m = max(g["n"], 1)
         print(
             f"host-step dev={torch.cuda.current_device()} pid={os.getpid()} n={n} "
