@@ -102,3 +102,11 @@ def test_whole_compute_shorter_than_a_prefill_row_is_left_alone():
     scheduler = _scheduler(LIMIT)
     _requests(scheduler, [3])
     assert scheduler.schedule().num_scheduled_tokens == {"r0": 3}
+
+
+def test_nothing_left_to_schedule_is_not_a_short_chunk(caplog):
+    scheduler = _scheduler(LIMIT)
+    (request,) = _requests(scheduler, [130])
+    request.num_computed_tokens = 130
+    assert scheduler._cap_before_short_final_chunk(request, 130, 0) == 0
+    assert "computes only its last" not in caplog.text

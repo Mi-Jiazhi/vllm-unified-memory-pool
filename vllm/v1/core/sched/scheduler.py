@@ -3862,7 +3862,11 @@ class Scheduler(SchedulerInterface):
         """
         limit = self._max_decode_row_tokens
         remaining = request.num_prompt_tokens - num_computed_tokens - num_new_tokens
-        if not 0 <= remaining <= limit or (remaining == 0 and num_new_tokens > limit):
+        if (
+            num_new_tokens <= 0
+            or not 0 <= remaining <= limit
+            or (remaining == 0 and num_new_tokens > limit)
+        ):
             return num_new_tokens
         params = request.kv_transfer_params
         if not (params and params.get("do_remote_decode")):
