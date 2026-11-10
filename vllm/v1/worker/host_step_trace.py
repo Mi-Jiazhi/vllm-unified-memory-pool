@@ -20,6 +20,9 @@ import torch
 
 ENABLED = os.environ.get("VLLM_HOST_STEP_TRACE", "0") == "1"
 _WINDOW = int(os.environ.get("VLLM_HOST_STEP_TRACE_WINDOW", "400"))
+# One line per forward (its span and the idle gap before it), in order, so
+# forwards can be matched with the engine's steps.
+_FORWARDS = os.environ.get("VLLM_HOST_STEP_TRACE_FORWARDS", "0") == "1"
 
 
 class _Trace:
@@ -34,6 +37,7 @@ class _Trace:
         self.fwd_begin: tuple | None = None
         self.gpu = dict(n=0, span=0.0, host_gap=0.0, host_n=0, dep_gap=0.0)
         self.free_events: list[torch.cuda.Event] = []
+        self.forwards = 0
 
     def _event(self) -> torch.cuda.Event:
         if self.free_events:
@@ -69,7 +73,7 @@ class _Trace:
         prev = self.prev_end
         host_bound = prev is not None and prev.query()
         start.record()
-        self.fwd_begin = (start, host_bound)
+        self.fwd_begin = (start, host_bound, time.time())
         self.mark("fwd.begin")
 
     def forward_end(self) -> None:
@@ -78,21 +82,29 @@ class _Trace:
             return
         end = self._event()
         end.record()
-        start, host_bound = self.fwd_begin
+        start, host_bound, wall = self.fwd_begin
         self.fwd_begin = None
-        self.gpu_pending.append((self.prev_end, start, end, host_bound))
+        self.gpu_pending.append((self.prev_end, start, end, host_bound, wall))
         self.prev_end = end
         g = self.gpu
         while len(self.gpu_pending) > 4 and self.gpu_pending[0][2].query():
             # The popped entry's end stays referenced as the next entry's prev_end.
-            prev_end, s, e, hb = self.gpu_pending.popleft()
+            prev_end, s, e, hb, wall = self.gpu_pending.popleft()
             if prev_end is None:
                 self.free_events.append(s)
                 continue
             g["n"] += 1
-            g["span"] += s.elapsed_time(e)
+            span = s.elapsed_time(e)
+            g["span"] += span
             gap = prev_end.elapsed_time(s)
             self.free_events += (prev_end, s)
+            if _FORWARDS:
+                self.forwards += 1
+                print(
+                    f"host-fwd pid={os.getpid()} i={self.forwards} "
+                    f"t={wall:.3f} span={span:.1f} gap={gap:.1f} hb={int(hb)}",
+                    flush=True,
+                )
             if hb:
                 g["host_gap"] += gap
                 g["host_n"] += 1
@@ -108,6 +120,14 @@ class _Trace:
             for key in self.sums
         ]
         g = self.gpu
+        if g["n"] == 0 and not any(key.startswith("fwd.") for key in self.sums):
+            # Idle loop iterations: nothing to report, and at their rate the
+            # lines would interleave with other workers' log lines.
+            self.sums.clear()
+            self.counts.clear()
+            self.steps = 0
+            self.first_ns = now
+            return
         m = max(g["n"], 1)
         print(
             f"host-step dev={torch.cuda.current_device()} pid={os.getpid()} n={n} "
