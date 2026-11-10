@@ -3414,9 +3414,7 @@ class NixlBaseConnectorWorker:
                     if ring_stream is None:
                         ring_stream = self._swapped_ring_stream = torch.cuda.Stream()
                     with torch.cuda.stream(ring_stream):
-                        slots, ring_overflowed = (
-                            negotiator.drain_swapped_block_rings()
-                        )
+                        slots, ring_overflowed = negotiator.drain_swapped_block_rings()
                 else:
                     slots, ring_overflowed = negotiator.drain_swapped_block_rings()
                 swapped_blocks, unmapped = self._swapped_slot_groups(negotiator, slots)

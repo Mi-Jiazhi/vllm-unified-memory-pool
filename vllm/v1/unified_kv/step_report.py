@@ -102,7 +102,5 @@ def resolve_output(output: Any) -> Any:
     """Finish a worker reply's deferred connector report in place."""
     kv_output = getattr(output, "kv_connector_output", None)
     if kv_output is not None and kv_output.kv_connector_worker_meta is not None:
-        kv_output.kv_connector_worker_meta = resolve(
-            kv_output.kv_connector_worker_meta
-        )
+        kv_output.kv_connector_worker_meta = resolve(kv_output.kv_connector_worker_meta)
     return output
