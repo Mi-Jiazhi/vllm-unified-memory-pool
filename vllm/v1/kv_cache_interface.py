@@ -966,6 +966,12 @@ class KVCacheConfig:
     only place it learns where the rest live. Empty without pipeline
     parallelism.
     """
+    kv_cache_group_layout: str = ""
+    """
+    Fingerprint of the global grouping when it follows the pipeline split
+    (``UNIFIED_KV_PP_BALANCED_WINDOW_GROUPS``); empty for the default
+    grouping.
+    """
 
     def group_pp_ranks(self, group_id: int) -> tuple[int, ...]:
         """Pipeline stages holding at least one layer of a KV cache group."""
@@ -975,7 +981,11 @@ class KVCacheConfig:
 
     @property
     def pp_layer_split(self) -> str:
-        """Fingerprint of how the layers split across pipeline stages."""
+        """Fingerprint of how the layers split across pipeline stages.
+
+        Includes ``kv_cache_group_layout`` when set: peers and store keys that
+        pair block ids stage by stage must also agree on the grouping.
+        """
         if not self.layer_pp_ranks:
             return ""
         stages: dict[int, list[str]] = {}
@@ -984,6 +994,8 @@ class KVCacheConfig:
         canonical = repr(
             [sorted(stages[pp_rank]) for pp_rank in sorted(stages)]
         ).encode()
+        if self.kv_cache_group_layout:
+            canonical += f"@groups:{self.kv_cache_group_layout}".encode()
         return hashlib.sha256(canonical).hexdigest()[:16]
 
     @property

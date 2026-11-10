@@ -310,6 +310,11 @@ class UnifiedKVConfig:
     # two regions safe to overlap. Set UNIFIED_KV_C4A_BUNDLE_LAYOUT=0 to fall
     # back to the per-layer namespace layout.
     c4a_bundle_layout: bool = True
+    # Under pipeline parallelism, split every bounded-window group stage by
+    # stage so each group holds a share of every stage's layers and no stage
+    # widens the block past its own prompt-scaled regions. Changes the group
+    # structure, so producer and consumer must set it alike.
+    pp_balanced_window_groups: bool = False
     # Unified KV uses split regions and bundle allocation on both roles by
     # default. Producer-side halves remain separately switchable for diagnosis.
     producer_region_split: bool = True
@@ -1106,6 +1111,18 @@ def split_window_groups_for_universal_block(config: UnifiedKVConfig) -> bool:
     return config.enabled and config.c4a_bundle_layout
 
 
+def balance_window_groups_across_pp(config: UnifiedKVConfig) -> bool:
+    """Return whether the window-group split follows the pipeline stages.
+
+    Role-independent for the same reason as
+    :func:`split_window_groups_for_universal_block`.
+    """
+    return (
+        split_window_groups_for_universal_block(config)
+        and config.pp_balanced_window_groups
+    )
+
+
 def use_packed_region_split(config: UnifiedKVConfig) -> bool:
     """Return whether the CSA slots get their own overlapping block region.
 
@@ -1479,6 +1496,9 @@ def _parse_unified_kv_config(
         ),
         c4a_bundle_layout=_parse_bool(
             env, "UNIFIED_KV_C4A_BUNDLE_LAYOUT", default=True
+        ),
+        pp_balanced_window_groups=_parse_bool(
+            env, "UNIFIED_KV_PP_BALANCED_WINDOW_GROUPS", default=False
         ),
         producer_region_split=_parse_bool(
             env, "UNIFIED_KV_PRODUCER_REGION_SPLIT", default=True

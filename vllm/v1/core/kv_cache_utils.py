@@ -37,6 +37,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request
 from vllm.v1.unified_kv.config import (
+    balance_window_groups_across_pp,
     get_unified_kv_config,
     split_window_groups_for_universal_block,
     use_packed_region_split,
@@ -1933,9 +1934,15 @@ def _approximate_gcd(values: Sequence[int], *, lower_bound: int | None = None) -
 
 def _get_kv_cache_groups_uniform_groups(
     grouped_specs: list[UniformTypeKVCacheSpecs],
+    layer_pp_ranks: dict[str, int] | None = None,
 ) -> list[KVCacheGroupSpec]:
     """
     Generate the KV cache groups from the grouped specs.
+
+    Args:
+        grouped_specs: The layers grouped by spec type.
+        layer_pp_ranks: The pipeline stage of every layer of the whole model,
+            or None/empty without pipeline parallelism.
     """
     assert len(grouped_specs) > 0 and all(
         isinstance(spec, UniformTypeKVCacheSpecs) for spec in grouped_specs
@@ -2085,7 +2092,12 @@ def _get_kv_cache_groups_uniform_groups(
 
     groups = [*mla_groups, *swa_mla_groups]
     if split_window_groups_for_universal_block(unified_kv_config):
-        groups = _split_window_groups_to_fit_block(groups)
+        groups = _split_window_groups_to_fit_block(
+            groups,
+            layer_pp_ranks
+            if balance_window_groups_across_pp(unified_kv_config)
+            else None,
+        )
     return groups
 
 
@@ -2110,8 +2122,79 @@ def _layer_tuples_by_page_size(
     )
 
 
+def _prompt_scaled_block_bytes(
+    other_groups: list[KVCacheGroupSpec],
+    layer_pp_ranks: dict[str, int] | None,
+) -> int:
+    """Return the block width the prompt-scaled regions demand.
+
+    With pipeline stages, each stage packs only its own layers into a block,
+    so the width is that of the widest stage rather than of the whole model.
+    """
+    if not layer_pp_ranks:
+        return max(region_bytes(r) for r in partition_packed_regions(other_groups))
+    layer_specs: dict[str, KVCacheSpec] = {}
+    for group in other_groups:
+        spec = group.kv_cache_spec
+        assert isinstance(spec, UniformTypeKVCacheSpecs)
+        layer_specs.update(spec.kv_cache_specs)
+    return max(
+        region_bytes(region)
+        for stage in sorted(set(layer_pp_ranks.values()))
+        for region in partition_packed_regions(
+            _project_kv_cache_groups_to_worker(
+                other_groups,
+                {
+                    name: spec
+                    for name, spec in layer_specs.items()
+                    if layer_pp_ranks.get(name) == stage
+                },
+            )
+        )
+    )
+
+
+def _chunk_layer_tuples(
+    layer_tuples: list[tuple[str, ...]],
+    tuples_per_group: int,
+    layer_pp_ranks: dict[str, int] | None,
+) -> list[list[tuple[str, ...]]]:
+    """Cut a window group's layer tuples into groups of ``tuples_per_group``.
+
+    With pipeline stages, each stage is cut on its own and the k-th group
+    takes the k-th cut of every stage, so a group never holds more than
+    ``tuples_per_group`` tuples on any one stage. Falls back to cutting the
+    tuples in order when a tuple spans stages or a layer has no stage.
+    """
+    contiguous = [
+        layer_tuples[start : start + tuples_per_group]
+        for start in range(0, len(layer_tuples), tuples_per_group)
+    ]
+    if not layer_pp_ranks:
+        return contiguous
+    by_stage: dict[int, list[tuple[str, ...]]] = defaultdict(list)
+    for layer_tuple in layer_tuples:
+        stages = {layer_pp_ranks.get(name) for name in layer_tuple}
+        stage = stages.pop()
+        if stages or stage is None:
+            return contiguous
+        by_stage[stage].append(layer_tuple)
+    stage_cuts = [
+        [
+            tuples[start : start + tuples_per_group]
+            for start in range(0, len(tuples), tuples_per_group)
+        ]
+        for _, tuples in sorted(by_stage.items())
+    ]
+    return [
+        [layer_tuple for cuts in stage_cuts if k < len(cuts) for layer_tuple in cuts[k]]
+        for k in range(max(len(cuts) for cuts in stage_cuts))
+    ]
+
+
 def _split_window_groups_to_fit_block(
     kv_cache_groups: list[KVCacheGroupSpec],
+    layer_pp_ranks: dict[str, int] | None = None,
 ) -> list[KVCacheGroupSpec]:
     """Split bounded-window groups so no single group widens the block.
 
@@ -2122,6 +2205,12 @@ def _split_window_groups_to_fit_block(
     in it. Splitting it into groups that each fit the width the prompt-scaled
     regions already demand removes that, at the cost of a few more block
     tables and block ids per request.
+
+    Under pipeline parallelism a block id addresses one block on every stage,
+    each holding only that stage's layers of the group. Given
+    ``layer_pp_ranks``, the width is set per stage and every group takes an
+    even share of each stage's layers, so no stage carries a group whose
+    block sits empty on the other stages.
     """
     window_groups = [g for g in kv_cache_groups if _is_bounded_window_group(g)]
     other_groups = [g for g in kv_cache_groups if not _is_bounded_window_group(g)]
@@ -2130,7 +2219,7 @@ def _split_window_groups_to_fit_block(
 
     # The prompt-scaled regions cannot be narrowed by splitting (it would
     # multiply their per-request block ids), so they set the target width.
-    target = max(region_bytes(r) for r in partition_packed_regions(other_groups))
+    target = _prompt_scaled_block_bytes(other_groups, layer_pp_ranks)
 
     split: list[KVCacheGroupSpec] = []
     for group in window_groups:
@@ -2138,29 +2227,27 @@ def _split_window_groups_to_fit_block(
         if tuple_bytes <= 0 or len(layer_tuples) <= 1:
             split.append(group)
             continue
-        tuples_per_group = max(1, target // tuple_bytes)
-        if tuples_per_group >= len(layer_tuples):
+        chunks = _chunk_layer_tuples(
+            layer_tuples, max(1, target // tuple_bytes), layer_pp_ranks
+        )
+        if len(chunks) <= 1:
             split.append(group)
             continue
         spec = group.kv_cache_spec
         assert isinstance(spec, UniformTypeKVCacheSpecs)
-        for start in range(0, len(layer_tuples), tuples_per_group):
-            names = [
-                name
-                for layer_tuple in layer_tuples[start : start + tuples_per_group]
-                for name in layer_tuple
-            ]
+        for chunk in chunks:
+            names = [name for layer_tuple in chunk for name in layer_tuple]
             sub_spec = UniformTypeKVCacheSpecs.from_specs(
                 {name: spec.kv_cache_specs[name] for name in names}
             )
             assert sub_spec is not None
             split.append(KVCacheGroupSpec(layer_names=names, kv_cache_spec=sub_spec))
     logger.info(
-        "universal block: split %d bounded-window group(s) into %d to fit "
-        "%d bytes",
+        "universal block: split %d bounded-window group(s) into %d to fit %d bytes%s",
         len(window_groups),
         len(split),
         target,
+        " per pipeline stage" if layer_pp_ranks else "",
     )
     return [*other_groups, *split]
 
@@ -2190,7 +2277,9 @@ def _annotate_eagle_groups_deepseek_v4(
 
 
 def get_kv_cache_groups(
-    vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
+    vllm_config: VllmConfig,
+    kv_cache_spec: dict[str, KVCacheSpec],
+    layer_pp_ranks: dict[str, int] | None = None,
 ) -> list[KVCacheGroupSpec]:
     """
     Split the layers in the model into groups with the same KV cache spec.
@@ -2198,6 +2287,8 @@ def get_kv_cache_groups(
     Args:
         vllm_config: The global VllmConfig
         kv_cache_spec: The kv cache spec of each attention layer in the model
+        layer_pp_ranks: The pipeline stage of every layer, or None/empty
+            without pipeline parallelism.
 
     Returns:
         The generated KVCacheGroups
@@ -2230,7 +2321,9 @@ def get_kv_cache_groups(
         # yet some layers are full attention while others are sliding window
         # attention in different sizes. Need to group layers into multiple
         # UniformTypeKVCacheSpecs.
-        kv_cache_groups = _get_kv_cache_groups_uniform_groups(grouped_specs)
+        kv_cache_groups = _get_kv_cache_groups_uniform_groups(
+            grouped_specs, layer_pp_ranks
+        )
         _annotate_eagle_groups_deepseek_v4(vllm_config, kv_cache_spec, kv_cache_groups)
         return kv_cache_groups
 
@@ -2628,10 +2721,13 @@ def get_kv_cache_configs(
     # Check if the KV cache specs are registered correctly.
     # This is to prevent that some layers are initialized with unregistered specs.
     KVCacheSpecRegistry.check_kv_cache_spec_registry(merged_kv_cache_specs)
+    layer_pp_ranks = _layer_pp_ranks(vllm_config, kv_cache_specs)
     # Get global KV cache groups. This also handles spec unification for
     # hybrid models when disable_hybrid_kv_cache_manager is enabled.
     # After this call, merged_kv_cache_specs may be modified in-place.
-    global_kv_cache_groups = get_kv_cache_groups(vllm_config, merged_kv_cache_specs)
+    global_kv_cache_groups = get_kv_cache_groups(
+        vllm_config, merged_kv_cache_specs, layer_pp_ranks
+    )
     check_conserve_pool_groups(global_kv_cache_groups)
     check_token_buffer_groups(global_kv_cache_groups)
 
@@ -2694,7 +2790,6 @@ def get_kv_cache_configs(
             )
         )
 
-    layer_pp_ranks = _layer_pp_ranks(vllm_config, kv_cache_specs)
     group_pp_ranks = (
         tuple(
             tuple(sorted({layer_pp_ranks[name] for name in group.layer_names}))
@@ -2703,9 +2798,17 @@ def get_kv_cache_configs(
         if layer_pp_ranks
         else ()
     )
+    group_layout = (
+        hashlib.sha256(
+            repr([list(group.layer_names) for group in global_kv_cache_groups]).encode()
+        ).hexdigest()[:16]
+        if layer_pp_ranks and balance_window_groups_across_pp(get_unified_kv_config())
+        else ""
+    )
     for kv_cache_config in kv_cache_configs:
         kv_cache_config.layer_pp_ranks = dict(layer_pp_ranks)
         kv_cache_config.kv_cache_group_pp_ranks = group_pp_ranks
+        kv_cache_config.kv_cache_group_layout = group_layout
 
     # Change the num_blocks of each rank to the smallest among all ranks.
     # We also need to shrink the tensor size proportionally to avoid
