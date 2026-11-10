@@ -388,6 +388,18 @@ class Scheduler(SchedulerInterface):
             unified_kv_config.load_lookahead_min_free_blocks
         )
         self._post_dispatch_items = post_dispatch_items(unified_kv_config)
+        # A producer's handoff and C4A permutation need the warm top-k of the
+        # last prompt token, which the sparse indexer records for prefill rows
+        # only; the worker takes a chunk this short for a decode row.
+        self._max_decode_row_tokens = 0
+        if (
+            unified_kv_config.role == "producer"
+            and unified_kv_config.uses_partial_warm_policy
+        ):
+            self._max_decode_row_tokens = 1
+            if speculative_config is not None and self.num_spec_tokens:
+                spec_rows = 2 if speculative_config.parallel_drafting else 1
+                self._max_decode_row_tokens += spec_rows * self.num_spec_tokens
         # Number of schedule() calls so far.
         self._num_schedules = 0
         # FIFO of (ready, due, work): work may run once the batch of schedule()
@@ -795,6 +807,10 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
                 - self.num_sampled_tokens_per_step,
             )
+            if self._max_decode_row_tokens:
+                num_new_tokens = self._cap_before_short_final_chunk(
+                    request, request.num_computed_tokens, num_new_tokens
+                )
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -1269,6 +1285,12 @@ class Scheduler(SchedulerInterface):
 
                     num_new_tokens = min(num_new_tokens, token_budget)
                     assert num_new_tokens > 0
+                    if self._max_decode_row_tokens:
+                        num_new_tokens = self._cap_before_short_final_chunk(
+                            request, num_computed_tokens, num_new_tokens
+                        )
+                        if num_new_tokens == 0:
+                            break
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
@@ -3829,6 +3851,32 @@ class Scheduler(SchedulerInterface):
 
     def get_kv_connector(self) -> KVConnectorBase_V1 | None:
         return self.connector
+
+    def _cap_before_short_final_chunk(
+        self, request: Request, num_computed_tokens: int, num_new_tokens: int
+    ) -> int:
+        """Shorten a producer prefill chunk so the last one is a prefill row.
+
+        Returns the chunk length that leaves either no prompt tokens or more
+        than the longest decode row, possibly 0.
+        """
+        limit = self._max_decode_row_tokens
+        remaining = request.num_prompt_tokens - num_computed_tokens - num_new_tokens
+        if not 0 <= remaining <= limit or (remaining == 0 and num_new_tokens > limit):
+            return num_new_tokens
+        params = request.kv_transfer_params
+        if not (params and params.get("do_remote_decode")):
+            return num_new_tokens
+        if remaining == 0:
+            # Only a shorter cache hit could make this one a prefill row.
+            logger.warning(
+                "Unified KV producer request %s computes only its last %d "
+                "prompt token(s); it has no warm top-k and will fail closed.",
+                request.request_id,
+                num_new_tokens,
+            )
+            return num_new_tokens
+        return max(num_new_tokens - (limit + 1 - remaining), 0)
 
     @staticmethod
     def _runs_final_producer_chunk(request: Request, num_new_tokens: int) -> bool:
