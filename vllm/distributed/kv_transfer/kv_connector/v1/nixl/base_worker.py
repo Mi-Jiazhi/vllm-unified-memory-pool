@@ -3394,7 +3394,9 @@ class NixlBaseConnectorWorker:
                     archive_events=archive_events,
                 )
             return None
-        asynchronous = step_report.active()
+        # The last stage waits for the step's sampled tokens anyway, and a
+        # report thread holding the GIL would slow that critical path.
+        asynchronous = step_report.active() and not get_pp_group().is_last_rank
         if _POLL_NOTIFS_WHILE_BUSY and not asynchronous:
             self._poll_notifs_until_gpu_idle()
         candidates = get_unified_kv_warm_page_collector().take_all()

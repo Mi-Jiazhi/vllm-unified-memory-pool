@@ -11,6 +11,7 @@ reads the step, so the report reaches the scheduler exactly as before.
 """
 
 import os
+import sys
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -36,6 +37,11 @@ def activate() -> None:
     # The debug fault consensus runs on the TP CPU group from the model
     # thread, which the report thread's permutation gather also uses.
     _active = not _fault_check_debug_enabled()
+    switch_us = os.environ.get("UNIFIED_KV_ASYNC_STEP_REPORT_SWITCH_US")
+    if _active and switch_us:
+        # The model thread drops the GIL on every kernel launch; a shorter
+        # interval bounds how long it then waits for the report thread.
+        sys.setswitchinterval(float(switch_us) / 1e6)
 
 
 def active() -> bool:
