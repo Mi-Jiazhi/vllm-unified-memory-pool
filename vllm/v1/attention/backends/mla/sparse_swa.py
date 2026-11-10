@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
@@ -97,6 +98,12 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
         # fp8_ds_mla's UE8M0 paged layout needs 576B alignment; contiguous
         # bf16/fp8 cache uses the natural element-size page.
         uses_fp8_ds_mla_layout = self.cache_config.cache_dtype == "fp8_ds_mla"
+        if envs.VLLM_DSV4_SWA_HALO and not (
+            uses_fp8_ds_mla_layout and current_platform.is_cuda()
+        ):
+            raise ValueError(
+                "VLLM_DSV4_SWA_HALO requires CUDA and the fp8_ds_mla KV cache."
+            )
         return SlidingWindowMLASpec(
             block_size=self.block_size,
             num_kv_heads=1,
@@ -106,6 +113,7 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
             cache_dtype_str=self.cache_config.cache_dtype,
             alignment=576 if uses_fp8_ds_mla_layout else None,
             model_version="deepseek_v4",
+            carry_window_only=envs.VLLM_DSV4_SWA_HALO,
         )
 
     def forward(self): ...
@@ -171,6 +179,9 @@ class DeepseekSparseSWAMetadata:
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     block_size: int
+    # VLLM_DSV4_SWA_HALO: slot_mapping with -1 for tokens on null blocks; the
+    # insert keeps only these rows in the paged cache. None without the halo.
+    insert_slot_mapping: torch.Tensor | None = None
     seq_lens: torch.Tensor | None = None  # [num_seqs]
     query_start_loc: torch.Tensor | None = None  # [num_seqs + 1]
     query_start_loc_cpu: torch.Tensor | None = None  # [num_seqs + 1]
@@ -434,6 +445,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
     # Packed SWA groups of the same spec differ only in block table and slot
     # mapping; everything else in the metadata is shared per step.
     supports_update_block_table = True
+    insert_slot_mapping: torch.Tensor | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -519,7 +531,24 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             dtype=torch.bool,
             device=self.device,
         )
+        self.insert_slot_mapping = (
+            torch.empty(max_tokens, dtype=torch.int64, device=self.device)
+            if isinstance(mla_spec, SlidingWindowMLASpec) and mla_spec.carry_window_only
+            else None
+        )
         self._decode_group: DeepseekSparseSWADecodeGroup | None = None
+
+    def _build_insert_slot_mapping(
+        self, slot_mapping: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Slots of the tokens on materialized blocks, -1 on null blocks."""
+        if self.insert_slot_mapping is None:
+            return None
+        insert_slot_mapping = self.insert_slot_mapping[: slot_mapping.shape[0]]
+        insert_slot_mapping.copy_(slot_mapping)
+        # The null block is block 0.
+        insert_slot_mapping.masked_fill_(slot_mapping < self.block_size, -1)
+        return insert_slot_mapping
 
     def build(
         self,
@@ -655,6 +684,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             query_start_loc_cpu=query_start_loc_cpu,
             block_table=block_table,
             slot_mapping=slot_mapping,
+            insert_slot_mapping=self._build_insert_slot_mapping(slot_mapping),
             is_valid_token=is_valid_token,
             token_to_req_indices=token_to_req_indices,
             unified_kv_request_ids=common_attn_metadata.unified_kv_request_ids,
@@ -722,6 +752,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 metadata,
                 block_table=blk_table,
                 slot_mapping=slot_mapping,
+                insert_slot_mapping=self._build_insert_slot_mapping(slot_mapping),
                 is_valid_token=self.is_valid_token[: slot_mapping.shape[0]],
                 token_to_req_indices=(
                     self.token_to_req_indices[: group.num_actual_tokens]
@@ -776,6 +807,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             metadata,
             block_table=blk_table,
             slot_mapping=slot_mapping,
+            insert_slot_mapping=self._build_insert_slot_mapping(slot_mapping),
             is_valid_token=is_valid_token,
             decode_swa_indices=self.decode_swa_indices[:num_decode_tokens],
             decode_swa_lens=self.decode_swa_lens[:num_decode_tokens],

@@ -272,6 +272,7 @@ if TYPE_CHECKING:
     VLLM_PP_MAX_PENDING_SENDS: int = 1
     VLLM_WORKER_SIDE_RPCS: str = ""
     VLLM_DSV4_COMPRESSOR_HALO: bool = False
+    VLLM_DSV4_SWA_HALO: bool = False
     VLLM_STEP_EVENT_POOL: bool = False
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
@@ -1942,6 +1943,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DSV4_COMPRESSOR_HALO": lambda: bool(
         int(os.getenv("VLLM_DSV4_COMPRESSOR_HALO", "0"))
     ),
+    # DeepSeek V4 SWA prefill reads a chunk's own K rows from a per-step
+    # scratch buffer and keeps only the window tail (and prefix-cache
+    # checkpoint tails) in the paged SWA cache (FlashMLA, fp8_ds_mla only).
+    "VLLM_DSV4_SWA_HALO": lambda: bool(int(os.getenv("VLLM_DSV4_SWA_HALO", "0"))),
     # Reuse the CUDA events the model thread records every step (async output
     # copy, PP sampled-token receive) instead of creating and destroying them;
     # both calls take a driver lock that other threads' CUDA calls contend.

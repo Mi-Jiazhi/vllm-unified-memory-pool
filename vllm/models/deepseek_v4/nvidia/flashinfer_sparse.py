@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 
+import vllm.envs as envs
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
@@ -177,6 +178,8 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
         )
 
     def __init__(self, *args, **kwargs) -> None:
+        if envs.VLLM_DSV4_SWA_HALO:
+            raise ValueError("VLLM_DSV4_SWA_HALO supports only the FlashMLA backend.")
         super().__init__(*args, **kwargs)
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe()
         # Per-tensor FP8 scale buffers + precomputed scalar BMM scales. Only the
@@ -559,6 +562,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         )
 
     def __init__(self, *args, **kwargs) -> None:
+        if envs.VLLM_DSV4_SWA_HALO:
+            raise ValueError("VLLM_DSV4_SWA_HALO supports only the FlashMLA backend.")
         super().__init__(*args, **kwargs)
         from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
 

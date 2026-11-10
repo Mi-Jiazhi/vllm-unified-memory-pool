@@ -173,3 +173,44 @@ def test_admission_cap_is_per_chunk_not_per_prompt():
     assert 0 < need < dense
     window_blocks = cdiv(WINDOW - 1, BLOCK_SIZE) + 1
     assert need <= (2 + cdiv(MAX_BATCHED, 32) + 3) * window_blocks
+
+
+def test_deepseek_v4_swa_geometry():
+    """DeepSeek V4 SWA (VLLM_DSV4_SWA_HALO): window 128, 64-token blocks, 8K
+    chunks; a chunk keeps at most the three blocks of its window tail."""
+    block, window, batched = 64, 128, 8192
+    spec = SlidingWindowMLASpec(
+        block_size=block,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        sliding_window=window,
+        carry_window_only=True,
+    )
+    pool = BlockPool(num_gpu_blocks=4096, enable_caching=False, hash_block_size=block)
+    manager = get_manager_for_kv_cache_spec(
+        spec,
+        max_num_batched_tokens=batched,
+        max_model_len=1 << 20,
+        block_pool=pool,
+        enable_caching=False,
+        kv_cache_group_id=0,
+        scheduler_block_size=256,
+    )
+    assert isinstance(manager, CarryWindowManager)
+    manager.configure_carry(None, 0, batched)
+    free = pool.get_num_free_blocks()
+
+    def step(computed, end):
+        manager.remove_skipped_blocks("r", computed)
+        manager.allocate_new_blocks("r", end, end)
+        return _held(manager, "r")
+
+    assert step(0, 300) == [2, 3, 4]
+    # The next chunk reads [300 - 127, 300) before its first token.
+    assert step(300, 8492) == [2, 3, 4, 130, 131, 132]
+    assert step(8492, 16684) == [130, 131, 132, 258, 259, 260]
+    manager.remove_skipped_blocks("r", 16684)
+    assert _held(manager, "r") == [258, 259, 260]
+    manager.free("r")
+    assert pool.get_num_free_blocks() == free

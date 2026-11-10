@@ -423,6 +423,230 @@ def dequantize_and_gather_k_cache(
     )
 
 
+@triton.jit
+def _copy_k_cache_rows_kernel(
+    src_ptr,  # [src_blocks, block_bytes] uint8; token t sits at slot t
+    dst_ptr,  # [dst_blocks, block_bytes] uint8
+    dst_slot_mapping_ptr,  # [num_tokens] int64, -1 = skip
+    src_block_stride,
+    dst_block_stride,
+    cache_block_size: tl.constexpr,  # 64
+    token_data_size: tl.constexpr,  # 576
+    scale_dim: tl.constexpr,  # 8
+    DATA_BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0)
+    dst_slot = tl.load(dst_slot_mapping_ptr + token)
+    if dst_slot < 0:
+        return
+    src_block_ptr = (
+        src_ptr + (token // cache_block_size).to(tl.int64) * src_block_stride
+    )
+    dst_block_ptr = dst_ptr + (dst_slot // cache_block_size).to(tl.int64) * (
+        dst_block_stride
+    )
+    src_pos = token % cache_block_size
+    dst_pos = dst_slot % cache_block_size
+
+    data = tl.arange(0, DATA_BLOCK)
+    mask = data < token_data_size
+    row = tl.load(src_block_ptr + src_pos * token_data_size + data, mask=mask)
+    tl.store(dst_block_ptr + dst_pos * token_data_size + data, row, mask=mask)
+
+    scales = tl.arange(0, scale_dim)
+    scale_base = cache_block_size * token_data_size
+    row_scales = tl.load(src_block_ptr + scale_base + src_pos * scale_dim + scales)
+    tl.store(dst_block_ptr + scale_base + dst_pos * scale_dim + scales, row_scales)
+
+
+def copy_k_cache_rows(
+    src: torch.Tensor,  # [src_blocks, block_bytes] uint8, token t at slot t
+    dst: torch.Tensor,  # [dst_blocks, block_bytes] uint8
+    dst_slot_mapping: torch.Tensor,  # [num_tokens] int64, -1 = skip
+    block_size: int = 64,
+) -> None:
+    """Copy UE8M0 FP8 K rows (data and scales) from a token-ordered paged
+    buffer into the slots of a paged cache with the same block layout."""
+    num_tokens = dst_slot_mapping.shape[0]
+    if num_tokens == 0:
+        return
+    _copy_k_cache_rows_kernel[(num_tokens,)](
+        src,
+        dst,
+        dst_slot_mapping,
+        src.stride(0),
+        dst.stride(0),
+        cache_block_size=block_size,
+        token_data_size=576,
+        scale_dim=8,
+        DATA_BLOCK=1024,
+    )
+
+
+@triton.jit
+def _dequantize_and_gather_k_two_source_kernel(
+    out_ptr,
+    out_stride0,
+    out_stride1,
+    k_cache_ptr,
+    scratch_ptr,
+    seq_lens_ptr,
+    gather_lens_ptr,
+    query_start_loc_ptr,
+    block_table_ptr,
+    offset,
+    k_cache_block_stride,
+    scratch_block_stride,
+    max_blocks_per_seq: tl.constexpr,
+    fp8_dim: tl.constexpr,  # 448
+    bf16_dim: tl.constexpr,  # 64
+    scale_dim: tl.constexpr,  # 8
+    quant_block: tl.constexpr,  # 64
+    cache_block_size: tl.constexpr,  # 64
+    token_data_size: tl.constexpr,  # 576
+    n_quant_blocks: tl.constexpr,  # 7
+):
+    batch_idx = tl.program_id(0)
+    worker_id = tl.program_id(1)
+    num_workers = tl.num_programs(1)
+
+    seq_len = tl.load(seq_lens_ptr + batch_idx)
+    gather_len = tl.load(gather_lens_ptr + batch_idx)
+    query_start = tl.load(query_start_loc_ptr + batch_idx)
+    query_len = tl.load(query_start_loc_ptr + batch_idx + 1) - query_start
+    prefix_len = seq_len - query_len
+    start_pos = seq_len - gather_len
+
+    for i in range(worker_id, gather_len, num_workers):
+        pos = start_pos + i
+        if pos < prefix_len:
+            physical_block_idx = tl.load(
+                block_table_ptr
+                + batch_idx * max_blocks_per_seq
+                + pos // cache_block_size
+            )
+            cache_block_ptr = (
+                k_cache_ptr + physical_block_idx.to(tl.int64) * k_cache_block_stride
+            )
+            pos_in_block = pos % cache_block_size
+        else:
+            token = query_start + (pos - prefix_len)
+            cache_block_ptr = (
+                scratch_ptr
+                + (token // cache_block_size).to(tl.int64) * scratch_block_stride
+            )
+            pos_in_block = token % cache_block_size
+
+        token_data_ptr = cache_block_ptr + pos_in_block * token_data_size
+        token_scale_ptr = (
+            cache_block_ptr
+            + cache_block_size * token_data_size
+            + pos_in_block * scale_dim
+        )
+        output_row_ptr = out_ptr + batch_idx * out_stride0 + (offset + i) * out_stride1
+
+        for qblock_idx in tl.static_range(n_quant_blocks):
+            offsets = qblock_idx * quant_block + tl.arange(0, quant_block)
+            mask = offsets < fp8_dim
+            x_uint8 = tl.load(token_data_ptr + offsets, mask=mask, other=0)
+            x_float = x_uint8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            encoded_scale = tl.load(token_scale_ptr + qblock_idx)
+            scale = tl.exp2(encoded_scale.to(tl.float32) - 127.0)
+            tl.store(
+                output_row_ptr + offsets, (x_float * scale).to(tl.bfloat16), mask=mask
+            )
+
+        bf16_cache_ptr = (token_data_ptr + fp8_dim).to(tl.pointer_type(tl.bfloat16))
+        for j in tl.static_range(bf16_dim // 16):
+            chunk_offsets = j * 16 + tl.arange(0, 16)
+            bf16_vals = tl.load(bf16_cache_ptr + chunk_offsets)
+            tl.store(output_row_ptr + fp8_dim + chunk_offsets, bf16_vals)
+
+
+def dequantize_and_gather_k_cache_two_source(
+    # [num_reqs, max_num_tokens, head_size]
+    out: torch.Tensor,
+    # [num_blocks, block_bytes] uint8: rows before each request's chunk
+    k_cache: torch.Tensor,
+    # [scratch_blocks, block_bytes] uint8: this step's rows, token t at slot t
+    scratch: torch.Tensor,
+    # [num_reqs]
+    seq_lens: torch.Tensor,
+    # [num_reqs]
+    gather_lens: torch.Tensor,
+    # [num_reqs + 1], token offsets of the requests in the step
+    query_start_loc: torch.Tensor,
+    # [num_reqs, max_blocks_per_seq]
+    block_table: torch.Tensor,
+    block_size: int,
+    offset: int,
+) -> None:
+    """``dequantize_and_gather_k_cache`` for an OCP-encoded SWA cache whose
+    current-chunk rows live in a separate scratch buffer.
+
+    Positions before a request's chunk are read through ``block_table``,
+    positions inside it from ``scratch``, so the chunk's blocks may be null
+    in the paged cache. Both sources hold the same encoding, so the output is
+    bitwise identical to gathering from a fully written cache.
+    """
+    num_reqs = seq_lens.shape[0]
+    _dequantize_and_gather_k_two_source_kernel[(num_reqs, 128)](
+        out,
+        out.stride(0),
+        out.stride(1),
+        k_cache,
+        scratch,
+        seq_lens,
+        gather_lens,
+        query_start_loc,
+        block_table,
+        offset,
+        k_cache.stride(0),
+        scratch.stride(0),
+        max_blocks_per_seq=block_table.shape[-1],
+        fp8_dim=448,
+        bf16_dim=64,
+        scale_dim=8,
+        quant_block=64,
+        cache_block_size=block_size,
+        token_data_size=576,
+        n_quant_blocks=7,
+    )
+
+
+_swa_scratch: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def swa_scratch(
+    num_tokens: int, block_bytes: int, device: torch.device, block_size: int = 64
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The step's SWA K rows in token order (VLLM_DSV4_SWA_HALO).
+
+    One buffer reused by every layer: a layer's insert and its prefill gather
+    run back to back on the same stream before the next layer writes.
+
+    Returns:
+        The ``[blocks, block_bytes]`` uint8 buffer and the identity slot
+        mapping for its first ``num_tokens`` rows.
+    """
+    entry = _swa_scratch.get(device)
+    if (
+        entry is None
+        or entry[0].shape[0] * block_size < num_tokens
+        or entry[0].shape[1] != block_bytes
+    ):
+        num_rows = max(num_tokens, 8192)
+        num_rows = (num_rows + block_size - 1) // block_size * block_size
+        entry = (
+            torch.empty(
+                (num_rows // block_size, block_bytes), dtype=torch.uint8, device=device
+            ),
+            torch.arange(num_rows, dtype=torch.int64, device=device),
+        )
+        _swa_scratch[device] = entry
+    return entry[0], entry[1][:num_tokens]
+
+
 def compute_global_topk_indices_and_lens(
     topk_indices: torch.Tensor,
     token_to_req_indices: torch.Tensor,

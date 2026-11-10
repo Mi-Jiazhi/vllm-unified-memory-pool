@@ -23,8 +23,10 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.models.deepseek_v4.common.ops import (
+    copy_k_cache_rows,
     fused_indexer_q_rope_quant,
     fused_q_kv_rmsnorm,
+    swa_scratch,
 )
 
 if TYPE_CHECKING:
@@ -556,17 +558,45 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             #            the padded q tensor.
             #   KV side: GPT-J RoPE + UE8M0 FP8 quant + paged cache insert.
             swa_kv_cache_2d = swa_kv_cache.view(swa_kv_cache.shape[0], -1)
-            return torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+            if swa_metadata.insert_slot_mapping is None:
+                return torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+                    q,
+                    kv,
+                    swa_kv_cache_2d,
+                    swa_metadata.slot_mapping,
+                    positions,
+                    cos_sin_cache,
+                    self.padded_heads,
+                    self.eps,
+                    swa_metadata.block_size,
+                )
+            # VLLM_DSV4_SWA_HALO: every row goes to the step's scratch buffer,
+            # which the prefill gather reads; only rows on materialized blocks
+            # (window and checkpoint tails) are kept in the paged cache.
+            scratch, scratch_slots = swa_scratch(
+                swa_metadata.slot_mapping.shape[0],
+                swa_kv_cache_2d.shape[1],
+                swa_kv_cache_2d.device,
+                swa_metadata.block_size,
+            )
+            q = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
                 q,
                 kv,
-                swa_kv_cache_2d,
-                swa_metadata.slot_mapping,
+                scratch,
+                scratch_slots,
                 positions,
                 cos_sin_cache,
                 self.padded_heads,
                 self.eps,
                 swa_metadata.block_size,
             )
+            copy_k_cache_rows(
+                scratch,
+                swa_kv_cache_2d,
+                swa_metadata.insert_slot_mapping,
+                swa_metadata.block_size,
+            )
+            return q
 
         # Plain-row path: the [num_blocks, block_size, 512] cache stores the KV
         # row in its element dtype (no Q padding). bf16 rewrites q in place;

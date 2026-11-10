@@ -24,6 +24,8 @@ from vllm.models.deepseek_v4.common.ops import (
     combine_topk_swa_indices,
     compute_global_topk_indices_and_lens,
     dequantize_and_gather_k_cache,
+    dequantize_and_gather_k_cache_two_source,
+    swa_scratch,
 )
 from vllm.models.deepseek_v4.nvidia.ops.o_proj import (
     compute_fp8_einsum_recipe,
@@ -3767,15 +3769,37 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
             # Gather SWA KV
             swa_block_table = swa_metadata.block_table[num_decodes:]
-            dequantize_and_gather_k_cache(
-                kv[:chunk_size],
-                swa_k_cache,
-                seq_lens=seq_lens[chunk_start:chunk_end],
-                gather_lens=gather_lens[chunk_start:chunk_end],
-                block_table=swa_block_table[chunk_start:chunk_end],
-                block_size=swa_metadata.block_size,
-                offset=chunk_N,
-            )
+            if swa_metadata.insert_slot_mapping is None:
+                dequantize_and_gather_k_cache(
+                    kv[:chunk_size],
+                    swa_k_cache,
+                    seq_lens=seq_lens[chunk_start:chunk_end],
+                    gather_lens=gather_lens[chunk_start:chunk_end],
+                    block_table=swa_block_table[chunk_start:chunk_end],
+                    block_size=swa_metadata.block_size,
+                    offset=chunk_N,
+                )
+            else:
+                swa_k_cache_2d = swa_k_cache.view(swa_k_cache.shape[0], -1)
+                scratch, _ = swa_scratch(
+                    swa_metadata.slot_mapping.shape[0],
+                    swa_k_cache_2d.shape[1],
+                    swa_k_cache_2d.device,
+                    swa_metadata.block_size,
+                )
+                dequantize_and_gather_k_cache_two_source(
+                    kv[:chunk_size],
+                    swa_k_cache_2d,
+                    scratch,
+                    seq_lens=seq_lens[chunk_start:chunk_end],
+                    gather_lens=gather_lens[chunk_start:chunk_end],
+                    query_start_loc=query_start_loc[
+                        num_decodes + chunk_start : num_decodes + chunk_end + 1
+                    ],
+                    block_table=swa_block_table[chunk_start:chunk_end],
+                    block_size=swa_metadata.block_size,
+                    offset=chunk_N,
+                )
 
             # Combine the topk indices and SWA indices for gathered KV cache
             query_start = (
