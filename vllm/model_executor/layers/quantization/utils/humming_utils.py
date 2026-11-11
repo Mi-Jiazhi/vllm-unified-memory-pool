@@ -140,9 +140,15 @@ def prepare_humming_layer(layer: LinearBase, quant_config: dict):
     layer.compute_config = json.dumps(compute_config)
 
 
-def prepare_humming_moe_layer(layer: RoutedExperts, quant_config: dict):
+def prepare_humming_moe_layer(
+    layer: RoutedExperts,
+    quant_config: dict,
+    default_input_config: dict | None = None,
+):
     weight_schema = BaseWeightSchema.from_config(quant_config)
-    input_quant_config = envs.VLLM_HUMMING_INPUT_QUANT_CONFIG or {}
+    input_quant_config = envs.VLLM_HUMMING_INPUT_QUANT_CONFIG or (
+        default_input_config or {}
+    )
     if humming_is_layer_skipped(input_quant_config, layer.layer_name):
         input_schema = HummingInputSchema()
     else:

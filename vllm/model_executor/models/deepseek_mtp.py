@@ -10,6 +10,7 @@ from transformers import PretrainedConfig
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.distributed import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
@@ -301,6 +302,13 @@ class DeepSeekMTP(nn.Module, DeepseekV2MixtureOfExperts):
                 continue
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
             if spec_layer is None:
+                if (
+                    name == "model.embed_tokens.weight"
+                    and get_pp_group().world_size > 1
+                ):
+                    param = params_dict["model.embed_tokens.weight"]
+                    param.weight_loader(param, loaded_weight)
+                    loaded_params.add("model.embed_tokens.weight")
                 continue
             is_fusion_moe_shared_experts_layer = (
                 rocm_aiter_moe_shared_expert_enabled and ("mlp.shared_experts" in name)

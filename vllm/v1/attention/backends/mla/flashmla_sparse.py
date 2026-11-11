@@ -664,7 +664,7 @@ class FlashMLASparseMetadataBuilder(AttentionMetadataBuilder[FlashMLASparseMetad
         return metadata
 
     def supports_steady_decode_refresh(self, metadata: FlashMLASparseMetadata) -> bool:
-        """Only a pure single-token decode build is reproducible by refresh.
+        """Only a uniform pure decode build (single-token or MTP) is reproducible.
 
         Everything a decode build derives from the batch shape is constant
         across steady steps: the req-id-per-token buffer contents, the
@@ -677,8 +677,9 @@ class FlashMLASparseMetadataBuilder(AttentionMetadataBuilder[FlashMLASparseMetad
         cls = type(self)
         if cls.build is not FlashMLASparseMetadataBuilder.build:
             return False
-        if metadata.max_query_len != 1 or (
-            metadata.num_actual_tokens != metadata.num_reqs
+        if (
+            metadata.max_query_len > (self.reorder_batch_threshold or 1)
+            or metadata.num_actual_tokens != metadata.num_reqs * metadata.max_query_len
         ):
             return False
         fp8 = metadata.fp8_extra_metadata
