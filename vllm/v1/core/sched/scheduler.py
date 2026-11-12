@@ -1973,9 +1973,13 @@ class Scheduler(SchedulerInterface):
             victim.num_computed_tokens,
             len(candidates),
         )
-        victim.status = RequestStatus.PREEMPTED
+        was_preempted = victim.status == RequestStatus.PREEMPTED
+        victim.status = (
+            RequestStatus.PREEMPTED if was_preempted else RequestStatus.WAITING
+        )
         victim.num_computed_tokens = 0
-        victim.num_preemptions += 1
+        if was_preempted:
+            victim.num_preemptions += 1
         self._stalled_since = None
         return victim
 
