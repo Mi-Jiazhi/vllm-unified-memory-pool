@@ -1137,8 +1137,19 @@ class Scheduler(SchedulerInterface):
                                 preempted=request.num_preemptions > 0,
                             )
                     else:
+                        max_hit = None
+                        if (
+                            self._max_decode_row_tokens
+                            and request.kv_transfer_params
+                            and request.kv_transfer_params.get("do_remote_decode")
+                        ):
+                            max_hit = (
+                                request.num_prompt_tokens
+                                - self._max_decode_row_tokens
+                                - 1
+                            )
                         new_computed_blocks, num_new_local_computed_tokens = (
-                            self.kv_cache_manager.get_computed_blocks(request)
+                            self.kv_cache_manager.get_computed_blocks(request, max_hit)
                         )
 
                     # In case of hybrid models, obtain hint for Marconi-style APC logic

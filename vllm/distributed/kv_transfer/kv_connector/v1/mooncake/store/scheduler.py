@@ -186,6 +186,14 @@ class MooncakeStoreScheduler:
         self._block_size, self._hash_block_size = resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
         )
+        self._min_producer_tail_tokens = 1
+        if unified_kv_config.enabled and self.kv_role != "kv_consumer":
+            spec_cfg = vllm_config.speculative_config
+            if spec_cfg is not None and spec_cfg.num_speculative_tokens:
+                spec_rows = 2 if spec_cfg.parallel_drafting else 1
+                self._min_producer_tail_tokens = (
+                    1 + spec_rows * spec_cfg.num_speculative_tokens + 1
+                )
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
@@ -258,12 +266,21 @@ class MooncakeStoreScheduler:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
 
-        if num_external_hit_tokens == request.num_tokens:
-            # Leave a sub-block tail uncomputed for sampling, on a block
-            # boundary so the recv-side load mask covers every yielded chunk.
+        params = request.kv_transfer_params
+        min_tail = (
+            self._min_producer_tail_tokens
+            if (params and params.get("do_remote_decode"))
+            else 1
+        )
+        if request.num_tokens - num_external_hit_tokens < min_tail:
+            # Leave enough uncomputed prompt tokens so the producer's final
+            # forward runs as a prefill row (recording warm top-k), aligned to
+            # a block boundary so the recv-side load mask covers every chunk.
             num_external_hit_tokens = max(
                 0,
-                (request.num_tokens - 1) // self._block_size * self._block_size,
+                (request.num_tokens - min_tail)
+                // self._block_size
+                * self._block_size,
             )
 
         if num_external_hit_tokens < num_computed_tokens:
