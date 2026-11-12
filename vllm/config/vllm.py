@@ -1190,7 +1190,10 @@ class VllmConfig:
                     for a in self.model_config.architectures
                 )
                 or (
-                    "DeepseekV32ForCausalLM" in self.model_config.architectures
+                    any(
+                        a in ("DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM")
+                        for a in self.model_config.architectures
+                    )
                     and _unified_kv_split_decode()
                 )
             )
