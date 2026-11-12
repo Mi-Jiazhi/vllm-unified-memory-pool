@@ -118,8 +118,8 @@ constexpr int UKV_RESOLVE_BATCH = 24;
 constexpr int32_t UKV_ROW_OWNED_BY_DECODE = -2;
 // A producer-APC ring entry packs the overwritten slot's conserved layer
 // ordinal above its block id, keeping bit 31 clear for the -1 hole sentinel.
-constexpr uint32_t UKV_SWAPPED_RING_BLOCK_BITS = 26;
-constexpr uint32_t UKV_SWAPPED_RING_MAX_LAYERS = 32;
+constexpr uint32_t UKV_SWAPPED_RING_BLOCK_BITS = 23;
+constexpr uint32_t UKV_SWAPPED_RING_MAX_LAYERS = 256;
 // How long the copy engine waits for an in-flight install before declaring
 // UKV_FAULT_UNKNOWN_REQUEST_ID. The eager install flush lands when the
 // producer's current step ends, so the bound must cover one long prefill
@@ -7610,7 +7610,7 @@ void ukv_prefill_start_worker(
                    g_worker.frame_stride_bytes > 0 &&
                    g_worker.packed_bytes / g_worker.frame_stride_bytes <=
                        (uint64_t{1} << UKV_SWAPPED_RING_BLOCK_BITS)),
-              "swapped-block ring entries encode at most 32 layers and 2^26 "
+              "swapped-block ring entries encode at most 256 layers and 2^23 "
               "blocks");
   g_worker.swapped_block_ring =
       reinterpret_cast<int32_t*>(swapped_block_ring_ptr);

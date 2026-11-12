@@ -460,8 +460,8 @@ def _fit_writeback_capacity(
 
 
 # Producer-APC ring entry (csrc/unified_kv_peer_fetch): the overwritten slot's
-# conserved layer ordinal above a 26-bit block id.
-SWAPPED_RING_BLOCK_BITS = 26
+# conserved layer ordinal above a 23-bit block id (up to 256 layers).
+SWAPPED_RING_BLOCK_BITS = 23
 
 
 def row_metadata_arena_bytes(

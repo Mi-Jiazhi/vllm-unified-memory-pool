@@ -224,7 +224,10 @@ def test_drain_rejects_non_power_of_two_capacity(host):
         host.drain_swapped_block_ring()
 
 
-@pytest.mark.parametrize("layer,block", [(0, 0), (0, 25), (3, 7), (31, (1 << 26) - 1)])
+@pytest.mark.parametrize(
+    "layer,block",
+    [(0, 0), (0, 25), (3, 7), (31, (1 << SWAPPED_RING_BLOCK_BITS) - 1), (255, 1024)],
+)
 def test_ring_entry_round_trips_layer_and_block(layer, block):
     entry = (layer << SWAPPED_RING_BLOCK_BITS) | block
     assert 0 <= entry < 1 << 31
