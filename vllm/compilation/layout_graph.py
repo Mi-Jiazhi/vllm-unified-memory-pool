@@ -46,6 +46,7 @@ class LayoutGraphCache:
     """
 
     _pool = None
+    _retired: list[torch.cuda.CUDAGraph] = []
     # cuBLAS keeps a workspace per (handle, stream) for the life of the
     # process, so every capture shares one stream per device.
     _streams: dict[int, torch.cuda.Stream] = {}
@@ -88,15 +89,15 @@ class LayoutGraphCache:
             return
         self.graphs[key] = None
         if len(self.graphs) > self.max_layouts:
-            self.graphs.popitem(last=False)
+            _, evicted = self.graphs.popitem(last=False)
+            if evicted is not None:
+                type(self)._retired.append(evicted)
         fn()
 
     def _capture(
         self, fn: Callable[[], object], key: tuple
     ) -> torch.cuda.CUDAGraph | None:
         cls = type(self)
-        if cls._pool is None:
-            cls._pool = torch.cuda.graph_pool_handle()
         current = torch.cuda.current_stream()
         stream = cls._streams.get(current.device_index)
         if stream is None:
@@ -110,13 +111,20 @@ class LayoutGraphCache:
         # thread_local capture fails the writeback helper's own CUDA calls
         # while it is active; join any in-flight submission first.
         drain_pending_writeback_submit()
+        begun = False
         try:
             with torch.cuda.stream(stream):
-                graph.capture_begin(pool=cls._pool, capture_error_mode="thread_local")
+                if cls._pool is None:
+                    cls._pool = torch.cuda.graph_pool_handle()
+                graph.capture_begin(
+                    pool=cls._pool, capture_error_mode="thread_local"
+                )
+                begun = True
                 try:
                     fn()
                 finally:
-                    graph.capture_end()
+                    if begun:
+                        graph.capture_end()
         except Exception:
             logger.warning(
                 "Layout graph capture failed for %s; keeping it eager.",
@@ -124,6 +132,9 @@ class LayoutGraphCache:
                 exc_info=True,
             )
             self.enabled = False
+            for g in self.graphs.values():
+                if g is not None:
+                    cls._retired.append(g)
             self.graphs.clear()
             current.wait_stream(stream)
             fn()
