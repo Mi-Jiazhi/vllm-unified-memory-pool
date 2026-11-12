@@ -337,6 +337,22 @@ def _canonicalize_sparse_mla_kv_cache_dtype(
     return kv_cache_dtype
 
 
+def _is_draft_mla_layer(layer_name: str, vllm_config: VllmConfig) -> bool:
+    if ".mtp_block." in layer_name:
+        return True
+    if getattr(vllm_config, "speculative_config", None) is None:
+        return False
+    num_target = getattr(
+        vllm_config.model_config.hf_text_config, "num_hidden_layers", None
+    )
+    if num_target is None:
+        return False
+    import re
+
+    m = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", layer_name)
+    return m is not None and int(m.group(1)) >= int(num_target)
+
+
 class MLAAttention(nn.Module, AttentionLayerBase):
     """Multi-Head Latent Attention layer.
 
@@ -970,7 +986,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             head_size=self.head_size,
             dtype=kv_cache_dtype,
             cache_dtype_str=vllm_config.cache_config.cache_dtype,
-            is_draft_layer=".mtp_block." in self.layer_name,
+            is_draft_layer=_is_draft_mla_layer(self.layer_name, vllm_config),
         )
 
     def _decode_q_target(

@@ -612,12 +612,16 @@ class DeepseekV32IndexerCache(torch.nn.Module, AttentionLayerBase):
         compilation_config.static_forward_context[prefix] = self
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        from vllm.model_executor.layers.attention.mla_attention import (
+            _is_draft_mla_layer,
+        )
+
         return MLAAttentionSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
-            is_draft_layer=".mtp_block." in self.prefix,
+            is_draft_layer=_is_draft_mla_layer(self.prefix, vllm_config),
         )  # Only has one vector instead of K + V
 
     def forward(self): ...
