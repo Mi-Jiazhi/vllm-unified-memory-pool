@@ -1009,14 +1009,14 @@ def _dsv4_c4a_specs(storage_block_size=16):
     return {"layers.2.attn": spec(4), "layers.3.attn": spec(128)}
 
 
-def _v32_specs():
+def _v32_specs(block_size: int = 64):
     import torch
 
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     return {
         "layers.0.attn": MLAAttentionSpec(
-            block_size=64,
+            block_size=block_size,
             num_kv_heads=1,
             head_size=656,
             dtype=torch.uint8,
@@ -1084,6 +1084,12 @@ def _minimax_m3_specs():
             "STORAGE_PAGE_SIZE=16",
         ),
         ({}, _v32_specs, ("page", "lru"), None),
+        (
+            {"UNIFIED_KV_CSA_STORAGE_PAGE_SIZE": "16"},
+            lambda: _v32_specs(16),
+            ("token", "hot"),
+            None,
+        ),
         ({}, _minimax_m3_specs, ("page", "lru"), None),
     ],
 )

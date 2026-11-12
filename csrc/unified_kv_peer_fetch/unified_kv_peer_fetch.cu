@@ -183,6 +183,10 @@ struct UkvRowLayout {
 };
 constexpr UkvRowLayout UKV_ROW_LAYOUT_MLA = {UKV_MASKED_PAGE_ROWS,
                                              UKV_MASKED_ROW_VECTORS * 16u, 0u};
+constexpr UkvRowLayout UKV_ROW_LAYOUT_MLA_32 = {
+    32u, UKV_MASKED_ROW_VECTORS * 16u, 0u};
+constexpr UkvRowLayout UKV_ROW_LAYOUT_MLA_16 = {
+    16u, UKV_MASKED_ROW_VECTORS * 16u, 0u};
 constexpr UkvRowLayout UKV_ROW_LAYOUT_DSV4 = {16u, 576u, 8u};
 // copy_mode 9 engine instantiations (the persistent kernel's template
 // argument): 0 is not the row engine.
@@ -299,6 +303,7 @@ struct UkvPersistentArgs {
   // start of their compact page's slot.
   int masked_layout;
   int token_rows;
+  uint32_t row_page_rows;
   // Page slots in the pipelined engines' shared-memory ring. Mode 6 fits it
   // to the page size; the other pipelined modes use UKV_PIPELINE_SLOTS.
   uint32_t pipeline_slots;
@@ -499,6 +504,8 @@ __global__ void ukv_mark_miss_pages_kernel(
 // (request, page), the number of selected tokens, which the emit ranks miss
 // pages by (see ukv_mark_select / ukv_mark_flush).
 constexpr int kMarkCountThreads = 512;
+constexpr size_t kMarkCountSmemBytes =
+    static_cast<size_t>(UKV_MAX_PAGES_PER_REQUEST + 4) * sizeof(uint32_t);
 
 __global__ void __launch_bounds__(kMarkCountThreads)
     ukv_mark_miss_pages_counted_kernel(
@@ -511,8 +518,10 @@ __global__ void __launch_bounds__(kMarkCountThreads)
         unsigned long long* __restrict__ row_masks,
         uint32_t* __restrict__ selected_counts, uint32_t count_tag,
         bool flush_all) {
-  __shared__ __align__(16) uint32_t s_counts[UKV_MAX_PAGES_PER_REQUEST];
-  __shared__ int s_pages;
+  extern __shared__ __align__(16) uint32_t s_mark_smem[];
+  uint32_t* s_counts = s_mark_smem;
+  int& s_pages =
+      *reinterpret_cast<int*>(s_mark_smem + UKV_MAX_PAGES_PER_REQUEST);
   const int row = blockIdx.x;
   if (is_valid != nullptr && !is_valid[row]) {
     return;
@@ -4091,11 +4100,14 @@ static_assert(2u * UKV_MASKED_THREADS > UKV_MAX_BATCH_REQUESTS,
 
 // fetch_ctas: the CTAs running this round; gridDim.x also counts the
 // conservation writeback CTA, whose warps never claim.
+template <uint32_t kPageRows>
 __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
                                     const FetchRequest* __restrict__ snapshot,
                                     uint32_t request_count,
                                     uint32_t total_pages, uint64_t layer_offset,
-                                    uint32_t fetch_ctas) {
+                                    bool token_rows, uint32_t fetch_ctas) {
+  constexpr uint64_t kFull =
+      kPageRows >= 64u ? ~0ull : (1ull << kPageRows) - 1ull;
   const uint32_t lane = threadIdx.x % 32u;
   const uint32_t warps = (fetch_ctas * blockDim.x) / 32u;
 
@@ -4122,9 +4134,12 @@ __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
   }
   __syncthreads();
   const uint32_t layer_index = snapshot->layer_index;
-  const uint32_t slot_base = snapshot->staging_slot_base;
-  auto resolve = [&](uint32_t page, uint64_t* src, uint64_t* dst) -> bool {
-    const uint32_t logical = snapshot->logical_page_ids[page];
+  const uint64_t slot_bytes = args.destination_slot_bytes;
+  const uint64_t row_base =
+      static_cast<uint64_t>(snapshot->staging_slot_base) * kPageRows;
+  const uint64_t staging_tokens = (args.staging_bytes / slot_bytes) * kPageRows;
+  auto resolve = [&](uint32_t page, uint64_t rows, uint64_t* src,
+                     uint64_t* first) -> bool {
     int32_t lo = 0;
     int32_t hi = static_cast<int32_t>(request_count);
     while (lo < hi) {
@@ -4140,18 +4155,33 @@ __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
       ukv_raise_fault(args.control, UKV_FAULT_BAD_OFFSETS, r);
       return false;
     }
-    const int32_t row_offset = s_row_offset[r];
-    if (row_offset == kUncached) {
-      return ukv_resolve_page(args, snapshot, request_count, page,
-                              layer_offset, src, dst);
-    }
     int32_t block;
-    if (!ukv_resolve_row(args, s_num_pages[r], row_offset, layer_index,
-                         logical, &block)) {
+    if (s_row_offset[r] == kUncached) {
+      if (!ukv_resolve_page_block(args, snapshot, request_count, page,
+                                  &block)) {
+        return false;
+      }
+    } else if (!ukv_resolve_row(args, s_num_pages[r], s_row_offset[r],
+                                layer_index, snapshot->logical_page_ids[page],
+                                &block)) {
       return false;
     }
-    return ukv_page_offsets(args, block, layer_offset, slot_base, page, src,
-                            dst);
+    const uint64_t source =
+        static_cast<uint64_t>(block) * args.frame_stride_bytes + layer_offset;
+    const uint64_t token =
+        row_base + (token_rows ? uint64_t{snapshot->staging_rows[page]}
+                               : uint64_t{page} * kPageRows);
+    if (source + args.payload_bytes > args.packed_bytes ||
+        (rows & ~kFull) != 0ull ||
+        token + static_cast<uint64_t>(__popcll(rows)) > staging_tokens ||
+        (token_rows && rows == kFull && token % kPageRows != 0u)) {
+      ukv_raise_fault(args.control, UKV_FAULT_ADDRESS_RANGE,
+                      static_cast<int32_t>(page));
+      return false;
+    }
+    *src = source;
+    *first = token;
+    return true;
   };
 
   // Each claim resolves its pages behind one dependent load chain (~3 us)
@@ -4159,7 +4189,7 @@ __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
   // the round has at most 32 pages per warp.
   const uint32_t width =
       min(kBlockPages, max(1u, (total_pages + warps - 1u) / warps));
-  auto claim_block = [&](uint64_t* src, uint64_t* dst, uint64_t* rows,
+  auto claim_block = [&](uint64_t* src, uint64_t* first, uint64_t* rows,
                          unsigned* mask) -> bool {
     uint32_t base = 0;
     if (lane == 0u) {
@@ -4171,18 +4201,19 @@ __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
     *rows = 0;
     if (in_plan) {
       *rows = snapshot->row_masks[base + lane];
-      ok = resolve(base + lane, src, dst) && *rows != 0ull;
+      ok = resolve(base + lane, *rows, src, first) && *rows != 0ull;
     }
     *mask = __ballot_sync(0xffffffffu, ok);
     return __ballot_sync(0xffffffffu, in_plan) != 0u;
   };
 
-  uint64_t cur_src = 0, cur_dst = 0, cur_rows = 0;
-  uint64_t nxt_src = 0, nxt_dst = 0, nxt_rows = 0;
+  uint64_t cur_src = 0, cur_first = 0, cur_rows = 0;
+  uint64_t nxt_src = 0, nxt_first = 0, nxt_rows = 0;
   unsigned cur_mask = 0, nxt_mask = 0;
-  bool more = claim_block(&cur_src, &cur_dst, &cur_rows, &cur_mask);
+  bool more = claim_block(&cur_src, &cur_first, &cur_rows, &cur_mask);
   while (more) {
-    const bool nxt_more = claim_block(&nxt_src, &nxt_dst, &nxt_rows, &nxt_mask);
+    const bool nxt_more =
+        claim_block(&nxt_src, &nxt_first, &nxt_rows, &nxt_mask);
 
     const uint32_t nrows = ((cur_mask >> lane) & 1u)
                                ? static_cast<uint32_t>(__popcll(cur_rows))
@@ -4214,10 +4245,11 @@ __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
       const uint32_t rank = q - __shfl_sync(0xffffffffu, excl, p);
       const uint64_t m = __shfl_sync(0xffffffffu, cur_rows, p);
       const uint64_t ps = __shfl_sync(0xffffffffu, cur_src, p);
-      const uint64_t pd = __shfl_sync(0xffffffffu, cur_dst, p);
-      const uint32_t row = m == ~0ull ? rank : nth_set_bit(m, rank);
+      const uint64_t pt = __shfl_sync(0xffffffffu, cur_first, p);
+      const uint32_t row = m == kFull ? rank : nth_set_bit(m, rank);
+      const uint64_t t = pt + rank;
       *s = ps + static_cast<uint64_t>(row) * kRowBytes;
-      *d = pd + static_cast<uint64_t>(rank) * kRowBytes;
+      *d = (t / kPageRows) * slot_bytes + (t % kPageRows) * kRowBytes;
     };
 
     if (chunks != 0u) {
@@ -4383,7 +4415,7 @@ __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
     }
 
     cur_src = nxt_src;
-    cur_dst = nxt_dst;
+    cur_first = nxt_first;
     cur_rows = nxt_rows;
     cur_mask = nxt_mask;
     more = nxt_more;
@@ -4846,9 +4878,7 @@ __global__ __launch_bounds__(
       constexpr uint32_t kPrefetchBatch = 8;
       constexpr bool prefetch = MaskedEngine;
       // Token-addressed staging also snapshots each page's first row.
-      const bool token_rows = (MaskedLayout == UKV_MASKED_DSV4 ||
-                               MaskedLayout == UKV_MASKED_DSV4_CANDIDATE) &&
-                              args.token_rows != 0;
+      const bool token_rows = MaskedEngine && args.token_rows != 0;
       uint32_t pre_offsets[2] = {0u, 0u};
       uint64_t pre_ids[2] = {0ull, 0ull};
       uint32_t pre_pages[kPrefetchBatch];
@@ -5040,8 +5070,19 @@ __global__ __launch_bounds__(
               copy_args, snapshot, request_count, total_pages, layer_offset,
               args.token_rows != 0, num_ctas, args.debug_times);
         } else if constexpr (MaskedEngine) {
-          ukv_masked::ukv_copy_round_rows(copy_args, snapshot, request_count,
-                                          total_pages, layer_offset, num_ctas);
+          if (args.row_page_rows == 16u) {
+            ukv_masked::ukv_copy_round_rows<16u>(
+                copy_args, snapshot, request_count, total_pages, layer_offset,
+                args.token_rows != 0, num_ctas);
+          } else if (args.row_page_rows == 32u) {
+            ukv_masked::ukv_copy_round_rows<32u>(
+                copy_args, snapshot, request_count, total_pages, layer_offset,
+                args.token_rows != 0, num_ctas);
+          } else {
+            ukv_masked::ukv_copy_round_rows<64u>(
+                copy_args, snapshot, request_count, total_pages, layer_offset,
+                args.token_rows != 0, num_ctas);
+          }
         } else {
           ukv_candidate::ukv_copy_round(copy_args, snapshot, request_count,
                                         total_pages, layer_index, layer_offset,
@@ -5979,8 +6020,25 @@ ukv_build_and_publish_plan(
   const int64_t total = static_cast<int64_t>(num_tokens) * topk;
   auto* bitmap = reinterpret_cast<uint32_t*>(page_bitmap.data_ptr<int32_t>());
   if (counts != nullptr && num_tokens > 0) {
-    ukv_mark_miss_pages_counted_kernel<<<num_tokens, kMarkCountThreads, 0,
-                                         stream>>>(
+    if constexpr (kMarkCountSmemBytes > 48 * 1024) {
+      static std::mutex smem_mu;
+      static std::vector<int> smem_configured_devices;
+      const int dev = topk_indices.get_device();
+      {
+        std::lock_guard<std::mutex> lock(smem_mu);
+        if (std::find(smem_configured_devices.begin(),
+                      smem_configured_devices.end(),
+                      dev) == smem_configured_devices.end()) {
+          CHECK_CUDA(cudaFuncSetAttribute(
+              reinterpret_cast<const void*>(&ukv_mark_miss_pages_counted_kernel),
+              cudaFuncAttributeMaxDynamicSharedMemorySize,
+              static_cast<int>(kMarkCountSmemBytes)));
+          smem_configured_devices.push_back(dev);
+        }
+      }
+    }
+    ukv_mark_miss_pages_counted_kernel<<<num_tokens, kMarkCountThreads,
+                                         kMarkCountSmemBytes, stream>>>(
         topk_indices.const_data_ptr<int32_t>(),
         is_remote.const_data_ptr<bool>(), is_valid_ptr,
         token_to_request.const_data_ptr<int32_t>(), topk,
@@ -7464,10 +7522,12 @@ void ukv_prefill_start_worker(
            row_layout.value_bytes == known.value_bytes &&
            row_layout.scale_bytes == known.scale_bytes;
   };
-  int masked_layout = copy_mode != 9                     ? UKV_MASKED_NONE
-                      : same_layout(UKV_ROW_LAYOUT_MLA)  ? UKV_MASKED_MLA
-                      : same_layout(UKV_ROW_LAYOUT_DSV4) ? UKV_MASKED_DSV4
-                                                         : UKV_MASKED_NONE;
+  int masked_layout = copy_mode != 9                        ? UKV_MASKED_NONE
+                      : (same_layout(UKV_ROW_LAYOUT_MLA) ||
+                         same_layout(UKV_ROW_LAYOUT_MLA_32) ||
+                         same_layout(UKV_ROW_LAYOUT_MLA_16)) ? UKV_MASKED_MLA
+                      : same_layout(UKV_ROW_LAYOUT_DSV4)    ? UKV_MASKED_DSV4
+                                                            : UKV_MASKED_NONE;
   // 0: the production row engine; 1: ukv_copy_candidate_rows.cuh.
   TORCH_CHECK(row_engine == 0 || row_engine == 1,
               "row_engine must be 0 (production) or 1 (candidate), got ",
@@ -7487,9 +7547,9 @@ void ukv_prefill_start_worker(
                                  destination_slot_bytes % 16 == 0),
               "copy_mode 9 moves 16-byte vectors: frame stride and staging "
               "slot must be multiples of 16");
-  TORCH_CHECK(!staging_token_rows || masked_layout == UKV_MASKED_DSV4,
-              "token-addressed staging needs copy_mode 9 on two-segment "
-              "(DeepSeek V4) pages");
+  TORCH_CHECK(!staging_token_rows || masked_layout != UKV_MASKED_NONE,
+              "token-addressed staging needs copy_mode 9 on a supported "
+              "row-engine layout");
   if (row_engine == 1) {
     masked_layout = UKV_MASKED_DSV4_CANDIDATE;
   }
@@ -7889,6 +7949,7 @@ void ukv_prefill_start_worker(
   args.copy_mode = static_cast<int>(copy_mode);
   args.masked_layout = g_worker.masked_layout;
   args.token_rows = g_worker.token_rows ? 1 : 0;
+  args.row_page_rows = g_worker.row_layout.page_rows;
   args.pipeline_slots = pipeline_slots;
   args.copy = UkvCopyArgs{args.packed_base,
                           args.staging_base,

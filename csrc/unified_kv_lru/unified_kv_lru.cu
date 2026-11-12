@@ -625,7 +625,7 @@ std::pair<PageLists, PageLists> group_pages_by_request(
     // consumes it (the word is already in a register there, so clearing is
     // free). `dirty` covers the exceptional path: if a throw skips the emit
     // pass, the next call pays one full fill to re-establish the invariant.
-    constexpr int32_t kMaxPages = 8192;  // matches UKV_MAX_PAGES_PER_REQUEST
+    constexpr int32_t kMaxPages = 16384;  // matches UKV_MAX_PAGES_PER_REQUEST
     constexpr int64_t kWords = (kMaxPages + 31) / 32;
     const size_t needed = static_cast<size_t>(num_requests) * kWords;
     const bool reuse = bitmap_reuse_enabled();

@@ -39,7 +39,7 @@ FUSED_GROUPING = (
 )
 
 _MAX_REQUESTS = 256
-_MAX_PAGE_STRIDE = 8192
+_MAX_PAGE_STRIDE = 16384
 
 
 def page_stride_for(max_pages: int) -> int | None:

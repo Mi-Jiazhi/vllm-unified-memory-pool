@@ -4532,3 +4532,151 @@ def test_v4_row_engine_rejects_mismatched_geometry(ext, v4_row_engine):
         engine.start(use_tma=True, copy_mode=9, max_pages_per_request=32)
         for request_id, (rows, _) in V4_LAYOUT.items():
             engine.install(request_id, rows)
+
+
+@pytest.mark.parametrize("addressing", ["page", "token"])
+def test_mla_page16_token_rows_and_wide_page_table_round_trip(ext, addressing):
+    """GLM-5.1 / V3.2 16-token 656B single-segment pages round-trip under
+    copy_mode 9 (both page- and token-addressed) across >8192 logical pages."""
+    if not ext.has_tma():
+        pytest.skip("copy_mode 9 requires TMA support")
+    page_rows = 16
+    row_bytes = 656
+    payload_bytes = page_rows * row_bytes
+    frame_stride = 4 * payload_bytes
+    layer_offsets = (0, payload_bytes, 2 * payload_bytes, 3 * payload_bytes)
+    num_phys_blocks = 16
+    max_pages = 12672  # 202,752 / 16 (> 8192!)
+    capacity_pages = 32
+    token_mode = addressing == "token"
+
+    engine = PeerFetchEngine(
+        ext,
+        0,
+        pool_bytes=num_phys_blocks * frame_stride,
+        capacity_pages=capacity_pages,
+        payload_bytes=payload_bytes,
+        frame_stride_bytes=frame_stride,
+        destination_slot_bytes=payload_bytes,
+        layer_offsets=layer_offsets,
+        use_tma=True,
+        copy_mode=9,
+        max_requests=4,
+        max_pages_per_request=max_pages,
+        row_engine={
+            "row_page_rows": page_rows,
+            "row_value_bytes": row_bytes,
+            "row_scale_bytes": 0,
+            "staging_token_rows": token_mode,
+        },
+    )
+    try:
+        req_id = 0x5151_0001
+        table = [0] * max_pages
+        # Map sparse logical pages (including pages > 8192!) to distinct blocks.
+        chosen_pages = [3, 511, 8191, 8192, 10500, 12671]
+        for idx, lp in enumerate(chosen_pages):
+            table[lp] = idx + 2
+        engine.install(req_id, table)
+        engine.arm_staging()
+
+        dev = f"cuda:{engine.device}"
+        # Select varying numbers of rows per page so widening picks top-2 pages.
+        selections = [
+            (3, [1, 7, 15]),
+            (511, [0]),
+            (8191, [2, 3, 4, 5, 14]),
+            (8192, [0, 15]),
+            (10500, [1, 2, 3, 4, 5, 6]),
+            (12671, [9]),
+        ]
+        selected_tokens = [lp * page_rows + r for lp, rows in selections for r in rows]
+        topk = torch.full((2, 64), -1, dtype=torch.int32, device=dev)
+        is_remote = torch.zeros((2, 64), dtype=torch.bool, device=dev)
+        half = len(selected_tokens) // 2
+        topk[0, :half] = torch.tensor(selected_tokens[:half], dtype=torch.int32, device=dev)
+        topk[1, : len(selected_tokens) - half] = torch.tensor(
+            selected_tokens[half:], dtype=torch.int32, device=dev
+        )
+        is_remote[0, :half] = True
+        is_remote[1, : len(selected_tokens) - half] = True
+        is_valid = torch.ones((2,), dtype=torch.bool, device=dev)
+        tok_to_req = torch.zeros((2,), dtype=torch.int32, device=dev)
+        prefill_ids = torch.tensor([req_id], dtype=torch.int64, device=dev)
+
+        masks = torch.zeros(capacity_pages, dtype=torch.int64, device=dev)
+        whole = torch.zeros(capacity_pages, dtype=torch.uint8, device=dev)
+        staging_rows = (
+            torch.zeros(capacity_pages, dtype=torch.int32, device=dev)
+            if token_mode
+            else None
+        )
+        slot_base = 2
+        layer_idx = 2
+        offsets, page_ids, _ = ext.build_and_publish_plan(
+            topk_indices=topk,
+            is_remote=is_remote,
+            is_valid=is_valid,
+            token_to_request=tok_to_req,
+            prefill_request_ids=prefill_ids,
+            num_requests=1,
+            storage_block_size=page_rows,
+            fetch_seq=77,
+            layer_index=layer_idx,
+            staging_slot_base=slot_base,
+            control_ptr=engine.control_ptr,
+            request_ptr=engine.request_ptr,
+            slot_wait_iters=100_000_000,
+            max_miss_pages=capacity_pages,
+            row_masks_out=masks,
+            full_pages_per_request=2,
+            whole_pages_out=whole,
+            staging_rows_out=staging_rows,
+            max_staging_rows=16 * page_rows if token_mode else 0,
+        )
+        out_idx = torch.empty_like(topk)
+        out_cnt = torch.empty((2,), dtype=torch.int32, device=dev)
+        ext.map_staging_token_indices_out(
+            topk_indices=topk,
+            is_remote=is_remote,
+            is_valid=is_valid,
+            token_to_request=tok_to_req,
+            request_page_offsets=offsets,
+            logical_page_ids=page_ids,
+            storage_block_size=page_rows,
+            staging_slot_base=slot_base,
+            control_ptr=engine.control_ptr,
+            staging_token_indices=out_idx,
+            staging_token_counts=out_cnt,
+            row_masks=masks,
+            staging_rows=staging_rows,
+        )
+        ext.wait_completion_on_stream(
+            engine.control_ptr,
+            77,
+            100_000_000,
+            torch.cuda.current_stream(dev).cuda_stream,
+        )
+        torch.accelerator.synchronize()
+        assert engine.state()[2] == 0
+        assert int(whole[: len(chosen_pages)].sum().item()) == 2
+
+        pool = pool_pattern(num_phys_blocks * frame_stride)
+        staging = engine.staging_host()
+        out_idx_cpu = out_idx.cpu()
+        out_cnt_cpu = out_cnt.cpu()
+        assert int(out_cnt_cpu[0]) == half
+        assert int(out_cnt_cpu[1]) == len(selected_tokens) - half
+        for r, row_toks in enumerate((selected_tokens[:half], selected_tokens[half:])):
+            for c, tok in enumerate(row_toks):
+                lp, lo = divmod(tok, page_rows)
+                pb = table[lp]
+                src_off = pb * frame_stride + layer_offsets[layer_idx] + lo * row_bytes
+                dst_tok = int(out_idx_cpu[r, c])
+                dst_off = dst_tok * row_bytes
+                assert torch.equal(
+                    staging[dst_off : dst_off + row_bytes],
+                    pool[src_off : src_off + row_bytes],
+                ), f"mismatch at tok={tok} (lp={lp}, lo={lo}) -> dst_tok={dst_tok}"
+    finally:
+        engine.close()

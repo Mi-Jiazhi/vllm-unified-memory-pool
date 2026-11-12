@@ -62,7 +62,10 @@ from vllm.v1.unified_kv.split_attention import (
     fused_merge_and_sink,
 )
 from vllm.v1.unified_kv.staging import bucketed_rows
-from vllm.v1.unified_kv.staging_provider import step_miss_page_bound
+from vllm.v1.unified_kv.staging_provider import (
+    step_miss_page_bound,
+    step_staging_rows_bound,
+)
 from vllm.v1.unified_kv.token_buffer import (
     STAT_NAMES,
     get_token_buffer,
@@ -361,16 +364,24 @@ _claim_memo: tuple | None = None
 _MAX_GROUPING_PAGES = 262144
 
 
+_row_bound_memo: tuple | None = None
+
+
 def _staging_claim(
     arena, ukv: SparseMLAUnifiedKVMetadata, topk: int, page_block: int
 ) -> tuple[int | None, int]:
     """``(step miss-page bound, partitions)`` this layer's fetch claims.
 
     Every layer of a step shares the same request tuples, so the result is
-    memoized on them. ``(None, 1)`` for arenas without partition spans.
+    memoized on them. ``(None, 1)`` for arenas without partition spans or
+    token-addressed arenas (where one partition covers a full event).
     """
     global _claim_memo
-    if getattr(arena, "next_span", None) is None or ukv.num_decodes == 0:
+    if (
+        getattr(arena, "next_span", None) is None
+        or ukv.num_decodes == 0
+        or getattr(getattr(arena, "geometry", None), "token_rows", False)
+    ):
         return None, 1
     seq_lens = ukv.seq_lens_cpu
     memo = _claim_memo
@@ -382,6 +393,36 @@ def _staging_claim(
     claim = (bound, arena.units_for_pages(bound))
     _claim_memo = (seq_lens, (topk, id(arena)), claim)
     return claim
+
+
+def _step_row_bound(
+    arena,
+    ukv: SparseMLAUnifiedKVMetadata,
+    topk: int,
+    page_block: int,
+    full_pages: int,
+) -> int | None:
+    global _row_bound_memo
+    if (
+        not getattr(getattr(arena, "geometry", None), "token_rows", False)
+        or ukv.num_decodes == 0
+    ):
+        return None
+    seq_lens = ukv.seq_lens_cpu
+    rows_per_req = ukv.num_decode_tokens // ukv.num_decodes
+    key = (rows_per_req, topk, page_block, full_pages)
+    memo = _row_bound_memo
+    if memo is not None and memo[0] is seq_lens and memo[1] == key:
+        return memo[2]
+    bound = step_staging_rows_bound(
+        seq_lens,
+        rows_per_req,
+        topk,
+        page_block,
+        full_pages if full_pages >= 0 else rows_per_req * topk,
+    )
+    _row_bound_memo = (seq_lens, key, bound)
+    return bound
 
 
 def detect_split_launch(
@@ -1312,6 +1353,9 @@ class SparseMLAUnifiedKVDecoder:
                 # staging partition.
                 token_buffer.join_fill()
 
+            step_row_bound = _step_row_bound(
+                arena, ukv, topk_indices.shape[1], page_block, full_pages_per_request
+            )
             prepared = provider.submit(
                 req_ids=req_id_per_token[:num_tokens],
                 is_valid=ukv.is_valid,
@@ -1325,6 +1369,11 @@ class SparseMLAUnifiedKVDecoder:
                 full_pages_per_request=full_pages_per_request,
                 step_page_bound=step_page_bound,
                 staging_units=staging_units,
+                **(
+                    {}
+                    if step_row_bound is None
+                    else {"step_row_bound": step_row_bound}
+                ),
                 **({} if reservation is None else {"reservation": reservation}),
             )
         except PeerFetchUnavailable as exc:

@@ -120,7 +120,7 @@ _registered_scratch: ReplacementScratchArena | None = None
 
 # UKV_MAX_PAGES_PER_REQUEST in the peer-fetch engine and kMaxPages in the
 # worker LRU, which ignores pages beyond it.
-_MAX_PAGES_PER_REQUEST = 8192
+_MAX_PAGES_PER_REQUEST = 16384
 
 
 def _is_staged_spec(spec) -> bool:
@@ -128,16 +128,23 @@ def _is_staged_spec(spec) -> bool:
     return getattr(spec, "compress_ratio", 1) == 4 or is_sparse_main_spec(spec)
 
 
-def _resolve_staging_units(units: int, partitions: int, staged_specs) -> int:
+def _resolve_staging_units(
+    units: int, partitions: int, staged_specs, *, token_staging: bool = False
+) -> int:
     """Worker workspace partitions for ``UNIFIED_KV_STAGING_UNITS`` (0: auto).
 
-    Only the sparse MLA split decoder sizes its claims to the step, so only
-    it gets finer partitions by default: two per event, which keeps a typical
-    step's run-ahead at twice the event count in the same memory.
+    Only the page-addressed sparse MLA split decoder sizes its claims to the
+    step, so only it gets finer partitions by default: two per event, which
+    keeps a typical step's run-ahead at twice the event count in the same
+    memory.
     """
     if units:
         return units
-    if partitions > 1 and all(is_token_sparse_mla_spec(s) for s in staged_specs):
+    if (
+        not token_staging
+        and partitions > 1
+        and all(is_token_sparse_mla_spec(s) for s in staged_specs)
+    ):
         return 2 * partitions
     return partitions
 
@@ -212,27 +219,45 @@ def auto_staging_addressing(
 ) -> tuple[str, str, str | None]:
     """Resolve ``staging_addressing="auto"`` for one consumer worker.
 
-    DeepSeek V4 stages token-addressed when the prerequisites hold, switching
-    an unset eviction policy to hot; everything else stays page-addressed.
+    DeepSeek V4 and sub-64-token fp8_ds_mla sparse MLA layers stage
+    token-addressed when the prerequisites hold, switching an unset eviction
+    policy to hot; everything else stays page-addressed.
 
     Returns:
         ``(staging_addressing, eviction_policy, reason)``; ``reason`` says why
-        a DeepSeek V4 consumer stays page-addressed, else None.
+        an eligible consumer stays page-addressed, else None.
     """
-    from vllm.v1.unified_kv.peer_fetch import ROW_LAYOUT_DSV4
+    from vllm.v1.unified_kv.peer_fetch import (
+        _ROW_ENGINE_LAYOUTS,
+        ROW_LAYOUT_DSV4,
+    )
+    from vllm.v1.unified_kv.token_buffer import row_layout_for_spec
 
     if config.staging_addressing != "auto":
         return config.staging_addressing, config.eviction_policy, None
     main_specs = [spec for spec in kv_cache_specs if is_sparse_main_spec(spec)]
-    if not main_specs or any(
-        getattr(spec, "model_version", None) != "deepseek_v4" for spec in main_specs
-    ):
+    if not main_specs:
+        return "page", config.eviction_policy, None
+    is_dsv4 = all(
+        getattr(spec, "model_version", None) == "deepseek_v4" for spec in main_specs
+    )
+    is_sub64_mla = not is_dsv4 and all(
+        getattr(spec, "model_version", None) is None
+        and int(spec.storage_block_size) != 64
+        and row_layout_for_spec(spec) is not None
+        and (int(spec.storage_block_size), *row_layout_for_spec(spec))
+        in _ROW_ENGINE_LAYOUTS
+        for spec in main_specs
+    )
+    if not (is_dsv4 or is_sub64_mla):
         return "page", config.eviction_policy, None
     policy = config.eviction_policy if config.eviction_policy_explicit else "hot"
     missing = config.token_staging_missing(policy)
     if config.peer_fetch_use_tma is False:
         missing.append("UNIFIED_KV_PEER_FETCH_USE_TMA=1")
-    if any(int(spec.storage_block_size) != ROW_LAYOUT_DSV4[0] for spec in main_specs):
+    if is_dsv4 and any(
+        int(spec.storage_block_size) != ROW_LAYOUT_DSV4[0] for spec in main_specs
+    ):
         missing.append(f"UNIFIED_KV_CSA_STORAGE_PAGE_SIZE={ROW_LAYOUT_DSV4[0]}")
     if missing:
         return "page", config.eviction_policy, ", ".join(missing)
@@ -343,7 +368,12 @@ def estimate_csa_staging_reserved_bytes(
     workspace_pages, _ = worker_workspace_layout(
         geometry.capacity_pages,
         partitions,
-        _resolve_staging_units(units, partitions, c4a_specs),
+        _resolve_staging_units(
+            units,
+            partitions,
+            c4a_specs,
+            token_staging=bool(addressing and addressing.get("addressing") == "token"),
+        ),
     )
     return workspace_pages * geometry.page_bytes + scratch_bytes
 
@@ -638,23 +668,24 @@ def register_csa_staging_providers(
     # worker placement for it).
     unified_config = get_unified_kv_config() if worker_page_placement else None
     if getattr(unified_config, "token_staging", False):
-        from vllm.v1.unified_kv.token_buffer import (
-            SCALE_BYTES,
-            VALUE_BYTES,
-            row_layout_for_spec,
-        )
+        from vllm.v1.unified_kv.peer_fetch import _ROW_ENGINE_LAYOUTS
+        from vllm.v1.unified_kv.token_buffer import row_layout_for_spec
 
         # The copy engine stages the sparse main caches only (the DeepSeek
         # V4 C4 indexer caches register here too, but are never fetched).
-        if any(
-            row_layout_for_spec(group.kv_cache_spec) != (VALUE_BYTES, SCALE_BYTES)
-            for group, _, _ in layer_specs
-            if is_sparse_main_spec(group.kv_cache_spec)
-        ):
-            raise ValueError(
-                "UNIFIED_KV_STAGING_ADDRESSING=token supports DeepSeek V4 pages "
-                "only (the copy_mode 9 two-segment row engine)."
-            )
+        for group, _, _ in layer_specs:
+            if not is_sparse_main_spec(group.kv_cache_spec):
+                continue
+            token_layout = row_layout_for_spec(group.kv_cache_spec)
+            if (
+                token_layout is None
+                or (int(group.kv_cache_spec.storage_block_size), *token_layout)
+                not in _ROW_ENGINE_LAYOUTS
+            ):
+                raise ValueError(
+                    "UNIFIED_KV_STAGING_ADDRESSING=token requires a supported "
+                    "copy_mode 9 row-engine page layout."
+                )
     geometry = compute_staging_geometry(
         page_bytes=slot_bytes,
         storage_block_size=storage_block_size,
@@ -698,7 +729,10 @@ def register_csa_staging_providers(
             geometry.capacity_pages,
             config.staging_partitions,
             _resolve_staging_units(
-                config.staging_units, config.staging_partitions, staged_specs
+                config.staging_units,
+                config.staging_partitions,
+                staged_specs,
+                token_staging=geometry.token_rows,
             ),
         )
         if units * geometry.capacity_pages > workspace_pages and (

@@ -1874,12 +1874,12 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 break
 
         # Truncate full attention blocks to final hit_length (if present)
-        first_group = self.attention_groups[0]
-        if isinstance(first_group.spec, FullAttentionSpec):
-            num_blocks = hit_length // first_group.spec.block_size
-            for group_id in first_group.group_ids:
-                if (blks := hit_blocks_by_group[group_id]) is not None:
-                    del blks[num_blocks:]
+        for group in self.attention_groups:
+            if isinstance(group.spec, FullAttentionSpec):
+                num_blocks = hit_length // group.spec.block_size
+                for group_id in group.group_ids:
+                    if (blks := hit_blocks_by_group[group_id]) is not None:
+                        del blks[num_blocks:]
 
         # Uncached shared prefix detection: If any attn. group cached a longer prefix
         # than the current prefix, it is an uncached common prefix across requests:

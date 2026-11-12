@@ -178,8 +178,15 @@ COPY_MODE_ROW_MASKS = 9
 # DeepSeek V3.2 / GLM-5 fp8_ds_mla main cache), or the value rows of a page's
 # tokens followed by their scale rows (DeepSeek V4).
 ROW_LAYOUT_MLA = (64, 656, 0)
+ROW_LAYOUT_MLA_32 = (32, 656, 0)
+ROW_LAYOUT_MLA_16 = (16, 656, 0)
 ROW_LAYOUT_DSV4 = (16, 576, 8)
-_ROW_ENGINE_LAYOUTS = (ROW_LAYOUT_MLA, ROW_LAYOUT_DSV4)
+_ROW_ENGINE_LAYOUTS = (
+    ROW_LAYOUT_MLA,
+    ROW_LAYOUT_MLA_32,
+    ROW_LAYOUT_MLA_16,
+    ROW_LAYOUT_DSV4,
+)
 
 
 def row_layout_payload_bytes(row_layout: tuple[int, int, int]) -> int:
@@ -879,18 +886,23 @@ class PeerFetchSession:
         pages any other engine would copy, and the host path cannot either,
         so the pairing fails closed instead of falling back.
         """
-        if getattr(self, "_token_staging", False) and (
-            int(capabilities.get("copy_mode", 0)) != COPY_MODE_ROW_MASKS
-            or capabilities.get("staging_addressing") != "token"
-            or tuple(capabilities.get("row_layout") or ()) != ROW_LAYOUT_DSV4
-        ):
-            reason = (
-                "token-addressed staging needs the producer's copy_mode 9 "
-                f"DeepSeek V4 row engine, got capabilities {dict(capabilities)}"
-            )
-            self.mark_rejected(reason)
-            latch_connector_fault("staging_addressing", reason)
-            return
+        if getattr(self, "_token_staging", False):
+            raw_layout = tuple(capabilities.get("row_layout") or ())
+            if (
+                int(capabilities.get("copy_mode", 0)) != COPY_MODE_ROW_MASKS
+                or capabilities.get("staging_addressing") != "token"
+                or raw_layout not in _ROW_ENGINE_LAYOUTS
+                or raw_layout[0] != int(self._geometry.storage_block_size)
+                or row_layout_payload_bytes(raw_layout)
+                != int(self._geometry.payload_bytes)
+            ):
+                reason = (
+                    "token-addressed staging needs the producer's copy_mode 9 "
+                    f"matching row engine, got capabilities {dict(capabilities)}"
+                )
+                self.mark_rejected(reason)
+                latch_connector_fault("staging_addressing", reason)
+                return
         with _WRITEBACK_BINDING_LOCK:
             if self._closed:
                 raise RuntimeError("peer fetch session is closed")
@@ -2325,13 +2337,13 @@ class PeerFetchProducerHost:
         token_rows = registration.get("staging_addressing") == "token"
         if token_rows and (
             copy_mode != COPY_MODE_ROW_MASKS
-            or tuple(layout.row_layout or ()) != ROW_LAYOUT_DSV4
+            or tuple(layout.row_layout or ()) not in _ROW_ENGINE_LAYOUTS
             or not bool(registration.get("use_tma"))
         ):
             raise PeerFetchRejected(
-                "token-addressed staging needs copy_mode 9 on DeepSeek V4 pages "
-                f"with TMA; the producer resolved copy_mode {copy_mode} for "
-                f"{layout.row_layout} pages"
+                "token-addressed staging needs copy_mode 9 on a supported "
+                "row-engine layout with TMA; the producer resolved copy_mode "
+                f"{copy_mode} for {layout.row_layout} pages"
             )
         conserve_pool = bool(registration.get("conserve_pool", False))
         row_metadata_max_bytes = (

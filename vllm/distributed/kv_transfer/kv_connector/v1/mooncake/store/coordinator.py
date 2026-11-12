@@ -470,13 +470,13 @@ class MooncakeStoreCoordinator:
 
         # Truncate full-attention hit_blocks to final converged length;
         # other specs already trim themselves inside their hit logic.
-        spec0, group_ids0, _ = self.attention_groups[0]
-        if isinstance(spec0, FullAttentionSpec):
-            num_blocks = hit_length // spec0.block_size
-            for gid in group_ids0:
-                full_blks = hit_blocks_by_group[gid]
-                assert full_blks is not None
-                del full_blks[num_blocks:]
+        for spec_i, group_ids_i, _ in self.attention_groups:
+            if isinstance(spec_i, FullAttentionSpec):
+                num_blocks = hit_length // spec_i.block_size
+                for gid in group_ids_i:
+                    full_blks = hit_blocks_by_group[gid]
+                    assert full_blks is not None
+                    del full_blks[num_blocks:]
 
         return (
             tuple(blks if blks is not None else [] for blks in hit_blocks_by_group),

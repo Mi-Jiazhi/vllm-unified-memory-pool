@@ -1065,7 +1065,7 @@ def _get_kv_cache_groups_uniform_type(
 
 
 def _split_unified_kv_partial_groups(
-    spec: UniformTypeKVCacheSpecs,
+    spec: UniformTypeKVCacheSpecs | dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec] | None:
     """Give every partial-residency sparse layer its own KV cache group.
 
@@ -1077,23 +1077,31 @@ def _split_unified_kv_partial_groups(
     """
     if not get_unified_kv_config().enabled:
         return None
+    spec_map = (
+        spec.kv_cache_specs
+        if isinstance(spec, UniformTypeKVCacheSpecs)
+        else spec
+    )
+    if any(isinstance(s, SlidingWindowMLASpec) for s in spec_map.values()):
+        return None
     partial = [
         name
-        for name, layer_spec in spec.kv_cache_specs.items()
+        for name, layer_spec in spec_map.items()
         if transfer_mode_for_kv_cache_spec(layer_spec) == "partial"
     ]
     if not partial:
         return None
     partial_set = set(partial)
-    full = [name for name in spec.kv_cache_specs if name not in partial_set]
+    full = [name for name in spec_map if name not in partial_set]
     groups: list[KVCacheGroupSpec] = []
     for names in ([full] if full else []) + [[name] for name in partial]:
         sub_spec = UniformTypeKVCacheSpecs.from_specs(
-            {name: spec.kv_cache_specs[name] for name in names}
+            {name: spec_map[name] for name in names}
         )
-        assert sub_spec is not None
+        if sub_spec is None:
+            return None
         is_eagle = any(
-            getattr(spec.kv_cache_specs[name], "is_draft_layer", False)
+            getattr(spec_map[name], "is_draft_layer", False)
             for name in names
         )
         groups.append(
@@ -2336,6 +2344,8 @@ def get_kv_cache_groups(
         )
         _annotate_eagle_groups_deepseek_v4(vllm_config, kv_cache_spec, kv_cache_groups)
         return kv_cache_groups
+    elif unified_kv_groups := _split_unified_kv_partial_groups(kv_cache_spec):
+        return unified_kv_groups
 
     # Pull HiddenStateCacheSpec layers out before the general multi-group
     # path so they don't affect page-size unification or grouping.

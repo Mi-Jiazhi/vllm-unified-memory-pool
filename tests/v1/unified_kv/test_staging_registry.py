@@ -524,9 +524,14 @@ def test_token_addressing_registers_deepseek_v4_pages_only(token_staging, monkey
         )
         == 2
     )
+    # (16, 656, 0) MLA page16 also has a copy_mode 9 row engine.
     monkeypatch.setattr(token_buffer, "row_layout_for_spec", lambda spec: (656, 0))
     clear_staging_providers()
-    with pytest.raises(ValueError, match="DeepSeek V4 pages only"):
+    assert _register_token_staging(8) == 1
+    # Unsupported token layouts still fail closed.
+    monkeypatch.setattr(token_buffer, "row_layout_for_spec", lambda spec: (512, 0))
+    clear_staging_providers()
+    with pytest.raises(ValueError, match="row-engine page layout"):
         _register_token_staging(8)
 
 

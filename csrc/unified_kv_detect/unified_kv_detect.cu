@@ -33,7 +33,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include "../unified_kv_mark.cuh"
 
@@ -1234,18 +1237,52 @@ MarkArgs make_mark_args(const torch::Tensor& topk,
   return m;
 }
 
+void ensure_dynamic_smem(const void* kernel, size_t smem, int device) {
+  if (smem <= 48 * 1024) {
+    return;
+  }
+  static std::mutex mu;
+  static std::vector<std::pair<int, const void*>> configured;
+  std::lock_guard<std::mutex> lock(mu);
+  for (const auto& entry : configured) {
+    if (entry.first == device && entry.second == kernel) {
+      return;
+    }
+  }
+  int max_optin = 0;
+  TORCH_CHECK(cudaDeviceGetAttribute(
+                  &max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                  device) == cudaSuccess,
+              "failed to query opt-in shared memory limit");
+  TORCH_CHECK(smem <= static_cast<size_t>(max_optin), "detect_mark needs ",
+              smem, " bytes of shared memory (device limit ", max_optin, ")");
+  TORCH_CHECK(cudaFuncSetAttribute(
+                  kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                  max_optin) == cudaSuccess,
+              "failed to configure detect_mark dynamic shared memory");
+  configured.emplace_back(device, kernel);
+}
+
 template <bool kTokbuf>
 void launch_detect_mark(const DetectArgs& a, const TokbufArgs& tb,
                         const MarkArgs& m, int num_tokens) {
   const size_t smem = (kTokbuf ? detect_smem_bytes(tb) : 0) +
                       static_cast<size_t>(m.page_stride) * sizeof(uint32_t);
-  TORCH_CHECK(smem <= 48 * 1024, "detect_mark needs ", smem,
-              " bytes of shared memory");
+  int device = 0;
+  TORCH_CHECK(cudaGetDevice(&device) == cudaSuccess, "cudaGetDevice failed");
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if (a.width >= kWideMinWidth) {
+    ensure_dynamic_smem(
+        reinterpret_cast<const void*>(
+            &ukv_detect_mark_kernel<kTokbuf, kWideThreads>),
+        smem, device);
     ukv_detect_mark_kernel<kTokbuf, kWideThreads>
         <<<num_tokens, kWideThreads, smem, stream>>>(a, tb, m);
   } else {
+    ensure_dynamic_smem(
+        reinterpret_cast<const void*>(
+            &ukv_detect_mark_kernel<kTokbuf, kThreads>),
+        smem, device);
     ukv_detect_mark_kernel<kTokbuf, kThreads>
         <<<num_tokens, kThreads, smem, stream>>>(a, tb, m);
   }

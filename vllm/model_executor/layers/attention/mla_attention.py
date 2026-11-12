@@ -980,13 +980,25 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, vllm_config.model_config
         )
+        is_draft = _is_draft_mla_layer(self.layer_name, vllm_config)
+        block_size = vllm_config.cache_config.block_size
+        if (
+            self.use_sparse
+            and not is_draft
+            and self.attn_backend.get_name() == "FLASHMLA_SPARSE"
+        ):
+            from vllm.v1.unified_kv.config import get_unified_kv_config
+
+            ukv_cfg = get_unified_kv_config()
+            if ukv_cfg.enabled and ukv_cfg.csa_storage_page_size != 64:
+                block_size = ukv_cfg.csa_storage_page_size
         return MLAAttentionSpec(
-            block_size=vllm_config.cache_config.block_size,
+            block_size=block_size,
             num_kv_heads=1,
             head_size=self.head_size,
             dtype=kv_cache_dtype,
             cache_dtype_str=vllm_config.cache_config.cache_dtype,
-            is_draft_layer=_is_draft_mla_layer(self.layer_name, vllm_config),
+            is_draft_layer=is_draft,
         )
 
     def _decode_q_target(
