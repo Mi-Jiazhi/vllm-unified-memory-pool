@@ -617,6 +617,7 @@ class DeepseekV32IndexerCache(torch.nn.Module, AttentionLayerBase):
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
+            is_draft_layer=".mtp_block." in self.prefix,
         )  # Only has one vector instead of K + V
 
     def forward(self): ...

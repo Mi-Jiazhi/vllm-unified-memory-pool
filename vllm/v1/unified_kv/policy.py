@@ -58,6 +58,8 @@ def is_sparse_main_spec(kv_cache_spec: KVCacheSpec) -> bool:
         return True
     if not isinstance(kv_cache_spec, MLAAttentionSpec):
         return False
+    if kv_cache_spec.is_draft_layer:
+        return False
     if kv_cache_spec.model_version == "deepseek_v4":
         return kv_cache_spec.compress_ratio == 4
     return (

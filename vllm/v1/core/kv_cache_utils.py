@@ -1092,7 +1092,17 @@ def _split_unified_kv_partial_groups(
             {name: spec.kv_cache_specs[name] for name in names}
         )
         assert sub_spec is not None
-        groups.append(KVCacheGroupSpec(layer_names=names, kv_cache_spec=sub_spec))
+        is_eagle = any(
+            getattr(spec.kv_cache_specs[name], "is_draft_layer", False)
+            for name in names
+        )
+        groups.append(
+            KVCacheGroupSpec(
+                layer_names=names,
+                kv_cache_spec=sub_spec,
+                is_eagle_group=is_eagle,
+            )
+        )
     return groups
 
 

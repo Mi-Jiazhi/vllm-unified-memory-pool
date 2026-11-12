@@ -970,6 +970,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             head_size=self.head_size,
             dtype=kv_cache_dtype,
             cache_dtype_str=vllm_config.cache_config.cache_dtype,
+            is_draft_layer=".mtp_block." in self.layer_name,
         )
 
     def _decode_q_target(
