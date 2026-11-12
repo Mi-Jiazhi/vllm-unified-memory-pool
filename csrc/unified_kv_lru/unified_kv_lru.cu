@@ -8956,7 +8956,10 @@ class AdmissionWorker {
       return false;  // The host path counts tokens itself.
     }
     const int64_t offs_len = num_requests + 1;
-    const int64_t pages_cap = num_requests * width;
+    // Under MTP (num_tokens > num_requests) and smaller pages (e.g. 16 tokens),
+    // multiple query tokens of the same request can select up to `total`
+    // (num_tokens * width) distinct pages; bound by UKV_MAX_MISS_PAGES (262144).
+    const int64_t pages_cap = std::min<int64_t>(262144, total);
     // The whole-page flags (one byte per compact page) ride in the same
     // block: the miss lists never exceed pages_cap, nor the flag buffer.
     const int64_t flag_len =

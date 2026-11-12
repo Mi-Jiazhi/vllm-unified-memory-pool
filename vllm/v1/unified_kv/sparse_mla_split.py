@@ -1250,13 +1250,13 @@ class SparseMLAUnifiedKVDecoder:
         reservation = None
         front = None
         grouping = None
-        pages_cap = num_decodes * topk_indices.shape[1]
+        pages_cap = min(_MAX_GROUPING_PAGES, topk_indices.numel())
         if (
             FUSED_GROUPING
             and plan_pipeline is not None
             and ukv.worker_lru is not None
             and topk_indices.shape[0] == ukv.token_to_req.numel()
-            and pages_cap <= _MAX_GROUPING_PAGES
+            and pages_cap > 0
         ):
             from vllm.v1.unified_kv.worker_placement import _wants_token_counts
 

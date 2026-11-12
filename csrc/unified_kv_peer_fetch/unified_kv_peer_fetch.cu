@@ -5696,16 +5696,16 @@ __global__ void ukv_emit_group_pages_kernel(
   const int32_t base = offsets[request_index];
   const int32_t end = offsets[request_index + 1];
 
-  // Cache this thread's words and their popcounts. Each thread owns the words
-  // [tid, tid + blockDim, ...], i.e. a strided slice, and clears them as it
-  // reads so the all-zero invariant is restored even for ranges that emit
-  // nothing (the overflow path zeroes every offset, making end == base).
+  // Cache this thread's words and their popcounts. Each thread owns a
+  // contiguous run of kWordsPerThread words [tid*K, (tid+1)*K) so that all
+  // pages of thread t precede all pages of thread t+1, preserving ascending
+  // output order when kWordsPerThread > 1 (e.g., 512 words at 16384 pages).
   constexpr int kWordsPerThread =
-      (UKV_BITMAP_WORDS_PER_REQUEST + 255) / 256;  // 1 at 8192 pages
+      (UKV_BITMAP_WORDS_PER_REQUEST + 255) / 256;
   uint32_t mine[kWordsPerThread];
   int local = 0;
   for (int i = 0; i < kWordsPerThread; ++i) {
-    const int w = threadIdx.x + i * static_cast<int>(blockDim.x);
+    const int w = static_cast<int>(threadIdx.x) * kWordsPerThread + i;
     if (w < UKV_BITMAP_WORDS_PER_REQUEST) {
       mine[i] = words[w];
       words[w] = 0u;
@@ -5733,7 +5733,7 @@ __global__ void ukv_emit_group_pages_kernel(
 
   int32_t cursor = base + s_counts[threadIdx.x];
   for (int i = 0; i < kWordsPerThread; ++i) {
-    const int w = threadIdx.x + i * static_cast<int>(blockDim.x);
+    const int w = static_cast<int>(threadIdx.x) * kWordsPerThread + i;
     if (w >= UKV_BITMAP_WORDS_PER_REQUEST) {
       break;
     }
@@ -6602,9 +6602,11 @@ void ukv_publish_and_map(
   TORCH_CHECK(num_requests > 0 && num_requests <= UKV_MAX_BATCH_REQUESTS,
               "num_requests must be in (0, ", UKV_MAX_BATCH_REQUESTS, "]");
   TORCH_CHECK(page_stride >= 32 && page_stride % 32 == 0 &&
-                  page_stride <= UKV_MAX_PAGES_PER_REQUEST,
+                  page_stride <= UKV_MAX_PAGES_PER_REQUEST &&
+                  page_stride <= kFusedPublishThreads * 32,
               "page_stride must be a multiple of 32 in [32, ",
-              UKV_MAX_PAGES_PER_REQUEST, "]");
+              std::min(UKV_MAX_PAGES_PER_REQUEST, kFusedPublishThreads * 32),
+              "]");
   TORCH_CHECK(max_miss_pages >= 0, "max_miss_pages must be non-negative");
   TORCH_CHECK(storage_block_size > 0, "storage_block_size must be positive");
   for (const auto& [tensor, numel, name] :

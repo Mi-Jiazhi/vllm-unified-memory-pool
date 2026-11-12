@@ -43,6 +43,11 @@ def _peer_fetch_ext():
 
 
 EXT = _peer_fetch_ext()
+MAX_PAGES = (
+    int(EXT.bitmap_words_per_request() * 32)
+    if EXT is not None and hasattr(EXT, "bitmap_words_per_request")
+    else 16384
+)
 pytestmark = pytest.mark.skipif(
     CPP is None or EXT is None or not torch.cuda.is_available(),
     reason="needs both unified_kv extensions and a GPU",
@@ -231,9 +236,19 @@ DEVICE_CASES["full_page_range"] = dict(
     num_tokens=32,
     topk_width=512,
     num_requests=32,
-    max_token_index=8192 * 8,
+    max_token_index=MAX_PAGES * STORAGE_BLOCK_SIZE,
     remote_frac=0.5,
     seed=6,
+)
+DEVICE_CASES["wide_mtp_16k"] = dict(
+    # MTP k=2 (3 query tokens per request) selecting across all 16,384 pages
+    # (>8,192 pages -> kWordsPerThread > 1 and total > num_requests * width).
+    num_tokens=48,
+    topk_width=2048,
+    num_requests=16,
+    max_token_index=MAX_PAGES * STORAGE_BLOCK_SIZE,
+    remote_frac=0.75,
+    seed=7,
 )
 
 
@@ -308,6 +323,12 @@ def test_device_grouping_matches_host_grouping(name):
     host_sel, host_mis = _host_grouping(*args)
     num_requests = args[-1]
     for request in range(num_requests):
+        assert gpu_sel[request] == sorted(gpu_sel[request]), (
+            f"{name}: gpu selected unsorted at request {request}"
+        )
+        assert gpu_mis[request] == sorted(gpu_mis[request]), (
+            f"{name}: gpu miss unsorted at request {request}"
+        )
         assert gpu_sel[request] == host_sel[request], (
             f"{name}: selected diverged at request {request}\n"
             f"  gpu={gpu_sel[request][:8]}... host={host_sel[request][:8]}..."
@@ -352,7 +373,7 @@ def _reference_token_counts(pages, is_valid, token_to_request, num_requests):
     for request in range(num_requests):
         rows = (token_to_request == request) & is_valid
         flat = pages[rows].reshape(-1).to(torch.int64)
-        flat = flat[(flat >= 0) & (flat < 8192)]
+        flat = flat[(flat >= 0) & (flat < MAX_PAGES)]
         if flat.numel() == 0:
             out.append({})
             continue
