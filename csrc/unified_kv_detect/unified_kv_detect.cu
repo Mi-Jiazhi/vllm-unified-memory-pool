@@ -1242,12 +1242,11 @@ void ensure_dynamic_smem(const void* kernel, size_t smem, int device) {
     return;
   }
   static std::mutex mu;
-  static std::vector<std::pair<int, const void*>> configured;
+  static std::map<std::pair<int, const void*>, size_t> configured;
   std::lock_guard<std::mutex> lock(mu);
-  for (const auto& entry : configured) {
-    if (entry.first == device && entry.second == kernel) {
-      return;
-    }
+  auto& current = configured[{device, kernel}];
+  if (current >= smem) {
+    return;
   }
   int max_optin = 0;
   TORCH_CHECK(cudaDeviceGetAttribute(
@@ -1258,9 +1257,9 @@ void ensure_dynamic_smem(const void* kernel, size_t smem, int device) {
               smem, " bytes of shared memory (device limit ", max_optin, ")");
   TORCH_CHECK(cudaFuncSetAttribute(
                   kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                  max_optin) == cudaSuccess,
+                  static_cast<int>(smem)) == cudaSuccess,
               "failed to configure detect_mark dynamic shared memory");
-  configured.emplace_back(device, kernel);
+  current = smem;
 }
 
 template <bool kTokbuf>
