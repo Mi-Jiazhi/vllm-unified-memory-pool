@@ -64,14 +64,21 @@ _WARM_SLACK_BUDGET_MS = float(os.environ.get("UNIFIED_KV_WARM_SLACK_BUDGET_MS", 
 # while NIXL's UCX threads progress the same worker crashed in ucp_worker_arm
 # (UNIFIED_KV_WARM_READ_CHUNK=16 with the budget above: ~100 handles per wait).
 _WARM_SLACK_MAX_PIECES = int(os.environ.get("UNIFIED_KV_WARM_SLACK_MAX_PIECES", "2"))
+# When 1, full/window multi-layer KV groups whose local & remote packed strides
+# and per-layer byte offsets match transfer as 1 whole-frame descriptor per
+# block (cutting Group 0's 31x descriptor explosion + 17x SWA/compressor fan-out).
+_WARM_WHOLE_FRAME_GROUPS = (
+    os.environ.get("UNIFIED_KV_WARM_WHOLE_FRAME_GROUPS", "0") == "1"
+)
 
 
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     """Pull-specific (READ) worker logic."""
 
     # Static warm READ pieces not posted yet, per request in arrival order:
-    # (local handle, remote handle, [(local ids, remote ids), ...]).
-    _pending_warm_posts: dict[str, tuple[int, int, deque]] | None = None
+    # deque of (local handle, remote handle, local ids, remote ids) or legacy
+    # (local handle, remote handle, deque[(local ids, remote ids), ...]).
+    _pending_warm_posts: dict[str, deque | tuple[int, int, deque]] | None = None
     # Requests whose reads finished, seen between step boundaries.
     _polled_notified_req_ids: frozenset[str] = frozenset()
     _warm_posted_since_load = False
@@ -658,6 +665,41 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if producer is not None:
             negotiator.request_registration(*producer)
 
+    def _can_coalesce_group_as_whole_frames(
+        self,
+        engine_id: str,
+        remote_rank: int,
+        group_layer_names: list[str] | tuple[str, ...],
+        remote_regions: dict[str, object],
+        transfer_mode: str,
+    ) -> tuple[int, int] | None:
+        """Return ``(local_frame_handle, remote_frame_handle)`` when a multi-layer
+        full/window group occupies private whole frames with matching P/D offsets."""
+        if (
+            not _WARM_WHOLE_FRAME_GROUPS
+            or len(group_layer_names) <= 1
+            or transfer_mode not in ("full", "window")
+            or not self._packed_stride_matches.get(engine_id, False)
+        ):
+            return None
+        local_frame_handle = self.src_xfer_handles_by_block_size.get(self.block_size)
+        remote_frame_handle = (self.dst_xfer_side_handles.get(engine_id) or {}).get(
+            remote_rank
+        )
+        if local_frame_handle is None or remote_frame_handle is None:
+            return None
+        for layer_name in group_layer_names:
+            loc = self.local_packed_layer_regions.get(layer_name)
+            rem = remote_regions.get(layer_name)
+            if (
+                loc is None
+                or rem is None
+                or loc.layer_offset_bytes != rem.layer_offset_bytes
+                or loc.frame_stride_bytes != rem.frame_stride_bytes
+            ):
+                return None
+        return local_frame_handle, remote_frame_handle
+
     def _read_static_warm_blocks(self, req_id: str, meta: ReqMeta) -> None:
         assert meta.remote is not None and self.transfer_topo is not None
         engine_id = meta.remote.engine_id
@@ -681,10 +723,42 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 "handshake."
             )
 
+        frame_handles: tuple[int, int] | None = None
+        local_frame_ids: list[int] = []
+        remote_frame_ids: list[int] = []
         local_desc_ids: list[int] = []
         remote_desc_ids: list[int] = []
         for transfer in meta.static_warm_transfers:
             group = self.kv_cache_config.kv_cache_groups[transfer.namespace_id]
+            wf = self._can_coalesce_group_as_whole_frames(
+                engine_id,
+                remote_rank,
+                group.layer_names,
+                remote_regions,
+                transfer.transfer_mode,
+            )
+            if wf is not None:
+                frame_handles = wf
+                loc0 = self.local_packed_layer_regions[group.layer_names[0]]
+                rem0 = remote_regions[group.layer_names[0]]
+                for source_block, target_block in zip(
+                    transfer.source_block_ids,
+                    transfer.target_block_ids,
+                    strict=True,
+                ):
+                    if not 0 <= source_block < rem0.num_blocks:
+                        raise IndexError(
+                            f"Unified KV source block {source_block} out of range "
+                            f"for group {transfer.namespace_id}."
+                        )
+                    if not 0 <= target_block < loc0.num_blocks:
+                        raise IndexError(
+                            f"Unified KV target block {target_block} out of range "
+                            f"for group {transfer.namespace_id}."
+                        )
+                    local_frame_ids.append(target_block)
+                    remote_frame_ids.append(source_block)
+                continue
             for layer_name in group.layer_names:
                 local_region = self.local_packed_layer_regions.get(layer_name)
                 remote_region = remote_regions.get(layer_name)
@@ -716,7 +790,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         + source_block
                     )
 
-        if not local_desc_ids:
+        if not local_frame_ids and not local_desc_ids:
             self._recving_transfers[req_id] = []
             self._queue_initial_handoff_release(req_id, meta)
             return
@@ -729,39 +803,45 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     sorted(set(transfer.source_block_ids)),
                 )
         chunk = 0 if _PAGE_HASH else _WARM_READ_CHUNK
-        if 0 < chunk < len(local_desc_ids):
-            pieces = deque(
-                (
-                    local_desc_ids[start : start + chunk],
-                    remote_desc_ids[start : start + chunk],
+        all_pieces: deque[tuple[int, int, list[int], list[int]]] = deque()
+        if local_frame_ids and frame_handles is not None:
+            fh_l, fh_r = frame_handles
+            step = chunk if chunk > 0 else len(local_frame_ids)
+            for start in range(0, len(local_frame_ids), step):
+                all_pieces.append(
+                    (
+                        fh_l,
+                        fh_r,
+                        local_frame_ids[start : start + step],
+                        remote_frame_ids[start : start + step],
+                    )
                 )
-                for start in range(chunk, len(local_desc_ids), chunk)
-            )
-            if self._pending_warm_posts is None:
-                self._pending_warm_posts = {}
-            self._pending_warm_posts[req_id] = (local_handle, remote_handle, pieces)
-            register_host_slack_task(self._post_warm_slack)
-            local_desc_ids = local_desc_ids[:chunk]
-            remote_desc_ids = remote_desc_ids[:chunk]
-        handle = self.nixl_wrapper.make_prepped_xfer(
-            "READ",
-            local_handle,
-            local_desc_ids,
-            remote_handle,
-            remote_desc_ids,
-            notif_msg="",
-        )
-        self.nixl_wrapper.transfer(handle)
-        self._recving_transfers[req_id].append(handle)
+        if local_desc_ids:
+            step = chunk if chunk > 0 else len(local_desc_ids)
+            for start in range(0, len(local_desc_ids), step):
+                all_pieces.append(
+                    (
+                        local_handle,
+                        remote_handle,
+                        local_desc_ids[start : start + step],
+                        remote_desc_ids[start : start + step],
+                    )
+                )
+
         if _PAGE_HASH:
-            # Byte-level pairing with the producer's install-time dump: hash
-            # the same pages after the read lands, keyed by source block id.
-            deadline = time.perf_counter() + 30
-            while (
-                self.nixl_wrapper.check_xfer_state(handle) == "PROC"
-                and time.perf_counter() < deadline
-            ):
-                time.sleep(0.005)
+            while all_pieces:
+                lh, rh, lids, rids = all_pieces.popleft()
+                handle = self.nixl_wrapper.make_prepped_xfer(
+                    "READ", lh, lids, rh, rids, notif_msg=""
+                )
+                self.nixl_wrapper.transfer(handle)
+                self._recving_transfers[req_id].append(handle)
+                deadline = time.perf_counter() + 30
+                while (
+                    self.nixl_wrapper.check_xfer_state(handle) == "PROC"
+                    and time.perf_counter() < deadline
+                ):
+                    time.sleep(0.005)
             for transfer in meta.static_warm_transfers:
                 group = self.kv_cache_config.kv_cache_groups[transfer.namespace_id]
                 if not group.layer_names:
@@ -793,6 +873,25 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         src,
                         page_sha256(tensor, int(dst)),
                     )
+            self._queue_initial_handoff_release(req_id, meta)
+            return
+
+        lh0, rh0, lids0, rids0 = all_pieces.popleft()
+        if all_pieces:
+            if self._pending_warm_posts is None:
+                self._pending_warm_posts = {}
+            self._pending_warm_posts[req_id] = all_pieces
+            register_host_slack_task(self._post_warm_slack)
+        handle = self.nixl_wrapper.make_prepped_xfer(
+            "READ",
+            lh0,
+            lids0,
+            rh0,
+            rids0,
+            notif_msg="",
+        )
+        self.nixl_wrapper.transfer(handle)
+        self._recving_transfers[req_id].append(handle)
         self._queue_initial_handoff_release(req_id, meta)
 
     def _post_warm_slack(self) -> None:
@@ -815,10 +914,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if not self._pending_warm_posts:
             return
         req_id = next(iter(self._pending_warm_posts))
-        local_handle, remote_handle, pieces = self._pending_warm_posts[req_id]
-        local_ids, remote_ids = pieces.popleft()
-        if not pieces:
-            del self._pending_warm_posts[req_id]
+        entry = self._pending_warm_posts[req_id]
+        if isinstance(entry, tuple):
+            local_handle, remote_handle, pieces = entry
+            local_ids, remote_ids = pieces.popleft()
+            if not pieces:
+                del self._pending_warm_posts[req_id]
+        else:
+            local_handle, remote_handle, local_ids, remote_ids = entry.popleft()
+            if not entry:
+                del self._pending_warm_posts[req_id]
         self._warm_posted_since_load = True
         try:
             handle = self.nixl_wrapper.make_prepped_xfer(

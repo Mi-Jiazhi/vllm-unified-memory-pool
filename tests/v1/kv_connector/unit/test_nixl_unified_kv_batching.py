@@ -781,9 +781,7 @@ def test_initial_handoff_release_covers_full_window_and_partial_pages():
         handoff_epoch=3,
     )
 
-    NixlPullConnectorWorker._queue_initial_handoff_release(
-        worker, "local-req", meta
-    )
+    NixlPullConnectorWorker._queue_initial_handoff_release(worker, "local-req", meta)
 
     payload = worker._pending_warm_releases["local-req"]
     assert payload["pages_by_group"] == {0: (0,), 1: (0, 1), 2: (1,)}
@@ -839,9 +837,7 @@ def test_initial_handoff_without_peer_fetch_retains_partial_pages():
         ),
     )
 
-    NixlPullConnectorWorker._queue_initial_handoff_release(
-        worker, "local-req", meta
-    )
+    NixlPullConnectorWorker._queue_initial_handoff_release(worker, "local-req", meta)
 
     payload = worker._pending_warm_releases["local-req"]
     assert payload["pages_by_group"] == {1: (0,)}
@@ -1176,3 +1172,120 @@ def test_producer_polls_notifications_until_the_step_gpu_work_ends():
 
     assert torch.cuda.current_stream().query()
     assert worker._get_new_notifs() == {"req"}
+
+
+def test_static_warm_read_whole_frame_group_coalescing_and_fallback(monkeypatch):
+    from collections import defaultdict
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_worker
+
+    calls: list[tuple[int, list[int], int, list[int]]] = []
+
+    class _RecordingWrapper:
+        def make_prepped_xfer(self, op, lh, lids, rh, rids, notif_msg=""):
+            calls.append((lh, list(lids), rh, list(rids)))
+            return len(calls)
+
+        def transfer(self, handle):
+            pass
+
+    worker = object.__new__(NixlPullConnectorWorker)
+    worker._peer_fetch_negotiator = None
+    worker._archive = None
+    worker.world_size = 4
+    worker.tp_rank = 0
+    worker.block_size = 256
+    worker.transfer_topo = SimpleNamespace(
+        get_engine_info=lambda eid: SimpleNamespace(remote_tp_size=4)
+    )
+    worker.local_packed_layer_xfer_handle = 100
+    worker.remote_packed_layer_xfer_handles = {"engP": {0: 200}}
+    worker.src_xfer_handles_by_block_size = {256: 900}
+    worker.dst_xfer_side_handles = {"engP": {0: 999}}
+    worker._packed_stride_matches = {"engP": True}
+    reg_g0_a = SimpleNamespace(
+        region_ordinal=0,
+        num_blocks=1000,
+        layer_offset_bytes=0,
+        frame_stride_bytes=157248,
+    )
+    reg_g0_b = SimpleNamespace(
+        region_ordinal=1,
+        num_blocks=1000,
+        layer_offset_bytes=8640,
+        frame_stride_bytes=157248,
+    )
+    reg_csa = SimpleNamespace(
+        region_ordinal=2,
+        num_blocks=1000,
+        layer_offset_bytes=0,
+        frame_stride_bytes=157248,
+    )
+    worker.local_packed_layer_regions = {
+        "l0": reg_g0_a,
+        "l1": reg_g0_b,
+        "csa2": reg_csa,
+    }
+    worker.remote_packed_layer_regions = {
+        "engP": {0: {"l0": reg_g0_a, "l1": reg_g0_b, "csa2": reg_csa}}
+    }
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(layer_names=["l0", "l1"]),
+            SimpleNamespace(layer_names=["csa2"]),
+        ]
+    )
+    worker._recving_transfers = defaultdict(list)
+    worker._pending_warm_posts = None
+    worker._pending_warm_releases = {}
+    worker.engine_id = "engD"
+    worker.nixl_wrapper = _RecordingWrapper()
+
+    meta = SimpleNamespace(
+        remote=SimpleNamespace(engine_id="engP", request_id="r1", prefill_request_id=0),
+        request_generation=0,
+        handoff_epoch=0,
+        static_warm_transfers=(
+            SimpleNamespace(
+                namespace_id=0,
+                transfer_mode="full",
+                source_block_ids=(10, 11, 12),
+                target_block_ids=(50, 51, 52),
+                logical_page_ids=(0, 1, 2),
+            ),
+            SimpleNamespace(
+                namespace_id=1,
+                transfer_mode="partial",
+                source_block_ids=(20, 21),
+                target_block_ids=(60, 61),
+                logical_page_ids=(0, 4),
+            ),
+        ),
+    )
+
+    monkeypatch.setattr(pull_worker, "_WARM_WHOLE_FRAME_GROUPS", True)
+    monkeypatch.setattr(pull_worker, "_WARM_READ_CHUNK", 2)
+    worker._read_static_warm_blocks("req1", meta)
+    assert calls == [(900, [50, 51], 999, [10, 11])]
+    worker._post_warm_piece()
+    worker._post_warm_piece()
+    assert calls == [
+        (900, [50, 51], 999, [10, 11]),
+        (900, [52], 999, [12]),
+        (100, [2060, 2061], 200, [2020, 2021]),
+    ]
+    assert not worker._pending_warm_posts
+
+    # Fallback when packed strides differ: must expand per-layer descriptors.
+    worker._packed_stride_matches = {"engP": False}
+    calls.clear()
+    monkeypatch.setattr(pull_worker, "_WARM_READ_CHUNK", 0)
+    worker._read_static_warm_blocks("req2", meta)
+    assert calls == [
+        (
+            100,
+            [50, 51, 52, 1050, 1051, 1052, 2060, 2061],
+            200,
+            [10, 11, 12, 1010, 1011, 1012, 2020, 2021],
+        )
+    ]
