@@ -336,3 +336,11 @@ def test_token_aware_and_helper_max_inflight_selection():
     dummy.state.helper_inflight = [6, 6]
     h2, p2, d2, reason2 = proxy._select_helper_or_direct(dummy, 80_000)
     assert (h2, p2, d2, reason2) == (None, 2, 2, "token_aware")
+
+    # Circuit-breaking a dead pair routes subsequent traffic only to live pairs.
+    dummy.state.handoff_inflight_reqs = [0, 0, 0]
+    dummy.state.decode_inflight_tokens = [0, 0, 0]
+    dummy.state.prefill_inflight_tokens = [500_000, 400_000, 0]
+    dummy.state.pair_dead = [False, False, True]
+    assert proxy._token_aware_pair(dummy) == 1
+    assert proxy._least_loaded_pair(dummy) in (0, 1)

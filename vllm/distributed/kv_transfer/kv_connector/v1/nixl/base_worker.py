@@ -286,6 +286,69 @@ class NixlBaseConnectorWorker:
         """
         return region_idx < len(self._region_is_mla) and self._region_is_mla[region_idx]
 
+    @staticmethod
+    def _resolve_enable_prog_thread(kv_transfer_config: Any) -> bool:
+        """Return whether to spawn NIXL's background shared progress thread."""
+        # Consumer-only workers run short decode steps that synchronously
+        # progress UCX via get_new_notifs()/check_xfer_state() on the model
+        # thread (with an active CUDA context) while dedicated pool threads
+        # parallelize >1024-descriptor batches. Disabling NIXL's contextless
+        # shared progress thread on consumers avoids ucp_worker_arm ->
+        # uct_cuda_base_iface_event_fd_arm querying unrecorded flush/null
+        # CUevents and segfaulting in cuEventQuery under bursty handoffs.
+        default_prog_thread = not (
+            kv_transfer_config.is_kv_consumer and not kv_transfer_config.is_kv_producer
+        )
+        env_prog_thread = os.environ.get("VLLM_NIXL_ENABLE_PROG_THREAD")
+        if env_prog_thread is not None:
+            return env_prog_thread.strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+        return bool(
+            kv_transfer_config.get_from_extra_config(
+                "enable_prog_thread", default_prog_thread
+            )
+        )
+
+    @classmethod
+    def _build_nixl_agent_config(
+        cls,
+        kv_transfer_config: Any,
+        nixl_backends: list[str],
+        agent_config_cls: Any,
+    ) -> Any:
+        if agent_config_cls is None:
+            return None
+        non_ucx_backends = [b for b in nixl_backends if b != "UCX"]
+        # Configure NIXL num_threads to avoid UAR exhaustion on Mellanox NICs.
+        # Each UCX thread allocates UARs (doorbell pages) via DevX, and
+        # excessive NIXL UAR usage can exhaust NIC UAR space. This can cause
+        # components like NVSHMEM (used by DeepEP kernels) to fail during RDMA
+        # initialization with "mlx5dv_devx_alloc_uar" errors.
+        # Ref: https://network.nvidia.com/files/doc-2020/ethernet-adapters-programming-manual.pdf#page=63
+        num_threads = kv_transfer_config.get_from_extra_config("num_threads", 4)
+        enable_prog_thread = cls._resolve_enable_prog_thread(kv_transfer_config)
+        # Enable telemetry by default for NIXL 0.7.1 and above. Pass the
+        # backend list on BOTH branches: upstream nixl defaults to ["UCX"] so
+        # omitting it used to be equivalent, but downstream builds change that
+        # default (e.g. to ["Mooncake"]), which silently registers no backend
+        # and later fails register_memory with KeyError: 'UCX'.
+        if len(non_ucx_backends) > 0:
+            return agent_config_cls(
+                enable_prog_thread=enable_prog_thread,
+                backends=nixl_backends,
+                capture_telemetry=True,
+            )
+        return agent_config_cls(
+            enable_prog_thread=enable_prog_thread,
+            num_threads=num_threads,
+            backends=nixl_backends,
+            capture_telemetry=True,
+        )
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -379,35 +442,11 @@ class NixlBaseConnectorWorker:
         self._mamba_ssm_size = mamba_ssm_size
 
         # Agent.
-        non_ucx_backends = [b for b in self.nixl_backends if b != "UCX"]
-        # Configure NIXL num_threads to avoid UAR exhaustion on Mellanox NICs.
-        # Each UCX thread allocates UARs (doorbell pages) via DevX, and
-        # excessive NIXL UAR usage can exhaust NIC UAR space. This can cause
-        # components like NVSHMEM (used by DeepEP kernels) to fail during RDMA
-        # initialization with "mlx5dv_devx_alloc_uar" errors.
-        # Ref: https://network.nvidia.com/files/doc-2020/ethernet-adapters-programming-manual.pdf#page=63
-        num_threads = vllm_config.kv_transfer_config.get_from_extra_config(
-            "num_threads", 4
+        config = self._build_nixl_agent_config(
+            vllm_config.kv_transfer_config,
+            self.nixl_backends,
+            nixl_agent_config,
         )
-        if nixl_agent_config is None:
-            config = None
-        else:
-            # Enable telemetry by default for NIXL 0.7.1 and above. Pass the
-            # backend list on BOTH branches: upstream nixl defaults to
-            # ["UCX"] so omitting it used to be equivalent, but downstream
-            # builds change that default (e.g. to ["Mooncake"]), which
-            # silently registers no backend and later fails register_memory
-            # with KeyError: 'UCX'.
-            config = (
-                nixl_agent_config(backends=self.nixl_backends, capture_telemetry=True)
-                if len(non_ucx_backends) > 0
-                else nixl_agent_config(
-                    num_threads=num_threads,
-                    backends=self.nixl_backends,
-                    capture_telemetry=True,
-                )
-            )
-
         self.nixl_wrapper = nixl_wrapper_cls(str(uuid.uuid4()), config)
         # Map of engine_id -> {rank0: agent_name0, rank1: agent_name1..}.
         self._remote_agents: dict[EngineId, dict[int, str]] = defaultdict(dict)

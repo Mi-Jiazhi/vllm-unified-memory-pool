@@ -127,6 +127,7 @@ async def lifespan(app: FastAPI):
     app.state.helper_inflight = [0] * len(app.state.helpers)
     app.state.helper_inflight_tokens = [0] * len(app.state.helpers)
     app.state.helper_dead = [False] * len(app.state.helpers)
+    app.state.pair_dead = [False] * len(app.state.prefill)
     app.state.rr_counter = 0
     app.state.helper_rr_counter = 0
     app.state.think_end_ids = {}
@@ -267,13 +268,22 @@ def _estimate_prompt_tokens(req_data: dict) -> int:
     return max(1, int(chars / 3.2))
 
 
+def _live_pair_indices(app: FastAPI) -> list[int]:
+    n = len(app.state.prefill)
+    dead = getattr(app.state, "pair_dead", None)
+    if not dead:
+        return list(range(n))
+    live = [i for i in range(n) if not dead[i]]
+    return live if live else list(range(n))
+
+
 def _least_loaded_pair(app: FastAPI) -> int:
     n = len(app.state.prefill)
     start = app.state.rr_counter % n
     app.state.rr_counter += 1
     w_p = global_args.prefill_weight
     return min(
-        range(n),
+        _live_pair_indices(app),
         key=lambda i: (
             w_p * app.state.prefill_inflight[i]
             + (app.state.decode_inflight[i] if global_args.pair_decode else 0),
@@ -302,7 +312,7 @@ def _token_aware_pair(app: FastAPI) -> int:
             gate += 20_000_000.0 + 2_000_000.0 * (h_req - h_cap + 1)
         return (w_p * p_tok + d_tok + gate, p_tok, (i - start) % n)
 
-    return min(range(n), key=_cost)
+    return min(_live_pair_indices(app), key=_cost)
 
 
 def _select_helper_or_direct(
@@ -360,7 +370,12 @@ def _ensure_ledger_state(app: FastAPI) -> None:
     ):
         app.state.prefill_inflight = [0] * np
         app.state.prefill_inflight_tokens = [0] * np
+        app.state.pair_dead = [False] * np
         app.state.rr_counter = 0
+    elif (
+        getattr(app.state, "pair_dead", None) is None or len(app.state.pair_dead) != np
+    ):
+        app.state.pair_dead = [False] * np
     if (
         getattr(app.state, "decode_inflight", None) is None
         or len(app.state.decode_inflight) != nd
@@ -399,17 +414,23 @@ def _route_prefill(request: Request) -> tuple[int, int, str]:
         "x-correlation-id"
     )
     if not global_args.sticky_prefill or not session:
+        live = set(_live_pair_indices(app))
+        for _ in range(len(app.state.prefill)):
+            cand = next(app.state.prefill_iterator)
+            if cand in live:
+                return cand, d, "round_robin"
         return next(app.state.prefill_iterator), d, "round_robin"
     now = time.time()
     reason = "sticky"
-    if session not in _session_p:
+    live = set(_live_pair_indices(app))
+    if session not in _session_p or _session_p[session] not in live:
         parent = request.headers.get("x-dynamo-parent-session-id")
-        if parent in _session_p:
+        if parent in _session_p and _session_p[parent] in live:
             _session_p[session] = _session_p[parent]
             reason = "parent"
         else:
             counts = _live_sessions(len(app.state.prefill), now)
-            _session_p[session] = counts.index(min(counts))
+            _session_p[session] = min(live, key=lambda i: counts[i])
             reason = "new"
     _session_seen[session] = now
     return _session_p[session], d, reason
@@ -803,35 +824,42 @@ async def _resumable_stream(
     handoff_pending = True
     try:
         body = dict(req_data, kv_transfer_params=params, return_token_ids=True)
-        async with decode.stream(
-            "POST", api, json=body, headers=_headers(request_id)
-        ) as response:
-            await _raise_for_decode(response, request_id)
-            async for payload in _sse_payloads(response):
-                if handoff_pending:
-                    app.state.handoff_inflight_reqs[route[1]] -= 1
-                    handoff_pending = False
-                if payload == "[DONE]":
-                    if not preempted:
-                        yield _sse(payload)
-                    break
-                if preempted:
-                    continue
-                obj = json.loads(payload)
-                preempted = st.observe(obj)
-                new_ctx = (
-                    len(st.prompt_ids) if st.prompt_ids else initial_ctx_tokens
-                ) + len(st.output_ids)
-                if new_ctx != cur_d_tok:
-                    app.state.decode_inflight_tokens[route[1]] += new_ctx - cur_d_tok
-                    cur_d_tok = new_ctx
-                if not preempted or any(
-                    (c.get("delta") or {}).get("content")
-                    or (c.get("delta") or {}).get(st.reasoning_key)
-                    or c.get("text")
-                    for c in obj.get("choices") or []
-                ):
-                    yield _sse(obj)
+        try:
+            async with decode.stream(
+                "POST", api, json=body, headers=_headers(request_id)
+            ) as response:
+                await _raise_for_decode(response, request_id)
+                async for payload in _sse_payloads(response):
+                    if handoff_pending:
+                        app.state.handoff_inflight_reqs[route[1]] -= 1
+                        handoff_pending = False
+                    if payload == "[DONE]":
+                        if not preempted:
+                            yield _sse(payload)
+                        break
+                    if preempted:
+                        continue
+                    obj = json.loads(payload)
+                    preempted = st.observe(obj)
+                    new_ctx = (
+                        len(st.prompt_ids) if st.prompt_ids else initial_ctx_tokens
+                    ) + len(st.output_ids)
+                    if new_ctx != cur_d_tok:
+                        app.state.decode_inflight_tokens[route[1]] += (
+                            new_ctx - cur_d_tok
+                        )
+                        cur_d_tok = new_ctx
+                    if not preempted or any(
+                        (c.get("delta") or {}).get("content")
+                        or (c.get("delta") or {}).get(st.reasoning_key)
+                        or c.get("text")
+                        for c in obj.get("choices") or []
+                    ):
+                        yield _sse(obj)
+        except httpx.ConnectError:
+            if global_args.pair_decode and 0 <= route[1] < len(app.state.pair_dead):
+                app.state.pair_dead[route[1]] = True
+            raise
         if not preempted:
             return
         while preempted:
@@ -919,6 +947,12 @@ async def _resumable_stream(
                             if chunk is not None:
                                 yield _sse(chunk)
             except Exception as exc:
+                if (
+                    isinstance(exc, httpx.ConnectError)
+                    and global_args.pair_decode
+                    and 0 <= route[1] < len(app.state.pair_dead)
+                ):
+                    app.state.pair_dead[route[1]] = True
                 if handoff_pending:
                     app.state.handoff_inflight_reqs[route[1]] -= 1
                     handoff_pending = False
@@ -1049,7 +1083,13 @@ async def _handle(api: str, request: Request):
             _stats["pair_after_helper_s_sum"] += dt_p
         else:
             _stats["direct_prefill_s_sum"] += dt_p
-    except BaseException:
+    except BaseException as exc:
+        if (
+            isinstance(exc, httpx.ConnectError)
+            and global_args.pair_decode
+            and 0 <= route[0] < len(app.state.pair_dead)
+        ):
+            app.state.pair_dead[route[0]] = True
         app.state.prefill_inflight[route[0]] -= 1
         app.state.prefill_inflight_tokens[route[0]] -= p_ledger_tokens
         _stats["in_flight"] -= 1
@@ -1093,6 +1133,10 @@ async def _handle(api: str, request: Request):
                         app.state.handoff_inflight_reqs[route[1]] -= 1
                         handoff_pending = False
                     yield chunk
+        except httpx.ConnectError:
+            if global_args.pair_decode and 0 <= route[1] < len(app.state.pair_dead):
+                app.state.pair_dead[route[1]] = True
+            raise
         finally:
             if handoff_pending:
                 app.state.handoff_inflight_reqs[route[1]] -= 1
@@ -1126,6 +1170,7 @@ async def healthcheck(request: Request):
             "prefill_inflight_tokens": list(request.app.state.prefill_inflight_tokens),
             "decode_inflight_tokens": list(request.app.state.decode_inflight_tokens),
             "handoff_inflight_reqs": list(request.app.state.handoff_inflight_reqs),
+            "pair_dead": list(getattr(request.app.state, "pair_dead", ())),
             "helper_inflight": list(request.app.state.helper_inflight),
             "helper_inflight_tokens": list(request.app.state.helper_inflight_tokens),
         }

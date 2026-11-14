@@ -1289,3 +1289,173 @@ def test_static_warm_read_whole_frame_group_coalescing_and_fallback(monkeypatch)
             [10, 11, 12, 1010, 1011, 1012, 2020, 2021],
         )
     ]
+
+
+def test_nixl_agent_config_disables_prog_thread_for_consumer_by_default(
+    monkeypatch,
+):
+    from vllm.config import KVTransferConfig
+
+    monkeypatch.delenv("VLLM_NIXL_ENABLE_PROG_THREAD", raising=False)
+    seen: list[dict] = []
+
+    def fake_agent_config(**kwargs):
+        seen.append(kwargs)
+        return kwargs
+
+    consumer_cfg = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer")
+    producer_cfg = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_producer")
+    both_cfg = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_both")
+
+    c_res = NixlBaseConnectorWorker._build_nixl_agent_config(
+        consumer_cfg, ["UCX"], fake_agent_config
+    )
+    p_res = NixlBaseConnectorWorker._build_nixl_agent_config(
+        producer_cfg, ["UCX"], fake_agent_config
+    )
+    b_res = NixlBaseConnectorWorker._build_nixl_agent_config(
+        both_cfg, ["UCX"], fake_agent_config
+    )
+
+    assert c_res["enable_prog_thread"] is False
+    assert c_res["num_threads"] == 4
+    assert p_res["enable_prog_thread"] is True
+    assert p_res["num_threads"] == 4
+    assert b_res["enable_prog_thread"] is True
+
+    # Explicit extra_config override works in both directions.
+    consumer_opt_in = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={"enable_prog_thread": True, "num_threads": 2},
+    )
+    opt_res = NixlBaseConnectorWorker._build_nixl_agent_config(
+        consumer_opt_in, ["UCX"], fake_agent_config
+    )
+    assert opt_res["enable_prog_thread"] is True
+    assert opt_res["num_threads"] == 2
+
+    # Environment variable override takes precedence.
+    monkeypatch.setenv("VLLM_NIXL_ENABLE_PROG_THREAD", "0")
+    assert (
+        NixlBaseConnectorWorker._build_nixl_agent_config(
+            producer_cfg, ["UCX"], fake_agent_config
+        )["enable_prog_thread"]
+        is False
+    )
+    monkeypatch.setenv("VLLM_NIXL_ENABLE_PROG_THREAD", "1")
+    assert (
+        NixlBaseConnectorWorker._build_nixl_agent_config(
+            consumer_cfg, ["UCX"], fake_agent_config
+        )["enable_prog_thread"]
+        is True
+    )
+
+
+def test_nixl_consumer_config_real_two_gpu_ucx_read_and_notif(monkeypatch):
+    """End-to-end two-GPU NIXL UCX check using consumer's prog_thread=False config."""
+    import importlib
+    import os
+    import subprocess
+    import sys
+
+    if torch.version.cuda is None or torch.cuda.device_count() < 2:
+        pytest.skip("two CUDA GPUs are required")
+    try:
+        importlib.import_module("nixl._api")
+    except (ImportError, OSError) as exc:
+        pytest.skip(f"NIXL dependencies are unavailable: {exc}")
+
+    from pathlib import Path
+
+    repo_root = str(Path(__file__).resolve().parents[4])
+    script = f"""
+import sys
+sys.path.insert(0, {repo_root!r})
+import torch
+from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    NixlBaseConnectorWorker,
+)
+from vllm.distributed.nixl_utils import NixlWrapper, nixl_agent_config
+
+torch.cuda.set_device(0)
+src = torch.arange(2048 * 1024, dtype=torch.int32, device="cuda:0").view(torch.uint8)
+torch.cuda.set_device(1)
+dst = torch.zeros_like(src, device="cuda:1")
+torch.cuda.synchronize()
+
+p_cfg = NixlBaseConnectorWorker._build_nixl_agent_config(
+    KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_producer"),
+    ["UCX"],
+    nixl_agent_config,
+)
+d_cfg = NixlBaseConnectorWorker._build_nixl_agent_config(
+    KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer"),
+    ["UCX"],
+    nixl_agent_config,
+)
+assert p_cfg.enable_pthread is True and p_cfg.num_threads == 4
+assert d_cfg.enable_pthread is False and d_cfg.num_threads == 4
+
+p_agent = NixlWrapper("unit-prod", p_cfg)
+d_agent = NixlWrapper("unit-cons", d_cfg)
+p_agent.register_memory(
+    p_agent.get_reg_descs([(src.data_ptr(), src.numel(), 0, "")], "VRAM"),
+    backends=["UCX"],
+)
+d_agent.register_memory(
+    d_agent.get_reg_descs([(dst.data_ptr(), dst.numel(), 1, "")], "VRAM"),
+    backends=["UCX"],
+)
+p_name = d_agent.add_remote_agent(p_agent.get_agent_metadata())
+d_name = p_agent.add_remote_agent(d_agent.get_agent_metadata())
+
+stride = 4096
+n_blk = src.numel() // stride
+loc_regions = [(dst.data_ptr() + i * stride, stride, 1) for i in range(n_blk)]
+rem_regions = [(src.data_ptr() + i * stride, stride, 0) for i in range(n_blk)]
+lh = d_agent.prep_xfer_dlist(
+    "NIXL_INIT_AGENT",
+    d_agent.get_xfer_descs(loc_regions, "VRAM"),
+)
+rh = d_agent.prep_xfer_dlist(
+    p_name,
+    d_agent.get_xfer_descs(rem_regions, "VRAM"),
+)
+
+# Exercise both >1024 composite pool batch and <=1024 shared-worker tail batch.
+for count in (1536, 256):
+    ids = list(range(count))
+    h = d_agent.make_prepped_xfer("READ", lh, ids, rh, ids, notif_msg=b"done")
+    assert d_agent.transfer(h) in ("PROC", "DONE")
+    while (st := d_agent.check_xfer_state(h)) == "PROC":
+        pass
+    assert st == "DONE"
+    d_agent.release_xfer_handle(h)
+
+p_agent.send_notif(d_name, b"warm_ack")
+while not any(d_agent.get_new_notifs().values()):
+    pass
+assert torch.equal(src[: 1536 * stride].cpu(), dst[: 1536 * stride].cpu())
+"""
+    env = {
+        **os.environ,
+        "PYTHONPATH": (
+            f"{repo_root}:{os.environ['PYTHONPATH']}"
+            if os.environ.get("PYTHONPATH")
+            else repo_root
+        ),
+        "NIXL_BACKEND": "UCX",
+        "UNIFIED_KV_CONSERVE_POOL": "0",
+    }
+    env.pop("VLLM_NIXL_ENABLE_PROG_THREAD", None)
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
