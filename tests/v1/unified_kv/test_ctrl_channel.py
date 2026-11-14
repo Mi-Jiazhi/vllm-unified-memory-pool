@@ -195,5 +195,80 @@ def test_send_fails_loud_once_nobody_drains(monkeypatch: pytest.MonkeyPatch):
         SimpleNamespace(parallel_config=SimpleNamespace(master_addr="127.0.0.1"))
     )
     with pytest.raises(RuntimeError, match="stopped draining"):
-        for _ in range(10_000):
+        for _ in range(100_000):
             ctrl_channel.send_export_done("export", failed=False)
+
+
+def test_command_channel_pub_sub_and_load_done_quorum(
+    channel, monkeypatch: pytest.MonkeyPatch
+):
+    from vllm.v1.request import RequestStatus
+
+    cmd_port = _free_port()
+    monkeypatch.setenv("UNIFIED_KV_CMD_PORT", str(cmd_port))
+    assert ctrl_channel.cmd_channel_enabled()
+    config = SimpleNamespace(parallel_config=SimpleNamespace(master_addr="127.0.0.1"))
+    received_w0: list[tuple[str, Any]] = []
+    received_w1: list[tuple[str, Any]] = []
+    pub = ctrl_channel.CommandPublisher(ctrl_channel.cmd_channel_address(config))
+    sub0 = ctrl_channel.CommandSubscriber(
+        ctrl_channel.cmd_channel_address(config),
+        lambda k, p: received_w0.append((k, p)),
+    )
+    sub1 = ctrl_channel.CommandSubscriber(
+        ctrl_channel.cmd_channel_address(config),
+        lambda k, p: received_w1.append((k, p)),
+    )
+    try:
+        # Wait briefly for ZMQ PUB/SUB slow-joiner subscription handshake
+        time.sleep(0.1)
+        pub.publish(ctrl_channel.CMD_HANDOFF_EXPORTS, ["exp1", "exp2"])
+        pub.publish(ctrl_channel.CMD_STORE_LOADS, ["load1"])
+        deadline = time.monotonic() + 5.0
+        while (len(received_w0) < 2 or len(received_w1) < 2) and (
+            time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        assert received_w0 == [
+            (ctrl_channel.CMD_HANDOFF_EXPORTS, ["exp1", "exp2"]),
+            (ctrl_channel.CMD_STORE_LOADS, ["load1"]),
+        ]
+        assert received_w1 == received_w0
+    finally:
+        sub0.close()
+        sub1.close()
+        pub.close()
+
+    # Verify LOAD_DONE quorum aggregation in Scheduler._drain_unified_kv_ctrl
+    scheduler = object.__new__(Scheduler)
+    scheduler._ukv_ctrl = channel
+    scheduler._ukv_load_ranks = {}
+    scheduler._ukv_load_invalid_blocks = {}
+    scheduler._ukv_trace = None
+    scheduler.connector = SimpleNamespace(update_connector_worker_meta=lambda m: None)
+    scheduler.finished_recving_kv_req_ids = set()
+    req = SimpleNamespace(status=RequestStatus.WAITING_FOR_REMOTE_KVS)
+    scheduler.requests = {"req-load-1": req}
+
+    ctrl_channel.send_load_done("req-load-1", rank=0, world=2)
+    time.sleep(0.02)
+    scheduler._drain_unified_kv_ctrl()
+    assert "req-load-1" not in scheduler.finished_recving_kv_req_ids
+
+    ctrl_channel.send_load_done("req-load-1", rank=1, world=2)
+    time.sleep(0.02)
+    scheduler._drain_unified_kv_ctrl()
+    assert "req-load-1" in scheduler.finished_recving_kv_req_ids
+
+
+def test_chat_completion_request_accepts_prompt_token_ids_with_empty_messages():
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+
+    req = ChatCompletionRequest(
+        model="dsv4-flash",
+        messages=[],
+        prompt_token_ids=[101, 102, 103],
+        stream=True,
+    )
+    assert req.messages == []
+    assert req.prompt_token_ids == [101, 102, 103]

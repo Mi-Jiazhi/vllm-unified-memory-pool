@@ -232,12 +232,15 @@ class KVCacheManager:
         self.prefix_cache_stats = PrefixCacheStats()
         return stats
 
-    def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int]:
+    def get_computed_blocks(
+        self, request: Request, *, min_remaining_tokens: int = 1
+    ) -> tuple[KVCacheBlocks, int]:
         """Get the computed (cached) blocks for the request.
         Note that the computed blocks must be full.
 
         Args:
             request: The request to get the computed blocks.
+            min_remaining_tokens: Minimum tokens left uncomputed (default 1).
 
         Returns:
             A tuple containing:
@@ -261,12 +264,10 @@ class KVCacheManager:
             return self.empty_kv_cache_blocks, 0
 
         # NOTE: When all tokens hit the cache, we must recompute the last token
-        # to obtain logits. Thus, set max_cache_hit_length to prompt_length - 1.
-        # This can trigger recomputation of an entire block, rather than just
-        # the single last token, because allocate_slots() requires
-        # num_computed_tokens to be block-size aligned. Removing this limitation
-        # could slightly improve performance in the future.
-        max_cache_hit_length = request.num_tokens - 1
+        # to obtain logits. Thus, set max_cache_hit_length to prompt_length - 1
+        # (or prompt_length - min_remaining_tokens so a Unified KV producer's
+        # post-hit suffix remains longer than a decode row).
+        max_cache_hit_length = max(0, request.num_tokens - min_remaining_tokens)
         computed_blocks, num_new_computed_tokens = (
             self.coordinator.find_longest_cache_hit(
                 request.block_hashes, max_cache_hit_length

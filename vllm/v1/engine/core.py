@@ -650,6 +650,12 @@ class EngineCore:
         exports = connector.pop_pending_handoff_exports()
         if exports is None:
             return
+        ukv_cmd = getattr(self.scheduler, "_ukv_cmd", None)
+        if ukv_cmd is not None:
+            from vllm.v1.unified_kv import ctrl_channel
+
+            ukv_cmd.publish(ctrl_channel.CMD_HANDOFF_EXPORTS, exports)
+            return
         if not early:
             self.collective_rpc("submit_handoff_exports_now", args=(exports,))
             return
@@ -885,18 +891,14 @@ class EngineCore:
             from torch.profiler import ProfilerActivity, profile
 
             os.makedirs(st["dir"], exist_ok=True)
-            st["prof"] = profile(
-                activities=[ProfilerActivity.CPU], with_stack=True
-            )
+            st["prof"] = profile(activities=[ProfilerActivity.CPU], with_stack=True)
             st["prof"].start()
             logger.info(
                 "EngineCore CPU profiler started at executed step %d", st["count"]
             )
         elif st["count"] == st["warmup"] + st["steps"]:
             st["prof"].stop()
-            path = os.path.join(
-                st["dir"], f"engine_core_{os.getpid()}.trace.json.gz"
-            )
+            path = os.path.join(st["dir"], f"engine_core_{os.getpid()}.trace.json.gz")
             st["prof"].export_chrome_trace(path)
             st["done"] = True
             logger.info("EngineCore CPU profiler exported %s", path)

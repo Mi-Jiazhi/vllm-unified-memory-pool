@@ -104,6 +104,125 @@ DEFAULT_MOONCAKE_DISK_STAGING_BUFFER_BYTES = 1280 * 1024 * 1024
 _DIRECT_IO_ALIGNMENT = 4096
 _DIRECT_IO_PADDING_BYTES = 2 * _DIRECT_IO_ALIGNMENT
 
+_STORE_COALESCE_PACKED_BLOCK = os.environ.get(
+    "UNIFIED_KV_STORE_COALESCE_PACKED_BLOCK", "0"
+).strip().lower() in {"1", "true", "yes", "on"}
+_COALESCED_PREFIX_GROUP_TAG = "cprefix"
+_COALESCED_WINDOW_GROUP_TAG = "cwin"
+
+
+def _coalesced_key_prefix(key_prefix: str, tag: str, block_size: int) -> str:
+    head, sep, _ = key_prefix.rpartition("@group:")
+    assert sep == "@group:", f"unexpected Mooncake key_prefix format: {key_prefix!r}"
+    return f"{head}@group:{tag}{block_size}"
+
+
+@dataclass(frozen=True)
+class CoalescedGroupBundle:
+    """Groups sharing a block size and reachability mask coalesced under 1 key/chunk."""
+
+    bundle_id: int
+    tag: str
+    key_prefix: str
+    block_size: int
+    rep_group: int
+    member_groups: tuple[int, ...]
+    local_member_groups: tuple[int, ...]
+
+
+def _build_coalesced_bundles(
+    coord: MooncakeStoreCoordinator,
+    token_dbs: Sequence[ChunkedTokenDatabase],
+) -> tuple[tuple[CoalescedGroupBundle, ...], dict[int, CoalescedGroupBundle]]:
+    """Group ``prefix_group_ids`` and identical-spec window groups by ``block_size``.
+
+    Full-attention/C4A prefix groups all share identical full-prefix reachability,
+    so any prefix groups with equal ``block_size`` coalesce into one bundle.
+    Windowed groups coalesce only when their unwrapped ``KVCacheSpec`` is equal
+    (identical ``block_size`` and ``sliding_window``), ensuring identical
+    ``store_mask``, ``load_mask``, ``lookup_mask``, and ``SparsePageMask`` checkpoints.
+    """
+    prefix_set = set(coord.prefix_group_ids)
+    by_bucket: dict[tuple[str, Any], list[int]] = defaultdict(list)
+    for spec, group_ids, _ in coord.attention_groups:
+        is_prefix = all(gid in prefix_set for gid in group_ids)
+        if is_prefix:
+            by_bucket[("prefix", spec.block_size)].extend(group_ids)
+        else:
+            by_bucket[("window", spec)].extend(group_ids)
+
+    bundles: list[CoalescedGroupBundle] = []
+    group_to_bundle: dict[int, CoalescedGroupBundle] = {}
+    for (_, _), members in by_bucket.items():
+        if len(members) <= 1:
+            continue
+        members_sorted = tuple(sorted(members))
+        rep_group = members_sorted[0]
+        block_size = token_dbs[rep_group].block_size
+        tag = (
+            f"{_COALESCED_PREFIX_GROUP_TAG}{len(bundles)}_"
+            if rep_group in prefix_set
+            else f"{_COALESCED_WINDOW_GROUP_TAG}{len(bundles)}_"
+        )
+        key_prefix = _coalesced_key_prefix(
+            PoolKey.build_prefix(token_dbs[rep_group].metadata), tag, block_size
+        )
+        local_members = tuple(g for g in members_sorted if token_dbs[g].holds_layers)
+        bundle = CoalescedGroupBundle(
+            bundle_id=len(bundles),
+            tag=tag,
+            key_prefix=key_prefix,
+            block_size=block_size,
+            rep_group=rep_group,
+            member_groups=members_sorted,
+            local_member_groups=local_members,
+        )
+        bundles.append(bundle)
+        for g in members_sorted:
+            group_to_bundle[g] = bundle
+    return tuple(bundles), group_to_bundle
+
+
+def _prepare_coalesced_value(
+    token_databases: Sequence[ChunkedTokenDatabase],
+    member_groups: Sequence[int],
+    start: int,
+    end: int,
+    block_ids_per_group: Sequence[list[int] | dict[int, int]],
+) -> tuple[list[int], list[int], int]:
+    """Build scatter-gather ``(addrs, sizes, rep_block_id)`` across ``member_groups``.
+
+    Merges adjacent slices whose runtime physical addresses are contiguous to
+    minimize RDMA/TCP scatter-gather entries per composite key.
+    """
+    raw_addrs: list[int] = []
+    raw_sizes: list[int] = []
+    rep_block_id = 0
+    has_rep = False
+    for g_idx in member_groups:
+        db = token_databases[g_idx]
+        if not db.holds_layers:
+            continue
+        addr, size, bid = db.prepare_value(start, end, block_ids_per_group[g_idx])  # type: ignore[arg-type]
+        if not has_rep:
+            rep_block_id = bid
+            has_rep = True
+        raw_addrs.extend(addr)
+        raw_sizes.extend(size)
+
+    if len(raw_addrs) <= 1:
+        return raw_addrs, raw_sizes, rep_block_id
+
+    merged_addrs: list[int] = [raw_addrs[0]]
+    merged_sizes: list[int] = [raw_sizes[0]]
+    for addr, size in zip(raw_addrs[1:], raw_sizes[1:], strict=True):
+        if merged_addrs[-1] + merged_sizes[-1] == addr:
+            merged_sizes[-1] += size
+        else:
+            merged_addrs.append(addr)
+            merged_sizes.append(size)
+    return merged_addrs, merged_sizes, rep_block_id
+
 
 MooncakeMode = Literal["embedded", "standalone-store"]
 
@@ -493,6 +612,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         replicate_config: Any = None,
         record_operation: Callable[..., None] | None = None,
         max_keys_per_batch: int = DEFAULT_MAX_KEYS_PER_BATCH,
+        group_to_bundle: dict[int, CoalescedGroupBundle] | None = None,
     ):
         super().__init__(
             store,
@@ -514,6 +634,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self.put_step = put_step
         self.coord = coord
         self.kv_role = kv_role
+        self.group_to_bundle = group_to_bundle or {}
         self.stored_requests: defaultdict[str, int] = defaultdict(int)
         self.enable_kv_event = enable_kv_event
         # Caller always passes a non-None ReplicateConfig — see
@@ -658,7 +779,70 @@ class KVCacheStoreSendingThread(KVTransferThread):
             keys: list[str] = []
             kv_event_block_hashes: list[BlockHash] = []
             group_indices: list[int] = []
+            item_bundles: list[CoalescedGroupBundle | None] = []
+            seen_bundles: set[int] = set()
             for g_idx, db in enumerate(self.token_databases):
+                bundle = self.group_to_bundle.get(g_idx)
+                if bundle is not None:
+                    if bundle.bundle_id in seen_bundles:
+                        continue
+                    seen_bundles.add(bundle.bundle_id)
+                    if not bundle.local_member_groups:
+                        continue
+                    # Verify all local members share an identical store mask
+                    # on this step; fall back to uncoalesced per-group writes
+                    # if an export lease dropped pages asymmetrically.
+                    rep_local = bundle.local_member_groups[0]
+                    ref_mask = store_masks[rep_local]
+                    if all(
+                        store_masks[m] == ref_mask
+                        for m in bundle.local_member_groups[1:]
+                    ):
+                        rep_db = self.token_databases[rep_local]
+                        put_step_rank = (
+                            self.tp_rank + bundle.bundle_id
+                        ) % self.put_step
+                        for start, end, block_hash in rep_db.process_tokens(
+                            token_len,
+                            req_meta.block_hashes,
+                            mask_num=save_start,
+                            chunk_mask=ref_mask,
+                            put_step=self.put_step,
+                            put_step_rank=put_step_rank,
+                        ):
+                            starts.append(start)
+                            ends.append(end)
+                            keys.append(
+                                PoolKey.build_key_string(
+                                    bundle.key_prefix, block_hash.hex()
+                                )
+                            )
+                            if self.enable_kv_event:
+                                kv_event_block_hashes.append(block_hash)
+                            group_indices.append(rep_local)
+                            item_bundles.append(bundle)
+                        continue
+                    # Asymmetric mask fallback: emit individual keys for local members.
+                    for m_idx in bundle.local_member_groups:
+                        m_db = self.token_databases[m_idx]
+                        put_step_rank = (self.tp_rank + m_idx) % self.put_step
+                        for start, end, block_hash in m_db.process_tokens(
+                            token_len,
+                            req_meta.block_hashes,
+                            mask_num=save_start,
+                            chunk_mask=store_masks[m_idx],
+                            put_step=self.put_step,
+                            put_step_rank=put_step_rank,
+                        ):
+                            starts.append(start)
+                            ends.append(end)
+                            keys.append(m_db.key_for(block_hash))
+                            if self.enable_kv_event:
+                                kv_event_block_hashes.append(block_hash)
+                            group_indices.append(m_idx)
+                            item_bundles.append(None)
+                    continue
+
                 # Rotate the stride phase per group to balance load across ranks.
                 put_step_rank = (self.tp_rank + g_idx) % self.put_step
                 for start, end, block_hash in db.process_tokens(
@@ -675,6 +859,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     if self.enable_kv_event:
                         kv_event_block_hashes.append(block_hash)
                     group_indices.append(g_idx)
+                    item_bundles.append(None)
 
             if not keys:
                 stored = True
@@ -717,6 +902,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                         kv_event_block_hashes[i] for i in missing_indices
                     ]
                 group_indices = [group_indices[i] for i in missing_indices]
+                item_bundles = [item_bundles[i] for i in missing_indices]
 
             logger.debug(
                 "Storing KV cache for %d blocks (groups=%s) for request %s",
@@ -735,11 +921,20 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     maybe_convert_block_hash(bh) for bh in kv_event_block_hashes
                 ]
 
-            for idx, (s, e, g_idx) in enumerate(
-                zip(starts, ends, group_indices, strict=True)
+            for idx, (s, e, g_idx, bundle) in enumerate(
+                zip(starts, ends, group_indices, item_bundles, strict=True)
             ):
                 db = self.token_databases[g_idx]
-                addr, size, _ = db.prepare_value(s, e, block_ids_per_group[g_idx])
+                if bundle is not None:
+                    addr, size, _ = _prepare_coalesced_value(
+                        self.token_databases,
+                        bundle.local_member_groups,
+                        s,
+                        e,
+                        block_ids_per_group,
+                    )
+                else:
+                    addr, size, _ = db.prepare_value(s, e, block_ids_per_group[g_idx])
                 addrs.append(addr)
                 sizes.append(size)
 
@@ -864,6 +1059,9 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         request_queue: queue.Queue[Any] | None = None,
         max_keys_per_batch: int = DEFAULT_MAX_KEYS_PER_BATCH,
         finished_cond: threading.Condition | None = None,
+        worker_rank: int = 0,
+        world_size: int = 1,
+        group_to_bundle: dict[int, CoalescedGroupBundle] | None = None,
     ):
         super().__init__(
             store,
@@ -878,6 +1076,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         )
         # Shared by the worker's recv threads; notified on every finished load.
         self._finished_cond = finished_cond
+        self._worker_rank = worker_rank
+        self._world_size = world_size
         # _invalid_block_ids can be access by both the Worker and RecvingThread
         self._invalid_block_ids_lock = threading.Lock()
         self._invalid_block_ids: set[int] = set()
@@ -890,6 +1090,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             )
         )
         self.coord = coord
+        self.group_to_bundle = group_to_bundle or {}
 
     def _add_load_error_block_ids(self, block_ids: list[int]) -> None:
         with self._invalid_block_ids_lock:
@@ -901,7 +1102,20 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             self._invalid_block_ids.clear()
         return invalid_block_ids
 
-    def set_finished_request(self, req_id: str):
+    def set_finished_request(
+        self, req_id: str, *, invalid_blocks: tuple[int, ...] = ()
+    ):
+        if ctrl_channel.ENABLED:
+            ctrl_channel.send_load_done(
+                req_id,
+                rank=self._worker_rank,
+                world=self._world_size,
+                invalid_block_ids=invalid_blocks,
+            )
+            if self._finished_cond is not None:
+                with self._finished_cond:
+                    self._finished_cond.notify_all()
+            return
         super().set_finished_request(req_id)
         if self._finished_cond is not None:
             with self._finished_cond:
@@ -929,7 +1143,39 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         size_list: list[list[int]] = []
         key_list: list[str] = []
         block_id_list: list[int] = []
+        seen_bundles: set[int] = set()
         for g_idx, db in enumerate(self.token_databases):
+            bundle = self.group_to_bundle.get(g_idx)
+            if bundle is not None:
+                if bundle.bundle_id in seen_bundles:
+                    continue
+                seen_bundles.add(bundle.bundle_id)
+                if not bundle.local_member_groups:
+                    continue
+                rep_local = bundle.local_member_groups[0]
+                rep_db = self.token_databases[rep_local]
+                mask = load_mask_per_group[rep_local]
+                for start, end, block_hash in rep_db.process_tokens(
+                    token_len, req_meta.block_hashes, mask_num
+                ):
+                    chunk_idx = start // rep_db.block_size
+                    if chunk_idx >= len(mask) or not mask[chunk_idx]:
+                        continue
+                    addr, size, block_id = _prepare_coalesced_value(
+                        self.token_databases,
+                        bundle.local_member_groups,
+                        start,
+                        end,
+                        req_meta.block_ids,
+                    )
+                    key_list.append(
+                        PoolKey.build_key_string(bundle.key_prefix, block_hash.hex())
+                    )
+                    addr_list.append(addr)
+                    size_list.append(size)
+                    block_id_list.append(block_id)
+                continue
+
             mask = load_mask_per_group[g_idx]
             for start, end, block_hash in db.process_tokens(
                 token_len, req_meta.block_hashes, mask_num
@@ -976,7 +1222,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     # Mark every block: we skip the whole request, and the
                     # tp_rank rotation means oversized_key isn't necessarily
                     # the first block in the request's original order.
-                    self._add_load_error_block_ids(block_id_list_c)
+                    if not ctrl_channel.ENABLED:
+                        self._add_load_error_block_ids(block_id_list_c)
                     oversized_key_bytes = _estimate_disk_offload_staging_bytes(
                         size_list_c[oversized_key_index]
                     )
@@ -988,7 +1235,9 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                         oversized_key_bytes,
                         self.disk_offload_buffer_budget_bytes,
                     )
-                    self.set_finished_request(req_id)
+                    self.set_finished_request(
+                        req_id, invalid_blocks=tuple(block_id_list_c)
+                    )
                     self.request_queue.task_done()
                     return
                 load_batches = []
@@ -1025,6 +1274,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         current_batch_block_ids: list[int] = block_id_list_c
         batch_index = 0
         batch_bytes = 0
+        req_invalid_blocks: list[int] = []
         try:
             for batch_index, (
                 batch_keys,
@@ -1063,10 +1313,11 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     num_failed_keys=len(failed),
                 )
                 if failed:
-                    self._add_load_error_block_ids(
-                        [block_id for _, _, block_id in failed]
-                        + unloaded_after(batch_index)
-                    )
+                    req_invalid_blocks = [
+                        block_id for _, _, block_id in failed
+                    ] + unloaded_after(batch_index)
+                    if not ctrl_channel.ENABLED:
+                        self._add_load_error_block_ids(req_invalid_blocks)
                     logger.warning(
                         "Failed to get %d Mooncake keys from sub-batch "
                         "(batch_keys=%d, first_failures=%s)",
@@ -1076,9 +1327,9 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     )
                     break
         except Exception as e:
-            self._add_load_error_block_ids(
-                current_batch_block_ids + unloaded_after(batch_index)
-            )
+            req_invalid_blocks = current_batch_block_ids + unloaded_after(batch_index)
+            if not ctrl_channel.ENABLED:
+                self._add_load_error_block_ids(req_invalid_blocks)
             self._record_operation(
                 "load_get",
                 load_get_start,
@@ -1093,7 +1344,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 e,
             )
 
-        self.set_finished_request(req_id)
+        self.set_finished_request(req_id, invalid_blocks=tuple(req_invalid_blocks))
         self.request_queue.task_done()
 
 
@@ -1195,12 +1446,19 @@ class MooncakeStoreWorker:
 
         model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
+        self._vllm_config = vllm_config
+        self._cmd_subscriber: ctrl_channel.CommandSubscriber | None = None
+        self._export_ids_lock = threading.Lock()
 
         self.dp_rank = get_mooncake_dp_engine_index(parallel_config)
         self.tp_rank = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.pp_size = parallel_config.pipeline_parallel_size
         self.pp_rank = (parallel_config.rank // self.tp_size) % self.pp_size
+        self._world_size = getattr(
+            parallel_config, "world_size", self.tp_size * self.pp_size
+        )
+        self._worker_rank = parallel_config.rank % self._world_size
 
         self.pcp_size = get_pcp_group().world_size
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
@@ -1382,6 +1640,9 @@ class MooncakeStoreWorker:
             )
             for g_idx, g in enumerate(self._kv_cache_groups)
         ]
+        self._coalesced_bundles: tuple[CoalescedGroupBundle, ...] = ()
+        self._group_to_bundle: dict[int, CoalescedGroupBundle] = {}
+        self._bundle_lookup_prefixes: dict[int, tuple[str, ...]] = {}
         self._init_lookup_key_prefixes()
 
     def _init_lookup_key_prefixes(self) -> None:
@@ -1411,6 +1672,7 @@ class MooncakeStoreWorker:
                 for tp_rank in range(tp_count)
             )
 
+        self._stage_namespaces = stage_namespaces
         self._lookup_key_prefixes = tuple(
             tuple(
                 PoolKey.build_prefix(
@@ -1428,6 +1690,55 @@ class MooncakeStoreWorker:
                 )
             )
             for g_idx, db in enumerate(self.token_dbs)
+        )
+
+    def _init_coalesced_bundles(self) -> None:
+        """Initialize coalesced packed-block bundles once ``holds_layers`` is set."""
+        if os.environ.get(
+            "UNIFIED_KV_STORE_COALESCE_PACKED_BLOCK", "0"
+        ).strip().lower() not in {"1", "true", "yes", "on"}:
+            return
+        bundles, group_to_bundle = _build_coalesced_bundles(self.coord, self.token_dbs)
+        if not bundles:
+            return
+        bundle_prefixes: dict[int, tuple[str, ...]] = {}
+        for bundle in bundles:
+            if self.pp_size > 1:
+                pp_ranks = sorted(
+                    {
+                        r
+                        for m in bundle.member_groups
+                        for r in self._kv_cache_config.group_pp_ranks(m)
+                    }
+                )
+            else:
+                pp_ranks = list(range(self.pp_size))
+            rep_meta = self.token_dbs[bundle.rep_group].metadata
+            bundle_prefixes[bundle.bundle_id] = tuple(
+                _coalesced_key_prefix(
+                    PoolKey.build_prefix(
+                        rep_meta,
+                        tp_rank=tp_rank,
+                        pcp_rank=pcp_rank,
+                        dcp_rank=dcp_rank,
+                        pp_rank=pp_rank,
+                    ),
+                    bundle.tag,
+                    bundle.block_size,
+                )
+                for tp_rank, pcp_rank, dcp_rank in self._stage_namespaces
+                for pp_rank in pp_ranks
+            )
+        self._coalesced_bundles = bundles
+        self._group_to_bundle = group_to_bundle
+        self._bundle_lookup_prefixes = bundle_prefixes
+        logger.info(
+            "Mooncake packed-block key coalescing active: %d bundles "
+            "covering %d/%d groups (local_members=%s)",
+            len(bundles),
+            len(group_to_bundle),
+            len(self.token_dbs),
+            [list(b.local_member_groups) for b in bundles],
         )
 
     def register_cross_layers_kv_caches(self, kv_cache: torch.Tensor) -> None:
@@ -1539,6 +1850,8 @@ class MooncakeStoreWorker:
                 continue
             db.set_layer_slices(None if layer_slices is None else layer_slices[g_idx])
 
+        self._init_coalesced_bundles()
+
         # Start transfer threads
         if self.kv_role in ["kv_producer", "kv_both"]:
             ready_event_sending = threading.Event()
@@ -1555,6 +1868,7 @@ class MooncakeStoreWorker:
                 self.store_replicate_config,
                 record_operation=self._record_kv_connector_operation,
                 max_keys_per_batch=self.max_keys_per_batch,
+                group_to_bundle=self._group_to_bundle,
             )
             self.kv_send_thread.start()
 
@@ -1574,6 +1888,9 @@ class MooncakeStoreWorker:
                 request_queue=self.recv_request_queue,
                 max_keys_per_batch=self.max_keys_per_batch,
                 finished_cond=self._recv_finished_cond,
+                worker_rank=self._worker_rank,
+                world_size=self._world_size,
+                group_to_bundle=self._group_to_bundle,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
@@ -1584,6 +1901,11 @@ class MooncakeStoreWorker:
         logger.info(
             "Started %d Mooncake KV-load receive thread(s)", self.num_recv_threads
         )
+        if ctrl_channel.cmd_channel_enabled() and self._cmd_subscriber is None:
+            self._cmd_subscriber = ctrl_channel.CommandSubscriber(
+                ctrl_channel.cmd_channel_address(self._vllm_config),
+                self._handle_oob_command,
+            )
 
     def _layer_slices(
         self,
@@ -1687,12 +2009,23 @@ class MooncakeStoreWorker:
                 request.current_event = current_event
                 assert self.kv_send_thread is not None
                 if request.is_export:
-                    self._export_ids.add(request.req_id)
+                    with self._export_ids_lock:
+                        self._export_ids.add(request.req_id)
                 self.kv_send_thread.add_stored_request(request.req_id)
                 if request.handoff_of is not None:
                     self.kv_send_thread.add_priority_request(request)
                 else:
                     self.kv_send_thread.add_request(request)
+
+            if (
+                self.kv_send_thread is not None
+                and os.environ.get("UNIFIED_KV_STORE_SYNC_FINAL_PUT") == "1"
+                and any(
+                    r.can_save and r.is_last_chunk and not r.is_export
+                    for r in meta.requests
+                )
+            ):
+                self.kv_send_thread.request_queue.join()
 
         # Check completion of previously queued transfers
         done_sending = (
@@ -1751,6 +2084,15 @@ class MooncakeStoreWorker:
                     return False
                 self._recv_finished_cond.wait(remaining)
 
+    def _handle_oob_command(self, kind: str, payload: Any) -> None:
+        if kind == ctrl_channel.CMD_HANDOFF_EXPORTS:
+            self.submit_handoff_exports_now(payload)
+            return
+        if kind == ctrl_channel.CMD_STORE_LOADS:
+            self.submit_store_loads_now(payload)
+            return
+        logger.warning("Unknown out-of-band Mooncake command: %r", kind)
+
     def submit_handoff_exports_now(self, requests: Sequence[ReqMeta]) -> None:
         """Queue handoff exports ahead of every other store, out of band.
 
@@ -1759,12 +2101,43 @@ class MooncakeStoreWorker:
         that finished the prefill has completed on the device by now, so the
         copy needs no event.
         """
+        if (
+            isinstance(requests, tuple)
+            and requests
+            and not isinstance(requests[0], ReqMeta)
+        ):
+            # Unwrap MultiConnector tuple (one entry per child connector).
+            flat: list[ReqMeta] = []
+            for child in requests:
+                if child:
+                    flat.extend(child)
+            requests = flat
         if self.kv_send_thread is None:
             return
         for request in requests:
-            self._export_ids.add(request.req_id)
+            with self._export_ids_lock:
+                self._export_ids.add(request.req_id)
             self.kv_send_thread.add_stored_request(request.req_id)
             self.kv_send_thread.add_priority_request(request)
+
+    def submit_store_loads_now(self, requests: Sequence[ReqMeta]) -> None:
+        """Queue async store loads directly to the worker's recv threads."""
+        if (
+            isinstance(requests, tuple)
+            and requests
+            and not isinstance(requests[0], ReqMeta)
+        ):
+            flat: list[ReqMeta] = []
+            for child in requests:
+                if child:
+                    flat.extend(child)
+            requests = flat
+        for request in requests:
+            load_spec = request.load_spec
+            if load_spec is None or not load_spec.can_load:
+                continue
+            load_spec.token_len = load_spec.kvpool_cached_tokens
+            self.recv_request_queue.put(request)
 
     def build_connector_worker_meta(self) -> MooncakeStoreWorkerMetadata | None:
         if not self._finished_exports:
@@ -1813,9 +2186,12 @@ class MooncakeStoreWorker:
 
         # A failed put still counts as done: the scheduler only waits for the
         # send thread to stop reading the pinned blocks.
-        for export_id in tuple(self._export_ids):
+        with self._export_ids_lock:
+            export_ids = tuple(self._export_ids)
+        for export_id in export_ids:
             if self.kv_send_thread.stored_requests.get(export_id) == 0:
-                self._export_ids.discard(export_id)
+                with self._export_ids_lock:
+                    self._export_ids.discard(export_id)
                 self.kv_send_thread.delete_finished_stored_request(export_id)
                 if ctrl_channel.ENABLED:
                     continue
@@ -1916,14 +2292,32 @@ class MooncakeStoreWorker:
         """
         masks = self.coord.lookup_mask_range(start, end, group_ids)
         keys: list[str] = []
-        selected: list[tuple[int, int, Sequence[int], list[bytes]]] = []
+        selected: list[
+            tuple[tuple[int, ...], int, Sequence[int], list[bytes], int]
+        ] = []
+        group_set = set(group_ids)
+        seen_bundles: set[int] = set()
         for g_idx in group_ids:
-            spec = self._kv_cache_groups[g_idx].kv_cache_spec
+            bundle = self._group_to_bundle.get(g_idx)
+            if bundle is not None:
+                if bundle.bundle_id in seen_bundles:
+                    continue
+                seen_bundles.add(bundle.bundle_id)
+                targets = tuple(m for m in bundle.member_groups if m in group_set)
+                rep = bundle.rep_group
+                spec = self._kv_cache_groups[rep].kv_cache_spec
+                key_prefixes = self._bundle_lookup_prefixes[bundle.bundle_id]
+                mask = masks.get(rep) if rep in masks else masks[targets[0]]
+            else:
+                targets = (g_idx,)
+                spec = self._kv_cache_groups[g_idx].kv_cache_spec
+                key_prefixes = self._lookup_key_prefixes[g_idx]
+                mask = masks[g_idx]
+
             block_size = spec.block_size
             first = min(end // block_size, cdiv(start, block_size))
             last = min(end // block_size, chunks.num_chunks(spec))
             span = chunks.span(spec, first, last)
-            mask = masks[g_idx]
             indices: Sequence[int]
             if mask is None:
                 indices = range(first, last)
@@ -1932,12 +2326,14 @@ class MooncakeStoreWorker:
                 indices = [c for c in range(first, last) if mask[c - first]]
                 hashes = [span[c - first] for c in indices]
                 hexes = [h.hex() for h in hashes]
-            for key_prefix in self._lookup_key_prefixes[g_idx]:
+            for key_prefix in key_prefixes:
                 prefix = PoolKey.build_key_string(key_prefix, "")
                 keys.extend([prefix + h for h in hexes])
-            selected.append((g_idx, block_size, indices, hashes))
+            selected.append((targets, block_size, indices, hashes, len(key_prefixes)))
             if checked is not None:
-                checked[g_idx] = set(span)
+                span_set = set(span)
+                for m in targets:
+                    checked[m] = set(span_set)
 
         res = self._batch_exist(keys) if keys else []
         if res is None:
@@ -1946,8 +2342,7 @@ class MooncakeStoreWorker:
         # writes the group has it.
         runs: dict[int, int] = {}
         offset = 0
-        for g_idx, block_size, indices, hashes in selected:
-            count = len(self._lookup_key_prefixes[g_idx])
+        for targets, block_size, indices, hashes, count in selected:
             n = len(hashes)
             if count == 1:
                 found = [r == 1 for r in res[offset : offset + n]]
@@ -1957,7 +2352,7 @@ class MooncakeStoreWorker:
                     for c in range(n)
                 ]
             offset += count * n
-            present.setdefault(g_idx, set()).update(compress(hashes, found))
+            found_hashes = set(compress(hashes, found))
             if isinstance(indices, range) and indices.start == 0:
                 run = found.index(False) if False in found else n
             else:
@@ -1966,7 +2361,10 @@ class MooncakeStoreWorker:
                     if not p or c != run:
                         break
                     run += 1
-            runs[g_idx] = run * block_size
+            run_tokens = run * block_size
+            for m in targets:
+                present.setdefault(m, set()).update(found_hashes)
+                runs[m] = run_tokens
         return runs
 
     def _batch_exist(self, keys: list[str]) -> list[int] | None:
@@ -1993,17 +2391,34 @@ class MooncakeStoreWorker:
     def _lookup_all(self, token_len: int, block_hashes: Sequence[BlockHash]) -> int:
         """lookup() checking every candidate block of every group at once."""
         # Build per-(group, hash) candidate keys expanded across rank namespaces.
-        # candidate_meta stores the (group, hash_bytes) for key slice.
+        # candidate_meta stores the (targets, hash_bytes, prefix_count) per slice.
         candidate_keys: list[str] = []
-        candidate_meta: list[tuple[int, bytes]] = []
+        candidate_meta: list[tuple[tuple[int, ...], bytes, int]] = []
         lookup_masks = self.coord.lookup_mask(token_len)
+        seen_bundles: set[int] = set()
         for g_idx, db in enumerate(self.token_dbs):
-            spec_block_size = db.block_size
-            lookup_mask = lookup_masks[g_idx]
-            key_prefixes = self._lookup_key_prefixes[g_idx]
-            group_hashes = self.coord.block_hashes_for_spec(
-                block_hashes, self._kv_cache_groups[g_idx].kv_cache_spec
-            )
+            bundle = self._group_to_bundle.get(g_idx)
+            if bundle is not None:
+                if bundle.bundle_id in seen_bundles:
+                    continue
+                seen_bundles.add(bundle.bundle_id)
+                rep = bundle.rep_group
+                spec_block_size = bundle.block_size
+                lookup_mask = lookup_masks[rep]
+                key_prefixes = self._bundle_lookup_prefixes[bundle.bundle_id]
+                group_hashes = self.coord.block_hashes_for_spec(
+                    block_hashes, self._kv_cache_groups[rep].kv_cache_spec
+                )
+                targets = bundle.member_groups
+            else:
+                spec_block_size = db.block_size
+                lookup_mask = lookup_masks[g_idx]
+                key_prefixes = self._lookup_key_prefixes[g_idx]
+                group_hashes = self.coord.block_hashes_for_spec(
+                    block_hashes, self._kv_cache_groups[g_idx].kv_cache_spec
+                )
+                targets = (g_idx,)
+
             for chunk_id, h in enumerate(group_hashes):
                 start_idx = chunk_id * spec_block_size
                 if start_idx >= token_len:
@@ -2017,7 +2432,7 @@ class MooncakeStoreWorker:
                     candidate_keys.append(
                         PoolKey.build_key_string(key_prefix, hash_hex)
                     )
-                candidate_meta.append((g_idx, bytes(h)))
+                candidate_meta.append((targets, bytes(h), len(key_prefixes)))
 
         if not candidate_keys:
             return 0
@@ -2030,10 +2445,10 @@ class MooncakeStoreWorker:
         # writes the group has it.
         exists_set = set()
         offset = 0
-        for g_idx, hash_bytes in candidate_meta:
-            count = len(self._lookup_key_prefixes[g_idx])
+        for targets, hash_bytes, count in candidate_meta:
             if all(res[offset + j] == 1 for j in range(count)):
-                exists_set.add((g_idx, hash_bytes))
+                for m in targets:
+                    exists_set.add((m, hash_bytes))
             offset += count
 
         _masks, hit_length = self.coord.find_longest_cache_hit(
@@ -2050,17 +2465,31 @@ class MooncakeStoreWorker:
         keys instead of one per (group, chunk).
         """
         keys: list[str] = []
+        seen_bundles: set[int] = set()
         for g_idx in self.coord.prefix_group_ids:
-            db = self.token_dbs[g_idx]
-            hashes = self.coord.block_hashes_for_spec(
-                block_hashes, self._kv_cache_groups[g_idx].kv_cache_spec
-            )
+            bundle = self._group_to_bundle.get(g_idx)
+            if bundle is not None:
+                if bundle.bundle_id in seen_bundles:
+                    continue
+                seen_bundles.add(bundle.bundle_id)
+                rep = bundle.rep_group
+                db = self.token_dbs[rep]
+                hashes = self.coord.block_hashes_for_spec(
+                    block_hashes, self._kv_cache_groups[rep].kv_cache_spec
+                )
+                key_prefixes = self._bundle_lookup_prefixes[bundle.bundle_id]
+            else:
+                db = self.token_dbs[g_idx]
+                hashes = self.coord.block_hashes_for_spec(
+                    block_hashes, self._kv_cache_groups[g_idx].kv_cache_spec
+                )
+                key_prefixes = self._lookup_key_prefixes[g_idx]
+
             if token_len < db.block_size or not hashes:
                 continue
             hash_hex = hashes[0].hex()
             keys.extend(
-                PoolKey.build_key_string(prefix, hash_hex)
-                for prefix in self._lookup_key_prefixes[g_idx]
+                PoolKey.build_key_string(prefix, hash_hex) for prefix in key_prefixes
             )
         if not keys:
             return True
@@ -2083,6 +2512,10 @@ class MooncakeStoreWorker:
         buffers, and the connection to the master server. Idempotent so it is
         safe to call from both the explicit shutdown path and ``__del__``.
         """
+        sub = getattr(self, "_cmd_subscriber", None)
+        if sub is not None:
+            self._cmd_subscriber = None
+            sub.close()
         store = getattr(self, "store", None)
         if store is None:
             return

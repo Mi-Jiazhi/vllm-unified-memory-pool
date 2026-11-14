@@ -2493,7 +2493,15 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         if retention_interval is not None and num_prompt_tokens is not None:
             latest = (num_prompt_tokens - 1) // alignment_tokens * alignment_tokens
             prompt_end = num_prompt_tokens // alignment_tokens * alignment_tokens
-            for boundary in {latest, prompt_end}:
+            boundaries = {latest, prompt_end}
+            if (
+                os.environ.get("UNIFIED_KV_STORE_SAVE_PRE_DECODE_TAIL") == "1"
+                and num_prompt_tokens >= 4
+            ):
+                boundaries.add(
+                    (num_prompt_tokens - 4) // alignment_tokens * alignment_tokens
+                )
+            for boundary in boundaries:
                 prompt_end_block = boundary // block_size + shift
                 for i in range(
                     max(start_block, prompt_end_block - need),
