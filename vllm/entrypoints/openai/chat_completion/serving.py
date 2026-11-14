@@ -397,7 +397,7 @@ class OpenAIServingChat(OpenAIServing):
         )
 
     def get_chat_request_role(self, request: ChatCompletionRequest) -> str:
-        if request.add_generation_prompt:
+        if request.add_generation_prompt or not request.messages:
             return self.response_role
         return request.messages[-1]["role"]
 
