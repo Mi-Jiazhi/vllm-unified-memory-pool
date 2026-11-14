@@ -52,10 +52,16 @@ _HANDOFF_KEYS = (
 )
 _stats = {
     "prefill_failures": 0,
+    "helper_failures": 0,
     "missing_handoff": 0,
     "in_flight": 0,
     "ukv_resubmits": 0,
     "ukv_resubmit_aborts": 0,
+    "helper_routed": 0,
+    "direct_routed": 0,
+    "helper_prefill_s_sum": 0.0,
+    "pair_after_helper_s_sum": 0.0,
+    "direct_prefill_s_sum": 0.0,
 }
 PREEMPTED_STOP_REASON = "ukv_preempted"
 THINK_END = "</think>"
@@ -106,11 +112,26 @@ async def lifespan(app: FastAPI):
         _new_client(f"http://{host}:{port}/v1")
         for host, port in zip(global_args.decoder_hosts, global_args.decoder_ports)
     ]
+    h_hosts = getattr(global_args, "helper_prefiller_hosts", None) or []
+    h_ports = getattr(global_args, "helper_prefiller_ports", None) or []
+    app.state.helpers = [
+        _new_client(f"http://{host}:{port}/v1") for host, port in zip(h_hosts, h_ports)
+    ]
     app.state.prefill_iterator = itertools.cycle(range(len(app.state.prefill)))
     app.state.decode_iterator = itertools.cycle(range(len(app.state.decode)))
+    app.state.prefill_inflight = [0] * len(app.state.prefill)
+    app.state.decode_inflight = [0] * len(app.state.decode)
+    app.state.prefill_inflight_tokens = [0] * len(app.state.prefill)
+    app.state.decode_inflight_tokens = [0] * len(app.state.decode)
+    app.state.handoff_inflight_reqs = [0] * len(app.state.decode)
+    app.state.helper_inflight = [0] * len(app.state.helpers)
+    app.state.helper_inflight_tokens = [0] * len(app.state.helpers)
+    app.state.helper_dead = [False] * len(app.state.helpers)
+    app.state.rr_counter = 0
+    app.state.helper_rr_counter = 0
     app.state.think_end_ids = {}
     yield
-    for client in app.state.prefill + app.state.decode:
+    for client in app.state.prefill + app.state.decode + app.state.helpers:
         await client.aclose()
 
 
@@ -125,6 +146,26 @@ def parse_args():
     parser.add_argument("--prefiller-ports", type=int, nargs="+", default=[8100])
     parser.add_argument("--decoder-hosts", nargs="+", default=["127.0.0.1"])
     parser.add_argument("--decoder-ports", type=int, nargs="+", default=[8200])
+    parser.add_argument("--helper-prefiller-hosts", nargs="*", default=[])
+    parser.add_argument("--helper-prefiller-ports", type=int, nargs="*", default=[])
+    parser.add_argument(
+        "--helper-min-tokens",
+        type=int,
+        default=2048,
+        help="min estimated prompt tokens eligible for helper store-prefill",
+    )
+    parser.add_argument(
+        "--helper-hop-overhead-tokens",
+        type=int,
+        default=100000,
+        help="equivalent token cost of second-hop store load + tail chunk on pair P",
+    )
+    parser.add_argument(
+        "--helper-max-inflight",
+        type=int,
+        default=0,
+        help="max in-flight requests per helper store-prefiller (0 = unlimited)",
+    )
     parser.add_argument("--inject-thinking-high", action="store_true")
     parser.add_argument("--request-log", type=str, default=None)
     parser.add_argument(
@@ -133,6 +174,31 @@ def parse_args():
         help="native NIXL P/D: forward the handoff without the unified_kv_handoff key",
     )
     parser.add_argument("--sticky-prefill", action="store_true")
+    parser.add_argument("--least-loaded", action="store_true")
+    parser.add_argument(
+        "--token-aware-least-loaded",
+        action="store_true",
+        help="route by weighted prefill+decode context tokens and handoff gate",
+    )
+    parser.add_argument("--forward-prompt-token-ids", action="store_true")
+    parser.add_argument(
+        "--prefill-weight",
+        type=float,
+        default=2.0,
+        help="weight of prefill_inflight vs decode_inflight under --least-loaded",
+    )
+    parser.add_argument(
+        "--decode-token-soft-cap",
+        type=int,
+        default=6_000_000,
+        help="soft cap on decode_inflight_tokens per D before gate penalty",
+    )
+    parser.add_argument(
+        "--handoff-inflight-soft-cap",
+        type=int,
+        default=12,
+        help="soft cap on handoff_inflight_reqs per D before gate penalty",
+    )
     parser.add_argument("--session-ttl", type=float, default=900.0)
     parser.add_argument("--pair-decode", action="store_true")
     parser.add_argument(
@@ -168,13 +234,167 @@ def _route(request: Request) -> tuple[int, int, str]:
     return p, d, reason
 
 
+def _estimate_prompt_tokens(req_data: dict) -> int:
+    """Estimate initial prompt token count before prefill returns exact ids."""
+    ptids = req_data.get("prompt_token_ids")
+    if isinstance(ptids, list) and ptids:
+        return len(ptids)
+    prompt = req_data.get("prompt")
+    if isinstance(prompt, list) and prompt and isinstance(prompt[0], int):
+        return len(prompt)
+    if isinstance(prompt, str) and prompt:
+        return max(1, int(len(prompt) / 3.2))
+    chars = 0
+    for msg in req_data.get("messages") or ():
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            chars += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    chars += len(part["text"])
+        for tc in msg.get("tool_calls") or ():
+            if isinstance(tc, dict):
+                fn = tc.get("function") or {}
+                if isinstance(fn.get("arguments"), str):
+                    chars += len(fn["arguments"])
+                if isinstance(fn.get("name"), str):
+                    chars += len(fn["name"])
+    for tool in req_data.get("tools") or ():
+        chars += len(json.dumps(tool, ensure_ascii=False))
+    return max(1, int(chars / 3.2))
+
+
+def _least_loaded_pair(app: FastAPI) -> int:
+    n = len(app.state.prefill)
+    start = app.state.rr_counter % n
+    app.state.rr_counter += 1
+    w_p = global_args.prefill_weight
+    return min(
+        range(n),
+        key=lambda i: (
+            w_p * app.state.prefill_inflight[i]
+            + (app.state.decode_inflight[i] if global_args.pair_decode else 0),
+            app.state.prefill_inflight[i],
+            (i - start) % n,
+        ),
+    )
+
+
+def _token_aware_pair(app: FastAPI) -> int:
+    n = len(app.state.prefill)
+    start = app.state.rr_counter % n
+    app.state.rr_counter += 1
+    w_p = global_args.prefill_weight
+    d_cap = global_args.decode_token_soft_cap
+    h_cap = global_args.handoff_inflight_soft_cap
+
+    def _cost(i: int) -> tuple[float, int, int]:
+        p_tok = app.state.prefill_inflight_tokens[i]
+        d_tok = app.state.decode_inflight_tokens[i] if global_args.pair_decode else 0
+        h_req = app.state.handoff_inflight_reqs[i] if global_args.pair_decode else 0
+        gate = 0.0
+        if d_cap > 0 and d_tok > d_cap:
+            gate += 20_000_000.0 + 8.0 * (d_tok - d_cap)
+        if h_cap > 0 and h_req >= h_cap:
+            gate += 20_000_000.0 + 2_000_000.0 * (h_req - h_cap + 1)
+        return (w_p * p_tok + d_tok + gate, p_tok, (i - start) % n)
+
+    return min(range(n), key=_cost)
+
+
+def _select_helper_or_direct(
+    app: FastAPI, est_tokens: int
+) -> tuple[int | None, int, int, str]:
+    """Return ``(helper_idx | None, p_idx, d_idx, reason)``."""
+    best_p = _token_aware_pair(app)
+    best_d = best_p if global_args.pair_decode else next(app.state.decode_iterator)
+    m = len(app.state.helpers)
+    max_h = getattr(global_args, "helper_max_inflight", 0)
+    live_helpers = [
+        h
+        for h in range(m)
+        if not app.state.helper_dead[h]
+        and (max_h <= 0 or app.state.helper_inflight[h] < max_h)
+    ]
+    if not live_helpers or est_tokens < getattr(global_args, "helper_min_tokens", 2048):
+        return None, best_p, best_d, "token_aware"
+
+    start_h = app.state.helper_rr_counter % m
+    app.state.helper_rr_counter += 1
+    best_h = min(
+        live_helpers,
+        key=lambda h: (
+            app.state.helper_inflight_tokens[h],
+            app.state.helper_inflight[h],
+            (h - start_h) % m,
+        ),
+    )
+
+    # Compare pure prefill queue cost on best_p (74/78 SMs ~= 0.95x) vs best_h
+    # (78/78 SMs = 1.00x + 2-hop store round-trip overhead). Note: decode soft-cap
+    # gating is already applied inside _token_aware_pair() when choosing best_p
+    # (and re-evaluated after helper finishes); adding a 20M decode gate here would
+    # starve P0..P2 whenever all 3 Ds simultaneously exceed decode_token_soft_cap.
+    pair_prefill_cost = app.state.prefill_inflight_tokens[best_p] / 0.95
+    helper_prefill_cost = app.state.helper_inflight_tokens[best_h] + getattr(
+        global_args, "helper_hop_overhead_tokens", 100000
+    )
+    if helper_prefill_cost < pair_prefill_cost:
+        return best_h, best_p, best_d, f"helper_{best_h}"
+    return None, best_p, best_d, "token_aware"
+
+
+def _ensure_ledger_state(app: FastAPI) -> None:
+    """Initialize per-pair/helper counters when tests bypass lifespan."""
+    np = len(getattr(app.state, "prefill", ()))
+    nd = len(getattr(app.state, "decode", ()))
+    if not hasattr(app.state, "helpers"):
+        app.state.helpers = []
+    nh = len(app.state.helpers)
+    if (
+        getattr(app.state, "prefill_inflight", None) is None
+        or len(app.state.prefill_inflight) != np
+    ):
+        app.state.prefill_inflight = [0] * np
+        app.state.prefill_inflight_tokens = [0] * np
+        app.state.rr_counter = 0
+    if (
+        getattr(app.state, "decode_inflight", None) is None
+        or len(app.state.decode_inflight) != nd
+    ):
+        app.state.decode_inflight = [0] * nd
+        app.state.decode_inflight_tokens = [0] * nd
+        app.state.handoff_inflight_reqs = [0] * nd
+    if (
+        getattr(app.state, "helper_inflight", None) is None
+        or len(app.state.helper_inflight) != nh
+    ):
+        app.state.helper_inflight = [0] * nh
+        app.state.helper_inflight_tokens = [0] * nh
+        app.state.helper_dead = [False] * nh
+        app.state.helper_rr_counter = 0
+
+
 def _route_prefill(request: Request) -> tuple[int, int, str]:
     app = request.app
     pinned = request.headers.get("x-pd-route")
     if pinned:
+        if ":" in pinned:
+            _, pd = pinned.split(":", 1)
+            p, d = (int(v) for v in pd.split(","))
+            return p, d, "pinned"
         p, d = (int(v) for v in pinned.split(","))
         return p, d, "pinned"
     d = next(app.state.decode_iterator)
+    if getattr(global_args, "token_aware_least_loaded", False):
+        p = _token_aware_pair(app)
+        return p, d, "token_aware"
+    if getattr(global_args, "least_loaded", False):
+        p = _least_loaded_pair(app)
+        return p, d, "least_loaded"
     session = request.headers.get("x-dynamo-session-id") or request.headers.get(
         "x-correlation-id"
     )
@@ -202,7 +422,7 @@ def _headers(request_id: str) -> dict:
     }
 
 
-def _prefill_payload(req_data: dict) -> dict:
+def _prefill_payload(req_data: dict, api: str = "") -> dict:
     payload = req_data.copy()
     payload["kv_transfer_params"] = {
         "do_remote_decode": True,
@@ -216,14 +436,67 @@ def _prefill_payload(req_data: dict) -> dict:
     payload["max_tokens"] = 1
     if "max_completion_tokens" in payload:
         payload["max_completion_tokens"] = 1
+    if (
+        getattr(global_args, "forward_prompt_token_ids", False)
+        and api == "/chat/completions"
+    ):
+        payload["return_token_ids"] = True
     payload.pop("stream_options", None)
     payload.pop("min_tokens", None)
     payload.pop("min_completion_tokens", None)
     return payload
 
 
+def _helper_prefill_payload(req_data: dict, api: str = "") -> dict:
+    payload = req_data.copy()
+    payload.pop("kv_transfer_params", None)
+    payload["stream"] = False
+    payload["max_tokens"] = 1
+    if "max_completion_tokens" in payload:
+        payload["max_completion_tokens"] = 1
+    if api == "/chat/completions":
+        payload["return_token_ids"] = True
+    payload.pop("stream_options", None)
+    payload.pop("min_tokens", None)
+    payload.pop("min_completion_tokens", None)
+    return payload
+
+
+async def _helper_prefill_ex(
+    client: httpx.AsyncClient, api: str, req_data: dict, request_id: str
+) -> tuple[list[int] | None, int | None]:
+    response = await client.post(
+        api,
+        json=_helper_prefill_payload(req_data, api),
+        headers=_headers(f"{request_id}-h"),
+    )
+    body = await response.aread()
+    if response.is_error:
+        _stats["helper_failures"] += 1
+        print(
+            f"Helper prefill request {request_id} failed: HTTP {response.status_code}: "
+            f"{body[:400]!r}",
+            flush=True,
+        )
+        response.raise_for_status()
+    resp_json = response.json()
+    ptids = resp_json.get("prompt_token_ids")
+    usage = resp_json.get("usage") or {}
+    exact_tokens = (
+        len(ptids)
+        if isinstance(ptids, list) and ptids
+        else (usage.get("prompt_tokens") if isinstance(usage, dict) else None)
+    )
+    return ptids, exact_tokens
+
+
 def _write_request_log(
-    api: str, req_data: dict, request_id: str, request: Request, route: tuple
+    api: str,
+    req_data: dict,
+    request_id: str,
+    request: Request,
+    route: tuple,
+    helper_index: int | None = None,
 ) -> None:
     messages = req_data.get("messages") or []
     summary = {
@@ -232,6 +505,7 @@ def _write_request_log(
         "session": request.headers.get("x-dynamo-session-id")
         or request.headers.get("x-correlation-id"),
         "parent_session": request.headers.get("x-dynamo-parent-session-id"),
+        "helper_index": helper_index,
         "prefill_index": route[0],
         "decode_index": route[1],
         "route": route[2],
@@ -252,9 +526,11 @@ def _write_request_log(
         sink.write(json.dumps(summary, ensure_ascii=False) + "\n")
 
 
-async def _prefill(client: httpx.AsyncClient, api: str, req_data: dict, request_id):
+async def _prefill_ex(
+    client: httpx.AsyncClient, api: str, req_data: dict, request_id: str
+) -> tuple[dict, list[int] | None, int | None]:
     response = await client.post(
-        api, json=_prefill_payload(req_data), headers=_headers(request_id)
+        api, json=_prefill_payload(req_data, api), headers=_headers(request_id)
     )
     body = await response.aread()
     if response.is_error:
@@ -265,7 +541,8 @@ async def _prefill(client: httpx.AsyncClient, api: str, req_data: dict, request_
             flush=True,
         )
         response.raise_for_status()
-    params = response.json().get("kv_transfer_params") or {}
+    resp_json = response.json()
+    params = resp_json.get("kv_transfer_params") or {}
     required = _HANDOFF_KEYS
     if global_args.no_require_unified_kv_handoff:
         required = tuple(key for key in _HANDOFF_KEYS if key != "unified_kv_handoff")
@@ -276,6 +553,18 @@ async def _prefill(client: httpx.AsyncClient, api: str, req_data: dict, request_
             f"Prefill request {request_id} has no usable KV handoff: "
             f"missing={missing!r}"
         )
+    ptids = resp_json.get("prompt_token_ids")
+    usage = resp_json.get("usage") or {}
+    exact_tokens = (
+        len(ptids)
+        if isinstance(ptids, list) and ptids
+        else (usage.get("prompt_tokens") if isinstance(usage, dict) else None)
+    )
+    return params, ptids, exact_tokens
+
+
+async def _prefill(client: httpx.AsyncClient, api: str, req_data: dict, request_id):
+    params, _, _ = await _prefill_ex(client, api, req_data, request_id)
     return params
 
 
@@ -498,12 +787,20 @@ class _Resume:
 
 
 async def _resumable_stream(
-    app: FastAPI, api: str, req_data: dict, request_id: str, route: tuple, params: dict
+    app: FastAPI,
+    api: str,
+    req_data: dict,
+    request_id: str,
+    route: tuple,
+    params: dict,
+    initial_ctx_tokens: int,
 ):
     prefill = app.state.prefill[route[0]]
     decode = app.state.decode[route[1]]
     st = _Resume(api, req_data)
     preempted = False
+    cur_d_tok = initial_ctx_tokens
+    handoff_pending = True
     try:
         body = dict(req_data, kv_transfer_params=params, return_token_ids=True)
         async with decode.stream(
@@ -511,6 +808,9 @@ async def _resumable_stream(
         ) as response:
             await _raise_for_decode(response, request_id)
             async for payload in _sse_payloads(response):
+                if handoff_pending:
+                    app.state.handoff_inflight_reqs[route[1]] -= 1
+                    handoff_pending = False
                 if payload == "[DONE]":
                     if not preempted:
                         yield _sse(payload)
@@ -519,6 +819,12 @@ async def _resumable_stream(
                     continue
                 obj = json.loads(payload)
                 preempted = st.observe(obj)
+                new_ctx = (
+                    len(st.prompt_ids) if st.prompt_ids else initial_ctx_tokens
+                ) + len(st.output_ids)
+                if new_ctx != cur_d_tok:
+                    app.state.decode_inflight_tokens[route[1]] += new_ctx - cur_d_tok
+                    cur_d_tok = new_ctx
                 if not preempted or any(
                     (c.get("delta") or {}).get("content")
                     or (c.get("delta") or {}).get(st.reasoning_key)
@@ -557,7 +863,28 @@ async def _resumable_stream(
                     )
                     st.start_resume(think_end_id)
                 cont = st.continuation(req_data)
-                cparams = await _prefill(prefill, "/completions", cont, rid)
+                cont_tok = len(cont["prompt"])
+                app.state.decode_inflight[route[1]] -= 1
+                app.state.decode_inflight_tokens[route[1]] -= cur_d_tok
+                cur_d_tok = 0
+                app.state.prefill_inflight[route[0]] += 1
+                app.state.prefill_inflight_tokens[route[0]] += cont_tok
+                try:
+                    cparams, _, exact_ctok = await _prefill_ex(
+                        prefill, "/completions", cont, rid
+                    )
+                    new_d_tok = exact_ctok if exact_ctok else cont_tok
+                except BaseException:
+                    new_d_tok = cont_tok
+                    raise
+                finally:
+                    app.state.prefill_inflight[route[0]] -= 1
+                    app.state.prefill_inflight_tokens[route[0]] -= cont_tok
+                    app.state.decode_inflight[route[1]] += 1
+                    app.state.decode_inflight_tokens[route[1]] += new_d_tok
+                    cur_d_tok = new_d_tok
+                app.state.handoff_inflight_reqs[route[1]] += 1
+                handoff_pending = True
                 record["prefill_s"] = round(time.monotonic() - t0, 3)
                 async with decode.stream(
                     "POST",
@@ -567,6 +894,9 @@ async def _resumable_stream(
                 ) as response:
                     await _raise_for_decode(response, rid)
                     async for payload in _sse_payloads(response):
+                        if handoff_pending:
+                            app.state.handoff_inflight_reqs[route[1]] -= 1
+                            handoff_pending = False
                         if payload == "[DONE]":
                             break
                         for choice in json.loads(payload).get("choices") or []:
@@ -580,9 +910,18 @@ async def _resumable_stream(
                                     choice, finish_reason=None, stop_reason=None
                                 )
                             chunk = st.convert(choice)
+                            new_ctx = len(st.prompt_ids) + len(st.output_ids)
+                            if new_ctx > cur_d_tok:
+                                app.state.decode_inflight_tokens[route[1]] += (
+                                    new_ctx - cur_d_tok
+                                )
+                                cur_d_tok = new_ctx
                             if chunk is not None:
                                 yield _sse(chunk)
             except Exception as exc:
+                if handoff_pending:
+                    app.state.handoff_inflight_reqs[route[1]] -= 1
+                    handoff_pending = False
                 record["error"] = f"{type(exc).__name__}: {exc}"
                 _stats["ukv_resubmit_aborts"] += 1
                 yield _sse(st.final("abort", PREEMPTED_STOP_REASON))
@@ -594,7 +933,26 @@ async def _resumable_stream(
             yield _sse(st.usage_chunk())
         yield _sse("[DONE]")
     finally:
+        if handoff_pending:
+            app.state.handoff_inflight_reqs[route[1]] -= 1
+        app.state.decode_inflight_tokens[route[1]] -= cur_d_tok
+        app.state.decode_inflight[route[1]] -= 1
         _stats["in_flight"] -= 1
+
+
+def _decode_req_data(
+    req_data: dict, api: str, prompt_token_ids: list[int] | None
+) -> dict:
+    if (
+        not getattr(global_args, "forward_prompt_token_ids", False)
+        or api != "/chat/completions"
+        or not prompt_token_ids
+        or req_data.get("echo")
+    ):
+        return req_data
+    out = dict(req_data, prompt_token_ids=prompt_token_ids)
+    out["messages"] = []
+    return out
 
 
 async def _handle(api: str, request: Request):
@@ -604,31 +962,120 @@ async def _handle(api: str, request: Request):
         kwargs = req_data.setdefault("chat_template_kwargs", {})
         kwargs["thinking"] = True
         kwargs["reasoning_effort"] = "high"
-    route = _route(request)
-    if global_args.request_log:
-        _write_request_log(api, req_data, request_id, request, route)
+    est_tokens = _estimate_prompt_tokens(req_data)
+    app = request.app
+    _ensure_ledger_state(app)
+    pinned = request.headers.get("x-pd-route")
+    helper_idx: int | None = None
+    pinned_pair: tuple[int, int] | None = None
+    if pinned and ":" in pinned:
+        h_part, pd_part = pinned.split(":", 1)
+        helper_idx = int(h_part.lstrip("hH"))
+        p_pin, d_pin = (int(v) for v in pd_part.split(","))
+        pinned_pair = (p_pin, d_pin)
+        route = (p_pin, d_pin, f"pinned_h{helper_idx}")
+    elif (
+        not pinned
+        and getattr(global_args, "token_aware_least_loaded", False)
+        and app.state.helpers
+    ):
+        helper_idx, p_sel, d_sel, reason = _select_helper_or_direct(app, est_tokens)
+        route = (p_sel, d_sel, reason)
+    else:
+        route = _route(request)
 
     _stats["in_flight"] += 1
+    helper_ptids: list[int] | None = None
+    helper_exact_tokens: int | None = None
+    if helper_idx is not None:
+        orig_h = helper_idx
+        _stats["helper_routed"] += 1
+        app.state.helper_inflight[orig_h] += 1
+        app.state.helper_inflight_tokens[orig_h] += est_tokens
+        t_h0 = time.monotonic()
+        try:
+            helper_ptids, helper_exact_tokens = await _helper_prefill_ex(
+                app.state.helpers[orig_h], api, req_data, request_id
+            )
+            _stats["helper_prefill_s_sum"] += time.monotonic() - t_h0
+        except httpx.HTTPError as exc:
+            # Helper is purely a cache-warming accelerator: on helper HTTP/500
+            # or ConnectError, transparently fall back to direct pair prefill!
+            if isinstance(exc, httpx.ConnectError):
+                app.state.helper_dead[orig_h] = True
+            if pinned_pair is not None:
+                _stats["in_flight"] -= 1
+                raise
+            helper_idx = None
+        except BaseException:
+            _stats["in_flight"] -= 1
+            raise
+        finally:
+            app.state.helper_inflight[orig_h] -= 1
+            app.state.helper_inflight_tokens[orig_h] -= est_tokens
+        # Re-select freshest least-loaded pair after helper finishes prefill!
+        if pinned_pair is None:
+            p_fresh = _token_aware_pair(app)
+            d_fresh = p_fresh if global_args.pair_decode else route[1]
+            route = (
+                (p_fresh, d_fresh, f"helper_{helper_idx}")
+                if helper_idx is not None
+                else (p_fresh, d_fresh, "helper_fallback")
+            )
+    else:
+        _stats["direct_routed"] += 1
+
+    if global_args.request_log:
+        _write_request_log(api, req_data, request_id, request, route, helper_idx)
+
+    p_req_data = (
+        _decode_req_data(req_data, api, helper_ptids) if helper_ptids else req_data
+    )
+    known_tokens = helper_exact_tokens if helper_exact_tokens else est_tokens
+    # A helper-warmed prompt hits in Shared Mooncake Store up to ~all blocks,
+    # costing only RDMA load + <256-token tail on the pair prefiller.
+    p_ledger_tokens = (
+        min(known_tokens, 8192) if helper_idx is not None else known_tokens
+    )
+    app.state.prefill_inflight[route[0]] += 1
+    app.state.prefill_inflight_tokens[route[0]] += p_ledger_tokens
+    t_p0 = time.monotonic()
     try:
-        params = await _prefill(
-            request.app.state.prefill[route[0]], api, req_data, request_id
+        params, prompt_token_ids, exact_tokens = await _prefill_ex(
+            app.state.prefill[route[0]], api, p_req_data, request_id
         )
-    except Exception:
+        dt_p = time.monotonic() - t_p0
+        if helper_idx is not None:
+            _stats["pair_after_helper_s_sum"] += dt_p
+        else:
+            _stats["direct_prefill_s_sum"] += dt_p
+    except BaseException:
+        app.state.prefill_inflight[route[0]] -= 1
+        app.state.prefill_inflight_tokens[route[0]] -= p_ledger_tokens
         _stats["in_flight"] -= 1
         raise
+    final_ptids = prompt_token_ids or helper_ptids
+    ctx_tokens = exact_tokens or helper_exact_tokens or est_tokens
+    app.state.prefill_inflight[route[0]] -= 1
+    app.state.prefill_inflight_tokens[route[0]] -= p_ledger_tokens
+    app.state.decode_inflight[route[1]] += 1
+    app.state.decode_inflight_tokens[route[1]] += ctx_tokens
+    app.state.handoff_inflight_reqs[route[1]] += 1
+    d_req = _decode_req_data(req_data, api, final_ptids)
     if (
         req_data.get("stream")
         and global_args.ukv_max_resubmits > 0
         and (req_data.get("n") or 1) == 1
     ):
         return StreamingResponse(
-            _resumable_stream(request.app, api, req_data, request_id, route, params),
+            _resumable_stream(app, api, d_req, request_id, route, params, ctx_tokens),
             media_type="text/event-stream",
         )
-    decode_data = dict(req_data, kv_transfer_params=params)
-    decode = request.app.state.decode[route[1]]
+    decode_data = dict(d_req, kv_transfer_params=params)
+    decode = app.state.decode[route[1]]
 
     async def generate_stream():
+        handoff_pending = True
         try:
             async with decode.stream(
                 "POST", api, json=decode_data, headers=_headers(request_id)
@@ -642,8 +1089,15 @@ async def _handle(api: str, request: Request):
                     )
                 response.raise_for_status()
                 async for chunk in response.aiter_bytes():
+                    if handoff_pending:
+                        app.state.handoff_inflight_reqs[route[1]] -= 1
+                        handoff_pending = False
                     yield chunk
         finally:
+            if handoff_pending:
+                app.state.handoff_inflight_reqs[route[1]] -= 1
+            app.state.decode_inflight_tokens[route[1]] -= ctx_tokens
+            app.state.decode_inflight[route[1]] -= 1
             _stats["in_flight"] -= 1
 
     return StreamingResponse(generate_stream(), media_type="text/event-stream")
@@ -660,10 +1114,21 @@ async def handle_chat_completions(request: Request):
 
 
 @app.get("/healthcheck")
-async def healthcheck():
-    counts = _live_sessions(len(app.state.prefill), time.time())
+async def healthcheck(request: Request):
+    counts = _live_sessions(len(request.app.state.prefill), time.time())
     return JSONResponse(
-        content={"status": "ok", **_stats, "live_sessions_per_prefill": counts}
+        content={
+            "status": "ok",
+            **_stats,
+            "live_sessions_per_prefill": counts,
+            "prefill_inflight": list(request.app.state.prefill_inflight),
+            "decode_inflight": list(request.app.state.decode_inflight),
+            "prefill_inflight_tokens": list(request.app.state.prefill_inflight_tokens),
+            "decode_inflight_tokens": list(request.app.state.decode_inflight_tokens),
+            "handoff_inflight_reqs": list(request.app.state.handoff_inflight_reqs),
+            "helper_inflight": list(request.app.state.helper_inflight),
+            "helper_inflight_tokens": list(request.app.state.helper_inflight_tokens),
+        }
     )
 
 

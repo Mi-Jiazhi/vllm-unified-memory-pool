@@ -303,3 +303,36 @@ def test_resubmit_limit_aborts(want_token_ids):
     with_ids = [ch for c in chunks for ch in c["choices"] if "token_ids" in ch]
     assert bool(with_ids) == want_token_ids
     assert ("prompt_token_ids" in chunks[0]) == want_token_ids
+
+
+def test_token_aware_and_helper_max_inflight_selection():
+    proxy.global_args = argparse.Namespace(
+        pair_decode=True,
+        prefill_weight=2.0,
+        decode_token_soft_cap=6_000_000,
+        handoff_inflight_soft_cap=12,
+        helper_min_tokens=2048,
+        helper_hop_overhead_tokens=100_000,
+        helper_max_inflight=6,
+    )
+    dummy = FastAPI()
+    dummy.state.prefill = [0, 1, 2]
+    dummy.state.decode = [0, 1, 2]
+    dummy.state.helpers = [0, 1]
+    proxy._ensure_ledger_state(dummy)
+
+    # Gate pair 0 via handoff_inflight_reqs >= 12 and pair 1 via decode_token_soft_cap.
+    dummy.state.handoff_inflight_reqs = [12, 0, 0]
+    dummy.state.decode_inflight_tokens = [1_000_000, 6_500_000, 2_000_000]
+    dummy.state.prefill_inflight_tokens = [0, 0, 300_000]
+    dummy.state.helper_inflight = [5, 6]
+    dummy.state.helper_inflight_tokens = [150_000, 50_000]
+
+    # Helper 1 has fewer tokens but hits max_inflight == 6; Helper 0 + Pair 2 selected.
+    h_idx, p_idx, d_idx, reason = proxy._select_helper_or_direct(dummy, 80_000)
+    assert (h_idx, p_idx, d_idx, reason) == (0, 2, 2, "helper_0")
+
+    # When all helpers reach max_inflight == 6, route directly to least-cost Pair 2.
+    dummy.state.helper_inflight = [6, 6]
+    h2, p2, d2, reason2 = proxy._select_helper_or_direct(dummy, 80_000)
+    assert (h2, p2, d2, reason2) == (None, 2, 2, "token_aware")
