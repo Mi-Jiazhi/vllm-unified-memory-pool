@@ -6909,6 +6909,7 @@ class GPUModelRunner(
             req_id: idx for idx, req_id in enumerate(self._draft_prob_req_ids)
         }
         draft_probs_rows: list[torch.Tensor] = []
+        draft_offset = 0
         for req_id, num_draft in zip(
             self.input_batch.req_ids, spec_decode_metadata.num_draft_tokens
         ):
@@ -6916,13 +6917,28 @@ class GPUModelRunner(
                 continue
             row_idx = row_by_req_id.get(req_id)
             if row_idx is None:
-                logger.warning(
-                    "Missing cached draft probabilities for request %s; "
-                    "falling back to legacy speculative rejection behavior.",
-                    req_id,
+                # Newly admitted handoff requests carry P-generated draft tokens
+                # without local cached draft_probs. Synthesize one-hot rows
+                # (draft_prob = 1.0 at draft_token_id, 0.0 elsewhere) to match
+                # rejection_sampler NO_DRAFT_PROBS semantics without poisoning
+                # cached draft_probs of co-batched requests.
+                one_hot = torch.zeros(
+                    (num_draft, self._draft_probs.shape[-1]),
+                    dtype=self._draft_probs.dtype,
+                    device=self._draft_probs.device,
                 )
-                return None
-            draft_probs_rows.append(self._draft_probs[row_idx, :num_draft])
+                req_draft_ids = spec_decode_metadata.draft_token_ids[
+                    draft_offset : draft_offset + num_draft
+                ]
+                valid = (req_draft_ids >= 0) & (req_draft_ids < one_hot.shape[-1])
+                if valid.any():
+                    rows_idx = torch.nonzero(valid, as_tuple=True)[0]
+                    cols_idx = req_draft_ids[valid].to(dtype=torch.long)
+                    one_hot[rows_idx, cols_idx] = 1.0
+                draft_probs_rows.append(one_hot)
+            else:
+                draft_probs_rows.append(self._draft_probs[row_idx, :num_draft])
+            draft_offset += num_draft
 
         if not draft_probs_rows:
             return None

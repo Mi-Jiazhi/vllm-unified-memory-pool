@@ -11,6 +11,7 @@ launches cost tens of microseconds each).
 
 from __future__ import annotations
 
+import os
 from collections import OrderedDict
 from collections.abc import Callable
 
@@ -59,7 +60,9 @@ class LayoutGraphCache:
     ):
         self.name = name
         self.max_layouts = max_layouts
-        self.enabled = enabled
+        self.enabled = (
+            enabled and os.environ.get("VLLM_DISABLE_LAYOUT_GRAPH", "0") != "1"
+        )
         self.keep_graphs = keep_graphs
         self.graphs: OrderedDict[tuple, torch.cuda.CUDAGraph | None] = OrderedDict()
 
