@@ -1143,9 +1143,9 @@ def _read_done_worker(notifications):
     worker._reqs_to_process = {"req"}
     worker.consumer_notification_counts_by_req = {"req": 0}
     worker.nixl_wrapper = SimpleNamespace(
-        get_new_notifs=lambda: {"consumer": [notifications.pop()]}
-        if notifications
-        else {}
+        get_new_notifs=lambda: (
+            {"consumer": [notifications.pop()]} if notifications else {}
+        )
     )
     return worker
 
@@ -1318,7 +1318,7 @@ def test_nixl_agent_config_disables_prog_thread_for_consumer_by_default(
     )
 
     assert c_res["enable_prog_thread"] is False
-    assert c_res["num_threads"] == 4
+    assert c_res["num_threads"] == 0
     assert p_res["enable_prog_thread"] is True
     assert p_res["num_threads"] == 4
     assert b_res["enable_prog_thread"] is True
@@ -1396,7 +1396,7 @@ d_cfg = NixlBaseConnectorWorker._build_nixl_agent_config(
     nixl_agent_config,
 )
 assert p_cfg.enable_pthread is True and p_cfg.num_threads == 4
-assert d_cfg.enable_pthread is False and d_cfg.num_threads == 4
+assert d_cfg.enable_pthread is False and d_cfg.num_threads == 0
 
 p_agent = NixlWrapper("unit-prod", p_cfg)
 d_agent = NixlWrapper("unit-cons", d_cfg)

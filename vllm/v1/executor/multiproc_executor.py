@@ -64,6 +64,7 @@ from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 from vllm.v1.unified_kv import step_report
 from vllm.v1.unified_kv.config import drop_consumer_mps_environment
+from vllm.v1.unified_kv.host_slack import has_host_slack_tasks, run_host_slack_tasks
 from vllm.v1.worker import host_step_trace, side_rpc
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
@@ -79,12 +80,33 @@ class FutureWrapper(Future):
         futures_queue: deque["FutureWrapper"],
         get_response: Callable[[], Any],
         aggregate: Callable = lambda x: x,
+        is_ready: Callable[[], bool] | None = None,
     ):
         self.futures_queue = futures_queue
         self.get_response = get_response
         self.aggregate = aggregate
+        self._is_ready = is_ready
         super().__init__()
         self.futures_queue.appendleft(self)
+
+    def is_response_ready(self) -> bool:
+        """Non-blocking check whether ``result()`` can return without waiting."""
+        if self.done():
+            return True
+        while self.futures_queue:
+            head = self.futures_queue[-1]
+            if head.done():
+                self.futures_queue.pop()
+                continue
+            if head._is_ready is None:
+                return True
+            if not head._is_ready():
+                return False
+            if head is self:
+                return True
+            self.futures_queue.pop()
+            head._wait_for_response()
+        return self.done()
 
     def result(self, timeout=None):
         if timeout is not None:
@@ -403,7 +425,10 @@ class MultiprocExecutor(Executor):
             return responses[0] if output_rank is not None else responses
 
         future = FutureWrapper(
-            self.futures_queue, get_response=get_response, aggregate=aggregate
+            self.futures_queue,
+            get_response=get_response,
+            aggregate=aggregate,
+            is_ready=lambda: all(mq.ready() for mq in response_mqs),
         )
 
         return future if non_block else future.result()
@@ -1056,6 +1081,10 @@ class WorkerProc:
                         self.handle_output(result)
                     continue
             else:
+                if has_host_slack_tasks():
+                    while not self.rpc_broadcast_mq.ready():
+                        run_host_slack_tasks()
+                        time.sleep(0.0005)
                 method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
                     indefinite=True
                 )

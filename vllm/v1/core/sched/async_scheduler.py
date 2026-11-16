@@ -41,7 +41,9 @@ class AsyncScheduler(Scheduler):
             )
             # Add placeholders for the new draft/spec tokens.
             # We will update the actual spec token ids in the worker process.
-            request.spec_token_ids = self._spec_token_placeholders
+            # Copy per request so clearing/mutating one request's spec_token_ids
+            # never clobbers the shared placeholder template of peer requests.
+            request.spec_token_ids = list(self._spec_token_placeholders)
 
             if self.use_v2_model_runner or self.use_v1_pp_decode_cadence:
                 # Set the next step index in which this request is eligible to be

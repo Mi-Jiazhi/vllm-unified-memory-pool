@@ -145,6 +145,9 @@ class UnifiedKVHandoffPrefix:
     num_tokens: int
     kv_cache_manager: KVCacheManager
     handoff: UnifiedKVRequestHandoff
+    # First private C4A page index ``h`` when this request also has a deferred
+    # C4A slot swap pending: pages ``>= h`` must be staged before the GPU swap.
+    c4a_first_private_page: int | None = None
 
     @property
     def request_id(self) -> str:

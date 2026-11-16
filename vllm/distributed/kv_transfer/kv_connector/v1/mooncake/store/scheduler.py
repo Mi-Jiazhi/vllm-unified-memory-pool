@@ -235,6 +235,7 @@ class MooncakeStoreScheduler:
         self._pending_handoff_exports: list[ReqMeta] = []
         self._pending_oob_loads: list[ReqMeta] = []
         self._handoff_exports: dict[str, tuple[int, float]] = {}
+        self._ext_loaded_tokens: dict[str, int] = {}
         self._next_handoff_sweep = 0.0
         self._checkpoint_stats: dict[str, _CheckpointStats] = {}
         self._next_checkpoint_sweep = 0.0
@@ -242,26 +243,29 @@ class MooncakeStoreScheduler:
     def _lookup_tokens(self, request: Request) -> int:
         # Look up against the full prefill range while leaving at least
         # ``min_rem`` uncomputed tokens on a Unified KV producer so the
-        # lookup coordinator itself returns a valid SWA-backed boundary.
+        # lookup coordinator itself returns a valid SWA-backed boundary
+        # and never leaves a single decode-treated prompt token without top-k.
         params = getattr(request, "kv_transfer_params", None)
-        min_rem = (
-            self._min_uncomputed_producer_tokens
-            if self._min_uncomputed_producer_tokens > 1
-            and (
-                (params and params.get("do_remote_decode"))
-                or (
-                    getattr(request, "max_tokens", None) == 1
-                    and os.environ.get("UNIFIED_KV_STORE_SYNC_FINAL_PUT") == "1"
-                )
+        is_producer_req = bool(
+            (params and params.get("do_remote_decode"))
+            or (
+                getattr(request, "max_tokens", None) == 1
+                and os.environ.get("UNIFIED_KV_STORE_SYNC_FINAL_PUT") == "1"
             )
-            else 0
+        )
+        min_rem = (
+            max(self._min_uncomputed_producer_tokens, 2) if is_producer_req else 0
         )
         if request.num_tokens <= min_rem:
             return 0
         return (request.num_tokens - min_rem) // self._block_size * self._block_size
 
     def on_new_request(self, request: Request) -> None:
-        if not self.lookup_prefetch:
+        from vllm.v1.unified_kv.import_handoff import is_unified_kv_import
+
+        if not self.lookup_prefetch or is_unified_kv_import(
+            getattr(request, "kv_transfer_params", None)
+        ):
             return
         token_len = self._lookup_tokens(request)
         if token_len >= self._block_size:
@@ -361,6 +365,7 @@ class MooncakeStoreScheduler:
 
         if num_external_tokens == 0:
             self.load_specs[request.request_id].can_load = False
+            self._ext_loaded_tokens.pop(request.request_id, None)
             return
 
         assert (
@@ -376,6 +381,9 @@ class MooncakeStoreScheduler:
         )
 
         self.load_specs[request.request_id].can_load = True
+        self._ext_loaded_tokens[request.request_id] = self.load_specs[
+            request.request_id
+        ].kvpool_cached_tokens
 
     def _handoff_export_tokens(self, num_tokens: int) -> int:
         """Tokens a handoff export of ``num_tokens`` covers; 0 if none."""
@@ -610,6 +618,27 @@ class MooncakeStoreScheduler:
         self._exports[export_id] = _Export(
             lease, prefix.request_id, num_tokens, time.monotonic(), phase
         )
+        c4a_first_private_page = (
+            getattr(prefix, "c4a_first_private_page", None)
+            if phase == "handoff"
+            else None
+        )
+        c4a_skip_below = 0
+        ext_loaded_map = getattr(self, "_ext_loaded_tokens", None)
+        if (
+            phase == "handoff"
+            and c4a_first_private_page is not None
+            and ext_loaded_map is not None
+        ):
+            ext_loaded = ext_loaded_map.pop(prefix.request_id, 0)
+            req_obj = getattr(prefix, "request", None)
+            if (
+                ext_loaded > 0
+                and not getattr(req_obj, "_had_kv_load_failure", False)
+                and self._export_coord is not None
+            ):
+                lcm = self._export_coord.lcm_block_size
+                c4a_skip_below = min(num_tokens, (ext_loaded // lcm) * lcm)
         req_meta = ReqMeta(
             req_id=export_id,
             token_len_chunk=num_tokens,
@@ -621,14 +650,18 @@ class MooncakeStoreScheduler:
             is_export=True,
             page_masks=masks,
             handoff_of=prefix.request_id if phase == "handoff" else None,
+            c4a_first_private_page=c4a_first_private_page,
+            c4a_skip_save_below_token=c4a_skip_below,
         )
         if phase == "handoff":
             self._pending_handoff_exports.append(req_meta)
         else:
             self._pending_exports.append(req_meta)
+        export_ts_ns = time.monotonic_ns()
         logger.info(
             "Mooncake export queued: request=%s export=%s tokens=%d "
-            "pinned_blocks=%d relocated_pages=%d dropped_tails=%d phase=%s",
+            "pinned_blocks=%d relocated_pages=%d dropped_tails=%d phase=%s "
+            "export_ts_ns=%d",
             prefix.request_id,
             export_id,
             num_tokens,
@@ -636,6 +669,7 @@ class MooncakeStoreScheduler:
             lease.relocated_pages,
             dropped_tails,
             phase,
+            export_ts_ns,
         )
         return export_id
 
@@ -744,6 +778,7 @@ class MooncakeStoreScheduler:
         for finished_req_id in scheduler_output.finished_req_ids:
             self.client.discard(finished_req_id)
             self.load_specs.pop(finished_req_id, None)
+            self._ext_loaded_tokens.pop(finished_req_id, None)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._unfinished_request_ids.discard(finished_req_id)
@@ -751,6 +786,7 @@ class MooncakeStoreScheduler:
         preempted_ids = scheduler_output.preempted_req_ids or set()
         for req_id in preempted_ids:
             self.load_specs.pop(req_id, None)
+            self._ext_loaded_tokens.pop(req_id, None)
             if request_tracker := self._request_trackers.get(req_id):
                 request_tracker.reset()
             self._unfinished_requests.pop(req_id, None)
@@ -904,7 +940,10 @@ class MooncakeStoreScheduler:
         ) in self._unfinished_requests.items():
             if request_id not in request_ids and request_id not in cached_reqs.req_ids:
                 load_spec = self.load_specs.pop(request_id, None)
-                if not load_spec:
+                if not load_spec or not load_spec.can_load:
+                    # A declined hit (another connector loads the request) has
+                    # nothing to load and no blocks of ours to save; registering
+                    # a zero-task tracker here would report done_sending early.
                     continue
                 num_tokens_to_compute = load_spec.kvpool_cached_tokens
                 request_tracker = RequestTracker(

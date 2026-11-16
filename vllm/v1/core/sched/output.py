@@ -259,6 +259,14 @@ class SchedulerOutput:
     # the buffer in every partial CSA layer.
     unified_kv_tokbuf_block_ids: dict[str, list[int]] | None = None
 
+    # Unified KV consumer in-place host swap commands:
+    # - ukv_swap_out_cmds: req_id -> (gpu_block_ids, host_slot_ids)
+    # - ukv_swap_in_cmds: req_id -> (old_to_new_block_map, new_gpu_block_ids, host_slot_ids)
+    ukv_swap_out_cmds: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None = None
+    ukv_swap_in_cmds: (
+        dict[str, tuple[dict[int, int], tuple[int, ...], tuple[int, ...]]] | None
+    ) = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

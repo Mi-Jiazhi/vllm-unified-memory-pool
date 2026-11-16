@@ -245,6 +245,11 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return self.connector_scheduler.get_unified_kv_producer_handoff(request_id)
 
+    def prepare_unified_kv_producer_handoff(self, request: "Request"):
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.prepare_unified_kv_producer_handoff(request)
+
     @property
     def unified_kv_c4a_permute_enabled(self) -> bool:
         return (
@@ -268,6 +273,27 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is None:
             return None
         return self.connector_scheduler.plan_unified_kv_producer_layout(request)
+
+    def commit_unified_kv_c4a_permute(
+        self,
+        request_id: str,
+        *,
+        has_swaps: bool = True,
+        cow_copies: tuple[tuple[int, int], ...] = (),
+        new_block_ids: tuple[int, ...] | None = None,
+    ) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.commit_unified_kv_c4a_permute(
+                request_id,
+                has_swaps=has_swaps,
+                cow_copies=cow_copies,
+                new_block_ids=new_block_ids,
+            )
+
+    def pop_pending_c4a_permute_actions(self):
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.pop_pending_c4a_permute_actions()
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
@@ -314,6 +340,35 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is None:
             return None
         return self.connector_scheduler.pop_pending_peer_fetch_installs()
+
+    def record_published_c4a_bundle_frames(
+        self,
+        request_id: str,
+        bundle_frames: tuple[int, ...],
+        first_private_page: int,
+    ) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.record_published_c4a_bundle_frames(
+                request_id, bundle_frames, first_private_page
+            )
+
+    def pop_pending_oob_import_reads(self) -> object | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.pop_pending_oob_import_reads()
+
+    def pop_pending_oob_send_leases(self) -> tuple[dict[str, float], tuple[str, ...]]:
+        if self.connector_scheduler is None:
+            return {}, ()
+        return self.connector_scheduler.pop_pending_oob_send_leases()
+
+    def poll_late_recv(self, wait_s: float = 0.0) -> tuple[set[str], set[int]]:
+        if self.connector_worker is None:
+            return set(), set()
+        poll = getattr(self.connector_worker, "poll_late_recv", None)
+        if poll is None:
+            return set(), set()
+        return poll(wait_s)
 
     def hold_peer_fetch_binding(self, request_id: str) -> None:
         if self.connector_scheduler is not None:
@@ -362,6 +417,30 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_worker.apply_peer_fetch_installs_now(
                 installs, removals, export_holds
             )
+
+    def get_c4a_swap_stream(self) -> Any:
+        if self.connector_worker is None:
+            return None
+        return self.connector_worker.get_c4a_swap_stream()
+
+    def commit_c4a_permutations_now(
+        self,
+        commits: Any,
+        discards: Any,
+        stream: Any = None,
+        staged_requests: set[str] | None = None,
+    ) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.commit_c4a_permutations_now(
+                commits, discards, stream=stream, staged_requests=staged_requests
+            )
+
+    def submit_handoff_and_c4a_swaps_now(
+        self, exports: object, commits: Any, discards: Any
+    ) -> None:
+        del exports
+        stream = self.get_c4a_swap_stream()
+        self.commit_c4a_permutations_now(commits, discards, stream=stream)
 
     def bind_unified_kv_admission_commands(self, metadata) -> None:
         super().bind_unified_kv_admission_commands(metadata)

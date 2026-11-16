@@ -32,6 +32,10 @@ class UnifiedKVRequestHandoff(
     transfer_mode_by_layer: dict[str, str]
     request_generation: int = 0
     handoff_epoch: int = 0
+    # True when producer C4A slot swaps are dispatched asynchronously and the
+    # consumer worker must check per-rank C4ASwapReadyTable before NIXL-reading
+    # partial C4A warm pages.
+    c4a_swap_pending: bool = False
 
 
 def coerce_unified_kv_request_handoff(

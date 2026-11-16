@@ -201,7 +201,11 @@ from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 from vllm.v1.spec_decode.utils import update_num_computed_tokens_for_batch_change
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
 from vllm.v1.unified_kv import step_report
-from vllm.v1.unified_kv.host_slack import run_host_slack_tasks
+from vllm.v1.unified_kv.host_slack import (
+    has_host_slack_tasks,
+    run_host_slack_tasks,
+    wait_cuda_event_with_slack,
+)
 from vllm.v1.utils import CpuGpuBuffer, record_function_or_nullcontext
 from vllm.v1.worker import host_step_trace, mamba_utils
 from vllm.v1.worker.block_table import batched_row_zeroer
@@ -1421,6 +1425,8 @@ class GPUModelRunner(
             token_buffer.release(req_id)
         for req_id in scheduler_output.preempted_req_ids or ():
             token_buffer.release(req_id)
+        for req_id in scheduler_output.ukv_swap_out_cmds or ():
+            token_buffer.release(req_id)
         for req_id, block_ids in (
             scheduler_output.unified_kv_tokbuf_block_ids or {}
         ).items():
@@ -1463,6 +1469,9 @@ class GPUModelRunner(
         if token_buffer is not None:
             # A side-stream fill reads step tensors the next step rewrites.
             token_buffer.drain_fill()
+        swap_pool = getattr(self, "_ukv_d_host_swap", None)
+        if swap_pool is not None:
+            swap_pool.retire_completed_swap_outs()
         # Unlike ordinary deferred copies, plan-only may not cross a layer.
         # Do not defer this invariant until after rows have been reassigned.
         assert_no_pending_admission_plan()
@@ -1519,6 +1528,8 @@ class GPUModelRunner(
             or scheduler_output.preempted_req_ids
             or scheduler_output.request_error_ids
             or scheduler_output.scheduled_cached_reqs.resumed_req_ids
+            or scheduler_output.ukv_swap_out_cmds
+            or scheduler_output.ukv_swap_in_cmds
         ):
             return False
         scheduled = scheduler_output.num_scheduled_tokens
@@ -1793,18 +1804,34 @@ class GPUModelRunner(
         )
         self.input_batch = batches[current]
         preempted_req_ids = scheduler_output.preempted_req_ids or ()
+        swap_evict_ids = set(scheduler_output.ukv_swap_out_cmds or ()) | set(
+            scheduler_output.ukv_swap_in_cmds or ()
+        )
         resumed_req_ids = scheduler_output.scheduled_cached_reqs.resumed_req_ids
         for i, input_batch in enumerate(batches):
-            if i == current or not overlaps[i] and not preempted_req_ids:
+            if (
+                i == current
+                or not overlaps[i]
+                and not preempted_req_ids
+                and not swap_evict_ids
+                and not input_batch.batch_update_builder.has_removed()
+            ):
                 continue
             to_park: list[CachedRequestState] = []
             for req_id in list(input_batch.req_id_to_index):
-                if req_id in preempted_req_ids or req_id in resumed_req_ids:
+                if (
+                    req_id in preempted_req_ids
+                    or req_id in resumed_req_ids
+                    or req_id in swap_evict_ids
+                ):
                     self._snapshot_unified_kv_block_ids(req_id)
                     input_batch.remove_request(req_id)
                 elif req_id in scheduled:
                     to_park.append(self.requests[req_id])
             input_batch.park_requests(to_park)
+            if input_batch.batch_update_builder.has_removed():
+                input_batch.condense()
+                input_batch.refresh_metadata()
 
     def _claim_device_block_tables(self) -> None:
         """Have the next commit upload every row of the current phase batch.
@@ -1920,18 +1947,45 @@ class GPUModelRunner(
 
             assert_no_pending_admission_plan()
         preempted_req_ids = scheduler_output.preempted_req_ids or ()
+        swap_out_cmds = scheduler_output.ukv_swap_out_cmds or {}
+        swap_in_cmds = scheduler_output.ukv_swap_in_cmds or {}
         to_park: list[CachedRequestState] = []
         for req_id in unscheduled_req_ids:
             if (
                 park
                 and req_id not in preempted_req_ids
                 and req_id not in resumed_req_ids
+                and req_id not in swap_out_cmds
+                and req_id not in swap_in_cmds
             ):
                 to_park.append(self.requests[req_id])
                 continue
             self._snapshot_unified_kv_block_ids(req_id)
             self.input_batch.remove_request(req_id)
         self.input_batch.park_requests(to_park)
+
+        if swap_out_cmds:
+            with torch.profiler.record_function("ukv_d_host_swap: submit_swap_out"):
+                swap_pool = getattr(self, "_ukv_d_host_swap", None)
+                if swap_pool is None:
+                    raise RuntimeError(
+                        "Received ukv_swap_out_cmds but ConsumerHostSwapPool is not "
+                        "initialized on this worker."
+                    )
+                for req_id, (gpu_block_ids, host_slot_ids) in swap_out_cmds.items():
+                    self._pp_last_scheduled_step.pop(req_id, None)
+                    for b in self._pp_phase_batches or (self.input_batch,):
+                        if b.prev_req_id_to_index:
+                            b.prev_req_id_to_index.pop(req_id, None)
+                    self._snapshot_unified_kv_block_ids(req_id)
+                    holding_batch = self._batch_holding(req_id)
+                    if holding_batch is not None:
+                        holding_batch.remove_request(req_id)
+                    req_state_so = self.requests.get(req_id)
+                    if req_state_so is not None:
+                        self.input_batch.sync_parked_block_ids(req_state_so)
+                        req_state_so.prev_num_draft_len = 0
+                    swap_pool.submit_swap_out(req_id, gpu_block_ids, host_slot_ids)
 
         is_ngram_gpu = (
             self.speculative_config is not None
@@ -2034,6 +2088,35 @@ class GPUModelRunner(
         if self.use_async_spec_decode:
             self.prev_num_draft_tokens.np.fill(0)
 
+        if swap_in_cmds:
+            with torch.profiler.record_function("ukv_d_host_swap: submit_swap_in"):
+                swap_pool = getattr(self, "_ukv_d_host_swap", None)
+                if swap_pool is None:
+                    raise RuntimeError(
+                        "Received ukv_swap_in_cmds but ConsumerHostSwapPool is not "
+                        "initialized on this worker."
+                    )
+                for req_id, (
+                    old_to_new,
+                    new_gpu_block_ids,
+                    host_slot_ids,
+                ) in swap_in_cmds.items():
+                    self._snapshot_unified_kv_block_ids(req_id)
+                    holding_batch = self._batch_holding(req_id)
+                    if holding_batch is not None:
+                        holding_batch.remove_request(req_id)
+                    swap_pool.submit_swap_in(req_id, new_gpu_block_ids, host_slot_ids)
+                    req_state_si = self.requests.get(req_id)
+                    if req_state_si is None:
+                        raise RuntimeError(
+                            f"Swapped-in request {req_id!r} missing from worker cache."
+                        )
+                    self.input_batch.sync_parked_block_ids(req_state_si)
+                    req_state_si.block_ids = swap_pool.remap_block_id_rows(
+                        req_state_si.block_ids, old_to_new
+                    )
+                    req_state_si.prev_num_draft_len = 0
+
         for i, req_id in enumerate(req_data.req_ids):
             req_state = self.requests[req_id]
             num_computed_tokens = req_data.num_computed_tokens[i]
@@ -2135,7 +2218,14 @@ class GPUModelRunner(
                     )
                     self.input_batch.num_tokens_no_spec[req_index] = end_idx
 
-            # Update the block IDs.
+            if swap_in_cmds and req_id in swap_in_cmds:
+                swapped_tokens = req_data.all_token_ids.get(req_id)
+                if swapped_tokens is not None:
+                    req_state.output_token_ids = (
+                        swapped_tokens[-num_output_tokens:]
+                        if num_output_tokens > 0
+                        else []
+                    )
             if not resumed_from_preemption:
                 if new_block_ids is not None:
                     # Append the new blocks to the existing block IDs.
@@ -2223,6 +2313,13 @@ class GPUModelRunner(
         self._may_reorder_batch(scheduler_output)
         # Refresh batch metadata with any pending updates.
         self.input_batch.refresh_metadata()
+        for other_batch in self._pp_phase_batches:
+            if (
+                other_batch is not self.input_batch
+                and other_batch.batch_update_builder.has_removed()
+            ):
+                other_batch.condense()
+                other_batch.refresh_metadata()
 
         # Incrementally update ngram_gpu tensors after batch is stable
         if is_ngram_gpu:
@@ -5267,6 +5364,9 @@ class GPUModelRunner(
                 )
 
             # Get the valid generated tokens.
+            if has_host_slack_tasks():
+                self.transfer_event.record()
+                wait_cuda_event_with_slack(self.transfer_event)
             max_gen_len = sampled_token_ids.shape[-1]
             if max_gen_len == 1:
                 # No spec decode tokens.
@@ -5802,6 +5902,9 @@ class GPUModelRunner(
                     return make_empty_encoder_model_runner_output(scheduler_output)
 
             if not num_scheduled_tokens:
+                swap_pool = getattr(self, "_ukv_d_host_swap", None)
+                if swap_pool is not None:
+                    swap_pool.retire_completed_swap_outs()
                 if (
                     self.parallel_config.distributed_executor_backend
                     == "external_launcher"
@@ -6740,11 +6843,18 @@ class GPUModelRunner(
             return {}
         resumed = scheduler_output.scheduled_cached_reqs.resumed_req_ids
         finished = scheduler_output.finished_req_ids
+        excluded = set(resumed)
+        if finished:
+            excluded |= finished
+        if scheduler_output.ukv_swap_out_cmds:
+            excluded.update(scheduler_output.ukv_swap_out_cmds)
+        if scheduler_output.ukv_swap_in_cmds:
+            excluded.update(scheduler_output.ukv_swap_in_cmds)
         return live_ring_rows(
             entry,
             self._pp_last_scheduled_step,
             ring.step - ring.pp_size,
-            resumed | finished if finished else resumed,
+            excluded,
         )
 
     def _install_pp_ring_entry(
@@ -9743,6 +9853,48 @@ class GPUModelRunner(
                 kv_transfer_group.register_kv_caches(kv_caches)
             kv_transfer_group.set_host_xfer_buffer_ops(copy_kv_blocks)
             self._register_csa_staging_providers(kv_caches, kv_transfer_group)
+        self._init_ukv_d_host_swap(kv_caches, is_profiling=is_profiling)
+
+    def _init_ukv_d_host_swap(
+        self,
+        kv_caches: dict[str, torch.Tensor],
+        *,
+        is_profiling: bool = False,
+    ) -> None:
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        self._ukv_d_host_swap = None
+        if is_profiling or not kv_caches:
+            return
+        cfg = get_unified_kv_config()
+        if (
+            not cfg.enabled
+            or cfg.role != "consumer"
+            or not cfg.d_host_swap_enabled
+            or cfg.d_host_swap_blocks_per_gpu <= 0
+        ):
+            return
+        kv_tensors = getattr(self.kv_cache_config, "kv_cache_tensors", ())
+        block_strides = {
+            int(t.block_stride) for t in kv_tensors if getattr(t, "block_stride", 0) > 0
+        }
+        storage = next(iter(kv_caches.values())).untyped_storage()
+        storage_ptrs = {t.untyped_storage().data_ptr() for t in kv_caches.values()}
+        if len(storage_ptrs) != 1 or len(block_strides) != 1:
+            logger.warning(
+                "Skipping ConsumerHostSwapPool init: non-uniform/non-packed KV "
+                "storage (storages=%d, strides=%s).",
+                len(storage_ptrs),
+                sorted(block_strides),
+            )
+            return
+        from vllm.v1.unified_kv.d_host_swap import ConsumerHostSwapPool
+
+        self._ukv_d_host_swap = ConsumerHostSwapPool.from_packed_storage(
+            storage,
+            next(iter(block_strides)),
+            cfg.d_host_swap_blocks_per_gpu,
+        )
 
     def _initialize_swa_decode_groups(self) -> None:
         from vllm.v1.unified_kv.config import get_unified_kv_config

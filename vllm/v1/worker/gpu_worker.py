@@ -588,6 +588,19 @@ class Worker(WorkerBase):
                     ),
                     addressing=staging_addressing_kwargs(unified_config),
                 )
+            if (
+                unified_config.enabled
+                and unified_config.role == "consumer"
+                and unified_config.d_host_swap_enabled
+            ):
+                from vllm.v1.unified_kv.d_host_swap import (
+                    estimate_d_host_swap_reserved_bytes,
+                )
+
+                staging_bytes += estimate_d_host_swap_reserved_bytes(
+                    enabled=True,
+                    num_swap_blocks=unified_config.d_host_swap_blocks_per_gpu,
+                )
         self.available_kv_cache_memory_bytes = (
             self.requested_memory
             - profile_result.non_kv_cache_memory
@@ -775,6 +788,15 @@ class Worker(WorkerBase):
         ``apply_peer_fetch_installs_now``)."""
         if has_kv_transfer_group():
             get_kv_transfer_group().submit_handoff_exports_now(exports)
+
+    def submit_handoff_and_c4a_swaps_now(
+        self, exports: object, commits: Any, discards: Any
+    ) -> None:
+        """Stage handoff exports and commit deferred C4A slot swaps in order."""
+        if has_kv_transfer_group():
+            get_kv_transfer_group().submit_handoff_and_c4a_swaps_now(
+                exports, commits, discards
+            )
 
     def update_max_model_len(self, max_model_len: int) -> None:
         """Update max_model_len after auto-fit to GPU memory.
@@ -1223,8 +1245,9 @@ class Worker(WorkerBase):
             else:
                 trace_name = rank_suffix
 
-            # Create the profiler wrapper only on the first start call
-            if self.profiler is None:
+            # Create a fresh TorchProfilerWrapper on each start call because
+            # PyTorch's unscheduled profile() instance is single-use after stop().
+            if self.profiler is None or self.profiler_config.profiler == "torch":
                 profiler_type = self.profiler_config.profiler
                 if profiler_type == "torch":
                     self.profiler = TorchProfilerWrapper(

@@ -35,11 +35,9 @@ import msgspec
 import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    _PAGE_HASH_ALL,
     page_sha256,
     unified_kv_worker_rank,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
-    _PAGE_HASH_ALL,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.unified_kv_mps_worker import (
     UKV_GPU_FAULT,
@@ -859,6 +857,11 @@ class PeerFetchNegotiator:
                     # on this rank, and the binding is what lets writebacks
                     # rewrite them. The consumer retries next step.
                     continue
+                is_swap_ready = getattr(
+                    self._worker, "is_c4a_swap_ready_for_pfid", None
+                )
+                if is_swap_ready is not None and not is_swap_ready(request_id):
+                    continue
                 self._request_owners[request_id] = (
                     consumer_engine_id,
                     consumer_rank,
@@ -966,13 +969,16 @@ class PeerFetchNegotiator:
             if reference_rows is None:
                 reference_group, reference_rows = group_id, rows
             elif rows != reference_rows:
+                first_diff = next(
+                    (i for i, (a, b) in enumerate(zip(rows, reference_rows)) if a != b),
+                    min(len(rows), len(reference_rows)),
+                )
                 raise RuntimeError(
                     "Unified KV peer fetch installs one representative row "
                     f"list, but group {group_id} disagrees with group "
                     f"{reference_group} for request {prefill_request_id}: "
                     f"{len(rows)} vs {len(reference_rows)} rows, first "
-                    f"difference at index "
-                    f"{next((i for i, (a, b) in enumerate(zip(rows, reference_rows)) if a != b), min(len(rows), len(reference_rows)))}."
+                    f"difference at index {first_diff}."
                 )
 
     def _dump_page_hashes(self, prefill_request_id: int, block_ids: Any) -> None:
@@ -1015,8 +1021,8 @@ class PeerFetchNegotiator:
                         current,
                         prefill_request_id,
                     )
-        pages = {} if self._conserve_pool else history.setdefault(
-            prefill_request_id, {}
+        pages = (
+            {} if self._conserve_pool else history.setdefault(prefill_request_id, {})
         )
 
         for group_id, group in enumerate(groups):
@@ -1180,9 +1186,7 @@ class PeerFetchNegotiator:
                 decode_owned_pages_by_group = {
                     int(group_id): tuple(sorted(set(int(page) for page in pages)))
                     for group_id, pages in (
-                        pages_by_group
-                        if raw_decode_owned is None
-                        else raw_decode_owned
+                        pages_by_group if raw_decode_owned is None else raw_decode_owned
                     ).items()
                 }
                 if any(
@@ -1252,9 +1256,7 @@ class PeerFetchNegotiator:
                             },
                         )
                         return
-                    marks_or_reason = self._layer_marks(
-                        decode_owned_pages_by_group
-                    )
+                    marks_or_reason = self._layer_marks(decode_owned_pages_by_group)
                     if isinstance(marks_or_reason, str):
                         self._send(
                             agent_name,
@@ -1480,6 +1482,11 @@ class PeerFetchNegotiator:
         if forgotten and (gate := peek_handoff_export_gate()) is not None:
             for prefill_request_id in forgotten:
                 gate.forget(int(prefill_request_id))
+        if removals:
+            forget_swap = getattr(self._worker, "forget_c4a_swap_pfid", None)
+            if forget_swap is not None:
+                for prefill_request_id in removals:
+                    forget_swap(int(prefill_request_id))
         if export_holds:
             gate = get_handoff_export_gate()
             for prefill_request_id, request_id in export_holds.items():
@@ -1666,6 +1673,11 @@ class PeerFetchNegotiator:
         """Forget the consumer-side binding after terminal request cleanup."""
         self._owner_bind_sent.discard(int(prefill_request_id))
         self._owner_bound.discard(int(prefill_request_id))
+
+    def serves_consumer(self, engine_id: str) -> bool:
+        """Whether this worker hosts a copy engine for consumer ``engine_id``."""
+        with self._hosts_lock:
+            return engine_id in self._hosts
 
     def _consumer_agent(self, payload: dict[str, Any]) -> str | None:
         engine_id = str(payload.get("consumer_engine_id", ""))

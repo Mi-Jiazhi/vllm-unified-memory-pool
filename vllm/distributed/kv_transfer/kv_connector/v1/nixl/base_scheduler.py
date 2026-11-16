@@ -49,6 +49,11 @@ from vllm.v1.unified_kv.early_install import (
     permute_rows,
 )
 from vllm.v1.unified_kv.handoff import get_unified_kv_request_handoff
+from vllm.v1.unified_kv.import_handoff import (
+    imported_c4a_bundle_frames,
+    imported_warm_pages,
+    is_unified_kv_import,
+)
 from vllm.v1.unified_kv.static_transfer import (
     StaticWarmTransferSpec,
     build_static_warm_group_transfer_plan,
@@ -200,6 +205,10 @@ class NixlBaseConnectorScheduler:
         self._c4a_permute_unsent: dict[ReqId, C4APermuteSpec] = {}
         self._c4a_permute_digests: dict[ReqId, dict[int, int]] = {}
         self._c4a_permute_conflicts: set[ReqId] = set()
+        self._verified_c4a_epochs: dict[ReqId, int] = {}
+        self._pending_c4a_commits: list[tuple[ReqId, int]] = []
+        self._pending_c4a_discards: list[tuple[ReqId, int]] = []
+        self._prepared_producer_handoffs: dict[ReqId, Any] = {}
         # Monotonic 64-bit producer request ids (§5.1). Never reused, so no
         # generation counter is needed to distinguish a retired id from a live
         # one; the peer-fetch kernel faults on an id it no longer holds.
@@ -777,7 +786,20 @@ class NixlBaseConnectorScheduler:
         geometry = _producer_layer_geometry(self)
         partial_layers = geometry.partial_layers
         candidates = self._unified_kv_warm_candidates.pop(request.request_id, {})
-        warm_pages_by_layer = _finalize_producer_warm_pages(self, request, candidates)
+        if is_unified_kv_import(request.kv_transfer_params):
+            warm_pages_by_layer = imported_warm_pages(
+                request.kv_transfer_params, geometry, request.num_prompt_tokens
+            )
+            logger.info(
+                "UKV import handoff: request=%s prompt=%d warm_pages=%d",
+                request.request_id,
+                request.num_prompt_tokens,
+                sum(pages.size for pages in warm_pages_by_layer.values()),
+            )
+        else:
+            warm_pages_by_layer = _finalize_producer_warm_pages(
+                self, request, candidates
+            )
         handoff = build_unified_kv_request_handoff(
             request_id=request.request_id,
             candidates={},
@@ -821,6 +843,30 @@ class NixlBaseConnectorScheduler:
                 handoff.transfer_mode_by_layer[layer_name] = "window"
         return handoff
 
+    def prepare_unified_kv_producer_handoff(self, request: "Request"):
+        """Build and cache a producer request's handoff before row permutation.
+
+        Warm page selection depends only on ``num_prompt_tokens`` and the
+        collected top-k candidates (never physical block ids), so building it
+        ahead of ``permute_unified_kv_pages`` lets a handoff store export pin
+        the pre-permutation homogeneous bundle while ``request_finished``
+        reuses the same handoff with post-permutation ``remote_block_ids``.
+        """
+        params = getattr(request, "kv_transfer_params", None)
+        if not (params and params.get("do_remote_decode")):
+            return None
+        prepared = getattr(self, "_prepared_producer_handoffs", None)
+        if prepared is None:
+            prepared = self._prepared_producer_handoffs = {}
+        existing = prepared.get(request.request_id)
+        if existing is not None:
+            return existing
+        dummy_groups = ((),) * len(self.kv_cache_config.kv_cache_groups)
+        handoff = self._build_unified_kv_producer_handoff(request, dummy_groups)
+        if handoff is not None:
+            prepared[request.request_id] = handoff
+        return handoff
+
     @property
     def unified_kv_c4a_permute_enabled(self) -> bool:
         return self._c4a_permute_enabled
@@ -833,12 +879,14 @@ class NixlBaseConnectorScheduler:
         first_private_page: int,
         num_pages: int,
         block_ids: tuple[int, ...],
+        defer_swap: bool = False,
     ) -> "C4APermuteSpec | None":
         """Have this step's workers regroup one request's private C4A pages.
 
         Must be called in the step that schedules the request's final prefill
-        chunk: the workers act on the spec right after that forward. Rows an
-        early install queued in the same step are regrouped with the bytes.
+        chunk: the workers act on the spec right after that forward (or prepare
+        offsets and wait for ``commit_unified_kv_c4a_permute`` when
+        ``defer_swap=True`` so handoff export stages pre-swap bytes first).
         """
         if not self._c4a_permute_enabled:
             return None
@@ -857,26 +905,92 @@ class NixlBaseConnectorScheduler:
             num_pages=num_pages,
             block_ids=tuple(block_ids),
             prefill_request_id=early.prefill_request_id if early is not None else 0,
+            defer_swap=defer_swap,
         )
         self._next_c4a_permute_epoch += 1
         self._c4a_permute_specs[request_id] = spec
         self._c4a_permute_unsent[request_id] = spec
         self._c4a_permute_digests.pop(request_id, None)
         self._c4a_permute_conflicts.discard(request_id)
+        verified = getattr(self, "_verified_c4a_epochs", None)
+        if verified is not None:
+            verified.pop(request_id, None)
         return spec
 
     def discard_unified_kv_c4a_permute(
-        self, request_id: ReqId
+        self, request_id: ReqId, *, record_worker_discard: bool = True
     ) -> "C4APermuteSpec | None":
         """Forget a pending spec; return it so the caller can drop stale keys.
 
-        The workers may already have moved the bytes, so a request that does
-        not publish its layout leaves its blocks' prefix-cache keys wrong.
+        The workers may already have moved the bytes (or stashed a deferred
+        swap), so a request that does not publish its layout drops its blocks'
+        prefix-cache keys and tells workers to discard any deferred swap.
         """
-        self._c4a_permute_unsent.pop(request_id, None)
+        unsent = self._c4a_permute_unsent.pop(request_id, None)
         self._c4a_permute_digests.pop(request_id, None)
         self._c4a_permute_conflicts.discard(request_id)
-        return self._c4a_permute_specs.pop(request_id, None)
+        verified = getattr(self, "_verified_c4a_epochs", None)
+        if verified is not None:
+            verified.pop(request_id, None)
+        prepared = getattr(self, "_prepared_producer_handoffs", None)
+        if prepared is not None:
+            prepared.pop(request_id, None)
+        spec = self._c4a_permute_specs.pop(request_id, None)
+        if (
+            record_worker_discard
+            and spec is not None
+            and spec.defer_swap
+            and unsent is None
+        ):
+            discards = getattr(self, "_pending_c4a_discards", None)
+            if discards is None:
+                discards = self._pending_c4a_discards = []
+            discards.append((request_id, spec.epoch))
+        return spec
+
+    def commit_unified_kv_c4a_permute(
+        self,
+        request_id: ReqId,
+        *,
+        has_swaps: bool = True,
+        cow_copies: tuple[tuple[int, int], ...] = (),
+        new_block_ids: tuple[int, ...] | None = None,
+    ) -> None:
+        """Queue worker execution of a verified deferred C4A slot swap."""
+        verified = getattr(self, "_verified_c4a_epochs", None)
+        if verified is None:
+            return
+        epoch = verified.pop(request_id, None)
+        if epoch is None:
+            return
+        pfid = self.allocate_prefill_request_id(request_id)
+        prepared = getattr(self, "_prepared_producer_handoffs", None)
+        if prepared is not None and has_swaps:
+            handoff = prepared.get(request_id)
+            if handoff is not None and hasattr(handoff, "c4a_swap_pending"):
+                handoff.c4a_swap_pending = True
+        commits = getattr(self, "_pending_c4a_commits", None)
+        if commits is None:
+            commits = self._pending_c4a_commits = []
+        if cow_copies or new_block_ids is not None:
+            commits.append((request_id, epoch, pfid, cow_copies, new_block_ids))
+        else:
+            commits.append((request_id, epoch, pfid))
+
+    def pop_pending_c4a_permute_actions(
+        self,
+    ) -> tuple[tuple[Any, ...], tuple[tuple[ReqId, int], ...]] | None:
+        commits = getattr(self, "_pending_c4a_commits", None)
+        discards = getattr(self, "_pending_c4a_discards", None)
+        if not commits and not discards:
+            return None
+        out_commits = tuple(commits) if commits else ()
+        out_discards = tuple(discards) if discards else ()
+        if commits:
+            commits.clear()
+        if discards:
+            discards.clear()
+        return out_commits, out_discards
 
     def plan_unified_kv_producer_layout(
         self, request: "Request"
@@ -898,53 +1012,68 @@ class NixlBaseConnectorScheduler:
         request_id = request.request_id
         conflicted = request_id in self._c4a_permute_conflicts
         digests = self._c4a_permute_digests.get(request_id, {})
-        spec = self.discard_unified_kv_c4a_permute(request_id)
+        spec = self.discard_unified_kv_c4a_permute(
+            request_id, record_worker_discard=False
+        )
         if spec is None:
             return None
-        if conflicted:
-            raise C4APermutationMismatch("a rank reported two digests", spec)
         try:
-            warm_pages_by_layer = _finalize_producer_warm_pages(
-                self, request, self._unified_kv_warm_candidates.get(request_id, {})
+            if conflicted:
+                raise C4APermutationMismatch("a rank reported two digests", spec)
+            try:
+                warm_pages_by_layer = _finalize_producer_warm_pages(
+                    self, request, self._unified_kv_warm_candidates.get(request_id, {})
+                )
+                plan = plan_c4a_permutation(
+                    warm_pages_by_layer, spec.num_pages, spec.first_private_page
+                )
+            except (RuntimeError, ValueError, KeyError) as exc:
+                raise C4APermutationMismatch(str(exc), spec) from exc
+            parallel = self.vllm_config.parallel_config
+            tp_size = parallel.tensor_parallel_size
+            world_size = parallel.pipeline_parallel_size * tp_size
+            if set(digests) != set(range(world_size)):
+                raise C4APermutationMismatch(
+                    f"digests from ranks {sorted(digests)} of {world_size}", spec
+                )
+            # Each stage regroups only its own layers; together they cover all.
+            layer_pp_ranks = self.kv_cache_config.layer_pp_ranks
+            stage_layers: dict[int, list[str]] = {}
+            for layer_name in plan.warm_pages_by_layer:
+                stage_layers.setdefault(layer_pp_ranks.get(layer_name, 0), []).append(
+                    layer_name
+                )
+            if not set(stage_layers) <= set(range(parallel.pipeline_parallel_size)):
+                raise C4APermutationMismatch(
+                    f"C4A layers on stages {sorted(stage_layers)}", spec
+                )
+            expected = {
+                stage: plan.digest(spec.block_ids, stage_layers.get(stage, ()))
+                for stage in range(parallel.pipeline_parallel_size)
+            }
+            differing = sorted(
+                rank
+                for rank, value in digests.items()
+                if value != expected[rank // tp_size]
             )
-            plan = plan_c4a_permutation(
-                warm_pages_by_layer, spec.num_pages, spec.first_private_page
-            )
-        except (RuntimeError, ValueError, KeyError) as exc:
-            raise C4APermutationMismatch(str(exc), spec) from exc
-        parallel = self.vllm_config.parallel_config
-        tp_size = parallel.tensor_parallel_size
-        world_size = parallel.pipeline_parallel_size * tp_size
-        if set(digests) != set(range(world_size)):
-            raise C4APermutationMismatch(
-                f"digests from ranks {sorted(digests)} of {world_size}", spec
-            )
-        # Each stage regroups only its own layers; together they cover all.
-        layer_pp_ranks = self.kv_cache_config.layer_pp_ranks
-        stage_layers: dict[int, list[str]] = {}
-        for layer_name in plan.warm_pages_by_layer:
-            stage_layers.setdefault(layer_pp_ranks.get(layer_name, 0), []).append(
-                layer_name
-            )
-        if not set(stage_layers) <= set(range(parallel.pipeline_parallel_size)):
-            raise C4APermutationMismatch(
-                f"C4A layers on stages {sorted(stage_layers)}", spec
-            )
-        expected = {
-            stage: plan.digest(spec.block_ids, stage_layers.get(stage, ()))
-            for stage in range(parallel.pipeline_parallel_size)
-        }
-        differing = sorted(
-            rank
-            for rank, value in digests.items()
-            if value != expected[rank // tp_size]
-        )
-        if differing:
-            raise C4APermutationMismatch(
-                f"ranks {differing} applied a different layout", spec
-            )
+            if differing:
+                raise C4APermutationMismatch(
+                    f"ranks {differing} applied a different layout", spec
+                )
+        except C4APermutationMismatch:
+            if spec.defer_swap:
+                discards = getattr(self, "_pending_c4a_discards", None)
+                if discards is None:
+                    discards = self._pending_c4a_discards = []
+                discards.append((request_id, spec.epoch))
+            raise
         if spec.prefill_request_id > 0:
             self._permute_early_peer_fetch_rows(request_id, spec, plan)
+        if spec.defer_swap:
+            verified = getattr(self, "_verified_c4a_epochs", None)
+            if verified is None:
+                verified = self._verified_c4a_epochs = {}
+            verified[request_id] = spec.epoch
         return plan
 
     def _permute_early_peer_fetch_rows(
@@ -998,10 +1127,147 @@ class NixlBaseConnectorScheduler:
                 raise ValueError(f"Conflicting admission command for {identity!r}.")
             self._pending_unified_kv_admission_commands[identity] = command
 
+    def record_published_c4a_bundle_frames(
+        self,
+        request_id: ReqId,
+        bundle_frames: tuple[int, ...],
+        first_private_page: int,
+    ) -> None:
+        """Stash pre-swap C4A bundle frames for standalone producer handoff."""
+        store = getattr(self, "_published_c4a_bundle_frames", None)
+        if store is None:
+            store = self._published_c4a_bundle_frames = {}
+        store[request_id] = (
+            tuple(int(b) for b in bundle_frames),
+            int(first_private_page),
+        )
+
+    def _add_recv_req_to_meta(
+        self,
+        meta: NixlConnectorMetadata,
+        req_id: ReqId,
+        req: "Request",
+        block_ids: BlockIds,
+    ) -> None:
+        assert req.kv_transfer_params is not None
+        params = req.kv_transfer_params
+        static_warm_transfers: tuple[StaticWarmTransferSpec, ...] = ()
+        initial_remote_block_ids = None
+        is_import = is_unified_kv_import(params)
+        handoff = get_unified_kv_request_handoff(
+            params,
+            request_id=req_id,
+        )
+        remote_block_ids = params.get("remote_block_ids")
+        if is_import and remote_block_ids and any(len(group) > 0 for group in block_ids):
+            new_local = [list(g) for g in block_ids]
+            # Strip any trailing speculative-decoding lookahead block beyond
+            # num_prompt_tokens on the source producer BEFORE SWA tail-clipping
+            # so _apply_prefix_caching never shifts prompt block indices.
+            new_remote: list[list[int]] = []
+            for g_idx, (kv_group, rem_g) in enumerate(
+                zip(self.kv_cache_config.kv_cache_groups, remote_block_ids, strict=True)
+            ):
+                g_bs = kv_group.kv_cache_spec.block_size
+                prompt_blocks = cdiv(req.num_prompt_tokens, g_bs)
+                clipped_rem = list(rem_g[:prompt_blocks])
+                sw = (
+                    self.blocks_per_sw[g_idx]
+                    if g_idx < len(self.blocks_per_sw)
+                    else 0
+                )
+                if sw > 0:
+                    clipped_rem = clipped_rem[-sw:]
+                new_remote.append(clipped_rem)
+            bundle_info = imported_c4a_bundle_frames(params)
+            if bundle_info is not None:
+                bundle_frames, _ = bundle_info
+                geometry = _producer_layer_geometry(self)
+                c4a_groups = sorted(
+                    {geometry.group_id_by_layer[name] for name in geometry.partial_layers}
+                )
+                if c4a_groups:
+                    rep_group = c4a_groups[0]
+                    if len(new_local[rep_group]) != len(bundle_frames):
+                        raise ValueError(
+                            f"Imported C4A bundle frame count {len(bundle_frames)} "
+                            f"does not match local count {len(new_local[rep_group])}."
+                        )
+                    new_remote[rep_group] = list(bundle_frames)
+                    for g in c4a_groups[1:]:
+                        new_local[g] = []
+                        new_remote[g] = []
+            block_ids = tuple(tuple(g) for g in new_local)
+            initial_remote_block_ids = tuple(tuple(g) for g in new_remote)
+        elif (
+            handoff is not None
+            and remote_block_ids
+            and any(len(group) > 0 for group in block_ids)
+        ):
+            warm_local_block_ids: list[list[int]] = []
+            for group, local_ids in zip(
+                self.kv_cache_config.kv_cache_groups,
+                block_ids,
+                strict=True,
+            ):
+                representative = group.layer_names[0]
+                warm_pages = handoff.warm_pages_by_layer[representative]
+                if any(page_id >= len(local_ids) for page_id in warm_pages):
+                    raise ValueError(
+                        f"Local block table for {representative!r} does not "
+                        "cover every handoff warm page."
+                    )
+                warm_local_block_ids.append(
+                    [local_ids[page_id] for page_id in warm_pages]
+                )
+            plan = build_static_warm_group_transfer_plan(
+                handoff=handoff,
+                kv_cache_config=self.kv_cache_config,
+                local_block_ids=warm_local_block_ids,
+                remote_block_ids=remote_block_ids,
+            )
+            block_ids = plan.local_block_ids
+            initial_remote_block_ids = plan.remote_block_ids
+            static_warm_transfers = plan.transfers
+        meta.add_new_req_to_recv(
+            request_id=req_id,
+            local_block_ids=block_ids,
+            kv_transfer_params=params,
+            static_warm_transfers=static_warm_transfers,
+            initial_remote_block_ids=initial_remote_block_ids,
+        )
+        req_meta = meta.reqs_to_recv[req_id]
+        req_meta.local_request_generation = req.request_generation
+        req_meta.is_import = is_import
+
+    def pop_pending_oob_import_reads(self) -> NixlConnectorMetadata | None:
+        """Drain queued ``ukv_import`` receives into an OOB metadata packet."""
+        if not self._reqs_need_recv:
+            return None
+        import_ids = [
+            req_id
+            for req_id, (req, _) in self._reqs_need_recv.items()
+            if is_unified_kv_import(req.kv_transfer_params)
+        ]
+        if not import_ids:
+            return None
+        oob_meta = NixlConnectorMetadata()
+        in_batch: set[ReqId] = set()
+        for req_id in import_ids:
+            req, block_ids = self._reqs_need_recv.pop(req_id)
+            self._add_recv_req_to_meta(oob_meta, req_id, req, block_ids)
+            if req_id in self._reqs_in_batch:
+                self._reqs_in_batch.discard(req_id)
+                in_batch.add(req_id)
+        oob_meta.reqs_in_batch = in_batch
+        return oob_meta
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
+        from vllm.v1.unified_kv import ctrl_channel
+
         meta = NixlConnectorMetadata()
         archive = getattr(self, "_archive", None)
         if archive is not None:
@@ -1019,55 +1285,14 @@ class NixlBaseConnectorScheduler:
             )
             self._pending_unified_kv_admission_commands.clear()
 
-        # Loop through scheduled reqs and convert to ReqMeta.
-        for req_id, (req, block_ids) in self._reqs_need_recv.items():
-            assert req.kv_transfer_params is not None
-            params = req.kv_transfer_params
-            static_warm_transfers: tuple[StaticWarmTransferSpec, ...] = ()
-            initial_remote_block_ids = None
-            handoff = get_unified_kv_request_handoff(
-                params,
-                request_id=req_id,
-            )
-            remote_block_ids = params.get("remote_block_ids")
-            if (
-                handoff is not None
-                and remote_block_ids
-                and any(len(group) > 0 for group in block_ids)
-            ):
-                warm_local_block_ids: list[list[int]] = []
-                for group, local_ids in zip(
-                    self.kv_cache_config.kv_cache_groups,
-                    block_ids,
-                    strict=True,
-                ):
-                    representative = group.layer_names[0]
-                    warm_pages = handoff.warm_pages_by_layer[representative]
-                    if any(page_id >= len(local_ids) for page_id in warm_pages):
-                        raise ValueError(
-                            f"Local block table for {representative!r} does not "
-                            "cover every handoff warm page."
-                        )
-                    warm_local_block_ids.append(
-                        [local_ids[page_id] for page_id in warm_pages]
-                    )
-                plan = build_static_warm_group_transfer_plan(
-                    handoff=handoff,
-                    kv_cache_config=self.kv_cache_config,
-                    local_block_ids=warm_local_block_ids,
-                    remote_block_ids=remote_block_ids,
-                )
-                block_ids = plan.local_block_ids
-                initial_remote_block_ids = plan.remote_block_ids
-                static_warm_transfers = plan.transfers
-            meta.add_new_req_to_recv(
-                request_id=req_id,
-                local_block_ids=block_ids,
-                kv_transfer_params=params,
-                static_warm_transfers=static_warm_transfers,
-                initial_remote_block_ids=initial_remote_block_ids,
-            )
-            meta.reqs_to_recv[req_id].local_request_generation = req.request_generation
+        oob_enabled = ctrl_channel.cmd_channel_enabled()
+        for req_id, (req, block_ids) in list(self._reqs_need_recv.items()):
+            if oob_enabled and is_unified_kv_import(req.kv_transfer_params):
+                # Left in _reqs_need_recv so pop_pending_oob_import_reads()
+                # broadcasts it over _ukv_cmd immediately after build_connector_meta.
+                continue
+            self._add_recv_req_to_meta(meta, req_id, req, block_ids)
+            del self._reqs_need_recv[req_id]
 
         if self.use_host_buffer:
             self._build_save_meta(meta, scheduler_output)
@@ -1114,13 +1339,22 @@ class NixlBaseConnectorScheduler:
                 self._last_heartbeat_time = now
                 meta.heartbeat_by_engine = self._heartbeat_by_engine
 
-        # Clear the list once workers start the transfers
-        self._reqs_need_recv.clear()
-        self._reqs_in_batch = set()
+        # Clear the list once workers start the transfers (preserving any
+        # OOB-deferred ukv_import requests still waiting for pop_pending_oob_import_reads).
+        remaining_oob = set(self._reqs_need_recv.keys())
+        self._reqs_in_batch = self._reqs_in_batch & remaining_oob
         self._reqs_not_processed = set()
         self._reqs_need_send = {}
 
         return meta
+
+    def pop_pending_oob_send_leases(self) -> tuple[dict[ReqId, float], tuple[ReqId, ...]]:
+        """Drain newly queued producer send leases for mid-step OOB installs."""
+        sends = dict(self._reqs_need_send)
+        self._reqs_need_send = {}
+        prefill_request_ids = getattr(self, "_prefill_request_ids", None)
+        exempt = tuple(prefill_request_ids) if prefill_request_ids else ()
+        return sends, exempt
 
     def update_connector_worker_meta(self, worker_meta: object | None) -> None:
         """Consume worker metadata before finished requests are freed."""

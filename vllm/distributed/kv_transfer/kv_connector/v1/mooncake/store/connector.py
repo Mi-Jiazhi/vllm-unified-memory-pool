@@ -235,9 +235,14 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return self.connector_scheduler.pop_pending_store_loads()
 
-    def submit_handoff_exports_now(self, exports: object) -> None:
+    def submit_handoff_exports_now(
+        self, exports: object, stream: Any = None
+    ) -> tuple[set[str], bool]:
         if self.connector_worker is not None:
-            self.connector_worker.submit_handoff_exports_now(exports)  # type: ignore[arg-type]
+            return self.connector_worker.submit_handoff_exports_now(  # type: ignore[arg-type]
+                exports, stream=stream
+            )
+        return set(), False
 
     def submit_store_loads_now(self, loads: object) -> None:
         if self.connector_worker is not None:

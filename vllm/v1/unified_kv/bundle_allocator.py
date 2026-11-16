@@ -22,7 +22,7 @@ independent free lists would otherwise hand out the same address twice.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -294,6 +294,63 @@ class C4ABundleAllocator:
                 bundle.blocks[index] = None
         if all(not holders for holders in bundle.holders):
             del self._bundles[request_id]
+
+    def detach_for_swap(self, request_id: str) -> list[int | None] | None:
+        """Detach physical block references while keeping bundle slot holders."""
+        bundle = self._bundles.get(request_id)
+        if bundle is None:
+            return None
+        old_ids = [
+            block.block_id if block is not None else None for block in bundle.blocks
+        ]
+        bundle.blocks = [None] * len(bundle.blocks)
+        bundle.index_by_block_id.clear()
+        return old_ids
+
+    def reattach_from_swap(
+        self,
+        request_id: str,
+        old_bundle_block_ids: Sequence[int | None],
+        old_to_new_blocks: Mapping[int, KVCacheBlock],
+    ) -> None:
+        """Rebind remapped physical blocks into preserved bundle slot holders."""
+        bundle = self._bundles.get(request_id)
+        if bundle is None:
+            return
+        if len(bundle.blocks) != len(old_bundle_block_ids):
+            raise BundleConsistencyError(
+                f"Bundle length mismatch on swap reattach for {request_id!r}: "
+                f"{len(bundle.blocks)} != {len(old_bundle_block_ids)}"
+            )
+        bundle.index_by_block_id.clear()
+        for index, old_id in enumerate(old_bundle_block_ids):
+            if old_id is None or not bundle.holders[index]:
+                bundle.blocks[index] = None
+                continue
+            new_block = old_to_new_blocks.get(old_id)
+            if new_block is None:
+                raise BundleConsistencyError(
+                    f"Missing remapped block for old block {old_id} at bundle "
+                    f"index {index} of {request_id!r}"
+                )
+            bundle.blocks[index] = new_block
+            bundle.index_by_block_id[new_block.block_id] = index
+
+    def replace_block_at(
+        self,
+        request_id: str,
+        index: int,
+        new_block: KVCacheBlock,
+    ) -> None:
+        """Replace the physical block at ``index`` for copy-on-write cloning."""
+        bundle = self._bundles.get(request_id)
+        if bundle is None or not (0 <= index < len(bundle.blocks)):
+            return
+        old_block = bundle.blocks[index]
+        if old_block is not None and bundle.index_by_block_id.get(old_block.block_id) == index:
+            del bundle.index_by_block_id[old_block.block_id]
+        bundle.blocks[index] = new_block
+        bundle.index_by_block_id[new_block.block_id] = index
 
     def _check_occupancy(
         self,

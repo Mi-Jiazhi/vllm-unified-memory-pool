@@ -269,6 +269,11 @@ class BlockPool:
         # block but share it).
         self.cached_block_count = 0
         self.prefix_cache_quota_evictions = 0
+        # Monotonic counter bumped on every prefix-cache key eviction so
+        # post-dispatch key migrations can detect intermediate invalidations
+        # (e.g. consumer writeback swapped-ring evictions) in O(1) and fail
+        # closed rather than resurrecting stale keys.
+        self.eviction_epoch = 0
         # Namespace pools account into the root pool's quota.
         self._quota_root: BlockPool | None = None
         # All kv-cache blocks.
@@ -728,6 +733,7 @@ class BlockPool:
             # fails to count a key another block now owns), so the block no
             # longer occupies cache residency.
             self.cached_block_count -= 1
+            self.eviction_epoch += 1
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -971,6 +977,7 @@ class BlockPool:
                 return 0
         if groups is not None and not groups:
             del self.key_groups_by_block[block_id]
+        self.eviction_epoch += 1
         drop_primary = primary is not None and primary[-4:] in suffixes
         cache = self.cached_block_hash_to_block
         live = [key for key in doomed if cache.pop(key, block_id) is not None]
@@ -1148,9 +1155,7 @@ class BlockPool:
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block, self.namespace_id)
         if _POOL_TRACE and self.namespace_id is None:
-            logger.info(
-                "ukvpop: ids=%s", [block.block_id for block in ret]
-            )
+            logger.info("ukvpop: ids=%s", [block.block_id for block in ret])
         return ret
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
@@ -1271,9 +1276,7 @@ class BlockPool:
         if _POOL_TRACE and self.namespace_id is None:
             returned = blocks_without_hash + blocks_with_hash
             if returned:
-                logger.info(
-                    "ukvret: ids=%s", [block.block_id for block in returned]
-                )
+                logger.info("ukvret: ids=%s", [block.block_id for block in returned])
 
         # Blocks without hash always get evicted first - prepend them last to the tail
         self.free_block_queue.prepend_n(blocks_without_hash)

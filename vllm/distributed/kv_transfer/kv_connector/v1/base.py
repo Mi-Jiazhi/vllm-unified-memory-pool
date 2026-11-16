@@ -626,6 +626,21 @@ class KVConnectorBase_V1(ABC):
         del request
         return None
 
+    def commit_unified_kv_c4a_permute(
+        self,
+        request_id: str,
+        *,
+        has_swaps: bool = True,
+        cow_copies: tuple[tuple[int, int], ...] = (),
+        new_block_ids: tuple[int, ...] | None = None,
+    ) -> None:
+        """Queue worker execution of a verified deferred C4A slot swap."""
+        del request_id, has_swaps, cow_copies, new_block_ids
+
+    def pop_pending_c4a_permute_actions(self) -> object | None:
+        """Drain deferred C4A permutation commits and discards."""
+        return None
+
     def advance_unified_kv_archives(
         self, kv_cache_manager, requests, reserved_blocks
     ) -> None:
@@ -707,9 +722,18 @@ class KVConnectorBase_V1(ABC):
         :meth:`submit_handoff_exports_now` on every worker."""
         return None
 
-    def submit_handoff_exports_now(self, exports: object) -> None:
+    def submit_handoff_exports_now(self, exports: object, stream: Any = None) -> Any:
         """Worker side: start what :meth:`pop_pending_handoff_exports` drained."""
-        del exports
+        del exports, stream
+        return set(), False
+
+    def submit_handoff_and_c4a_swaps_now(
+        self, exports: object, commits: Any, discards: Any
+    ) -> None:
+        """Worker side: stage handoff exports and commit deferred C4A swaps."""
+        if exports is not None:
+            self.submit_handoff_exports_now(exports)
+        del commits, discards
 
     def prepare_unified_kv_archives(self, metadata, snapshot) -> None:
         """Freeze archive sources before the model worker removes request rows."""

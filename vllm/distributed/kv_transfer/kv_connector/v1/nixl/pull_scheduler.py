@@ -375,9 +375,18 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             logging.getLogger(__name__).warning(
                 "UKV producer handoff: is_p_node=True req=%s", request.request_id
             )
-            handoff = self._build_unified_kv_producer_handoff(
-                request, complete_remote_block_ids
+            prepared = getattr(self, "_prepared_producer_handoffs", None)
+            handoff = (
+                prepared.pop(request.request_id, None) if prepared is not None else None
             )
+            if handoff is None:
+                handoff = self._build_unified_kv_producer_handoff(
+                    request, complete_remote_block_ids
+                )
+            elif len(complete_remote_block_ids) < len(
+                self.kv_cache_config.kv_cache_groups
+            ):
+                raise ValueError("KV block IDs do not cover every cache group.")
         output_params = dict(
             do_remote_prefill=is_p_node,
             do_remote_decode=is_d_node,
@@ -416,6 +425,22 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                 output_params["apc_restore"] = True
                 if getattr(self, "_serves_store_export", False):
                     output_params["ukv_export"] = True
+            published_c4a = getattr(self, "_published_c4a_bundle_frames", None)
+            if published_c4a is not None:
+                c4a_entry = published_c4a.pop(request.request_id, None)
+                if c4a_entry is not None:
+                    from vllm.v1.unified_kv.import_handoff import (
+                        UKV_IMPORT_C4A_BUNDLE_FRAMES_PARAM,
+                        UKV_IMPORT_C4A_FIRST_PRIVATE_PAGE_PARAM,
+                    )
+
+                    bundle_frames, first_priv = c4a_entry
+                    output_params[UKV_IMPORT_C4A_BUNDLE_FRAMES_PARAM] = list(
+                        bundle_frames
+                    )
+                    output_params[UKV_IMPORT_C4A_FIRST_PRIVATE_PAGE_PARAM] = int(
+                        first_priv
+                    )
         if UNIFIED_KV_HANDOFF_PARAM in params and not is_p_node:
             output_params[UNIFIED_KV_HANDOFF_PARAM] = params[UNIFIED_KV_HANDOFF_PARAM]
         return delay_free_blocks, output_params

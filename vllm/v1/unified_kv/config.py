@@ -27,6 +27,7 @@ UnifiedKVHotThresholdMode = Literal["none", "relative", "absolute"]
 UnifiedKVTokenBufferPolicy = Literal["lru", "lrfu"]
 UnifiedKVTokenBufferFill = Literal["auto", "inline", "stream", "merged"]
 UnifiedKVStagingAddressing = Literal["auto", "page", "token"]
+UnifiedKVC4APermuteKeys = Literal["swap", "evict", "auto"]
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off", ""}
@@ -38,14 +39,24 @@ _HOT_THRESHOLD_MODES = {"none", "relative", "absolute"}
 _TOKEN_BUFFER_POLICIES = {"lru", "lrfu"}
 _TOKEN_BUFFER_FILLS = {"auto", "inline", "stream", "merged"}
 _STAGING_ADDRESSINGS = {"auto", "page", "token"}
+_C4A_PERMUTE_KEYS = {"swap", "evict", "auto"}
 # The producer's peer-fetch copy engine (see peer_fetch._resolve_copy_mode).
 _DEFAULT_PEER_FETCH_COPY_MODE = 9
 _STORE_GENERATED = {"auto", "0", "1"}
 _EARLY_PEER_FETCH_INSTALLS = {"0", "shadow", "1"}
 # UNIFIED_KV_POST_DISPATCH items: keys of promoted loaded requests, archive
-# key restores with their finalize pins, and block releases of finished
-# transfers / warm releases.
-POST_DISPATCH_ITEMS = frozenset({"promote_keys", "restore_keys", "frees"})
+# key restores with their finalize pins, block releases of finished transfers
+# / warm releases, and producer C4A permutation APC key updates / evictions.
+POST_DISPATCH_ITEMS = frozenset(
+    {
+        "promote_keys",
+        "restore_keys",
+        "frees",
+        "swap_block_keys",
+        "evict_c4a_keys",
+        "permute_keys",
+    }
+)
 STORE_EXPORT_TAIL_INTERVAL = 4096
 # The detect kernel stages one request-layer directory in shared memory.
 _TOKEN_BUFFER_MAX_SLOTS = 1024
@@ -477,6 +488,21 @@ class UnifiedKVConfig:
     # Producer bookkeeping moved after the next batch's dispatch (see
     # POST_DISPATCH_ITEMS); each item is opt-in.
     post_dispatch: frozenset[str] = frozenset()
+    # Producer C4A permutation APC key maintenance policy: "swap" exchanges
+    # per-layer keys to follow swapped slots, "evict" drops private C4A keys
+    # (for low-local-hit topologies backed by external store), and "auto"
+    # switches to "evict" when sliding-window local hit rate < threshold.
+    c4a_permute_keys: UnifiedKVC4APermuteKeys = "swap"
+    c4a_permute_keys_auto_threshold: float = 0.01
+    # Stage and submit handoff store exports before GPU swap_packed_slots so
+    # packed-block store coalescing (cprefix) and C4A permutation coexist.
+    c4a_export_before_swap: bool = True
+    # Optional producer C4A APC registration gate (False skips registering C4A
+    # keys on bundled groups altogether).
+    producer_c4a_apc: bool = True
+    # Allow standalone helper producers (UNIFIED_KV_CONSERVE_POOL=0) to run
+    # source-side C4A permutation before RDMA import into a conserving producer.
+    standalone_c4a_permute: bool = False
     # With pipeline parallelism, commit the block tables on a side stream
     # during the wait for the peer stage instead of behind it. When
     # UNIFIED_KV_ASYNC_TABLE_COMMIT is unset, a consumer enables it.
@@ -485,6 +511,13 @@ class UnifiedKVConfig:
     # inherited MPS client variables before spawning its workers unless
     # UNIFIED_KV_CONSUMER_MPS=1.
     consumer_mps: bool = False
+    # Consumer in-place host pinned-DRAM swap pool (~50 GiB per 4-GPU D node by
+    # default: 85,504 blocks/GPU * ~157 KB/block ≈ 12.5 GiB/GPU).
+    d_host_swap_enabled: bool = False
+    d_host_swap_blocks_per_gpu: int = 85504
+    d_host_swap_watermark_blocks: int = 512
+    d_host_swap_max_hold_s: float = 90.0
+    d_host_swap_debug_every: int = 0
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -645,6 +678,19 @@ class UnifiedKVConfig:
                 f"{', '.join(sorted(POST_DISPATCH_ITEMS))}, got "
                 f"{', '.join(sorted(self.post_dispatch - POST_DISPATCH_ITEMS))}."
             )
+        if self.c4a_permute_keys not in _C4A_PERMUTE_KEYS:
+            raise ValueError(
+                "UNIFIED_KV_C4A_PERMUTE_KEYS must be swap, evict or auto, got "
+                f"{self.c4a_permute_keys!r}."
+            )
+        if not (
+            math.isfinite(self.c4a_permute_keys_auto_threshold)
+            and 0.0 <= self.c4a_permute_keys_auto_threshold <= 1.0
+        ):
+            raise ValueError(
+                "UNIFIED_KV_C4A_PERMUTE_KEYS_AUTO_THRESHOLD must be in [0, 1], "
+                f"got {self.c4a_permute_keys_auto_threshold}."
+            )
         if (
             not math.isfinite(self.apc_restore_timeout_s)
             or self.apc_restore_timeout_s <= 0
@@ -652,6 +698,29 @@ class UnifiedKVConfig:
             raise ValueError(
                 "UNIFIED_KV_APC_RESTORE_TIMEOUT_S must be finite and positive, got "
                 f"{self.apc_restore_timeout_s}."
+            )
+        if self.d_host_swap_blocks_per_gpu < 0:
+            raise ValueError(
+                "UNIFIED_KV_D_HOST_SWAP_BLOCKS must be non-negative, got "
+                f"{self.d_host_swap_blocks_per_gpu}."
+            )
+        if self.d_host_swap_watermark_blocks < 0:
+            raise ValueError(
+                "UNIFIED_KV_D_HOST_SWAP_WATERMARK must be non-negative, got "
+                f"{self.d_host_swap_watermark_blocks}."
+            )
+        if (
+            not math.isfinite(self.d_host_swap_max_hold_s)
+            or self.d_host_swap_max_hold_s <= 0
+        ):
+            raise ValueError(
+                "UNIFIED_KV_D_HOST_SWAP_MAX_HOLD_S must be finite and positive, got "
+                f"{self.d_host_swap_max_hold_s}."
+            )
+        if self.d_host_swap_debug_every < 0:
+            raise ValueError(
+                "UNIFIED_KV_D_HOST_SWAP_DEBUG_EVERY must be non-negative, got "
+                f"{self.d_host_swap_debug_every}."
             )
         self._validate_staging_addressing()
         if self.producer_apc and self.role != "producer":
@@ -1172,7 +1241,7 @@ def producer_c4a_permutation_disabled_reason(config: UnifiedKVConfig) -> str | N
         return "UNIFIED_KV=0"
     if config.role != "producer":
         return f"role={config.role}"
-    if not config.conserve_pool:
+    if not (config.conserve_pool or config.standalone_c4a_permute):
         return "UNIFIED_KV_CONSERVE_POOL=0"
     if not use_c4a_bundle_allocator(config):
         return "C4A bundle allocator is off"
@@ -1238,6 +1307,15 @@ def use_producer_c4a_permutation(config: UnifiedKVConfig) -> bool:
     (the bundle allocator); everywhere else it is a no-op that must stay off.
     """
     return producer_c4a_permutation_disabled_reason(config) is None
+
+
+def defer_c4a_swap_until_handoff(config: UnifiedKVConfig) -> bool:
+    """Return whether producer GPU C4A slot swaps run after handoff export."""
+    return (
+        use_producer_c4a_permutation(config)
+        and (config.store_export_at_handoff or config.standalone_c4a_permute)
+        and config.c4a_export_before_swap
+    )
 
 
 def use_producer_prefill_window_recycling(config: UnifiedKVConfig) -> bool:
@@ -1378,6 +1456,9 @@ def _parse_unified_kv_config(
     producer_c4a_permute = _parse_bool(
         env, "UNIFIED_KV_PRODUCER_C4A_PERMUTE", default=False
     )
+    c4a_export_before_swap = _parse_bool(
+        env, "UNIFIED_KV_C4A_EXPORT_BEFORE_SWAP", default=True
+    )
     store_export_at_handoff = _parse_optional_bool(
         env, "UNIFIED_KV_STORE_EXPORT_AT_HANDOFF"
     )
@@ -1391,11 +1472,46 @@ def _parse_unified_kv_config(
             and producer_apc
             and conserve_pool
             and peer_fetch_enabled
-            and not producer_c4a_permute
+            and (not producer_c4a_permute or c4a_export_before_swap)
+        )
+    coalesce_packed_block = _parse_bool(
+        env, "UNIFIED_KV_STORE_COALESCE_PACKED_BLOCK", default=False
+    )
+    if (
+        role == "producer"
+        and coalesce_packed_block
+        and producer_c4a_permute
+        and store_export_at_handoff
+        and not c4a_export_before_swap
+    ):
+        raise ValueError(
+            "UNIFIED_KV_STORE_COALESCE_PACKED_BLOCK=1 with "
+            "UNIFIED_KV_PRODUCER_C4A_PERMUTE=1 requires "
+            "UNIFIED_KV_C4A_EXPORT_BEFORE_SWAP=1 so handoff export happens "
+            "before swap_packed_slots."
         )
     async_table_commit = _parse_optional_bool(env, "UNIFIED_KV_ASYNC_TABLE_COMMIT")
     if async_table_commit is None:
         async_table_commit = enabled and role == "consumer"
+    d_host_swap_opt = _parse_optional_bool(env, "UNIFIED_KV_D_HOST_SWAP")
+    d_host_swap_enabled = (
+        (enabled and role == "consumer") if d_host_swap_opt is None else d_host_swap_opt
+    )
+    default_swap_blocks = 85504
+    raw_node_gb = _get(env, "UNIFIED_KV_D_HOST_SWAP_NODE_GB", "")
+    if raw_node_gb and not _get(env, "UNIFIED_KV_D_HOST_SWAP_BLOCKS", ""):
+        node_gb = _parse_float(env, "UNIFIED_KV_D_HOST_SWAP_NODE_GB", 50.0)
+        if not math.isfinite(node_gb) or node_gb < 0:
+            raise ValueError(
+                f"UNIFIED_KV_D_HOST_SWAP_NODE_GB must be non-negative, got {node_gb}."
+            )
+        # 4 Decode GPUs per host node, ~157,248 bytes per packed block.
+        default_swap_blocks = int(node_gb * (1024**3) / 4 / 157248)
+    d_host_swap_blocks = _parse_nonnegative_int(
+        env, "UNIFIED_KV_D_HOST_SWAP_BLOCKS", default_swap_blocks
+    )
+    if d_host_swap_blocks == 0:
+        d_host_swap_enabled = False
     return UnifiedKVConfig(
         enabled=enabled,
         role=role,
@@ -1618,6 +1734,31 @@ def _parse_unified_kv_config(
             env, "UNIFIED_KV_STORE_LOOKUP_REFRESH_S", 10.0
         ),
         post_dispatch=_parse_set(env, "UNIFIED_KV_POST_DISPATCH"),
+        c4a_permute_keys=cast(
+            UnifiedKVC4APermuteKeys,
+            _parse_choice(
+                env, "UNIFIED_KV_C4A_PERMUTE_KEYS", "swap", _C4A_PERMUTE_KEYS
+            ),
+        ),
+        c4a_permute_keys_auto_threshold=_parse_float(
+            env, "UNIFIED_KV_C4A_PERMUTE_KEYS_AUTO_THRESHOLD", 0.01
+        ),
+        c4a_export_before_swap=c4a_export_before_swap,
+        producer_c4a_apc=_parse_bool(env, "UNIFIED_KV_PRODUCER_C4A_APC", default=True),
+        standalone_c4a_permute=_parse_bool(
+            env, "UNIFIED_KV_STANDALONE_C4A_PERMUTE", default=False
+        ),
         async_table_commit=async_table_commit,
         consumer_mps=_parse_bool(env, "UNIFIED_KV_CONSUMER_MPS", default=False),
+        d_host_swap_enabled=d_host_swap_enabled,
+        d_host_swap_blocks_per_gpu=d_host_swap_blocks,
+        d_host_swap_watermark_blocks=_parse_nonnegative_int(
+            env, "UNIFIED_KV_D_HOST_SWAP_WATERMARK", 512
+        ),
+        d_host_swap_max_hold_s=_parse_float(
+            env, "UNIFIED_KV_D_HOST_SWAP_MAX_HOLD_S", 90.0
+        ),
+        d_host_swap_debug_every=_parse_nonnegative_int(
+            env, "UNIFIED_KV_D_HOST_SWAP_DEBUG_EVERY", 0
+        ),
     )

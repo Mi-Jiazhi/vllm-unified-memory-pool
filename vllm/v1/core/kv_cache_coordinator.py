@@ -4,7 +4,7 @@ import operator
 import os
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from itertools import compress
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -272,7 +272,10 @@ class KVCacheCoordinator(ABC):
         self.bundle_allocator = (
             C4ABundleAllocator(
                 self.block_pool,
-                external_hits=use_producer_c4a_permutation(unified_kv_config),
+                external_hits=(
+                    use_producer_c4a_permutation(unified_kv_config)
+                    and not unified_kv_config.standalone_c4a_permute
+                ),
             )
             if bundled_group_ids
             else None
@@ -332,6 +335,10 @@ class KVCacheCoordinator(ABC):
                     and (
                         not group_policies[i].enabled
                         or group_policies[i].transfer_mode == "full"
+                    )
+                    and (
+                        group_policies[i].group_id not in bundled_group_ids
+                        or unified_kv_config.producer_c4a_apc
                     )
                 ),
                 kv_cache_group_id=i,
@@ -1047,21 +1054,30 @@ class KVCacheCoordinator(ABC):
             if any(map(operator.is_not, row[first_page:end_page], reference)):
                 return None
         pending = self.block_pool.pending_free_refs
+        export_pins = getattr(self, "_export_pins", None) or {}
         if any(
-            block.is_null or block.ref_cnt - pending.get(id(block), 0) != len(managers)
+            block.is_null
+            or block.ref_cnt - pending.get(id(block), 0) - export_pins.get(id(block), 0)
+            != len(managers)
             for block in reference
         ):
             return None
         return reference
 
     def get_unified_kv_c4a_layout(
-        self, request_id: str, num_prompt_tokens: int
+        self,
+        request_id: str,
+        num_prompt_tokens: int,
+        *,
+        allow_shared_for_deferred_cow: bool = False,
     ) -> tuple[int, int, tuple[int, ...]] | None:
-        """Return ``(h, n, block_ids)`` of a request's private C4A bundle.
+        """Return ``(h, n, block_ids)`` of a request's C4A bundle.
 
         ``h`` is the external cache-hit prefix and ``n`` the prompt page count;
-        ``block_ids`` covers ``[h, n)``. None when the bundle is not private
-        or not uniform, in which case it must not be regrouped.
+        ``block_ids`` covers ``[h, n)``. When ``allow_shared_for_deferred_cow``
+        is True (standalone helper producer with ``defer_swap=True``), shared
+        or cached homogeneous blocks are accepted here and cloned via CoW at
+        ``_connector_finished`` before ``swap_packed_slots`` runs.
         """
         managers = self._bundled_managers()
         if self.bundle_allocator is None or not managers:
@@ -1073,19 +1089,289 @@ class KVCacheCoordinator(ABC):
         first_page = self.bundle_allocator.hit_prefix(request_id)
         if first_page >= num_pages:
             return None
-        blocks = self._private_bundle(request_id, first_page, num_pages)
-        if blocks is None:
-            return None
+        if allow_shared_for_deferred_cow:
+            if any(
+                len(manager.req_to_blocks.get(request_id, ())) < num_pages
+                for manager in managers
+            ):
+                return None
+            rows = [manager.req_to_blocks[request_id] for manager in managers]
+            reference = rows[0][first_page:num_pages]
+            for row in rows[1:]:
+                if any(map(operator.is_not, row[first_page:num_pages], reference)):
+                    return None
+            if any(block.is_null for block in reference):
+                return None
+            blocks: list[KVCacheBlock] | None = reference
+        else:
+            blocks = self._private_bundle(request_id, first_page, num_pages)
+            if blocks is None:
+                return None
         return first_page, num_pages, tuple(block.block_id for block in blocks)
 
-    def permute_unified_kv_pages(
-        self, request: Request, plan: "C4APermutationPlan"
-    ) -> None:
-        """Apply a producer C4A permutation to the block tables and hash keys.
+    def privatize_c4a_bundle_if_shared(
+        self,
+        request_id: str,
+        first_page: int,
+        end_page: int,
+        *,
+        clone_cached: bool = True,
+    ) -> tuple[tuple[int, int], ...] | None:
+        """Clone shared or APC-cached C4A bundle blocks into private HBM blocks.
 
-        The worker already moved the bytes, so after this every group's row
-        and every prefix-cache key again names the block holding its page.
+        Returns:
+            Tuple of ``(src_block_id, dst_block_id)`` device-copy pairs on
+            success (empty tuple when already strictly private and uncached),
+            or ``None`` if uniform bundle structure is violated or free pool
+            capacity cannot satisfy live concurrent sharing.
         """
+        managers = self._bundled_managers()
+        if not managers or any(
+            len(manager.req_to_blocks.get(request_id, ())) < end_page
+            for manager in managers
+        ):
+            return None
+        rows = [manager.req_to_blocks[request_id] for manager in managers]
+        reference = rows[0][first_page:end_page]
+        for row in rows[1:]:
+            if any(map(operator.is_not, row[first_page:end_page], reference)):
+                return None
+        num_mgrs = len(managers)
+        pending = self.block_pool.pending_free_refs
+        export_pins = getattr(self, "_export_pins", None) or {}
+        c4a_suffixes = {
+            manager.kv_cache_group_id.to_bytes(4, "big") for manager in managers
+        }
+
+        live_shared: list[tuple[int, KVCacheBlock]] = []
+        cached_only: list[tuple[int, KVCacheBlock]] = []
+        for rel_idx, blk in enumerate(reference):
+            if blk.is_null:
+                return None
+            eff_ref = (
+                blk.ref_cnt
+                - pending.get(id(blk), 0)
+                - export_pins.get(id(blk), 0)
+            )
+            if eff_ref < num_mgrs:
+                return None
+            pos = first_page + rel_idx
+            has_keys = (
+                blk.block_hash is not None
+                or blk.block_id in self.block_pool.cached_block_hashes_by_block
+            )
+            if eff_ref > num_mgrs:
+                live_shared.append((pos, blk))
+            elif clone_cached and has_keys:
+                cached_only.append((pos, blk))
+
+        if not live_shared and not cached_only:
+            return ()
+
+        free_avail = self.block_pool.get_num_free_blocks()
+        if free_avail < len(live_shared):
+            return None
+
+        # Clone all live_shared blocks; clone cached_only blocks if pool has
+        # space, otherwise evict their C4A keys and permute in place.
+        to_clone = list(live_shared)
+        if free_avail >= len(live_shared) + len(cached_only):
+            to_clone.extend(cached_only)
+        else:
+            for _, blk in cached_only:
+                self.block_pool.evict_block_suffix_keys(blk.block_id, c4a_suffixes)
+
+        if not to_clone:
+            return ()
+
+        new_blocks = self.block_pool.get_new_blocks(len(to_clone))
+        copies: list[tuple[int, int]] = []
+        to_release: list[KVCacheBlock] = []
+        for (pos, old_blk), new_blk in zip(to_clone, new_blocks, strict=True):
+            # get_new_blocks initialized ref_cnt=1; add remaining sibling refs.
+            new_blk.ref_cnt += num_mgrs - 1
+            for manager in managers:
+                manager.req_to_blocks[request_id][pos] = new_blk
+            if self.bundle_allocator is not None:
+                self.bundle_allocator.replace_block_at(request_id, pos, new_blk)
+            to_release.extend([old_blk] * num_mgrs)
+            copies.append((old_blk.block_id, new_blk.block_id))
+
+        if to_release:
+            self.block_pool.free_blocks(to_release)
+        return tuple(copies)
+
+    def count_ukv_swap_blocks(self, request_id: str) -> tuple[int, int] | None:
+        """Return ``(num_data_blocks, num_tokbuf_blocks)`` if swappable."""
+        from vllm.v1.unified_kv.residency import REMOTE_PAGE_BLOCK_ID
+
+        data_counts: dict[int, tuple[KVCacheBlock, int]] = {}
+        tokbuf_counts: dict[int, tuple[KVCacheBlock, int]] = {}
+        for manager in self.single_type_managers:
+            if isinstance(manager.block_pool, BlockPoolNamespace):
+                return None
+            for blk in manager.req_to_blocks.get(request_id, ()):
+                if blk.is_null or blk.block_id == REMOTE_PAGE_BLOCK_ID:
+                    continue
+                prev = data_counts.get(blk.block_id)
+                data_counts[blk.block_id] = (blk, 1 if prev is None else prev[1] + 1)
+            for blk in getattr(manager, "req_to_tokbuf_blocks", {}).get(
+                request_id, ()
+            ):
+                if blk.is_null:
+                    continue
+                prev = tokbuf_counts.get(blk.block_id)
+                tokbuf_counts[blk.block_id] = (
+                    blk,
+                    1 if prev is None else prev[1] + 1,
+                )
+        if not data_counts:
+            return None
+        # Ensure every physical block is exclusively owned by this request.
+        for bid, (blk, cnt) in data_counts.items():
+            total_held = cnt + (tokbuf_counts[bid][1] if bid in tokbuf_counts else 0)
+            if blk.ref_cnt != total_held:
+                return None
+        for bid, (blk, cnt) in tokbuf_counts.items():
+            if bid not in data_counts and blk.ref_cnt != cnt:
+                return None
+        return len(data_counts), len(tokbuf_counts)
+
+    def detach_blocks_for_ukv_swap(
+        self, request_id: str
+    ) -> tuple[tuple[int, ...], list[KVCacheBlock], list[KVCacheBlock]]:
+        """Detach physical blocks of ``request_id`` for in-place host swap.
+
+        Returns:
+            ``(unique_old_block_ids, data_block_refs, tokbuf_block_refs)``
+        """
+        from vllm.v1.unified_kv.residency import REMOTE_PAGE_BLOCK_ID
+
+        snapshots = getattr(self, "_ukv_swapped_snapshots", None)
+        if snapshots is None:
+            snapshots = self._ukv_swapped_snapshots = {}
+
+        tokbuf_refs: list[KVCacheBlock] = []
+        for manager in self.single_type_managers:
+            tb_map = getattr(manager, "req_to_tokbuf_blocks", None)
+            if tb_map is None:
+                continue
+            tb_blocks = tb_map.pop(request_id, ())
+            if tb_blocks:
+                if manager.bundle_allocator is not None:
+                    manager.bundle_allocator.release(
+                        request_id, manager.namespace_id, tb_blocks
+                    )
+                tokbuf_refs.extend(tb_blocks)
+
+        unique_ids: list[int] = []
+        seen_ids: set[int] = set()
+        data_refs: list[KVCacheBlock] = []
+        per_mgr_tags: list[list[int | None]] = []
+        null_blk = self.block_pool.null_block
+
+        for manager in self.single_type_managers:
+            row = manager.req_to_blocks.get(request_id)
+            if row is None:
+                per_mgr_tags.append([])
+                continue
+            tags: list[int | None] = []
+            for idx, blk in enumerate(row):
+                if blk.block_id == REMOTE_PAGE_BLOCK_ID:
+                    tags.append(REMOTE_PAGE_BLOCK_ID)
+                elif blk.is_null:
+                    tags.append(None)
+                else:
+                    bid = blk.block_id
+                    tags.append(bid)
+                    if bid not in seen_ids:
+                        seen_ids.add(bid)
+                        unique_ids.append(bid)
+                    data_refs.append(blk)
+                    row[idx] = null_blk
+            per_mgr_tags.append(tags)
+
+        old_bundle_ids = (
+            self.bundle_allocator.detach_for_swap(request_id)
+            if self.bundle_allocator is not None
+            else None
+        )
+        unique_tuple = tuple(unique_ids)
+        snapshots[request_id] = (unique_tuple, per_mgr_tags, old_bundle_ids)
+        return unique_tuple, data_refs, tokbuf_refs
+
+    def reattach_blocks_for_ukv_swap(
+        self, request_id: str
+    ) -> tuple[dict[int, int], tuple[int, ...]]:
+        """Allocate fresh physical blocks and bijectively restore ``request_id``."""
+        from vllm.v1.core.single_type_kv_cache_manager import PartialResidencyManager
+        from vllm.v1.unified_kv.residency import REMOTE_PAGE_BLOCK_ID
+
+        snapshots = getattr(self, "_ukv_swapped_snapshots", None)
+        if not snapshots or request_id not in snapshots:
+            raise KeyError(f"No swapped KV snapshot for request {request_id!r}")
+        unique_old_ids, per_mgr_tags, old_bundle_ids = snapshots.pop(request_id)
+
+        m = len(unique_old_ids)
+        new_blocks = self.block_pool.get_new_blocks(m) if m > 0 else []
+        old_to_new_blk = dict(zip(unique_old_ids, new_blocks, strict=True))
+        old_to_new_id = {
+            oid: nb.block_id for oid, nb in old_to_new_blk.items()
+        }
+        ref_counts: dict[int, int] = dict.fromkeys(unique_old_ids, 0)
+        null_blk = self.block_pool.null_block
+
+        for manager, tags in zip(self.single_type_managers, per_mgr_tags, strict=True):
+            if not tags and request_id not in manager.req_to_blocks:
+                continue
+            remote_blk = getattr(manager, "_remote_block", null_blk)
+            new_row: list[KVCacheBlock] = []
+            for tag in tags:
+                if tag is None:
+                    new_row.append(null_blk)
+                elif tag == REMOTE_PAGE_BLOCK_ID:
+                    new_row.append(remote_blk)
+                else:
+                    new_row.append(old_to_new_blk[tag])
+                    ref_counts[tag] += 1
+            manager.req_to_blocks[request_id] = new_row
+
+        for oid, nb in old_to_new_blk.items():
+            extra_refs = ref_counts[oid] - 1
+            if extra_refs < 0:
+                raise RuntimeError(
+                    f"Unreferenced swapped block {oid} on reattach of {request_id!r}"
+                )
+            if extra_refs > 0:
+                nb.ref_cnt += extra_refs
+
+        if self.bundle_allocator is not None and old_bundle_ids is not None:
+            self.bundle_allocator.reattach_from_swap(
+                request_id, old_bundle_ids, old_to_new_blk
+            )
+
+        for manager in self.single_type_managers:
+            if isinstance(manager, PartialResidencyManager):
+                manager.residency_store.remap_request_local_blocks(
+                    manager.namespace_id, request_id, old_to_new_id
+                )
+                if manager.tokbuf_blocks_per_request > 0:
+                    manager.req_to_tokbuf_blocks[request_id] = manager._acquire_blocks(
+                        request_id, manager.tokbuf_blocks_per_request
+                    )
+
+        return old_to_new_id, tuple(nb.block_id for nb in new_blocks)
+
+    def discard_ukv_swap_snapshot(self, request_id: str) -> None:
+        """Drop swapped snapshot metadata when a suspended request is aborted."""
+        snapshots = getattr(self, "_ukv_swapped_snapshots", None)
+        if snapshots is not None:
+            snapshots.pop(request_id, None)
+
+    def validate_c4a_permutation(
+        self, request: Request, plan: "C4APermutationPlan"
+    ) -> list[SingleTypeKVCacheManager]:
+        """Verify that ``plan`` covers ``request``'s private C4A bundle."""
         request_id = request.request_id
         h, n = plan.first_private_page, plan.num_pages
         group_by_layer = {
@@ -1104,6 +1390,113 @@ class KVCacheCoordinator(ABC):
             raise ValueError(
                 f"C4A bundle of request {request_id!r} is not private over [{h}, {n})"
             )
+        return targets
+
+    def cancel_deferred_c4a_keys(self, request_id: str) -> None:
+        """Mark any queued post-dispatch C4A key swap for ``request_id`` to
+        fail-closed evict instead of swapping."""
+        cancelled = getattr(self, "_cancelled_deferred_c4a_keys", None)
+        if cancelled is None:
+            cancelled = self._cancelled_deferred_c4a_keys = set()
+        cancelled.add(request_id)
+
+    def permute_unified_kv_pages(
+        self,
+        request: Request,
+        plan: "C4APermutationPlan",
+        *,
+        key_mode: str = "swap",
+        defer_keys: bool = False,
+    ) -> Callable[[], None] | None:
+        """Apply a producer C4A permutation to the block tables and hash keys.
+
+        Row swaps always happen synchronously so NIXL handoff and peer-fetch
+        page tables see the post-permutation block ids immediately. Prefix-cache
+        key maintenance either swaps per-layer keys (``key_mode="swap"``) or
+        evicts private C4A keys (``key_mode="evict"``), and when ``defer_keys``
+        is True returns a closure for ``UNIFIED_KV_POST_DISPATCH``.
+
+        Correctness under ``defer_keys=True``:
+        - Consumer writebacks cannot overwrite cold slots before the handoff
+          export gate releases;
+        - ``post_dispatch`` runs before the next ``schedule()`` starts;
+        - If ANY pool eviction (``pool.eviction_epoch`` change), request
+          retirement, or abort/discard intervenes before the closure executes,
+          the closure fail-closed evicts the affected C4A keys rather than
+          moving keys onto potentially overwritten or reallocated blocks.
+        """
+        from vllm.v1.unified_kv.c4a_permutation import C4A_PERMUTATION_STATS
+
+        request_id = request.request_id
+        h, n = plan.first_private_page, plan.num_pages
+        targets = self.validate_c4a_permutation(request, plan)
+        private_blocks = [
+            block
+            for block in targets[0].req_to_blocks[request_id][h:n]
+            if not block.is_null
+        ]
+        c4a_suffixes = {
+            manager.kv_cache_group_id.to_bytes(4, "big") for manager in targets
+        }
+
+        if key_mode == "evict":
+            # Snapshot exact C4A keys on private_blocks in case the request
+            # frees and blocks reallocate before a deferred evict runs.
+            doomed_pairs: list[tuple[BlockHashWithGroupId, KVCacheBlock]] = []
+            if defer_keys and private_blocks:
+                hashes_by_size_ev: dict[int, list[BlockHash]] = {}
+                for manager in targets:
+                    num_cached = manager.num_cached_block.get(request_id, 0)
+                    if not manager.enable_caching or num_cached <= h:
+                        continue
+                    bh = hashes_by_size_ev.get(manager.block_size)
+                    if bh is None:
+                        bh = hashes_by_size_ev[manager.block_size] = (
+                            request.block_hashes
+                            if manager.block_size == self.block_pool.hash_block_size
+                            else BlockHashListWithBlockSize(
+                                request.block_hashes,
+                                self.block_pool.hash_block_size,
+                                manager.block_size,
+                            )[:]
+                        )
+                    suffix = make_block_hash_with_group_id(
+                        BlockHash(b""), manager.kv_cache_group_id
+                    )
+                    row = manager.req_to_blocks[request_id]
+                    limit = min(n, num_cached, len(bh))
+                    for pos in range(h, limit):
+                        blk = row[pos]
+                        if not blk.is_null:
+                            doomed_pairs.append(
+                                (BlockHashWithGroupId(bh[pos] + suffix), blk)
+                            )
+            for layer_name, manager in zip(plan.swap_a, targets):
+                row = manager.req_to_blocks[request_id]
+                for a, b in zip(
+                    plan.swap_a[layer_name].tolist(),
+                    plan.swap_b[layer_name].tolist(),
+                ):
+                    row[a], row[b] = row[b], row[a]
+            self._assert_no_block_aliasing(request_id)
+            if not private_blocks:
+                return None
+            if not defer_keys:
+                self.block_pool.evict_blocks({b.block_id for b in private_blocks})
+                return None
+            pool = self.block_pool
+
+            def _deferred_evict() -> None:
+                if request_id in targets[0].req_to_blocks:
+                    for block in private_blocks:
+                        pool.evict_block_suffix_keys(block.block_id, c4a_suffixes)
+                    return
+                for key, block in doomed_pairs:
+                    if pool.cached_block_hash_to_block.contain(key, block.block_id):
+                        pool._detach_block_key(key, block)
+
+            return _deferred_evict
+
         key_swaps: list[
             tuple[
                 BlockHashWithGroupId | None,
@@ -1151,9 +1544,49 @@ class KVCacheCoordinator(ABC):
         for row, swap_a, swap_b in row_swaps:
             for a, b in zip(swap_a, swap_b):
                 row[a], row[b] = row[b], row[a]
-        if key_swaps:
-            self.block_pool.swap_block_keys(key_swaps)
         self._assert_no_block_aliasing(request_id)
+        if not key_swaps:
+            return None
+        if not defer_keys:
+            self.block_pool.swap_block_keys(key_swaps)
+            return None
+
+        pool = self.block_pool
+        snapshot_epoch = pool.eviction_epoch
+        cancelled_set = getattr(self, "_cancelled_deferred_c4a_keys", None)
+        if cancelled_set is None:
+            cancelled_set = self._cancelled_deferred_c4a_keys = set()
+        cancelled_set.discard(request_id)
+
+        def _deferred_swap() -> None:
+            cancelled = request_id in cancelled_set
+            cancelled_set.discard(request_id)
+            live = request_id in targets[0].req_to_blocks
+            if cancelled or not live or pool.eviction_epoch != snapshot_epoch:
+                C4A_PERMUTATION_STATS.swap_keys_aborted_to_evict += 1
+                if live:
+                    for block in private_blocks:
+                        pool.evict_block_suffix_keys(block.block_id, c4a_suffixes)
+                else:
+                    for key_a, a, key_b, b in key_swaps:
+                        if (
+                            key_a is not None
+                            and pool.cached_block_hash_to_block.contain(
+                                key_a, a.block_id
+                            )
+                        ):
+                            pool._detach_block_key(key_a, a)
+                        if (
+                            key_b is not None
+                            and pool.cached_block_hash_to_block.contain(
+                                key_b, b.block_id
+                            )
+                        ):
+                            pool._detach_block_key(key_b, b)
+                return
+            pool.swap_block_keys(key_swaps)
+
+        return _deferred_swap
 
     def evict_unified_kv_c4a_keys(
         self, request_id: str, first_page: int, end_page: int

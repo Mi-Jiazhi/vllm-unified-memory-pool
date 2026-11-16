@@ -4,9 +4,10 @@
 
 import json
 import os
+import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 import numpy as np
@@ -79,6 +80,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     # deque of (local handle, remote handle, local ids, remote ids) or legacy
     # (local handle, remote handle, deque[(local ids, remote ids), ...]).
     _pending_warm_posts: dict[str, deque | tuple[int, int, deque]] | None = None
+    # Deferred C4A partial warm READ pieces awaiting producer GPU swap ready:
+    # req_id -> (engine_id, remote_rank, prefill_request_id, deque[piece], deadline).
+    _pending_c4a_swap_reads: dict[str, tuple[str, int, int, deque, float]] | None = None
+    _producer_c4a_swap_shms: dict[tuple[str, int, int], Any] | None = None
     # Requests whose reads finished, seen between step boundaries.
     _polled_notified_req_ids: frozenset[str] = frozenset()
     _warm_posted_since_load = False
@@ -153,6 +158,211 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
 
             self._archive = NixlArchiveWorker(self)
+        self._oob_import_lock = threading.Lock()
+        self._oob_import_recv_queue: deque[NixlConnectorMetadata] = deque()
+        self._oob_send_leases: list[tuple[dict[str, float], tuple[str, ...]]] = []
+        self._oob_import_inflight: set[str] = set()
+        self._oob_cmd_subscriber: Any = None
+
+    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+        super().register_kv_caches(kv_caches)
+        from vllm.v1.unified_kv import ctrl_channel
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        cfg = get_unified_kv_config()
+        if cfg.role == "producer" and ctrl_channel.cmd_channel_enabled():
+            ctrl_channel.init_sender(self.vllm_config)
+            self._oob_cmd_subscriber = ctrl_channel.CommandSubscriber(
+                ctrl_channel.cmd_channel_address(self.vllm_config),
+                self._handle_oob_nixl_command,
+            )
+            register_host_slack_task(self._poll_oob_nixl_imports)
+
+    def _handle_oob_nixl_command(self, kind: str, payload: Any) -> None:
+        from vllm.v1.unified_kv import ctrl_channel
+
+        if kind == ctrl_channel.CMD_NIXL_IMPORT_READS:
+            items: list[NixlConnectorMetadata] = []
+            if isinstance(payload, tuple):
+                for child in payload:
+                    if isinstance(child, NixlConnectorMetadata):
+                        items.append(child)
+            elif isinstance(payload, NixlConnectorMetadata):
+                items.append(payload)
+            if items:
+                with self._oob_import_lock:
+                    self._oob_import_recv_queue.extend(items)
+            return
+        if kind == ctrl_channel.CMD_PEER_FETCH_INSTALLS:
+            batch_id, installs, export_holds, send_leases, lease_exempt = payload
+            negotiator = self._peer_fetch_negotiator
+            if negotiator is not None and (installs or export_holds):
+                negotiator.apply_page_table_updates(installs, (), export_holds)
+            if send_leases or lease_exempt:
+                with self._oob_import_lock:
+                    self._oob_send_leases.append((send_leases, lease_exempt))
+            ctrl_channel.init_sender(self.vllm_config)
+            ctrl_channel.send_peer_fetch_install_ack(
+                int(batch_id),
+                rank=unified_kv_worker_rank(self),
+                world=unified_kv_world_size(self),
+            )
+            return
+
+    def _drain_oob_nixl_queues(self) -> None:
+        with self._oob_import_lock:
+            if not self._oob_import_recv_queue and not self._oob_send_leases:
+                pending_metas: list[NixlConnectorMetadata] = []
+                pending_leases: list[tuple[dict[str, float], tuple[str, ...]]] = []
+            else:
+                pending_metas = list(self._oob_import_recv_queue)
+                self._oob_import_recv_queue.clear()
+                pending_leases = list(self._oob_send_leases)
+                self._oob_send_leases.clear()
+
+        for send_leases, lease_exempt in pending_leases:
+            if lease_exempt:
+                self._unified_kv_lease_exempt = set(lease_exempt)
+            for req_id, exp in send_leases.items():
+                self._reqs_to_process.add(req_id)
+                self._reqs_to_send[req_id] = exp
+
+        for oob_meta in pending_metas:
+            for req_id in oob_meta.reqs_in_batch:
+                self._reqs_to_process.add(req_id)
+            for req_id, meta in oob_meta.reqs_to_recv.items():
+                if req_id in self._recving_metadata or req_id in self._recving_transfers:
+                    continue
+                meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
+                    meta.local_block_ids
+                )
+                assert meta.remote is not None
+                remote_engine_id = meta.remote.engine_id
+                self._recving_metadata[req_id] = meta
+                self._oob_import_inflight.add(req_id)
+                local_layout = (
+                    pipeline_stage(self)[1],
+                    getattr(self, "pp_layer_split", ""),
+                )
+                if (meta.pp_size, meta.pp_layer_split) != local_layout:
+                    self._log_failure(
+                        failure_type="pipeline_layout_mismatch",
+                        req_id=req_id,
+                        msg=(
+                            f"producer (pp_size, layer split)="
+                            f"{(meta.pp_size, meta.pp_layer_split)}, local "
+                            f"{local_layout}"
+                        ),
+                        meta=meta,
+                    )
+                    self._handle_failed_transfer(req_id, None)
+                    continue
+                if remote_engine_id not in self._remote_agents:
+                    with self._handshake_lock:
+                        if remote_engine_id not in self._remote_agents:
+                            self._background_nixl_handshake(
+                                req_id, remote_engine_id, meta
+                            )
+                            continue
+                self._read_blocks_for_req(req_id, meta)
+
+        while not self._ready_requests.empty():
+            self._read_blocks_for_req(*self._ready_requests.get_nowait())
+
+    def _poll_oob_nixl_imports(self) -> None:
+        if (
+            not self._oob_import_recv_queue
+            and not self._oob_send_leases
+            and not self._oob_import_inflight
+            and self._ready_requests.empty()
+        ):
+            return
+        self._drain_oob_nixl_queues()
+        if not self._oob_import_inflight:
+            return
+        from vllm.v1.unified_kv import ctrl_channel
+
+        for req_id in list(self._oob_import_inflight):
+            if req_id not in self._recving_transfers:
+                # Still waiting on background NIXL handshake unless failed.
+                if req_id not in self._recving_metadata:
+                    self._oob_import_inflight.discard(req_id)
+                continue
+            handles = self._recving_transfers[req_id]
+            in_progress: list[int] = []
+            failed = False
+            for handle in handles:
+                try:
+                    xfer_state = self.nixl_wrapper.check_xfer_state(handle)
+                    if xfer_state == "DONE":
+                        res = self.nixl_wrapper.get_xfer_telemetry(handle)
+                        self.xfer_stats.record_transfer(res)
+                        self.nixl_wrapper.release_xfer_handle(handle)
+                    elif xfer_state == "PROC":
+                        in_progress.append(handle)
+                    else:
+                        failed = True
+                        self._log_failure(
+                            failure_type="transfer_failed",
+                            msg="Marking blocks as invalid",
+                            req_id=req_id,
+                            xfer_state=xfer_state,
+                        )
+                        self.nixl_wrapper.release_xfer_handle(handle)
+                        self.xfer_stats.record_failed_transfer()
+                except Exception as e:
+                    failed = True
+                    self._log_failure(
+                        failure_type="transfer_exception",
+                        msg="Marking blocks as invalid",
+                        req_id=req_id,
+                        error=e,
+                    )
+                    self.nixl_wrapper.release_xfer_handle(handle)
+                    self.xfer_stats.record_failed_transfer()
+            if in_progress:
+                self._recving_transfers[req_id] = in_progress
+                continue
+            del self._recving_transfers[req_id]
+            self._recving_metadata.pop(req_id, None)
+            self._oob_import_inflight.discard(req_id)
+            if ctrl_channel.ENABLED:
+                ctrl_channel.init_sender(self.vllm_config)
+                ctrl_channel.send_load_done(
+                    req_id,
+                    rank=unified_kv_worker_rank(self),
+                    world=unified_kv_world_size(self),
+                    invalid_block_ids=(-1,) if failed else (),
+                )
+
+    def poll_late_recv(self, wait_s: float = 0.0) -> tuple[set[str], set[int]]:
+        """Poll in-flight NIXL receives on empty producer steps without consuming
+        send-completion notifications (which belong exclusively to get_finished)."""
+        self._drain_oob_nixl_queues()
+        if not self._recving_transfers and not self._oob_import_inflight:
+            return set(), set()
+        deadline = time.monotonic() + max(0.0, wait_s)
+        while True:
+            self._poll_oob_nixl_imports()
+            if not self._recving_transfers and not self._oob_import_inflight:
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.001)
+        done_recving = self._pop_done_transfers(self._recving_transfers)
+        failed_recv_reqs: set[str] = set()
+        while not self._failed_recv_reqs.empty():
+            try:
+                failed_recv_reqs.add(self._failed_recv_reqs.get_nowait())
+            except Exception:
+                break
+        done_recving.update(failed_recv_reqs)
+        for req_id in done_recving:
+            self._recving_metadata.pop(req_id, None)
+        done_recving = self._filter_finished_recving(
+            done_recving, failed_recv_reqs, set()
+        )
+        return done_recving, self.get_block_ids_with_load_errors()
 
     def _track_archive_source(self, req_id: str, meta: ReqMeta) -> None:
         if (
@@ -518,7 +728,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         continue
                 commands.append(command)
             archive.start(tuple(commands))
+        self._drain_oob_nixl_queues()
         for req_id, meta in metadata.reqs_to_recv.items():
+            if getattr(meta, "is_import", False):
+                self._oob_import_inflight.add(req_id)
             meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
                 meta.local_block_ids
             )
@@ -587,6 +800,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Remove all requests that are not to be processed (eg aborted).
         for req_id in metadata.reqs_not_processed:
             self._reqs_to_process.discard(req_id)
+            if self._pending_warm_posts:
+                self._pending_warm_posts.pop(req_id, None)
+            if self._pending_c4a_swap_reads:
+                self._pending_c4a_swap_reads.pop(req_id, None)
             # We should never get an abort after setting an expiry timer
             assert req_id not in self._reqs_to_send
 
@@ -700,6 +917,108 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 return None
         return local_frame_handle, remote_frame_handle
 
+    def _is_producer_c4a_swap_ready(
+        self, engine_id: str, remote_rank: int, prefill_request_id: int
+    ) -> bool:
+        """Check in O(1) via /dev/shm if producer rank finished C4A swap."""
+        if prefill_request_id <= 0:
+            return True
+        from vllm.v1.unified_kv.c4a_permutation import (
+            C4ASwapReadyTable,
+            c4a_swap_shm_path,
+        )
+
+        pp_rank = pipeline_stage(self)[0]
+        key = (engine_id, pp_rank, int(remote_rank))
+        shms = self._producer_c4a_swap_shms
+        if shms is None:
+            shms = self._producer_c4a_swap_shms = {}
+        table = shms.get(key)
+        if table is None:
+            path = c4a_swap_shm_path(engine_id, pp_rank, int(remote_rank))
+            try:
+                table = C4ASwapReadyTable(path, create=False)
+            except OSError:
+                return False
+            shms[key] = table
+        return table.is_ready(prefill_request_id)
+
+    def _drain_ready_c4a_swap_reads(self) -> None:
+        """Promote C4A partial warm READs whose producer rank finished swapping."""
+        if not self._pending_c4a_swap_reads:
+            return
+        now = time.monotonic()
+        for req_id, (
+            engine_id,
+            remote_rank,
+            pfid,
+            c4a_pieces,
+            deadline,
+        ) in list(self._pending_c4a_swap_reads.items()):
+            if self._is_producer_c4a_swap_ready(engine_id, remote_rank, pfid):
+                del self._pending_c4a_swap_reads[req_id]
+                if not c4a_pieces:
+                    continue
+                if self._pending_warm_posts is None:
+                    self._pending_warm_posts = {}
+                existing = self._pending_warm_posts.get(req_id)
+                if existing is not None and not isinstance(existing, tuple):
+                    existing.extend(c4a_pieces)
+                else:
+                    self._pending_warm_posts[req_id] = c4a_pieces
+                # Post the first C4A piece immediately if no piece is currently
+                # queued ahead of this request or no transfer is in flight.
+                if not self._recving_transfers.get(req_id):
+                    self._post_warm_piece_for_req(req_id)
+                else:
+                    register_host_slack_task(self._post_warm_slack)
+            elif now >= deadline:
+                del self._pending_c4a_swap_reads[req_id]
+                self._log_failure(
+                    failure_type="c4a_swap_timeout",
+                    msg=f"Timed out waiting for producer C4A swap (pfid={pfid})",
+                    req_id=req_id,
+                )
+                self._handle_failed_transfer(req_id, None)
+
+    def _post_warm_piece_for_req(self, req_id: str) -> None:
+        """Post one unposted piece specifically for ``req_id``."""
+        if not self._pending_warm_posts or req_id not in self._pending_warm_posts:
+            return
+        entry = self._pending_warm_posts[req_id]
+        if isinstance(entry, tuple):
+            local_handle, remote_handle, pieces = entry
+            local_ids, remote_ids = pieces.popleft()
+            if not pieces:
+                del self._pending_warm_posts[req_id]
+        else:
+            local_handle, remote_handle, local_ids, remote_ids = entry.popleft()
+            if not entry:
+                del self._pending_warm_posts[req_id]
+        self._warm_posted_since_load = True
+        try:
+            handle = self.nixl_wrapper.make_prepped_xfer(
+                "READ",
+                local_handle,
+                local_ids,
+                remote_handle,
+                remote_ids,
+                notif_msg="",
+            )
+            self.nixl_wrapper.transfer(handle)
+        except Exception as e:
+            self._log_failure(
+                failure_type="transfer_exception",
+                msg="Marking blocks as invalid",
+                req_id=req_id,
+                error=e,
+            )
+            self._handle_failed_transfer(req_id, None)
+            return
+        self._recving_transfers[req_id].append(handle)
+        if self._pending_warm_posts or self._pending_c4a_swap_reads:
+            register_host_slack_task(self._post_warm_slack)
+
     def _read_static_warm_blocks(self, req_id: str, meta: ReqMeta) -> None:
         assert meta.remote is not None and self.transfer_topo is not None
         engine_id = meta.remote.engine_id
@@ -726,8 +1045,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         frame_handles: tuple[int, int] | None = None
         local_frame_ids: list[int] = []
         remote_frame_ids: list[int] = []
-        local_desc_ids: list[int] = []
-        remote_desc_ids: list[int] = []
+        local_non_c4a_desc_ids: list[int] = []
+        remote_non_c4a_desc_ids: list[int] = []
+        local_c4a_desc_ids: list[int] = []
+        remote_c4a_desc_ids: list[int] = []
         for transfer in meta.static_warm_transfers:
             group = self.kv_cache_config.kv_cache_groups[transfer.namespace_id]
             wf = self._can_coalesce_group_as_whole_frames(
@@ -759,6 +1080,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     local_frame_ids.append(target_block)
                     remote_frame_ids.append(source_block)
                 continue
+            dst_local_descs = (
+                local_c4a_desc_ids
+                if transfer.transfer_mode == "partial"
+                else local_non_c4a_desc_ids
+            )
+            dst_remote_descs = (
+                remote_c4a_desc_ids
+                if transfer.transfer_mode == "partial"
+                else remote_non_c4a_desc_ids
+            )
             for layer_name in group.layer_names:
                 local_region = self.local_packed_layer_regions.get(layer_name)
                 remote_region = remote_regions.get(layer_name)
@@ -781,16 +1112,20 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                             f"Unified KV target block {target_block} out of range "
                             f"for {layer_name!r}."
                         )
-                    local_desc_ids.append(
+                    dst_local_descs.append(
                         local_region.region_ordinal * local_region.num_blocks
                         + target_block
                     )
-                    remote_desc_ids.append(
+                    dst_remote_descs.append(
                         remote_region.region_ordinal * remote_region.num_blocks
                         + source_block
                     )
 
-        if not local_frame_ids and not local_desc_ids:
+        if (
+            not local_frame_ids
+            and not local_non_c4a_desc_ids
+            and not local_c4a_desc_ids
+        ):
             self._recving_transfers[req_id] = []
             self._queue_initial_handoff_release(req_id, meta)
             return
@@ -802,13 +1137,22 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     transfer.namespace_id,
                     sorted(set(transfer.source_block_ids)),
                 )
+        pfid = int(meta.remote.prefill_request_id)
+        c4a_must_wait = (
+            bool(local_c4a_desc_ids)
+            and bool(getattr(meta, "c4a_swap_pending", False))
+            and pfid > 0
+            and not self._is_producer_c4a_swap_ready(engine_id, remote_rank, pfid)
+        )
+
         chunk = 0 if _PAGE_HASH else _WARM_READ_CHUNK
-        all_pieces: deque[tuple[int, int, list[int], list[int]]] = deque()
+        immediate_pieces: deque[tuple[int, int, list[int], list[int]]] = deque()
+        c4a_pieces: deque[tuple[int, int, list[int], list[int]]] = deque()
         if local_frame_ids and frame_handles is not None:
             fh_l, fh_r = frame_handles
             step = chunk if chunk > 0 else len(local_frame_ids)
             for start in range(0, len(local_frame_ids), step):
-                all_pieces.append(
+                immediate_pieces.append(
                     (
                         fh_l,
                         fh_r,
@@ -816,21 +1160,70 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         remote_frame_ids[start : start + step],
                     )
                 )
-        if local_desc_ids:
-            step = chunk if chunk > 0 else len(local_desc_ids)
-            for start in range(0, len(local_desc_ids), step):
-                all_pieces.append(
-                    (
-                        local_handle,
-                        remote_handle,
-                        local_desc_ids[start : start + step],
-                        remote_desc_ids[start : start + step],
+        if not c4a_must_wait:
+            merged_local = local_non_c4a_desc_ids + local_c4a_desc_ids
+            merged_remote = remote_non_c4a_desc_ids + remote_c4a_desc_ids
+            if merged_local:
+                step = chunk if chunk > 0 else len(merged_local)
+                for start in range(0, len(merged_local), step):
+                    immediate_pieces.append(
+                        (
+                            local_handle,
+                            remote_handle,
+                            merged_local[start : start + step],
+                            merged_remote[start : start + step],
+                        )
                     )
-                )
+        else:
+            if local_non_c4a_desc_ids:
+                step = chunk if chunk > 0 else len(local_non_c4a_desc_ids)
+                for start in range(0, len(local_non_c4a_desc_ids), step):
+                    immediate_pieces.append(
+                        (
+                            local_handle,
+                            remote_handle,
+                            local_non_c4a_desc_ids[start : start + step],
+                            remote_non_c4a_desc_ids[start : start + step],
+                        )
+                    )
+            if local_c4a_desc_ids:
+                step = chunk if chunk > 0 else len(local_c4a_desc_ids)
+                for start in range(0, len(local_c4a_desc_ids), step):
+                    c4a_pieces.append(
+                        (
+                            local_handle,
+                            remote_handle,
+                            local_c4a_desc_ids[start : start + step],
+                            remote_c4a_desc_ids[start : start + step],
+                        )
+                    )
 
         if _PAGE_HASH:
-            while all_pieces:
-                lh, rh, lids, rids = all_pieces.popleft()
+            while immediate_pieces:
+                lh, rh, lids, rids = immediate_pieces.popleft()
+                handle = self.nixl_wrapper.make_prepped_xfer(
+                    "READ", lh, lids, rh, rids, notif_msg=""
+                )
+                self.nixl_wrapper.transfer(handle)
+                self._recving_transfers[req_id].append(handle)
+                deadline = time.perf_counter() + 30
+                while (
+                    self.nixl_wrapper.check_xfer_state(handle) == "PROC"
+                    and time.perf_counter() < deadline
+                ):
+                    time.sleep(0.005)
+            if c4a_must_wait:
+                swap_deadline = time.perf_counter() + 60.0
+                while not self._is_producer_c4a_swap_ready(
+                    engine_id, remote_rank, pfid
+                ):
+                    if time.perf_counter() >= swap_deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for producer C4A swap (pfid={pfid})"
+                        )
+                    time.sleep(0.001)
+            while c4a_pieces:
+                lh, rh, lids, rids = c4a_pieces.popleft()
                 handle = self.nixl_wrapper.make_prepped_xfer(
                     "READ", lh, lids, rh, rids, notif_msg=""
                 )
@@ -876,11 +1269,31 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             self._queue_initial_handoff_release(req_id, meta)
             return
 
-        lh0, rh0, lids0, rids0 = all_pieces.popleft()
-        if all_pieces:
+        if not c4a_must_wait:
+            immediate_pieces.extend(c4a_pieces)
+        else:
+            if self._pending_c4a_swap_reads is None:
+                self._pending_c4a_swap_reads = {}
+            self._pending_c4a_swap_reads[req_id] = (
+                engine_id,
+                remote_rank,
+                pfid,
+                c4a_pieces,
+                time.monotonic() + 60.0,
+            )
+            register_host_slack_task(self._post_warm_slack)
+
+        if not immediate_pieces:
+            # Only C4A partial pieces exist and are waiting on producer swap.
+            self._recving_transfers.setdefault(req_id, [])
+            self._queue_initial_handoff_release(req_id, meta)
+            return
+
+        lh0, rh0, lids0, rids0 = immediate_pieces.popleft()
+        if immediate_pieces:
             if self._pending_warm_posts is None:
                 self._pending_warm_posts = {}
-            self._pending_warm_posts[req_id] = all_pieces
+            self._pending_warm_posts[req_id] = immediate_pieces
             register_host_slack_task(self._post_warm_slack)
         handle = self.nixl_wrapper.make_prepped_xfer(
             "READ",
@@ -896,8 +1309,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
     def _post_warm_slack(self) -> None:
         """Post pieces while the next one is predicted to end within budget."""
+        if self._pending_c4a_swap_reads:
+            self._drain_ready_c4a_swap_reads()
         if not self._pending_warm_posts:
-            unregister_host_slack_task(self._post_warm_slack)
+            if not self._pending_c4a_swap_reads:
+                unregister_host_slack_task(self._post_warm_slack)
             return
         deadline = time.perf_counter() + _WARM_SLACK_BUDGET_MS / 1e3
         for _ in range(max(_WARM_SLACK_MAX_PIECES, 1)):
@@ -951,6 +1367,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # must not be posted into them.
         if self._pending_warm_posts:
             self._pending_warm_posts.pop(req_id, None)
+        if self._pending_c4a_swap_reads:
+            self._pending_c4a_swap_reads.pop(req_id, None)
         super()._handle_failed_transfer(req_id, handle)
 
     def _pop_done_transfers(self, transfers: dict[str, list[int]]) -> set[str]:
@@ -960,11 +1378,19 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # The request itself is not done until every piece has been posted and
         # every posted handle has finished.
         done = super()._pop_done_transfers(transfers)
-        if transfers is not self._recving_transfers or not self._pending_warm_posts:
+        if transfers is not self._recving_transfers:
             return done
-        for req_id in done & self._pending_warm_posts.keys():
-            done.discard(req_id)
-            transfers.setdefault(req_id, [])
+        if self._pending_c4a_swap_reads:
+            self._drain_ready_c4a_swap_reads()
+        still_pending: set[str] = set()
+        if self._pending_warm_posts:
+            still_pending |= self._pending_warm_posts.keys()
+        if self._pending_c4a_swap_reads:
+            still_pending |= self._pending_c4a_swap_reads.keys()
+        for req_id in list(done):
+            if req_id in still_pending or transfers.get(req_id):
+                done.discard(req_id)
+                transfers.setdefault(req_id, [])
         return done
 
     def _queue_initial_handoff_release(self, req_id: str, meta: ReqMeta) -> None:
@@ -1221,6 +1647,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Full prefix cache hit: do not need to read remote blocks,
         # just notify P worker that we have the blocks we need.
         if len(local_block_ids) == 0:
+            self._recving_transfers.setdefault(request_id, [])
             # A full prefix cache hit is indicated with an empty list. Unified
             # partial residency retains the producer lease until decode ends.
             if not notify_completion:
@@ -1271,6 +1698,51 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         )
 
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)
+        if (
+            self.num_regions == 1
+            and not self._has_mamba
+            and len(local_block_descs_ids) > 1
+        ):
+            seen_local: dict[int, int] = {}
+            dedup_local: list[int] = []
+            dedup_remote: list[int] = []
+            for l_id, r_id in zip(
+                local_block_descs_ids.tolist(), remote_block_descs_ids.tolist()
+            ):
+                prev_r = seen_local.get(l_id)
+                if prev_r is None:
+                    seen_local[l_id] = r_id
+                    dedup_local.append(l_id)
+                    dedup_remote.append(r_id)
+                elif prev_r != r_id:
+                    raise RuntimeError(
+                        f"Conflicting packed-frame READ into local block {l_id}: "
+                        f"remote {prev_r} vs {r_id} (req={request_id})"
+                    )
+            local_block_descs_ids = np.asarray(
+                dedup_local, dtype=local_block_descs_ids.dtype
+            )
+            remote_block_descs_ids = np.asarray(
+                dedup_remote, dtype=remote_block_descs_ids.dtype
+            )
+        if len(local_block_descs_ids) == 0:
+            self._recving_transfers.setdefault(request_id, [])
+            if notify_completion:
+                agent_name = self._remote_agents[dst_engine_id][remote_rank]
+                try:
+                    self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
+                except Exception as e:
+                    self._log_failure(
+                        failure_type="notification_failed",
+                        msg="P worker blocks will be freed after timeout.",
+                        req_id=request_id,
+                        error=e,
+                        dst_engine_id=dst_engine_id,
+                        remote_rank=remote_rank,
+                        remote_agent_name=agent_name,
+                    )
+                    self.xfer_stats.record_failed_notification()
+            return
 
         # Prepare transfer with Nixl.
         handle = None
@@ -1623,7 +2095,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # exit before the memory it maps is deregistered below. Only its own
         # engine process can do that; for the session this worker fetches from,
         # the negotiator reports the unproven close and retains the regions.
-        if self._peer_fetch_negotiator is not None:
+        unregister_host_slack_task(self._poll_oob_nixl_imports)
+        if getattr(self, "_oob_cmd_subscriber", None) is not None:
+            self._oob_cmd_subscriber.close()
+            self._oob_cmd_subscriber = None
+        if getattr(self, "_peer_fetch_negotiator", None) is not None:
             self._peer_fetch_negotiator.shutdown()
             self._peer_fetch_negotiator = None
         super().shutdown()
@@ -1634,6 +2110,22 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         failed_recv_reqs: set[str],
         finished_req_ids: set[str],
     ) -> set[str]:
+        if self._oob_import_inflight:
+            from vllm.v1.unified_kv import ctrl_channel
+
+            if ctrl_channel.ENABLED:
+                for req_id in list(done_recving & self._oob_import_inflight):
+                    done_recving.discard(req_id)
+                    self._oob_import_inflight.discard(req_id)
+                    ctrl_channel.init_sender(self.vllm_config)
+                    ctrl_channel.send_load_done(
+                        req_id,
+                        rank=unified_kv_worker_rank(self),
+                        world=unified_kv_world_size(self),
+                        invalid_block_ids=(-1,) if req_id in failed_recv_reqs else (),
+                    )
+            else:
+                self._oob_import_inflight -= done_recving
         if not (self._unified_kv_conserve_pool and self._unified_kv_demand_enabled):
             return done_recving
         bypass = failed_recv_reqs | finished_req_ids | self._demand_terminal_pending
@@ -1670,6 +2162,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             self._archive_local_finished.clear()
         self._send_pending_warm_releases()
         if finished_req_ids:
+            if self._pending_c4a_swap_reads:
+                for rid in finished_req_ids:
+                    self._pending_c4a_swap_reads.pop(rid, None)
             newly_finished = finished_req_ids & self._demand_fetch_requests.keys()
             self._demand_terminal_pending.update(newly_finished)
             deadline = time.monotonic() + self._demand_terminal_timeout_s

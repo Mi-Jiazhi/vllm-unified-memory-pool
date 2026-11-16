@@ -43,9 +43,14 @@ ENABLED = os.environ.get("UNIFIED_KV_CTRL_CHANNEL", "0") == "1"
 WARM_RELEASE = "warm_release"
 EXPORT_DONE = "export_done"
 LOAD_DONE = "load_done"
+C4A_SWAP_DONE = "c4a_swap_done"
+PEER_FETCH_INSTALL_ACK = "peer_fetch_install_ack"
 
 CMD_HANDOFF_EXPORTS = "handoff_exports"
 CMD_STORE_LOADS = "store_loads"
+CMD_HANDOFF_AND_C4A_SWAPS = "handoff_and_c4a_swaps"
+CMD_NIXL_IMPORT_READS = "nixl_import_reads"
+CMD_PEER_FETCH_INSTALLS = "peer_fetch_installs"
 
 
 def channel_address(vllm_config: Any) -> str:
@@ -159,6 +164,38 @@ def send_load_done(
             "rank": rank,
             "world": world,
             "invalid_block_ids": list(invalid_block_ids),
+        }
+    )
+
+
+def send_c4a_swap_done(
+    batch_id: int,
+    *,
+    rank: int,
+    world: int,
+) -> None:
+    _send(
+        {
+            "kind": C4A_SWAP_DONE,
+            "batch_id": int(batch_id),
+            "rank": int(rank),
+            "world": int(world),
+        }
+    )
+
+
+def send_peer_fetch_install_ack(
+    batch_id: int,
+    *,
+    rank: int,
+    world: int,
+) -> None:
+    _send(
+        {
+            "kind": PEER_FETCH_INSTALL_ACK,
+            "batch_id": int(batch_id),
+            "rank": int(rank),
+            "world": int(world),
         }
     )
 

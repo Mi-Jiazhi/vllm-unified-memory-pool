@@ -210,6 +210,8 @@ class ReqMeta:
     # The producer's pipeline layout (kv_transfer_params); must equal ours.
     pp_size: int = 1
     pp_layer_split: str = ""
+    c4a_swap_pending: bool = False
+    is_import: bool = False
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -307,6 +309,7 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         handoff = kv_transfer_params.get("unified_kv_handoff")
         if isinstance(handoff, dict):
             req.handoff_epoch = int(handoff.get("handoff_epoch") or 0)
+            req.c4a_swap_pending = bool(handoff.get("c4a_swap_pending", False))
         req.request_generation = int(
             kv_transfer_params.get("request_generation")
             or getattr(req.remote, "request_generation", 0)

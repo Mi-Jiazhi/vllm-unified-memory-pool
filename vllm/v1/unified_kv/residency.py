@@ -488,6 +488,50 @@ class ResidencyStateStore:
             self._append_history((updated,))
             return updated
 
+    def remap_request_local_blocks(
+        self,
+        namespace_id: int,
+        request_id: str,
+        block_remap: Mapping[int, int],
+    ) -> None:
+        """Bijectively remap local physical block IDs of a swapped request."""
+        if not block_remap:
+            return
+        with self._lock:
+            bucket_key = (namespace_id, request_id, 0)
+            bucket = self._records.get(bucket_key)
+            if bucket:
+                mutated: list[ResidencyRecord] = []
+                for page, record in list(bucket.items()):
+                    lbid = record.local_block_id
+                    if lbid is not None and lbid in block_remap:
+                        updated = replace(
+                            record,
+                            local_block_id=block_remap[lbid],
+                            last_reason="d_host_swap_remap",
+                        )
+                        bucket[page] = updated
+                        mutated.append(updated)
+                if mutated:
+                    self._append_history(mutated)
+            initial = self._initial.get(bucket_key)
+            if initial is not None and initial.segments:
+                initial.segments = [
+                    (
+                        s,
+                        e,
+                        tuple(
+                            block_remap.get(bid, bid)
+                            if bid != REMOTE_PAGE_BLOCK_ID
+                            else bid
+                            for bid in seg_ids
+                        ),
+                        r_reason,
+                        l_reason,
+                    )
+                    for s, e, seg_ids, r_reason, l_reason in initial.segments
+                ]
+
     def transition_many(
         self,
         transitions: Sequence[Mapping[str, Any] | Sequence[Any]],

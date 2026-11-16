@@ -164,7 +164,10 @@ def test_store_export_at_handoff_defaults_and_requirements():
         unmet = {**producer, "UNIFIED_KV_APC_RESTORE": "1", name: "0"}
         assert not get_unified_kv_config(unmet).store_export_at_handoff
     permute = {**producer, "UNIFIED_KV_PRODUCER_C4A_PERMUTE": "1"}
-    assert not get_unified_kv_config(permute).store_export_at_handoff
+    assert get_unified_kv_config(permute).store_export_at_handoff
+    assert not get_unified_kv_config(
+        {**permute, "UNIFIED_KV_C4A_EXPORT_BEFORE_SWAP": "0"}
+    ).store_export_at_handoff
     assert config.store_export_tail_segments == 2
     assert config.store_export_gate_expect_timeout_s == 60.0
     config = get_unified_kv_config(

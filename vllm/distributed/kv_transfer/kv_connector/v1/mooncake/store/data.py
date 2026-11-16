@@ -411,6 +411,18 @@ class ReqMeta:
     # The request whose handoff this export copies: the copy may only read
     # while it holds the request's owner binding (see export_gate).
     handoff_of: str | None = None
+    # First private C4A page index ``h`` when a deferred C4A slot swap follows
+    # this handoff export; pages ``>= h`` are staged before ``swap_packed_slots``.
+    c4a_first_private_page: int | None = None
+    # Aligned token prefix already loaded from the external store for this
+    # request; C4A chunks below it are already stored and need neither staging
+    # nor saving.
+    c4a_skip_save_below_token: int = 0
+    # Worker-local pre-swap staged ``(addrs, sizes)`` keyed by
+    # ``("bundle", bundle_id, start_tok)`` or ``("group", group_id, start_tok)``.
+    c4a_staged_overrides: (
+        dict[tuple[str, int, int], tuple[list[int], list[int]]] | None
+    ) = None
 
     @staticmethod
     def from_request_tracker(

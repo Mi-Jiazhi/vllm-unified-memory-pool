@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, overload
 
@@ -825,16 +825,60 @@ class KVCacheManager:
         return self.coordinator.release_producer_prefill_recycled_blocks(request_id)
 
     def get_unified_kv_c4a_layout(
-        self, request_id: str, num_prompt_tokens: int
+        self,
+        request_id: str,
+        num_prompt_tokens: int,
+        *,
+        allow_shared_for_deferred_cow: bool = False,
     ) -> tuple[int, int, tuple[int, ...]] | None:
-        """Return ``(h, n, block_ids)`` of a request's private C4A bundle."""
-        return self.coordinator.get_unified_kv_c4a_layout(request_id, num_prompt_tokens)
+        """Return ``(h, n, block_ids)`` of a request's C4A bundle."""
+        return self.coordinator.get_unified_kv_c4a_layout(
+            request_id,
+            num_prompt_tokens,
+            allow_shared_for_deferred_cow=allow_shared_for_deferred_cow,
+        )
+
+    def privatize_c4a_bundle_if_shared(
+        self,
+        request_id: str,
+        first_page: int,
+        end_page: int,
+        *,
+        clone_cached: bool = True,
+    ) -> tuple[tuple[int, int], ...] | None:
+        """Clone shared/cached C4A bundle blocks into private blocks."""
+        return self.coordinator.privatize_c4a_bundle_if_shared(
+            request_id, first_page, end_page, clone_cached=clone_cached
+        )
+
+    def count_ukv_swap_blocks(self, request_id: str) -> tuple[int, int] | None:
+        return self.coordinator.count_ukv_swap_blocks(request_id)
+
+    def detach_blocks_for_ukv_swap(
+        self, request_id: str
+    ) -> tuple[tuple[int, ...], list[KVCacheBlock], list[KVCacheBlock]]:
+        return self.coordinator.detach_blocks_for_ukv_swap(request_id)
+
+    def reattach_blocks_for_ukv_swap(
+        self, request_id: str
+    ) -> tuple[dict[int, int], tuple[int, ...]]:
+        return self.coordinator.reattach_blocks_for_ukv_swap(request_id)
+
+    def discard_ukv_swap_snapshot(self, request_id: str) -> None:
+        self.coordinator.discard_ukv_swap_snapshot(request_id)
 
     def permute_unified_kv_pages(
-        self, request: Request, plan: "C4APermutationPlan"
-    ) -> None:
+        self,
+        request: Request,
+        plan: "C4APermutationPlan",
+        *,
+        key_mode: str = "swap",
+        defer_keys: bool = False,
+    ) -> Callable[[], None] | None:
         """Mirror a worker-applied C4A permutation in tables and hash keys."""
-        self.coordinator.permute_unified_kv_pages(request, plan)
+        return self.coordinator.permute_unified_kv_pages(
+            request, plan, key_mode=key_mode, defer_keys=defer_keys
+        )
 
     def evict_unified_kv_c4a_keys(
         self, request_id: str, first_page: int, end_page: int

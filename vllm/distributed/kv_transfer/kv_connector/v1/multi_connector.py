@@ -664,6 +664,31 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         plans = [c.plan_unified_kv_producer_layout(request) for c in self._connectors]
         return next((plan for plan in plans if plan is not None), None)
 
+    def commit_unified_kv_c4a_permute(
+        self,
+        request_id: str,
+        *,
+        has_swaps: bool = True,
+        cow_copies: tuple[tuple[int, int], ...] = (),
+        new_block_ids: tuple[int, ...] | None = None,
+    ) -> None:
+        for connector in self._connectors:
+            connector.commit_unified_kv_c4a_permute(
+                request_id,
+                has_swaps=has_swaps,
+                cow_copies=cow_copies,
+                new_block_ids=new_block_ids,
+            )
+
+    def pop_pending_c4a_permute_actions(self):
+        for connector in self._connectors:
+            pop_actions = getattr(connector, "pop_pending_c4a_permute_actions", None)
+            if pop_actions is not None:
+                actions = pop_actions()
+                if actions is not None:
+                    return actions
+        return None
+
     def take_unified_kv_swapped_blocks(self) -> tuple[set[tuple[int, int]], bool]:
         blocks: set[tuple[int, int]] = set()
         overflowed = False
@@ -683,6 +708,23 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 if handoff is not None:
                     return handoff
         return None
+
+    def prepare_unified_kv_producer_handoff(self, request: "Request"):
+        for connector in self._connectors:
+            prep = getattr(connector, "prepare_unified_kv_producer_handoff", None)
+            if prep is not None:
+                handoff = prep(request)
+                if handoff is not None:
+                    return handoff
+        return None
+
+    @property
+    def has_oob_handoff_channel(self) -> bool:
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import (  # noqa: E501
+            MooncakeStoreConnector,
+        )
+
+        return any(isinstance(c, MooncakeStoreConnector) for c in self._connectors)
 
     def pop_pending_peer_fetch_installs(self):
         for connector in self._connectors:
@@ -762,11 +804,85 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
         return pending if any(p is not None for p in pending) else None
 
-    def submit_handoff_exports_now(self, exports: object) -> None:
+    def record_published_c4a_bundle_frames(
+        self,
+        request_id: str,
+        bundle_frames: tuple[int, ...],
+        first_private_page: int,
+    ) -> None:
+        for connector in self._connectors:
+            fn = getattr(connector, "record_published_c4a_bundle_frames", None)
+            if fn is not None:
+                fn(request_id, bundle_frames, first_private_page)
+
+    def pop_pending_oob_import_reads(self) -> tuple[object | None, ...] | None:
+        pending = tuple(
+            getattr(c, "pop_pending_oob_import_reads", lambda: None)()
+            for c in self._connectors
+        )
+        return pending if any(p is not None for p in pending) else None
+
+    def pop_pending_oob_send_leases(self) -> tuple[dict[str, float], tuple[str, ...]]:
+        merged_sends: dict[str, float] = {}
+        merged_exempt: list[str] = []
+        for connector in self._connectors:
+            fn = getattr(connector, "pop_pending_oob_send_leases", None)
+            if fn is not None:
+                sends, exempt = fn()
+                merged_sends.update(sends)
+                merged_exempt.extend(exempt)
+        return merged_sends, tuple(dict.fromkeys(merged_exempt))
+
+    def submit_handoff_exports_now(
+        self, exports: object, stream: Any = None
+    ) -> tuple[set[str], bool]:
         assert isinstance(exports, tuple)
+        staged_all: set[str] = set()
+        joined = False
         for connector, child in zip(self._connectors, exports, strict=True):
             if child is not None:
-                connector.submit_handoff_exports_now(child)
+                res = (
+                    connector.submit_handoff_exports_now(child)
+                    if stream is None
+                    else connector.submit_handoff_exports_now(child, stream=stream)
+                )
+                if isinstance(res, tuple):
+                    staged_all |= res[0]
+                    joined = joined or res[1]
+        return staged_all, joined
+
+    def submit_handoff_and_c4a_swaps_now(
+        self, exports: object, commits: Any, discards: Any
+    ) -> None:
+        if not self._connectors:
+            return
+        staged_requests: set[str] = set()
+        if exports is not None:
+            stream = None
+            for connector in self._connectors:
+                get_stream = getattr(connector, "get_c4a_swap_stream", None)
+                if get_stream is not None:
+                    stream = get_stream()
+                    if stream is not None:
+                        break
+            staged_requests, _ = self.submit_handoff_exports_now(exports, stream=stream)
+        if commits or discards:
+            stream = None
+            for connector in self._connectors:
+                get_stream = getattr(connector, "get_c4a_swap_stream", None)
+                if get_stream is not None:
+                    stream = get_stream()
+                    if stream is not None:
+                        break
+            for connector in self._connectors:
+                commit_fn = getattr(connector, "commit_c4a_permutations_now", None)
+                if commit_fn is not None:
+                    commit_fn(
+                        commits,
+                        discards,
+                        stream=stream,
+                        staged_requests=staged_requests,
+                    )
 
     def submit_store_loads_now(self, loads: object) -> None:
         assert isinstance(loads, tuple)

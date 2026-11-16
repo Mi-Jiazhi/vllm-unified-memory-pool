@@ -20,7 +20,9 @@ digest proves they agree before anything is published.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import mmap
 import os
 import re
 from collections.abc import Collection, Mapping, Sequence
@@ -146,6 +148,7 @@ class C4APermuteSpec:
     num_pages: int
     block_ids: tuple[int, ...]
     prefill_request_id: int = 0
+    defer_swap: bool = False
 
     def __post_init__(self) -> None:
         if not 0 <= self.first_private_page <= self.num_pages:
@@ -536,6 +539,12 @@ class C4APermutationStats:
     mismatches: int = 0
     discarded: int = 0
     released_blocks: int = 0
+    export_before_swap: int = 0
+    swap_keys_sync: int = 0
+    swap_keys_deferred: int = 0
+    swap_keys_aborted_to_evict: int = 0
+    evict_keys_sync: int = 0
+    evict_keys_deferred: int = 0
 
     def record_plan(self, plan: C4APermutationPlan) -> None:
         self.requests += 1
@@ -546,12 +555,20 @@ class C4APermutationStats:
             logger.info(
                 "Unified KV C4A permutation: requests=%d private_pages=%d "
                 "swapped_slots=%d freeable_blocks=%d released_blocks=%d "
+                "export_before_swap=%d swap_keys_sync=%d swap_keys_deferred=%d "
+                "swap_keys_aborted=%d evict_keys_sync=%d evict_keys_deferred=%d "
                 "mismatches=%d discarded=%d",
                 self.requests,
                 self.private_pages,
                 self.swapped_slots,
                 self.freeable_blocks,
                 self.released_blocks,
+                self.export_before_swap,
+                self.swap_keys_sync,
+                self.swap_keys_deferred,
+                self.swap_keys_aborted_to_evict,
+                self.evict_keys_sync,
+                self.evict_keys_deferred,
                 self.mismatches,
                 self.discarded,
             )
@@ -646,8 +663,13 @@ def _slot_words(
     usable = storage_bytes.numel() - storage_bytes.numel() % word
     words = storage_bytes[:usable].view(dtype)
     device = storage_bytes.device
-    word_a = torch.from_numpy(offsets_a // word).to(device, non_blocking=True)
-    word_b = torch.from_numpy(offsets_b // word).to(device, non_blocking=True)
+    a_cpu = torch.from_numpy(offsets_a // word)
+    b_cpu = torch.from_numpy(offsets_b // word)
+    if device.type == "cuda":
+        a_cpu = a_cpu.pin_memory()
+        b_cpu = b_cpu.pin_memory()
+    word_a = a_cpu.to(device, non_blocking=True)
+    word_b = b_cpu.to(device, non_blocking=True)
     return words, word_a, word_b, slot_bytes // word
 
 
@@ -696,10 +718,27 @@ def move_packed_slots(
     """
     if sources.size == 0:
         return
+    device = storage_bytes.device
+    src_set = {int(s) for s in sources.tolist()}
+    dst_set = {int(d) for d in destinations.tolist()}
+    if (
+        device.type == "cuda"
+        and storage_bytes.nbytes % slot_bytes == 0
+        and src_set.isdisjoint(dst_set)
+        and int(sources.min()) >= 0
+        and int(destinations.min()) >= 0
+        and (sources % slot_bytes == 0).all()
+        and (destinations % slot_bytes == 0).all()
+    ):
+        num_frames = storage_bytes.nbytes // slot_bytes
+        frames_2d = storage_bytes.view(num_frames, slot_bytes)
+        src_idx = torch.as_tensor(sources // slot_bytes, dtype=torch.int64, device=device)
+        dst_idx = torch.as_tensor(destinations // slot_bytes, dtype=torch.int64, device=device)
+        frames_2d.index_copy_(0, dst_idx, torch.index_select(frames_2d, 0, src_idx))
+        return
     words, word_src, word_dst, num_words = _slot_words(
         storage_bytes, sources, destinations, slot_bytes
     )
-    device = storage_bytes.device
     if device.type == "cuda" and _copy_kernel is not None:
         staged = torch.empty(sources.size * num_words, dtype=words.dtype, device=device)
         rows = torch.arange(sources.size, device=device) * num_words
@@ -775,3 +814,65 @@ def packed_storage_bytes(storage: torch.UntypedStorage) -> torch.Tensor:
     return torch.empty(0, dtype=torch.uint8, device=storage.device).set_(
         storage, 0, (storage.nbytes(),), (1,)
     )
+
+
+_SWAP_READY_SLOTS = 65536
+_SWAP_READY_DIR = "/dev/shm" if os.path.isdir("/dev/shm") else "/tmp"
+
+
+def c4a_swap_shm_path(engine_id: str, pp_rank: int, tp_rank: int) -> str:
+    """Shared-memory path for one producer ``(engine_id, pp_rank, tp_rank)``."""
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", str(engine_id))
+    return os.path.join(
+        _SWAP_READY_DIR,
+        f"ukv_c4a_swap_{safe_id}_s{int(pp_rank)}_r{int(tp_rank)}.shm",
+    )
+
+
+class C4ASwapReadyTable:
+    """Lock-free shared-memory table signaling per-rank C4A GPU swap completion.
+
+    Producer worker ``(pp_rank, tp_rank)`` writes monotonic ``prefill_request_id``
+    into ``slots[pfid & 0xFFFF]`` after ``swap_packed_slots`` finishes on its
+    GPU; the co-located consumer worker ``(pp_rank, tp_rank)`` polls ``is_ready``
+    in O(1) (~50 ns) before posting NIXL READs of C4A ``partial`` warm pages,
+    removing ``EngineCore`` from the GPU swap synchronization path.
+    """
+
+    def __init__(self, path: str, *, create: bool) -> None:
+        self.path = path
+        self._owner = create
+        nbytes = _SWAP_READY_SLOTS * 8
+        if create:
+            tmp_path = f"{path}.tmp.{os.getpid()}"
+            fd = os.open(tmp_path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            try:
+                os.ftruncate(fd, nbytes)
+                mm = mmap.mmap(fd, nbytes, access=mmap.ACCESS_WRITE)
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, path)
+        else:
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                mm = mmap.mmap(fd, nbytes, access=mmap.ACCESS_READ)
+            finally:
+                os.close(fd)
+        self._mm = mm
+        self._array = np.ndarray((_SWAP_READY_SLOTS,), dtype=np.uint64, buffer=mm)
+
+    def mark_ready(self, prefill_request_id: int) -> None:
+        pfid = int(prefill_request_id)
+        if pfid > 0:
+            self._array[pfid & (_SWAP_READY_SLOTS - 1)] = np.uint64(pfid)
+
+    def is_ready(self, prefill_request_id: int) -> bool:
+        pfid = int(prefill_request_id)
+        if pfid <= 0:
+            return True
+        return int(self._array[pfid & (_SWAP_READY_SLOTS - 1)]) == pfid
+
+    def unlink(self) -> None:
+        if self._owner:
+            with contextlib.suppress(OSError):
+                os.unlink(self.path)

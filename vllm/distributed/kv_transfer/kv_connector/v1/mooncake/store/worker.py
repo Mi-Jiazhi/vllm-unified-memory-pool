@@ -214,7 +214,7 @@ def _prepare_coalesced_value(
         return raw_addrs, raw_sizes, rep_block_id
 
     merged_addrs: list[int] = [raw_addrs[0]]
-    merged_sizes: list[int] = [raw_sizes[0]]
+    merged_sizes: list[int] = [raw_addrs[0] * 0 + raw_sizes[0]]
     for addr, size in zip(raw_addrs[1:], raw_sizes[1:], strict=True):
         if merged_addrs[-1] + merged_sizes[-1] == addr:
             merged_sizes[-1] += size
@@ -222,6 +222,64 @@ def _prepare_coalesced_value(
             merged_addrs.append(addr)
             merged_sizes.append(size)
     return merged_addrs, merged_sizes, rep_block_id
+
+
+class _C4AExportHostSlab:
+    """Pre-registered pinned host slot pool for pre-swap C4A handoff exports.
+
+    Each slot holds ``slot_bytes`` contiguous bytes (one 64-token chunk across
+    all local C4A layers on this pipeline stage). Staging pre-swap C4A chunks
+    into this slab on the same CUDA stream before ``swap_packed_slots`` runs
+    lets Mooncake Store export homogeneous coalesced ``cprefix`` keys while
+    GPU memory immediately transitions to the permuted layout for NIXL /
+    warm_release.
+    """
+
+    def __init__(self, slot_bytes: int, total_budget_bytes: int) -> None:
+        self.slot_bytes = int(slot_bytes)
+        num_slots = max(16, int(total_budget_bytes) // self.slot_bytes)
+        self.num_slots = num_slots
+        pin = torch.cuda.is_available()
+        if pin:
+            try:
+                buf = torch.empty(
+                    (num_slots, self.slot_bytes), dtype=torch.uint8, pin_memory=True
+                )
+            except RuntimeError:
+                buf = torch.empty((num_slots, self.slot_bytes), dtype=torch.uint8)
+        else:
+            buf = torch.empty((num_slots, self.slot_bytes), dtype=torch.uint8)
+        self.buffer = buf
+        self.base_ptr = int(buf.data_ptr())
+        self.total_bytes = int(buf.numel())
+        self.cols_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
+        self._free: collections.deque[int] = collections.deque(range(num_slots))
+        self._held: dict[str, list[int]] = {}
+        self._cond = threading.Condition()
+
+    def slot_ptr(self, slot_idx: int) -> int:
+        return self.base_ptr + slot_idx * self.slot_bytes
+
+    def acquire(self, export_id: str, count: int) -> list[int]:
+        if count <= 0:
+            return []
+        if count > self.num_slots:
+            raise BufferError(
+                f"C4A export {export_id} needs {count} slots > pool {self.num_slots}"
+            )
+        with self._cond:
+            while len(self._free) < count:
+                self._cond.wait()
+            slots = [self._free.popleft() for _ in range(count)]
+            self._held.setdefault(export_id, []).extend(slots)
+            return slots
+
+    def release(self, export_id: str) -> None:
+        with self._cond:
+            slots = self._held.pop(export_id, None)
+            if slots:
+                self._free.extend(slots)
+                self._cond.notify_all()
 
 
 MooncakeMode = Literal["embedded", "standalone-store"]
@@ -613,6 +671,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         record_operation: Callable[..., None] | None = None,
         max_keys_per_batch: int = DEFAULT_MAX_KEYS_PER_BATCH,
         group_to_bundle: dict[int, CoalescedGroupBundle] | None = None,
+        c4a_export_slab: _C4AExportHostSlab | None = None,
+        c4a_group_ids: frozenset[int] = frozenset(),
     ):
         super().__init__(
             store,
@@ -635,6 +695,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self.coord = coord
         self.kv_role = kv_role
         self.group_to_bundle = group_to_bundle or {}
+        self.c4a_export_slab = c4a_export_slab
+        self.c4a_group_ids = c4a_group_ids
         self.stored_requests: defaultdict[str, int] = defaultdict(int)
         self.enable_kv_event = enable_kv_event
         # Caller always passes a non-None ReplicateConfig — see
@@ -722,6 +784,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         current_event = req_meta.current_event
 
         if req_id not in self.stored_requests:
+            if self.c4a_export_slab is not None:
+                self.c4a_export_slab.release(req_id)
             self.request_queue.task_done()
             return
 
@@ -735,6 +799,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 handoff_of,
                 req_id,
             )
+            if self.c4a_export_slab is not None:
+                self.c4a_export_slab.release(req_id)
             self._mark_export_failed(req_id)
             self.dec_stored_request(req_id, export=req_meta.is_export)
             self.request_queue.task_done()
@@ -774,6 +840,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     num_prompt_tokens=req_meta.num_prompt_tokens,
                 )
 
+            c4a_skip_below = int(getattr(req_meta, "c4a_skip_save_below_token", 0) or 0)
             starts: list[int] = []
             ends: list[int] = []
             keys: list[str] = []
@@ -789,6 +856,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     seen_bundles.add(bundle.bundle_id)
                     if not bundle.local_member_groups:
                         continue
+                    bundle_has_c4a = bool(
+                        c4a_skip_below > 0
+                        and self.c4a_group_ids
+                        and any(
+                            m in self.c4a_group_ids for m in bundle.local_member_groups
+                        )
+                    )
                     # Verify all local members share an identical store mask
                     # on this step; fall back to uncoalesced per-group writes
                     # if an export lease dropped pages asymmetrically.
@@ -810,6 +884,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                             put_step=self.put_step,
                             put_step_rank=put_step_rank,
                         ):
+                            if bundle_has_c4a and start < c4a_skip_below:
+                                continue
                             starts.append(start)
                             ends.append(end)
                             keys.append(
@@ -826,6 +902,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     for m_idx in bundle.local_member_groups:
                         m_db = self.token_databases[m_idx]
                         put_step_rank = (self.tp_rank + m_idx) % self.put_step
+                        is_c4a_m = c4a_skip_below > 0 and m_idx in self.c4a_group_ids
                         for start, end, block_hash in m_db.process_tokens(
                             token_len,
                             req_meta.block_hashes,
@@ -834,6 +911,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                             put_step=self.put_step,
                             put_step_rank=put_step_rank,
                         ):
+                            if is_c4a_m and start < c4a_skip_below:
+                                continue
                             starts.append(start)
                             ends.append(end)
                             keys.append(m_db.key_for(block_hash))
@@ -845,6 +924,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
                 # Rotate the stride phase per group to balance load across ranks.
                 put_step_rank = (self.tp_rank + g_idx) % self.put_step
+                is_c4a_g = c4a_skip_below > 0 and g_idx in self.c4a_group_ids
                 for start, end, block_hash in db.process_tokens(
                     token_len,
                     req_meta.block_hashes,
@@ -853,6 +933,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     put_step=self.put_step,
                     put_step_rank=put_step_rank,
                 ):
+                    if is_c4a_g and start < c4a_skip_below:
+                        continue
                     starts.append(start)
                     ends.append(end)
                     keys.append(db.key_for(block_hash))
@@ -921,11 +1003,23 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     maybe_convert_block_hash(bh) for bh in kv_event_block_hashes
                 ]
 
+            staged_overrides = req_meta.c4a_staged_overrides
             for idx, (s, e, g_idx, bundle) in enumerate(
                 zip(starts, ends, group_indices, item_bundles, strict=True)
             ):
                 db = self.token_databases[g_idx]
-                if bundle is not None:
+                override = (
+                    staged_overrides.get(
+                        ("bundle", bundle.bundle_id, s)
+                        if bundle is not None
+                        else ("group", g_idx, s)
+                    )
+                    if staged_overrides is not None
+                    else None
+                )
+                if override is not None:
+                    addr, size = override
+                elif bundle is not None:
                     addr, size, _ = _prepare_coalesced_value(
                         self.token_databases,
                         bundle.local_member_groups,
@@ -1029,6 +1123,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if self.enable_kv_event and stored_events:
                 self.update_kv_event(stored_events)
         finally:
+            if self.c4a_export_slab is not None:
+                self.c4a_export_slab.release(req_id)
             if handoff_of is not None:
                 get_handoff_export_gate().finish(handoff_of)
             if req_meta.is_export and not stored:
@@ -1449,6 +1545,12 @@ class MooncakeStoreWorker:
         self._vllm_config = vllm_config
         self._cmd_subscriber: ctrl_channel.CommandSubscriber | None = None
         self._export_ids_lock = threading.Lock()
+        self._submitted_handoff_export_ids: collections.deque[str] = collections.deque(
+            maxlen=4096
+        )
+        self._kv_storage_bytes: dict[int, torch.Tensor] = {}
+        self._c4a_group_ids: frozenset[int] = frozenset()
+        self._c4a_export_slab: _C4AExportHostSlab | None = None
 
         self.dp_rank = get_mooncake_dp_engine_index(parallel_config)
         self.tp_rank = get_tensor_model_parallel_rank()
@@ -1784,6 +1886,9 @@ class MooncakeStoreWorker:
                 continue
             seen_ptrs.add(base_addr)
             region_len = cache_storage.nbytes()
+            self._kv_storage_bytes[base_addr] = torch.empty(
+                0, dtype=torch.uint8, device=cache_storage.device
+            ).set_(cache_storage, 0, (region_len,), (1,))
 
             ret = self.store.register_buffer(base_addr, region_len)
             if ret != 0:
@@ -1851,6 +1956,7 @@ class MooncakeStoreWorker:
             db.set_layer_slices(None if layer_slices is None else layer_slices[g_idx])
 
         self._init_coalesced_bundles()
+        self._init_c4a_export_slab()
 
         # Start transfer threads
         if self.kv_role in ["kv_producer", "kv_both"]:
@@ -1869,6 +1975,8 @@ class MooncakeStoreWorker:
                 record_operation=self._record_kv_connector_operation,
                 max_keys_per_batch=self.max_keys_per_batch,
                 group_to_bundle=self._group_to_bundle,
+                c4a_export_slab=self._c4a_export_slab,
+                c4a_group_ids=self._c4a_group_ids,
             )
             self.kv_send_thread.start()
 
@@ -2019,7 +2127,10 @@ class MooncakeStoreWorker:
 
             if (
                 self.kv_send_thread is not None
-                and os.environ.get("UNIFIED_KV_STORE_SYNC_FINAL_PUT") == "1"
+                and (
+                    os.environ.get("UNIFIED_KV_STORE_SYNC_FINAL_PUT") == "1"
+                    or os.environ.get("UNIFIED_KV_STANDALONE_C4A_PERMUTE") == "1"
+                )
                 and any(
                     r.can_save and r.is_last_chunk and not r.is_export
                     for r in meta.requests
@@ -2084,22 +2195,283 @@ class MooncakeStoreWorker:
                     return False
                 self._recv_finished_cond.wait(remaining)
 
+    def _init_c4a_export_slab(self) -> None:
+        """Allocate and register the pinned host slab for pre-swap C4A exports."""
+        from vllm.v1.unified_kv.c4a_permutation import build_producer_layer_geometry
+        from vllm.v1.unified_kv.config import (
+            defer_c4a_swap_until_handoff,
+            get_unified_kv_config,
+        )
+
+        ukv_cfg = get_unified_kv_config()
+        if not defer_c4a_swap_until_handoff(ukv_cfg) or self.kv_role not in (
+            "kv_producer",
+            "kv_both",
+        ):
+            return
+        slab_mb = int(os.environ.get("UNIFIED_KV_C4A_EXPORT_SLAB_MB", "512"))
+        if slab_mb <= 0 or len(self._kv_storage_bytes) != 1:
+            return
+        geometry = build_producer_layer_geometry(ukv_cfg, self._kv_cache_config)
+        local_c4a = tuple(
+            sorted(
+                {
+                    geometry.group_id_by_layer[name]
+                    for name in geometry.partial_layers
+                    if self.token_dbs[geometry.group_id_by_layer[name]].holds_layers
+                }
+            )
+        )
+        if not local_c4a:
+            return
+        self._c4a_group_ids = frozenset(local_c4a)
+
+        def _group_chunk_bytes(gid: int) -> int:
+            slices = self.token_dbs[gid].layer_slices
+            if slices is not None:
+                return sum(n for _, _, n in slices)
+            return sum(self.token_dbs[gid].block_len)
+
+        slot_bytes = sum(_group_chunk_bytes(gid) for gid in local_c4a)
+        for gid in local_c4a:
+            bundle = self._group_to_bundle.get(gid)
+            if bundle is not None:
+                slot_bytes = max(
+                    slot_bytes,
+                    sum(_group_chunk_bytes(m) for m in bundle.local_member_groups),
+                )
+        if slot_bytes <= 0:
+            return
+        slab = _C4AExportHostSlab(slot_bytes, slab_mb * 1024 * 1024)
+        ret = self.store.register_buffer(slab.base_ptr, slab.total_bytes)
+        if ret != 0:
+            logger.warning(
+                "Failed to register C4A export slab (%d bytes, ret=%d); "
+                "falling back to synchronous export drain before C4A swap.",
+                slab.total_bytes,
+                ret,
+            )
+            return
+        self._c4a_export_slab = slab
+        logger.info(
+            "Mooncake C4A pre-swap export slab registered: slots=%d "
+            "slot_bytes=%d total_mb=%.1f groups=%s",
+            slab.num_slots,
+            slab.slot_bytes,
+            slab.total_bytes / (1024 * 1024),
+            list(local_c4a),
+        )
+
+    def _stage_c4a_handoff_export(self, req_meta: ReqMeta, stream: Any = None) -> bool:
+        """Snapshot private pre-swap C4A chunks of ``req_meta`` into pinned RAM.
+
+        Queued on ``stream`` right before ``swap_packed_slots`` runs on the
+        same ``stream``, establishing a strict hardware happens-before edge
+        (``export_d2h < swap_packed_slots``) with zero GPU HBM reservation.
+        """
+        h = req_meta.c4a_first_private_page
+        slab = self._c4a_export_slab
+        if (
+            h is None
+            or slab is None
+            or not self._c4a_group_ids
+            or len(self._kv_storage_bytes) != 1
+        ):
+            return False
+        storage_base_ptr, storage_bytes = next(iter(self._kv_storage_bytes.items()))
+        token_len = req_meta.token_len_chunk
+        if req_meta.page_masks is not None:
+            store_masks = req_meta.page_masks
+        else:
+            store_masks = self.coord.store_mask(
+                token_len, 0, num_prompt_tokens=req_meta.num_prompt_tokens
+            )
+
+        c4a_skip_below = int(getattr(req_meta, "c4a_skip_save_below_token", 0) or 0)
+        items: list[tuple[str, int, int, list[int], list[int]]] = []
+        seen_bundles: set[int] = set()
+        for g_idx in sorted(self._c4a_group_ids):
+            bundle = self._group_to_bundle.get(g_idx)
+            if bundle is not None:
+                if bundle.bundle_id in seen_bundles:
+                    continue
+                seen_bundles.add(bundle.bundle_id)
+                if not bundle.local_member_groups:
+                    continue
+                rep_local = bundle.local_member_groups[0]
+                ref_mask = store_masks[rep_local]
+                if all(
+                    store_masks[m] == ref_mask for m in bundle.local_member_groups[1:]
+                ):
+                    rep_db = self.token_dbs[rep_local]
+                    put_step_rank = (self.tp_rank + bundle.bundle_id) % self.put_step
+                    for start, end, _ in rep_db.process_tokens(
+                        token_len,
+                        req_meta.block_hashes,
+                        mask_num=0,
+                        chunk_mask=ref_mask,
+                        put_step=self.put_step,
+                        put_step_rank=put_step_rank,
+                    ):
+                        if start < c4a_skip_below or start // rep_db.block_size < h:
+                            continue
+                        s_addrs, s_sizes, _ = _prepare_coalesced_value(
+                            self.token_dbs,
+                            bundle.local_member_groups,
+                            start,
+                            end,
+                            req_meta.block_ids,
+                        )
+                        items.append(
+                            ("bundle", bundle.bundle_id, start, s_addrs, s_sizes)
+                        )
+                    continue
+                target_groups: Sequence[int] = [
+                    m for m in bundle.local_member_groups if m in self._c4a_group_ids
+                ]
+            else:
+                target_groups = (g_idx,)
+
+            for m_idx in target_groups:
+                m_db = self.token_dbs[m_idx]
+                put_step_rank = (self.tp_rank + m_idx) % self.put_step
+                for start, end, _ in m_db.process_tokens(
+                    token_len,
+                    req_meta.block_hashes,
+                    mask_num=0,
+                    chunk_mask=store_masks[m_idx],
+                    put_step=self.put_step,
+                    put_step_rank=put_step_rank,
+                ):
+                    if start < c4a_skip_below or start // m_db.block_size < h:
+                        continue
+                    s_addrs, s_sizes, _ = m_db.prepare_value(
+                        start, end, req_meta.block_ids[m_idx]
+                    )
+                    items.append(("group", m_idx, start, s_addrs, s_sizes))
+
+        if not items:
+            req_meta.c4a_staged_overrides = {}
+            return True
+
+        try:
+            slots = slab.acquire(req_meta.req_id, len(items))
+        except BufferError:
+            return False
+
+        overrides: dict[tuple[str, int, int], tuple[list[int], list[int]]] = {}
+        try:
+            if storage_bytes.is_cuda:
+                dev = storage_bytes.device
+                use_stream = (
+                    stream if stream is not None else torch.cuda.current_stream(dev)
+                )
+                ctx_dev = torch.cuda.device(dev)
+                ctx_stream = torch.cuda.stream(use_stream)
+            else:
+                use_stream = None
+                ctx_dev = None
+                ctx_stream = None
+
+            if ctx_dev is not None and ctx_stream is not None:
+                ctx_dev.__enter__()
+                ctx_stream.__enter__()
+            try:
+                # Direct async Device-to-Host DMA copies onto the pinned host
+                # slab: uses the hardware PCIe Copy Engine (0 SMs, 0 temporary
+                # GPU HBM allocations) so it runs in parallel with 100%-SM
+                # prefill GEMMs/FlashMLA on the model thread.
+                for (kind, id_, start, s_addrs, s_sizes), slot_idx in zip(
+                    items, slots, strict=True
+                ):
+                    if len(s_addrs) == 1:
+                        sz = s_sizes[0]
+                        rel_off = s_addrs[0] - storage_base_ptr
+                        slab.buffer[slot_idx, :sz].copy_(
+                            storage_bytes[rel_off : rel_off + sz],
+                            non_blocking=storage_bytes.is_cuda,
+                        )
+                        overrides[(kind, id_, start)] = (
+                            [slab.slot_ptr(slot_idx)],
+                            [sz],
+                        )
+                    else:
+                        cursor = 0
+                        base_ptr = slab.slot_ptr(slot_idx)
+                        d_addrs: list[int] = []
+                        d_sizes: list[int] = []
+                        for addr, sz in zip(s_addrs, s_sizes, strict=True):
+                            rel_off = addr - storage_base_ptr
+                            slab.buffer[slot_idx, cursor : cursor + sz].copy_(
+                                storage_bytes[rel_off : rel_off + sz],
+                                non_blocking=storage_bytes.is_cuda,
+                            )
+                            d_addrs.append(base_ptr + cursor)
+                            d_sizes.append(sz)
+                            cursor += sz
+                        overrides[(kind, id_, start)] = (d_addrs, d_sizes)
+
+                if storage_bytes.is_cuda and use_stream is not None:
+                    ev = torch.cuda.Event()
+                    ev.record(use_stream)
+                    req_meta.current_event = ev
+            finally:
+                if ctx_stream is not None:
+                    ctx_stream.__exit__(None, None, None)
+                if ctx_dev is not None:
+                    ctx_dev.__exit__(None, None, None)
+        except Exception:
+            slab.release(req_meta.req_id)
+            raise
+
+        req_meta.c4a_staged_overrides = overrides
+        return True
+
     def _handle_oob_command(self, kind: str, payload: Any) -> None:
         if kind == ctrl_channel.CMD_HANDOFF_EXPORTS:
             self.submit_handoff_exports_now(payload)
             return
+        if kind == ctrl_channel.CMD_HANDOFF_AND_C4A_SWAPS:
+            from vllm.distributed.kv_transfer import (
+                get_kv_transfer_group,
+                has_kv_transfer_group,
+            )
+
+            batch_id, exports, commits, discards = payload
+            if has_kv_transfer_group():
+                get_kv_transfer_group().submit_handoff_and_c4a_swaps_now(
+                    exports, commits, discards
+                )
+            else:
+                if exports is not None:
+                    self.submit_handoff_exports_now(exports)
+            if commits and os.environ.get("UNIFIED_KV_STANDALONE_C4A_PERMUTE") == "1":
+                par = self._vllm_config.parallel_config
+                world = par.pipeline_parallel_size * par.tensor_parallel_size
+                rank = self.pp_rank * par.tensor_parallel_size + self.tp_rank
+                ctrl_channel.send_c4a_swap_done(int(batch_id), rank=rank, world=world)
+            return
         if kind == ctrl_channel.CMD_STORE_LOADS:
             self.submit_store_loads_now(payload)
             return
+        if kind in (
+            ctrl_channel.CMD_NIXL_IMPORT_READS,
+            ctrl_channel.CMD_PEER_FETCH_INSTALLS,
+        ):
+            # Handled by NixlConnector's OOB subscriber.
+            return
         logger.warning("Unknown out-of-band Mooncake command: %r", kind)
 
-    def submit_handoff_exports_now(self, requests: Sequence[ReqMeta]) -> None:
+    def submit_handoff_exports_now(
+        self, requests: Sequence[ReqMeta], stream: Any = None
+    ) -> tuple[set[str], bool]:
         """Queue handoff exports ahead of every other store, out of band.
 
         Each holds its request's owner binding on this rank until it stopped
-        reading, so the consumer's first decode step waits for it. The step
-        that finished the prefill has completed on the device by now, so the
-        copy needs no event.
+        reading, so the consumer's first decode step waits for it. When
+        ``c4a_first_private_page`` is set on a request, its private C4A chunks
+        are staged into ``_c4a_export_slab`` on ``stream`` before queueing so a
+        subsequent ``swap_packed_slots`` on ``stream`` never races the export.
         """
         if (
             isinstance(requests, tuple)
@@ -2112,13 +2484,27 @@ class MooncakeStoreWorker:
                 if child:
                     flat.extend(child)
             requests = flat
+        staged_handoffs: set[str] = set()
+        needs_join_fallback = False
         if self.kv_send_thread is None:
-            return
+            return staged_handoffs, needs_join_fallback
         for request in requests:
             with self._export_ids_lock:
+                if request.req_id in self._submitted_handoff_export_ids:
+                    continue
+                self._submitted_handoff_export_ids.append(request.req_id)
                 self._export_ids.add(request.req_id)
+            if request.c4a_first_private_page is not None:
+                if self._stage_c4a_handoff_export(request, stream=stream):
+                    if request.handoff_of is not None:
+                        staged_handoffs.add(request.handoff_of)
+                else:
+                    needs_join_fallback = True
             self.kv_send_thread.add_stored_request(request.req_id)
             self.kv_send_thread.add_priority_request(request)
+        if needs_join_fallback:
+            self.kv_send_thread.request_queue.join()
+        return staged_handoffs, needs_join_fallback
 
     def submit_store_loads_now(self, requests: Sequence[ReqMeta]) -> None:
         """Queue async store loads directly to the worker's recv threads."""

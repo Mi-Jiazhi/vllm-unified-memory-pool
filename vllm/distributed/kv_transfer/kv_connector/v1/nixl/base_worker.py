@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
@@ -329,8 +329,17 @@ class NixlBaseConnectorWorker:
         # components like NVSHMEM (used by DeepEP kernels) to fail during RDMA
         # initialization with "mlx5dv_devx_alloc_uar" errors.
         # Ref: https://network.nvidia.com/files/doc-2020/ethernet-adapters-programming-manual.pdf#page=63
-        num_threads = kv_transfer_config.get_from_extra_config("num_threads", 4)
         enable_prog_thread = cls._resolve_enable_prog_thread(kv_transfer_config)
+        # When ``enable_prog_thread`` is False, NIXL's ``nixlUcxThreadPoolEngine``
+        # (``num_threads > 0``) calls ``progressLoop()`` unlocked in ``getNotifs``
+        # while pool worker threads simultaneously progress the single-threaded
+        # ``ucp_worker_h``; ``num_threads=0`` selects single-threaded
+        # ``nixlUcxEngine``, keeping every UCX call on the CUDA-bound model
+        # thread with zero background threads and ``ucp_worker_arm`` unreachable.
+        default_num_threads = 4 if enable_prog_thread else 0
+        num_threads = kv_transfer_config.get_from_extra_config(
+            "num_threads", default_num_threads
+        )
         # Enable telemetry by default for NIXL 0.7.1 and above. Pass the
         # backend list on BOTH branches: upstream nixl defaults to ["UCX"] so
         # omitting it used to be equivalent, but downstream builds change that
@@ -490,6 +499,13 @@ class NixlBaseConnectorWorker:
         self.device_kv_caches: dict[str, torch.Tensor] = {}
         self._packed_kv_storage: torch.UntypedStorage | None = None
         self._c4a_permute_state: tuple[Any, Any, dict[str, Any]] | None = None
+        self._pending_c4a_swaps: dict[str, Any] = {}
+        self._pending_c4a_swap_pfids: set[int] = set()
+        self._pending_c4a_swaps_lock = threading.Lock()
+        self._c4a_swap_stream: Any = None
+        self._c4a_swap_shm: Any = None
+        self._c4a_swap_wait_queue: queue.Queue[Any] | None = None
+        self._c4a_swap_waiter_thread: threading.Thread | None = None
 
         # cpu kv buffer for xfer
         # used when device memory can not be registered under nixl
@@ -3181,6 +3197,22 @@ class NixlBaseConnectorWorker:
             packed_storage_bytes(self._packed_kv_storage),
             regions,
         )
+        from vllm.v1.unified_kv.c4a_permutation import (
+            C4ASwapReadyTable,
+            c4a_swap_shm_path,
+        )
+
+        shm_path = c4a_swap_shm_path(
+            self.engine_id, pipeline_stage(self)[0], self.tp_rank
+        )
+        self._c4a_swap_shm = C4ASwapReadyTable(shm_path, create=True)
+        self._c4a_swap_wait_queue = queue.Queue()
+        self._c4a_swap_waiter_thread = threading.Thread(
+            target=self._run_c4a_swap_waiter,
+            name=f"UKVC4ASwapWaiter-{self.tp_rank}",
+            daemon=True,
+        )
+        self._c4a_swap_waiter_thread.start()
 
     def _check_unified_kv_row_engine(self) -> None:
         """Fail at startup if this producer's copy engine lacks its row engine.
@@ -3280,16 +3312,107 @@ class NixlBaseConnectorWorker:
         unmapped = any(ordinal not in group_by_ordinal for ordinal, _ in slots)
         return tuple(mapped), unmapped
 
+    def get_c4a_swap_stream(self) -> Any:
+        """Return this worker's high-priority CUDA stream for C4A export-then-swap."""
+        state = getattr(self, "_c4a_permute_state", None)
+        if state is None:
+            return None
+        _, storage, _ = state
+        if not storage.is_cuda:
+            return None
+        stream = getattr(self, "_c4a_swap_stream", None)
+        if stream is None:
+            try:
+                stream = torch.cuda.Stream(device=storage.device, priority=-1)
+            except Exception:
+                stream = torch.cuda.Stream(device=storage.device)
+            self._c4a_swap_stream = stream
+        return stream
+
+    def is_c4a_swap_ready_for_pfid(self, prefill_request_id: int) -> bool:
+        """Whether any pending deferred C4A swap for ``prefill_request_id`` finished."""
+        pending_pfids = getattr(self, "_pending_c4a_swap_pfids", None)
+        if not pending_pfids:
+            return True
+        lock = getattr(self, "_pending_c4a_swaps_lock", None)
+        pfid = int(prefill_request_id)
+        if lock is None:
+            return pfid not in pending_pfids
+        with lock:
+            return pfid not in pending_pfids
+
+    def forget_c4a_swap_pfid(self, prefill_request_id: int) -> None:
+        pending_pfids = getattr(self, "_pending_c4a_swap_pfids", None)
+        if not pending_pfids:
+            return
+        lock = getattr(self, "_pending_c4a_swaps_lock", None)
+        pfid = int(prefill_request_id)
+        if lock is None:
+            pending_pfids.discard(pfid)
+        else:
+            with lock:
+                pending_pfids.discard(pfid)
+
+    def _run_c4a_swap_waiter(self) -> None:
+        q = self._c4a_swap_wait_queue
+        while q is not None:
+            item = q.get()
+            if item is None:
+                q.task_done()
+                break
+            done_ev, entries = item
+            try:
+                if done_ev is not None:
+                    done_ev.synchronize()
+                swap_ts_ns = time.monotonic_ns()
+                shm = getattr(self, "_c4a_swap_shm", None)
+                pending_lock = getattr(self, "_pending_c4a_swaps_lock", None)
+                pending_pfids = getattr(self, "_pending_c4a_swap_pfids", None)
+                for entry in entries:
+                    pfid = int(entry.get("commit_pfid") or entry["prefill_request_id"])
+                    if shm is not None and pfid > 0:
+                        shm.mark_ready(pfid)
+                    if pending_pfids is not None and pfid > 0:
+                        if pending_lock is not None:
+                            with pending_lock:
+                                pending_pfids.discard(pfid)
+                        else:
+                            pending_pfids.discard(pfid)
+                if unified_kv_worker_rank(self) == 0:
+                    for entry in entries:
+                        logger.info(
+                            "UKV C4A swap_packed_slots: request=%s epoch=%d "
+                            "swapped_slots=%d swap_ts_ns=%d",
+                            entry["request_id"],
+                            entry["epoch"],
+                            2 * int(entry["offsets_a"].size),
+                            swap_ts_ns,
+                        )
+            except Exception:
+                logger.exception("UKVC4ASwapWaiter failed")
+            finally:
+                q.task_done()
+
+    def flush_c4a_swap_waiter(self) -> None:
+        wait_q = getattr(self, "_c4a_swap_wait_queue", None)
+        if wait_q is not None:
+            wait_q.join()
+
     def _apply_unified_kv_c4a_permutations(
-        self, specs: dict[str, Any], candidates: dict[str, dict[str, Any]]
+        self,
+        specs: dict[str, Any],
+        candidates: dict[str, dict[str, Any]],
+        *,
+        forward_done: Any = None,
     ) -> tuple[tuple[str, int, int, int], ...]:
-        """Regroup each spec's private C4A slots; return per-request digests.
+        """Regroup (or prepare deferred swaps of) each spec's private C4A slots.
 
         The scheduler finalizes warm sets from every rank's top-k concatenated
         in rank order, and ranks need not agree on their top-k, so the ranks
         all-gather theirs first. ``specs`` is identical on every rank, which
-        keeps the collective in step. A request whose digest is not reported
-        is failed closed by the scheduler, so errors here only skip the report.
+        keeps the collective in step. When ``spec.defer_swap`` is True, the
+        slot offsets and page-table swaps are stashed in ``_pending_c4a_swaps``
+        so handoff store export can stage the pre-swap homogeneous slices first.
         """
         from vllm.v1.unified_kv.c4a_permutation import (
             PERMUTE_VERIFY,
@@ -3319,6 +3442,19 @@ class NixlBaseConnectorWorker:
             }
         )
         reports: list[tuple[str, int, int, int]] = []
+        ran_inline_swap = False
+        pending_lock = getattr(self, "_pending_c4a_swaps_lock", None)
+        if pending_lock is None:
+            pending_lock = self._pending_c4a_swaps_lock = threading.Lock()
+        pending_map = getattr(self, "_pending_c4a_swaps", None)
+        if pending_map is None:
+            pending_map = self._pending_c4a_swaps = {}
+        pending_pfids = getattr(self, "_pending_c4a_swap_pfids", None)
+        if pending_pfids is None:
+            pending_pfids = self._pending_c4a_swap_pfids = set()
+
+        ready_event: Any = forward_done
+
         for request_id, spec in specs.items():
             try:
                 topk_by_layer = {}
@@ -3343,31 +3479,61 @@ class NixlBaseConnectorWorker:
                 offsets_a, offsets_b, slot_bytes = build_slot_swap_offsets(
                     plan, spec, regions
                 )
-                if PERMUTE_VERIFY:
-                    before_a = snapshot_slots(storage, offsets_a, slot_bytes)
-                    before_b = snapshot_slots(storage, offsets_b, slot_bytes)
-                swap_packed_slots(storage, offsets_a, offsets_b, slot_bytes)
-                if PERMUTE_VERIFY and not (
-                    torch.equal(
-                        snapshot_slots(storage, offsets_b, slot_bytes), before_a
-                    )
-                    and torch.equal(
-                        snapshot_slots(storage, offsets_a, slot_bytes), before_b
-                    )
-                ):
-                    raise RuntimeError("swapped slots do not match their sources")
-                # The rows went out with this step, before its forward.
-                negotiator = getattr(self, "_peer_fetch_negotiator", None)
-                if row_swaps is not None and (
-                    negotiator is None
-                    or not negotiator.permute_page_table_rows(
-                        spec.prefill_request_id, row_swaps
-                    )
-                ):
-                    raise RuntimeError(
-                        f"no unbound page-table rows for request "
-                        f"{spec.prefill_request_id} to regroup"
-                    )
+                if getattr(spec, "defer_swap", False):
+                    now = time.monotonic()
+                    with pending_lock:
+                        stale = [
+                            rid
+                            for rid, entry in pending_map.items()
+                            if now - entry["queued_at"] > 600.0
+                        ]
+                        for rid in stale:
+                            old_pfid = int(pending_map[rid]["prefill_request_id"])
+                            if old_pfid > 0:
+                                pending_pfids.discard(old_pfid)
+                            del pending_map[rid]
+                        if spec.prefill_request_id > 0:
+                            pending_pfids.add(int(spec.prefill_request_id))
+                        pending_map[request_id] = {
+                            "request_id": request_id,
+                            "epoch": spec.epoch,
+                            "prefill_request_id": spec.prefill_request_id,
+                            "plan": plan,
+                            "spec": spec,
+                            "offsets_a": offsets_a,
+                            "offsets_b": offsets_b,
+                            "slot_bytes": slot_bytes,
+                            "row_swaps": row_swaps,
+                            "ready_event": ready_event,
+                            "queued_at": now,
+                        }
+                else:
+                    ran_inline_swap = True
+                    if PERMUTE_VERIFY:
+                        before_a = snapshot_slots(storage, offsets_a, slot_bytes)
+                        before_b = snapshot_slots(storage, offsets_b, slot_bytes)
+                    swap_packed_slots(storage, offsets_a, offsets_b, slot_bytes)
+                    if PERMUTE_VERIFY and not (
+                        torch.equal(
+                            snapshot_slots(storage, offsets_b, slot_bytes), before_a
+                        )
+                        and torch.equal(
+                            snapshot_slots(storage, offsets_a, slot_bytes), before_b
+                        )
+                    ):
+                        raise RuntimeError("swapped slots do not match their sources")
+                    # The rows went out with this step, before its forward.
+                    negotiator = getattr(self, "_peer_fetch_negotiator", None)
+                    if row_swaps is not None and (
+                        negotiator is None
+                        or not negotiator.permute_page_table_rows(
+                            spec.prefill_request_id, row_swaps
+                        )
+                    ):
+                        raise RuntimeError(
+                            f"no unbound page-table rows for request "
+                            f"{spec.prefill_request_id} to regroup"
+                        )
             except Exception:
                 logger.exception(
                     "Unified KV C4A permutation failed for request %s; the "
@@ -3383,13 +3549,217 @@ class NixlBaseConnectorWorker:
                     plan.digest(spec.block_ids),
                 )
             )
-        if specs and storage.is_cuda:
+        if ran_inline_swap and storage.is_cuda:
             # The block ids leave the engine with this step's output; a
             # consumer may read them as soon as it has them.
             done = torch.cuda.Event()
             done.record()
             done.synchronize()
         return tuple(reports)
+
+    def commit_c4a_permutations_now(
+        self,
+        commits: Sequence[Any],
+        discards: Sequence[tuple[str, int]],
+        stream: Any = None,
+        staged_requests: set[str] | None = None,
+    ) -> None:
+        """Execute stashed C4A GPU slot swaps after handoff export staging."""
+        from dataclasses import replace as dc_replace
+        from vllm.v1.unified_kv.c4a_permutation import (
+            PERMUTE_VERIFY,
+            build_slot_swap_offsets,
+            move_packed_slots,
+            snapshot_slots,
+            swap_packed_slots,
+        )
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        del staged_requests
+        pending_lock = getattr(self, "_pending_c4a_swaps_lock", None)
+        pending_map = getattr(self, "_pending_c4a_swaps", None)
+        pending_pfids = getattr(self, "_pending_c4a_swap_pfids", None)
+        if pending_lock is None or pending_map is None:
+            return
+        to_apply: list[dict[str, Any]] = []
+        deadline = (
+            time.monotonic() + 2.0
+            if get_unified_kv_config().standalone_c4a_permute and commits
+            else 0.0
+        )
+        while True:
+            missing_commit = False
+            with pending_lock:
+                for req_id, epoch in discards:
+                    entry = pending_map.get(req_id)
+                    if entry is not None and entry["epoch"] == epoch:
+                        if (
+                            pending_pfids is not None
+                            and entry["prefill_request_id"] > 0
+                        ):
+                            pending_pfids.discard(int(entry["prefill_request_id"]))
+                        del pending_map[req_id]
+                for item in commits:
+                    req_id = item[0]
+                    epoch = int(item[1])
+                    entry = pending_map.get(req_id)
+                    if entry is None or entry["epoch"] != epoch:
+                        missing_commit = True
+                if not missing_commit or time.monotonic() >= deadline:
+                    for item in commits:
+                        cow_copies: tuple[tuple[int, int], ...] = ()
+                        new_block_ids: tuple[int, ...] | None = None
+                        if len(item) >= 5:
+                            req_id, epoch, commit_pfid, cow_copies, new_block_ids = (
+                                item[0],
+                                int(item[1]),
+                                int(item[2]),
+                                tuple(item[3] or ()),
+                                item[4],
+                            )
+                        elif len(item) == 3:
+                            req_id, epoch, commit_pfid = (
+                                item[0],
+                                int(item[1]),
+                                int(item[2]),
+                            )
+                        else:
+                            req_id, epoch, commit_pfid = item[0], int(item[1]), 0
+                        entry = pending_map.get(req_id)
+                        if entry is not None and entry["epoch"] == epoch:
+                            entry = dict(entry)
+                            entry["commit_pfid"] = commit_pfid
+                            entry["cow_copies"] = cow_copies
+                            entry["new_block_ids"] = new_block_ids
+                            pfid = int(commit_pfid or entry["prefill_request_id"])
+                            if pending_pfids is not None and pfid > 0:
+                                pending_pfids.add(pfid)
+                            del pending_map[req_id]
+                            to_apply.append(entry)
+                    break
+            time.sleep(0.0002)
+        if not to_apply:
+            return
+        state = self._c4a_permute_state
+        if state is None:
+            return
+        _, storage, regions = state
+        if storage.is_cuda:
+            use_stream = stream if stream is not None else self.get_c4a_swap_stream()
+            ctx_dev = torch.cuda.device(storage.device)
+            ctx_stream = torch.cuda.stream(use_stream)
+        else:
+            use_stream = None
+            ctx_dev = None
+            ctx_stream = None
+
+        done_ev: Any = None
+        wait_q = getattr(self, "_c4a_swap_wait_queue", None)
+        # Standalone helper producers serve remote RDMA imports immediately
+        # upon HTTP response return, so their swaps must finish synchronously.
+        async_wait = (
+            wait_q is not None
+            and not PERMUTE_VERIFY
+            and not get_unified_kv_config().standalone_c4a_permute
+            and storage.is_cuda
+            and use_stream is not None
+        )
+
+        if ctx_dev is not None and ctx_stream is not None:
+            ctx_dev.__enter__()
+            ctx_stream.__enter__()
+        try:
+            frame_stride = (
+                next(iter(regions.values())).frame_stride_bytes if regions else 0
+            )
+            for entry in to_apply:
+                ready_ev = entry["ready_event"]
+                if ready_ev is not None and use_stream is not None:
+                    use_stream.wait_event(ready_ev)
+                offsets_a = entry["offsets_a"]
+                offsets_b = entry["offsets_b"]
+                slot_bytes = entry["slot_bytes"]
+                cow_copies = entry.get("cow_copies") or ()
+                new_block_ids = entry.get("new_block_ids")
+                if cow_copies and frame_stride > 0:
+                    src_off = np.asarray(
+                        [int(s) * frame_stride for s, _ in cow_copies],
+                        dtype=np.int64,
+                    )
+                    dst_off = np.asarray(
+                        [int(d) * frame_stride for _, d in cow_copies],
+                        dtype=np.int64,
+                    )
+                    move_packed_slots(storage, src_off, dst_off, frame_stride)
+                if (
+                    new_block_ids is not None
+                    and entry.get("plan") is not None
+                    and entry.get("spec") is not None
+                ):
+                    offsets_a, offsets_b, slot_bytes = build_slot_swap_offsets(
+                        entry["plan"],
+                        dc_replace(entry["spec"], block_ids=tuple(new_block_ids)),
+                        regions,
+                    )
+                if PERMUTE_VERIFY:
+                    before_a = snapshot_slots(storage, offsets_a, slot_bytes)
+                    before_b = snapshot_slots(storage, offsets_b, slot_bytes)
+                swap_packed_slots(storage, offsets_a, offsets_b, slot_bytes)
+                if PERMUTE_VERIFY and not (
+                    torch.equal(
+                        snapshot_slots(storage, offsets_b, slot_bytes), before_a
+                    )
+                    and torch.equal(
+                        snapshot_slots(storage, offsets_a, slot_bytes), before_b
+                    )
+                ):
+                    raise RuntimeError("swapped slots do not match their sources")
+                row_swaps = entry["row_swaps"]
+                negotiator = getattr(self, "_peer_fetch_negotiator", None)
+                if row_swaps is not None and (
+                    negotiator is None
+                    or not negotiator.permute_page_table_rows(
+                        entry["prefill_request_id"], row_swaps
+                    )
+                ):
+                    raise RuntimeError(
+                        f"no unbound page-table rows for request "
+                        f"{entry['prefill_request_id']} to regroup"
+                    )
+            if storage.is_cuda and use_stream is not None:
+                done_ev = torch.cuda.Event()
+                done_ev.record(use_stream)
+                if not async_wait:
+                    done_ev.synchronize()
+        finally:
+            if ctx_stream is not None:
+                ctx_stream.__exit__(None, None, None)
+            if ctx_dev is not None:
+                ctx_dev.__exit__(None, None, None)
+
+        if async_wait and wait_q is not None:
+            wait_q.put((done_ev, to_apply))
+            return
+
+        swap_ts_ns = time.monotonic_ns()
+        shm = getattr(self, "_c4a_swap_shm", None)
+        for entry in to_apply:
+            pfid = int(entry.get("commit_pfid") or entry["prefill_request_id"])
+            if shm is not None and pfid > 0:
+                shm.mark_ready(pfid)
+            if pending_pfids is not None and pfid > 0:
+                with pending_lock:
+                    pending_pfids.discard(pfid)
+        if unified_kv_worker_rank(self) == 0:
+            for entry in to_apply:
+                logger.info(
+                    "UKV C4A swap_packed_slots: request=%s epoch=%d "
+                    "swapped_slots=%d swap_ts_ns=%d",
+                    entry["request_id"],
+                    entry["epoch"],
+                    2 * int(entry["offsets_a"].size),
+                    swap_ts_ns,
+                )
 
     def _poll_notifs_until_gpu_idle(self) -> None:
         """Handle notifications while this step's GPU work runs.
@@ -3506,8 +3876,12 @@ class NixlBaseConnectorWorker:
                 c4a_permutes,
                 fields,
             )
+        sync_forward_done: torch.cuda.Event | None = None
+        if c4a_permutes and torch.cuda.is_available():
+            sync_forward_done = torch.cuda.Event()
+            sync_forward_done.record()
         return self._finish_unified_kv_worker_meta(
-            None, candidates, c4a_permutes, fields
+            sync_forward_done, candidates, c4a_permutes, fields
         )
 
     def _finish_unified_kv_worker_meta(
@@ -3527,7 +3901,7 @@ class NixlBaseConnectorWorker:
             meta = replace(
                 meta,
                 c4a_permutations=self._apply_unified_kv_c4a_permutations(
-                    c4a_permutes, meta.candidates
+                    c4a_permutes, meta.candidates, forward_done=forward_done
                 ),
             )
         return meta
@@ -3633,10 +4007,13 @@ class NixlBaseConnectorWorker:
             if meta.remote is not None
         }
         archive = getattr(self, "_archive", None)
+        negotiator = getattr(self, "_peer_fetch_negotiator", None)
         for eid, last_active in list(self._engine_last_active.items()):
             if eid in active_demand_engines:
                 continue
             if archive is not None and archive.holds_engine(eid):
+                continue
+            if negotiator is not None and negotiator.serves_consumer(eid):
                 continue
             if now - last_active > self._engine_ttl:
                 self._cleanup_remote_engine(eid)
@@ -3682,6 +4059,17 @@ class NixlBaseConnectorWorker:
         if not hasattr(self, "_handshake_initiation_executor"):
             # error happens during init, no need to shutdown
             return
+        wait_q = getattr(self, "_c4a_swap_wait_queue", None)
+        if wait_q is not None:
+            wait_q.put(None)
+            waiter = getattr(self, "_c4a_swap_waiter_thread", None)
+            if waiter is not None:
+                waiter.join(timeout=2.0)
+            self._c4a_swap_wait_queue = None
+        swap_shm = getattr(self, "_c4a_swap_shm", None)
+        if swap_shm is not None:
+            swap_shm.unlink()
+            self._c4a_swap_shm = None
         self._handshake_initiation_executor.shutdown(wait=False)
         for handles in self._recving_transfers.values():
             for handle in handles:
