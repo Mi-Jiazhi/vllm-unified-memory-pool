@@ -1283,12 +1283,19 @@ def convert_weight_to_mxfp4_moe_kernel_format(
     if mxfp4_backend == Mxfp4MoeBackend.HUMMING:
         from vllm.model_executor.layers.quantization.utils.humming import (
             convert_to_humming_moe_kernel_format,
+            quant_key_to_input_schema,
         )
 
+        input_schema = None
+        if (
+            not envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
+            and current_platform.is_device_capability_family(90)
+        ):
+            input_schema = quant_key_to_input_schema(kFp8Dynamic128Sym)
         convert_to_humming_moe_kernel_format(
             layer,
             quant_config={"quant_method": "mxfp4"},
-            input_schema=None,
+            input_schema=input_schema,
             allow_input_schema_fallback=False,
         )
         return (
@@ -1715,9 +1722,6 @@ def make_mxfp4_moe_kernel(
     logger.info_once("Using %s", prepare_finalize.__class__.__name__)
 
     extra_kwargs = {}
-    if mxfp4_backend == Mxfp4MoeBackend.HUMMING:
-        assert layer is not None
-        extra_kwargs["layer"] = layer
 
     # Create Experts.
     if prepare_finalize.activation_format == mk.FusedMoEActivationFormat.BatchedExperts:
