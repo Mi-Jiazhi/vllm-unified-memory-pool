@@ -82,8 +82,8 @@ def _heuristic_config(
     max_block_k = 256 if is_fp32 else 512
     num_warps = 4 if is_fp32 else 2
     if not is_fp32 and hidden_size >= 1024 and current_platform.is_cuda():
-        capability = current_platform.get_device_capability(device_index)
-        if capability is not None and capability >= (7, 5):
+        capability = torch.cuda.get_device_capability(device_index)
+        if capability >= (7, 5):
             # Larger tiles reduce the serial hidden-dimension loop.
             max_block_k = 4096
             num_warps = 8 if capability == (7, 5) else 16
