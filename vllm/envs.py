@@ -172,6 +172,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_HUMMING_MOE_RESERVED_SMS: int = 0
+    UNIFIED_KV_SHARDED_SPEC_SAMPLE: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
     VLLM_V1_USE_OUTLINES_CACHE: bool = False
     VLLM_TPU_BUCKET_PADDING_GAP: int = 0
@@ -1441,6 +1442,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SM short of the grid's CTAs per SM, and the busiest SM sets the time.
     "VLLM_HUMMING_MOE_RESERVED_SMS": lambda: int(
         os.environ.get("VLLM_HUMMING_MOE_RESERVED_SMS", "0")
+    ),
+    "UNIFIED_KV_SHARDED_SPEC_SAMPLE": lambda: bool(
+        int(os.environ.get("UNIFIED_KV_SHARDED_SPEC_SAMPLE", "0"))
     ),
     # Whether to use DeepEPLL kernels for NVFP4 quantization and dispatch method
     # only supported on Blackwell GPUs and with

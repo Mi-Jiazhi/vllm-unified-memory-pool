@@ -717,6 +717,10 @@ class GPUModelRunner(
             self.rejection_sampler = RejectionSampler(
                 self.sampler, self.speculative_config, self.device
             )
+        self._draft_logits_buf: torch.Tensor | None = None
+        self._req_draft_owner: dict[str, int] = {}
+        self._req_draft_row: dict[str, int] = {}
+        self._free_draft_rows: list[list[int]] | None = None
 
         self.num_spec_tokens = 0
         self.prev_num_spec_tokens = 0
@@ -5299,6 +5303,20 @@ class GPUModelRunner(
             draft_token_ids_cpu, _ = self._get_draft_token_ids_cpu()
             self.input_batch.update_async_spec_token_ids(draft_token_ids_cpu)
 
+        if (
+            envs.UNIFIED_KV_SHARDED_SPEC_SAMPLE
+            and self._can_use_sharded_spec_sample(sampling_metadata)
+        ):
+            return self._sample_tokens_sharded_spec(
+                spec_decode_metadata, sampling_metadata, logits
+            )
+
+        if logits is None:
+            assert self.execute_model_state.sample_hidden_states is not None
+            logits = self._compute_logits_maybe_graphed(
+                self.execute_model_state.sample_hidden_states
+            )
+
         draft_probs = self._get_spec_decode_draft_probs(spec_decode_metadata)
         sampler_output = self.rejection_sampler(
             spec_decode_metadata,
@@ -6304,7 +6322,12 @@ class GPUModelRunner(
                     # sampler consumes all (k+1)*num_reqs rows and the draft
                     # shapes are not worth dedicated graph buckets.
                     sample_hidden_states = hidden_states[logits_indices]
-                    logits = self._compute_logits_maybe_graphed(sample_hidden_states)
+                    if envs.UNIFIED_KV_SHARDED_SPEC_SAMPLE:
+                        logits = None
+                    else:
+                        logits = self._compute_logits_maybe_graphed(
+                            sample_hidden_states
+                        )
             else:
                 # Rare case.
                 assert not self.is_pooling_model
@@ -7009,6 +7032,276 @@ class GPUModelRunner(
         sampled_count_event.synchronize()
         return counts_cpu[: prev_sampled_token_ids.shape[0]].tolist()
 
+    def _ensure_draft_logits_state(self) -> None:
+        if self._draft_logits_buf is not None:
+            return
+        tp_size = get_tp_group().world_size
+        max_rows_per_rank = max(
+            1, (self.max_num_reqs + tp_size - 1) // tp_size
+        )
+        vocab_size = self.model_config.get_vocab_size()
+        max_k = max(1, self.num_spec_tokens)
+        self._draft_logits_buf = torch.empty(
+            (max_rows_per_rank, max_k, vocab_size),
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        self._free_draft_rows = [
+            list(range(max_rows_per_rank)) for _ in range(tp_size)
+        ]
+
+    def _sync_draft_ownership(self) -> None:
+        if not self._req_draft_owner or self._free_draft_rows is None:
+            return
+        active = self.input_batch.req_id_to_index
+        stale = [rid for rid in self._req_draft_owner if rid not in active]
+        for rid in stale:
+            ow = self._req_draft_owner.pop(rid)
+            row = self._req_draft_row.pop(rid)
+            self._free_draft_rows[ow].append(row)
+
+    def _assign_draft_rows(self, req_ids: list[str]) -> tuple[list[int], list[int]]:
+        assert self._free_draft_rows is not None
+        tp_size = get_tp_group().world_size
+        owners: list[int] = []
+        rows: list[int] = []
+        for i, rid in enumerate(req_ids):
+            ow = self._req_draft_owner.get(rid)
+            if ow is None:
+                ow = max(
+                    range(tp_size),
+                    key=lambda r: (len(self._free_draft_rows[r]), -((r - i) % tp_size)),
+                )
+                row = self._free_draft_rows[ow].pop()
+                self._req_draft_owner[rid] = ow
+                self._req_draft_row[rid] = row
+            else:
+                row = self._req_draft_row[rid]
+            owners.append(ow)
+            rows.append(row)
+        return owners, rows
+
+    @staticmethod
+    def _can_use_sharded_spec_sample(
+        sampling_metadata: SamplingMetadata,
+    ) -> bool:
+        holder = sampling_metadata.thinking_budget_state_holder
+        return (
+            sampling_metadata.max_num_logprobs is None
+            and sampling_metadata.no_penalties
+            and not sampling_metadata.bad_words_token_ids
+            and sampling_metadata.allowed_token_ids_mask is None
+            and not sampling_metadata.logitsprocs.non_argmax_invariant
+            and (holder is None or not holder.has_tracked_requests())
+        )
+
+    def _sample_tokens_sharded_spec(
+        self,
+        spec_decode_metadata: SpecDecodeMetadata,
+        sampling_metadata: SamplingMetadata,
+        logits: torch.Tensor | None,
+    ) -> SamplerOutput:
+        from dataclasses import replace
+
+        from vllm.distributed.communication_op import tensor_model_parallel_all_gather
+        from vllm.v1.sample.sharded_spec_sample import (
+            all_to_all_vocab_logits,
+            online_rejection_sample,
+        )
+
+        self._ensure_draft_logits_state()
+        self._sync_draft_ownership()
+        req_ids = self.input_batch.req_ids
+        num_reqs = len(req_ids)
+        tp_group = get_tp_group()
+        tp_size = tp_group.world_size
+        tp_rank = tp_group.rank_in_group
+        vocab_size = self.model_config.get_vocab_size()
+        device = self.device
+
+        owners = [self._req_draft_owner.get(rid, i % tp_size) for i, rid in enumerate(req_ids)]
+        rows = [self._req_draft_row.get(rid, -1) for rid in req_ids]
+
+        num_draft_per_req = spec_decode_metadata.num_draft_tokens
+        cu_draft = [0]
+        for nd in num_draft_per_req:
+            cu_draft.append(cu_draft[-1] + nd)
+
+        if logits is None and tp_size > 1 and hasattr(self.model, "compute_logits_local"):
+            assert self.execute_model_state is not None
+            sample_hidden_states = self.execute_model_state.sample_hidden_states
+            assert sample_hidden_states is not None
+
+            by_rank_reqs: list[list[int]] = [[] for _ in range(tp_size)]
+            for i, ow in enumerate(owners):
+                by_rank_reqs[ow].append(i)
+
+            # Build owner-sorted indices into sample_hidden_states:
+            # for each req i, its logits span [cu_draft[i] + i .. cu_draft[i+1] + i]
+            # (num_draft_per_req[i] target logits + 1 bonus logit).
+            sorted_logit_indices: list[int] = []
+            num_logits_per_rank: list[int] = []
+            for r in range(tp_size):
+                cnt = 0
+                for i in by_rank_reqs[r]:
+                    s_idx = cu_draft[i] + i
+                    n_toks = num_draft_per_req[i] + 1
+                    sorted_logit_indices.extend(range(s_idx, s_idx + n_toks))
+                    cnt += n_toks
+                num_logits_per_rank.append(cnt)
+
+            sorted_idx_t = torch.tensor(sorted_logit_indices, dtype=torch.int64, device=device)
+            local_vocab_logits = self.model.compute_logits_local(
+                sample_hidden_states[sorted_idx_t]
+            )
+            local_logits = all_to_all_vocab_logits(
+                local_vocab_logits, num_logits_per_rank, vocab_size
+            )
+
+            local_reqs = by_rank_reqs[tp_rank]
+            num_local_reqs = len(local_reqs)
+            local_bonus_offsets: list[int] = []
+            local_target_offsets: list[int] = []
+            local_cu_draft = [0]
+            local_draft_ids_list: list[torch.Tensor] = []
+            off = 0
+            for i in local_reqs:
+                nd = num_draft_per_req[i]
+                local_target_offsets.extend(range(off, off + nd))
+                local_bonus_offsets.append(off + nd)
+                off += nd + 1
+                local_cu_draft.append(local_cu_draft[-1] + nd)
+                if nd > 0:
+                    local_draft_ids_list.append(
+                        spec_decode_metadata.draft_token_ids[cu_draft[i] : cu_draft[i + 1]]
+                    )
+
+            max_local_reqs = max(1, max(len(g) for g in by_rank_reqs))
+            max_spec_len = spec_decode_metadata.max_spec_len
+            padded_out = torch.full(
+                (max_local_reqs, max_spec_len + 1),
+                -1,
+                dtype=torch.int32,
+                device=device,
+            )
+
+            if num_local_reqs > 0:
+                local_bonus_logits = local_logits[
+                    torch.tensor(local_bonus_offsets, dtype=torch.int64, device=device)
+                ]
+                local_req_t = torch.tensor(local_reqs, dtype=torch.int64, device=device)
+                local_sm = replace(
+                    sampling_metadata,
+                    max_num_logprobs=-1,
+                    temperature=(
+                        sampling_metadata.temperature[local_req_t]
+                        if sampling_metadata.temperature is not None
+                        else None
+                    ),
+                    top_p=(
+                        sampling_metadata.top_p[local_req_t]
+                        if sampling_metadata.top_p is not None
+                        else None
+                    ),
+                    top_k=(
+                        sampling_metadata.top_k[local_req_t]
+                        if sampling_metadata.top_k is not None
+                        else None
+                    ),
+                    min_p=(
+                        sampling_metadata.min_p[local_req_t]
+                        if sampling_metadata.min_p is not None
+                        else None
+                    ),
+                    generators={
+                        new_i: sampling_metadata.generators[orig_i]
+                        for new_i, orig_i in enumerate(local_reqs)
+                        if orig_i in sampling_metadata.generators
+                    },
+                )
+                local_bonus_ids = self.rejection_sampler.sampler(
+                    logits=local_bonus_logits,
+                    sampling_metadata=local_sm,
+                    predict_bonus_token=True,
+                    logprobs_mode_override="raw_logits",
+                ).sampled_token_ids
+
+                local_target_logits = (
+                    local_logits[
+                        torch.tensor(local_target_offsets, dtype=torch.int64, device=device)
+                    ]
+                    if local_target_offsets
+                    else torch.empty((0, vocab_size), dtype=local_logits.dtype, device=device)
+                )
+                local_draft_ids = (
+                    torch.cat(local_draft_ids_list, dim=0)
+                    if local_draft_ids_list
+                    else torch.empty((0,), dtype=torch.int64, device=device)
+                )
+                local_cu_t = torch.tensor(local_cu_draft, dtype=torch.int32, device=device)
+                local_temp = (
+                    local_sm.temperature
+                    if local_sm.temperature is not None
+                    else torch.ones((num_local_reqs,), dtype=torch.float32, device=device)
+                )
+                local_rows_t = torch.tensor(
+                    [rows[i] for i in local_reqs], dtype=torch.int32, device=device
+                )
+                local_out = online_rejection_sample(
+                    target_logits=local_target_logits,
+                    draft_token_ids=local_draft_ids,
+                    cu_num_drafts=local_cu_t,
+                    bonus_token_ids=local_bonus_ids,
+                    temperature=local_temp,
+                    max_spec_len=max_spec_len,
+                    draft_logits_buf=self._draft_logits_buf,
+                    req_draft_row=local_rows_t,
+                )
+                padded_out[:num_local_reqs] = local_out
+
+            gathered = tensor_model_parallel_all_gather(padded_out, dim=0)
+            gather_pos = [0] * num_reqs
+            for r in range(tp_size):
+                for k_pos, orig_i in enumerate(by_rank_reqs[r]):
+                    gather_pos[orig_i] = r * max_local_reqs + k_pos
+            output_token_ids = gathered[
+                torch.tensor(gather_pos, dtype=torch.int64, device=device)
+            ]
+            return SamplerOutput(sampled_token_ids=output_token_ids, logprobs_tensors=None)
+
+        # Unsharded fallback (TP=1 or no compute_logits_local)
+        if logits is None:
+            assert self.execute_model_state is not None
+            assert self.execute_model_state.sample_hidden_states is not None
+            logits = self._compute_logits_maybe_graphed(
+                self.execute_model_state.sample_hidden_states
+            )
+        bonus_logits = logits[spec_decode_metadata.bonus_logits_indices]
+        bonus_ids = self.rejection_sampler.sampler(
+            logits=bonus_logits,
+            sampling_metadata=replace(sampling_metadata, max_num_logprobs=-1),
+            predict_bonus_token=True,
+            logprobs_mode_override="raw_logits",
+        ).sampled_token_ids
+        target_logits = logits[spec_decode_metadata.target_logits_indices]
+        temp = (
+            sampling_metadata.temperature
+            if sampling_metadata.temperature is not None
+            else torch.ones((num_reqs,), dtype=torch.float32, device=device)
+        )
+        rows_t = torch.tensor(rows, dtype=torch.int32, device=device)
+        out_tokens = online_rejection_sample(
+            target_logits=target_logits,
+            draft_token_ids=spec_decode_metadata.draft_token_ids,
+            cu_num_drafts=spec_decode_metadata.cu_num_draft_tokens,
+            bonus_token_ids=bonus_ids,
+            temperature=temp,
+            max_spec_len=spec_decode_metadata.max_spec_len,
+            draft_logits_buf=self._draft_logits_buf,
+            req_draft_row=rows_t,
+        )
+        return SamplerOutput(sampled_token_ids=out_tokens, logprobs_tensors=None)
+
     def _get_spec_decode_draft_probs(
         self, spec_decode_metadata: SpecDecodeMetadata
     ) -> torch.Tensor | None:
@@ -7311,6 +7604,16 @@ class GPUModelRunner(
                 )
             else:
                 mm_embed_inputs = None
+
+            if envs.UNIFIED_KV_SHARDED_SPEC_SAMPLE and hasattr(
+                self.drafter, "set_draft_logits_state"
+            ):
+                self._ensure_draft_logits_state()
+                self._sync_draft_ownership()
+                owners, rows = self._assign_draft_rows(self.input_batch.req_ids)
+                self.drafter.set_draft_logits_state(
+                    self._draft_logits_buf, owners, rows
+                )
 
             draft_token_ids = self.drafter.propose(
                 num_speculative_tokens=num_spec_tokens_to_schedule,

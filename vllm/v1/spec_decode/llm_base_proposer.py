@@ -241,6 +241,11 @@ class SpecDecodeBaseProposer:
             and self.speculative_config.draft_sample_method == "probabilistic"
         )
         self._last_draft_probs: torch.Tensor | None = None
+        self._draft_logits_buf: torch.Tensor | None = None
+        self._draft_req_owners: list[int] | None = None
+        self._draft_req_rows: list[int] | None = None
+        self._draft_logits_seed: int = 1
+        self._sharded_draft_plan: tuple[Any, ...] | None = None
 
         self._slot_mapping_buffer = torch.zeros(
             self.max_positions, dtype=torch.int64, device=device
@@ -409,7 +414,14 @@ class SpecDecodeBaseProposer:
             and cudagraph_mode.mixed_mode()
             in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]
         ):
-            eagle_cudagraph_mode = CUDAGraphMode.PIECEWISE
+            if (
+                envs.UNIFIED_KV_SHARDED_SPEC_SAMPLE
+                and self.speculative_config.method == "mtp"
+                and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+            ):
+                eagle_cudagraph_mode = cudagraph_mode
+            else:
+                eagle_cudagraph_mode = CUDAGraphMode.PIECEWISE
         else:
             eagle_cudagraph_mode = CUDAGraphMode.NONE
 
@@ -449,15 +461,147 @@ class SpecDecodeBaseProposer:
             logits, sampling_metadata, self.use_fp64_gumbel
         )
 
+    def set_draft_logits_state(
+        self,
+        draft_logits_buf: torch.Tensor | None,
+        req_owners: list[int] | None,
+        req_rows: list[int] | None,
+    ) -> None:
+        self._draft_logits_buf = draft_logits_buf
+        self._draft_req_owners = req_owners
+        self._draft_req_rows = req_rows
+        self._sharded_draft_plan = None
+
     def _sample_draft_tokens(
         self,
         hidden_states: torch.Tensor,
         sampling_metadata: SamplingMetadata,
+        step_idx: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if not self._enable_probabilistic_draft_probs or sampling_metadata.all_greedy:
             return self._greedy_sample(hidden_states), None
+        if (
+            envs.UNIFIED_KV_SHARDED_SPEC_SAMPLE
+            and self._draft_logits_buf is not None
+            and self._draft_req_owners is not None
+            and self._draft_req_rows is not None
+        ):
+            return self._sample_draft_tokens_sharded(
+                hidden_states, sampling_metadata, step_idx
+            )
         logits = self.model.compute_logits(hidden_states)
         return self._sample_from_logits(logits, sampling_metadata)
+
+    def _sample_draft_tokens_sharded(
+        self,
+        hidden_states: torch.Tensor,
+        sampling_metadata: SamplingMetadata,
+        step_idx: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        from vllm.distributed.communication_op import tensor_model_parallel_all_gather
+        from vllm.distributed.parallel_state import get_tp_group
+        from vllm.v1.sample.sharded_spec_sample import (
+            all_to_all_vocab_logits,
+            sample_draft_logits_and_cache,
+        )
+
+        assert self._draft_logits_buf is not None
+        assert self._draft_req_owners is not None
+        assert self._draft_req_rows is not None
+        batch_size = hidden_states.shape[0]
+        device = hidden_states.device
+        tp_group = get_tp_group()
+        tp_size = tp_group.world_size
+        tp_rank = tp_group.rank_in_group
+        vocab_size = self._draft_logits_buf.shape[-1]
+
+        temp = sampling_metadata.temperature
+        if temp is None:
+            temp = torch.ones((batch_size,), dtype=torch.float32, device=device)
+        elif temp.shape[0] != batch_size:
+            factor = batch_size // temp.shape[0]
+            temp = temp.repeat_interleave(factor, dim=0)
+
+        if tp_size > 1 and hasattr(self.model, "compute_logits_local"):
+            if self._sharded_draft_plan is None:
+                owners = self._draft_req_owners
+                rows = self._draft_req_rows
+                by_rank: list[list[int]] = [[] for _ in range(tp_size)]
+                for i, ow in enumerate(owners):
+                    by_rank[ow].append(i)
+                sorted_idx_list = [i for grp in by_rank for i in grp]
+                num_per_rank = [len(grp) for grp in by_rank]
+                max_local = max(1, max(num_per_rank))
+                local_indices = by_rank[tp_rank]
+                local_rows_t = torch.tensor(
+                    [rows[i] for i in local_indices], dtype=torch.int32, device=device
+                )
+                local_idx_t = torch.tensor(
+                    local_indices, dtype=torch.int64, device=device
+                )
+                sorted_idx_t = torch.tensor(
+                    sorted_idx_list, dtype=torch.int64, device=device
+                )
+                # Build scatter indices to restore original batch order after all_gather
+                gather_pos = [0] * batch_size
+                for r in range(tp_size):
+                    for k_pos, orig_i in enumerate(by_rank[r]):
+                        gather_pos[orig_i] = r * max_local + k_pos
+                gather_pos_t = torch.tensor(
+                    gather_pos, dtype=torch.int64, device=device
+                )
+                self._sharded_draft_plan = (
+                    sorted_idx_t,
+                    num_per_rank,
+                    max_local,
+                    local_idx_t,
+                    local_rows_t,
+                    gather_pos_t,
+                )
+
+            (
+                sorted_idx_t,
+                num_per_rank,
+                max_local,
+                local_idx_t,
+                local_rows_t,
+                gather_pos_t,
+            ) = self._sharded_draft_plan
+
+            local_vocab_logits = self.model.compute_logits_local(
+                hidden_states[sorted_idx_t]
+            )
+            local_logits = all_to_all_vocab_logits(
+                local_vocab_logits, num_per_rank, vocab_size
+            )
+            local_temp = temp[local_idx_t]
+            local_draft_ids = sample_draft_logits_and_cache(
+                local_logits,
+                local_temp,
+                self._draft_logits_seed + tp_rank * 1009,
+                cache_buf=self._draft_logits_buf,
+                req_rows=local_rows_t,
+                step_idx=step_idx,
+            )
+            self._draft_logits_seed += batch_size + 1
+            padded_local = torch.empty((max_local,), dtype=torch.int64, device=device)
+            if local_draft_ids.numel() > 0:
+                padded_local[: local_draft_ids.numel()] = local_draft_ids
+            gathered = tensor_model_parallel_all_gather(padded_local, dim=0)
+            return gathered[gather_pos_t], None
+
+        logits = self.model.compute_logits(hidden_states)
+        rows_t = torch.tensor(self._draft_req_rows, dtype=torch.int32, device=device)
+        draft_ids = sample_draft_logits_and_cache(
+            logits,
+            temp,
+            self._draft_logits_seed,
+            cache_buf=self._draft_logits_buf,
+            req_rows=rows_t,
+            step_idx=step_idx,
+        )
+        self._draft_logits_seed += batch_size + 1
+        return draft_ids, None
 
     def take_last_draft_probs(self) -> torch.Tensor | None:
         return self._last_draft_probs
@@ -707,7 +851,9 @@ class SpecDecodeBaseProposer:
 
             hidden_states = hidden_states[:batch_size]
             draft_token_ids, draft_probs = self._sample_draft_tokens(
-                last_hidden_states[:batch_size], sampling_metadata
+                last_hidden_states[:batch_size],
+                sampling_metadata,
+                step_idx=1 + token_index,
             )
             if draft_probs is not None:
                 assert draft_probs_list is not None

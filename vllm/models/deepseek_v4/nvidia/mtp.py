@@ -233,6 +233,7 @@ class DeepSeekV4MultiTokenPredictor(nn.Module):
         self,
         hidden_states: torch.Tensor,
         spec_step_idx: int = 0,
+        skip_gather: bool = False,
     ) -> torch.Tensor:
         current_step_idx = spec_step_idx % self.num_mtp_layers
         mtp_layer = self.layers[str(self.mtp_start_layer_idx + current_step_idx)]
@@ -254,7 +255,11 @@ class DeepSeekV4MultiTokenPredictor(nn.Module):
             mtp_layer.shared_head.norm.weight.data,
             mtp_layer.shared_head.norm.variance_epsilon,
         )
-        logits = self.logits_processor(mtp_layer.shared_head.head, hidden_states)
+        logits = self.logits_processor(
+            mtp_layer.shared_head.head,
+            hidden_states,
+            skip_gather=skip_gather,
+        )
         return logits
 
 
@@ -288,8 +293,18 @@ class DeepSeekV4MTP(nn.Module):
         self,
         hidden_states: torch.Tensor,
         spec_step_idx: int = 0,
+        skip_gather: bool = False,
     ) -> torch.Tensor | None:
-        return self.model.compute_logits(hidden_states, spec_step_idx)
+        return self.model.compute_logits(
+            hidden_states, spec_step_idx, skip_gather=skip_gather
+        )
+
+    def compute_logits_local(
+        self,
+        hidden_states: torch.Tensor,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor:
+        return self.model.compute_logits(hidden_states, spec_step_idx, skip_gather=True)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # Weight name remapping for checkpoint compatibility.
