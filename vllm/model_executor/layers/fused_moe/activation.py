@@ -181,19 +181,21 @@ class ApplyMoEActivationConfig:
         """Build from the model and quantization configurations."""
         clamp_limit = quant_config.gemm1_clamp_limit
         if clamp_limit is None:
-            clamp_limit = moe_config.swiglu_limit
+            clamp_limit = getattr(moe_config, "swiglu_limit", None)
         alpha = quant_config.gemm1_alpha
         if alpha is None:
-            alpha = moe_config.swiglu_alpha
+            alpha = getattr(moe_config, "swiglu_alpha", None)
         beta = quant_config.gemm1_beta
         if beta is None:
-            beta = moe_config.swiglu_beta
+            beta = getattr(moe_config, "swiglu_beta", None)
         return cls(
             clamp_limit=clamp_limit,
             alpha=1.0 if alpha is None else alpha,
             beta=0.0 if beta is None else beta,
-            activation_situ_beta=moe_config.activation_situ_beta,
-            activation_situ_linear_beta=moe_config.activation_situ_linear_beta,
+            activation_situ_beta=getattr(moe_config, "activation_situ_beta", None),
+            activation_situ_linear_beta=getattr(
+                moe_config, "activation_situ_linear_beta", None
+            ),
         )
 
 
