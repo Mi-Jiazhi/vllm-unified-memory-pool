@@ -236,12 +236,16 @@ def replace_parameter(
         elif getattr(getattr(layer, "quant_method", None), "uses_meta_device", False):
             old_param.data = new_tensor  # online quantization frees the source
         else:
-            from vllm.model_executor.model_loader.reload.direct import (
-                direct_reload_enabled,
-            )
+            try:
+                from vllm.model_executor.model_loader.reload.direct import (
+                    direct_reload_enabled,
+                )
+                whole_storage = direct_reload_enabled()
+            except ImportError:
+                whole_storage = False
 
             old_param.data = _in_own_storage(
-                old_param, new_tensor, whole_storage=direct_reload_enabled()
+                old_param, new_tensor, whole_storage=whole_storage
             )
         for attr_name, attr in new_tensor_attrs.items():
             setattr(old_param, attr_name, attr)
