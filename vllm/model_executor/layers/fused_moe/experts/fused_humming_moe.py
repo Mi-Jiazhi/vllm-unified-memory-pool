@@ -169,6 +169,13 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self.num_experts = moe_config.num_local_experts
         self.global_num_experts = moe_config.num_experts
         self.quant_config = humming_quant_config
+        from vllm.model_executor.layers.fused_moe.activation import (
+            ApplyMoEActivationConfig,
+        )
+
+        self.activation_config = ApplyMoEActivationConfig.from_configs(
+            moe_config, quant_config
+        )
         self.init_humming_moe()
 
         if self.is_batched():
