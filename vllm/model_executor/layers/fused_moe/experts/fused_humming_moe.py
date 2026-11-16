@@ -777,7 +777,7 @@ class HummingIndexedExperts(HummingExpertsBase):
                 num_experts=self.global_num_experts,
                 expert_map=expert_map,
                 ignore_invalid_experts=True,
-                return_scatter_idx=use_scatter,
+                **({"return_scatter_idx": True} if use_scatter else {}),
             )
             sorted_ids, expert_ids, num_tokens_padded = alignment[:3]
             scatter_idx = alignment[3] if len(alignment) == 4 else None
