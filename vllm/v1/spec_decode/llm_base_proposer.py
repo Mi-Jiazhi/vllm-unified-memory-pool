@@ -414,14 +414,7 @@ class SpecDecodeBaseProposer:
             and cudagraph_mode.mixed_mode()
             in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]
         ):
-            if (
-                envs.UNIFIED_KV_SHARDED_SPEC_SAMPLE
-                and self.speculative_config.method == "mtp"
-                and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-            ):
-                eagle_cudagraph_mode = cudagraph_mode
-            else:
-                eagle_cudagraph_mode = CUDAGraphMode.PIECEWISE
+            eagle_cudagraph_mode = CUDAGraphMode.PIECEWISE
         else:
             eagle_cudagraph_mode = CUDAGraphMode.NONE
 

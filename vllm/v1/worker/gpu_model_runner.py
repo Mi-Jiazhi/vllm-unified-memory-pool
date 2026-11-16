@@ -5352,7 +5352,7 @@ class GPUModelRunner(
         )[0]
         for i in discard_sampled_tokens_req_indices:
             gen = self.input_batch.generators.get(int(i))
-            if gen is not None:
+            if gen is not None and gen.get_offset() >= 4:
                 gen.set_offset(gen.get_offset() - 4)
 
         # Copy some objects so they don't get modified after returning.
@@ -7605,15 +7605,18 @@ class GPUModelRunner(
             else:
                 mm_embed_inputs = None
 
-            if envs.UNIFIED_KV_SHARDED_SPEC_SAMPLE and hasattr(
-                self.drafter, "set_draft_logits_state"
-            ):
-                self._ensure_draft_logits_state()
-                self._sync_draft_ownership()
-                owners, rows = self._assign_draft_rows(self.input_batch.req_ids)
-                self.drafter.set_draft_logits_state(
-                    self._draft_logits_buf, owners, rows
-                )
+            if hasattr(self.drafter, "set_draft_logits_state"):
+                if envs.UNIFIED_KV_SHARDED_SPEC_SAMPLE and self._can_use_sharded_spec_sample(
+                    sampling_metadata
+                ):
+                    self._ensure_draft_logits_state()
+                    self._sync_draft_ownership()
+                    owners, rows = self._assign_draft_rows(self.input_batch.req_ids)
+                    self.drafter.set_draft_logits_state(
+                        self._draft_logits_buf, owners, rows
+                    )
+                else:
+                    self.drafter.set_draft_logits_state(None, None, None)
 
             draft_token_ids = self.drafter.propose(
                 num_speculative_tokens=num_spec_tokens_to_schedule,
