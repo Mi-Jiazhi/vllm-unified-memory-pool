@@ -549,48 +549,49 @@ def all_to_all_vocab_logits(
     num_logits_per_rank: list[int],
     org_vocab_size: int,
 ) -> torch.Tensor:
-    """Exchange owner-sorted [N, V_shard] logits across TP ranks into [N_local, org_vocab_size]."""
+    """Exchange owner-sorted [N, V_shard] logits across TP ranks into [N_local, org_vocab_size]
+    using collective padded all-gather (zero NCCL P2P dynamic IPC allocation under MPS).
+    """
+    from vllm.distributed.communication_op import tensor_model_parallel_all_gather
+
     tp_group = get_tp_group()
     tp_size = tp_group.world_size
     tp_rank = tp_group.rank_in_group
     num_local = num_logits_per_rank[tp_rank]
     v_shard = local_vocab_logits.shape[1]
-
-    send_buf = local_vocab_logits.contiguous()
-    recv_buf = torch.empty(
-        (tp_size * num_local, v_shard),
-        dtype=send_buf.dtype,
-        device=send_buf.device,
-    )
-    pynccl_comm = getattr(tp_group.device_communicator, "pynccl_comm", None)
-    if pynccl_comm is not None and not pynccl_comm.disabled:
-        pynccl_comm.group_start()
-        send_off = 0
-        for peer in range(tp_size):
-            send_rows = num_logits_per_rank[peer]
-            if send_rows > 0:
-                pynccl_comm.send(send_buf[send_off : send_off + send_rows], peer)
-            send_off += send_rows
-            if num_local > 0:
-                pynccl_comm.recv(
-                    recv_buf[peer * num_local : (peer + 1) * num_local], peer
-                )
-        pynccl_comm.group_end()
-    else:
-        dist.all_to_all_single(
-            recv_buf,
-            send_buf,
-            output_split_sizes=[num_local] * tp_size,
-            input_split_sizes=num_logits_per_rank,
-            group=tp_group.device_group,
+    max_rows = max(num_logits_per_rank)
+    if max_rows == 0:
+        return torch.empty(
+            (0, org_vocab_size),
+            dtype=local_vocab_logits.dtype,
+            device=local_vocab_logits.device,
         )
+
+    # Pack variable-split rows into [tp_size, max_rows, v_shard] so all ranks share
+    # identical row strides, then gather across TP along the last dim via collective ring!
+    if len(set(num_logits_per_rank)) == 1:
+        padded_send = local_vocab_logits.contiguous().view(tp_size, max_rows, v_shard)
+    else:
+        padded_send = torch.empty(
+            (tp_size, max_rows, v_shard),
+            dtype=local_vocab_logits.dtype,
+            device=local_vocab_logits.device,
+        )
+        s_off = 0
+        for r, cnt in enumerate(num_logits_per_rank):
+            if cnt > 0:
+                padded_send[r, :cnt].copy_(local_vocab_logits[s_off : s_off + cnt])
+            s_off += cnt
+
+    # Single collective all_gather along vocab dim -> [tp_size, max_rows, tp_size * v_shard]
+    gathered = tensor_model_parallel_all_gather(
+        padded_send.view(tp_size * max_rows, v_shard), dim=-1
+    ).view(tp_size, max_rows, tp_size * v_shard)
+
     if num_local == 0:
         return torch.empty(
             (0, org_vocab_size),
-            dtype=send_buf.dtype,
-            device=send_buf.device,
+            dtype=local_vocab_logits.dtype,
+            device=local_vocab_logits.device,
         )
-    full = recv_buf.view(tp_size, num_local, v_shard).permute(1, 0, 2).reshape(
-        num_local, tp_size * v_shard
-    )
-    return full[:, :org_vocab_size]
+    return gathered[tp_rank, :num_local, :org_vocab_size]
