@@ -5287,6 +5287,7 @@ class GPUModelRunner(
         self,
         logits: torch.Tensor | None,
         spec_decode_metadata: SpecDecodeMetadata | None,
+        sample_hidden_states: torch.Tensor | None = None,
     ) -> SamplerOutput:
         # Sample the next token and get logprobs if needed.
         sampling_metadata = self.input_batch.sampling_metadata
@@ -5305,17 +5306,16 @@ class GPUModelRunner(
 
         if (
             envs.UNIFIED_KV_SHARDED_SPEC_SAMPLE
+            and not self._grammar_bitmask_applied
             and self._can_use_sharded_spec_sample(sampling_metadata)
         ):
             return self._sample_tokens_sharded_spec(
-                spec_decode_metadata, sampling_metadata, logits
+                spec_decode_metadata, sampling_metadata, logits, sample_hidden_states
             )
 
         if logits is None:
-            assert self.execute_model_state.sample_hidden_states is not None
-            logits = self._compute_logits_maybe_graphed(
-                self.execute_model_state.sample_hidden_states
-            )
+            assert sample_hidden_states is not None
+            logits = self._compute_logits_maybe_graphed(sample_hidden_states)
 
         draft_probs = self._get_spec_decode_draft_probs(spec_decode_metadata)
         sampler_output = self.rejection_sampler(
@@ -6431,12 +6431,17 @@ class GPUModelRunner(
         # greedy sample graph must stay eager this step.
         self._grammar_bitmask_applied = grammar_output is not None
         if grammar_output is not None:
+            if logits is None:
+                assert sample_hidden_states is not None
+                logits = self._compute_logits_maybe_graphed(sample_hidden_states)
             apply_grammar_bitmask(
                 scheduler_output, grammar_output, self.input_batch, logits
             )
 
         with record_function_or_nullcontext("gpu_model_runner: sample"):
-            sampler_output = self._sample(logits, spec_decode_metadata)
+            sampler_output = self._sample(
+                logits, spec_decode_metadata, sample_hidden_states
+            )
         host_step_trace.mark("s.sample")
 
         self._update_states_after_model_execute(
@@ -7100,6 +7105,7 @@ class GPUModelRunner(
         spec_decode_metadata: SpecDecodeMetadata,
         sampling_metadata: SamplingMetadata,
         logits: torch.Tensor | None,
+        sample_hidden_states: torch.Tensor | None = None,
     ) -> SamplerOutput:
         from dataclasses import replace
 
@@ -7128,8 +7134,6 @@ class GPUModelRunner(
             cu_draft.append(cu_draft[-1] + nd)
 
         if logits is None and tp_size > 1 and hasattr(self.model, "compute_logits_local"):
-            assert self.execute_model_state is not None
-            sample_hidden_states = self.execute_model_state.sample_hidden_states
             assert sample_hidden_states is not None
 
             by_rank_reqs: list[list[int]] = [[] for _ in range(tp_size)]
@@ -7271,11 +7275,8 @@ class GPUModelRunner(
 
         # Unsharded fallback (TP=1 or no compute_logits_local)
         if logits is None:
-            assert self.execute_model_state is not None
-            assert self.execute_model_state.sample_hidden_states is not None
-            logits = self._compute_logits_maybe_graphed(
-                self.execute_model_state.sample_hidden_states
-            )
+            assert sample_hidden_states is not None
+            logits = self._compute_logits_maybe_graphed(sample_hidden_states)
         bonus_logits = logits[spec_decode_metadata.bonus_logits_indices]
         bonus_ids = self.rejection_sampler.sampler(
             logits=bonus_logits,
