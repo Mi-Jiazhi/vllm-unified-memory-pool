@@ -51,9 +51,9 @@ def _gumbel_draft_stage1_kernel(
     val = tl.where(mask, raw.to(tl.float32), float("-inf"))
     val = tl.where(val == val, val, float("-inf"))
     temp = tl.load(temp_ptr + req_i).to(tl.float32)
-    if temp > 0.0:
-        seed = tl.load(seed_ptr + req_i).to(tl.uint32)
-        u = tl.rand(seed, cols.to(tl.uint32))
+    if temp >= 1e-5:
+        seed = tl.load(seed_ptr + req_i).to(tl.int32)
+        u = tl.rand(seed, cols.to(tl.int32))
         u = tl.minimum(tl.maximum(u, 1e-7), 1.0 - 1e-7)
         gumbel = -tl.log(-tl.log(u))
         val = val / temp + gumbel
@@ -164,7 +164,7 @@ def _rejection_stats_kernel(
 
     t_val = tl.load(target_logits_ptr + logit_idx * target_stride + cols, mask=mask, other=float("-inf")).to(tl.float32)
     t_val = tl.where(mask & (t_val == t_val), t_val, float("-inf"))
-    if temp > 0.0:
+    if temp >= 1e-5:
         t_val = t_val / temp
 
     t_m = tl.max(t_val, axis=0)
@@ -175,7 +175,7 @@ def _rejection_stats_kernel(
     tl.store(t_sumexp_ptr + logit_idx * stats_stride + block_i, t_se)
     tl.store(t_argmax_ptr + logit_idx * stats_stride + block_i, t_am)
 
-    if HAS_DRAFT_BUF and temp > 0.0:
+    if HAS_DRAFT_BUF and temp >= 1e-5:
         row = tl.load(req_draft_row_ptr + req_i)
         if row >= 0:
             step = tl.load(logit_to_step_ptr + logit_idx)
@@ -256,7 +256,7 @@ def _rejection_decide_kernel(
             best_b = tl.argmax(tm, axis=0)
             t_argmax = tl.load(t_argmax_ptr + logit_idx * stats_stride + best_b)
 
-            if temp <= 0.0:
+            if temp < 1e-5:
                 if draft_tok >= 0 and draft_tok == t_argmax:
                     tl.store(out_tokens_ptr + req_i * out_stride + s, draft_tok.to(tl.int32))
                 else:
@@ -352,8 +352,8 @@ def _rejection_resample_stage1_kernel(
         p_d = tl.where(mask & (cols == draft_tok), 1.0, 0.0)
 
     res = tl.maximum(p_t - p_d, 0.0)
-    seed = tl.load(seed_ptr + req_i).to(tl.uint32)
-    u = tl.rand(seed, cols.to(tl.uint32))
+    seed = tl.load(seed_ptr + req_i).to(tl.int32)
+    u = tl.rand(seed, cols.to(tl.int32))
     u = tl.minimum(tl.maximum(u, 1e-7), 1.0 - 1e-7)
     gumbel = -tl.log(-tl.log(u))
     score = tl.where(res > 0.0, tl.log(res) + gumbel, float("-inf"))
@@ -403,6 +403,8 @@ def online_rejection_sample(
     req_draft_row: torch.Tensor | None = None,
     uniform_samples: torch.Tensor | None = None,
     resample_seeds: torch.Tensor | None = None,
+    logit_to_req: torch.Tensor | None = None,
+    logit_to_step: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Online LogSumExp rejection sampling without materializing FP32 draft_probs."""
     num_reqs = bonus_token_ids.shape[0]
@@ -421,15 +423,21 @@ def online_rejection_sample(
         out_tokens[:, 0] = bonus_token_ids.to(torch.int32)
         return out_tokens
 
-    # Map each draft logit row to (req_i, step_i)
-    counts = cu_num_drafts[1:] - cu_num_drafts[:-1]
-    logit_to_req = torch.repeat_interleave(
-        torch.arange(num_reqs, dtype=torch.int32, device=device), counts
-    )
-    logit_to_step = (
-        torch.arange(num_draft_logits, dtype=torch.int32, device=device)
-        - cu_num_drafts[logit_to_req]
-    )
+    # Map each draft logit row to (req_i, step_i) without GPU->CPU sync!
+    if logit_to_req is None or logit_to_step is None:
+        if num_draft_logits == num_reqs * max_spec_len and max_spec_len > 0:
+            idx = torch.arange(num_draft_logits, dtype=torch.int32, device=device)
+            logit_to_req = idx // max_spec_len
+            logit_to_step = idx % max_spec_len
+        else:
+            counts = cu_num_drafts[1:] - cu_num_drafts[:-1]
+            logit_to_req = torch.repeat_interleave(
+                torch.arange(num_reqs, dtype=torch.int32, device=device), counts
+            )
+            logit_to_step = (
+                torch.arange(num_draft_logits, dtype=torch.int32, device=device)
+                - cu_num_drafts[logit_to_req]
+            )
 
     num_blocks = triton.cdiv(vocab_size, BLOCK_VOCAB)
     padded_blocks = triton.next_power_of_2(num_blocks)
@@ -549,8 +557,9 @@ def all_to_all_vocab_logits(
     num_logits_per_rank: list[int],
     org_vocab_size: int,
 ) -> torch.Tensor:
-    """Exchange owner-sorted [N, V_shard] logits across TP ranks into [N_local, org_vocab_size]
-    using collective padded all-gather (zero NCCL P2P dynamic IPC allocation under MPS).
+    """Exchange [N_local, V_shard] logits for owner `dst` using ncclReduce to root=dst
+    or single collective all_gather. Here local_vocab_logits has shape [N_total, V_shard]
+    sorted by owner rank!
     """
     from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 
@@ -567,8 +576,6 @@ def all_to_all_vocab_logits(
             device=local_vocab_logits.device,
         )
 
-    # Pack variable-split rows into [tp_size, max_rows, v_shard] so all ranks share
-    # identical row strides, then gather across TP along the last dim via collective ring!
     if len(set(num_logits_per_rank)) == 1:
         padded_send = local_vocab_logits.contiguous().view(tp_size, max_rows, v_shard)
     else:
@@ -583,7 +590,6 @@ def all_to_all_vocab_logits(
                 padded_send[r, :cnt].copy_(local_vocab_logits[s_off : s_off + cnt])
             s_off += cnt
 
-    # Single collective all_gather along vocab dim -> [tp_size, max_rows, tp_size * v_shard]
     gathered = tensor_model_parallel_all_gather(
         padded_send.view(tp_size * max_rows, v_shard), dim=-1
     ).view(tp_size, max_rows, tp_size * v_shard)

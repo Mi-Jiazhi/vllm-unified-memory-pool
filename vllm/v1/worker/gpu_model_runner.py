@@ -7041,8 +7041,9 @@ class GPUModelRunner(
         if self._draft_logits_buf is not None:
             return
         tp_size = get_tp_group().world_size
+        num_phases = max(1, len(getattr(self, "_pp_phase_batches", None) or ()))
         max_rows_per_rank = max(
-            1, (self.max_num_reqs + tp_size - 1) // tp_size
+            1, (num_phases * self.max_num_reqs + tp_size - 1) // tp_size
         )
         vocab_size = self.model_config.get_vocab_size()
         max_k = max(1, self.num_spec_tokens)
@@ -7058,8 +7059,12 @@ class GPUModelRunner(
     def _sync_draft_ownership(self) -> None:
         if not self._req_draft_owner or self._free_draft_rows is None:
             return
-        active = self.input_batch.req_id_to_index
-        stale = [rid for rid in self._req_draft_owner if rid not in active]
+        batches = getattr(self, "_pp_phase_batches", None) or (self.input_batch,)
+        stale = [
+            rid
+            for rid in self._req_draft_owner
+            if not any(rid in b.req_id_to_index for b in batches)
+        ]
         for rid in stale:
             ow = self._req_draft_owner.pop(rid)
             row = self._req_draft_row.pop(rid)
@@ -7168,7 +7173,9 @@ class GPUModelRunner(
                     cnt += n_toks
                 num_logits_per_rank.append(cnt)
 
-            sorted_idx_t = torch.tensor(sorted_logit_indices, dtype=torch.int64, device=device)
+            sorted_idx_t = async_tensor_h2d(
+                sorted_logit_indices, torch.int64, device, self.pin_memory
+            )
             local_vocab_logits = self.model.compute_logits_local(
                 sample_hidden_states[sorted_idx_t]
             )
@@ -7181,18 +7188,20 @@ class GPUModelRunner(
             local_bonus_offsets: list[int] = []
             local_target_offsets: list[int] = []
             local_cu_draft = [0]
-            local_draft_ids_list: list[torch.Tensor] = []
+            local_draft_src_indices: list[int] = []
+            local_logit_to_req: list[int] = []
+            local_logit_to_step: list[int] = []
             off = 0
-            for i in local_reqs:
+            for loc_j, i in enumerate(local_reqs):
                 nd = num_draft_per_req[i]
                 local_target_offsets.extend(range(off, off + nd))
                 local_bonus_offsets.append(off + nd)
                 off += nd + 1
                 local_cu_draft.append(local_cu_draft[-1] + nd)
                 if nd > 0:
-                    local_draft_ids_list.append(
-                        spec_decode_metadata.draft_token_ids[cu_draft[i] : cu_draft[i + 1]]
-                    )
+                    local_draft_src_indices.extend(range(cu_draft[i], cu_draft[i + 1]))
+                    local_logit_to_req.extend([loc_j] * nd)
+                    local_logit_to_step.extend(range(nd))
 
             max_local_reqs = max(1, max(len(g) for g in by_rank_reqs))
             max_spec_len = spec_decode_metadata.max_spec_len
@@ -7204,12 +7213,13 @@ class GPUModelRunner(
             )
 
             if num_local_reqs > 0:
+                pin = self.pin_memory
                 local_bonus_logits = local_logits[
-                    torch.tensor(local_bonus_offsets, dtype=torch.int64, device=device)
+                    async_tensor_h2d(local_bonus_offsets, torch.int64, device, pin)
                 ]
                 from vllm.v1.sample.logits_processor import LogitsProcessors
 
-                local_req_t = torch.tensor(local_reqs, dtype=torch.int64, device=device)
+                local_req_t = async_tensor_h2d(local_reqs, torch.int64, device, pin)
                 local_sm = replace(
                     sampling_metadata,
                     max_num_logprobs=None,
@@ -7244,24 +7254,36 @@ class GPUModelRunner(
 
                 local_target_logits = (
                     local_logits[
-                        torch.tensor(local_target_offsets, dtype=torch.int64, device=device)
+                        async_tensor_h2d(local_target_offsets, torch.int64, device, pin)
                     ]
                     if local_target_offsets
                     else torch.empty((0, vocab_size), dtype=local_logits.dtype, device=device)
                 )
                 local_draft_ids = (
-                    torch.cat(local_draft_ids_list, dim=0)
-                    if local_draft_ids_list
+                    spec_decode_metadata.draft_token_ids[
+                        async_tensor_h2d(local_draft_src_indices, torch.int64, device, pin)
+                    ]
+                    if local_draft_src_indices
                     else torch.empty((0,), dtype=torch.int64, device=device)
                 )
-                local_cu_t = torch.tensor(local_cu_draft, dtype=torch.int32, device=device)
+                local_cu_t = async_tensor_h2d(local_cu_draft, torch.int32, device, pin)
+                local_l2r_t = (
+                    async_tensor_h2d(local_logit_to_req, torch.int32, device, pin)
+                    if local_logit_to_req
+                    else None
+                )
+                local_l2s_t = (
+                    async_tensor_h2d(local_logit_to_step, torch.int32, device, pin)
+                    if local_logit_to_step
+                    else None
+                )
                 local_temp = (
                     local_sm.temperature
                     if local_sm.temperature is not None
                     else torch.ones((num_local_reqs,), dtype=torch.float32, device=device)
                 )
-                local_rows_t = torch.tensor(
-                    [rows[i] for i in local_reqs], dtype=torch.int32, device=device
+                local_rows_t = async_tensor_h2d(
+                    [rows[i] for i in local_reqs], torch.int32, device, pin
                 )
                 local_out = online_rejection_sample(
                     target_logits=local_target_logits,
@@ -7272,6 +7294,8 @@ class GPUModelRunner(
                     max_spec_len=max_spec_len,
                     draft_logits_buf=self._draft_logits_buf,
                     req_draft_row=local_rows_t,
+                    logit_to_req=local_l2r_t,
+                    logit_to_step=local_l2s_t,
                 )
                 padded_out[:num_local_reqs] = local_out
 
@@ -7281,7 +7305,7 @@ class GPUModelRunner(
                 for k_pos, orig_i in enumerate(by_rank_reqs[r]):
                     gather_pos[orig_i] = r * max_local_reqs + k_pos
             output_token_ids = gathered[
-                torch.tensor(gather_pos, dtype=torch.int64, device=device)
+                async_tensor_h2d(gather_pos, torch.int64, device, self.pin_memory)
             ]
             return SamplerOutput(sampled_token_ids=output_token_ids, logprobs_tensors=None)
 
@@ -7301,8 +7325,8 @@ class GPUModelRunner(
             if sampling_metadata.temperature is not None
             else torch.ones((num_reqs,), dtype=torch.float32, device=device)
         )
-        rows_t = torch.tensor(rows, dtype=torch.int32, device=device)
-        cu_draft_t = torch.tensor(cu_draft, dtype=torch.int32, device=device)
+        rows_t = async_tensor_h2d(rows, torch.int32, device, self.pin_memory)
+        cu_draft_t = async_tensor_h2d(cu_draft, torch.int32, device, self.pin_memory)
         out_tokens = online_rejection_sample(
             target_logits=target_logits,
             draft_token_ids=spec_decode_metadata.draft_token_ids,
