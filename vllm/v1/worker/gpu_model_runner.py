@@ -7091,14 +7091,28 @@ class GPUModelRunner(
         sampling_metadata: SamplingMetadata,
     ) -> bool:
         holder = sampling_metadata.thinking_budget_state_holder
-        return (
-            sampling_metadata.max_num_logprobs is None
-            and sampling_metadata.no_penalties
-            and not sampling_metadata.bad_words_token_ids
-            and sampling_metadata.allowed_token_ids_mask is None
-            and not sampling_metadata.logitsprocs.non_argmax_invariant
-            and (holder is None or not holder.has_tracked_requests())
-        )
+        if (
+            sampling_metadata.max_num_logprobs is not None
+            or sampling_metadata.logprob_token_ids
+            or not sampling_metadata.no_penalties
+            or sampling_metadata.bad_words_token_ids
+            or sampling_metadata.allowed_token_ids_mask is not None
+            or (holder is not None and holder.has_tracked_requests())
+        ):
+            return False
+        for p in sampling_metadata.logitsprocs.non_argmax_invariant:
+            if hasattr(p, "min_toks"):
+                if p.min_toks:
+                    return False
+            elif hasattr(p, "biases"):
+                if p.biases:
+                    return False
+            else:
+                return False
+        for p in sampling_metadata.logitsprocs.argmax_invariant:
+            if getattr(p, "min_p_count", 1) != 0:
+                return False
+        return True
 
     def _sample_tokens_sharded_spec(
         self,
@@ -7193,10 +7207,14 @@ class GPUModelRunner(
                 local_bonus_logits = local_logits[
                     torch.tensor(local_bonus_offsets, dtype=torch.int64, device=device)
                 ]
+                from vllm.v1.sample.logits_processor import LogitsProcessors
+
                 local_req_t = torch.tensor(local_reqs, dtype=torch.int64, device=device)
                 local_sm = replace(
                     sampling_metadata,
-                    max_num_logprobs=-1,
+                    max_num_logprobs=None,
+                    logprob_token_ids=None,
+                    logitsprocs=LogitsProcessors(),
                     temperature=(
                         sampling_metadata.temperature[local_req_t]
                         if sampling_metadata.temperature is not None
@@ -7212,11 +7230,6 @@ class GPUModelRunner(
                         if sampling_metadata.top_k is not None
                         else None
                     ),
-                    min_p=(
-                        sampling_metadata.min_p[local_req_t]
-                        if sampling_metadata.min_p is not None
-                        else None
-                    ),
                     generators={
                         new_i: sampling_metadata.generators[orig_i]
                         for new_i, orig_i in enumerate(local_reqs)
@@ -7227,8 +7240,7 @@ class GPUModelRunner(
                     logits=local_bonus_logits,
                     sampling_metadata=local_sm,
                     predict_bonus_token=True,
-                    logprobs_mode_override="raw_logits",
-                ).sampled_token_ids
+                ).sampled_token_ids.view(-1)
 
                 local_target_logits = (
                     local_logits[
@@ -7280,10 +7292,9 @@ class GPUModelRunner(
         bonus_logits = logits[spec_decode_metadata.bonus_logits_indices]
         bonus_ids = self.rejection_sampler.sampler(
             logits=bonus_logits,
-            sampling_metadata=replace(sampling_metadata, max_num_logprobs=-1),
+            sampling_metadata=replace(sampling_metadata, max_num_logprobs=None),
             predict_bonus_token=True,
-            logprobs_mode_override="raw_logits",
-        ).sampled_token_ids
+        ).sampled_token_ids.view(-1)
         target_logits = logits[spec_decode_metadata.target_logits_indices]
         temp = (
             sampling_metadata.temperature
@@ -7291,10 +7302,11 @@ class GPUModelRunner(
             else torch.ones((num_reqs,), dtype=torch.float32, device=device)
         )
         rows_t = torch.tensor(rows, dtype=torch.int32, device=device)
+        cu_draft_t = torch.tensor(cu_draft, dtype=torch.int32, device=device)
         out_tokens = online_rejection_sample(
             target_logits=target_logits,
             draft_token_ids=spec_decode_metadata.draft_token_ids,
-            cu_num_drafts=spec_decode_metadata.cu_num_draft_tokens,
+            cu_num_drafts=cu_draft_t,
             bonus_token_ids=bonus_ids,
             temperature=temp,
             max_spec_len=spec_decode_metadata.max_spec_len,
