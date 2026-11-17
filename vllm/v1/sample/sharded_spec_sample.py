@@ -556,23 +556,39 @@ def all_to_all_vocab_logits(
     num_local = num_logits_per_rank[tp_rank]
     v_shard = local_vocab_logits.shape[1]
 
+    send_buf = local_vocab_logits.contiguous()
     recv_buf = torch.empty(
         (tp_size * num_local, v_shard),
-        dtype=local_vocab_logits.dtype,
-        device=local_vocab_logits.device,
+        dtype=send_buf.dtype,
+        device=send_buf.device,
     )
-    dist.all_to_all_single(
-        recv_buf,
-        local_vocab_logits.contiguous(),
-        output_split_sizes=[num_local] * tp_size,
-        input_split_sizes=num_logits_per_rank,
-        group=tp_group.device_group,
-    )
+    pynccl_comm = getattr(tp_group.device_communicator, "pynccl_comm", None)
+    if pynccl_comm is not None and not pynccl_comm.disabled:
+        pynccl_comm.group_start()
+        send_off = 0
+        for peer in range(tp_size):
+            send_rows = num_logits_per_rank[peer]
+            if send_rows > 0:
+                pynccl_comm.send(send_buf[send_off : send_off + send_rows], peer)
+            send_off += send_rows
+            if num_local > 0:
+                pynccl_comm.recv(
+                    recv_buf[peer * num_local : (peer + 1) * num_local], peer
+                )
+        pynccl_comm.group_end()
+    else:
+        dist.all_to_all_single(
+            recv_buf,
+            send_buf,
+            output_split_sizes=[num_local] * tp_size,
+            input_split_sizes=num_logits_per_rank,
+            group=tp_group.device_group,
+        )
     if num_local == 0:
         return torch.empty(
             (0, org_vocab_size),
-            dtype=local_vocab_logits.dtype,
-            device=local_vocab_logits.device,
+            dtype=send_buf.dtype,
+            device=send_buf.device,
         )
     full = recv_buf.view(tp_size, num_local, v_shard).permute(1, 0, 2).reshape(
         num_local, tp_size * v_shard
