@@ -532,22 +532,21 @@ class SpecDecodeBaseProposer:
                 num_per_rank = [len(grp) for grp in by_rank]
                 max_local = max(1, max(num_per_rank))
                 local_indices = by_rank[tp_rank]
-                pin = self.vllm_config.device_config.device_type == "cuda"
                 local_rows_t = async_tensor_h2d(
-                    [rows[i] for i in local_indices], torch.int32, device, pin
+                    [rows[i] for i in local_indices], device, torch.int32
                 )
                 local_idx_t = async_tensor_h2d(
-                    local_indices, torch.int64, device, pin
+                    local_indices, device, torch.int64
                 )
                 sorted_idx_t = async_tensor_h2d(
-                    sorted_idx_list, torch.int64, device, pin
+                    sorted_idx_list, device, torch.int64
                 )
                 # Build scatter indices to restore original batch order after all_gather
                 gather_pos = [0] * batch_size
                 for r in range(tp_size):
                     for k_pos, orig_i in enumerate(by_rank[r]):
                         gather_pos[orig_i] = r * max_local + k_pos
-                gather_pos_t = async_tensor_h2d(gather_pos, torch.int64, device, pin)
+                gather_pos_t = async_tensor_h2d(gather_pos, device, torch.int64)
                 self._sharded_draft_plan = (
                     sorted_idx_t,
                     num_per_rank,
@@ -591,7 +590,7 @@ class SpecDecodeBaseProposer:
         logits = self.model.compute_logits(hidden_states)
         from vllm.utils.torch_utils import async_tensor_h2d
 
-        rows_t = async_tensor_h2d(self._draft_req_rows, torch.int32, device, True)
+        rows_t = async_tensor_h2d(self._draft_req_rows, device, torch.int32)
         draft_ids = sample_draft_logits_and_cache(
             logits,
             temp,

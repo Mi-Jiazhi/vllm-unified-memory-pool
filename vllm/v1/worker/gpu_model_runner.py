@@ -7174,7 +7174,7 @@ class GPUModelRunner(
                 num_logits_per_rank.append(cnt)
 
             sorted_idx_t = async_tensor_h2d(
-                sorted_logit_indices, torch.int64, device, self.pin_memory
+                sorted_logit_indices, device, torch.int64
             )
             local_vocab_logits = self.model.compute_logits_local(
                 sample_hidden_states[sorted_idx_t]
@@ -7213,13 +7213,12 @@ class GPUModelRunner(
             )
 
             if num_local_reqs > 0:
-                pin = self.pin_memory
                 local_bonus_logits = local_logits[
-                    async_tensor_h2d(local_bonus_offsets, torch.int64, device, pin)
+                    async_tensor_h2d(local_bonus_offsets, device, torch.int64)
                 ]
                 from vllm.v1.sample.logits_processor import LogitsProcessors
 
-                local_req_t = async_tensor_h2d(local_reqs, torch.int64, device, pin)
+                local_req_t = async_tensor_h2d(local_reqs, device, torch.int64)
                 local_sm = replace(
                     sampling_metadata,
                     max_num_logprobs=None,
@@ -7254,26 +7253,26 @@ class GPUModelRunner(
 
                 local_target_logits = (
                     local_logits[
-                        async_tensor_h2d(local_target_offsets, torch.int64, device, pin)
+                        async_tensor_h2d(local_target_offsets, device, torch.int64)
                     ]
                     if local_target_offsets
                     else torch.empty((0, vocab_size), dtype=local_logits.dtype, device=device)
                 )
                 local_draft_ids = (
                     spec_decode_metadata.draft_token_ids[
-                        async_tensor_h2d(local_draft_src_indices, torch.int64, device, pin)
+                        async_tensor_h2d(local_draft_src_indices, device, torch.int64)
                     ]
                     if local_draft_src_indices
                     else torch.empty((0,), dtype=torch.int64, device=device)
                 )
-                local_cu_t = async_tensor_h2d(local_cu_draft, torch.int32, device, pin)
+                local_cu_t = async_tensor_h2d(local_cu_draft, device, torch.int32)
                 local_l2r_t = (
-                    async_tensor_h2d(local_logit_to_req, torch.int32, device, pin)
+                    async_tensor_h2d(local_logit_to_req, device, torch.int32)
                     if local_logit_to_req
                     else None
                 )
                 local_l2s_t = (
-                    async_tensor_h2d(local_logit_to_step, torch.int32, device, pin)
+                    async_tensor_h2d(local_logit_to_step, device, torch.int32)
                     if local_logit_to_step
                     else None
                 )
@@ -7283,7 +7282,7 @@ class GPUModelRunner(
                     else torch.ones((num_local_reqs,), dtype=torch.float32, device=device)
                 )
                 local_rows_t = async_tensor_h2d(
-                    [rows[i] for i in local_reqs], torch.int32, device, pin
+                    [rows[i] for i in local_reqs], device, torch.int32
                 )
                 local_out = online_rejection_sample(
                     target_logits=local_target_logits,
@@ -7305,7 +7304,7 @@ class GPUModelRunner(
                 for k_pos, orig_i in enumerate(by_rank_reqs[r]):
                     gather_pos[orig_i] = r * max_local_reqs + k_pos
             output_token_ids = gathered[
-                async_tensor_h2d(gather_pos, torch.int64, device, self.pin_memory)
+                async_tensor_h2d(gather_pos, device, torch.int64)
             ]
             return SamplerOutput(sampled_token_ids=output_token_ids, logprobs_tensors=None)
 
@@ -7325,8 +7324,8 @@ class GPUModelRunner(
             if sampling_metadata.temperature is not None
             else torch.ones((num_reqs,), dtype=torch.float32, device=device)
         )
-        rows_t = async_tensor_h2d(rows, torch.int32, device, self.pin_memory)
-        cu_draft_t = async_tensor_h2d(cu_draft, torch.int32, device, self.pin_memory)
+        rows_t = async_tensor_h2d(rows, device, torch.int32)
+        cu_draft_t = async_tensor_h2d(cu_draft, device, torch.int32)
         out_tokens = online_rejection_sample(
             target_logits=target_logits,
             draft_token_ids=spec_decode_metadata.draft_token_ids,
