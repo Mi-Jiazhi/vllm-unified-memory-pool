@@ -8,6 +8,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
+
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.config import (
     CUDAGraphMode,
@@ -475,9 +477,11 @@ class SpecDecodeBaseProposer:
             return self._greedy_sample(hidden_states), None
         if (
             envs.UNIFIED_KV_SHARDED_SPEC_SAMPLE
+            and not self.parallel_drafting
             and self._draft_logits_buf is not None
             and self._draft_req_owners is not None
             and self._draft_req_rows is not None
+            and hidden_states.shape[0] == len(self._draft_req_owners)
         ):
             return self._sample_draft_tokens_sharded(
                 hidden_states, sampling_metadata, step_idx
