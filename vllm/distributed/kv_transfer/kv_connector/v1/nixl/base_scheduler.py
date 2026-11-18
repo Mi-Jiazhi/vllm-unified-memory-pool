@@ -1159,7 +1159,11 @@ class NixlBaseConnectorScheduler:
             request_id=req_id,
         )
         remote_block_ids = params.get("remote_block_ids")
-        if is_import and remote_block_ids and any(len(group) > 0 for group in block_ids):
+        if (
+            is_import
+            and remote_block_ids
+            and any(len(group) > 0 for group in block_ids)
+        ):
             new_local = [list(g) for g in block_ids]
             # Strip any trailing speculative-decoding lookahead block beyond
             # num_prompt_tokens on the source producer BEFORE SWA tail-clipping
@@ -1171,11 +1175,7 @@ class NixlBaseConnectorScheduler:
                 g_bs = kv_group.kv_cache_spec.block_size
                 prompt_blocks = cdiv(req.num_prompt_tokens, g_bs)
                 clipped_rem = list(rem_g[:prompt_blocks])
-                sw = (
-                    self.blocks_per_sw[g_idx]
-                    if g_idx < len(self.blocks_per_sw)
-                    else 0
-                )
+                sw = self.blocks_per_sw[g_idx] if g_idx < len(self.blocks_per_sw) else 0
                 if sw > 0:
                     clipped_rem = clipped_rem[-sw:]
                 new_remote.append(clipped_rem)
@@ -1184,7 +1184,10 @@ class NixlBaseConnectorScheduler:
                 bundle_frames, _ = bundle_info
                 geometry = _producer_layer_geometry(self)
                 c4a_groups = sorted(
-                    {geometry.group_id_by_layer[name] for name in geometry.partial_layers}
+                    {
+                        geometry.group_id_by_layer[name]
+                        for name in geometry.partial_layers
+                    }
                 )
                 if c4a_groups:
                     rep_group = c4a_groups[0]
@@ -1212,14 +1215,23 @@ class NixlBaseConnectorScheduler:
             ):
                 representative = group.layer_names[0]
                 warm_pages = handoff.warm_pages_by_layer[representative]
-                if any(page_id >= len(local_ids) for page_id in warm_pages):
+                if warm_pages and (
+                    warm_pages[-1] >= len(local_ids)
+                    or max(warm_pages) >= len(local_ids)
+                ):
                     raise ValueError(
                         f"Local block table for {representative!r} does not "
                         "cover every handoff warm page."
                     )
-                warm_local_block_ids.append(
-                    [local_ids[page_id] for page_id in warm_pages]
-                )
+                if (
+                    len(warm_pages) == len(local_ids)
+                    and handoff.transfer_mode_by_layer.get(representative) == "full"
+                ):
+                    warm_local_block_ids.append(list(local_ids))
+                else:
+                    warm_local_block_ids.append(
+                        [local_ids[page_id] for page_id in warm_pages]
+                    )
             plan = build_static_warm_group_transfer_plan(
                 handoff=handoff,
                 kv_cache_config=self.kv_cache_config,
@@ -1340,7 +1352,7 @@ class NixlBaseConnectorScheduler:
                 meta.heartbeat_by_engine = self._heartbeat_by_engine
 
         # Clear the list once workers start the transfers (preserving any
-        # OOB-deferred ukv_import requests still waiting for pop_pending_oob_import_reads).
+        # OOB-deferred ukv_import requests awaiting pop_pending_oob_import_reads).
         remaining_oob = set(self._reqs_need_recv.keys())
         self._reqs_in_batch = self._reqs_in_batch & remaining_oob
         self._reqs_not_processed = set()
@@ -1348,7 +1360,9 @@ class NixlBaseConnectorScheduler:
 
         return meta
 
-    def pop_pending_oob_send_leases(self) -> tuple[dict[ReqId, float], tuple[ReqId, ...]]:
+    def pop_pending_oob_send_leases(
+        self,
+    ) -> tuple[dict[ReqId, float], tuple[ReqId, ...]]:
         """Drain newly queued producer send leases for mid-step OOB installs."""
         sends = dict(self._reqs_need_send)
         self._reqs_need_send = {}

@@ -29,6 +29,7 @@ import os
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -500,7 +501,9 @@ class PeerFetchNegotiator:
             )
             return
         try:
-            worker.nixl_wrapper.send_notif(agent_name, notif_msg=notif)
+            lock = getattr(worker, "_nixl_lock", None) or nullcontext()
+            with lock:
+                worker.nixl_wrapper.send_notif(agent_name, notif_msg=notif)
         except Exception:
             logger.exception(
                 "Unified KV peer fetch registration to engine %s failed to send",
@@ -1686,9 +1689,10 @@ class PeerFetchNegotiator:
 
     def _send(self, agent_name: str, prefix: bytes, payload: dict[str, Any]) -> None:
         try:
-            self._worker.nixl_wrapper.send_notif(
-                agent_name, notif_msg=_encode(prefix, payload)
-            )
+            msg = _encode(prefix, payload)
+            lock = getattr(self._worker, "_nixl_lock", None) or nullcontext()
+            with lock:
+                self._worker.nixl_wrapper.send_notif(agent_name, notif_msg=msg)
         except Exception:
             logger.exception(
                 "Unified KV peer fetch failed to send %s to %s",

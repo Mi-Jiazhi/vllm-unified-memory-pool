@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import time
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -301,7 +302,9 @@ class NixlArchiveWorker:
             pending.attempts += 1
             pending.retry_at = now + _RETRY_INTERVAL_S
             try:
-                self.worker.nixl_wrapper.send_notif(agent, notif_msg=pending.data)
+                lock = getattr(self.worker, "_nixl_lock", None) or nullcontext()
+                with lock:
+                    self.worker.nixl_wrapper.send_notif(agent, notif_msg=pending.data)
             except Exception:
                 # Sending can fail after delivery. Retry the identical message;
                 # neither an exception nor a retry proves transfer retirement.
@@ -879,17 +882,19 @@ class NixlArchiveWorker:
         notification = UKV_ARCHIVE_DONE + msgspec.msgpack.encode(
             {"identity": _identity(txn.plan), "evidence": "write_done", "success": True}
         )
-        txn.handle = self.worker.nixl_wrapper.make_prepped_xfer(
-            "WRITE",
-            local_handle,
-            local_ids,
-            remote_handle,
-            remote_ids,
-            notif_msg=notification,
-        )
-        # transfer() may raise after submitting DMA. Retain this handle even on
-        # exceptions and never put it in the READ failure/free queues.
-        self.worker.nixl_wrapper.transfer(txn.handle)
+        lock = getattr(self.worker, "_nixl_lock", None) or nullcontext()
+        with lock:
+            txn.handle = self.worker.nixl_wrapper.make_prepped_xfer(
+                "WRITE",
+                local_handle,
+                local_ids,
+                remote_handle,
+                remote_ids,
+                notif_msg=notification,
+            )
+            # transfer() may raise after submitting DMA. Retain this handle even on
+            # exceptions and never put it in the READ failure/free queues.
+            self.worker.nixl_wrapper.transfer(txn.handle)
 
     @staticmethod
     def _restore_writes(
@@ -1194,23 +1199,26 @@ class NixlArchiveWorker:
                     self._fail(txn, f"archive local copy completion: {exc}")
             if txn.handle is not None:
                 try:
-                    state = self.worker.nixl_wrapper.check_xfer_state(txn.handle)
-                    if state == "DONE":
-                        self.worker.nixl_wrapper.release_xfer_handle(txn.handle)
-                        txn.handle = None
-                        txn.sender_done = True
-                        if not txn.cancelled:
-                            self._queue(
+                    lock = getattr(self.worker, "_nixl_lock", None) or nullcontext()
+                    with lock:
+                        state = self.worker.nixl_wrapper.check_xfer_state(txn.handle)
+                        if state == "DONE":
+                            self.worker.nixl_wrapper.release_xfer_handle(txn.handle)
+                            txn.handle = None
+                            txn.sender_done = True
+                            if not txn.cancelled:
+                                self._queue(
+                                    txn,
+                                    UKV_ARCHIVE_DONE,
+                                    evidence="sender_done",
+                                    success=True,
+                                    no_write=False,
+                                )
+                        elif state != "PROC":
+                            self._fail(
                                 txn,
-                                UKV_ARCHIVE_DONE,
-                                evidence="sender_done",
-                                success=True,
-                                no_write=False,
+                                f"archive WRITE state {state}; DMA retirement unknown",
                             )
-                    elif state != "PROC":
-                        self._fail(
-                            txn, f"archive WRITE state {state}; DMA retirement unknown"
-                        )
                 except Exception as exc:
                     self._fail(txn, f"archive WRITE completion: {exc}")
             if txn.role == "decode":

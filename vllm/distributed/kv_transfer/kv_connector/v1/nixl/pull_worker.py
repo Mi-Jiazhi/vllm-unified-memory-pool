@@ -4,9 +4,11 @@
 
 import json
 import os
+import queue
 import threading
 import time
 from collections import deque
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -71,6 +73,303 @@ _WARM_SLACK_MAX_PIECES = int(os.environ.get("UNIFIED_KV_WARM_SLACK_MAX_PIECES", 
 _WARM_WHOLE_FRAME_GROUPS = (
     os.environ.get("UNIFIED_KV_WARM_WHOLE_FRAME_GROUPS", "0") == "1"
 )
+# Whole-frame Group 0 entries move an entire packed block (~157 KB) per id;
+# chunk them independently so each posted piece stays small and never starves
+# concurrent peer-fetch traffic on the shared NVLink link.
+_WARM_FRAME_CHUNK = int(os.environ.get("UNIFIED_KV_WARM_FRAME_CHUNK", "0"))
+_WARM_MAX_INFLIGHT_HANDLES = int(
+    os.environ.get("UNIFIED_KV_WARM_MAX_INFLIGHT_HANDLES", "0")
+)
+# Offload static warm READ make_prepped_xfer / transfer / check_xfer_state polling
+# onto a dedicated background thread so the decode model thread pays O(1) < 30 us.
+_NIXL_BG_PULL_THREAD = os.environ.get("UNIFIED_KV_NIXL_BG_PULL_THREAD", "0") == "1"
+
+
+class _NixlWarmPullThread:
+    """Single-owner background driver for static warm NIXL READ transfers.
+
+    All ``nixl_wrapper`` operations are serialized through ``worker._nixl_lock``
+    so concurrent ``ucp_worker_arm`` / ``make_prepped_xfer`` races never occur,
+    while the decode model thread merely enqueues precomputed descriptor lists
+    and drains completed ``req_id`` entries in O(1) time.
+    """
+
+    def __init__(self, worker: "NixlPullConnectorWorker") -> None:
+        self._worker = worker
+        self._queue: queue.SimpleQueue[
+            tuple[str, deque[tuple[int, int, list[int], list[int]]], bool] | None
+        ] = queue.SimpleQueue()
+        self._done: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._cancel_lock = threading.Lock()
+        self._cancelled: set[str] = set()
+        self._wake = threading.Event()
+        self._stop = False
+        self._started_cuda = False
+        self._thread = threading.Thread(
+            target=self._run,
+            name="vllm-nixl-warm-pull",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def submit_pieces(
+        self,
+        req_id: str,
+        pieces: deque[tuple[int, int, list[int], list[int]]],
+        *,
+        final: bool = True,
+    ) -> None:
+        with self._cancel_lock:
+            self._cancelled.discard(req_id)
+        self._queue.put((req_id, pieces, final))
+        self._wake.set()
+
+    def submit(
+        self,
+        req_id: str,
+        local_handle: int,
+        local_ids: list[int],
+        remote_handle: int,
+        remote_ids: list[int],
+        *,
+        final: bool = True,
+    ) -> None:
+        chunk = _WARM_READ_CHUNK
+        if 0 < chunk < len(local_ids):
+            pieces: deque[tuple[int, int, list[int], list[int]]] = deque(
+                (
+                    local_handle,
+                    remote_handle,
+                    local_ids[s : s + chunk],
+                    remote_ids[s : s + chunk],
+                )
+                for s in range(0, len(local_ids), chunk)
+            )
+        else:
+            pieces = deque([(local_handle, remote_handle, local_ids, remote_ids)])
+        self.submit_pieces(req_id, pieces, final=final)
+
+    def cancel(self, req_id: str) -> None:
+        with self._cancel_lock:
+            self._cancelled.add(req_id)
+        self._wake.set()
+
+    def pop_done(self) -> set[str]:
+        out: set[str] = set()
+        while True:
+            try:
+                out.add(self._done.get_nowait())
+            except queue.Empty:
+                break
+        return out
+
+    def shutdown(self) -> None:
+        self._stop = True
+        self._queue.put(None)
+        self._wake.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+
+    def _is_cancelled(self, req_id: str) -> bool:
+        with self._cancel_lock:
+            return req_id in self._cancelled
+
+    def _clear_cancelled(self, req_id: str) -> None:
+        with self._cancel_lock:
+            self._cancelled.discard(req_id)
+
+    def _release_handles(self, handles: list[int]) -> None:
+        if not handles:
+            return
+        worker = self._worker
+        lock = getattr(worker, "_nixl_lock", None) or nullcontext()
+        for h in handles:
+            try:
+                with lock:
+                    worker.nixl_wrapper.release_xfer_handle(h)
+            except Exception:
+                logger.debug("Failed to release warm xfer handle", exc_info=True)
+
+    def _run(self) -> None:
+        worker = self._worker
+        pending_pieces: dict[str, deque[tuple[int, int, list[int], list[int]]]] = {}
+        active_handles: dict[str, list[int]] = {}
+        awaiting_more: set[str] = set()
+        total_inflight = 0
+
+        while not self._stop:
+            # 1. Drain newly submitted warm READ tasks
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is None:
+                    self._stop = True
+                    break
+                req_id, pieces, final = item
+                if not self._started_cuda and not getattr(
+                    worker, "use_host_buffer", False
+                ):
+                    if torch.cuda.is_available():
+                        torch.cuda.set_device(getattr(worker, "device_id", 0))
+                    self._started_cuda = True
+                if self._is_cancelled(req_id):
+                    pending_pieces.pop(req_id, None)
+                    prev_h = active_handles.pop(req_id, [])
+                    total_inflight = max(0, total_inflight - len(prev_h))
+                    self._release_handles(prev_h)
+                    awaiting_more.discard(req_id)
+                    self._clear_cancelled(req_id)
+                    continue
+                if not final:
+                    awaiting_more.add(req_id)
+                else:
+                    awaiting_more.discard(req_id)
+                if pieces:
+                    if req_id in pending_pieces:
+                        pending_pieces[req_id].extend(pieces)
+                    else:
+                        pending_pieces[req_id] = pieces
+                    active_handles.setdefault(req_id, [])
+                elif (
+                    req_id not in pending_pieces
+                    and not active_handles.get(req_id)
+                    and req_id not in awaiting_more
+                ):
+                    active_handles.pop(req_id, None)
+                    self._done.put(req_id)
+
+            if self._stop:
+                break
+
+            # 2. Prune cancelled requests before polling/posting
+            for req_id in list(
+                set(pending_pieces) | set(active_handles) | awaiting_more
+            ):
+                if self._is_cancelled(req_id):
+                    pending_pieces.pop(req_id, None)
+                    handles = active_handles.pop(req_id, [])
+                    awaiting_more.discard(req_id)
+                    total_inflight = max(0, total_inflight - len(handles))
+                    self._release_handles(handles)
+                    self._clear_cancelled(req_id)
+
+            # 3. Poll in-flight handles first to free inflight slots promptly
+            lock = getattr(worker, "_nixl_lock", None) or nullcontext()
+            for req_id, handles in list(active_handles.items()):
+                still_proc: list[int] = []
+                failed = False
+                for handle in handles:
+                    try:
+                        with lock:
+                            state = worker.nixl_wrapper.check_xfer_state(handle)
+                            if state == "DONE":
+                                res = worker.nixl_wrapper.get_xfer_telemetry(handle)
+                                worker.xfer_stats.record_transfer(res)
+                                worker.nixl_wrapper.release_xfer_handle(handle)
+                                total_inflight = max(0, total_inflight - 1)
+                                continue
+                        if state == "PROC":
+                            still_proc.append(handle)
+                        else:
+                            worker._log_failure(
+                                failure_type="transfer_failed",
+                                msg="Marking blocks as invalid",
+                                req_id=req_id,
+                                xfer_state=state,
+                            )
+                            total_inflight = max(0, total_inflight - 1)
+                            worker._handle_failed_transfer(req_id, handle)
+                            failed = True
+                    except Exception as exc:
+                        worker._log_failure(
+                            failure_type="transfer_exception",
+                            msg="Marking blocks as invalid",
+                            req_id=req_id,
+                            error=exc,
+                        )
+                        total_inflight = max(0, total_inflight - 1)
+                        worker._handle_failed_transfer(req_id, handle)
+                        failed = True
+
+                if failed:
+                    pending_pieces.pop(req_id, None)
+                    active_handles.pop(req_id, None)
+                    awaiting_more.discard(req_id)
+                    total_inflight = max(0, total_inflight - len(still_proc))
+                    self._release_handles(still_proc)
+                    continue
+
+                if still_proc:
+                    active_handles[req_id] = still_proc
+                elif req_id not in pending_pieces and req_id not in awaiting_more:
+                    del active_handles[req_id]
+                    self._done.put(req_id)
+                else:
+                    active_handles[req_id] = []
+
+            # 4. Post pending pieces up to max_inflight
+            max_inflight = (
+                _WARM_MAX_INFLIGHT_HANDLES if _WARM_MAX_INFLIGHT_HANDLES > 0 else 4
+            )
+            while pending_pieces and total_inflight < max_inflight:
+                req_id = next(iter(pending_pieces))
+                if self._is_cancelled(req_id):
+                    pending_pieces.pop(req_id, None)
+                    handles = active_handles.pop(req_id, [])
+                    awaiting_more.discard(req_id)
+                    total_inflight = max(0, total_inflight - len(handles))
+                    self._release_handles(handles)
+                    self._clear_cancelled(req_id)
+                    continue
+                pieces = pending_pieces[req_id]
+                local_h, remote_h, l_ids, r_ids = pieces.popleft()
+                if not pieces:
+                    del pending_pieces[req_id]
+                try:
+                    with lock:
+                        handle = worker.nixl_wrapper.make_prepped_xfer(
+                            "READ",
+                            local_h,
+                            l_ids,
+                            remote_h,
+                            r_ids,
+                            notif_msg="",
+                        )
+                        worker.nixl_wrapper.transfer(handle)
+                except Exception as exc:
+                    worker._log_failure(
+                        failure_type="transfer_exception",
+                        msg="Marking blocks as invalid",
+                        req_id=req_id,
+                        error=exc,
+                    )
+                    pending_pieces.pop(req_id, None)
+                    prev = active_handles.pop(req_id, [])
+                    awaiting_more.discard(req_id)
+                    total_inflight = max(0, total_inflight - len(prev))
+                    self._release_handles(prev)
+                    worker._handle_failed_transfer(req_id, None)
+                    continue
+                active_handles.setdefault(req_id, []).append(handle)
+                total_inflight += 1
+
+            # 5. Wait cleanly when idle or briefly yield while transfers progress
+            if not pending_pieces and not active_handles:
+                self._wake.clear()
+                if self._queue.empty() and not self._stop:
+                    self._wake.wait(timeout=0.05)
+            else:
+                self._wake.wait(timeout=0.00005)
+                self._wake.clear()
+
+        # Teardown any remaining handles on shutdown
+        for handles in active_handles.values():
+            self._release_handles(handles)
+        active_handles.clear()
+        pending_pieces.clear()
+        awaiting_more.clear()
 
 
 class NixlPullConnectorWorker(NixlBaseConnectorWorker):
@@ -80,6 +379,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     # deque of (local handle, remote handle, local ids, remote ids) or legacy
     # (local handle, remote handle, deque[(local ids, remote ids), ...]).
     _pending_warm_posts: dict[str, deque | tuple[int, int, deque]] | None = None
+    _bg_warm_pull: _NixlWarmPullThread | None = None
+    _bg_warm_inflight: set[str] | None = None
+    _oob_import_inflight: set[str] | None = None
     # Deferred C4A partial warm READ pieces awaiting producer GPU swap ready:
     # req_id -> (engine_id, remote_rank, prefill_request_id, deque[piece], deadline).
     _pending_c4a_swap_reads: dict[str, tuple[str, int, int, deque, float]] | None = None
@@ -231,7 +533,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             for req_id in oob_meta.reqs_in_batch:
                 self._reqs_to_process.add(req_id)
             for req_id, meta in oob_meta.reqs_to_recv.items():
-                if req_id in self._recving_metadata or req_id in self._recving_transfers:
+                if (
+                    req_id in self._recving_metadata
+                    or req_id in self._recving_transfers
+                ):
                     continue
                 meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
                     meta.local_block_ids
@@ -293,12 +598,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             failed = False
             for handle in handles:
                 try:
-                    xfer_state = self.nixl_wrapper.check_xfer_state(handle)
-                    if xfer_state == "DONE":
-                        res = self.nixl_wrapper.get_xfer_telemetry(handle)
-                        self.xfer_stats.record_transfer(res)
-                        self.nixl_wrapper.release_xfer_handle(handle)
-                    elif xfer_state == "PROC":
+                    with self._nixl_lock:
+                        xfer_state = self.nixl_wrapper.check_xfer_state(handle)
+                        if xfer_state == "DONE":
+                            res = self.nixl_wrapper.get_xfer_telemetry(handle)
+                            self.xfer_stats.record_transfer(res)
+                            self.nixl_wrapper.release_xfer_handle(handle)
+                            continue
+                    if xfer_state == "PROC":
                         in_progress.append(handle)
                     else:
                         failed = True
@@ -308,7 +615,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                             req_id=req_id,
                             xfer_state=xfer_state,
                         )
-                        self.nixl_wrapper.release_xfer_handle(handle)
+                        with self._nixl_lock:
+                            self.nixl_wrapper.release_xfer_handle(handle)
                         self.xfer_stats.record_failed_transfer()
                 except Exception as e:
                     failed = True
@@ -318,7 +626,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         req_id=req_id,
                         error=e,
                     )
-                    self.nixl_wrapper.release_xfer_handle(handle)
+                    with self._nixl_lock:
+                        self.nixl_wrapper.release_xfer_handle(handle)
                     self.xfer_stats.record_failed_transfer()
             if in_progress:
                 self._recving_transfers[req_id] = in_progress
@@ -357,6 +666,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             except Exception:
                 break
         done_recving.update(failed_recv_reqs)
+        if self._bg_warm_inflight and failed_recv_reqs:
+            for req_id in list(failed_recv_reqs & self._bg_warm_inflight):
+                self._bg_warm_inflight.discard(req_id)
+                if self._bg_warm_pull is not None:
+                    self._bg_warm_pull.cancel(req_id)
+                self._recving_transfers.pop(req_id, None)
         for req_id in done_recving:
             self._recving_metadata.pop(req_id, None)
         done_recving = self._filter_finished_recving(
@@ -957,6 +1272,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         ) in list(self._pending_c4a_swap_reads.items()):
             if self._is_producer_c4a_swap_ready(engine_id, remote_rank, pfid):
                 del self._pending_c4a_swap_reads[req_id]
+                if (
+                    self._bg_warm_pull is not None
+                    and self._bg_warm_inflight is not None
+                    and req_id in self._bg_warm_inflight
+                ):
+                    self._bg_warm_pull.submit_pieces(req_id, c4a_pieces, final=True)
+                    continue
                 if not c4a_pieces:
                     continue
                 if self._pending_warm_posts is None:
@@ -974,6 +1296,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     register_host_slack_task(self._post_warm_slack)
             elif now >= deadline:
                 del self._pending_c4a_swap_reads[req_id]
+                if (
+                    self._bg_warm_inflight is not None
+                    and req_id in self._bg_warm_inflight
+                ):
+                    self._bg_warm_inflight.discard(req_id)
+                    if self._bg_warm_pull is not None:
+                        self._bg_warm_pull.cancel(req_id)
+                    self._recving_transfers.pop(req_id, None)
                 self._log_failure(
                     failure_type="c4a_swap_timeout",
                     msg=f"Timed out waiting for producer C4A swap (pfid={pfid})",
@@ -997,15 +1327,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 del self._pending_warm_posts[req_id]
         self._warm_posted_since_load = True
         try:
-            handle = self.nixl_wrapper.make_prepped_xfer(
-                "READ",
-                local_handle,
-                local_ids,
-                remote_handle,
-                remote_ids,
-                notif_msg="",
-            )
-            self.nixl_wrapper.transfer(handle)
+            with self._nixl_lock:
+                handle = self.nixl_wrapper.make_prepped_xfer(
+                    "READ",
+                    local_handle,
+                    local_ids,
+                    remote_handle,
+                    remote_ids,
+                    notif_msg="",
+                )
+                self.nixl_wrapper.transfer(handle)
         except Exception as e:
             self._log_failure(
                 failure_type="transfer_exception",
@@ -1051,6 +1382,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         remote_c4a_desc_ids: list[int] = []
         for transfer in meta.static_warm_transfers:
             group = self.kv_cache_config.kv_cache_groups[transfer.namespace_id]
+            if not group.layer_names:
+                continue
             wf = self._can_coalesce_group_as_whole_frames(
                 engine_id,
                 remote_rank,
@@ -1062,23 +1395,45 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 frame_handles = wf
                 loc0 = self.local_packed_layer_regions[group.layer_names[0]]
                 rem0 = remote_regions[group.layer_names[0]]
-                for source_block, target_block in zip(
-                    transfer.source_block_ids,
-                    transfer.target_block_ids,
-                    strict=True,
-                ):
-                    if not 0 <= source_block < rem0.num_blocks:
+                src_b = transfer.source_block_ids
+                dst_b = transfer.target_block_ids
+                if len(src_b) != len(dst_b):
+                    raise ValueError("source_block_ids and target_block_ids differ.")
+                if len(src_b) >= 64:
+                    s_arr = np.asarray(src_b, dtype=np.int64)
+                    d_arr = np.asarray(dst_b, dtype=np.int64)
+                    if int(s_arr.min()) < 0 or int(s_arr.max()) >= rem0.num_blocks:
+                        bad = int(s_arr[(s_arr < 0) | (s_arr >= rem0.num_blocks)][0])
                         raise IndexError(
-                            f"Unified KV source block {source_block} out of range "
+                            f"Unified KV source block {bad} out of range "
                             f"for group {transfer.namespace_id}."
                         )
-                    if not 0 <= target_block < loc0.num_blocks:
+                    if int(d_arr.min()) < 0 or int(d_arr.max()) >= loc0.num_blocks:
+                        bad = int(d_arr[(d_arr < 0) | (d_arr >= loc0.num_blocks)][0])
                         raise IndexError(
-                            f"Unified KV target block {target_block} out of range "
+                            f"Unified KV target block {bad} out of range "
                             f"for group {transfer.namespace_id}."
                         )
-                    local_frame_ids.append(target_block)
-                    remote_frame_ids.append(source_block)
+                    local_frame_ids.extend(d_arr.tolist())
+                    remote_frame_ids.extend(s_arr.tolist())
+                else:
+                    for source_block, target_block in zip(
+                        src_b,
+                        dst_b,
+                        strict=True,
+                    ):
+                        if not 0 <= source_block < rem0.num_blocks:
+                            raise IndexError(
+                                f"Unified KV source block {source_block} out of range "
+                                f"for group {transfer.namespace_id}."
+                            )
+                        if not 0 <= target_block < loc0.num_blocks:
+                            raise IndexError(
+                                f"Unified KV target block {target_block} out of range "
+                                f"for group {transfer.namespace_id}."
+                            )
+                        local_frame_ids.append(target_block)
+                        remote_frame_ids.append(source_block)
                 continue
             dst_local_descs = (
                 local_c4a_desc_ids
@@ -1090,36 +1445,77 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 if transfer.transfer_mode == "partial"
                 else remote_non_c4a_desc_ids
             )
-            for layer_name in group.layer_names:
-                local_region = self.local_packed_layer_regions.get(layer_name)
-                remote_region = remote_regions.get(layer_name)
-                if local_region is None or remote_region is None:
-                    raise RuntimeError(
-                        f"Unified KV NIXL missing packed region for {layer_name!r}."
-                    )
-                for source_block, target_block in zip(
-                    transfer.source_block_ids,
-                    transfer.target_block_ids,
-                    strict=True,
-                ):
-                    if not 0 <= source_block < remote_region.num_blocks:
+            src_b = transfer.source_block_ids
+            dst_b = transfer.target_block_ids
+            if len(src_b) != len(dst_b):
+                raise ValueError("source_block_ids and target_block_ids differ.")
+            if len(src_b) >= 64:
+                s_arr = np.asarray(src_b, dtype=np.int64)
+                d_arr = np.asarray(dst_b, dtype=np.int64)
+                for layer_name in group.layer_names:
+                    local_region = self.local_packed_layer_regions.get(layer_name)
+                    remote_region = remote_regions.get(layer_name)
+                    if local_region is None or remote_region is None:
+                        raise RuntimeError(
+                            f"Unified KV NIXL missing packed region for {layer_name!r}."
+                        )
+                    if (
+                        int(s_arr.min()) < 0
+                        or int(s_arr.max()) >= remote_region.num_blocks
+                    ):
+                        bad = int(
+                            s_arr[(s_arr < 0) | (s_arr >= remote_region.num_blocks)][0]
+                        )
                         raise IndexError(
-                            f"Unified KV source block {source_block} out of range "
+                            f"Unified KV source block {bad} out of range "
                             f"for {layer_name!r}."
                         )
-                    if not 0 <= target_block < local_region.num_blocks:
+                    if (
+                        int(d_arr.min()) < 0
+                        or int(d_arr.max()) >= local_region.num_blocks
+                    ):
+                        bad = int(
+                            d_arr[(d_arr < 0) | (d_arr >= local_region.num_blocks)][0]
+                        )
                         raise IndexError(
-                            f"Unified KV target block {target_block} out of range "
+                            f"Unified KV target block {bad} out of range "
                             f"for {layer_name!r}."
                         )
-                    dst_local_descs.append(
-                        local_region.region_ordinal * local_region.num_blocks
-                        + target_block
-                    )
-                    dst_remote_descs.append(
-                        remote_region.region_ordinal * remote_region.num_blocks
-                        + source_block
-                    )
+                    l_base = local_region.region_ordinal * local_region.num_blocks
+                    r_base = remote_region.region_ordinal * remote_region.num_blocks
+                    dst_local_descs.extend((l_base + d_arr).tolist())
+                    dst_remote_descs.extend((r_base + s_arr).tolist())
+            else:
+                for layer_name in group.layer_names:
+                    local_region = self.local_packed_layer_regions.get(layer_name)
+                    remote_region = remote_regions.get(layer_name)
+                    if local_region is None or remote_region is None:
+                        raise RuntimeError(
+                            f"Unified KV NIXL missing packed region for {layer_name!r}."
+                        )
+                    for source_block, target_block in zip(
+                        src_b,
+                        dst_b,
+                        strict=True,
+                    ):
+                        if not 0 <= source_block < remote_region.num_blocks:
+                            raise IndexError(
+                                f"Unified KV source block {source_block} out of range "
+                                f"for {layer_name!r}."
+                            )
+                        if not 0 <= target_block < local_region.num_blocks:
+                            raise IndexError(
+                                f"Unified KV target block {target_block} out of range "
+                                f"for {layer_name!r}."
+                            )
+                        dst_local_descs.append(
+                            local_region.region_ordinal * local_region.num_blocks
+                            + target_block
+                        )
+                        dst_remote_descs.append(
+                            remote_region.region_ordinal * remote_region.num_blocks
+                            + source_block
+                        )
 
         if (
             not local_frame_ids
@@ -1146,11 +1542,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         )
 
         chunk = 0 if _PAGE_HASH else _WARM_READ_CHUNK
+        f_chunk = 0 if _PAGE_HASH else (_WARM_FRAME_CHUNK or chunk)
         immediate_pieces: deque[tuple[int, int, list[int], list[int]]] = deque()
         c4a_pieces: deque[tuple[int, int, list[int], list[int]]] = deque()
         if local_frame_ids and frame_handles is not None:
             fh_l, fh_r = frame_handles
-            step = chunk if chunk > 0 else len(local_frame_ids)
+            step = f_chunk if f_chunk > 0 else len(local_frame_ids)
             for start in range(0, len(local_frame_ids), step):
                 immediate_pieces.append(
                     (
@@ -1201,16 +1598,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if _PAGE_HASH:
             while immediate_pieces:
                 lh, rh, lids, rids = immediate_pieces.popleft()
-                handle = self.nixl_wrapper.make_prepped_xfer(
-                    "READ", lh, lids, rh, rids, notif_msg=""
-                )
-                self.nixl_wrapper.transfer(handle)
+                with self._nixl_lock:
+                    handle = self.nixl_wrapper.make_prepped_xfer(
+                        "READ", lh, lids, rh, rids, notif_msg=""
+                    )
+                    self.nixl_wrapper.transfer(handle)
                 self._recving_transfers[req_id].append(handle)
                 deadline = time.perf_counter() + 30
-                while (
-                    self.nixl_wrapper.check_xfer_state(handle) == "PROC"
-                    and time.perf_counter() < deadline
-                ):
+                while time.perf_counter() < deadline:
+                    with self._nixl_lock:
+                        st = self.nixl_wrapper.check_xfer_state(handle)
+                    if st != "PROC":
+                        break
                     time.sleep(0.005)
             if c4a_must_wait:
                 swap_deadline = time.perf_counter() + 60.0
@@ -1224,16 +1623,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     time.sleep(0.001)
             while c4a_pieces:
                 lh, rh, lids, rids = c4a_pieces.popleft()
-                handle = self.nixl_wrapper.make_prepped_xfer(
-                    "READ", lh, lids, rh, rids, notif_msg=""
-                )
-                self.nixl_wrapper.transfer(handle)
+                with self._nixl_lock:
+                    handle = self.nixl_wrapper.make_prepped_xfer(
+                        "READ", lh, lids, rh, rids, notif_msg=""
+                    )
+                    self.nixl_wrapper.transfer(handle)
                 self._recving_transfers[req_id].append(handle)
                 deadline = time.perf_counter() + 30
-                while (
-                    self.nixl_wrapper.check_xfer_state(handle) == "PROC"
-                    and time.perf_counter() < deadline
-                ):
+                while time.perf_counter() < deadline:
+                    with self._nixl_lock:
+                        st = self.nixl_wrapper.check_xfer_state(handle)
+                    if st != "PROC":
+                        break
                     time.sleep(0.005)
             for transfer in meta.static_warm_transfers:
                 group = self.kv_cache_config.kv_cache_groups[transfer.namespace_id]
@@ -1269,6 +1670,34 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             self._queue_initial_handoff_release(req_id, meta)
             return
 
+        oob_inflight = getattr(self, "_oob_import_inflight", None)
+        if _NIXL_BG_PULL_THREAD and (
+            oob_inflight is None or req_id not in oob_inflight
+        ):
+            if self._bg_warm_pull is None:
+                self._bg_warm_pull = _NixlWarmPullThread(self)
+            if self._bg_warm_inflight is None:
+                self._bg_warm_inflight = set()
+            self._bg_warm_inflight.add(req_id)
+            self._recving_transfers.setdefault(req_id, [])
+            self._queue_initial_handoff_release(req_id, meta)
+            if c4a_must_wait:
+                if self._pending_c4a_swap_reads is None:
+                    self._pending_c4a_swap_reads = {}
+                self._pending_c4a_swap_reads[req_id] = (
+                    engine_id,
+                    remote_rank,
+                    pfid,
+                    c4a_pieces,
+                    time.monotonic() + 60.0,
+                )
+                register_host_slack_task(self._post_warm_slack)
+                self._bg_warm_pull.submit_pieces(req_id, immediate_pieces, final=False)
+            else:
+                immediate_pieces.extend(c4a_pieces)
+                self._bg_warm_pull.submit_pieces(req_id, immediate_pieces, final=True)
+            return
+
         if not c4a_must_wait:
             immediate_pieces.extend(c4a_pieces)
         else:
@@ -1295,15 +1724,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 self._pending_warm_posts = {}
             self._pending_warm_posts[req_id] = immediate_pieces
             register_host_slack_task(self._post_warm_slack)
-        handle = self.nixl_wrapper.make_prepped_xfer(
-            "READ",
-            lh0,
-            lids0,
-            rh0,
-            rids0,
-            notif_msg="",
-        )
-        self.nixl_wrapper.transfer(handle)
+        with self._nixl_lock:
+            handle = self.nixl_wrapper.make_prepped_xfer(
+                "READ",
+                lh0,
+                lids0,
+                rh0,
+                rids0,
+                notif_msg="",
+            )
+            self.nixl_wrapper.transfer(handle)
         self._recving_transfers[req_id].append(handle)
         self._queue_initial_handoff_release(req_id, meta)
 
@@ -1316,9 +1746,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 unregister_host_slack_task(self._post_warm_slack)
             return
         deadline = time.perf_counter() + _WARM_SLACK_BUDGET_MS / 1e3
+        max_inflight = _WARM_MAX_INFLIGHT_HANDLES
         for _ in range(max(_WARM_SLACK_MAX_PIECES, 1)):
             if not self._pending_warm_posts:
                 break
+            if max_inflight > 0:
+                inflight_now = sum(len(hs) for hs in self._recving_transfers.values())
+                if inflight_now >= max_inflight:
+                    break
             start = time.perf_counter()
             self._post_warm_piece()
             now = time.perf_counter()
@@ -1342,15 +1777,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 del self._pending_warm_posts[req_id]
         self._warm_posted_since_load = True
         try:
-            handle = self.nixl_wrapper.make_prepped_xfer(
-                "READ",
-                local_handle,
-                local_ids,
-                remote_handle,
-                remote_ids,
-                notif_msg="",
-            )
-            self.nixl_wrapper.transfer(handle)
+            with self._nixl_lock:
+                handle = self.nixl_wrapper.make_prepped_xfer(
+                    "READ",
+                    local_handle,
+                    local_ids,
+                    remote_handle,
+                    remote_ids,
+                    notif_msg="",
+                )
+                self.nixl_wrapper.transfer(handle)
         except Exception as e:
             self._log_failure(
                 failure_type="transfer_exception",
@@ -1377,12 +1813,21 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # hundreds of completed UCX handles live until the last piece posts.
         # The request itself is not done until every piece has been posted and
         # every posted handle has finished.
+        if transfers is self._recving_transfers and self._pending_c4a_swap_reads:
+            self._drain_ready_c4a_swap_reads()
         done = super()._pop_done_transfers(transfers)
         if transfers is not self._recving_transfers:
             return done
-        if self._pending_c4a_swap_reads:
-            self._drain_ready_c4a_swap_reads()
+        if self._bg_warm_pull is not None and self._bg_warm_inflight:
+            bg_done = self._bg_warm_pull.pop_done()
+            for req_id in bg_done:
+                if req_id in self._bg_warm_inflight:
+                    self._bg_warm_inflight.discard(req_id)
+                    transfers.pop(req_id, None)
+                    done.add(req_id)
         still_pending: set[str] = set()
+        if self._bg_warm_inflight:
+            still_pending |= self._bg_warm_inflight
         if self._pending_warm_posts:
             still_pending |= self._pending_warm_posts.keys()
         if self._pending_c4a_swap_reads:
@@ -1404,20 +1849,32 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             if _WARM_TIMING:
                 self._warm_timing[req_id] = [time.time(), 0.0]
             engine_id = meta.remote.engine_id
-            pages_by_group: dict[int, set[int]] = {}
-            decode_owned_pages_by_group: dict[int, set[int]] = {}
+            sorted_pages_by_group: dict[int, tuple[int, ...]] = {}
+            sorted_decode_owned_by_group: dict[int, tuple[int, ...]] = {}
             peer_fetch_enabled = (
                 getattr(self, "_peer_fetch_negotiator", None) is not None
             )
             for transfer in meta.static_warm_transfers:
+                gid = int(transfer.namespace_id)
+                l_pages = (
+                    transfer.logical_page_ids
+                    if type(transfer.logical_page_ids) is tuple
+                    else tuple(transfer.logical_page_ids)
+                )
                 if transfer.transfer_mode == "partial":
                     if not peer_fetch_enabled:
                         continue
-                    decode_owned_pages_by_group.setdefault(
-                        transfer.namespace_id, set()
-                    ).update(transfer.logical_page_ids)
-                pages_by_group.setdefault(transfer.namespace_id, set()).update(
-                    transfer.logical_page_ids
+                    prev_owned = sorted_decode_owned_by_group.get(gid)
+                    sorted_decode_owned_by_group[gid] = (
+                        l_pages
+                        if prev_owned is None or prev_owned == l_pages
+                        else tuple(sorted(set(prev_owned) | set(l_pages)))
+                    )
+                prev_all = sorted_pages_by_group.get(gid)
+                sorted_pages_by_group[gid] = (
+                    l_pages
+                    if prev_all is None or prev_all == l_pages
+                    else tuple(sorted(set(prev_all) | set(l_pages)))
                 )
             self._pending_warm_releases[req_id] = {
                 "producer_engine_id": engine_id,
@@ -1437,14 +1894,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         "expected_world_size": unified_kv_world_size(self),
                     }
                 ),
-                "pages_by_group": {
-                    group_id: tuple(sorted(page_ids))
-                    for group_id, page_ids in pages_by_group.items()
-                },
-                "decode_owned_pages_by_group": {
-                    group_id: tuple(sorted(page_ids))
-                    for group_id, page_ids in decode_owned_pages_by_group.items()
-                },
+                "pages_by_group": sorted_pages_by_group,
+                "decode_owned_pages_by_group": sorted_decode_owned_by_group,
             }
             # Until ACK, the producer may not yet have changed its row
             # ownership. Without conservation there is no writeback path, so
@@ -1452,13 +1903,25 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # conservation the ACK enables safe eviction and writeback.
             from vllm.v1.unified_kv.warm_pins import register_warm_pins
 
+            kv_groups = (
+                self.kv_cache_config.kv_cache_groups
+                if getattr(self, "kv_cache_config", None) is not None
+                else None
+            )
+            local_decode_owned = (
+                {
+                    gid: pages
+                    for gid, pages in sorted_decode_owned_by_group.items()
+                    if gid >= len(kv_groups) or bool(kv_groups[gid].layer_names)
+                }
+                if kv_groups is not None
+                else sorted_decode_owned_by_group
+            )
             register_warm_pins(
                 req_id,
                 int(meta.request_generation),
-                {
-                    int(group_id): tuple(sorted(page_ids))
-                    for group_id, page_ids in decode_owned_pages_by_group.items()
-                },
+                local_decode_owned,
+                presorted=True,
             )
 
     def _read_blocks_for_req(self, req_id: str, meta: ReqMeta):
@@ -1581,7 +2044,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             remote_agents = self._remote_agents[meta.remote.engine_id]
             for rank_to_notify, agent in remote_agents.items():
                 if rank_to_notify != read_specs[0].remote_rank:
-                    self.nixl_wrapper.send_notif(agent, notif_msg=notif_id)
+                    with self._nixl_lock:
+                        self.nixl_wrapper.send_notif(agent, notif_msg=notif_id)
 
     def _read_blocks(
         self,
@@ -1654,7 +2118,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 return
             agent_name = self._remote_agents[dst_engine_id][remote_rank]
             try:
-                self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
+                with self._nixl_lock:
+                    self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
             except Exception as e:
                 self._log_failure(
                     failure_type="notification_failed",
@@ -1730,7 +2195,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             if notify_completion:
                 agent_name = self._remote_agents[dst_engine_id][remote_rank]
                 try:
-                    self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
+                    with self._nixl_lock:
+                        self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
                 except Exception as e:
                     self._log_failure(
                         failure_type="notification_failed",
@@ -1747,17 +2213,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # Prepare transfer with Nixl.
         handle = None
         try:
-            handle = self.nixl_wrapper.make_prepped_xfer(
-                "READ",
-                local_xfer_side_handle,
-                local_block_descs_ids,
-                remote_xfer_side_handle,
-                remote_block_descs_ids,
-                notif_msg=notif_id if notify_completion else "",
-            )
+            with self._nixl_lock:
+                handle = self.nixl_wrapper.make_prepped_xfer(
+                    "READ",
+                    local_xfer_side_handle,
+                    local_block_descs_ids,
+                    remote_xfer_side_handle,
+                    remote_block_descs_ids,
+                    notif_msg=notif_id if notify_completion else "",
+                )
 
-            # Begin async xfer.
-            self.nixl_wrapper.transfer(handle)
+                # Begin async xfer.
+                self.nixl_wrapper.transfer(handle)
 
             # Use handle to check completion in future step().
             self._recving_transfers[request_id].append(handle)
@@ -1799,7 +2266,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         assert self.transfer_topo is not None
         notified_req_ids: set[str] = set()
         negotiator = self._peer_fetch_negotiator
-        for notifs in self.nixl_wrapper.get_new_notifs().values():
+        with self._nixl_lock:
+            raw_notifs = self.nixl_wrapper.get_new_notifs()
+        for notifs in raw_notifs.values():
             for notif in notifs:
                 # §9 messages carry msgpack, so they must be claimed before the
                 # request-id decoding below.
@@ -1959,7 +2428,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 if agent_name is None:
                     break
                 try:
-                    self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
+                    with self._nixl_lock:
+                        self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
                 except Exception as exc:
                     logger.warning(
                         "Unified KV terminal notification failed for request %s "
@@ -2091,6 +2561,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         release_warm_pins(req_id)
 
     def shutdown(self):
+        if self._bg_warm_pull is not None:
+            self._bg_warm_pull.shutdown()
+            self._bg_warm_pull = None
+        if self._bg_warm_inflight is not None:
+            self._bg_warm_inflight.clear()
         # The copy engine outlives this process's streams, so it must be told to
         # exit before the memory it maps is deregistered below. Only its own
         # engine process can do that; for the session this worker fetches from,
@@ -2153,7 +2628,26 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     def get_finished(
         self, finished_req_ids: set[str] | None = None
     ) -> tuple[set[str], set[str]]:
+        if finished_req_ids:
+            if self._pending_warm_posts:
+                for req_id in finished_req_ids & self._pending_warm_posts.keys():
+                    self._pending_warm_posts.pop(req_id, None)
+            if self._pending_c4a_swap_reads:
+                for rid in finished_req_ids:
+                    self._pending_c4a_swap_reads.pop(rid, None)
+            if self._bg_warm_pull is not None and self._bg_warm_inflight:
+                for req_id in finished_req_ids & self._bg_warm_inflight:
+                    self._bg_warm_inflight.discard(req_id)
+                    self._bg_warm_pull.cancel(req_id)
+                    self._recving_transfers.pop(req_id, None)
+                    self._recving_metadata.pop(req_id, None)
         done_sending, done_recving = super().get_finished(finished_req_ids)
+        if self._bg_warm_inflight and done_recving:
+            for req_id in list(done_recving & self._bg_warm_inflight):
+                self._bg_warm_inflight.discard(req_id)
+                if self._bg_warm_pull is not None:
+                    self._bg_warm_pull.cancel(req_id)
+                self._recving_transfers.pop(req_id, None)
         archive = getattr(self, "_archive", None)
         if archive is not None:
             self._poll_archives()
@@ -2162,9 +2656,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             self._archive_local_finished.clear()
         self._send_pending_warm_releases()
         if finished_req_ids:
-            if self._pending_c4a_swap_reads:
-                for rid in finished_req_ids:
-                    self._pending_c4a_swap_reads.pop(rid, None)
             newly_finished = finished_req_ids & self._demand_fetch_requests.keys()
             self._demand_terminal_pending.update(newly_finished)
             deadline = time.monotonic() + self._demand_terminal_timeout_s
@@ -2205,10 +2696,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     continue
                 direct_payload = dict(payload)
                 direct_payload["decode_owned_pages_by_group"] = {}
-                self.nixl_wrapper.send_notif(
-                    agent_name,
-                    notif_msg=UKV_WARM_DONE + msgspec.msgpack.encode(direct_payload),
-                )
+                msg = UKV_WARM_DONE + msgspec.msgpack.encode(direct_payload)
+                with self._nixl_lock:
+                    self.nixl_wrapper.send_notif(agent_name, notif_msg=msg)
                 self._pending_warm_releases.pop(req_id, None)
                 continue
             prefill_request_id = int(payload["prefill_request_id"])

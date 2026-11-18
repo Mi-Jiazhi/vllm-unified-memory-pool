@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 from vllm.v1.unified_kv.staging_fetch import (
@@ -45,18 +46,23 @@ class NixlStagingFetchTicket(StagingFetchTicket):
         deadline = time.monotonic() + timeout_s
         pending = list(self._handles)
         active = set(pending)
+        lock = getattr(self._worker, "_nixl_lock", None) or nullcontext()
         try:
             while pending:
                 in_progress: list[int] = []
                 for handle in pending:
-                    state = self._worker.nixl_wrapper.check_xfer_state(handle)
-                    if state == "DONE":
-                        telemetry = self._worker.nixl_wrapper.get_xfer_telemetry(handle)
-                        self._worker.xfer_stats.record_transfer(telemetry)
-                        self._worker.nixl_wrapper.release_xfer_handle(handle)
-                        self._worker._active_demand_fetch_handles.discard(handle)
-                        active.discard(handle)
-                    elif state == "PROC":
+                    with lock:
+                        state = self._worker.nixl_wrapper.check_xfer_state(handle)
+                        if state == "DONE":
+                            telemetry = self._worker.nixl_wrapper.get_xfer_telemetry(
+                                handle
+                            )
+                            self._worker.xfer_stats.record_transfer(telemetry)
+                            self._worker.nixl_wrapper.release_xfer_handle(handle)
+                            self._worker._active_demand_fetch_handles.discard(handle)
+                            active.discard(handle)
+                            continue
+                    if state == "PROC":
                         in_progress.append(handle)
                     else:
                         raise RuntimeError(
@@ -74,7 +80,8 @@ class NixlStagingFetchTicket(StagingFetchTicket):
         except Exception:
             for handle in active:
                 try:
-                    self._worker.nixl_wrapper.release_xfer_handle(handle)
+                    with lock:
+                        self._worker.nixl_wrapper.release_xfer_handle(handle)
                 finally:
                     self._worker._active_demand_fetch_handles.discard(handle)
             self._closed = True
@@ -87,9 +94,11 @@ class NixlStagingFetchTicket(StagingFetchTicket):
     def close(self) -> None:
         if self._closed:
             return
+        lock = getattr(self._worker, "_nixl_lock", None) or nullcontext()
         for handle in self._handles:
             try:
-                self._worker.nixl_wrapper.release_xfer_handle(handle)
+                with lock:
+                    self._worker.nixl_wrapper.release_xfer_handle(handle)
             finally:
                 self._worker._active_demand_fetch_handles.discard(handle)
         self._handles.clear()
@@ -121,11 +130,15 @@ class NixlUnifiedKVStagingFetchBackend:
         device_id = buffer.device.index
         if device_id is None:
             raise RuntimeError("Unified KV NIXL staging arena has no CUDA device id.")
-        reg_descs = worker.nixl_wrapper.get_reg_descs(
-            [(buffer.data_ptr(), buffer.numel(), device_id, "")],
-            worker.nixl_memory_type,
-        )
-        worker.nixl_wrapper.register_memory(reg_descs, backends=worker.nixl_backends)
+        lock = getattr(worker, "_nixl_lock", None) or nullcontext()
+        with lock:
+            reg_descs = worker.nixl_wrapper.get_reg_descs(
+                [(buffer.data_ptr(), buffer.numel(), device_id, "")],
+                worker.nixl_memory_type,
+            )
+            worker.nixl_wrapper.register_memory(
+                reg_descs, backends=worker.nixl_backends
+            )
         worker._registered_descs.append(reg_descs)
 
         for layer_name, geometry in self._layer_geometries.items():
@@ -143,8 +156,11 @@ class NixlUnifiedKVStagingFetchBackend:
                 )
                 for slot in range(arena.capacity_pages)
             ]
-            descs = worker.nixl_wrapper.get_xfer_descs(blocks, worker.nixl_memory_type)
-            handle = worker.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", descs)
+            with lock:
+                descs = worker.nixl_wrapper.get_xfer_descs(
+                    blocks, worker.nixl_memory_type
+                )
+                handle = worker.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", descs)
             self._local_handles[layer_name] = handle
             worker._staging_local_dlist_handles.append(handle)
 
@@ -319,24 +335,28 @@ class NixlUnifiedKVStagingFetchBackend:
                     )
                 local_ids = [pair[0] for pair in descriptor_pairs]
                 remote_ids = [pair[1] for pair in descriptor_pairs]
-                handle = self._worker.nixl_wrapper.make_prepped_xfer(
-                    "READ",
-                    self._local_handles[layer_name],
-                    local_ids,
-                    remote_handle,
-                    remote_ids,
-                    notif_msg="",
-                )
+                lock = getattr(self._worker, "_nixl_lock", None) or nullcontext()
+                with lock:
+                    handle = self._worker.nixl_wrapper.make_prepped_xfer(
+                        "READ",
+                        self._local_handles[layer_name],
+                        local_ids,
+                        remote_handle,
+                        remote_ids,
+                        notif_msg="",
+                    )
                 self._worker._active_demand_fetch_handles.add(handle)
                 handles.append(handle)
                 posted.append((engine_id, handle))
             now = time.perf_counter()
+            lock = getattr(self._worker, "_nixl_lock", None) or nullcontext()
             for engine_id, handle in posted:
                 # ``transfer`` returns synchronously: "DONE" or "PROC" both mean
                 # the request was accepted, anything else means it was not, and
                 # an unchecked return would look like a transfer that never
                 # completes rather than one that never started.
-                state = self._worker.nixl_wrapper.transfer(handle)
+                with lock:
+                    state = self._worker.nixl_wrapper.transfer(handle)
                 if state not in ("DONE", "PROC"):
                     raise RuntimeError(
                         "Unified KV NIXL staging transfer was rejected with state "
@@ -344,9 +364,11 @@ class NixlUnifiedKVStagingFetchBackend:
                     )
                 self._worker._engine_last_active[engine_id] = now
         except Exception:
+            lock = getattr(self._worker, "_nixl_lock", None) or nullcontext()
             for handle in handles:
                 try:
-                    self._worker.nixl_wrapper.release_xfer_handle(handle)
+                    with lock:
+                        self._worker.nixl_wrapper.release_xfer_handle(handle)
                 finally:
                     self._worker._active_demand_fetch_handles.discard(handle)
             raise

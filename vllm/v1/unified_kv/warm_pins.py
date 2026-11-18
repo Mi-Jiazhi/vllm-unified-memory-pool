@@ -41,20 +41,36 @@ def warm_pin_snapshot() -> tuple[int, dict[tuple[str, int, int], tuple[int, ...]
 
 
 def register_warm_pins(
-    request_id: str, generation: int, pages_by_group: dict[int, tuple[int, ...]]
+    request_id: str,
+    generation: int,
+    pages_by_group: dict[int, tuple[int, ...]],
+    *,
+    presorted: bool = False,
 ) -> None:
     """Pin a request's static warm set until the release is ACKed."""
     global _REVISION
+    gen = int(generation)
+    new_entries: list[tuple[int, tuple[int, ...]]] = []
+    for group_idx, pages in pages_by_group.items():
+        if not pages:
+            continue
+        group = int(group_idx)
+        pinned = (
+            pages
+            if presorted and type(pages) is tuple
+            else tuple(sorted({int(page) for page in pages}))
+        )
+        if pinned:
+            new_entries.append((group, pinned))
+    if not new_entries:
+        return
     with _lock:
-        for group_idx, pages in pages_by_group.items():
-            if pages:
-                group = int(group_idx)
-                pinned = tuple(sorted({int(page) for page in pages}))
-                _PINS[(request_id, int(generation), group)] = pinned
-                by_req = dict(_BY_GROUP.get(group, _EMPTY))
-                by_req[(request_id, int(generation))] = pinned
-                _BY_GROUP[group] = by_req
-                _REVISION += 1
+        for group, pinned in new_entries:
+            _PINS[(request_id, gen, group)] = pinned
+            by_req = dict(_BY_GROUP.get(group, _EMPTY))
+            by_req[(request_id, gen)] = pinned
+            _BY_GROUP[group] = by_req
+            _REVISION += 1
 
 
 def release_warm_pins(request_id: str) -> None:

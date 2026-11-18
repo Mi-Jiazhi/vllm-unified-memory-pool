@@ -456,6 +456,7 @@ class _StackedFamilyBuildInfo(NamedTuple):
     group_indices: tuple[int, ...]
     builder: AttentionMetadataBuilder
     layer_names: tuple[tuple[str, ...], ...]
+    builders: tuple[AttentionMetadataBuilder, ...] = ()
 
 
 class _AttentionMetadataStaticCache(NamedTuple):
@@ -467,6 +468,7 @@ class _AttentionMetadataStaticCache(NamedTuple):
     ]
     stacked_families: list[tuple[torch.Tensor, tuple[int, ...]]]
     stacked_family_candidates: list[_StackedFamilyBuildInfo]
+    inactive_groups: frozenset[int] = frozenset()
 
 
 # A/B escape hatch: VLLM_STEADY_DECODE_REFRESH=0 pins every decode step to a
@@ -1721,6 +1723,7 @@ class GPUModelRunner(
                     for table in base_tables
                 ],
                 stacked_group_families=getattr(self, "_init_stacked_families", None),
+                inactive_groups=getattr(self, "_init_inactive_groups", None),
                 logitsprocs=build_logitsprocs(
                     self.vllm_config,
                     self.device,
@@ -1847,7 +1850,8 @@ class GPUModelRunner(
         if getattr(self, "_pp_device_batch", None) is None:
             return
         for table in self.input_batch.block_table.block_tables:
-            table.mark_dirty()
+            if not table.is_inactive:
+                table.mark_dirty()
         self._pp_device_batch = self.input_batch
 
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Callable | None:
@@ -3226,6 +3230,7 @@ class GPUModelRunner(
                     indices,
                     builders[0],
                     tuple(tuple(group.layer_names) for group in groups),
+                    tuple(builders),
                 )
             )
 
@@ -3236,6 +3241,7 @@ class GPUModelRunner(
             block_tables,
             stacked_families,
             stacked_family_candidates,
+            self.input_batch.block_table.inactive_groups,
         )
         self._attention_metadata_static_cache = cache
         if phase_caches is not None:
@@ -3392,16 +3398,32 @@ class GPUModelRunner(
             for member_idx, gid in enumerate(indices):
                 stacked_block_table_views[gid] = (family_view, member_idx, family_size)
 
-        # P2 C4A group stacking: build once per family and hand the sibling
+        # P2 C4A/MLA group stacking: build once per family and hand the sibling
         # groups lightweight views of the template metadata. Only when every
         # member is a single attention group whose builder supports stacked
-        # views, and no per-group feature (spec decode, ubatching, cascade
-        # attention) needs an individual build.
+        # views, and no multi-group proposer (Gemma4), ubatching, or
+        # cascade attention needs an individual per-group build.
         stacked_family_members: dict[int, _StackedFamilyBuildInfo] = {}
         stacked_family_skip: set[int] = set()
-        if ubatch_slices is None and self.speculative_config is None:
+        drafter_obj = getattr(self, "drafter", None)
+        drafter_blocks_stacking = isinstance(drafter_obj, Gemma4Proposer)
+        drafter_gid = (
+            drafter_obj.kv_cache_gid
+            if isinstance(
+                drafter_obj,
+                (
+                    EagleProposer,
+                    DFlashProposer,
+                    ExtractHiddenStatesProposer,
+                ),
+            )
+            else None
+        )
+        if ubatch_slices is None and not drafter_blocks_stacking:
             for family in static_cache.stacked_family_candidates:
                 indices = family.group_indices
+                if drafter_gid is not None and drafter_gid in indices[1:]:
+                    continue
                 if cascade_attn_prefix_lens and any(
                     cascade_attn_prefix_lens[g][0] for g in indices
                 ):
@@ -3419,17 +3441,24 @@ class GPUModelRunner(
             members = family.group_indices
             family_view = stacked_block_table_views.get(members[0])
             if family_view is not None and num_reqs_padded > num_reqs:
-                # One fill for every member's cudagraph padding rows.
-                padding = family_view[0][:, num_reqs:]
+                # One fill for every sibling member's cudagraph padding rows
+                # (members[0] was already filled by _get_block_table).
+                padding = family_view[0][1:, num_reqs:]
                 padding.fill_(NULL_BLOCK_ID)
                 padding_fills.append(padding)
-                for member in members:
+                for member in members[1:]:
                     self.input_batch.block_table[member].mark_dirty(
                         num_reqs, num_reqs_padded
                     )
                     padding_groups.append(member)
-            builder = family.builder
-            for member, layer_names in zip(members[1:], family.layer_names[1:]):
+            sib_builders = (
+                family.builders[1:]
+                if len(family.builders) == len(members)
+                else (family.builder,) * (len(members) - 1)
+            )
+            for member, layer_names, sib_builder in zip(
+                members[1:], family.layer_names[1:], sib_builders, strict=True
+            ):
                 cm_m = copy(rep_cm)
                 full_table = static_cache.block_tables[member][1]
                 assert full_table is not None
@@ -3456,8 +3485,8 @@ class GPUModelRunner(
                 cm_m.unified_kv_stacked_family_size = (
                     stacked_view[2] if stacked_view is not None else None
                 )
-                view = builder.build_stacked_view(template, cm_m)
-                steady_entries.append((builder, view, cm_m))
+                view = sib_builder.build_stacked_view(template, cm_m)
+                steady_entries.append((sib_builder, view, cm_m))
                 for layer_name in layer_names:
                     attn_metadata[layer_name] = view
 
@@ -3843,9 +3872,11 @@ class GPUModelRunner(
         # in the same group share the same metadata.
         spec_decode_common_attn_metadata = None
         for kv_cache_gid, kv_cache_group in enumerate(kv_cache_groups):
-            if kv_cache_gid in stacked_family_skip:
-                # Sibling of a stacked C4A family: handled by the
-                # representative's build + view fan-out.
+            if (
+                kv_cache_gid in stacked_family_skip
+                or kv_cache_gid in static_cache.inactive_groups
+            ):
+                # Sibling of a stacked family or stage-pruned empty group.
                 continue
             cm = copy(cm_base)  # shallow copy
 
@@ -5763,13 +5794,17 @@ class GPUModelRunner(
 
             return slot_mapping
 
+        inactive = self.input_batch.block_table.inactive_groups
         slot_mappings_by_gid = {
             gid: _get_slot_mapping(gid)
             for gid, _ in enumerate(self.kv_cache_config.kv_cache_groups)
+            if gid not in inactive
         }
 
         slot_mappings_by_layer: dict[str, torch.Tensor] = {}
         for gid, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
+            if not kv_cache_group.layer_names:
+                continue
             slot_mapping = slot_mappings_by_gid[gid]
             for layer_name in kv_cache_group.layer_names:
                 slot_mappings_by_layer[layer_name] = slot_mapping
@@ -7052,9 +7087,7 @@ class GPUModelRunner(
             dtype=torch.bfloat16,
             device=self.device,
         )
-        self._free_draft_rows = [
-            list(range(max_rows_per_rank)) for _ in range(tp_size)
-        ]
+        self._free_draft_rows = [list(range(max_rows_per_rank)) for _ in range(tp_size)]
 
     def _sync_draft_ownership(self) -> None:
         if not self._req_draft_owner or self._free_draft_rows is None:
@@ -7144,7 +7177,9 @@ class GPUModelRunner(
         vocab_size = self.model_config.get_vocab_size()
         device = self.device
 
-        owners = [self._req_draft_owner.get(rid, i % tp_size) for i, rid in enumerate(req_ids)]
+        owners = [
+            self._req_draft_owner.get(rid, i % tp_size) for i, rid in enumerate(req_ids)
+        ]
         rows = [self._req_draft_row.get(rid, -1) for rid in req_ids]
 
         num_draft_per_req = spec_decode_metadata.num_draft_tokens
@@ -7152,7 +7187,11 @@ class GPUModelRunner(
         for nd in num_draft_per_req:
             cu_draft.append(cu_draft[-1] + nd)
 
-        if logits is None and tp_size > 1 and hasattr(self.model, "compute_logits_local"):
+        if (
+            logits is None
+            and tp_size > 1
+            and hasattr(self.model, "compute_logits_local")
+        ):
             assert sample_hidden_states is not None
 
             by_rank_reqs: list[list[int]] = [[] for _ in range(tp_size)]
@@ -7173,9 +7212,7 @@ class GPUModelRunner(
                     cnt += n_toks
                 num_logits_per_rank.append(cnt)
 
-            sorted_idx_t = async_tensor_h2d(
-                sorted_logit_indices, device, torch.int64
-            )
+            sorted_idx_t = async_tensor_h2d(sorted_logit_indices, device, torch.int64)
             local_vocab_logits = self.model.compute_logits_local(
                 sample_hidden_states[sorted_idx_t]
             )
@@ -7256,7 +7293,9 @@ class GPUModelRunner(
                         async_tensor_h2d(local_target_offsets, device, torch.int64)
                     ]
                     if local_target_offsets
-                    else torch.empty((0, vocab_size), dtype=local_logits.dtype, device=device)
+                    else torch.empty(
+                        (0, vocab_size), dtype=local_logits.dtype, device=device
+                    )
                 )
                 local_draft_ids = (
                     spec_decode_metadata.draft_token_ids[
@@ -7279,7 +7318,9 @@ class GPUModelRunner(
                 local_temp = (
                     local_sm.temperature
                     if local_sm.temperature is not None
-                    else torch.ones((num_local_reqs,), dtype=torch.float32, device=device)
+                    else torch.ones(
+                        (num_local_reqs,), dtype=torch.float32, device=device
+                    )
                 )
                 local_rows_t = async_tensor_h2d(
                     [rows[i] for i in local_reqs], device, torch.int32
@@ -7306,7 +7347,9 @@ class GPUModelRunner(
             output_token_ids = gathered[
                 async_tensor_h2d(gather_pos, device, torch.int64)
             ]
-            return SamplerOutput(sampled_token_ids=output_token_ids, logprobs_tensors=None)
+            return SamplerOutput(
+                sampled_token_ids=output_token_ids, logprobs_tensors=None
+            )
 
         # Unsharded fallback (TP=1 or no compute_logits_local)
         if logits is None:
@@ -7642,8 +7685,9 @@ class GPUModelRunner(
                 mm_embed_inputs = None
 
             if hasattr(self.drafter, "set_draft_logits_state"):
-                if envs.UNIFIED_KV_SHARDED_SPEC_SAMPLE and self._can_use_sharded_spec_sample(
-                    sampling_metadata
+                if (
+                    envs.UNIFIED_KV_SHARDED_SPEC_SAMPLE
+                    and self._can_use_sharded_spec_sample(sampling_metadata)
                 ):
                     self._ensure_draft_logits_state()
                     self._sync_draft_ownership()
@@ -9666,7 +9710,8 @@ class GPUModelRunner(
             ):
                 layer_spec = next(iter(spec.kv_cache_specs.values()))
             eligible = (
-                isinstance(layer_spec, MLAAttentionSpec)
+                bool(kv_cache_group.layer_names)
+                and isinstance(layer_spec, MLAAttentionSpec)
                 and transfer_mode_for_kv_cache_spec(spec) == "partial"
                 and gid < len(block_sizes)
             )
@@ -9708,10 +9753,14 @@ class GPUModelRunner(
         """
         block_sizes = []
         max_num_blocks = []
+        inactive_groups: set[int] = set()
         max_model_len = max(self.max_model_len, self.max_encoder_len)
         for kv_cache_group in kv_cache_config.kv_cache_groups:
             if isinstance(kv_cache_group.kv_cache_spec, EncoderOnlyAttentionSpec):
                 continue
+            table_idx = len(block_sizes)
+            if table_idx > 0 and not kv_cache_group.layer_names:
+                inactive_groups.add(table_idx)
             block_size = kv_cache_group.kv_cache_spec.block_size
             block_sizes.append(block_size)
             max_num_blocks_per_req = cdiv(
@@ -9725,6 +9774,7 @@ class GPUModelRunner(
                 ) + kv_cache_group.kv_cache_spec.num_speculative_blocks
             max_num_blocks.append(max_num_blocks_per_req)
 
+        inactive_frozen = frozenset(inactive_groups)
         stacked_families = self._compute_stacked_block_table_families(
             kv_cache_config, block_sizes, kernel_block_sizes, max_num_blocks
         )
@@ -9732,10 +9782,12 @@ class GPUModelRunner(
             block_sizes != self._init_block_sizes
             or kernel_block_sizes != self._init_kernel_block_sizes
             or stacked_families != getattr(self, "_init_stacked_families", None)
+            or inactive_frozen != getattr(self, "_init_inactive_groups", None)
         ):
             self._init_block_sizes = block_sizes
             self._init_kernel_block_sizes = kernel_block_sizes
             self._init_stacked_families = stacked_families
+            self._init_inactive_groups = inactive_frozen
             self.input_batch = InputBatch(
                 max_num_reqs=self.max_num_reqs,
                 max_model_len=max_model_len,
@@ -9751,6 +9803,7 @@ class GPUModelRunner(
                 is_pooling_model=self.is_pooling_model,
                 reasoning_config=self.vllm_config.reasoning_config,
                 stacked_group_families=stacked_families,
+                inactive_groups=inactive_frozen,
             )
 
         assert self._init_block_sizes == block_sizes, (

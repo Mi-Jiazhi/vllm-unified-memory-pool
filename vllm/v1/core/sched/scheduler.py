@@ -1119,11 +1119,16 @@ class Scheduler(SchedulerInterface):
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request, penalizing repeated
                     # preemption/swap victims to prevent ping-pong starvation.
-                    if self.policy == SchedulingPolicy.PRIORITY or self._ukv_swap_counts:
+                    if (
+                        self.policy == SchedulingPolicy.PRIORITY
+                        or self._ukv_swap_counts
+                    ):
                         preempted_req = max(
                             self.running,
                             key=lambda r: (
-                                r.priority if self.policy == SchedulingPolicy.PRIORITY else 0,
+                                r.priority
+                                if self.policy == SchedulingPolicy.PRIORITY
+                                else 0,
                                 -self._ukv_swap_counts.get(r.request_id, 0),
                                 r.arrival_time,
                             ),
@@ -1277,9 +1282,7 @@ class Scheduler(SchedulerInterface):
             and not ukv_swap_out_cmds
             and self._pause_state == PauseState.UNPAUSED
         ):
-            watermark_extra = (
-                0 if debug_swap_every > 0 else self._d_host_swap_watermark
-            )
+            watermark_extra = 0 if debug_swap_every > 0 else self._d_host_swap_watermark
             while (
                 self.ukv_swapped_waiting
                 and token_budget > 0
@@ -1384,31 +1387,45 @@ class Scheduler(SchedulerInterface):
                     ukv_stop = "lookahead"
                     break
 
-                handoff = get_unified_kv_request_handoff(
-                    request.kv_transfer_params,
-                    request_id=request_id,
-                )
-                if self._requires_unified_kv_handoff(request) and handoff is None:
-                    self._finish_missing_unified_kv_handoff(
-                        request,
-                        request_error_ids,
+                if getattr(request, "_ukv_handoff_applied", False):
+                    if self._is_blocked_waiting_status(
+                        request.status
+                    ) and not self._try_promote_blocked_waiting_request(request):
+                        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                            logger.debug(
+                                "%s is still in WAITING_FOR_REMOTE_KVS state.",
+                                request_id,
+                            )
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
+                else:
+                    handoff = get_unified_kv_request_handoff(
+                        request.kv_transfer_params,
+                        request_id=request_id,
                     )
-                    continue
-                if handoff is not None:
-                    self.kv_cache_manager.apply_unified_kv_handoff(handoff)
-
-                # try to promote blocked statuses while traversing skipped queue.
-                if self._is_blocked_waiting_status(
-                    request.status
-                ) and not self._try_promote_blocked_waiting_request(request):
-                    if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                        logger.debug(
-                            "%s is still in WAITING_FOR_REMOTE_KVS state.",
-                            request_id,
+                    if self._requires_unified_kv_handoff(request) and handoff is None:
+                        self._finish_missing_unified_kv_handoff(
+                            request,
+                            request_error_ids,
                         )
-                    request_queue.pop_request()
-                    step_skipped_waiting.prepend_request(request)
-                    continue
+                        continue
+                    if handoff is not None:
+                        self.kv_cache_manager.apply_unified_kv_handoff(handoff)
+                        request._ukv_handoff_applied = True
+
+                    # try to promote blocked statuses while traversing skipped queue.
+                    if self._is_blocked_waiting_status(
+                        request.status
+                    ) and not self._try_promote_blocked_waiting_request(request):
+                        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                            logger.debug(
+                                "%s is still in WAITING_FOR_REMOTE_KVS state.",
+                                request_id,
+                            )
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
 
                 # Check that adding the request still respects the max_loras
                 # constraint.
@@ -1704,8 +1721,7 @@ class Scheduler(SchedulerInterface):
                 # creates a mismatch between the number
                 # of local and remote blocks.
                 limit_lookahead_tokens = load_kv_async and (
-                    self.use_eagle
-                    or is_unified_kv_import(request.kv_transfer_params)
+                    self.use_eagle or is_unified_kv_import(request.kv_transfer_params)
                 )
                 effective_lookahead_tokens = (
                     0 if limit_lookahead_tokens else self.num_lookahead_tokens
@@ -2596,9 +2612,7 @@ class Scheduler(SchedulerInterface):
             if idx >= num_running_reqs:
                 resumed_req_ids.add(req_id)
             if not self.use_v2_model_runner:  # noqa: SIM102
-                if (
-                    ukv_swapped_in_ids and req_id in ukv_swapped_in_ids
-                ) or (
+                if (ukv_swapped_in_ids and req_id in ukv_swapped_in_ids) or (
                     req_id not in self.prev_step_scheduled_req_ids
                     and (idx >= num_running_reqs or req_id not in ring_req_ids)
                 ):
@@ -4565,9 +4579,7 @@ class Scheduler(SchedulerInterface):
                                 plan.first_private_page : plan.num_pages
                             ]
                         )
-                        pending_cow = getattr(
-                            self, "_pending_c4a_cow_commits", None
-                        )
+                        pending_cow = getattr(self, "_pending_c4a_cow_commits", None)
                         if pending_cow is None:
                             pending_cow = self._pending_c4a_cow_commits = {}
                         pending_cow[request.request_id] = (cow_copies, new_priv_ids)
@@ -4725,9 +4737,13 @@ class Scheduler(SchedulerInterface):
                         )
                         request.status = RequestStatus.FINISHED_ERROR
         else:
+
             def _capture_homogeneous_c4a_frames() -> tuple[int, ...] | None:
                 bundled_mgrs = self.kv_cache_manager.coordinator._bundled_managers()
-                if not bundled_mgrs or request.request_id not in bundled_mgrs[0].req_to_blocks:
+                if (
+                    not bundled_mgrs
+                    or request.request_id not in bundled_mgrs[0].req_to_blocks
+                ):
                     return None
                 ref_frames = tuple(
                     b.block_id
@@ -4735,8 +4751,7 @@ class Scheduler(SchedulerInterface):
                 )
                 if all(
                     tuple(
-                        b.block_id
-                        for b in m.req_to_blocks.get(request.request_id, ())
+                        b.block_id for b in m.req_to_blocks.get(request.request_id, ())
                     )
                     == ref_frames
                     for m in bundled_mgrs[1:]
@@ -4787,7 +4802,10 @@ class Scheduler(SchedulerInterface):
                 settled_plan is not None
                 and pre_swap_frames is not None
                 and request.status
-                in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED)
+                in (
+                    RequestStatus.FINISHED_STOPPED,
+                    RequestStatus.FINISHED_LENGTH_CAPPED,
+                )
             ):
                 rec_fn = getattr(
                     self.connector, "record_published_c4a_bundle_frames", None
@@ -5516,9 +5534,7 @@ class Scheduler(SchedulerInterface):
             pop_imports = getattr(self.connector, "pop_pending_oob_import_reads", None)
             oob_imports = pop_imports() if pop_imports is not None else None
             if oob_imports is not None:
-                self._ukv_cmd.publish(
-                    ctrl_channel.CMD_NIXL_IMPORT_READS, oob_imports
-                )
+                self._ukv_cmd.publish(ctrl_channel.CMD_NIXL_IMPORT_READS, oob_imports)
         if not err_ids:
             return None
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)

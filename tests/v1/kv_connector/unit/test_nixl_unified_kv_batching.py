@@ -1459,3 +1459,192 @@ assert torch.equal(src[: 1536 * stride].cpu(), dst[: 1536 * stride].cpu())
         check=False,
     )
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+
+
+def test_nixl_agent_config_keeps_prog_thread_off_when_bg_pull_thread_on(monkeypatch):
+    from vllm.config import KVTransferConfig
+
+    monkeypatch.delenv("VLLM_NIXL_ENABLE_PROG_THREAD", raising=False)
+    monkeypatch.setenv("UNIFIED_KV_NIXL_BG_PULL_THREAD", "1")
+
+    consumer_cfg = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer")
+    res = NixlBaseConnectorWorker._build_nixl_agent_config(
+        consumer_cfg, ["UCX"], lambda **kwargs: kwargs
+    )
+    assert res["enable_prog_thread"] is False
+    assert res["num_threads"] == 0
+
+
+def test_bg_warm_pull_thread_completes_and_handles_cancellation(monkeypatch):
+    import time
+    from collections import defaultdict
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_worker
+
+    monkeypatch.setattr(pull_worker, "_WARM_READ_CHUNK", 2)
+    monkeypatch.setattr(pull_worker, "_WARM_MAX_INFLIGHT_HANDLES", 2)
+
+    wrapper = _PieceWrapper()
+    worker = _piece_worker(wrapper, None)
+    worker._nixl_lock = pull_worker.threading.RLock()
+    worker._bg_warm_inflight = {"req_ok", "req_cancel"}
+    worker._recving_transfers = defaultdict(list, {"req_ok": [], "req_cancel": []})
+    bg = pull_worker._NixlWarmPullThread(worker)
+    worker._bg_warm_pull = bg
+    try:
+        bg.submit("req_ok", 500, [1, 2, 3, 4, 5], 600, [11, 12, 13, 14, 15])
+        bg.submit("req_cancel", 500, [21, 22, 23, 24], 600, [31, 32, 33, 34])
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with worker._nixl_lock:
+                if len(wrapper.posted) >= 2:
+                    break
+            time.sleep(0.002)
+        assert len(wrapper.posted) == 2
+
+        bg.cancel("req_cancel")
+        worker._bg_warm_inflight.discard("req_cancel")
+        worker._recving_transfers.pop("req_cancel", None)
+
+        done: set[str] = set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and "req_ok" not in done:
+            with worker._nixl_lock:
+                for h in list(wrapper.states):
+                    wrapper.states[h] = "DONE"
+            done |= worker._pop_done_transfers(worker._recving_transfers)
+            time.sleep(0.002)
+
+        assert done == {"req_ok"}
+        assert "req_ok" not in worker._recving_transfers
+        assert wrapper.posted == [
+            ([1, 2], [11, 12]),
+            ([3, 4], [13, 14]),
+            ([5], [15]),
+        ]
+    finally:
+        bg.shutdown()
+        worker._bg_warm_pull = None
+
+
+def test_bg_warm_pull_thread_defers_c4a_must_wait_until_swap_ready(monkeypatch):
+    import time
+    from collections import defaultdict
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_worker
+    from vllm.v1.unified_kv import host_slack
+
+    monkeypatch.setattr(pull_worker, "_NIXL_BG_PULL_THREAD", True)
+    monkeypatch.setattr(pull_worker, "_WARM_WHOLE_FRAME_GROUPS", True)
+    monkeypatch.setattr(pull_worker, "_WARM_FRAME_CHUNK", 2)
+    monkeypatch.setattr(pull_worker, "_WARM_READ_CHUNK", 2)
+    monkeypatch.setattr(pull_worker, "_WARM_MAX_INFLIGHT_HANDLES", 2)
+
+    wrapper = _PieceWrapper()
+    worker = _piece_worker(wrapper, None)
+    worker._nixl_lock = pull_worker.threading.RLock()
+    worker._archive = None
+    worker.world_size = 4
+    worker.tp_rank = 0
+    worker.block_size = 256
+    worker.engine_id = "engD"
+    worker.transfer_topo = SimpleNamespace(
+        get_engine_info=lambda eid: SimpleNamespace(remote_tp_size=4)
+    )
+    worker.local_packed_layer_xfer_handle = 100
+    worker.remote_packed_layer_xfer_handles = {"engP": {0: 200}}
+    worker.src_xfer_handles_by_block_size = {256: 900}
+    worker.dst_xfer_side_handles = {"engP": {0: 999}}
+    worker._packed_stride_matches = {"engP": True}
+    reg_g0 = SimpleNamespace(
+        region_ordinal=0,
+        num_blocks=1000,
+        layer_offset_bytes=0,
+        frame_stride_bytes=157248,
+    )
+    reg_c4a = SimpleNamespace(
+        region_ordinal=1,
+        num_blocks=1000,
+        layer_offset_bytes=8640,
+        frame_stride_bytes=157248,
+    )
+    worker.local_packed_layer_regions = {"l0": reg_g0, "csa": reg_c4a}
+    worker.remote_packed_layer_regions = {"engP": {0: {"l0": reg_g0, "csa": reg_c4a}}}
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(layer_names=["l0"]),
+            SimpleNamespace(layer_names=["csa"]),
+        ]
+    )
+    worker._recving_transfers = defaultdict(list)
+    worker._pending_warm_releases = {}
+    swap_ready = [False]
+    worker._is_producer_c4a_swap_ready = lambda eid, r, pfid: swap_ready[0]
+
+    meta = SimpleNamespace(
+        remote=SimpleNamespace(engine_id="engP", request_id="r1", prefill_request_id=7),
+        request_generation=0,
+        handoff_epoch=0,
+        c4a_swap_pending=True,
+        static_warm_transfers=(
+            SimpleNamespace(
+                namespace_id=0,
+                transfer_mode="full",
+                source_block_ids=(10, 11, 12),
+                target_block_ids=(50, 51, 52),
+                logical_page_ids=(0, 1, 2),
+            ),
+            SimpleNamespace(
+                namespace_id=1,
+                transfer_mode="partial",
+                source_block_ids=(20, 21),
+                target_block_ids=(60, 61),
+                logical_page_ids=(0, 4),
+            ),
+        ),
+    )
+
+    try:
+        worker._read_static_warm_blocks("req_c4a", meta)
+        assert "req_c4a" in worker._pending_c4a_swap_reads
+
+        # Wave 1 (Group 0 frames [50,51] and [52]) runs immediately, while C4A
+        # partial pieces [1060, 1061] MUST NOT be posted before swap_ready!
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with worker._nixl_lock:
+                for h in list(wrapper.states):
+                    wrapper.states[h] = "DONE"
+                if len(wrapper.posted) >= 2:
+                    break
+            time.sleep(0.002)
+
+        time.sleep(0.01)
+        assert wrapper.posted == [([50, 51], [10, 11]), ([52], [12])]
+        assert worker._pop_done_transfers(worker._recving_transfers) == set()
+        assert "req_c4a" in worker._recving_transfers
+
+        # Flip producer C4A swap ready; next _pop_done_transfers promotes Wave 2.
+        swap_ready[0] = True
+        done: set[str] = set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and "req_c4a" not in done:
+            with worker._nixl_lock:
+                for h in list(wrapper.states):
+                    wrapper.states[h] = "DONE"
+            done |= worker._pop_done_transfers(worker._recving_transfers)
+            time.sleep(0.002)
+
+        assert done == {"req_c4a"}
+        assert "req_c4a" not in worker._recving_transfers
+        assert wrapper.posted == [
+            ([50, 51], [10, 11]),
+            ([52], [12]),
+            ([1060, 1061], [1020, 1021]),
+        ]
+    finally:
+        host_slack.unregister_host_slack_task(worker._post_warm_slack)
+        if worker._bg_warm_pull is not None:
+            worker._bg_warm_pull.shutdown()
+            worker._bg_warm_pull = None
