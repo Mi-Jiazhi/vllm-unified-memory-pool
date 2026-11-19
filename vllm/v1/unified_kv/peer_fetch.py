@@ -1122,11 +1122,15 @@ class PeerFetchSession:
         # Step 5: the side stream may only start waiting for completion after
         # the request is visible, so it waits on an event recorded here. The
         # native recorder takes the raw handle, which skips building a Stream
-        # wrapper (~9us per layer under stack profiling).
-        if self._ordered_events:
-            self._ext.record_published(torch._C._cuda_getCurrentRawStream(self._device))
-        else:
-            self._published.record(torch.cuda.current_stream(self._device))
+        # wrapper (~9us per layer under stack profiling). Skip when completion
+        # runs in-stream (nobody waits on _published).
+        if not self._in_stream_completion:
+            if self._ordered_events:
+                self._ext.record_published(
+                    torch._C._cuda_getCurrentRawStream(self._device)
+                )
+            else:
+                self._published.record(torch.cuda.current_stream(self._device))
         return offsets, page_ids, total, fetch_seq
 
     def _row_mask_args(
@@ -1166,6 +1170,97 @@ class PeerFetchSession:
         # The fused kernel maps each request's rows before the event's
         # token stream is known, so token-addressed staging cannot use it.
         return hasattr(self._ext, "publish_and_map") and not self.token_rows
+
+    @property
+    def supports_token_graph_front(self) -> bool:
+        """Whether detect+mark+publish+map can capture into the fused graph."""
+        return (
+            self._in_stream_completion
+            and hasattr(self._ext, "build_and_publish_plan_into")
+            and hasattr(self._ext, "token_publish_graph_nodes")
+            and hasattr(self._ext, "update_token_publish_graph")
+        )
+
+    def ensure_token_publish_scratch(
+        self, ref_tensor: torch.Tensor, *, full_pages_per_request: int
+    ) -> None:
+        self._ext.ensure_token_publish_scratch(
+            ref_tensor,
+            bool(self.row_masks),
+            bool(self.row_masks and full_pages_per_request > 0),
+        )
+
+    def publish_and_map_into_for_graph(
+        self,
+        *,
+        topk_indices: torch.Tensor,
+        is_remote: torch.Tensor,
+        is_valid: torch.Tensor,
+        token_to_request: torch.Tensor,
+        prefill_request_ids: torch.Tensor,
+        num_requests: int,
+        fetch_seq: int,
+        layer_index: int,
+        staging_slot_base: int,
+        offsets_out: torch.Tensor,
+        page_ids_out: torch.Tensor,
+        total_out: torch.Tensor,
+        out_indices: torch.Tensor,
+        out_counts: torch.Tensor,
+        row_masks_out: torch.Tensor | None = None,
+        full_pages_per_request: int = -1,
+        whole_pages_out: torch.Tensor | None = None,
+        max_miss_pages: int = 0,
+        staging_rows_out: torch.Tensor | None = None,
+        max_staging_rows: int = 0,
+    ) -> None:
+        """Allocation-free mark+publish+map sequence for CUDA graph capture."""
+        masks = self._row_mask_args(
+            row_masks_out,
+            full_pages_per_request,
+            whole_pages_out,
+            staging_rows_out,
+            max_staging_rows,
+        )
+        if max_miss_pages:
+            masks["max_miss_pages"] = int(max_miss_pages)
+        self._ext.build_and_publish_plan_into(
+            topk_indices,
+            is_remote,
+            is_valid,
+            token_to_request,
+            prefill_request_ids,
+            int(num_requests),
+            self._geometry.storage_block_size,
+            int(fetch_seq),
+            int(layer_index),
+            self._control_ptr,
+            self._request_ptr,
+            _SLOT_WAIT_ITERS,
+            0,
+            int(staging_slot_base),
+            offsets_out,
+            page_ids_out,
+            total_out,
+            **masks,
+        )
+        map_masks = {} if row_masks_out is None else {"row_masks": row_masks_out}
+        if staging_rows_out is not None:
+            map_masks["staging_rows"] = staging_rows_out
+        self._ext.map_staging_token_indices_out(
+            topk_indices,
+            is_remote,
+            is_valid,
+            token_to_request,
+            offsets_out,
+            page_ids_out,
+            self._geometry.storage_block_size,
+            self._control_ptr,
+            int(staging_slot_base),
+            out_indices,
+            out_counts,
+            **map_masks,
+        )
 
     def reserve_fetch_seq(self) -> int:
         """Allocate the next fetch sequence ahead of its publish."""

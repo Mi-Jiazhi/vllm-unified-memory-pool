@@ -6023,6 +6023,161 @@ ukv_build_and_publish_plan(
           total_pages};
 }
 
+struct TokenGraphScratch {
+  torch::Tensor page_bitmap;
+  torch::Tensor row_masks;
+  torch::Tensor selected_counts;
+};
+
+static TokenGraphScratch& ukv_token_graph_scratch() {
+  static TokenGraphScratch scratch;
+  return scratch;
+}
+
+void ukv_ensure_token_publish_scratch(const torch::Tensor& ref_tensor,
+                                      bool with_row_masks, bool with_counts) {
+  const auto options =
+      torch::TensorOptions().dtype(torch::kInt32).device(ref_tensor.device());
+  auto& s = ukv_token_graph_scratch();
+  if (!s.page_bitmap.defined() || s.page_bitmap.device() != ref_tensor.device()) {
+    s.page_bitmap = torch::zeros(
+        {UKV_MAX_BATCH_REQUESTS, UKV_BITMAP_WORDS_PER_REQUEST}, options);
+    s.row_masks = torch::Tensor();
+    s.selected_counts = torch::Tensor();
+  }
+  if (with_row_masks && !s.row_masks.defined()) {
+    s.row_masks = torch::zeros(
+        {UKV_MAX_BATCH_REQUESTS, UKV_MAX_PAGES_PER_REQUEST},
+        options.dtype(torch::kInt64));
+  }
+  if (with_counts && !s.selected_counts.defined()) {
+    s.selected_counts = torch::zeros(
+        {UKV_MAX_BATCH_REQUESTS, UKV_MAX_PAGES_PER_REQUEST}, options);
+  }
+}
+
+void ukv_build_and_publish_plan_into(
+    const torch::Tensor& topk_indices, const torch::Tensor& is_remote,
+    const c10::optional<torch::Tensor>& is_valid,
+    const torch::Tensor& token_to_request,
+    const torch::Tensor& prefill_request_ids, int64_t num_requests,
+    int64_t storage_block_size, int64_t fetch_seq, int64_t layer_index,
+    int64_t control_ptr, int64_t request_ptr, int64_t slot_wait_iters,
+    int64_t debug_ptr, int64_t staging_slot_base,
+    const torch::Tensor& offsets_out, const torch::Tensor& page_ids_out,
+    const torch::Tensor& total_out,
+    const c10::optional<torch::Tensor>& row_masks_out,
+    int64_t full_pages_per_request,
+    const c10::optional<torch::Tensor>& whole_pages_out,
+    int64_t max_miss_pages = 0,
+    const c10::optional<torch::Tensor>& staging_rows_out = c10::nullopt,
+    int64_t max_staging_rows = 0) {
+  TORCH_CHECK(max_miss_pages >= 0, "max_miss_pages must be non-negative");
+  const int page_cap = static_cast<int>(std::min<int64_t>(
+      {max_miss_pages == 0 ? int64_t{UKV_MAX_MISS_PAGES} : max_miss_pages,
+       int64_t{UKV_MAX_MISS_PAGES}, page_ids_out.numel()}));
+  ukv_check_int32(topk_indices, "topk_indices");
+  ukv_check_int32(offsets_out, "offsets_out");
+  ukv_check_int32(page_ids_out, "page_ids_out");
+  ukv_check_int32(total_out, "total_out");
+  TORCH_CHECK(offsets_out.numel() >= num_requests + 1,
+              "offsets_out too small for num_requests + 1");
+  TORCH_CHECK(total_out.numel() >= 1, "total_out must have at least 1 entry");
+  auto* masks_out = const_cast<unsigned long long*>(
+      ukv_optional_row_masks(row_masks_out, topk_indices));
+  uint8_t* whole_out = nullptr;
+  if (masks_out != nullptr) {
+    TORCH_CHECK(whole_pages_out.has_value() && whole_pages_out->defined() &&
+                    whole_pages_out->is_cuda() &&
+                    whole_pages_out->device() == topk_indices.device() &&
+                    whole_pages_out->scalar_type() == torch::kUInt8 &&
+                    whole_pages_out->is_contiguous() &&
+                    whole_pages_out->numel() == row_masks_out->numel(),
+                "whole_pages_out must match row_masks_out");
+    whole_out = whole_pages_out->data_ptr<uint8_t>();
+  }
+  int32_t* rows_out = nullptr;
+  if (staging_rows_out.has_value() && staging_rows_out->defined()) {
+    TORCH_CHECK(masks_out != nullptr && max_staging_rows > 0,
+                "token-addressed staging needs row masks and max_staging_rows");
+    TORCH_CHECK(staging_rows_out->is_cuda() &&
+                    staging_rows_out->device() == topk_indices.device() &&
+                    staging_rows_out->scalar_type() == torch::kInt32 &&
+                    staging_rows_out->is_contiguous() &&
+                    staging_rows_out->numel() == row_masks_out->numel(),
+                "staging_rows_out must match row_masks_out");
+    rows_out = staging_rows_out->data_ptr<int32_t>();
+  }
+  ukv_check_int32(token_to_request, "token_to_request");
+  const int num_tokens = static_cast<int>(topk_indices.size(0));
+  const int topk = static_cast<int>(topk_indices.size(1));
+  const bool* is_valid_ptr = ukv_optional_mask(is_valid, num_tokens);
+
+  auto& s = ukv_token_graph_scratch();
+  TORCH_CHECK(s.page_bitmap.defined() &&
+                  s.page_bitmap.device() == topk_indices.device(),
+              "call ensure_token_publish_scratch before graph capture");
+  auto* bitmap = reinterpret_cast<uint32_t*>(s.page_bitmap.data_ptr<int32_t>());
+  auto* masks = masks_out != nullptr
+                    ? reinterpret_cast<unsigned long long*>(
+                          s.row_masks.data_ptr<int64_t>())
+                    : nullptr;
+  auto* counts = masks != nullptr && full_pages_per_request > 0
+                     ? reinterpret_cast<uint32_t*>(
+                           s.selected_counts.data_ptr<int32_t>())
+                     : nullptr;
+  TORCH_CHECK(masks_out == nullptr || s.row_masks.defined(),
+              "row_masks scratch not initialized");
+  TORCH_CHECK(counts == nullptr || s.selected_counts.defined(),
+              "selected_counts scratch not initialized");
+  const uint32_t count_tag = static_cast<uint32_t>(fetch_seq) & 0xFFFFu;
+
+  auto* control = reinterpret_cast<FetchControl*>(control_ptr);
+  auto* request = reinterpret_cast<FetchRequest*>(request_ptr);
+  const int publish = (control != nullptr && request != nullptr) ? 1 : 0;
+
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  if (counts != nullptr && num_tokens > 0) {
+    ukv_mark_miss_pages_counted_kernel<<<num_tokens, kMarkCountThreads, 0,
+                                         stream>>>(
+        topk_indices.const_data_ptr<int32_t>(),
+        is_remote.const_data_ptr<bool>(), is_valid_ptr,
+        token_to_request.const_data_ptr<int32_t>(), topk,
+        static_cast<int>(num_requests), static_cast<int>(storage_block_size),
+        bitmap, control, masks, counts, count_tag,
+        num_tokens != num_requests);
+  } else {
+    constexpr int kMarkThreads = 256;
+    const int64_t total = static_cast<int64_t>(num_tokens) * topk;
+    const int mark_blocks = static_cast<int>(
+        std::min<int64_t>(4096, (total + kMarkThreads - 1) / kMarkThreads));
+    if (mark_blocks > 0) {
+      ukv_mark_miss_pages_kernel<<<mark_blocks, kMarkThreads, 0, stream>>>(
+          topk_indices.const_data_ptr<int32_t>(),
+          is_remote.const_data_ptr<bool>(), is_valid_ptr,
+          token_to_request.const_data_ptr<int32_t>(), num_tokens, topk,
+          static_cast<int>(num_requests), static_cast<int>(storage_block_size),
+          bitmap, control, masks);
+    }
+  }
+  ukv_publish_miss_pages_kernel<<<1, kPublishThreads, 0, stream>>>(
+      bitmap,
+      reinterpret_cast<const uint64_t*>(prefill_request_ids.const_data_ptr()),
+      static_cast<int>(num_requests), static_cast<uint32_t>(fetch_seq),
+      static_cast<uint32_t>(layer_index),
+      static_cast<uint32_t>(staging_slot_base), request, control,
+      offsets_out.data_ptr<int32_t>(), page_ids_out.data_ptr<int32_t>(),
+      total_out.data_ptr<int32_t>(), page_cap,
+      static_cast<int>(slot_wait_iters), publish,
+      reinterpret_cast<uint64_t*>(debug_ptr),
+      UkvMaskEmit{
+          masks, counts, count_tag, static_cast<int>(full_pages_per_request),
+          masks_out, whole_out, masks != nullptr ? row_masks_out->numel() : 0,
+          ukv_full_row_mask(static_cast<int>(storage_block_size)), rows_out,
+          static_cast<int>(storage_block_size), max_staging_rows});
+  CHECK_CUDA(cudaGetLastError());
+}
+
 // Device buffers for the grouping, shared by the pybind and C-linkage entry
 // points. Same rationale as the publish path's ring: a caching-allocator
 // cudaMalloc implicitly device-synchronizes, which must never happen while a
@@ -6772,6 +6927,135 @@ void ukv_update_fused_publish(int64_t graph_exec, int64_t node,
   CHECK_CU(cuGraphExecKernelNodeSetParams(
       reinterpret_cast<CUgraphExec>(graph_exec),
       reinterpret_cast<CUgraphNode>(node), &params));
+}
+
+static CUfunction ukv_func_handle(const void* symbol) {
+  cudaFunction_t handle = nullptr;
+  CHECK_CUDA(cudaGetFuncBySymbol(&handle, symbol));
+  return reinterpret_cast<CUfunction>(handle);
+}
+
+std::tuple<int64_t, int64_t, int64_t> ukv_token_publish_graph_nodes(
+    int64_t graph) {
+  size_t count = 0;
+  CHECK_CUDA(cudaGraphGetNodes(reinterpret_cast<cudaGraph_t>(graph), nullptr,
+                               &count));
+  std::vector<cudaGraphNode_t> nodes(count);
+  CHECK_CUDA(cudaGraphGetNodes(reinterpret_cast<cudaGraph_t>(graph),
+                               nodes.data(), &count));
+  static const CUfunction kMarkCountFn = ukv_func_handle(
+      reinterpret_cast<const void*>(ukv_mark_miss_pages_counted_kernel));
+  static const CUfunction kPublishFn = ukv_func_handle(
+      reinterpret_cast<const void*>(ukv_publish_miss_pages_kernel));
+  static const CUfunction kMapRowFn = ukv_func_handle(
+      reinterpret_cast<const void*>(ukv_map_staging_token_indices_row_kernel));
+  int64_t mark_node = 0;
+  int64_t publish_node = 0;
+  int64_t map_node = 0;
+  for (cudaGraphNode_t node : nodes) {
+    cudaGraphNodeType type;
+    CHECK_CUDA(cudaGraphNodeGetType(node, &type));
+    if (type != cudaGraphNodeTypeKernel) {
+      continue;
+    }
+    CUDA_KERNEL_NODE_PARAMS params{};
+    CHECK_CU(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node),
+                                        &params));
+    if (params.func == kMarkCountFn) {
+      TORCH_CHECK(mark_node == 0, "graph holds several mark_counted nodes");
+      mark_node = reinterpret_cast<int64_t>(node);
+    } else if (params.func == kPublishFn) {
+      TORCH_CHECK(publish_node == 0, "graph holds several publish nodes");
+      publish_node = reinterpret_cast<int64_t>(node);
+    } else if (params.func == kMapRowFn) {
+      TORCH_CHECK(map_node == 0, "graph holds several map_row nodes");
+      map_node = reinterpret_cast<int64_t>(node);
+    }
+  }
+  return {mark_node, publish_node, map_node};
+}
+
+void ukv_update_token_publish_graph(
+    int64_t graph_exec, int64_t mark_node, int64_t publish_node,
+    int64_t map_node, int64_t fetch_seq, int64_t staging_slot_base,
+    int64_t max_miss_pages, int64_t page_ids_capacity, int64_t masks_ptr,
+    int64_t whole_ptr, int64_t mask_capacity, int64_t rows_ptr,
+    int64_t max_staging_rows) {
+  TORCH_CHECK(graph_exec != 0 && publish_node != 0 && map_node != 0,
+              "missing token-publish graph nodes");
+  const uint32_t seq_u32 = static_cast<uint32_t>(fetch_seq);
+  const uint32_t count_tag = seq_u32 & 0xFFFFu;
+  const uint32_t slot_base_u32 = static_cast<uint32_t>(staging_slot_base);
+  const int32_t slot_base_i32 = static_cast<int32_t>(staging_slot_base);
+  const int page_cap = static_cast<int>(std::min<int64_t>(
+      {max_miss_pages == 0 ? int64_t{UKV_MAX_MISS_PAGES} : max_miss_pages,
+       int64_t{UKV_MAX_MISS_PAGES}, page_ids_capacity}));
+  auto* masks_out = reinterpret_cast<unsigned long long*>(masks_ptr);
+  auto* whole_out = reinterpret_cast<uint8_t*>(whole_ptr);
+  auto* rows_out = reinterpret_cast<int32_t*>(rows_ptr);
+  auto exec = reinterpret_cast<CUgraphExec>(graph_exec);
+
+  if (mark_node != 0) {
+    CUDA_KERNEL_NODE_PARAMS p{};
+    CHECK_CU(cuGraphKernelNodeGetParams(
+        reinterpret_cast<CUgraphNode>(mark_node), &p));
+    TORCH_CHECK(p.kernelParams != nullptr, "mark node has no kernelParams");
+    void* kargs[13];
+    for (int i = 0; i < 13; ++i) kargs[i] = p.kernelParams[i];
+    uint32_t tag_val = count_tag;
+    kargs[11] = &tag_val;
+    p.kernelParams = kargs;
+    p.extra = nullptr;
+    CHECK_CU(cuGraphExecKernelNodeSetParams(
+        exec, reinterpret_cast<CUgraphNode>(mark_node), &p));
+  }
+
+  {
+    CUDA_KERNEL_NODE_PARAMS p{};
+    CHECK_CU(cuGraphKernelNodeGetParams(
+        reinterpret_cast<CUgraphNode>(publish_node), &p));
+    TORCH_CHECK(p.kernelParams != nullptr, "publish node has no kernelParams");
+    void* kargs[16];
+    for (int i = 0; i < 16; ++i) kargs[i] = p.kernelParams[i];
+    uint32_t fseq = seq_u32;
+    uint32_t sbase = slot_base_u32;
+    int pcap = page_cap;
+    UkvMaskEmit emit =
+        *static_cast<const UkvMaskEmit*>(p.kernelParams[15]);
+    emit.count_tag = count_tag;
+    emit.masks_out = masks_out;
+    emit.whole_out = whole_out;
+    emit.capacity = masks_ptr != 0 ? mask_capacity : 0;
+    emit.rows_out = rows_out;
+    emit.row_capacity = rows_ptr != 0 ? max_staging_rows : 0;
+    kargs[3] = &fseq;
+    kargs[5] = &sbase;
+    kargs[11] = &pcap;
+    kargs[15] = &emit;
+    p.kernelParams = kargs;
+    p.extra = nullptr;
+    CHECK_CU(cuGraphExecKernelNodeSetParams(
+        exec, reinterpret_cast<CUgraphNode>(publish_node), &p));
+  }
+
+  {
+    CUDA_KERNEL_NODE_PARAMS p{};
+    CHECK_CU(cuGraphKernelNodeGetParams(
+        reinterpret_cast<CUgraphNode>(map_node), &p));
+    TORCH_CHECK(p.kernelParams != nullptr, "map node has no kernelParams");
+    void* kargs[14];
+    for (int i = 0; i < 14; ++i) kargs[i] = p.kernelParams[i];
+    int32_t sbase = slot_base_i32;
+    const unsigned long long* rmasks = masks_out;
+    const int32_t* srows = rows_out;
+    kargs[8] = &sbase;
+    kargs[12] = &rmasks;
+    kargs[13] = &srows;
+    p.kernelParams = kargs;
+    p.extra = nullptr;
+    CHECK_CU(cuGraphExecKernelNodeSetParams(
+        exec, reinterpret_cast<CUgraphNode>(map_node), &p));
+  }
 }
 
 void ukv_wait_request_slot(int64_t control_ptr, int64_t timeout_iters) {
@@ -9053,6 +9337,32 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("page_ids_capacity"), py::arg("masks_ptr"),
         py::arg("whole_ptr"), py::arg("mask_capacity"),
         py::arg("packed_flag_len") = 0);
+  m.def("ensure_token_publish_scratch", &ukv_ensure_token_publish_scratch,
+        py::arg("ref_tensor"), py::arg("with_row_masks"),
+        py::arg("with_counts"));
+  m.def("build_and_publish_plan_into", &ukv_build_and_publish_plan_into,
+        py::arg("topk_indices"), py::arg("is_remote"), py::arg("is_valid"),
+        py::arg("token_to_request"), py::arg("prefill_request_ids"),
+        py::arg("num_requests"), py::arg("storage_block_size"),
+        py::arg("fetch_seq"), py::arg("layer_index"),
+        py::arg("control_ptr") = 0, py::arg("request_ptr") = 0,
+        py::arg("slot_wait_iters") = 0, py::arg("debug_ptr") = 0,
+        py::arg("staging_slot_base") = 0, py::arg("offsets_out"),
+        py::arg("page_ids_out"), py::arg("total_out"),
+        py::arg("row_masks_out") = py::none(),
+        py::arg("full_pages_per_request") = 0,
+        py::arg("whole_pages_out") = py::none(), py::arg("max_miss_pages") = 0,
+        py::arg("staging_rows_out") = py::none(),
+        py::arg("max_staging_rows") = 0);
+  m.def("token_publish_graph_nodes", &ukv_token_publish_graph_nodes,
+        py::arg("graph"));
+  m.def("update_token_publish_graph", &ukv_update_token_publish_graph,
+        py::arg("graph_exec"), py::arg("mark_node"), py::arg("publish_node"),
+        py::arg("map_node"), py::arg("fetch_seq"),
+        py::arg("staging_slot_base"), py::arg("max_miss_pages"),
+        py::arg("page_ids_capacity"), py::arg("masks_ptr"),
+        py::arg("whole_ptr"), py::arg("mask_capacity"), py::arg("rows_ptr"),
+        py::arg("max_staging_rows"));
 
   py::class_<UkvPublishTask>(m, "PublishTask")
       .def(py::init<>())

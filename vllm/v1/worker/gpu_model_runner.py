@@ -1390,9 +1390,7 @@ class GPUModelRunner(
         )
         fill_mode = unified_config.token_buffer_fill
         if fill_mode == "auto":
-            # Separate scale rows: DeepSeek V4, whose side-stream fill is
-            # unmeasured.
-            fill_mode = "stream" if scale_bytes == 0 else "inline"
+            fill_mode = "stream"
         required = {"stream": "wait_event", "merged": "detect_fill_tokbuf"}
         if fill_mode in required and not hasattr(detect_ext, required[fill_mode]):
             logger.warning(

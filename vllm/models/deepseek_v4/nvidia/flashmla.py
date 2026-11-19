@@ -3,7 +3,7 @@
 
 import json
 import os
-from collections import Counter
+from collections import Counter, OrderedDict
 from typing import TYPE_CHECKING, cast
 
 import regex as re
@@ -126,6 +126,11 @@ _REMOTE_TAIL_GRAPH_MODE = os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1")
 _REMOTE_TAIL_SINGLE_CACHE = (
     os.environ.get("UNIFIED_KV_REMOTE_TAIL_SINGLE_CACHE", "1") == "1"
 )
+# Capture detect + mark + publish + map into the fused split CUDA graph so each
+# sparse MLA layer issues one graph launch instead of 4 eager launches + 1 graph.
+_DSV4_GRAPH_FRONT = os.environ.get("UNIFIED_KV_DSV4_GRAPH_FRONT", "1") == "1"
+_FRONT_FUSED_POOL: dict[int, object] = {}
+_FRONT_FUSED_MAX_ENTRIES = 64
 # A C4A decode step whose rows hold no non-resident page skips the split
 # dataflow and runs the single-pass FlashMLA call.
 _ZERO_REMOTE_FAST_PATH = os.environ.get("UNIFIED_KV_ZERO_REMOTE_FAST_PATH", "1") == "1"
@@ -306,7 +311,14 @@ def _decode_rows_resident(
     width = int(row_lens.numpy()[:num_decodes].max())
     if width <= 0:
         return True
-    return bool(host.numpy()[:num_decodes, :width].min() >= 0)
+    arr = host.numpy()
+    # Fast path for partial residency: remote sentinels (-1) typically appear
+    # within the first few columns of row 0, avoiding a full O(num_decodes*width)
+    # scan on every sparse layer.
+    probe = 16 if width > 16 else width
+    if int(arr[0, :probe].min()) < 0:
+        return False
+    return all(int(arr[r, :width].min()) >= 0 for r in range(num_decodes))
 
 
 def _detect_split_and_resolve_local(
@@ -715,10 +727,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # a provider.
         self._remote_staging_provider = None
         self._staging_provider_resolved = False
-        # Only CSA (compress_ratio == 4) layers run the Unified KV
-        # detect/fetch/admission path and must break out of the decode
-        # cudagraph; HCA (128) and ratio-0 layers record into the graph.
-        self._ukv_split_layer = self.compress_ratio == 4
+        # Only CSA (compress_ratio == 4) layers when Unified KV split attention
+        # is enabled run the detect/fetch/admission path and must break out of
+        # the decode cudagraph; HCA (128), ratio-0, and non-UKV layers record
+        # into the full decode graph.
+        self._ukv_split_layer = (
+            self.compress_ratio == 4 and get_unified_kv_config().split_attention_enabled
+        )
         # Directory ordinal of this layer in the token buffer.
         self._token_buffer_layer = (
             register_token_buffer_layer(self.prefix) if self._ukv_split_layer else -1
@@ -739,6 +754,10 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         self._fused_split_graph = None
         self._fused_split_fn = None
         self._fused_session = None
+        self._front_fused_graphs: OrderedDict[tuple, torch.cuda.CUDAGraph] = (
+            OrderedDict()
+        )
+        self._front_fused_seen: OrderedDict[tuple, int] = OrderedDict()
         # Per-(tokens, width) output workspaces for the fused detect kernel;
         # per-module so one layer's buffers are never shared with another.
         self._detect_ws: dict = {}
@@ -1016,6 +1035,18 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                         # reads the same, now fully local, block table.
                         if token_buffer is not None:
                             token_buffer.drain_fill()
+                    elif self._try_forward_decode_graph_front(
+                        q=q,
+                        kv_cache=kv_cache,
+                        swa_metadata=swa_metadata,
+                        attn_metadata=attn_metadata,
+                        num_decodes=num_decodes,
+                        num_decode_tokens=num_decode_tokens,
+                        block_size=block_size,
+                        is_valid=is_valid,
+                        output=output,
+                    ):
+                        return
                     else:
                         if os.environ.get("UNIFIED_KV_DETECT_TRACE"):
                             # Layer 2 faults dominate, so trace it every step;
@@ -2233,11 +2264,610 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             )
             return None, True
         if token_buffer.forks_fill(layer):
-            ext.tokbuf_fill(*args, *token_buffer.fork_handles(layer, ext))
+            ext.tokbuf_fill(
+                *args,
+                *token_buffer.fork_handles(layer, ext),
+                value_bytes=tables.value_bytes,
+                scale_bytes=tables.scale_bytes,
+            )
             token_buffer.fill_forked(layer, args)
             return token_buffer.fill_stream, False
-        ext.tokbuf_fill(*args)
+        ext.tokbuf_fill(
+            *args, value_bytes=tables.value_bytes, scale_bytes=tables.scale_bytes
+        )
         return None, False
+
+    def _try_forward_decode_graph_front(
+        self,
+        *,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor | None,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+        attn_metadata: DeepseekV4FlashMLAMetadata,
+        num_decodes: int,
+        num_decode_tokens: int,
+        block_size: int,
+        is_valid: torch.Tensor,
+        output: torch.Tensor,
+    ) -> bool:
+        """One-graph C4A split decode: detect+publish+map+local+wait+remote+snapshot.
+
+        Captures the entire per-layer UKV miss-handling & split-attention chain
+        into a single CUDA graph keyed by persistent buffer addresses and updates
+        per-round fetch_seq / partition pointers in-place via
+        cuGraphExecKernelNodeSetParams (~2us). Returns False to fall back to the
+        standard eager-front path when any precondition is not met.
+        """
+        if (
+            not _DSV4_GRAPH_FRONT
+            or not _FUSED_SPLIT_GRAPH_ENABLED
+            or _REMOTE_TAIL_GRAPH_MODE != "1"
+            or _MISS_RECORDER is not None
+            or _MISS_TRACE_PATH is not None
+            or os.environ.get("UNIFIED_KV_DETECT_TRACE")
+            or os.environ.get("UNIFIED_KV_MISS_TRACE")
+            or self._remote_staging_provider is None
+            or kv_cache is None
+            or num_decode_tokens <= 0
+            or num_decode_tokens > _max_capture_tokens()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        provider = self._remote_staging_provider
+        if not hasattr(provider, "prepare_token_graph_publish"):
+            return False
+        detect_ext = detect_kernel_module()
+        topk_indices = self.topk_indices_buffer[:num_decode_tokens]
+        if detect_ext is None or not topk_indices.is_cuda:
+            return False
+        if get_forward_context().additional_kwargs.get(UKV_PEER_FETCH_FAULT_CTX_KEY):
+            return True
+
+        tb_layer = getattr(self, "_token_buffer_layer", -1)
+        token_buffer = get_token_buffer() if tb_layer >= 0 else None
+        if token_buffer is not None and not token_buffer.active(num_decodes):
+            token_buffer = None
+        if token_buffer is not None and token_buffer.defers_fill(tb_layer):
+            return False
+
+        unified_kv_config = get_unified_kv_config()
+        worker_placement = unified_kv_config.worker_page_placement
+        worker_lru = getattr(attn_metadata, "unified_kv_worker_lru", None)
+        worker_row = getattr(attn_metadata, "unified_kv_worker_row", None)
+        worker_patch = getattr(attn_metadata, "unified_kv_worker_patch", None)
+        worker_group_idx = getattr(attn_metadata, "unified_kv_group_idx", None)
+        persistent_kv_cache = kv_cache
+        if worker_placement and (
+            worker_lru is None
+            or worker_row is None
+            or worker_patch is None
+            or worker_group_idx is None
+            or getattr(swa_metadata, "unified_kv_request_ids", None) is None
+            or getattr(swa_metadata, "seq_lens", None) is None
+        ):
+            return False
+
+        admission_pipeline = None
+        plan_pipeline = None
+        fast_path = getattr(
+            unified_kv_config, "worker_placement_fast_path", False
+        ) or getattr(unified_kv_config, "conserve_pool", False)
+        if worker_placement and fast_path and not unified_kv_config.conserve_pool:
+            from vllm.v1.unified_kv.worker_placement import get_admission_pipeline
+
+            admission_pipeline = get_admission_pipeline(worker_lru)
+        elif (
+            worker_placement
+            and getattr(unified_kv_config, "worker_placement_fast_path", False)
+            and unified_kv_config.conserve_pool
+        ):
+            session = getattr(provider, "_peer_fetch", None)
+            if session is not None and getattr(session, "ready", False):
+                plan_pipeline = get_conserve_admission_pipeline(worker_lru)
+        from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
+
+        _bg_copy_worker = get_bg_copy_worker()
+        if admission_pipeline is not None:
+            arena = getattr(provider, "arena", None)
+            admission_pipeline.drain(getattr(arena, "next_partition", 0))
+        if plan_pipeline is not None:
+            arena = getattr(provider, "arena", None)
+            plan_pipeline.retire_staging_partition(getattr(arena, "next_partition", 0))
+        if _bg_copy_worker is not None and plan_pipeline is None:
+            _bg_copy_worker.wait_event_on_current_stream()
+
+        # Allocate persistent detect workspace buffers for this (tokens, width).
+        width = topk_indices.shape[1]
+        ws_key = (num_decode_tokens, width, topk_indices.device.index)
+        bufs = self._detect_ws.get(ws_key)
+        if bufs is None:
+            i32 = dict(dtype=torch.int32, device=topk_indices.device)
+            bufs = (
+                torch.empty((num_decode_tokens, width), **i32),  # page_ids
+                torch.empty((num_decode_tokens, width), **i32),  # local_pages
+                torch.empty((num_decode_tokens, width), **i32),  # remote_pages
+                torch.empty(
+                    (num_decode_tokens, width),
+                    dtype=torch.uint8,
+                    device=topk_indices.device,
+                ),  # is_remote
+                torch.empty((num_decode_tokens, width), **i32),  # global_local
+                torch.empty(num_decode_tokens, **i32),  # local_lens
+            )
+            self._detect_ws[ws_key] = bufs
+        page_ids, local_pages, remote_pages, is_remote_u8, glo, local_lens = bufs
+        is_remote_bool = is_remote_u8.view(torch.bool)
+        split_miss = MissDetectionResult(
+            local_pages=local_pages,
+            remote_pages=remote_pages,
+            page_ids=page_ids,
+            is_remote=is_remote_bool,
+        )
+
+        prepared_step = get_prepared_writeback_layer(
+            self.prefix, attn_metadata, provider, persistent_kv_cache
+        )
+        request_ids, request_generations, prompt_lens, seq_lens_cpu = (
+            prepared_step.request_sequences
+            if prepared_step is not None
+            else _pad_request_sequences(swa_metadata, num_decodes, self.compress_ratio)
+        )
+        hot_max_swaps = getattr(unified_kv_config, "hot_max_swaps", 0)
+        full_pages_per_request = (
+            hot_max_swaps
+            if (
+                plan_pipeline is not None
+                and getattr(unified_kv_config, "eviction_policy", "lru") == "hot"
+                and hot_max_swaps > 0
+            )
+            else -1
+        )
+        req_ids = attn_metadata.req_id_per_token[:num_decode_tokens]
+        step_row_bound = None
+        step_page_bound = None
+        if seq_lens_cpu is not None and getattr(
+            unified_kv_config, "token_staging", False
+        ):
+            step_row_bound = _step_staging_rows_bound(
+                seq_lens_cpu,
+                num_decode_tokens // max(num_decodes, 1),
+                width,
+                block_size,
+                self.compress_ratio,
+                full_pages_per_request,
+            )
+        elif seq_lens_cpu is not None:
+            step_page_bound = _step_miss_page_bound(
+                seq_lens_cpu,
+                num_decode_tokens // max(num_decodes, 1),
+                width,
+                block_size,
+                self.compress_ratio,
+            )
+
+        try:
+            prepared, spec = provider.prepare_token_graph_publish(
+                req_ids=req_ids,
+                is_valid=is_valid,
+                topk_indices=topk_indices,
+                is_remote=is_remote_bool,
+                storage_block_size=block_size,
+                request_ids=swa_metadata.unified_kv_request_ids,
+                request_generations=getattr(
+                    swa_metadata, "unified_kv_request_generations", None
+                ),
+                token_request_ids=getattr(
+                    swa_metadata, "unified_kv_token_request_ids", None
+                ),
+                token_request_generations=getattr(
+                    swa_metadata, "unified_kv_token_request_generations", None
+                ),
+                full_pages_per_request=full_pages_per_request,
+                step_page_bound=step_page_bound,
+                step_row_bound=step_row_bound,
+            )
+        except PeerFetchUnavailable as exc:
+            logger.error(
+                "Unified KV peer fetch ineligible on %s after READY: %s",
+                self.prefix,
+                exc,
+            )
+            get_forward_context().additional_kwargs[UKV_PEER_FETCH_FAULT_CTX_KEY] = (
+                UKV_FAULT_HOST_INELIGIBLE,
+                0,
+            )
+            return True
+        if prepared is None or spec is None:
+            return False
+
+        try:
+            swa_cache = self.swa_cache_layer.kv_cache.unsqueeze(-2)
+            kv_cache_4d = kv_cache.unsqueeze(-2)
+            q_4d = q.unsqueeze(1)
+            local_indices = glo.view(num_decode_tokens, 1, -1)
+            bt_decode = attn_metadata.block_table[:num_decodes]
+            detect_t2r = swa_metadata.token_to_req_indices
+            swa_lens = swa_metadata.decode_swa_lens
+            swa_indices = swa_metadata.decode_swa_indices
+            zero_slice, swa_scratch = self._fused_scratch_slices_for(
+                num_decode_tokens, q.device
+            )
+            # Pre-allocate persistent local_out before any capture begins.
+            local_out_buf = _local_out_buf(
+                q.device, q_4d.shape[2], q_4d.dtype, num_decode_tokens
+            )[:num_decode_tokens]
+            spec.ensure_scratch()
+
+            detect_args = (
+                topk_indices,
+                bt_decode,
+                detect_t2r,
+                is_valid,
+                page_ids,
+                local_pages,
+                remote_pages,
+                is_remote_u8,
+                glo,
+                local_lens,
+                block_size,
+            )
+            tb_ptrs: tuple[int, ...] = ()
+            directory_args: tuple | None = None
+            if token_buffer is not None:
+                tables = token_buffer.tables()
+                cand_buf = (
+                    token_buffer.candidates(tb_layer, num_decode_tokens, width)
+                    if token_buffer.saves_candidates
+                    else None
+                )
+                directory_args = (
+                    tables.tags,
+                    tables.last,
+                    tables.score,
+                    tables.blocks,
+                    tables.row_ids,
+                    swa_metadata.seq_lens,
+                    tables.stats,
+                    tb_layer,
+                    tables.policy,
+                    tables.log2_decay,
+                    cand_buf,
+                )
+                tb_ptrs = (
+                    tables.tags.data_ptr(),
+                    tables.last.data_ptr(),
+                    tables.score.data_ptr(),
+                    tables.blocks.data_ptr(),
+                    tables.row_ids.data_ptr(),
+                    swa_metadata.seq_lens.data_ptr(),
+                    tables.stats.data_ptr(),
+                    0 if cand_buf is None else cand_buf.data_ptr(),
+                    tb_layer,
+                )
+
+            session = spec.session
+            graph_key = (
+                num_decode_tokens,
+                num_decodes,
+                id(session),
+                spec.shape_key,
+                topk_indices.data_ptr(),
+                bt_decode.data_ptr(),
+                bt_decode.stride(0),
+                detect_t2r.data_ptr(),
+                detect_t2r.shape[0],
+                is_valid.data_ptr(),
+                q.data_ptr(),
+                output.data_ptr(),
+                swa_lens.data_ptr(),
+                swa_indices.data_ptr(),
+                kv_cache.data_ptr(),
+                swa_cache.data_ptr(),
+                prepared.staging_cache.data_ptr(),
+                local_out_buf.data_ptr(),
+                zero_slice.data_ptr(),
+                swa_scratch.data_ptr(),
+                *(t.data_ptr() for t in spec.stable_tensors),
+                *tb_ptrs,
+            )
+
+            def _run_body() -> None:
+                if directory_args is not None:
+                    detect_ext.detect_compact_global_tokbuf(
+                        *detect_args, *directory_args
+                    )
+                else:
+                    detect_ext.detect_compact_global(*detect_args)
+                spec.launch()
+                local_lse = self._local_head(
+                    local_indices,
+                    local_lens,
+                    q_4d,
+                    swa_lens,
+                    swa_indices,
+                    kv_cache_4d,
+                    swa_cache,
+                )
+                session.wait_completion_in_stream()
+                self._remote_tail(
+                    local_out_buf,
+                    local_lse,
+                    prepared.remote_indices.view(num_decode_tokens, 1, -1),
+                    prepared.remote_lens,
+                    q_4d,
+                    zero_slice,
+                    swa_scratch,
+                    prepared.staging_cache,
+                    swa_cache,
+                    output,
+                )
+                session.snapshot_control_in_stream()
+
+            front_graphs = getattr(self, "_front_fused_graphs", None)
+            if front_graphs is None:
+                front_graphs = OrderedDict()
+                self._front_fused_graphs = front_graphs
+            front_seen = getattr(self, "_front_fused_seen", None)
+            if front_seen is None:
+                front_seen = OrderedDict()
+                self._front_fused_seen = front_seen
+            graph = front_graphs.get(graph_key)
+            if graph is not None:
+                front_graphs.move_to_end(graph_key)
+                spec.update_graph(graph)
+                graph.replay()
+            else:
+                seen = front_seen.get(graph_key, 0) + 1
+                front_seen[graph_key] = seen
+                front_seen.move_to_end(graph_key)
+                if len(front_seen) > 256:
+                    front_seen.popitem(last=False)
+                if seen >= 2:
+                    if len(front_graphs) >= _FRONT_FUSED_MAX_ENTRIES:
+                        front_graphs.popitem(last=False)
+                    dev_idx = q.device.index
+                    pool = _FRONT_FUSED_POOL.get(dev_idx)
+                    if pool is None:
+                        pool = torch.cuda.graph_pool_handle()
+                        _FRONT_FUSED_POOL[dev_idx] = pool
+                    current = torch.cuda.current_stream()
+                    cap_stream = (
+                        torch.cuda.Stream() if current.cuda_stream == 0 else current
+                    )
+                    new_graph = torch.cuda.CUDAGraph(keep_graph=True)
+                    begun = False
+                    with torch.cuda.stream(cap_stream):
+                        try:
+                            new_graph.capture_begin(
+                                pool=pool, capture_error_mode="thread_local"
+                            )
+                            begun = True
+                            _run_body()
+                            new_graph.capture_end()
+                        except Exception:
+                            if begun:
+                                new_graph.capture_end()
+                            raise
+                    new_graph.instantiate()
+                    spec.bind_graph(new_graph)
+                    front_graphs[graph_key] = new_graph
+                    logger.info_once(
+                        "Unified KV DSv4 graph-front fused path active on %s "
+                        "(bucket=%d, num_decodes=%d): detect+publish+map+split_attn "
+                        "replayed in 1 CUDA graph launch.",
+                        self.prefix,
+                        num_decode_tokens,
+                        num_decodes,
+                    )
+                    new_graph.replay()
+                else:
+                    _run_body()
+
+            fused_ticket = getattr(prepared, "ticket", None)
+            if fused_ticket is not None:
+                fused_ticket.mark_ordered_in_graph()
+                fused_ticket.arm_snapshot()
+
+            # Schedule admission/writeback now that detect+publish+remote are queued.
+            token_to_req = swa_metadata.token_to_req_indices
+            if token_to_req.shape[0] < num_decode_tokens:
+                token_to_req = _padded_token_to_req(token_to_req, num_decode_tokens)
+            token_to_req = token_to_req[:num_decode_tokens]
+
+            async_admission = (
+                admission_pipeline is not None
+                and persistent_kv_cache is not None
+                and getattr(prepared, "compact_slots", False)
+            )
+            plan_only = (
+                plan_pipeline is not None
+                and persistent_kv_cache is not None
+                and getattr(prepared, "compact_slots", False)
+            )
+            admission_plan = None
+            if async_admission or plan_only:
+                bt_cpu = getattr(attn_metadata, "unified_kv_block_table_cpu", None)
+                bt_gpu = getattr(attn_metadata, "unified_kv_block_table_gpu", None)
+                bt_row_lens = getattr(
+                    attn_metadata, "unified_kv_block_table_row_lens", None
+                )
+                row_index_map = getattr(attn_metadata, "unified_kv_row_index_map", None)
+                mirror_requests = getattr(
+                    attn_metadata, "unified_kv_mirror_requests", None
+                )
+                if (
+                    bt_cpu is None
+                    or (async_admission and bt_gpu is None)
+                    or bt_row_lens is None
+                    or row_index_map is None
+                    or mirror_requests is None
+                ):
+                    raise RuntimeError(
+                        "Unified KV async admission is missing block-table metadata."
+                    )
+                admission_kwargs = dict(
+                    page_ids=split_miss.page_ids,
+                    remote_pages=split_miss.remote_pages,
+                    token_to_req=token_to_req,
+                    is_valid=is_valid,
+                    layer_name=self.prefix,
+                    group_idx=worker_group_idx,
+                    request_ids=request_ids,
+                    request_generations=request_generations,
+                    prompt_lens=prompt_lens,
+                    num_requests=num_decodes,
+                    access_steps=(
+                        seq_lens_cpu
+                        if seq_lens_cpu is not None
+                        else swa_metadata.seq_lens[:num_decodes].tolist()
+                    ),
+                    tokens_per_page=block_size,
+                    block_table_cpu=bt_cpu,
+                    block_table_row_lens=bt_row_lens,
+                    row_index_map=row_index_map,
+                )
+                if plan_only:
+                    pending = provider.pending_remap_coordinator()
+                    if pending is None:
+                        raise RuntimeError(
+                            "conserved plan requires pending coordinator"
+                        )
+                    if getattr(pending, "_native_writeback_ledger", None) is not None:
+                        admission_plan = plan_pipeline.submit_writeback(
+                            **admission_kwargs,
+                            provider=provider,
+                            writeback_worker=_bg_copy_worker,
+                            metadata=attn_metadata,
+                            persistent_kv_cache=persistent_kv_cache,
+                            prepared=prepared,
+                            prepared_step=prepared_step,
+                        )
+                    else:
+                        from vllm.v1.unified_kv.warm_pins import warm_pin_keys
+
+                        admission_plan = plan_pipeline.submit_plan(
+                            **admission_kwargs,
+                            pending_remap_keys=set(pending.pinned_page_keys)
+                            | warm_pin_keys(
+                                layer_name=self.prefix, group_idx=worker_group_idx
+                            ),
+                        )
+                else:
+                    admission_pipeline.submit(
+                        **admission_kwargs,
+                        provider=provider,
+                        persistent_kv_cache=persistent_kv_cache,
+                        staging_slot_base=getattr(prepared, "staging_slot_base", 0),
+                        staging_partition=getattr(prepared, "staging_partition", 0),
+                        block_table_gpu=bt_gpu,
+                        mirror_requests=mirror_requests,
+                    )
+
+            fill_stream, fill_deferred = None, False
+            if token_buffer is not None:
+                fill_stream, fill_deferred = self._fill_token_buffer(
+                    topk_indices=topk_indices,
+                    split_miss=split_miss,
+                    prepared=prepared,
+                    attn_metadata=attn_metadata,
+                    swa_metadata=swa_metadata,
+                    num_decodes=num_decodes,
+                    num_decode_tokens=num_decode_tokens,
+                    is_valid=is_valid,
+                    persistent_kv_cache=persistent_kv_cache,
+                    block_size=block_size,
+                    allow_defer=False,
+                )
+            fill_pending = fill_stream is not None or fill_deferred
+
+            if getattr(prepared, "consumed_event", None) is not None and not (
+                fill_deferred
+            ):
+                if async_admission:
+                    if fill_stream is None:
+                        admission_pipeline.signal_consumed(prepared)
+                    else:
+                        with torch.cuda.stream(fill_stream):
+                            admission_pipeline.signal_consumed(prepared)
+                else:
+                    prepared.consumed_event.record(
+                        fill_stream or torch.cuda.current_stream()
+                    )
+
+            wait_host = getattr(provider, "wait_host", None)
+            if wait_host is not None:
+                wait_host(prepared)
+            else:
+                provider.wait(prepared)
+
+            if worker_placement and getattr(
+                unified_kv_config, "worker_placement_fast_path", False
+            ):
+                if async_admission:
+                    return True
+                self._admit_worker_pages_fast(
+                    prepared=prepared,
+                    persistent_kv_cache=persistent_kv_cache,
+                    swa_metadata=swa_metadata,
+                    attn_metadata=attn_metadata,
+                    split_miss=split_miss,
+                    num_decodes=num_decodes,
+                    block_size=block_size,
+                    token_to_req=token_to_req,
+                    is_valid=is_valid,
+                    worker_lru=worker_lru,
+                    worker_row=worker_row,
+                    worker_patch=worker_patch,
+                    worker_group_idx=worker_group_idx,
+                    admission_plan=admission_plan,
+                )
+                if getattr(prepared, "admission_plan_discard", None) is None:
+                    if fill_pending:
+                        get_token_buffer().drain_fill()
+                    provider.release_after_current_stream(prepared)
+                return True
+            if fill_pending:
+                get_token_buffer().drain_fill()
+            provider.release_after_current_stream(prepared)
+            return True
+        except PeerFetchFault as fault:
+            plan_discard = getattr(prepared, "admission_plan_discard", None)
+            if plan_discard is not None:
+                plan_discard()
+            try:
+                if (
+                    admission_pipeline is not None
+                    and persistent_kv_cache is not None
+                    and getattr(prepared, "compact_slots", False)
+                ):
+                    admission_pipeline.discard()
+            finally:
+                if unified_kv_config.conserve_pool and _bg_copy_worker is not None:
+                    _bg_copy_worker.drain()
+                torch.accelerator.synchronize()
+                provider.abort(prepared)
+            get_forward_context().additional_kwargs[UKV_PEER_FETCH_FAULT_CTX_KEY] = (
+                fault.fault_code,
+                fault.fault_detail,
+            )
+            return True
+        except BaseException:
+            plan_discard = getattr(prepared, "admission_plan_discard", None)
+            if plan_discard is not None:
+                plan_discard()
+            try:
+                if (
+                    admission_pipeline is not None
+                    and persistent_kv_cache is not None
+                    and getattr(prepared, "compact_slots", False)
+                ):
+                    admission_pipeline.discard()
+            finally:
+                if unified_kv_config.conserve_pool and _bg_copy_worker is not None:
+                    _bg_copy_worker.drain()
+                torch.accelerator.synchronize()
+                provider.abort(prepared)
+            raise
 
     def _forward_decode_split(
         self,

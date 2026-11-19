@@ -247,6 +247,41 @@ class _ConsumedEventRing:
 
 
 @dataclass
+class TokenGraphPublishSpec:
+    """Host-prepared token-addressed mark+publish+map spec for CUDA graph capture."""
+
+    session: Any
+    ensure_scratch: Callable[[], None]
+    launch: Callable[[], None]
+    stable_tensors: tuple[torch.Tensor, ...]
+    shape_key: tuple[int, ...]
+    update_args: tuple[int, ...]
+    ext: Any
+
+    def bind_graph(self, graph: torch.cuda.CUDAGraph) -> None:
+        mark_n, pub_n, map_n = self.ext.token_publish_graph_nodes(
+            graph.raw_cuda_graph()
+        )
+        if pub_n == 0 or map_n == 0:
+            raise RuntimeError("captured graph missing publish or map_row kernel node")
+        graph._ukv_token_nodes = (int(mark_n), int(pub_n), int(map_n))
+
+    def update_graph(self, graph: torch.cuda.CUDAGraph) -> None:
+        nodes = getattr(graph, "_ukv_token_nodes", None)
+        if nodes is None:
+            self.bind_graph(graph)
+            nodes = graph._ukv_token_nodes
+        mark_n, pub_n, map_n = nodes
+        self.ext.update_token_publish_graph(
+            graph.raw_cuda_graph_exec(),
+            mark_n,
+            pub_n,
+            map_n,
+            *self.update_args,
+        )
+
+
+@dataclass
 class PreparedStagingFetch:
     staging_cache: torch.Tensor
     staging_token_indices: torch.Tensor
@@ -302,18 +337,12 @@ class PreparedStagingFetch:
     # copy_mode 9: each compact page's staged rows (int64, packed at the start
     # of its slot), and whether any page may be staged only in part. A partly
     # staged page must never be copied or retained as a whole page.
-    row_masks: torch.Tensor | None = field(
-        default=None, repr=False, compare=False
-    )
+    row_masks: torch.Tensor | None = field(default=None, repr=False, compare=False)
     # uint8, 1 where the page was staged whole (the only pages admission takes).
-    whole_pages: torch.Tensor | None = field(
-        default=None, repr=False, compare=False
-    )
+    whole_pages: torch.Tensor | None = field(default=None, repr=False, compare=False)
     # int32, each page's first token in the event's token stream when the
     # fetch staged token-addressed; then only whole pages own a slot.
-    staging_rows: torch.Tensor | None = field(
-        default=None, repr=False, compare=False
-    )
+    staging_rows: torch.Tensor | None = field(default=None, repr=False, compare=False)
     partial_rows: bool = False
     # UNIFIED_KV_MLA_GRAPH_FRONT: the publish is not launched yet; the
     # consumer launches it from its segment graph.
@@ -1270,11 +1299,13 @@ class UnifiedKVStagingProvider:
                     # is not a dependency of this layer's detect. Without a
                     # layer this stays the global barrier.
                     worker.wait(
-                        None if layer_name is None
+                        None
+                        if layer_name is None
                         else worker.tasks_for_layer(layer_name),
                         phase="terminal",
-                        timeout_s=(get_unified_kv_config().writeback_drain_timeout_ms
-                                   / 1000.0),
+                        timeout_s=(
+                            get_unified_kv_config().writeback_drain_timeout_ms / 1000.0
+                        ),
                     )
                     if layer_name is None:
                         # A drain with no layer is a step boundary, and that is
@@ -2067,9 +2098,7 @@ class UnifiedKVStagingProvider:
         id_key = (device, num_requests)
         id_buf = self._peer_fetch_prefill_id_bufs.get(id_key)
         if id_buf is None:
-            id_buf = torch.empty(
-                num_requests, dtype=torch.int64, device=device
-            )
+            id_buf = torch.empty(num_requests, dtype=torch.int64, device=device)
             self._peer_fetch_prefill_id_bufs[id_key] = id_buf
         if self._peer_fetch_prefill_id_src.get(id_key) is not identity:
             id_buf.copy_(prefill_request_ids, non_blocking=True)
@@ -2127,8 +2156,7 @@ class UnifiedKVStagingProvider:
                 )
             return prefill_request_ids, None
         event_capacity = (
-            getattr(arena, "event_capacity_pages", arena.capacity_pages)
-            * staging_units
+            getattr(arena, "event_capacity_pages", arena.capacity_pages) * staging_units
         )
         if event_capacity < miss_page_bound:
             return prefill_request_ids, (
@@ -2414,9 +2442,7 @@ class UnifiedKVStagingProvider:
             UnifiedKVStagingProvider._rows_are_ordinals_memo = memo
         return memo[1]
 
-    def _fused_grouping_buffer(
-        self, device: torch.device, words: int
-    ) -> torch.Tensor:
+    def _fused_grouping_buffer(self, device: torch.device, words: int) -> torch.Tensor:
         """This layer's admission grouping block for the fused publish; the
         worker copies it back a few layers later at most."""
         buffer = self._fused_grouping
@@ -2514,9 +2540,7 @@ class UnifiedKVStagingProvider:
         if masks:
             if not torch.equal(row_masks[:pages], masks["row_masks_out"][:pages]):
                 differs.append("row_masks")
-            if not torch.equal(
-                whole_pages[:pages], masks["whole_pages_out"][:pages]
-            ):
+            if not torch.equal(whole_pages[:pages], masks["whole_pages_out"][:pages]):
                 differs.append("whole_pages")
         if not torch.equal(indices, shadow_indices):
             differs.append("staging_indices")
@@ -2649,9 +2673,7 @@ class UnifiedKVStagingProvider:
                     staging_slot_base=slot_base,
                     out_indices=plan_indices,
                     out_counts=plan_counts,
-                    flag_slot_ptr=session.publish_flag_slot_ptr(
-                        self.publish_flag_slot
-                    ),
+                    flag_slot_ptr=session.publish_flag_slot_ptr(self.publish_flag_slot),
                     row_masks_out=row_masks,
                     full_pages_per_request=full_pages_per_request,
                     whole_pages_out=whole_pages,
@@ -2662,16 +2684,16 @@ class UnifiedKVStagingProvider:
                 request_page_offsets = None
                 logical_page_ids = None
                 total_pages = None
-                page_slot_resolver: (
-                    _PeerFetchPageSlots | _PeerFetchBackendPageSlots
-                ) = _PeerFetchBackendPageSlots(
-                    namespace_id=self._namespace_id,
-                    ordinal_to_request=identity.ordinal_to_request,
-                    generation_by_ordinal=identity.generation_by_ordinal,
-                    session=session,
-                    task_id=task_id,
-                    staging_slot_base=slot_base,
-                    whole_pages=whole_pages if token_rows else None,
+                page_slot_resolver: _PeerFetchPageSlots | _PeerFetchBackendPageSlots = (
+                    _PeerFetchBackendPageSlots(
+                        namespace_id=self._namespace_id,
+                        ordinal_to_request=identity.ordinal_to_request,
+                        generation_by_ordinal=identity.generation_by_ordinal,
+                        session=session,
+                        task_id=task_id,
+                        staging_slot_base=slot_base,
+                        whole_pages=whole_pages if token_rows else None,
+                    )
                 )
             elif reservation is not None:
                 # Steps 3-4 in one launch over detect_mark's marks; it waits
@@ -2940,6 +2962,200 @@ class UnifiedKVStagingProvider:
         except Exception:
             # A failure after publication cannot be unwound, but the arena event
             # still has to be closed so the terminal error is the visible one.
+            arena.release_event(self._namespace_id, fetch_epoch)
+            raise
+
+    def prepare_token_graph_publish(
+        self,
+        *,
+        req_ids: torch.Tensor,
+        is_valid: torch.Tensor,
+        topk_indices: torch.Tensor,
+        is_remote: torch.Tensor,
+        storage_block_size: int,
+        request_ids: tuple[str | None, ...] | None = None,
+        request_generations: tuple[int, ...] | None = None,
+        token_request_ids: tuple[str | None, ...] | None = None,
+        token_request_generations: tuple[int, ...] | None = None,
+        full_pages_per_request: int = -1,
+        step_page_bound: int | None = None,
+        staging_units: int = 1,
+        step_row_bound: int | None = None,
+    ) -> tuple[PreparedStagingFetch | None, TokenGraphPublishSpec | None]:
+        """Host-only setup for capturing mark+publish+map into a CUDA graph."""
+        session = self._peer_fetch
+        if (
+            session is None
+            or not session.ready
+            or not getattr(session, "supports_token_graph_front", False)
+            or topk_indices.dtype != torch.int32
+            or topk_indices.dim() != 2
+            or topk_indices.shape[1] > 4096
+            or _fetch_trace_path is not None
+        ):
+            return None, None
+        n_tokens, width = topk_indices.shape
+        if n_tokens == 0 or req_ids.shape != (n_tokens,):
+            return None, None
+        identity = self._resolve_token_identity(
+            req_ids=req_ids,
+            n_tokens=n_tokens,
+            request_ids=request_ids,
+            request_generations=request_generations,
+            token_request_ids=token_request_ids,
+            token_request_generations=token_request_generations,
+        )
+        preamble = self._peer_fetch_preamble(
+            identity=identity,
+            topk_shape=(n_tokens, width),
+            step_page_bound=step_page_bound,
+            staging_units=staging_units,
+            step_row_bound=step_row_bound,
+        )
+        if preamble is None:
+            return None, None
+        num_requests, layer_index, prefill_request_ids = preamble
+        device = topk_indices.device
+        token_to_request = self._peer_fetch_token_to_request(identity, device)
+        prefill_request_ids = self._peer_fetch_stage_prefill_ids(
+            device, prefill_request_ids, identity
+        )
+
+        arena = self._arena
+        worker_workspace = isinstance(arena, WorkerStagingWorkspace)
+        fetch_epoch = (
+            arena.begin_event(
+                self._namespace_id, stream_ordered=True, units=staging_units
+            )
+            if worker_workspace
+            else arena.begin_event(self._namespace_id)
+        )
+        partition = arena.current_partition if worker_workspace else 0
+        slot_base = arena.partition_slot_base(partition) if worker_workspace else 0
+        slot_count = (
+            arena.span_pages(partition) if worker_workspace else arena.capacity_pages
+        )
+        row_masks, whole_pages = (
+            self._row_mask_buffer(device, slot_base, slot_count)
+            if session.row_masks
+            else (None, None)
+        )
+        token_rows = bool(getattr(session, "token_rows", False))
+        staging_rows = (
+            self._staging_rows_buffer(device, slot_base, slot_count)
+            if token_rows
+            else None
+        )
+        max_staging_rows = slot_count * storage_block_size if token_rows else 0
+        max_miss_pages = (
+            row_masks.numel()
+            if (token_rows and row_masks is not None)
+            else slot_count
+            if step_page_bound is not None
+            else 0
+        )
+        try:
+            plan_indices, plan_counts = self.persistent_remote_index_buffers(
+                device=device,
+                dtype=torch.int32,
+                topk_shape=(n_tokens, width),
+            )
+            offsets_buf, page_ids_out, total_out = self._fused_plan_buffers(device)
+            offsets_out = offsets_buf[: num_requests + 1]
+            fetch_seq = session.reserve_fetch_seq()
+
+            def _ensure_scratch() -> None:
+                session.ensure_token_publish_scratch(
+                    topk_indices, full_pages_per_request=full_pages_per_request
+                )
+
+            def _launch() -> None:
+                session.publish_and_map_into_for_graph(
+                    topk_indices=topk_indices,
+                    is_remote=is_remote,
+                    is_valid=is_valid,
+                    token_to_request=token_to_request,
+                    prefill_request_ids=prefill_request_ids,
+                    num_requests=num_requests,
+                    fetch_seq=fetch_seq,
+                    layer_index=layer_index,
+                    staging_slot_base=slot_base,
+                    offsets_out=offsets_out,
+                    page_ids_out=page_ids_out,
+                    total_out=total_out,
+                    out_indices=plan_indices,
+                    out_counts=plan_counts,
+                    row_masks_out=row_masks,
+                    full_pages_per_request=full_pages_per_request,
+                    whole_pages_out=whole_pages,
+                    max_miss_pages=max_miss_pages,
+                    staging_rows_out=staging_rows,
+                    max_staging_rows=max_staging_rows,
+                )
+
+            spec = TokenGraphPublishSpec(
+                session=session,
+                ensure_scratch=_ensure_scratch,
+                launch=_launch,
+                stable_tensors=(
+                    prefill_request_ids,
+                    token_to_request,
+                    offsets_out,
+                    page_ids_out,
+                    total_out,
+                    plan_indices,
+                    plan_counts,
+                ),
+                shape_key=(
+                    num_requests,
+                    full_pages_per_request,
+                    int(bool(session.row_masks)),
+                    int(token_rows),
+                ),
+                update_args=(
+                    int(fetch_seq),
+                    int(slot_base),
+                    int(max_miss_pages),
+                    int(page_ids_out.numel()),
+                    0 if row_masks is None else int(row_masks.data_ptr()),
+                    0 if whole_pages is None else int(whole_pages.data_ptr()),
+                    0 if row_masks is None else int(row_masks.numel()),
+                    0 if staging_rows is None else int(staging_rows.data_ptr()),
+                    int(max_staging_rows),
+                ),
+                ext=session._ext,
+            )
+            page_slot_resolver = _PeerFetchPageSlots(
+                namespace_id=self._namespace_id,
+                ordinal_to_request=identity.ordinal_to_request,
+                generation_by_ordinal=identity.generation_by_ordinal,
+                request_page_offsets=offsets_out,
+                logical_page_ids=page_ids_out,
+                total_pages=total_out,
+                staging_slot_base=slot_base,
+                whole_pages=whole_pages if token_rows else None,
+            )
+            prepared = PreparedStagingFetch(
+                staging_cache=self._peer_fetch_staging_cache(storage_block_size),
+                staging_token_indices=self._unsqueezed(plan_indices),
+                staging_token_counts=plan_counts,
+                ticket=_PeerFetchStagingTicket(session, fetch_seq),
+                namespace_id=self._namespace_id,
+                fetch_epoch=fetch_epoch,
+                layer_name=self._layer_name,
+                page_slot_resolver=page_slot_resolver,
+                compact_slots=True,
+                staging_slot_base=slot_base,
+                staging_slot_count=slot_count,
+                staging_partition=partition,
+                consumed_event=self._consumed_event_ring.next(device),
+                row_masks=row_masks,
+                whole_pages=whole_pages,
+                staging_rows=staging_rows,
+                partial_rows=row_masks is not None and full_pages_per_request >= 0,
+            )
+            return prepared, spec
+        except Exception:
             arena.release_event(self._namespace_id, fetch_epoch)
             raise
 
