@@ -262,9 +262,10 @@ class CommandPublisher:
         logger.info("Unified KV command channel: engine core -> %s", address)
 
     def publish(self, kind: str, payload: Any) -> None:
+        topic = kind.encode("utf-8")
         data = pickle.dumps((kind, payload), protocol=pickle.HIGHEST_PROTOCOL)
         with self._lock:
-            self._socket.send(data)
+            self._socket.send_multipart((topic, data))
 
     def close(self) -> None:
         self._socket.close()
@@ -277,11 +278,16 @@ class CommandSubscriber:
         self,
         address: str,
         handler: Callable[[str, Any], None],
+        topics: tuple[str, ...] = (),
     ) -> None:
         self._socket = zmq.Context.instance().socket(zmq.SUB)
         self._socket.setsockopt(zmq.LINGER, 0)
         self._socket.setsockopt(zmq.RCVHWM, 65536)
-        self._socket.setsockopt(zmq.SUBSCRIBE, b"")
+        if topics:
+            for t in topics:
+                self._socket.setsockopt(zmq.SUBSCRIBE, t.encode("utf-8"))
+        else:
+            self._socket.setsockopt(zmq.SUBSCRIBE, b"")
         self._socket.connect(address)
         self._handler = handler
         self._closed = False
@@ -308,11 +314,14 @@ class CommandSubscriber:
                 continue
             while not self._closed:
                 try:
-                    data = self._socket.recv(zmq.NOBLOCK)
+                    frames = self._socket.recv_multipart(zmq.NOBLOCK)
                 except zmq.Again:
                     break
                 except zmq.ZMQError:
                     return
+                if not frames:
+                    continue
+                data = frames[-1]
                 try:
                     kind, payload = pickle.loads(data)
                     self._handler(kind, payload)

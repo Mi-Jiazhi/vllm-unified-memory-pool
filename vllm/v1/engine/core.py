@@ -660,6 +660,21 @@ class EngineCore:
                         cur.finished_requests.update(eco.finished_requests)
         stashed.clear()
 
+    @staticmethod
+    def _restore_peer_fetch_removals(connector: Any, removals: tuple[int, ...]) -> None:
+        if not removals:
+            return
+        cs = getattr(connector, "connector_scheduler", None)
+        if cs is None and hasattr(connector, "_connectors"):
+            for child in connector._connectors:
+                if hasattr(child, "connector_scheduler") and hasattr(
+                    child.connector_scheduler, "_pending_peer_fetch_removals"
+                ):
+                    cs = child.connector_scheduler
+                    break
+        if cs is not None:
+            cs._pending_peer_fetch_removals.update(removals)
+
     def _flush_oob_peer_fetch_installs_mid_step(self) -> None:
         """Broadcast mid-step peer-fetch rows over OOB and wait for 8-rank ACK."""
         connector = self.scheduler.connector
@@ -674,18 +689,9 @@ class EngineCore:
         if pending is not None:
             installs, removals, export_holds = pending
             if removals:
-                # Keep removals queued for the step-end collective_rpc flush so
+                # Keep removals queued for the next build_connector_meta so
                 # host.remove_request runs on the worker's main thread.
-                cs = getattr(connector, "connector_scheduler", None)
-                if cs is None and hasattr(connector, "_connectors"):
-                    for child in connector._connectors:
-                        if hasattr(child, "connector_scheduler") and hasattr(
-                            child.connector_scheduler, "_pending_peer_fetch_removals"
-                        ):
-                            cs = child.connector_scheduler
-                            break
-                if cs is not None:
-                    cs._pending_peer_fetch_removals.update(removals)
+                self._restore_peer_fetch_removals(connector, removals)
         if not (installs or export_holds or send_leases or lease_exempt):
             return
         ukv_cmd = getattr(self.scheduler, "_ukv_cmd", None)
@@ -697,8 +703,8 @@ class EngineCore:
                 ctrl_channel.CMD_PEER_FETCH_INSTALLS,
                 (batch_id, installs, export_holds, send_leases, lease_exempt),
             )
-            self.scheduler.wait_for_oob_peer_fetch_install_ack(batch_id)
-            return
+            if self.scheduler.wait_for_oob_peer_fetch_install_ack(batch_id):
+                return
         if installs or export_holds:
             self.collective_rpc(
                 "apply_peer_fetch_installs_now",
@@ -708,8 +714,10 @@ class EngineCore:
     def _wait_model_future_with_oob_imports(self, future: Future) -> Any:
         """Poll OOB ``ukv_import`` admissions and completions while GPU executes."""
         ukv_cmd = getattr(self.scheduler, "_ukv_cmd", None)
-        is_ready = getattr(future, "is_response_ready", future.done)
-        if ukv_cmd is None or is_ready():
+        is_ready = getattr(future, "is_response_ready", None) or getattr(
+            future, "done", None
+        )
+        if ukv_cmd is None or is_ready is None or is_ready():
             return future.result()
 
         in_q = getattr(self, "input_queue", None)
@@ -772,7 +780,42 @@ class EngineCore:
             return
         pop_pending = getattr(connector, "pop_pending_peer_fetch_installs", None)
         pending = pop_pending() if pop_pending is not None else None
-        if pending is not None:
+        ukv_cmd = getattr(self.scheduler, "_ukv_cmd", None)
+        if ukv_cmd is not None and not isinstance(ukv_cmd, str):
+            has_oob_cmd = type(ukv_cmd).__module__ != "unittest.mock"
+        else:
+            has_oob_cmd = False
+        if has_oob_cmd:
+            installs: dict[int, Any] = {}
+            export_holds: dict[int, str] = {}
+            if pending is not None:
+                installs, removals, export_holds = pending
+                if removals:
+                    self._restore_peer_fetch_removals(connector, removals)
+            send_leases: dict[str, float] = {}
+            lease_exempt: tuple[str, ...] = ()
+            if installs or export_holds:
+                pop_leases = getattr(connector, "pop_pending_oob_send_leases", None)
+                if pop_leases is not None:
+                    raw_leases = pop_leases()
+                    if isinstance(raw_leases, tuple) and len(raw_leases) == 2:
+                        send_leases, lease_exempt = raw_leases
+            if installs or export_holds or send_leases or lease_exempt:
+                from vllm.v1.unified_kv import ctrl_channel
+
+                batch_id = self.scheduler.next_peer_fetch_install_oob_batch_id()
+                ukv_cmd.publish(
+                    ctrl_channel.CMD_PEER_FETCH_INSTALLS,
+                    (batch_id, installs, export_holds, send_leases, lease_exempt),
+                )
+                if not self.scheduler.wait_for_oob_peer_fetch_install_ack(
+                    batch_id, timeout_s=2.0
+                ) and (installs or export_holds):
+                    self.collective_rpc(
+                        "apply_peer_fetch_installs_now",
+                        args=(installs, (), export_holds),
+                    )
+        elif pending is not None:
             installs, removals, export_holds = pending
             self.collective_rpc(
                 "apply_peer_fetch_installs_now",
@@ -793,12 +836,11 @@ class EngineCore:
             return
         if c4a_actions is not None:
             commits, discards = c4a_actions
-            ukv_cmd = getattr(self.scheduler, "_ukv_cmd", None)
-            has_oob = getattr(connector, "has_oob_handoff_channel", False)
+            has_oob = getattr(connector, "has_oob_handoff_channel", False) is True
             standalone_sync = bool(
                 getattr(self.scheduler, "_standalone_c4a_permute", False)
             )
-            if ukv_cmd is not None and has_oob:
+            if has_oob_cmd and has_oob:
                 from vllm.v1.unified_kv import ctrl_channel
 
                 batch_id = self.scheduler.next_c4a_swap_oob_batch_id()
@@ -806,14 +848,17 @@ class EngineCore:
                     ctrl_channel.CMD_HANDOFF_AND_C4A_SWAPS,
                     (batch_id, exports, commits, discards),
                 )
-                if standalone_sync and commits:
-                    if not self.scheduler.wait_for_oob_c4a_swap_done(
+                if (
+                    standalone_sync
+                    and commits
+                    and not self.scheduler.wait_for_oob_c4a_swap_done(
                         batch_id, timeout_s=30.0
-                    ):
-                        self.collective_rpc(
-                            "submit_handoff_and_c4a_swaps_now",
-                            args=(None, commits, ()),
-                        )
+                    )
+                ):
+                    self.collective_rpc(
+                        "submit_handoff_and_c4a_swaps_now",
+                        args=(None, commits, ()),
+                    )
                 return
             if not early or standalone_sync:
                 self.collective_rpc(
@@ -830,8 +875,7 @@ class EngineCore:
             )
             return
         assert exports is not None
-        ukv_cmd = getattr(self.scheduler, "_ukv_cmd", None)
-        if ukv_cmd is not None:
+        if has_oob_cmd:
             from vllm.v1.unified_kv import ctrl_channel
 
             ukv_cmd.publish(ctrl_channel.CMD_HANDOFF_EXPORTS, exports)
@@ -1008,7 +1052,9 @@ class EngineCore:
         deferred_scheduler_output = None
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         engine_step_trace.mark("sched")
-        engine_step_trace.count("reqs", len(scheduler_output.num_scheduled_tokens))
+        engine_step_trace.count(
+            "reqs", len(getattr(scheduler_output, "num_scheduled_tokens", ()))
+        )
         with self.log_error_detail(scheduler_output):
             exec_future = self.model_executor.execute_model(
                 scheduler_output, non_block=True

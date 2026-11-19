@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for P2-Import v2: source-side C4A permutation + 0-token handoff + OOB cut-through."""
+"""Tests for P2-Import v2: source C4A permute + 0-token handoff + OOB cut-through."""
 
 from __future__ import annotations
 
@@ -10,14 +10,11 @@ import time
 from collections import deque
 from concurrent.futures import Future
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
-import msgspec
 import numpy as np
 import pytest
 import torch
 
-from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.kv_connector.unit import utils as connector_utils
 from tests.v1.unified_kv.test_c4a_permutation_manager import (
     BLOCK_SIZE,
@@ -26,8 +23,10 @@ from tests.v1.unified_kv.test_c4a_permutation_manager import (
     _admit,
     _manager,
     _random_warm,
-    _request as _c4a_request,
     _rows,
+)
+from tests.v1.unified_kv.test_c4a_permutation_manager import (
+    _request as _c4a_request,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import LoadSpec
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler import (
@@ -46,7 +45,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
     NixlPullConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import ReadSpec
-from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCore, EngineCoreRequestType
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -72,12 +70,19 @@ from vllm.v1.unified_kv.import_handoff import (
     UKV_IMPORT_PARAM,
     imported_c4a_bundle_frames,
     imported_warm_pages,
-    is_unified_kv_import,
 )
-from vllm.v1.unified_kv.warm_metadata import UnifiedKVWarmRelease
 
 LAYER = "model.layers.2.attn"
 PROMPT = 130
+
+
+@pytest.fixture(autouse=True)
+def _test_env_setup(monkeypatch):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+
+    init_none_hash(sha256)
+    monkeypatch.setenv("UNIFIED_KV_CONSERVE_POOL", "0")
 
 
 def _geometry():
@@ -155,9 +160,7 @@ def test_connector_fixes_declined_load_and_ttl_and_lookup():
     mc._unfinished_request_ids = set()
     mc._block_size = 256
     mc._min_uncomputed_producer_tokens = 4
-    mc._unfinished_requests = {
-        "req-1": (SimpleNamespace(block_hashes=[]), ([1, 2],))
-    }
+    mc._unfinished_requests = {"req-1": (SimpleNamespace(block_hashes=[]), ([1, 2],))}
     mc.load_specs = {
         "req-1": LoadSpec(
             vllm_cached_tokens=0, kvpool_cached_tokens=512, can_load=False
@@ -281,12 +284,11 @@ def test_mtp_lookahead_stripping_and_deduplicated_packed_frame_read():
         [7, 8, 9, 10],
         [7, 8, 9, 10],
     )
+    # Patch _producer_layer_geometry in base_scheduler module
+    import vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler as bs_mod
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlConnectorMetadata,
     )
-
-    # Patch _producer_layer_geometry in base_scheduler module
-    import vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler as bs_mod
 
     orig_geom = bs_mod._producer_layer_geometry
     bs_mod._producer_layer_geometry = lambda s: s._producer_layer_geometry_cache
@@ -311,7 +313,7 @@ def test_mtp_lookahead_stripping_and_deduplicated_packed_frame_read():
         get_engine_info=lambda eid: SimpleNamespace(
             remote_block_size=64, remote_physical_blocks_per_logical=1
         ),
-         block_size_ratio=lambda rbs: 1,
+        block_size_ratio=lambda rbs: 1,
     )
     pw._is_hma_required = True
     pw._has_mamba = False
@@ -368,7 +370,7 @@ def test_zero_token_import_completes_without_forward_and_bypasses_waiting(monkey
     # returns full kv_transfer_params without needing MLA KV groups on toy config.
     conn_sched = scheduler.connector.connector_scheduler
     conn_sched._build_unified_kv_producer_handoff = lambda req, bids: (
-        warm_metadata. coerce_handoff(req)
+        warm_metadata.coerce_handoff(req)
         if hasattr(warm_metadata, "coerce_handoff")
         else None
     )
@@ -502,9 +504,7 @@ def test_source_side_c4a_permutation_homomorphic_import_and_40pct_reclaim(
     )
     off_a, off_b, sb = build_slot_swap_offsets(plan_p3, spec_p3, regions)
     swap_packed_slots(storage_p3, off_a, off_b, sb)
-    mgr_p3.permute_unified_kv_pages(
-        req_p3, plan_p3, key_mode="evict", defer_keys=False
-    )
+    mgr_p3.permute_unified_kv_pages(req_p3, plan_p3, key_mode="evict", defer_keys=False)
 
     # 2) Co-located P1 allocates fresh homogeneous blocks [L_0 .. L_{num_pages-1}]
     mgr_p1 = _manager(monkeypatch, caching=False, num_blocks=64)
@@ -535,9 +535,7 @@ def test_source_side_c4a_permutation_homomorphic_import_and_40pct_reclaim(
 
     # 4) P1 runs ONLY CPU-side homomorphic permute_unified_kv_pages (ZERO GPU swap!)
     plan_p1 = plan_c4a_permutation(warm_by_layer, num_pages, first_private_page=0)
-    mgr_p1.permute_unified_kv_pages(
-        req_p1, plan_p1, key_mode="evict", defer_keys=False
-    )
+    mgr_p1.permute_unified_kv_pages(req_p1, plan_p1, key_mode="evict", defer_keys=False)
 
     # 5) Verify every (layer, logical_page) in P1's block table points to exact bytes!
     p1_rows = _rows(mgr_p1, "req-imp")[:NUM_LAYERS]
@@ -550,15 +548,19 @@ def test_source_side_c4a_permutation_homomorphic_import_and_40pct_reclaim(
                 f"Byte mismatch on P1 at layer {l_idx}, page {p}"
             )
 
-    # 6) Simulate D sending WARM_DONE for all warm pages -> verify P1 reclaims ~40% whole blocks!
+    # 6) Simulate D sending WARM_DONE -> verify P1 reclaims ~40% whole blocks!
     bundled_mgrs = mgr_p1.coordinator._bundled_managers()
     pages_by_group = {
-        mgr.kv_cache_group_id: tuple(int(x) for x in warm_by_layer[LAYERS[idx]].tolist())
+        mgr.kv_cache_group_id: tuple(
+            int(x) for x in warm_by_layer[LAYERS[idx]].tolist()
+        )
         for idx, mgr in enumerate(bundled_mgrs)
     }
     mgr_p1.release_unified_kv_pages("req-imp", pages_by_group)
     reclaimed = mgr_p1.block_pool.get_num_free_blocks() - free_before_reclaim
-    assert reclaimed >= 7, f"Expected ~8/20 (40%) whole blocks reclaimed, got {reclaimed}"
+    assert reclaimed >= 7, (
+        f"Expected ~8/20 (40%) whole blocks reclaimed, got {reclaimed}"
+    )
 
 
 def test_engine_core_mid_step_oob_cutthrough():
@@ -755,3 +757,65 @@ def test_poll_late_recv_preserves_done_sending_notifications():
     assert not get_finished_called
     assert done_recv == {"imp-recv"}
     assert bad_blocks == set()
+
+
+def test_step_end_flush_pending_peer_fetch_installs_uses_oob_and_retains_removals():
+    """Verify WP-P1: step-end _flush_pending_peer_fetch_installs publishes
+    CMD_PEER_FETCH_INSTALLS over OOB, preserves removals for main-thread
+    build_connector_meta, and never calls blocking collective_rpc."""
+    from vllm.v1.engine.core import EngineCore
+    from vllm.v1.unified_kv import ctrl_channel
+
+    cs = SimpleNamespace(_pending_peer_fetch_removals=set())
+    connector = SimpleNamespace(
+        connector_scheduler=cs,
+        unified_kv_early_peer_fetch_install="1",
+        has_oob_handoff_channel=True,
+        pop_pending_peer_fetch_installs=lambda: (
+            {101: [[1, 2]]},
+            (55, 56),
+            {101: "req-imp-101"},
+        ),
+        pop_pending_oob_send_leases=lambda: ({"req-imp-101": 1234.5}, ("req-imp-101",)),
+        pop_pending_c4a_permute_actions=lambda: None,
+        pop_pending_handoff_exports=lambda: None,
+    )
+    published: list[tuple[str, object]] = []
+    acked_batches: list[int] = []
+
+    class _FakeCmd:
+        def publish(self, kind, payload):
+            published.append((kind, payload))
+
+    def _ack(bid: int, timeout_s: float = 2.0) -> bool:
+        acked_batches.append(bid)
+        return True
+
+    ec = object.__new__(EngineCore)
+    ec._handoff_export_submits = deque()
+    ec.scheduler = SimpleNamespace(
+        connector=connector,
+        _ukv_cmd=_FakeCmd(),
+        next_peer_fetch_install_oob_batch_id=lambda: 9,
+        wait_for_oob_peer_fetch_install_ack=_ack,
+    )
+    rpc_calls: list[tuple] = []
+    ec.collective_rpc = lambda *a, **kw: rpc_calls.append((a, kw))  # type: ignore[method-assign]
+
+    ec._flush_pending_peer_fetch_installs()
+
+    assert rpc_calls == []
+    assert acked_batches == [9]
+    assert cs._pending_peer_fetch_removals == {55, 56}
+    assert published == [
+        (
+            ctrl_channel.CMD_PEER_FETCH_INSTALLS,
+            (
+                9,
+                {101: [[1, 2]]},
+                {101: "req-imp-101"},
+                {"req-imp-101": 1234.5},
+                ("req-imp-101",),
+            ),
+        )
+    ]

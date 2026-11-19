@@ -2013,6 +2013,11 @@ class MooncakeStoreWorker:
             self._cmd_subscriber = ctrl_channel.CommandSubscriber(
                 ctrl_channel.cmd_channel_address(self._vllm_config),
                 self._handle_oob_command,
+                topics=(
+                    ctrl_channel.CMD_HANDOFF_EXPORTS,
+                    ctrl_channel.CMD_HANDOFF_AND_C4A_SWAPS,
+                    ctrl_channel.CMD_STORE_LOADS,
+                ),
             )
 
     def _layer_slices(

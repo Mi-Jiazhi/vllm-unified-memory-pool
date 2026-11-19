@@ -417,6 +417,31 @@ class Scheduler(SchedulerInterface):
             unified_kv_config.load_lookahead_min_free_blocks
         )
         self._post_dispatch_items = post_dispatch_items(unified_kv_config)
+        kv_tc = self.vllm_config.kv_transfer_config
+        is_consumer_only = bool(
+            kv_tc is not None and kv_tc.is_kv_consumer and not kv_tc.is_kv_producer
+        )
+        self._max_new_reqs_per_decode_step = (
+            int(os.environ.get("UNIFIED_KV_MAX_NEW_REQS_PER_DECODE_STEP", "0"))
+            if is_consumer_only
+            else 0
+        )
+        spec_uses_full_prompt = bool(
+            speculative_config is not None
+            and (
+                speculative_config.method in ("ngram", "suffix", "custom_class")
+                or speculative_config.use_ngram_gpu()
+            )
+        )
+        self._can_trim_decode_prompt_ids = bool(
+            is_consumer_only
+            and os.environ.get("UNIFIED_KV_TRIM_DECODE_PROMPT_IDS", "0") == "1"
+            and not vllm_config.use_v2_model_runner
+            and not vllm_config.model_config.uses_mrope
+            and getattr(vllm_config.model_config, "uses_xdrope_dim", 0) == 0
+            and not getattr(vllm_config.model_config, "logits_processors", None)
+            and not spec_uses_full_prompt
+        )
         # A producer's handoff and C4A permutation need the warm top-k of the
         # last prompt token, which the sparse indexer records for prefill rows
         # only; the worker takes a chunk this short for a decode row.
@@ -1460,6 +1485,17 @@ class Scheduler(SchedulerInterface):
                     step_skipped_waiting.prepend_request(request)
                     continue
 
+                if (
+                    self._max_new_reqs_per_decode_step > 0
+                    and scheduled_running_reqs
+                    and len(scheduled_new_reqs) + len(scheduled_resumed_reqs)
+                    >= self._max_new_reqs_per_decode_step
+                    and request.num_computed_tokens > 0
+                ):
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
                 num_external_computed_tokens = 0
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
@@ -1640,6 +1676,15 @@ class Scheduler(SchedulerInterface):
                     ukv_stop = "defer"
                     break
                 else:
+                    if (
+                        self._max_new_reqs_per_decode_step > 0
+                        and scheduled_running_reqs
+                        and len(scheduled_new_reqs) + len(scheduled_resumed_reqs)
+                        >= self._max_new_reqs_per_decode_step
+                    ):
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
                     # Number of tokens to be scheduled.
                     # We use `request.num_tokens` instead of
                     # `request.num_prompt_tokens` to consider the resumed
@@ -2037,7 +2082,7 @@ class Scheduler(SchedulerInterface):
             ]
         else:
             new_reqs_data = [
-                NewRequestData.from_request(
+                self._make_new_request_data(
                     req, req_to_new_blocks[req.request_id].get_block_ids()
                 )
                 for req in scheduled_new_reqs
@@ -2151,6 +2196,45 @@ class Scheduler(SchedulerInterface):
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         return scheduler_output
+
+    def _make_new_request_data(
+        self,
+        request: Request,
+        block_ids: tuple[list[int], ...],
+    ) -> NewRequestData:
+        if getattr(self, "_can_trim_decode_prompt_ids", False):
+            prompt_ids = request.prompt_token_ids
+            sp = request.sampling_params
+            if (
+                prompt_ids is not None
+                and len(prompt_ids) > 1
+                and request.num_computed_tokens >= len(prompt_ids) - 1
+                and request.prompt_embeds is None
+                and request.prompt_is_token_ids is None
+                and not request.mm_features
+                and request.pooling_params is None
+                and (
+                    sp is None
+                    or (
+                        sp.prompt_logprobs is None
+                        and sp.repetition_penalty == 1.0
+                        and sp.frequency_penalty == 0.0
+                        and sp.presence_penalty == 0.0
+                        and getattr(sp, "thinking_token_budget", None) is None
+                        and not getattr(sp, "extra_args", None)
+                        and not getattr(sp, "logits_processors", None)
+                    )
+                )
+            ):
+                offset = min(request.num_computed_tokens, len(prompt_ids) - 1)
+                if offset > 0:
+                    return NewRequestData.from_request(
+                        request,
+                        block_ids,
+                        prompt_token_ids=prompt_ids[offset:],
+                        prompt_token_ids_offset=offset,
+                    )
+        return NewRequestData.from_request(request, block_ids)
 
     def _record_unified_kv_admission_runtime(self, name: str, count: int = 1) -> None:
         self._unified_kv_admission_runtime[name] = (
@@ -5752,26 +5836,56 @@ class Scheduler(SchedulerInterface):
                 if group_id < 0 or group_id >= len(groups):
                     warm_ok = False
                     break
-                warm_pages: set[int] = set()
-                for layer_name in groups[group_id].layer_names:
-                    layer_warm = handoff.warm_pages_by_layer.get(layer_name)
-                    if layer_warm is None:
-                        warm_ok = False
-                        break
-                    warm_pages.update(layer_warm)
-                if not warm_ok or not set(page_ids) <= warm_pages:
-                    warm_ok = False
-                    break
+                group_layers = groups[group_id].layer_names
                 modes = {
                     handoff.transfer_mode_by_layer[layer_name]
-                    for layer_name in groups[group_id].layer_names
+                    for layer_name in group_layers
+                    if layer_name in handoff.transfer_mode_by_layer
                 }
-                owned_pages = set(decode_owned_pages_by_group.get(group_id, ()))
-                if owned_pages - set(page_ids):
-                    warm_ok = False
-                    break
+                if len(modes) != 1 or any(
+                    layer_name not in handoff.warm_pages_by_layer
+                    for layer_name in group_layers
+                ):
+                    warm_pages: set[int] = set()
+                    for layer_name in group_layers:
+                        layer_warm = handoff.warm_pages_by_layer.get(layer_name)
+                        if layer_warm is None:
+                            warm_ok = False
+                            break
+                        warm_pages.update(layer_warm)
+                    if not warm_ok or not set(page_ids) <= warm_pages:
+                        warm_ok = False
+                        break
+                    modes = {
+                        handoff.transfer_mode_by_layer[layer_name]
+                        for layer_name in group_layers
+                    }
+                else:
+                    mode = next(iter(modes))
+                    rep_layer = group_layers[0]
+                    rep_warm = handoff.warm_pages_by_layer[rep_layer]
+                    if mode == "full" and len(
+                        rep_warm
+                    ) == handoff.logical_page_count_by_layer.get(rep_layer, -1):
+                        n_pages = len(rep_warm)
+                        if page_ids and (min(page_ids) < 0 or max(page_ids) >= n_pages):
+                            warm_ok = False
+                            break
+                    elif len(group_layers) == 1:
+                        warm_set = set(rep_warm)
+                        if not set(page_ids) <= warm_set:
+                            warm_ok = False
+                            break
+                    else:
+                        warm_pages = set()
+                        for layer_name in group_layers:
+                            warm_pages.update(handoff.warm_pages_by_layer[layer_name])
+                        if not set(page_ids) <= warm_pages:
+                            warm_ok = False
+                            break
+                owned_pages = decode_owned_pages_by_group.get(group_id, ())
                 if "partial" in modes:
-                    if owned_pages != set(page_ids):
+                    if owned_pages != page_ids and set(owned_pages) != set(page_ids):
                         warm_ok = False
                         break
                 elif owned_pages:
@@ -5855,8 +5969,10 @@ class Scheduler(SchedulerInterface):
             is_affected = False
             marked_invalid_block = False
             req_id = request.request_id
-            # TODO (davidb): add support for hybrid memory allocator
-            (req_block_ids,) = self.kv_cache_manager.get_block_ids(req_id)
+            all_group_blocks = self.kv_cache_manager.get_block_ids(req_id)
+            if not all_group_blocks:
+                continue
+            req_block_ids = all_group_blocks[0]
             # We iterate only over blocks that may contain externally computed
             # tokens
             req_num_computed_tokens = (

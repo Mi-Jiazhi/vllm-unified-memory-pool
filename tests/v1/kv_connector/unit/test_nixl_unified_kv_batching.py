@@ -885,7 +885,8 @@ def _admission_result(**overrides) -> AdmissionResult:
     return AdmissionResult(**fields)
 
 
-def test_nixl_worker_binds_commands_drains_results_and_advances_step():
+def test_nixl_worker_binds_commands_drains_results_and_advances_step(monkeypatch):
+    monkeypatch.setenv("UNIFIED_KV_CONSERVE_POOL", "0")
     worker = object.__new__(NixlBaseConnectorWorker)
     command = _free_target_command()
 
@@ -969,7 +970,8 @@ def test_nixl_worker_drops_stale_candidate_by_generation():
     assert len(worker._unified_kv_staged_candidates) == 1
 
 
-def test_nixl_worker_rejects_victim_commands():
+def test_nixl_worker_rejects_victim_commands(monkeypatch):
+    monkeypatch.setenv("UNIFIED_KV_CONSERVE_POOL", "0")
     worker = object.__new__(NixlBaseConnectorWorker)
     command = _free_target_command(
         victim_logical_page_id=1,
@@ -1648,3 +1650,274 @@ def test_bg_warm_pull_thread_defers_c4a_must_wait_until_swap_ready(monkeypatch):
         if worker._bg_warm_pull is not None:
             worker._bg_warm_pull.shutdown()
             worker._bg_warm_pull = None
+
+
+def test_bg_warm_pull_thread_submit_build_off_thread_with_c4a_barrier(monkeypatch):
+    """Verify WP-D2: _read_static_warm_blocks with _NIXL_BG_BUILD_DESCS=True
+    builds descriptors off-thread and enforces c4a_must_wait two-wave barrier."""
+    import time
+    from collections import defaultdict
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_worker
+    from vllm.v1.unified_kv import warm_pins
+
+    monkeypatch.setattr(pull_worker, "_NIXL_BG_PULL_THREAD", True)
+    monkeypatch.setattr(pull_worker, "_NIXL_BG_BUILD_DESCS", True)
+    monkeypatch.setattr(pull_worker, "_WARM_WHOLE_FRAME_GROUPS", True)
+    monkeypatch.setattr(pull_worker, "_WARM_FRAME_CHUNK", 2)
+    monkeypatch.setattr(pull_worker, "_WARM_READ_CHUNK", 2)
+    monkeypatch.setattr(pull_worker, "_WARM_MAX_INFLIGHT_HANDLES", 2)
+
+    wrapper = _PieceWrapper()
+    worker = _piece_worker(wrapper, None)
+    worker._nixl_lock = pull_worker.threading.RLock()
+    worker._c4a_shm_lock = pull_worker.threading.Lock()
+    worker._archive = None
+    worker._peer_fetch_negotiator = SimpleNamespace(shutdown=lambda: None)
+    worker.world_size = 4
+    worker.tp_rank = 0
+    worker.block_size = 256
+    worker.engine_id = "engD"
+    worker.transfer_topo = SimpleNamespace(
+        get_engine_info=lambda eid: SimpleNamespace(remote_tp_size=4)
+    )
+    worker.local_packed_layer_xfer_handle = 100
+    worker.remote_packed_layer_xfer_handles = {"engP": {0: 200}}
+    worker.src_xfer_handles_by_block_size = {256: 900}
+    worker.dst_xfer_side_handles = {"engP": {0: 999}}
+    worker._packed_stride_matches = {"engP": True}
+    reg_g0 = SimpleNamespace(
+        region_ordinal=0,
+        num_blocks=1000,
+        layer_offset_bytes=0,
+        frame_stride_bytes=157248,
+    )
+    reg_c4a = SimpleNamespace(
+        region_ordinal=1,
+        num_blocks=1000,
+        layer_offset_bytes=8640,
+        frame_stride_bytes=157248,
+    )
+    worker.local_packed_layer_regions = {"l0": reg_g0, "csa": reg_c4a}
+    worker.remote_packed_layer_regions = {"engP": {0: {"l0": reg_g0, "csa": reg_c4a}}}
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(layer_names=["l0"]),
+            SimpleNamespace(layer_names=["csa"]),
+        ]
+    )
+    worker._recving_transfers = defaultdict(list)
+    worker._pending_warm_releases = {}
+    swap_ready = [False]
+    worker._is_producer_c4a_swap_ready = lambda eid, r, pfid: swap_ready[0]
+
+    meta = SimpleNamespace(
+        remote=SimpleNamespace(engine_id="engP", request_id="r2", prefill_request_id=8),
+        request_generation=3,
+        handoff_epoch=1,
+        c4a_swap_pending=True,
+        static_warm_transfers=(
+            SimpleNamespace(
+                namespace_id=0,
+                transfer_mode="full",
+                source_block_ids=(10, 11, 12),
+                target_block_ids=(50, 51, 52),
+                logical_page_ids=(0, 1, 2),
+            ),
+            SimpleNamespace(
+                namespace_id=1,
+                transfer_mode="partial",
+                source_block_ids=(20, 21),
+                target_block_ids=(60, 61),
+                logical_page_ids=(0, 4),
+            ),
+        ),
+    )
+
+    try:
+        worker._read_static_warm_blocks("req_bg_build", meta)
+        assert warm_pins.warm_pin_groups(1).get(("req_bg_build", 3)) == (0, 4)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with worker._nixl_lock:
+                for h in list(wrapper.states):
+                    wrapper.states[h] = "DONE"
+                if len(wrapper.posted) >= 2:
+                    break
+            time.sleep(0.002)
+
+        time.sleep(0.01)
+        assert wrapper.posted == [([50, 51], [10, 11]), ([52], [12])]
+        assert worker._pop_done_transfers(worker._recving_transfers) == set()
+
+        swap_ready[0] = True
+        done: set[str] = set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and "req_bg_build" not in done:
+            with worker._nixl_lock:
+                for h in list(wrapper.states):
+                    wrapper.states[h] = "DONE"
+            done |= worker._pop_done_transfers(worker._recving_transfers)
+            time.sleep(0.002)
+
+        assert done == {"req_bg_build"}
+        assert wrapper.posted == [
+            ([50, 51], [10, 11]),
+            ([52], [12]),
+            ([1060, 1061], [1020, 1021]),
+        ]
+    finally:
+        warm_pins.release_warm_pins("req_bg_build")
+        if worker._bg_warm_pull is not None:
+            worker._bg_warm_pull.shutdown()
+            worker._bg_warm_pull = None
+
+
+def test_decode_trimmed_prompt_ids_and_o1_condense(monkeypatch):
+    """Verify WP-D1 & WP-D3: Scheduler trims NewRequestData prompt_token_ids
+    only under strict safety guards, and InputBatch add_request / condense /
+    swap_states preserve exact tail prompt + output token IDs in O(1)."""
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.sample.logits_processor import LogitsProcessors
+    from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
+
+    sched = object.__new__(Scheduler)
+    sched._can_trim_decode_prompt_ids = True
+
+    long_prompt = list(range(100, 100 + 4096))
+    req_safe = SimpleNamespace(
+        request_id="r_safe",
+        prompt_token_ids=long_prompt,
+        mm_features=[],
+        sampling_params=SamplingParams(temperature=0.6, max_tokens=32),
+        pooling_params=None,
+        num_computed_tokens=4095,
+        lora_request=None,
+        prompt_embeds=None,
+        prompt_is_token_ids=None,
+        request_generation=2,
+    )
+    nrd = sched._make_new_request_data(req_safe, ([1, 2],))
+    assert nrd.prompt_token_ids == [100 + 4095]
+    assert nrd.prompt_token_ids_offset == 4095
+
+    # Repetition penalty != 1.0 must disable trimming
+    req_pen = SimpleNamespace(
+        **{
+            **req_safe.__dict__,
+            "request_id": "r_pen",
+            "sampling_params": SamplingParams(repetition_penalty=1.1, max_tokens=32),
+        }
+    )
+    nrd_pen = sched._make_new_request_data(req_pen, ([3, 4],))
+    assert nrd_pen.prompt_token_ids == long_prompt
+    assert nrd_pen.prompt_token_ids_offset == 0
+
+    # InputBatch add_request + condense + swap_states verification
+    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    batch = InputBatch(
+        max_num_reqs=8,
+        max_model_len=8192,
+        max_num_batched_tokens=64,
+        device=dev,
+        vocab_size=32000,
+        block_sizes=[256],
+        kernel_block_sizes=[256],
+        logitsprocs=LogitsProcessors(),
+    )
+
+    st0 = CachedRequestState(
+        req_id="r0_short",
+        prompt_token_ids=[999],
+        mm_features=[],
+        sampling_params=SamplingParams(temperature=0.6, max_tokens=16),
+        generator=None,
+        block_ids=([10] * 16,),
+        num_computed_tokens=4095,
+        output_token_ids=[5001, 5002],
+        prompt_token_ids_offset=4095,
+    )
+    st1 = CachedRequestState(
+        req_id="r1_steady",
+        prompt_token_ids=nrd.prompt_token_ids,
+        mm_features=[],
+        sampling_params=nrd.sampling_params,
+        generator=None,
+        block_ids=([20] * 17,),
+        num_computed_tokens=4095,
+        output_token_ids=[6001, 6002, 6003],
+        prompt_token_ids_offset=nrd.prompt_token_ids_offset,
+    )
+    assert st1.num_prompt_tokens == 4096
+    assert st1.num_tokens == 4099
+    assert st1.get_token_id(4095) == 100 + 4095
+    assert st1.get_token_id(4096) == 6001
+    assert st1.get_token_id(4098) == 6003
+
+    batch.add_request(st0)
+    batch.add_request(st1)
+    assert int(batch.num_prompt_tokens[1]) == 4096
+    assert int(batch.token_ids_cpu[1, 4095]) == 100 + 4095
+    assert list(batch.token_ids_cpu[1, 4096:4099]) == [6001, 6002, 6003]
+
+    # Remove r0_short and condense r1_steady into row 0 in O(1)
+    batch.remove_request("r0_short")
+    batch.condense()
+    assert batch.req_ids == ["r1_steady"]
+    assert int(batch.num_prompt_tokens[0]) == 4096
+    assert int(batch.prompt_token_ids_offset_cpu[0]) == 4095
+    assert int(batch.token_ids_cpu[0, 4095]) == 100 + 4095
+    assert list(batch.token_ids_cpu[0, 4096:4099]) == [6001, 6002, 6003]
+    assert list(batch.is_token_ids[0, 4095:4099]) == [True, True, True, True]
+
+
+def test_unified_kv_rows_stable_allows_pure_append_and_blocks_condense_or_reorder():
+    """Verify WP-D4: _unified_kv_rows_stable stays True when newly admitted
+    single-token handoffs append strictly at the end of InputBatch without
+    row removals or reorder_batch_threshold splits, and returns False otherwise."""
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+    runner = object.__new__(GPUModelRunner)
+    runner._pp_phase_batches = ()
+    runner.reorder_batch_threshold = 1
+    runner.requests = {"r0": object(), "r1": object()}
+    runner.input_batch = SimpleNamespace(
+        req_id_to_index={"r0": 0, "r1": 1},
+        batch_update_builder=SimpleNamespace(has_removed=lambda: False),
+    )
+
+    def _sched_out(**overrides):
+        base = dict(
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+            request_error_ids=set(),
+            scheduled_cached_reqs=SimpleNamespace(resumed_req_ids=set()),
+            ukv_swap_out_cmds={},
+            ukv_swap_in_cmds={},
+            scheduled_new_reqs=[SimpleNamespace(req_id="r_new")],
+            num_scheduled_tokens={"r0": 3, "r1": 3, "r_new": 1},
+            scheduled_spec_decode_tokens={"r0": [10, 11], "r1": [12, 13]},
+        )
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    # Pure append of 1-token handoff onto steady MTP decode batch -> stable!
+    assert runner._unified_kv_rows_stable(_sched_out()) is True
+
+    # Pending removed slot -> new_req fills gap or condense shifts rows -> False!
+    runner.input_batch.batch_update_builder = SimpleNamespace(has_removed=lambda: True)
+    assert runner._unified_kv_rows_stable(_sched_out()) is False
+    runner.input_batch.batch_update_builder = SimpleNamespace(has_removed=lambda: False)
+
+    # Multi-token prefill new_req exceeding reorder_batch_threshold=1 -> False!
+    assert (
+        runner._unified_kv_rows_stable(
+            _sched_out(num_scheduled_tokens={"r0": 3, "r1": 3, "r_new": 2})
+        )
+        is False
+    )
+
+    # Finished request -> False!
+    assert runner._unified_kv_rows_stable(_sched_out(finished_req_ids={"r0"})) is False

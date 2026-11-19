@@ -7,6 +7,8 @@ from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from collections.abc import Sequence
 
+import numpy as np
+
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool, BlockPoolNamespace
@@ -646,12 +648,29 @@ class SingleTypeKVCacheManager(ABC):
         """Validate a logical-page release without changing manager state."""
         if request_id not in self.req_to_blocks:
             raise KeyError(f"unknown request {request_id!r}")
-        page_ids = tuple(int(page_id) for page_id in logical_page_ids)
-        if len(set(page_ids)) != len(page_ids):
-            raise ValueError("logical page ids must be unique")
-        blocks = self.req_to_blocks[request_id]
-        if any(page_id < 0 or page_id >= len(blocks) for page_id in page_ids):
-            raise IndexError("logical page id is outside the request block table")
+        page_ids = (
+            logical_page_ids
+            if type(logical_page_ids) is tuple
+            and all(type(x) is int for x in logical_page_ids[:4])
+            else tuple(int(page_id) for page_id in logical_page_ids)
+        )
+        if len(page_ids) >= 64:
+            p_arr = np.asarray(page_ids, dtype=np.int64)
+            if not bool((p_arr[1:] > p_arr[:-1]).all()) and len(set(page_ids)) != len(
+                page_ids
+            ):
+                raise ValueError("logical page ids must be unique")
+            blocks = self.req_to_blocks[request_id]
+            if (int(p_arr[0]) < 0 or int(p_arr[-1]) >= len(blocks)) and any(
+                page_id < 0 or page_id >= len(blocks) for page_id in page_ids
+            ):
+                raise IndexError("logical page id is outside the request block table")
+        else:
+            if len(set(page_ids)) != len(page_ids):
+                raise ValueError("logical page ids must be unique")
+            blocks = self.req_to_blocks[request_id]
+            if any(page_id < 0 or page_id >= len(blocks) for page_id in page_ids):
+                raise IndexError("logical page id is outside the request block table")
         # A null entry is already free: sliding-window recycling nulls
         # out-of-window positions, and re-releasing one of those is the same
         # end state. Warm releases race that recycling, so they must skip
@@ -1439,7 +1458,11 @@ class PartialResidencyManager(FullAttentionManager):
     ) -> None:
         """Install the producer-selected warm set before request allocation."""
         pages = warm_page_ids if type(warm_page_ids) is tuple else tuple(warm_page_ids)
-        if len(pages) > 1 and any(a >= b for a, b in itertools.pairwise(pages)):
+        if len(pages) >= 64:
+            p_arr = np.asarray(pages, dtype=np.int64)
+            if bool((p_arr[1:] <= p_arr[:-1]).any()):
+                raise ValueError("Static warm pages must be unique and sorted.")
+        elif len(pages) > 1 and any(a >= b for a, b in itertools.pairwise(pages)):
             raise ValueError("Static warm pages must be unique and sorted.")
         if pages and (pages[0] < 0 or pages[-1] >= logical_page_count):
             raise ValueError("Static warm page exceeds the logical page range.")

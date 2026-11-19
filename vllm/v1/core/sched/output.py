@@ -45,6 +45,7 @@ class NewRequestData:
     # Only used for v2 model runner.
     prefill_token_ids: list[int] | None = None
     request_generation: int = 0
+    prompt_token_ids_offset: int = 0
 
     @classmethod
     def from_request(
@@ -52,10 +53,17 @@ class NewRequestData:
         request: Request,
         block_ids: tuple[list[int], ...],
         prefill_token_ids: list[int] | None = None,
+        *,
+        prompt_token_ids: list[int] | None = None,
+        prompt_token_ids_offset: int = 0,
     ) -> "NewRequestData":
         return cls(
             req_id=request.request_id,
-            prompt_token_ids=request.prompt_token_ids,
+            prompt_token_ids=(
+                prompt_token_ids
+                if prompt_token_ids is not None
+                else request.prompt_token_ids
+            ),
             mm_features=request.mm_features,
             sampling_params=request.sampling_params,
             pooling_params=request.pooling_params,
@@ -66,6 +74,7 @@ class NewRequestData:
             prompt_is_token_ids=request.prompt_is_token_ids,
             prefill_token_ids=prefill_token_ids,
             request_generation=request.request_generation,
+            prompt_token_ids_offset=prompt_token_ids_offset,
         )
 
     def __repr__(self) -> str:
@@ -261,7 +270,7 @@ class SchedulerOutput:
 
     # Unified KV consumer in-place host swap commands:
     # - ukv_swap_out_cmds: req_id -> (gpu_block_ids, host_slot_ids)
-    # - ukv_swap_in_cmds: req_id -> (old_to_new_block_map, new_gpu_block_ids, host_slot_ids)
+    # - ukv_swap_in_cmds: req_id -> (old_to_new_map, new_gpu_block_ids, host_slots)
     ukv_swap_out_cmds: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None = None
     ukv_swap_in_cmds: (
         dict[str, tuple[dict[int, int], tuple[int, ...], tuple[int, ...]]] | None

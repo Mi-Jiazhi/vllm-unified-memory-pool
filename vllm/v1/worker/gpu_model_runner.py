@@ -1519,18 +1519,16 @@ class GPUModelRunner(
         )
 
     def _unified_kv_rows_stable(self, scheduler_output: "SchedulerOutput") -> bool:
-        """Whether ``_update_states`` leaves every block-table row in place.
+        """Whether ``_update_states`` leaves every existing block-table row in place.
 
-        Only a pure decode step over exactly the current batch qualifies: no
-        request finishes, joins, resumes, or drops out, and an all-decode
-        batch is never reordered. A decode schedules one new token plus the
-        request's drafts. With PP phase batches the current batch is the
-        phase batch already holding the step's requests; the others then keep
-        their rows too.
+        A pure decode step over the current batch (with optional newly-admitted
+        single-token handoffs appended strictly at the end when no slots were
+        removed and ``reorder_batch_threshold`` does not split the batch) leaves
+        every existing row's index and contents untouched, so trailing native
+        writebacks may safely stay parked across the step boundary.
         """
         if (
             scheduler_output.finished_req_ids
-            or scheduler_output.scheduled_new_reqs
             or scheduler_output.preempted_req_ids
             or scheduler_output.request_error_ids
             or scheduler_output.scheduled_cached_reqs.resumed_req_ids
@@ -1540,15 +1538,39 @@ class GPUModelRunner(
             return False
         scheduled = scheduler_output.num_scheduled_tokens
         drafts = scheduler_output.scheduled_spec_decode_tokens
+        new_reqs = scheduler_output.scheduled_new_reqs
+        new_req_ids = {r.req_id for r in new_reqs} if new_reqs else set()
         if getattr(self, "_pp_phase_batches", None):
-            input_batch = self._batch_holding(next(iter(scheduled), ""))
+            existing_id = next((rid for rid in scheduled if rid not in new_req_ids), "")
+            if not existing_id:
+                return False
+            input_batch = self._batch_holding(existing_id)
             if input_batch is None:
                 return False
-            batch = input_batch.req_id_to_index
+            if any(
+                b is not input_batch
+                and any(rid in b.req_id_to_index for rid in scheduled)
+                for b in self._pp_phase_batches
+            ):
+                return False
         else:
-            batch = self.input_batch.req_id_to_index
-        return len(scheduled) == len(batch) and all(
-            count == 1 + len(drafts.get(req_id, ())) and req_id in batch
+            input_batch = self.input_batch
+        if new_reqs:
+            if input_batch.batch_update_builder.has_removed():
+                return False
+            if any(r.req_id in self.requests for r in new_reqs):
+                return False
+            if self.reorder_batch_threshold is not None and any(
+                scheduled.get(r.req_id, 0) > self.reorder_batch_threshold
+                for r in new_reqs
+            ):
+                return False
+        batch = input_batch.req_id_to_index
+        if len(scheduled) != len(batch) + len(new_req_ids):
+            return False
+        return all(
+            count == 1 + len(drafts.get(req_id, ()))
+            and (req_id in new_req_ids or req_id in batch)
             for req_id, count in scheduled.items()
         )
 
@@ -2048,6 +2070,7 @@ class GPUModelRunner(
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 output_token_ids=[],
                 request_generation=new_req_data.request_generation,
+                prompt_token_ids_offset=new_req_data.prompt_token_ids_offset,
                 lora_request=new_req_data.lora_request,
             )
             self.requests[req_id] = req_state
@@ -2458,8 +2481,11 @@ class GPUModelRunner(
         req_state.block_ids = new_req_data.block_ids
         req_state.parked_block_rows = None
         req_state.num_computed_tokens = new_req_data.num_computed_tokens
-        req_state.num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
-            req_state.prompt_token_ids, req_state.prompt_embeds
+        req_state.prompt_token_ids_offset = new_req_data.prompt_token_ids_offset
+        req_state.num_prompt_tokens = new_req_data.prompt_token_ids_offset + (
+            length_from_prompt_token_ids_or_embeds(
+                req_state.prompt_token_ids, req_state.prompt_embeds
+            )
         )
 
         # Clear `output_token_ids` as previous output tokens are now part of

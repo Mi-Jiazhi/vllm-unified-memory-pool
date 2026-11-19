@@ -272,3 +272,58 @@ def test_chat_completion_request_accepts_prompt_token_ids_with_empty_messages():
     )
     assert req.messages == []
     assert req.prompt_token_ids == [101, 102, 103]
+
+
+def test_command_subscriber_topic_filtering_isolates_nixl_from_mooncake(monkeypatch):
+    """Verify WP-P4: ZMQ topic filtering ensures NixlConnector's OOB subscriber
+    receives only NIXL commands without unpickling large Mooncake payloads."""
+    cmd_port = _free_port()
+    monkeypatch.setenv("UNIFIED_KV_CTRL_CHANNEL", "1")
+    monkeypatch.setenv("UNIFIED_KV_CMD_PORT", str(cmd_port))
+    config = SimpleNamespace(parallel_config=SimpleNamespace(master_addr="127.0.0.1"))
+
+    class _PoisonPayload:
+        def __reduce__(self):
+            return (_raise_on_unpickle, ())
+
+    nixl_received: list[tuple[str, object]] = []
+    mc_received: list[tuple[str, object]] = []
+    pub = ctrl_channel.CommandPublisher(ctrl_channel.cmd_channel_address(config))
+    sub_nixl = ctrl_channel.CommandSubscriber(
+        ctrl_channel.cmd_channel_address(config),
+        lambda k, p: nixl_received.append((k, p)),
+        topics=(
+            ctrl_channel.CMD_NIXL_IMPORT_READS,
+            ctrl_channel.CMD_PEER_FETCH_INSTALLS,
+        ),
+    )
+    sub_mc = ctrl_channel.CommandSubscriber(
+        ctrl_channel.cmd_channel_address(config),
+        lambda k, p: mc_received.append((k, p)),
+        topics=(
+            ctrl_channel.CMD_HANDOFF_EXPORTS,
+            ctrl_channel.CMD_HANDOFF_AND_C4A_SWAPS,
+            ctrl_channel.CMD_STORE_LOADS,
+        ),
+    )
+    try:
+        time.sleep(0.1)
+        pub.publish(ctrl_channel.CMD_STORE_LOADS, ["big_store_load"])
+        pub.publish(ctrl_channel.CMD_HANDOFF_EXPORTS, _PoisonPayload())
+        pub.publish(ctrl_channel.CMD_PEER_FETCH_INSTALLS, (7, {1: [[10]]}, {}, {}, ()))
+        deadline = time.monotonic() + 3.0
+        while len(nixl_received) < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert nixl_received == [
+            (ctrl_channel.CMD_PEER_FETCH_INSTALLS, (7, {1: [[10]]}, {}, {}, ()))
+        ]
+        assert len(mc_received) == 1
+        assert mc_received[0] == (ctrl_channel.CMD_STORE_LOADS, ["big_store_load"])
+    finally:
+        sub_nixl.close()
+        sub_mc.close()
+        pub.close()
+
+
+def _raise_on_unpickle():
+    raise RuntimeError("Should not have been unpickled by NIXL subscriber!")
