@@ -1772,6 +1772,42 @@ class GPUModelRunner(
         self._pp_phase_batches = batches
         self._pp_device_batch = base
         self._pp_phase_static_caches = {}
+        if (
+            os.environ.get("UNIFIED_KV_PP_BLOCK_TABLE_SHADOW", "1") == "1"
+            and self.device.type == "cuda"
+            and len(batches) > 1
+        ):
+            from vllm.v1.unified_kv.policy import transfer_mode_for_kv_cache_spec
+
+            eligible_groups: list[int] = []
+            kv_groups = getattr(self.kv_cache_config, "kv_cache_groups", ())
+            for gid, table in enumerate(base_tables):
+                if table.stack_family is not None or table.is_inactive:
+                    continue
+                if (
+                    gid < len(kv_groups)
+                    and transfer_mode_for_kv_cache_spec(kv_groups[gid].kv_cache_spec)
+                    == "partial"
+                ):
+                    continue
+                eligible_groups.append(gid)
+            if eligible_groups:
+                shadow_rows = min(
+                    base.max_num_reqs,
+                    max(128, cdiv(base.max_num_reqs, len(batches))),
+                )
+                n_shadow = 0
+                for batch in batches:
+                    n_shadow = batch.block_table.enable_pp_shadow(
+                        shadow_rows, eligible_groups
+                    )
+                logger.info_once(
+                    "PP decode cadence: enabled HBM block-table shadow on %d "
+                    "standalone groups (shadow_rows=%d x %d phases).",
+                    n_shadow,
+                    shadow_rows,
+                    len(batches),
+                )
         self._register_pp_writeback_patch_sinks()
         logger.info_once("PP decode cadence: %d phase batches.", len(batches))
 
@@ -1794,7 +1830,7 @@ class GPUModelRunner(
                 [torch.empty_like(f.block_buffer.gpu) for f in base.stacked_families],
                 [
                     torch.empty_like(table.block_table.gpu)
-                    if table.stack_family is None
+                    if table.stack_family is None and table._shadow_gpu is None
                     else None
                     for table in base.block_tables
                 ],
@@ -1810,6 +1846,8 @@ class GPUModelRunner(
             ):
                 family = table.stack_family
                 if family is None:
+                    if table_sink is None:
+                        continue
                     sink = table_sink
                 else:
                     sink = family_sinks[families.index(family)][table.stack_group_idx]
@@ -1873,7 +1911,7 @@ class GPUModelRunner(
             return
         for table in self.input_batch.block_table.block_tables:
             if not table.is_inactive:
-                table.mark_dirty()
+                table.mark_dirty(shadow=False)
         self._pp_device_batch = self.input_batch
 
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Callable | None:

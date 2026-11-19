@@ -120,6 +120,12 @@ _LAYER_ID_RE = re.compile(r"layers\.(\d+)\.")
 # step costs several microseconds of host time on the host-bound fused path.
 _FUSED_SPLIT_GRAPH_ENABLED = os.environ.get("UNIFIED_KV_FUSED_SPLIT_GRAPH", "1") == "1"
 _REMOTE_TAIL_GRAPH_MODE = os.environ.get("UNIFIED_KV_REMOTE_TAIL_GRAPH", "1")
+# Run _remote_tail directly on staging_cache (single-cache MODEL1) instead of
+# pairing a dummy zero-length SWA cache with extra_k_cache=staging_cache,
+# avoiding the wasted 64-token padded SWA block per query token.
+_REMOTE_TAIL_SINGLE_CACHE = (
+    os.environ.get("UNIFIED_KV_REMOTE_TAIL_SINGLE_CACHE", "1") == "1"
+)
 # A C4A decode step whose rows hold no non-resident page skips the split
 # dataflow and runs the single-pass FlashMLA call.
 _ZERO_REMOTE_FAST_PATH = os.environ.get("UNIFIED_KV_ZERO_REMOTE_FAST_PATH", "1") == "1"
@@ -1636,22 +1642,37 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # SWA is suppressed via topk_length=0 (zero-width indices are
         # rejected by the kernel, zero lengths are skipped).
         try:
-            remote_out, remote_lse = flash_mla_with_kvcache(
-                q=q,
-                k_cache=swa_cache,
-                block_table=None,
-                head_dim_v=512,
-                tile_scheduler_metadata=get_mla_metadata()[0],
-                cache_seqlens=None,
-                is_fp8_kvcache=True,
-                indices=swa_indices,
-                topk_length=zero_lens,
-                softmax_scale=self.scale,
-                attn_sink=None,
-                extra_k_cache=staging_cache.unsqueeze(-2),
-                extra_indices_in_kvcache=remote_indices,
-                extra_topk_length=remote_lens,
-            )
+            if _REMOTE_TAIL_SINGLE_CACHE:
+                remote_out, remote_lse = flash_mla_with_kvcache(
+                    q=q,
+                    k_cache=staging_cache.unsqueeze(-2),
+                    block_table=None,
+                    head_dim_v=512,
+                    tile_scheduler_metadata=get_mla_metadata()[0],
+                    cache_seqlens=None,
+                    is_fp8_kvcache=True,
+                    indices=remote_indices,
+                    topk_length=remote_lens,
+                    softmax_scale=self.scale,
+                    attn_sink=None,
+                )
+            else:
+                remote_out, remote_lse = flash_mla_with_kvcache(
+                    q=q,
+                    k_cache=swa_cache,
+                    block_table=None,
+                    head_dim_v=512,
+                    tile_scheduler_metadata=get_mla_metadata()[0],
+                    cache_seqlens=None,
+                    is_fp8_kvcache=True,
+                    indices=swa_indices,
+                    topk_length=zero_lens,
+                    softmax_scale=self.scale,
+                    attn_sink=None,
+                    extra_k_cache=staging_cache.unsqueeze(-2),
+                    extra_indices_in_kvcache=remote_indices,
+                    extra_topk_length=remote_lens,
+                )
         except Exception:
             if os.environ.get("UNIFIED_KV_FLASH_SHAPE_DEBUG") == "1":
                 logger.warning(
@@ -2758,22 +2779,37 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 )
                 if _REMOTE_TAIL_GRAPH_MODE == "merge":
                     # Bisect mode: remote pass eager, only merge+copy captured.
-                    remote_out, remote_lse = flash_mla_with_kvcache(
-                        q=q,
-                        k_cache=swa_cache,
-                        block_table=None,
-                        head_dim_v=512,
-                        tile_scheduler_metadata=get_mla_metadata()[0],
-                        cache_seqlens=None,
-                        is_fp8_kvcache=True,
-                        indices=swa_indices[:num_decode_tokens],
-                        topk_length=zero_lens[:num_decode_tokens],
-                        softmax_scale=self.scale,
-                        attn_sink=None,
-                        extra_k_cache=prepared.staging_cache.unsqueeze(-2),
-                        extra_indices_in_kvcache=prepared.remote_indices,
-                        extra_topk_length=prepared.remote_lens,
-                    )
+                    if _REMOTE_TAIL_SINGLE_CACHE:
+                        remote_out, remote_lse = flash_mla_with_kvcache(
+                            q=q,
+                            k_cache=prepared.staging_cache.unsqueeze(-2),
+                            block_table=None,
+                            head_dim_v=512,
+                            tile_scheduler_metadata=get_mla_metadata()[0],
+                            cache_seqlens=None,
+                            is_fp8_kvcache=True,
+                            indices=prepared.remote_indices,
+                            topk_length=prepared.remote_lens,
+                            softmax_scale=self.scale,
+                            attn_sink=None,
+                        )
+                    else:
+                        remote_out, remote_lse = flash_mla_with_kvcache(
+                            q=q,
+                            k_cache=swa_cache,
+                            block_table=None,
+                            head_dim_v=512,
+                            tile_scheduler_metadata=get_mla_metadata()[0],
+                            cache_seqlens=None,
+                            is_fp8_kvcache=True,
+                            indices=swa_indices[:num_decode_tokens],
+                            topk_length=zero_lens[:num_decode_tokens],
+                            softmax_scale=self.scale,
+                            attn_sink=None,
+                            extra_k_cache=prepared.staging_cache.unsqueeze(-2),
+                            extra_indices_in_kvcache=prepared.remote_indices,
+                            extra_topk_length=prepared.remote_lens,
+                        )
                     self._remote_tail_graph.run(
                         num_decode_tokens,
                         [
