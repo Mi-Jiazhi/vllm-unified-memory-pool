@@ -3257,6 +3257,42 @@ py::list prepare_writeback_step(
                         ? py::object(archive_registry[rid])
                         : py::none();
   }
+  // Pre-resolve warm_pins once in O(|warm_pins|) instead of constructing O(G*n)
+  // Python 3-tuples and unboxing thousands of PyLongs per group under the GIL.
+  const bool has_warm_pins = !warm_pins.empty();
+  std::unordered_map<std::string, size_t> active_req_idx;
+  std::unordered_map<uint64_t, at::Tensor> pin_tensors;
+  std::unordered_map<uint64_t, std::vector<int64_t>> pin_vecs;
+  if (has_warm_pins) {
+    active_req_idx.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      active_req_idx.emplace(request_ids[i], i);
+    }
+    for (auto item : warm_pins) {
+      if (!py::isinstance<py::tuple>(item.first)) continue;
+      py::tuple key_tup = py::reinterpret_borrow<py::tuple>(item.first);
+      if (key_tup.size() != 3) continue;
+      const std::string rid_s = py::cast<std::string>(key_tup[0]);
+      auto it = active_req_idx.find(rid_s);
+      if (it == active_req_idx.end()) continue;
+      const size_t ord_i = it->second;
+      if (py::cast<int64_t>(key_tup[1]) != generations[ord_i]) continue;
+      const int64_t g_idx = py::cast<int64_t>(key_tup[2]);
+      if (g_idx < 0) continue;
+      const uint64_t flat_key =
+          (static_cast<uint64_t>(g_idx) << 32) | static_cast<uint64_t>(ord_i);
+      if (THPVariable_Check(item.second.ptr())) {
+        at::Tensor t = THPVariable_Unpack(item.second.ptr());
+        TORCH_CHECK(t.is_cpu() && t.dim() == 1 &&
+                        t.scalar_type() == at::kLong && t.is_contiguous(),
+                    "warm_pins tensor must be 1D contiguous CPU int64");
+        pin_tensors.emplace(flat_key, std::move(t));
+      } else {
+        pin_vecs.emplace(flat_key, py::cast<std::vector<int64_t>>(item.second));
+      }
+    }
+  }
+
   std::vector<std::shared_ptr<PreparedWritebackGroup>> groups;
   groups.reserve(inputs.size());
   {
@@ -3304,11 +3340,25 @@ py::list prepare_writeback_step(
         spec.row_lens.push_back(length);
         plan.prompt_lens.push_back(prompt_lens ? (*prompt_lens)[i]
                                                : length * page_size);
+        if (has_warm_pins) {
+          const uint64_t flat_key =
+              (static_cast<uint64_t>(group) << 32) | static_cast<uint64_t>(i);
+          auto tit = pin_tensors.find(flat_key);
+          if (tit != pin_tensors.end()) {
+            const at::Tensor& t = tit->second;
+            const int64_t* ptr = t.const_data_ptr<int64_t>();
+            spec.warm_pins[i].assign(ptr, ptr + t.numel());
+          } else {
+            auto vit = pin_vecs.find(flat_key);
+            if (vit != pin_vecs.end()) {
+              spec.warm_pins[i] = vit->second;
+            }
+          }
+        }
       }
       groups.push_back(std::move(entry));
     }
   }
-  const bool has_warm_pins = !warm_pins.empty();
   py::list result;
   for (const auto& entry : groups) {
     auto& spec = entry->spec;
@@ -3324,13 +3374,6 @@ py::list prepare_writeback_step(
       const py::str& rid = rids[i];
       rows[rid] = row;
       spans[rid] = py::make_tuple(indices[i], spec.row_lens[i]);
-      if (has_warm_pins) {
-        const auto pin_key = py::make_tuple(rid, generations[i], group_key);
-        if (warm_pins.contains(pin_key)) {
-          spec.warm_pins[i] =
-              py::cast<std::vector<int64_t>>(warm_pins[pin_key]);
-        }
-      }
     }
     result.append(py::make_tuple(entry, py::make_tuple(rows, spans, archives)));
   }
@@ -7200,12 +7243,12 @@ class AdmissionWorker {
       const int32_t** out_miss_offsets, const int32_t** out_miss_pages);
   // Both groupings plus the whole-page flags in one device block laid out like
   // group_pages_on_device's pinned block (ukv_group_pages_packed_on_device_c).
-  using GroupPagesPackedFn = int (*)(
-      const int32_t* page_ids, const int32_t* remote_pages,
-      const bool* is_valid, const int32_t* token_to_request, int num_tokens,
-      int width, int num_requests, int device_index, int64_t stream_ptr,
-      int with_counts, const uint8_t* flags, int flag_len, int pages_cap,
-      const int32_t** out_packed);
+  using GroupPagesPackedFn =
+      int (*)(const int32_t* page_ids, const int32_t* remote_pages,
+              const bool* is_valid, const int32_t* token_to_request,
+              int num_tokens, int width, int num_requests, int device_index,
+              int64_t stream_ptr, int with_counts, const uint8_t* flags,
+              int flag_len, int pages_cap, const int32_t** out_packed);
 
   // Number of admission lanes. One thread, queue, and CUDA stream per staging
   // arena partition, so consecutive layers' admissions run concurrently
@@ -7306,9 +7349,8 @@ class AdmissionWorker {
         cached.key = pins_key;
         cached.pins = *pinned_by_req;
       } else {
-        TORCH_CHECK(cached.key == pins_key,
-                    "pins_key ", pins_key, " is not cached for group ",
-                    group_idx);
+        TORCH_CHECK(cached.key == pins_key, "pins_key ", pins_key,
+                    " is not cached for group ", group_idx);
         pinned_by_req = cached.pins;
       }
     }
@@ -7582,12 +7624,12 @@ class AdmissionWorker {
     spec.control_ptr = control_ptr;
     spec.fetch_seq = landed_fetch_seq;
     plan.whole_pages = whole_pages.has_value() ? *whole_pages : at::Tensor();
-    TORCH_CHECK(!plan.whole_pages.defined() ||
-                    (plan.whole_pages.is_cuda() &&
-                     plan.whole_pages.scalar_type() == at::kByte &&
-                     plan.whole_pages.dim() == 1 &&
-                     plan.whole_pages.is_contiguous()),
-                "whole_pages must be a contiguous 1D CUDA uint8 tensor");
+    TORCH_CHECK(
+        !plan.whole_pages.defined() ||
+            (plan.whole_pages.is_cuda() &&
+             plan.whole_pages.scalar_type() == at::kByte &&
+             plan.whole_pages.dim() == 1 && plan.whole_pages.is_contiguous()),
+        "whole_pages must be a contiguous 1D CUDA uint8 tensor");
     spec.source_cache = source_cache;
     spec.required_fetch_seq = fetch_seq;
     spec.staging_slot_base = slot_base;
@@ -8958,14 +9000,15 @@ class AdmissionWorker {
     const int64_t offs_len = num_requests + 1;
     // Under MTP (num_tokens > num_requests) and smaller pages (e.g. 16 tokens),
     // multiple query tokens of the same request can select up to `total`
-    // (num_tokens * width) distinct pages; bound by UKV_MAX_MISS_PAGES (262144).
+    // (num_tokens * width) distinct pages; bound by UKV_MAX_MISS_PAGES
+    // (262144).
     const int64_t pages_cap = std::min<int64_t>(262144, total);
     // The whole-page flags (one byte per compact page) ride in the same
     // block: the miss lists never exceed pages_cap, nor the flag buffer.
     const int64_t flag_len =
-        whole_out != nullptr ? std::min<int64_t>(task.whole_pages.numel(),
-                                                 pages_cap)
-                             : 0;
+        whole_out != nullptr
+            ? std::min<int64_t>(task.whole_pages.numel(), pages_cap)
+            : 0;
     const int64_t flag_words = (flag_len + 3) / 4;
     const auto stream_raw = stream.stream();
 
@@ -9014,8 +9057,8 @@ class AdmissionWorker {
                     static_cast<int>(num_tokens), static_cast<int>(width),
                     static_cast<int>(num_requests),
                     task.page_ids.device().index(),
-                    reinterpret_cast<int64_t>(stream_raw), &sel_off,
-                    &sel_pages, &sel_counts, &mis_off, &mis_pages)
+                    reinterpret_cast<int64_t>(stream_raw), &sel_off, &sel_pages,
+                    &sel_counts, &mis_off, &mis_pages)
               : group_pages_fn_(
                     task.page_ids.const_data_ptr<int32_t>(),
                     task.remote_pages.const_data_ptr<int32_t>(), valid_ptr,
@@ -9023,8 +9066,8 @@ class AdmissionWorker {
                     static_cast<int>(num_tokens), static_cast<int>(width),
                     static_cast<int>(num_requests),
                     task.page_ids.device().index(),
-                    reinterpret_cast<int64_t>(stream_raw), &sel_off,
-                    &sel_pages, &mis_off, &mis_pages);
+                    reinterpret_cast<int64_t>(stream_raw), &sel_off, &sel_pages,
+                    &mis_off, &mis_pages);
       if (rc != 0) {
         return false;
       }
@@ -9082,9 +9125,9 @@ class AdmissionWorker {
                                        cudaMemcpyDeviceToHost, stream_raw));
       }
       if (flag_len > 0) {
-        C10_CUDA_CHECK(cudaMemcpyAsync(
-            h_flags, task.whole_pages.const_data_ptr<uint8_t>(), flag_len,
-            cudaMemcpyDeviceToHost, stream_raw));
+        C10_CUDA_CHECK(
+            cudaMemcpyAsync(h_flags, task.whole_pages.const_data_ptr<uint8_t>(),
+                            flag_len, cudaMemcpyDeviceToHost, stream_raw));
       }
     }
     // Wait mode (park vs spin) per grouping_event_flags(). This is the site
@@ -9217,10 +9260,9 @@ class AdmissionWorker {
     std::vector<uint8_t> flags(static_cast<size_t>(staged));
     if (staged > 0) {
       const auto stream = c10::cuda::getCurrentCUDAStream();
-      C10_CUDA_CHECK(cudaMemcpyAsync(flags.data(),
-                                     whole_pages.const_data_ptr<uint8_t>(),
-                                     staged, cudaMemcpyDeviceToHost,
-                                     stream.stream()));
+      C10_CUDA_CHECK(
+          cudaMemcpyAsync(flags.data(), whole_pages.const_data_ptr<uint8_t>(),
+                          staged, cudaMemcpyDeviceToHost, stream.stream()));
       C10_CUDA_CHECK(cudaStreamSynchronize(stream.stream()));
     }
     return flags;

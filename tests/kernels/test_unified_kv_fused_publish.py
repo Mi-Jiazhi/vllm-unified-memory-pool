@@ -827,3 +827,492 @@ def test_admission_grouping_matches(det, ext, counts, full_pages, shape):
     assert_same_wire(wire_a, wire_b)
     acc.assert_clean()
     assert_grouping_matches(ext, step, new, grouping)
+
+
+# ---------------------------------------------------------------------------
+# Token-addressed staging (staging_rows_out, page=16, up to 16,384 pages, MTP)
+# ---------------------------------------------------------------------------
+
+
+def make_step_page(
+    *,
+    seed: int,
+    page_block: int,
+    num_requests: int,
+    rows_per_request: int = 1,
+    width: int = 2048,
+    pages: int = 120,
+    remote_frac: float = 0.045,
+    padding: int = 0,
+    tokbuf: bool = False,
+) -> Step:
+    rng = np.random.default_rng(seed)
+    rows = num_requests * rows_per_request
+    resident = rng.random((num_requests, pages)) < 0.5
+    resident[:, 0] = True
+    resident[:, 1] = False
+    block_ids = rng.permutation(np.arange(500, 500 + num_requests * pages))
+    block_table = np.full((num_requests, pages + 8), -1, np.int32)
+    block_table[:, :pages] = np.where(
+        resident, block_ids.reshape(num_requests, pages), -1
+    )
+    topk = np.full((rows + padding, width), -1, np.int32)
+    for row in range(rows):
+        req = row // rows_per_request
+        res_tokens = np.flatnonzero(np.repeat(resident[req], page_block))
+        rem_tokens = np.flatnonzero(~np.repeat(resident[req], page_block))
+        count = width - int(rng.integers(0, 16))
+        n_rem = min(int(round(count * remote_frac)), rem_tokens.size)
+        n_res = min(count - n_rem, res_tokens.size)
+        pick = np.concatenate(
+            [
+                rng.choice(rem_tokens, n_rem, replace=False),
+                rng.choice(res_tokens, n_res, replace=False),
+            ]
+        )
+        topk[row, : pick.size] = rng.permutation(pick)
+    if padding:
+        topk[rows:] = rng.integers(-1, pages * page_block, (padding, width))
+    token_to_req = np.arange(rows, dtype=np.int32) // rows_per_request
+    token_to_request = np.zeros(rows + padding, np.int32)
+    token_to_request[:rows] = token_to_req
+    is_valid = np.zeros(rows + padding, bool)
+    is_valid[:rows] = True
+
+    def cuda(array):
+        return torch.from_numpy(np.ascontiguousarray(array)).cuda()
+
+    tables = None
+    if tokbuf:
+        ids = num_requests + 2
+        tags = np.full((ids, TOKBUF_LAYERS, TOKBUF_SLOTS), -1, np.int32)
+        row_ids = np.full(num_requests, -1, np.int32)
+        for req in range(num_requests):
+            if req % 3 == 2:
+                continue
+            row_ids[req] = (req * 5) % ids
+            selected = topk[req * rows_per_request]
+            remote = [
+                int(t)
+                for t in selected
+                if t >= 0 and block_table[req, t // page_block] < 0
+            ]
+            held = remote[: len(remote) // 2][: TOKBUF_SLOTS // 2]
+            slots = rng.choice(TOKBUF_SLOTS, len(held), replace=False)
+            tags[row_ids[req], TOKBUF_LAYER, slots] = held
+        tables = dict(
+            tags=cuda(tags),
+            last=cuda(rng.integers(0, 900, tags.shape).astype(np.int32)),
+            score=cuda(rng.uniform(0.1, 4.0, tags.shape).astype(np.float32)),
+            blocks=cuda(
+                (
+                    np.arange(ids * TOKBUF_SLOTS // page_block, dtype=np.int32) + 10
+                ).reshape(ids, -1)
+            ),
+            row_ids=cuda(row_ids),
+            seq_lens=cuda((1000 + 7 * np.arange(num_requests)).astype(np.int32)),
+            stats=torch.zeros((TOKBUF_LAYERS, 8), dtype=torch.int64, device="cuda"),
+        )
+    return Step(
+        topk=cuda(topk),
+        block_table=cuda(block_table),
+        token_to_req=cuda(token_to_req),
+        token_to_request=cuda(token_to_request),
+        is_valid=cuda(is_valid),
+        prefill_ids=torch.arange(1000, 1000 + num_requests, dtype=torch.int64).cuda(),
+        num_requests=num_requests,
+        tokbuf=tables,
+    )
+
+
+@pytest.mark.parametrize("counts", [False, True])
+@pytest.mark.parametrize("full_pages", [-1, 0, 2, 4])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        dict(num_requests=1, pages=300),
+        dict(num_requests=8, rows_per_request=3, pages=2048, tokbuf=True),
+        dict(num_requests=4, rows_per_request=3, pages=12672, remote_frac=0.2),
+        dict(num_requests=6, rows_per_request=3, pages=512, padding=3),
+    ],
+    ids=["bs1", "mtp_bs8_tokbuf", "mtp_16k_pages", "mtp_padded"],
+)
+def test_publish_token_rows_and_map_matches_unfused_and_packs_grouping(
+    det, ext, counts, full_pages, shape
+):
+    """Token-addressed detect_mark + publish_and_map (2-kernel fused path)
+    matches the 4-kernel unfused chain byte-for-byte across wire, staging_rows,
+    staging_token_indices, and packed admission grouping (up to 16K pages, s_q=3).
+    """
+    page_block = 16
+    step = make_step_page(seed=107, page_block=page_block, **shape)
+    rows = step.topk.shape[0]
+    slot_base = 12
+    capacity = 8192
+    max_staging_rows = capacity * page_block
+    fetch_seq = next(_FETCH_SEQS)
+
+    # 1. Unfused 4-kernel reference chain
+    ws_ref = _workspace(step)
+    tables_ref = clone_tables(step.tokbuf)
+    cand_ref = None
+    detect_args_ref = (
+        step.topk,
+        step.block_table,
+        step.token_to_req,
+        step.is_valid,
+        *ws_ref,
+        page_block,
+    )
+    if tables_ref is None:
+        det.detect_compact_global(*detect_args_ref)
+    else:
+        cand_ref = torch.full_like(step.topk, 55)
+        det.detect_compact_global_tokbuf(
+            *detect_args_ref, *tokbuf_args(tables_ref), cand_out=cand_ref
+        )
+    is_remote_ref = ws_ref[3].view(torch.bool)
+    masks_ref = torch.zeros(capacity, dtype=torch.int64, device="cuda")
+    whole_ref = torch.zeros(capacity, dtype=torch.uint8, device="cuda")
+    srows_ref = torch.zeros(capacity, dtype=torch.int32, device="cuda")
+    wire_ref = Wire.make(ext)
+    offsets_ref, page_ids_ref, total_ref = ext.build_and_publish_plan(
+        step.topk,
+        is_remote_ref,
+        step.is_valid,
+        step.token_to_request,
+        step.prefill_ids,
+        step.num_requests,
+        page_block,
+        fetch_seq,
+        LAYER,
+        *wire_ref.ptrs,
+        SLOT_WAIT_ITERS,
+        0,
+        slot_base,
+        row_masks_out=masks_ref,
+        full_pages_per_request=full_pages,
+        whole_pages_out=whole_ref,
+        staging_rows_out=srows_ref,
+        max_staging_rows=max_staging_rows,
+        max_miss_pages=capacity,
+    )
+    indices_ref = torch.full_like(step.topk, 33)
+    counts_ref = torch.full((rows,), 33, dtype=torch.int32, device="cuda")
+    ext.map_staging_token_indices_out(
+        step.topk,
+        is_remote_ref,
+        step.is_valid,
+        step.token_to_request,
+        offsets_ref,
+        page_ids_ref,
+        page_block,
+        control_ptr=wire_ref.control.data_ptr(),
+        staging_slot_base=slot_base,
+        staging_token_indices=indices_ref,
+        staging_token_counts=counts_ref,
+        row_masks=masks_ref,
+        staging_rows=srows_ref,
+    )
+    torch.accelerator.synchronize()
+    n_ref = int(total_ref.item())
+
+    # 2. Fused token-addressed detect_mark + publish_and_map + grouping
+    acc = Accumulators(step.page_stride)
+    ws_fus = _workspace(step)
+    tables_fus = clone_tables(step.tokbuf)
+    cand_fus = None
+    wire_fus = Wire.make(ext)
+    counts_acc = acc.selected_counts if (full_pages > 0 or counts) else None
+    mark_args = (
+        step.token_to_request,
+        step.num_requests,
+        acc.page_stride,
+        acc.bitmap,
+        acc.row_mask_acc,
+        counts_acc,
+        wire_fus.control.data_ptr(),
+        rows != step.num_requests,
+    )
+    detect_args_fus = (
+        step.topk,
+        step.block_table,
+        step.token_to_req,
+        step.is_valid,
+        *ws_fus,
+        page_block,
+    )
+    if tables_fus is None:
+        det.detect_mark(*detect_args_fus, *mark_args, selected=acc.selected)
+    else:
+        cand_fus = torch.full_like(step.topk, 55)
+        det.detect_mark_tokbuf(
+            *detect_args_fus,
+            *tokbuf_args(tables_fus),
+            *mark_args,
+            cand_out=cand_fus,
+            selected=acc.selected,
+        )
+    i32 = dict(dtype=torch.int32, device="cuda")
+    pages_cap = min(262144, step.topk.numel())
+    flag_len = min(capacity, pages_cap)
+    words = 2 + 2 * (step.num_requests + 1) + (3 if counts else 2) * pages_cap
+    packed = torch.full((words + (flag_len + 3) // 4 + 4,), -7, **i32)
+
+    masks_fus = torch.zeros(capacity, dtype=torch.int64, device="cuda")
+    whole_fus = torch.zeros(capacity, dtype=torch.uint8, device="cuda")
+    srows_fus = torch.zeros(capacity, dtype=torch.int32, device="cuda")
+    offsets_fus = torch.full((step.num_requests + 1,), 99, **i32)
+    page_ids_fus = torch.full((262144,), 99, **i32)
+    total_fus = torch.full((1,), 99, **i32)
+    indices_fus = torch.full_like(step.topk, 33)
+    counts_fus = torch.full((rows,), 33, **i32)
+
+    ext.publish_and_map(
+        acc.bitmap,
+        acc.row_mask_acc,
+        counts_acc,
+        acc.sync,
+        acc.page_stride,
+        offsets_fus,
+        page_ids_fus,
+        total_fus,
+        masks_fus,
+        full_pages,
+        whole_fus,
+        step.prefill_ids,
+        step.num_requests,
+        fetch_seq,
+        LAYER,
+        slot_base,
+        *wire_fus.ptrs,
+        SLOT_WAIT_ITERS,
+        0,
+        capacity,
+        step.topk,
+        ws_fus[3].view(torch.bool),
+        step.is_valid,
+        step.token_to_request,
+        page_block,
+        indices_fus,
+        counts_fus,
+        selected=acc.selected,
+        packed=packed,
+        packed_pages_cap=pages_cap,
+        packed_flag_len=flag_len,
+        packed_counts=counts,
+        staging_rows_out=srows_fus,
+        max_staging_rows=max_staging_rows,
+    )
+    torch.accelerator.synchronize()
+    n_fus = int(total_fus.item())
+
+    assert n_fus == n_ref
+    assert torch.equal(offsets_fus, offsets_ref)
+    assert torch.equal(page_ids_fus[:n_fus], page_ids_ref[:n_ref])
+    assert torch.equal(masks_fus[:n_fus], masks_ref[:n_ref])
+    assert torch.equal(whole_fus[:n_fus], whole_ref[:n_ref])
+    assert torch.equal(srows_fus[:n_fus], srows_ref[:n_ref])
+    assert torch.equal(indices_fus, indices_ref)
+    assert torch.equal(counts_fus, counts_ref)
+    assert_same_wire(wire_ref, wire_fus)
+    acc.assert_clean()
+
+    # Check packed admission grouping against 3-kernel device reference
+    grouping = Grouping(
+        counts=counts, packed=packed, pages_cap=pages_cap, flag_len=flag_len
+    )
+    whole_padded = torch.zeros(slot_base + capacity, dtype=torch.uint8, device="cuda")
+    whole_padded[slot_base : slot_base + capacity] = whole_fus
+    out_fus = Outputs(
+        ws_fus,
+        cand_fus,
+        tables_fus,
+        offsets_fus,
+        page_ids_fus[:n_fus].clone(),
+        n_fus,
+        masks_fus,
+        whole_padded,
+        indices_fus,
+        counts_fus,
+    )
+    # Use Plan(None).slot_base == 7 slice alignment for assert_grouping_matches
+    whole_for_assert = torch.zeros(7 + capacity, dtype=torch.uint8, device="cuda")
+    whole_for_assert[7 : 7 + capacity] = whole_fus
+    out_fus.whole = whole_for_assert
+    assert_grouping_matches(ext, step, out_fus, grouping)
+
+
+def test_token_rows_graph_replay_updates_both_nodes(det, ext):
+    """Captured detect_mark + token-addressed publish_and_map updates both
+    kernel nodes (publish_and_group_token_rows + map_staging_token_indices_row)
+    across partitions and fetch sequences."""
+    page_block = 16
+    step = make_step_page(
+        seed=211,
+        page_block=page_block,
+        num_requests=8,
+        rows_per_request=3,
+        pages=1024,
+        remote_frac=0.15,
+    )
+    rows = step.topk.shape[0]
+    acc = Accumulators(step.page_stride)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    ws = _workspace(step)
+    masks_arena = torch.zeros(16384, dtype=torch.int64, device="cuda")
+    whole_arena = torch.zeros(16384, dtype=torch.uint8, device="cuda")
+    srows_arena = torch.zeros(16384, dtype=torch.int32, device="cuda")
+    offsets = torch.zeros(step.num_requests + 1, **i32)
+    page_ids = torch.zeros(16384, **i32)
+    total = torch.zeros(1, **i32)
+    indices = torch.zeros_like(step.topk)
+    counts = torch.zeros(rows, **i32)
+    pages_cap = min(262144, step.topk.numel())
+    packed = torch.zeros(2 + 2 * (step.num_requests + 1) + 3 * pages_cap + 1024, **i32)
+    wire = Wire.make(ext)
+    full_pages = 4
+
+    def launch(slot_base: int, part_base: int, part_pages: int, fseq: int) -> None:
+        det.detect_mark(
+            step.topk,
+            step.block_table,
+            step.token_to_req,
+            step.is_valid,
+            *ws,
+            page_block,
+            step.token_to_request,
+            step.num_requests,
+            acc.page_stride,
+            acc.bitmap,
+            acc.row_mask_acc,
+            acc.selected_counts,
+            wire.control.data_ptr(),
+            True,
+            selected=acc.selected,
+        )
+        ext.publish_and_map(
+            acc.bitmap,
+            acc.row_mask_acc,
+            acc.selected_counts,
+            acc.sync,
+            acc.page_stride,
+            offsets,
+            page_ids,
+            total,
+            masks_arena[part_base : part_base + part_pages],
+            full_pages,
+            whole_arena[part_base : part_base + part_pages],
+            step.prefill_ids,
+            step.num_requests,
+            fseq,
+            LAYER,
+            slot_base,
+            *wire.ptrs,
+            SLOT_WAIT_ITERS,
+            0,
+            part_pages,
+            step.topk,
+            ws[3].view(torch.bool),
+            step.is_valid,
+            step.token_to_request,
+            page_block,
+            indices,
+            counts,
+            selected=acc.selected,
+            packed=packed,
+            packed_pages_cap=pages_cap,
+            packed_flag_len=part_pages,
+            packed_counts=True,
+            staging_rows_out=srows_arena[part_base : part_base + part_pages],
+            max_staging_rows=2048 * page_block,
+        )
+
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph.capture_begin()
+        launch(slot_base=0, part_base=0, part_pages=4096, fseq=50001)
+        graph.capture_end()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph.instantiate()
+
+    pub_node = ext.fused_publish_node(graph.raw_cuda_graph())
+    map_node = ext.fused_map_node(graph.raw_cuda_graph())
+    assert pub_node != 0 and map_node != 0
+
+    for slot_base, part_base, part_pages, fseq in [
+        (392, 4096, 4096, 50002),
+        (784, 8192, 4096, 50003),
+        (0, 0, 4096, 50004),
+    ]:
+        wire.control.zero_()
+        wire.request.zero_()
+        ext.update_fused_publish(
+            graph.raw_cuda_graph_exec(),
+            pub_node,
+            fseq,
+            slot_base,
+            part_pages,
+            page_ids.numel(),
+            masks_arena[part_base:].data_ptr(),
+            whole_arena[part_base:].data_ptr(),
+            part_pages,
+            part_pages,
+            map_node,
+            srows_arena[part_base:].data_ptr(),
+            2048 * page_block,
+        )
+        graph.replay()
+        torch.accelerator.synchronize()
+        acc.assert_clean()
+
+        # Eager reference with the same partition & slot_base
+        ref_wire = Wire.make(ext)
+        ref_masks = torch.zeros(part_pages, dtype=torch.int64, device="cuda")
+        ref_whole = torch.zeros(part_pages, dtype=torch.uint8, device="cuda")
+        ref_srows = torch.zeros(part_pages, dtype=torch.int32, device="cuda")
+        ref_offsets, ref_pages, ref_total = ext.build_and_publish_plan(
+            step.topk,
+            ws[3].view(torch.bool),
+            step.is_valid,
+            step.token_to_request,
+            step.prefill_ids,
+            step.num_requests,
+            page_block,
+            fseq,
+            LAYER,
+            *ref_wire.ptrs,
+            SLOT_WAIT_ITERS,
+            0,
+            slot_base,
+            row_masks_out=ref_masks,
+            full_pages_per_request=full_pages,
+            whole_pages_out=ref_whole,
+            staging_rows_out=ref_srows,
+            max_staging_rows=2048 * page_block,
+            max_miss_pages=part_pages,
+        )
+        ref_indices, ref_counts = ext.map_staging_token_indices(
+            step.topk,
+            ws[3].view(torch.bool),
+            step.is_valid,
+            step.token_to_request,
+            ref_offsets,
+            ref_pages,
+            page_block,
+            control_ptr=ref_wire.control.data_ptr(),
+            staging_slot_base=slot_base,
+            row_masks=ref_masks,
+            staging_rows=ref_srows,
+        )
+        torch.accelerator.synchronize()
+        n = int(total.item())
+        assert n == int(ref_total.item())
+        assert torch.equal(offsets, ref_offsets)
+        assert torch.equal(page_ids[:n], ref_pages[:n])
+        assert torch.equal(srows_arena[part_base : part_base + n], ref_srows[:n])
+        assert torch.equal(indices, ref_indices)
+        assert torch.equal(counts, ref_counts)
+        assert_same_wire(wire, ref_wire)

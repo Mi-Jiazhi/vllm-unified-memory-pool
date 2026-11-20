@@ -127,9 +127,45 @@ class C4ABundleAllocator:
             return []
         bundle = self._bundles.setdefault(request_id, _RequestBundle())
         start = bundle.cursors.get(namespace_id, 0)
-        bundle.cursors[namespace_id] = start + count
-        acquired: list[KVCacheBlock] = []
-        for index in range(start, start + count):
+        end = start + count
+        bundle.cursors[namespace_id] = end
+        # Fast path 1: first sibling allocating a fresh contiguous suffix.
+        if start == len(bundle.blocks):
+            acquired = self.block_pool.get_new_blocks(count)
+            bundle.blocks.extend(acquired)
+            bundle.holders.extend({namespace_id} for _ in range(count))
+            idx_map = bundle.index_by_block_id
+            for offset, block in enumerate(acquired):
+                idx_map[block.block_id] = start + offset
+            return acquired
+        # Fast path 2: sibling acquiring an already-populated contiguous range.
+        if end <= len(bundle.blocks):
+            slice_blocks = bundle.blocks[start:end]
+            if None not in slice_blocks:
+                slice_holders = bundle.holders[start:end]
+                for offset, (block, holders) in enumerate(
+                    zip(slice_blocks, slice_holders)
+                ):
+                    if namespace_id in holders:
+                        raise BundleConsistencyError(
+                            f"Bundle index {start + offset} of request "
+                            f"{request_id!r} is already held by layer "
+                            f"{namespace_id}."
+                        )
+                    if len(holders) != block.ref_cnt:  # type: ignore[union-attr]
+                        raise BundleConsistencyError(
+                            f"Bundle occupancy for request {request_id!r} index "
+                            f"{start + offset} (block {block.block_id}) is "  # type: ignore[union-attr]
+                            f"{len(holders)} but the pool reference count is "
+                            f"{block.ref_cnt}."  # type: ignore[union-attr]
+                        )
+                for holders in slice_holders:
+                    holders.add(namespace_id)
+                self.block_pool.touch(slice_blocks)  # type: ignore[arg-type]
+                return slice_blocks  # type: ignore[return-value]
+
+        acquired = []
+        for index in range(start, end):
             while index >= len(bundle):
                 bundle.blocks.append(None)
                 bundle.holders.append(set())

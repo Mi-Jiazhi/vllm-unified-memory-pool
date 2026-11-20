@@ -11,6 +11,7 @@ launches cost tens of microseconds each).
 
 from __future__ import annotations
 
+import os
 from collections import OrderedDict
 from collections.abc import Callable
 
@@ -26,7 +27,7 @@ _UNSEEN = object()
 def tensor_layout(tensors: tuple[torch.Tensor, ...], scalars: tuple) -> tuple:
     """Everything a captured launch sequence bakes in about its inputs."""
     return scalars + tuple(
-        (t.data_ptr(), t.dtype, tuple(t.shape), tuple(t.stride())) for t in tensors
+        [(t.data_ptr(), t.dtype, t.shape, t.stride()) for t in tensors]
     )
 
 
@@ -54,15 +55,20 @@ class LayoutGraphCache:
     def __init__(
         self,
         name: str,
-        max_layouts: int = 8,
+        max_layouts: int = 24,
         enabled: bool = True,
         keep_graphs: bool = False,
     ):
         self.name = name
-        self.max_layouts = max_layouts
-        self.enabled = enabled
+        self.max_layouts = int(
+            os.environ.get("VLLM_LAYOUT_GRAPH_MAX_LAYOUTS", str(max_layouts))
+        )
+        self.enabled = (
+            enabled and os.environ.get("VLLM_DISABLE_LAYOUT_GRAPH", "0") != "1"
+        )
         self.keep_graphs = keep_graphs
         self.graphs: OrderedDict[tuple, torch.cuda.CUDAGraph | None] = OrderedDict()
+        self._last_hit: tuple[tuple, torch.cuda.CUDAGraph] | None = None
 
     def run(
         self,
@@ -75,6 +81,13 @@ class LayoutGraphCache:
             fn()
             return
         key = tensor_layout(tensors, scalars)
+        last = self._last_hit
+        if last is not None and last[0] == key:
+            graph = last[1]
+            if before_replay is not None:
+                before_replay(graph)
+            graph.replay()
+            return
         graph = self.graphs.get(key, _UNSEEN)
         if graph is not _UNSEEN:
             if len(self.graphs) > 1:
@@ -83,13 +96,16 @@ class LayoutGraphCache:
                 graph = self._capture(fn, key)
                 if graph is None:
                     return
+            self._last_hit = (key, graph)
             if before_replay is not None:
                 before_replay(graph)
             graph.replay()
             return
         self.graphs[key] = None
         if len(self.graphs) > self.max_layouts:
-            _, evicted = self.graphs.popitem(last=False)
+            evicted_key, evicted = self.graphs.popitem(last=False)
+            if last is not None and last[0] == evicted_key:
+                self._last_hit = None
             if evicted is not None:
                 type(self)._retired.append(evicted)
         fn()
@@ -116,9 +132,7 @@ class LayoutGraphCache:
             with torch.cuda.stream(stream):
                 if cls._pool is None:
                     cls._pool = torch.cuda.graph_pool_handle()
-                graph.capture_begin(
-                    pool=cls._pool, capture_error_mode="thread_local"
-                )
+                graph.capture_begin(pool=cls._pool, capture_error_mode="thread_local")
                 begun = True
                 try:
                     fn()

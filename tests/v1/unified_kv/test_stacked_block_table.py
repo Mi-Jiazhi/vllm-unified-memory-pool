@@ -157,14 +157,12 @@ def test_grouped_compressed_slot_mapping_matches_per_group():
         stacked,
         storage_block_size,
         compress_ratio,
-        out=torch.empty(
-            (NUM_GROUPS, MAX_TOKENS), dtype=torch.int64, device="cuda"
-        ),
+        out=torch.empty((NUM_GROUPS, MAX_TOKENS), dtype=torch.int64, device="cuda"),
     )
     for g in range(NUM_GROUPS):
-        assert torch.equal(
-            grouped_out[g][:num_tokens], per_group[g]
-        ), f"group {g} mismatch"
+        assert torch.equal(grouped_out[g][:num_tokens], per_group[g]), (
+            f"group {g} mismatch"
+        )
         # Invalid positions stay -1 (both fill the whole buffer up front).
         assert (grouped_out[g][num_tokens:] == -1).all()
 
@@ -383,9 +381,7 @@ def _exercise_block_table_ops(mgbt: MultiGroupBlockTable):
     ]
     for row_idx, block_ids in enumerate(rows):
         mgbt.add_row(tuple(tuple(ids) for ids in block_ids), row_idx)
-    mgbt.append_row(
-        tuple([30 + g * 100] for g in range(NUM_GROUPS)), 0
-    )
+    mgbt.append_row(tuple([30 + g * 100] for g in range(NUM_GROUPS)), 0)
     mgbt.set_entries(
         1,
         tuple([0] for _ in range(NUM_GROUPS)),
@@ -418,9 +414,9 @@ def test_stacked_multi_group_block_table_matches_standalone():
         assert np.array_equal(
             stacked_bt.num_blocks_per_row, standalone_bt.num_blocks_per_row
         )
-        assert torch.equal(
-            stacked_bt.block_table.gpu, standalone_bt.block_table.gpu
-        ), f"group {g} gpu block table mismatch"
+        assert torch.equal(stacked_bt.block_table.gpu, standalone_bt.block_table.gpu), (
+            f"group {g} gpu block table mismatch"
+        )
         assert torch.equal(
             stacked_bt.slot_mapping.gpu, standalone_bt.slot_mapping.gpu
         ), f"group {g} slot mapping mismatch"
@@ -1461,8 +1457,11 @@ def _incremental_commit_runner(monkeypatch, mode, mgbt, builders):
     config = SimpleNamespace(
         split_attention_enabled=mode not in ("disabled", "producer"),
         role=(
-            "auto" if mode.startswith("auto-")
-            else "producer" if mode == "producer" else "consumer"
+            "auto"
+            if mode.startswith("auto-")
+            else "producer"
+            if mode == "producer"
+            else "consumer"
         ),
     )
     monkeypatch.setattr(
@@ -1479,9 +1478,7 @@ def _incremental_commit_runner(monkeypatch, mode, mgbt, builders):
         _unified_kv_drain_at_step_start=mode != "no-drain",
         speculative_config=object() if mode == "spec" else None,
         parallel_config=SimpleNamespace(use_ubatching=mode == "ubatch"),
-        attn_groups=[
-            [SimpleNamespace(metadata_builders=group)] for group in builders
-        ],
+        attn_groups=[[SimpleNamespace(metadata_builders=group)] for group in builders],
     )
     return runner
 
@@ -1498,3 +1495,118 @@ def test_incremental_prewarm_loads_strided_family_copy(h2d_copy_calls):
     h2d_copy_calls.clear()
     mgbt.commit_block_table(NUM_REQS)
     assert h2d_copy_calls == []
+
+
+def test_stage_pruned_inactive_groups_and_vectorized_stacked_rows():
+    mgbt = MultiGroupBlockTable(
+        max_num_reqs=NUM_REQS,
+        max_model_len=BLOCK_SIZE * MAX_PAGES,
+        max_num_batched_tokens=MAX_TOKENS,
+        pin_memory=True,
+        device=torch.device("cuda"),
+        block_sizes=[BLOCK_SIZE] * 6,
+        kernel_block_sizes=[BLOCK_SIZE] * 6,
+        max_num_blocks=[MAX_PAGES] * 6,
+        stacked_group_families=[[1, 2, 3]],
+        inactive_groups={4, 5},
+    )
+    assert mgbt[4].is_inactive and mgbt[5].is_inactive
+    assert mgbt[4].block_table.gpu.shape == (1, 1)
+    assert len(mgbt._active_slot_tables) == 4
+    mgbt.add_row(([10, 11], [20, 21], [30, 31], [40, 41], [99, 98], [97, 96]), 0)
+    mgbt.append_row(([12], [22], [32], [42], [95], [94]), 0)
+    assert mgbt[1].block_table.np[0, :3].tolist() == [20, 21, 22]
+    assert mgbt[3].block_table.np[0, :3].tolist() == [40, 41, 42]
+    assert mgbt[4].num_blocks_per_row[0] == 0
+    parked = mgbt.park_rows([0])
+    assert mgbt[2].num_blocks_per_row[0] == 0
+    mgbt.restore_rows(
+        [2],
+        parked,
+        [0],
+        [([10, 11, 12], [20, 21, 22, 23], [30, 31, 32], [40, 41, 42], [], [])],
+    )
+    assert mgbt[1].block_table.np[2, :4].tolist() == [20, 21, 22, 23]
+    assert mgbt[3].block_table.np[2, :3].tolist() == [40, 41, 42]
+    mgbt.swap_row(0, 2)
+    assert mgbt[1].block_table.np[0, :4].tolist() == [20, 21, 22, 23]
+    mgbt.move_row(0, 1)
+    assert mgbt[2].block_table.np[1, :3].tolist() == [30, 31, 32]
+    mgbt.clear_row(1)
+    assert mgbt[2].num_blocks_per_row[1] == 0
+
+
+def test_flashmla_sparse_builder_stacked_view_shares_common_fields():
+    from vllm.v1.attention.backends.mla.flashmla_sparse import (
+        FlashMLASparseMetadata,
+        FlashMLASparseMetadataBuilder,
+    )
+    from vllm.v1.attention.backends.utils import flush_step_work
+    from vllm.v1.unified_kv.sparse_mla_split import SparseMLAUnifiedKVMetadata
+
+    assert FlashMLASparseMetadataBuilder.supports_stacked_family_build is True
+    b0 = object.__new__(FlashMLASparseMetadataBuilder)
+    b1 = object.__new__(FlashMLASparseMetadataBuilder)
+    for b in (b0, b1):
+        b.unified_kv_split = True
+        b.is_valid_token_buffer = torch.zeros(16, dtype=torch.bool, device="cuda")
+    qsl = torch.tensor([0, 3, 6], dtype=torch.int32, device="cuda")
+    bt0 = torch.ones((2, 8), dtype=torch.int32, device="cuda")
+    bt1 = torch.full((2, 8), 2, dtype=torch.int32, device="cuda")
+    sm0 = torch.tensor([0, 1, -1, 2, 3, 4], dtype=torch.int64, device="cuda")
+    sm1 = torch.tensor([5, -1, 6, 7, 8, -1], dtype=torch.int64, device="cuda")
+    req_id_per_token = torch.tensor(
+        [0, 0, 0, 1, 1, 1], dtype=torch.int32, device="cuda"
+    )
+    seq_lens = torch.tensor([64, 64], dtype=torch.int32, device="cuda")
+    ukv0 = SparseMLAUnifiedKVMetadata(
+        num_decodes=2,
+        num_decode_tokens=6,
+        token_to_req=req_id_per_token,
+        is_valid=b0.is_valid_token_buffer[:6],
+        seq_lens=seq_lens,
+        request_ids=("r0", "r1"),
+        request_generations=(0, 0),
+        prompt_lens=(60, 60),
+        seq_lens_cpu=(64, 64),
+        token_request_ids=("r0",) * 3 + ("r1",) * 3,
+        token_request_generations=(0,) * 6,
+        worker_lru=None,
+        group_idx=1,
+        row_index_map={"r0": 0, "r1": 1},
+        mirror_requests={},
+        block_table_cpu=bt0.cpu(),
+        block_table_gpu=bt0,
+        block_table_row_lens=torch.tensor([4, 4]),
+    )
+    template = FlashMLASparseMetadata(
+        num_reqs=2,
+        max_query_len=3,
+        num_actual_tokens=6,
+        max_seq_len=64,
+        query_start_loc=qsl,
+        slot_mapping=sm0,
+        block_table=bt0,
+        req_id_per_token=req_id_per_token,
+        block_size=16,
+        topk_tokens=2048,
+        fp8_extra_metadata=None,
+        fp8_use_mixed_batch=True,
+        unified_kv=ukv0,
+    )
+    cm1 = SimpleNamespace(
+        slot_mapping=sm1,
+        block_table_tensor=bt1,
+        unified_kv_group_idx=2,
+        unified_kv_block_table_cpu=bt1.cpu(),
+        unified_kv_block_table_gpu=bt1,
+        unified_kv_block_table_row_lens=torch.tensor([4, 4]),
+    )
+    step_objects: dict = {}
+    view1 = b1.build_stacked_view(template, cm1, step_objects)
+    flush_step_work(step_objects)
+    assert view1.block_table is bt1
+    assert view1.slot_mapping is sm1
+    assert view1.unified_kv is not None
+    assert view1.unified_kv.group_idx == 2
+    assert view1.unified_kv.is_valid.tolist() == [True, False, True, True, True, False]

@@ -4,7 +4,7 @@ import operator
 import os
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from itertools import compress
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -1079,12 +1079,19 @@ class KVCacheCoordinator(ABC):
         return first_page, num_pages, tuple(block.block_id for block in blocks)
 
     def permute_unified_kv_pages(
-        self, request: Request, plan: "C4APermutationPlan"
-    ) -> None:
+        self,
+        request: Request,
+        plan: "C4APermutationPlan",
+        *,
+        key_mode: str = "swap",
+        defer_keys: bool = False,
+    ) -> Callable[[], None] | None:
         """Apply a producer C4A permutation to the block tables and hash keys.
 
         The worker already moved the bytes, so after this every group's row
-        and every prefix-cache key again names the block holding its page.
+        (and every prefix-cache key when ``key_mode == "swap"``) again names
+        the block holding its page. When ``defer_keys`` is True, returns the
+        prefix-cache key maintenance callable instead of running it inline.
         """
         request_id = request.request_id
         h, n = plan.first_private_page, plan.num_pages
@@ -1100,10 +1107,12 @@ class KVCacheCoordinator(ABC):
         ]
         if {id(manager) for manager in targets} != {id(m) for m in managers}:
             raise ValueError("C4A permutation must cover exactly the bundled groups")
-        if self._private_bundle(request_id, h, n) is None:
+        private_blocks = self._private_bundle(request_id, h, n)
+        if private_blocks is None:
             raise ValueError(
                 f"C4A bundle of request {request_id!r} is not private over [{h}, {n})"
             )
+        evict_keys = key_mode == "evict"
         key_swaps: list[
             tuple[
                 BlockHashWithGroupId | None,
@@ -1120,6 +1129,8 @@ class KVCacheCoordinator(ABC):
             swap_a = plan.swap_a[layer_name].tolist()
             swap_b = plan.swap_b[layer_name].tolist()
             row_swaps.append((row, swap_a, swap_b))
+            if evict_keys:
+                continue
             num_cached = manager.num_cached_block.get(request_id, 0)
             if not manager.enable_caching or not num_cached:
                 continue
@@ -1151,9 +1162,45 @@ class KVCacheCoordinator(ABC):
         for row, swap_a, swap_b in row_swaps:
             for a, b in zip(swap_a, swap_b):
                 row[a], row[b] = row[b], row[a]
-        if key_swaps:
-            self.block_pool.swap_block_keys(key_swaps)
+
+        key_work: Callable[[], None] | None = None
+        if evict_keys:
+            if any(manager.enable_caching for manager in targets):
+                private_block_ids = {
+                    block.block_id for block in private_blocks if not block.is_null
+                }
+                if private_block_ids:
+                    pool = self.block_pool
+
+                    def _deferred_evict() -> None:
+                        if request_id in targets[0].req_to_blocks:
+                            pool.evict_blocks(private_block_ids)
+
+                    key_work = _deferred_evict
+        elif key_swaps:
+            pool = self.block_pool
+            snap_epoch = pool.eviction_epoch
+            private_block_ids = {
+                block.block_id for block in private_blocks if not block.is_null
+            }
+
+            def _deferred_swap() -> None:
+                if (
+                    pool.eviction_epoch != snap_epoch
+                    or request_id not in targets[0].req_to_blocks
+                ):
+                    if private_block_ids and request_id in targets[0].req_to_blocks:
+                        pool.evict_blocks(private_block_ids)
+                    return
+                pool.swap_block_keys(key_swaps)
+
+            key_work = _deferred_swap
+
+        if key_work is not None and not defer_keys:
+            key_work()
+            key_work = None
         self._assert_no_block_aliasing(request_id)
+        return key_work
 
     def evict_unified_kv_c4a_keys(
         self, request_id: str, first_page: int, end_page: int
@@ -1286,6 +1333,7 @@ class KVCacheCoordinator(ABC):
         page_masks: Sequence[Sequence[bool] | None],
         allow_missing: bool = False,
         co_owner: Request | None = None,
+        trust_own_table: bool = False,
     ) -> tuple[tuple[list[int], ...], list[tuple[BlockPool, KVCacheBlock]], int]:
         """Pin the blocks holding a finished request's prefix for an export.
 
@@ -1376,7 +1424,7 @@ class KVCacheCoordinator(ABC):
                 if not (
                     block is not None
                     and stable(block)
-                    and cache.contain(key, block.block_id)
+                    and (trust_own_table or cache.contain(key, block.block_id))
                 ):
                     block = next(
                         (

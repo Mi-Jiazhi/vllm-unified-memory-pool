@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -34,6 +35,12 @@ class UnifiedKVRequestHandoff(
     handoff_epoch: int = 0
 
 
+_HANDOFF_DECODE_CACHE: OrderedDict[int, tuple[object, UnifiedKVRequestHandoff]] = (
+    OrderedDict()
+)
+_HANDOFF_DECODE_CACHE_MAX = 256
+
+
 def coerce_unified_kv_request_handoff(
     value: object,
 ) -> UnifiedKVRequestHandoff:
@@ -43,7 +50,20 @@ def coerce_unified_kv_request_handoff(
     if isinstance(value, bytes):
         return msgspec.msgpack.decode(value, type=UnifiedKVRequestHandoff)
     if isinstance(value, Mapping):
-        return msgspec.convert(dict(value), type=UnifiedKVRequestHandoff)
+        key = id(value)
+        cached = _HANDOFF_DECODE_CACHE.get(key)
+        if cached is not None and cached[0] is value:
+            _HANDOFF_DECODE_CACHE.move_to_end(key)
+            return cached[1]
+        decoded = msgspec.convert(
+            value if type(value) is dict else dict(value),
+            type=UnifiedKVRequestHandoff,
+        )
+        if type(value) is dict:
+            _HANDOFF_DECODE_CACHE[key] = (value, decoded)
+            if len(_HANDOFF_DECODE_CACHE) > _HANDOFF_DECODE_CACHE_MAX:
+                _HANDOFF_DECODE_CACHE.popitem(last=False)
+        return decoded
     raise TypeError(
         "Unified KV handoff must be a UnifiedKVRequestHandoff, msgpack "
         f"bytes, or mapping, got {type(value).__name__}."

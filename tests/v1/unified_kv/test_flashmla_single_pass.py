@@ -377,3 +377,26 @@ def test_graph_replay_waits_on_the_words_at_replay():
         torch.accelerator.synchronize()
         side.synchronize()
         assert_reads_landed_bytes(case, out, case.single()[1], landed)
+
+
+def test_zero_block_planned_item_before_extra_item_graph_replay():
+    # Batch size > num_sm_parts/2 (e.g. 40 on 78-SM H20) creates partitions whose
+    # end_req_idx scales down to 0 planned blocks under is_full_width_plan while
+    # still transitioning to an extra item; all warps of warpgroup 0 must exit
+    # bar_q.wait() before warp 0 re-arms bar_q for the extra item.
+    case = ready(Case([348] * 40, seed=53))
+    out = torch.empty((case.rows, 1, 64, 512), dtype=torch.bfloat16, device="cuda")
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        case.single(out=out)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            case.single(out=out)
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.accelerator.synchronize()
+    with torch.cuda.stream(stream):
+        for _ in range(300):
+            graph.replay()
+    torch.accelerator.synchronize()
+    assert_matches_reference(case, out, case.single()[1])

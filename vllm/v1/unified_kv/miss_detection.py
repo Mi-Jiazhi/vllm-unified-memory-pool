@@ -53,6 +53,7 @@ class MissDetectionResult:
     remote_pages: torch.Tensor
     page_ids: torch.Tensor
     is_remote: torch.Tensor
+    is_remote_u8: torch.Tensor | None = None
     _num_remote: int | None = None
 
     @property

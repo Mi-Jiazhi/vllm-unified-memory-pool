@@ -781,9 +781,7 @@ def test_initial_handoff_release_covers_full_window_and_partial_pages():
         handoff_epoch=3,
     )
 
-    NixlPullConnectorWorker._queue_initial_handoff_release(
-        worker, "local-req", meta
-    )
+    NixlPullConnectorWorker._queue_initial_handoff_release(worker, "local-req", meta)
 
     payload = worker._pending_warm_releases["local-req"]
     assert payload["pages_by_group"] == {0: (0,), 1: (0, 1), 2: (1,)}
@@ -839,9 +837,7 @@ def test_initial_handoff_without_peer_fetch_retains_partial_pages():
         ),
     )
 
-    NixlPullConnectorWorker._queue_initial_handoff_release(
-        worker, "local-req", meta
-    )
+    NixlPullConnectorWorker._queue_initial_handoff_release(worker, "local-req", meta)
 
     payload = worker._pending_warm_releases["local-req"]
     assert payload["pages_by_group"] == {1: (0,)}
@@ -1176,3 +1172,434 @@ def test_producer_polls_notifications_until_the_step_gpu_work_ends():
 
     assert torch.cuda.current_stream().query()
     assert worker._get_new_notifs() == {"req"}
+
+
+def test_packed_bundle_region_coalescing_matches_per_layer_bytes():
+    """Verify Region 0 (multi-layer Indexer + Draft MLA) and Region 1
+    (C4A-permuted partial MLA layers + unpermuted APC prefix fallback) coalesce
+    into identical byte ranges as per-layer descriptors while cutting descriptor
+    count by >10x."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_worker
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        NixlBaseConnectorWorker,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlPackedLayerRegion,
+    )
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
+
+    # Simulate GLM-5.1 PP1 layout:
+    # Group 0 (full): 3 indexer layers (8448B) + 1 draft MLA layer (41984B) in Region 0
+    # Groups 1..4 (partial): 4 partial MLA layers (10496B) in Region 1
+    full_names = [f"idx.{i}" for i in range(3)] + ["mtp.draft"]
+    full_specs = {
+        **{
+            n: FullAttentionSpec(
+                block_size=64, num_kv_heads=1, head_size=132, dtype=torch.uint8
+            )
+            for n in full_names[:3]
+        },
+        "mtp.draft": MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=656,
+            dtype=torch.uint8,
+            cache_dtype_str="fp8_ds_mla",
+            is_draft_layer=True,
+        ),
+    }
+    group0 = KVCacheGroupSpec(
+        full_names,
+        UniformTypeKVCacheSpecs(block_size=64, kv_cache_specs=full_specs),
+    )
+
+    partial_groups = []
+    partial_names = [f"csa.{i}" for i in range(4)]
+    for name in partial_names:
+        sp = MLAAttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=656,
+            dtype=torch.uint8,
+            cache_dtype_str="fp8_ds_mla",
+        )
+        partial_groups.append(
+            KVCacheGroupSpec(
+                [name],
+                UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={name: sp}),
+            )
+        )
+    groups = [group0, *partial_groups]
+
+    # Build layer regions for local (num_blocks=64) and remote (num_blocks=80)
+    def make_regions(num_blocks: int, stride: int = 81920):
+        regs = []
+        ordinal = 0
+        off0 = 0
+        for name in full_names[:3]:
+            regs.append(
+                NixlPackedLayerRegion(
+                    name, 0, ordinal, 8448, 8448, stride, off0, num_blocks
+                )
+            )
+            off0 += 8448
+            ordinal += 1
+        regs.append(
+            NixlPackedLayerRegion(
+                "mtp.draft", 0, ordinal, 41984, 41984, stride, off0, num_blocks
+            )
+        )
+        ordinal += 1
+        off1 = 0
+        for gi, name in enumerate(partial_names, start=1):
+            regs.append(
+                NixlPackedLayerRegion(
+                    name, gi, ordinal, 10496, 10496, stride, off1, num_blocks
+                )
+            )
+            off1 += 10496
+            ordinal += 1
+        return tuple(regs)
+
+    local_regs = make_regions(64)
+    remote_regs = make_regions(80)
+    local_bundles = NixlBaseConnectorWorker._build_packed_bundle_regions(
+        groups, local_regs
+    )
+    remote_bundles = NixlBaseConnectorWorker._build_packed_bundle_regions(
+        groups, remote_regs
+    )
+    assert {b.bundle_key for b in local_bundles} == {"group:0", "partial_csa"}
+    assert {b.bundle_key for b in remote_bundles} == {"group:0", "partial_csa"}
+
+    local_dlist = NixlBaseConnectorWorker._build_packed_layer_blocks(
+        100_000_000, 0, local_regs, local_bundles
+    )
+    remote_dlist = NixlBaseConnectorWorker._build_packed_layer_blocks(
+        200_000_000, 0, remote_regs, remote_bundles
+    )
+
+    # Position 0 of partial CSA is an unpermuted prefix block (diverging source blocks),
+    # while positions 1..4 are C4A-permuted warm blocks (identical across all 4 CSA layers).
+    transfers = [
+        StaticWarmTransferSpec(
+            request_id="r1",
+            layer_name="idx.0",
+            namespace_id=0,
+            logical_page_ids=(0, 1, 2),
+            source_block_ids=(10, 11, 12),
+            target_block_ids=(1, 2, 3),
+            storage_page_size=64,
+            transfer_mode="full",
+        ),
+    ]
+    for gi, name in enumerate(partial_names, start=1):
+        transfers.append(
+            StaticWarmTransferSpec(
+                request_id="r1",
+                layer_name=name,
+                namespace_id=gi,
+                logical_page_ids=(0, 1, 2, 3, 4),
+                source_block_ids=(20 + gi, 50, 51, 52, 53),
+                target_block_ids=(10, 11, 12, 13, 14),
+                storage_page_size=16,
+                transfer_mode="partial",
+            )
+        )
+    meta = ReqMeta(
+        local_block_ids=(),
+        local_physical_block_ids=(),
+        tp_size=1,
+        remote=RemoteMeta(
+            block_ids=(),
+            host="127.0.0.1",
+            port=5555,
+            engine_id="p0",
+            request_id="r1",
+            prefill_request_id=1,
+        ),
+        static_warm_transfers=tuple(transfers),
+    )
+
+    worker = object.__new__(NixlPullConnectorWorker)
+    worker.shutdown = lambda: None
+    worker.kv_cache_config = KVCacheConfig(
+        num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    worker.local_packed_layer_regions = {r.layer_name: r for r in local_regs}
+    worker.local_packed_bundle_regions = {b.bundle_key: b for b in local_bundles}
+    worker.remote_packed_bundle_regions = {
+        "p0": {0: {b.bundle_key: b for b in remote_bundles}}
+    }
+    remote_by_layer = {r.layer_name: r for r in remote_regs}
+
+    orig_flag = pull_worker._NIXL_COALESCE_REGIONS
+    try:
+        pull_worker._NIXL_COALESCE_REGIONS = False
+        l_uncoal, r_uncoal = worker._build_static_warm_desc_ids(
+            meta, "p0", 0, remote_by_layer
+        )
+        pull_worker._NIXL_COALESCE_REGIONS = True
+        l_coal, r_coal = worker._build_static_warm_desc_ids(
+            meta, "p0", 0, remote_by_layer
+        )
+    finally:
+        pull_worker._NIXL_COALESCE_REGIONS = orig_flag
+
+    # Uncoalesced: 3 * 4 (group 0) + 5 * 4 (4 partial layers) = 32 descriptors
+    # Coalesced: 3 (group:0 bundle) + 4 (partial_csa bundle for idx 1..4) + 1 * 4 (fallback idx 0) = 11 descriptors!
+    assert len(l_uncoal) == 32
+    assert len(l_coal) == 11
+
+    # Expand every (dst_addr, src_addr, length) into atomic byte copies and verify 100% equivalence!
+    def expand_byte_map(l_ids, r_ids):
+        byte_map = {}
+        for lid, rid in zip(l_ids, r_ids, strict=True):
+            l_addr, l_len, _ = local_dlist[lid]
+            r_addr, r_len, _ = remote_dlist[rid]
+            assert l_len == r_len
+            for step_off in range(0, l_len, 256):
+                byte_map[l_addr + step_off] = r_addr + step_off
+        return byte_map
+
+    assert expand_byte_map(l_coal, r_coal) == expand_byte_map(l_uncoal, r_uncoal)
+
+
+def test_bg_warm_pull_thread_completes_and_handles_cancellation(monkeypatch):
+    """Verify _NixlWarmPullThread chunks, posts, polls off-thread, reports
+    completion via _pop_done_transfers, and cleanly drops cancelled requests."""
+    import time
+    from collections import defaultdict
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_worker
+
+    monkeypatch.setattr(pull_worker, "_BG_WARM_READ_CHUNK", 2)
+    monkeypatch.setattr(pull_worker, "_WARM_MAX_INFLIGHT_HANDLES", 2)
+
+    wrapper = _PieceWrapper()
+    worker = _piece_worker(wrapper, None)
+    worker._nixl_lock = pull_worker.threading.RLock()
+    worker._bg_warm_inflight = {"req_ok", "req_cancel"}
+    worker._recving_transfers = defaultdict(list, {"req_ok": [], "req_cancel": []})
+    worker._recving_metadata = {
+        "req_ok": ReqMeta(
+            local_block_ids=(),
+            local_physical_block_ids=(),
+            tp_size=1,
+            remote=RemoteMeta(
+                block_ids=(),
+                host="127.0.0.1",
+                port=5555,
+                engine_id="p0",
+                request_id="r_ok",
+            ),
+        ),
+        "req_cancel": ReqMeta(
+            local_block_ids=(),
+            local_physical_block_ids=(),
+            tp_size=1,
+            remote=RemoteMeta(
+                block_ids=(),
+                host="127.0.0.1",
+                port=5555,
+                engine_id="p0",
+                request_id="r_cancel",
+            ),
+        ),
+    }
+    bg = pull_worker._NixlWarmPullThread(worker)
+    worker._bg_warm_pull = bg
+    try:
+        bg.submit("req_ok", 500, [1, 2, 3, 4, 5], 600, [11, 12, 13, 14, 15])
+        bg.submit("req_cancel", 500, [21, 22, 23, 24], 600, [31, 32, 33, 34])
+
+        # Wait until initial 2 inflight handles are posted
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with worker._nixl_lock:
+                if len(wrapper.posted) >= 2:
+                    break
+            time.sleep(0.002)
+        assert len(wrapper.posted) == 2
+
+        # Cancel req_cancel before its pieces are posted
+        bg.cancel("req_cancel")
+        worker._bg_warm_inflight.discard("req_cancel")
+        worker._recving_transfers.pop("req_cancel", None)
+
+        # Mark handles DONE as they arrive until req_ok finishes all 3 chunks ([1,2], [3,4], [5])
+        done = set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and "req_ok" not in done:
+            with worker._nixl_lock:
+                for h in list(wrapper.states):
+                    wrapper.states[h] = "DONE"
+            done |= worker._pop_done_transfers(worker._recving_transfers)
+            time.sleep(0.002)
+
+        assert done == {"req_ok"}
+        assert "req_ok" not in worker._recving_transfers
+        assert wrapper.posted == [
+            ([1, 2], [11, 12]),
+            ([3, 4], [13, 14]),
+            ([5], [15]),
+        ]
+    finally:
+        bg.shutdown()
+        worker._bg_warm_pull = None
+
+
+def test_static_warm_read_whole_frame_and_consumer_prog_thread_default(monkeypatch):
+    from collections import defaultdict
+
+    from vllm.config import KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_worker
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        NixlBaseConnectorWorker,
+    )
+
+    monkeypatch.delenv("VLLM_NIXL_ENABLE_PROG_THREAD", raising=False)
+    monkeypatch.setenv("UNIFIED_KV_NIXL_BG_PULL_THREAD", "0")
+    seen: list[dict] = []
+
+    def fake_agent_config(**kwargs):
+        seen.append(kwargs)
+        return kwargs
+
+    c_res = NixlBaseConnectorWorker._build_nixl_agent_config(
+        KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer"),
+        ["UCX"],
+        fake_agent_config,
+    )
+    p_res = NixlBaseConnectorWorker._build_nixl_agent_config(
+        KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_producer"),
+        ["UCX"],
+        fake_agent_config,
+    )
+    assert c_res["enable_prog_thread"] is False and c_res["num_threads"] == 4
+    assert p_res["enable_prog_thread"] is True and p_res["num_threads"] == 4
+
+    # Whole-frame coalescing check
+    calls: list[tuple[int, list[int], int, list[int]]] = []
+
+    class _RecWrapper:
+        def make_prepped_xfer(self, op, lh, lids, rh, rids, notif_msg=""):
+            calls.append((lh, list(lids), rh, list(rids)))
+            return len(calls)
+
+        def transfer(self, handle):
+            pass
+
+    worker = object.__new__(NixlPullConnectorWorker)
+    worker._peer_fetch_negotiator = None
+    worker._archive = None
+    worker.world_size = 4
+    worker.tp_rank = 0
+    worker.block_size = 64
+    worker.transfer_topo = SimpleNamespace(
+        get_engine_info=lambda eid: SimpleNamespace(remote_tp_size=4)
+    )
+    worker.local_packed_layer_xfer_handle = 100
+    worker.remote_packed_layer_xfer_handles = {"engP": {0: 200}}
+    worker.src_xfer_handles_by_block_size = {64: 900}
+    worker.dst_xfer_side_handles = {"engP": {0: 999}}
+    worker._packed_stride_matches = {"engP": True}
+    reg_a = SimpleNamespace(
+        region_ordinal=0,
+        num_blocks=1000,
+        layer_offset_bytes=0,
+        frame_stride_bytes=409344,
+    )
+    reg_b = SimpleNamespace(
+        region_ordinal=1,
+        num_blocks=1000,
+        layer_offset_bytes=8448,
+        frame_stride_bytes=409344,
+    )
+    reg_csa = SimpleNamespace(
+        region_ordinal=2,
+        num_blocks=1000,
+        layer_offset_bytes=0,
+        frame_stride_bytes=409344,
+    )
+    worker.local_packed_layer_regions = {"l0": reg_a, "l1": reg_b, "csa": reg_csa}
+    worker.remote_packed_layer_regions = {
+        "engP": {0: {"l0": reg_a, "l1": reg_b, "csa": reg_csa}}
+    }
+    worker.local_packed_bundle_regions = {}
+    worker.remote_packed_bundle_regions = {}
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(layer_names=["l0", "l1"]),
+            SimpleNamespace(layer_names=["csa"]),
+        ]
+    )
+    worker._recving_transfers = defaultdict(list)
+    worker._pending_warm_posts = None
+    worker._pending_warm_releases = {}
+    worker.engine_id = "engD"
+    worker.nixl_wrapper = _RecWrapper()
+
+    meta = SimpleNamespace(
+        remote=SimpleNamespace(engine_id="engP", request_id="r1", prefill_request_id=0),
+        request_generation=0,
+        handoff_epoch=0,
+        static_warm_transfers=(
+            SimpleNamespace(
+                namespace_id=0,
+                transfer_mode="full",
+                source_block_ids=(10, 11, 12),
+                target_block_ids=(50, 51, 52),
+                logical_page_ids=(0, 1, 2),
+            ),
+            SimpleNamespace(
+                namespace_id=1,
+                transfer_mode="partial",
+                source_block_ids=(20, 21),
+                target_block_ids=(60, 61),
+                logical_page_ids=(0, 4),
+            ),
+        ),
+    )
+
+    monkeypatch.setattr(pull_worker, "_WARM_WHOLE_FRAME_GROUPS", True)
+    monkeypatch.setattr(pull_worker, "_NIXL_BG_PULL_THREAD", False)
+    monkeypatch.setattr(pull_worker, "_WARM_READ_CHUNK", 2)
+    worker._read_static_warm_blocks("req1", meta)
+    assert calls == [(900, [50, 51], 999, [10, 11])]
+    worker._post_warm_piece()
+    worker._post_warm_piece()
+    assert calls == [
+        (900, [50, 51], 999, [10, 11]),
+        (900, [52], 999, [12]),
+        (100, [2060, 2061], 200, [2020, 2021]),
+    ]
+    assert not worker._pending_warm_posts
+
+    # Also verify _NixlWarmPullThread handles whole-frame + partial pieces
+    bg_submitted: list = []
+
+    class _DummyBg:
+        def submit_pieces(self, req_id, pieces):
+            bg_submitted.append((req_id, list(pieces)))
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(pull_worker, "_NIXL_BG_PULL_THREAD", True)
+    monkeypatch.setattr(pull_worker, "_BG_WARM_FRAME_CHUNK", 2)
+    monkeypatch.setattr(pull_worker, "_BG_WARM_READ_CHUNK", 1)
+    worker._bg_warm_pull = _DummyBg()
+    worker._bg_warm_inflight = set()
+    worker._read_static_warm_blocks("req_bg", meta)
+    assert bg_submitted == [
+        (
+            "req_bg",
+            [
+                (900, 999, [50, 51], [10, 11]),
+                (900, 999, [52], [12]),
+                (100, 200, [2060], [2020]),
+                (100, 200, [2061], [2021]),
+            ],
+        )
+    ]

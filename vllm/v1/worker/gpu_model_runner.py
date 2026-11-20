@@ -200,6 +200,7 @@ from vllm.v1.spec_decode.step3p5 import Step3p5MTPProposer
 from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 from vllm.v1.spec_decode.utils import update_num_computed_tokens_for_batch_change
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
+from vllm.v1.unified_kv import step_report
 from vllm.v1.unified_kv.host_slack import run_host_slack_tasks
 from vllm.v1.utils import CpuGpuBuffer, record_function_or_nullcontext
 from vllm.v1.worker import host_step_trace, mamba_utils
@@ -451,6 +452,7 @@ class _StackedFamilyBuildInfo(NamedTuple):
     group_indices: tuple[int, ...]
     builder: AttentionMetadataBuilder
     layer_names: tuple[tuple[str, ...], ...]
+    builders: tuple[AttentionMetadataBuilder, ...] = ()
 
 
 class _AttentionMetadataStaticCache(NamedTuple):
@@ -462,6 +464,7 @@ class _AttentionMetadataStaticCache(NamedTuple):
     ]
     stacked_families: list[tuple[torch.Tensor, tuple[int, ...]]]
     stacked_family_candidates: list[_StackedFamilyBuildInfo]
+    inactive_groups: frozenset[int] = frozenset()
 
 
 # A/B escape hatch: VLLM_STEADY_DECODE_REFRESH=0 pins every decode step to a
@@ -859,6 +862,10 @@ class GPUModelRunner(
         self.prepare_inputs_event: torch.Event | None = None
         if self.use_async_scheduling:
             self.async_output_copy_stream = torch.cuda.Stream()
+            self.prepare_inputs_event = torch.Event()
+        elif step_report.ENABLED:
+            # The model thread no longer waits for the step to finish, so the
+            # next step must not refill CPU tensors still being copied.
             self.prepare_inputs_event = torch.Event()
         # With pipeline parallelism the block-table commit can run on a side
         # stream during the wait for the peer stage, ordered only behind the
@@ -1701,6 +1708,7 @@ class GPUModelRunner(
                     for table in base_tables
                 ],
                 stacked_group_families=getattr(self, "_init_stacked_families", None),
+                inactive_groups=getattr(self, "_init_inactive_groups", None),
                 logitsprocs=build_logitsprocs(
                     self.vllm_config,
                     self.device,
@@ -1811,7 +1819,8 @@ class GPUModelRunner(
         if getattr(self, "_pp_device_batch", None) is None:
             return
         for table in self.input_batch.block_table.block_tables:
-            table.mark_dirty()
+            if not table.is_inactive:
+                table.mark_dirty()
         self._pp_device_batch = self.input_batch
 
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Callable | None:
@@ -3120,6 +3129,7 @@ class GPUModelRunner(
                     indices,
                     builders[0],
                     tuple(tuple(group.layer_names) for group in groups),
+                    tuple(builders),
                 )
             )
 
@@ -3130,6 +3140,7 @@ class GPUModelRunner(
             block_tables,
             stacked_families,
             stacked_family_candidates,
+            self.input_batch.block_table.inactive_groups,
         )
         self._attention_metadata_static_cache = cache
         if phase_caches is not None:
@@ -3196,7 +3207,10 @@ class GPUModelRunner(
             and (max_query_len == 1 or use_spec_decode)
             and num_tokens == num_reqs * max_query_len
             # Other drafters take per-group metadata from the full build.
-            and (not self.has_drafter or type(self.drafter) is EagleProposer)
+            and (
+                not getattr(self, "has_drafter", False)
+                or type(self.drafter) is EagleProposer
+            )
             and self.dcp_world_size == 1
             and not self.cache_config.kv_sharing_fast_prefill
             and not self.is_mm_prefix_lm
@@ -3286,22 +3300,42 @@ class GPUModelRunner(
             for member_idx, gid in enumerate(indices):
                 stacked_block_table_views[gid] = (family_view, member_idx, family_size)
 
-        # P2 C4A group stacking: build once per family and hand the sibling
+        # P2 C4A/MLA group stacking: build once per family and hand the sibling
         # groups lightweight views of the template metadata. Only when every
         # member is a single attention group whose builder supports stacked
-        # views, and no per-group feature (spec decode, ubatching, cascade
-        # attention) needs an individual build.
+        # views, and no multi-group proposer (Step3p5, Gemma4), ubatching, or
+        # cascade attention needs an individual per-group build.
         stacked_family_members: dict[int, _StackedFamilyBuildInfo] = {}
         stacked_family_skip: set[int] = set()
-        if ubatch_slices is None and self.speculative_config is None:
+        drafter_obj = getattr(self, "drafter", None)
+        drafter_blocks_stacking = isinstance(
+            drafter_obj, (Step3p5MTPProposer, Gemma4Proposer)
+        )
+        drafter_gid = (
+            drafter_obj.kv_cache_gid
+            if isinstance(
+                drafter_obj,
+                (
+                    EagleProposer,
+                    DFlashProposer,
+                    ExtractHiddenStatesProposer,
+                ),
+            )
+            else None
+        )
+        if ubatch_slices is None and not drafter_blocks_stacking:
             for family in static_cache.stacked_family_candidates:
                 indices = family.group_indices
+                if drafter_gid is not None and drafter_gid in indices[1:]:
+                    continue
                 if cascade_attn_prefix_lens and any(
                     cascade_attn_prefix_lens[g][0] for g in indices
                 ):
                     continue
                 stacked_family_members[indices[0]] = family
                 stacked_family_skip.update(indices[1:])
+
+        build_step_objects: dict[tuple[str, int], Any] = {}
 
         def _fan_out_stacked_family(
             family: _StackedFamilyBuildInfo,
@@ -3313,17 +3347,24 @@ class GPUModelRunner(
             members = family.group_indices
             family_view = stacked_block_table_views.get(members[0])
             if family_view is not None and num_reqs_padded > num_reqs:
-                # One fill for every member's cudagraph padding rows.
-                padding = family_view[0][:, num_reqs:]
+                # One fill for every sibling member's cudagraph padding rows
+                # (members[0] was already filled by _get_block_table).
+                padding = family_view[0][1:, num_reqs:]
                 padding.fill_(NULL_BLOCK_ID)
                 padding_fills.append(padding)
-                for member in members:
+                for member in members[1:]:
                     self.input_batch.block_table[member].mark_dirty(
                         num_reqs, num_reqs_padded
                     )
                     padding_groups.append(member)
-            builder = family.builder
-            for member, layer_names in zip(members[1:], family.layer_names[1:]):
+            sib_builders = (
+                family.builders[1:]
+                if len(family.builders) == len(members)
+                else (family.builder,) * (len(members) - 1)
+            )
+            for member, layer_names, sib_builder in zip(
+                members[1:], family.layer_names[1:], sib_builders, strict=True
+            ):
                 cm_m = copy(rep_cm)
                 full_table = static_cache.block_tables[member][1]
                 assert full_table is not None
@@ -3350,8 +3391,13 @@ class GPUModelRunner(
                 cm_m.unified_kv_stacked_family_size = (
                     stacked_view[2] if stacked_view is not None else None
                 )
-                view = builder.build_stacked_view(template, cm_m)
-                steady_entries.append((builder, view, cm_m))
+                if getattr(sib_builder, "stacked_view_takes_step_objects", False):
+                    view = sib_builder.build_stacked_view(
+                        template, cm_m, build_step_objects
+                    )
+                else:
+                    view = sib_builder.build_stacked_view(template, cm_m)
+                steady_entries.append((sib_builder, view, cm_m))
                 for layer_name in layer_names:
                     attn_metadata[layer_name] = view
 
@@ -3713,6 +3759,10 @@ class GPUModelRunner(
                     common_attn_metadata.slot_mapping,
                 )
             else:
+                if ubid is None and getattr(
+                    builder, "stacked_view_takes_step_objects", False
+                ):
+                    builder._pending_step_objects = build_step_objects
                 attn_metadata_i = builder.build(
                     common_prefix_len=cascade_attn_prefix_len,
                     common_attn_metadata=common_attn_metadata,
@@ -3737,9 +3787,11 @@ class GPUModelRunner(
         # in the same group share the same metadata.
         spec_decode_common_attn_metadata = None
         for kv_cache_gid, kv_cache_group in enumerate(kv_cache_groups):
-            if kv_cache_gid in stacked_family_skip:
-                # Sibling of a stacked C4A family: handled by the
-                # representative's build + view fan-out.
+            if (
+                kv_cache_gid in stacked_family_skip
+                or kv_cache_gid in static_cache.inactive_groups
+            ):
+                # Sibling of a stacked family or stage-pruned empty group.
                 continue
             cm = copy(cm_base)  # shallow copy
 
@@ -3771,7 +3823,8 @@ class GPUModelRunner(
                 stacked_view[2] if stacked_view is not None else None
             )
 
-            if self.has_drafter and spec_decode_common_attn_metadata is None:
+            has_drafter = getattr(self, "has_drafter", False)
+            if has_drafter and spec_decode_common_attn_metadata is None:
                 if isinstance(
                     self.drafter,
                     (
@@ -3786,11 +3839,11 @@ class GPUModelRunner(
                 else:
                     spec_decode_common_attn_metadata = cm
             # Capture per-group block tables for multi-group proposers.
-            if self.has_drafter and isinstance(self.drafter, Step3p5MTPProposer):
+            if has_drafter and isinstance(self.drafter, Step3p5MTPProposer):
                 self.drafter.set_per_group_attn_metadata(
                     kv_cache_gid, cm.block_table_tensor, cm.slot_mapping
                 )
-            elif self.has_drafter and isinstance(self.drafter, Gemma4Proposer):
+            elif has_drafter and isinstance(self.drafter, Gemma4Proposer):
                 self.drafter.set_per_group_block_table(
                     kv_cache_gid, cm.block_table_tensor
                 )
@@ -3805,6 +3858,9 @@ class GPUModelRunner(
                     members = stacked_family_members.get(kv_cache_gid)
                     if members is not None:
                         _fan_out_stacked_family(members, cm, template)
+
+        if build_step_objects:
+            flush_step_work(build_step_objects)
 
         if steady_layout is not None:
             assert isinstance(attn_metadata, dict)
@@ -3926,6 +3982,8 @@ class GPUModelRunner(
         per-layer metadata and the drafter's common metadata.
         """
         query_start_loc_cpu = self.query_start_loc.cpu[: num_reqs_padded + 1]
+        seq_lens_cpu_upper_bound = self.optimistic_seq_lens_cpu[:num_reqs_padded]
+        seq_lens_cpu = None if self.use_async_spec_decode else seq_lens_cpu_upper_bound
         computed_starts = tuple(
             int(value) for value in self.input_batch.num_computed_tokens_cpu[:num_reqs]
         )
@@ -3940,6 +3998,8 @@ class GPUModelRunner(
         refreshed = []
         for builder, metadata, cm in plan.entries:
             cm.query_start_loc_cpu = query_start_loc_cpu
+            cm.seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound
+            cm._seq_lens_cpu = seq_lens_cpu
             cm.max_seq_len = max_seq_len
             cm.unified_kv_computed_starts = computed_starts
             new_metadata = builder.refresh_steady_decode(metadata, cm, step_objects)
@@ -3954,6 +4014,8 @@ class GPUModelRunner(
         drafter_cm = plan.drafter_cm
         if drafter_cm is not None:
             drafter_cm.query_start_loc_cpu = query_start_loc_cpu
+            drafter_cm.seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound
+            drafter_cm._seq_lens_cpu = seq_lens_cpu
             drafter_cm.max_seq_len = max_seq_len
             drafter_cm.unified_kv_computed_starts = computed_starts
         attn_metadata = {layer_name: refreshed[i] for layer_name, i in plan.layers}
@@ -5640,13 +5702,17 @@ class GPUModelRunner(
 
             return slot_mapping
 
+        inactive = self.input_batch.block_table.inactive_groups
         slot_mappings_by_gid = {
             gid: _get_slot_mapping(gid)
             for gid, _ in enumerate(self.kv_cache_config.kv_cache_groups)
+            if gid not in inactive
         }
 
         slot_mappings_by_layer: dict[str, torch.Tensor] = {}
         for gid, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
+            if not kv_cache_group.layer_names:
+                continue
             slot_mapping = slot_mappings_by_gid[gid]
             for layer_name in kv_cache_group.layer_names:
                 slot_mappings_by_layer[layer_name] = slot_mapping
@@ -6187,16 +6253,9 @@ class GPUModelRunner(
                         kv_connector_output,
                     )
 
-                if spec_decode_metadata is None:
-                    sample_hidden_states, logits = self._compute_logits_tail_padded(
-                        hidden_states, logits_indices
-                    )
-                else:
-                    # Spec decode keeps exact-shape logits: the rejection
-                    # sampler consumes all (k+1)*num_reqs rows and the draft
-                    # shapes are not worth dedicated graph buckets.
-                    sample_hidden_states = hidden_states[logits_indices]
-                    logits = self._compute_logits_maybe_graphed(sample_hidden_states)
+                sample_hidden_states, logits = self._compute_logits_tail_padded(
+                    hidden_states, logits_indices
+                )
             else:
                 # Rare case.
                 assert not self.is_pooling_model
@@ -6433,6 +6492,8 @@ class GPUModelRunner(
                 self._draft_prob_req_ids = None
                 self._copy_draft_token_ids_to_cpu(scheduler_output, zeros_only=True)
 
+        # The step's connector report, while the sampler and drafter run.
+        step_report.run_inline_pending()
         with record_function_or_nullcontext("gpu_model_runner: bookkeep"):
             (
                 num_nans_in_logits,
@@ -6902,6 +6963,7 @@ class GPUModelRunner(
             req_id: idx for idx, req_id in enumerate(self._draft_prob_req_ids)
         }
         draft_probs_rows: list[torch.Tensor] = []
+        draft_offset = 0
         for req_id, num_draft in zip(
             self.input_batch.req_ids, spec_decode_metadata.num_draft_tokens
         ):
@@ -6909,13 +6971,28 @@ class GPUModelRunner(
                 continue
             row_idx = row_by_req_id.get(req_id)
             if row_idx is None:
-                logger.warning(
-                    "Missing cached draft probabilities for request %s; "
-                    "falling back to legacy speculative rejection behavior.",
-                    req_id,
+                # Newly admitted handoff requests carry P-generated draft tokens
+                # without local cached draft_probs. Synthesize one-hot rows
+                # (draft_prob = 1.0 at draft_token_id, 0.0 elsewhere) to match
+                # rejection_sampler NO_DRAFT_PROBS semantics without poisoning
+                # cached draft_probs of co-batched requests.
+                one_hot = torch.zeros(
+                    (num_draft, self._draft_probs.shape[-1]),
+                    dtype=self._draft_probs.dtype,
+                    device=self._draft_probs.device,
                 )
-                return None
-            draft_probs_rows.append(self._draft_probs[row_idx, :num_draft])
+                req_draft_ids = spec_decode_metadata.draft_token_ids[
+                    draft_offset : draft_offset + num_draft
+                ]
+                valid = (req_draft_ids >= 0) & (req_draft_ids < one_hot.shape[-1])
+                if valid.any():
+                    rows_idx = torch.nonzero(valid, as_tuple=True)[0]
+                    cols_idx = req_draft_ids[valid].to(dtype=torch.long)
+                    one_hot[rows_idx, cols_idx] = 1.0
+                draft_probs_rows.append(one_hot)
+            else:
+                draft_probs_rows.append(self._draft_probs[row_idx, :num_draft])
+            draft_offset += num_draft
 
         if not draft_probs_rows:
             return None
@@ -8246,7 +8323,8 @@ class GPUModelRunner(
         if self._tail_logits_graph is None:
             return
         max_reqs = int(os.environ.get("VLLM_TAIL_GRAPH_MAX_REQS", "64"))
-        cap = min(self.max_num_reqs, max_reqs)
+        step_factor = 1 + self.num_spec_tokens
+        cap = min(self.max_num_tokens, max_reqs * step_factor)
         sizes = sorted(
             s
             for s in set(self.compilation_config.cudagraph_capture_sizes or ())
@@ -8254,6 +8332,16 @@ class GPUModelRunner(
         )
         if not sizes:
             sizes = [s for s in (1, 2, 4, 8, 16, 32, 64) if s <= cap]
+        if self.num_spec_tokens > 0:
+            # Ensure both 1-token-per-req drafter sizes and (k+1)-per-req
+            # target verification sizes have compact buckets up to cap.
+            extra = [
+                b * m
+                for b in (1, 2, 4, 8, 12, 16, 20, 24, 32, 48, 64)
+                for m in (1, step_factor)
+                if 0 < b * m <= cap
+            ]
+            sizes = sorted(set(sizes) | set(extra))
         if not sizes:
             return
         self._tail_bucket_sizes = sizes
@@ -8276,7 +8364,11 @@ class GPUModelRunner(
                 staged=[True],
             )
             logits = self._tail_logits_graph.static_output_for(size)
-            if logits is None or self._tail_sample_graph is None:
+            if (
+                logits is None
+                or self._tail_sample_graph is None
+                or size > self.max_num_reqs
+            ):
                 continue
             # Chain the sample graph off the logits graph's static output:
             # at replay time the pointer check passes exactly when the
@@ -8317,12 +8409,19 @@ class GPUModelRunner(
                 staged=[False],
             )
             captured += 1
+        draft_captured = 0
+        if self.has_drafter and hasattr(self.drafter, "precapture_draft_logits_graphs"):
+            draft_sizes = [
+                s for s in sizes if 0 < s <= min(self.max_num_reqs, max_reqs)
+            ]
+            draft_captured = self.drafter.precapture_draft_logits_graphs(draft_sizes)
         logger.info(
             "Pre-captured decode tail graphs for %d bucket sizes up to %d "
-            "reqs (logits + %d greedy sample)",
+            "tokens (logits + %d greedy sample + %d draft logits)",
             len(sizes),
             cap,
             captured,
+            draft_captured,
         )
 
     def _dummy_pooler_run_task(
@@ -9191,7 +9290,8 @@ class GPUModelRunner(
             ):
                 layer_spec = next(iter(spec.kv_cache_specs.values()))
             eligible = (
-                isinstance(layer_spec, MLAAttentionSpec)
+                bool(kv_cache_group.layer_names)
+                and isinstance(layer_spec, MLAAttentionSpec)
                 and transfer_mode_for_kv_cache_spec(spec) == "partial"
                 and gid < len(block_sizes)
             )
@@ -9233,10 +9333,14 @@ class GPUModelRunner(
         """
         block_sizes = []
         max_num_blocks = []
+        inactive_groups: set[int] = set()
         max_model_len = max(self.max_model_len, self.max_encoder_len)
         for kv_cache_group in kv_cache_config.kv_cache_groups:
             if isinstance(kv_cache_group.kv_cache_spec, EncoderOnlyAttentionSpec):
                 continue
+            table_idx = len(block_sizes)
+            if table_idx > 0 and not kv_cache_group.layer_names:
+                inactive_groups.add(table_idx)
             block_size = kv_cache_group.kv_cache_spec.block_size
             block_sizes.append(block_size)
             max_num_blocks_per_req = cdiv(
@@ -9250,6 +9354,7 @@ class GPUModelRunner(
                 ) + kv_cache_group.kv_cache_spec.num_speculative_blocks
             max_num_blocks.append(max_num_blocks_per_req)
 
+        inactive_frozen = frozenset(inactive_groups)
         stacked_families = self._compute_stacked_block_table_families(
             kv_cache_config, block_sizes, kernel_block_sizes, max_num_blocks
         )
@@ -9257,10 +9362,12 @@ class GPUModelRunner(
             block_sizes != self._init_block_sizes
             or kernel_block_sizes != self._init_kernel_block_sizes
             or stacked_families != getattr(self, "_init_stacked_families", None)
+            or inactive_frozen != getattr(self, "_init_inactive_groups", None)
         ):
             self._init_block_sizes = block_sizes
             self._init_kernel_block_sizes = kernel_block_sizes
             self._init_stacked_families = stacked_families
+            self._init_inactive_groups = inactive_frozen
             self.input_batch = InputBatch(
                 max_num_reqs=self.max_num_reqs,
                 max_model_len=max_model_len,
@@ -9276,6 +9383,7 @@ class GPUModelRunner(
                 is_pooling_model=self.is_pooling_model,
                 reasoning_config=self.vllm_config.reasoning_config,
                 stacked_group_families=stacked_families,
+                inactive_groups=inactive_frozen,
             )
 
         assert self._init_block_sizes == block_sizes, (

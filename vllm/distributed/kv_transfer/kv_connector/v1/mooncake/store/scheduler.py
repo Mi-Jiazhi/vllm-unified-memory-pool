@@ -5,6 +5,7 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
+import os
 import time
 import uuid
 from collections.abc import Sequence
@@ -17,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator import (  # noqa: E501
+    _unwrap_spec,
     make_store_coordinator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (  # noqa: E501
@@ -157,6 +159,14 @@ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
 class MooncakeStoreScheduler:
     """Scheduler-side component for MooncakeStoreConnector."""
 
+    _min_producer_tail_tokens: int = 1
+    _save_on_finalize: bool = False
+    _pending_oob_loads: list[ReqMeta] | None = None
+    _pending_handoff_exports: tuple[ReqMeta, ...] | list[ReqMeta] = ()
+    _pending_exports: tuple[ReqMeta, ...] | list[ReqMeta] = ()
+    _handoff_exports: dict[str, tuple[int, float]] = {}
+    _checkpoint_stats: dict[str, Any] = {}
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -225,14 +235,27 @@ class MooncakeStoreScheduler:
         # boundary (and monotonic time) a handoff export queued for, which
         # its finalize then need not export again.
         self._pending_handoff_exports: list[ReqMeta] = []
+        self._pending_oob_loads: list[ReqMeta] = []
         self._handoff_exports: dict[str, tuple[int, float]] = {}
+        self._ext_loaded_tokens: dict[str, int] = {}
         self._next_handoff_sweep = 0.0
         self._checkpoint_stats: dict[str, _CheckpointStats] = {}
         self._next_checkpoint_sweep = 0.0
 
     def _lookup_tokens(self, request: Request) -> int:
-        # Look up against the full prefill range, not just the prompt.
-        return request.num_tokens // self._block_size * self._block_size
+        # Look up against the full prefill range, while leaving at least
+        # ``_min_producer_tail_tokens`` uncomputed tokens on a producer handoff
+        # request so prefetch() and lookup() probe the exact admissible prefix.
+        params = getattr(request, "kv_transfer_params", None)
+        min_tail = (
+            self._min_producer_tail_tokens
+            if self._min_producer_tail_tokens > 1
+            and (params and params.get("do_remote_decode"))
+            else 0
+        )
+        if request.num_tokens <= min_tail:
+            return 0
+        return (request.num_tokens - min_tail) // self._block_size * self._block_size
 
     def on_new_request(self, request: Request) -> None:
         if not self.lookup_prefetch:
@@ -266,7 +289,7 @@ class MooncakeStoreScheduler:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
 
-        params = request.kv_transfer_params
+        params = getattr(request, "kv_transfer_params", None)
         min_tail = (
             self._min_producer_tail_tokens
             if (params and params.get("do_remote_decode"))
@@ -278,9 +301,7 @@ class MooncakeStoreScheduler:
             # a block boundary so the recv-side load mask covers every chunk.
             num_external_hit_tokens = max(
                 0,
-                (request.num_tokens - min_tail)
-                // self._block_size
-                * self._block_size,
+                (request.num_tokens - min_tail) // self._block_size * self._block_size,
             )
 
         if num_external_hit_tokens < num_computed_tokens:
@@ -328,6 +349,7 @@ class MooncakeStoreScheduler:
 
         if num_external_tokens == 0:
             self.load_specs[request.request_id].can_load = False
+            self._ext_loaded_tokens.pop(request.request_id, None)
             return
 
         assert (
@@ -343,6 +365,9 @@ class MooncakeStoreScheduler:
         )
 
         self.load_specs[request.request_id].can_load = True
+        self._ext_loaded_tokens[request.request_id] = self.load_specs[
+            request.request_id
+        ].kvpool_cached_tokens
 
     def _handoff_export_tokens(self, num_tokens: int) -> int:
         """Tokens a handoff export of ``num_tokens`` covers; 0 if none."""
@@ -499,6 +524,15 @@ class MooncakeStoreScheduler:
         exports, self._pending_handoff_exports = self._pending_handoff_exports, []
         return exports
 
+    def pop_pending_store_loads(self) -> list[ReqMeta] | None:
+        """Drain the out-of-band store loads queued since the last drain."""
+        pending = getattr(self, "_pending_oob_loads", None)
+        if not pending:
+            return None
+        loads = list(pending)
+        pending.clear()
+        return loads
+
     def on_unified_kv_finalized(self, prefix: "UnifiedKVFinalizedPrefix") -> None:
         """Pin a finalized producer prefix and queue its export."""
         if self._export_coord is None:
@@ -546,6 +580,42 @@ class MooncakeStoreScheduler:
             prefix.num_prompt_tokens,
             self._export_tail_segments,
         )
+        skip_below_token = 0
+        ext_loaded_map = getattr(self, "_ext_loaded_tokens", None)
+        if (
+            phase == "handoff"
+            and ext_loaded_map is not None
+            and os.environ.get("UNIFIED_KV_STORE_SKIP_LOADED_PREFIX", "1") != "0"
+        ):
+            ext_loaded = ext_loaded_map.pop(prefix.request_id, 0)
+            req_obj = getattr(prefix, "request", None)
+            if ext_loaded > 0 and not getattr(req_obj, "_had_kv_load_failure", False):
+                lcm = self._export_coord.lcm_block_size
+                skip_below_token = min(num_tokens, (ext_loaded // lcm) * lcm)
+        if skip_below_token > 0:
+            trimmed_strict: list[list[bool] | None] = list(strict_masks)
+            trimmed_wanted: list[list[bool] | None] = list(wanted_masks)
+            for g_idx, group in enumerate(self._export_coord.kv_cache_groups):
+                if strict_masks[g_idx] is not None:
+                    # Leave bounded/windowed groups untouched.
+                    continue
+                bsize = _unwrap_spec(group.kv_cache_spec).block_size
+                npages = num_tokens // bsize
+                skip_pages = min(npages, skip_below_token // bsize)
+                if skip_pages <= 0:
+                    continue
+                trimmed_strict[g_idx] = [False] * skip_pages + [True] * (
+                    npages - skip_pages
+                )
+                w_mask = wanted_masks[g_idx]
+                if w_mask is None:
+                    trimmed_wanted[g_idx] = list(trimmed_strict[g_idx])  # type: ignore[arg-type]
+                else:
+                    trimmed_wanted[g_idx] = [False] * skip_pages + list(
+                        w_mask[skip_pages:npages]
+                    )
+            strict_masks = tuple(trimmed_strict)
+            wanted_masks = tuple(trimmed_wanted)
         try:
             lease = prefix.pin(num_tokens, wanted_masks, allow_missing=True)
         except ValueError as exc:
@@ -588,10 +658,12 @@ class MooncakeStoreScheduler:
             self._pending_exports.append(req_meta)
         logger.info(
             "Mooncake export queued: request=%s export=%s tokens=%d "
-            "pinned_blocks=%d relocated_pages=%d dropped_tails=%d phase=%s",
+            "skip_below=%d pinned_blocks=%d relocated_pages=%d dropped_tails=%d "
+            "phase=%s",
             prefix.request_id,
             export_id,
             num_tokens,
+            skip_below_token,
             lease.num_pinned_blocks,
             lease.relocated_pages,
             dropped_tails,
@@ -704,6 +776,7 @@ class MooncakeStoreScheduler:
         for finished_req_id in scheduler_output.finished_req_ids:
             self.client.discard(finished_req_id)
             self.load_specs.pop(finished_req_id, None)
+            self._ext_loaded_tokens.pop(finished_req_id, None)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._unfinished_request_ids.discard(finished_req_id)
@@ -711,6 +784,7 @@ class MooncakeStoreScheduler:
         preempted_ids = scheduler_output.preempted_req_ids or set()
         for req_id in preempted_ids:
             self.load_specs.pop(req_id, None)
+            self._ext_loaded_tokens.pop(req_id, None)
             if request_tracker := self._request_trackers.get(req_id):
                 request_tracker.reset()
             self._unfinished_requests.pop(req_id, None)
@@ -854,6 +928,9 @@ class MooncakeStoreScheduler:
                     meta.add_request(req_meta)
 
         # Handle requests with pending load specs not yet scheduled
+        from vllm.v1.unified_kv import ctrl_channel
+
+        oob_loads = ctrl_channel.cmd_channel_enabled()
         request_ids = [req.req_id for req in scheduler_output.scheduled_new_reqs]
         for request_id, (
             unfinished_req,
@@ -879,11 +956,18 @@ class MooncakeStoreScheduler:
                     block_hashes=unfinished_req.block_hashes,
                 )
                 if req_meta is not None:
-                    meta.add_request(req_meta)
+                    if oob_loads:
+                        if self._pending_oob_loads is None:
+                            self._pending_oob_loads = []
+                        self._pending_oob_loads.append(req_meta)
+                    else:
+                        meta.add_request(req_meta)
 
         # Handoff exports nobody submitted eagerly go with this step; their
         # gate holds stay EXPECTED until the workers start them.
-        for req_meta in self._pending_handoff_exports + self._pending_exports:
+        for req_meta in tuple(self._pending_handoff_exports) + tuple(
+            self._pending_exports
+        ):
             meta.add_request(req_meta)
         self._pending_handoff_exports = []
         self._pending_exports = []

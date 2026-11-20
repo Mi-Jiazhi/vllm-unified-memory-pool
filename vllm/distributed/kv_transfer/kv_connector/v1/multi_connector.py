@@ -755,11 +755,26 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         pending = tuple(c.pop_pending_handoff_exports() for c in self._connectors)
         return pending if any(p is not None for p in pending) else None
 
+    def pop_pending_store_loads(self) -> tuple[object | None, ...] | None:
+        pending = tuple(
+            getattr(c, "pop_pending_store_loads", lambda: None)()
+            for c in self._connectors
+        )
+        return pending if any(p is not None for p in pending) else None
+
     def submit_handoff_exports_now(self, exports: object) -> None:
         assert isinstance(exports, tuple)
         for connector, child in zip(self._connectors, exports, strict=True):
             if child is not None:
                 connector.submit_handoff_exports_now(child)
+
+    def submit_store_loads_now(self, loads: object) -> None:
+        assert isinstance(loads, tuple)
+        for connector, child in zip(self._connectors, loads, strict=True):
+            if child is not None:
+                submit = getattr(connector, "submit_store_loads_now", None)
+                if submit is not None:
+                    submit(child)
 
     def advance_unified_kv_archives(
         self, kv_cache_manager, requests, reserved_blocks

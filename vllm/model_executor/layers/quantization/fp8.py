@@ -680,35 +680,24 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         w13_input_scale: torch.Tensor | None,
         w2_input_scale: torch.Tensor | None,
     ) -> None:
-        if self.fp8_backend == Fp8MoeBackend.HUMMING:
-            from vllm.model_executor.layers.quantization.utils.humming_utils import (
-                prepare_humming_moe_layer,
-            )
+        # Shuffle weights to runtime format.
+        w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
+            fp8_backend=self.fp8_backend,
+            layer=layer,
+            w13=w13,
+            w2=w2,
+            w13_scale=w13_scale,
+            w2_scale=w2_scale,
+            w13_input_scale=w13_input_scale,
+            w2_input_scale=w2_input_scale,
+        )
 
-            prepare_humming_moe_layer(
-                layer,
-                {"quant_method": "fp8", "weight_block_size": self.weight_block_size},
-                default_input_config={"dtype": "float8e4m3", "group_size": 0},
-            )
-        else:
-            # Shuffle weights to runtime format.
-            w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-                fp8_backend=self.fp8_backend,
-                layer=layer,
-                w13=w13,
-                w2=w2,
-                w13_scale=w13_scale,
-                w2_scale=w2_scale,
-                w13_input_scale=w13_input_scale,
-                w2_input_scale=w2_input_scale,
-            )
-
-            # Replace parameters with updated versions. Note that this helper
-            # function ensures the replacement is compatible with RL weight reloads.
-            replace_parameter(layer, "w13_weight", w13)
-            replace_parameter(layer, "w2_weight", w2)
-            replace_parameter(layer, f"w13_{self.weight_scale_name}", w13_scale)
-            replace_parameter(layer, f"w2_{self.weight_scale_name}", w2_scale)
+        # Replace parameters with updated versions. Note that this helper
+        # function ensures the replacement is compatible with RL weight reloads.
+        replace_parameter(layer, "w13_weight", w13)
+        replace_parameter(layer, "w2_weight", w2)
+        replace_parameter(layer, f"w13_{self.weight_scale_name}", w13_scale)
+        replace_parameter(layer, f"w2_{self.weight_scale_name}", w2_scale)
 
         # AITER backend requires weights to be marked as shuffled.
         if self.fp8_backend == Fp8MoeBackend.AITER:
@@ -785,8 +774,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if self.fp8_backend == Fp8MoeBackend.HUMMING:
             return make_fp8_moe_quant_config(
                 fp8_backend=self.fp8_backend,
-                w1_scale=getattr(layer, "w13_weight_scale"),
-                w2_scale=getattr(layer, "w2_weight_scale"),
+                w1_scale=layer.w13_weight_scale,
+                w2_scale=layer.w2_weight_scale,
                 a1_scale=layer.w13_input_scale,
                 a2_scale=layer.w2_input_scale,
                 block_shape=self.weight_block_size,

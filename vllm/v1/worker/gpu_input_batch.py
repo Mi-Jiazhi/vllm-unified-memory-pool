@@ -130,6 +130,7 @@ class InputBatch:
         kernel_block_sizes: list[int],
         max_num_blocks_per_req: list[int] | None = None,
         stacked_group_families: list[list[int]] | None = None,
+        inactive_groups: set[int] | frozenset[int] | None = None,
         logitsprocs: LogitsProcessors | None = None,
         logitsprocs_need_output_token_ids: bool = False,
         num_spec_tokens: int = 0,
@@ -210,6 +211,7 @@ class InputBatch:
             max_num_blocks=max_num_blocks_per_req,
             cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
             stacked_group_families=stacked_group_families,
+            inactive_groups=inactive_groups,
         )
 
         # Sampling-related.
@@ -628,6 +630,8 @@ class InputBatch:
         for group_idx, (row, table) in enumerate(
             zip(request.block_ids, self.block_table.block_tables)
         ):
+            if table.is_inactive:
+                continue
             # A hybrid group's row holds kernel blocks, and such a group is
             # never remapped, so its list is already right.
             if table.blocks_per_kv_block == 1:

@@ -73,9 +73,15 @@ class _Trace:
         intervals[key] = intervals.get(key, 0) + now - marks[-1][1]
         last = dict(marks)
         turnaround = None
-        if self.prev_wait_ns is not None and "disp" in last:
-            turnaround = last["disp"] - self.prev_wait_ns
-        self.prev_wait_ns = last.get("wait")
+        if "wait" in last and last.get("disp", 0) > last["wait"]:
+            # The batch went out right after this iteration's wait
+            # (VLLM_ENGINE_SCHEDULE_AHEAD).
+            turnaround = last["disp"] - last["wait"]
+            self.prev_wait_ns = None
+        else:
+            if self.prev_wait_ns is not None and "disp" in last:
+                turnaround = last["disp"] - self.prev_wait_ns
+            self.prev_wait_ns = last.get("wait")
         self.iters.append((intervals, self.counts, turnaround))
         if len(self.iters) == _WINDOW:
             self._report(now)
