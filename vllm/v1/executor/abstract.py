@@ -246,8 +246,19 @@ class Executor(ABC):
         )
         return output[0]
 
-    def execute_dummy_batch(self) -> None:
-        self.collective_rpc("execute_dummy_batch")
+    @overload
+    def execute_dummy_batch(self, non_block: Literal[False] = False) -> None:
+        pass
+
+    @overload
+    def execute_dummy_batch(self, non_block: Literal[True] = True) -> Future[None]:
+        pass
+
+    def execute_dummy_batch(self, non_block: bool = False) -> Future[None] | None:
+        output = self.collective_rpc(  # type: ignore[call-overload]
+            "execute_dummy_batch", non_block=non_block
+        )
+        return output if non_block else None
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         output: list[DraftTokenIds] = self.collective_rpc("take_draft_token_ids")

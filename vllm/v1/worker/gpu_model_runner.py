@@ -5863,6 +5863,43 @@ class GPUModelRunner(
                     return make_empty_encoder_model_runner_output(scheduler_output)
 
             if not num_scheduled_tokens:
+                dp_pp_sync_queue = (
+                    self.parallel_config.data_parallel_size > 1
+                    and self.parallel_config.pipeline_parallel_size > 1
+                    and self.vllm_config.max_concurrent_batches > 1
+                    and os.environ.get("VLLM_DP_PP_SYNC_BATCH_QUEUE", "1") == "1"
+                )
+                if dp_pp_sync_queue:
+                    if not has_kv_transfer_group():
+                        self._dummy_run(
+                            self.uniform_decode_query_len,
+                            uniform_decode=True,
+                        )
+                        return EMPTY_MODEL_RUNNER_OUTPUT
+                    with (
+                        set_forward_context(None, self.vllm_config),
+                        self._get_kv_connector_output(
+                            scheduler_output,
+                            wait_for_save=False,
+                            defer_finalize=False,
+                        ) as kv_connector_output,
+                    ):
+                        self._dummy_run(
+                            self.uniform_decode_query_len,
+                            uniform_decode=True,
+                        )
+                    output = ModelRunnerOutput.with_kv_conn_output_only(
+                        self.poll_late_kv_recv(kv_connector_output, wait_s=0.0)
+                    )
+                    from vllm.v1.unified_kv.peer_fetch import take_connector_fault
+
+                    connector_fault = take_connector_fault()
+                    if connector_fault is not None:
+                        raise RuntimeError(
+                            "Unified KV connector faulted with no schedulable "
+                            f"tokens (fault: {connector_fault})"
+                        )
+                    return output
                 if (
                     self.parallel_config.distributed_executor_backend
                     == "external_launcher"
@@ -6480,6 +6517,31 @@ class GPUModelRunner(
                 propose_drafts_after_bookkeeping = input_fits_in_drafter
 
             if not input_fits_in_drafter:
+                if (
+                    self.has_drafter
+                    and self.parallel_config.data_parallel_size > 1
+                    and (
+                        spec_config.use_eagle()
+                        or spec_config.uses_draft_model()
+                        or spec_config.uses_extract_hidden_states()
+                    )
+                ):
+                    assert isinstance(
+                        self.drafter,
+                        EagleProposer
+                        | DFlashProposer
+                        | DraftModelProposer
+                        | ExtractHiddenStatesProposer
+                        | Gemma4Proposer,
+                    )
+                    use_cudagraphs = (
+                        self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+                        and not spec_config.enforce_eager
+                    )
+                    self.drafter.dummy_run(
+                        self.uniform_decode_query_len,
+                        use_cudagraphs=use_cudagraphs,
+                    )
                 # Zero out draft tokens so the scheduler doesn't schedule
                 # stale drafts from the previous step.
                 # For Nemotron-H: it is necessary to zero out the draft tokens,

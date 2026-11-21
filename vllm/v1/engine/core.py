@@ -238,20 +238,28 @@ class EngineCore:
         # Batch queue for scheduled batches. This enables us to asynchronously
         # schedule and execute batches, and is required by pipeline parallelism
         # to eliminate pipeline bubbles.
-        # IMPORTANT: When data_parallel_size > 1 with PP > 1, every DP rank's
-        # EngineCore must advance through NCCL EP collectives in strict 1-to-1
-        # lockstep (real step OR execute_dummy_batch). Using batch_queue_size > 1
-        # allows one DP rank to pipeline ahead of another (or skip dummy steps
-        # while draining its batch_queue), causing an EP collective deadlock!
+        # When data_parallel_size > 1 with PP > 1, enable the synchronized
+        # lockstep batch queue (VLLM_DP_PP_SYNC_BATCH_QUEUE=1, default) so
+        # every DP rank dispatches exactly one microbatch per step (real,
+        # empty-sched connector+dummy, or pure dummy) and overlaps PP stages
+        # without collective drift. Setting VLLM_DP_PP_SYNC_BATCH_QUEUE=0
+        # falls back to batch_queue_size=1.
+        self._dp_pp_sync_queue = (
+            vllm_config.parallel_config.data_parallel_size > 1
+            and vllm_config.parallel_config.pipeline_parallel_size > 1
+            and vllm_config.max_concurrent_batches > 1
+            and os.environ.get("VLLM_DP_PP_SYNC_BATCH_QUEUE", "1") == "1"
+        )
         if (
             vllm_config.parallel_config.data_parallel_size > 1
             and vllm_config.parallel_config.pipeline_parallel_size > 1
+            and not self._dp_pp_sync_queue
         ):
             self.batch_queue_size = 1
         else:
             self.batch_queue_size = vllm_config.max_concurrent_batches
         self.batch_queue: (
-            deque[tuple[Future[ModelRunnerOutput], SchedulerOutput, Future[Any]]] | None
+            deque[tuple[Future[Any], SchedulerOutput | None, Future[Any] | None]] | None
         ) = None
         if self.batch_queue_size > 1:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
@@ -276,9 +284,13 @@ class EngineCore:
                 hash_block_size, caching_hash_fn
             )
 
-        self.step_fn = (
-            self.step if self.batch_queue is None else self.step_with_batch_queue
-        )
+        self.step_fn: Callable[[], tuple[dict[int, EngineCoreOutputs] | None, bool]]
+        if self.batch_queue is None:
+            self.step_fn = self.step
+        elif self._dp_pp_sync_queue:
+            self.step_fn = self.step_with_dp_pp_sync_batch_queue
+        else:
+            self.step_fn = self.step_with_batch_queue
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
 
         self.aborts_queue = queue.Queue[list[str]]()
@@ -651,6 +663,11 @@ class EngineCore:
         pending = pop_pending() if pop_pending is not None else None
         if pending is not None:
             installs, removals, export_holds = pending
+            if self._dp_pp_sync_queue:
+                logger.warning_once(
+                    "DP+PP sync batch queue fell back to synchronous "
+                    "apply_peer_fetch_installs_now"
+                )
             self.collective_rpc(
                 "apply_peer_fetch_installs_now",
                 args=(installs, removals, export_holds),
@@ -690,6 +707,68 @@ class EngineCore:
             draft_token_ids = self.model_executor.take_draft_token_ids()
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
+
+    def step_with_dp_pp_sync_batch_queue(
+        self,
+    ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
+        """Lockstep batch-queue step for DP > 1 with PP > 1.
+
+        Every DP rank dispatches exactly one non-blocking microbatch per step
+        (real forward, empty-schedule connector + dummy forward, or pure dummy
+        forward), keeping all DP ranks in 1-to-1 collective lockstep while
+        overlapping PP stages.
+        """
+        batch_queue = self.batch_queue
+        assert batch_queue is not None
+        assert len(batch_queue) < self.batch_queue_size
+
+        # Phase A: ALWAYS dispatch exactly ONE non-blocking microbatch.
+        if self.scheduler.has_requests():
+            # Never skip dispatch via should_drain_before_schedule() here;
+            # every DP rank must advance batch_queue in 1-to-1 lockstep.
+            _, deferred_sched, _ = self._dispatch_next_batch()
+            assert deferred_sched is None, (
+                "DP+PP synchronized batch queue does not yet support "
+                "deferred structured-output sampling"
+            )
+            self.scheduler.run_post_dispatch_work()
+            engine_step_trace.mark("postdisp")
+        else:
+            dummy_fut = self.model_executor.execute_dummy_batch(non_block=True)
+            batch_queue.appendleft((dummy_fut, None, dummy_fut))
+
+        # Phase B: During wave ramp-up (first Q - 1 steps), fill without popping.
+        if len(batch_queue) < self.batch_queue_size:
+            return None, True
+
+        # Phase C: Steady state — pop oldest microbatch and retire it.
+        future, scheduler_output, exec_model_fut = batch_queue.pop()
+        if scheduler_output is None:
+            # Pure dummy slot (State C).
+            future.result()
+            engine_step_trace.mark("wait")
+            self._process_aborts_queue()
+            return None, True
+
+        with (
+            self.log_error_detail(scheduler_output),
+            self.log_iteration_details(scheduler_output),
+        ):
+            model_output = future.result()
+            engine_step_trace.mark("wait")
+            if model_output is None:
+                # None from sample_tokens() implies execute_model() failed.
+                exec_model_fut.result()
+                raise RuntimeError("unexpected error")
+
+        self._process_aborts_queue()
+        engine_core_outputs = self.scheduler.update_from_output(
+            scheduler_output, model_output
+        )
+        engine_step_trace.mark("update")
+        self._flush_pending_peer_fetch_installs()
+        engine_step_trace.mark("flush")
+        return engine_core_outputs, True
 
     def step_with_batch_queue(
         self,
@@ -755,6 +834,7 @@ class EngineCore:
         engine_step_trace.mark("postdisp")
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
+        assert scheduler_output is not None
         with (
             self.log_error_detail(scheduler_output),
             self.log_iteration_details(scheduler_output),
@@ -2190,6 +2270,16 @@ class DPEngineCoreProc(EngineCoreProc):
             and self.step_counter % self.prefill_schedule_interval != 0
         )
 
+    def _drain_dp_pp_sync_batch_queue(self) -> None:
+        """Wait for remaining dummy microbatches before ending a DP wave."""
+        assert self.batch_queue is not None
+        while self.batch_queue:
+            fut, sched, _ = self.batch_queue.pop()
+            assert sched is None, (
+                "DP+PP sync wave ended with non-dummy batch still in queue"
+            )
+            fut.result()
+
     def run_busy_loop(self):
         """Core busy loop of the EngineCore for data parallel case."""
 
@@ -2208,25 +2298,53 @@ class DPEngineCoreProc(EngineCoreProc):
                     self.process_input_queue_block = True
                     self.eep_scaling_state = None
 
-            executed = self._process_engine_step()
-            self._maybe_publish_request_counts()
-
-            local_unfinished_reqs = self.scheduler.has_unfinished_requests()
-            if not executed:
-                if not local_unfinished_reqs and not self.engines_running:
+            if self._dp_pp_sync_queue and self.batch_queue is not None:
+                if (
+                    not self.engines_running
+                    and not self.scheduler.has_requests()
+                    and not self.batch_queue
+                ):
                     # All engines are idle.
                     continue
 
-                # Execute a dummy pass when no ready requests ran, unless the
-                # engine is sleeping.
-                elif not self.model_executor.is_sleeping:
-                    with self.log_iteration_details(None):
-                        self.execute_dummy_batch()
+                if self.model_executor.is_sleeping:
+                    local_unfinished_reqs = self.scheduler.has_requests()
+                else:
+                    self._process_engine_step()
+                    self._maybe_publish_request_counts()
+                    has_inflight_real = any(
+                        sched is not None for _, sched, _ in self.batch_queue
+                    )
+                    local_unfinished_reqs = (
+                        self.scheduler.has_requests() or has_inflight_real
+                    )
 
-            # 3) All-reduce operation to determine global unfinished reqs.
-            self.engines_running = self._has_global_unfinished_reqs(
-                local_unfinished_reqs
-            )
+                # 3) All-reduce operation to determine global unfinished reqs.
+                self.engines_running = self._has_global_unfinished_reqs(
+                    local_unfinished_reqs
+                )
+                if not self.engines_running:
+                    self._drain_dp_pp_sync_batch_queue()
+            else:
+                executed = self._process_engine_step()
+                self._maybe_publish_request_counts()
+
+                local_unfinished_reqs = self.scheduler.has_unfinished_requests()
+                if not executed:
+                    if not local_unfinished_reqs and not self.engines_running:
+                        # All engines are idle.
+                        continue
+
+                    # Execute a dummy pass when no ready requests ran, unless the
+                    # engine is sleeping.
+                    elif not self.model_executor.is_sleeping:
+                        with self.log_iteration_details(None):
+                            self.execute_dummy_batch()
+
+                # 3) All-reduce operation to determine global unfinished reqs.
+                self.engines_running = self._has_global_unfinished_reqs(
+                    local_unfinished_reqs
+                )
 
             if not self.engines_running:
                 if self.dp_rank == 0 or not self.has_coordinator:
