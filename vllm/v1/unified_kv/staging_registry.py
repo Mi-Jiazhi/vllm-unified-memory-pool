@@ -120,7 +120,7 @@ _registered_scratch: ReplacementScratchArena | None = None
 
 # UKV_MAX_PAGES_PER_REQUEST in the peer-fetch engine and kMaxPages in the
 # worker LRU, which ignores pages beyond it.
-_MAX_PAGES_PER_REQUEST = 8192
+_MAX_PAGES_PER_REQUEST = 16384
 
 
 def _is_staged_spec(spec) -> bool:

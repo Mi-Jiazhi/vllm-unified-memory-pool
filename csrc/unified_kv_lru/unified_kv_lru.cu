@@ -625,7 +625,7 @@ std::pair<PageLists, PageLists> group_pages_by_request(
     // consumes it (the word is already in a register there, so clearing is
     // free). `dirty` covers the exceptional path: if a throw skips the emit
     // pass, the next call pays one full fill to re-establish the invariant.
-    constexpr int32_t kMaxPages = 8192;  // matches UKV_MAX_PAGES_PER_REQUEST
+    constexpr int32_t kMaxPages = 16384;  // matches UKV_MAX_PAGES_PER_REQUEST
     constexpr int64_t kWords = (kMaxPages + 31) / 32;
     const size_t needed = static_cast<size_t>(num_requests) * kWords;
     const bool reuse = bitmap_reuse_enabled();
@@ -6373,13 +6373,19 @@ class WritebackWorker {
       const int64_t target =
           item.remaps[static_cast<size_t>(i)].target_block_id;
       const int64_t source_slot = item.source_slots[static_cast<size_t>(i)];
+      const auto& r = item.remaps[static_cast<size_t>(i)];
       TORCH_CHECK(scratch_slot >= 0 &&
                       scratch_slot <= std::numeric_limits<int32_t>::max() &&
                       target >= 0 &&
                       target <= std::numeric_limits<int32_t>::max() &&
                       source_slot >= 0 &&
                       source_slot <= std::numeric_limits<int32_t>::max(),
-                  "writeback copy slot exceeds int32");
+                  "writeback copy slot exceeds int32: scratch=", scratch_slot,
+                  " target=", target, " source=", source_slot,
+                  " compact=", r.compact_slot,
+                  " vic_pg=", r.victim_logical_page_id,
+                  " in_pg=", r.logical_page_id,
+                  " req=", r.request_id, " layer=", r.layer_name);
       scratch_slots[i] = static_cast<int32_t>(scratch_slot);
       target_slots[i] = static_cast<int32_t>(target);
       source_slots[i] = static_cast<int32_t>(source_slot);

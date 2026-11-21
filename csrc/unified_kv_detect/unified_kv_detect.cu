@@ -1239,13 +1239,29 @@ void launch_detect_mark(const DetectArgs& a, const TokbufArgs& tb,
                         const MarkArgs& m, int num_tokens) {
   const size_t smem = (kTokbuf ? detect_smem_bytes(tb) : 0) +
                       static_cast<size_t>(m.page_stride) * sizeof(uint32_t);
-  TORCH_CHECK(smem <= 48 * 1024, "detect_mark needs ", smem,
-              " bytes of shared memory");
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if (a.width >= kWideMinWidth) {
+    if (smem > 48 * 1024) {
+      TORCH_CHECK(
+          cudaFuncSetAttribute(
+              reinterpret_cast<const void*>(
+                  &ukv_detect_mark_kernel<kTokbuf, kWideThreads>),
+              cudaFuncAttributeMaxDynamicSharedMemorySize,
+              static_cast<int>(smem)) == cudaSuccess,
+          "detect_mark wide opt-in smem failed: ", smem);
+    }
     ukv_detect_mark_kernel<kTokbuf, kWideThreads>
         <<<num_tokens, kWideThreads, smem, stream>>>(a, tb, m);
   } else {
+    if (smem > 48 * 1024) {
+      TORCH_CHECK(
+          cudaFuncSetAttribute(
+              reinterpret_cast<const void*>(
+                  &ukv_detect_mark_kernel<kTokbuf, kThreads>),
+              cudaFuncAttributeMaxDynamicSharedMemorySize,
+              static_cast<int>(smem)) == cudaSuccess,
+          "detect_mark opt-in smem failed: ", smem);
+    }
     ukv_detect_mark_kernel<kTokbuf, kThreads>
         <<<num_tokens, kThreads, smem, stream>>>(a, tb, m);
   }

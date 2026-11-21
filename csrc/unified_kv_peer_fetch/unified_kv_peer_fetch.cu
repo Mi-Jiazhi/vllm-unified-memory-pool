@@ -499,6 +499,8 @@ __global__ void ukv_mark_miss_pages_kernel(
 // (request, page), the number of selected tokens, which the emit ranks miss
 // pages by (see ukv_mark_select / ukv_mark_flush).
 constexpr int kMarkCountThreads = 512;
+constexpr size_t kMarkCountSmemBytes =
+    static_cast<size_t>(UKV_MAX_PAGES_PER_REQUEST) * sizeof(uint32_t);
 
 __global__ void __launch_bounds__(kMarkCountThreads)
     ukv_mark_miss_pages_counted_kernel(
@@ -511,7 +513,7 @@ __global__ void __launch_bounds__(kMarkCountThreads)
         unsigned long long* __restrict__ row_masks,
         uint32_t* __restrict__ selected_counts, uint32_t count_tag,
         bool flush_all) {
-  __shared__ __align__(16) uint32_t s_counts[UKV_MAX_PAGES_PER_REQUEST];
+  extern __shared__ __align__(16) uint32_t s_counts[];
   __shared__ int s_pages;
   const int row = blockIdx.x;
   if (is_valid != nullptr && !is_valid[row]) {
@@ -5660,11 +5662,13 @@ __global__ void ukv_emit_group_pages_kernel(
   // reads so the all-zero invariant is restored even for ranges that emit
   // nothing (the overflow path zeroes every offset, making end == base).
   constexpr int kWordsPerThread =
-      (UKV_BITMAP_WORDS_PER_REQUEST + 255) / 256;  // 1 at 8192 pages
+      (UKV_BITMAP_WORDS_PER_REQUEST + 255) / 256;  // 2 at 16384 pages
+  // Assign contiguous words [tid*kWordsPerThread, (tid+1)*kWordsPerThread)
+  // so emitted page ids are strictly ascending across threads!
   uint32_t mine[kWordsPerThread];
   int local = 0;
   for (int i = 0; i < kWordsPerThread; ++i) {
-    const int w = threadIdx.x + i * static_cast<int>(blockDim.x);
+    const int w = static_cast<int>(threadIdx.x) * kWordsPerThread + i;
     if (w < UKV_BITMAP_WORDS_PER_REQUEST) {
       mine[i] = words[w];
       words[w] = 0u;
@@ -5692,7 +5696,7 @@ __global__ void ukv_emit_group_pages_kernel(
 
   int32_t cursor = base + s_counts[threadIdx.x];
   for (int i = 0; i < kWordsPerThread; ++i) {
-    const int w = threadIdx.x + i * static_cast<int>(blockDim.x);
+    const int w = static_cast<int>(threadIdx.x) * kWordsPerThread + i;
     if (w >= UKV_BITMAP_WORDS_PER_REQUEST) {
       break;
     }
@@ -5979,8 +5983,14 @@ ukv_build_and_publish_plan(
   const int64_t total = static_cast<int64_t>(num_tokens) * topk;
   auto* bitmap = reinterpret_cast<uint32_t*>(page_bitmap.data_ptr<int32_t>());
   if (counts != nullptr && num_tokens > 0) {
-    ukv_mark_miss_pages_counted_kernel<<<num_tokens, kMarkCountThreads, 0,
-                                         stream>>>(
+    if (kMarkCountSmemBytes > 48 * 1024) {
+      CHECK_CUDA(cudaFuncSetAttribute(
+          reinterpret_cast<const void*>(&ukv_mark_miss_pages_counted_kernel),
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(kMarkCountSmemBytes)));
+    }
+    ukv_mark_miss_pages_counted_kernel<<<num_tokens, kMarkCountThreads,
+                                         kMarkCountSmemBytes, stream>>>(
         topk_indices.const_data_ptr<int32_t>(),
         is_remote.const_data_ptr<bool>(), is_valid_ptr,
         token_to_request.const_data_ptr<int32_t>(), topk,
@@ -6138,8 +6148,14 @@ void ukv_build_and_publish_plan_into(
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if (counts != nullptr && num_tokens > 0) {
-    ukv_mark_miss_pages_counted_kernel<<<num_tokens, kMarkCountThreads, 0,
-                                         stream>>>(
+    if (kMarkCountSmemBytes > 48 * 1024) {
+      CHECK_CUDA(cudaFuncSetAttribute(
+          reinterpret_cast<const void*>(&ukv_mark_miss_pages_counted_kernel),
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(kMarkCountSmemBytes)));
+    }
+    ukv_mark_miss_pages_counted_kernel<<<num_tokens, kMarkCountThreads,
+                                         kMarkCountSmemBytes, stream>>>(
         topk_indices.const_data_ptr<int32_t>(),
         is_remote.const_data_ptr<bool>(), is_valid_ptr,
         token_to_request.const_data_ptr<int32_t>(), topk,
