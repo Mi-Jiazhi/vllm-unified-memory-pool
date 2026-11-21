@@ -533,3 +533,235 @@ def test_worker_empty_schedule_state_b_runs_dummy_and_connector(monkeypatch):
 
     runner._dummy_run.assert_not_called()
     runner.kv_connector_no_forward.assert_called_once()
+
+
+def _make_sjf_test_scheduler(
+    monkeypatch,
+    *,
+    sjf_enabled: str = "1",
+    aging_tok_s: str = "4096.0",
+    max_num_batched_tokens: int = 4096,
+):
+    import torch
+
+    import vllm.v1.unified_kv.config as ukv_cfg_mod
+    from vllm.config import (
+        CacheConfig,
+        KVTransferConfig,
+        ParallelConfig,
+        SchedulerConfig,
+    )
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+    )
+
+    monkeypatch.setattr(ukv_cfg_mod, "_CACHED_CONFIG", None, raising=False)
+    monkeypatch.setenv("UNIFIED_KV", "1")
+    monkeypatch.setenv("UNIFIED_KV_CONSERVE_POOL", "0")
+    monkeypatch.setenv("UNIFIED_KV_ROLE", "producer")
+    monkeypatch.setenv("UNIFIED_KV_PRODUCER_SJF", sjf_enabled)
+    monkeypatch.setenv("UNIFIED_KV_PRODUCER_SJF_AGING_TOK_S", aging_tok_s)
+    monkeypatch.setenv("UNIFIED_KV_LOAD_LOOKAHEAD_STEPS", "4")
+    monkeypatch.setenv("UNIFIED_KV_LOAD_LOOKAHEAD_PAST_COMPUTE", "1")
+    monkeypatch.setenv("UNIFIED_KV_LOAD_LOOKAHEAD_MIN_FREE_BLOCKS", "64")
+
+    model_cfg = SimpleNamespace(
+        max_model_len=200_000,
+        is_encoder_decoder=False,
+        is_multimodal_model=False,
+        is_diffusion=False,
+        enable_return_routed_experts=False,
+        dtype=torch.float16,
+    )
+
+    sched_cfg = SchedulerConfig(
+        max_num_seqs=64,
+        max_num_batched_tokens=max_num_batched_tokens,
+        max_model_len=200_000,
+        enable_chunked_prefill=True,
+        is_encoder_decoder=False,
+        watermark=0.0,
+    )
+    cache_cfg = CacheConfig(
+        block_size=16,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=True,
+    )
+    cache_cfg.num_gpu_blocks = 30_000
+    parallel_cfg = ParallelConfig(pipeline_parallel_size=2, data_parallel_size=4)
+    vllm_cfg = SimpleNamespace(
+        scheduler_config=sched_cfg,
+        model_config=model_cfg,
+        cache_config=cache_cfg,
+        parallel_config=parallel_cfg,
+        kv_transfer_config=None,
+        kv_events_config=None,
+        ec_transfer_config=None,
+        speculative_config=None,
+        lora_config=None,
+        observability_config=SimpleNamespace(
+            enable_mfu_metrics=False, kv_cache_metrics=False
+        ),
+        num_speculative_tokens=0,
+        max_concurrent_batches=2,
+        use_v2_model_runner=False,
+        use_v1_pp_decode_cadence=False,
+    )
+
+    kv_cache_cfg = KVCacheConfig(
+        num_blocks=30_000,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["layer.0"],
+                FullAttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=16,
+                    dtype=torch.float16,
+                ),
+            )
+        ],
+    )
+    register_all_kvcache_specs(vllm_cfg)
+    sched = Scheduler(
+        vllm_config=vllm_cfg,
+        kv_cache_config=kv_cache_cfg,
+        block_size=16,
+        log_stats=False,
+        mm_registry=SimpleNamespace(supports_multimodal_inputs=lambda _m: False),
+        structured_output_manager=MagicMock(),
+    )
+    assert isinstance(KVTransferConfig, type)
+    return sched
+
+
+def _make_req(
+    req_id: str,
+    num_tokens: int,
+    arrival_time: float,
+    seed: int,
+):
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.request import Request
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(16, sha256)
+    sp = SamplingParams(max_tokens=1)
+    sp.update_from_generation_config({}, 50256)
+    return Request(
+        request_id=req_id,
+        prompt_token_ids=[(seed * 131 + i) % 30000 for i in range(num_tokens)],
+        sampling_params=sp,
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=hasher,
+        arrival_time=arrival_time,
+    )
+
+
+def test_producer_sjf_short_overtakes_150k_cold_and_aging_no_starvation(
+    monkeypatch,
+):
+    import time as _time
+
+    from vllm.v1.request import RequestStatus
+
+    sched = _make_sjf_test_scheduler(monkeypatch, sjf_enabled="1", aging_tok_s="4096.0")
+    t0 = _time.time()
+
+    # 1. Both in waiting: 150K cold arrived earlier, 1K request slightly later.
+    r_cold = _make_req("cold_150k", 150_000, arrival_time=t0 - 0.1, seed=1)
+    r_short = _make_req("short_1k", 1_024, arrival_time=t0, seed=2)
+    sched.add_request(r_cold)
+    sched.add_request(r_short)
+
+    out1 = sched.schedule()
+    # Short 1K request must get its full 1024 tokens and finish in step 1, while
+    # cold_150k consumes the remaining 3072 tokens of the 4096 budget!
+    assert out1.num_scheduled_tokens["short_1k"] == 1_024
+    assert out1.num_scheduled_tokens["cold_150k"] == 3_072
+
+    # Finish r_short, keep r_cold running at 3072 / 150000.
+    sched.finish_requests("short_1k", RequestStatus.FINISHED_LENGTH_CAPPED)
+    assert [r.request_id for r in sched.running] == ["cold_150k"]
+
+    # 2. Now r_cold is ALREADY in running (146,928 remaining!), and a promoted 1K-tail
+    # continuation arrives in waiting -> SJF reserves budget from running r_cold so
+    # short_cont_2 gets all 1024 tokens in a SINGLE step instead of waiting 36 steps!
+    r_short2 = _make_req("short_cont_2", 1_024, arrival_time=_time.time(), seed=3)
+    sched.add_request(r_short2)
+    out2 = sched.schedule()
+    assert out2.num_scheduled_tokens["short_cont_2"] == 1_024
+    assert out2.num_scheduled_tokens["cold_150k"] == 3_072
+    sched.finish_requests("short_cont_2", RequestStatus.FINISHED_LENGTH_CAPPED)
+
+    # 3. Aging test (no starvation): a 120K cold request that waited 35s has
+    # eff_rem = 120,000 - 4096 * 35 = -23,360 < 2,048 -> beats fresh 2K!
+    sched.finish_requests("cold_150k", RequestStatus.FINISHED_ABORTED)
+    now_t = _time.time()
+    r_aged_cold = _make_req("aged_120k", 120_000, arrival_time=now_t - 35.0, seed=4)
+    r_fresh_2k = _make_req("fresh_2k", 2_048, arrival_time=now_t, seed=5)
+    sched.add_request(r_fresh_2k)
+    sched.add_request(r_aged_cold)
+    out3 = sched.schedule()
+    assert out3.num_scheduled_tokens.get("aged_120k") == 4_096
+    assert "fresh_2k" not in out3.num_scheduled_tokens
+
+
+def test_lookahead_past_compute_and_sjf_lockstep_compatible_with_sync_batch_queue(
+    monkeypatch,
+):
+    import time as _time
+
+    sched = _make_sjf_test_scheduler(monkeypatch, sjf_enabled="1")
+    assert sched._load_lookahead_steps == 4
+    assert sched._load_lookahead_past_compute is True
+    assert sched._producer_sjf is True
+
+    # Simulate an 80K request promoted from WAITING_FOR_REMOTE_KVS with 79K loaded
+    # sitting in skipped_waiting behind a lookahead-skipped 140K cold request.
+    now_t = _time.time()
+    r_cold = _make_req("cold_140k", 140_000, arrival_time=now_t - 0.2, seed=10)
+    r_loaded = _make_req("loaded_80k", 80_000, arrival_time=now_t - 0.1, seed=11)
+    # Pre-allocate 79,008 cached tokens + 992 remaining tokens for r_loaded,
+    # then put it back in skipped_waiting as a promoted load.
+    blk = sched.kv_cache_manager.allocate_slots(r_loaded, 79_008)
+    assert blk is not None
+    r_loaded.num_computed_tokens = 79_008
+    sched.requests[r_cold.request_id] = r_cold
+    sched.requests[r_loaded.request_id] = r_loaded
+    sched.skipped_waiting.add_request(r_cold)
+    sched.skipped_waiting.add_request(r_loaded)
+
+    out = sched.schedule()
+    assert out.num_scheduled_tokens["loaded_80k"] == 992
+    assert out.num_scheduled_tokens["cold_140k"] == 4_096 - 992
+
+    # Drive 4 DP ranks with lookahead State B -> SJF State A in lockstep.
+    shared_log: list[tuple[int, int, str]] = []
+    procs = [
+        _make_dp_proc(
+            0,
+            4,
+            2,
+            [(0, "lookahead_load"), (992, "sjf_hit"), (4096, "cold_chunk")],
+            shared_log,
+        ),
+        _make_dp_proc(1, 4, 2, [(4096, "dp1_c0"), (4096, "dp1_c1")], shared_log),
+        _make_dp_proc(2, 4, 2, [(0, "dp2_load")], shared_log),
+        _make_dp_proc(3, 4, 2, [], shared_log),
+    ]
+    assert _run_lockstep_wave(procs) == 32
+    assert [t for t, _ in procs[0].scheduler.updated_outputs] == [
+        "lookahead_load",
+        "sjf_hit",
+        "cold_chunk",
+    ]

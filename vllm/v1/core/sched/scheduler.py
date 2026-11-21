@@ -401,6 +401,22 @@ class Scheduler(SchedulerInterface):
         self._load_lookahead_min_free_blocks = (
             unified_kv_config.load_lookahead_min_free_blocks
         )
+        is_kv_producer = (
+            bool(kv_transfer_config is not None and kv_transfer_config.is_kv_producer)
+            or unified_kv_config.role == "producer"
+        )
+        self._producer_sjf = (
+            is_kv_producer
+            and self.policy == SchedulingPolicy.FCFS
+            and os.environ.get("UNIFIED_KV_PRODUCER_SJF", "0") == "1"
+        )
+        self._producer_sjf_running = (
+            self._producer_sjf
+            and os.environ.get("UNIFIED_KV_PRODUCER_SJF_RUNNING", "1") == "1"
+        )
+        self._producer_sjf_aging_tok_s = float(
+            os.environ.get("UNIFIED_KV_PRODUCER_SJF_AGING_TOK_S", "4096.0")
+        )
         self._post_dispatch_items = post_dispatch_items(unified_kv_config)
         self._c4a_permute_keys = (
             "evict"
@@ -692,6 +708,101 @@ class Scheduler(SchedulerInterface):
                 self._finish_preempted_unified_kv_request(request, request_error_ids)
                 return
 
+    def _producer_sjf_rem_and_eff(
+        self, request: Request, now_wall: float
+    ) -> tuple[int, float]:
+        computed = request.num_computed_tokens
+        if (
+            computed == 0
+            and self.kv_cache_manager.enable_caching
+            and not self.kv_cache_manager.skip_gpu_prefix_hits
+            and not request.skip_reading_prefix_cache
+            and getattr(request, "block_hashes", None)
+        ):
+            _, computed = self.kv_cache_manager.coordinator.find_longest_cache_hit(
+                request.block_hashes, max(0, request.num_tokens - 1)
+            )
+        rem = max(0, max(request.num_prompt_tokens, request.num_tokens) - computed)
+        eff = float(rem) - self._producer_sjf_aging_tok_s * max(
+            0.0, now_wall - request.arrival_time
+        )
+        return rem, eff
+
+    def _prepare_producer_sjf(
+        self, token_budget: int, defer_prefills: bool
+    ) -> tuple[int, float, dict[str, tuple[int, float]]]:
+        now_wall = time.time()
+        blocked: list[Request] = []
+        ready: list[Request] = []
+        for req in itertools.chain(self.skipped_waiting, self.waiting):
+            if self._is_blocked_waiting_status(
+                req.status
+            ) and not self._try_promote_blocked_waiting_request(req):
+                blocked.append(req)
+            else:
+                ready.append(req)
+
+        key_cache: dict[str, tuple[int, float]] = {
+            req.request_id: self._producer_sjf_rem_and_eff(req, now_wall)
+            for req in itertools.chain(self.running, ready)
+        }
+        if len(ready) > 1:
+            ready.sort(key=lambda r: (key_cache[r.request_id][1], r.arrival_time))
+        while self.skipped_waiting:
+            self.skipped_waiting.pop_request()
+        for req in blocked:
+            self.skipped_waiting.add_request(req)
+        while self.waiting:
+            self.waiting.pop_request()
+        for req in ready:
+            self.waiting.add_request(req)
+
+        if not self._producer_sjf_running:
+            return 0, 0.0, key_cache
+        if len(self.running) > 1:
+            self.running.sort(
+                key=lambda r: (key_cache[r.request_id][1], r.arrival_time)
+            )
+        if (
+            not self.running
+            or not ready
+            or defer_prefills
+            or token_budget <= 0
+            or len(self.running) >= self.max_num_running_reqs
+        ):
+            return 0, 0.0, key_cache
+
+        max_run_eff = max(key_cache[r.request_id][1] for r in self.running)
+        free_slots = self.max_num_running_reqs - len(self.running)
+        promoted_need = 0
+        unpromoted_need = 0
+        max_wait_eff = -math.inf
+        admitted = 0
+        for req in ready:
+            if admitted >= free_slots:
+                break
+            rem, eff = key_cache[req.request_id]
+            if eff >= max_run_eff or rem <= 0:
+                continue
+            admitted += 1
+            max_wait_eff = max(max_wait_eff, eff)
+            if req.num_computed_tokens > 0:
+                promoted_need += rem
+            else:
+                unpromoted_need += rem
+            if promoted_need >= token_budget:
+                break
+
+        min_run_keep = min(token_budget, max(self.block_size, 1024))
+        capped_unprom = min(unpromoted_need, max(0, token_budget - min_run_keep))
+        reserve = min(token_budget, promoted_need + capped_unprom)
+        if reserve <= 0:
+            return 0, 0.0, key_cache
+        needed_blocks = (reserve + self.block_size - 1) // self.block_size + 256
+        if self._num_free_blocks_all_pools() < needed_blocks:
+            return 0, 0.0, key_cache
+        return reserve, max_wait_eff, key_cache
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -784,6 +895,13 @@ class Scheduler(SchedulerInterface):
             self._debug_preempt_one(request_error_ids)
         # Requests holding a handoff that preemption finished in this step.
         num_preempt_finished = 0
+        sjf_reserve = 0
+        sjf_max_wait_eff = 0.0
+        sjf_keys: dict[str, tuple[int, float]] = {}
+        if self._producer_sjf and self._pause_state == PauseState.UNPAUSED:
+            sjf_reserve, sjf_max_wait_eff, sjf_keys = self._prepare_producer_sjf(
+                token_budget, defer_prefills
+            )
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -825,7 +943,14 @@ class Scheduler(SchedulerInterface):
             )
             if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
-            num_new_tokens = min(num_new_tokens, token_budget)
+            avail_budget = token_budget
+            if (
+                sjf_reserve > 0
+                and sjf_keys.get(request.request_id, (0, -math.inf))[1]
+                > sjf_max_wait_eff
+            ):
+                avail_budget = max(0, token_budget - sjf_reserve)
+            num_new_tokens = min(num_new_tokens, avail_budget)
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
