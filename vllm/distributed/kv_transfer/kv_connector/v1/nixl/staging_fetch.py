@@ -188,6 +188,13 @@ class NixlUnifiedKVStagingFetchBackend:
             return None
         return negotiator.resolve_request_id_host(request_id)
 
+    def peer_fetch_producer_slots(self, request_ids):
+        """Per-request producer slot indices [0..N-1], or None in single-producer mode."""
+        negotiator = self._worker._peer_fetch_negotiator
+        if negotiator is None:
+            return None
+        return negotiator.resolve_request_producer_slots(request_ids)
+
     def submit_batch(
         self, pages: Sequence[StagingPageRequest]
     ) -> NixlStagingFetchTicket:
@@ -266,13 +273,16 @@ class NixlUnifiedKVStagingFetchBackend:
                 )
             engine_id = meta.remote.engine_id
             remote_info = self._worker.transfer_topo.get_engine_info(engine_id)
-            if remote_info.remote_tp_size != self._worker.world_size:
+            if (
+                remote_info.remote_tp_size != self._worker.world_size
+                and remote_info.remote_tp_size != 1
+            ):
                 raise RuntimeError(
                     "Unified KV NIXL demand fetch currently requires equal P/D "
-                    f"TP, got P={remote_info.remote_tp_size}, "
+                    f"TP or P TP=1, got P={remote_info.remote_tp_size}, "
                     f"D={self._worker.world_size}."
                 )
-            remote_rank = self._worker.tp_rank
+            remote_rank = 0 if remote_info.remote_tp_size == 1 else self._worker.tp_rank
             regions = self._worker.remote_packed_layer_regions.get(engine_id, {}).get(
                 remote_rank
             )

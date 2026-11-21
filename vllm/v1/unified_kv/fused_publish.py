@@ -113,6 +113,11 @@ class PublishReservation:
     full_pages_per_request: int
     row_masks: bool
     flush_all: bool
+    # Multi-producer fan-out (num_producers > 1): device tensor of per-request
+    # producer slot indices [0, num_producers), plus per-producer session list.
+    producer_slots: torch.Tensor | None = None
+    multi_sessions: tuple[Any, ...] = ()
+    multi_fetch_seqs: tuple[int, ...] = ()
     # GRAPH_FRONT: the publish is built as a FusedPublishLaunch for the
     # segment graph instead of launched by the provider.
     deferred: bool = False
@@ -174,6 +179,8 @@ class FusedPublishLaunch:
     # Token-addressed staging: (rows_ptr, max_staging_rows) for the two-node
     # (publish_and_group_token_rows + map_staging_token_indices_row) capture.
     token_rows_update: tuple[int, int] | None = None
+    # Multi-producer fan-out: per-producer fetch_seq vector for replay update.
+    multi_fetch_seqs: tuple[int, ...] = ()
     # UNIFIED_KV_FUSED_PUBLISH_CHECK, run after the launch.
     check: Callable[[], None] | None = None
 
@@ -197,6 +204,15 @@ class FusedPublishLaunch:
                 *self.update,
                 map_node,
                 *self.token_rows_update,
+                list(self.multi_fetch_seqs),
             )
             return
-        self.ext.update_fused_publish(graph.raw_cuda_graph_exec(), node, *self.update)
+        self.ext.update_fused_publish(
+            graph.raw_cuda_graph_exec(),
+            node,
+            *self.update,
+            0,
+            0,
+            0,
+            list(self.multi_fetch_seqs),
+        )

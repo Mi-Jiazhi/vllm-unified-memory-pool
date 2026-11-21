@@ -977,7 +977,8 @@ class HummingGroupedExperts(HummingExpertsBase):
         buffers["output"] = output
 
         scratch = self._get_permute_scratch()
-        if a1q_scale is None:
+        has_prepare_scatter = hasattr(torch.ops._moe_C, "moe_prepare_scatter")
+        if a1q_scale is None and has_prepare_scatter:
             assert scratch is not None
             scatter_metadata = moe_prepare_scatter(topk_ids, expert_map, scratch)
             expert_offsets, scatter_idx = scatter_metadata
@@ -987,10 +988,14 @@ class HummingGroupedExperts(HummingExpertsBase):
             # routes (e.g. -1 for padding tokens), with or without expert_map.
             num_valid_tokens = expert_offsets[-1:]
         else:
-            # Prequantized inputs skip w13 quantization, so its buffer is free
-            # to hold the permuted hidden states.
-            permuted_hidden_states = buffers["quanted_gate_up_input"]
-            assert permuted_hidden_states.dtype == hidden_states.dtype
+            # Prequantized inputs or _moe_C without moe_prepare_scatter:
+            # permute hidden states before w13 quantization.
+            permuted_hidden_states = (
+                buffers["quanted_gate_up_input"]
+                if a1q_scale is not None
+                and buffers["quanted_gate_up_input"].dtype == hidden_states.dtype
+                else None
+            )
             hidden_states, a1q_scale, expert_offsets, inv_perm, _ = moe_permute(
                 hidden_states=hidden_states,
                 a1q_scale=a1q_scale,
@@ -1002,7 +1007,7 @@ class HummingGroupedExperts(HummingExpertsBase):
                 scratch=scratch,
             )
             scatter_idx = None
-            num_valid_tokens = None
+            num_valid_tokens = expert_offsets[-1:] if a1q_scale is None else None
 
         inputs, input_scale, input_scale_2 = self.process_input(
             "w13",

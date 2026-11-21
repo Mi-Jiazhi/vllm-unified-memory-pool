@@ -1311,7 +1311,11 @@ class SparseMLAUnifiedKVDecoder:
                     )
 
                     admission_pipeline = get_admission_pipeline(ukv.worker_lru)
-            elif getattr(getattr(provider, "_peer_fetch", None), "ready", False):
+            elif getattr(
+                getattr(provider, "_peer_fetch", None), "ready", False
+            ) and not getattr(
+                getattr(provider, "_peer_fetch", None), "is_multi_producer", False
+            ):
                 from vllm.v1.unified_kv.worker_placement import (
                     get_conserve_admission_pipeline,
                 )

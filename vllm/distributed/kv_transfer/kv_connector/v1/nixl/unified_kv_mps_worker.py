@@ -306,7 +306,11 @@ def use_candidate_rows(
     return True
 
 
-def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
+def _run_init(
+    conn: Connection,
+    payload: dict[str, Any],
+    shared_opened: dict[bytes, int] | None = None,
+) -> dict[bytes, int]:
     global _launch_info
     _launch_info = {
         "conserve_pool": bool(payload.get("conserve_pool", False)),
@@ -335,8 +339,24 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
         prefill_device, decode_device, require_tma=use_tma
     )
 
+    # Wait: check if torch.cuda.mem_get_info(decode_device) creates a context on decode_device!
+    # Do NOT touch decode_device in MPS child; only log prefill_device free memory!
     torch.accelerator.set_device_index(prefill_device)
     ext = load_extension()
+    try:
+        free_p, tot_p = torch.cuda.mem_get_info(prefill_device)
+        logger.info(
+            "UKV MPS child pid=%d prefill_dev=%d (free=%.2f/%.2fGB) "
+            "decode_dev=%d mps_pipe=%s",
+            os.getpid(),
+            prefill_device,
+            free_p / 1e9,
+            tot_p / 1e9,
+            decode_device,
+            os.environ.get("CUDA_MPS_PIPE_DIRECTORY"),
+        )
+    except Exception:
+        pass
     if int(ext.control_bytes()) != int(payload["control_bytes"]):
         raise RuntimeError(
             "FetchControl size disagrees between parent and child: "
@@ -374,14 +394,33 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
         )
 
     # Regions are described as allocation handle + byte offset, so one opened
-    # base can serve several regions carved out of it.
-    opened: dict[bytes, int] = {}
+    # base can serve several regions carved out of it (and across slots sharing
+    # one MPS child, e.g. the producer's packed KV pool).
+    opened: dict[bytes, int] = shared_opened if shared_opened is not None else {}
 
     def resolve(region: dict[str, Any]) -> int:
         handle = region["handle"]
         base = opened.get(handle)
         if base is None:
-            base = int(ext.open_region(handle, 0, prefill_device))
+            try:
+                base = int(ext.open_region(handle, 0, prefill_device))
+            except Exception as err:
+                free_p, tot_p = (0, 0)
+                try:
+                    free_p, tot_p = torch.cuda.mem_get_info(prefill_device)
+                except Exception:
+                    pass
+                logger.error(
+                    "UKV MPS open_region failed: pid=%d prefill_dev=%d decode_dev=%d "
+                    "free=%.2f/%.2fGB err=%s",
+                    os.getpid(),
+                    prefill_device,
+                    decode_device,
+                    free_p / 1e9,
+                    tot_p / 1e9,
+                    err,
+                )
+                raise
             opened[handle] = base
         return base + int(region["offset"])
 
@@ -479,9 +518,7 @@ def _run_init(conn: Connection, payload: dict[str, Any]) -> dict[bytes, int]:
             if payload.get("swapped_block_ring") is not None
             else 0
         ),
-        swapped_block_ring_capacity=int(
-            payload.get("swapped_block_ring_capacity", 0)
-        ),
+        swapped_block_ring_capacity=int(payload.get("swapped_block_ring_capacity", 0)),
         **_writeback_timing_options(),
         **row_engine,
     )
@@ -613,8 +650,7 @@ def _maybe_start_engine_watchdog(ext, control_ptr: int) -> None:
                     last = record
             except Exception as exc:
                 out.write(
-                    json.dumps({"t": round(time.time(), 3), "error": repr(exc)})
-                    + "\n"
+                    json.dumps({"t": round(time.time(), 3), "error": repr(exc)}) + "\n"
                 )
             time.sleep(0.25)
 
@@ -658,19 +694,15 @@ def _open_install_record(payload: dict[str, Any]):
 def run_mps_worker_main(conn: Connection) -> None:
     """Run the blocking MPS worker command loop.
 
-    Any failure is forwarded to the parent and then re-raised, so process
-    liveness reflects engine health: once the parent has sent
-    ``UKV_GPU_READY`` there is no fallback path, and a dead child must be
-    visible as a dead process rather than a silently idle one.
+    Supports both legacy single-slot mode and multi-slot multiplexed mode
+    (messages carry ``slot`` in [0, 8), allowing one MPS child process on a
+    producer GPU to serve all 4 consumer TP ranks under a single CUDA context).
     """
     ext = None
-    opened: dict[bytes, int] = {}
+    opened_by_slot: dict[int, dict[bytes, int]] = {}
+    opened_global: dict[bytes, int] = {}
+    install_records: dict[int, Any] = {}
     try:
-        init_msg = conn.recv()
-        if init_msg.get("cmd") != "init":
-            raise RuntimeError(f"expected an initial 'init' command, got {init_msg!r}")
-        opened = _run_init(conn, init_msg["payload"])
-        install_record = _open_install_record(init_msg["payload"])
         ext = load_extension()
         timing_enabled = bool(os.environ.get("UNIFIED_KV_WRITEBACK_TIMING_DIR"))
         next_timing_export = time.monotonic() + 2.0 if timing_enabled else 0.0
@@ -684,6 +716,16 @@ def run_mps_worker_main(conn: Connection) -> None:
                     continue
             msg = conn.recv()
             cmd = msg.get("cmd")
+            slot = int(msg.get("slot", 0))
+            if hasattr(ext, "prefill_set_worker_slot"):
+                ext.prefill_set_worker_slot(slot)
+            if cmd == "init":
+                opened_by_slot[slot] = _run_init(
+                    conn, msg["payload"], shared_opened=opened_global
+                )
+                install_records[slot] = _open_install_record(msg["payload"])
+                continue
+            install_record = install_records.get(slot)
             if install_record is not None and cmd in (
                 "install_request",
                 "remove_request",
@@ -725,19 +767,32 @@ def run_mps_worker_main(conn: Connection) -> None:
                         "state": list(ext.read_control(int(msg["control_ptr"]))),
                     }
                 )
+            elif cmd == "shutdown_slot":
+                if ext.prefill_worker_running():
+                    ext.prefill_stop_worker()
+                opened_by_slot.pop(slot, None)
+                conn.send({"type": "ack", "cmd": cmd})
+                if not opened_by_slot:
+                    for base in opened_global.values():
+                        ext.close_region(base)
+                    opened_global.clear()
+                    return
             elif cmd == "shutdown":
-                ext.prefill_stop_worker()
-                for base in opened.values():
+                for s in list(opened_by_slot.keys()):
+                    if hasattr(ext, "prefill_set_worker_slot"):
+                        ext.prefill_set_worker_slot(s)
+                    if ext.prefill_worker_running():
+                        ext.prefill_stop_worker()
+                opened_by_slot.clear()
+                for base in opened_global.values():
                     ext.close_region(base)
-                opened = {}
+                opened_global.clear()
                 _dump_writeback_timing(ext)
                 conn.send({"type": "ack", "cmd": cmd})
                 return
             else:
                 raise RuntimeError(f"unknown peer fetch worker command: {cmd!r}")
     except BaseException as error:
-        # The parent learns of the failure through the pipe if it still can, but
-        # stopping the resident engine matters more than reporting.
         with contextlib.suppress(Exception):
             conn.send(
                 {
@@ -747,8 +802,14 @@ def run_mps_worker_main(conn: Connection) -> None:
                 }
             )
         if ext is not None:
-            with contextlib.suppress(Exception):
-                if ext.prefill_worker_running():
-                    ext.prefill_stop_worker()
-                    _dump_writeback_timing(ext)
+            for s in list(opened_by_slot.keys()) or [0]:
+                with contextlib.suppress(Exception):
+                    if hasattr(ext, "prefill_set_worker_slot"):
+                        ext.prefill_set_worker_slot(s)
+                    if ext.prefill_worker_running():
+                        ext.prefill_stop_worker()
+                        _dump_writeback_timing(ext)
+            for base in opened_global.values():
+                with contextlib.suppress(Exception):
+                    ext.close_region(base)
         raise

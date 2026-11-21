@@ -120,22 +120,26 @@ class PeerFetchNegotiator:
 
     def __init__(self, worker: NixlBaseConnectorWorker) -> None:
         self._worker = worker
-        # Consumer state: one session per producer engine, plus the peers that
-        # have already refused, so a refusal costs one round trip per peer and
-        # not one per step.
+        # Consumer state: up to UKV_MAX_PRODUCERS (4) peer-fetch sessions,
+        # one per co-located producer engine, sharing the same staging buffer.
+        # Slot 0 is always self._session (primary session) for backward compat.
         self._session: PeerFetchSession | None = None
         self._session_engine_id: str | None = None
+        self._sessions_by_engine: dict[str, tuple[int, PeerFetchSession]] = {}
+        self._sessions_by_slot: list[PeerFetchSession | None] = [None] * 4
+        self._session_template: dict[str, Any] | None = None
         # engine_id -> monotonic time of the last REGISTER sent; a resend is
         # due once the entry is older than the retry interval.
         self._pending_registration: dict[str, float] = {}
         self._refused: dict[str, str] = {}
-        # Producer state: one hosted engine per consumer engine.
+        # Producer state: one hosted engine per (consumer_engine_id, consumer_tp_rank)
+        # key (or plain consumer_engine_id when world_size > 1 for backward compat).
         self._hosts: dict[str, PeerFetchProducerHost] = {}
-        # Consumer engines whose copy engine is being built on a background
+        # Consumer keys whose copy engine is being built on a background
         # thread; duplicates arriving during the build are ignored because the
         # READY re-answer below covers a lost reply.
         self._building: set[str] = set()
-        # The READY payload per hosted consumer, kept so a duplicate
+        # The READY payload per hosted consumer key, kept so a duplicate
         # UKV_GPU_REGISTER can be re-answered instead of refused.
         self._ready_payloads: dict[str, dict[str, Any]] = {}
         # Shadow of the producer request table. Installs are drained from the
@@ -146,14 +150,20 @@ class PeerFetchNegotiator:
         self._page_table: dict[int, Any] = {}
         # UNIFIED_KV_PAGE_HASH: install-time page hashes of installed requests.
         self._page_hash_history: dict[int, dict[tuple[int, int], str]] = {}
-        # A request id is mutable in exactly one consumer host. Installs can
-        # arrive before this binding exists; they remain in the shadow table
-        # until the owner session is READY and has claimed the request.
+        # A request id is mutable in exactly one consumer engine. In TP=1 DP
+        # producer mode, all consumer TP ranks of that engine read the request,
+        # so _request_owners stores (consumer_engine_id, consumer_rank, generation)
+        # and _warm_done_ranks tracks consumer_tp_rank arrivals per identity.
         self._request_owners: dict[int, tuple[str, int, int]] = {}
         self._request_generations: dict[int, int] = {}
         self._owner_bind_sent: set[int] = set()
         self._owner_bound: set[int] = set()
         self._warm_done_seen: set[tuple[str, int, int, int]] = set()
+        self._warm_done_consumer_ranks: dict[tuple[str, int, int, int], set[int]] = {}
+        # Resolved producer-slot tensor cache for multi-producer batches.
+        self._resolved_slots_cache: dict[tuple[int, ...], torch.Tensor] = {}
+        self._resolved_slots_pinned: list[torch.Tensor] | None = None
+        self._resolved_slots_ring_idx = 0
         from vllm.v1.unified_kv.config import get_unified_kv_config
 
         self._conserve_pool = get_unified_kv_config().conserve_pool
@@ -166,16 +176,95 @@ class PeerFetchNegotiator:
         self._resolved_ids_pinned: list[torch.Tensor] | None = None
         self._resolved_ids_ring_idx = 0
         self._hosts_lock = threading.Lock()
+        self._build_serial_lock = threading.Lock()
 
     # --- consumer role -------------------------------------------------- #
+
+    def _host_key(self, consumer_engine_id: str, consumer_tp_rank: int) -> str:
+        """Producer-side key for one consumer worker's PeerFetchProducerHost."""
+        if self._worker.world_size == 1:
+            return f"{consumer_engine_id}:tp{consumer_tp_rank}"
+        return consumer_engine_id
+
+    def _remote_agent_for_producer(self, engine_id: str) -> str | None:
+        """Resolve the producer NIXL agent name for this consumer rank."""
+        agents = self._worker._remote_agents.get(engine_id) or {}
+        remote_info = (
+            self._worker.transfer_topo.get_engine_info(engine_id)
+            if getattr(self._worker, "transfer_topo", None) is not None
+            else None
+        )
+        remote_rank = (
+            0
+            if (remote_info is not None and remote_info.remote_tp_size == 1)
+            or (self._worker.tp_rank not in agents and len(agents) == 1 and 0 in agents)
+            else self._worker.tp_rank
+        )
+        return agents.get(remote_rank)
+
+    def _sync_multi_sessions(self) -> None:
+        """Update primary session's active sibling list in slot order."""
+        if self._session is None:
+            return
+        active = [s for s in self._sessions_by_slot if s is not None]
+        self._session.set_peer_sessions(active)
+
+    def _get_or_create_slot_session(
+        self, engine_id: str
+    ) -> tuple[int, PeerFetchSession] | None:
+        """Return (slot, session) for ``engine_id``, creating sibling sessions up to 4."""
+        existing = self._sessions_by_engine.get(engine_id)
+        if existing is not None:
+            return existing
+        if self._session is None:
+            return None
+        # Slot 0 is self._session for the first producer engine.
+        if self._session_engine_id is None:
+            self._session_engine_id = engine_id
+            self._sessions_by_engine[engine_id] = (0, self._session)
+            self._sessions_by_slot[0] = self._session
+            self._sync_multi_sessions()
+            return 0, self._session
+        # Multi-producer: allocate next free slot [1..3] with a sibling session
+        # sharing the exact same staging_buffer and geometry.
+        if self._session_template is None:
+            return None
+        free_slot = next(
+            (
+                i
+                for i in range(1, len(self._sessions_by_slot))
+                if self._sessions_by_slot[i] is None
+            ),
+            None,
+        )
+        if free_slot is None:
+            return None
+        tpl = self._session_template
+        sibling = PeerFetchSession(
+            device=tpl["device"],
+            staging_buffer=tpl["staging_buffer"],
+            geometry=tpl["geometry"],
+            namespace_id=tpl["namespace_id"],
+            use_tma=tpl["use_tma"],
+            max_pages_per_request=tpl["max_pages_per_request"],
+        )
+        self._sessions_by_engine[engine_id] = (free_slot, sibling)
+        self._sessions_by_slot[free_slot] = sibling
+        self._sync_multi_sessions()
+        return free_slot, sibling
 
     @property
     def session(self) -> PeerFetchSession | None:
         return self._session
 
+    @property
+    def sessions_by_slot(self) -> tuple[PeerFetchSession | None, ...]:
+        return tuple(self._sessions_by_slot)
+
     def attach_session(self, session: PeerFetchSession) -> None:
         """Adopt the consumer session created when staging was registered."""
         self._session = session
+        self._sessions_by_slot[0] = session
 
     def create_session(
         self,
@@ -237,18 +326,28 @@ class PeerFetchNegotiator:
                 max_pages = -(-max_model_len // int(spec.block_size))
             except Exception:
                 max_pages = None
+            geom = PeerFetchGeometry(
+                storage_block_size=int(first.storage_block_size),
+                payload_bytes=int(first.payload_bytes),
+                destination_slot_bytes=int(first.destination_slot_bytes),
+            )
+            use_tma = get_unified_kv_config().peer_fetch_use_tma
             session = PeerFetchSession(
                 device=device,
                 staging_buffer=staging_buffer,
-                geometry=PeerFetchGeometry(
-                    storage_block_size=int(first.storage_block_size),
-                    payload_bytes=int(first.payload_bytes),
-                    destination_slot_bytes=int(first.destination_slot_bytes),
-                ),
+                geometry=geom,
                 namespace_id=int(namespace_id),
-                use_tma=get_unified_kv_config().peer_fetch_use_tma,
+                use_tma=use_tma,
                 max_pages_per_request=max_pages,
             )
+            self._session_template = {
+                "device": device,
+                "staging_buffer": staging_buffer,
+                "geometry": geom,
+                "namespace_id": int(namespace_id),
+                "use_tma": use_tma,
+                "max_pages_per_request": max_pages,
+            }
         except Exception:
             logger.warning(
                 "Unified KV peer fetch session could not be created; the "
@@ -257,48 +356,51 @@ class PeerFetchNegotiator:
             )
             return None
         self._session = session
+        self._sessions_by_slot[0] = session
         return session
 
     def resolve_request_ids(self, request_ids: Sequence[str | None]):
         """Map this step's request ordinals to producer request ids.
 
-        Returns None when the batch cannot be described by one compact request:
-        an unknown request, a missing id, or requests belonging to different
-        producer ranks. That last case matters because the copy engine resolves
-        pages against exactly one producer's page table.
+        Supports both single-producer and multi-producer (up to 4 co-located DP
+        producers) batches. Returns None when any request is unknown, unbound,
+        or its owning producer session is not READY.
         """
         session = self._session
         if session is None or not session.ready:
             return None
-        engine_id = self._session_engine_id
         requests = getattr(self._worker, "_demand_fetch_requests", {})
         ids: list[int] = []
+        eng_ids: list[str] = []
         for request_id in request_ids:
             if request_id is None:
                 return None
             meta = requests.get(request_id)
             if meta is None or meta.remote is None:
                 return None
-            if meta.remote.engine_id != engine_id:
+            eng_id = meta.remote.engine_id
+            slot_entry = self._sessions_by_engine.get(eng_id)
+            if slot_entry is None:
+                if eng_id != self._session_engine_id:
+                    return None
+                sess = session
+            else:
+                sess = slot_entry[1]
+            if not sess.ready:
                 return None
             prefill_request_id = int(meta.remote.prefill_request_id)
             if prefill_request_id <= 0:
                 return None
             ids.append(prefill_request_id)
+            eng_ids.append(eng_id)
         if not ids:
             return None
-        if self._conserve_pool and not self._ensure_owner_bindings(ids):
+        if self._conserve_pool and not self._ensure_owner_bindings(ids, eng_ids):
             return None
         key = tuple(ids)
         cached = self._resolved_ids_cache.get(key)
         if cached is not None:
             return cached
-        # Stage through pinned memory and copy asynchronously: a direct
-        # torch.tensor(..., device=cuda) is a synchronous pageable H2D copy
-        # that stream-orders after the layer's queued kernels and blocks the
-        # host until the GPU drains them. The ids are pure host data, so the
-        # only ordering requirement is that the consumer kernel (queued later
-        # on this stream) reads after the copy, which the stream guarantees.
         device = session.staging_device
         if len(ids) <= 64:
             if self._resolved_ids_pinned is None:
@@ -320,56 +422,136 @@ class PeerFetchNegotiator:
         self._resolved_ids_cache[key] = result
         return result
 
-    def _ensure_owner_bindings(self, prefill_request_ids: Sequence[int]) -> bool:
+    def resolve_request_producer_slots(
+        self, request_ids: Sequence[str | None]
+    ) -> torch.Tensor | None:
+        """Return int32 CUDA tensor of producer slot indices [0..N-1] for each request.
+
+        Returns None in single-producer mode so the legacy fast path is unchanged.
+        """
+        session = self._session
+        if session is None or not session.is_multi_producer:
+            return None
+        requests = getattr(self._worker, "_demand_fetch_requests", {})
+        slots: list[int] = []
+        for request_id in request_ids:
+            if request_id is None:
+                return None
+            meta = requests.get(request_id)
+            if meta is None or meta.remote is None:
+                return None
+            entry = self._sessions_by_engine.get(meta.remote.engine_id)
+            if entry is None or not entry[1].ready:
+                return None
+            slots.append(int(entry[0]))
+        if not slots:
+            return None
+        key = tuple(slots)
+        cached = self._resolved_slots_cache.get(key)
+        if cached is not None:
+            return cached
+        device = session.staging_device
+        if len(slots) <= 64:
+            if self._resolved_slots_pinned is None:
+                self._resolved_slots_pinned = [
+                    torch.empty(64, dtype=torch.int32, pin_memory=True)
+                    for _ in range(4)
+                ]
+            ring = self._resolved_slots_pinned
+            buf = ring[self._resolved_slots_ring_idx % len(ring)]
+            self._resolved_slots_ring_idx += 1
+            pinned = buf[: len(slots)]
+            pinned.copy_(torch.as_tensor(slots, dtype=torch.int32))
+            result = torch.empty(len(slots), dtype=torch.int32, device=device)
+            result.copy_(pinned, non_blocking=True)
+        else:
+            result = torch.tensor(slots, dtype=torch.int32, device=device)
+        if len(self._resolved_slots_cache) >= 32:
+            self._resolved_slots_cache.clear()
+        self._resolved_slots_cache[key] = result
+        return result
+
+    def _ensure_owner_bindings(
+        self,
+        prefill_request_ids: Sequence[int],
+        engine_ids: Sequence[str] | None = None,
+    ) -> bool:
         """Bind requests to this consumer before publishing any fetch."""
         if not self._conserve_pool:
             return True
-        session = self._session
-        engine_id = self._session_engine_id
-        if session is None or not session.ready or engine_id is None:
+        if self._session is None or not self._session.ready:
             return False
         requests = self._worker._demand_fetch_requests
-        to_bind: list[tuple[int, int]] = []
-        for request_id in prefill_request_ids:
-            if request_id in self._owner_bound:
-                continue
-            meta = next(
-                (
-                    candidate
-                    for candidate in requests.values()
-                    if candidate.remote is not None
-                    and candidate.remote.prefill_request_id == request_id
-                ),
-                None,
-            )
+        to_bind_by_engine: dict[str, list[tuple[int, int]]] = {}
+        keys_needed: list[tuple[str, int]] = []
+        for idx, request_id in enumerate(prefill_request_ids):
+            target_eng = engine_ids[idx] if engine_ids is not None else None
+            if target_eng is not None:
+                key = (target_eng, request_id)
+                keys_needed.append(key)
+                if key in self._owner_bound:
+                    continue
+                meta = next(
+                    (
+                        candidate
+                        for candidate in requests.values()
+                        if candidate.remote is not None
+                        and candidate.remote.engine_id == target_eng
+                        and candidate.remote.prefill_request_id == request_id
+                    ),
+                    None,
+                )
+            else:
+                meta = next(
+                    (
+                        candidate
+                        for candidate in requests.values()
+                        if candidate.remote is not None
+                        and candidate.remote.prefill_request_id == request_id
+                    ),
+                    None,
+                )
+                if meta is None or meta.remote is None:
+                    continue
+                key = (meta.remote.engine_id, request_id)
+                keys_needed.append(key)
+                if key in self._owner_bound:
+                    continue
             if meta is None or meta.remote is None:
                 continue
-            to_bind.append((request_id, int(meta.remote.request_generation)))
-        if not to_bind:
-            return all(
-                request_id in self._owner_bound for request_id in prefill_request_ids
+            eng_id = meta.remote.engine_id
+            to_bind_by_engine.setdefault(eng_id, []).append(
+                (request_id, int(meta.remote.request_generation))
             )
-        agents = self._worker._remote_agents.get(engine_id) or {}
-        agent_name = agents.get(self._worker.tp_rank)
-        if agent_name is None:
-            raise RuntimeError(
-                f"producer {engine_id!r} has no rank {self._worker.tp_rank} agent"
+        if not to_bind_by_engine:
+            return all(k in self._owner_bound for k in keys_needed)
+        for eng_id, to_bind in to_bind_by_engine.items():
+            entry = self._sessions_by_engine.get(eng_id)
+            if entry is None or not entry[1].ready:
+                continue
+            agent_name = self._remote_agent_for_producer(eng_id)
+            if agent_name is None:
+                raise RuntimeError(
+                    f"producer {eng_id!r} has no reachable agent for rank "
+                    f"{self._worker.tp_rank}"
+                )
+            payload = {
+                "consumer_engine_id": self._worker.engine_id,
+                "consumer_tp_rank": self._worker.tp_rank,
+                "consumer_tp_size": self._worker.world_size,
+                **self._stage_fields(),
+                "bindings": [
+                    {
+                        "prefill_request_id": request_id,
+                        "request_generation": generation,
+                    }
+                    for request_id, generation in to_bind
+                ],
+            }
+            self._send(agent_name, UKV_GPU_OWNER_BIND, payload)
+            self._owner_bind_sent.update(
+                (eng_id, request_id) for request_id, _ in to_bind
             )
-        payload = {
-            "consumer_engine_id": self._worker.engine_id,
-            "consumer_tp_rank": self._worker.tp_rank,
-            "consumer_tp_size": self._worker.world_size,
-            **self._stage_fields(),
-            "bindings": [
-                {
-                    "prefill_request_id": request_id,
-                    "request_generation": generation,
-                }
-                for request_id, generation in to_bind
-            ],
-        }
-        self._send(agent_name, UKV_GPU_OWNER_BIND, payload)
-        self._owner_bind_sent.update(request_id for request_id, _ in to_bind)
         return False
 
     def _stage_fields(self) -> dict[str, int]:
@@ -410,7 +592,12 @@ class PeerFetchNegotiator:
         meta = requests.get(request_id)
         if meta is None or meta.remote is None:
             return None
-        if meta.remote.engine_id != self._session_engine_id:
+        eng_id = meta.remote.engine_id
+        entry = self._sessions_by_engine.get(eng_id)
+        if entry is None:
+            if eng_id != self._session_engine_id:
+                return None
+        elif not entry[1].ready:
             return None
         prefill_request_id = int(meta.remote.prefill_request_id)
         return prefill_request_id if prefill_request_id > 0 else None
@@ -424,55 +611,77 @@ class PeerFetchNegotiator:
             )
         if meta.remote.prefill_request_id <= 0:
             raise RuntimeError(f"Unified KV request {request_id!r} has no producer id")
-        session = self._session
-        if session is None:
-            raise RuntimeError("Unified KV conservation requires a peer-fetch session")
+        eng_id = meta.remote.engine_id
+        entry = self._sessions_by_engine.get(eng_id)
+        if entry is None:
+            # Producer may not have started registration yet when its first
+            # request arrives (multi-DP producers register lazily on first
+            # request!). Kick off registration now and return False so the
+            # caller retries on the next poll until READY.
+            if self._session is None:
+                raise RuntimeError(
+                    "Unified KV conservation requires a peer-fetch session"
+                )
+            if eng_id in self._refused:
+                raise RuntimeError(
+                    f"Unified KV peer fetch refused for producer {eng_id!r}: "
+                    f"{self._refused[eng_id]}"
+                )
+            self.request_registration(
+                eng_id,
+                meta.remote.host,
+                int(meta.remote.port),
+                int(meta.tp_size),
+            )
+            return False
+        session = entry[1]
         if session.rejected is not None:
             raise RuntimeError(f"Unified KV peer fetch rejected: {session.rejected}")
         if not session.ready:
-            return False
-        if meta.remote.engine_id != self._session_engine_id:
-            raise RuntimeError(
-                f"Unified KV request {request_id!r} belongs to a different producer"
+            # Keep re-sending UKV_GPU_REGISTER periodically until producer
+            # finishes its reverse handshake and replies with UKV_GPU_READY.
+            self.request_registration(
+                eng_id,
+                meta.remote.host,
+                int(meta.remote.port),
+                int(meta.tp_size),
             )
-        return self.ensure_owner_binding(int(meta.remote.prefill_request_id))
+            return False
+        return self.ensure_owner_binding(int(meta.remote.prefill_request_id), eng_id)
 
-    def ensure_owner_binding(self, prefill_request_id: int) -> bool:
+    def ensure_owner_binding(
+        self, prefill_request_id: int, engine_id: str | None = None
+    ) -> bool:
         """Return whether one request has an acknowledged owner binding."""
         request_id = int(prefill_request_id)
-        if request_id in self._owner_bound:
+        key = (engine_id, request_id) if engine_id is not None else request_id
+        if key in self._owner_bound or (
+            engine_id is None and request_id in self._owner_bound
+        ):
             return True
-        return self._ensure_owner_bindings((request_id,))
+        return self._ensure_owner_bindings(
+            (request_id,), engine_ids=((engine_id,) if engine_id is not None else None)
+        )
 
     def request_registration(self, engine_id: str, host: str, port: int, tp_size: int):
         """Ask ``engine_id`` to host a copy engine for this worker's session.
 
-        Retries until READY or a refusal, but at most once per retry interval:
-        the producer's answer can take seconds (it may need a handshake-back
-        and a copy-engine build first), and a duplicate REGISTER is answered
-        idempotently, so a faster resend cadence buys nothing.
+        Supports up to 4 co-located DP producers per consumer worker: each
+        producer gets its own PeerFetchSession slot sharing the staging buffer.
         """
-        session = self._session
-        if session is None or session.ready:
+        if self._session is None:
             return
         if engine_id in self._refused:
+            return
+        entry = self._sessions_by_engine.get(engine_id)
+        if entry is not None and entry[1].ready:
             return
         now = time.monotonic()
         last_sent = self._pending_registration.get(engine_id)
         if last_sent is not None and now - last_sent < _REGISTRATION_RETRY_INTERVAL_S:
             return
-        if self._session_engine_id is not None and self._session_engine_id != engine_id:
-            # One session drives one shared request slot, so it can only be
-            # paired with one producer; a second peer keeps the NIXL path.
-            self._refused[engine_id] = (
-                "this consumer session is already paired with engine "
-                f"{self._session_engine_id}"
-            )
-            return
 
         worker = self._worker
-        # The handshake owns the agent names ``send_notif`` needs, so the
-        # registration cannot be sent before it completes.
         future = worker._ensure_handshake(engine_id, host, port, tp_size)
         if future is not None:
             return
@@ -480,23 +689,29 @@ class PeerFetchNegotiator:
         if not agents:
             return
 
+        slot_session = self._get_or_create_slot_session(engine_id)
+        if slot_session is None:
+            self._refused[engine_id] = (
+                "this consumer reached the maximum number of paired producer sessions (4)"
+            )
+            return
+        slot_idx, session = slot_session
+        if session.ready:
+            return
+
         payload = session.registration_payload()
         payload["consumer_engine_id"] = worker.engine_id
         payload["consumer_tp_rank"] = worker.tp_rank
         payload["consumer_tp_size"] = worker.world_size
         payload.update(self._stage_fields())
-        # Pull mode only has this side initiate handshakes, so the producer
-        # has no other way to learn this engine's address; hand it over so
-        # the producer can hand shake back before answering.
         payload["consumer_host"] = worker.side_channel_host
         payload["consumer_port"] = worker.side_channel_port
         notif = _encode(UKV_GPU_REGISTER, payload)
-        # Only this rank's counterpart may answer: the engine writes into this
-        # rank's staging buffer, so a different rank's pool is the wrong source.
-        agent_name = agents.get(worker.tp_rank)
+        remote_rank = 0 if tp_size == 1 else worker.tp_rank
+        agent_name = agents.get(remote_rank)
         if agent_name is None:
             self._refused[engine_id] = (
-                f"producer has no rank {worker.tp_rank} agent to pair with"
+                f"producer has no rank {remote_rank} agent to pair with"
             )
             return
         try:
@@ -513,11 +728,13 @@ class PeerFetchNegotiator:
             )
             return
         self._pending_registration[engine_id] = now
-        self._session_engine_id = engine_id
         logger.info(
-            "Unified KV peer fetch registration sent to engine %s rank %s (%dB)",
+            "Unified KV peer fetch registration sent to engine %s slot %d "
+            "(consumer rank %s -> producer rank %s, %dB)",
             engine_id,
+            slot_idx,
             worker.tp_rank,
+            remote_rank,
             len(notif),
         )
 
@@ -525,7 +742,8 @@ class PeerFetchNegotiator:
         payload = _decode(UKV_GPU_READY, notif)
         engine_id = str(payload.get("producer_engine_id", ""))
         self._pending_registration.pop(engine_id, None)
-        session = self._session
+        entry = self._sessions_by_engine.get(engine_id)
+        session = entry[1] if entry is not None else self._session
         if session is None:
             logger.warning(
                 "Unified KV peer fetch READY from engine %s has no local session",
@@ -534,8 +752,6 @@ class PeerFetchNegotiator:
             return
         layer_index_by_name = payload.get("layer_index_by_name") or {}
         if not layer_index_by_name:
-            # Without the producer's own layer ordinals the engine's offset array
-            # cannot be indexed, so an empty table is a refusal, not readiness.
             session.mark_rejected("producer reported no layer ordinals")
             self._refused[engine_id] = "producer reported no layer ordinals"
             return
@@ -549,29 +765,33 @@ class PeerFetchNegotiator:
         engine_id = str(payload.get("producer_engine_id", ""))
         reason = str(payload.get("reason", "unspecified"))
         self._pending_registration.pop(engine_id, None)
-        # A duplicate REGISTER is re-answered with READY, so a REJECT for an
-        # already-READY session can only arrive out of order; it must not
-        # downgrade the session back to the host path.
-        if self._session is not None and self._session.ready:
+        entry = self._sessions_by_engine.get(engine_id)
+        session = entry[1] if entry is not None else self._session
+        if session is not None and session.ready:
             return
         self._refused[engine_id] = reason
         if self._session_engine_id == engine_id:
             self._session_engine_id = None
-        if self._session is not None:
-            self._session.mark_rejected(reason)
+        if session is not None:
+            session.mark_rejected(reason)
 
     def _handle_owner_bound(self, notif: bytes) -> None:
         payload = _decode(UKV_GPU_OWNER_BOUND, notif)
+        eng_id = str(payload.get("producer_engine_id", ""))
         for item in payload.get("bindings") or ():
             request_id = int(item["prefill_request_id"])
-            self._owner_bind_sent.add(request_id)
-            self._owner_bound.add(request_id)
+            key = (eng_id, request_id)
+            self._owner_bind_sent.add(key)
+            self._owner_bound.add(key)
 
     def _handle_owner_reject(self, notif: bytes) -> None:
         payload = _decode(UKV_GPU_OWNER_REJECT, notif)
+        engine_id = str(payload.get("producer_engine_id", ""))
         reason = str(payload.get("reason", "request owner binding rejected"))
-        if self._session is not None and not self._session.ready:
-            self._session.mark_rejected(reason)
+        entry = self._sessions_by_engine.get(engine_id)
+        session = entry[1] if entry is not None else self._session
+        if session is not None and not session.ready:
+            session.mark_rejected(reason)
             return
         from vllm.v1.unified_kv.peer_fetch import latch_connector_fault
 
@@ -582,11 +802,11 @@ class PeerFetchNegotiator:
     def send_warm_done(self, payload: dict[str, Any]) -> None:
         """Notify the producer that its static warm pages were consumed."""
         engine_id = str(payload["producer_engine_id"])
-        agents = self._worker._remote_agents.get(engine_id) or {}
-        agent_name = agents.get(self._worker.tp_rank)
+        agent_name = self._remote_agent_for_producer(engine_id)
         if agent_name is None:
             raise RuntimeError(
-                f"producer {engine_id!r} has no rank {self._worker.tp_rank} agent"
+                f"producer {engine_id!r} has no reachable agent for rank "
+                f"{self._worker.tp_rank}"
             )
         self._send(agent_name, UKV_WARM_DONE, payload)
 
@@ -648,13 +868,14 @@ class PeerFetchNegotiator:
                     int(payload.get("consumer_tp_size", self._worker.world_size)),
                 )
             return
-        if int(payload.get("consumer_tp_rank", -1)) != self._worker.tp_rank:
+        consumer_tp_rank = int(payload.get("consumer_tp_rank", -1))
+        if self._worker.world_size > 1 and consumer_tp_rank != self._worker.tp_rank:
             self._send(
                 agent_name,
                 UKV_GPU_REJECT,
                 {
                     "producer_engine_id": self._worker.engine_id,
-                    "reason": f"consumer rank {payload.get('consumer_tp_rank')} "
+                    "reason": f"consumer rank {consumer_tp_rank} "
                     f"does not match producer rank {self._worker.tp_rank}",
                 },
             )
@@ -667,54 +888,56 @@ class PeerFetchNegotiator:
                 {"producer_engine_id": self._worker.engine_id, "reason": reason},
             )
             return
+        host_key = self._host_key(consumer_engine_id, consumer_tp_rank)
         with self._hosts_lock:
-            ready_payload = self._ready_payloads.get(consumer_engine_id)
+            ready_payload = self._ready_payloads.get(host_key)
             if ready_payload is not None:
-                # Idempotent re-answer: a duplicate REGISTER means the earlier
-                # READY was not processed (or the consumer retried before
-                # polling). Resending READY keeps the negotiation convergent;
-                # refusing here would race the in-flight READY and could
-                # permanently poison the pairing on the consumer.
                 self._send(agent_name, UKV_GPU_READY, ready_payload)
                 return
-            if consumer_engine_id in self._building:
-                # Build in flight; the retry after it completes gets the READY.
+            if host_key in self._building:
                 return
-            self._building.add(consumer_engine_id)
-        # The build spawns the copy-engine child and blocks on its ready
-        # report for seconds; running it on the worker thread would stall the
-        # step pipeline (this handler is called from get_finished).
+            self._building.add(host_key)
         threading.Thread(
             target=self._build_host,
-            args=(payload, consumer_engine_id, agent_name),
-            name=f"ukv-peer-fetch-build-{self._worker.tp_rank}",
+            args=(payload, consumer_engine_id, host_key, agent_name),
+            name=f"ukv-peer-fetch-build-{self._worker.tp_rank}-{consumer_tp_rank}",
             daemon=True,
         ).start()
 
     def _build_host(
-        self, payload: dict[str, Any], consumer_engine_id: str, agent_name: str
+        self,
+        payload: dict[str, Any],
+        consumer_engine_id: str,
+        host_key: str,
+        agent_name: str,
     ) -> None:
         """Build the copy engine off the step path, then answer READY/REJECT."""
         try:
-            # The capability probe and the IPC export below make CUDA calls,
-            # which need this worker's device context in the calling thread.
-            current_platform.set_device(self._worker.device_id)
-            layout = self.packed_layout()
-            host = PeerFetchProducerHost(
-                prefill_device=self._worker.device_id,
-                consumer_engine_id=consumer_engine_id,
-            )
-            decode_device, capabilities = host.check_pairing(payload, layout=layout)
-            ready = host.start(
-                payload,
-                decode_device=decode_device,
-                layout=layout,
-                capabilities=capabilities,
-            )
+            # Serialize MPS copy-engine spawns on this producer GPU so concurrent
+            # registrations from 4 consumer TP ranks do not stampede CUDA IPC /
+            # MPS server context creation.
+            # Release unused PyTorch caching-allocator blocks before spawning
+            # an MPS copy-engine child so the new CUDA context (~400 MiB) +
+            # persistent kernel allocations never OOM when hosting 4 consumers.
+            with self._build_serial_lock:
+                current_platform.set_device(self._worker.device_id)
+                torch.cuda.empty_cache()
+                layout = self.packed_layout()
+                host = PeerFetchProducerHost(
+                    prefill_device=self._worker.device_id,
+                    consumer_engine_id=host_key,
+                )
+                decode_device, capabilities = host.check_pairing(payload, layout=layout)
+                ready = host.start(
+                    payload,
+                    decode_device=decode_device,
+                    layout=layout,
+                    capabilities=capabilities,
+                )
         except PeerFetchRejected as reason:
             logger.info(
                 "Unified KV peer fetch registration from %s refused: %s",
-                consumer_engine_id,
+                host_key,
                 reason,
             )
             self._send(
@@ -727,11 +950,9 @@ class PeerFetchNegotiator:
             )
             return
         except Exception as error:
-            # A failure while starting the engine is still recoverable: nothing
-            # has been published, so the pairing simply refuses.
             logger.exception(
                 "Unified KV peer fetch engine for %s failed to start",
-                consumer_engine_id,
+                host_key,
             )
             self._send(
                 agent_name,
@@ -743,7 +964,7 @@ class PeerFetchNegotiator:
             )
             return
         finally:
-            self._building.discard(consumer_engine_id)
+            self._building.discard(host_key)
 
         ready_payload = {
             "producer_engine_id": self._worker.engine_id,
@@ -753,9 +974,6 @@ class PeerFetchNegotiator:
             "use_tma": bool(ready.get("use_tma", False)),
         }
         with self._hosts_lock:
-            # Replay every page-table row flushed before this host existed;
-            # without the shadow the engine would fault on the first fetch
-            # naming such a request (UKV_FAULT_UNKNOWN_REQUEST_ID).
             for prefill_request_id, block_ids in self._page_table.items():
                 owner = self._request_owners.get(prefill_request_id)
                 if self._conserve_pool and (
@@ -768,9 +986,21 @@ class PeerFetchNegotiator:
                     block_ids,
                     self._request_generations.get(int(prefill_request_id), 0),
                 )
-            self._hosts[consumer_engine_id] = host
-            self._ready_payloads[consumer_engine_id] = ready_payload
+            self._hosts[host_key] = host
+            self._ready_payloads[host_key] = ready_payload
         self._send(agent_name, UKV_GPU_READY, ready_payload)
+
+    def _hosts_for_consumer_engine(self, consumer_engine_id: str) -> list[Any]:
+        """Return all ready producer hosts serving ``consumer_engine_id``."""
+        if self._worker.world_size == 1:
+            prefix = f"{consumer_engine_id}:tp"
+            return [
+                h
+                for k, h in self._hosts.items()
+                if (k == consumer_engine_id or k.startswith(prefix)) and h.ready
+            ]
+        h = self._hosts.get(consumer_engine_id)
+        return [h] if (h is not None and h.ready) else []
 
     def _handle_owner_bind(self, notif: bytes) -> None:
         payload = _decode(UKV_GPU_OWNER_BIND, notif)
@@ -778,12 +1008,14 @@ class PeerFetchNegotiator:
         consumer_tp_rank = int(payload.get("consumer_tp_rank", -1))
         consumer_tp_size = int(payload.get("consumer_tp_size", -1))
         consumer_rank = _consumer_worker_rank(payload, consumer_tp_size)
+        owner_rank = -1 if self._worker.world_size == 1 else consumer_rank
         agent_name = self._consumer_agent(payload)
         if agent_name is None:
             return
+        host_key = self._host_key(consumer_engine_id, consumer_tp_rank)
         export_gate = peek_handoff_export_gate()
         with self._hosts_lock:
-            host = self._hosts.get(consumer_engine_id)
+            host = self._hosts.get(host_key)
             if host is None or not host.ready:
                 self._send(
                     agent_name,
@@ -794,8 +1026,9 @@ class PeerFetchNegotiator:
                     },
                 )
                 return
-            if consumer_tp_rank != self._worker.tp_rank or (
-                consumer_tp_size != self._worker.world_size
+            if self._worker.world_size > 1 and (
+                consumer_tp_rank != self._worker.tp_rank
+                or consumer_tp_size != self._worker.world_size
             ):
                 self._send(
                     agent_name,
@@ -820,7 +1053,7 @@ class PeerFetchNegotiator:
                 existing = self._request_owners.get(request_id)
                 if existing is not None and existing != (
                     consumer_engine_id,
-                    consumer_rank,
+                    owner_rank,
                     generation,
                 ):
                     self._send(
@@ -851,25 +1084,18 @@ class PeerFetchNegotiator:
                     return
                 rows = self._page_table.get(request_id)
                 if rows is None and existing is None:
-                    # The scheduler's page-table update has not landed yet.
-                    # ACKing now would let the consumer publish fetches the
-                    # kernel cannot resolve (UKV_FAULT_UNKNOWN_REQUEST_ID
-                    # after its retry budget); leaving the id unbound makes
-                    # the consumer stay on the host path and retry next step.
                     continue
                 if export_gate is not None and not export_gate.may_bind(request_id):
-                    # A handoff export is still reading this request's pages
-                    # on this rank, and the binding is what lets writebacks
-                    # rewrite them. The consumer retries next step.
                     continue
                 self._request_owners[request_id] = (
                     consumer_engine_id,
-                    consumer_rank,
+                    owner_rank,
                     generation,
                 )
                 self._request_generations[request_id] = generation
-                # A retry must not reset rows changed by warm release/writeback.
-                if rows is not None and existing is None:
+                # Install rows into this consumer TP rank's host if not yet installed
+                # (in TP=1 DP producer mode, 4 consumer TP ranks each bind separately).
+                if rows is not None and not host.installs(request_id):
                     self._install_rows(host, request_id, rows, generation)
                 accepted.append(
                     {
@@ -1087,6 +1313,9 @@ class PeerFetchNegotiator:
         # may free a block; single-stage consumers omit the field.
         expected_world_size = int(payload.get("expected_world_size", expected_tp_size))
         consumer_rank = _consumer_worker_rank(payload, expected_tp_size)
+        is_dp_tp1 = self._worker.world_size == 1
+        owner_rank = -1 if is_dp_tp1 else consumer_rank
+        host_key = self._host_key(consumer_engine_id, consumer_tp_rank)
         prefill_request_id = int(payload.get("prefill_request_id", 0))
         generation = int(payload.get("request_generation", -1))
         epoch = int(payload.get("handoff_epoch", -1))
@@ -1096,7 +1325,7 @@ class PeerFetchNegotiator:
             return
         identity = (request_id, prefill_request_id, generation, epoch)
         with self._hosts_lock:
-            if expected_tp_size != self._worker.world_size:
+            if not is_dp_tp1 and expected_tp_size != self._worker.world_size:
                 self._send(
                     agent_name,
                     UKV_WARM_REJECT,
@@ -1107,8 +1336,11 @@ class PeerFetchNegotiator:
                 )
                 return
             stage_reason = self._stage_mismatch(payload)
-            if stage_reason is None and expected_world_size != (
-                self._worker_stage()[1] * self._worker.world_size
+            if (
+                not is_dp_tp1
+                and stage_reason is None
+                and expected_world_size
+                != (self._worker_stage()[1] * self._worker.world_size)
             ):
                 stage_reason = "warm completion world size mismatch"
             if stage_reason is not None:
@@ -1126,8 +1358,6 @@ class PeerFetchNegotiator:
                 if owner is None:
                     rows = self._page_table.get(prefill_request_id)
                     if rows is None:
-                        # Benign straggler: the request was retired while this
-                        # completion was in flight. There is nothing to release.
                         logger.info(
                             "UKV warm completion for retired request %d "
                             "(generation %d) ignored as a straggler",
@@ -1146,8 +1376,6 @@ class PeerFetchNegotiator:
                             },
                         )
                         return
-                    # The ownership notification itself contains the complete
-                    # identity, so it can repair a bind retry that raced it.
                     logger.info(
                         "UKV warm completion self-healed the missing owner "
                         "binding for request %d (generation %d)",
@@ -1156,14 +1384,18 @@ class PeerFetchNegotiator:
                     )
                     self._request_owners[prefill_request_id] = (
                         consumer_engine_id,
-                        consumer_rank,
+                        owner_rank,
                         generation,
                     )
                     self._request_generations[prefill_request_id] = generation
-                    host = self._hosts.get(consumer_engine_id)
-                    if host is not None and host.ready:
+                    host = self._hosts.get(host_key)
+                    if (
+                        host is not None
+                        and host.ready
+                        and not host.installs(prefill_request_id)
+                    ):
                         self._install_rows(host, prefill_request_id, rows, generation)
-                elif owner != (consumer_engine_id, consumer_rank, generation):
+                elif owner != (consumer_engine_id, owner_rank, generation):
                     self._send(
                         agent_name,
                         UKV_WARM_REJECT,
@@ -1173,6 +1405,16 @@ class PeerFetchNegotiator:
                         },
                     )
                     return
+                elif is_dp_tp1:
+                    host = self._hosts.get(host_key)
+                    rows = self._page_table.get(prefill_request_id)
+                    if (
+                        host is not None
+                        and host.ready
+                        and rows is not None
+                        and not host.installs(prefill_request_id)
+                    ):
+                        self._install_rows(host, prefill_request_id, rows, generation)
             if identity not in self._warm_done_seen:
                 pages_by_group = {
                     int(group_id): tuple(sorted(set(int(page) for page in pages)))
@@ -1203,9 +1445,9 @@ class PeerFetchNegotiator:
                         },
                     )
                     return
+                host = self._hosts.get(host_key)
                 if not self._conserve_pool:
                     if legacy_ownership:
-                        host = self._hosts.get(consumer_engine_id)
                         if host is None or not host.ready:
                             self._send(
                                 agent_name,
@@ -1242,7 +1484,6 @@ class PeerFetchNegotiator:
                     else:
                         marks = ()
                 else:
-                    host = self._hosts.get(consumer_engine_id)
                     if host is None or not host.ready:
                         self._send(
                             agent_name,
@@ -1265,11 +1506,6 @@ class PeerFetchNegotiator:
                         )
                         return
                     marks = marks_or_reason
-                # A short timeout bounds this synchronous pipe command: the
-                # child can serialize it behind an in-progress engine build,
-                # and expiry must surface as a release failure that leaves
-                # ownership with the producer, not as a multi-minute stall of
-                # the notification path.
                 from vllm.v1.unified_kv.config import get_unified_kv_config
 
                 timeout = get_unified_kv_config().warm_release_timeout_ms / 1000.0
@@ -1306,24 +1542,48 @@ class PeerFetchNegotiator:
                                 layer_index=layer_index,
                                 timeout=timeout,
                             )
-                self._warm_done_seen.add(identity)
-                record = getattr(self._worker, "record_unified_kv_warm_release", None)
-                if record is None:
-                    raise RuntimeError(
-                        "producer worker cannot record Unified KV warm release"
+                # In TP=1 DP producer mode, wait until ALL expected_tp_size
+                # consumer TP ranks have reported WARM_DONE before releasing
+                # the producer's block references on this PP stage.
+                ready_to_record = True
+                if is_dp_tp1 and expected_tp_size > 1:
+                    seen_ranks = self._warm_done_consumer_ranks.setdefault(
+                        identity, set()
                     )
-                record(
-                    request_id=request_id,
-                    prefill_request_id=prefill_request_id,
-                    request_generation=generation,
-                    handoff_epoch=epoch,
-                    consumer_engine_id=consumer_engine_id,
-                    consumer_tp_rank=consumer_tp_rank,
-                    expected_tp_size=expected_tp_size,
-                    pages_by_group=pages_by_group,
-                    decode_owned_pages_by_group=decode_owned_pages_by_group,
-                    expected_world_size=expected_world_size,
-                )
+                    seen_ranks.add(consumer_tp_rank)
+                    if len(seen_ranks) < expected_tp_size:
+                        ready_to_record = False
+                    else:
+                        self._warm_done_consumer_ranks.pop(identity, None)
+                if ready_to_record:
+                    self._warm_done_seen.add(identity)
+                    record = getattr(
+                        self._worker, "record_unified_kv_warm_release", None
+                    )
+                    if record is None:
+                        raise RuntimeError(
+                            "producer worker cannot record Unified KV warm release"
+                        )
+                    rec_expected_tp = (
+                        self._worker.world_size if is_dp_tp1 else expected_tp_size
+                    )
+                    rec_expected_world = (
+                        self._worker_stage()[1] * self._worker.world_size
+                        if is_dp_tp1
+                        else expected_world_size
+                    )
+                    record(
+                        request_id=request_id,
+                        prefill_request_id=prefill_request_id,
+                        request_generation=generation,
+                        handoff_epoch=epoch,
+                        consumer_engine_id=consumer_engine_id,
+                        consumer_tp_rank=-1 if is_dp_tp1 else consumer_tp_rank,
+                        expected_tp_size=rec_expected_tp,
+                        pages_by_group=pages_by_group,
+                        decode_owned_pages_by_group=decode_owned_pages_by_group,
+                        expected_world_size=rec_expected_world,
+                    )
         self._send(
             agent_name,
             UKV_WARM_ACK,
@@ -1504,13 +1764,18 @@ class PeerFetchNegotiator:
                 self._request_generations.pop(int(prefill_request_id), None)
                 self._owner_bind_sent.discard(int(prefill_request_id))
                 self._owner_bound.discard(int(prefill_request_id))
-            for host in list(self._hosts.values()):
+            for host_key, host in list(self._hosts.items()):
                 if not host.ready:
                     continue
+                host_engine = (
+                    host_key.split(":tp", 1)[0]
+                    if self._worker.world_size == 1 and ":tp" in host_key
+                    else host.consumer_engine_id
+                )
                 for prefill_request_id, block_ids in installs.items():
                     owner = self._request_owners.get(int(prefill_request_id))
                     if self._conserve_pool and (
-                        owner is None or owner[0] != host.consumer_engine_id
+                        owner is None or owner[0] != host_engine
                     ):
                         continue
                     self._install_rows(
@@ -1528,7 +1793,7 @@ class PeerFetchNegotiator:
         logical_page_ids: Sequence[int],
         layer_index: int = -1,
     ) -> int:
-        """Mark producer rows decode-owned on the one bound consumer host."""
+        """Mark producer rows decode-owned on the bound consumer host(s)."""
         if not self._conserve_pool:
             raise RuntimeError("request ownership transfer requires conservation")
         binding = self._request_owners.get(int(prefill_request_id))
@@ -1536,15 +1801,18 @@ class PeerFetchNegotiator:
             raise RuntimeError(
                 f"request {prefill_request_id} has no consumer owner binding"
             )
-        host = self._hosts.get(binding[0])
-        if host is None or not host.ready:
+        hosts = self._hosts_for_consumer_engine(binding[0])
+        if not hosts:
             raise RuntimeError(
                 f"owner host {binding[0]!r} is not READY for request "
                 f"{prefill_request_id}"
             )
-        return host.mark_pages_decode(
-            prefill_request_id, logical_page_ids, layer_index=layer_index
-        )
+        marked = 0
+        for host in hosts:
+            marked = host.mark_pages_decode(
+                prefill_request_id, logical_page_ids, layer_index=layer_index
+            )
+        return marked
 
     def check_alive(self) -> None:
         for host in list(self._hosts.values()):
@@ -1635,11 +1903,21 @@ class PeerFetchNegotiator:
             self._owner_bind_sent.clear()
             self._owner_bound.clear()
             self._warm_done_seen.clear()
+            self._warm_done_consumer_ranks.clear()
         for host in hosts:
             try:
                 host.close()
             except Exception:
                 logger.debug("Unified KV peer fetch host close failed", exc_info=True)
+        for slot_sess in list(self._sessions_by_slot):
+            if slot_sess is None or slot_sess is self._session:
+                continue
+            try:
+                slot_sess.close()
+            except Exception:
+                logger.debug("Sibling peer-fetch session close failed", exc_info=True)
+        self._sessions_by_engine.clear()
+        self._sessions_by_slot = [None] * 4
         if self._session is not None:
             # The hosts closed above are the engines this process runs *for its
             # consumers*; they are keyed by consumer engine id and say nothing
@@ -1659,10 +1937,25 @@ class PeerFetchNegotiator:
             else:
                 self._session = None
 
-    def retire_request_owner(self, prefill_request_id: int) -> None:
+    def retire_request_owner(
+        self, prefill_request_id: int, engine_id: str | None = None
+    ) -> None:
         """Forget the consumer-side binding after terminal request cleanup."""
-        self._owner_bind_sent.discard(int(prefill_request_id))
-        self._owner_bound.discard(int(prefill_request_id))
+        rid = int(prefill_request_id)
+        if engine_id is not None:
+            self._owner_bind_sent.discard((engine_id, rid))
+            self._owner_bound.discard((engine_id, rid))
+        else:
+            self._owner_bind_sent = {
+                k
+                for k in self._owner_bind_sent
+                if not (isinstance(k, tuple) and k[1] == rid) and k != rid
+            }
+            self._owner_bound = {
+                k
+                for k in self._owner_bound
+                if not (isinstance(k, tuple) and k[1] == rid) and k != rid
+            }
 
     def _consumer_agent(self, payload: dict[str, Any]) -> str | None:
         engine_id = str(payload.get("consumer_engine_id", ""))

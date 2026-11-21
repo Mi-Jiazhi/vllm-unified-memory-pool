@@ -925,6 +925,9 @@ class UnifiedKVStagingProvider:
     # Source identity of the prefill-id upload, memoized per step.
     _peer_fetch_prefill_id_bufs: dict = {}
     _peer_fetch_prefill_id_src: dict = {}
+    # Persistent per-request producer slot buffers (int32) for multi-producer mode.
+    _peer_fetch_producer_slot_bufs: dict = {}
+    _peer_fetch_producer_slot_src: dict = {}
     # Source identity of the is_valid upload (layer-invariant within a
     # step): (identity, data_ptr) of the tensor last copied in.
     _peer_fetch_valid_src: tuple | None = None
@@ -1028,6 +1031,9 @@ class UnifiedKVStagingProvider:
         self._peer_fetch_request_ids: Callable[[Sequence[str | None]], Any] | None = (
             None
         )
+        self._peer_fetch_producer_slots: (
+            Callable[[Sequence[str | None]], Any] | None
+        ) = None
         # Publish-flag slot assigned at registry insertion (registration
         # order); -1 until registered. Consumer-local and capture-stable.
         self.publish_flag_slot: int = -1
@@ -1186,6 +1192,7 @@ class UnifiedKVStagingProvider:
         *,
         request_id_lookup: Callable[[Sequence[str | None]], Any],
         host_request_id_lookup: Callable[[str], Any] | None = None,
+        producer_slot_lookup: Callable[[Sequence[str | None]], Any] | None = None,
     ) -> None:
         """Install the compact miss-page peer fetch for this layer.
 
@@ -1207,6 +1214,7 @@ class UnifiedKVStagingProvider:
         self._peer_fetch = session
         self._peer_fetch_request_ids = request_id_lookup
         self._peer_fetch_request_id_host = host_request_id_lookup
+        self._peer_fetch_producer_slots = producer_slot_lookup
 
     def set_pending_remap_coordinator(
         self,
@@ -2101,6 +2109,23 @@ class UnifiedKVStagingProvider:
             self._peer_fetch_prefill_id_src[id_key] = identity
         return id_buf
 
+    def _peer_fetch_stage_producer_slots(
+        self,
+        device: torch.device,
+        producer_slots: torch.Tensor,
+        identity: _TokenIdentity,
+    ) -> torch.Tensor:
+        num_requests = producer_slots.numel()
+        slot_key = (device, num_requests)
+        slot_buf = self._peer_fetch_producer_slot_bufs.get(slot_key)
+        if slot_buf is None:
+            slot_buf = torch.empty(num_requests, dtype=torch.int32, device=device)
+            self._peer_fetch_producer_slot_bufs[slot_key] = slot_buf
+        if self._peer_fetch_producer_slot_src.get(slot_key) is not identity:
+            slot_buf.copy_(producer_slots, non_blocking=True)
+            self._peer_fetch_producer_slot_src[slot_key] = identity
+        return slot_buf
+
     def _peer_fetch_eligibility(
         self,
         *,
@@ -2402,6 +2427,25 @@ class UnifiedKVStagingProvider:
         prefill_request_ids = self._peer_fetch_stage_prefill_ids(
             device, prefill_request_ids, identity
         )
+        producer_slots = None
+        multi_sessions: tuple[Any, ...] = ()
+        multi_fetch_seqs: tuple[int, ...] = ()
+        if getattr(session, "is_multi_producer", False):
+            slot_lookup = self._peer_fetch_producer_slots
+            raw_slots = (
+                slot_lookup(identity.ordinal_to_request)
+                if slot_lookup is not None
+                else None
+            )
+            if raw_slots is not None:
+                producer_slots = self._peer_fetch_stage_producer_slots(
+                    device, raw_slots, identity
+                )
+                multi_sessions = session.multi_sessions
+                multi_fetch_seqs = tuple(s.reserve_fetch_seq() for s in multi_sessions)
+        primary_seq = (
+            multi_fetch_seqs[0] if multi_fetch_seqs else session.reserve_fetch_seq()
+        )
         # The admission groups by batch row and the publish by request
         # ordinal; they coincide when every request has exactly one row.
         group_rows, group_cap, group_counts = grouping or (0, 0, False)
@@ -2415,7 +2459,7 @@ class UnifiedKVStagingProvider:
             acc=fused_publish_accumulators(device, page_stride),
             session=session,
             identity=identity,
-            fetch_seq=session.reserve_fetch_seq(),
+            fetch_seq=primary_seq,
             layer_index=layer_index,
             num_requests=num_requests,
             token_to_request=token_to_request,
@@ -2423,6 +2467,9 @@ class UnifiedKVStagingProvider:
             full_pages_per_request=full_pages_per_request,
             row_masks=bool(session.row_masks),
             flush_all=n_tokens != num_requests,
+            producer_slots=producer_slots,
+            multi_sessions=multi_sessions,
+            multi_fetch_seqs=multi_fetch_seqs,
         )
 
     def _rows_are_ordinals(self, identity: _TokenIdentity) -> bool:
@@ -2813,6 +2860,11 @@ class UnifiedKVStagingProvider:
                             *mask_buffers,
                             *rows_buffers,
                             *(() if grouping is None else (acc.selected, grouping[0])),
+                            *(
+                                ()
+                                if reservation.producer_slots is None
+                                else (reservation.producer_slots,)
+                            ),
                         ),
                         scalars=(
                             "publish",
@@ -2825,6 +2877,9 @@ class UnifiedKVStagingProvider:
                             reservation.grouping_pages_cap,
                             reservation.grouping_counts,
                             session.control_ptr,
+                            tuple(
+                                int(s.control_ptr) for s in reservation.multi_sessions
+                            ),
                         ),
                         update=(
                             fetch_seq,
@@ -2846,6 +2901,7 @@ class UnifiedKVStagingProvider:
                             if token_rows
                             else None
                         ),
+                        multi_fetch_seqs=reservation.multi_fetch_seqs,
                         check=(
                             functools.partial(
                                 self._check_fused_publish,

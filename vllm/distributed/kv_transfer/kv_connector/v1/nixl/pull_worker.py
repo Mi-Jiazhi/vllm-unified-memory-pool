@@ -1274,12 +1274,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         assert meta.remote is not None and self.transfer_topo is not None
         engine_id = meta.remote.engine_id
         remote_info = self.transfer_topo.get_engine_info(engine_id)
-        if remote_info.remote_tp_size != self.world_size:
+        if (
+            remote_info.remote_tp_size != self.world_size
+            and remote_info.remote_tp_size != 1
+        ):
             raise RuntimeError(
                 "Unified KV NIXL static warm transfer currently requires equal "
-                f"P/D TP, got P={remote_info.remote_tp_size}, D={self.world_size}."
+                f"P/D TP or P TP=1, got P={remote_info.remote_tp_size}, "
+                f"D={self.world_size}."
             )
-        remote_rank = self.tp_rank
+        remote_rank = 0 if remote_info.remote_tp_size == 1 else self.tp_rank
         local_handle = self.local_packed_layer_xfer_handle
         remote_handle = self.remote_packed_layer_xfer_handles.get(engine_id, {}).get(
             remote_rank
@@ -2294,7 +2298,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if negotiator is not None and meta is not None and meta.remote is not None:
             prefill_request_id = int(getattr(meta.remote, "prefill_request_id", 0))
             if prefill_request_id > 0:
-                negotiator.retire_request_owner(prefill_request_id)
+                negotiator.retire_request_owner(
+                    prefill_request_id, meta.remote.engine_id
+                )
         self._pending_warm_releases.pop(req_id, None)
         self._warm_release_sent.discard(req_id)
         # The fault was already latched, so clearing the sticky marker costs no

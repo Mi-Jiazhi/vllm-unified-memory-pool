@@ -20,8 +20,9 @@ logger = init_logger(__name__)
 def get_mooncake_dp_engine_index(parallel_config: ParallelConfig) -> int:
     """Return the per-engine DP index used for Mooncake side channels."""
     if parallel_config.local_engines_only:
-        assert parallel_config.data_parallel_rank_local is not None
-        return parallel_config.data_parallel_rank_local
+        if parallel_config.data_parallel_rank_local is not None:
+            return parallel_config.data_parallel_rank_local
+        return parallel_config.data_parallel_index
 
     return parallel_config.data_parallel_index
 

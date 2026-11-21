@@ -1075,10 +1075,11 @@ class UnifiedKVConfig:
             producer_tp_size is not None
             and consumer_tp_size is not None
             and producer_tp_size != consumer_tp_size
+            and producer_tp_size != 1
         ):
             raise RuntimeError(
                 "Unified KV pool conservation requires equal producer and "
-                "consumer tensor-parallel sizes."
+                "consumer tensor-parallel sizes (or DP producer with TP=1)."
             )
         if producer_prefix_caching and not self.producer_apc:
             # With the explicit opt-in, conservation coexists with producer

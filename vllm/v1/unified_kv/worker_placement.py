@@ -339,6 +339,8 @@ def _fetch_landed_inputs(prepared, provider) -> tuple[int, int]:
     session = getattr(getattr(prepared, "ticket", None), "session", None)
     if session is None:
         session = getattr(provider, "peer_fetch_session", None)
+    if getattr(session, "is_multi_producer", False):
+        return 0, 0
     control_ptr = getattr(session, "control_ptr", 0)
     if not control_ptr:
         return 0, 0
@@ -630,7 +632,12 @@ def _c4a_writeback_layers(no_compile_layers, attn_metadata, attention_cls) -> li
 def _writeback_provider_key(provider) -> tuple | None:
     """Provider-dependent cohort key parts, or None if it cannot write back."""
     session = getattr(provider, "peer_fetch_session", None)
-    if session is None or session._closed or not session.ready:
+    if (
+        session is None
+        or session._closed
+        or not session.ready
+        or getattr(session, "is_multi_producer", False)
+    ):
         return None
     coordinator = provider.pending_remap_coordinator()
     ledger = getattr(coordinator, "_native_writeback_ledger", None)

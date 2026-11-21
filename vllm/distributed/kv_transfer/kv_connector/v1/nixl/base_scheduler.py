@@ -203,7 +203,12 @@ class NixlBaseConnectorScheduler:
         # Monotonic 64-bit producer request ids (§5.1). Never reused, so no
         # generation counter is needed to distinguish a retired id from a live
         # one; the peer-fetch kernel faults on an id it no longer holds.
-        self._next_prefill_request_id: int = 1
+        # Namespace upper bits by data_parallel_rank so multiple co-located DP
+        # producers sharing one consumer never collide on prefill_request_id!
+        dp_rank = int(
+            getattr(vllm_config.parallel_config, "data_parallel_rank", 0) or 0
+        )
+        self._next_prefill_request_id: int = (dp_rank << 40) + 1
         self._prefill_request_ids: dict[ReqId, int] = {}
         # §5.2: the producer's page table is worker state, so the scheduler only
         # queues the updates the copy engine's process must apply.

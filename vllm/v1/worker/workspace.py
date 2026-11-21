@@ -3,8 +3,10 @@
 
 import inspect
 import os
+from collections.abc import Callable, Hashable
 from itertools import accumulate
 from math import prod
+from typing import TypeVar, cast
 
 import torch
 
@@ -14,6 +16,7 @@ from vllm.utils.math_utils import round_up
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 logger = init_logger(__name__)
+T = TypeVar("T")
 
 
 def _compute_bytes(shape: tuple[int, ...], dtype: torch.dtype) -> int:
@@ -42,6 +45,9 @@ class WorkspaceManager:
         self._current_workspaces: list[torch.Tensor | None] = [
             None
         ] * self._num_ubatches
+        self._persistent_resources: list[dict[Hashable, object]] = [
+            {} for _ in self._current_workspaces
+        ]
         self._locked: bool = False
 
     @staticmethod
@@ -88,6 +94,39 @@ class WorkspaceManager:
     def is_locked(self) -> bool:
         """Check if workspace is locked."""
         return self._locked
+
+    def get_persistent_resource(self, key: Hashable, factory: Callable[[], T]) -> T:
+        """Return the resource cached for ``key`` in the current ubatch."""
+        resources = self._persistent_resources[dbo_current_ubatch_id()]
+        if key not in resources:
+            if self._locked:
+                raise AssertionError(
+                    f"Workspace is locked but {key!r} was not allocated during "
+                    "warmup for the current ubatch."
+                )
+            resources[key] = factory()
+        return cast(T, resources[key])
+
+    def get_persistent(
+        self,
+        key: Hashable,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        *,
+        zero_init: bool = False,
+    ) -> torch.Tensor:
+        """Get a fixed-shape tensor, optionally zeroed on first allocation only."""
+        factory = torch.zeros if zero_init else torch.empty
+        workspace = self.get_persistent_resource(
+            (torch.Tensor, key),
+            lambda: factory(shape, dtype=dtype, device=self._device),
+        )
+        if workspace.shape != shape or workspace.dtype != dtype:
+            raise ValueError(
+                f"Persistent workspace {key!r} has shape={workspace.shape}, "
+                f"dtype={workspace.dtype}; requested shape={shape}, dtype={dtype}."
+            )
+        return workspace
 
     def get_simultaneous(
         self, *shapes_and_dtypes: tuple[tuple[int, ...], torch.dtype]

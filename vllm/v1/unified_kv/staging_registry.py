@@ -457,7 +457,7 @@ def register_staging_provider(
     # Publish-flag slot by registration order: consumer-local, fixed before
     # the first fused capture, independent of the producer's negotiated
     # layer ordinals.
-    setattr(provider, "publish_flag_slot", slot)
+    provider.publish_flag_slot = slot
 
 
 def publish_flag_slot_count() -> int:
@@ -892,6 +892,9 @@ def register_csa_staging_providers(
                 request_id_lookup=peer_fetch_request_ids,
                 host_request_id_lookup=getattr(
                     fetch_backend, "peer_fetch_request_id_host", None
+                ),
+                producer_slot_lookup=getattr(
+                    fetch_backend, "peer_fetch_producer_slots", None
                 ),
             )
         register_staging_provider(layer_name, provider)

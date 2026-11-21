@@ -238,7 +238,18 @@ class EngineCore:
         # Batch queue for scheduled batches. This enables us to asynchronously
         # schedule and execute batches, and is required by pipeline parallelism
         # to eliminate pipeline bubbles.
-        self.batch_queue_size = vllm_config.max_concurrent_batches
+        # IMPORTANT: When data_parallel_size > 1 with PP > 1, every DP rank's
+        # EngineCore must advance through NCCL EP collectives in strict 1-to-1
+        # lockstep (real step OR execute_dummy_batch). Using batch_queue_size > 1
+        # allows one DP rank to pipeline ahead of another (or skip dummy steps
+        # while draining its batch_queue), causing an EP collective deadlock!
+        if (
+            vllm_config.parallel_config.data_parallel_size > 1
+            and vllm_config.parallel_config.pipeline_parallel_size > 1
+        ):
+            self.batch_queue_size = 1
+        else:
+            self.batch_queue_size = vllm_config.max_concurrent_batches
         self.batch_queue: (
             deque[tuple[Future[ModelRunnerOutput], SchedulerOutput, Future[Any]]] | None
         ) = None

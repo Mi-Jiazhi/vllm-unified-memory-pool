@@ -549,6 +549,7 @@ class PeerFetchSession:
         self._publish_wait_ring: _PublishWaitEventRing | None = None
         self._publish_flags_ptr = 0
         self._publish_flags_num = 0
+        self._multi_sessions: tuple[PeerFetchSession, ...] = ()
 
         if not staging_buffer.is_cuda or not staging_buffer.is_contiguous():
             raise ValueError("staging buffer must be contiguous CUDA memory.")
@@ -758,8 +759,28 @@ class PeerFetchSession:
         return self._geometry
 
     @property
+    def request_ptr(self) -> int:
+        return self._request_ptr
+
+    @property
     def staging_device(self) -> torch.device:
         return self._staging.device
+
+    def set_peer_sessions(self, sessions: Sequence[PeerFetchSession]) -> None:
+        """Bind the active multi-producer session list (slots 0..N-1).
+
+        Slot 0 is always ``self``; additional slots are sibling sessions
+        sharing the same staging buffer for other co-located DP producers.
+        """
+        self._multi_sessions = tuple(sessions) if len(sessions) > 1 else ()
+
+    @property
+    def multi_sessions(self) -> tuple[PeerFetchSession, ...]:
+        return self._multi_sessions
+
+    @property
+    def is_multi_producer(self) -> bool:
+        return len(self._multi_sessions) > 1
 
     def layer_index(self, layer_name: str) -> int:
         """Producer-side layer ordinal for this layer.
@@ -1229,6 +1250,18 @@ class PeerFetchSession:
                 "max_staging_rows"
             )
         acc = reservation.acc
+        multi_kwargs: dict[str, Any] = {}
+        if reservation.multi_sessions and reservation.producer_slots is not None:
+            multi_kwargs = dict(
+                req_producer_slots=reservation.producer_slots,
+                multi_control_ptrs=[
+                    int(s.control_ptr) for s in reservation.multi_sessions
+                ],
+                multi_request_ptrs=[
+                    int(s.request_ptr) for s in reservation.multi_sessions
+                ],
+                multi_fetch_seqs=[int(seq) for seq in reservation.multi_fetch_seqs],
+            )
         self._ext.publish_and_map(
             acc.bitmap,
             acc.row_mask_acc if reservation.row_masks else None,
@@ -1277,6 +1310,7 @@ class PeerFetchSession:
                 if self.token_rows
                 else {}
             ),
+            **multi_kwargs,
         )
         reservation.published = True
         # Only the side-stream completion wait consumes the published event.
@@ -1594,16 +1628,26 @@ class PeerFetchSession:
         on whichever fetch is current. Also the launch a fused segment graph
         records as its wait node.
         """
+        if self._multi_sessions:
+            self._ext.wait_completion_multi_stream(
+                [int(s.control_ptr) for s in self._multi_sessions],
+                [int(s.request_ptr) for s in self._multi_sessions],
+                _COMPLETION_WAIT_ITERS,
+            )
+            return
         self._ext.wait_completion_stream(
             self._control_ptr, self._request_ptr, _COMPLETION_WAIT_ITERS
         )
 
-    def completion_wait_words(self) -> tuple[int, int, int, int, int]:
+    def completion_wait_words(self) -> tuple[int, int, int, int, int] | None:
         """FlashMLA's ``extra_kv_wait`` for the in-kernel form of
         :meth:`wait_completion_in_stream`: FetchControl's completion_seq
         (+4) and fault_code (+8), FetchRequest's fetch_seq (+0), its spin
         bound and UKV_FAULT_DECODE_COMPLETION_TIMEOUT. Capture-stable for the
-        same reason."""
+        same reason. Returns None in multi-producer mode so the caller uses
+        ``wait_completion_in_stream()`` across all producer slots."""
+        if self._multi_sessions:
+            return None
         return (
             self._control_ptr + 4,
             self._request_ptr,
@@ -1614,6 +1658,12 @@ class PeerFetchSession:
 
     def snapshot_control_in_stream(self) -> None:
         """Async D2H copy of the control block into the pinned snapshot."""
+        if self._multi_sessions:
+            for s in self._multi_sessions:
+                s._ext.snapshot_control(
+                    s._control_ptr, int(s._control_snapshot.data_ptr())
+                )
+            return
         self._ext.snapshot_control(
             self._control_ptr, int(self._control_snapshot.data_ptr())
         )
@@ -1624,6 +1674,12 @@ class PeerFetchSession:
         Call right after the work that queues the copy (a fused graph replay
         containing the memcpy node, or an eager segment run).
         """
+        if self._multi_sessions:
+            stream = torch.cuda.current_stream(self._device)
+            for s in self._multi_sessions:
+                s._snapshot_event.record(stream)
+                s._snapshot_armed = True
+            return
         self._snapshot_event.record(torch.cuda.current_stream(self._device))
         self._snapshot_armed = True
 
@@ -1635,6 +1691,11 @@ class PeerFetchSession:
     def raise_on_fault(self) -> None:
         """Observe terminal faults from the pinned snapshot (or a blocking
         read on extension builds without it)."""
+        if self._multi_sessions:
+            for s in self._multi_sessions:
+                if s is self:
+                    continue
+                s.raise_on_fault()
         if self._in_stream_completion:
             if not self._snapshot_armed:
                 # Eager path: nothing queued the copy yet; issue it now so
@@ -2241,6 +2302,12 @@ class PeerFetchProducerHost:
     the pipe.
     """
 
+    # Shared multiplexed MPS child process per producer GPU, so all consumer TP
+    # ranks hosted on one GPU share 1 MPS CUDA context (never hitting the
+    # 3-context-per-GPU MPS limit).
+    _shared_mps_lock = Lock()
+    _shared_mps_proc: dict[int, tuple[Any, Any, Lock, int]] = {}
+
     def __init__(self, *, prefill_device: int, consumer_engine_id: str) -> None:
         worker = _worker_module()
         self._worker = worker
@@ -2249,6 +2316,9 @@ class PeerFetchProducerHost:
         self._consumer_engine_id = consumer_engine_id
         self._process: mp.process.BaseProcess | None = None
         self._conn: Any = None
+        self._conn_lock: Lock | None = None
+        self._slot: int = 0
+        self._shared_child: bool = False
         self._ready = False
         self._closed = False
         self._installed: dict[int, int] = {}
@@ -2451,25 +2521,71 @@ class PeerFetchProducerHost:
                 "offset": int(ring_offset),
             }
             payload["swapped_block_ring_capacity"] = int(capacity)
-        context = mp.get_context("spawn")
-        parent_conn, child_conn = context.Pipe()
-        process = context.Process(
-            target=self._worker.run_mps_worker_main,
-            args=(child_conn,),
-            name=worker_name,
-        )
-        process.daemon = True
-        with _allow_daemonic_children():
-            process.start()
-        child_conn.close()
-        self._process = process
-        self._conn = parent_conn
-        parent_conn.send({"cmd": "init", "payload": payload})
-        try:
-            ready = self._recv("ready")
-        except Exception:
-            self.close()
-            raise
+        use_shared_mux = hasattr(self._ext, "prefill_set_worker_slot")
+        if use_shared_mux:
+            with PeerFetchProducerHost._shared_mps_lock:
+                entry = PeerFetchProducerHost._shared_mps_proc.get(self._prefill_device)
+                if entry is None or not entry[0].is_alive():
+                    context = mp.get_context("spawn")
+                    parent_conn, child_conn = context.Pipe()
+                    process = context.Process(
+                        target=self._worker.run_mps_worker_main,
+                        args=(child_conn,),
+                        name=f"ukv-peer-fetch-mux-gpu{self._prefill_device}",
+                    )
+                    process.daemon = True
+                    with _allow_daemonic_children():
+                        process.start()
+                    child_conn.close()
+                    conn_lock = Lock()
+                    slot = 0
+                    PeerFetchProducerHost._shared_mps_proc[self._prefill_device] = (
+                        process,
+                        parent_conn,
+                        conn_lock,
+                        1,
+                    )
+                else:
+                    process, parent_conn, conn_lock, next_slot = entry
+                    slot = next_slot
+                    PeerFetchProducerHost._shared_mps_proc[self._prefill_device] = (
+                        process,
+                        parent_conn,
+                        conn_lock,
+                        next_slot + 1,
+                    )
+            self._process = process
+            self._conn = parent_conn
+            self._conn_lock = conn_lock
+            self._slot = slot
+            self._shared_child = True
+            with conn_lock:
+                parent_conn.send({"cmd": "init", "slot": slot, "payload": payload})
+                try:
+                    ready = self._recv("ready")
+                except Exception:
+                    self._ready = False
+                    raise
+        else:
+            context = mp.get_context("spawn")
+            parent_conn, child_conn = context.Pipe()
+            process = context.Process(
+                target=self._worker.run_mps_worker_main,
+                args=(child_conn,),
+                name=worker_name,
+            )
+            process.daemon = True
+            with _allow_daemonic_children():
+                process.start()
+            child_conn.close()
+            self._process = process
+            self._conn = parent_conn
+            parent_conn.send({"cmd": "init", "payload": payload})
+            try:
+                ready = self._recv("ready")
+            except Exception:
+                self.close()
+                raise
         self._ready = True
         logger.info(
             "Unified KV peer fetch engine resident for consumer %s "
@@ -2736,6 +2852,22 @@ class PeerFetchProducerHost:
             return
         self._closed = True
         self._ready = False
+        if self._shared_child:
+            if self._conn is not None and self._conn_lock is not None:
+                try:
+                    with self._conn_lock:
+                        self._conn.send({"cmd": "shutdown_slot", "slot": self._slot})
+                        if self._conn.poll(30):
+                            self._conn.recv()
+                except Exception:
+                    logger.debug(
+                        "Unified KV peer fetch slot shutdown failed", exc_info=True
+                    )
+            self._conn = None
+            self._process = None
+            self._installed.clear()
+            self._swapped_block_ring = None
+            return
         if self._conn is not None:
             try:
                 self._conn.send({"cmd": "shutdown"})
@@ -2790,5 +2922,10 @@ class PeerFetchProducerHost:
         if conn is None:
             raise RuntimeError("peer fetch producer host has no worker connection")
         self.check_alive()
-        conn.send(message)
+        msg = dict(message, slot=self._slot) if self._shared_child else message
+        if self._conn_lock is not None:
+            with self._conn_lock:
+                conn.send(msg)
+                return self._recv("ack", timeout if timeout is not None else 300.0)
+        conn.send(msg)
         return self._recv("ack", timeout if timeout is not None else 300.0)
