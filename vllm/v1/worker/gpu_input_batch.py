@@ -47,6 +47,7 @@ class CachedRequestState:
     num_computed_tokens: int
     output_token_ids: list[int]
     request_generation: int = 0
+    prompt_token_ids_offset: int = 0
 
     mrope_positions: torch.Tensor | None = None
     mrope_position_delta: int | None = None
@@ -80,8 +81,11 @@ class CachedRequestState:
     )
 
     def __post_init__(self):
-        self.num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
-            self.prompt_token_ids, self.prompt_embeds
+        self.num_prompt_tokens = (
+            self.prompt_token_ids_offset
+            + length_from_prompt_token_ids_or_embeds(
+                self.prompt_token_ids, self.prompt_embeds
+            )
         )
 
         if self.pooling_params is not None:
@@ -112,7 +116,13 @@ class CachedRequestState:
                     f"Tried to access token index {idx}, but that token was "
                     "provided via prompt_embeds, and its ID is unknown."
                 )
-            return self.prompt_token_ids[idx]
+            rel_idx = idx - self.prompt_token_ids_offset
+            if rel_idx < 0:
+                raise IndexError(
+                    f"Token index {idx} precedes trimmed prompt_token_ids_offset "
+                    f"{self.prompt_token_ids_offset}."
+                )
+            return self.prompt_token_ids[rel_idx]
         if idx - self.num_prompt_tokens < len(self.output_token_ids):
             return self.output_token_ids[idx - self.num_prompt_tokens]
         return -1
@@ -198,6 +208,7 @@ class InputBatch:
             pin_memory=PIN_MEMORY,
         )
         self.num_computed_tokens_cpu = self.num_computed_tokens_cpu_tensor.numpy()
+        self.prompt_token_ids_offset_cpu = np.zeros((max_num_reqs,), dtype=np.int32)
 
         # Block table.
         self.block_table = MultiGroupBlockTable(
@@ -388,24 +399,24 @@ class InputBatch:
         self.req_id_to_index[req_id] = req_index
 
         # Copy the prompt token ids and output token ids.
-        num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
-            request.prompt_token_ids, request.prompt_embeds
-        )
+        num_prompt_tokens = request.num_prompt_tokens
+        prompt_offset = request.prompt_token_ids_offset
         self.num_prompt_tokens[req_index] = num_prompt_tokens
+        self.prompt_token_ids_offset_cpu[req_index] = prompt_offset
         start_idx = num_prompt_tokens
         end_idx = start_idx + len(request.output_token_ids)
         if request.prompt_token_ids is not None:
-            self.token_ids_cpu[req_index, :num_prompt_tokens] = (
+            self.token_ids_cpu[req_index, prompt_offset:num_prompt_tokens] = (
                 request.prompt_token_ids_array()
             )
-            if request.prompt_is_token_ids is not None:
+            if prompt_offset == 0 and request.prompt_is_token_ids is not None:
                 self.is_token_ids[req_index, :num_prompt_tokens] = (
                     request.prompt_is_token_ids
                 )
             else:
-                self.is_token_ids[req_index, :num_prompt_tokens] = True
+                self.is_token_ids[req_index, prompt_offset:num_prompt_tokens] = True
         else:
-            self.is_token_ids[req_index, :num_prompt_tokens] = False
+            self.is_token_ids[req_index, prompt_offset:num_prompt_tokens] = False
         if request.prompt_embeds is not None:
             self.req_prompt_embeds[req_index] = request.prompt_embeds
         self.token_ids_cpu[req_index, start_idx:end_idx] = request.output_token_ids
@@ -759,20 +770,30 @@ class InputBatch:
             self.num_computed_tokens_cpu[i2],
             self.num_computed_tokens_cpu[i1],
         )
+        swap_start = int(
+            min(
+                self.prompt_token_ids_offset_cpu[i1],
+                self.prompt_token_ids_offset_cpu[i2],
+            )
+        )
+        self.prompt_token_ids_offset_cpu[i1], self.prompt_token_ids_offset_cpu[i2] = (
+            self.prompt_token_ids_offset_cpu[i2],
+            self.prompt_token_ids_offset_cpu[i1],
+        )
 
         # NOTE: the following is unsafe
         # self.token_ids_cpu[i1, ...], self.token_ids_cpu[i2, ...], =\
         #     self.token_ids_cpu[i2, ...], self.token_ids_cpu[i1, ...]
         # instead, we need to temporarily copy the data for one of the indices
-        tmp_token_ids = self.token_ids_cpu[i1, :max_active_token_count].copy()
-        self.token_ids_cpu[i1, :max_active_token_count] = self.token_ids_cpu[
-            i2, :max_active_token_count
+        tmp_token_ids = self.token_ids_cpu[i1, swap_start:max_active_token_count].copy()
+        self.token_ids_cpu[i1, swap_start:max_active_token_count] = self.token_ids_cpu[
+            i2, swap_start:max_active_token_count
         ]
-        self.token_ids_cpu[i2, :max_active_token_count] = tmp_token_ids
+        self.token_ids_cpu[i2, swap_start:max_active_token_count] = tmp_token_ids
 
-        self.is_token_ids[[i1, i2], :max_active_token_count] = self.is_token_ids[
-            [i2, i1], :max_active_token_count
-        ]
+        self.is_token_ids[[i1, i2], swap_start:max_active_token_count] = (
+            self.is_token_ids[[i2, i1], swap_start:max_active_token_count]
+        )
 
         # Swap prompt embeddings if they exist
         embeds_i1 = self.req_prompt_embeds.get(i1)
@@ -900,12 +921,14 @@ class InputBatch:
             )
             self.spec_token_ids[last_req_index].clear()
 
-            self.token_ids_cpu[empty_index, :num_tokens] = self.token_ids_cpu[
-                last_req_index, :num_tokens
+            copy_start = int(self.prompt_token_ids_offset_cpu[last_req_index])
+            self.token_ids_cpu[empty_index, copy_start:num_tokens] = self.token_ids_cpu[
+                last_req_index, copy_start:num_tokens
             ]
-            self.is_token_ids[empty_index, :num_tokens] = self.is_token_ids[
-                last_req_index, :num_tokens
+            self.is_token_ids[empty_index, copy_start:num_tokens] = self.is_token_ids[
+                last_req_index, copy_start:num_tokens
             ]
+            self.prompt_token_ids_offset_cpu[empty_index] = copy_start
             if last_req_index in self.req_prompt_embeds:
                 self.req_prompt_embeds[empty_index] = self.req_prompt_embeds.pop(
                     last_req_index

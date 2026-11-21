@@ -9,7 +9,7 @@ import threading
 import time
 from collections import deque
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 import numpy as np
@@ -76,6 +76,15 @@ _WARM_WHOLE_FRAME_GROUPS = (
 # Offload static warm READ make_prepped_xfer / transfer / check_xfer_state polling
 # onto a dedicated background thread so the decode model thread pays O(1) < 30 us.
 _NIXL_BG_PULL_THREAD = os.environ.get("UNIFIED_KV_NIXL_BG_PULL_THREAD", "1") == "1"
+# Offload static warm descriptor construction onto _NixlWarmPullThread so
+# start_load_kv on the decode model thread is O(1).
+_NIXL_BG_BUILD_DESCS = os.environ.get("UNIFIED_KV_NIXL_BG_BUILD_DESCS", "0") == "1"
+# On pure consumers with _bg_warm_pull active, skip _poll_new_notifs() for up
+# to 4 steps when _nixl_lock is held by make_prepped_xfer so the decode model
+# thread never blocks on background warm-pull lock contention.
+_NIXL_NONBLOCK_NOTIF_POLL = (
+    os.environ.get("UNIFIED_KV_NIXL_NONBLOCK_NOTIF_POLL", "1") == "1"
+)
 _BG_WARM_READ_CHUNK = int(
     os.environ.get(
         "UNIFIED_KV_WARM_READ_CHUNK",
@@ -102,9 +111,7 @@ class _NixlWarmPullThread:
 
     def __init__(self, worker: "NixlPullConnectorWorker") -> None:
         self._worker = worker
-        self._queue: queue.SimpleQueue[
-            tuple[str, deque[tuple[int, int, list[int], list[int]]]] | None
-        ] = queue.SimpleQueue()
+        self._queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
         self._done: queue.SimpleQueue[str] = queue.SimpleQueue()
         self._cancel_lock = threading.Lock()
         self._cancelled: set[str] = set()
@@ -125,7 +132,33 @@ class _NixlWarmPullThread:
     ) -> None:
         with self._cancel_lock:
             self._cancelled.discard(req_id)
-        self._queue.put((req_id, pieces))
+        self._queue.put(("pieces", req_id, pieces))
+        self._wake.set()
+
+    def submit_build(
+        self,
+        req_id: str,
+        meta: ReqMeta,
+        engine_id: str,
+        remote_rank: int,
+        local_handle: int,
+        remote_handle: int,
+        remote_regions: dict[str, Any],
+    ) -> None:
+        with self._cancel_lock:
+            self._cancelled.discard(req_id)
+        self._queue.put(
+            (
+                "build",
+                req_id,
+                meta,
+                engine_id,
+                remote_rank,
+                local_handle,
+                remote_handle,
+                remote_regions,
+            )
+        )
         self._wake.set()
 
     def submit(
@@ -211,16 +244,53 @@ class _NixlWarmPullThread:
                 if item is None:
                     self._stop = True
                     break
-                req_id, pieces = item
                 if not self._started_cuda and not getattr(
                     worker, "use_host_buffer", False
                 ):
                     if torch.cuda.is_available():
                         torch.cuda.set_device(getattr(worker, "device_id", 0))
                     self._started_cuda = True
+                kind = item[0]
+                req_id = item[1]
                 if self._is_cancelled(req_id):
+                    pending_pieces.pop(req_id, None)
+                    prev_h = active_handles.pop(req_id, [])
+                    total_inflight = max(0, total_inflight - len(prev_h))
+                    self._release_handles(prev_h)
                     self._clear_cancelled(req_id)
                     continue
+                if kind == "build":
+                    (
+                        _,
+                        _,
+                        meta,
+                        engine_id,
+                        remote_rank,
+                        local_h,
+                        remote_h,
+                        remote_regions,
+                    ) = item
+                    try:
+                        pieces = worker._build_static_warm_pieces(
+                            req_id,
+                            meta,
+                            engine_id,
+                            remote_rank,
+                            local_h,
+                            remote_h,
+                            remote_regions,
+                        )
+                    except Exception as exc:
+                        worker._log_failure(
+                            failure_type="transfer_setup_failed",
+                            msg="Marking blocks as invalid",
+                            req_id=req_id,
+                            error=exc,
+                        )
+                        worker._handle_failed_transfer(req_id, None)
+                        continue
+                else:
+                    _, _, pieces = item
                 if pieces:
                     pending_pieces[req_id] = pieces
                     active_handles.setdefault(req_id, [])
@@ -1237,7 +1307,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         rem_reg = remote_regions.get(layer_name)
                         if loc_reg is None or rem_reg is None:
                             raise RuntimeError(
-                                f"Unified KV NIXL missing packed region for {layer_name!r}."
+                                "Unified KV NIXL missing packed region for "
+                                f"{layer_name!r}."
                             )
                         row_s = s_fb[idx_l]
                         row_d = d_fb[idx_l]
@@ -1270,6 +1341,107 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         return local_desc_ids, remote_desc_ids
 
+    def _build_static_warm_pieces(
+        self,
+        req_id: str,
+        meta: ReqMeta,
+        engine_id: str,
+        remote_rank: int,
+        local_handle: int,
+        remote_handle: int,
+        remote_regions: dict[str, Any],
+    ) -> deque[tuple[int, int, list[int], list[int]]]:
+        frame_handles: tuple[int, int] | None = None
+        local_frame_ids: list[int] = []
+        remote_frame_ids: list[int] = []
+        remaining_transfers = []
+        for transfer in meta.static_warm_transfers:
+            group = self.kv_cache_config.kv_cache_groups[transfer.namespace_id]
+            wf = self._can_coalesce_group_as_whole_frames(
+                engine_id,
+                remote_rank,
+                group.layer_names,
+                remote_regions,
+                transfer.transfer_mode,
+            )
+            if wf is not None:
+                frame_handles = wf
+                loc0 = self.local_packed_layer_regions[group.layer_names[0]]
+                rem0 = remote_regions[group.layer_names[0]]
+                for source_block, target_block in zip(
+                    transfer.source_block_ids,
+                    transfer.target_block_ids,
+                    strict=True,
+                ):
+                    if not 0 <= source_block < rem0.num_blocks:
+                        raise IndexError(
+                            f"Unified KV source block {source_block} out of range "
+                            f"for group {transfer.namespace_id}."
+                        )
+                    if not 0 <= target_block < loc0.num_blocks:
+                        raise IndexError(
+                            f"Unified KV target block {target_block} out of range "
+                            f"for group {transfer.namespace_id}."
+                        )
+                    local_frame_ids.append(target_block)
+                    remote_frame_ids.append(source_block)
+            else:
+                remaining_transfers.append(transfer)
+
+        if remaining_transfers:
+            sub_meta = (
+                meta
+                if len(remaining_transfers) == len(meta.static_warm_transfers)
+                else SimpleNamespace(static_warm_transfers=tuple(remaining_transfers))
+            )
+            local_desc_ids, remote_desc_ids = self._build_static_warm_desc_ids(
+                sub_meta, engine_id, remote_rank, remote_regions
+            )
+        else:
+            local_desc_ids, remote_desc_ids = [], []
+
+        bg_pieces: deque[tuple[int, int, list[int], list[int]]] = deque()
+        if not local_frame_ids and not local_desc_ids:
+            return bg_pieces
+        if _READ_TRACE:
+            for transfer in meta.static_warm_transfers:
+                logger.info(
+                    "ukvread: req=%s group=%s sources=%s",
+                    req_id,
+                    transfer.namespace_id,
+                    sorted(set(transfer.source_block_ids)),
+                )
+        if local_frame_ids and frame_handles is not None:
+            fh_l, fh_r = frame_handles
+            f_step = (
+                _BG_WARM_FRAME_CHUNK
+                if _BG_WARM_FRAME_CHUNK > 0
+                else len(local_frame_ids)
+            )
+            for start in range(0, len(local_frame_ids), f_step):
+                bg_pieces.append(
+                    (
+                        fh_l,
+                        fh_r,
+                        local_frame_ids[start : start + f_step],
+                        remote_frame_ids[start : start + f_step],
+                    )
+                )
+        if local_desc_ids:
+            d_step = (
+                _BG_WARM_READ_CHUNK if _BG_WARM_READ_CHUNK > 0 else len(local_desc_ids)
+            )
+            for start in range(0, len(local_desc_ids), d_step):
+                bg_pieces.append(
+                    (
+                        local_handle,
+                        remote_handle,
+                        local_desc_ids[start : start + d_step],
+                        remote_desc_ids[start : start + d_step],
+                    )
+                )
+        return bg_pieces
+
     def _read_static_warm_blocks(self, req_id: str, meta: ReqMeta) -> None:
         assert meta.remote is not None and self.transfer_topo is not None
         engine_id = meta.remote.engine_id
@@ -1296,6 +1468,25 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 "Unified KV NIXL packed layer descriptors are unavailable after "
                 "handshake."
             )
+
+        if _NIXL_BG_PULL_THREAD and _NIXL_BG_BUILD_DESCS and not _PAGE_HASH:
+            if self._bg_warm_pull is None:
+                self._bg_warm_pull = _NixlWarmPullThread(self)
+            if self._bg_warm_inflight is None:
+                self._bg_warm_inflight = set()
+            self._bg_warm_inflight.add(req_id)
+            self._recving_transfers.setdefault(req_id, [])
+            self._queue_initial_handoff_release(req_id, meta)
+            self._bg_warm_pull.submit_build(
+                req_id,
+                meta,
+                engine_id,
+                remote_rank,
+                local_handle,
+                remote_handle,
+                remote_regions,
+            )
+            return
 
         frame_handles: tuple[int, int] | None = None
         local_frame_ids: list[int] = []
@@ -2014,8 +2205,29 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         negotiator = self._peer_fetch_negotiator
         lock = getattr(self, "_nixl_lock", None)
         if lock is not None:
-            with lock:
-                raw_notifs = self.nixl_wrapper.get_new_notifs()
+            is_consumer_only = (
+                self.kv_transfer_config.is_kv_consumer
+                and not self.kv_transfer_config.is_kv_producer
+            )
+            skipped = getattr(self, "_skipped_notif_polls", 0)
+            if (
+                _NIXL_NONBLOCK_NOTIF_POLL
+                and is_consumer_only
+                and self._bg_warm_pull is not None
+                and skipped < 4
+            ):
+                if not lock.acquire(blocking=False):
+                    self._skipped_notif_polls = skipped + 1
+                    return notified_req_ids
+                self._skipped_notif_polls = 0
+                try:
+                    raw_notifs = self.nixl_wrapper.get_new_notifs()
+                finally:
+                    lock.release()
+            else:
+                self._skipped_notif_polls = 0
+                with lock:
+                    raw_notifs = self.nixl_wrapper.get_new_notifs()
         else:
             raw_notifs = self.nixl_wrapper.get_new_notifs()
         for notifs in raw_notifs.values():
