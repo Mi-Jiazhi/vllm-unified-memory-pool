@@ -38,6 +38,7 @@ from vllm.v1.unified_kv.fused_publish import (
     DETECT_PUBLISH_MAP,
     FUSED_GROUPING,
     FUSED_PUBLISH,
+    FUSED_PUBLISH_CHECK_EVERY,
     GRAPH_FRONT,
     PublishReservation,
     page_stride_for,
@@ -70,6 +71,7 @@ from vllm.v1.unified_kv.staging_provider import (
 )
 from vllm.v1.unified_kv.token_buffer import (
     STAT_NAMES,
+    get_tokbuf_fill_hook,
     get_token_buffer,
     token_buffer_layer_ordinal,
 )
@@ -108,15 +110,22 @@ _MISS_RECORDER = get_miss_recorder()
 # launch.
 _TOPK_LENGTH = os.environ.get("UNIFIED_KV_MLA_TOPK_LENGTH", "1") == "1"
 _topk_length_supported: bool | None = None
-# Fork io.pre() (W_UK Q-absorption + ConcatMLAQ) onto a side stream inside
-# the segment graph; off by default because a 2-stream CUDA graph adds ~8us/L
-# fork/join/teardown overhead and shrinks the producer TMA overlap window.
-_OVERLAP_Q_ABSORB = os.environ.get("UNIFIED_KV_MLA_OVERLAP_Q_ABSORB", "0") == "1"
+# Fork deferred concat_and_cache + io.pre() (W_UK Q-absorption + ConcatMLAQ)
+# onto a side stream in parallel with DPM. Off by default in segmented graphs
+# (where 2-stream graph launch adds ~8us/L), but auto-enabled inside monolithic
+# full-step graphs (zero per-layer launch overhead) unless explicitly set to "0".
+_OVERLAP_Q_ABSORB_ENV = os.environ.get("UNIFIED_KV_MLA_OVERLAP_Q_ABSORB")
+_OVERLAP_Q_ABSORB = _OVERLAP_Q_ABSORB_ENV == "1"
 # Skip unused page_out/local_out/remote_out stores in detect_mark when neither
 # admission nor stats/assertions read them; "0" always writes all three.
 _SKIP_UNUSED_DETECT_PAGES = (
     os.environ.get("UNIFIED_KV_SKIP_UNUSED_DETECT_PAGES", "1") == "1"
 )
+# Dead-store pruning bitmask for ukv_detect_publish_map_p16_kernel.
+_DPM_DEAD_STORE_PRUNE = os.environ.get("UNIFIED_KV_DPM_DEAD_STORE_PRUNE", "1") == "1"
+_DPM_FLAG_SKIP_PLAN_OUT = 1 << 0
+_DPM_FLAG_SKIP_TAIL_FILL = 1 << 1
+_DPM_FLAG_SKIP_TB_STATS = 1 << 2
 # Per-device side stream + events used to fork/join io.pre() inside the
 # segment CUDA graph (captured as DAG fork/join edges with zero host sync).
 _q_absorb_side: dict[
@@ -806,6 +815,19 @@ class SparseMLAUnifiedKVDecoder:
         self._front_layout: tuple[tuple, tuple] | None = None
         # Cached layout of fused_launch persistent buffers.
         self._fused_layout: tuple[tuple, tuple] | None = None
+        # Whether this decoder layer has a sibling MoE layer (for post_moe hook).
+        self._has_moe: bool | None = None
+
+    def _has_moe_layer(self) -> bool:
+        if self._has_moe is None:
+            has_moe = False
+            if ".self_attn" in self.layer_name and is_forward_context_available():
+                layer_prefix = self.layer_name.rsplit(".self_attn", 1)[0]
+                moe_prefix = f"{layer_prefix}.mlp."
+                no_compile = get_forward_context().no_compile_layers
+                has_moe = any(k.startswith(moe_prefix) for k in no_compile)
+            self._has_moe = has_moe
+        return self._has_moe
 
     def _staging_provider(self):
         if self._provider is None:
@@ -937,8 +959,15 @@ class SparseMLAUnifiedKVDecoder:
             ext.tokbuf_fill(*args, **layout)
             return
         layer = token_buffer_args[7]
-        ext.tokbuf_fill(*args, *token_buffer.fork_handles(layer, ext), **layout)
-        token_buffer.fill_forked(layer, args)
+
+        def _launch_fork() -> None:
+            ext.tokbuf_fill(*args, *token_buffer.fork_handles(layer, ext), **layout)
+            token_buffer.fill_forked(layer, args)
+
+        if get_tokbuf_fill_hook() != "inline_pre" and self._has_moe_layer():
+            token_buffer.defer_fork_fill(_launch_fork)
+        else:
+            _launch_fork()
 
     @staticmethod
     def _fill_args(
@@ -1523,6 +1552,29 @@ class SparseMLAUnifiedKVDecoder:
                         token_buffer_args is not None,
                         tb_slots,
                     ):
+                        dpm_flags = 0
+                        if (
+                            _DPM_DEAD_STORE_PRUNE
+                            and FUSED_PUBLISH_CHECK_EVERY == 0
+                            and _SPLIT_STATS_EVERY == 0
+                            and _SINGLE_PASS_CHECK_EVERY == 0
+                            and _MISS_RECORDER is None
+                        ):
+                            if plan_pipeline is None and admission_pipeline is None:
+                                dpm_flags |= _DPM_FLAG_SKIP_PLAN_OUT
+                            if (
+                                _SINGLE_PASS
+                                and _single_pass_available()
+                                and _kernel_takes_topk_length(topk_indices.device)
+                                and hasattr(
+                                    reservation.session, "completion_wait_words"
+                                )
+                                and reservation.session.completion_wait_words()
+                                is not None
+                            ):
+                                dpm_flags |= _DPM_FLAG_SKIP_TAIL_FILL
+                            if token_buffer_args is not None:
+                                dpm_flags |= _DPM_FLAG_SKIP_TB_STATS
                         reservation.detect_publish_map_args = {
                             "block_table": block_table,
                             "token_to_req": ukv.token_to_req,
@@ -1532,6 +1584,7 @@ class SparseMLAUnifiedKVDecoder:
                             "candidates": candidates,
                             "token_buffer_args": token_buffer_args,
                             "active_pages": dpm_active_pages,
+                            "flags": dpm_flags,
                         }
                         use_dpm = True
                 if use_dpm:
@@ -2070,7 +2123,12 @@ class SparseMLAUnifiedKVDecoder:
 
                 def segment() -> None:
                     overlap_io = (
-                        _OVERLAP_Q_ABSORB and front is not None and io is not None
+                        (
+                            _OVERLAP_Q_ABSORB
+                            or (full_ctx is not None and _OVERLAP_Q_ABSORB_ENV != "0")
+                        )
+                        and front is not None
+                        and io is not None
                     )
                     if overlap_io:
                         assert front is not None and io is not None
@@ -2082,11 +2140,14 @@ class SparseMLAUnifiedKVDecoder:
                         side_stream.wait_event(fork_ev)
                         front.launch()
                         fused_launch.launch()
-                        if full_ctx is not None:
-                            kv_fn = full_ctx.take_deferred_kv_update(self.layer_name)
+                        kv_fn = (
+                            full_ctx.take_deferred_kv_update(self.layer_name)
+                            if full_ctx is not None
+                            else None
+                        )
+                        with torch.cuda.stream(side_stream):
                             if kv_fn is not None:
                                 kv_fn()
-                        with torch.cuda.stream(side_stream):
                             io.pre()
                             self._padded_q(q)
                             join_ev.record(side_stream)
@@ -2325,6 +2386,7 @@ class SparseMLAUnifiedKVDecoder:
             token_buffer = get_token_buffer()
             if token_buffer is not None:
                 # A fill still to run or join reads the staging partition.
+                token_buffer.discard_deferred_fork_fill()
                 token_buffer.drain_fill()
         finally:
             if bg_copy_worker is not None:

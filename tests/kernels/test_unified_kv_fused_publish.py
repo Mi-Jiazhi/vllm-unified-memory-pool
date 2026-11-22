@@ -2062,3 +2062,191 @@ def test_dpm_batch_updater_multilayer_graph(ext, det, num_producers, tokbuf):
             if cnt0 > 0:
                 min_idx = int(b["indices"][0, :cnt0].min().item())
                 assert min_idx >= slot_bases[lid] * page_block
+
+
+@pytest.mark.parametrize("num_reqs", [1, 8, 24, 32, 36])
+@pytest.mark.parametrize("num_producers", [1, 4])
+@pytest.mark.parametrize("dpm_threads", [512, 1024])
+@pytest.mark.parametrize("tb_policy", [0, 1])
+def test_dpm_dead_store_pruning_and_variants_bit_exact(
+    ext, monkeypatch, num_reqs, num_producers, dpm_threads, tb_policy
+):
+    """DPM with flags=7 (SkipPlanOut|SkipTailFill|SkipTbStats), kLrfu=0/1,
+    warp-parallel scan (<=32) & >32 fallback, and 512/1024 threads matches
+    flags=0 bit-exact on wire, mask_out, active local/remote indices, counts,
+    cand_out, and tokbuf directory updates."""
+    monkeypatch.setenv("UNIFIED_KV_DPM_THREADS", str(dpm_threads))
+    page_block = 16
+    pages = 96
+    step = make_step_page(
+        seed=1200 + num_reqs * 7 + num_producers * 3 + dpm_threads + tb_policy,
+        page_block=page_block,
+        num_requests=num_reqs,
+        rows_per_request=1,
+        pages=pages,
+        remote_frac=0.35,
+        tokbuf=True,
+    )
+    step.token_to_request = torch.arange(
+        num_reqs, dtype=torch.int32, device=step.topk.device
+    )
+    # Real requests own disjoint token-buffer IDs with unique tags per layer;
+    # make_step_page's default small fixture wraps buffer IDs when num_reqs >= 8.
+    assert step.tokbuf is not None
+    dev = step.topk.device
+    slots = step.tokbuf["tags"].shape[2]
+    num_layers_tb = step.tokbuf["tags"].shape[1]
+    blks_per_id = step.tokbuf["blocks"].shape[1]
+    gen_tb = torch.Generator(device="cpu").manual_seed(777 + num_reqs)
+    tags_new = torch.full((num_reqs, num_layers_tb, slots), -1, dtype=torch.int32)
+    for r in range(num_reqs):
+        uniq = torch.randperm(pages * page_block, generator=gen_tb, dtype=torch.int32)[
+            :slots
+        ]
+        tags_new[r, TOKBUF_LAYER] = uniq
+    step.tokbuf = dict(
+        tags=tags_new.to(dev),
+        last=torch.randint(
+            1,
+            500,
+            (num_reqs, num_layers_tb, slots),
+            generator=gen_tb,
+            dtype=torch.int32,
+        ).to(dev),
+        score=torch.ones(
+            (num_reqs, num_layers_tb, slots), dtype=torch.float32, device=dev
+        ),
+        blocks=torch.arange(
+            10000, 10000 + num_reqs * blks_per_id, dtype=torch.int32, device=dev
+        ).view(num_reqs, blks_per_id),
+        row_ids=torch.arange(num_reqs, dtype=torch.int32, device=dev),
+        seq_lens=torch.arange(
+            1000, 1000 + num_reqs * 7, 7, dtype=torch.int32, device=dev
+        ),
+        stats=torch.zeros((num_layers_tb, 8), dtype=torch.int64, device=dev),
+    )
+    width = step.topk.shape[1]
+    active_pages = ((pages + 31) // 32) * 32
+    cap = 8192
+    max_staging_rows = cap * page_block
+    slot_base = 32
+    prod_slots = torch.arange(num_reqs, dtype=torch.int32, device=dev) % num_producers
+
+    def _run(flags: int):
+        wires = [Wire.make(ext) for _ in range(num_producers)]
+        tb = clone_tables(step.tokbuf)
+        assert tb is not None
+        mask_out = torch.full((num_reqs, width), 77, dtype=torch.uint8, device=dev)
+        global_out = torch.full((num_reqs, width), -9, dtype=torch.int32, device=dev)
+        len_out = torch.full((num_reqs,), -9, dtype=torch.int32, device=dev)
+        offsets = torch.full((num_reqs + 1,), -9, dtype=torch.int32, device=dev)
+        page_ids = torch.full((cap,), -9, dtype=torch.int32, device=dev)
+        total = torch.full((1,), -9, dtype=torch.int32, device=dev)
+        row_masks = torch.full((cap,), -9, dtype=torch.int64, device=dev)
+        whole = torch.full((cap,), 77, dtype=torch.uint8, device=dev)
+        srows = torch.full((cap,), -9, dtype=torch.int32, device=dev)
+        indices = torch.full((num_reqs, width), -9, dtype=torch.int32, device=dev)
+        counts = torch.full((num_reqs,), -9, dtype=torch.int32, device=dev)
+        cand_out = torch.full((num_reqs, width), -9, dtype=torch.int32, device=dev)
+        mp_kw = {}
+        if num_producers > 1:
+            mp_kw = dict(
+                req_producer_slots=prod_slots,
+                multi_control_ptrs=[w.ptrs[0] for w in wires],
+                multi_request_ptrs=[w.ptrs[1] for w in wires],
+                multi_fetch_seqs=[700 + p for p in range(num_producers)],
+            )
+        ext.detect_publish_map(
+            step.topk,
+            step.block_table,
+            step.token_to_req,
+            step.is_valid,
+            mask_out,
+            global_out,
+            len_out,
+            page_block,
+            step.page_stride,
+            active_pages,
+            offsets,
+            page_ids,
+            total,
+            row_masks,
+            0,
+            whole,
+            srows,
+            max_staging_rows,
+            step.prefill_ids,
+            num_reqs,
+            700,
+            LAYER,
+            slot_base,
+            wires[0].ptrs[0],
+            wires[0].ptrs[1],
+            SLOT_WAIT_ITERS,
+            0,
+            cap,
+            indices,
+            counts,
+            cand_out=cand_out,
+            tb_tags=tb["tags"],
+            tb_last=tb["last"],
+            tb_score=tb["score"],
+            tb_blocks=tb["blocks"],
+            tb_row_ids=tb["row_ids"],
+            tb_seq_lens=tb["seq_lens"],
+            tb_stats=tb["stats"],
+            tb_layer=TOKBUF_LAYER,
+            tb_policy=tb_policy,
+            tb_log2_decay=LOG2_DECAY,
+            flags=flags,
+            **mp_kw,
+        )
+        torch.accelerator.synchronize()
+        return dict(
+            wires=wires,
+            tb=tb,
+            mask_out=mask_out,
+            global_out=global_out,
+            len_out=len_out,
+            offsets=offsets,
+            page_ids=page_ids,
+            total=total,
+            row_masks=row_masks,
+            whole=whole,
+            srows=srows,
+            indices=indices,
+            counts=counts,
+            cand_out=cand_out,
+        )
+
+    ref = _run(flags=0)
+    pruned = _run(flags=7)
+
+    assert torch.equal(pruned["mask_out"], ref["mask_out"])
+    assert torch.equal(pruned["len_out"], ref["len_out"])
+    assert torch.equal(pruned["counts"], ref["counts"])
+    assert torch.equal(pruned["cand_out"], ref["cand_out"])
+    assert torch.equal(pruned["tb"]["last"], ref["tb"]["last"])
+    assert torch.equal(pruned["tb"]["score"], ref["tb"]["score"])
+    # SkipTbStats leaves tb_stats untouched (all zeros).
+    assert int(pruned["tb"]["stats"].abs().sum().item()) == 0
+    # SkipPlanOut leaves plan buffers untouched (-9 / 77 sentinel).
+    assert torch.all(pruned["offsets"] == -9)
+    assert int(pruned["total"].item()) == -9
+    assert torch.all(pruned["page_ids"] == -9)
+    assert torch.all(pruned["row_masks"] == -9)
+    assert torch.all(pruned["whole"] == 77)
+    assert torch.all(pruned["srows"] == -9)
+    # Active prefixes of global_out & staging_token_indices match bit-exact.
+    for r in range(num_reqs):
+        ln = int(ref["len_out"][r].item())
+        rn = int(ref["counts"][r].item())
+        assert torch.equal(pruned["global_out"][r, :ln], ref["global_out"][r, :ln])
+        assert torch.equal(pruned["indices"][r, :rn], ref["indices"][r, :rn])
+        if ln < width:
+            assert torch.all(pruned["global_out"][r, ln:] == -9)
+        if rn < width:
+            assert torch.all(pruned["indices"][r, rn:] == -9)
+    # Wire payloads to every producer match bit-exact!
+    for p in range(num_producers):
+        assert_same_wire(pruned["wires"][p], ref["wires"][p])

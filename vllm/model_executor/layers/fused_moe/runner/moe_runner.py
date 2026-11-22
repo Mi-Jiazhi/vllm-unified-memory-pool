@@ -53,6 +53,7 @@ from vllm.utils.torch_utils import (
     LayerName,
     direct_register_custom_op,
 )
+from vllm.v1.unified_kv.token_buffer import flush_deferred_tokbuf_fill
 
 logger = init_logger(__name__)
 
@@ -123,13 +124,16 @@ def _moe_forward(
     layer_name: _layer_name_type,
     hidden_dim_unpadded: int,
 ) -> torch.Tensor:
+    flush_deferred_tokbuf_fill("post_ar1")
     layer = get_layer_from_name(_resolve_layer_name(layer_name))
-    return layer._forward_impl(
+    out = layer._forward_impl(
         hidden_states,
         router_logits,
         shared_experts_input,
         input_ids,
     )
+    flush_deferred_tokbuf_fill("post_moe")
+    return out
 
 
 def _moe_forward_fake(
@@ -157,13 +161,16 @@ def _moe_forward_shared(
     layer_name: _layer_name_type,
     hidden_dim_unpadded: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    flush_deferred_tokbuf_fill("post_ar1")
     layer = get_layer_from_name(_resolve_layer_name(layer_name))
-    return layer._forward_impl(
+    out = layer._forward_impl(
         hidden_states,
         router_logits,
         shared_experts_input,
         input_ids,
     )
+    flush_deferred_tokbuf_fill("post_moe")
+    return out
 
 
 def _moe_forward_shared_fake(

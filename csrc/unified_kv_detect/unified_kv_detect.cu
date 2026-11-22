@@ -730,20 +730,39 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
   }
   __syncthreads();
 
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  constexpr int kWarps = kBlock / 32;
+  const bool p16 = (page_block == 16);
+
   const int64_t bt_row = static_cast<int64_t>(req) * f.block_table_stride;
+  int32_t local_inv = 0;
   for (int slot = threadIdx.x; slot < slots; slot += blockDim.x) {
     int32_t token = tb.tags[entry_base + slot];
     if (token >= 0) {
-      const int32_t page = token / page_block;
+      const int32_t page = p16 ? (token >> 4) : (token / page_block);
       if (page < max_pages && block_table[bt_row + page] >= 0) {
         token = -1;
-        atomicAdd(&s_invalidated, 1);
+        tb.tags[entry_base + slot] = -1;
+        ++local_inv;
       }
     }
     s_tag[slot] = token;
     s_last[slot] = tb.last[entry_base + slot];
-    s_score[slot] = tb.score[entry_base + slot];
+    if (tb.policy != kPolicyLru) {
+      s_score[slot] = tb.score[entry_base + slot];
+    }
     s_live[slot] = token >= 0 ? 1 : 0;
+  }
+  {
+    int32_t w_inv = local_inv;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      w_inv += __shfl_xor_sync(0xffffffffu, w_inv, offset);
+    }
+    if (lane == 0 && w_inv > 0) {
+      atomicAdd(&s_invalidated, w_inv);
+    }
   }
   // The tokens earlier rows contributed, an open-addressing set in the sort
   // arrays until the priorities below: at most cap <= sort_size tokens in
@@ -766,9 +785,6 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
   const int cols_per_thread = (width + kBlock - 1) / kBlock;
   const int col_begin = threadIdx.x * cols_per_thread;
   const int col_end = min(col_begin + cols_per_thread, width);
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  constexpr int kWarps = kBlock / 32;
   int32_t num_candidates = 0;
   int32_t overflow = 0;
   int32_t mismatches = 0;
@@ -848,6 +864,7 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
 
   // Threads past sort_size keep a unique key above every real one.
   uint64_t my_key = (0xffffffffull << 32) | threadIdx.x;
+  int32_t local_prot = 0;
   for (int slot = threadIdx.x; slot < sort_size; slot += blockDim.x) {
     if (slot >= slots) {
       s_prio[slot] = INFINITY;
@@ -862,7 +879,7 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
       prio = -INFINITY;
     } else if (last == now) {
       prio = INFINITY;
-      atomicAdd(&s_protected, 1);
+      ++local_prot;
     } else if (tb.policy == kPolicyLru) {
       prio = static_cast<float>(last);
     } else {
@@ -871,6 +888,16 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
     s_prio[slot] = prio;
     s_idx[slot] = slot;
     my_key = tokbuf_key(prio, slot);
+  }
+  {
+    int32_t w_prot = local_prot;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      w_prot += __shfl_xor_sync(0xffffffffu, w_prot, offset);
+    }
+    if (lane == 0 && w_prot > 0) {
+      atomicAdd(&s_protected, w_prot);
+    }
   }
   __syncthreads();
   // Victims are the `inserts` lowest (priority, slot) entries, in order.
@@ -991,15 +1018,27 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
     s_ins_slot[i] = fast_select ? s_victims[i] : s_idx[i];
   }
   __syncthreads();
+  int32_t local_evict = 0;
   for (int i = threadIdx.x; i < inserts; i += kBlock) {
     const int slot = s_ins_slot[i];
-    s_ins_block[i] = tb.blocks[blocks_base + slot / page_block];
+    const int blk_idx = p16 ? (slot >> 4) : (slot / page_block);
+    s_ins_block[i] = tb.blocks[blocks_base + blk_idx];
     if (s_live[slot]) {
-      atomicAdd(&s_evicted, 1);
+      ++local_evict;
     }
-    s_tag[slot] = s_cand_tok[i];
-    s_last[slot] = now;
-    s_score[slot] = 1.0f;
+    tb.tags[entry_base + slot] = s_cand_tok[i];
+    tb.last[entry_base + slot] = now;
+    tb.score[entry_base + slot] = 1.0f;
+  }
+  {
+    int32_t w_evict = local_evict;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      w_evict += __shfl_xor_sync(0xffffffffu, w_evict, offset);
+    }
+    if (lane == 0 && w_evict > 0) {
+      atomicAdd(&s_evicted, w_evict);
+    }
   }
   __syncthreads();
   // The copy is latency-bound: a warp per token leaves one or two loads in
@@ -1016,13 +1055,15 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
       const int i = min(first + t, inserts - 1);
       const int32_t src = s_cand_src[i];
       const int slot = s_ins_slot[i];
+      const int src_pg = p16 ? (src >> 4) : (src / page_block);
+      const int src_off = p16 ? (src & 15) : (src % page_block);
+      const int dst_off = p16 ? (slot & 15) : (slot % page_block);
       srcs[t] = reinterpret_cast<const uint4*>(
-          staging_base +
-          static_cast<int64_t>(src / page_block) * f.staging_block_stride +
-          (src % page_block) * value_bytes);
+          staging_base + static_cast<int64_t>(src_pg) * f.staging_block_stride +
+          src_off * value_bytes);
       dsts[t] = reinterpret_cast<uint4*>(
           kv_base + static_cast<int64_t>(s_ins_block[i]) * f.kv_block_stride +
-          (slot % page_block) * value_bytes);
+          dst_off * value_bytes);
     }
     const int tokens = min(kCopyTokens, inserts - first);
     for (int v0 = 0; v0 < value_vecs; v0 += 32 * kCopyRounds) {
@@ -1055,23 +1096,19 @@ __device__ __forceinline__ void fill_row(const int row, const FillArgs& f,
     const int v = item - i * scale_vecs;
     const int32_t src = s_cand_src[i];
     const int slot = s_ins_slot[i];
+    const int src_pg = p16 ? (src >> 4) : (src / page_block);
+    const int src_off = p16 ? (src & 15) : (src % page_block);
+    const int dst_off = p16 ? (slot & 15) : (slot % page_block);
     const uint8_t* src_page =
-        staging_base +
-        static_cast<int64_t>(src / page_block) * f.staging_block_stride;
+        staging_base + static_cast<int64_t>(src_pg) * f.staging_block_stride;
     uint8_t* dst_page =
         kv_base + static_cast<int64_t>(s_ins_block[i]) * f.kv_block_stride;
-    reinterpret_cast<uint2*>(dst_page + scale_base +
-                             (slot % page_block) * scale_bytes)[v] =
+    reinterpret_cast<uint2*>(dst_page + scale_base + dst_off * scale_bytes)[v] =
         reinterpret_cast<const uint2*>(src_page + scale_base +
-                                       (src % page_block) * scale_bytes)[v];
+                                       src_off * scale_bytes)[v];
   }
   __syncthreads();
 
-  for (int slot = threadIdx.x; slot < slots; slot += blockDim.x) {
-    tb.tags[entry_base + slot] = s_tag[slot];
-    tb.last[entry_base + slot] = s_last[slot];
-    tb.score[entry_base + slot] = s_score[slot];
-  }
   if (threadIdx.x == 0) {
     unsigned long long* stats = tb.stats + tb.layer * kNumStats;
     atomicAdd(&stats[kStatInserts], static_cast<unsigned long long>(inserts));

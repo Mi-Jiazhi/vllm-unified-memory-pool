@@ -52,7 +52,8 @@ still-missing token ids (:meth:`candidates`).
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+import os
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -179,6 +180,40 @@ def set_token_buffer(buffer: TokenBuffer | None) -> None:
     _TOKEN_BUFFER = buffer
 
 
+def get_tokbuf_fill_hook() -> str:
+    """Layer hook where side-stream ``tokbuf_fill`` is forked.
+
+    ``post_moe`` (default): fork after the MoE op into the low-SM tail window
+    (AllReduce2 + norm/quant), avoiding SM wave-splitting of o_proj and MoE.
+    ``post_ar1``: fork right before the MoE op (after o_proj + AllReduce1).
+    ``inline_pre``: legacy behavior, fork right after W_UV before o_proj.
+    """
+    return os.environ.get("UNIFIED_KV_TOKBUF_FILL_HOOK", "post_moe")
+
+
+def _tokbuf_fill_priority() -> int:
+    raw = os.environ.get("UNIFIED_KV_TOKBUF_FILL_PRIORITY", "0").strip().lower()
+    least, greatest = torch.cuda.Stream.priority_range()
+    if raw == "high":
+        return greatest
+    try:
+        val = int(raw)
+    except ValueError:
+        return least
+    return max(greatest, min(least, val))
+
+
+def flush_deferred_tokbuf_fill(hook: str) -> None:
+    """Flush a deferred side-stream tokbuf fill if ``hook`` is active."""
+    tb = _TOKEN_BUFFER
+    if (
+        tb is not None
+        and tb._deferred_fork_fill is not None
+        and get_tokbuf_fill_hook() == hook
+    ):
+        tb.flush_deferred_fork_fill()
+
+
 FILL_MODES = ("inline", "stream", "merged")
 
 
@@ -287,6 +322,7 @@ class TokenBuffer:
         # stream still reads it.
         self._pending_fill: tuple[torch.cuda.Event, tuple] | None = None
         self._deferred_fill: DeferredFill | None = None
+        self._deferred_fork_fill: Callable[[], None] | None = None
 
     @property
     def num_layers(self) -> int:
@@ -431,10 +467,10 @@ class TokenBuffer:
     def fork_handles(self, layer: int, ext) -> tuple[int, int, int]:
         """Raw (side stream, fork event, done event) handles for one fill."""
         if self._fill_stream is None:
-            # Highest priority: its CTAs take SMs as soon as the long
-            # compute-stream kernels free them, instead of queueing behind.
+            # Default normal/low priority (0) avoids preempting full-wave
+            # GEMMs like o_proj; configurable via UNIFIED_KV_TOKBUF_FILL_PRIORITY.
             self._fill_stream = torch.cuda.Stream(
-                device=self.device, priority=torch.cuda.Stream.priority_range()[1]
+                device=self.device, priority=_tokbuf_fill_priority()
             )
             # Raw handles exist only once an event has been recorded.
             self._fork_event = torch.cuda.Event()
@@ -456,6 +492,23 @@ class TokenBuffer:
     def fill_stream(self) -> torch.cuda.Stream | None:
         return self._fill_stream
 
+    def defer_fork_fill(self, launch_fn: Callable[[], None]) -> None:
+        """Hold a side-stream fill launch until a low-SM layer hook fires."""
+        if self._deferred_fork_fill is not None:
+            self.flush_deferred_fork_fill()
+        self._deferred_fork_fill = launch_fn
+
+    def flush_deferred_fork_fill(self) -> None:
+        """Fork any deferred side-stream fill immediately."""
+        fn = self._deferred_fork_fill
+        if fn is not None:
+            self._deferred_fork_fill = None
+            fn()
+
+    def discard_deferred_fork_fill(self) -> None:
+        """Drop a deferred side-stream fill without launching (on fault/abort)."""
+        self._deferred_fork_fill = None
+
     def fill_forked(self, layer: int, launch_args: tuple) -> None:
         """Record that ``layer``'s fill is in flight on the side stream.
 
@@ -465,6 +518,7 @@ class TokenBuffer:
 
     def join_fill(self) -> None:
         """Order the current stream behind every fill forked so far."""
+        self.flush_deferred_fork_fill()
         if self._pending_fill is None:
             return
         self._ext.wait_event(self._pending_fill[0].cuda_event)

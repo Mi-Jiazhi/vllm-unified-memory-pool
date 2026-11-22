@@ -1312,6 +1312,7 @@ class PeerFetchSession:
                 out_indices,
                 out_counts,
                 cand_out=dpm["candidates"],
+                flags=int(dpm.get("flags", 0)),
                 **tb_kwargs,
                 **dpm_multi_kwargs,
             )

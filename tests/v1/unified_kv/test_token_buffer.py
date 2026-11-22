@@ -199,3 +199,38 @@ def test_runner_binds_ids_along_scheduler_events():
     new_id = buffer.buffer_id("new")
     assert new_id is not None
     assert buffer.tables().blocks[new_id].tolist() == [5, 6]
+
+
+def test_deferred_fork_fill_flush_and_discard(monkeypatch):
+    from vllm.v1.unified_kv.token_buffer import (
+        flush_deferred_tokbuf_fill,
+        set_token_buffer,
+    )
+
+    buffer = _placed("stream")
+    events: list[str] = []
+    set_token_buffer(buffer)
+    try:
+        monkeypatch.setenv("UNIFIED_KV_TOKBUF_FILL_HOOK", "post_moe")
+        buffer.defer_fork_fill(lambda: events.append("forked"))
+        # Wrong hook does nothing.
+        flush_deferred_tokbuf_fill("post_ar1")
+        assert events == []
+        # Matching hook flushes once.
+        flush_deferred_tokbuf_fill("post_moe")
+        assert events == ["forked"]
+        flush_deferred_tokbuf_fill("post_moe")
+        assert events == ["forked"]
+
+        # join_fill auto-flushes any still-pending deferred fork.
+        buffer.defer_fork_fill(lambda: events.append("joined"))
+        buffer.join_fill()
+        assert events == ["forked", "joined"]
+
+        # discard drops without invoking.
+        buffer.defer_fork_fill(lambda: events.append("dropped"))
+        buffer.discard_deferred_fork_fill()
+        buffer.join_fill()
+        assert events == ["forked", "joined"]
+    finally:
+        set_token_buffer(None)

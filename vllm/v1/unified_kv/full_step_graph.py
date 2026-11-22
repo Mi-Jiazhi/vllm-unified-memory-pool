@@ -711,6 +711,7 @@ class FullStepUKVGraphManager:
                     output = runnable(*args, **kwargs)
                     ctx.flush_remaining_kv_updates()
                     if token_buffer is not None:
+                        token_buffer.flush_deferred_fork_fill()
                         token_buffer.join_fill()
                     if _fault_check_debug_enabled():
                         first_session.snapshot_control_in_stream()
@@ -730,6 +731,7 @@ class FullStepUKVGraphManager:
             for p in range(arena.partitions):
                 arena._active_owners[p] = None
             if token_buffer is not None:
+                token_buffer.discard_deferred_fork_fill()
                 token_buffer._pending_fill = None
             return None
         finally:
