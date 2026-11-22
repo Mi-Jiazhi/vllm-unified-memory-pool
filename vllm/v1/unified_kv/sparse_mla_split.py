@@ -1032,6 +1032,33 @@ class SparseMLAUnifiedKVDecoder:
         meta = _shared_sched_meta(
             rows, q.shape[2], indices.shape[-1], q.device, remote_indices.shape[-1]
         )
+        # Pre-initialize the shared full-width schedule outside any CUDA graph
+        # capture (using a zero-overhead dummy call with extra_kv_wait=None so
+        # we never block on an un-published fetch) before segment graph capture
+        # runs. That guarantees meta.have_initialized=True on the very first
+        # captured segment, avoiding both capture-time allocations and stale
+        # topk_length=None inside the graph!
+        if not meta.have_initialized:
+            assert not torch.cuda.is_current_stream_capturing(), (
+                "FlashMLA sched_meta must be initialized before CUDA graph capture"
+            )
+            flash_mla_with_kvcache(
+                q=q,
+                k_cache=cache.unsqueeze(-2),
+                block_table=None,
+                cache_seqlens=None,
+                head_dim_v=512,
+                tile_scheduler_metadata=meta,
+                is_fp8_kvcache=True,
+                indices=indices.view(rows, 1, -1),
+                softmax_scale=self.softmax_scale,
+                topk_length=None,
+                extra_k_cache=staging_cache.unsqueeze(-2),
+                extra_indices_in_kvcache=remote_indices.view(rows, 1, -1),
+                extra_topk_length=remote_lengths,
+                out=out,
+                extra_kv_wait=None,
+            )
         flash_mla_with_kvcache(
             q=q,
             k_cache=cache.unsqueeze(-2),
@@ -1042,7 +1069,7 @@ class SparseMLAUnifiedKVDecoder:
             is_fp8_kvcache=True,
             indices=indices.view(rows, 1, -1),
             softmax_scale=self.softmax_scale,
-            topk_length=lengths if meta.have_initialized else None,
+            topk_length=lengths,
             extra_k_cache=staging_cache.unsqueeze(-2),
             extra_indices_in_kvcache=remote_indices.view(rows, 1, -1),
             extra_topk_length=remote_lengths,
@@ -1963,6 +1990,47 @@ class SparseMLAUnifiedKVDecoder:
                     and staging.stride(1) == 656
                 ):
                     single_wait = session.completion_wait_words()
+                    if single_wait is not None:
+                        # Pre-initialize the shared FlashMLA full-width schedule
+                        # BEFORE segment graph capture begins (so no metadata
+                        # allocation happens inside capture and the captured
+                        # call always passes real local_lengths).
+                        meta = _shared_sched_meta(
+                            q_padded.shape[0],
+                            q_padded.shape[2],
+                            local_indices.shape[-1],
+                            q_padded.device,
+                            prepared.remote_indices.shape[-1],
+                        )
+                        if not meta.have_initialized:
+                            dummy_idx = torch.full(
+                                (q_padded.shape[0], 1, local_indices.shape[-1]),
+                                -1,
+                                dtype=torch.int32,
+                                device=q_padded.device,
+                            )
+                            dummy_zero = torch.zeros(
+                                q_padded.shape[0],
+                                dtype=torch.int32,
+                                device=q_padded.device,
+                            )
+                            flash_mla_with_kvcache(
+                                q=q_padded,
+                                k_cache=local_cache.unsqueeze(-2),
+                                block_table=None,
+                                cache_seqlens=None,
+                                head_dim_v=512,
+                                tile_scheduler_metadata=meta,
+                                is_fp8_kvcache=True,
+                                indices=dummy_idx,
+                                softmax_scale=self.softmax_scale,
+                                topk_length=None,
+                                extra_k_cache=staging.unsqueeze(-2),
+                                extra_indices_in_kvcache=dummy_idx,
+                                extra_topk_length=dummy_zero,
+                                out=merged,
+                                extra_kv_wait=None,
+                            )
                 # The remote pass and the merge as one Triton launch
                 # (UNIFIED_KV_MLA_REMOTE_TRITON); its scratch is shared by
                 # every layer of this shape.

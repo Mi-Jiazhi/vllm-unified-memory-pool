@@ -550,6 +550,8 @@ class PeerFetchSession:
         self._publish_flags_ptr = 0
         self._publish_flags_num = 0
         self._multi_sessions: tuple[PeerFetchSession, ...] = ()
+        self._multi_wait_table: torch.Tensor | None = None
+        self._multi_wait_key: tuple[tuple[int, int], ...] | None = None
 
         if not staging_buffer.is_cuda or not staging_buffer.is_contiguous():
             raise ValueError("staging buffer must be contiguous CUDA memory.")
@@ -1722,10 +1724,39 @@ class PeerFetchSession:
         :meth:`wait_completion_in_stream`: FetchControl's completion_seq
         (+4) and fault_code (+8), FetchRequest's fetch_seq (+0), its spin
         bound and UKV_FAULT_DECODE_COMPLETION_TIMEOUT. Capture-stable for the
-        same reason. Returns None in multi-producer mode so the caller uses
-        ``wait_completion_in_stream()`` across all producer slots."""
+        same reason.
+
+        In multi-producer mode, builds a persistent device-side
+        ``MultiExtraKVWaitTable`` (signaled to FlashMLA via target=0, fault=0)
+        covering up to 4 producers so single-pass FlashMLA works seamlessly
+        under DP>1 multi-producer peer fetch."""
         if self._multi_sessions:
-            return None
+            sessions = self._multi_sessions
+            if len(sessions) > 4:
+                return None
+            key = tuple((int(s.control_ptr), int(s.request_ptr)) for s in sessions)
+            if self._multi_wait_table is None or self._multi_wait_key != key:
+                import struct
+
+                ctrs = [c + 4 for c, _ in key] + [0] * (4 - len(key))
+                tgts = [r for _, r in key] + [0] * (4 - len(key))
+                flts = [c + 8 for c, _ in key] + [0] * (4 - len(key))
+                raw = struct.pack("<ii4Q4Q4Q", len(key), 0, *ctrs, *tgts, *flts)
+                # Allocate outside any active stream capture so the address is
+                # persistent and safe to bake into CUDA graphs.
+                self._multi_wait_table = torch.tensor(
+                    list(raw),
+                    dtype=torch.uint8,
+                    device=torch.device(f"cuda:{self._device}"),
+                )
+                self._multi_wait_key = key
+            return (
+                int(self._multi_wait_table.data_ptr()),
+                0,
+                0,
+                _COMPLETION_WAIT_ITERS,
+                _UKV_FAULT_DECODE_COMPLETION_TIMEOUT,
+            )
         return (
             self._control_ptr + 4,
             self._request_ptr,
