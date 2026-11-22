@@ -1174,6 +1174,7 @@ def _eager_allreduce_norm_fusion(vllm_config: VllmConfig) -> bool:
     import os
 
     import vllm.envs as envs
+    from vllm.config import CompilationMode
 
     parallel_config = vllm_config.parallel_config
     spec_cfg = vllm_config.speculative_config
@@ -1184,7 +1185,11 @@ def _eager_allreduce_norm_fusion(vllm_config: VllmConfig) -> bool:
         spec_cfg, "method", None
     ) not in ("mtp", "ngram", "suffix")
     eager_path = bool(
-        envs.VLLM_USE_BREAKABLE_CUDAGRAPH or vllm_config.model_config.enforce_eager
+        vllm_config.model_config.enforce_eager
+        or (
+            envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+            and vllm_config.compilation_config.mode != CompilationMode.VLLM_COMPILE
+        )
     )
     if (
         os.environ.get("VLLM_EAGER_FUSED_ALLREDUCE_RMS", "1") != "1"

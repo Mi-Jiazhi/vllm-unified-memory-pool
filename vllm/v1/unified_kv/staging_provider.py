@@ -2845,6 +2845,10 @@ class UnifiedKVStagingProvider:
                         (self._staging_rows_buffers[device],) if token_rows else ()
                     )
                     acc = reservation.acc
+                    dpm = getattr(reservation, "detect_publish_map_args", None)
+                    dpm_active_pages = (
+                        int(dpm["active_pages"]) if dpm is not None else 0
+                    )
                     fused_launch = FusedPublishLaunch(
                         launch=lambda: session.publish_and_map(**publish_args),
                         tensors=(
@@ -2882,6 +2886,7 @@ class UnifiedKVStagingProvider:
                             tuple(
                                 int(s.control_ptr) for s in reservation.multi_sessions
                             ),
+                            dpm_active_pages,
                         ),
                         update=(
                             fetch_seq,
@@ -2905,6 +2910,7 @@ class UnifiedKVStagingProvider:
                         ),
                         multi_fetch_seqs=reservation.multi_fetch_seqs,
                         active_words=reservation.active_words,
+                        single_node_dpm=(dpm is not None),
                         check=(
                             functools.partial(
                                 self._check_fused_publish,

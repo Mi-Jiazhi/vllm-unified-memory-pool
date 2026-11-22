@@ -158,6 +158,7 @@ if TYPE_CHECKING:
     VLLM_USE_STANDALONE_COMPILE: bool = True
     VLLM_ENABLE_PREGRAD_PASSES: bool = True
     VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False
+    VLLM_BREAKABLE_CUDAGRAPH_COMPILE: bool = True
     VLLM_DP_MASTER_IP: str = ""
     VLLM_DP_MASTER_PORT: int = 0
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
@@ -721,6 +722,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Experimental: breakable cudagraph does not rely on torch.compile
     "VLLM_USE_BREAKABLE_CUDAGRAPH": lambda: (
         os.environ.get("VLLM_USE_BREAKABLE_CUDAGRAPH", "0") == "1"
+    ),
+    # Allow VLLM_COMPILE (Inductor fusion + AllReduceFusionPass) to run under
+    # BreakableCUDAGraphWrapper for models that carry @support_torch_compile
+    # (e.g. DeepseekV32ForCausalLM / GlmMoeDsaForCausalLM under Unified KV
+    # split decode). Set to 0 to force CompilationMode.NONE under breakable CG.
+    "VLLM_BREAKABLE_CUDAGRAPH_COMPILE": lambda: (
+        os.environ.get("VLLM_BREAKABLE_CUDAGRAPH_COMPILE", "1") == "1"
     ),
     # Debug pattern matching inside custom passes.
     # Should be set to the fx.Node name (e.g. 'getitem_34' or 'scaled_mm_3').

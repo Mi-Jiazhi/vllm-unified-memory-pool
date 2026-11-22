@@ -35,6 +35,7 @@ from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache, get_mla_metad
 from vllm.v1.unified_kv.config import get_unified_kv_config
 from vllm.v1.unified_kv.detect_kernel import detect_kernel_module
 from vllm.v1.unified_kv.fused_publish import (
+    DETECT_PUBLISH_MAP,
     FUSED_GROUPING,
     FUSED_PUBLISH,
     GRAPH_FRONT,
@@ -1454,6 +1455,64 @@ class SparseMLAUnifiedKVDecoder:
                     reservation,
                     write_pages=need_detect_pages,
                 )
+                # Route A: single-kernel cooperative detect + publish + O(1) map.
+                # Eligible when page_block == 16, bitmask_only (no grouping,
+                # no selected_counts/widening), 1 row per request with
+                # row == request ordinal, token-addressed staging, no page_out
+                # consumers, and cooperative launch occupancy allows num_requests.
+                use_dpm = False
+                if (
+                    DETECT_PUBLISH_MAP
+                    and page_block == 16
+                    and not need_detect_pages
+                    and reservation.row_masks
+                    and not reservation.counts
+                    and reservation.grouping_pages_cap == 0
+                    and reservation.full_pages_per_request <= 0
+                    and num_tokens == reservation.num_requests
+                    and getattr(reservation.session, "token_rows", False)
+                    and hasattr(reservation.session._ext, "can_detect_publish_map")
+                    and provider._rows_are_ordinals(reservation.identity)
+                ):
+                    raw_active_pages = (
+                        reservation.active_words * 32
+                        if reservation.active_words > 0
+                        else reservation.acc.page_stride
+                    )
+                    # Bucket active_pages to 1024-page steps (16K tokens) so
+                    # CUDA graph cache keys stay stable as decode lengths grow!
+                    dpm_active_pages = min(
+                        reservation.acc.page_stride,
+                        ((raw_active_pages + 1023) // 1024) * 1024,
+                    )
+                    tb_slots = (
+                        int(token_buffer_args[0].shape[2])
+                        if token_buffer_args is not None
+                        else 0
+                    )
+                    if reservation.session._ext.can_detect_publish_map(
+                        reservation.num_requests,
+                        dpm_active_pages,
+                        token_buffer_args is not None,
+                        tb_slots,
+                    ):
+                        reservation.detect_publish_map_args = {
+                            "block_table": block_table,
+                            "token_to_req": ukv.token_to_req,
+                            "mask_out": miss.is_remote_u8,
+                            "global_out": local_indices,
+                            "len_out": local_lens,
+                            "candidates": candidates,
+                            "token_buffer_args": token_buffer_args,
+                            "active_pages": dpm_active_pages,
+                        }
+                        use_dpm = True
+                if use_dpm:
+                    # The single-kernel DPM executes detect+publish+map inside
+                    # fused_launch.launch(); front.launch() is a no-op while
+                    # front.tensors/scalars keep all detect/tokbuf layouts in
+                    # the segment graph cache key.
+                    launch = lambda: None  # noqa: E731
                 front = self._front_detect(
                     launch,
                     written,

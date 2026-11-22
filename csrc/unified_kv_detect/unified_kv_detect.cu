@@ -165,8 +165,11 @@ struct MarkArgs {
 
 // One block per token row. Each thread owns a contiguous chunk of columns so
 // the stable left-compaction reduces to a block scan over per-thread counts.
+// kPageBlock == 16 specializes divisions/modulos to shifts/masks on the hot
+// path.
 template <bool kTokbuf, int kBlock, bool kMark = false,
-          bool kMarkBitmask = false, bool kWritePages = true>
+          bool kMarkBitmask = false, bool kWritePages = true,
+          int kPageBlock = 0>
 __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
                                            const TokbufArgs& tb,
                                            const MarkArgs& m = MarkArgs{}) {
@@ -182,7 +185,7 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
   int32_t* __restrict__ cand_out = a.cand_out;
   const int width = a.width;
   const int max_pages = a.max_pages;
-  const int page_block = a.page_block;
+  const int page_block = (kPageBlock > 0) ? kPageBlock : a.page_block;
   int32_t* s_hash_keys = reinterpret_cast<int32_t*>(dynamic_smem());
   const bool row_valid = a.is_valid[row] != 0;
   // Padding rows must not read token_to_req: it is actual-sized.
@@ -307,11 +310,22 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
     }
     const int32_t t = vec4 ? t_vals[i] : topk[row_base + c];
     const bool valid = row_valid && (t >= 0);
-    const int32_t page = valid ? t / page_block : UKV_UNSELECTED;
+    int32_t page = UKV_UNSELECTED;
+    int32_t t_off = 0;
+    if (valid) {
+      if constexpr (kPageBlock == 16) {
+        page = t >> 4;
+        t_off = t & 15;
+      } else {
+        page = t / page_block;
+        t_off = t % page_block;
+      }
+    }
     const int32_t clamped = min(max(page, 0), max_pages - 1);
     const int32_t block = valid ? block_table[bt_row + clamped] : 0;
     bool remote = valid && (block < 0);
-    int32_t slot = block * page_block + (t % page_block);
+    int32_t slot =
+        (kPageBlock == 16 ? (block << 4) : (block * page_block)) + t_off;
 
     if constexpr (kTokbuf) {
       if (remote && buffer_id >= 0) {
@@ -332,10 +346,15 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
         if (hit >= 0) {
           ++hits;
           remote = false;
-          slot = tb.blocks[static_cast<int64_t>(buffer_id) * tb.blocks_per_id +
-                           hit / page_block] *
-                     page_block +
-                 hit % page_block;
+          const int32_t hit_blk =
+              (kPageBlock == 16) ? (hit >> 4) : (hit / page_block);
+          const int32_t hit_off =
+              (kPageBlock == 16) ? (hit & 15) : (hit % page_block);
+          const int32_t tb_blk =
+              tb.blocks[static_cast<int64_t>(buffer_id) * tb.blocks_per_id +
+                        hit_blk];
+          slot = (kPageBlock == 16 ? (tb_blk << 4) : (tb_blk * page_block)) +
+                 hit_off;
           const int64_t entry = entry_base + hit;
           if (tb.policy == kPolicyLrfu) {
             // Other rows of the request may hit the entry in this launch;
@@ -363,7 +382,7 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
           if (cell >= 0) {
             atomicOr(&s_counts[page >> 5], 1u << (page & 31));
             if (m.row_masks != nullptr) {
-              atomicOr(m.row_masks + cell, 1ull << (t % page_block));
+              atomicOr(m.row_masks + cell, 1ull << t_off);
             }
           }
         }
@@ -437,11 +456,12 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
   }
 
   // Exclusive block scan of the per-thread keep counts: warp shuffles, then
-  // one pass over the per-warp totals.
+  // one pass over the per-warp totals. Also warp-reduce tokbuf remote/hit
+  // counters in the same barrier to avoid 512-way shared atomic contention.
   constexpr int kWarps = kBlock / 32;
   __shared__ int32_t s_warp_counts[kWarps];
-  __shared__ int32_t s_remote_seen;
-  __shared__ int32_t s_hits;
+  __shared__ int32_t s_warp_remote[kWarps];
+  __shared__ int32_t s_warp_hits[kWarps];
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   int32_t inclusive = count;
@@ -456,18 +476,19 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
     s_warp_counts[warp] = inclusive;
   }
   if constexpr (kTokbuf) {
-    if (threadIdx.x == 0) {
-      s_remote_seen = 0;
-      s_hits = 0;
+    if (buffer_id >= 0) {
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        remote_seen += __shfl_xor_sync(0xffffffffu, remote_seen, offset);
+        hits += __shfl_xor_sync(0xffffffffu, hits, offset);
+      }
+      if (lane == 0) {
+        s_warp_remote[warp] = remote_seen;
+        s_warp_hits[warp] = hits;
+      }
     }
   }
   __syncthreads();
-  if constexpr (kTokbuf) {
-    if (buffer_id >= 0 && (remote_seen | hits) != 0) {
-      atomicAdd(&s_remote_seen, remote_seen);
-      atomicAdd(&s_hits, hits);
-    }
-  }
   int32_t pos = inclusive - count;
   int32_t total = 0;
 #pragma unroll
@@ -489,52 +510,67 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
   for (int c = total + threadIdx.x; c < width; c += kBlock) {
     global_out[row_base + c] = UKV_UNSELECTED;
   }
-  if constexpr (kTokbuf) {
-    if (buffer_id >= 0) {
-      __syncthreads();
-    }
-  }
   if (threadIdx.x == 0) {
     a.len_out[row] = row_valid ? total : 0;
     if constexpr (kTokbuf) {
       if (buffer_id >= 0) {
+        int32_t total_remote = 0;
+        int32_t total_hits = 0;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+          total_remote += s_warp_remote[w];
+          total_hits += s_warp_hits[w];
+        }
         unsigned long long* stats = tb.stats + tb.layer * kNumStats;
         atomicAdd(&stats[kStatRemoteTokens],
-                  static_cast<unsigned long long>(s_remote_seen));
-        atomicAdd(&stats[kStatHits], static_cast<unsigned long long>(s_hits));
+                  static_cast<unsigned long long>(total_remote));
+        atomicAdd(&stats[kStatHits],
+                  static_cast<unsigned long long>(total_hits));
         atomicAdd(&stats[kStatDetectRows], 1ull);
       }
     }
   }
 }
 
-template <bool kTokbuf, int kBlock>
+template <bool kTokbuf, int kBlock, int kPageBlock = 0>
 __global__ void __launch_bounds__(kBlock)
     ukv_detect_compact_global_kernel(DetectArgs a, TokbufArgs tb) {
-  detect_row<kTokbuf, kBlock>(blockIdx.x, a, tb);
+  detect_row<kTokbuf, kBlock, false, false, true, kPageBlock>(blockIdx.x, a,
+                                                              tb);
 }
 
 template <bool kTokbuf, int kBlock>
 __global__ void __launch_bounds__(kBlock)
     ukv_detect_mark_kernel(DetectArgs a, TokbufArgs tb, MarkArgs m) {
-  detect_row<kTokbuf, kBlock, true, false, true>(blockIdx.x, a, tb, m);
+  detect_row<kTokbuf, kBlock, true, false, true, 0>(blockIdx.x, a, tb, m);
 }
 
-template <bool kTokbuf, int kBlock, bool kWritePages = true>
+template <bool kTokbuf, int kBlock, bool kWritePages = true, int kPageBlock = 0>
 __global__ void __launch_bounds__(kBlock)
     ukv_detect_mark_bitmask_kernel(DetectArgs a, TokbufArgs tb, MarkArgs m) {
-  detect_row<kTokbuf, kBlock, true, true, kWritePages>(blockIdx.x, a, tb, m);
+  detect_row<kTokbuf, kBlock, true, true, kWritePages, kPageBlock>(blockIdx.x,
+                                                                   a, tb, m);
 }
 
 template <bool kTokbuf>
 void launch_detect(const DetectArgs& a, const TokbufArgs& tb, int num_tokens,
                    size_t smem, cudaStream_t stream) {
   if (a.width >= kWideMinWidth) {
-    ukv_detect_compact_global_kernel<kTokbuf, kWideThreads>
-        <<<num_tokens, kWideThreads, smem, stream>>>(a, tb);
+    if (a.page_block == 16) {
+      ukv_detect_compact_global_kernel<kTokbuf, kWideThreads, 16>
+          <<<num_tokens, kWideThreads, smem, stream>>>(a, tb);
+    } else {
+      ukv_detect_compact_global_kernel<kTokbuf, kWideThreads, 0>
+          <<<num_tokens, kWideThreads, smem, stream>>>(a, tb);
+    }
   } else {
-    ukv_detect_compact_global_kernel<kTokbuf, kThreads>
-        <<<num_tokens, kThreads, smem, stream>>>(a, tb);
+    if (a.page_block == 16) {
+      ukv_detect_compact_global_kernel<kTokbuf, kThreads, 16>
+          <<<num_tokens, kThreads, smem, stream>>>(a, tb);
+    } else {
+      ukv_detect_compact_global_kernel<kTokbuf, kThreads, 0>
+          <<<num_tokens, kThreads, smem, stream>>>(a, tb);
+    }
   }
 }
 
@@ -1390,37 +1426,52 @@ void launch_detect_mark(const DetectArgs& a, const TokbufArgs& tb,
   TORCH_CHECK(cudaGetDevice(&device) == cudaSuccess, "cudaGetDevice failed");
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if (bitmask_only) {
+    auto launch_bm = [&](auto tag_blk, auto tag_wp, auto tag_pb) {
+      constexpr int kBlk = decltype(tag_blk)::value;
+      constexpr bool kWp = decltype(tag_wp)::value;
+      constexpr int kPb = decltype(tag_pb)::value;
+      ensure_dynamic_smem(
+          reinterpret_cast<const void*>(
+              &ukv_detect_mark_bitmask_kernel<kTokbuf, kBlk, kWp, kPb>),
+          smem, device);
+      ukv_detect_mark_bitmask_kernel<kTokbuf, kBlk, kWp, kPb>
+          <<<num_tokens, kBlk, smem, stream>>>(a, tb, m);
+    };
     if (a.width >= kWideMinWidth) {
       if (write_pages) {
-        ensure_dynamic_smem(
-            reinterpret_cast<const void*>(
-                &ukv_detect_mark_bitmask_kernel<kTokbuf, kWideThreads, true>),
-            smem, device);
-        ukv_detect_mark_bitmask_kernel<kTokbuf, kWideThreads, true>
-            <<<num_tokens, kWideThreads, smem, stream>>>(a, tb, m);
+        if (a.page_block == 16) {
+          launch_bm(std::integral_constant<int, kWideThreads>{},
+                    std::true_type{}, std::integral_constant<int, 16>{});
+        } else {
+          launch_bm(std::integral_constant<int, kWideThreads>{},
+                    std::true_type{}, std::integral_constant<int, 0>{});
+        }
       } else {
-        ensure_dynamic_smem(
-            reinterpret_cast<const void*>(
-                &ukv_detect_mark_bitmask_kernel<kTokbuf, kWideThreads, false>),
-            smem, device);
-        ukv_detect_mark_bitmask_kernel<kTokbuf, kWideThreads, false>
-            <<<num_tokens, kWideThreads, smem, stream>>>(a, tb, m);
+        if (a.page_block == 16) {
+          launch_bm(std::integral_constant<int, kWideThreads>{},
+                    std::false_type{}, std::integral_constant<int, 16>{});
+        } else {
+          launch_bm(std::integral_constant<int, kWideThreads>{},
+                    std::false_type{}, std::integral_constant<int, 0>{});
+        }
       }
     } else {
       if (write_pages) {
-        ensure_dynamic_smem(
-            reinterpret_cast<const void*>(
-                &ukv_detect_mark_bitmask_kernel<kTokbuf, kThreads, true>),
-            smem, device);
-        ukv_detect_mark_bitmask_kernel<kTokbuf, kThreads, true>
-            <<<num_tokens, kThreads, smem, stream>>>(a, tb, m);
+        if (a.page_block == 16) {
+          launch_bm(std::integral_constant<int, kThreads>{}, std::true_type{},
+                    std::integral_constant<int, 16>{});
+        } else {
+          launch_bm(std::integral_constant<int, kThreads>{}, std::true_type{},
+                    std::integral_constant<int, 0>{});
+        }
       } else {
-        ensure_dynamic_smem(
-            reinterpret_cast<const void*>(
-                &ukv_detect_mark_bitmask_kernel<kTokbuf, kThreads, false>),
-            smem, device);
-        ukv_detect_mark_bitmask_kernel<kTokbuf, kThreads, false>
-            <<<num_tokens, kThreads, smem, stream>>>(a, tb, m);
+        if (a.page_block == 16) {
+          launch_bm(std::integral_constant<int, kThreads>{}, std::false_type{},
+                    std::integral_constant<int, 16>{});
+        } else {
+          launch_bm(std::integral_constant<int, kThreads>{}, std::false_type{},
+                    std::integral_constant<int, 0>{});
+        }
       }
     }
   } else if (a.width >= kWideMinWidth) {

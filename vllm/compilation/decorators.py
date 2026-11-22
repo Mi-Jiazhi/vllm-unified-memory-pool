@@ -743,6 +743,7 @@ def maybe_use_cudagraph_partition_wrapper(
     if (
         compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
         and compilation_config.use_inductor_graph_partition
+        and not envs.VLLM_USE_BREAKABLE_CUDAGRAPH
     ):
         from torch._inductor.utils import CUDAGraphWrapperMetadata
 
@@ -778,5 +779,6 @@ def maybe_use_cudagraph_partition_wrapper(
     if (
         compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
         and compilation_config.use_inductor_graph_partition
+        and not envs.VLLM_USE_BREAKABLE_CUDAGRAPH
     ):
         torch._inductor.utils.set_customized_partition_wrappers(None)

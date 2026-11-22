@@ -1528,3 +1528,336 @@ def test_token_rows_coop_pdl_and_skip_pages_bit_exact(
         assert torch.equal(indices, ref_indices)
         assert torch.equal(counts, ref_counts)
         assert_same_wire(wire, ref_wire)
+
+
+@pytest.mark.parametrize("num_requests", [1, 8, 12, 16])
+@pytest.mark.parametrize("use_tokbuf", [False, True])
+@pytest.mark.parametrize("num_producers", [1, 4])
+def test_single_kernel_detect_publish_map_graph_replay_bit_exact(
+    det, ext, num_requests, use_tokbuf, num_producers
+):
+    """Single-kernel cooperative ukv_detect_publish_map_p16_kernel reproduces
+    detect_mark + publish_and_map bit-for-bit across repeated CUDA graph
+    replays with changing partition pointers, fetch sequences, and multi-
+    producer fan-out."""
+    if not hasattr(ext, "detect_publish_map"):
+        pytest.skip("peer-fetch extension predates detect_publish_map")
+    page_block = 16
+    step = make_step_page(
+        seed=503 + num_requests + (100 if use_tokbuf else 0) + num_producers,
+        page_block=page_block,
+        num_requests=num_requests,
+        rows_per_request=1,
+        pages=1024,
+        remote_frac=0.45,
+        tokbuf=use_tokbuf,
+    )
+    if use_tokbuf and step.tokbuf is not None:
+        # make_step_page uses (req * 5) % (num_requests + 2), which collides
+        # when gcd(5, num_requests + 2) == 5 (e.g. num_requests=8 -> ids=10),
+        # putting two requests' tags into one buffer with potential duplicates.
+        # Assign unique buffer ids per request (production invariant).
+        unique_ids = torch.arange(num_requests, dtype=torch.int32, device="cuda")
+        new_tags = torch.full_like(step.tokbuf["tags"], -1)
+        for r in range(num_requests):
+            old_bid = int(step.tokbuf["row_ids"][r].item())
+            if old_bid >= 0:
+                vals = step.tokbuf["tags"][old_bid, TOKBUF_LAYER]
+                uniq = torch.unique(vals[vals >= 0])
+                new_tags[r, TOKBUF_LAYER, : uniq.numel()] = uniq
+            else:
+                unique_ids[r] = -1
+        step.tokbuf["tags"] = new_tags
+        step.tokbuf["row_ids"] = unique_ids
+    # DPM requires 1:1 ordinal mapping (row == request ordinal).
+    step.token_to_request = torch.arange(num_requests, dtype=torch.int32, device="cuda")
+    wide_bt = torch.full((num_requests, 4096), -1, dtype=torch.int32, device="cuda")
+    wide_bt[:, : step.block_table.shape[1]] = step.block_table
+    step.block_table = wide_bt
+    active_pages = 2048
+
+    rows = step.topk.shape[0]
+    i32 = dict(dtype=torch.int32, device="cuda")
+    ws_ref = _workspace(step)
+    ws_dpm = _workspace(step)
+    tables_ref = clone_tables(step.tokbuf) if use_tokbuf else None
+    tables_dpm = clone_tables(step.tokbuf) if use_tokbuf else None
+    cand_ref = torch.zeros_like(step.topk) if use_tokbuf else None
+    cand_dpm = torch.zeros_like(step.topk) if use_tokbuf else None
+
+    masks_arena = torch.zeros(32768, dtype=torch.int64, device="cuda")
+    whole_arena = torch.zeros(32768, dtype=torch.uint8, device="cuda")
+    srows_arena = torch.zeros(32768, dtype=torch.int32, device="cuda")
+    offsets = torch.zeros(num_requests + 1, **i32)
+    page_ids = torch.zeros(32768, **i32)
+    total = torch.zeros(1, **i32)
+    indices = torch.zeros_like(step.topk)
+    counts = torch.zeros(rows, **i32)
+
+    wires = [Wire.make(ext) for _ in range(num_producers)]
+    prod_slots = (
+        torch.tensor([i % num_producers for i in range(num_requests)], **i32)
+        if num_producers > 1
+        else None
+    )
+
+    if use_tokbuf:
+        assert tables_ref is not None
+        det.detect_compact_global_tokbuf(
+            step.topk,
+            step.block_table,
+            step.token_to_req,
+            step.is_valid,
+            *ws_ref,
+            page_block,
+            *tokbuf_args(tables_ref),
+            cand_out=cand_ref,
+        )
+    else:
+        det.detect_compact_global(
+            step.topk,
+            step.block_table,
+            step.token_to_req,
+            step.is_valid,
+            *ws_ref,
+            page_block,
+        )
+
+    def launch_dpm(slot_base: int, part_base: int, part_pages: int, fseqs: list[int]):
+        tb_kw = {}
+        if use_tokbuf:
+            assert tables_dpm is not None
+            tb_t = tokbuf_args(tables_dpm)
+            tb_kw = dict(
+                cand_out=cand_dpm,
+                tb_tags=tb_t[0],
+                tb_last=tb_t[1],
+                tb_score=tb_t[2],
+                tb_blocks=tb_t[3],
+                tb_row_ids=tb_t[4],
+                tb_seq_lens=tb_t[5],
+                tb_stats=tb_t[6],
+                tb_layer=tb_t[7],
+                tb_policy=tb_t[8],
+                tb_log2_decay=tb_t[9],
+            )
+        mp_kw = {}
+        if num_producers > 1:
+            mp_kw = dict(
+                req_producer_slots=prod_slots,
+                multi_control_ptrs=[w.ptrs[0] for w in wires],
+                multi_request_ptrs=[w.ptrs[1] for w in wires],
+                multi_fetch_seqs=fseqs,
+            )
+        ext.detect_publish_map(
+            step.topk,
+            step.block_table,
+            step.token_to_req,
+            step.is_valid,
+            ws_dpm[3],
+            ws_dpm[4],
+            ws_dpm[5],
+            page_block,
+            step.page_stride,
+            active_pages,
+            offsets,
+            page_ids,
+            total,
+            masks_arena[part_base : part_base + part_pages],
+            0,
+            whole_arena[part_base : part_base + part_pages],
+            srows_arena[part_base : part_base + part_pages],
+            4096 * page_block,
+            step.prefill_ids,
+            step.num_requests,
+            fseqs[0],
+            LAYER,
+            slot_base,
+            wires[0].ptrs[0],
+            wires[0].ptrs[1],
+            SLOT_WAIT_ITERS,
+            0,
+            part_pages,
+            indices,
+            counts,
+            **tb_kw,
+            **mp_kw,
+        )
+
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph.capture_begin()
+        launch_dpm(
+            slot_base=0,
+            part_base=0,
+            part_pages=16384,
+            fseqs=[70001 + p for p in range(num_producers)],
+        )
+        graph.capture_end()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph.instantiate()
+
+    pub_node = ext.fused_publish_node(graph.raw_cuda_graph())
+    map_node = ext.fused_map_node(graph.raw_cuda_graph())
+    assert pub_node != 0 and map_node == 0
+
+    acc_ref = Accumulators(step.page_stride)
+    for rnd, (slot_base, part_base, part_pages) in enumerate(
+        [(0, 0, 16384), (256, 16384, 16384), (64, 0, 16384)]
+    ):
+        fseqs = [71000 + rnd * 10 + p for p in range(num_producers)]
+        for w in wires:
+            w.control.zero_()
+            w.request.zero_()
+        if use_tokbuf and tables_dpm is not None:
+            assert step.tokbuf is not None
+            tables_dpm["last"].copy_(step.tokbuf["last"])
+            tables_dpm["score"].copy_(step.tokbuf["score"])
+            tables_dpm["stats"].zero_()
+        ext.update_fused_publish(
+            graph.raw_cuda_graph_exec(),
+            pub_node,
+            fseqs[0],
+            slot_base,
+            part_pages,
+            page_ids.numel(),
+            masks_arena[part_base:].data_ptr(),
+            whole_arena[part_base:].data_ptr(),
+            part_pages,
+            0,
+            0,
+            srows_arena[part_base:].data_ptr(),
+            4096 * page_block,
+            fseqs if num_producers > 1 else [],
+            0,
+        )
+        graph.replay()
+        torch.accelerator.synchronize()
+
+        assert torch.equal(ws_dpm[3], ws_ref[3])
+        assert torch.equal(ws_dpm[4], ws_ref[4])
+        assert torch.equal(ws_dpm[5], ws_ref[5])
+        if use_tokbuf:
+            assert cand_dpm is not None and cand_ref is not None
+            assert tables_dpm is not None and tables_ref is not None
+            assert torch.equal(cand_dpm, cand_ref)
+            assert torch.equal(tables_dpm["last"], tables_ref["last"])
+            assert torch.equal(tables_dpm["score"], tables_ref["score"])
+            assert torch.equal(tables_dpm["stats"], tables_ref["stats"])
+
+        ref_wires = [Wire.make(ext) for _ in range(num_producers)]
+        ref_offsets = torch.zeros(num_requests + 1, **i32)
+        ref_pages = torch.zeros(32768, **i32)
+        ref_total = torch.zeros(1, **i32)
+        ref_masks = torch.zeros(part_pages, dtype=torch.int64, device="cuda")
+        ref_whole = torch.zeros(part_pages, dtype=torch.uint8, device="cuda")
+        ref_srows = torch.zeros(part_pages, dtype=torch.int32, device="cuda")
+        ref_indices = torch.zeros_like(step.topk)
+        ref_counts = torch.zeros(rows, **i32)
+        ws_tmp = _workspace(step)
+        tables_tmp = clone_tables(step.tokbuf) if use_tokbuf else None
+        if use_tokbuf:
+            assert tables_tmp is not None
+            det.detect_mark_tokbuf(
+                step.topk,
+                step.block_table,
+                step.token_to_req,
+                step.is_valid,
+                None,
+                None,
+                None,
+                ws_tmp[3],
+                ws_tmp[4],
+                ws_tmp[5],
+                page_block,
+                *tokbuf_args(tables_tmp),
+                step.token_to_request,
+                step.num_requests,
+                acc_ref.page_stride,
+                acc_ref.bitmap,
+                acc_ref.row_mask_acc,
+                None,
+                ref_wires[0].ptrs[0],
+                False,
+                None,
+                None,
+            )
+        else:
+            det.detect_mark(
+                step.topk,
+                step.block_table,
+                step.token_to_req,
+                step.is_valid,
+                None,
+                None,
+                None,
+                ws_tmp[3],
+                ws_tmp[4],
+                ws_tmp[5],
+                page_block,
+                step.token_to_request,
+                step.num_requests,
+                acc_ref.page_stride,
+                acc_ref.bitmap,
+                acc_ref.row_mask_acc,
+                None,
+                ref_wires[0].ptrs[0],
+                False,
+                None,
+            )
+        mp_ref_kw = {}
+        if num_producers > 1:
+            mp_ref_kw = dict(
+                req_producer_slots=prod_slots,
+                multi_control_ptrs=[w.ptrs[0] for w in ref_wires],
+                multi_request_ptrs=[w.ptrs[1] for w in ref_wires],
+                multi_fetch_seqs=fseqs,
+            )
+        ext.publish_and_map(
+            acc_ref.bitmap,
+            acc_ref.row_mask_acc,
+            None,
+            acc_ref.sync,
+            acc_ref.page_stride,
+            ref_offsets,
+            ref_pages,
+            ref_total,
+            ref_masks,
+            0,
+            ref_whole,
+            step.prefill_ids,
+            step.num_requests,
+            fseqs[0],
+            LAYER,
+            slot_base,
+            *ref_wires[0].ptrs,
+            SLOT_WAIT_ITERS,
+            0,
+            part_pages,
+            step.topk,
+            ws_tmp[3].view(torch.bool),
+            step.is_valid,
+            step.token_to_request,
+            page_block,
+            ref_indices,
+            ref_counts,
+            staging_rows_out=ref_srows,
+            max_staging_rows=4096 * page_block,
+            **mp_ref_kw,
+        )
+        torch.accelerator.synchronize()
+        acc_ref.assert_clean()
+
+        n = int(total.item())
+        assert n == int(ref_total.item())
+        assert torch.equal(offsets, ref_offsets)
+        assert torch.equal(page_ids[:n], ref_pages[:n])
+        assert torch.equal(masks_arena[part_base : part_base + n], ref_masks[:n])
+        assert torch.equal(whole_arena[part_base : part_base + n], ref_whole[:n])
+        assert torch.equal(srows_arena[part_base : part_base + n], ref_srows[:n])
+        assert torch.equal(indices, ref_indices)
+        assert torch.equal(counts, ref_counts)
+        for p in range(num_producers):
+            assert_same_wire(wires[p], ref_wires[p])

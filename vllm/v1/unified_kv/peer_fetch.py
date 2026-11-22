@@ -1249,6 +1249,79 @@ class PeerFetchSession:
                 "a token-addressed publish_and_map needs staging_rows_out and "
                 "max_staging_rows"
             )
+        dpm = getattr(reservation, "detect_publish_map_args", None)
+        if dpm is not None:
+            dpm_multi_kwargs: dict[str, Any] = {}
+            if reservation.multi_sessions and reservation.producer_slots is not None:
+                dpm_multi_kwargs = dict(
+                    req_producer_slots=reservation.producer_slots,
+                    multi_control_ptrs=[
+                        int(s.control_ptr) for s in reservation.multi_sessions
+                    ],
+                    multi_request_ptrs=[
+                        int(s.request_ptr) for s in reservation.multi_sessions
+                    ],
+                    multi_fetch_seqs=[int(seq) for seq in reservation.multi_fetch_seqs],
+                )
+            tb_kwargs: dict[str, Any] = {}
+            tb_args = dpm["token_buffer_args"]
+            if tb_args is not None:
+                tb_kwargs = dict(
+                    tb_tags=tb_args[0],
+                    tb_last=tb_args[1],
+                    tb_score=tb_args[2],
+                    tb_blocks=tb_args[3],
+                    tb_row_ids=tb_args[4],
+                    tb_seq_lens=tb_args[5],
+                    tb_stats=tb_args[6],
+                    tb_layer=int(tb_args[7]),
+                    tb_policy=int(tb_args[8]),
+                    tb_log2_decay=float(tb_args[9]),
+                )
+            self._ext.detect_publish_map(
+                topk_indices,
+                dpm["block_table"],
+                dpm["token_to_req"],
+                is_valid,
+                dpm["mask_out"],
+                dpm["global_out"],
+                dpm["len_out"],
+                self._geometry.storage_block_size,
+                reservation.acc.page_stride,
+                int(dpm["active_pages"]),
+                offsets_out,
+                page_ids_out,
+                total_out,
+                row_masks_out,
+                reservation.full_pages_per_request,
+                whole_pages_out,
+                staging_rows_out,
+                int(max_staging_rows),
+                reservation.prefill_request_ids,
+                reservation.num_requests,
+                reservation.fetch_seq,
+                reservation.layer_index,
+                int(staging_slot_base),
+                self._control_ptr,
+                self._request_ptr,
+                _SLOT_WAIT_ITERS,
+                0,
+                int(max_miss_pages),
+                out_indices,
+                out_counts,
+                cand_out=dpm["candidates"],
+                **tb_kwargs,
+                **dpm_multi_kwargs,
+            )
+            reservation.published = True
+            if not self._in_stream_completion:
+                if self._ordered_events:
+                    self._ext.record_published(
+                        torch._C._cuda_getCurrentRawStream(self._device)
+                    )
+                else:
+                    self._published.record(torch.cuda.current_stream(self._device))
+            return
         acc = reservation.acc
         multi_kwargs: dict[str, Any] = {}
         if reservation.multi_sessions and reservation.producer_slots is not None:

@@ -1204,12 +1204,44 @@ class VllmConfig:
                 "Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out."
             )
 
-        if envs.VLLM_USE_BREAKABLE_CUDAGRAPH:
+        # Models that carry @support_torch_compile (DeepSeek V3.2 / GLM-5.1)
+        # can keep VLLM_COMPILE (Inductor Triton fusion + AllReduceFusionPass)
+        # while BreakableCUDAGraphWrapper handles outer CUDA graph capture with
+        # single-point eager breaks at unified_mla_attention_with_output.
+        # Models without @support_torch_compile (DeepSeek V4, MiniMax M3) must
+        # stay on CompilationMode.NONE.
+        _breakable_supports_compile = (
+            envs.VLLM_BREAKABLE_CUDAGRAPH_COMPILE
+            and self.model_config is not None
+            and any(
+                a in ("DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM")
+                for a in self.model_config.architectures
+            )
+            and not any(
+                a
+                in (
+                    "DeepseekV4ForCausalLM",
+                    "DeepSeekV4MTPModel",
+                    "MiniMaxM3SparseForCausalLM",
+                    "MiniMaxM3SparseForConditionalGeneration",
+                )
+                for a in self.model_config.architectures
+            )
+        )
+
+        if envs.VLLM_USE_BREAKABLE_CUDAGRAPH and not _breakable_supports_compile:
             logger.warning_once(
                 "VLLM_USE_BREAKABLE_CUDAGRAPH is set, disabling vLLM's "
                 "torch.compile pipeline. Equivalent to -cc.mode=none."
             )
             self.compilation_config.mode = CompilationMode.NONE
+        elif envs.VLLM_USE_BREAKABLE_CUDAGRAPH and _breakable_supports_compile:
+            logger.info_once(
+                "VLLM_USE_BREAKABLE_CUDAGRAPH is set with Inductor compilation "
+                "enabled (VLLM_BREAKABLE_CUDAGRAPH_COMPILE=1); piecewise "
+                "CUDAGraphWrapper will be skipped in favor of outer "
+                "BreakableCUDAGraphWrapper."
+            )
 
         if self.compilation_config.backend == "eager" or (
             self.compilation_config.mode is not None

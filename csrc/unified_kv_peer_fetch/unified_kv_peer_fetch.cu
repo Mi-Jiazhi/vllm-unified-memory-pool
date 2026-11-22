@@ -3611,13 +3611,18 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
 //       before NVLink wire writes + system fences + cleanup so the downstream
 //       map kernel executes 100% overlapped on idle SMs.
 // ---------------------------------------------------------------------------
+// Cooperative single-kernel emit + publish for token-rows mode.
+// Template-specialized on (kFastSimple): when kFastSimple==true (no grouping,
+// no widening full_pages<=0, max_miss_pages<=mask_capacity), drops slow-path
+// code and saves registers (eliminating local-memory stack spills).
+template <bool kFastSimple = false>
 __global__ void __launch_bounds__(kFusedPublishThreads)
     ukv_token_rows_fused_publish_kernel(UkvFusedPublishArgs f) {
   constexpr int kWarps = kFusedPublishThreads / 32;
   __shared__ int32_t s_pages[kFusedSmemPages];
   __shared__ unsigned long long s_masks[kFusedSmemPages];
   // Reused across phases:
-  //   Phase 1: widening rank keys
+  //   Phase 1: widening rank keys (when !kFastSimple)
   //   Phase 2 (wire): int32_t s_rows_local[kFusedSmemPages]
   //   Phase 2 (post-release grouping): s_sel_base[512] + s_sel_bits[512]
   __shared__ __align__(16) uint32_t s_keys[kFusedSmemPages];
@@ -3648,7 +3653,8 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
           ? (f.multi_requests[0] != nullptr && f.multi_controls[0] != nullptr)
           : (f.request != nullptr && f.control != nullptr);
   FetchControl* const fault_ctl = multi_prod ? f.multi_controls[0] : f.control;
-  const bool grouping = f.packed != nullptr && f.selected != nullptr;
+  const bool grouping =
+      (!kFastSimple) && (f.packed != nullptr && f.selected != nullptr);
   const unsigned long long full = f.full_mask;
   const int64_t acc_row = static_cast<int64_t>(request) * f.page_stride;
 
@@ -3692,17 +3698,21 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
     if (lane >= offset) {
       inclusive += up;
     }
-    if (grouping) {
-      const int32_t sup = __shfl_up_sync(0xffffffffu, sel_incl, offset);
-      if (lane >= offset) {
-        sel_incl += sup;
+    if constexpr (!kFastSimple) {
+      if (grouping) {
+        const int32_t sup = __shfl_up_sync(0xffffffffu, sel_incl, offset);
+        if (lane >= offset) {
+          sel_incl += sup;
+        }
       }
     }
   }
   if (lane == 31) {
     s_warp_totals[warp] = inclusive;
-    if (grouping) {
-      s_sel_totals[warp] = sel_incl;
+    if constexpr (!kFastSimple) {
+      if (grouping) {
+        s_sel_totals[warp] = sel_incl;
+      }
     }
   }
   __syncthreads();
@@ -3715,9 +3725,11 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
   for (int w = 0; w < kWarps; ++w) {
     local_cursor += w < warp ? s_warp_totals[w] : 0;
     row_pages += s_warp_totals[w];
-    if (grouping) {
-      sel_local_cursor += w < warp ? s_sel_totals[w] : 0;
-      sel_row_pages += s_sel_totals[w];
+    if constexpr (!kFastSimple) {
+      if (grouping) {
+        sel_local_cursor += w < warp ? s_sel_totals[w] : 0;
+        sel_row_pages += s_sel_totals[w];
+      }
     }
   }
 
@@ -3737,6 +3749,8 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
     }
     __syncthreads();
 
+    int32_t my_whole = 0;
+    int32_t my_part = 0;
     for (int32_t i = threadIdx.x; i < row_pages; i += blockDim.x) {
       const int32_t page = s_pages[i];
       unsigned long long* const cell = f.row_mask_acc + acc_row + page;
@@ -3744,58 +3758,66 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
           f.full_pages < 0 ? full : ukv_ldg_cg_u64(cell);
       *cell = 0ull;
       s_masks[i] = mask;
-      if (f.selected_counts != nullptr && f.full_pages > 0) {
-        s_keys[i] =
-            mask == full
-                ? 0u
-                : (min(ukv_ldg_cg_u32(f.selected_counts + acc_row + page),
-                       0xFFFFu)
-                   << 16) |
-                      (0xFFFFu - static_cast<uint32_t>(i));
-      }
-    }
-    __syncthreads();
-
-    if (f.selected_counts != nullptr && f.full_pages > 0) {
-      const int32_t padded = (row_pages + 3) & ~3;
-      for (int32_t i = row_pages + threadIdx.x; i < padded; i += blockDim.x) {
-        s_keys[i] = 0u;
-      }
-      __syncthreads();
-      bool widen[kFusedSmemPages / kFusedPublishThreads] = {};
-#pragma unroll
-      for (int r = 0; r < kFusedSmemPages / kFusedPublishThreads; ++r) {
-        const int32_t i = threadIdx.x + r * kFusedPublishThreads;
-        const uint32_t mine = i < row_pages ? s_keys[i] : 0u;
-        if (mine == 0u) {
-          continue;
+      if constexpr (kFastSimple) {
+        if (mask == full) {
+          ++my_whole;
+        } else {
+          my_part += __popcll(mask);
         }
-        int rank = 0;
-        for (int32_t j = 0; j < padded && rank < f.full_pages; j += 4) {
-          const uint4 other = *reinterpret_cast<const uint4*>(s_keys + j);
-          rank += (other.x > mine) + (other.y > mine) + (other.z > mine) +
-                  (other.w > mine);
-        }
-        widen[r] = rank < f.full_pages;
-      }
-      __syncthreads();
-#pragma unroll
-      for (int r = 0; r < kFusedSmemPages / kFusedPublishThreads; ++r) {
-        if (widen[r]) {
-          s_masks[threadIdx.x + r * kFusedPublishThreads] = full;
-        }
-      }
-      __syncthreads();
-    }
-
-    int32_t my_whole = 0;
-    int32_t my_part = 0;
-    for (int32_t i = threadIdx.x; i < row_pages; i += blockDim.x) {
-      const unsigned long long mask = s_masks[i];
-      if (mask == full) {
-        ++my_whole;
       } else {
-        my_part += __popcll(mask);
+        if (f.selected_counts != nullptr && f.full_pages > 0) {
+          s_keys[i] =
+              mask == full
+                  ? 0u
+                  : (min(ukv_ldg_cg_u32(f.selected_counts + acc_row + page),
+                         0xFFFFu)
+                     << 16) |
+                        (0xFFFFu - static_cast<uint32_t>(i));
+        }
+      }
+    }
+    if constexpr (!kFastSimple) {
+      __syncthreads();
+
+      if (f.selected_counts != nullptr && f.full_pages > 0) {
+        const int32_t padded = (row_pages + 3) & ~3;
+        for (int32_t i = row_pages + threadIdx.x; i < padded; i += blockDim.x) {
+          s_keys[i] = 0u;
+        }
+        __syncthreads();
+        bool widen[kFusedSmemPages / kFusedPublishThreads] = {};
+#pragma unroll
+        for (int r = 0; r < kFusedSmemPages / kFusedPublishThreads; ++r) {
+          const int32_t i = threadIdx.x + r * kFusedPublishThreads;
+          const uint32_t mine = i < row_pages ? s_keys[i] : 0u;
+          if (mine == 0u) {
+            continue;
+          }
+          int rank = 0;
+          for (int32_t j = 0; j < padded && rank < f.full_pages; j += 4) {
+            const uint4 other = *reinterpret_cast<const uint4*>(s_keys + j);
+            rank += (other.x > mine) + (other.y > mine) + (other.z > mine) +
+                    (other.w > mine);
+          }
+          widen[r] = rank < f.full_pages;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < kFusedSmemPages / kFusedPublishThreads; ++r) {
+          if (widen[r]) {
+            s_masks[threadIdx.x + r * kFusedPublishThreads] = full;
+          }
+        }
+        __syncthreads();
+      }
+
+      for (int32_t i = threadIdx.x; i < row_pages; i += blockDim.x) {
+        const unsigned long long mask = s_masks[i];
+        if (mask == full) {
+          ++my_whole;
+        } else {
+          my_part += __popcll(mask);
+        }
       }
     }
 #pragma unroll
@@ -3963,146 +3985,150 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
   const int32_t any_unstaged = s_meta[13];
 
   // Rare slow path when any request exceeds kFusedSmemPages (2048 miss pages).
-  if (any_unstaged != 0) {
-    if (!staged) {
-      if (page_ovf) {
-        if (word != 0u && f.row_mask_acc != nullptr) {
-          for (uint32_t rest = word; rest != 0u; rest &= rest - 1u) {
-            f.row_mask_acc[acc_row + threadIdx.x * 32 +
-                           __ffs(static_cast<int>(rest)) - 1] = 0ull;
-          }
-        }
-      } else if (raw_cnt > 0) {
-        if (word != 0u) {
-          int32_t cur = begin + local_cursor;
-          for (uint32_t bits = word; bits != 0u && cur < end; ++cur) {
-            const int32_t page_id = static_cast<int32_t>(threadIdx.x) * 32 +
-                                    __ffs(static_cast<int>(bits)) - 1;
-            bits &= bits - 1u;
-            f.page_ids_out[cur] = page_id;
-            if (grouping && cur < cap) {
-              pk_mis_pages[cur] = page_id;
+  if constexpr (!kFastSimple) {
+    if (any_unstaged != 0) {
+      if (!staged) {
+        if (page_ovf) {
+          if (word != 0u && f.row_mask_acc != nullptr) {
+            for (uint32_t rest = word; rest != 0u; rest &= rest - 1u) {
+              f.row_mask_acc[acc_row + threadIdx.x * 32 +
+                             __ffs(static_cast<int>(rest)) - 1] = 0ull;
             }
           }
-        }
-        __syncthreads();
-        for (int32_t i = threadIdx.x; i < raw_cnt; i += blockDim.x) {
-          const int32_t page = f.page_ids_out[begin + i];
-          unsigned long long* const cell = f.row_mask_acc + acc_row + page;
-          const unsigned long long mask =
-              f.full_pages < 0 ? full : ukv_ldg_cg_u64(cell);
-          *cell = 0ull;
-          if (begin + i < stop) {
-            f.masks_out[begin + i] = mask;
-          }
-        }
-        __syncthreads();
-        if (f.selected_counts != nullptr && f.full_pages > 0 && warp == 0) {
-          for (int k = 0; k < f.full_pages; ++k) {
-            int32_t best = -1;
-            uint32_t best_count = 0;
-            for (int32_t i = lane; i < active_cnt; i += 32) {
-              const unsigned long long mask = f.masks_out[begin + i];
-              if (mask == full) {
-                continue;
-              }
-              const uint32_t selected = ukv_ldg_cg_u32(
-                  f.selected_counts + acc_row + f.page_ids_out[begin + i]);
-              if (best < 0 || selected > best_count) {
-                best = i;
-                best_count = selected;
+        } else if (raw_cnt > 0) {
+          if (word != 0u) {
+            int32_t cur = begin + local_cursor;
+            for (uint32_t bits = word; bits != 0u && cur < end; ++cur) {
+              const int32_t page_id = static_cast<int32_t>(threadIdx.x) * 32 +
+                                      __ffs(static_cast<int>(bits)) - 1;
+              bits &= bits - 1u;
+              f.page_ids_out[cur] = page_id;
+              if (grouping && cur < cap) {
+                pk_mis_pages[cur] = page_id;
               }
             }
-#pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-              const int32_t other = __shfl_xor_sync(0xffffffffu, best, offset);
-              const uint32_t other_count =
-                  __shfl_xor_sync(0xffffffffu, best_count, offset);
-              if (other >= 0 && (best < 0 || other_count > best_count ||
-                                 (other_count == best_count && other < best))) {
-                best = other;
-                best_count = other_count;
+          }
+          __syncthreads();
+          for (int32_t i = threadIdx.x; i < raw_cnt; i += blockDim.x) {
+            const int32_t page = f.page_ids_out[begin + i];
+            unsigned long long* const cell = f.row_mask_acc + acc_row + page;
+            const unsigned long long mask =
+                f.full_pages < 0 ? full : ukv_ldg_cg_u64(cell);
+            *cell = 0ull;
+            if (begin + i < stop) {
+              f.masks_out[begin + i] = mask;
+            }
+          }
+          __syncthreads();
+          if (f.selected_counts != nullptr && f.full_pages > 0 && warp == 0) {
+            for (int k = 0; k < f.full_pages; ++k) {
+              int32_t best = -1;
+              uint32_t best_count = 0;
+              for (int32_t i = lane; i < active_cnt; i += 32) {
+                const unsigned long long mask = f.masks_out[begin + i];
+                if (mask == full) {
+                  continue;
+                }
+                const uint32_t selected = ukv_ldg_cg_u32(
+                    f.selected_counts + acc_row + f.page_ids_out[begin + i]);
+                if (best < 0 || selected > best_count) {
+                  best = i;
+                  best_count = selected;
+                }
               }
-            }
-            if (best < 0) {
-              break;
-            }
-            if (lane == 0) {
-              f.masks_out[begin + best] = full;
-            }
-            __syncwarp();
-          }
-        }
-        __syncthreads();
-        int32_t my_whole = 0;
-        int32_t my_part = 0;
-        for (int32_t i = threadIdx.x; i < active_cnt; i += blockDim.x) {
-          const unsigned long long mask = f.masks_out[begin + i];
-          const uint8_t is_whole = mask == full ? 1 : 0;
-          f.whole_out[begin + i] = is_whole;
-          if (grouping && begin + i < f.packed_flag_len) {
-            pk_flags[begin + i] = is_whole;
-          }
-          if (is_whole) {
-            ++my_whole;
-          } else {
-            my_part += __popcll(mask);
-          }
-        }
 #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-          my_whole += __shfl_xor_sync(0xffffffffu, my_whole, offset);
-          my_part += __shfl_xor_sync(0xffffffffu, my_part, offset);
-        }
-        if (lane == 0) {
-          s_whole_totals[warp] = my_whole;
-          s_part_totals[warp] = my_part;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-          int32_t rw = 0;
-          int32_t rpt = 0;
-#pragma unroll
-          for (int w = 0; w < kWarps; ++w) {
-            rw += s_whole_totals[w];
-            rpt += s_part_totals[w];
+              for (int offset = 16; offset > 0; offset >>= 1) {
+                const int32_t other =
+                    __shfl_xor_sync(0xffffffffu, best, offset);
+                const uint32_t other_count =
+                    __shfl_xor_sync(0xffffffffu, best_count, offset);
+                if (other >= 0 &&
+                    (best < 0 || other_count > best_count ||
+                     (other_count == best_count && other < best))) {
+                  best = other;
+                  best_count = other_count;
+                }
+              }
+              if (best < 0) {
+                break;
+              }
+              if (lane == 0) {
+                f.masks_out[begin + best] = full;
+              }
+              __syncwarp();
+            }
           }
-          f.stage_scratch[kStageWholeOff + request] = rw;
-          f.stage_scratch[kStagePartOff + request] = rpt;
+          __syncthreads();
+          int32_t my_whole = 0;
+          int32_t my_part = 0;
+          for (int32_t i = threadIdx.x; i < active_cnt; i += blockDim.x) {
+            const unsigned long long mask = f.masks_out[begin + i];
+            const uint8_t is_whole = mask == full ? 1 : 0;
+            f.whole_out[begin + i] = is_whole;
+            if (grouping && begin + i < f.packed_flag_len) {
+              pk_flags[begin + i] = is_whole;
+            }
+            if (is_whole) {
+              ++my_whole;
+            } else {
+              my_part += __popcll(mask);
+            }
+          }
+#pragma unroll
+          for (int offset = 16; offset > 0; offset >>= 1) {
+            my_whole += __shfl_xor_sync(0xffffffffu, my_whole, offset);
+            my_part += __shfl_xor_sync(0xffffffffu, my_part, offset);
+          }
+          if (lane == 0) {
+            s_whole_totals[warp] = my_whole;
+            s_part_totals[warp] = my_part;
+          }
+          __syncthreads();
+          if (threadIdx.x == 0) {
+            int32_t rw = 0;
+            int32_t rpt = 0;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) {
+              rw += s_whole_totals[w];
+              rpt += s_part_totals[w];
+            }
+            f.stage_scratch[kStageWholeOff + request] = rw;
+            f.stage_scratch[kStagePartOff + request] = rpt;
+          }
         }
       }
+      grid.sync();
+      if (threadIdx.x == 0) {
+        int32_t wb = 0, wt = 0, pb = 0, pt = 0;
+        for (int r = 0; r < num_requests; ++r) {
+          const int32_t rw = f.stage_scratch[kStageWholeOff + r];
+          const int32_t rpt = f.stage_scratch[kStagePartOff + r];
+          if (r < request) {
+            wb += rw;
+            pb += rpt;
+          }
+          wt += rw;
+          pt += rpt;
+        }
+        const int64_t total_rows =
+            static_cast<int64_t>(wt) * f.storage_block_size + pt;
+        const int32_t rovf =
+            (!page_ovf && total_rows > f.max_staging_rows) ? 1 : 0;
+        if (rovf && request == 0) {
+          ukv_raise_fault(
+              fault_ctl, UKV_FAULT_CAPACITY_OVERFLOW,
+              static_cast<int32_t>(min(total_rows, int64_t{INT32_MAX})));
+        }
+        s_meta[0] = wb;
+        s_meta[1] = wt;
+        s_meta[2] = pb;
+        s_meta[3] = pt;
+        s_meta[5] = rovf;
+        s_meta[11] = (page_ovf || rovf) ? 1 : 0;
+      }
+      __syncthreads();
     }
-    grid.sync();
-    if (threadIdx.x == 0) {
-      int32_t wb = 0, wt = 0, pb = 0, pt = 0;
-      for (int r = 0; r < num_requests; ++r) {
-        const int32_t rw = f.stage_scratch[kStageWholeOff + r];
-        const int32_t rpt = f.stage_scratch[kStagePartOff + r];
-        if (r < request) {
-          wb += rw;
-          pb += rpt;
-        }
-        wt += rw;
-        pt += rpt;
-      }
-      const int64_t total_rows =
-          static_cast<int64_t>(wt) * f.storage_block_size + pt;
-      const int32_t rovf =
-          (!page_ovf && total_rows > f.max_staging_rows) ? 1 : 0;
-      if (rovf && request == 0) {
-        ukv_raise_fault(
-            fault_ctl, UKV_FAULT_CAPACITY_OVERFLOW,
-            static_cast<int32_t>(min(total_rows, int64_t{INT32_MAX})));
-      }
-      s_meta[0] = wb;
-      s_meta[1] = wt;
-      s_meta[2] = pb;
-      s_meta[3] = pt;
-      s_meta[5] = rovf;
-      s_meta[11] = (page_ovf || rovf) ? 1 : 0;
-    }
-    __syncthreads();
-  }
+  }  // if constexpr (!kFastSimple)
 
   const int32_t whole_before = s_meta[0];
   const int32_t whole_total = s_meta[1];
@@ -4289,19 +4315,26 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
     }
   }
 
-  // System-scope wire release on the last CTA via f.sync.
+  // System-scope wire release: since all FetchRequest/FetchControl blocks live
+  // on the decode GPU, a single grid.sync() guarantees every CTA's wire stores
+  // are visible in local L2, replacing N per-CTA __threadfence_system() +
+  // atomic barrier with one grid.sync() + one __threadfence_system() + parallel
+  // st.release.sys across producers on block 0.
   __syncthreads();
   if (threadIdx.x == 0) {
-    if (wrote_wire) {
-      __threadfence_system();
-    }
     const bool vetoed = (s_meta[11] != 0) && !page_ovf && !rows_ovf;
-    const uint32_t mine = 1u + (vetoed ? kFusedVeto : 0u);
-    const uint32_t prior = ukv_acq_rel_add_u32(f.sync, mine);
-    const bool last =
-        (prior & (kFusedVeto - 1u)) == static_cast<uint32_t>(num_requests - 1);
-    if (last) {
-      if (publish && !page_ovf && !rows_ovf && (prior + mine) < kFusedVeto) {
+    f.stage_scratch[kStageUnstagedOff + request] = vetoed ? 1 : 0;
+  }
+  grid.sync();
+
+  if (request == 0 && publish && !page_ovf && !rows_ovf) {
+    if (threadIdx.x == 0) {
+      int32_t any_veto = 0;
+      for (int r = 0; r < num_requests; ++r) {
+        any_veto |= f.stage_scratch[kStageUnstagedOff + r];
+      }
+      s_meta[11] = any_veto;
+      if (any_veto == 0) {
         if (multi_prod) {
           for (int p = 0; p < f.num_producers; ++p) {
             if (s_p_page_off[p] > 0 && f.multi_requests[p] != nullptr &&
@@ -4313,24 +4346,30 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
               req_p->staging_slot_base = f.staging_slot_base;
             }
           }
-          __threadfence_system();
-          for (int p = 0; p < f.num_producers; ++p) {
-            if (s_p_page_off[p] > 0 && f.multi_controls[p] != nullptr) {
-              ukv_release_store_u32(&f.multi_controls[p]->request_ready, 1u);
-            }
-          }
-          ukv_debug_stamp(f.debug_ts, 9);
         } else {
           f.request->request_count = static_cast<uint32_t>(num_requests);
           f.request->layer_index = f.layer_index;
           f.request->fetch_seq = f.fetch_seq;
           f.request->staging_slot_base = f.staging_slot_base;
-          __threadfence_system();
-          ukv_release_store_u32(&f.control->request_ready, 1u);
-          ukv_debug_stamp(f.debug_ts, 9);
         }
+        __threadfence_system();
       }
-      f.sync[0] = 0u;
+    }
+    __syncthreads();
+    if (s_meta[11] == 0) {
+      if (multi_prod) {
+        if (static_cast<int>(threadIdx.x) < f.num_producers) {
+          const int p = static_cast<int>(threadIdx.x);
+          if (s_p_page_off[p] > 0 && f.multi_controls[p] != nullptr) {
+            ukv_release_store_u32(&f.multi_controls[p]->request_ready, 1u);
+          }
+        }
+      } else if (threadIdx.x == 0) {
+        ukv_release_store_u32(&f.control->request_ready, 1u);
+      }
+      if (threadIdx.x == 0) {
+        ukv_debug_stamp(f.debug_ts, 9);
+      }
     }
   }
 
@@ -4340,49 +4379,976 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
     row_bits[threadIdx.x] = 0u;
   }
 
-  if (grouping) {
-    if (static_cast<int>(threadIdx.x) < scan_words) {
-      sel_row[threadIdx.x] = 0u;
-    }
-    // s_keys is now free (after the __syncthreads() following wire scatter).
-    uint32_t* const s_sel_base = s_keys;
-    uint32_t* const s_sel_bits = s_keys + UKV_BITMAP_WORDS_PER_REQUEST;
-    if (static_cast<int>(threadIdx.x) < scan_words) {
-      s_sel_base[threadIdx.x] =
-          static_cast<uint32_t>(sel_begin + sel_local_cursor);
-      s_sel_bits[threadIdx.x] = sel_word;
-    }
-    __syncthreads();
-    const bool sel_overflow = sel_total > cap;
-    if (!sel_overflow) {
-      for (int p = threadIdx.x; p < scan_pages; p += blockDim.x) {
-        const uint32_t bits = s_sel_bits[p >> 5];
-        const uint32_t bit = 1u << (p & 31);
-        if ((bits & bit) == 0u) {
-          continue;
-        }
-        const int32_t slot = static_cast<int32_t>(s_sel_base[p >> 5]) +
-                             __popc(bits & (bit - 1u));
-        if (slot < cap) {
-          pk_sel_pages[slot] = p;
-          if (pk_counts != nullptr) {
-            pk_counts[slot] = static_cast<int32_t>(
-                ukv_ldg_cg_u32(f.selected_counts + acc_row + p));
+  if constexpr (!kFastSimple) {
+    if (grouping) {
+      if (static_cast<int>(threadIdx.x) < scan_words) {
+        sel_row[threadIdx.x] = 0u;
+      }
+      // s_keys is now free (after the __syncthreads() following wire scatter).
+      uint32_t* const s_sel_base = s_keys;
+      uint32_t* const s_sel_bits = s_keys + UKV_BITMAP_WORDS_PER_REQUEST;
+      if (static_cast<int>(threadIdx.x) < scan_words) {
+        s_sel_base[threadIdx.x] =
+            static_cast<uint32_t>(sel_begin + sel_local_cursor);
+        s_sel_bits[threadIdx.x] = sel_word;
+      }
+      __syncthreads();
+      const bool sel_overflow = sel_total > cap;
+      if (!sel_overflow) {
+        for (int p = threadIdx.x; p < scan_pages; p += blockDim.x) {
+          const uint32_t bits = s_sel_bits[p >> 5];
+          const uint32_t bit = 1u << (p & 31);
+          if ((bits & bit) == 0u) {
+            continue;
+          }
+          const int32_t slot = static_cast<int32_t>(s_sel_base[p >> 5]) +
+                               __popc(bits & (bit - 1u));
+          if (slot < cap) {
+            pk_sel_pages[slot] = p;
+            if (pk_counts != nullptr) {
+              pk_counts[slot] = static_cast<int32_t>(
+                  ukv_ldg_cg_u32(f.selected_counts + acc_row + p));
+            }
           }
         }
       }
+      if (threadIdx.x == 0) {
+        pk_sel_off[request] = sel_overflow ? 0 : sel_begin;
+        if (request == num_requests - 1) {
+          pk_sel_off[num_requests] =
+              sel_overflow ? 0 : sel_begin + sel_row_pages;
+        }
+      }
     }
-    if (threadIdx.x == 0) {
-      pk_sel_off[request] = sel_overflow ? 0 : sel_begin;
-      if (request == num_requests - 1) {
-        pk_sel_off[num_requests] = sel_overflow ? 0 : sel_begin + sel_row_pages;
+    if (f.selected_counts != nullptr) {
+      __syncthreads();
+      for (int p = threadIdx.x; p < scan_pages; p += blockDim.x) {
+        f.selected_counts[acc_row + p] = 0u;
       }
     }
   }
-  if (f.selected_counts != nullptr) {
+}
+
+// ---------------------------------------------------------------------------
+// Route A: Single-kernel cooperative detect + publish + O(1) map for
+// token-rows decode (page_block == 16, bitmask_only, !grouping, full_pages<=0).
+//
+// Replaces the 3-kernel chain (ukv_detect_mark_bitmask +
+// ukv_token_rows_fused_publish + ukv_map_staging_token_indices_row) with ONE
+// cooperative <<<num_requests, 512>>> launch:
+//   - Zero global bitmap / row_mask_acc traffic (16-bit per-page masks stay
+//     in on-chip dynamic SMEM: active_pages * 2B + active_words * 4B).
+//   - 1-row-per-request (or contiguous MTP rows_per_req) handled per CTA.
+//   - Wire scatter + single grid.sync() + 1x __threadfence_system() + parallel
+//     st.release.sys across producers fires Producer TMA ~15-20 us earlier.
+//   - O(1) staging map via on-chip s_page_row_base[] + global_out compaction
+//     run completely inside Producer TMA flight shadow (no binary search!).
+// ---------------------------------------------------------------------------
+
+constexpr int kDpmThreads = 512;
+constexpr int kDpmWarps = kDpmThreads / 32;
+constexpr int kDpmMaxSmemPages = 16384;
+constexpr int kDpmMaxCompactPages = 2048;
+
+constexpr int kDpmStatRemoteTokens = 0;
+constexpr int kDpmStatHits = 1;
+constexpr int kDpmStatDetectRows = 6;
+constexpr int kDpmNumStats = 8;
+
+struct UkvDetectPublishMapArgs {
+  // Detect + optional tokbuf inputs/outputs
+  const int32_t* topk;
+  const int32_t* block_table;
+  const int32_t* token_to_req;
+  const uint8_t* is_valid;
+  uint8_t* mask_out;    // [tokens, width] uint8 (same buffer as bool is_remote)
+  int32_t* global_out;  // [tokens, width] int32
+  int32_t* len_out;     // [tokens] int32
+  int32_t* cand_out;    // [tokens, width] int32 or null
+  int width;
+  int max_pages;
+  int64_t block_table_stride;
+  int64_t topk_stride;
+  // Tokbuf (when kTokbuf == true)
+  int32_t* tb_tags;
+  int32_t* tb_last;
+  float* tb_score;
+  const int32_t* tb_blocks;
+  const int32_t* tb_row_ids;
+  const int32_t* tb_seq_lens;
+  unsigned long long* tb_stats;
+  int tb_layer;
+  int tb_num_layers;
+  int tb_slots;
+  int tb_blocks_per_id;
+  int tb_hash_bits;
+  int tb_policy;
+  float tb_log2_decay;
+  // Publish & map
+  int num_requests;
+  int num_tokens;
+  int page_stride;
+  int active_pages;  // <= kDpmMaxSmemPages, multiple of 32
+  int full_pages;    // <= 0 (0: partial masks, -1: full mask)
+  int32_t* offsets_out;
+  int32_t* page_ids_out;
+  int32_t* total_out;
+  unsigned long long* masks_out;
+  uint8_t* whole_out;
+  int64_t mask_capacity;
+  int32_t* rows_out;
+  int64_t max_staging_rows;
+  const uint64_t* prefill_request_ids;
+  FetchRequest* request;
+  FetchControl* control;
+  uint64_t* debug_ts;
+  uint32_t fetch_seq;
+  uint32_t layer_index;
+  uint32_t staging_slot_base;
+  int max_miss_pages;
+  int slot_wait_iters;
+  int32_t* staging_token_indices;
+  int32_t* staging_token_counts;
+  int num_producers;
+  const int32_t* req_producer_slots;
+  FetchRequest* multi_requests[UKV_MAX_PRODUCERS];
+  FetchControl* multi_controls[UKV_MAX_PRODUCERS];
+  uint32_t multi_fetch_seqs[UKV_MAX_PRODUCERS];
+  int32_t* stage_scratch;
+};
+
+__device__ __forceinline__ uint32_t ukv_dpm_tokbuf_hash(int32_t token,
+                                                        int bits) {
+  return (static_cast<uint32_t>(token) * 2654435761u) >> (32 - bits);
+}
+
+__device__ __forceinline__ float ukv_dpm_tokbuf_decayed(float score,
+                                                        int32_t last,
+                                                        int32_t now,
+                                                        float log2_decay) {
+  const int32_t age = max(now - last, 0);
+  return score * exp2f(log2_decay * static_cast<float>(age));
+}
+
+template <bool kTokbuf>
+__global__ void __launch_bounds__(kDpmThreads)
+    ukv_detect_publish_map_p16_kernel(UkvDetectPublishMapArgs a) {
+  constexpr int kPageBlock = 16;
+  constexpr uint32_t kFullMask16 = 0xFFFFu;
+  constexpr int32_t kUnselected = -1;
+  constexpr int kMaxPerThread = 4;  // 512 * 4 = 2048
+
+  extern __shared__ __align__(16) unsigned char s_dyn[];
+
+  // Static SMEM: compact page list + masks + rows + small reductions (~16.5 KB)
+  __shared__ int32_t s_pages[kDpmMaxCompactPages];
+  __shared__ uint16_t s_masks16[kDpmMaxCompactPages];
+  __shared__ int32_t s_rows_local[kDpmMaxCompactPages];
+  __shared__ uint32_t s_bits[UKV_BITMAP_WORDS_PER_REQUEST];
+  __shared__ int32_t s_warp_counts[kDpmWarps];
+  __shared__ int32_t s_whole_totals[kDpmWarps];
+  __shared__ int32_t s_part_totals[kDpmWarps];
+  __shared__ int32_t s_p_req_cnt[UKV_MAX_PRODUCERS];
+  __shared__ int32_t s_p_page_off[UKV_MAX_PRODUCERS];
+  // [0]:whole_before [1]:whole_total [2]:part_before [3]:part_total
+  // [4]:page_ovf [5]:rows_ovf [6]:begin [7]:end
+  // [8]:my_prod [9]:my_pr [10]:my_p_base [11]:skip_wire [12]:total
+  __shared__ int32_t s_meta[16];
+
+  const int request = blockIdx.x;
+  const int num_requests = a.num_requests;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int active_pages = a.active_pages;
+  const int active_words = active_pages >> 5;
+  const bool multi_prod =
+      (a.num_producers > 1 && a.req_producer_slots != nullptr);
+  const bool publish =
+      multi_prod
+          ? (a.multi_requests[0] != nullptr && a.multi_controls[0] != nullptr)
+          : (a.request != nullptr && a.control != nullptr);
+  FetchControl* const fault_ctl = multi_prod ? a.multi_controls[0] : a.control;
+
+  // Dynamic SMEM layout:
+  //   Phase 1 (Detect):
+  //     [0 .. active_pages * 2):            uint16_t
+  //     s_row_masks16[active_pages]
+  //       (stored as uint32_t pairs, atomicOr on half-word via shift
+  //       (page&1)<<4!
+  //        Cuts SMEM by 2x -> 9 KB for 72K context, 25 KB for 202K context!)
+  //     (when kTokbuf) aligned after that:  int32_t s_hash_keys[hash_size]
+  //                                         int16_t s_hash_vals[hash_size]
+  //   Phase 3 (O(1) Map):
+  //     s_row_masks16[active_pages] is overwritten with uint16_t compact pos
+  //     `i` in [0, row_pages <= 2048). Since row_pages <= 2048 < 65535, each
+  //     page's compact position fits in uint16_t!
+  //     Note: s_row_masks16[page] writes are disjoint per page in Phase 2
+  //     (each s_pages[i] is unique) AND since multiple threads might write
+  //     even/odd halves of the same uint32 word, Phase 2 reads masks first,
+  //     syncs, then writes uint16_t s_page_pos[page] = i directly (16-bit
+  //     aligned store in SMEM is safe with no read-modify-write hazard!).
+  uint32_t* const s_row_masks_u32 = reinterpret_cast<uint32_t*>(s_dyn);
+  uint16_t* const s_row_masks_u16 = reinterpret_cast<uint16_t*>(s_dyn);
+  const int row_mask_u32_words = (active_pages + 1) >> 1;
+  const int hash_size = kTokbuf ? (1 << a.tb_hash_bits) : 0;
+  int32_t* const s_hash_keys =
+      kTokbuf ? reinterpret_cast<int32_t*>(s_row_masks_u32 + row_mask_u32_words)
+              : nullptr;
+  int16_t* const s_hash_vals =
+      kTokbuf ? reinterpret_cast<int16_t*>(s_hash_keys + hash_size) : nullptr;
+
+  // Phase 0: early non-blocking acquire slot probe overlapped with SMEM init.
+  uint32_t slot_probe = 1u;
+  const int32_t my_prod_early = multi_prod ? a.req_producer_slots[request] : -1;
+  if (publish && threadIdx.x == 0) {
+    if (multi_prod) {
+      if (my_prod_early >= 0 && my_prod_early < a.num_producers &&
+          a.multi_controls[my_prod_early] != nullptr) {
+        slot_probe = ukv_acquire_load_u32(
+            &a.multi_controls[my_prod_early]->request_ready);
+      } else {
+        slot_probe = 0u;
+      }
+    } else {
+      slot_probe = ukv_acquire_load_u32(&a.control->request_ready);
+    }
+  }
+
+  // Zero s_bits[active_words] and packed uint16 s_row_masks (4x fewer bytes
+  // than int64 global row_mask_acc, 2x smaller than uint32 SMEM).
+  if (static_cast<int>(threadIdx.x) < active_words) {
+    s_bits[threadIdx.x] = 0u;
+  }
+  {
+    const int vec4_cnt = row_mask_u32_words >> 2;
+    uint4* const rm4 = reinterpret_cast<uint4*>(s_row_masks_u32);
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    for (int i = threadIdx.x; i < vec4_cnt; i += kDpmThreads) {
+      rm4[i] = zero4;
+    }
+  }
+
+  // Row index for 1-row-per-request (token_to_req[row] == request, row ==
+  // request).
+  const int row = request;
+  const bool row_valid = (row < a.num_tokens) && (a.is_valid[row] != 0);
+  const int32_t req = row_valid ? a.token_to_req[row] : 0;
+
+  int buffer_id = -1;
+  int32_t now = 0;
+  int64_t entry_base = 0;
+  if constexpr (kTokbuf) {
+    if (row_valid) {
+      buffer_id = a.tb_row_ids[req];
+    }
+    if (buffer_id >= 0) {
+      now = a.tb_seq_lens[req];
+      entry_base =
+          (static_cast<int64_t>(buffer_id) * a.tb_num_layers + a.tb_layer) *
+          a.tb_slots;
+      for (int i = threadIdx.x; i < hash_size; i += kDpmThreads) {
+        s_hash_keys[i] = -1;
+      }
+    }
+  }
+  __syncthreads();
+
+  if constexpr (kTokbuf) {
+    if (buffer_id >= 0) {
+      for (int slot = threadIdx.x; slot < a.tb_slots; slot += kDpmThreads) {
+        const int32_t token = a.tb_tags[entry_base + slot];
+        if (token < 0) {
+          continue;
+        }
+        uint32_t h = ukv_dpm_tokbuf_hash(token, a.tb_hash_bits);
+        while (true) {
+          const int32_t prev = atomicCAS(&s_hash_keys[h], -1, token);
+          if (prev == -1) {
+            s_hash_vals[h] = static_cast<int16_t>(slot);
+            break;
+          }
+          if (prev == token) {
+            break;
+          }
+          h = (h + 1) & (hash_size - 1);
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  // Phase 1: Detect + on-chip Mark (zero global bitmap / row_mask_acc I/O!)
+  const int width = a.width;
+  const int cols_per_thread = (width + kDpmThreads - 1) / kDpmThreads;
+  const int col_begin = static_cast<int>(threadIdx.x) * cols_per_thread;
+  const int col_end = min(col_begin + cols_per_thread, width);
+  const int64_t row_base = static_cast<int64_t>(row) * a.topk_stride;
+  const int64_t bt_row = static_cast<int64_t>(req) * a.block_table_stride;
+
+  const bool vec4 = (cols_per_thread == 4) && (col_begin + 4 <= width) &&
+                    ((a.topk_stride & 3) == 0) &&
+                    ((reinterpret_cast<uintptr_t>(a.topk) & 15) == 0);
+  int32_t t_vals[kMaxPerThread];
+  if (vec4) {
+    const int4 loaded =
+        *reinterpret_cast<const int4*>(a.topk + row_base + col_begin);
+    t_vals[0] = loaded.x;
+    t_vals[1] = loaded.y;
+    t_vals[2] = loaded.z;
+    t_vals[3] = loaded.w;
+  } else {
+#pragma unroll
+    for (int i = 0; i < kMaxPerThread; ++i) {
+      const int c = col_begin + i;
+      t_vals[i] =
+          (i < cols_per_thread && c < col_end) ? a.topk[row_base + c] : -1;
+    }
+  }
+
+  const bool vec4_mask =
+      vec4 && ((reinterpret_cast<uintptr_t>(a.mask_out) & 3) == 0);
+  uint32_t mask_pack = 0u;
+
+  int32_t local_slots[kMaxPerThread];
+  uint8_t keep_local[kMaxPerThread];
+  uint8_t keep_remote[kMaxPerThread];
+  int32_t local_cnt = 0;
+  int32_t remote_seen = 0;
+  int32_t hits = 0;
+
+#pragma unroll
+  for (int i = 0; i < kMaxPerThread; ++i) {
+    keep_local[i] = 0;
+    keep_remote[i] = 0;
+    local_slots[i] = kUnselected;
+    const int c = col_begin + i;
+    if (i >= cols_per_thread || c >= col_end) {
+      continue;
+    }
+    const int32_t t = t_vals[i];
+    const bool valid = row_valid && (t >= 0);
+    const int32_t page = valid ? (t >> 4) : kUnselected;
+    const int32_t t_off = valid ? (t & 15) : 0;
+    const int32_t clamped = min(max(page, 0), a.max_pages - 1);
+    const int32_t block = valid ? a.block_table[bt_row + clamped] : 0;
+    bool remote = valid && (block < 0);
+    int32_t slot = (block << 4) + t_off;
+
+    if constexpr (kTokbuf) {
+      if (remote && buffer_id >= 0) {
+        ++remote_seen;
+        uint32_t h = ukv_dpm_tokbuf_hash(t, a.tb_hash_bits);
+        int hit = -1;
+        for (int n = 0; n < hash_size; ++n) {
+          const int32_t key = s_hash_keys[h];
+          if (key == t) {
+            hit = s_hash_vals[h];
+            break;
+          }
+          if (key == -1) {
+            break;
+          }
+          h = (h + 1) & (hash_size - 1);
+        }
+        if (hit >= 0) {
+          ++hits;
+          remote = false;
+          const int32_t tb_blk =
+              a.tb_blocks[static_cast<int64_t>(buffer_id) * a.tb_blocks_per_id +
+                          (hit >> 4)];
+          slot = (tb_blk << 4) + (hit & 15);
+          const int64_t entry = entry_base + hit;
+          if (a.tb_policy == 1) {  // kPolicyLrfu
+            const int32_t prev = atomicExch(&a.tb_last[entry], now);
+            if (prev != now) {
+              a.tb_score[entry] =
+                  ukv_dpm_tokbuf_decayed(a.tb_score[entry], prev, now,
+                                         a.tb_log2_decay) +
+                  1.0f;
+            }
+          } else {
+            a.tb_last[entry] = now;
+          }
+        }
+      }
+      if (remote && a.cand_out != nullptr) {
+        a.cand_out[row_base + c] = t;
+      }
+    }
+
+    if (valid && remote) {
+      if (page >= a.page_stride || page >= active_pages) {
+        ukv_raise_fault(fault_ctl, UKV_FAULT_CAPACITY_OVERFLOW, page);
+      } else {
+        atomicOr(&s_bits[page >> 5], 1u << (page & 31));
+        atomicOr(&s_row_masks_u32[page >> 1],
+                 1u << (t_off + ((page & 1) << 4)));
+        keep_remote[i] = 1;
+      }
+    }
+
+    if (vec4_mask) {
+      mask_pack |= (remote ? 1u : 0u) << (i * 8);
+    } else {
+      a.mask_out[row_base + c] = remote ? 1 : 0;
+    }
+
+    if (valid && !remote) {
+      keep_local[i] = 1;
+      local_slots[i] = slot;
+      ++local_cnt;
+    }
+  }
+  if (vec4_mask) {
+    *reinterpret_cast<uint32_t*>(a.mask_out + row_base + col_begin) = mask_pack;
+  }
+
+  __syncthreads();
+
+  // Phase 2: Compact miss pages from on-chip s_bits[] & s_row_masks32[]
+  const uint32_t word =
+      static_cast<int>(threadIdx.x) < active_words ? s_bits[threadIdx.x] : 0u;
+  const int32_t w_bit_cnt = __popc(word);
+  int32_t inclusive = w_bit_cnt;
+#pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const int32_t up = __shfl_up_sync(0xffffffffu, inclusive, offset);
+    if (lane >= offset) {
+      inclusive += up;
+    }
+  }
+  if (lane == 31) {
+    s_warp_counts[warp] = inclusive;
+  }
+  __syncthreads();
+
+  int32_t local_cursor = inclusive - w_bit_cnt;
+  int32_t row_pages = 0;
+#pragma unroll
+  for (int w = 0; w < kDpmWarps; ++w) {
+    local_cursor += w < warp ? s_warp_counts[w] : 0;
+    row_pages += s_warp_counts[w];
+  }
+
+  int32_t req_whole = 0;
+  int32_t req_part = 0;
+  if (row_pages > 0) {
+    if (word != 0u) {
+      int32_t cur = local_cursor;
+      for (uint32_t bits = word; bits != 0u; ++cur) {
+        const int32_t page_id = static_cast<int32_t>(threadIdx.x) * 32 +
+                                __ffs(static_cast<int>(bits)) - 1;
+        bits &= bits - 1u;
+        s_pages[cur] = page_id;
+      }
+    }
     __syncthreads();
-    for (int p = threadIdx.x; p < scan_pages; p += blockDim.x) {
-      f.selected_counts[acc_row + p] = 0u;
+
+    int32_t my_whole = 0;
+    int32_t my_part = 0;
+    for (int32_t i = threadIdx.x; i < row_pages; i += kDpmThreads) {
+      const int32_t page = s_pages[i];
+      const uint32_t m16 = (a.full_pages < 0)
+                               ? kFullMask16
+                               : static_cast<uint32_t>(s_row_masks_u16[page]);
+      s_masks16[i] = static_cast<uint16_t>(m16);
+      if (m16 == kFullMask16) {
+        ++my_whole;
+      } else {
+        my_part += __popc(m16);
+      }
+    }
+    __syncthreads();
+    // Overwrite s_row_masks_u16[page] with compact position `i` for O(1) map!
+    // Separate pass after __syncthreads() avoids any read/write race on
+    // adjacent uint16 halves.
+    for (int32_t i = threadIdx.x; i < row_pages; i += kDpmThreads) {
+      s_row_masks_u16[s_pages[i]] = static_cast<uint16_t>(i);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      my_whole += __shfl_xor_sync(0xffffffffu, my_whole, offset);
+      my_part += __shfl_xor_sync(0xffffffffu, my_part, offset);
+    }
+    if (lane == 0) {
+      s_whole_totals[warp] = my_whole;
+      s_part_totals[warp] = my_part;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+      for (int w = 0; w < kDpmWarps; ++w) {
+        req_whole += s_whole_totals[w];
+        req_part += s_part_totals[w];
+      }
+    }
+  }
+
+  if (threadIdx.x == 0) {
+    a.stage_scratch[kStagePagesOff + request] = row_pages;
+    a.stage_scratch[kStageWholeOff + request] = req_whole;
+    a.stage_scratch[kStagePartOff + request] = req_part;
+  }
+
+  // Wait for slot availability AFTER grid.sync() only when slot_probe was
+  // non-zero (overlapped with Phase 1+2 via Phase 0 early probe!).
+  // Wait: checking before grid.sync() could stall if request r has row_pages==0
+  // while another request r2 on the same producer has row_pages>0 (we only
+  // know s_p_page_off[p] > 0 after grid.sync()). So only spin before
+  // grid.sync() for the producer when row_pages > 0; AND after grid.sync(),
+  // if this CTA's row_pages == 0 but s_p_page_off[my_prod] > 0, spin on
+  // my_prod before writing prefill_request_ids/request_page_offsets!
+  int32_t local_slot_veto = 0;
+  if (threadIdx.x == 0 && publish && slot_probe != 0u) {
+    if (multi_prod) {
+      if (row_pages > 0 && my_prod_early >= 0 &&
+          my_prod_early < a.num_producers &&
+          a.multi_controls[my_prod_early] != nullptr) {
+        FetchControl* const ctl = a.multi_controls[my_prod_early];
+        int iters = 0;
+        while (ukv_acquire_load_u32(&ctl->request_ready) != 0u) {
+          if (a.slot_wait_iters > 0 && ++iters > a.slot_wait_iters) {
+            ukv_raise_fault(ctl, UKV_FAULT_DECODE_SLOT_TIMEOUT, iters);
+            local_slot_veto = 1;
+            break;
+          }
+          __nanosleep(64);
+        }
+        slot_probe = 0u;
+      }
+    } else {
+      int iters = 0;
+      while (ukv_acquire_load_u32(&a.control->request_ready) != 0u) {
+        if (a.slot_wait_iters > 0 && ++iters > a.slot_wait_iters) {
+          ukv_raise_fault(a.control, UKV_FAULT_DECODE_SLOT_TIMEOUT, iters);
+          local_slot_veto = 1;
+          break;
+        }
+        __nanosleep(64);
+      }
+      slot_probe = 0u;
+    }
+  }
+  if (threadIdx.x == 0) {
+    a.stage_scratch[kStageUnstagedOff + request] = local_slot_veto;
+  }
+
+  cg::grid_group grid = cg::this_grid();
+  grid.sync();
+
+  if (threadIdx.x == 0) {
+    int32_t scan_begin = 0;
+    int32_t total = 0;
+    int32_t whole_before = 0;
+    int32_t whole_total = 0;
+    int32_t part_before = 0;
+    int32_t part_total = 0;
+    int32_t any_veto = 0;
+    int32_t my_prod = -1;
+    int32_t my_pr = 0;
+    int32_t my_p_base = 0;
+    if (multi_prod) {
+      for (int p = 0; p < a.num_producers; ++p) {
+        s_p_req_cnt[p] = 0;
+        s_p_page_off[p] = 0;
+      }
+    }
+    for (int r = 0; r < num_requests; ++r) {
+      const int32_t rp = a.stage_scratch[kStagePagesOff + r];
+      const int32_t rw = a.stage_scratch[kStageWholeOff + r];
+      const int32_t rpt = a.stage_scratch[kStagePartOff + r];
+      any_veto |= a.stage_scratch[kStageUnstagedOff + r];
+      if (r < request) {
+        scan_begin += rp;
+        whole_before += rw;
+        part_before += rpt;
+      }
+      total += rp;
+      whole_total += rw;
+      part_total += rpt;
+      if (multi_prod) {
+        const int p = a.req_producer_slots[r];
+        if (p >= 0 && p < a.num_producers && a.multi_requests[p] != nullptr) {
+          if (r == request) {
+            my_prod = p;
+            my_pr = s_p_req_cnt[p];
+            my_p_base = s_p_page_off[p];
+          }
+          s_p_req_cnt[p] += 1;
+          s_p_page_off[p] += rp;
+        }
+      }
+    }
+    const int32_t page_ovf = total > a.max_miss_pages ? 1 : 0;
+    const int32_t begin = page_ovf ? 0 : scan_begin;
+    const int32_t end = page_ovf ? 0 : scan_begin + row_pages;
+    if (page_ovf && request == 0) {
+      ukv_raise_fault(fault_ctl, UKV_FAULT_CAPACITY_OVERFLOW, total);
+    }
+    if (!page_ovf && end > a.mask_capacity) {
+      ukv_raise_fault(fault_ctl, UKV_FAULT_CAPACITY_OVERFLOW, end);
+    }
+    a.offsets_out[request] = begin;
+    if (request == num_requests - 1) {
+      a.offsets_out[num_requests] = end;
+    }
+    if (request == 0 && a.total_out != nullptr) {
+      *a.total_out = page_ovf ? 0 : total;
+    }
+    const int64_t total_rows =
+        static_cast<int64_t>(whole_total) * kPageBlock + part_total;
+    const int32_t rows_ovf =
+        (!page_ovf && total_rows > a.max_staging_rows) ? 1 : 0;
+    if (rows_ovf && request == 0) {
+      ukv_raise_fault(
+          fault_ctl, UKV_FAULT_CAPACITY_OVERFLOW,
+          static_cast<int32_t>(min(total_rows, int64_t{INT32_MAX})));
+    }
+    s_meta[0] = whole_before;
+    s_meta[1] = whole_total;
+    s_meta[2] = part_before;
+    s_meta[3] = part_total;
+    s_meta[4] = page_ovf;
+    s_meta[5] = rows_ovf;
+    s_meta[6] = begin;
+    s_meta[7] = end;
+    s_meta[8] = my_prod;
+    s_meta[9] = my_pr;
+    s_meta[10] = my_p_base;
+    s_meta[11] = (page_ovf || rows_ovf || any_veto) ? 1 : 0;
+    s_meta[12] = total;
+    s_meta[13] = s_meta[11];  // grid-uniform early skip flag for wire sync
+  }
+  __syncthreads();
+
+  const int32_t whole_before = s_meta[0];
+  const int32_t whole_total = s_meta[1];
+  const int32_t part_before = s_meta[2];
+  const int32_t page_ovf = s_meta[4];
+  const int32_t begin = s_meta[6];
+  const int32_t end = s_meta[7];
+  const int32_t my_prod = s_meta[8];
+  const int32_t my_pr = s_meta[9];
+  const int32_t my_p_base = s_meta[10];
+  const int32_t raw_cnt = end - begin;
+  const int32_t stop =
+      static_cast<int32_t>(min(static_cast<int64_t>(end), a.mask_capacity));
+  const int32_t active_cnt = max(0, stop - begin);
+
+  // Compute staging_rows into s_rows_local[] BEFORE wire release (fast SMEM
+  // scan)
+  if (!page_ovf && active_cnt > 0) {
+    const int32_t per = (active_cnt + kDpmThreads - 1) / kDpmThreads;
+    const int32_t lo = min(active_cnt, static_cast<int32_t>(threadIdx.x) * per);
+    const int32_t hi = min(active_cnt, lo + per);
+    int32_t w_cnt = 0;
+    int32_t p_cnt = 0;
+    for (int32_t i = lo; i < hi; ++i) {
+      const uint32_t m16 = s_masks16[i];
+      if (m16 == kFullMask16) {
+        ++w_cnt;
+      } else {
+        p_cnt += __popc(m16);
+      }
+    }
+    int32_t w_incl = w_cnt;
+    int32_t p_incl = p_cnt;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const int32_t wu = __shfl_up_sync(0xffffffffu, w_incl, offset);
+      const int32_t pu = __shfl_up_sync(0xffffffffu, p_incl, offset);
+      if (lane >= offset) {
+        w_incl += wu;
+        p_incl += pu;
+      }
+    }
+    if (lane == 31) {
+      s_whole_totals[warp] = w_incl;
+      s_part_totals[warp] = p_incl;
+    }
+    __syncthreads();
+    int32_t w_off = whole_before + (w_incl - w_cnt);
+    int32_t p_off = part_before + (p_incl - p_cnt);
+#pragma unroll
+    for (int w = 0; w < kDpmWarps; ++w) {
+      if (w < warp) {
+        w_off += s_whole_totals[w];
+        p_off += s_part_totals[w];
+      }
+    }
+    const int32_t row_area = whole_total * kPageBlock;
+    for (int32_t i = lo; i < hi; ++i) {
+      int32_t first;
+      const uint32_t m16 = s_masks16[i];
+      if (m16 == kFullMask16) {
+        first = w_off * kPageBlock;
+        ++w_off;
+      } else {
+        first = row_area + p_off;
+        p_off += __popc(m16);
+      }
+      s_rows_local[i] = first;
+    }
+  }
+  // Complete slot wait for any zero-page CTA whose producer HAS misses from
+  // another request (only runs if slot_probe remained non-zero after Phase 2).
+  if (threadIdx.x == 0 && publish && s_meta[11] == 0 && multi_prod &&
+      slot_probe != 0u && my_prod >= 0 && s_p_page_off[my_prod] > 0 &&
+      a.multi_controls[my_prod] != nullptr) {
+    FetchControl* const ctl = a.multi_controls[my_prod];
+    int iters = 0;
+    while (ukv_acquire_load_u32(&ctl->request_ready) != 0u) {
+      if (a.slot_wait_iters > 0 && ++iters > a.slot_wait_iters) {
+        ukv_raise_fault(ctl, UKV_FAULT_DECODE_SLOT_TIMEOUT, iters);
+        s_meta[11] = 1;
+        break;
+      }
+      __nanosleep(64);
+    }
+  }
+  __syncthreads();
+  // Note: if ANY CTA hit a late timeout here, block 0 checks a.stage_scratch
+  // across all CTAs after the wire grid.sync() below before releasing!
+
+  // PRIORITY: Write wire (FetchRequest) FIRST and release Producer TMA ASAP!
+  if (publish && s_meta[11] == 0) {
+    if (multi_prod) {
+      if (my_prod >= 0 && s_p_page_off[my_prod] > 0) {
+        FetchRequest* const req_p = a.multi_requests[my_prod];
+        if (threadIdx.x == 0) {
+          if (my_pr == 0) {
+            req_p->request_page_offsets[0] = 0u;
+          }
+          req_p->prefill_request_ids[my_pr] = a.prefill_request_ids[request];
+          req_p->request_page_offsets[my_pr + 1] =
+              static_cast<uint32_t>(my_p_base + raw_cnt);
+        }
+        for (int32_t i = threadIdx.x; i < raw_cnt; i += kDpmThreads) {
+          const int32_t g_idx = begin + i;
+          const int32_t p_idx = my_p_base + i;
+          req_p->logical_page_ids[p_idx] = static_cast<uint32_t>(s_pages[i]);
+          if (g_idx < a.mask_capacity) {
+            req_p->row_masks[p_idx] =
+                static_cast<unsigned long long>(s_masks16[i]);
+            req_p->staging_rows[p_idx] = static_cast<uint32_t>(s_rows_local[i]);
+          }
+        }
+      }
+    } else {
+      if (threadIdx.x == 0) {
+        a.request->request_page_offsets[request] = static_cast<uint32_t>(begin);
+        if (request == num_requests - 1) {
+          a.request->request_page_offsets[num_requests] =
+              static_cast<uint32_t>(end);
+        }
+        a.request->prefill_request_ids[request] =
+            a.prefill_request_ids[request];
+      }
+      for (int32_t i = threadIdx.x; i < raw_cnt; i += kDpmThreads) {
+        const int32_t g_idx = begin + i;
+        a.request->logical_page_ids[g_idx] = static_cast<uint32_t>(s_pages[i]);
+        if (g_idx < a.mask_capacity) {
+          a.request->row_masks[g_idx] =
+              static_cast<unsigned long long>(s_masks16[i]);
+          a.request->staging_rows[g_idx] =
+              static_cast<uint32_t>(s_rows_local[i]);
+        }
+      }
+    }
+  }
+
+  // Only do the 2nd grid.sync() when actually publishing to wire (uniform
+  // across grid: publish && !page_ovf && !rows_ovf && !early_veto).
+  const bool need_wire_sync = publish && (s_meta[13] == 0);
+  if (need_wire_sync) {
+    if (threadIdx.x == 0) {
+      a.stage_scratch[kStageUnstagedOff + request] = s_meta[11];
+    }
+    grid.sync();
+    if (request == 0) {
+      if (threadIdx.x == 0) {
+        int32_t late_veto = 0;
+        for (int r = 0; r < num_requests; ++r) {
+          late_veto |= a.stage_scratch[kStageUnstagedOff + r];
+        }
+        s_meta[11] = late_veto;
+      }
+      __syncthreads();
+      if (s_meta[11] == 0) {
+        if (multi_prod) {
+          if (static_cast<int>(threadIdx.x) < a.num_producers) {
+            const int p = static_cast<int>(threadIdx.x);
+            if (s_p_page_off[p] > 0 && a.multi_requests[p] != nullptr &&
+                a.multi_controls[p] != nullptr) {
+              FetchRequest* const req_p = a.multi_requests[p];
+              req_p->request_count = static_cast<uint32_t>(s_p_req_cnt[p]);
+              req_p->layer_index = a.layer_index;
+              req_p->fetch_seq = a.multi_fetch_seqs[p];
+              req_p->staging_slot_base = a.staging_slot_base;
+            }
+          }
+          __syncthreads();
+          if (threadIdx.x == 0) {
+            __threadfence_system();
+          }
+          __syncthreads();
+          if (static_cast<int>(threadIdx.x) < a.num_producers) {
+            const int p = static_cast<int>(threadIdx.x);
+            if (s_p_page_off[p] > 0 && a.multi_controls[p] != nullptr) {
+              ukv_release_store_u32(&a.multi_controls[p]->request_ready, 1u);
+            }
+          }
+        } else if (threadIdx.x == 0) {
+          a.request->request_count = static_cast<uint32_t>(num_requests);
+          a.request->layer_index = a.layer_index;
+          a.request->fetch_seq = a.fetch_seq;
+          a.request->staging_slot_base = a.staging_slot_base;
+          __threadfence_system();
+          ukv_release_store_u32(&a.control->request_ready, 1u);
+        }
+        if (threadIdx.x == 0) {
+          ukv_debug_stamp(a.debug_ts, 9);
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // Phase 3 (100% INSIDE Producer TMA flight shadow!):
+  //   1. Write local plan buffers (page_ids_out, masks_out, whole_out,
+  //   rows_out)
+  //   2. O(1) staging map (staging_token_indices, staging_token_counts)
+  //   3. Compact global_out & len_out + tokbuf stats
+  // =========================================================================
+  if (!page_ovf && raw_cnt > 0) {
+    for (int32_t i = threadIdx.x; i < raw_cnt; i += kDpmThreads) {
+      const int32_t g_idx = begin + i;
+      a.page_ids_out[g_idx] = s_pages[i];
+      if (g_idx < stop) {
+        const uint32_t m16 = s_masks16[i];
+        a.masks_out[g_idx] = static_cast<unsigned long long>(m16);
+        a.whole_out[g_idx] = (m16 == kFullMask16) ? 1 : 0;
+        a.rows_out[g_idx] = s_rows_local[i];
+      }
+    }
+  }
+
+  // Map remote tokens in O(1) via s_row_masks32[page] (= compact pos i) ->
+  // s_rows_local[pos] + popc(s_masks16[pos] & ((1u << off) - 1u)), and
+  // compact both global_out (local) and staging_token_indices (remote) with
+  // a single block barrier!
+  int32_t remote_mapped[kMaxPerThread];
+  int32_t remote_cnt = 0;
+  const int32_t slot_row_base =
+      static_cast<int32_t>(a.staging_slot_base) * kPageBlock;
+#pragma unroll
+  for (int i = 0; i < kMaxPerThread; ++i) {
+    remote_mapped[i] = kUnselected;
+    if (keep_remote[i]) {
+      const int32_t t = t_vals[i];
+      const int32_t page = t >> 4;
+      const int32_t off = t & 15;
+      if (page_ovf) {
+        ukv_raise_fault(fault_ctl, UKV_FAULT_PAGE_NOT_IN_PLAN, page);
+        keep_remote[i] = 0;
+      } else {
+        const int32_t pos = static_cast<int32_t>(s_row_masks_u16[page]);
+        if (pos >= active_cnt) {
+          ukv_raise_fault(fault_ctl, UKV_FAULT_PAGE_NOT_IN_PLAN, page);
+          keep_remote[i] = 0;
+        } else {
+          const uint32_t m16 = s_masks16[pos];
+          const int32_t staged_row = __popc(m16 & ((1u << off) - 1u));
+          remote_mapped[i] = slot_row_base + s_rows_local[pos] + staged_row;
+          ++remote_cnt;
+        }
+      }
+    }
+  }
+
+  int32_t loc_incl = local_cnt;
+  int32_t rem_incl = remote_cnt;
+#pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const int32_t lu = __shfl_up_sync(0xffffffffu, loc_incl, offset);
+    const int32_t ru = __shfl_up_sync(0xffffffffu, rem_incl, offset);
+    if (lane >= offset) {
+      loc_incl += lu;
+      rem_incl += ru;
+    }
+  }
+  if (lane == 31) {
+    s_warp_counts[warp] = loc_incl;
+    s_whole_totals[warp] = rem_incl;
+  }
+  if constexpr (kTokbuf) {
+    if (buffer_id >= 0) {
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        remote_seen += __shfl_xor_sync(0xffffffffu, remote_seen, offset);
+        hits += __shfl_xor_sync(0xffffffffu, hits, offset);
+      }
+      if (lane == 0) {
+        s_part_totals[warp] = (remote_seen << 16) | (hits & 0xFFFF);
+      }
+    }
+  }
+  __syncthreads();
+
+  int32_t loc_pos = loc_incl - local_cnt;
+  int32_t loc_total = 0;
+  int32_t rem_pos = rem_incl - remote_cnt;
+  int32_t rem_total = 0;
+#pragma unroll
+  for (int w = 0; w < kDpmWarps; ++w) {
+    const int32_t lv = s_warp_counts[w];
+    const int32_t rv = s_whole_totals[w];
+    loc_pos += w < warp ? lv : 0;
+    loc_total += lv;
+    rem_pos += w < warp ? rv : 0;
+    rem_total += rv;
+  }
+
+  const int64_t map_row_base = static_cast<int64_t>(row) * width;
+#pragma unroll
+  for (int i = 0; i < kMaxPerThread; ++i) {
+    if (keep_local[i]) {
+      a.global_out[row_base + loc_pos] = local_slots[i];
+      ++loc_pos;
+    }
+    if (keep_remote[i]) {
+      a.staging_token_indices[map_row_base + rem_pos] = remote_mapped[i];
+      ++rem_pos;
+    }
+  }
+  for (int c = loc_total + static_cast<int>(threadIdx.x); c < width;
+       c += kDpmThreads) {
+    a.global_out[row_base + c] = kUnselected;
+  }
+  for (int c = rem_total + static_cast<int>(threadIdx.x); c < width;
+       c += kDpmThreads) {
+    a.staging_token_indices[map_row_base + c] = kUnselected;
+  }
+  if (threadIdx.x == 0) {
+    a.len_out[row] = row_valid ? loc_total : 0;
+    a.staging_token_counts[row] = row_valid ? rem_total : 0;
+    if constexpr (kTokbuf) {
+      if (buffer_id >= 0) {
+        int32_t total_remote = 0;
+        int32_t total_hits = 0;
+#pragma unroll
+        for (int w = 0; w < kDpmWarps; ++w) {
+          const int32_t packed = s_part_totals[w];
+          total_remote += packed >> 16;
+          total_hits += packed & 0xFFFF;
+        }
+        unsigned long long* stats = a.tb_stats + a.tb_layer * kDpmNumStats;
+        atomicAdd(&stats[kDpmStatRemoteTokens],
+                  static_cast<unsigned long long>(total_remote));
+        atomicAdd(&stats[kDpmStatHits],
+                  static_cast<unsigned long long>(total_hits));
+        atomicAdd(&stats[kDpmStatDetectRows], 1ull);
+      }
     }
   }
 }
@@ -9129,6 +10095,8 @@ void ukv_map_staging_token_indices_out(
 // map_staging_token_indices_out, publishing when control_ptr and request_ptr
 // are set. The round's accumulators are left clean for the workspace's next
 // round.
+int32_t* ukv_get_stage_scratch(int dev);
+
 void ukv_publish_and_map(
     const torch::Tensor& bitmap,
     const c10::optional<torch::Tensor>& row_mask_acc,
@@ -9369,29 +10337,18 @@ void ukv_publish_and_map(
     if (use_multi_cta && page_stride <= kFusedPublishThreads * 32) {
       int dev = 0;
       CHECK_CUDA(cudaGetDevice(&dev));
-      f.stage_scratch = [&]() -> int32_t* {
-        static std::mutex mu;
-        static std::unordered_map<int, int32_t*> cache;
-        std::lock_guard<std::mutex> lock(mu);
-        auto it = cache.find(dev);
-        if (it != cache.end()) {
-          return it->second;
-        }
-        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-        CHECK_CUDA(cudaThreadExchangeStreamCaptureMode(&mode));
-        int32_t* ptr = nullptr;
-        cudaError_t err = cudaMalloc(
-            &ptr, static_cast<size_t>(kStageScratchSize) * sizeof(int32_t));
-        cudaThreadExchangeStreamCaptureMode(&mode);
-        CHECK_CUDA(err);
-        cache[dev] = ptr;
-        return ptr;
-      }();
-      const int max_coop_ctas = [&]() -> int {
+      f.stage_scratch = ukv_get_stage_scratch(dev);
+      const bool use_fast_simple =
+          (f.packed == nullptr && f.selected == nullptr &&
+           f.selected_counts == nullptr && f.full_pages <= 0 &&
+           num_tokens == static_cast<int>(num_requests) &&
+           topk <= kFusedSmemPages);
+      const int max_coop_ctas = [&](bool fast_simple) -> int {
         static std::mutex mu;
         static std::unordered_map<int, int> cache;
+        const int key = (dev << 1) | (fast_simple ? 1 : 0);
         std::lock_guard<std::mutex> lock(mu);
-        auto it = cache.find(dev);
+        auto it = cache.find(key);
         if (it != cache.end()) {
           return it->second;
         }
@@ -9399,19 +10356,23 @@ void ukv_publish_and_map(
         int num_sms = 0;
         int blocks_per_sm = 0;
         int max_ctas = 0;
+        const void* fn = fast_simple
+                             ? reinterpret_cast<const void*>(
+                                   ukv_token_rows_fused_publish_kernel<true>)
+                             : reinterpret_cast<const void*>(
+                                   ukv_token_rows_fused_publish_kernel<false>);
         if (cudaDeviceGetAttribute(&coop_ok, cudaDevAttrCooperativeLaunch,
                                    dev) == cudaSuccess &&
             coop_ok != 0 &&
             cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount,
                                    dev) == cudaSuccess &&
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &blocks_per_sm, ukv_token_rows_fused_publish_kernel,
-                kFusedPublishThreads, 0) == cudaSuccess) {
+                &blocks_per_sm, fn, kFusedPublishThreads, 0) == cudaSuccess) {
           max_ctas = blocks_per_sm * num_sms;
         }
-        cache[dev] = max_ctas;
+        cache[key] = max_ctas;
         return max_ctas;
-      }();
+      }(use_fast_simple);
       const bool use_coop = ukv_token_rows_coop_fuse_enabled() &&
                             (f.max_miss_pages <= f.mask_capacity) &&
                             (static_cast<int>(num_requests) <= max_coop_ctas);
@@ -9432,8 +10393,13 @@ void ukv_publish_and_map(
         }
         config.attrs = attrs;
         config.numAttrs = n_attrs;
-        CHECK_CUDA(cudaLaunchKernelEx(&config,
-                                      ukv_token_rows_fused_publish_kernel, f));
+        if (use_fast_simple) {
+          CHECK_CUDA(cudaLaunchKernelEx(
+              &config, ukv_token_rows_fused_publish_kernel<true>, f));
+        } else {
+          CHECK_CUDA(cudaLaunchKernelEx(
+              &config, ukv_token_rows_fused_publish_kernel<false>, f));
+        }
       } else {
         ukv_token_rows_emit_kernel<<<static_cast<int>(num_requests),
                                      kFusedPublishThreads, 0, stream>>>(f);
@@ -9458,6 +10424,369 @@ void ukv_publish_and_map(
                                  kFusedPublishThreads, 0, stream>>>(f);
   }
   CHECK_CUDA(cudaGetLastError());
+}
+
+// ---------------------------------------------------------------------------
+// Route A: Single-kernel cooperative detect + publish + O(1) map host wrapper
+// & CUDA Graph node discovery / replay update.
+// ---------------------------------------------------------------------------
+
+int32_t* ukv_get_stage_scratch(int dev) {
+  static std::mutex mu;
+  static std::unordered_map<int, int32_t*> cache;
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = cache.find(dev);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  CHECK_CUDA(cudaThreadExchangeStreamCaptureMode(&mode));
+  int32_t* ptr = nullptr;
+  cudaError_t err = cudaMalloc(
+      &ptr, static_cast<size_t>(kStageScratchSize) * sizeof(int32_t));
+  cudaThreadExchangeStreamCaptureMode(&mode);
+  CHECK_CUDA(err);
+  cache[dev] = ptr;
+  return ptr;
+}
+
+int ukv_dpm_hash_bits_for(int slots) {
+  int bits = 1;
+  while ((1 << bits) < 2 * slots) {
+    ++bits;
+  }
+  return bits;
+}
+
+size_t ukv_dpm_smem_bytes(int active_pages, bool has_tokbuf, int hash_bits) {
+  // Packed uint16_t s_row_masks_u16[active_pages] (multiple of 32 pages ->
+  // multiple of 64 bytes -> 16-byte aligned for uint4 zeroing & int32 hash).
+  size_t bytes = static_cast<size_t>(active_pages) * sizeof(uint16_t);
+  if (has_tokbuf) {
+    bytes += (static_cast<size_t>(1) << hash_bits) *
+             (sizeof(int32_t) + sizeof(int16_t));
+  }
+  return bytes;
+}
+
+int ukv_dpm_max_coop_ctas(int dev, bool has_tokbuf, size_t dyn_smem) {
+  static std::mutex mu;
+  struct Key {
+    int dev;
+    bool tokbuf;
+    size_t smem;
+    bool operator==(const Key& o) const {
+      return dev == o.dev && tokbuf == o.tokbuf && smem == o.smem;
+    }
+  };
+  struct Hash {
+    size_t operator()(const Key& k) const {
+      return (static_cast<size_t>(k.dev) << 33) ^
+             (static_cast<size_t>(k.tokbuf) << 32) ^ k.smem;
+    }
+  };
+  static std::unordered_map<Key, int, Hash> cache;
+  Key key{dev, has_tokbuf, dyn_smem};
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = cache.find(key);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  const void* fn = has_tokbuf ? reinterpret_cast<const void*>(
+                                    ukv_detect_publish_map_p16_kernel<true>)
+                              : reinterpret_cast<const void*>(
+                                    ukv_detect_publish_map_p16_kernel<false>);
+  int coop_ok = 0;
+  int num_sms = 0;
+  int max_smem_limit = 0;
+  int blocks_per_sm = 0;
+  int max_ctas = 0;
+  if (cudaDeviceGetAttribute(&coop_ok, cudaDevAttrCooperativeLaunch, dev) ==
+          cudaSuccess &&
+      coop_ok != 0 &&
+      cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev) ==
+          cudaSuccess &&
+      cudaDeviceGetAttribute(&max_smem_limit,
+                             cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                             dev) == cudaSuccess) {
+    // Allow opt-in dynamic shared memory up to device limit minus static SMEM.
+    // Note: static SMEM is ~24 KB, so even dyn_smem=24-32 KB pushes total
+    // SMEM > 48 KB default limit! Always raise MaxDynamicSharedMemorySize when
+    // dyn_smem > 16 KB (and keep total <= max_smem_limit).
+    static constexpr size_t kStaticSmemHeadroom = 28 * 1024;
+    if (dyn_smem + kStaticSmemHeadroom <= static_cast<size_t>(max_smem_limit)) {
+      if (dyn_smem > 16 * 1024) {
+        cudaFuncSetAttribute(
+            fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(max_smem_limit - kStaticSmemHeadroom));
+      }
+      if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+              &blocks_per_sm, fn, kDpmThreads, dyn_smem) == cudaSuccess) {
+        max_ctas = blocks_per_sm * num_sms;
+      }
+    }
+  }
+  cache[key] = max_ctas;
+  return max_ctas;
+}
+
+bool ukv_can_detect_publish_map(int64_t num_requests, int64_t active_pages,
+                                bool has_tokbuf, int64_t tokbuf_slots) {
+  if (num_requests <= 0 || num_requests > UKV_MAX_BATCH_REQUESTS) {
+    return false;
+  }
+  if (active_pages <= 0 || active_pages > kDpmMaxSmemPages) {
+    return false;
+  }
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    return false;
+  }
+  const int rounded_pages = std::min(
+      kDpmMaxSmemPages, static_cast<int>(((active_pages + 31) / 32) * 32));
+  const int hash_bits =
+      has_tokbuf ? ukv_dpm_hash_bits_for(static_cast<int>(tokbuf_slots)) : 0;
+  const size_t dyn_smem =
+      ukv_dpm_smem_bytes(rounded_pages, has_tokbuf, hash_bits);
+  return static_cast<int>(num_requests) <=
+         ukv_dpm_max_coop_ctas(dev, has_tokbuf, dyn_smem);
+}
+
+void ukv_detect_publish_map(
+    const torch::Tensor& topk_indices, const torch::Tensor& block_table,
+    const torch::Tensor& token_to_req, const torch::Tensor& is_valid,
+    const torch::Tensor& mask_out, const torch::Tensor& global_out,
+    const torch::Tensor& len_out, int64_t storage_block_size,
+    int64_t page_stride, int64_t active_pages, const torch::Tensor& offsets_out,
+    const torch::Tensor& page_ids_out, const torch::Tensor& total_out,
+    const torch::Tensor& row_masks_out, int64_t full_pages_per_request,
+    const torch::Tensor& whole_pages_out, const torch::Tensor& staging_rows_out,
+    int64_t max_staging_rows, const torch::Tensor& prefill_request_ids,
+    int64_t num_requests, int64_t fetch_seq, int64_t layer_index,
+    int64_t staging_slot_base, int64_t control_ptr, int64_t request_ptr,
+    int64_t slot_wait_iters, int64_t debug_ptr, int64_t max_miss_pages,
+    const torch::Tensor& staging_token_indices,
+    const torch::Tensor& staging_token_counts,
+    const c10::optional<torch::Tensor>& cand_out = c10::nullopt,
+    const c10::optional<torch::Tensor>& tb_tags = c10::nullopt,
+    const c10::optional<torch::Tensor>& tb_last = c10::nullopt,
+    const c10::optional<torch::Tensor>& tb_score = c10::nullopt,
+    const c10::optional<torch::Tensor>& tb_blocks = c10::nullopt,
+    const c10::optional<torch::Tensor>& tb_row_ids = c10::nullopt,
+    const c10::optional<torch::Tensor>& tb_seq_lens = c10::nullopt,
+    const c10::optional<torch::Tensor>& tb_stats = c10::nullopt,
+    int64_t tb_layer = 0, int64_t tb_policy = 0, double tb_log2_decay = 0.0,
+    const c10::optional<torch::Tensor>& req_producer_slots = c10::nullopt,
+    const std::vector<int64_t>& multi_control_ptrs = {},
+    const std::vector<int64_t>& multi_request_ptrs = {},
+    const std::vector<int64_t>& multi_fetch_seqs = {}) {
+  TORCH_CHECK(storage_block_size == 16,
+              "detect_publish_map requires storage_block_size == 16");
+  TORCH_CHECK(full_pages_per_request <= 0,
+              "detect_publish_map requires full_pages_per_request <= 0");
+  TORCH_CHECK(num_requests > 0 && num_requests <= UKV_MAX_BATCH_REQUESTS,
+              "invalid num_requests");
+  TORCH_CHECK(topk_indices.is_cuda() && topk_indices.dim() == 2 &&
+                  topk_indices.scalar_type() == torch::kInt32 &&
+                  topk_indices.stride(1) == 1,
+              "topk_indices must be CUDA int32 [tokens, width]");
+  const int num_tokens = static_cast<int>(topk_indices.size(0));
+  const int width = static_cast<int>(topk_indices.size(1));
+  TORCH_CHECK(num_tokens == num_requests,
+              "detect_publish_map requires 1 token row per request");
+  TORCH_CHECK(width > 0 && width <= kDpmThreads * 4,
+              "topk width exceeds detect_publish_map maximum (2048)");
+  TORCH_CHECK(block_table.is_cuda() && block_table.dim() == 2 &&
+                  block_table.scalar_type() == torch::kInt32 &&
+                  block_table.stride(1) == 1,
+              "block_table must be CUDA int32 [reqs, pages]");
+  ukv_check_int32(token_to_req, "token_to_req");
+  TORCH_CHECK(is_valid.is_cuda() && is_valid.is_contiguous() &&
+                  is_valid.element_size() == 1 &&
+                  is_valid.numel() >= num_tokens,
+              "is_valid must be contiguous CUDA 1-byte tensor");
+  TORCH_CHECK(mask_out.is_cuda() && mask_out.is_contiguous() &&
+                  mask_out.element_size() == 1 && mask_out.dim() == 2 &&
+                  mask_out.size(0) >= num_tokens && mask_out.size(1) >= width,
+              "mask_out must be contiguous CUDA 1-byte [tokens, width]");
+  TORCH_CHECK(global_out.is_cuda() && global_out.is_contiguous() &&
+                  global_out.scalar_type() == torch::kInt32 &&
+                  global_out.dim() == 2 && global_out.size(0) >= num_tokens &&
+                  global_out.size(1) >= width,
+              "global_out must be contiguous CUDA int32 [tokens, width]");
+  ukv_check_int32(len_out, "len_out");
+  ukv_check_int32(offsets_out, "offsets_out");
+  ukv_check_int32(page_ids_out, "page_ids_out");
+  ukv_check_int32(total_out, "total_out");
+  ukv_check_int32(staging_rows_out, "staging_rows_out");
+  ukv_check_int32(staging_token_indices, "staging_token_indices");
+  ukv_check_int32(staging_token_counts, "staging_token_counts");
+  TORCH_CHECK(row_masks_out.is_cuda() && row_masks_out.is_contiguous() &&
+                  row_masks_out.scalar_type() == torch::kInt64,
+              "row_masks_out must be contiguous CUDA int64");
+  TORCH_CHECK(whole_pages_out.is_cuda() && whole_pages_out.is_contiguous() &&
+                  whole_pages_out.scalar_type() == torch::kUInt8 &&
+                  whole_pages_out.numel() == row_masks_out.numel(),
+              "whole_pages_out must match row_masks_out");
+  TORCH_CHECK(staging_rows_out.numel() == row_masks_out.numel(),
+              "staging_rows_out must match row_masks_out");
+  TORCH_CHECK(prefill_request_ids.is_cuda() &&
+                  prefill_request_ids.is_contiguous() &&
+                  prefill_request_ids.element_size() == 8 &&
+                  prefill_request_ids.numel() == num_requests,
+              "prefill_request_ids must be contiguous 64-bit CUDA tensor");
+
+  const int rounded_pages =
+      std::min(kDpmMaxSmemPages,
+               std::max(32, static_cast<int>(((active_pages + 31) / 32) * 32)));
+  TORCH_CHECK(rounded_pages <= kDpmMaxSmemPages, "active_pages too large");
+
+  UkvDetectPublishMapArgs a{};
+  a.topk = topk_indices.const_data_ptr<int32_t>();
+  a.block_table = block_table.const_data_ptr<int32_t>();
+  a.token_to_req = token_to_req.const_data_ptr<int32_t>();
+  a.is_valid = reinterpret_cast<const uint8_t*>(is_valid.const_data_ptr());
+  a.mask_out = reinterpret_cast<uint8_t*>(mask_out.data_ptr());
+  a.global_out = global_out.data_ptr<int32_t>();
+  a.len_out = len_out.data_ptr<int32_t>();
+  a.cand_out = cand_out.has_value() ? cand_out->data_ptr<int32_t>() : nullptr;
+  a.width = width;
+  a.max_pages = static_cast<int>(block_table.size(1));
+  a.block_table_stride = block_table.stride(0);
+  a.topk_stride = topk_indices.stride(0);
+
+  const bool has_tokbuf = tb_tags.has_value();
+  if (has_tokbuf) {
+    TORCH_CHECK(tb_last.has_value() && tb_score.has_value() &&
+                    tb_blocks.has_value() && tb_row_ids.has_value() &&
+                    tb_seq_lens.has_value() && tb_stats.has_value(),
+                "all tokbuf tensors must be provided together");
+    const int slots = static_cast<int>(tb_tags->size(2));
+    a.tb_tags = tb_tags->data_ptr<int32_t>();
+    a.tb_last = tb_last->data_ptr<int32_t>();
+    a.tb_score = tb_score->data_ptr<float>();
+    a.tb_blocks = tb_blocks->const_data_ptr<int32_t>();
+    a.tb_row_ids = tb_row_ids->const_data_ptr<int32_t>();
+    a.tb_seq_lens = tb_seq_lens->const_data_ptr<int32_t>();
+    a.tb_stats =
+        reinterpret_cast<unsigned long long*>(tb_stats->data_ptr<int64_t>());
+    a.tb_layer = static_cast<int>(tb_layer);
+    a.tb_num_layers = static_cast<int>(tb_tags->size(1));
+    a.tb_slots = slots;
+    a.tb_blocks_per_id = static_cast<int>(tb_blocks->size(1));
+    a.tb_hash_bits = ukv_dpm_hash_bits_for(slots);
+    a.tb_policy = static_cast<int>(tb_policy);
+    a.tb_log2_decay = static_cast<float>(tb_log2_decay);
+  }
+
+  a.num_requests = static_cast<int>(num_requests);
+  a.num_tokens = num_tokens;
+  a.page_stride = static_cast<int>(page_stride);
+  a.active_pages = rounded_pages;
+  a.full_pages = static_cast<int>(full_pages_per_request);
+  a.offsets_out = offsets_out.data_ptr<int32_t>();
+  a.page_ids_out = page_ids_out.data_ptr<int32_t>();
+  a.total_out = total_out.data_ptr<int32_t>();
+  a.masks_out =
+      reinterpret_cast<unsigned long long*>(row_masks_out.data_ptr<int64_t>());
+  a.whole_out = whole_pages_out.data_ptr<uint8_t>();
+  a.mask_capacity = row_masks_out.numel();
+  a.rows_out = staging_rows_out.data_ptr<int32_t>();
+  a.max_staging_rows = max_staging_rows;
+  a.prefill_request_ids =
+      reinterpret_cast<const uint64_t*>(prefill_request_ids.const_data_ptr());
+  a.request = reinterpret_cast<FetchRequest*>(request_ptr);
+  a.control = reinterpret_cast<FetchControl*>(control_ptr);
+  a.debug_ts = reinterpret_cast<uint64_t*>(debug_ptr);
+  a.fetch_seq = static_cast<uint32_t>(fetch_seq);
+  a.layer_index = static_cast<uint32_t>(layer_index);
+  a.staging_slot_base = static_cast<uint32_t>(staging_slot_base);
+  a.max_miss_pages = static_cast<int>(std::min<int64_t>(
+      {max_miss_pages == 0 ? int64_t{UKV_MAX_MISS_PAGES} : max_miss_pages,
+       int64_t{UKV_MAX_MISS_PAGES}, page_ids_out.numel()}));
+  a.slot_wait_iters = static_cast<int>(slot_wait_iters);
+  a.staging_token_indices = staging_token_indices.data_ptr<int32_t>();
+  a.staging_token_counts = staging_token_counts.data_ptr<int32_t>();
+  a.num_producers = 0;
+  a.req_producer_slots = nullptr;
+  for (int p = 0; p < UKV_MAX_PRODUCERS; ++p) {
+    a.multi_requests[p] = nullptr;
+    a.multi_controls[p] = nullptr;
+    a.multi_fetch_seqs[p] = 0u;
+  }
+  if (!multi_control_ptrs.empty()) {
+    const int n_prod = static_cast<int>(multi_control_ptrs.size());
+    TORCH_CHECK(n_prod >= 1 && n_prod <= UKV_MAX_PRODUCERS &&
+                    static_cast<int>(multi_request_ptrs.size()) == n_prod &&
+                    static_cast<int>(multi_fetch_seqs.size()) == n_prod &&
+                    req_producer_slots.has_value(),
+                "invalid multi-producer arguments for detect_publish_map");
+    a.num_producers = n_prod;
+    a.req_producer_slots = req_producer_slots->const_data_ptr<int32_t>();
+    for (int p = 0; p < n_prod; ++p) {
+      a.multi_controls[p] =
+          reinterpret_cast<FetchControl*>(multi_control_ptrs[p]);
+      a.multi_requests[p] =
+          reinterpret_cast<FetchRequest*>(multi_request_ptrs[p]);
+      a.multi_fetch_seqs[p] = static_cast<uint32_t>(multi_fetch_seqs[p]);
+    }
+    if (a.control == nullptr) {
+      a.control = a.multi_controls[0];
+    }
+  }
+
+  int dev = 0;
+  CHECK_CUDA(cudaGetDevice(&dev));
+  a.stage_scratch = ukv_get_stage_scratch(dev);
+  const size_t dyn_smem =
+      ukv_dpm_smem_bytes(rounded_pages, has_tokbuf, a.tb_hash_bits);
+  const int max_ctas = ukv_dpm_max_coop_ctas(dev, has_tokbuf, dyn_smem);
+  TORCH_CHECK(static_cast<int>(num_requests) <= max_ctas,
+              "detect_publish_map num_requests=", num_requests,
+              " exceeds cooperative limit=", max_ctas);
+
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(static_cast<int>(num_requests));
+  config.blockDim = dim3(kDpmThreads);
+  config.dynamicSmemBytes = dyn_smem;
+  config.stream = at::cuda::getCurrentCUDAStream();
+  cudaLaunchAttribute attrs[1];
+  attrs[0].id = cudaLaunchAttributeCooperative;
+  attrs[0].val.cooperative = 1;
+  config.attrs = attrs;
+  config.numAttrs = 1;
+  if (has_tokbuf) {
+    CHECK_CUDA(cudaLaunchKernelEx(&config,
+                                  ukv_detect_publish_map_p16_kernel<true>, a));
+  } else {
+    CHECK_CUDA(cudaLaunchKernelEx(&config,
+                                  ukv_detect_publish_map_p16_kernel<false>, a));
+  }
+  CHECK_CUDA(cudaGetLastError());
+}
+
+CUfunction ukv_dpm_notb_function() {
+  static CUfunction function = nullptr;
+  if (function == nullptr) {
+    cudaFunction_t handle = nullptr;
+    CHECK_CUDA(cudaGetFuncBySymbol(
+        &handle, reinterpret_cast<const void*>(
+                     ukv_detect_publish_map_p16_kernel<false>)));
+    function = reinterpret_cast<CUfunction>(handle);
+  }
+  return function;
+}
+
+CUfunction ukv_dpm_tb_function() {
+  static CUfunction function = nullptr;
+  if (function == nullptr) {
+    cudaFunction_t handle = nullptr;
+    CHECK_CUDA(cudaGetFuncBySymbol(
+        &handle, reinterpret_cast<const void*>(
+                     ukv_detect_publish_map_p16_kernel<true>)));
+    function = reinterpret_cast<CUfunction>(handle);
+  }
+  return function;
 }
 
 // A captured publish_and_map replays with the arguments of its capture; the
@@ -9517,8 +10846,20 @@ CUfunction ukv_token_rows_fused_function() {
   if (function == nullptr) {
     cudaFunction_t handle = nullptr;
     CHECK_CUDA(cudaGetFuncBySymbol(
-        &handle,
-        reinterpret_cast<const void*>(ukv_token_rows_fused_publish_kernel)));
+        &handle, reinterpret_cast<const void*>(
+                     ukv_token_rows_fused_publish_kernel<false>)));
+    function = reinterpret_cast<CUfunction>(handle);
+  }
+  return function;
+}
+
+CUfunction ukv_token_rows_fused_fast_function() {
+  static CUfunction function = nullptr;
+  if (function == nullptr) {
+    cudaFunction_t handle = nullptr;
+    CHECK_CUDA(cudaGetFuncBySymbol(
+        &handle, reinterpret_cast<const void*>(
+                     ukv_token_rows_fused_publish_kernel<true>)));
     function = reinterpret_cast<CUfunction>(handle);
   }
   return function;
@@ -9552,6 +10893,9 @@ int64_t ukv_fused_publish_node(int64_t graph) {
   const CUfunction target_emit = ukv_token_rows_emit_function();
   const CUfunction target_pub = ukv_token_rows_publish_function();
   const CUfunction target_fused = ukv_token_rows_fused_function();
+  const CUfunction target_fused_fast = ukv_token_rows_fused_fast_function();
+  const CUfunction target_dpm_notb = ukv_dpm_notb_function();
+  const CUfunction target_dpm_tb = ukv_dpm_tb_function();
   int64_t found = 0;
   int64_t found_emit = 0;
   for (cudaGraphNode_t node : nodes) {
@@ -9564,7 +10908,9 @@ int64_t ukv_fused_publish_node(int64_t graph) {
     CHECK_CU(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node),
                                         &params));
     if (params.func == target_page || params.func == target_tok ||
-        params.func == target_pub || params.func == target_fused) {
+        params.func == target_pub || params.func == target_fused ||
+        params.func == target_fused_fast || params.func == target_dpm_notb ||
+        params.func == target_dpm_tb) {
       TORCH_CHECK(found == 0, "the graph holds several publish_and_map nodes");
       found = reinterpret_cast<int64_t>(node);
     } else if (params.func == target_emit) {
@@ -9621,10 +10967,48 @@ void ukv_update_fused_publish(int64_t graph_exec, int64_t node,
   CUDA_KERNEL_NODE_PARAMS params{};
   CHECK_CU(
       cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node), &params));
+  const bool is_dpm = (params.func == ukv_dpm_notb_function() ||
+                       params.func == ukv_dpm_tb_function());
+  if (is_dpm) {
+    TORCH_CHECK(params.kernelParams != nullptr,
+                "detect_publish_map node missing params");
+    UkvDetectPublishMapArgs args =
+        *static_cast<const UkvDetectPublishMapArgs*>(params.kernelParams[0]);
+    args.fetch_seq = static_cast<uint32_t>(fetch_seq);
+    if (!multi_fetch_seqs.empty()) {
+      TORCH_CHECK(
+          static_cast<int>(multi_fetch_seqs.size()) <= UKV_MAX_PRODUCERS,
+          "multi_fetch_seqs exceeds UKV_MAX_PRODUCERS");
+      for (int p = 0; p < static_cast<int>(multi_fetch_seqs.size()); ++p) {
+        args.multi_fetch_seqs[p] = static_cast<uint32_t>(multi_fetch_seqs[p]);
+      }
+    }
+    args.staging_slot_base = static_cast<uint32_t>(staging_slot_base);
+    args.max_miss_pages = static_cast<int>(std::min<int64_t>(
+        {max_miss_pages == 0 ? int64_t{UKV_MAX_MISS_PAGES} : max_miss_pages,
+         int64_t{UKV_MAX_MISS_PAGES}, page_ids_capacity}));
+    args.masks_out = reinterpret_cast<unsigned long long*>(masks_ptr);
+    args.whole_out = reinterpret_cast<uint8_t*>(whole_ptr);
+    args.mask_capacity = masks_ptr != 0 ? mask_capacity : 0;
+    args.rows_out = reinterpret_cast<int32_t*>(rows_ptr);
+    args.max_staging_rows = rows_ptr != 0 ? max_staging_rows : 0;
+    // Update active_pages if caller shrunk/grew within captured dynamic SMEM?
+    // active_pages is fixed by the captured dynamicSmemBytes (bucketed at
+    // 1024-page granularity in Python), so keep captured args.active_pages.
+    void* kernel_args[] = {&args};
+    params.kernelParams = kernel_args;
+    params.extra = nullptr;
+    CHECK_CU(cuGraphExecKernelNodeSetParams(
+        reinterpret_cast<CUgraphExec>(graph_exec),
+        reinterpret_cast<CUgraphNode>(node), &params));
+    return;
+  }
   const bool is_page = params.func == ukv_publish_and_map_function();
   const bool is_tok_single = params.func == ukv_publish_token_rows_function();
   const bool is_tok_multi = params.func == ukv_token_rows_publish_function();
-  const bool is_tok_fused = params.func == ukv_token_rows_fused_function();
+  const bool is_tok_fused =
+      (params.func == ukv_token_rows_fused_function() ||
+       params.func == ukv_token_rows_fused_fast_function());
   const bool is_tok = is_tok_single || is_tok_multi || is_tok_fused;
   TORCH_CHECK(params.kernelParams != nullptr && (is_page || is_tok),
               "node is not a publish_and_map launch");
@@ -12136,6 +13520,33 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("multi_request_ptrs") = std::vector<int64_t>{},
       py::arg("multi_fetch_seqs") = std::vector<int64_t>{},
       py::arg("active_words") = 0);
+  m.def("can_detect_publish_map", &ukv_can_detect_publish_map,
+        py::arg("num_requests"), py::arg("active_pages"),
+        py::arg("has_tokbuf") = false, py::arg("tokbuf_slots") = 0);
+  m.def("detect_publish_map", &ukv_detect_publish_map, py::arg("topk_indices"),
+        py::arg("block_table"), py::arg("token_to_req"), py::arg("is_valid"),
+        py::arg("mask_out"), py::arg("global_out"), py::arg("len_out"),
+        py::arg("storage_block_size"), py::arg("page_stride"),
+        py::arg("active_pages"), py::arg("offsets_out"),
+        py::arg("page_ids_out"), py::arg("total_out"), py::arg("row_masks_out"),
+        py::arg("full_pages_per_request"), py::arg("whole_pages_out"),
+        py::arg("staging_rows_out"), py::arg("max_staging_rows"),
+        py::arg("prefill_request_ids"), py::arg("num_requests"),
+        py::arg("fetch_seq"), py::arg("layer_index"),
+        py::arg("staging_slot_base"), py::arg("control_ptr"),
+        py::arg("request_ptr"), py::arg("slot_wait_iters"),
+        py::arg("debug_ptr"), py::arg("max_miss_pages"),
+        py::arg("staging_token_indices"), py::arg("staging_token_counts"),
+        py::arg("cand_out") = py::none(), py::arg("tb_tags") = py::none(),
+        py::arg("tb_last") = py::none(), py::arg("tb_score") = py::none(),
+        py::arg("tb_blocks") = py::none(), py::arg("tb_row_ids") = py::none(),
+        py::arg("tb_seq_lens") = py::none(), py::arg("tb_stats") = py::none(),
+        py::arg("tb_layer") = 0, py::arg("tb_policy") = 0,
+        py::arg("tb_log2_decay") = 0.0,
+        py::arg("req_producer_slots") = py::none(),
+        py::arg("multi_control_ptrs") = std::vector<int64_t>{},
+        py::arg("multi_request_ptrs") = std::vector<int64_t>{},
+        py::arg("multi_fetch_seqs") = std::vector<int64_t>{});
   m.def("fused_publish_node", &ukv_fused_publish_node, py::arg("graph"));
   m.def("fused_map_node", &ukv_fused_map_node, py::arg("graph"));
   m.def("update_fused_publish", &ukv_update_fused_publish,

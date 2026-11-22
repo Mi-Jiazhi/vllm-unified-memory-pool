@@ -28,6 +28,12 @@ FUSED_PUBLISH = os.environ.get("UNIFIED_KV_FUSED_PUBLISH", "1") == "1"
 TOKEN_FUSED_PUBLISH = (
     FUSED_PUBLISH and os.environ.get("UNIFIED_KV_TOKEN_FUSED_PUBLISH", "1") == "1"
 )
+# Single-kernel cooperative detect + publish + O(1) map for page_block=16
+# token-rows decode without grouping/widening (eliminates global bitmap &
+# row_mask_acc traffic and fires Producer TMA ~15-20 us earlier).
+DETECT_PUBLISH_MAP = (
+    TOKEN_FUSED_PUBLISH and os.environ.get("UNIFIED_KV_DETECT_PUBLISH_MAP", "1") == "1"
+)
 # Debug: every N-th fused publish per layer also runs the four-kernel chain
 # without the wire and counts mismatching outputs. Synchronizes the stream.
 FUSED_PUBLISH_CHECK_EVERY = int(os.environ.get("UNIFIED_KV_FUSED_PUBLISH_CHECK", "0"))
@@ -127,6 +133,8 @@ class PublishReservation:
     grouping_counts: bool = False
     # Optional active bitmap word bound per request (0: full page_stride / 32).
     active_words: int = 0
+    # Route A: single-kernel cooperative detect+publish+O(1) map (p=16 fast path).
+    detect_publish_map_args: dict[str, Any] | None = None
     marked: bool = False
     published: bool = False
 
@@ -185,6 +193,8 @@ class FusedPublishLaunch:
     multi_fetch_seqs: tuple[int, ...] = ()
     # Active bitmap word bound per request for replay update (0: full stride).
     active_words: int = 0
+    # Single-kernel detect+publish+map (no separate map_node in the graph).
+    single_node_dpm: bool = False
     # UNIFIED_KV_FUSED_PUBLISH_CHECK, run after the launch.
     check: Callable[[], None] | None = None
 
@@ -196,12 +206,16 @@ class FusedPublishLaunch:
                 raise RuntimeError("the segment graph has no publish_and_map node")
             graph._ukv_publish_node = node
         if self.token_rows_update is not None:
-            map_node = getattr(graph, "_ukv_map_node", None)
-            if map_node is None:
-                map_node = int(self.ext.fused_map_node(graph.raw_cuda_graph()))
-                if map_node == 0:
-                    raise RuntimeError("the segment graph has no fused map node")
-                graph._ukv_map_node = map_node
+            map_node: int | None
+            if self.single_node_dpm:
+                map_node = 0
+            else:
+                map_node = getattr(graph, "_ukv_map_node", None)
+                if map_node is None:
+                    map_node = int(self.ext.fused_map_node(graph.raw_cuda_graph()))
+                    if map_node == 0:
+                        raise RuntimeError("the segment graph has no fused map node")
+                    graph._ukv_map_node = map_node
             aw_kwargs = (
                 {"active_words": self.active_words} if self.active_words > 0 else {}
             )

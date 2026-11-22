@@ -650,6 +650,7 @@ def wrap_with_cudagraph_if_needed(
     if (
         not compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
         or compilation_config.use_inductor_graph_partition
+        or envs.VLLM_USE_BREAKABLE_CUDAGRAPH
     ):
         return piecewise_backend
 
