@@ -592,6 +592,16 @@ class WorkerStagingWorkspace:
                 self._fence_pending[unit] = True
             self._release_event_locked(namespace_id, epoch)
 
+    def drain_fences_on_stream(self, stream: torch.cuda.Stream) -> None:
+        """Order ``stream`` behind all pending partition release fences."""
+        with self._lock:
+            for unit in range(self.partitions):
+                if self._fence_pending[unit]:
+                    fence = self._fence_events[unit]
+                    if fence is not None:
+                        stream.wait_event(fence)
+                    self._fence_pending[unit] = False
+
 
 class StagingArena:
     """Slot allocator over one contiguous tensor, with per-namespace epochs.

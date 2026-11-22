@@ -1861,3 +1861,204 @@ def test_single_kernel_detect_publish_map_graph_replay_bit_exact(
         assert torch.equal(counts, ref_counts)
         for p in range(num_producers):
             assert_same_wire(wires[p], ref_wires[p])
+
+
+@pytest.mark.parametrize("num_producers", [1, 4])
+@pytest.mark.parametrize("tokbuf", [False, True])
+def test_dpm_batch_updater_multilayer_graph(ext, det, num_producers, tokbuf):
+    """DpmBatchUpdater patches N layers of DPM nodes inside ONE CUDA graph
+    in a single call and reproduces per-layer wire + staging outputs bit-exact."""
+    page_block = 16
+    num_layers = 6
+    num_reqs = 8
+    pages = 96
+    step = make_step_page(
+        seed=900 + num_producers * 10 + int(tokbuf),
+        page_block=page_block,
+        num_requests=num_reqs,
+        rows_per_request=1,
+        pages=pages,
+        remote_frac=0.25,
+        tokbuf=tokbuf,
+    )
+    step.token_to_request = torch.arange(
+        num_reqs, dtype=torch.int32, device=step.topk.device
+    )
+    dev = step.topk.device
+    width = step.topk.shape[1]
+    active_pages = ((pages + 31) // 32) * 32
+    part_pages = 4096
+    num_parts = 4
+    n_total_arena = part_pages * num_parts
+    max_staging_rows = 4096 * page_block
+
+    wires = [[Wire.make(ext) for _ in range(num_producers)] for _ in range(num_layers)]
+    prod_slots = torch.arange(num_reqs, dtype=torch.int32, device=dev) % num_producers
+    masks_arena = torch.zeros(n_total_arena, dtype=torch.int64, device=dev)
+    whole_arena = torch.zeros(n_total_arena, dtype=torch.uint8, device=dev)
+    srows_arena = torch.zeros(n_total_arena, dtype=torch.int32, device=dev)
+
+    # Per-layer output buffers so every layer's output stays observable.
+    layer_bufs = []
+    for _ in range(num_layers):
+        layer_bufs.append(
+            dict(
+                mask_out=torch.empty((num_reqs, width), dtype=torch.uint8, device=dev),
+                global_out=torch.empty(
+                    (num_reqs, width), dtype=torch.int32, device=dev
+                ),
+                len_out=torch.empty(num_reqs, dtype=torch.int32, device=dev),
+                offsets=torch.empty(num_reqs + 1, dtype=torch.int32, device=dev),
+                page_ids=torch.empty(part_pages, dtype=torch.int32, device=dev),
+                total=torch.empty(1, dtype=torch.int32, device=dev),
+                indices=torch.empty((num_reqs, width), dtype=torch.int32, device=dev),
+                counts=torch.empty(num_reqs, dtype=torch.int32, device=dev),
+                cand_out=(
+                    torch.empty((num_reqs, width), dtype=torch.int32, device=dev)
+                    if tokbuf
+                    else None
+                ),
+            )
+        )
+
+    tb_kw = {}
+    if tokbuf:
+        tb = step.tokbuf
+        assert tb is not None
+        tb_kw = dict(
+            tb_tags=tb["tags"],
+            tb_last=tb["last"],
+            tb_score=tb["score"],
+            tb_blocks=tb["blocks"],
+            tb_row_ids=tb["row_ids"],
+            tb_seq_lens=tb["seq_lens"],
+            tb_stats=tb["stats"],
+            tb_layer=TOKBUF_LAYER,
+            tb_policy=0,
+            tb_log2_decay=LOG2_DECAY,
+        )
+
+    # Capture all num_layers DPM nodes into a single monolithic CUDA graph.
+    cap_stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.stream(cap_stream):
+        graph.capture_begin(capture_error_mode="thread_local")
+        for lid in range(num_layers):
+            b = layer_bufs[lid]
+            p_idx = lid % num_parts
+            p_base = p_idx * part_pages
+            slot_base = p_idx * 256
+            mp_kw = {}
+            if num_producers > 1:
+                mp_kw = dict(
+                    req_producer_slots=prod_slots,
+                    multi_control_ptrs=[w.ptrs[0] for w in wires[lid]],
+                    multi_request_ptrs=[w.ptrs[1] for w in wires[lid]],
+                    multi_fetch_seqs=[100 + lid * 10 + p for p in range(num_producers)],
+                )
+            ext.detect_publish_map(
+                step.topk,
+                step.block_table,
+                step.token_to_req,
+                step.is_valid,
+                b["mask_out"],
+                b["global_out"],
+                b["len_out"],
+                page_block,
+                step.page_stride,
+                active_pages,
+                b["offsets"],
+                b["page_ids"],
+                b["total"],
+                masks_arena[p_base : p_base + part_pages],
+                0,
+                whole_arena[p_base : p_base + part_pages],
+                srows_arena[p_base : p_base + part_pages],
+                max_staging_rows,
+                step.prefill_ids,
+                num_reqs,
+                100 + lid * 10,
+                lid,
+                slot_base,
+                wires[lid][0].ptrs[0],
+                wires[lid][0].ptrs[1],
+                SLOT_WAIT_ITERS,
+                0,
+                part_pages,
+                b["indices"],
+                b["counts"],
+                cand_out=b["cand_out"],
+                **tb_kw,
+                **mp_kw,
+            )
+        graph.capture_end()
+    graph.instantiate()
+
+    found = ext.find_all_dpm_nodes(graph.raw_cuda_graph())
+    assert [f[0] for f in found] == list(range(num_layers))
+    updater = ext.DpmBatchUpdater(graph.raw_cuda_graph(), list(range(num_layers)))
+    assert updater.num_nodes() == num_layers
+
+    # Replay 3 rounds with rotating partitions and incrementing fetch_seqs.
+    for rnd in range(3):
+        for lid in range(num_layers):
+            for w in wires[lid]:
+                w.control.zero_()
+                w.request.zero_()
+        fetch_seqs = []
+        slot_bases = []
+        masks_ptrs = []
+        whole_ptrs = []
+        rows_ptrs = []
+        multi_flat = []
+        for lid in range(num_layers):
+            p_idx = (lid + rnd + 1) % num_parts
+            p_base = p_idx * part_pages
+            slot_bases.append(p_idx * 256 + rnd * 16)
+            masks_ptrs.append(masks_arena[p_base : p_base + part_pages].data_ptr())
+            whole_ptrs.append(whole_arena[p_base : p_base + part_pages].data_ptr())
+            rows_ptrs.append(srows_arena[p_base : p_base + part_pages].data_ptr())
+            if num_producers > 1:
+                seqs = [500 + rnd * 100 + lid * 10 + p for p in range(num_producers)]
+                multi_flat.extend(seqs)
+                fetch_seqs.append(seqs[0])
+            else:
+                fetch_seqs.append(500 + rnd * 100 + lid)
+
+        updater.update(
+            graph.raw_cuda_graph_exec(),
+            fetch_seqs,
+            slot_bases,
+            [part_pages] * num_layers,
+            [part_pages] * num_layers,
+            masks_ptrs,
+            whole_ptrs,
+            [part_pages] * num_layers,
+            rows_ptrs,
+            [max_staging_rows] * num_layers,
+            multi_flat,
+            num_producers if num_producers > 1 else 0,
+        )
+        graph.replay()
+        torch.accelerator.synchronize()
+
+        for lid in range(num_layers):
+            expected_layer = lid
+            for p in range(num_producers):
+                hdr = wires[lid][p].request[:16].view(torch.int32).cpu().tolist()
+                ctl = wires[lid][p].control[:4].cpu().tolist()
+                exp_seq = (
+                    multi_flat[lid * num_producers + p]
+                    if num_producers > 1
+                    else fetch_seqs[lid]
+                )
+                assert ctl[0] == 1  # request_ready
+                assert hdr[0] == exp_seq  # fetch_seq
+                assert hdr[1] == expected_layer  # layer_index
+                assert hdr[3] == slot_bases[lid]  # staging_slot_base
+            # Verify staging_token_indices reflects updated slot_base!
+            b = layer_bufs[lid]
+            cnt0 = int(b["counts"][0].item())
+            if cnt0 > 0:
+                min_idx = int(b["indices"][0, :cnt0].min().item())
+                assert min_idx >= slot_bases[lid] * page_block

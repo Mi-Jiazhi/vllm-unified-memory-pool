@@ -189,6 +189,7 @@ return curr_o @ W_O
 
 import functools
 from abc import abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import ClassVar, Generic, TypeVar, cast
@@ -602,13 +603,17 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             assert isinstance(slot_mapping, dict), (
                 f"Expected slot_mapping to be a dict, got {type(slot_mapping)}. "
             )
-            self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
-                kv_c_normed,
-                k_pe,
-                self_kv_cache,
-                slot_mapping.get(self.layer_name),
-                self.kv_cache_dtype,
-                self._k_scale,
+            layer_slot_mapping = slot_mapping.get(self.layer_name)
+            _run_or_defer_kv_cache_update(
+                self.layer_name,
+                lambda: self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
+                    kv_c_normed,
+                    k_pe,
+                    self_kv_cache,
+                    layer_slot_mapping,
+                    self.kv_cache_dtype,
+                    self._k_scale,
+                ),
             )
             output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
             self.forward_impl(
@@ -768,6 +773,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             if q_target is None or not self._forward_mqa_fused(
                 mqa_q, q_target, mqa_output_slice, kv_cache, attn_metadata
             ):
+                _flush_deferred_kv_cache_update(self.layer_name)
                 if q_target is not None:
                     self._decode_graphs[0].run(
                         lambda: self._absorb_q_into(mqa_q, q_target),
@@ -1006,6 +1012,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     ) -> torch.Tensor | None:
         """The persistent Q buffer of an eager decode whose absorption replays
         as a layout graph, or None to absorb eagerly."""
+        from vllm.v1.unified_kv.full_step_graph import is_full_step_capturing
+
         target_fn = getattr(self.impl, "unified_kv_decode_q_target", None)
         if (
             target_fn is None
@@ -1013,7 +1021,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             or self.is_aiter_triton_fp4_bmm_enabled
             or self.is_aiter_triton_fp8_bmm_enabled
             or (fp8_attention and self.impl.supports_quant_query_input)
-            or torch.cuda.is_current_stream_capturing()
+            or (
+                torch.cuda.is_current_stream_capturing()
+                and not is_full_step_capturing()
+            )
         ):
             return None
         num_tokens, num_heads, _ = mqa_q.shape
@@ -1165,6 +1176,34 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             torch.bmm(x, self.W_UV, out=out.transpose(0, 1))
 
 
+def _run_or_defer_kv_cache_update(
+    layer_name: str, update_fn: Callable[[], None]
+) -> None:
+    from vllm.v1.unified_kv.full_step_graph import (
+        get_full_step_capture_context,
+        is_defer_kv_update_enabled,
+    )
+
+    ctx = get_full_step_capture_context()
+    if ctx is not None and is_defer_kv_update_enabled():
+        from vllm.v1.unified_kv.staging_registry import has_staging_provider
+
+        if has_staging_provider(layer_name):
+            ctx.defer_kv_update(layer_name, update_fn)
+            return
+    update_fn()
+
+
+def _flush_deferred_kv_cache_update(layer_name: str) -> None:
+    from vllm.v1.unified_kv.full_step_graph import get_full_step_capture_context
+
+    ctx = get_full_step_capture_context()
+    if ctx is not None:
+        fn = ctx.take_deferred_kv_update(layer_name)
+        if fn is not None:
+            fn()
+
+
 def unified_mla_kv_cache_update(
     kv_c_normed: torch.Tensor,
     k_pe: torch.Tensor,
@@ -1179,13 +1218,16 @@ def unified_mla_kv_cache_update(
     layer_name = _resolve_layer_name(layer_name)
     _, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(layer_name)
     if layer_slot_mapping is not None:
-        attn_layer.impl.do_kv_cache_update(  # type: ignore[attr-defined]
-            kv_c_normed,
-            k_pe,
-            kv_cache,
-            layer_slot_mapping,
-            kv_cache_dtype,
-            k_scale,
+        _run_or_defer_kv_cache_update(
+            layer_name,
+            lambda: attn_layer.impl.do_kv_cache_update(  # type: ignore[attr-defined]
+                kv_c_normed,
+                k_pe,
+                kv_cache,
+                layer_slot_mapping,
+                kv_cache_dtype,
+                k_scale,
+            ),
         )
 
     return torch.empty(0, device=kv_c_normed.device, dtype=kv_c_normed.dtype)

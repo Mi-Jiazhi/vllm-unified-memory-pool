@@ -1522,7 +1522,9 @@ constexpr int kStagePagesOff = 3 * UKV_MAX_BATCH_REQUESTS;
 constexpr int kStageUnstagedOff = 4 * UKV_MAX_BATCH_REQUESTS;
 constexpr int kStageOverflowIdx = 5 * UKV_MAX_BATCH_REQUESTS;
 constexpr int kStageSelTotalIdx = 5 * UKV_MAX_BATCH_REQUESTS + 1;
-constexpr int kStageScratchSize = 5 * UKV_MAX_BATCH_REQUESTS + 8;
+constexpr int kStageProdDoneOff = 5 * UKV_MAX_BATCH_REQUESTS + 8;
+constexpr int kStageScratchSize =
+    5 * UKV_MAX_BATCH_REQUESTS + 8 + UKV_MAX_PRODUCERS + 8;
 
 // Compacts the CTA's rows of [first, first + kFusedPublishThreads) into
 // s_rows (in row order) and their count into s_num_rows; ``owner`` is this
@@ -4531,7 +4533,7 @@ __device__ __forceinline__ float ukv_dpm_tokbuf_decayed(float score,
 }
 
 template <bool kTokbuf>
-__global__ void __launch_bounds__(kDpmThreads)
+__global__ void __launch_bounds__(kDpmThreads, 1)
     ukv_detect_publish_map_p16_kernel(UkvDetectPublishMapArgs a) {
   constexpr int kPageBlock = 16;
   constexpr uint32_t kFullMask16 = 0xFFFFu;
@@ -4576,8 +4578,13 @@ __global__ void __launch_bounds__(kDpmThreads)
   //       (stored as uint32_t pairs, atomicOr on half-word via shift
   //       (page&1)<<4!
   //        Cuts SMEM by 2x -> 9 KB for 72K context, 25 KB for 202K context!)
-  //     (when kTokbuf) aligned after that:  int32_t s_hash_keys[hash_size]
-  //                                         int16_t s_hash_vals[hash_size]
+  //     (when kTokbuf) aligned after that:
+  //       Compact 32-bit packed table (when tb_slots <= 4096 and
+  //       max_pages * 16 < (1 << 20)): uint32_t s_hash_packed[hash_size]
+  //       packing (token << 12) | slot (empty = 0xFFFFFFFFu) — 1/3 less SMEM,
+  //       single atomicCAS writes key+val, single load on probe!
+  //       Fallback (larger slots/tokens): int32_t s_hash_keys[hash_size] +
+  //       int16_t s_hash_vals[hash_size].
   //   Phase 3 (O(1) Map):
   //     s_row_masks16[active_pages] is overwritten with uint16_t compact pos
   //     `i` in [0, row_pages <= 2048). Since row_pages <= 2048 < 65535, each
@@ -4591,6 +4598,14 @@ __global__ void __launch_bounds__(kDpmThreads)
   uint16_t* const s_row_masks_u16 = reinterpret_cast<uint16_t*>(s_dyn);
   const int row_mask_u32_words = (active_pages + 1) >> 1;
   const int hash_size = kTokbuf ? (1 << a.tb_hash_bits) : 0;
+  constexpr uint32_t kPackedEmpty = 0xFFFFFFFFu;
+  constexpr uint32_t kPackedSlotMask = 0xFFFu;
+  const bool compact_hash = kTokbuf && (a.tb_slots <= 4096) &&
+                            (a.max_pages <= 65535) && (hash_size >= 4);
+  uint32_t* const s_hash_packed =
+      kTokbuf
+          ? reinterpret_cast<uint32_t*>(s_row_masks_u32 + row_mask_u32_words)
+          : nullptr;
   int32_t* const s_hash_keys =
       kTokbuf ? reinterpret_cast<int32_t*>(s_row_masks_u32 + row_mask_u32_words)
               : nullptr;
@@ -4646,8 +4661,18 @@ __global__ void __launch_bounds__(kDpmThreads)
       entry_base =
           (static_cast<int64_t>(buffer_id) * a.tb_num_layers + a.tb_layer) *
           a.tb_slots;
-      for (int i = threadIdx.x; i < hash_size; i += kDpmThreads) {
-        s_hash_keys[i] = -1;
+      if (compact_hash) {
+        const int vec4_h = hash_size >> 2;
+        uint4* const hp4 = reinterpret_cast<uint4*>(s_hash_packed);
+        const uint4 empty4 =
+            make_uint4(kPackedEmpty, kPackedEmpty, kPackedEmpty, kPackedEmpty);
+        for (int i = threadIdx.x; i < vec4_h; i += kDpmThreads) {
+          hp4[i] = empty4;
+        }
+      } else {
+        for (int i = threadIdx.x; i < hash_size; i += kDpmThreads) {
+          s_hash_keys[i] = -1;
+        }
       }
     }
   }
@@ -4655,27 +4680,56 @@ __global__ void __launch_bounds__(kDpmThreads)
 
   if constexpr (kTokbuf) {
     if (buffer_id >= 0) {
-      for (int slot = threadIdx.x; slot < a.tb_slots; slot += kDpmThreads) {
-        const int32_t token = a.tb_tags[entry_base + slot];
-        if (token < 0) {
-          continue;
+      if (compact_hash) {
+        for (int slot = threadIdx.x; slot < a.tb_slots; slot += kDpmThreads) {
+          const int32_t token = a.tb_tags[entry_base + slot];
+          if (token < 0) {
+            continue;
+          }
+          const uint32_t entry = (static_cast<uint32_t>(token) << 12) |
+                                 static_cast<uint32_t>(slot);
+          uint32_t h = ukv_dpm_tokbuf_hash(token, a.tb_hash_bits);
+          while (true) {
+            const uint32_t prev =
+                atomicCAS(&s_hash_packed[h], kPackedEmpty, entry);
+            if (prev == kPackedEmpty ||
+                static_cast<int32_t>(prev >> 12) == token) {
+              break;
+            }
+            h = (h + 1) & (hash_size - 1);
+          }
         }
-        uint32_t h = ukv_dpm_tokbuf_hash(token, a.tb_hash_bits);
-        while (true) {
-          const int32_t prev = atomicCAS(&s_hash_keys[h], -1, token);
-          if (prev == -1) {
-            s_hash_vals[h] = static_cast<int16_t>(slot);
-            break;
+      } else {
+        for (int slot = threadIdx.x; slot < a.tb_slots; slot += kDpmThreads) {
+          const int32_t token = a.tb_tags[entry_base + slot];
+          if (token < 0) {
+            continue;
           }
-          if (prev == token) {
-            break;
+          uint32_t h = ukv_dpm_tokbuf_hash(token, a.tb_hash_bits);
+          while (true) {
+            const int32_t prev = atomicCAS(&s_hash_keys[h], -1, token);
+            if (prev == -1) {
+              s_hash_vals[h] = static_cast<int16_t>(slot);
+              break;
+            }
+            if (prev == token) {
+              break;
+            }
+            h = (h + 1) & (hash_size - 1);
           }
-          h = (h + 1) & (hash_size - 1);
         }
       }
       __syncthreads();
     }
   }
+
+  // SM90 PDL: Phase 0 above (slot_probe + SMEM zero + tokbuf hash build) does
+  // not touch `a.topk`, so when launched with ProgrammaticStreamSerialization
+  // right after cooperative_topk_cs4 in the same CUDA graph, Phase 0 overlaps
+  // the tail of cooperative_topk_cs4! Synchronize here before reading a.topk.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
 
   // Phase 1: Detect + on-chip Mark (zero global bitmap / row_mask_acc I/O!)
   const int width = a.width;
@@ -4739,16 +4793,30 @@ __global__ void __launch_bounds__(kDpmThreads)
         ++remote_seen;
         uint32_t h = ukv_dpm_tokbuf_hash(t, a.tb_hash_bits);
         int hit = -1;
-        for (int n = 0; n < hash_size; ++n) {
-          const int32_t key = s_hash_keys[h];
-          if (key == t) {
-            hit = s_hash_vals[h];
-            break;
+        if (compact_hash) {
+          for (int n = 0; n < hash_size; ++n) {
+            const uint32_t packed = s_hash_packed[h];
+            if (packed == kPackedEmpty) {
+              break;
+            }
+            if (static_cast<int32_t>(packed >> 12) == t) {
+              hit = static_cast<int>(packed & kPackedSlotMask);
+              break;
+            }
+            h = (h + 1) & (hash_size - 1);
           }
-          if (key == -1) {
-            break;
+        } else {
+          for (int n = 0; n < hash_size; ++n) {
+            const int32_t key = s_hash_keys[h];
+            if (key == t) {
+              hit = s_hash_vals[h];
+              break;
+            }
+            if (key == -1) {
+              break;
+            }
+            h = (h + 1) & (hash_size - 1);
           }
-          h = (h + 1) & (hash_size - 1);
         }
         if (hit >= 0) {
           ++hits;
@@ -4931,6 +4999,11 @@ __global__ void __launch_bounds__(kDpmThreads)
   }
   if (threadIdx.x == 0) {
     a.stage_scratch[kStageUnstagedOff + request] = local_slot_veto;
+    if (request == 0) {
+      for (int p = 0; p < UKV_MAX_PRODUCERS + 1; ++p) {
+        a.stage_scratch[kStageProdDoneOff + p] = 0;
+      }
+    }
   }
 
   cg::grid_group grid = cg::this_grid();
@@ -5157,56 +5230,53 @@ __global__ void __launch_bounds__(kDpmThreads)
     }
   }
 
-  // Only do the 2nd grid.sync() when actually publishing to wire (uniform
-  // across grid: publish && !page_ovf && !rows_ovf && !early_veto).
+  // Per-producer atomic arrival release: eliminates the 2nd grid.sync()!
+  // Each CTA writes its FetchRequest slice above, executes __syncthreads(),
+  // then thread 0 atomically increments its producer's arrival counter with
+  // release semantics (or vetoes by adding kFusedVeto if a late slot wait timed
+  // out). The last CTA for producer `p` writes the 4 header words, executes ONE
+  // __threadfence_system(), and fires st.release.sys(request_ready = 1) right
+  // away — without waiting for slower CTAs on other producers!
   const bool need_wire_sync = publish && (s_meta[13] == 0);
   if (need_wire_sync) {
+    __syncthreads();
     if (threadIdx.x == 0) {
-      a.stage_scratch[kStageUnstagedOff + request] = s_meta[11];
-    }
-    grid.sync();
-    if (request == 0) {
-      if (threadIdx.x == 0) {
-        int32_t late_veto = 0;
-        for (int r = 0; r < num_requests; ++r) {
-          late_veto |= a.stage_scratch[kStageUnstagedOff + r];
-        }
-        s_meta[11] = late_veto;
-      }
-      __syncthreads();
-      if (s_meta[11] == 0) {
-        if (multi_prod) {
-          if (static_cast<int>(threadIdx.x) < a.num_producers) {
-            const int p = static_cast<int>(threadIdx.x);
-            if (s_p_page_off[p] > 0 && a.multi_requests[p] != nullptr &&
-                a.multi_controls[p] != nullptr) {
-              FetchRequest* const req_p = a.multi_requests[p];
-              req_p->request_count = static_cast<uint32_t>(s_p_req_cnt[p]);
-              req_p->layer_index = a.layer_index;
-              req_p->fetch_seq = a.multi_fetch_seqs[p];
-              req_p->staging_slot_base = a.staging_slot_base;
-            }
-          }
-          __syncthreads();
-          if (threadIdx.x == 0) {
+      if (multi_prod) {
+        if (my_prod >= 0 && s_p_page_off[my_prod] > 0 &&
+            a.multi_requests[my_prod] != nullptr &&
+            a.multi_controls[my_prod] != nullptr) {
+          const uint32_t inc = (s_meta[11] != 0) ? kFusedVeto : 1u;
+          const uint32_t expected = static_cast<uint32_t>(s_p_req_cnt[my_prod]);
+          uint32_t* const done_ptr = reinterpret_cast<uint32_t*>(
+              a.stage_scratch + kStageProdDoneOff + my_prod);
+          const uint32_t prev = ukv_acq_rel_add_u32(done_ptr, inc);
+          if (prev + inc == expected) {
+            FetchRequest* const req_p = a.multi_requests[my_prod];
+            req_p->request_count = expected;
+            req_p->layer_index = a.layer_index;
+            req_p->fetch_seq = a.multi_fetch_seqs[my_prod];
+            req_p->staging_slot_base = a.staging_slot_base;
             __threadfence_system();
-          }
-          __syncthreads();
-          if (static_cast<int>(threadIdx.x) < a.num_producers) {
-            const int p = static_cast<int>(threadIdx.x);
-            if (s_p_page_off[p] > 0 && a.multi_controls[p] != nullptr) {
-              ukv_release_store_u32(&a.multi_controls[p]->request_ready, 1u);
+            ukv_release_store_u32(&a.multi_controls[my_prod]->request_ready,
+                                  1u);
+            if (my_prod == 0) {
+              ukv_debug_stamp(a.debug_ts, 9);
             }
           }
-        } else if (threadIdx.x == 0) {
-          a.request->request_count = static_cast<uint32_t>(num_requests);
+        }
+      } else {
+        const uint32_t inc = (s_meta[11] != 0) ? kFusedVeto : 1u;
+        const uint32_t expected = static_cast<uint32_t>(num_requests);
+        uint32_t* const done_ptr =
+            reinterpret_cast<uint32_t*>(a.stage_scratch + kStageProdDoneOff);
+        const uint32_t prev = ukv_acq_rel_add_u32(done_ptr, inc);
+        if (prev + inc == expected) {
+          a.request->request_count = expected;
           a.request->layer_index = a.layer_index;
           a.request->fetch_seq = a.fetch_seq;
           a.request->staging_slot_base = a.staging_slot_base;
           __threadfence_system();
           ukv_release_store_u32(&a.control->request_ready, 1u);
-        }
-        if (threadIdx.x == 0) {
           ukv_debug_stamp(a.debug_ts, 9);
         }
       }
@@ -10750,11 +10820,17 @@ void ukv_detect_publish_map(
   config.blockDim = dim3(kDpmThreads);
   config.dynamicSmemBytes = dyn_smem;
   config.stream = at::cuda::getCurrentCUDAStream();
-  cudaLaunchAttribute attrs[1];
+  cudaLaunchAttribute attrs[2];
   attrs[0].id = cudaLaunchAttributeCooperative;
   attrs[0].val.cooperative = 1;
+  int n_attrs = 1;
+  if (ukv_pdl_enabled() && ukv_device_supports_pdl(dev)) {
+    attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[1].val.programmaticStreamSerializationAllowed = 1;
+    n_attrs = 2;
+  }
   config.attrs = attrs;
-  config.numAttrs = 1;
+  config.numAttrs = n_attrs;
   if (has_tokbuf) {
     CHECK_CUDA(cudaLaunchKernelEx(&config,
                                   ukv_detect_publish_map_p16_kernel<true>, a));
@@ -10787,6 +10863,10 @@ CUfunction ukv_dpm_tb_function() {
     function = reinterpret_cast<CUfunction>(handle);
   }
   return function;
+}
+
+bool ukv_is_dpm_function(CUfunction fn) {
+  return fn == ukv_dpm_notb_function() || fn == ukv_dpm_tb_function();
 }
 
 // A captured publish_and_map replays with the arguments of its capture; the
@@ -10967,8 +11047,7 @@ void ukv_update_fused_publish(int64_t graph_exec, int64_t node,
   CUDA_KERNEL_NODE_PARAMS params{};
   CHECK_CU(
       cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node), &params));
-  const bool is_dpm = (params.func == ukv_dpm_notb_function() ||
-                       params.func == ukv_dpm_tb_function());
+  const bool is_dpm = ukv_is_dpm_function(params.func);
   if (is_dpm) {
     TORCH_CHECK(params.kernelParams != nullptr,
                 "detect_publish_map node missing params");
@@ -11109,6 +11188,160 @@ void ukv_update_fused_publish(int64_t graph_exec, int64_t node,
         reinterpret_cast<CUgraphNode>(map_node), &map_params));
   }
 }
+
+// Discover all detect_publish_map kernel nodes inside a captured CUDA graph,
+// returning (layer_index, node_handle) pairs sorted by layer_index ascending.
+std::vector<std::pair<int64_t, int64_t>> ukv_find_all_dpm_nodes(int64_t graph) {
+  TORCH_CHECK(graph != 0, "null CUDA graph");
+  size_t count = 0;
+  CHECK_CUDA(
+      cudaGraphGetNodes(reinterpret_cast<cudaGraph_t>(graph), nullptr, &count));
+  std::vector<cudaGraphNode_t> nodes(count);
+  CHECK_CUDA(cudaGraphGetNodes(reinterpret_cast<cudaGraph_t>(graph),
+                               nodes.data(), &count));
+  std::vector<std::pair<int64_t, int64_t>> found;
+  for (cudaGraphNode_t node : nodes) {
+    cudaGraphNodeType type;
+    CHECK_CUDA(cudaGraphNodeGetType(node, &type));
+    if (type != cudaGraphNodeTypeKernel) {
+      continue;
+    }
+    CUDA_KERNEL_NODE_PARAMS params{};
+    CHECK_CU(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node),
+                                        &params));
+    if (ukv_is_dpm_function(params.func)) {
+      TORCH_CHECK(params.kernelParams != nullptr,
+                  "detect_publish_map node missing params");
+      const auto* args =
+          static_cast<const UkvDetectPublishMapArgs*>(params.kernelParams[0]);
+      found.emplace_back(static_cast<int64_t>(args->layer_index),
+                         reinterpret_cast<int64_t>(node));
+    }
+  }
+  std::sort(found.begin(), found.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  return found;
+}
+
+// Owns cached CUDA_KERNEL_NODE_PARAMS + UkvDetectPublishMapArgs snapshots for
+// every detect_publish_map node inside a monolithic full-step CUDA graph.
+// Updating all N layers before replay takes one Python->C++ call with zero
+// per-step cuGraphKernelNodeGetParams queries.
+class UkvDpmBatchUpdater {
+ public:
+  UkvDpmBatchUpdater(int64_t graph,
+                     const std::vector<int64_t>& expected_layer_indices) {
+    TORCH_CHECK(graph != 0, "null CUDA graph");
+    size_t count = 0;
+    CHECK_CUDA(cudaGraphGetNodes(reinterpret_cast<cudaGraph_t>(graph), nullptr,
+                                 &count));
+    std::vector<cudaGraphNode_t> nodes(count);
+    CHECK_CUDA(cudaGraphGetNodes(reinterpret_cast<cudaGraph_t>(graph),
+                                 nodes.data(), &count));
+    std::unordered_map<int64_t, Entry> by_layer;
+    for (cudaGraphNode_t node : nodes) {
+      cudaGraphNodeType type;
+      CHECK_CUDA(cudaGraphNodeGetType(node, &type));
+      if (type != cudaGraphNodeTypeKernel) {
+        continue;
+      }
+      CUDA_KERNEL_NODE_PARAMS params{};
+      CHECK_CU(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node),
+                                          &params));
+      if (!ukv_is_dpm_function(params.func)) {
+        continue;
+      }
+      TORCH_CHECK(params.kernelParams != nullptr,
+                  "detect_publish_map node missing params");
+      Entry e{};
+      e.node = reinterpret_cast<CUgraphNode>(node);
+      e.params = params;
+      e.params.kernelParams = nullptr;
+      e.params.extra = nullptr;
+      e.args =
+          *static_cast<const UkvDetectPublishMapArgs*>(params.kernelParams[0]);
+      const int64_t lid = static_cast<int64_t>(e.args.layer_index);
+      TORCH_CHECK(by_layer.find(lid) == by_layer.end(),
+                  "duplicate detect_publish_map node for layer_index=", lid);
+      by_layer.emplace(lid, e);
+    }
+    TORCH_CHECK(by_layer.size() == expected_layer_indices.size(),
+                "full-step graph DPM node count mismatch: found ",
+                by_layer.size(), " expected ", expected_layer_indices.size());
+    entries_.reserve(expected_layer_indices.size());
+    for (int64_t lid : expected_layer_indices) {
+      auto it = by_layer.find(lid);
+      TORCH_CHECK(it != by_layer.end(),
+                  "full-step graph missing DPM node for layer_index=", lid);
+      entries_.push_back(it->second);
+    }
+  }
+
+  int64_t num_nodes() const { return static_cast<int64_t>(entries_.size()); }
+
+  void update(int64_t graph_exec, const std::vector<int64_t>& fetch_seqs,
+              const std::vector<int64_t>& staging_slot_bases,
+              const std::vector<int64_t>& max_miss_pages,
+              const std::vector<int64_t>& page_ids_capacities,
+              const std::vector<int64_t>& masks_ptrs,
+              const std::vector<int64_t>& whole_ptrs,
+              const std::vector<int64_t>& mask_capacities,
+              const std::vector<int64_t>& rows_ptrs,
+              const std::vector<int64_t>& max_staging_rows,
+              const std::vector<int64_t>& multi_fetch_seqs_flat,
+              int64_t num_producers) {
+    TORCH_CHECK(graph_exec != 0, "null CUDA graph_exec");
+    const size_t n = entries_.size();
+    TORCH_CHECK(fetch_seqs.size() == n && staging_slot_bases.size() == n &&
+                    max_miss_pages.size() == n &&
+                    page_ids_capacities.size() == n && masks_ptrs.size() == n &&
+                    whole_ptrs.size() == n && mask_capacities.size() == n &&
+                    rows_ptrs.size() == n && max_staging_rows.size() == n,
+                "DpmBatchUpdater::update vector length mismatch");
+    const bool has_multi = num_producers > 0;
+    if (has_multi) {
+      TORCH_CHECK(num_producers <= UKV_MAX_PRODUCERS,
+                  "num_producers exceeds UKV_MAX_PRODUCERS");
+      TORCH_CHECK(multi_fetch_seqs_flat.size() ==
+                      n * static_cast<size_t>(num_producers),
+                  "multi_fetch_seqs_flat length mismatch");
+    }
+    CUgraphExec exec = reinterpret_cast<CUgraphExec>(graph_exec);
+    for (size_t i = 0; i < n; ++i) {
+      Entry& e = entries_[i];
+      e.args.fetch_seq = static_cast<uint32_t>(fetch_seqs[i]);
+      if (has_multi) {
+        const size_t base = i * static_cast<size_t>(num_producers);
+        for (int p = 0; p < static_cast<int>(num_producers); ++p) {
+          e.args.multi_fetch_seqs[p] =
+              static_cast<uint32_t>(multi_fetch_seqs_flat[base + p]);
+        }
+      }
+      e.args.staging_slot_base = static_cast<uint32_t>(staging_slot_bases[i]);
+      e.args.max_miss_pages = static_cast<int>(std::min<int64_t>(
+          {max_miss_pages[i] == 0 ? int64_t{UKV_MAX_MISS_PAGES}
+                                  : max_miss_pages[i],
+           int64_t{UKV_MAX_MISS_PAGES}, page_ids_capacities[i]}));
+      e.args.masks_out = reinterpret_cast<unsigned long long*>(masks_ptrs[i]);
+      e.args.whole_out = reinterpret_cast<uint8_t*>(whole_ptrs[i]);
+      e.args.mask_capacity = masks_ptrs[i] != 0 ? mask_capacities[i] : 0;
+      e.args.rows_out = reinterpret_cast<int32_t*>(rows_ptrs[i]);
+      e.args.max_staging_rows = rows_ptrs[i] != 0 ? max_staging_rows[i] : 0;
+      void* kernel_args[] = {&e.args};
+      e.params.kernelParams = kernel_args;
+      e.params.extra = nullptr;
+      CHECK_CU(cuGraphExecKernelNodeSetParams(exec, e.node, &e.params));
+    }
+  }
+
+ private:
+  struct Entry {
+    CUgraphNode node;
+    CUDA_KERNEL_NODE_PARAMS params;
+    UkvDetectPublishMapArgs args;
+  };
+  std::vector<Entry> entries_;
+};
 
 void ukv_wait_request_slot(int64_t control_ptr, int64_t timeout_iters) {
   TORCH_CHECK(control_ptr != 0, "control_ptr must be non-zero");
@@ -13549,6 +13782,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("multi_fetch_seqs") = std::vector<int64_t>{});
   m.def("fused_publish_node", &ukv_fused_publish_node, py::arg("graph"));
   m.def("fused_map_node", &ukv_fused_map_node, py::arg("graph"));
+  m.def("find_all_dpm_nodes", &ukv_find_all_dpm_nodes, py::arg("graph"));
+  py::class_<UkvDpmBatchUpdater>(m, "DpmBatchUpdater")
+      .def(py::init<int64_t, const std::vector<int64_t>&>(), py::arg("graph"),
+           py::arg("expected_layer_indices"))
+      .def("num_nodes", &UkvDpmBatchUpdater::num_nodes)
+      .def("update", &UkvDpmBatchUpdater::update, py::arg("graph_exec"),
+           py::arg("fetch_seqs"), py::arg("staging_slot_bases"),
+           py::arg("max_miss_pages"), py::arg("page_ids_capacities"),
+           py::arg("masks_ptrs"), py::arg("whole_ptrs"),
+           py::arg("mask_capacities"), py::arg("rows_ptrs"),
+           py::arg("max_staging_rows"),
+           py::arg("multi_fetch_seqs_flat") = std::vector<int64_t>{},
+           py::arg("num_producers") = 0);
   m.def("update_fused_publish", &ukv_update_fused_publish,
         py::arg("graph_exec"), py::arg("node"), py::arg("fetch_seq"),
         py::arg("staging_slot_base"), py::arg("max_miss_pages"),

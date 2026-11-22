@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Build script for the Unified KV split-detect device extension.
 
 One fused CUDA kernel replaces the host-side padded-replay preprocessing
@@ -45,6 +47,7 @@ setuptools.setup(
         CUDAExtension(
             name="unified_kv_detect",
             sources=[os.path.join(ROOT_DIR, "unified_kv_detect.cu")],
+            include_dirs=[os.path.join(ROOT_DIR, "..", "libtorch_stable")],
             extra_compile_args={"cxx": CXX_FLAGS, "nvcc": NVCC_FLAGS},
         )
     ],

@@ -38,6 +38,8 @@
 #include <utility>
 #include <vector>
 
+#include "cooperative_topk.cuh"
+
 #include "../unified_kv_mark.cuh"
 
 namespace py = pybind11;
@@ -1756,6 +1758,82 @@ void ukv_wait_event(int64_t event) {
               "cudaStreamWaitEvent failed");
 }
 
+template <uint32_t TopK, uint32_t CS>
+void ukv_launch_coop_topk_cluster(
+    vllm::cooperative::CooperativeTopKParams<TopK>& params, size_t smem,
+    cudaStream_t stream) {
+  namespace ct = vllm::cooperative;
+  namespace hist4096 = vllm::topk_histogram_4096;
+  auto kernel = []() {
+    if constexpr (CS == 8) {
+      return &ct::cooperative_topk_cs8<TopK>;
+    } else {
+      static_assert(CS == 4, "unsupported CS");
+      return &ct::cooperative_topk_cs4<TopK>;
+    }
+  }();
+  cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                       smem);
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(params.num_rows, CS);
+  cfg.blockDim = dim3(hist4096::kBlockSize);
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = stream;
+  cudaLaunchAttribute attrs[1];
+  attrs[0].id = cudaLaunchAttributeClusterDimension;
+  attrs[0].val.clusterDim = {1, CS, 1};
+  cfg.numAttrs = 1;
+  cfg.attrs = attrs;
+  cudaError_t err = cudaLaunchKernelEx(&cfg, kernel, params);
+  TORCH_CHECK(err == cudaSuccess, "ukv_cooperative_topk_pdl launch failed: ",
+              cudaGetErrorString(err));
+}
+
+template <uint32_t TopK>
+void ukv_launch_coop_topk_impl(const torch::Tensor& logits,
+                               const torch::Tensor& lengths,
+                               torch::Tensor& output,
+                               torch::Tensor& workspace) {
+  namespace ct = vllm::cooperative;
+  namespace hist4096 = vllm::topk_histogram_4096;
+  const int64_t num_rows = logits.size(0);
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const uint32_t stride = static_cast<uint32_t>(logits.stride(0));
+  TORCH_CHECK(num_rows <= 32, "cooperative_topk_pdl supports <=32 rows");
+  TORCH_CHECK(stride % 4 == 0, "cooperative_topk_pdl requires stride % 4 == 0");
+  ct::CooperativeTopKParams<TopK> params;
+  params.input = logits.const_data_ptr<float>();
+  params.output = output.data_ptr<int32_t>();
+  params.lengths = lengths.const_data_ptr<int32_t>();
+  params.num_rows = static_cast<uint32_t>(num_rows);
+  params.stride = stride;
+  params.tie_ws =
+      reinterpret_cast<hist4096::Tie*>(workspace.data_ptr<uint8_t>());
+  if (num_rows <= 8) {
+    ukv_launch_coop_topk_cluster<TopK, 8>(params, ct::kSmemSize8, stream);
+  } else {
+    ukv_launch_coop_topk_cluster<TopK, 4>(params, ct::kSmemSize4, stream);
+  }
+}
+
+void ukv_cooperative_topk_pdl(const torch::Tensor& logits,
+                              const torch::Tensor& lengths,
+                              torch::Tensor& output, torch::Tensor& workspace,
+                              int64_t k) {
+  TORCH_CHECK(logits.is_cuda() && lengths.is_cuda() && output.is_cuda() &&
+                  workspace.is_cuda(),
+              "cooperative_topk_pdl inputs must be CUDA tensors");
+  TORCH_CHECK(k == 512 || k == 1024 || k == 2048,
+              "cooperative_topk_pdl supports k in {512, 1024, 2048}");
+  if (k == 512) {
+    ukv_launch_coop_topk_impl<512>(logits, lengths, output, workspace);
+  } else if (k == 1024) {
+    ukv_launch_coop_topk_impl<1024>(logits, lengths, output, workspace);
+  } else {
+    ukv_launch_coop_topk_impl<2048>(logits, lengths, output, workspace);
+  }
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1820,6 +1898,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("fill_value_bytes") = kValueBytes,
         py::arg("fill_scale_bytes") = kScaleBytes);
   m.def("wait_event", &ukv_wait_event, py::arg("event"));
+  m.def("cooperative_topk_pdl", &ukv_cooperative_topk_pdl, py::arg("logits"),
+        py::arg("lengths"), py::arg("output"), py::arg("workspace"),
+        py::arg("k"));
   // tokbuf_fill fills each request once, however many rows it has.
   m.attr("tokbuf_fill_per_request") = true;
 }

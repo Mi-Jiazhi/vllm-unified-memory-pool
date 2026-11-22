@@ -323,6 +323,9 @@ class BreakableCUDAGraphWrapper:
         self.is_debugging_mode = envs.VLLM_LOGGING_LEVEL == "DEBUG"
 
         self.entries: dict[BatchDescriptor, _BreakableEntry] = {}
+        from vllm.v1.unified_kv.full_step_graph import FullStepUKVGraphManager
+
+        self._full_step_ukv = FullStepUKVGraphManager()
         BreakableCUDAGraphWrapper._all_instances.add(self)
 
         logger.info_once("Breakable CUDA graph enabled")
@@ -344,6 +347,7 @@ class BreakableCUDAGraphWrapper:
 
     def clear_graphs(self) -> None:
         self.entries.clear()
+        self._full_step_ukv.clear()
 
     # --- dispatch --------------------------------------------------------
 
@@ -363,6 +367,18 @@ class BreakableCUDAGraphWrapper:
             return self.runnable(*args, **kwargs)
 
         assert batch_descriptor is not None
+        if cudagraph_runtime_mode == CUDAGraphMode.FULL:
+            handled, full_out = self._full_step_ukv.try_run(
+                self.runnable,
+                forward_context,
+                batch_descriptor,
+                tuple(self._collect_tensor_addresses(args, kwargs)),
+                args,
+                kwargs,
+            )
+            if handled:
+                return full_out
+
         entry = self.entries.get(batch_descriptor)
         if entry is None:
             entry = _BreakableEntry(batch_descriptor=batch_descriptor)

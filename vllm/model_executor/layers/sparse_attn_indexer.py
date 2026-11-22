@@ -582,6 +582,22 @@ def sparse_attn_indexer(
     insert_cache = kv_cache
     num_clear_rows = hidden_states.shape[0]
 
+    # Hoist previous layer's side-stream tokbuf_fill join ahead of the indexer
+    # during full-step UKV capture so cooperative_topk_cs4 -> DPM has a clean
+    # direct edge (enabling SM90 PDL overlap) while tokbuf_fill is already long
+    # finished behind o_proj + MoE + q/kv projections.
+    from vllm.v1.unified_kv.full_step_graph import (
+        is_full_step_capturing,
+        is_hoist_tokbuf_join_enabled,
+    )
+
+    if has_decode and is_full_step_capturing() and is_hoist_tokbuf_join_enabled():
+        from vllm.v1.unified_kv.token_buffer import get_token_buffer
+
+        tb = get_token_buffer()
+        if tb is not None:
+            tb.join_fill()
+
     def insert_and_clear() -> None:
         if not skip_k_cache_insert:
             # scale_fmt can be None, but the function expects str
@@ -794,16 +810,38 @@ def sparse_attn_indexer(
                 and current_platform.has_device_capability(90)
             )
             if use_cooperative_topk:
-                torch.ops._C.cooperative_topk(
-                    logits,
-                    seq_lens,
-                    topk_indices,
-                    topk_workspace,
-                    topk_tokens,
-                    max_model_len
-                    if use_decode_graph
-                    else attn_metadata_narrowed.max_seq_len,
+                from vllm.v1.unified_kv.full_step_graph import (
+                    is_full_step_capturing,
+                    is_topk_dpm_pdl_enabled,
                 )
+
+                used_pdl_topk = False
+                if is_full_step_capturing() and is_topk_dpm_pdl_enabled():
+                    from vllm.v1.unified_kv.detect_kernel import (
+                        detect_kernel_module,
+                    )
+
+                    det_ext = detect_kernel_module()
+                    if det_ext is not None and hasattr(det_ext, "cooperative_topk_pdl"):
+                        det_ext.cooperative_topk_pdl(
+                            logits,
+                            seq_lens,
+                            topk_indices,
+                            topk_workspace,
+                            topk_tokens,
+                        )
+                        used_pdl_topk = True
+                if not used_pdl_topk:
+                    torch.ops._C.cooperative_topk(
+                        logits,
+                        seq_lens,
+                        topk_indices,
+                        topk_workspace,
+                        topk_tokens,
+                        max_model_len
+                        if use_decode_graph
+                        else attn_metadata_narrowed.max_seq_len,
+                    )
             elif topk_workspace is not None:
                 torch.ops._C.persistent_topk(
                     logits,
@@ -812,7 +850,7 @@ def sparse_attn_indexer(
                     topk_workspace,
                     topk_tokens,
                     max_model_len
-                    if use_decode_graph
+                    if (use_decode_graph or torch.cuda.is_current_stream_capturing())
                     else attn_metadata_narrowed.max_seq_len,
                 )
             else:

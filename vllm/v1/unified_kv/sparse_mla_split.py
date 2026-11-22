@@ -1930,9 +1930,22 @@ class SparseMLAUnifiedKVDecoder:
                 or not getattr(prepared.ticket, "supports_in_graph_wait", False)
                 or None in protocol
             ):
+                from vllm.v1.unified_kv.full_step_graph import (
+                    get_full_step_capture_context,
+                )
+
+                full_ctx = get_full_step_capture_context()
+                if full_ctx is not None:
+                    full_ctx.mark_invalid(
+                        f"layer {self.layer_name} fell back to non-in-graph wait"
+                    )
                 if front is not None:
                     front.launch()
                     fused_launch.launch()
+                if full_ctx is not None:
+                    kv_fn = full_ctx.take_deferred_kv_update(self.layer_name)
+                    if kv_fn is not None:
+                        kv_fn()
                 if io is not None:
                     io.pre()
                 q_padded = self._padded_q(q)
@@ -2047,6 +2060,14 @@ class SparseMLAUnifiedKVDecoder:
                         remote_attn_config(q_padded.shape[0]),
                     )
 
+                from vllm.v1.unified_kv.full_step_graph import (
+                    FullStepLayerRecord,
+                    _build_partition_table,
+                    get_full_step_capture_context,
+                )
+
+                full_ctx = get_full_step_capture_context()
+
                 def segment() -> None:
                     overlap_io = (
                         _OVERLAP_Q_ABSORB and front is not None and io is not None
@@ -2061,6 +2082,10 @@ class SparseMLAUnifiedKVDecoder:
                         side_stream.wait_event(fork_ev)
                         front.launch()
                         fused_launch.launch()
+                        if full_ctx is not None:
+                            kv_fn = full_ctx.take_deferred_kv_update(self.layer_name)
+                            if kv_fn is not None:
+                                kv_fn()
                         with torch.cuda.stream(side_stream):
                             io.pre()
                             self._padded_q(q)
@@ -2070,6 +2095,10 @@ class SparseMLAUnifiedKVDecoder:
                         if front is not None:
                             front.launch()
                             fused_launch.launch()
+                        if full_ctx is not None:
+                            kv_fn = full_ctx.take_deferred_kv_update(self.layer_name)
+                            if kv_fn is not None:
+                                kv_fn()
                         if io is not None:
                             io.pre()
                             self._padded_q(q)
@@ -2152,7 +2181,35 @@ class SparseMLAUnifiedKVDecoder:
                         self._fused_layout = fused_memo
                     scalars += front.scalars + fused_launch.scalars + fused_memo[1]
                     before_replay = fused_launch.before_replay
-                self._segment_graphs.run(segment, tensors, scalars, before_replay)
+                if full_ctx is not None:
+                    if (
+                        front is None
+                        or fused_launch is None
+                        or not fused_launch.single_node_dpm
+                        or single_wait is None
+                    ):
+                        full_ctx.mark_invalid(
+                            f"layer {self.layer_name} not on DPM+SINGLE_PASS path"
+                        )
+                    segment()
+                    if full_ctx.invalid_reason is None:
+                        full_ctx.layers.append(
+                            FullStepLayerRecord(
+                                layer_name=self.layer_name,
+                                layer_index=fused_launch.reservation.layer_index,
+                                provider=provider,
+                                session=session,
+                                arena=provider.arena,
+                                page_ids_capacity=int(fused_launch.update[3]),
+                                max_miss_pages=int(fused_launch.update[2]),
+                                staging_units=1,
+                                partition_table=_build_partition_table(
+                                    provider, q.device, page_block
+                                ),
+                            )
+                        )
+                else:
+                    self._segment_graphs.run(segment, tensors, scalars, before_replay)
                 if front is not None and fused_launch.check is not None:
                     fused_launch.check()
                 prepared.ticket.mark_ordered_in_graph()
@@ -2218,9 +2275,21 @@ class SparseMLAUnifiedKVDecoder:
                 # again on their next selection. Every staging reader is on
                 # this stream, or (the side-stream fill) joined into it before
                 # the next split layer publishes.
-                provider.release_after_current_stream(
-                    prepared, stream_ordered_reuse=True
+                from vllm.v1.unified_kv.full_step_graph import (
+                    is_full_step_capturing,
                 )
+
+                if is_full_step_capturing() and isinstance(
+                    getattr(provider, "arena", None), WorkerStagingWorkspace
+                ):
+                    provider.arena.release_event(
+                        prepared.namespace_id, prepared.fetch_epoch
+                    )
+                    prepared.released = True
+                else:
+                    provider.release_after_current_stream(
+                        prepared, stream_ordered_reuse=True
+                    )
         except PeerFetchFault as fault:
             self._abandon(prepared, provider, async_pipeline, bg_copy_worker)
             if context is not None:
