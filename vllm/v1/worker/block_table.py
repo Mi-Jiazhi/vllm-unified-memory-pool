@@ -1444,6 +1444,9 @@ class MultiGroupBlockTable:
             desc_np[idx, 4] = 1
             desc_np[idx, 5] = min(64, table.max_num_blocks_per_req)
         self._shadow_d2d_desc = desc
+        self._shadow_cells_cpu = None
+        self._shadow_cells_gpu = None
+        self._shadow_cells_fence = None
         # Prewarm Triton D2D and multi-table cell scatter kernels during startup.
         desc.copy_to_gpu()
         _copy_2d_tables_kernel[(len(shadow_tables), 1)](desc.gpu, BLOCK_SIZE=2048)

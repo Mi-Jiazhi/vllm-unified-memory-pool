@@ -1762,52 +1762,59 @@ class GPUModelRunner(
             and self.device.type == "cuda"
             and len(batches) > 1
         ):
+            from vllm.v1.unified_kv.config import get_unified_kv_config
             from vllm.v1.unified_kv.policy import transfer_mode_for_kv_cache_spec
 
-            eligible_groups: list[int] = []
-            kv_groups = getattr(self.kv_cache_config, "kv_cache_groups", ())
-            for gid, table in enumerate(base_tables):
-                if table.stack_family is not None or table.is_inactive:
-                    continue
-                if (
-                    gid < len(kv_groups)
-                    and transfer_mode_for_kv_cache_spec(kv_groups[gid].kv_cache_spec)
-                    == "partial"
-                ):
-                    continue
-                eligible_groups.append(gid)
-            shadow_rows = min(
-                base.max_num_reqs,
-                max(64, cdiv(base.max_num_reqs, len(batches))),
-            )
-            if eligible_groups:
-                n_shadow = 0
-                for batch in batches:
-                    n_shadow = batch.block_table.enable_pp_shadow(
-                        shadow_rows, eligible_groups
+            if get_unified_kv_config().enabled:
+                eligible_groups: list[int] = []
+                kv_groups = getattr(self.kv_cache_config, "kv_cache_groups", ())
+                for gid, table in enumerate(base_tables):
+                    if table.stack_family is not None or table.is_inactive:
+                        continue
+                    if (
+                        gid < len(kv_groups)
+                        and transfer_mode_for_kv_cache_spec(
+                            kv_groups[gid].kv_cache_spec
+                        )
+                        == "partial"
+                    ):
+                        continue
+                    eligible_groups.append(gid)
+                shadow_rows = min(
+                    base.max_num_reqs,
+                    max(64, cdiv(base.max_num_reqs, len(batches))),
+                )
+                if eligible_groups:
+                    n_shadow = 0
+                    for batch in batches:
+                        n_shadow = batch.block_table.enable_pp_shadow(
+                            shadow_rows, eligible_groups
+                        )
+                    logger.info_once(
+                        "PP decode cadence: enabled HBM block-table shadow on %d "
+                        "standalone groups (shadow_rows=%d x %d phases).",
+                        n_shadow,
+                        shadow_rows,
+                        len(batches),
                     )
-                logger.info_once(
-                    "PP decode cadence: enabled HBM block-table shadow on %d "
-                    "standalone groups (shadow_rows=%d x %d phases).",
-                    n_shadow,
-                    shadow_rows,
-                    len(batches),
-                )
-            if (
-                os.environ.get("UNIFIED_KV_PP_STACKED_BLOCK_TABLE_SHADOW", "0") == "1"
-                and os.environ.get("UNIFIED_KV_WRITEBACK_ASYNC_SUBMIT", "0") != "1"
-                and base.block_table.stacked_families
-            ):
-                n_stacked = 0
-                for batch in batches:
-                    n_stacked = batch.block_table.enable_stacked_pp_shadow(shadow_rows)
-                logger.info_once(
-                    "PP decode cadence: enabled HBM stacked block-table shadow "
-                    "on %d stacked groups (shadow_rows=%d x %d phases).",
-                    n_stacked,
-                    shadow_rows,
-                    len(batches),
-                )
+                if (
+                    os.environ.get("UNIFIED_KV_PP_STACKED_BLOCK_TABLE_SHADOW", "0")
+                    == "1"
+                    and os.environ.get("UNIFIED_KV_WRITEBACK_ASYNC_SUBMIT", "0") != "1"
+                    and base.block_table.stacked_families
+                ):
+                    n_stacked = 0
+                    for batch in batches:
+                        n_stacked = batch.block_table.enable_stacked_pp_shadow(
+                            shadow_rows
+                        )
+                    logger.info_once(
+                        "PP decode cadence: enabled HBM stacked block-table shadow "
+                        "on %d stacked groups (shadow_rows=%d x %d phases).",
+                        n_stacked,
+                        shadow_rows,
+                        len(batches),
+                    )
         self._register_pp_writeback_patch_sinks()
         logger.info_once("PP decode cadence: %d phase batches.", len(batches))
 
