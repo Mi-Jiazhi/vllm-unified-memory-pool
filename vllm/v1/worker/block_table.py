@@ -52,34 +52,48 @@ class _StackedFamily:
         # column high-water mark currently populated on the GPU buffer so
         # commits only transfer active columns while still zeroing shrunk tails.
         self._gpu_clean_cols_state: list[int] = [0]
+        # Optional per-phase HBM shadow for PP decode cadence (when async
+        # writeback does not mutate device block tables): keeps incremental
+        # host updates on GPU so phase switches copy via HBM D2D (~4 us)
+        # instead of re-uploading multi-MB stacked tables over PCIe every step.
+        self._shadow_gpu: torch.Tensor | None = None
+        self._shadow_clean_cols: int = 0
 
-    def commit_rows(self, start: int, end: int, active_cols: int | None = None) -> None:
-        """Upload rows ``[start, end)`` of every member in one H2D copy."""
+    def enable_shadow_gpu(
+        self, shadow_rows: int, tables: tuple["BlockTable", ...]
+    ) -> None:
+        """Allocate a per-phase HBM shadow for this stacked family."""
         assert self.block_buffer is not None
-        if start >= end:
-            return
+        num_groups, max_reqs, max_cols = self.block_buffer.gpu.shape
+        rows = min(max_reqs, max(1, int(shadow_rows)))
+        self._shadow_gpu = torch.zeros(
+            (num_groups, rows, max_cols),
+            dtype=torch.int32,
+            device=self.block_buffer.gpu.device,
+        )
+        self._shadow_clean_cols = 0
+        for t in tables:
+            t._shadow_cap = rows
+            t._shadow_dirty_start = 0
+            t._shadow_dirty_end = rows
+            t._shadow_appended.clear()
+
+    def _copy_rows_to_target(
+        self,
+        dst_buf: torch.Tensor,
+        start: int,
+        end: int,
+        cols: int,
+    ) -> None:
+        assert self.block_buffer is not None
         max_cols = self.block_buffer.cpu.shape[2]
-        if active_cols is None or max_cols <= 64:
-            cols = max_cols
-            self._gpu_clean_cols_state[0] = max_cols
-        else:
-            clamped = min(max_cols, max(64, cdiv(max(1, int(active_cols)), 64) * 64))
-            cols = max(clamped, self._gpu_clean_cols_state[0])
-            if start == 0:
-                self._gpu_clean_cols_state[0] = clamped
-            else:
-                self._gpu_clean_cols_state[0] = max(
-                    self._gpu_clean_cols_state[0], clamped
-                )
         src = (
             self.block_buffer.cpu[:, start:end]
             if cols == max_cols
             else self.block_buffer.cpu[:, start:end, :cols]
         )
         dst = (
-            self.block_buffer.gpu[:, start:end]
-            if cols == max_cols
-            else self.block_buffer.gpu[:, start:end, :cols]
+            dst_buf[:, start:end] if cols == max_cols else dst_buf[:, start:end, :cols]
         )
         if src.is_contiguous() or not src.is_pinned():
             dst.copy_(src, non_blocking=True)
@@ -120,6 +134,46 @@ class _StackedFamily:
                 )
             )
 
+    def commit_rows(self, start: int, end: int, active_cols: int | None = None) -> None:
+        """Upload rows ``[start, end)`` of every member in one H2D copy."""
+        assert self.block_buffer is not None
+        if start >= end:
+            return
+        max_cols = self.block_buffer.cpu.shape[2]
+        if active_cols is None or max_cols <= 64:
+            cols = max_cols
+            self._gpu_clean_cols_state[0] = max_cols
+        else:
+            clamped = min(max_cols, max(64, cdiv(max(1, int(active_cols)), 64) * 64))
+            cols = max(clamped, self._gpu_clean_cols_state[0])
+            if start == 0:
+                self._gpu_clean_cols_state[0] = clamped
+            else:
+                self._gpu_clean_cols_state[0] = max(
+                    self._gpu_clean_cols_state[0], clamped
+                )
+        self._copy_rows_to_target(self.block_buffer.gpu, start, end, cols)
+
+    def commit_rows_to_shadow(
+        self, start: int, end: int, active_cols: int | None = None
+    ) -> None:
+        """Upload dirty rows ``[start, end)`` into this phase's HBM shadow."""
+        assert self.block_buffer is not None and self._shadow_gpu is not None
+        if start >= end:
+            return
+        max_cols = self.block_buffer.cpu.shape[2]
+        if active_cols is None or max_cols <= 64:
+            cols = max_cols
+            self._shadow_clean_cols = max_cols
+        else:
+            clamped = min(max_cols, max(64, cdiv(max(1, int(active_cols)), 64) * 64))
+            cols = max(clamped, self._shadow_clean_cols)
+            if start == 0:
+                self._shadow_clean_cols = clamped
+            else:
+                self._shadow_clean_cols = max(self._shadow_clean_cols, clamped)
+        self._copy_rows_to_target(self._shadow_gpu, start, end, cols)
+
     def add_stacked_row(
         self,
         tables: tuple["BlockTable", ...],
@@ -140,8 +194,12 @@ class _StackedFamily:
                     t.mark_dirty(row_idx, row_idx + 1)
             else:
                 for t in tables:
+                    prev_len = int(t.num_blocks_per_row[row_idx])
                     t.num_blocks_per_row[row_idx] = 0
                     t._appended.pop(row_idx, None)
+                    t._shadow_appended.pop(row_idx, None)
+                    if prev_len > 0:
+                        t._mark_shadow_dirty(row_idx, row_idx + 1)
             return
         for g, t in zip(g_indices, tables, strict=True):
             t.add_row(block_ids[g], row_idx)
@@ -167,10 +225,12 @@ class _StackedFamily:
                 end_col = start + first_len
                 for t in tables:
                     t.num_blocks_per_row[row_idx] = end_col
+                    if t._shadow_cap > 0 and row_idx < t._shadow_cap:
+                        t._shadow_appended.setdefault(row_idx, start)
                     if t.incremental_commit:
                         t._appended.setdefault(row_idx, start)
                     else:
-                        t.mark_dirty(row_idx, row_idx + 1)
+                        t.mark_dirty(row_idx, row_idx + 1, shadow=False)
                 return
         for g, t in zip(g_indices, tables, strict=True):
             t.append_row(block_ids[g], row_idx)
@@ -194,10 +254,14 @@ class _StackedFamily:
             if nb0 > 0:
                 self.block_buffer.np[:, tgt, :nb0] = self.block_buffer.np[:, src, :nb0]
             for t in tables:
+                prev_tgt = int(t.num_blocks_per_row[tgt])
                 t.num_blocks_per_row[tgt] = nb0
                 t._appended.pop(tgt, None)
+                t._shadow_appended.pop(tgt, None)
                 if nb0 > 0:
                     t.mark_dirty(tgt, tgt + 1)
+                elif prev_tgt > 0:
+                    t._mark_shadow_dirty(tgt, tgt + 1)
             return
         for t in tables:
             t.move_row(src, tgt)
@@ -373,6 +437,15 @@ class BlockTable:
         # which bounds the cells it patches, so they upload cell-wise without
         # retiring it (MultiGroupBlockTable.commit_copies_rows ignores them).
         self._appended: dict[int, int] = {}
+        # Optional per-phase HBM shadow tracking (PP decode cadence).
+        # Standalone tables own `_shadow_gpu`; stacked tables share their
+        # `_StackedFamily._shadow_gpu` and track row/cell diffs via `_shadow_cap`.
+        self._shadow_gpu: torch.Tensor | None = None
+        self._shadow_cap: int = 0
+        self._shadow_dirty_start = max_num_reqs
+        self._shadow_dirty_end = 0
+        self._shadow_appended: dict[int, int] = {}
+        self._gpu_clean_cols_state: list[int] = [0]
 
         if self.use_hybrid_blocks:
             self._kernel_block_arange = np.arange(0, self.blocks_per_kv_block).reshape(
@@ -413,7 +486,61 @@ class BlockTable:
             assert owner.stack_family is None
             self.block_table.gpu = owner.block_table.gpu
             self.slot_mapping.gpu = owner.slot_mapping.gpu
-        self.mark_dirty()
+            self._gpu_clean_cols_state = owner._gpu_clean_cols_state
+        self.mark_dirty(shadow=False)
+
+    def enable_shadow_gpu(self, shadow_rows: int) -> None:
+        """Allocate a per-phase HBM shadow for standalone incremental staging."""
+        assert self.stack_family is None
+        rows = min(self.max_num_reqs, max(1, int(shadow_rows)))
+        self._shadow_gpu = torch.zeros(
+            (rows, self.max_num_blocks_per_req), dtype=torch.int32, device=self.device
+        )
+        self._shadow_cap = rows
+        self._shadow_dirty_start = 0
+        self._shadow_dirty_end = rows
+        self._shadow_appended.clear()
+
+    def _mark_shadow_dirty(self, start: int = 0, end: int | None = None) -> None:
+        cap = self._shadow_cap
+        if cap <= 0:
+            return
+        end_clamped = cap if end is None else min(cap, end)
+        if start < end_clamped:
+            self._shadow_dirty_start = min(self._shadow_dirty_start, start)
+            self._shadow_dirty_end = max(self._shadow_dirty_end, end_clamped)
+            if end_clamped - start == 1:
+                self._shadow_appended.pop(start, None)
+                return
+            for row in [r for r in self._shadow_appended if start <= r < end_clamped]:
+                del self._shadow_appended[row]
+
+    def _mark_shadow_committed(self, num_reqs: int) -> None:
+        cap = self._shadow_cap
+        if cap <= 0:
+            return
+        if self._shadow_dirty_end <= num_reqs:
+            self._shadow_dirty_start = cap
+            self._shadow_dirty_end = 0
+        elif self._shadow_dirty_start < num_reqs:
+            self._shadow_dirty_start = num_reqs
+
+    def _pop_shadow_appended_cells(
+        self, num_reqs: int, copied_start: int, copied_end: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if not self._shadow_appended:
+            return _NO_CELLS
+        rows: list[int] = []
+        cols: list[int] = []
+        for row in [r for r in self._shadow_appended if r < num_reqs]:
+            first = self._shadow_appended.pop(row)
+            if copied_start <= row < copied_end:
+                continue
+            end = int(self.num_blocks_per_row[row])
+            if end > first:
+                rows.extend([row] * (end - first))
+                cols.extend(range(first, end))
+        return np.array(rows, dtype=np.int64), np.array(cols, dtype=np.int64)
 
     def append_row(
         self,
@@ -423,17 +550,23 @@ class BlockTable:
         if not block_ids:
             return
         start = self._write_blocks(block_ids, row_idx)
+        if self._shadow_cap > 0 and row_idx < self._shadow_cap:
+            self._shadow_appended.setdefault(row_idx, start)
         if self.incremental_commit:
             self._appended.setdefault(row_idx, start)
         else:
-            self.mark_dirty(row_idx, row_idx + 1)
+            self.mark_dirty(row_idx, row_idx + 1, shadow=False)
 
     def add_row(self, block_ids: list[int], row_idx: int) -> None:
+        prev_len = int(self.num_blocks_per_row[row_idx])
         self.num_blocks_per_row[row_idx] = 0
         self._appended.pop(row_idx, None)
+        self._shadow_appended.pop(row_idx, None)
         if block_ids:
             self._write_blocks(block_ids, row_idx)
             self.mark_dirty(row_idx, row_idx + 1)
+        elif prev_len > 0:
+            self._mark_shadow_dirty(row_idx, row_idx + 1)
 
     def park_rows(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Copy out ``rows`` and their lengths, then clear them."""
@@ -535,6 +668,7 @@ class BlockTable:
         self.block_table.gpu[row_idx, :num_kernel_blocks].copy_(
             self.block_table.cpu[row_idx, :num_kernel_blocks], non_blocking=True
         )
+        self._mark_shadow_dirty(row_idx, row_idx + 1)
         # This prefix copy does not resolve a dirty tail (e.g. after clear_row).
         # Native CPU+GPU patches likewise leave any existing interval intact.
 
@@ -546,13 +680,17 @@ class BlockTable:
         self.num_blocks_per_row[row_idx] = 0
 
     def move_row(self, src: int, tgt: int) -> None:
+        prev_tgt = int(self.num_blocks_per_row[tgt])
         num_blocks = self.num_blocks_per_row[src]
         block_table_np = self.block_table.np
         block_table_np[tgt, :num_blocks] = block_table_np[src, :num_blocks]
         self.num_blocks_per_row[tgt] = num_blocks
         self._appended.pop(tgt, None)
+        self._shadow_appended.pop(tgt, None)
         if num_blocks > 0:
             self.mark_dirty(tgt, tgt + 1)
+        elif prev_tgt > 0:
+            self._mark_shadow_dirty(tgt, tgt + 1)
 
     def swap_row(self, src: int, tgt: int) -> None:
         src_tgt, tgt_src = [src, tgt], [tgt, src]
@@ -640,12 +778,14 @@ class BlockTable:
 
     def set_incremental_commit(self, enabled: bool) -> None:
         if enabled and not self.incremental_commit:
-            self.mark_dirty()
+            self.mark_dirty(shadow=False)
         if not enabled:
             self._appended.clear()
         self.incremental_commit = enabled
 
-    def mark_dirty(self, start: int = 0, end: int | None = None) -> None:
+    def mark_dirty(
+        self, start: int = 0, end: int | None = None, *, shadow: bool = True
+    ) -> None:
         """Restore these rows from the CPU mirror at the next prefix commit."""
         if end is None:
             end = self.max_num_reqs
@@ -654,9 +794,11 @@ class BlockTable:
             self._dirty_end = max(self._dirty_end, end)
             if end - start == 1:
                 self._appended.pop(start, None)
-                return
-            for row in [row for row in self._appended if start <= row < end]:
-                del self._appended[row]
+            else:
+                for row in [row for row in self._appended if start <= row < end]:
+                    del self._appended[row]
+        if shadow:
+            self._mark_shadow_dirty(start, end)
 
     def _mark_committed(self, num_reqs: int) -> None:
         if self._dirty_end <= num_reqs:
@@ -722,6 +864,11 @@ class BlockTable:
         self._dirty_start = self.max_num_reqs
         self._dirty_end = 0
         self._appended.clear()
+        if self._shadow_gpu is not None:
+            self._shadow_gpu.fill_(0)
+        self._shadow_dirty_start = self._shadow_cap
+        self._shadow_dirty_end = 0
+        self._shadow_appended.clear()
 
     @staticmethod
     def map_to_kernel_blocks(
@@ -901,6 +1048,14 @@ class MultiGroupBlockTable:
             for table in self.block_tables
             if table.stack_family is None and not table.is_inactive
         )
+        self._shadow_standalone_tables: tuple[BlockTable, ...] = ()
+        self._non_shadow_standalone_tables: tuple[BlockTable, ...] = (
+            self._standalone_commit_tables
+        )
+        self._shadow_d2d_desc: CpuGpuBuffer | None = None
+        self._shadow_cells_cpu: torch.Tensor | None = None
+        self._shadow_cells_gpu: torch.Tensor | None = None
+        self._shadow_cells_fence: torch.cuda.Event | None = None
         self._standalone_active_pairs = tuple(
             (i, table)
             for i, table in enumerate(self.block_tables)
@@ -1257,8 +1412,276 @@ class MultiGroupBlockTable:
         )
         torch.cuda.current_stream(device).synchronize()
 
+    def enable_pp_shadow(
+        self, shadow_rows: int, eligible_groups: Collection[int]
+    ) -> int:
+        """Enable per-phase HBM shadows for eligible standalone tables."""
+        eligible = set(eligible_groups)
+        shadow_tables: list[BlockTable] = []
+        non_shadow: list[BlockTable] = []
+        for idx, table in enumerate(self.block_tables):
+            if table.stack_family is not None or table.is_inactive:
+                continue
+            if idx in eligible:
+                table.enable_shadow_gpu(shadow_rows)
+                shadow_tables.append(table)
+            else:
+                non_shadow.append(table)
+        self._shadow_standalone_tables = tuple(shadow_tables)
+        self._non_shadow_standalone_tables = tuple(non_shadow)
+        if not shadow_tables:
+            self._shadow_d2d_desc = None
+            return 0
+        head = shadow_tables[0]
+        desc = head._make_buffer(len(shadow_tables), 6, dtype=torch.int64)
+        desc_np = desc.np
+        for idx, table in enumerate(shadow_tables):
+            assert table._shadow_gpu is not None
+            desc_np[idx, 0] = table._shadow_gpu.data_ptr()
+            desc_np[idx, 1] = table.block_table.gpu.data_ptr()
+            desc_np[idx, 2] = table._shadow_gpu.stride(0)
+            desc_np[idx, 3] = table.block_table.gpu.stride(0)
+            desc_np[idx, 4] = 1
+            desc_np[idx, 5] = min(64, table.max_num_blocks_per_req)
+        self._shadow_d2d_desc = desc
+        # Prewarm Triton D2D and multi-table cell scatter kernels during startup.
+        desc.copy_to_gpu()
+        _copy_2d_tables_kernel[(len(shadow_tables), 1)](desc.gpu, BLOCK_SIZE=2048)
+        assert head._shadow_gpu is not None
+        self._upload_shadow_cells(
+            np.array([head._shadow_gpu.data_ptr()], dtype=np.int64),
+            np.array([0], dtype=np.int64),
+            head.device,
+            head.pin_memory,
+        )
+        torch.cuda.current_stream(head.device).synchronize()
+        return len(shadow_tables)
+
+    def enable_stacked_pp_shadow(self, shadow_rows: int) -> int:
+        """Enable per-phase HBM shadows for all stacked families."""
+        if not self._stacked_commit_tables:
+            return 0
+        count = 0
+        dev: torch.device | None = None
+        for family, tables in self._stacked_commit_tables:
+            family.enable_shadow_gpu(shadow_rows, tables)
+            assert family._shadow_gpu is not None and family.block_buffer is not None
+            shadow = family._shadow_gpu
+            dst = family.block_buffer.gpu
+            dev = dst.device
+            _copy_stacked_3d_kernel[(shadow.shape[0], 1)](
+                shadow,
+                dst,
+                shadow.stride(0),
+                shadow.stride(1),
+                dst.stride(0),
+                dst.stride(1),
+                min(64, shadow.shape[2]),
+                BLOCK_SIZE=2048,
+            )
+            count += len(tables)
+        if dev is not None:
+            torch.cuda.current_stream(dev).synchronize()
+        return count
+
+    def _upload_shadow_cells(
+        self,
+        byte_addrs: np.ndarray,
+        values: np.ndarray,
+        device: torch.device,
+        pin_memory: bool,
+    ) -> None:
+        """Scatter int32 values across multiple shadow GPU tables in one launch."""
+        num_cells = len(byte_addrs)
+        if num_cells == 0:
+            return
+        need = 2 * num_cells
+        if self._shadow_cells_cpu is None or self._shadow_cells_cpu.numel() < need:
+            cap = max(512, 1 << (need - 1).bit_length())
+            self._shadow_cells_cpu = torch.empty(
+                cap, dtype=torch.int64, pin_memory=pin_memory
+            )
+            self._shadow_cells_gpu = torch.empty(cap, dtype=torch.int64, device=device)
+            self._shadow_cells_fence = torch.cuda.Event()
+        else:
+            assert self._shadow_cells_fence is not None
+            self._shadow_cells_fence.synchronize()
+        assert self._shadow_cells_gpu is not None
+        assert self._shadow_cells_fence is not None
+        cpu_view = self._shadow_cells_cpu[:need]
+        cpu_np = cpu_view.numpy()
+        cpu_np[:num_cells] = byte_addrs
+        cpu_np[num_cells:] = values
+        gpu_view = self._shadow_cells_gpu[:need]
+        gpu_view.copy_(cpu_view, non_blocking=True)
+        _scatter_multi_table_cells_kernel[(triton.cdiv(num_cells, 1024),)](
+            gpu_view,
+            num_cells,
+            num_cells,
+            BLOCK_SIZE=1024,
+        )
+        cur_stream = torch.cuda.current_stream(device)
+        if isinstance(cur_stream, torch.cuda.Stream):
+            self._shadow_cells_fence.record(cur_stream)
+        else:
+            self._shadow_cells_fence.record(
+                torch.cuda.ExternalStream(
+                    torch._C._cuda_getCurrentRawStream(device.index),
+                    device,
+                )
+            )
+
+    def _commit_shadow_standalone_tables(self, num_reqs: int) -> None:
+        shadow_tables = self._shadow_standalone_tables
+        if not shadow_tables:
+            return
+        if num_reqs <= 0:
+            for table in shadow_tables:
+                table._mark_committed(0)
+            return
+        shadow_cap = shadow_tables[0]._shadow_gpu.shape[0]  # type: ignore[union-attr]
+        if num_reqs > shadow_cap:
+            for table in shadow_tables:
+                table.commit_block_table(num_reqs)
+                table._gpu_clean_cols_state[0] = table.max_num_blocks_per_req
+                table._mark_shadow_dirty(0, shadow_cap)
+            return
+        desc = self._shadow_d2d_desc
+        assert desc is not None
+        desc_np = desc.np
+        addr_chunks: list[np.ndarray] = []
+        val_chunks: list[np.ndarray] = []
+        for idx, table in enumerate(shadow_tables):
+            shadow = table._shadow_gpu
+            assert shadow is not None
+            ds = table._shadow_dirty_start
+            de = min(table._shadow_dirty_end, num_reqs)
+            if ds < de:
+                shadow[ds:de].copy_(table.block_table.cpu[ds:de], non_blocking=True)
+            rows, cols = table._pop_shadow_appended_cells(num_reqs, ds, de)
+            if len(rows):
+                base_ptr = shadow.data_ptr()
+                stride0 = shadow.stride(0)
+                addr_chunks.append(base_ptr + (rows * stride0 + cols) * 4)
+                val_chunks.append(table.block_table.np[rows, cols].astype(np.int64))
+            table._mark_shadow_committed(num_reqs)
+            table._mark_committed(num_reqs)
+
+            max_cols = table.max_num_blocks_per_req
+            if max_cols <= 64:
+                copy_cols = max_cols
+                table._gpu_clean_cols_state[0] = max_cols
+            else:
+                active = int(table.num_blocks_per_row[:num_reqs].max(initial=0))
+                clamped = min(max_cols, max(64, cdiv(max(1, active), 64) * 64))
+                copy_cols = max(clamped, table._gpu_clean_cols_state[0])
+                table._gpu_clean_cols_state[0] = clamped
+            desc_np[idx, 4] = num_reqs
+            desc_np[idx, 5] = copy_cols
+
+        if addr_chunks:
+            head = shadow_tables[0]
+            self._upload_shadow_cells(
+                np.concatenate(addr_chunks),
+                np.concatenate(val_chunks),
+                head.device,
+                head.pin_memory,
+            )
+        desc.copy_to_gpu()
+        _copy_2d_tables_kernel[(len(shadow_tables), num_reqs)](
+            desc.gpu, BLOCK_SIZE=2048
+        )
+
+    def _commit_shadow_stacked_family(
+        self,
+        family: _StackedFamily,
+        tables: tuple[BlockTable, ...],
+        num_reqs: int,
+    ) -> None:
+        assert family.block_buffer is not None and family._shadow_gpu is not None
+        shadow = family._shadow_gpu
+        dst = family.block_buffer.gpu
+        if num_reqs <= 0:
+            for table in tables:
+                table._mark_committed(0)
+            return
+        shadow_cap = shadow.shape[1]
+        max_cols = dst.shape[2]
+        if num_reqs > shadow_cap:
+            active_cols = (
+                max(
+                    int(table.num_blocks_per_row[:num_reqs].max(initial=0))
+                    for table in tables
+                )
+                if max_cols > 64
+                else None
+            )
+            family.commit_rows(0, num_reqs, active_cols=active_cols)
+            for table in tables:
+                table._mark_committed(num_reqs)
+                table._mark_shadow_dirty(0, shadow_cap)
+            return
+
+        s_start, s_end = num_reqs, 0
+        for table in tables:
+            s_start = min(s_start, table._shadow_dirty_start)
+            s_end = max(s_end, min(table._shadow_dirty_end, num_reqs))
+
+        active = max(
+            int(table.num_blocks_per_row[:num_reqs].max(initial=0)) for table in tables
+        )
+        if s_start < s_end:
+            family.commit_rows_to_shadow(
+                s_start, s_end, active_cols=active if max_cols > 64 else None
+            )
+
+        offsets: list[np.ndarray] = []
+        values: list[np.ndarray] = []
+        for table in tables:
+            rows, cols = table._pop_shadow_appended_cells(num_reqs, s_start, s_end)
+            if len(rows):
+                assert table.stack_group_idx is not None
+                offsets.append(
+                    table.stack_group_idx * shadow.stride(0)
+                    + rows * shadow.stride(1)
+                    + cols * shadow.stride(2)
+                )
+                values.append(table.block_table.np[rows, cols])
+            table._mark_shadow_committed(num_reqs)
+            table._mark_committed(num_reqs)
+        if offsets:
+            _upload_cells(
+                shadow,
+                np.concatenate(offsets),
+                np.concatenate(values),
+                tables[0].pin_memory,
+            )
+
+        if max_cols <= 64:
+            copy_cols = max_cols
+            family._gpu_clean_cols_state[0] = max_cols
+        else:
+            clamped = min(max_cols, max(64, cdiv(max(1, active), 64) * 64))
+            copy_cols = max(clamped, family._gpu_clean_cols_state[0])
+            family._gpu_clean_cols_state[0] = clamped
+            family._shadow_clean_cols = max(family._shadow_clean_cols, clamped)
+
+        _copy_stacked_3d_kernel[(shadow.shape[0], num_reqs)](
+            shadow,
+            dst,
+            shadow.stride(0),
+            shadow.stride(1),
+            dst.stride(0),
+            dst.stride(1),
+            copy_cols,
+            BLOCK_SIZE=2048,
+        )
+
     def commit_block_table(self, num_reqs: int) -> None:
         for family, tables in self._stacked_commit_tables:
+            if family._shadow_gpu is not None:
+                self._commit_shadow_stacked_family(family, tables, num_reqs)
+                continue
             start, end = num_reqs, 0
             for table in tables:
                 if not table.incremental_commit:
@@ -1300,7 +1723,9 @@ class MultiGroupBlockTable:
                     np.concatenate(values),
                     tables[0].pin_memory,
                 )
-        for table in self._standalone_commit_tables:
+        if self._shadow_standalone_tables:
+            self._commit_shadow_standalone_tables(num_reqs)
+        for table in self._non_shadow_standalone_tables:
             table.commit_block_table(num_reqs)
 
     def commit_copies_rows(self, group_indices: set[int] | None, num_reqs: int) -> bool:
@@ -1339,6 +1764,10 @@ class MultiGroupBlockTable:
         return None
 
     def clear(self) -> None:
+        for family in self.stacked_families:
+            if family._shadow_gpu is not None:
+                family._shadow_gpu.fill_(0)
+                family._shadow_clean_cols = 0
         for block_table in self.block_tables:
             block_table.clear()
 
@@ -1359,6 +1788,69 @@ def _scatter_cells_kernel(
     dst = tl.load(cells_ptr + offsets, mask=mask, other=0)
     values = tl.load(cells_ptr + num_cells + offsets, mask=mask, other=0)
     tl.store(table_ptr + dst, values.to(tl.int32), mask=mask)
+
+
+@triton.jit(do_not_specialize=["row_stride", "num_cells"])
+def _scatter_multi_table_cells_kernel(
+    cells_ptr,  # [2, cap], int64: int32 element byte addresses, then values
+    row_stride,
+    num_cells,
+    BLOCK_SIZE: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < num_cells
+    ptrs = tl.load(cells_ptr + offsets, mask=mask, other=0).to(
+        tl.pointer_type(tl.int32)
+    )
+    values = tl.load(cells_ptr + row_stride + offsets, mask=mask, other=0)
+    tl.store(ptrs, values.to(tl.int32), mask=mask)
+
+
+@triton.jit
+def _copy_2d_tables_kernel(
+    desc_ptr,  # [num_tables, 6] int64: src, dst, src_stride, dst_stride, rows, cols
+    BLOCK_SIZE: tl.constexpr,
+):
+    tid = tl.program_id(0)
+    row = tl.program_id(1)
+    base = desc_ptr + tid * 6
+    num_rows = tl.load(base + 4)
+    if row >= num_rows:
+        return
+    src_ptr = tl.load(base + 0).to(tl.pointer_type(tl.int32))
+    dst_ptr = tl.load(base + 1).to(tl.pointer_type(tl.int32))
+    src_stride = tl.load(base + 2)
+    dst_stride = tl.load(base + 3)
+    num_cols = tl.load(base + 5)
+    src_row = src_ptr + row * src_stride
+    dst_row = dst_ptr + row * dst_stride
+    for start in range(0, num_cols, BLOCK_SIZE):
+        offs = start + tl.arange(0, BLOCK_SIZE)
+        mask = offs < num_cols
+        vals = tl.load(src_row + offs, mask=mask)
+        tl.store(dst_row + offs, vals, mask=mask)
+
+
+@triton.jit(do_not_specialize=["num_cols"])
+def _copy_stacked_3d_kernel(
+    src_ptr,  # [num_groups, shadow_rows, max_cols], int32
+    dst_ptr,  # [num_groups, max_reqs, max_cols], int32
+    src_stride0,
+    src_stride1,
+    dst_stride0,
+    dst_stride1,
+    num_cols,
+    BLOCK_SIZE: tl.constexpr,
+):
+    gid = tl.program_id(0)
+    row = tl.program_id(1)
+    src_row = src_ptr + gid * src_stride0 + row * src_stride1
+    dst_row = dst_ptr + gid * dst_stride0 + row * dst_stride1
+    for start in range(0, num_cols, BLOCK_SIZE):
+        offs = start + tl.arange(0, BLOCK_SIZE)
+        mask = offs < num_cols
+        vals = tl.load(src_row + offs, mask=mask)
+        tl.store(dst_row + offs, vals, mask=mask)
 
 
 @triton.jit(do_not_specialize=["num_tokens", "max_num_tokens"])

@@ -159,7 +159,8 @@ struct MarkArgs {
 
 // One block per token row. Each thread owns a contiguous chunk of columns so
 // the stable left-compaction reduces to a block scan over per-thread counts.
-template <bool kTokbuf, int kBlock, bool kMark = false>
+template <bool kTokbuf, int kBlock, bool kMark = false,
+          bool kMarkBitmask = false>
 __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
                                            const TokbufArgs& tb,
                                            const MarkArgs& m = MarkArgs{}) {
@@ -220,7 +221,9 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
     }
   }
 
-  // The mark's per-page counters follow the buffer directory's hash table.
+  // The mark's per-page counters (or compact bitmask when neither
+  // selected_counts nor selected is requested) follow the buffer directory's
+  // hash table.
   uint32_t* s_counts = nullptr;
   int32_t mark_request = 0;
   bool mark_request_ok = false;
@@ -229,12 +232,21 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
         dynamic_smem() + (kTokbuf ? static_cast<size_t>(hash_size) *
                                         (sizeof(int32_t) + sizeof(int16_t))
                                   : 0));
-    for (int p = threadIdx.x; p < m.page_stride; p += blockDim.x) {
-      s_counts[p] = 0u;
-    }
     if (row_valid) {
       mark_request = m.token_to_request[row];
       mark_request_ok = mark_request >= 0 && mark_request < m.num_requests;
+    }
+    if constexpr (kMarkBitmask) {
+      if (mark_request_ok) {
+        const int words = m.page_stride >> 5;
+        for (int w = threadIdx.x; w < words; w += blockDim.x) {
+          s_counts[w] = 0u;
+        }
+      }
+    } else {
+      for (int p = threadIdx.x; p < m.page_stride; p += blockDim.x) {
+        s_counts[p] = 0u;
+      }
     }
     __syncthreads();
   }
@@ -312,7 +324,18 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
       }
     }
     if constexpr (kMark) {
-      if (valid) {
+      if constexpr (kMarkBitmask) {
+        if (valid && remote) {
+          const int64_t cell = ukv_remote_cell(
+              mark_request, page, m.num_requests, m.control, m.page_stride);
+          if (cell >= 0) {
+            atomicOr(&s_counts[page >> 5], 1u << (page & 31));
+            if (m.row_masks != nullptr) {
+              atomicOr(m.row_masks + cell, 1ull << (t % page_block));
+            }
+          }
+        }
+      } else if (valid) {
         ukv_mark_select(s_counts, t, remote, mark_request, mark_request_ok,
                         m.num_requests, page_block, m.page_stride, m.row_masks,
                         m.control);
@@ -401,14 +424,27 @@ __device__ __forceinline__ void detect_row(const int row, const DetectArgs& a,
     __syncthreads();
     if (mark_request_ok) {
       const int64_t words = m.page_stride / 32;
-      ukv_mark_flush<false>(
-          s_counts, m.page_stride, m.bitmap + mark_request * words,
-          m.selected_counts == nullptr
-              ? nullptr
-              : m.selected_counts +
-                    static_cast<int64_t>(mark_request) * m.page_stride,
-          0u, m.flush_all || m.selected != nullptr,
-          m.selected == nullptr ? nullptr : m.selected + mark_request * words);
+      if constexpr (kMarkBitmask) {
+        uint32_t* bitmap_row =
+            m.bitmap + static_cast<int64_t>(mark_request) * words;
+        for (int w = threadIdx.x; w < static_cast<int>(words);
+             w += blockDim.x) {
+          const uint32_t bits = s_counts[w];
+          if (bits != 0u) {
+            atomicOr(bitmap_row + w, bits);
+          }
+        }
+      } else {
+        ukv_mark_flush<false>(
+            s_counts, m.page_stride, m.bitmap + mark_request * words,
+            m.selected_counts == nullptr
+                ? nullptr
+                : m.selected_counts +
+                      static_cast<int64_t>(mark_request) * m.page_stride,
+            0u, m.flush_all || m.selected != nullptr,
+            m.selected == nullptr ? nullptr
+                                  : m.selected + mark_request * words);
+      }
     }
   }
 }
@@ -422,7 +458,13 @@ __global__ void __launch_bounds__(kBlock)
 template <bool kTokbuf, int kBlock>
 __global__ void __launch_bounds__(kBlock)
     ukv_detect_mark_kernel(DetectArgs a, TokbufArgs tb, MarkArgs m) {
-  detect_row<kTokbuf, kBlock, true>(blockIdx.x, a, tb, m);
+  detect_row<kTokbuf, kBlock, true, false>(blockIdx.x, a, tb, m);
+}
+
+template <bool kTokbuf, int kBlock>
+__global__ void __launch_bounds__(kBlock)
+    ukv_detect_mark_bitmask_kernel(DetectArgs a, TokbufArgs tb, MarkArgs m) {
+  detect_row<kTokbuf, kBlock, true, true>(blockIdx.x, a, tb, m);
 }
 
 template <bool kTokbuf>
@@ -1192,8 +1234,7 @@ MarkArgs make_mark_args(const torch::Tensor& topk,
                         const torch::Tensor& bitmap,
                         const std::optional<torch::Tensor>& row_masks,
                         const std::optional<torch::Tensor>& selected_counts,
-                        int64_t control_ptr, bool flush_all,
-                        int64_t page_block,
+                        int64_t control_ptr, bool flush_all, int64_t page_block,
                         const std::optional<torch::Tensor>& selected) {
   TORCH_CHECK(num_requests > 0 && num_requests <= UKV_MAX_BATCH_REQUESTS,
               "num_requests must be in (0, ", UKV_MAX_BATCH_REQUESTS, "]");
@@ -1249,39 +1290,57 @@ void ensure_dynamic_smem(const void* kernel, size_t smem, int device) {
     return;
   }
   int max_optin = 0;
-  TORCH_CHECK(cudaDeviceGetAttribute(
-                  &max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                  device) == cudaSuccess,
+  TORCH_CHECK(cudaDeviceGetAttribute(&max_optin,
+                                     cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                                     device) == cudaSuccess,
               "failed to query opt-in shared memory limit");
   TORCH_CHECK(smem <= static_cast<size_t>(max_optin), "detect_mark needs ",
               smem, " bytes of shared memory (device limit ", max_optin, ")");
-  TORCH_CHECK(cudaFuncSetAttribute(
-                  kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                  static_cast<int>(smem)) == cudaSuccess,
-              "failed to configure detect_mark dynamic shared memory");
+  TORCH_CHECK(
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           static_cast<int>(smem)) == cudaSuccess,
+      "failed to configure detect_mark dynamic shared memory");
   current = smem;
 }
 
 template <bool kTokbuf>
 void launch_detect_mark(const DetectArgs& a, const TokbufArgs& tb,
                         const MarkArgs& m, int num_tokens) {
-  const size_t smem = (kTokbuf ? detect_smem_bytes(tb) : 0) +
-                      static_cast<size_t>(m.page_stride) * sizeof(uint32_t);
+  const bool bitmask_only =
+      (m.selected_counts == nullptr && m.selected == nullptr);
+  const size_t mark_smem =
+      bitmask_only ? static_cast<size_t>(m.page_stride / 32) * sizeof(uint32_t)
+                   : static_cast<size_t>(m.page_stride) * sizeof(uint32_t);
+  const size_t smem = (kTokbuf ? detect_smem_bytes(tb) : 0) + mark_smem;
   int device = 0;
   TORCH_CHECK(cudaGetDevice(&device) == cudaSuccess, "cudaGetDevice failed");
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  if (a.width >= kWideMinWidth) {
-    ensure_dynamic_smem(
-        reinterpret_cast<const void*>(
-            &ukv_detect_mark_kernel<kTokbuf, kWideThreads>),
-        smem, device);
+  if (bitmask_only) {
+    if (a.width >= kWideMinWidth) {
+      ensure_dynamic_smem(
+          reinterpret_cast<const void*>(
+              &ukv_detect_mark_bitmask_kernel<kTokbuf, kWideThreads>),
+          smem, device);
+      ukv_detect_mark_bitmask_kernel<kTokbuf, kWideThreads>
+          <<<num_tokens, kWideThreads, smem, stream>>>(a, tb, m);
+    } else {
+      ensure_dynamic_smem(
+          reinterpret_cast<const void*>(
+              &ukv_detect_mark_bitmask_kernel<kTokbuf, kThreads>),
+          smem, device);
+      ukv_detect_mark_bitmask_kernel<kTokbuf, kThreads>
+          <<<num_tokens, kThreads, smem, stream>>>(a, tb, m);
+    }
+  } else if (a.width >= kWideMinWidth) {
+    ensure_dynamic_smem(reinterpret_cast<const void*>(
+                            &ukv_detect_mark_kernel<kTokbuf, kWideThreads>),
+                        smem, device);
     ukv_detect_mark_kernel<kTokbuf, kWideThreads>
         <<<num_tokens, kWideThreads, smem, stream>>>(a, tb, m);
   } else {
-    ensure_dynamic_smem(
-        reinterpret_cast<const void*>(
-            &ukv_detect_mark_kernel<kTokbuf, kThreads>),
-        smem, device);
+    ensure_dynamic_smem(reinterpret_cast<const void*>(
+                            &ukv_detect_mark_kernel<kTokbuf, kThreads>),
+                        smem, device);
     ukv_detect_mark_kernel<kTokbuf, kThreads>
         <<<num_tokens, kThreads, smem, stream>>>(a, tb, m);
   }
@@ -1383,7 +1442,8 @@ FillArgs make_fill_args(
   TORCH_CHECK(is_valid.is_cuda() && is_valid.is_contiguous() &&
                   is_valid.element_size() == 1,
               "is_valid must be a contiguous CUDA 1-byte tensor");
-  check_paged_cache(kv_cache, "kv_cache", page_block, value_bytes + scale_bytes);
+  check_paged_cache(kv_cache, "kv_cache", page_block,
+                    value_bytes + scale_bytes);
   check_paged_cache(staging_cache, "staging_cache", page_block,
                     value_bytes + scale_bytes);
   const int num_tokens = static_cast<int>(topk.size(0));
@@ -1449,10 +1509,10 @@ void ukv_tokbuf_fill(
   const TokbufArgs tb =
       make_tokbuf_args(tags, last, score, blocks, row_ids, seq_lens, stats,
                        layer, policy, log2_decay, page_block);
-  const FillArgs f = make_fill_args(
-      topk, is_remote, remote_indices, remote_lens, block_table, token_to_req,
-      is_valid, kv_cache, staging_cache, page_block, tb.slots, value_bytes,
-      scale_bytes);
+  const FillArgs f =
+      make_fill_args(topk, is_remote, remote_indices, remote_lens, block_table,
+                     token_to_req, is_valid, kv_cache, staging_cache,
+                     page_block, tb.slots, value_bytes, scale_bytes);
   const int num_tokens = static_cast<int>(topk.size(0));
   TORCH_CHECK(side_stream == 0 || fork_event != 0,
               "a side-stream fill needs a fork event");
@@ -1518,11 +1578,11 @@ void ukv_detect_fill_tokbuf(
                        fill_layer, policy, log2_decay, page_block);
   TORCH_CHECK(fill_layer != layer,
               "a merged detect/fill must target two different layers");
-  const FillArgs f = make_fill_args(
-      fill_topk, fill_is_remote, fill_remote_indices, fill_remote_lens,
-      fill_block_table, token_to_req, is_valid, fill_kv_cache,
-      fill_staging_cache, page_block, fill_tb.slots, fill_value_bytes,
-      fill_scale_bytes);
+  const FillArgs f =
+      make_fill_args(fill_topk, fill_is_remote, fill_remote_indices,
+                     fill_remote_lens, fill_block_table, token_to_req, is_valid,
+                     fill_kv_cache, fill_staging_cache, page_block,
+                     fill_tb.slots, fill_value_bytes, fill_scale_bytes);
   TORCH_CHECK(
       static_cast<int>(topk.size(1)) <= kFillThreads * kMaxColsPerThread,
       "top-k width exceeds the merged detect's per-row maximum");

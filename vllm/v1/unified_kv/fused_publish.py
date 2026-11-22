@@ -211,8 +211,5 @@ class FusedPublishLaunch:
             graph.raw_cuda_graph_exec(),
             node,
             *self.update,
-            0,
-            0,
-            0,
-            list(self.multi_fetch_seqs),
+            multi_fetch_seqs=list(self.multi_fetch_seqs),
         )
