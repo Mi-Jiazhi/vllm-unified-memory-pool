@@ -108,9 +108,9 @@ _MISS_RECORDER = get_miss_recorder()
 _TOPK_LENGTH = os.environ.get("UNIFIED_KV_MLA_TOPK_LENGTH", "1") == "1"
 _topk_length_supported: bool | None = None
 # Fork io.pre() (W_UK Q-absorption + ConcatMLAQ) onto a side stream inside
-# the segment graph so it overlaps the low-SM-occupancy detect/publish chain
-# instead of running serially after map; "0" keeps io.pre() inline.
-_OVERLAP_Q_ABSORB = os.environ.get("UNIFIED_KV_MLA_OVERLAP_Q_ABSORB", "1") == "1"
+# the segment graph; off by default because a 2-stream CUDA graph adds ~8us/L
+# fork/join/teardown overhead and shrinks the producer TMA overlap window.
+_OVERLAP_Q_ABSORB = os.environ.get("UNIFIED_KV_MLA_OVERLAP_Q_ABSORB", "0") == "1"
 # Skip unused page_out/local_out/remote_out stores in detect_mark when neither
 # admission nor stats/assertions read them; "0" always writes all three.
 _SKIP_UNUSED_DETECT_PAGES = (
