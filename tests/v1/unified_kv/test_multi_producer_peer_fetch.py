@@ -24,10 +24,11 @@ import sys
 import pytest
 import torch
 
-# Allow running directly with kc1_glm_p16_dp4_ext on PYTHONPATH.
+# Fallback to kc1_glm_p16_dp4_ext only if not already on sys.path (append so
+# in-tree csrc builds on PYTHONPATH take precedence during development).
 _EXT_DIR = "/dockerdata/ukv3m/agentx_repro/trees/kc1_glm_p16_dp4_ext"
 if os.path.isdir(_EXT_DIR) and _EXT_DIR not in sys.path:
-    sys.path.insert(0, _EXT_DIR)
+    sys.path.append(_EXT_DIR)
 
 
 def _load_ext():
@@ -49,7 +50,7 @@ def _load_detect_ext():
 def test_multi_producer_fanout_publish_and_wait():
     """Verify 4-producer fan-out publish, idle-producer skip, and multi-wait."""
     ext = _load_ext()
-    detect_ext = _load_detect_ext()
+    _load_detect_ext()
     device = torch.device("cuda:0")
     dev_idx = 0
 
@@ -163,12 +164,13 @@ def test_multi_producer_fanout_publish_and_wait():
             multi_request_ptrs=requests,
             multi_fetch_seqs=multi_seqs,
         )
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
 
         # Verify total global miss pages = 6 * 2 = 12
         assert int(total_out.item()) == 12
         assert offsets_out.tolist() == [0, 2, 4, 6, 8, 10, 12]
-        # Verify staging_rows_out strictly monotonic and non-overlapping (2+3 = 5 rows per request)
+        # Verify staging_rows_out strictly monotonic and non-overlapping
+        # (2+3 = 5 rows per request).
         srows = staging_rows_out[:12].tolist()
         expected_srows = []
         cur = 0
@@ -181,7 +183,8 @@ def test_multi_producer_fanout_publish_and_wait():
             f"staging_rows mismatch: {srows} vs {expected_srows}"
         )
 
-        # Verify control states: slots 0, 1, 3 have request_ready == 1; idle slot 2 has request_ready == 0!
+        # Verify control states: slots 0, 1, 3 have request_ready == 1;
+        # idle slot 2 has request_ready == 0.
         for p in range(num_producers):
             req_ready, comp_seq, fault_code, fault_detail = ext.read_control(
                 controls[p]
@@ -194,7 +197,8 @@ def test_multi_producer_fanout_publish_and_wait():
                     f"Active producer slot {p} should have request_ready=1"
                 )
 
-        # Simulate active producers completing their fetches by setting completion_seq = fetch_seq
+        # Simulate active producers completing their fetches
+        # (completion_seq = fetch_seq).
         # (Use a tiny CUDA copy via raw pointer tensor view on control_ptr + 4)
         for p in (0, 1, 3):
             # FetchControl layout: uint32 request_ready (+0), uint32 completion_seq (+4)
@@ -218,15 +222,16 @@ def test_multi_producer_fanout_publish_and_wait():
             )
             assert rc1 == 0 and rc2 == 0
 
-        # Now run multi-producer in-graph wait kernel; must complete immediately with 0 faults
+        # Now run multi-producer in-graph wait kernel; must complete with 0 faults
         # (including idle slot 2 whose request->fetch_seq stayed 0 == completion_seq 0)
         ext.wait_completion_multi_stream(controls, requests, 100000)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         for p in range(num_producers):
             _, _, fault_code, _ = ext.read_control(controls[p])
             assert fault_code == 0, f"slot {p} wait faulted: {fault_code}"
 
-        # Also test CUDA Graph capture + replay with update_fused_publish(..., multi_fetch_seqs)
+        # Test CUDA Graph capture + replay with update_fused_publish(...,
+        # multi_fetch_seqs).
         # Re-populate bitmap & row_mask_acc for graph capture
         for r in range(num_requests):
             p0, p1 = r * 3, r * 3 + 1
@@ -298,7 +303,7 @@ def test_multi_producer_fanout_publish_and_wait():
             multi_seqs_3,
         )
         graph.replay()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         for p in range(num_producers):
             req_ready, _, fault_code, _ = ext.read_control(controls[p])
             assert fault_code == 0

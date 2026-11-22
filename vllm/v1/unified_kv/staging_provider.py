@@ -2380,6 +2380,7 @@ class UnifiedKVStagingProvider:
         staging_units: int = 1,
         grouping: tuple[int, int, bool] | None = None,
         step_row_bound: int | None = None,
+        active_words: int = 0,
     ) -> PublishReservation | None:
         """Set up this layer's fused publish ahead of its detect.
 
@@ -2456,6 +2457,7 @@ class UnifiedKVStagingProvider:
         return PublishReservation(
             grouping_pages_cap=group_cap,
             grouping_counts=bool(group_cap) and group_counts,
+            active_words=active_words,
             acc=fused_publish_accumulators(device, page_stride),
             session=session,
             identity=identity,
@@ -2902,6 +2904,7 @@ class UnifiedKVStagingProvider:
                             else None
                         ),
                         multi_fetch_seqs=reservation.multi_fetch_seqs,
+                        active_words=reservation.active_words,
                         check=(
                             functools.partial(
                                 self._check_fused_publish,

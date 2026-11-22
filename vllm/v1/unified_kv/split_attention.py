@@ -283,6 +283,7 @@ def fused_merge_and_sink(
     remote_out: torch.Tensor,
     remote_lse: torch.Tensor,
     attn_sink: torch.Tensor | None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """merge_split_attention + apply_attn_sink as one triton launch.
 
@@ -296,10 +297,14 @@ def fused_merge_and_sink(
         merged, merged_lse = merge_split_attention(
             local_out, local_lse, remote_out, remote_lse
         )
-        return apply_attn_sink(merged, merged_lse, attn_sink)
+        result = apply_attn_sink(merged, merged_lse, attn_sink)
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result
 
     from vllm.v1.unified_kv.split_triton_kernels import run_merge_sink
 
     return run_merge_sink(
-        local_out, local_lse, remote_out, remote_lse, attn_sink, _eager
+        local_out, local_lse, remote_out, remote_lse, attn_sink, _eager, out=out
     )

@@ -289,6 +289,9 @@ def _merge_sink_kernel(
     rl_b_stride,
     rl_h_stride,
     rl_sq_stride,
+    o_b_stride,
+    o_sq_stride,
+    o_h_stride,
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
     HAS_SINK: tl.constexpr,
@@ -355,7 +358,7 @@ def _merge_sink_kernel(
         scale = tl.math.div_rn(1.0, 1.0 + libdevice.exp(-(out_lse - sink)))
         result = (result.to(tl.float32) * scale).to(out_dtype)
     tl.store(
-        out_ptr + b * lo_b_stride + sq * lo_sq_stride + head * lo_h_stride + cols,
+        out_ptr + b * o_b_stride + sq * o_sq_stride + head * o_h_stride + cols,
         result,
         mask=dmask,
     )
@@ -367,10 +370,12 @@ def merge_sink_triton(
     remote_out: torch.Tensor,
     remote_lse: torch.Tensor,
     attn_sink: torch.Tensor | None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """One-launch equivalent of merge_split_attention + apply_attn_sink."""
     b, s_q, h, d = local_out.shape
-    out = torch.empty_like(local_out)
+    if out is None:
+        out = torch.empty_like(local_out)
     # sink_ptr is unread when HAS_SINK is False; reuse local_lse as a dummy.
     sink = attn_sink if attn_sink is not None else local_lse
     _merge_sink_kernel[(b * s_q, h)](
@@ -393,6 +398,9 @@ def merge_sink_triton(
         remote_lse.stride(0),
         remote_lse.stride(1),
         remote_lse.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
         D=d,
         BLOCK_D=triton.next_power_of_2(d),
         HAS_SINK=attn_sink is not None,
@@ -408,6 +416,7 @@ def run_merge_sink(
     remote_lse: torch.Tensor,
     attn_sink: torch.Tensor | None,
     eager_fallback,
+    out: torch.Tensor | None = None,
 ):
     """Triton merge+sink with permanent eager fallback on failure."""
     global _TRITON_MERGE_FAILED
@@ -415,7 +424,7 @@ def run_merge_sink(
         return eager_fallback()
     try:
         return merge_sink_triton(
-            local_out, local_lse, remote_out, remote_lse, attn_sink
+            local_out, local_lse, remote_out, remote_lse, attn_sink, out=out
         )
     except Exception:
         logger.warning(

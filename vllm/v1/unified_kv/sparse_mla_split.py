@@ -107,6 +107,35 @@ _MISS_RECORDER = get_miss_recorder()
 # launch.
 _TOPK_LENGTH = os.environ.get("UNIFIED_KV_MLA_TOPK_LENGTH", "1") == "1"
 _topk_length_supported: bool | None = None
+# Fork io.pre() (W_UK Q-absorption + ConcatMLAQ) onto a side stream inside
+# the segment graph so it overlaps the low-SM-occupancy detect/publish chain
+# instead of running serially after map; "0" keeps io.pre() inline.
+_OVERLAP_Q_ABSORB = os.environ.get("UNIFIED_KV_MLA_OVERLAP_Q_ABSORB", "1") == "1"
+# Skip unused page_out/local_out/remote_out stores in detect_mark when neither
+# admission nor stats/assertions read them; "0" always writes all three.
+_SKIP_UNUSED_DETECT_PAGES = (
+    os.environ.get("UNIFIED_KV_SKIP_UNUSED_DETECT_PAGES", "1") == "1"
+)
+# Per-device side stream + events used to fork/join io.pre() inside the
+# segment CUDA graph (captured as DAG fork/join edges with zero host sync).
+_q_absorb_side: dict[
+    int, tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]
+] = {}
+
+
+def _q_absorb_handles(
+    device_index: int,
+) -> tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]:
+    handles = _q_absorb_side.get(device_index)
+    if handles is None:
+        handles = (
+            torch.cuda.Stream(device=device_index),
+            torch.cuda.Event(enable_timing=False),
+            torch.cuda.Event(enable_timing=False),
+        )
+        _q_absorb_side[device_index] = handles
+    return handles
+
 
 # Every layer and both split passes share one tile schedule per shape. Its
 # first call plans it without topk_length, so it spans the full top-k width;
@@ -510,6 +539,7 @@ def detect_split_launch(
     token_buffer_args: tuple | None = None,
     candidates: torch.Tensor | None = None,
     mark: PublishReservation | None = None,
+    write_pages: bool = True,
 ) -> tuple[MissDetectionResult, torch.Tensor, torch.Tensor, Callable[[], None], tuple]:
     """:func:`detect_split_misses` on the CUDA detect extension, unlaunched.
 
@@ -550,19 +580,23 @@ def detect_split_launch(
         )
         workspaces[views_key] = views
     miss, is_remote, glo, lens = views
+    page_out = miss.page_ids if (write_pages or mark is None) else None
+    local_out = miss.local_pages if (write_pages or mark is None) else None
+    remote_out = miss.remote_pages if (write_pages or mark is None) else None
     detect_args = (
         topk_indices,
         block_table,
         token_to_req,
         is_valid,
-        miss.page_ids,
-        miss.local_pages,
-        miss.remote_pages,
+        page_out,
+        local_out,
+        remote_out,
         is_remote,
         glo,
         lens,
         page_block,
     )
+    written = tuple(t for t in detect_args[4:10] if t is not None)
 
     def launch() -> None:
         if mark is not None:
@@ -586,7 +620,7 @@ def detect_split_launch(
                 *detect_args, *token_buffer_args, cand_out=candidates
             )
 
-    return miss, glo, lens, launch, detect_args[4:10]
+    return miss, glo, lens, launch, written
 
 
 def detect_split_misses(
@@ -1354,10 +1388,23 @@ class SparseMLAUnifiedKVDecoder:
             grouping = (num_decodes, pages_cap, _wants_token_counts(ukv.worker_lru))
         try:
             if FUSED_PUBLISH and hasattr(provider, "reserve_publish"):
+                page_stride = page_stride_for(block_table.shape[1])
+                active_words = 0
+                if page_stride is not None and ukv.seq_lens_cpu and num_decodes > 0:
+                    max_seq = max(ukv.seq_lens_cpu[:num_decodes])
+                    # Guard against off-by-one/speculative draft tokens and
+                    # clamp to page_stride.
+                    max_pages = min(
+                        block_table.shape[1],
+                        (max_seq + page_block - 1) // page_block + 2,
+                    )
+                    cand_words = max(1, (max_pages + 31) // 32)
+                    if cand_words < page_stride // 32:
+                        active_words = cand_words
                 reservation = provider.reserve_publish(
                     req_ids=req_id_per_token[:num_tokens],
                     topk_indices=topk_indices,
-                    page_stride=page_stride_for(block_table.shape[1]),
+                    page_stride=page_stride,
                     request_ids=ukv.request_ids,
                     request_generations=ukv.request_generations,
                     token_request_ids=ukv.token_request_ids,
@@ -1365,6 +1412,7 @@ class SparseMLAUnifiedKVDecoder:
                     full_pages_per_request=full_pages_per_request,
                     step_page_bound=step_page_bound,
                     staging_units=staging_units,
+                    active_words=active_words,
                     **(
                         {}
                         if step_row_bound is None
@@ -1374,6 +1422,21 @@ class SparseMLAUnifiedKVDecoder:
                 )
         except PeerFetchUnavailable as exc:
             return self._ineligible(context, exc)
+        # Skip page_out/local_out/remote_out stores in detect_mark when no
+        # downstream consumer (admission without fused grouping, stats, or
+        # debug assertions) reads them.
+        from vllm.v1.unified_kv.split_attention import _ASSERT_DISJOINT_COVER
+
+        need_detect_pages = (
+            not _SKIP_UNUSED_DETECT_PAGES
+            or self._stats_enabled
+            or _ASSERT_DISJOINT_COVER
+            or (
+                ukv.worker_lru is not None
+                and (plan_pipeline is not None or admission_pipeline is not None)
+                and grouping is None
+            )
+        )
         try:
             if reservation is not None and GRAPH_FRONT and not self._stats_enabled:
                 # The detect_mark and publish_and_map launches become the
@@ -1389,6 +1452,7 @@ class SparseMLAUnifiedKVDecoder:
                     token_buffer_args,
                     candidates,
                     reservation,
+                    write_pages=need_detect_pages,
                 )
                 front = self._front_detect(
                     launch,
@@ -1400,6 +1464,7 @@ class SparseMLAUnifiedKVDecoder:
                     candidates,
                     reservation,
                     page_block,
+                    write_pages=need_detect_pages,
                 )
             else:
                 miss, local_indices, local_lens = self._detect(
@@ -1603,6 +1668,7 @@ class SparseMLAUnifiedKVDecoder:
         candidates: torch.Tensor | None,
         reservation: PublishReservation,
         page_block: int,
+        write_pages: bool = True,
     ) -> _FrontDetect:
         """The detect_mark launch with everything its capture bakes in.
 
@@ -1644,6 +1710,7 @@ class SparseMLAUnifiedKVDecoder:
             reservation.row_masks,
             reservation.counts,
             reservation.grouping_pages_cap,
+            write_pages,
             None if token_buffer_args is None else token_buffer_args[7:],
         ) + memo[1]
         return _FrontDetect(launch, step_tensors, scalars)
@@ -1854,12 +1921,31 @@ class SparseMLAUnifiedKVDecoder:
                     )
 
                 def segment() -> None:
-                    if front is not None:
+                    overlap_io = (
+                        _OVERLAP_Q_ABSORB and front is not None and io is not None
+                    )
+                    if overlap_io:
+                        assert front is not None and io is not None
+                        main_stream = _current_stream(q.device.index)
+                        side_stream, fork_ev, join_ev = _q_absorb_handles(
+                            q.device.index
+                        )
+                        fork_ev.record(main_stream)
+                        side_stream.wait_event(fork_ev)
                         front.launch()
                         fused_launch.launch()
-                    if io is not None:
-                        io.pre()
-                        self._padded_q(q)
+                        with torch.cuda.stream(side_stream):
+                            io.pre()
+                            self._padded_q(q)
+                            join_ev.record(side_stream)
+                        main_stream.wait_event(join_ev)
+                    else:
+                        if front is not None:
+                            front.launch()
+                            fused_launch.launch()
+                        if io is not None:
+                            io.pre()
+                            self._padded_q(q)
                     if single_wait is not None:
                         self._attend_single(
                             q_padded,
@@ -1895,7 +1981,7 @@ class SparseMLAUnifiedKVDecoder:
                                 prepared.remote_indices,
                                 remote_lengths,
                             )
-                            merged.copy_(fused_merge_and_sink(*local, *remote, None))
+                            fused_merge_and_sink(*local, *remote, None, out=merged)
                     if fill is not None:
                         detect_kernel_module().tokbuf_fill(*fill[0], **fill[1])
                     if io is not None:

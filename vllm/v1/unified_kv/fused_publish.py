@@ -125,6 +125,8 @@ class PublishReservation:
     # and whether it carries token counts.
     grouping_pages_cap: int = 0
     grouping_counts: bool = False
+    # Optional active bitmap word bound per request (0: full page_stride / 32).
+    active_words: int = 0
     marked: bool = False
     published: bool = False
 
@@ -181,6 +183,8 @@ class FusedPublishLaunch:
     token_rows_update: tuple[int, int] | None = None
     # Multi-producer fan-out: per-producer fetch_seq vector for replay update.
     multi_fetch_seqs: tuple[int, ...] = ()
+    # Active bitmap word bound per request for replay update (0: full stride).
+    active_words: int = 0
     # UNIFIED_KV_FUSED_PUBLISH_CHECK, run after the launch.
     check: Callable[[], None] | None = None
 
@@ -198,6 +202,9 @@ class FusedPublishLaunch:
                 if map_node == 0:
                     raise RuntimeError("the segment graph has no fused map node")
                 graph._ukv_map_node = map_node
+            aw_kwargs = (
+                {"active_words": self.active_words} if self.active_words > 0 else {}
+            )
             self.ext.update_fused_publish(
                 graph.raw_cuda_graph_exec(),
                 node,
@@ -205,11 +212,14 @@ class FusedPublishLaunch:
                 map_node,
                 *self.token_rows_update,
                 list(self.multi_fetch_seqs),
+                **aw_kwargs,
             )
             return
+        aw_kwargs = {"active_words": self.active_words} if self.active_words > 0 else {}
         self.ext.update_fused_publish(
             graph.raw_cuda_graph_exec(),
             node,
             *self.update,
             multi_fetch_seqs=list(self.multi_fetch_seqs),
+            **aw_kwargs,
         )

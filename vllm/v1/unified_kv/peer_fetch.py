@@ -1311,6 +1311,11 @@ class PeerFetchSession:
                 else {}
             ),
             **multi_kwargs,
+            **(
+                {"active_words": int(reservation.active_words)}
+                if reservation.active_words > 0
+                else {}
+            ),
         )
         reservation.published = True
         # Only the side-stream completion wait consumes the published event.
