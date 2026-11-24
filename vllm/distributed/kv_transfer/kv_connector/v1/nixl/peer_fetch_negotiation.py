@@ -24,6 +24,7 @@ trip to learn something that cannot change while both processes live.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -177,6 +178,10 @@ class PeerFetchNegotiator:
         self._resolved_ids_ring_idx = 0
         self._hosts_lock = threading.Lock()
         self._build_serial_lock = threading.Lock()
+        # Route 2 NVLS: buffer Decode TP registrations until the full TP group
+        # for one consumer engine is present, then start one multicast worker.
+        self._nvls_pending: dict[str, dict[int, dict[str, Any]]] = {}
+        self._nvls_agents: dict[str, dict[int, str]] = {}
 
     # --- consumer role -------------------------------------------------- #
 
@@ -185,6 +190,17 @@ class PeerFetchNegotiator:
         if self._worker.world_size == 1:
             return f"{consumer_engine_id}:tp{consumer_tp_rank}"
         return consumer_engine_id
+
+    def _lookup_host(
+        self, consumer_engine_id: str, consumer_tp_rank: int
+    ) -> PeerFetchProducerHost | None:
+        """Resolve either a per-TP unicast host or the shared NVLS host."""
+        host = self._hosts.get(self._host_key(consumer_engine_id, consumer_tp_rank))
+        if host is not None:
+            return host
+        if self._worker.world_size == 1:
+            return self._hosts.get(f"{consumer_engine_id}:nvls")
+        return None
 
     def _remote_agent_for_producer(self, engine_id: str) -> str | None:
         """Resolve the producer NIXL agent name for this consumer rank."""
@@ -212,7 +228,8 @@ class PeerFetchNegotiator:
     def _get_or_create_slot_session(
         self, engine_id: str
     ) -> tuple[int, PeerFetchSession] | None:
-        """Return (slot, session) for ``engine_id``, creating sibling sessions up to 4."""
+        """Return (slot, session) for ``engine_id``, creating up to 4 sibling
+        sessions."""
         existing = self._sessions_by_engine.get(engine_id)
         if existing is not None:
             return existing
@@ -692,12 +709,25 @@ class PeerFetchNegotiator:
         slot_session = self._get_or_create_slot_session(engine_id)
         if slot_session is None:
             self._refused[engine_id] = (
-                "this consumer reached the maximum number of paired producer sessions (4)"
+                "this consumer reached the maximum number of paired "
+                "producer sessions (4)"
             )
             return
         slot_idx, session = slot_session
         if session.ready:
             return
+
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.peer_fetch import local_host_identity
+
+        if get_unified_kv_config().nvls_multicast:
+            # Decode must be listening before Prefill connects with the MC FD.
+            session.ensure_nvls_listener(
+                host_identity=local_host_identity(),
+                consumer_engine_id=worker.engine_id,
+                tp_rank=worker.tp_rank,
+                producer_engine_id=engine_id,
+            )
 
         payload = session.registration_payload()
         payload["consumer_engine_id"] = worker.engine_id
@@ -755,6 +785,13 @@ class PeerFetchNegotiator:
             session.mark_rejected("producer reported no layer ordinals")
             self._refused[engine_id] = "producer reported no layer ordinals"
             return
+        if bool(payload.get("nvls")) and session is not None:
+            try:
+                session.finish_nvls_bind()
+            except Exception as exc:
+                session.mark_rejected(f"NVLS bind wait failed: {exc}")
+                self._refused[engine_id] = f"NVLS bind wait failed: {exc}"
+                return
         session.mark_ready(
             capabilities=payload.get("capabilities") or {},
             layer_index_by_name=layer_index_by_name,
@@ -888,6 +925,12 @@ class PeerFetchNegotiator:
                 {"producer_engine_id": self._worker.engine_id, "reason": reason},
             )
             return
+        nvls = payload.get("nvls") or {}
+        if bool(nvls.get("enabled")) and self._worker.world_size == 1:
+            self._handle_register_nvls(
+                payload, consumer_engine_id, consumer_tp_rank, agent_name
+            )
+            return
         host_key = self._host_key(consumer_engine_id, consumer_tp_rank)
         with self._hosts_lock:
             ready_payload = self._ready_payloads.get(host_key)
@@ -903,6 +946,196 @@ class PeerFetchNegotiator:
             name=f"ukv-peer-fetch-build-{self._worker.tp_rank}-{consumer_tp_rank}",
             daemon=True,
         ).start()
+
+    def _handle_register_nvls(
+        self,
+        payload: dict[str, Any],
+        consumer_engine_id: str,
+        consumer_tp_rank: int,
+        agent_name: str,
+    ) -> None:
+        """Buffer Decode TP registrations until the full TP group is present."""
+        tp_size = int(payload.get("consumer_tp_size", 1))
+        nvls = payload.get("nvls") or {}
+        if tp_size < 1 or not nvls.get("fd_socket"):
+            self._send(
+                agent_name,
+                UKV_GPU_REJECT,
+                {
+                    "producer_engine_id": self._worker.engine_id,
+                    "reason": "NVLS registration missing fd_socket or tp_size",
+                },
+            )
+            return
+        host_key = f"{consumer_engine_id}:nvls"
+        with self._hosts_lock:
+            ready_payload = self._ready_payloads.get(host_key)
+            if ready_payload is not None:
+                # Per-TP READY copy so each Decode session marks ready.
+                per_tp = dict(ready_payload)
+                per_tp["consumer_tp_rank"] = int(consumer_tp_rank)
+                self._send(agent_name, UKV_GPU_READY, per_tp)
+                return
+            if host_key in self._building:
+                return
+            pending = self._nvls_pending.setdefault(consumer_engine_id, {})
+            agents = self._nvls_agents.setdefault(consumer_engine_id, {})
+            pending[int(consumer_tp_rank)] = payload
+            agents[int(consumer_tp_rank)] = agent_name
+            if len(pending) < tp_size:
+                logger.info(
+                    "Unified KV NVLS registration %s tp%d/%d buffered",
+                    consumer_engine_id,
+                    consumer_tp_rank,
+                    tp_size,
+                )
+                return
+            self._building.add(host_key)
+            regs = dict(pending)
+            agent_map = dict(agents)
+            pending.clear()
+        threading.Thread(
+            target=self._build_nvls_host,
+            args=(regs, agent_map, consumer_engine_id, host_key, tp_size),
+            name=f"ukv-nvls-build-{self._worker.tp_rank}",
+            daemon=True,
+        ).start()
+
+    def _build_nvls_host(
+        self,
+        regs: dict[int, dict[str, Any]],
+        agent_map: dict[int, str],
+        consumer_engine_id: str,
+        host_key: str,
+        tp_size: int,
+    ) -> None:
+        """Create one MC object for K Decode TPs and start the NVLS worker."""
+        from pathlib import Path
+
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.nvls_fd_broker import prefill_distribute_mc_fd
+
+        config = get_unified_kv_config()
+        reject_reason: str | None = None
+        ready_payload: dict[str, Any] | None = None
+        try:
+            if sorted(regs.keys()) != list(range(tp_size)):
+                raise PeerFetchRejected(
+                    f"NVLS incomplete TP ranks {sorted(regs.keys())} for size {tp_size}"
+                )
+            alloc_bytes = int(regs[0]["nvls"]["alloc_bytes"])
+            for rank, reg in regs.items():
+                if int(reg["nvls"]["alloc_bytes"]) != alloc_bytes:
+                    raise PeerFetchRejected(
+                        f"NVLS alloc_bytes disagree across Decode TP ranks "
+                        f"(tp0={alloc_bytes}, tp{rank}={reg['nvls']['alloc_bytes']})"
+                    )
+            with self._build_serial_lock:
+                current_platform.set_device(self._worker.device_id)
+                torch.accelerator.empty_cache()
+                layout = self.packed_layout()
+                host = PeerFetchProducerHost(
+                    prefill_device=self._worker.device_id,
+                    consumer_engine_id=host_key,
+                )
+                # Peer-access / MPS gates against every Decode GPU UUID.
+                caps_by_rank: dict[int, dict[str, Any]] = {}
+                decode_devices: list[int] = []
+                for rank in range(tp_size):
+                    decode_device, capabilities = host.check_pairing(
+                        regs[rank], layout=layout
+                    )
+                    caps_by_rank[rank] = capabilities
+                    decode_devices.append(int(decode_device))
+
+                ext = host._ext  # noqa: SLF001 — NVLS setup shares the host ext
+                num_devices = int(config.nvls_num_devices) or (1 + tp_size)
+                mc_obj_id, mc_fd = ext.nvls_create_multicast(alloc_bytes, num_devices)
+                ext.nvls_add_device(mc_obj_id, self._worker.device_id)
+                socket_paths = [
+                    (rank, Path(str(regs[rank]["nvls"]["fd_socket"])))
+                    for rank in range(tp_size)
+                ]
+                phys_fds: dict[int, int] = {}
+                try:
+                    phys_fds = prefill_distribute_mc_fd(
+                        socket_paths=socket_paths,
+                        mc_fd=int(mc_fd),
+                        alloc_bytes=alloc_bytes,
+                    )
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.close(int(mc_fd))
+                # Fresh FD for the MPS child (parent closed the distribute FD).
+                child_mc_fd = int(ext.nvls_export_fd(mc_obj_id))
+                try:
+                    ready = host.start_nvls(
+                        regs,
+                        decode_devices=decode_devices,
+                        layout=layout,
+                        capabilities=caps_by_rank[0],
+                        mc_fd=child_mc_fd,
+                        staging_phys_fds=[phys_fds[r] for r in range(tp_size)],
+                        mc_alloc_bytes=alloc_bytes,
+                        persistent_ctas=int(config.nvls_persistent_ctas),
+                        gather_grace_us=int(config.nvls_gather_grace_us),
+                    )
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.close(child_mc_fd)
+                    for pfd in phys_fds.values():
+                        with contextlib.suppress(OSError):
+                            os.close(int(pfd))
+            ready_payload = {
+                "producer_engine_id": self._worker.engine_id,
+                "capabilities": dict(ready.get("capabilities") or {}),
+                "layer_index_by_name": dict(layout.layer_index_by_name),
+                "persistent_ctas": int(ready.get("persistent_ctas", 0)),
+                "use_tma": bool(ready.get("use_tma", False)),
+                "nvls": True,
+            }
+            with self._hosts_lock:
+                for prefill_request_id, block_ids in self._page_table.items():
+                    owner = self._request_owners.get(prefill_request_id)
+                    if self._conserve_pool and (
+                        owner is None or owner[0] != consumer_engine_id
+                    ):
+                        continue
+                    self._install_rows(
+                        host,
+                        int(prefill_request_id),
+                        block_ids,
+                        self._request_generations.get(int(prefill_request_id), 0),
+                    )
+                self._hosts[host_key] = host
+                self._ready_payloads[host_key] = ready_payload
+        except PeerFetchRejected as reason:
+            reject_reason = str(reason)
+            logger.info(
+                "Unified KV NVLS registration from %s refused: %s",
+                host_key,
+                reason,
+            )
+        except Exception as error:
+            reject_reason = f"NVLS engine start failed: {error!r}"
+            logger.exception("Unified KV NVLS engine for %s failed to start", host_key)
+        finally:
+            self._building.discard(host_key)
+
+        for rank, agent_name in agent_map.items():
+            if reject_reason is not None:
+                self._send(
+                    agent_name,
+                    UKV_GPU_REJECT,
+                    {
+                        "producer_engine_id": self._worker.engine_id,
+                        "reason": reject_reason,
+                    },
+                )
+            elif ready_payload is not None:
+                per_tp = dict(ready_payload)
+                per_tp["consumer_tp_rank"] = int(rank)
+                self._send(agent_name, UKV_GPU_READY, per_tp)
 
     def _build_host(
         self,
@@ -921,7 +1154,7 @@ class PeerFetchNegotiator:
             # persistent kernel allocations never OOM when hosting 4 consumers.
             with self._build_serial_lock:
                 current_platform.set_device(self._worker.device_id)
-                torch.cuda.empty_cache()
+                torch.accelerator.empty_cache()
                 layout = self.packed_layout()
                 host = PeerFetchProducerHost(
                     prefill_device=self._worker.device_id,
@@ -994,10 +1227,12 @@ class PeerFetchNegotiator:
         """Return all ready producer hosts serving ``consumer_engine_id``."""
         if self._worker.world_size == 1:
             prefix = f"{consumer_engine_id}:tp"
+            nvls_key = f"{consumer_engine_id}:nvls"
             return [
                 h
                 for k, h in self._hosts.items()
-                if (k == consumer_engine_id or k.startswith(prefix)) and h.ready
+                if (k in (consumer_engine_id, nvls_key) or k.startswith(prefix))
+                and h.ready
             ]
         h = self._hosts.get(consumer_engine_id)
         return [h] if (h is not None and h.ready) else []
@@ -1012,10 +1247,9 @@ class PeerFetchNegotiator:
         agent_name = self._consumer_agent(payload)
         if agent_name is None:
             return
-        host_key = self._host_key(consumer_engine_id, consumer_tp_rank)
         export_gate = peek_handoff_export_gate()
         with self._hosts_lock:
-            host = self._hosts.get(host_key)
+            host = self._lookup_host(consumer_engine_id, consumer_tp_rank)
             if host is None or not host.ready:
                 self._send(
                     agent_name,
@@ -1195,13 +1429,16 @@ class PeerFetchNegotiator:
             if reference_rows is None:
                 reference_group, reference_rows = group_id, rows
             elif rows != reference_rows:
+                first_diff = next(
+                    (i for i, (a, b) in enumerate(zip(rows, reference_rows)) if a != b),
+                    min(len(rows), len(reference_rows)),
+                )
                 raise RuntimeError(
                     "Unified KV peer fetch installs one representative row "
                     f"list, but group {group_id} disagrees with group "
                     f"{reference_group} for request {prefill_request_id}: "
                     f"{len(rows)} vs {len(reference_rows)} rows, first "
-                    f"difference at index "
-                    f"{next((i for i, (a, b) in enumerate(zip(rows, reference_rows)) if a != b), min(len(rows), len(reference_rows)))}."
+                    f"difference at index {first_diff}."
                 )
 
     def _dump_page_hashes(self, prefill_request_id: int, block_ids: Any) -> None:
@@ -1315,7 +1552,6 @@ class PeerFetchNegotiator:
         consumer_rank = _consumer_worker_rank(payload, expected_tp_size)
         is_dp_tp1 = self._worker.world_size == 1
         owner_rank = -1 if is_dp_tp1 else consumer_rank
-        host_key = self._host_key(consumer_engine_id, consumer_tp_rank)
         prefill_request_id = int(payload.get("prefill_request_id", 0))
         generation = int(payload.get("request_generation", -1))
         epoch = int(payload.get("handoff_epoch", -1))
@@ -1388,7 +1624,7 @@ class PeerFetchNegotiator:
                         generation,
                     )
                     self._request_generations[prefill_request_id] = generation
-                    host = self._hosts.get(host_key)
+                    host = self._lookup_host(consumer_engine_id, consumer_tp_rank)
                     if (
                         host is not None
                         and host.ready
@@ -1406,7 +1642,7 @@ class PeerFetchNegotiator:
                     )
                     return
                 elif is_dp_tp1:
-                    host = self._hosts.get(host_key)
+                    host = self._lookup_host(consumer_engine_id, consumer_tp_rank)
                     rows = self._page_table.get(prefill_request_id)
                     if (
                         host is not None
@@ -1445,7 +1681,7 @@ class PeerFetchNegotiator:
                         },
                     )
                     return
-                host = self._hosts.get(host_key)
+                host = self._lookup_host(consumer_engine_id, consumer_tp_rank)
                 if not self._conserve_pool:
                     if legacy_ownership:
                         if host is None or not host.ready:
@@ -1518,30 +1754,6 @@ class PeerFetchNegotiator:
                         prefill_request_id,
                         [(layer, tuple(pages)) for layer, pages in marks],
                     )
-                if self._conserve_pool:
-                    host.mark_layers_decode(prefill_request_id, marks, timeout=timeout)
-                    if _os.environ.get("UNIFIED_KV_WARM_TIMING") == "1":
-                        logger.info(
-                            "ukvwarmp %s",
-                            json.dumps(
-                                {
-                                    "id": request_id,
-                                    "rank": unified_kv_worker_rank(self._worker),
-                                    "received": received,
-                                    "marked": time.time(),
-                                    "rows": sum(len(pages) for _, pages in marks),
-                                }
-                            ),
-                        )
-                else:
-                    for layer_index, pages in marks:
-                        if pages:
-                            host.mark_pages_decode(
-                                prefill_request_id,
-                                pages,
-                                layer_index=layer_index,
-                                timeout=timeout,
-                            )
                 # In TP=1 DP producer mode, wait until ALL expected_tp_size
                 # consumer TP ranks have reported WARM_DONE before releasing
                 # the producer's block references on this PP stage.
@@ -1555,6 +1767,39 @@ class PeerFetchNegotiator:
                         ready_to_record = False
                     else:
                         self._warm_done_consumer_ranks.pop(identity, None)
+                # Under Route 2 NVLS, all K consumer TP ranks share ONE host
+                # table; mark decode-owned pages ONCE after all K ranks report
+                # WARM_DONE instead of K times on the same host.
+                is_shared_nvls_host = is_dp_tp1 and host is self._hosts.get(
+                    f"{consumer_engine_id}:nvls"
+                )
+                if not is_shared_nvls_host or ready_to_record:
+                    if self._conserve_pool:
+                        host.mark_layers_decode(
+                            prefill_request_id, marks, timeout=timeout
+                        )
+                        if _os.environ.get("UNIFIED_KV_WARM_TIMING") == "1":
+                            logger.info(
+                                "ukvwarmp %s",
+                                json.dumps(
+                                    {
+                                        "id": request_id,
+                                        "rank": unified_kv_worker_rank(self._worker),
+                                        "received": received,
+                                        "marked": time.time(),
+                                        "rows": sum(len(pages) for _, pages in marks),
+                                    }
+                                ),
+                            )
+                    else:
+                        for layer_index, pages in marks:
+                            if pages:
+                                host.mark_pages_decode(
+                                    prefill_request_id,
+                                    pages,
+                                    layer_index=layer_index,
+                                    timeout=timeout,
+                                )
                 if ready_to_record:
                     self._warm_done_seen.add(identity)
                     record = getattr(

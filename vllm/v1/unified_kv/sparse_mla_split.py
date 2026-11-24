@@ -1535,11 +1535,12 @@ class SparseMLAUnifiedKVDecoder:
                         if reservation.active_words > 0
                         else reservation.acc.page_stride
                     )
-                    # Bucket active_pages to 1024-page steps (16K tokens) so
-                    # CUDA graph cache keys stay stable as decode lengths grow!
-                    dpm_active_pages = min(
-                        reservation.acc.page_stride,
-                        ((raw_active_pages + 1023) // 1024) * 1024,
+                    from vllm.v1.unified_kv.full_step_graph import (
+                        _bucket_dpm_active_pages,
+                    )
+
+                    dpm_active_pages = _bucket_dpm_active_pages(
+                        raw_active_pages, reservation.acc.page_stride
                     )
                     tb_slots = (
                         int(token_buffer_args[0].shape[2])
@@ -2163,6 +2164,9 @@ class SparseMLAUnifiedKVDecoder:
                         if io is not None:
                             io.pre()
                             self._padded_q(q)
+                    from vllm.v1.unified_kv.nvls_p2p_bcast import join_nvls_p2p_bcast
+
+                    join_nvls_p2p_bcast(q.device.index)
                     if single_wait is not None:
                         self._attend_single(
                             q_padded,

@@ -599,6 +599,10 @@ def sparse_attn_indexer(
             tb.join_fill()
 
     def insert_and_clear() -> None:
+        if has_decode:
+            from vllm.v1.unified_kv.nvls_p2p_bcast import join_nvls_p2p_bcast
+
+            join_nvls_p2p_bcast(topk_indices_buffer.device.index)
         if not skip_k_cache_insert:
             # scale_fmt can be None, but the function expects str
             assert scale_fmt is not None
@@ -772,98 +776,149 @@ def sparse_attn_indexer(
                 ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
             )
 
+        from vllm.distributed.parallel_state import get_tp_group
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        ukv_cfg = get_unified_kv_config()
+        tp_group = get_tp_group()
+        nvls_sync_topk = (
+            ukv_cfg.nvls_multicast
+            and ukv_cfg.nvls_sync_topk
+            and tp_group.world_size > 1
+        )
+        nvls_skip_slave = (
+            nvls_sync_topk
+            and ukv_cfg.nvls_skip_slave_indexer
+            and tp_group.rank_in_group != 0
+            and not os.getenv("DSV4_PER_HEAD_TOPK_TRACE_PATH")
+        )
+
         def decode_topk() -> None:
-            if current_platform.is_xpu():
-                if padded_q_scale is not None:
-                    raise RuntimeError(
-                        "XPU fp8_paged_mqa_logits does not support FP4 Q"
+            if not nvls_skip_slave:
+                if current_platform.is_xpu():
+                    if padded_q_scale is not None:
+                        raise RuntimeError(
+                            "XPU fp8_paged_mqa_logits does not support FP4 Q"
+                        )
+                    seq_lens_xpu = (
+                        seq_lens[:, -1].contiguous() if seq_lens.ndim == 2 else seq_lens
                     )
-                seq_lens_xpu = (
-                    seq_lens[:, -1].contiguous() if seq_lens.ndim == 2 else seq_lens
-                )
-                logits = torch.ops.vllm.xpu_fp8_paged_mqa_logits(
-                    padded_q_quant_cast,
-                    kv_cache,
-                    weights[:num_padded_tokens],
-                    seq_lens_xpu,
-                    decode_metadata.block_table,
-                    decode_metadata.schedule_metadata,
-                    max_model_len,
-                )
-            else:
-                logits = fp8_fp4_paged_mqa_logits(
-                    (padded_q_quant_cast, padded_q_scale),
-                    kv_cache,
-                    weights[:num_padded_tokens],
-                    seq_lens,
-                    decode_metadata.block_table,
-                    decode_metadata.schedule_metadata,
-                    max_model_len=max_model_len,
-                    clean_logits=False,
-                )
-            num_rows = logits.shape[0]
+                    logits = torch.ops.vllm.xpu_fp8_paged_mqa_logits(
+                        padded_q_quant_cast,
+                        kv_cache,
+                        weights[:num_padded_tokens],
+                        seq_lens_xpu,
+                        decode_metadata.block_table,
+                        decode_metadata.schedule_metadata,
+                        max_model_len,
+                    )
+                else:
+                    logits = fp8_fp4_paged_mqa_logits(
+                        (padded_q_quant_cast, padded_q_scale),
+                        kv_cache,
+                        weights[:num_padded_tokens],
+                        seq_lens,
+                        decode_metadata.block_table,
+                        decode_metadata.schedule_metadata,
+                        max_model_len=max_model_len,
+                        clean_logits=False,
+                    )
+                num_rows = logits.shape[0]
 
-            use_cooperative_topk = (
-                topk_workspace is not None
-                and num_rows <= 32
-                and logits.stride(0) % 4 == 0  # TMA 16-byte alignment
-                and current_platform.has_device_capability(90)
-            )
-            if use_cooperative_topk:
-                from vllm.v1.unified_kv.full_step_graph import (
-                    is_full_step_capturing,
-                    is_topk_dpm_pdl_enabled,
+                use_cooperative_topk = (
+                    topk_workspace is not None
+                    and num_rows <= 32
+                    and logits.stride(0) % 4 == 0  # TMA 16-byte alignment
+                    and current_platform.has_device_capability(90)
                 )
-
-                used_pdl_topk = False
-                if is_full_step_capturing() and is_topk_dpm_pdl_enabled():
-                    from vllm.v1.unified_kv.detect_kernel import (
-                        detect_kernel_module,
+                if use_cooperative_topk:
+                    from vllm.v1.unified_kv.full_step_graph import (
+                        is_full_step_capturing,
+                        is_topk_dpm_pdl_enabled,
                     )
 
-                    det_ext = detect_kernel_module()
-                    if det_ext is not None and hasattr(det_ext, "cooperative_topk_pdl"):
-                        det_ext.cooperative_topk_pdl(
+                    used_pdl_topk = False
+                    if (
+                        (not nvls_sync_topk or ukv_cfg.nvls_p2p_topk)
+                        and is_full_step_capturing()
+                        and is_topk_dpm_pdl_enabled()
+                    ):
+                        from vllm.v1.unified_kv.detect_kernel import (
+                            detect_kernel_module,
+                        )
+
+                        det_ext = detect_kernel_module()
+                        if det_ext is not None and hasattr(
+                            det_ext, "cooperative_topk_pdl"
+                        ):
+                            det_ext.cooperative_topk_pdl(
+                                logits,
+                                seq_lens,
+                                topk_indices,
+                                topk_workspace,
+                                topk_tokens,
+                            )
+                            used_pdl_topk = True
+                    if not used_pdl_topk:
+                        torch.ops._C.cooperative_topk(
                             logits,
                             seq_lens,
                             topk_indices,
                             topk_workspace,
                             topk_tokens,
+                            max_model_len
+                            if use_decode_graph
+                            else attn_metadata_narrowed.max_seq_len,
                         )
-                        used_pdl_topk = True
-                if not used_pdl_topk:
-                    torch.ops._C.cooperative_topk(
+                elif topk_workspace is not None:
+                    torch.ops._C.persistent_topk(
                         logits,
                         seq_lens,
                         topk_indices,
                         topk_workspace,
                         topk_tokens,
                         max_model_len
-                        if use_decode_graph
+                        if (
+                            use_decode_graph or torch.cuda.is_current_stream_capturing()
+                        )
                         else attn_metadata_narrowed.max_seq_len,
                     )
-            elif topk_workspace is not None:
-                torch.ops._C.persistent_topk(
-                    logits,
-                    seq_lens,
-                    topk_indices,
-                    topk_workspace,
-                    topk_tokens,
-                    max_model_len
-                    if (use_decode_graph or torch.cuda.is_current_stream_capturing())
-                    else attn_metadata_narrowed.max_seq_len,
+                else:
+                    ops.top_k_per_row_decode(
+                        logits,
+                        next_n,
+                        seq_lens,
+                        topk_indices,
+                        num_rows,
+                        logits.stride(0),
+                        logits.stride(1),
+                        topk_tokens,
+                    )
+
+            if nvls_sync_topk:
+                # Route 2 NVLS: align topk_indices across Decode TP ranks so
+                # every rank publishes a bitwise-identical FetchRequest (no
+                # 1-ULP top-k tie divergence -> ~100% hardware multicast hit).
+                bcast_buf = (
+                    topk_indices
+                    if topk_indices.is_contiguous()
+                    else topk_indices_buffer[:num_padded_tokens]
                 )
-            else:
-                ops.top_k_per_row_decode(
-                    logits,
-                    next_n,
-                    seq_lens,
-                    topk_indices,
-                    num_rows,
-                    logits.stride(0),
-                    logits.stride(1),
-                    topk_tokens,
-                )
+                used_p2p = False
+                if ukv_cfg.nvls_p2p_topk:
+                    from vllm.v1.unified_kv.nvls_p2p_bcast import p2p_broadcast_topk
+
+                    used_p2p = p2p_broadcast_topk(bcast_buf, tp_group)
+                if not used_p2p:
+                    dev_comm = tp_group.device_communicator
+                    if (
+                        dev_comm is not None
+                        and getattr(dev_comm, "pynccl_comm", None) is not None
+                        and not dev_comm.pynccl_comm.disabled
+                    ):
+                        dev_comm.broadcast(bcast_buf, src=0)
+                    else:
+                        tp_group.broadcast(bcast_buf, src=0)
 
         if use_decode_graph:
             graphs = _DECODE_GRAPHS.get(k_cache_prefix)

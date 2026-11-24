@@ -31,7 +31,14 @@ logger = init_logger(__name__)
 
 _WARMING = object()
 _FAILED = object()
-_MAX_FULL_STEP_GRAPHS = 16
+_MAX_FULL_STEP_GRAPHS = max(
+    16, int(os.environ.get("UNIFIED_KV_MAX_FULL_STEP_GRAPHS", "128"))
+)
+# Maximum active_pages supported by ukv_detect_publish_map_p16_kernel on-chip SMEM.
+_DPM_MAX_SMEM_PAGES = 16384
+_DPM_ACTIVE_PAGES_BUCKET = int(
+    os.environ.get("UNIFIED_KV_DPM_ACTIVE_PAGES_BUCKET", "0")
+)
 
 
 def is_full_step_graph_enabled() -> bool:
@@ -131,6 +138,23 @@ def _build_partition_table(
     return tuple(rows)
 
 
+def _bucket_dpm_active_pages(raw_active_pages: int, page_stride: int) -> int:
+    """Bucket DPM active_pages to avoid full-step CUDA graph cache thrashing.
+
+    When ``page_stride <= _DPM_MAX_SMEM_PAGES`` (e.g. 12,672 pages for 200K
+    context), pinning ``active_pages`` to ``page_stride`` collapses the graph
+    working set to a single bucket per batch size at negligible SMEM/Phase-0
+    cost (Phase 0 is hidden under cooperative_topk via SM90 PDL and Phase 2
+    scans <= 512 words in one pass).
+    """
+    if _DPM_ACTIVE_PAGES_BUCKET > 0:
+        b = _DPM_ACTIVE_PAGES_BUCKET
+        return min(page_stride, ((raw_active_pages + b - 1) // b) * b)
+    if page_stride <= _DPM_MAX_SMEM_PAGES:
+        return page_stride
+    return min(page_stride, ((raw_active_pages + 4095) // 4096) * 4096)
+
+
 def _compute_step_dpm_active_pages(meta: Any, page_stride: int) -> int:
     ukv = meta.unified_kv
     num_decodes = ukv.num_decodes
@@ -142,7 +166,7 @@ def _compute_step_dpm_active_pages(meta: Any, page_stride: int) -> int:
         if cand_words < page_stride // 32:
             active_words = cand_words
     raw_active_pages = active_words * 32 if active_words > 0 else page_stride
-    return min(page_stride, ((raw_active_pages + 1023) // 1024) * 1024)
+    return _bucket_dpm_active_pages(raw_active_pages, page_stride)
 
 
 class FullStepGraphEntry:

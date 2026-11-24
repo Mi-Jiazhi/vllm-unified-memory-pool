@@ -622,6 +622,30 @@ class PeerFetchSession:
         # Lazily allocated pinned staging for read_writeback_descriptors_selected.
         self._writeback_status_pinned: torch.Tensor | None = None
         self._writeback_status_stream: torch.cuda.Stream | None = None
+        # Route 2 NVLS: Decode listens for the Prefill-exported MC POSIX FD.
+        self._nvls_enabled = bool(config.nvls_multicast)
+        self._nvls_alloc_bytes = 0
+        self._nvls_listener = None
+        self._nvls_socket_path: str | None = None
+        self._nvls_mc_obj_id: int | None = None
+        if self._nvls_enabled:
+            vmm_bytes = int(
+                getattr(staging_buffer, "ukv_vmm_alloc_bytes", 0)
+                or getattr(staging_buffer, "vmm_alloc_bytes", 0)
+                or 0
+            )
+            # WorkerStagingWorkspace stashes the rounded size on the tensor;
+            # fall back to numel only as a last resort (may fail MC bind).
+            if vmm_bytes <= 0:
+                vmm_bytes = int(self._staging_bytes)
+            self._nvls_alloc_bytes = vmm_bytes
+            if not hasattr(self._ext, "nvls_import_multicast") or not bool(
+                self._ext.nvls_supported(self._device)
+            ):
+                raise RuntimeError(
+                    "UNIFIED_KV_NVLS_MULTICAST=1 but this GPU/extension cannot "
+                    "import Hopper multicast objects."
+                )
         try:
             if self._writeback_enabled:
                 descriptor_bytes = self._writeback_descriptor_slots * int(
@@ -871,7 +895,11 @@ class PeerFetchSession:
             "conserve_pool": self._conserve_pool,
             "control": region(self._control_ptr),
             "request": region(self._request_ptr),
-            "staging": region(self._staging.data_ptr()),
+            # Route 2 NVLS allocates staging via CUDA VMM (cuMemCreate), which
+            # cudaIpcGetMemHandle rejects; its POSIX phys FD moves via UDS.
+            "staging": (
+                None if self._nvls_enabled else region(self._staging.data_ptr())
+            ),
             "staging_bytes": int(self._staging_bytes),
             "payload_bytes": int(self._geometry.payload_bytes),
             "destination_slot_bytes": int(self._geometry.destination_slot_bytes),
@@ -894,7 +922,58 @@ class PeerFetchSession:
                 self._writeback_scratch_pages
                 * int(self._geometry.destination_slot_bytes)
             )
+        if self._nvls_enabled:
+            payload["nvls"] = {
+                "enabled": True,
+                "alloc_bytes": int(self._nvls_alloc_bytes),
+                "fd_socket": self._nvls_socket_path,
+                "staging_bytes": int(self._staging_bytes),
+            }
         return payload
+
+    def ensure_nvls_listener(
+        self,
+        *,
+        host_identity: str,
+        consumer_engine_id: str,
+        tp_rank: int,
+        producer_engine_id: str = "",
+    ) -> str:
+        """Start the Decode-side UDS acceptor that receives the Prefill MC FD."""
+        if not self._nvls_enabled:
+            raise RuntimeError("NVLS listener requested but nvls_multicast is off")
+        if self._nvls_listener is not None and self._nvls_socket_path is not None:
+            return self._nvls_socket_path
+        from vllm.v1.unified_kv.nvls_fd_broker import (
+            NvlsDecodeListener,
+            decode_nvls_socket_path,
+        )
+
+        path = decode_nvls_socket_path(
+            host_identity,
+            consumer_engine_id,
+            tp_rank,
+            producer_engine_id=producer_engine_id,
+        )
+        listener = NvlsDecodeListener(
+            path=path,
+            tp_rank=int(tp_rank),
+            alloc_bytes=int(self._nvls_alloc_bytes),
+            device=self._device,
+            staging_ptr=int(self._staging.data_ptr()),
+            ext=self._ext,
+        )
+        listener.start_background()
+        self._nvls_listener = listener
+        self._nvls_socket_path = str(path)
+        return self._nvls_socket_path
+
+    def finish_nvls_bind(self, timeout: float | None = None) -> int:
+        """Block until Prefill's FD handshake has bound this staging into the MC."""
+        if self._nvls_listener is None:
+            raise RuntimeError("NVLS listener was never started")
+        self._nvls_mc_obj_id = int(self._nvls_listener.wait(timeout=timeout))
+        return self._nvls_mc_obj_id
 
     def mark_ready(
         self,
@@ -2315,6 +2394,20 @@ class PeerFetchSession:
             if self._publish_worker is not None:
                 self._publish_worker.stop()
                 self._publish_worker = None
+            if self._nvls_listener is not None:
+                try:
+                    self._nvls_listener.close()
+                except Exception:
+                    logger.exception("Unified KV NVLS Decode listener close failed")
+                self._nvls_listener = None
+            if self._nvls_mc_obj_id is not None and hasattr(
+                self._ext, "nvls_release_multicast"
+            ):
+                try:
+                    self._ext.nvls_release_multicast(int(self._nvls_mc_obj_id))
+                except Exception:
+                    logger.exception("Unified KV NVLS multicast release failed")
+                self._nvls_mc_obj_id = None
             for pointer in (self._control_ptr, self._request_ptr):
                 if pointer:
                     self._ext.free_device(pointer)
@@ -2711,6 +2804,190 @@ class PeerFetchProducerHost:
                 "Unified KV peer fetch engine launch config: %s",
                 ready.get("launch"),
             )
+        return ready
+
+    def start_nvls(
+        self,
+        registrations: Mapping[int, Mapping[str, Any]],
+        *,
+        decode_devices: Sequence[int],
+        layout: PeerFetchPackedLayout,
+        capabilities: Mapping[str, Any],
+        mc_fd: int,
+        staging_phys_fds: Sequence[int],
+        mc_alloc_bytes: int,
+        persistent_ctas: int,
+        gather_grace_us: int,
+        worker_name: str = "unified-kv-peer-fetch-nvls",
+    ) -> dict[str, Any]:
+        """Launch one NVLS multicast MPS worker for K Decode TP registrations."""
+        if self._ready:
+            raise RuntimeError("peer fetch producer host is already started")
+        from multiprocessing.reduction import send_handle
+
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        tp_size = len(registrations)
+        if (
+            tp_size < 1
+            or tp_size != len(decode_devices)
+            or tp_size != len(staging_phys_fds)
+        ):
+            raise PeerFetchRejected(
+                f"NVLS start needs matching registrations/devices/phys_fds, got "
+                f"{tp_size} vs {len(decode_devices)} vs {len(staging_phys_fds)}"
+            )
+        packed_handle, packed_offset, _ = self._ext.export_region(int(layout.pointer))
+        copy_mode, row_engine = producer_row_engine(layout, self._prefill_device)
+        require_row_engine(self._ext, row_engine)
+        reg0 = registrations[0]
+        token_rows = reg0.get("staging_addressing") == "token"
+        if token_rows and (
+            copy_mode != COPY_MODE_ROW_MASKS
+            or tuple(layout.row_layout or ()) not in _ROW_ENGINE_LAYOUTS
+            or not bool(reg0.get("use_tma"))
+        ):
+            raise PeerFetchRejected(
+                "NVLS token-addressed staging needs copy_mode 9 + TMA row engine"
+            )
+        conserve_pool = bool(reg0.get("conserve_pool", False))
+        row_metadata_max_bytes = (
+            row_metadata_arena_bytes(
+                get_unified_kv_config().row_metadata_max_bytes,
+                max_requests=int(reg0["max_requests"]),
+                max_pages_per_request=int(reg0["max_pages_per_request"]),
+                num_layers=len(layout.layer_offsets),
+            )
+            if conserve_pool
+            else 0
+        )
+        consumers: list[dict[str, Any]] = []
+        for rank in range(tp_size):
+            reg = registrations[rank]
+            consumers.append(
+                {
+                    "decode_device": int(decode_devices[rank]),
+                    "control": reg["control"],
+                    "request": reg["request"],
+                    "staging": reg["staging"],
+                    "staging_bytes": int(reg["staging_bytes"]),
+                }
+            )
+            self._namespace_id = int(reg["namespace_id"])
+        payload = {
+            "abi_version": int(self._worker.UKV_PEER_FETCH_ABI_VERSION),
+            "nvls": True,
+            "prefill_device": self._prefill_device,
+            "use_tma": bool(reg0.get("use_tma")),
+            "copy_mode": copy_mode,
+            "row_engine": row_engine,
+            "row_layout": (
+                list(layout.row_layout) if layout.row_layout is not None else None
+            ),
+            "staging_token_rows": token_rows,
+            "control_bytes": int(reg0["control_bytes"]),
+            "request_bytes": int(reg0["request_bytes"]),
+            "writeback_descriptor_bytes": int(reg0["writeback_descriptor_bytes"]),
+            "writeback_entry_bytes": int(reg0["writeback_entry_bytes"]),
+            "writeback_max_entries": int(reg0["writeback_max_entries"]),
+            # NVLS v1: no writeback CTA in the aggregated grid.
+            "writeback_enabled": False,
+            "conserve_pool": conserve_pool,
+            "consumers": consumers,
+            "mc_alloc_bytes": int(mc_alloc_bytes),
+            "packed": {"handle": packed_handle, "offset": int(packed_offset)},
+            "packed_bytes": int(layout.total_bytes),
+            "layer_offsets": list(layout.layer_offsets),
+            "frame_stride_bytes": int(layout.frame_stride_bytes),
+            "payload_bytes": int(layout.payload_bytes),
+            "destination_slot_bytes": int(reg0["destination_slot_bytes"]),
+            "max_requests": int(reg0["max_requests"]),
+            "max_pages_per_request": int(reg0["max_pages_per_request"]),
+            "row_metadata_max_bytes": int(row_metadata_max_bytes),
+            "persistent_ctas": int(persistent_ctas),
+            "gather_grace_us": int(gather_grace_us),
+        }
+        use_shared_mux = hasattr(self._ext, "prefill_set_worker_slot")
+        if use_shared_mux:
+            with PeerFetchProducerHost._shared_mps_lock:
+                entry = PeerFetchProducerHost._shared_mps_proc.get(self._prefill_device)
+                if entry is None or not entry[0].is_alive():
+                    context = mp.get_context("spawn")
+                    parent_conn, child_conn = context.Pipe()
+                    process = context.Process(
+                        target=self._worker.run_mps_worker_main,
+                        args=(child_conn,),
+                        name=f"ukv-peer-fetch-mux-gpu{self._prefill_device}",
+                    )
+                    process.daemon = True
+                    with _allow_daemonic_children():
+                        process.start()
+                    child_conn.close()
+                    conn_lock = Lock()
+                    slot = 0
+                    PeerFetchProducerHost._shared_mps_proc[self._prefill_device] = (
+                        process,
+                        parent_conn,
+                        conn_lock,
+                        1,
+                    )
+                else:
+                    process, parent_conn, conn_lock, next_slot = entry
+                    slot = next_slot
+                    PeerFetchProducerHost._shared_mps_proc[self._prefill_device] = (
+                        process,
+                        parent_conn,
+                        conn_lock,
+                        next_slot + 1,
+                    )
+            self._process = process
+            self._conn = parent_conn
+            self._conn_lock = conn_lock
+            self._slot = slot
+            self._shared_child = True
+            with conn_lock:
+                parent_conn.send({"cmd": "init_nvls", "slot": slot, "payload": payload})
+                send_handle(parent_conn, int(mc_fd), process.pid)
+                for pfd in staging_phys_fds:
+                    send_handle(parent_conn, int(pfd), process.pid)
+                try:
+                    ready = self._recv("ready")
+                except Exception:
+                    self._ready = False
+                    raise
+        else:
+            context = mp.get_context("spawn")
+            parent_conn, child_conn = context.Pipe()
+            process = context.Process(
+                target=self._worker.run_mps_worker_main,
+                args=(child_conn,),
+                name=worker_name,
+            )
+            process.daemon = True
+            with _allow_daemonic_children():
+                process.start()
+            child_conn.close()
+            self._process = process
+            self._conn = parent_conn
+            parent_conn.send({"cmd": "init_nvls", "payload": payload})
+            send_handle(parent_conn, int(mc_fd), process.pid)
+            for pfd in staging_phys_fds:
+                send_handle(parent_conn, int(pfd), process.pid)
+            try:
+                ready = self._recv("ready")
+            except Exception:
+                self.close()
+                raise
+        self._ready = True
+        logger.info(
+            "Unified KV NVLS peer fetch engine resident for %s "
+            "(pid=%s, ctas=%s, consumers=%d, caps=%s)",
+            self._consumer_engine_id,
+            ready.get("pid"),
+            ready.get("persistent_ctas"),
+            tp_size,
+            dict(capabilities),
+        )
         return ready
 
     def install_request(

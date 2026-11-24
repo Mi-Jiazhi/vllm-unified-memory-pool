@@ -348,6 +348,8 @@ class WorkerStagingWorkspace:
         dtype: torch.dtype = torch.uint8,
         allocate: bool = True,
         partitions: int = 1,
+        buffer: torch.Tensor | None = None,
+        vmm_alloc_bytes: int = 0,
     ):
         if partitions < 1:
             raise ValueError(f"partitions must be positive, got {partitions}.")
@@ -378,7 +380,20 @@ class WorkerStagingWorkspace:
         # it to derive the producer's staging slot base for the event.
         self.current_partition = 0
         self.buffer: torch.Tensor | None = None
-        if allocate:
+        # Route 2 NVLS: VMM-backed staging carries its rounded allocation size
+        # (multicast granularity) separately from the logical arena bytes.
+        self.vmm_alloc_bytes = int(vmm_alloc_bytes)
+        if buffer is not None:
+            if allocate:
+                raise ValueError("pass allocate=False when supplying a buffer")
+            expected = geometry.capacity_pages * geometry.page_bytes
+            if buffer.numel() * buffer.element_size() < expected:
+                raise ValueError(
+                    f"staging buffer holds {buffer.numel() * buffer.element_size()} "
+                    f"bytes, geometry needs {expected}"
+                )
+            self.buffer = buffer
+        elif allocate:
             self.buffer = maybe_poison_(
                 torch.zeros(
                     (geometry.capacity_pages, geometry.page_bytes),

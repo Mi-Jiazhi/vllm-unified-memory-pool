@@ -159,6 +159,7 @@ bool ukv_device_supports_pdl(int dev) {
 // in the FetchRequest block, so this costs 1 MiB.
 constexpr int UKV_MAX_MISS_PAGES = 262144;
 constexpr int UKV_MAX_PRODUCERS = 4;
+constexpr int UKV_MAX_CONSUMERS = 4;
 constexpr int UKV_REQUEST_TABLE_SLOTS = 2048;
 using ukv_writeback::UKV_WRITEBACK_MAX_ENTRIES;
 using ukv_writeback::WritebackDescriptor;
@@ -400,6 +401,40 @@ struct UkvPersistentArgs {
   const CUtensorMap* source_descriptors;  // [num_layers]
   const CUtensorMap* staging_descriptor;
 #endif
+};
+
+// Multi-consumer NVLS hardware multicast persistent engine arguments.
+// One resident kernel (gridDim = persistent_ctas, no writeback CTA) serves up
+// to UKV_MAX_CONSUMERS co-located Decode TP ranks simultaneously via
+// multimem.st into mc_staging_base, with automatic per-round unicast fallback
+// to consumer_unicast_staging[c] if consumers ever diverge or arrive partially.
+struct UkvNvlsPersistentArgs {
+  int num_consumers;
+  FetchControl* consumer_controls[UKV_MAX_CONSUMERS];
+  FetchRequest* consumer_requests[UKV_MAX_CONSUMERS];
+  uint8_t* consumer_unicast_staging[UKV_MAX_CONSUMERS];
+  uint8_t* mc_staging_base;
+  uint64_t staging_bytes;
+  FetchRequest* snapshot;  // prefill-private
+  uint8_t* packed_base;
+  uint64_t packed_bytes;
+  const uint64_t* layer_offsets;
+  int num_layers;
+  uint64_t frame_stride_bytes;
+  uint32_t payload_bytes;
+  uint32_t destination_slot_bytes;
+  int32_t* stop_flag;
+  uint32_t* next_page_index;
+  uint32_t* snapshot_seq;
+  uint32_t* done_count;
+  uint32_t*
+      round_dispatch_mode;     // 0 = NVLS multicast, 1+c = unicast consumer c
+  uint32_t* round_fetch_seqs;  // [UKV_MAX_CONSUMERS]
+  uint64_t* nvls_stats;        // [19]: mc,mm,partial,total,+10 diag,+5 timers
+  uint64_t gather_grace_ns;
+  int token_rows;
+  uint32_t row_page_rows;
+  int fast_cmp;  // 1 = compare header+offsets only (when Decode syncs topk)
 };
 
 // ---------------------------------------------------------------------------
@@ -7875,9 +7910,33 @@ static_assert(kGroupRows <= 32u);
 static_assert(2u * UKV_MASKED_THREADS > UKV_MAX_BATCH_REQUESTS,
               "the copy_mode 9 snapshot reads the offsets in two passes");
 
+__device__ __forceinline__ void ukv_store_vec4_multimem(void* addr, uint4 v) {
+  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile(
+      "multimem.st.relaxed.sys.global.v4.f32 [%0], {%1, %2, %3, %4};" ::"l"(
+          addr),
+      "f"(__uint_as_float(v.x)), "f"(__uint_as_float(v.y)),
+      "f"(__uint_as_float(v.z)), "f"(__uint_as_float(v.w))
+      : "memory");
+  #else
+  *reinterpret_cast<uint4*>(addr) = v;
+  #endif
+}
+
+__device__ __forceinline__ void ukv_store_vec2_multimem(void* addr, uint2 v) {
+  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile(
+      "multimem.st.relaxed.sys.global.v2.f32 [%0], {%1, %2};" ::"l"(addr),
+      "f"(__uint_as_float(v.x)), "f"(__uint_as_float(v.y))
+      : "memory");
+  #else
+  *reinterpret_cast<uint2*>(addr) = v;
+  #endif
+}
+
 // fetch_ctas: the CTAs running this round; gridDim.x also counts the
 // conservation writeback CTA, whose warps never claim.
-template <uint32_t kPageRows>
+template <uint32_t kPageRows, bool UseMulticast = false, bool TwoStage = false>
 __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
                                     const FetchRequest* __restrict__ snapshot,
                                     uint32_t request_count,
@@ -8117,7 +8176,11 @@ __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
           for (uint32_t j = 0; j < kRowChunkVectors; ++j) {
             const uint32_t v = lane + 32u * j;
             if (v < vecs) {
-              dst4[v] = staged[j];
+              if constexpr (UseMulticast) {
+                ukv_store_vec4_multimem(dst4 + v, staged[j]);
+              } else {
+                dst4[v] = staged[j];
+              }
             }
           }
           return;
@@ -8128,63 +8191,108 @@ __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
           const uint32_t r = min(v / UKV_MASKED_ROW_VECTORS, kChunkRows - 1u);
           const uint64_t d = __shfl_sync(0xffffffffu, base, first + r);
           if (v < vecs) {
-            *reinterpret_cast<uint4*>(args.staging_base + d +
-                                      (v - r * UKV_MASKED_ROW_VECTORS) * 16u) =
-                staged[j];
+            void* dst_ptr =
+                args.staging_base + d + (v - r * UKV_MASKED_ROW_VECTORS) * 16u;
+            if constexpr (UseMulticast) {
+              ukv_store_vec4_multimem(dst_ptr, staged[j]);
+            } else {
+              *reinterpret_cast<uint4*>(dst_ptr) = staged[j];
+            }
           }
         }
       };
 
-      uint4 staged_a[kRowChunkVectors];
-      uint4 staged_b[kRowChunkVectors];
-      uint4 staged_c[kRowChunkVectors];
-      uint32_t ca = 0, cb = 0, cc = 0;
-      bool held_a = take(&ca);
-      if (held_a) {
-        load_rows(ca, staged_a);
-      }
-      bool held_b = take(&cb);
-      if (held_b) {
-        load_rows(cb, staged_b);
-      }
-      bool held_c = take(&cc);
-      if (held_c) {
-        load_rows(cc, staged_c);
-      }
-      while (true) {
-        if (!held_a) {
-          break;
-        }
-        store_rows(ca, staged_a);
-        held_a = take(&ca);
+      if constexpr (TwoStage) {
+        // 2-stage register pipeline (72 regs instead of 108) keeps 512-thread
+        // NVLS CTAs strictly <=128 regs/thread with ZERO local-memory stack
+        // spill.
+        uint4 staged_a[kRowChunkVectors];
+        uint4 staged_b[kRowChunkVectors];
+        uint32_t ca = 0, cb = 0;
+        bool held_a = take(&ca);
         if (held_a) {
           load_rows(ca, staged_a);
         }
-        if (!held_b) {
-          break;
-        }
-        store_rows(cb, staged_b);
-        held_b = take(&cb);
+        bool held_b = take(&cb);
         if (held_b) {
           load_rows(cb, staged_b);
         }
-        if (!held_c) {
-          break;
+        while (true) {
+          if (!held_a) {
+            break;
+          }
+          store_rows(ca, staged_a);
+          held_a = take(&ca);
+          if (held_a) {
+            load_rows(ca, staged_a);
+          }
+          if (!held_b) {
+            break;
+          }
+          store_rows(cb, staged_b);
+          held_b = take(&cb);
+          if (held_b) {
+            load_rows(cb, staged_b);
+          }
         }
-        store_rows(cc, staged_c);
-        held_c = take(&cc);
+        if (held_b) {
+          store_rows(cb, staged_b);
+        }
+        if (held_a) {
+          store_rows(ca, staged_a);
+        }
+      } else {
+        uint4 staged_a[kRowChunkVectors];
+        uint4 staged_b[kRowChunkVectors];
+        uint4 staged_c[kRowChunkVectors];
+        uint32_t ca = 0, cb = 0, cc = 0;
+        bool held_a = take(&ca);
+        if (held_a) {
+          load_rows(ca, staged_a);
+        }
+        bool held_b = take(&cb);
+        if (held_b) {
+          load_rows(cb, staged_b);
+        }
+        bool held_c = take(&cc);
         if (held_c) {
           load_rows(cc, staged_c);
         }
-      }
-      if (held_b) {
-        store_rows(cb, staged_b);
-      }
-      if (held_c) {
-        store_rows(cc, staged_c);
-      }
-      if (held_a) {
-        store_rows(ca, staged_a);
+        while (true) {
+          if (!held_a) {
+            break;
+          }
+          store_rows(ca, staged_a);
+          held_a = take(&ca);
+          if (held_a) {
+            load_rows(ca, staged_a);
+          }
+          if (!held_b) {
+            break;
+          }
+          store_rows(cb, staged_b);
+          held_b = take(&cb);
+          if (held_b) {
+            load_rows(cb, staged_b);
+          }
+          if (!held_c) {
+            break;
+          }
+          store_rows(cc, staged_c);
+          held_c = take(&cc);
+          if (held_c) {
+            load_rows(cc, staged_c);
+          }
+        }
+        if (held_b) {
+          store_rows(cb, staged_b);
+        }
+        if (held_c) {
+          store_rows(cc, staged_c);
+        }
+        if (held_a) {
+          store_rows(ca, staged_a);
+        }
       }
     }
 
@@ -8210,7 +8318,7 @@ __device__ void ukv_copy_round_rows(const UkvCopyArgs& args,
 // row also moves its scale word, through the lane that holds the row's
 // descriptor.
 template <uint32_t kPageRows, uint32_t kValueVectors, uint32_t kScaleBytes,
-          uint32_t kChunkRows>
+          uint32_t kChunkRows, bool UseMulticast = false>
 __device__ void ukv_copy_round_split_rows(
     const UkvCopyArgs& args, const FetchRequest* __restrict__ snapshot,
     uint32_t request_count, uint32_t total_pages, uint64_t layer_offset,
@@ -8436,12 +8544,20 @@ __device__ void ukv_copy_round_split_rows(
         if (lane / kLanesPerRow < n) {
   #pragma unroll
           for (uint32_t k = 0; k < kChunkVectors; ++k) {
-            dst4[k * kLanesPerRow] = staged[k];
+            if constexpr (UseMulticast) {
+              ukv_store_vec4_multimem(dst4 + k * kLanesPerRow, staged[k]);
+            } else {
+              dst4[k * kLanesPerRow] = staged[k];
+            }
           }
         }
         if (lane >= first && lane < first + n) {
-          *reinterpret_cast<uint2*>(args.staging_base + (odd ? sdst1 : sdst0)) =
-              scale;
+          void* sdst_ptr = args.staging_base + (odd ? sdst1 : sdst0);
+          if constexpr (UseMulticast) {
+            ukv_store_vec2_multimem(sdst_ptr, scale);
+          } else {
+            *reinterpret_cast<uint2*>(sdst_ptr) = scale;
+          }
         }
       };
 
@@ -9185,6 +9301,493 @@ __global__ __launch_bounds__(
   }
 }
 
+#if defined(UKV_ENABLE_TMA)
+// Multi-consumer NVLS hardware multicast persistent kernel (Route 2).
+// One resident kernel (gridDim = persistent_ctas, no writeback CTA) serves up
+// to UKV_MAX_CONSUMERS co-located Decode TP ranks simultaneously:
+//   - Fast path (all K consumers arrive within gather_grace_ns and agree
+//     bitwise on the fetch plan): single multimem.st hardware multicast pass
+//     into args.mc_staging_base, then releases all K completion_seq words.
+//   - Safe fallback path (partial arrival after gather_grace_ns, or any
+//     bitwise plan divergence): services each arrived consumer individually
+//     via unicast into args.consumer_unicast_staging[c], leaving idle
+//     consumers untouched and preserving 100% bit-exactness.
+template <int MaskedLayout, uint32_t PageRows = 16u>
+__global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
+    const __grid_constant__ UkvNvlsPersistentArgs args) {
+  __shared__ uint32_t s_state;
+  __shared__ uint32_t s_pending_mask;
+  __shared__ uint32_t s_arrived_mask;
+  __shared__ uint32_t s_mismatch;
+  __shared__ uint32_t s_mm_bits;
+  __shared__ uint32_t s_mm_diff_cnt;
+  __shared__ uint64_t s_t_gather_ns;
+  __shared__ uint64_t s_t_snap_ns;
+  __shared__ uint64_t s_t_cmp_ns;
+  __shared__ uint64_t s_t_copy_start;
+
+  FetchRequest* const snapshot = args.snapshot;
+  const bool leader = (blockIdx.x == 0);
+  const uint32_t num_ctas = gridDim.x;
+  const int K = args.num_consumers;
+  const uint32_t all_mask = (K >= 32) ? 0xffffffffu : ((1u << K) - 1u);
+  const bool token_rows = (args.token_rows != 0);
+  uint32_t round = 1u;
+
+  if (leader && threadIdx.x == 0) {
+    s_pending_mask = 0u;
+  }
+  __syncthreads();
+
+  auto snapshot_from_consumer = [&](int c) {
+    FetchRequest* const req = args.consumer_requests[c];
+    FetchControl* const ctl = args.consumer_controls[c];
+    // For 512 threads, kPrefetchBatch=2 prefetches 1024 pages (16 KB) in a
+    // single peer-link RTT, covering typical bs=8..24 per-DP rounds (~600
+    // pages) without wasting NVLink reads on unused tail slots.
+    constexpr uint32_t kPrefetchBatch = 2;
+    uint32_t pre_offsets[2] = {0u, 0u};
+    uint64_t pre_ids[2] = {0ull, 0ull};
+    uint32_t pre_pages[kPrefetchBatch];
+    uint64_t pre_masks[kPrefetchBatch];
+    uint32_t pre_rows[kPrefetchBatch];
+  #pragma unroll
+    for (uint32_t k = 0; k < 2u; ++k) {
+      const uint32_t r = threadIdx.x + k * blockDim.x;
+      if (r <= UKV_MAX_BATCH_REQUESTS) {
+        pre_offsets[k] = req->request_page_offsets[r];
+      }
+      if (r < UKV_MAX_BATCH_REQUESTS) {
+        pre_ids[k] = req->prefill_request_ids[r];
+      }
+    }
+  #pragma unroll
+    for (uint32_t k = 0; k < kPrefetchBatch; ++k) {
+      const uint32_t i = threadIdx.x + k * blockDim.x;
+      if (i < UKV_MAX_MISS_PAGES) {
+        pre_pages[k] = req->logical_page_ids[i];
+        pre_masks[k] = req->row_masks[i];
+        pre_rows[k] = token_rows ? req->staging_rows[i] : 0u;
+      }
+    }
+    if (threadIdx.x == 0) {
+      uint32_t request_count = req->request_count;
+      if (request_count > UKV_MAX_BATCH_REQUESTS) {
+        ukv_raise_fault(ctl, UKV_FAULT_BAD_REQUEST_COUNT,
+                        static_cast<int32_t>(request_count));
+        request_count = 0u;
+      }
+      const uint32_t fseq = req->fetch_seq;
+      snapshot->fetch_seq = fseq;
+      args.round_fetch_seqs[c] = fseq;
+      snapshot->layer_index = req->layer_index;
+      snapshot->staging_slot_base = req->staging_slot_base;
+      snapshot->request_count = request_count;
+    }
+  #pragma unroll
+    for (uint32_t k = 0; k < 2u; ++k) {
+      const uint32_t r = threadIdx.x + k * blockDim.x;
+      if (r <= UKV_MAX_BATCH_REQUESTS) {
+        snapshot->request_page_offsets[r] = pre_offsets[k];
+      }
+      if (r < UKV_MAX_BATCH_REQUESTS) {
+        snapshot->prefill_request_ids[r] = pre_ids[k];
+      }
+    }
+    __syncthreads();
+    const uint32_t request_count = snapshot->request_count;
+    if (threadIdx.x == 0 &&
+        snapshot->request_page_offsets[request_count] > UKV_MAX_MISS_PAGES) {
+      ukv_raise_fault(
+          ctl, UKV_FAULT_BAD_PAGE_COUNT,
+          static_cast<int32_t>(snapshot->request_page_offsets[request_count]));
+      snapshot->request_page_offsets[request_count] = 0u;
+    }
+    __syncthreads();
+    const uint32_t total_pages = snapshot->request_page_offsets[request_count];
+    const uint32_t* __restrict__ ids_from = req->logical_page_ids;
+    uint32_t* __restrict__ ids_to = snapshot->logical_page_ids;
+    const uint64_t* __restrict__ masks_from = req->row_masks;
+    uint64_t* __restrict__ masks_to = snapshot->row_masks;
+    const uint32_t* __restrict__ rows_from = req->staging_rows;
+    uint32_t* __restrict__ rows_to = snapshot->staging_rows;
+  #pragma unroll
+    for (uint32_t k = 0; k < kPrefetchBatch; ++k) {
+      const uint32_t i = threadIdx.x + k * blockDim.x;
+      if (i < total_pages) {
+        ids_to[i] = pre_pages[k];
+        masks_to[i] = pre_masks[k];
+        if (token_rows) {
+          rows_to[i] = pre_rows[k];
+        }
+      }
+    }
+    constexpr uint32_t kBatch = kPrefetchBatch;
+    for (uint32_t i = threadIdx.x + kPrefetchBatch * blockDim.x;
+         i < total_pages; i += kBatch * blockDim.x) {
+      uint32_t ids[kBatch];
+      uint64_t v[kBatch];
+      uint32_t first[kBatch];
+  #pragma unroll
+      for (uint32_t j = 0; j < kBatch; ++j) {
+        const uint32_t k = i + j * blockDim.x;
+        ids[j] = k < total_pages ? ids_from[k] : 0u;
+        v[j] = k < total_pages ? masks_from[k] : 0ull;
+        first[j] = token_rows && k < total_pages ? rows_from[k] : 0u;
+      }
+  #pragma unroll
+      for (uint32_t j = 0; j < kBatch; ++j) {
+        const uint32_t k = i + j * blockDim.x;
+        if (k < total_pages) {
+          ids_to[k] = ids[j];
+          masks_to[k] = v[j];
+          if (token_rows) {
+            rows_to[k] = first[j];
+          }
+        }
+      }
+    }
+    __syncthreads();
+  };
+
+  while (true) {
+    if (leader) {
+      if (s_pending_mask != 0u) {
+        // Drain next consumer from a prior partial/divergent gather round.
+        const int c = __ffs(static_cast<int>(s_pending_mask)) - 1;
+        if (threadIdx.x == 0) {
+          s_pending_mask &= ~(1u << c);
+        }
+        __syncthreads();
+        snapshot_from_consumer(c);
+        if (threadIdx.x == 0) {
+          *args.next_page_index = 0u;
+          *args.round_dispatch_mode = static_cast<uint32_t>(1 + c);
+          __threadfence_system();
+          ukv_release_store_u32(&args.consumer_controls[c]->request_ready, 0u);
+          atomicExch(args.snapshot_seq, round);
+        }
+      } else {
+        if (threadIdx.x == 0) {
+          s_t_gather_ns = 0ull;
+          s_t_snap_ns = 0ull;
+          s_t_cmp_ns = 0ull;
+          uint32_t arrived = 0u;
+          while (true) {
+            if (atomicAdd(args.stop_flag, 0) != 0) {
+              s_state = 1u;
+              break;
+            }
+            for (int c = 0; c < K; ++c) {
+              if (ukv_acquire_load_u32(
+                      &args.consumer_controls[c]->request_ready) != 0u) {
+                arrived |= (1u << c);
+              }
+            }
+            if (arrived != 0u) {
+              s_state = 2u;
+              break;
+            }
+            __nanosleep(256);
+          }
+          const uint64_t t_first = ukv_globaltimer();
+          if (s_state == 2u && arrived != all_mask &&
+              args.gather_grace_ns > 0ull) {
+            const uint64_t deadline = t_first + args.gather_grace_ns;
+            while (arrived != all_mask && ukv_globaltimer() < deadline) {
+              if (atomicAdd(args.stop_flag, 0) != 0) {
+                break;
+              }
+              for (int c = 0; c < K; ++c) {
+                if (!((arrived >> c) & 1u) &&
+                    ukv_acquire_load_u32(
+                        &args.consumer_controls[c]->request_ready) != 0u) {
+                  arrived |= (1u << c);
+                }
+              }
+              if (arrived != all_mask) {
+                __nanosleep(32);
+              }
+            }
+          }
+          s_t_gather_ns = ukv_globaltimer() - t_first;
+          s_arrived_mask = arrived;
+        }
+        __syncthreads();
+        if (s_state == 1u) {
+          if (threadIdx.x == 0) {
+            atomicExch(args.snapshot_seq, 0xffffffffu);
+          }
+          return;
+        }
+
+        const uint32_t arrived = s_arrived_mask;
+        const int c0 = __ffs(static_cast<int>(arrived)) - 1;
+        uint64_t t_snap0 = 0ull;
+        if (threadIdx.x == 0) {
+          t_snap0 = ukv_globaltimer();
+        }
+        snapshot_from_consumer(c0);
+        uint64_t t_cmp0 = 0ull;
+        if (threadIdx.x == 0) {
+          t_cmp0 = ukv_globaltimer();
+          s_t_snap_ns = t_cmp0 - t_snap0;
+        }
+
+        bool use_multicast = false;
+        if (arrived == all_mask) {
+          if (threadIdx.x == 0) {
+            s_mismatch = 0u;
+            s_mm_bits = 0u;
+            s_mm_diff_cnt = 0u;
+          }
+          __syncthreads();
+          const uint32_t rc = snapshot->request_count;
+          const uint32_t tp = snapshot->request_page_offsets[rc];
+          const uint32_t li = snapshot->layer_index;
+          const uint32_t sb = snapshot->staging_slot_base;
+          uint32_t local_bits = 0u;
+          uint32_t local_diffs = 0u;
+          if (args.fast_cmp != 0) {
+            // Parallel per-consumer header check (threads 0..K-1) so K-1 remote
+            // NVLink loads execute concurrently in ~1 RTT instead of serially.
+            if (threadIdx.x < static_cast<uint32_t>(K)) {
+              const int c = static_cast<int>(threadIdx.x);
+              if (c != c0) {
+                const FetchRequest* const req_c = args.consumer_requests[c];
+                args.round_fetch_seqs[c] = req_c->fetch_seq;
+                if (req_c->layer_index != li) local_bits |= (1u << 0);
+                if (req_c->request_count != rc) local_bits |= (1u << 1);
+                if (req_c->staging_slot_base != sb) local_bits |= (1u << 2);
+                if (req_c->request_page_offsets[rc] != tp)
+                  local_bits |= (1u << 3);
+              }
+            }
+          } else {
+            for (int c = 0; c < K; ++c) {
+              if (c == c0) {
+                continue;
+              }
+              const FetchRequest* const req_c = args.consumer_requests[c];
+              if (threadIdx.x == 0) {
+                args.round_fetch_seqs[c] = req_c->fetch_seq;
+                if (req_c->layer_index != li) local_bits |= (1u << 0);
+                if (req_c->request_count != rc) local_bits |= (1u << 1);
+                if (req_c->staging_slot_base != sb) local_bits |= (1u << 2);
+              }
+              for (uint32_t r = threadIdx.x; r <= rc; r += blockDim.x) {
+                if (req_c->request_page_offsets[r] !=
+                    snapshot->request_page_offsets[r]) {
+                  local_bits |= (1u << 3);
+                }
+                if (r < rc && req_c->prefill_request_ids[r] !=
+                                  snapshot->prefill_request_ids[r]) {
+                  local_bits |= (1u << 4);
+                }
+              }
+              for (uint32_t i = threadIdx.x; i < tp; i += blockDim.x) {
+                const bool d_page =
+                    req_c->logical_page_ids[i] != snapshot->logical_page_ids[i];
+                const bool d_mask =
+                    req_c->row_masks[i] != snapshot->row_masks[i];
+                const bool d_row = token_rows && req_c->staging_rows[i] !=
+                                                     snapshot->staging_rows[i];
+                if (d_page) local_bits |= (1u << 5);
+                if (d_mask) local_bits |= (1u << 6);
+                if (d_row) local_bits |= (1u << 7);
+                if (d_page || d_mask || d_row) {
+                  local_diffs += 1u;
+                }
+              }
+            }
+          }
+          if (local_bits != 0u) {
+            atomicOr(&s_mm_bits, local_bits);
+            s_mismatch = 1u;
+          }
+          if (local_diffs != 0u) {
+            atomicAdd(&s_mm_diff_cnt, local_diffs);
+          }
+          __syncthreads();
+          use_multicast = (s_mismatch == 0u);
+          if (threadIdx.x == 0) {
+            s_t_cmp_ns = ukv_globaltimer() - t_cmp0;
+          }
+        }
+
+        if (threadIdx.x == 0) {
+          if (args.nvls_stats != nullptr) {
+            args.nvls_stats[3] += 1ull;
+            if (use_multicast) {
+              args.nvls_stats[0] += 1ull;
+              args.nvls_stats[14] += s_t_gather_ns;
+              args.nvls_stats[15] += s_t_snap_ns;
+              args.nvls_stats[16] += s_t_cmp_ns;
+              args.nvls_stats[18] += static_cast<uint64_t>(
+                  snapshot->request_page_offsets[snapshot->request_count]);
+            } else if (arrived == all_mask) {
+              args.nvls_stats[1] += 1ull;
+              const uint32_t bits = s_mm_bits;
+              for (int b = 0; b < 8; ++b) {
+                if ((bits >> b) & 1u) {
+                  args.nvls_stats[4 + b] += 1ull;
+                }
+              }
+              args.nvls_stats[12] += static_cast<uint64_t>(s_mm_diff_cnt);
+              args.nvls_stats[13] += static_cast<uint64_t>(
+                  snapshot->request_page_offsets[snapshot->request_count]);
+            } else {
+              args.nvls_stats[2] += 1ull;
+            }
+          }
+          *args.next_page_index = 0u;
+          if (use_multicast) {
+            *args.round_dispatch_mode = 0u;
+            __threadfence_system();
+            // Wake follower CTAs immediately so they start copying while
+            // leader releases the K remote request_ready slots.
+            s_t_copy_start = ukv_globaltimer();
+            atomicExch(args.snapshot_seq, round);
+          } else {
+            s_pending_mask = arrived & ~(1u << c0);
+            *args.round_dispatch_mode = static_cast<uint32_t>(1 + c0);
+            __threadfence_system();
+            s_t_copy_start = ukv_globaltimer();
+            atomicExch(args.snapshot_seq, round);
+          }
+        }
+        // Release remote request_ready slots in parallel across threads 0..K-1.
+        if (use_multicast) {
+          if (threadIdx.x < static_cast<uint32_t>(K)) {
+            ukv_release_store_u32(
+                &args.consumer_controls[threadIdx.x]->request_ready, 0u);
+          }
+        } else if (threadIdx.x == 0) {
+          ukv_release_store_u32(&args.consumer_controls[c0]->request_ready, 0u);
+        }
+      }
+    } else {
+      if (threadIdx.x == 0) {
+        while (true) {
+          const uint32_t seq = atomicAdd(args.snapshot_seq, 0u);
+          if (seq == 0xffffffffu) {
+            s_state = 1u;
+            break;
+          }
+          if (seq >= round) {
+            s_state = 2u;
+            break;
+          }
+          __nanosleep(128);
+        }
+      }
+      __syncthreads();
+      if (s_state == 1u) {
+        return;
+      }
+    }
+    __syncthreads();
+
+    const uint32_t dispatch_mode = *args.round_dispatch_mode;
+    const bool is_mc = (dispatch_mode == 0u);
+    const int active_c = is_mc ? 0 : static_cast<int>(dispatch_mode - 1u);
+    const uint32_t request_count = snapshot->request_count;
+    const uint32_t total_pages = snapshot->request_page_offsets[request_count];
+    const uint32_t layer_index = snapshot->layer_index;
+    const bool layer_ok = layer_index < static_cast<uint32_t>(args.num_layers);
+
+    if (!layer_ok) {
+      if (leader && threadIdx.x == 0) {
+        if (is_mc) {
+          for (int c = 0; c < K; ++c) {
+            ukv_raise_fault(args.consumer_controls[c], UKV_FAULT_BAD_LAYER,
+                            static_cast<int32_t>(layer_index));
+          }
+        } else {
+          ukv_raise_fault(args.consumer_controls[active_c], UKV_FAULT_BAD_LAYER,
+                          static_cast<int32_t>(layer_index));
+        }
+      }
+    } else {
+      const uint64_t layer_offset = args.layer_offsets[layer_index];
+      UkvCopyArgs copy_args{
+          args.packed_base,
+          is_mc ? args.mc_staging_base
+                : args.consumer_unicast_staging[active_c],
+          args.packed_bytes,
+          args.staging_bytes,
+          args.frame_stride_bytes,
+          args.payload_bytes,
+          args.destination_slot_bytes,
+          args.next_page_index,
+          args.consumer_controls[active_c],
+      };
+      if (is_mc) {
+        if constexpr (MaskedLayout == UKV_MASKED_DSV4) {
+          ukv_masked::ukv_copy_round_split_rows<
+              UKV_ROW_LAYOUT_DSV4.page_rows,
+              UKV_ROW_LAYOUT_DSV4.value_bytes / 16u,
+              UKV_ROW_LAYOUT_DSV4.scale_bytes, ukv_masked::kDsv4ChunkRows,
+              true>(copy_args, snapshot, request_count, total_pages,
+                    layer_offset, token_rows, num_ctas, nullptr);
+        } else {
+          ukv_masked::ukv_copy_round_rows<PageRows, true, true>(
+              copy_args, snapshot, request_count, total_pages, layer_offset,
+              token_rows, num_ctas);
+        }
+      } else {
+        if constexpr (MaskedLayout == UKV_MASKED_DSV4) {
+          ukv_masked::ukv_copy_round_split_rows<
+              UKV_ROW_LAYOUT_DSV4.page_rows,
+              UKV_ROW_LAYOUT_DSV4.value_bytes / 16u,
+              UKV_ROW_LAYOUT_DSV4.scale_bytes, ukv_masked::kDsv4ChunkRows,
+              false>(copy_args, snapshot, request_count, total_pages,
+                     layer_offset, token_rows, num_ctas, nullptr);
+        } else {
+          ukv_masked::ukv_copy_round_rows<PageRows, false, true>(
+              copy_args, snapshot, request_count, total_pages, layer_offset,
+              token_rows, num_ctas);
+        }
+      }
+      __syncthreads();
+    }
+
+    __shared__ uint32_t s_is_last_cta;
+    if (threadIdx.x == 0) {
+      __threadfence_system();
+      const uint32_t arrived_ctas = atomicAdd(args.done_count, 1u) + 1u;
+      s_is_last_cta = (arrived_ctas == round * num_ctas) ? 1u : 0u;
+      if (s_is_last_cta) {
+        __threadfence_system();
+      }
+    }
+    __syncthreads();
+    if (s_is_last_cta) {
+      if (is_mc) {
+        if (threadIdx.x < static_cast<uint32_t>(K)) {
+          const int c = static_cast<int>(threadIdx.x);
+          ukv_release_store_u32(&args.consumer_controls[c]->completion_seq,
+                                args.round_fetch_seqs[c]);
+        }
+      } else if (threadIdx.x == 0) {
+        ukv_release_store_u32(&args.consumer_controls[active_c]->completion_seq,
+                              args.round_fetch_seqs[active_c]);
+      }
+    }
+    if (leader && threadIdx.x == 0) {
+      while (atomicAdd(args.done_count, 0u) < round * num_ctas) {
+        __nanosleep(32);
+      }
+      if (is_mc && args.nvls_stats != nullptr) {
+        args.nvls_stats[17] += ukv_globaltimer() - s_t_copy_start;
+      }
+    }
+    __syncthreads();
+    ++round;
+  }
+}
+#endif  // UKV_ENABLE_TMA
+
 // ---------------------------------------------------------------------------
 // Host: IPC helpers (§8)
 //
@@ -9239,6 +9842,797 @@ int64_t ukv_open_region(const py::bytes& handle_bytes, int64_t offset,
 void ukv_close_region(int64_t base_pointer) {
   if (base_pointer != 0) {
     CHECK_CUDA(cudaIpcCloseMemHandle(reinterpret_cast<void*>(base_pointer)));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ultra-low-latency NVLink P2P int32 broadcast (CUDA-Graph safe, 0 NCCL)
+//
+// Used on Decode TP ranks (GPUs 4..7 on one node) under Route 2 NVLS to align
+// topk_indices from TP0 to TP1..TP(K-1) in ~2-3 us instead of ~11 us NCCL.
+// Double-buffered (2 slots of 1 MiB) with monotonic device-side launch_ticket
+// so CUDA Graph capture & replay need zero host-side sequence updates.
+// ---------------------------------------------------------------------------
+
+constexpr int UKV_P2P_BCAST_MAX_RANKS = 8;
+constexpr int UKV_P2P_BCAST_CTAS = 16;
+constexpr int UKV_P2P_BCAST_THREADS = 256;
+constexpr int64_t UKV_P2P_BCAST_MAX_ELEMS = 128 * 2048;
+constexpr int UKV_P2P_BCAST_NVLS_SLOTS = 4;
+
+struct alignas(128) UkvP2pBcastRegion {
+  uint32_t launch_ticket;
+  uint32_t cta_done;
+  uint32_t _pad0[30];
+  uint32_t ready_seq;
+  uint32_t _pad1[31];
+  uint32_t done_seq[UKV_P2P_BCAST_MAX_RANKS][32];
+  int32_t slots[2][UKV_P2P_BCAST_MAX_ELEMS];
+};
+
+struct UkvP2pBcastPeerPtrs {
+  UkvP2pBcastRegion* peers[UKV_P2P_BCAST_MAX_RANKS];
+};
+
+template <bool UseNvls, bool WaitPdl>
+__global__
+__launch_bounds__(UKV_P2P_BCAST_THREADS) void ukv_p2p_bcast_send_kernel(
+    const int32_t* __restrict__ src, int32_t numel,
+    UkvP2pBcastRegion* __restrict__ local_reg,
+    const __grid_constant__ UkvP2pBcastPeerPtrs peer_ptrs,
+    int32_t* __restrict__ mc_payload_base, int world_size) {
+  __shared__ uint32_t s_step;
+  __shared__ uint32_t s_last;
+  if (threadIdx.x == 0) {
+    const uint32_t ticket = atomicAdd(&local_reg->launch_ticket, 1u);
+    const uint32_t step =
+        (ticket / static_cast<uint32_t>(UKV_P2P_BCAST_CTAS)) + 1u;
+    s_step = step;
+    constexpr uint32_t kNumSlots =
+        UseNvls ? static_cast<uint32_t>(UKV_P2P_BCAST_NVLS_SLOTS) : 2u;
+    if (step > kNumSlots) {
+      const uint32_t need = step - kNumSlots;
+      for (int r = 1; r < world_size; ++r) {
+        while (static_cast<int32_t>(
+                   ukv_acquire_load_u32(&local_reg->done_seq[r][0]) - need) <
+               0) {
+          __nanosleep(32);
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  if constexpr (WaitPdl) {
+    // Wait for cooperative_topk_pdl to finish writing src, then immediately
+    // release dependent DPM on TP0 (DPM Phase 0 overlaps this NVLS send!).
+    ukv_pdl_wait();
+    ukv_pdl_trigger();
+  }
+
+  const uint32_t step = s_step;
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride = gridDim.x * blockDim.x;
+  const uint32_t n_vec4 = static_cast<uint32_t>(numel) >> 2;
+  const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(src);
+
+  if constexpr (UseNvls) {
+    const uint32_t slot = step & (UKV_P2P_BCAST_NVLS_SLOTS - 1u);
+    int32_t* const mc_slot =
+        mc_payload_base + static_cast<int64_t>(slot) * UKV_P2P_BCAST_MAX_ELEMS;
+    uint4* const mc4 = reinterpret_cast<uint4*>(mc_slot);
+    for (uint32_t i = tid; i < n_vec4; i += stride) {
+      const uint4 v = src4[i];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+      asm volatile(
+          "multimem.st.relaxed.sys.global.v4.f32 [%0], {%1, %2, %3, %4};" ::"l"(
+              mc4 + i),
+          "f"(__uint_as_float(v.x)), "f"(__uint_as_float(v.y)),
+          "f"(__uint_as_float(v.z)), "f"(__uint_as_float(v.w))
+          : "memory");
+#else
+      mc4[i] = v;
+#endif
+    }
+    const uint32_t tail_base = n_vec4 << 2;
+    for (uint32_t i = tail_base + tid; i < static_cast<uint32_t>(numel);
+         i += stride) {
+      const int32_t v = src[i];
+      for (int r = 1; r < world_size; ++r) {
+        peer_ptrs.peers[r]->slots[0][i] = v;
+      }
+    }
+  } else {
+    const uint32_t slot = step & 1u;
+    for (uint32_t i = tid; i < n_vec4; i += stride) {
+      const uint4 v = src4[i];
+#pragma unroll
+      for (int r = 1; r < UKV_P2P_BCAST_MAX_RANKS; ++r) {
+        if (r < world_size) {
+          reinterpret_cast<uint4*>(peer_ptrs.peers[r]->slots[slot])[i] = v;
+        }
+      }
+    }
+    const uint32_t tail_base = n_vec4 << 2;
+    for (uint32_t i = tail_base + tid; i < static_cast<uint32_t>(numel);
+         i += stride) {
+      const int32_t v = src[i];
+      for (int r = 1; r < world_size; ++r) {
+        peer_ptrs.peers[r]->slots[slot][i] = v;
+      }
+    }
+  }
+
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    const uint32_t arrived = atomicAdd(&local_reg->cta_done, 1u) + 1u;
+    const bool is_last =
+        (arrived == step * static_cast<uint32_t>(UKV_P2P_BCAST_CTAS));
+    s_last = is_last ? 1u : 0u;
+    if (is_last) {
+      __threadfence_system();
+    }
+  }
+  __syncthreads();
+  if (s_last != 0u && threadIdx.x >= 1u &&
+      threadIdx.x < static_cast<uint32_t>(world_size)) {
+    ukv_release_store_u32(&peer_ptrs.peers[threadIdx.x]->ready_seq, step);
+  }
+}
+
+template <bool UseNvls>
+__global__
+__launch_bounds__(UKV_P2P_BCAST_THREADS) void ukv_p2p_bcast_recv_kernel(
+    int32_t* __restrict__ dst, int32_t numel,
+    UkvP2pBcastRegion* __restrict__ local_reg,
+    const int32_t* __restrict__ local_payload_base,
+    uint32_t* __restrict__ tp0_done_seq_ptr) {
+  __shared__ uint32_t s_step;
+  if (threadIdx.x == 0) {
+    const uint32_t ticket = atomicAdd(&local_reg->launch_ticket, 1u);
+    const uint32_t step =
+        (ticket / static_cast<uint32_t>(UKV_P2P_BCAST_CTAS)) + 1u;
+    s_step = step;
+  }
+  __syncthreads();
+
+  // Fire SM90 PDL immediately BEFORE spinning on ready_seq so dependent DPM on
+  // TP1..K-1 completes its entire ~10 us Phase 0 (SMEM zero + tokbuf hash)
+  // while waiting for TP0's indexer, then pauses cleanly at
+  // cudaGridDependencySynchronize() until this recv finishes writing dst.
+  ukv_pdl_trigger();
+
+  const uint32_t step = s_step;
+  if (threadIdx.x == 0) {
+    while (static_cast<int32_t>(ukv_acquire_load_u32(&local_reg->ready_seq) -
+                                step) < 0) {
+      __nanosleep(32);
+    }
+  }
+  __syncthreads();
+
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride = gridDim.x * blockDim.x;
+  const uint32_t n_vec4 = static_cast<uint32_t>(numel) >> 2;
+  const int32_t* __restrict__ slot_src = nullptr;
+  if constexpr (UseNvls) {
+    const uint32_t slot = step & (UKV_P2P_BCAST_NVLS_SLOTS - 1u);
+    slot_src = local_payload_base +
+               static_cast<int64_t>(slot) * UKV_P2P_BCAST_MAX_ELEMS;
+  } else {
+    const uint32_t slot = step & 1u;
+    slot_src = local_reg->slots[slot];
+  }
+  const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(slot_src);
+  uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(dst);
+
+  for (uint32_t i = tid; i < n_vec4; i += stride) {
+    dst4[i] = src4[i];
+  }
+  const uint32_t tail_base = n_vec4 << 2;
+  for (uint32_t i = tail_base + tid; i < static_cast<uint32_t>(numel);
+       i += stride) {
+    dst[i] = UseNvls ? local_reg->slots[0][i] : slot_src[i];
+  }
+
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const uint32_t arrived = atomicAdd(&local_reg->cta_done, 1u) + 1u;
+    if (arrived == step * static_cast<uint32_t>(UKV_P2P_BCAST_CTAS)) {
+      ukv_release_store_u32(tp0_done_seq_ptr, step);
+    }
+  }
+}
+
+int64_t ukv_p2p_bcast_region_bytes() {
+  return static_cast<int64_t>(sizeof(UkvP2pBcastRegion));
+}
+
+int64_t ukv_p2p_bcast_nvls_payload_bytes() {
+  return static_cast<int64_t>(UKV_P2P_BCAST_NVLS_SLOTS) *
+         UKV_P2P_BCAST_MAX_ELEMS * static_cast<int64_t>(sizeof(int32_t));
+}
+
+int64_t ukv_p2p_bcast_max_elems() { return UKV_P2P_BCAST_MAX_ELEMS; }
+
+void ukv_p2p_bcast_i32(const torch::Tensor& tensor, int64_t rank,
+                       int64_t world_size, int64_t local_ptr,
+                       const std::vector<int64_t>& peer_ptrs,
+                       int64_t mc_payload_ptr, int64_t local_payload_ptr,
+                       bool use_pdl) {
+  TORCH_CHECK(tensor.is_cuda() && tensor.is_contiguous(),
+              "p2p_bcast_i32 requires contiguous CUDA tensor");
+  TORCH_CHECK(tensor.scalar_type() == torch::kInt32,
+              "p2p_bcast_i32 requires int32 tensor");
+  const int64_t numel = tensor.numel();
+  if (numel <= 0 || world_size <= 1) {
+    return;
+  }
+  TORCH_CHECK(numel <= UKV_P2P_BCAST_MAX_ELEMS, "p2p_bcast_i32 numel ", numel,
+              " exceeds max ", UKV_P2P_BCAST_MAX_ELEMS);
+  TORCH_CHECK(world_size <= UKV_P2P_BCAST_MAX_RANKS,
+              "p2p_bcast_i32 world_size ", world_size, " exceeds max ",
+              UKV_P2P_BCAST_MAX_RANKS);
+  TORCH_CHECK(static_cast<int64_t>(peer_ptrs.size()) == world_size,
+              "peer_ptrs length mismatch");
+  TORCH_CHECK(local_ptr != 0, "local_ptr must be non-zero");
+
+  const at::cuda::CUDAGuard guard(tensor.device());
+  const int dev = static_cast<int>(tensor.device().index());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  auto* local_reg = reinterpret_cast<UkvP2pBcastRegion*>(local_ptr);
+
+  if (rank == 0) {
+    UkvP2pBcastPeerPtrs peers{};
+    for (int r = 0; r < static_cast<int>(world_size); ++r) {
+      peers.peers[r] = reinterpret_cast<UkvP2pBcastRegion*>(peer_ptrs[r]);
+    }
+    const bool use_nvls = (mc_payload_ptr != 0);
+    const bool pdl =
+        use_pdl && ukv_pdl_enabled() && ukv_device_supports_pdl(dev);
+    auto* mc_ptr = reinterpret_cast<int32_t*>(mc_payload_ptr);
+    if (pdl) {
+      cudaLaunchConfig_t config{};
+      config.gridDim = dim3(UKV_P2P_BCAST_CTAS);
+      config.blockDim = dim3(UKV_P2P_BCAST_THREADS);
+      config.dynamicSmemBytes = 0;
+      config.stream = stream;
+      cudaLaunchAttribute attrs[1];
+      attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attrs[0].val.programmaticStreamSerializationAllowed = 1;
+      config.attrs = attrs;
+      config.numAttrs = 1;
+      if (use_nvls) {
+        CHECK_CUDA(cudaLaunchKernelEx(
+            &config, ukv_p2p_bcast_send_kernel<true, true>,
+            tensor.data_ptr<int32_t>(), static_cast<int32_t>(numel), local_reg,
+            peers, mc_ptr, static_cast<int>(world_size)));
+      } else {
+        CHECK_CUDA(cudaLaunchKernelEx(
+            &config, ukv_p2p_bcast_send_kernel<false, true>,
+            tensor.data_ptr<int32_t>(), static_cast<int32_t>(numel), local_reg,
+            peers, mc_ptr, static_cast<int>(world_size)));
+      }
+    } else if (use_nvls) {
+      ukv_p2p_bcast_send_kernel<true, false>
+          <<<UKV_P2P_BCAST_CTAS, UKV_P2P_BCAST_THREADS, 0, stream>>>(
+              tensor.data_ptr<int32_t>(), static_cast<int32_t>(numel),
+              local_reg, peers, mc_ptr, static_cast<int>(world_size));
+    } else {
+      ukv_p2p_bcast_send_kernel<false, false>
+          <<<UKV_P2P_BCAST_CTAS, UKV_P2P_BCAST_THREADS, 0, stream>>>(
+              tensor.data_ptr<int32_t>(), static_cast<int32_t>(numel),
+              local_reg, peers, mc_ptr, static_cast<int>(world_size));
+    }
+  } else {
+    auto* tp0_reg = reinterpret_cast<UkvP2pBcastRegion*>(peer_ptrs[0]);
+    const bool use_nvls = (local_payload_ptr != 0);
+    const auto* lp_ptr = reinterpret_cast<const int32_t*>(local_payload_ptr);
+    if (use_nvls) {
+      ukv_p2p_bcast_recv_kernel<true>
+          <<<UKV_P2P_BCAST_CTAS, UKV_P2P_BCAST_THREADS, 0, stream>>>(
+              tensor.data_ptr<int32_t>(), static_cast<int32_t>(numel),
+              local_reg, lp_ptr, &tp0_reg->done_seq[rank][0]);
+    } else {
+      ukv_p2p_bcast_recv_kernel<false>
+          <<<UKV_P2P_BCAST_CTAS, UKV_P2P_BCAST_THREADS, 0, stream>>>(
+              tensor.data_ptr<int32_t>(), static_cast<int32_t>(numel),
+              local_reg, lp_ptr, &tp0_reg->done_seq[rank][0]);
+    }
+  }
+  CHECK_CUDA(cudaGetLastError());
+}
+
+// ---------------------------------------------------------------------------
+// Host: CUDA VMM & NVLS Hardware Multicast helpers (Route 2)
+// ---------------------------------------------------------------------------
+
+struct UkvVmmAllocation {
+  CUmemGenericAllocationHandle phys_handle = 0;
+  CUdeviceptr va = 0;
+  size_t alloc_bytes = 0;
+  int device = -1;
+};
+
+struct UkvNvlsMulticastObject {
+  CUmemGenericAllocationHandle mc_handle = 0;
+  size_t alloc_bytes = 0;
+  // Producer-side scratch allocation + mapped MC VA (if bound as sender)
+  CUmemGenericAllocationHandle producer_scratch = 0;
+  CUdeviceptr producer_mc_va = 0;
+  int producer_device = -1;
+  // Devices whose memory this process bound to mc_handle (for clean unbind)
+  std::vector<int> bound_devices;
+};
+
+struct UkvPeerVmmMapping {
+  CUmemGenericAllocationHandle phys_handle = 0;
+  CUdeviceptr va = 0;
+  size_t alloc_bytes = 0;
+  int device = -1;
+};
+
+std::mutex g_nvls_mutex;
+std::unordered_map<uint64_t, UkvVmmAllocation> g_vmm_allocations;
+std::unordered_map<int64_t, UkvNvlsMulticastObject> g_nvls_objects;
+std::unordered_map<uint64_t, UkvPeerVmmMapping> g_peer_vmm_mappings;
+int64_t g_next_nvls_id = 1;
+
+bool ukv_nvls_supported(int64_t device) {
+  if (cuInit(0) != CUDA_SUCCESS) {
+    return false;
+  }
+  CUdevice dev = 0;
+  if (cuDeviceGet(&dev, static_cast<int>(device)) != CUDA_SUCCESS) {
+    return false;
+  }
+  int mc_sup = 0, vmm_sup = 0, posix_sup = 0, major = 0;
+  if (cuDeviceGetAttribute(&mc_sup, CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED,
+                           dev) != CUDA_SUCCESS ||
+      cuDeviceGetAttribute(
+          &vmm_sup, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+          dev) != CUDA_SUCCESS ||
+      cuDeviceGetAttribute(
+          &posix_sup,
+          CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED,
+          dev) != CUDA_SUCCESS ||
+      cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                           dev) != CUDA_SUCCESS) {
+    return false;
+  }
+  return mc_sup != 0 && vmm_sup != 0 && posix_sup != 0 && major >= 9;
+}
+
+int64_t ukv_vmm_staging_granularity(int64_t device, int64_t num_mc_devices) {
+  CHECK_CU(cuInit(0));
+  const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+  CUmemAllocationProp mprop{};
+  mprop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  mprop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  mprop.location.id = static_cast<int>(device);
+  mprop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  size_t vmm_gran = 0;
+  CHECK_CU(cuMemGetAllocationGranularity(&vmm_gran, &mprop,
+                                         CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+  size_t mc_gran = vmm_gran;
+  if (num_mc_devices > 0 && ukv_nvls_supported(device)) {
+    CUmulticastObjectProp mc_prop{};
+    mc_prop.numDevices = static_cast<unsigned int>(num_mc_devices);
+    mc_prop.size = vmm_gran;
+    mc_prop.handleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+    if (cuMulticastGetGranularity(&mc_gran, &mc_prop,
+                                  CU_MULTICAST_GRANULARITY_MINIMUM) !=
+        CUDA_SUCCESS) {
+      mc_gran = vmm_gran;
+    }
+  }
+  return static_cast<int64_t>(std::max(vmm_gran, mc_gran));
+}
+
+std::tuple<torch::Tensor, int64_t> ukv_alloc_vmm_staging(
+    int64_t num_bytes, int64_t device, int64_t num_mc_devices) {
+  TORCH_CHECK(num_bytes > 0, "num_bytes must be positive");
+  CHECK_CU(cuInit(0));
+  const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+  // Ensure primary CUDA context is active on this device.
+  CHECK_CUDA(cudaFree(nullptr));
+
+  const size_t gran =
+      static_cast<size_t>(ukv_vmm_staging_granularity(device, num_mc_devices));
+  const size_t alloc_bytes =
+      ((static_cast<size_t>(num_bytes) + gran - 1u) / gran) * gran;
+
+  CUmemAllocationProp mprop{};
+  mprop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  mprop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  mprop.location.id = static_cast<int>(device);
+  mprop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  mprop.allocFlags.gpuDirectRDMACapable = 1;
+
+  CUmemGenericAllocationHandle phys = 0;
+  CUresult rc = cuMemCreate(&phys, alloc_bytes, &mprop, 0);
+  if (rc != CUDA_SUCCESS) {
+    mprop.allocFlags.gpuDirectRDMACapable = 0;
+    CHECK_CU(cuMemCreate(&phys, alloc_bytes, &mprop, 0));
+  }
+
+  CUdeviceptr va = 0;
+  CHECK_CU(cuMemAddressReserve(&va, alloc_bytes, gran, 0, 0));
+  CHECK_CU(cuMemMap(va, alloc_bytes, 0, phys, 0));
+  CUmemAccessDesc acc{};
+  acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  acc.location.id = static_cast<int>(device);
+  acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  CHECK_CU(cuMemSetAccess(va, alloc_bytes, &acc, 1));
+  CHECK_CU(cuMemsetD8(va, 0, alloc_bytes));
+
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    g_vmm_allocations[static_cast<uint64_t>(va)] =
+        UkvVmmAllocation{phys, va, alloc_bytes, static_cast<int>(device)};
+  }
+
+  const auto options =
+      torch::TensorOptions()
+          .dtype(torch::kUInt8)
+          .device(torch::kCUDA, static_cast<c10::DeviceIndex>(device));
+  auto deleter = [](void* ptr) {
+    if (ptr == nullptr) return;
+    UkvVmmAllocation entry{};
+    {
+      std::lock_guard<std::mutex> lock(g_nvls_mutex);
+      auto it = g_vmm_allocations.find(reinterpret_cast<uint64_t>(ptr));
+      if (it == g_vmm_allocations.end()) return;
+      entry = it->second;
+      g_vmm_allocations.erase(it);
+    }
+    cuMemUnmap(entry.va, entry.alloc_bytes);
+    cuMemAddressFree(entry.va, entry.alloc_bytes);
+    cuMemRelease(entry.phys_handle);
+  };
+  torch::Tensor tensor = torch::from_blob(reinterpret_cast<void*>(va),
+                                          {num_bytes}, deleter, options);
+  return {tensor, static_cast<int64_t>(alloc_bytes)};
+}
+
+int64_t ukv_export_vmm_fd(int64_t pointer) {
+  UkvVmmAllocation entry{};
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    auto it = g_vmm_allocations.find(static_cast<uint64_t>(pointer));
+    TORCH_CHECK(it != g_vmm_allocations.end(),
+                "pointer is not a VMM staging allocation");
+    entry = it->second;
+  }
+  int fd = -1;
+  CHECK_CU(cuMemExportToShareableHandle(
+      &fd, entry.phys_handle, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0));
+  return static_cast<int64_t>(fd);
+}
+
+void ukv_nvls_add_device(int64_t mc_obj_id, int64_t device);
+
+std::tuple<int64_t, int64_t> ukv_nvls_create_multicast(int64_t alloc_bytes,
+                                                       int64_t num_devices) {
+  // Multi-process NVLS: the creator only constructs the object. Each member
+  // process (including the creator) must call ukv_nvls_add_device for its own
+  // CUDA device before any BindMem. Prefill/Decode use disjoint
+  // CUDA_VISIBLE_DEVICES, so no single process can AddDevice every member.
+  TORCH_CHECK(alloc_bytes > 0, "alloc_bytes must be positive");
+  TORCH_CHECK(num_devices >= 1 && num_devices <= 16,
+              "num_devices must be in [1, 16], got ", num_devices);
+  CHECK_CU(cuInit(0));
+  CHECK_CUDA(cudaFree(nullptr));
+
+  CUmulticastObjectProp prop{};
+  prop.numDevices = static_cast<unsigned int>(num_devices);
+  prop.size = static_cast<size_t>(alloc_bytes);
+  prop.handleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  prop.flags = 0;
+
+  CUmemGenericAllocationHandle mc_h = 0;
+  CHECK_CU(cuMulticastCreate(&mc_h, &prop));
+  int mc_fd = -1;
+  CHECK_CU(cuMemExportToShareableHandle(
+      &mc_fd, mc_h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0));
+
+  int64_t obj_id = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    obj_id = g_next_nvls_id++;
+    UkvNvlsMulticastObject obj{};
+    obj.mc_handle = mc_h;
+    obj.alloc_bytes = static_cast<size_t>(alloc_bytes);
+    g_nvls_objects[obj_id] = std::move(obj);
+  }
+  return {obj_id, static_cast<int64_t>(mc_fd)};
+}
+
+std::tuple<int64_t, int64_t> ukv_nvls_create_multicast_and_add(
+    int64_t alloc_bytes, const std::vector<int64_t>& devices) {
+  // Single-process helper (unit tests / same-context microbench): create then
+  // AddDevice every listed ordinal in this process.
+  TORCH_CHECK(!devices.empty(), "devices must be non-empty");
+  auto created = ukv_nvls_create_multicast(
+      alloc_bytes, static_cast<int64_t>(devices.size()));
+  const int64_t obj_id = std::get<0>(created);
+  for (int64_t d : devices) {
+    ukv_nvls_add_device(obj_id, d);
+  }
+  return created;
+}
+
+void ukv_nvls_add_device(int64_t mc_obj_id, int64_t device) {
+  CUmemGenericAllocationHandle mc_h = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    auto mc_it = g_nvls_objects.find(mc_obj_id);
+    TORCH_CHECK(mc_it != g_nvls_objects.end(), "unknown mc_obj_id ", mc_obj_id);
+    mc_h = mc_it->second.mc_handle;
+  }
+  CHECK_CU(cuInit(0));
+  const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+  CHECK_CUDA(cudaFree(nullptr));
+  CUdevice dev = 0;
+  CHECK_CU(cuDeviceGet(&dev, static_cast<int>(device)));
+  CHECK_CU(cuMulticastAddDevice(mc_h, dev));
+}
+
+int64_t ukv_nvls_export_fd(int64_t mc_obj_id) {
+  CUmemGenericAllocationHandle mc_h = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    auto mc_it = g_nvls_objects.find(mc_obj_id);
+    TORCH_CHECK(mc_it != g_nvls_objects.end(), "unknown mc_obj_id ", mc_obj_id);
+    mc_h = mc_it->second.mc_handle;
+  }
+  int mc_fd = -1;
+  CHECK_CU(cuMemExportToShareableHandle(
+      &mc_fd, mc_h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0));
+  return static_cast<int64_t>(mc_fd);
+}
+
+int64_t ukv_nvls_import_multicast(int64_t mc_fd, int64_t alloc_bytes,
+                                  int64_t device, bool add_device) {
+  TORCH_CHECK(mc_fd >= 0 && alloc_bytes > 0, "invalid mc_fd or alloc_bytes");
+  CHECK_CU(cuInit(0));
+  const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+  CHECK_CUDA(cudaFree(nullptr));
+
+  CUmemGenericAllocationHandle mc_h = 0;
+  CHECK_CU(cuMemImportFromShareableHandle(
+      &mc_h, reinterpret_cast<void*>(static_cast<uintptr_t>(mc_fd)),
+      CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
+
+  int64_t obj_id = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    obj_id = g_next_nvls_id++;
+    UkvNvlsMulticastObject obj{};
+    obj.mc_handle = mc_h;
+    obj.alloc_bytes = static_cast<size_t>(alloc_bytes);
+    g_nvls_objects[obj_id] = std::move(obj);
+  }
+  // Decode members pass add_device=true. The Prefill MPS child re-imports the
+  // same MC FD after the parent already AddDevice'd, so it must pass false.
+  if (add_device) {
+    ukv_nvls_add_device(obj_id, device);
+  }
+  return obj_id;
+}
+
+void ukv_nvls_bind_staging(int64_t mc_obj_id, int64_t staging_ptr) {
+  CUmemGenericAllocationHandle mc_h = 0;
+  size_t alloc_bytes = 0;
+  UkvVmmAllocation vmm{};
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    auto mc_it = g_nvls_objects.find(mc_obj_id);
+    TORCH_CHECK(mc_it != g_nvls_objects.end(), "unknown mc_obj_id ", mc_obj_id);
+    auto vmm_it = g_vmm_allocations.find(static_cast<uint64_t>(staging_ptr));
+    TORCH_CHECK(vmm_it != g_vmm_allocations.end(),
+                "staging_ptr is not a VMM staging allocation");
+    mc_h = mc_it->second.mc_handle;
+    alloc_bytes = mc_it->second.alloc_bytes;
+    vmm = vmm_it->second;
+    TORCH_CHECK(vmm.alloc_bytes == alloc_bytes,
+                "VMM staging alloc_bytes mismatch: ", vmm.alloc_bytes, " vs ",
+                alloc_bytes);
+  }
+  const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(vmm.device));
+  CHECK_CU(cuMulticastBindMem(mc_h, 0, vmm.phys_handle, 0, alloc_bytes, 0));
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    auto mc_it = g_nvls_objects.find(mc_obj_id);
+    if (mc_it != g_nvls_objects.end()) {
+      mc_it->second.bound_devices.push_back(vmm.device);
+    }
+  }
+}
+
+int64_t ukv_nvls_map_multicast(int64_t mc_obj_id, int64_t device) {
+  // Map an already-bound multicast object into `device`'s VA space without
+  // allocating duplicate scratch memory (caller already bound local VMM mem).
+  CUmemGenericAllocationHandle mc_h = 0;
+  size_t alloc_bytes = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    auto mc_it = g_nvls_objects.find(mc_obj_id);
+    TORCH_CHECK(mc_it != g_nvls_objects.end(), "unknown mc_obj_id ", mc_obj_id);
+    if (mc_it->second.producer_mc_va != 0 &&
+        mc_it->second.producer_device == static_cast<int>(device)) {
+      return static_cast<int64_t>(mc_it->second.producer_mc_va);
+    }
+    mc_h = mc_it->second.mc_handle;
+    alloc_bytes = mc_it->second.alloc_bytes;
+  }
+  const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+  CHECK_CUDA(cudaFree(nullptr));
+
+  CUmemAllocationProp mprop{};
+  mprop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  mprop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  mprop.location.id = static_cast<int>(device);
+  mprop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  size_t gran = 0;
+  CHECK_CU(cuMemGetAllocationGranularity(&gran, &mprop,
+                                         CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+  CUdeviceptr mc_va = 0;
+  CHECK_CU(cuMemAddressReserve(&mc_va, alloc_bytes, gran, 0, 0));
+  CHECK_CU(cuMemMap(mc_va, alloc_bytes, 0, mc_h, 0));
+  CUmemAccessDesc acc{};
+  acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  acc.location.id = static_cast<int>(device);
+  acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  CHECK_CU(cuMemSetAccess(mc_va, alloc_bytes, &acc, 1));
+
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    auto mc_it = g_nvls_objects.find(mc_obj_id);
+    if (mc_it != g_nvls_objects.end()) {
+      mc_it->second.producer_mc_va = mc_va;
+      mc_it->second.producer_device = static_cast<int>(device);
+    }
+  }
+  return static_cast<int64_t>(mc_va);
+}
+
+int64_t ukv_nvls_bind_producer_and_map(int64_t mc_obj_id,
+                                       int64_t prefill_device) {
+  CUmemGenericAllocationHandle mc_h = 0;
+  size_t alloc_bytes = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    auto mc_it = g_nvls_objects.find(mc_obj_id);
+    TORCH_CHECK(mc_it != g_nvls_objects.end(), "unknown mc_obj_id ", mc_obj_id);
+    if (mc_it->second.producer_mc_va != 0 &&
+        mc_it->second.producer_device == static_cast<int>(prefill_device)) {
+      return static_cast<int64_t>(mc_it->second.producer_mc_va);
+    }
+    mc_h = mc_it->second.mc_handle;
+    alloc_bytes = mc_it->second.alloc_bytes;
+  }
+  const at::cuda::CUDAGuard guard(
+      static_cast<c10::DeviceIndex>(prefill_device));
+  CHECK_CUDA(cudaFree(nullptr));
+
+  // Hardware requirement on Hopper NVLS: sender GPU must ALSO bind local
+  // physical memory to the multicast object (with matching POSIX_FD handle
+  // type) so NVSwitch routes writes on the full-speed hardware multicast path
+  // instead of a ~43 GB/s fallback path.
+  CUmemAllocationProp mprop{};
+  mprop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  mprop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  mprop.location.id = static_cast<int>(prefill_device);
+  mprop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  size_t gran = 0;
+  CHECK_CU(cuMemGetAllocationGranularity(&gran, &mprop,
+                                         CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+  CUmemGenericAllocationHandle p_scratch = 0;
+  CHECK_CU(cuMemCreate(&p_scratch, alloc_bytes, &mprop, 0));
+  CHECK_CU(cuMulticastBindMem(mc_h, 0, p_scratch, 0, alloc_bytes, 0));
+
+  CUdeviceptr mc_va = 0;
+  CHECK_CU(cuMemAddressReserve(&mc_va, alloc_bytes, gran, 0, 0));
+  CHECK_CU(cuMemMap(mc_va, alloc_bytes, 0, mc_h, 0));
+  CUmemAccessDesc acc{};
+  acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  acc.location.id = static_cast<int>(prefill_device);
+  acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  CHECK_CU(cuMemSetAccess(mc_va, alloc_bytes, &acc, 1));
+
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    auto mc_it = g_nvls_objects.find(mc_obj_id);
+    if (mc_it != g_nvls_objects.end()) {
+      mc_it->second.producer_scratch = p_scratch;
+      mc_it->second.producer_mc_va = mc_va;
+      mc_it->second.producer_device = static_cast<int>(prefill_device);
+      mc_it->second.bound_devices.push_back(static_cast<int>(prefill_device));
+    }
+  }
+  return static_cast<int64_t>(mc_va);
+}
+
+int64_t ukv_vmm_import_peer_staging(int64_t phys_fd, int64_t alloc_bytes,
+                                    int64_t prefill_device) {
+  TORCH_CHECK(phys_fd >= 0 && alloc_bytes > 0, "invalid phys_fd or size");
+  CHECK_CU(cuInit(0));
+  const at::cuda::CUDAGuard guard(
+      static_cast<c10::DeviceIndex>(prefill_device));
+  CHECK_CUDA(cudaFree(nullptr));
+
+  CUmemGenericAllocationHandle phys = 0;
+  CHECK_CU(cuMemImportFromShareableHandle(
+      &phys, reinterpret_cast<void*>(static_cast<uintptr_t>(phys_fd)),
+      CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
+
+  CUmemAllocationProp mprop{};
+  mprop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  mprop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  mprop.location.id = static_cast<int>(prefill_device);
+  size_t gran = 0;
+  CHECK_CU(cuMemGetAllocationGranularity(&gran, &mprop,
+                                         CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+  CUdeviceptr va = 0;
+  CHECK_CU(
+      cuMemAddressReserve(&va, static_cast<size_t>(alloc_bytes), gran, 0, 0));
+  CHECK_CU(cuMemMap(va, static_cast<size_t>(alloc_bytes), 0, phys, 0));
+  CUmemAccessDesc acc{};
+  acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  acc.location.id = static_cast<int>(prefill_device);
+  acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  CHECK_CU(cuMemSetAccess(va, static_cast<size_t>(alloc_bytes), &acc, 1));
+
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    g_peer_vmm_mappings[static_cast<uint64_t>(va)] =
+        UkvPeerVmmMapping{phys, va, static_cast<size_t>(alloc_bytes),
+                          static_cast<int>(prefill_device)};
+  }
+  return static_cast<int64_t>(va);
+}
+
+void ukv_vmm_close_peer_staging(int64_t va_ptr) {
+  if (va_ptr == 0) return;
+  UkvPeerVmmMapping entry{};
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    auto it = g_peer_vmm_mappings.find(static_cast<uint64_t>(va_ptr));
+    if (it == g_peer_vmm_mappings.end()) return;
+    entry = it->second;
+    g_peer_vmm_mappings.erase(it);
+  }
+  cuMemUnmap(entry.va, entry.alloc_bytes);
+  cuMemAddressFree(entry.va, entry.alloc_bytes);
+  cuMemRelease(entry.phys_handle);
+}
+
+void ukv_nvls_release_multicast(int64_t mc_obj_id) {
+  UkvNvlsMulticastObject obj{};
+  {
+    std::lock_guard<std::mutex> lock(g_nvls_mutex);
+    auto it = g_nvls_objects.find(mc_obj_id);
+    if (it == g_nvls_objects.end()) return;
+    obj = std::move(it->second);
+    g_nvls_objects.erase(it);
+  }
+  if (obj.producer_mc_va != 0) {
+    cuMemUnmap(obj.producer_mc_va, obj.alloc_bytes);
+    cuMemAddressFree(obj.producer_mc_va, obj.alloc_bytes);
+  }
+  for (int d : obj.bound_devices) {
+    CUdevice dev = 0;
+    if (cuDeviceGet(&dev, d) == CUDA_SUCCESS) {
+      cuMulticastUnbind(obj.mc_handle, dev, 0, obj.alloc_bytes);
+    }
+  }
+  if (obj.producer_scratch != 0) {
+    cuMemRelease(obj.producer_scratch);
+  }
+  if (obj.mc_handle != 0) {
+    cuMemRelease(obj.mc_handle);
   }
 }
 
@@ -11976,6 +13370,12 @@ struct UkvWorker {
   CUtensorMap* staging_descriptor = nullptr;
 #endif
 
+  // Multi-consumer NVLS hardware multicast fields (Route 2).
+  int nvls_num_consumers = 0;
+  uint32_t* nvls_dispatch_mode = nullptr;
+  uint32_t* nvls_fetch_seqs = nullptr;
+  uint64_t* nvls_stats = nullptr;
+
   // Array-position LRU: the slot index *is* the identity, so eviction is a
   // position choice and no separate handle namespace is needed.
   std::unordered_map<uint64_t, int32_t> installed;
@@ -12836,6 +14236,319 @@ void ukv_prefill_start_worker(
   g_worker.running = true;
 }
 
+void ukv_prefill_start_nvls_worker(
+    int64_t prefill_device, const std::vector<int64_t>& decode_devices,
+    const std::vector<int64_t>& control_ptrs,
+    const std::vector<int64_t>& request_ptrs,
+    const std::vector<int64_t>& unicast_staging_ptrs, int64_t mc_staging_ptr,
+    int64_t staging_bytes, int64_t packed_ptr, int64_t packed_bytes,
+    const std::vector<int64_t>& layer_offsets, int64_t frame_stride_bytes,
+    int64_t payload_bytes, int64_t destination_slot_bytes, int64_t max_requests,
+    int64_t max_pages_per_request, int64_t persistent_ctas, bool conserve_pool,
+    int64_t row_metadata_max_bytes, int64_t row_page_rows,
+    int64_t row_value_bytes, int64_t row_scale_bytes, bool staging_token_rows,
+    int64_t gather_grace_us) {
+#if !defined(UKV_ENABLE_TMA)
+  TORCH_CHECK(false, "NVLS multicast worker requires SM90+ build");
+#else
+  std::lock_guard<std::mutex> lock(g_worker_mutex);
+  TORCH_CHECK(!g_worker.running, "peer fetch worker is already running");
+  const int K = static_cast<int>(decode_devices.size());
+  TORCH_CHECK(K >= 1 && K <= UKV_MAX_CONSUMERS,
+              "NVLS multicast consumer count must be in [1, ",
+              UKV_MAX_CONSUMERS, "], got ", K);
+  TORCH_CHECK(static_cast<int>(control_ptrs.size()) == K &&
+                  static_cast<int>(request_ptrs.size()) == K &&
+                  static_cast<int>(unicast_staging_ptrs.size()) == K,
+              "NVLS consumer pointer arrays must match decode_devices length");
+  TORCH_CHECK(mc_staging_ptr != 0, "mc_staging_ptr must be non-zero");
+  TORCH_CHECK(packed_ptr != 0 && packed_bytes > 0,
+              "packed KV pointer and size must be non-zero");
+  TORCH_CHECK(!layer_offsets.empty(), "layer_offsets must be non-empty");
+  TORCH_CHECK(payload_bytes > 0 && frame_stride_bytes > 0,
+              "payload and frame stride must be positive");
+  TORCH_CHECK(destination_slot_bytes >= payload_bytes,
+              "destination slot must hold the payload");
+  TORCH_CHECK(max_requests > 0 && max_requests <= UKV_REQUEST_TABLE_SLOTS,
+              "max_requests must be in (0, ", UKV_REQUEST_TABLE_SLOTS, "]");
+  TORCH_CHECK(max_pages_per_request > 0 &&
+                  max_pages_per_request <= UKV_MAX_PAGES_PER_REQUEST,
+              "max_pages_per_request must be in (0, ",
+              UKV_MAX_PAGES_PER_REQUEST, "]");
+  TORCH_CHECK(staging_bytes >= destination_slot_bytes,
+              "staging must hold at least one page");
+  TORCH_CHECK(persistent_ctas >= 1 && persistent_ctas <= 32,
+              "persistent_ctas must be in [1, 32], got ", persistent_ctas);
+  TORCH_CHECK(frame_stride_bytes % 16 == 0 && destination_slot_bytes % 16 == 0,
+              "NVLS copy_mode 9 requires 16-byte aligned strides");
+
+  const UkvRowLayout row_layout =
+      row_page_rows == 0 && row_value_bytes == 0 && row_scale_bytes == 0
+          ? UKV_ROW_LAYOUT_MLA
+          : UkvRowLayout{static_cast<uint32_t>(row_page_rows),
+                         static_cast<uint32_t>(row_value_bytes),
+                         static_cast<uint32_t>(row_scale_bytes)};
+  const auto same_layout = [&](const UkvRowLayout& known) {
+    return row_layout.page_rows == known.page_rows &&
+           row_layout.value_bytes == known.value_bytes &&
+           row_layout.scale_bytes == known.scale_bytes;
+  };
+  const int masked_layout =
+      (same_layout(UKV_ROW_LAYOUT_MLA) || same_layout(UKV_ROW_LAYOUT_MLA_32) ||
+       same_layout(UKV_ROW_LAYOUT_MLA_16))
+          ? UKV_MASKED_MLA
+      : same_layout(UKV_ROW_LAYOUT_DSV4) ? UKV_MASKED_DSV4
+                                         : UKV_MASKED_NONE;
+  TORCH_CHECK(masked_layout != UKV_MASKED_NONE,
+              "NVLS worker supports copy_mode 9 MLA/DSV4 row layouts only");
+  TORCH_CHECK(payload_bytes == row_layout.payload_bytes(),
+              "payload_bytes mismatch for row layout");
+
+  const at::cuda::CUDAGuard guard(
+      static_cast<c10::DeviceIndex>(prefill_device));
+  for (int c = 0; c < K; ++c) {
+    TORCH_CHECK(control_ptrs[c] != 0 && request_ptrs[c] != 0 &&
+                    unicast_staging_ptrs[c] != 0,
+                "consumer ", c, " pointers must be non-zero");
+    if (decode_devices[c] != prefill_device) {
+      int can_access = 0;
+      CHECK_CUDA(cudaDeviceCanAccessPeer(&can_access,
+                                         static_cast<int>(prefill_device),
+                                         static_cast<int>(decode_devices[c])));
+      TORCH_CHECK(can_access != 0, "no peer access from ", prefill_device,
+                  " to ", decode_devices[c]);
+      const cudaError_t peer_err =
+          cudaDeviceEnablePeerAccess(static_cast<int>(decode_devices[c]), 0);
+      if (peer_err != cudaSuccess &&
+          peer_err != cudaErrorPeerAccessAlreadyEnabled) {
+        CHECK_CUDA(peer_err);
+      } else if (peer_err == cudaErrorPeerAccessAlreadyEnabled) {
+        cudaGetLastError();
+      }
+    }
+  }
+
+  g_worker = UkvWorker{};
+  g_worker.prefill_device = static_cast<int>(prefill_device);
+  g_worker.decode_device = static_cast<int>(decode_devices[0]);
+  g_worker.conserve_pool = conserve_pool;
+  g_worker.request = reinterpret_cast<FetchRequest*>(request_ptrs[0]);
+  g_worker.control = reinterpret_cast<FetchControl*>(control_ptrs[0]);
+  g_worker.packed_base = reinterpret_cast<uint8_t*>(packed_ptr);
+  g_worker.packed_bytes = static_cast<uint64_t>(packed_bytes);
+  g_worker.staging_base = reinterpret_cast<uint8_t*>(mc_staging_ptr);
+  g_worker.staging_bytes = static_cast<uint64_t>(staging_bytes);
+  g_worker.frame_stride_bytes = static_cast<uint64_t>(frame_stride_bytes);
+  g_worker.payload_bytes = static_cast<uint32_t>(payload_bytes);
+  g_worker.destination_slot_bytes =
+      static_cast<uint32_t>(destination_slot_bytes);
+  g_worker.row_layout = row_layout;
+  g_worker.masked_layout = masked_layout;
+  g_worker.token_rows = staging_token_rows;
+  g_worker.num_layers = static_cast<int>(layer_offsets.size());
+  g_worker.num_slots = static_cast<int32_t>(max_requests);
+  g_worker.max_pages_per_request = static_cast<int32_t>(max_pages_per_request);
+  g_worker.nvls_num_consumers = K;
+
+  if (conserve_pool) {
+    g_worker.row_chunk_rows =
+        max_pages_per_request * static_cast<int64_t>(g_worker.num_layers);
+    const int64_t chunk_bytes =
+        g_worker.row_chunk_rows *
+        static_cast<int64_t>(sizeof(int32_t) + sizeof(uint32_t));
+    int64_t chunks = static_cast<int64_t>(UKV_REQUEST_TABLE_SLOTS);
+    if (row_metadata_max_bytes > 0) {
+      chunks = std::min(chunks, row_metadata_max_bytes / chunk_bytes);
+    }
+    TORCH_CHECK(chunks > 0, "row metadata cap ", row_metadata_max_bytes,
+                " bytes cannot hold one ", chunk_bytes, "-byte request chunk");
+    g_worker.row_chunks_total = chunks;
+    g_worker.block_row_capacity = chunks * g_worker.row_chunk_rows;
+    g_worker.free_row_chunks.resize(static_cast<size_t>(chunks));
+    for (int64_t i = 0; i < chunks; ++i) {
+      g_worker.free_row_chunks[static_cast<size_t>(i)] =
+          static_cast<int32_t>(chunks - 1 - i);
+    }
+    g_worker.slot_row_chunks.assign(UKV_REQUEST_TABLE_SLOTS, -1);
+    g_worker.row_chunks_high_water = 0;
+  } else {
+    g_worker.block_row_capacity =
+        static_cast<int64_t>(UKV_REQUEST_TABLE_SLOTS) * max_pages_per_request;
+  }
+
+  cudaStream_t init_stream = nullptr;
+  CHECK_CUDA(cudaStreamCreateWithFlags(&init_stream, cudaStreamNonBlocking));
+
+  const size_t slot_bytes =
+      static_cast<size_t>(UKV_REQUEST_TABLE_SLOTS) * sizeof(UkvRequestSlot);
+  const size_t rows_bytes =
+      static_cast<size_t>(g_worker.block_row_capacity) * sizeof(int32_t);
+  const size_t epoch_bytes =
+      static_cast<size_t>(g_worker.block_row_capacity) * sizeof(uint32_t);
+  const size_t offsets_bytes = layer_offsets.size() * sizeof(uint64_t);
+  const size_t needed_arena = sizeof(FetchRequest) + slot_bytes + rows_bytes +
+                              epoch_bytes + offsets_bytes + 65536;
+  ukv_ensure_host_arena(static_cast<int>(prefill_device), needed_arena);
+
+  ukv_arena_alloc(&g_worker.snapshot, sizeof(FetchRequest));
+  CHECK_CUDA(
+      cudaMemsetAsync(g_worker.snapshot, 0, sizeof(FetchRequest), init_stream));
+  ukv_arena_alloc(&g_worker.slots, slot_bytes);
+  CHECK_CUDA(cudaMemsetAsync(g_worker.slots, 0, slot_bytes, init_stream));
+  ukv_arena_alloc(&g_worker.block_rows, rows_bytes);
+  CHECK_CUDA(
+      cudaMemsetAsync(g_worker.block_rows, 0xFF, rows_bytes, init_stream));
+  ukv_arena_alloc(&g_worker.row_epochs, epoch_bytes);
+  CHECK_CUDA(cudaMemsetAsync(g_worker.row_epochs, 0, epoch_bytes, init_stream));
+
+  std::vector<uint64_t> host_offsets(layer_offsets.size());
+  for (size_t i = 0; i < layer_offsets.size(); ++i) {
+    TORCH_CHECK(layer_offsets[i] >= 0 &&
+                    layer_offsets[i] + payload_bytes <= frame_stride_bytes,
+                "layer_offsets[", i, "] out of range");
+    host_offsets[i] = static_cast<uint64_t>(layer_offsets[i]);
+  }
+  ukv_arena_alloc(&g_worker.layer_offsets, offsets_bytes);
+  CHECK_CUDA(cudaMemcpyAsync(g_worker.layer_offsets, host_offsets.data(),
+                             offsets_bytes, cudaMemcpyHostToDevice,
+                             init_stream));
+
+  ukv_arena_alloc(&g_worker.stop_flag, sizeof(int32_t));
+  CHECK_CUDA(
+      cudaMemsetAsync(g_worker.stop_flag, 0, sizeof(int32_t), init_stream));
+  ukv_arena_alloc(&g_worker.next_page_index, sizeof(uint32_t));
+  CHECK_CUDA(cudaMemsetAsync(g_worker.next_page_index, 0, sizeof(uint32_t),
+                             init_stream));
+  ukv_arena_alloc(&g_worker.snapshot_seq, sizeof(uint32_t));
+  CHECK_CUDA(
+      cudaMemsetAsync(g_worker.snapshot_seq, 0, sizeof(uint32_t), init_stream));
+  ukv_arena_alloc(&g_worker.done_count, sizeof(uint32_t));
+  CHECK_CUDA(
+      cudaMemsetAsync(g_worker.done_count, 0, sizeof(uint32_t), init_stream));
+  ukv_arena_alloc(&g_worker.nvls_dispatch_mode, sizeof(uint32_t));
+  CHECK_CUDA(cudaMemsetAsync(g_worker.nvls_dispatch_mode, 0, sizeof(uint32_t),
+                             init_stream));
+  ukv_arena_alloc(&g_worker.nvls_fetch_seqs,
+                  UKV_MAX_CONSUMERS * sizeof(uint32_t));
+  CHECK_CUDA(cudaMemsetAsync(g_worker.nvls_fetch_seqs, 0,
+                             UKV_MAX_CONSUMERS * sizeof(uint32_t),
+                             init_stream));
+  ukv_arena_alloc(&g_worker.nvls_stats, 19 * sizeof(uint64_t));
+  CHECK_CUDA(cudaMemsetAsync(g_worker.nvls_stats, 0, 19 * sizeof(uint64_t),
+                             init_stream));
+
+  g_worker.slot_ids.assign(UKV_REQUEST_TABLE_SLOTS, UKV_EMPTY_REQUEST_ID);
+  g_worker.slot_stamps.assign(UKV_REQUEST_TABLE_SLOTS, 0);
+  g_worker.installed.clear();
+  g_worker.stamp = 0;
+
+  const UkvResolveContext rctx{g_worker.slots,
+                               g_worker.block_rows,
+                               g_worker.row_epochs,
+                               g_worker.block_row_capacity,
+                               g_worker.max_pages_per_request,
+                               conserve_pool ? 1 : 0};
+  CHECK_CUDA(cudaMemcpyToSymbol(ukv_rctx, &rctx, sizeof(rctx)));
+
+  CHECK_CUDA(
+      cudaStreamCreateWithFlags(&g_worker.stream, cudaStreamNonBlocking));
+  g_worker.ctrl_stream = init_stream;
+  CHECK_CUDA(cudaStreamSynchronize(g_worker.ctrl_stream));
+
+  UkvNvlsPersistentArgs args{};
+  args.num_consumers = K;
+  for (int c = 0; c < K; ++c) {
+    args.consumer_controls[c] =
+        reinterpret_cast<FetchControl*>(control_ptrs[c]);
+    args.consumer_requests[c] =
+        reinterpret_cast<FetchRequest*>(request_ptrs[c]);
+    args.consumer_unicast_staging[c] =
+        reinterpret_cast<uint8_t*>(unicast_staging_ptrs[c]);
+  }
+  args.mc_staging_base = reinterpret_cast<uint8_t*>(mc_staging_ptr);
+  args.staging_bytes = static_cast<uint64_t>(staging_bytes);
+  args.snapshot = g_worker.snapshot;
+  args.packed_base = g_worker.packed_base;
+  args.packed_bytes = g_worker.packed_bytes;
+  args.layer_offsets = g_worker.layer_offsets;
+  args.num_layers = g_worker.num_layers;
+  args.frame_stride_bytes = g_worker.frame_stride_bytes;
+  args.payload_bytes = g_worker.payload_bytes;
+  args.destination_slot_bytes = g_worker.destination_slot_bytes;
+  args.stop_flag = g_worker.stop_flag;
+  args.next_page_index = g_worker.next_page_index;
+  args.snapshot_seq = g_worker.snapshot_seq;
+  args.done_count = g_worker.done_count;
+  args.round_dispatch_mode = g_worker.nvls_dispatch_mode;
+  args.round_fetch_seqs = g_worker.nvls_fetch_seqs;
+  args.nvls_stats = g_worker.nvls_stats;
+  args.gather_grace_ns = gather_grace_us > 0
+                             ? static_cast<uint64_t>(gather_grace_us) * 1000ull
+                             : 0ull;
+  args.token_rows = staging_token_rows ? 1 : 0;
+  args.row_page_rows = row_layout.page_rows;
+  const char* fast_cmp_env = getenv("UNIFIED_KV_NVLS_FAST_CMP");
+  args.fast_cmp = (fast_cmp_env == nullptr || fast_cmp_env[0] != '0') ? 1 : 0;
+
+  const char* nvls_thr_env = getenv("UNIFIED_KV_NVLS_THREADS");
+  const int nvls_threads =
+      (nvls_thr_env != nullptr && atoi(nvls_thr_env) == 256) ? 256 : 512;
+
+  if (masked_layout == UKV_MASKED_DSV4) {
+    ukv_peer_fetch_nvls_persistent_kernel<UKV_MASKED_DSV4, 16u>
+        <<<static_cast<int>(persistent_ctas), nvls_threads, 0,
+           g_worker.stream>>>(args);
+  } else if (row_layout.page_rows == 16u) {
+    ukv_peer_fetch_nvls_persistent_kernel<UKV_MASKED_MLA, 16u>
+        <<<static_cast<int>(persistent_ctas), nvls_threads, 0,
+           g_worker.stream>>>(args);
+  } else if (row_layout.page_rows == 32u) {
+    ukv_peer_fetch_nvls_persistent_kernel<UKV_MASKED_MLA, 32u>
+        <<<static_cast<int>(persistent_ctas), nvls_threads, 0,
+           g_worker.stream>>>(args);
+  } else {
+    ukv_peer_fetch_nvls_persistent_kernel<UKV_MASKED_MLA, 64u>
+        <<<static_cast<int>(persistent_ctas), nvls_threads, 0,
+           g_worker.stream>>>(args);
+  }
+  CHECK_CUDA(cudaGetLastError());
+  g_worker.running = true;
+#endif
+}
+
+std::tuple<int64_t, int64_t, int64_t, int64_t> ukv_prefill_nvls_stats() {
+  std::lock_guard<std::mutex> lock(g_worker_mutex);
+  if (!g_worker.running || g_worker.nvls_stats == nullptr) {
+    return {0, 0, 0, 0};
+  }
+  const at::cuda::CUDAGuard guard(
+      static_cast<c10::DeviceIndex>(g_worker.prefill_device));
+  uint64_t host[4] = {0, 0, 0, 0};
+  CHECK_CUDA(cudaMemcpyAsync(host, g_worker.nvls_stats, sizeof(host),
+                             cudaMemcpyDeviceToHost, g_worker.ctrl_stream));
+  CHECK_CUDA(cudaStreamSynchronize(g_worker.ctrl_stream));
+  return {static_cast<int64_t>(host[0]), static_cast<int64_t>(host[1]),
+          static_cast<int64_t>(host[2]), static_cast<int64_t>(host[3])};
+}
+
+std::vector<int64_t> ukv_prefill_nvls_stats_detail() {
+  std::lock_guard<std::mutex> lock(g_worker_mutex);
+  if (!g_worker.running || g_worker.nvls_stats == nullptr) {
+    return std::vector<int64_t>(19, 0);
+  }
+  const at::cuda::CUDAGuard guard(
+      static_cast<c10::DeviceIndex>(g_worker.prefill_device));
+  uint64_t host[19] = {};
+  CHECK_CUDA(cudaMemcpyAsync(host, g_worker.nvls_stats, sizeof(host),
+                             cudaMemcpyDeviceToHost, g_worker.ctrl_stream));
+  CHECK_CUDA(cudaStreamSynchronize(g_worker.ctrl_stream));
+  std::vector<int64_t> out(19);
+  for (int i = 0; i < 19; ++i) {
+    out[i] = static_cast<int64_t>(host[i]);
+  }
+  return out;
+}
+
 // Install one request's logical->physical rows. Returns the evicted request id,
 // or 0 when nothing was evicted.
 int64_t ukv_prefill_install_request(int64_t prefill_request_id,
@@ -13331,6 +15044,9 @@ void ukv_prefill_stop_worker() {
   maybe_free(g_worker.next_page_index);
   maybe_free(g_worker.snapshot_seq);
   maybe_free(g_worker.done_count);
+  maybe_free(g_worker.nvls_dispatch_mode);
+  maybe_free(g_worker.nvls_fetch_seqs);
+  maybe_free(g_worker.nvls_stats);
 #if defined(UKV_ENABLE_TMA)
   maybe_free(g_worker.source_descriptors);
   maybe_free(g_worker.staging_descriptor);
@@ -13805,6 +15521,43 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("open_region", &ukv_open_region, py::arg("handle"), py::arg("offset"),
         py::arg("device"));
   m.def("close_region", &ukv_close_region, py::arg("base_pointer"));
+  m.def("p2p_bcast_region_bytes", &ukv_p2p_bcast_region_bytes);
+  m.def("p2p_bcast_nvls_payload_bytes", &ukv_p2p_bcast_nvls_payload_bytes);
+  m.def("p2p_bcast_max_elems", &ukv_p2p_bcast_max_elems);
+  m.def("p2p_bcast_i32", &ukv_p2p_bcast_i32, py::arg("tensor"), py::arg("rank"),
+        py::arg("world_size"), py::arg("local_ptr"), py::arg("peer_ptrs"),
+        py::arg("mc_payload_ptr") = 0, py::arg("local_payload_ptr") = 0,
+        py::arg("use_pdl") = false);
+  m.def("nvls_supported", &ukv_nvls_supported, py::arg("device"));
+  m.def("vmm_staging_granularity", &ukv_vmm_staging_granularity,
+        py::arg("device"), py::arg("num_mc_devices") = 0);
+  m.def("alloc_vmm_staging", &ukv_alloc_vmm_staging, py::arg("num_bytes"),
+        py::arg("device"), py::arg("num_mc_devices") = 0);
+  m.def("export_vmm_fd", &ukv_export_vmm_fd, py::arg("pointer"));
+  // Multi-process: create(num_devices) then each member calls add_device.
+  m.def("nvls_create_multicast", &ukv_nvls_create_multicast,
+        py::arg("alloc_bytes"), py::arg("num_devices"));
+  // Single-process convenience (tests / same-context benches).
+  m.def("nvls_create_multicast_and_add", &ukv_nvls_create_multicast_and_add,
+        py::arg("alloc_bytes"), py::arg("devices"));
+  m.def("nvls_add_device", &ukv_nvls_add_device, py::arg("mc_obj_id"),
+        py::arg("device"));
+  m.def("nvls_export_fd", &ukv_nvls_export_fd, py::arg("mc_obj_id"));
+  m.def("nvls_import_multicast", &ukv_nvls_import_multicast, py::arg("mc_fd"),
+        py::arg("alloc_bytes"), py::arg("device"),
+        py::arg("add_device") = true);
+  m.def("nvls_bind_staging", &ukv_nvls_bind_staging, py::arg("mc_obj_id"),
+        py::arg("staging_ptr"));
+  m.def("nvls_map_multicast", &ukv_nvls_map_multicast, py::arg("mc_obj_id"),
+        py::arg("device"));
+  m.def("nvls_bind_producer_and_map", &ukv_nvls_bind_producer_and_map,
+        py::arg("mc_obj_id"), py::arg("prefill_device"));
+  m.def("vmm_import_peer_staging", &ukv_vmm_import_peer_staging,
+        py::arg("phys_fd"), py::arg("alloc_bytes"), py::arg("prefill_device"));
+  m.def("vmm_close_peer_staging", &ukv_vmm_close_peer_staging,
+        py::arg("va_ptr"));
+  m.def("nvls_release_multicast", &ukv_nvls_release_multicast,
+        py::arg("mc_obj_id"));
   m.def("view_bytes", &ukv_view_bytes, py::arg("pointer"), py::arg("num_bytes"),
         py::arg("device"),
         "Byte view over a raw device region; the caller owns the memory.");
@@ -13930,6 +15683,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("writeback_timing_capacity") = 0, py::arg("row_page_rows") = 0,
       py::arg("row_value_bytes") = 0, py::arg("row_scale_bytes") = 0,
       py::arg("staging_token_rows") = false, py::arg("row_engine") = 0);
+  m.def("prefill_start_nvls_worker", &ukv_prefill_start_nvls_worker,
+        py::arg("prefill_device"), py::arg("decode_devices"),
+        py::arg("control_ptrs"), py::arg("request_ptrs"),
+        py::arg("unicast_staging_ptrs"), py::arg("mc_staging_ptr"),
+        py::arg("staging_bytes"), py::arg("packed_ptr"),
+        py::arg("packed_bytes"), py::arg("layer_offsets"),
+        py::arg("frame_stride_bytes"), py::arg("payload_bytes"),
+        py::arg("destination_slot_bytes"), py::arg("max_requests"),
+        py::arg("max_pages_per_request"),
+        py::arg("persistent_ctas") = UKV_PERSISTENT_CTAS,
+        py::arg("conserve_pool") = false, py::arg("row_metadata_max_bytes") = 0,
+        py::arg("row_page_rows") = 0, py::arg("row_value_bytes") = 0,
+        py::arg("row_scale_bytes") = 0, py::arg("staging_token_rows") = false,
+        py::arg("gather_grace_us") = 200);
+  m.def("prefill_nvls_stats", &ukv_prefill_nvls_stats);
+  m.def("prefill_nvls_stats_detail", &ukv_prefill_nvls_stats_detail);
   m.def("prefill_install_request", &ukv_prefill_install_request,
         py::arg("prefill_request_id"), py::arg("block_rows"),
         py::arg("request_generation") = 0);

@@ -339,8 +339,8 @@ def _run_init(
         prefill_device, decode_device, require_tma=use_tma
     )
 
-    # Wait: check if torch.cuda.mem_get_info(decode_device) creates a context on decode_device!
-    # Do NOT touch decode_device in MPS child; only log prefill_device free memory!
+    # Avoid creating a CUDA context on decode_device in the MPS child; only log
+    # prefill_device free memory.
     torch.accelerator.set_device_index(prefill_device)
     ext = load_extension()
     try:
@@ -406,10 +406,8 @@ def _run_init(
                 base = int(ext.open_region(handle, 0, prefill_device))
             except Exception as err:
                 free_p, tot_p = (0, 0)
-                try:
+                with contextlib.suppress(Exception):
                     free_p, tot_p = torch.cuda.mem_get_info(prefill_device)
-                except Exception:
-                    pass
                 logger.error(
                     "UKV MPS open_region failed: pid=%d prefill_dev=%d decode_dev=%d "
                     "free=%.2f/%.2fGB err=%s",
@@ -536,6 +534,239 @@ def _run_init(
     return opened
 
 
+def _maybe_start_nvls_stats_logger(ext, prefill_device: int) -> None:
+    """Periodically emit prefill_nvls_stats (mc/mismatch/partial/total) to log."""
+    import threading
+
+    def _poll() -> None:
+        last_total = -1
+        while True:
+            time.sleep(5.0)
+            try:
+                if not ext.prefill_worker_running():
+                    return
+                if hasattr(ext, "prefill_nvls_stats_detail"):
+                    d = ext.prefill_nvls_stats_detail()
+                    mc, mm, partial, total = d[0], d[1], d[2], d[3]
+                    if total != last_total and total > 0:
+                        last_total = total
+                        hit = 100.0 * mc / total
+                        t_info = ""
+                        if len(d) >= 19 and mc > 0:
+                            g_us = d[14] / 1000.0 / mc
+                            s_us = d[15] / 1000.0 / mc
+                            c_us = d[16] / 1000.0 / mc
+                            cp_us = d[17] / 1000.0 / mc
+                            pg_avg = d[18] / float(mc)
+                            tot_us = g_us + s_us + c_us + cp_us
+                            t_info = (
+                                f" mc_avg_us=(gather={g_us:.1f} snap={s_us:.1f} "
+                                f"cmp={c_us:.1f} copy={cp_us:.1f} "
+                                f"tot={tot_us:.1f} pages={pg_avg:.1f})"
+                            )
+                        logger.info(
+                            "[ukv-nvls-stats] prefill_dev=%d mc=%d mismatch=%d "
+                            "partial=%d total=%d mc_hit=%.2f%% "
+                            "mm_detail=(layer=%d rc=%d sb=%d off=%d rid=%d "
+                            "page=%d mask=%d srow=%d diff_entries=%d tot_entries=%d)%s",
+                            prefill_device,
+                            mc,
+                            mm,
+                            partial,
+                            total,
+                            hit,
+                            d[4],
+                            d[5],
+                            d[6],
+                            d[7],
+                            d[8],
+                            d[9],
+                            d[10],
+                            d[11],
+                            d[12],
+                            d[13],
+                            t_info,
+                        )
+                else:
+                    mc, mm, partial, total = ext.prefill_nvls_stats()
+                    if total != last_total and total > 0:
+                        last_total = total
+                        hit = 100.0 * mc / total
+                        logger.info(
+                            "[ukv-nvls-stats] prefill_dev=%d mc=%d mismatch=%d "
+                            "partial=%d total=%d mc_hit=%.2f%%",
+                            prefill_device,
+                            mc,
+                            mm,
+                            partial,
+                            total,
+                            hit,
+                        )
+            except Exception:
+                return
+
+    threading.Thread(
+        target=_poll,
+        name=f"ukv-nvls-stats-gpu{prefill_device}",
+        daemon=True,
+    ).start()
+
+
+def _run_init_nvls(
+    conn: Connection,
+    payload: dict[str, Any],
+    mc_fd: int,
+    staging_phys_fds: list[int],
+    shared_opened: dict[bytes, int] | None = None,
+) -> dict[bytes, int]:
+    """Open K consumer regions, import MC FD, bind producer, start NVLS worker."""
+    global _launch_info
+    abi = int(payload.get("abi_version", -1))
+    if abi != UKV_PEER_FETCH_ABI_VERSION:
+        raise RuntimeError(
+            f"Unified KV peer fetch ABI mismatch: parent {abi}, child "
+            f"{UKV_PEER_FETCH_ABI_VERSION}."
+        )
+    prefill_device = int(payload["prefill_device"])
+    consumers = list(payload["consumers"])
+    if not consumers:
+        raise RuntimeError("NVLS init payload has no consumers")
+    use_tma = bool(payload.get("use_tma", False))
+    # Gate MPS + SM90 against the first Decode device; remaining peers are
+    # opened below and fail closed on missing peer access inside the ext.
+    capabilities = check_prefill_capabilities(
+        prefill_device, int(consumers[0]["decode_device"]), require_tma=use_tma
+    )
+    torch.accelerator.set_device_index(prefill_device)
+    ext = load_extension()
+    if not hasattr(ext, "prefill_start_nvls_worker"):
+        raise RuntimeError(
+            "unified_kv_peer_fetch lacks prefill_start_nvls_worker; rebuild the "
+            "extension from this tree"
+        )
+    for name in (
+        "control_bytes",
+        "request_bytes",
+        "writeback_descriptor_bytes",
+        "writeback_entry_bytes",
+        "writeback_max_entries",
+    ):
+        if int(getattr(ext, name)()) != int(payload[name]):
+            raise RuntimeError(
+                f"peer-fetch {name} disagrees between parent and child: "
+                f"{payload[name]} vs {getattr(ext, name)()}"
+            )
+    opened: dict[bytes, int] = shared_opened if shared_opened is not None else {}
+
+    def resolve(region: dict[str, Any]) -> int:
+        handle = region["handle"]
+        base = opened.get(handle)
+        if base is None:
+            base = int(ext.open_region(handle, 0, prefill_device))
+            opened[handle] = base
+        return base + int(region["offset"])
+
+    decode_devices: list[int] = []
+    control_ptrs: list[int] = []
+    request_ptrs: list[int] = []
+    unicast_staging_ptrs: list[int] = []
+    staging_bytes = int(consumers[0]["staging_bytes"])
+    mc_alloc_bytes = int(payload["mc_alloc_bytes"])
+    if len(staging_phys_fds) != len(consumers):
+        raise RuntimeError(
+            f"NVLS phys_fd count {len(staging_phys_fds)} != consumers {len(consumers)}"
+        )
+    for consumer, phys_fd in zip(consumers, staging_phys_fds):
+        decode_devices.append(int(consumer["decode_device"]))
+        control_ptrs.append(resolve(consumer["control"]))
+        request_ptrs.append(resolve(consumer["request"]))
+        if consumer.get("staging") is not None:
+            unicast_staging_ptrs.append(resolve(consumer["staging"]))
+        else:
+            va = int(
+                ext.vmm_import_peer_staging(
+                    int(phys_fd), mc_alloc_bytes, prefill_device
+                )
+            )
+            unicast_staging_ptrs.append(va)
+        with contextlib.suppress(OSError):
+            os.close(int(phys_fd))
+        if int(consumer["staging_bytes"]) != staging_bytes:
+            raise RuntimeError("NVLS consumers disagree on staging_bytes")
+    packed_ptr = resolve(payload["packed"])
+    _maybe_start_engine_watchdog(ext, control_ptrs[0])
+
+    # Parent already AddDevice'd this Prefill GPU; child only needs the handle.
+    mc_obj_id = int(
+        ext.nvls_import_multicast(mc_fd, mc_alloc_bytes, prefill_device, False)
+    )
+    with contextlib.suppress(OSError):
+        os.close(int(mc_fd))
+    mc_staging_ptr = int(ext.nvls_bind_producer_and_map(mc_obj_id, prefill_device))
+
+    copy_mode = int(payload.get("copy_mode", 0)) if use_tma else 0
+    row_layout = payload.get("row_layout") if copy_mode == 9 else None
+    token_rows = bool(payload.get("staging_token_rows")) and copy_mode == 9
+    capabilities["copy_mode"] = copy_mode
+    capabilities["row_layout"] = list(row_layout) if row_layout else None
+    capabilities["staging_addressing"] = "token" if token_rows else "page"
+    capabilities["nvls"] = True
+    capabilities["row_engine"] = "production"
+    persistent_ctas = int(payload.get("persistent_ctas", 3))
+    row_engine: dict[str, Any] = {}
+    if row_layout:
+        page_rows, value_bytes, scale_bytes = (int(v) for v in row_layout)
+        row_engine = dict(
+            row_page_rows=page_rows,
+            row_value_bytes=value_bytes,
+            row_scale_bytes=scale_bytes,
+            staging_token_rows=token_rows,
+        )
+    _launch_info = {
+        "nvls": True,
+        "conserve_pool": bool(payload.get("conserve_pool", False)),
+        "num_consumers": len(consumers),
+        "mc_alloc_bytes": mc_alloc_bytes,
+        "gather_grace_us": int(payload.get("gather_grace_us", 200)),
+    }
+    ext.prefill_start_nvls_worker(
+        prefill_device=prefill_device,
+        decode_devices=decode_devices,
+        control_ptrs=control_ptrs,
+        request_ptrs=request_ptrs,
+        unicast_staging_ptrs=unicast_staging_ptrs,
+        mc_staging_ptr=mc_staging_ptr,
+        staging_bytes=staging_bytes,
+        packed_ptr=packed_ptr,
+        packed_bytes=int(payload["packed_bytes"]),
+        layer_offsets=[int(v) for v in payload["layer_offsets"]],
+        frame_stride_bytes=int(payload["frame_stride_bytes"]),
+        payload_bytes=int(payload["payload_bytes"]),
+        destination_slot_bytes=int(payload["destination_slot_bytes"]),
+        max_requests=int(payload["max_requests"]),
+        max_pages_per_request=int(payload["max_pages_per_request"]),
+        persistent_ctas=persistent_ctas,
+        conserve_pool=bool(payload.get("conserve_pool", False)),
+        row_metadata_max_bytes=int(payload.get("row_metadata_max_bytes", 0)),
+        gather_grace_us=int(payload.get("gather_grace_us", 200)),
+        **row_engine,
+    )
+    _maybe_start_nvls_stats_logger(ext, prefill_device)
+    conn.send(
+        {
+            "type": "ready",
+            "pid": os.getpid(),
+            "use_tma": use_tma,
+            "opened_allocations": len(opened),
+            "persistent_ctas": persistent_ctas,
+            "capabilities": capabilities,
+            "launch": dict(_launch_info),
+            "nvls": True,
+        }
+    )
+    return opened
+
+
 def _install_request(ext, msg: dict[str, Any]) -> int:
     # Conservation installs one row per peer-fetch layer; the legacy path
     # carries a single representative row.
@@ -615,7 +846,7 @@ def _maybe_start_engine_watchdog(ext, control_ptr: int) -> None:
     if os.environ.get("UNIFIED_KV_PF_WATCHDOG", "0") != "1":
         return
     path = f"/tmp/ukv_pf_watchdog_producer_{os.getpid()}.jsonl"
-    out = open(path, "a", buffering=1)
+    out = open(path, "a", buffering=1)  # noqa: SIM115
 
     def _poll() -> None:
         last: tuple | None = None
@@ -722,6 +953,21 @@ def run_mps_worker_main(conn: Connection) -> None:
             if cmd == "init":
                 opened_by_slot[slot] = _run_init(
                     conn, msg["payload"], shared_opened=opened_global
+                )
+                install_records[slot] = _open_install_record(msg["payload"])
+                continue
+            if cmd == "init_nvls":
+                from multiprocessing.reduction import recv_handle
+
+                mc_fd = int(recv_handle(conn))
+                n_consumers = len(msg["payload"]["consumers"])
+                staging_phys_fds = [int(recv_handle(conn)) for _ in range(n_consumers)]
+                opened_by_slot[slot] = _run_init_nvls(
+                    conn,
+                    msg["payload"],
+                    mc_fd,
+                    staging_phys_fds,
+                    shared_opened=opened_global,
                 )
                 install_records[slot] = _open_install_record(msg["payload"])
                 continue

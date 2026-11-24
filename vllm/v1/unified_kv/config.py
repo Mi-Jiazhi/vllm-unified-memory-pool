@@ -500,6 +500,24 @@ class UnifiedKVConfig:
     # inherited MPS client variables before spawning its workers unless
     # UNIFIED_KV_CONSUMER_MPS=1.
     consumer_mps: bool = False
+    # Route 2: Hopper NVLS hardware multicast fan-out (1 Prefill → K Decode TP).
+    # Off by default; see pd_dsv4_run/PLAN_nvls_multicast_peer_fetch.md.
+    nvls_multicast: bool = False
+    # Persistent CTAs for the NVLS aggregated kernel (Stage B target: 3–4).
+    nvls_persistent_ctas: int = 3
+    # Gather window before falling back from multicast to per-TP unicast.
+    nvls_gather_grace_us: int = 100
+    # numDevices for the MC object = 1 (this Prefill) + consumer TP size.
+    # 0 = derive from the consumer's advertised tp_size at registration.
+    nvls_num_devices: int = 0
+    # Broadcast Decode TP0's topk_indices to TP1..TP(K-1) so all K ranks build
+    # bitwise-identical FetchRequests instead of diverging on 1-ULP top-k ties.
+    nvls_sync_topk: bool = True
+    # Use custom NVLink P2P broadcast kernel (~2-3 us) instead of NCCL (~11 us).
+    nvls_p2p_topk: bool = True
+    # Skip redundant paged_mqa_logits + topk on Decode TP1..TP(K-1) since TP0's
+    # topk_indices overwrites theirs via broadcast (also tightens gather skew).
+    nvls_skip_slave_indexer: bool = True
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -701,6 +719,16 @@ class UnifiedKVConfig:
                     "pool conservation requires the worker placement fast path: "
                     "without it the remap path has no writeback transport and "
                     "ownership would silently diverge"
+                )
+        if self.nvls_multicast:
+            if not self.peer_fetch_enabled:
+                raise ValueError(
+                    "UNIFIED_KV_NVLS_MULTICAST requires UNIFIED_KV_PEER_FETCH=1"
+                )
+            if not 1 <= self.nvls_persistent_ctas <= 32:
+                raise ValueError(
+                    "UNIFIED_KV_NVLS_CTAS must be in [1, 32], got "
+                    f"{self.nvls_persistent_ctas}."
                 )
         for name in (
             "row_metadata_max_bytes",
@@ -1647,4 +1675,15 @@ def _parse_unified_kv_config(
         post_dispatch=_parse_set(env, "UNIFIED_KV_POST_DISPATCH"),
         async_table_commit=async_table_commit,
         consumer_mps=_parse_bool(env, "UNIFIED_KV_CONSUMER_MPS", default=False),
+        nvls_multicast=_parse_bool(env, "UNIFIED_KV_NVLS_MULTICAST", default=False),
+        nvls_persistent_ctas=_parse_positive_int(env, "UNIFIED_KV_NVLS_CTAS", 3),
+        nvls_gather_grace_us=_parse_nonnegative_int(
+            env, "UNIFIED_KV_NVLS_GATHER_GRACE_US", 100
+        ),
+        nvls_num_devices=_parse_nonnegative_int(env, "UNIFIED_KV_NVLS_NUM_DEVICES", 0),
+        nvls_sync_topk=_parse_bool(env, "UNIFIED_KV_NVLS_SYNC_TOPK", default=True),
+        nvls_p2p_topk=_parse_bool(env, "UNIFIED_KV_NVLS_P2P_TOPK", default=True),
+        nvls_skip_slave_indexer=_parse_bool(
+            env, "UNIFIED_KV_NVLS_SKIP_SLAVE_INDEXER", default=True
+        ),
     )

@@ -747,11 +747,60 @@ def register_csa_staging_providers(
                 "page-addressed staging only."
             )
         workspace_geometry = replace(geometry, capacity_pages=workspace_pages)
+        vmm_buffer = None
+        vmm_alloc_bytes = 0
+        if config.nvls_multicast:
+            # Route 2: staging must be CUDA-VMM physical memory so it can be
+            # bound into a Hopper multicast object. Logical shape is unchanged.
+            from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+                unified_kv_mps_worker as _mps_worker,
+            )
+
+            ext = _mps_worker.load_extension()
+            device_idx = int(first_pool.device.index)
+            if not hasattr(ext, "alloc_vmm_staging") or not ext.nvls_supported(
+                device_idx
+            ):
+                raise RuntimeError(
+                    "UNIFIED_KV_NVLS_MULTICAST=1 requires an extension built "
+                    "with NVLS VMM helpers on a multicast-capable GPU."
+                )
+            logical_bytes = workspace_geometry.total_bytes
+            # num_mc_devices sizes the allocation to multicast granularity;
+            # 1+tp is resolved later at registration, so over-approximate with
+            # the configured value or a safe 8-GPU default.
+            num_mc = int(config.nvls_num_devices) or 8
+            flat, vmm_alloc_bytes = ext.alloc_vmm_staging(
+                logical_bytes, device_idx, num_mc
+            )
+            vmm_buffer = flat.view(
+                workspace_geometry.capacity_pages, workspace_geometry.page_bytes
+            )
+            logger.info(
+                "Unified KV NVLS VMM staging: logical=%dB alloc=%dB device=%s "
+                "mc_granularity_devices=%d",
+                logical_bytes,
+                vmm_alloc_bytes,
+                first_pool.device,
+                num_mc,
+            )
+            if config.nvls_sync_topk and config.nvls_p2p_topk:
+                from vllm.distributed.parallel_state import get_tp_group
+                from vllm.v1.unified_kv.nvls_p2p_bcast import ensure_nvls_p2p_bcast
+
+                ensure_nvls_p2p_bcast(get_tp_group())
         _registered_arena = WorkerStagingWorkspace(
             workspace_geometry,
             device=first_pool.device,
             partitions=units,
+            allocate=vmm_buffer is None,
+            buffer=vmm_buffer,
+            vmm_alloc_bytes=int(vmm_alloc_bytes),
         )
+        if vmm_buffer is not None and _registered_arena.buffer is not None:
+            # PeerFetchSession only receives the tensor; stash the rounded
+            # multicast allocation size where registration can find it.
+            _registered_arena.buffer.ukv_vmm_alloc_bytes = int(vmm_alloc_bytes)  # type: ignore[attr-defined]
     else:
         _registered_arena = StagingArena(
             geometry,
